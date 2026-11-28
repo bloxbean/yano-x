@@ -349,7 +349,9 @@ public final class GatewayDevnet {
         String[] parts = hubOutpoint.split("#");
         Utxo hub = utxo(parts[0], Integer.parseInt(parts[1]));
         List<String[]> plan = new ArrayList<>();
-        plan.add(new String[] {"anchor", "500"});
+        // The anchor's seed must be the anchor wallet's largest pure-ADA UTxO; on an L1 that an earlier deployment
+        // left change on (a reused Yaci DevKit), GW_ANCHOR_ADA raises it above that change.
+        plan.add(new String[] {"anchor", System.getenv().getOrDefault("GW_ANCHOR_ADA", "500")});
         plan.add(new String[] {"exitseed", "20"});
         plan.add(new String[] {"shardseed0", "60"});
         plan.add(new String[] {"shardseed1", "60"});
@@ -457,6 +459,10 @@ public final class GatewayDevnet {
         state.setProperty("genesis-time-ms", Long.toString(genesisTimeMs));
         state.setProperty("shard-backend", backend);
         state.setProperty("stability-depth", System.getenv().getOrDefault("GW_DEPTH", "4"));
+        // The L1 slot length: 200 ms on a Yano devnet, 1000 ms on Yaci DevKit.
+        state.setProperty("slot-length-ms", System.getenv().getOrDefault("GW_SLOT_MS", "200"));
+        String window = System.getenv("GW_VALIDITY_SLOTS");
+        if (window != null && !window.isBlank()) state.setProperty("validity-window-slots", window.trim());
         byte[] anchorName = chainId.getBytes(StandardCharsets.UTF_8);
         // Anchor v2 identity from the anchor wallet's only UTxO (ScriptAnchorService picks the largest pure-ADA one).
         String anchorSeed = need("seed.anchor");
@@ -678,7 +684,10 @@ public final class GatewayDevnet {
         args.add(x + "continuation-floor=" + FLOOR);
         args.add(x + "slot.zero-time-ms=" + need("genesis-time-ms"));
         args.add(x + "slot.zero-slot=0");
-        args.add(x + "slot.length-ms=200");
+        args.add(x + "slot.length-ms=" + slotLengthMs());
+        if (state.getProperty("validity-window-slots") != null) {
+            args.add(x + "validity-window-slots=" + state.getProperty("validity-window-slots"));
+        }
         args.add(x + "stability-window-ms=60000");
         args.add(x + "inclusion-timeout-ms=180000");
         args.add(x + "round-timeout-ms=20000");
@@ -701,6 +710,10 @@ public final class GatewayDevnet {
             default -> args.add(x + "owner=false");
         }
         args.forEach(System.out::println);
+    }
+
+    static long slotLengthMs() {
+        return Long.parseLong(state.getProperty("slot-length-ms", "200"));
     }
 
     static String keyFile(String wallet) {
@@ -730,10 +743,10 @@ public final class GatewayDevnet {
     static void sendToken(long quantity, String[] users) throws Exception {
         Tx tx = new Tx().from(walletAddress("issuer"));
         for (String user : users) {
-            tx.payToAddress(walletAddress(user), List.of(Amount.ada(3), Amount.asset(tokenUnit(),
+            tx.payToAddress(address(user), List.of(Amount.ada(3), Amount.asset(tokenUnit(),
                     BigInteger.valueOf(quantity))));
         }
-        submit("send-token-" + users[0], builder().compose(tx).mergeOutputs(false)
+        submit("send-token-" + (users[0].startsWith("addr") ? "address" : users[0]), builder().compose(tx).mergeOutputs(false)
                 .withSigner(SignerProviders.signerFrom(secret("issuer"))));
     }
 
@@ -1006,10 +1019,11 @@ public final class GatewayDevnet {
         }
         long now = System.currentTimeMillis();
         long t0 = Long.parseLong(need("genesis-time-ms"));
-        long slot = (now - t0) / 200;
+        long slotMs = slotLengthMs();
+        long slot = (now - t0) / slotMs;
         long validFrom = slot - 60;
         var batches = org.yanoproject.x.assets.cardano.support.settlement.ExitRelayer.plan(candidates, pins, exitMode,
-                height, status, t0 + validFrom * 200, shard -> mirrors.getOrDefault(shard,
+                height, status, t0 + validFrom * slotMs, shard -> mirrors.getOrDefault(shard,
                         org.yanoproject.x.assets.cardano.support.settlement.ShardMirror.of(shard, List.of())));
         System.out.println("{\"anchorHeight\":" + height + ",\"reserved\":" + candidates.size() + ",\"eligibleBatches\":"
                 + batches.size() + ",\"exitDelayMs\":" + status.exitDelayMs() + "}");
@@ -1030,7 +1044,7 @@ public final class GatewayDevnet {
         var context = new org.yanoproject.x.assets.cardano.support.settlement.PayoutTxBuilder.Context(pins, custody,
                 shardInputs.get(batch.shardIndex()), anchorOut, exitMode, refs,
                 new org.yanoproject.x.assets.cardano.support.settlement.PayoutTxBuilder.Funding(funding, wallet),
-                validFrom, slot + 600, pp, 8);
+                validFrom, slot + Math.min(600, 120_000 / slotMs), pp, 8);
         var built = org.yanoproject.x.assets.cardano.support.settlement.ExitRelayer.build(context, batch, proofs,
                 mirrors.get(batch.shardIndex()), evaluator);
         Transaction tx = Transaction.deserialize(built.cbor());
