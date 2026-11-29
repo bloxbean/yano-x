@@ -172,38 +172,41 @@ pins are derived at runtime from the committed registry (`asset-payments/lanes` 
 - **Reconciliation.** Each listed lane is reconciled like a dedicated vault against its own counters: its backing is
   its datum-bound accepted custody plus its live `CREDITED` deposits; every other output at the open address goes to
   one open-vault bucket (held, released, malformed, unattributed, operational, in flight) that never alerts. A pass
-  reads one committed height and one L1 point, resolves exactly the lanes it listed, reads every shard address whole,
-  and retries when any of them moved; a listed lane it cannot resolve, or an address it cannot read whole, makes the
-  pass `UNAVAILABLE`. A lane's in-flight payouts are only its reserved claims whose nullifiers, with the committed
-  inserts, the live lane continuations' paid ids and this node's own pending inserts, explain the shard's live root;
-  a shard that cannot be explained (for example chained payouts of one lane) falls back, for that shard only, to
-  counting its reserved claims as possibly in flight, with a note. Only accepted custody of a listed lane is payout
-  evidence, and this node's pending inserts count one transaction at a time.
+  reads one committed height, resolves exactly the lanes it listed, and retries its committed reads when the height or
+  the lane list moved; a listed lane it cannot resolve, or an address the pass's L1 snapshot could not read whole,
+  makes the pass `UNAVAILABLE`. A lane's in-flight payouts are only its reserved claims whose nullifiers, with the
+  committed inserts, the live lane continuations' paid ids and this node's own pending inserts, explain the shard's
+  live root; a shard that cannot be explained (for example chained payouts of one lane) falls back, for that shard
+  only, to counting its reserved claims as possibly in flight, with a note. Only accepted custody of a listed lane is
+  payout evidence, and this node's pending inserts count one transaction at a time.
+- **One L1 point per pass.** Every L1 read of a pass (the exit-mode thread, every dedicated vault address, the open
+  vault address and the shard addresses) is taken inside ONE call of the host's point-pinned read
+  (`readAtLatestAppliedPoint`), so all of them share one named point (slot and block hash) by construction. Each
+  address is paged until exhaustion or an actual read failure, with no output cap (the payout builder's custody
+  selection keeps its own cap). An output created after the named slot means an apply, or an apply and a rollback back
+  to the same point, intervened: the whole read is taken again, at most 3 times, before every report is
+  `UNAVAILABLE`. An address whose own read fails is left out of the snapshot, which makes only its reports
+  `UNAVAILABLE`. The host holds L1 apply while the pinned read runs, so a pass delays block application for the time
+  it takes to page those addresses: its size is bounded by the outputs at the thread, vault, open-vault and shard
+  addresses (one page is 100 outputs). Keep `reconciliation.interval-ms` well above that time on a vault that holds
+  many outputs, and consolidate custody that grows without bound. Committed reads are not part of the pinned read:
+  in normal mode they are pinned per vault to one committed height; in exit mode the committed height is
+  informational only and never invalidates the raw L1 totals.
+- **Exit mode.** Exit mode is the ledger's recorded freeze, or the exit-mode thread verified in `EXIT` in the pass's
+  snapshot by the exit-mode observer's own strict decoder (a 32-byte frozen root and in-range height and timestamp; a
+  malformed datum is neither `EXIT` nor `NORMAL`). Then every pass reports, per address (each dedicated vault's and
+  the open vault's), the raw custody at the snapshot's point: the address, the L1 point, the output count, the
+  lovelace and every native asset unit with its total, unclassified, with status `EXIT_MODE` and no verdict (ADR-065
+  D16 r12); the normal-mode accounting fields (asset, liabilities, accepted custody, difference) are left out of those
+  rows. Normal mode needs the thread verified `NORMAL` and the ledger flag not recorded; otherwise the mode cannot be
+  established and every report is `UNAVAILABLE`. The flag follows the members' rule: on a domain with an open vault
+  a flag that cannot be read fails closed (`UNAVAILABLE`); on a domain without one, a consumer that does not serve
+  the exit-mode query is not frozen (`asset-payments` always serves it). A freeze recorded while a normal pass reads
+  committed state reports the same snapshot in exit mode. There is no redemption index; the ledger's escape records
+  are unchanged.
 - **Relayer delay.** A relaying non-owner proves a lane deposit only `accept.relayer-delay-ms` after its credit: the
   credit height, mapped to when this node first saw that committed height. The node keeps those observations until
   the delay has elapsed for them (at most delay / pass interval + 2 of them), so any delay expires.
-- **Exit mode.** Exit mode is the ledger's recorded freeze, or the exit-mode thread verified in `EXIT` by a complete
-  read of its address. Then every pass reports, per address (each dedicated vault's and the open vault's), the raw
-  custody at one named L1 point: the output count, the lovelace and every native asset unit with its quantity,
-  unclassified, with status `EXIT_MODE` and no verdict (ADR-065 D16 r12). A failed read of one address makes only
-  that address `UNAVAILABLE`. Normal mode needs the ledger flag read as not recorded and the thread verified `NORMAL`;
-  otherwise the mode cannot be established and every report is `UNAVAILABLE`. The mode, the committed height and
-  the L1 point are read before and after a pass, which runs again if any moved.
-- **One L1 point.** Every address is read whole inside the store's point-pinned read
-  (`readAtLatestAppliedPoint`), and an output created after the named point fails the read, which is taken again;
-  so an apply, or an apply and a rollback back to the same point, during a read is detected. Residual limit: a host
-  whose pinned read is not exclusive could let an output spent and restored by such an apply and rollback be missed
-  for one pass.
-- **Relayer delay.** A relaying non-owner proves a lane deposit only `accept.relayer-delay-ms` after its credit: the
-  credit height, mapped to when this node first saw that committed height. The node keeps those observations until
-  the delay has elapsed for them (at most delay / pass interval + 2 of them), so any delay expires.
-- **Exit mode.** Once the ledger records the exit-mode freeze, or this node's own L1 view shows the exit-mode thread
-  in `EXIT`, every pass reports `EXIT_MODE` for each dedicated vault, CIP-113 vault and lane, and for the open-vault
-  bucket, with the observed figures (accepted custody, credited-but-unaccepted deposits, the bucket's categories)
-  and the frozen height, and never a shortfall verdict. The mode is read at the pass's committed height and the pass
-  runs again if it moves; when the mode cannot be established, every report is `UNAVAILABLE`. In exit mode a lane
-  that cannot be read is `UNAVAILABLE` alone: exit mode is terminal, every payout proves against the frozen root, and the verdict's purpose (a governed
-  `PAUSE`) no longer applies. There is no redemption index; the ledger's escape records are unchanged.
 - **Reward balances.** As for CIP-113 vaults, the runtime cannot read the exit delegate's reward balance and builds
   with zero; anyone can credit that balance, and a positive one makes the transaction fail on L1 until it is rebuilt
   with the live balance.
