@@ -335,11 +335,11 @@ public final class VaultReconciliation {
         }
 
         /**
-         * ADR-065 Q50: an exit-mode address that could not be read whole at the pass's point: status UNAVAILABLE, the
-         * address, the point and the reason, and no totals or accounting fields.
+         * ADR-065 Q50, Q55: an exit-mode address that could not be read whole: status UNAVAILABLE, the address, the
+         * pass's point (absent when none was established) and the reason, and no totals or accounting fields.
          */
-        public static Report unavailableAddress(Hash32 id, byte[] address, L1Point point, String why) {
-            return new Report(id, AssetId.ADA, -1, Optional.of(point), Verdict.UNAVAILABLE, List.of(), 0, 0,
+        public static Report unavailableAddress(Hash32 id, byte[] address, Optional<L1Point> point, String why) {
+            return new Report(id, AssetId.ADA, -1, point, Verdict.UNAVAILABLE, List.of(), 0, 0,
                     OptionalLong.empty(), List.of(), List.of(why),
                     Optional.of(java.util.HexFormat.of().formatHex(address)));
         }
@@ -369,8 +369,10 @@ public final class VaultReconciliation {
             map.put("vaultId", vaultId.hex());
             map.put("status", verdict.name());
             map.put("address", address.orElseThrow());
-            map.put("l1Slot", l1Point.map(L1Point::slot).orElse(-1L));
-            map.put("l1BlockHash", l1Point.map(L1Point::blockHash).orElse(""));
+            l1Point.ifPresent(point -> {
+                map.put("l1Slot", point.slot());
+                map.put("l1BlockHash", point.blockHash());
+            });
             map.put("reason", String.join("; ", notes));
             return map;
         }

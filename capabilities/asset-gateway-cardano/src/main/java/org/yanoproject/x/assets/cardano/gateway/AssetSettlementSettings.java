@@ -90,7 +90,8 @@ import static org.yanoproject.x.assets.cardano.gateway.SettingsValues.required;
  * reconciliation.report-file        optional: a node-local file (put it under the node's data directory) that each
  *                                   pass replaces with the full report as JSON
  * reconciliation.max-address-outputs the per-address safety cap of a pass's pinned L1 read: an address holding more
- *   (1000000)                        outputs is UNAVAILABLE rather than holding L1 apply longer (ADR-065 Q48)
+ *   (100000)                         outputs is UNAVAILABLE rather than holding L1 apply longer (ADR-065 Q48); the
+ *                                    host listing's own bound (100000 in Yano 0.1.0-pre20) applies too
  * exit-key-prefix (ap/x/)           ASCII, the custody scripts' exit key prefix (a CIP-113 vault's and the open
  *                                   vault's parameter)
  * </pre>

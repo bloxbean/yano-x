@@ -38,7 +38,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
-import java.util.function.Function;
 import java.util.function.LongSupplier;
 
 /**
@@ -144,17 +143,18 @@ final class ReconciliationTask {
     }
 
     /**
-     * One pass (Q23, Q25, Q30, Q32, Q40-Q43, Q46, O16, O19): every L1 read of the pass (the exit-mode thread, every
-     * vault address, the open-vault address and the shard addresses) is taken inside ONE point-pinned read of the L1
-     * view, so all of them share one named point by construction ({@link NodeL1View#snapshot}). Exit mode is the
-     * ledger's recorded freeze, or the thread verified in {@code EXIT} in that snapshot by the observer's strict
-     * decoder (O14, Q30, Q39); then the pass reports, per address, the raw custody and no verdict (ADR-065 D16 r12),
-     * the committed height informational only (Q43). Normal mode needs the flag confirmed not recorded by the members'
-     * rule (O18, Q47) and the thread verified {@code NORMAL}; otherwise the mode cannot be established and every
-     * report is UNAVAILABLE. Committed reads stay pinned per vault (one height before and after); a shortfall read at
-     * a height newer than the snapshot covers is read again against a fresh snapshot ({@link #covered}). The flag is
-     * read again after the pass by the same rule (Q46): recorded reports the snapshot in exit mode, unconfirmed leaves
-     * no verdict.
+     * One pass (Q23, Q25, Q30, Q32, Q40-Q43, Q46, Q51-Q53, O16, O19): read the covered height H0, then take ONE
+     * snapshot of every L1 address of the pass (the exit-mode thread, every vault address, the open-vault address and
+     * the shard addresses) inside one point-pinned read ({@link NodeL1View#snapshot}), decide the mode from it, and
+     * compute every report; so every row of a pass has one L1 point and one mode. Exit mode is the ledger's recorded
+     * freeze, or the thread verified in {@code EXIT} in the snapshot by the observer's strict decoder (O14, Q30, Q39);
+     * then the pass reports, per address, the raw custody and no verdict (ADR-065 D16 r12), the committed height
+     * informational only (Q43). Normal mode needs the flag confirmed not recorded by the members' rule (O18, Q47) and
+     * the thread verified {@code NORMAL}; otherwise every report is UNAVAILABLE. Committed reads stay pinned per vault
+     * (one height before and after). The flag is read again after a normal pass by the same rule (Q46): recorded
+     * reports the snapshot in exit mode, unconfirmed leaves no verdict. A shortfall computed from committed state above
+     * H0 may reflect an L1 observation the snapshot predates (O19): the WHOLE pass is taken again, at most
+     * {@link #ATTEMPTS} times, and otherwise every report is UNAVAILABLE.
      */
     private List<Report> pass() {
         Optional<NodeL1View.ThreadPins> thread = threadPins();
@@ -169,27 +169,59 @@ final class ReconciliationTask {
             addresses.add(open.address());
             addresses.add(open.shardAddress());
         });
-        Optional<Taken> taken = take(addresses);
-        if (taken.isEmpty()) {
-            return unavailableAll("the L1 view names no applied point (slot and block hash), or applies kept landing"
-                    + " during its pinned read");
+        for (int attempt = 0; attempt < ATTEMPTS; attempt++) {
+            Optional<Taken> taken = take(addresses);
+            if (taken.isEmpty()) {
+                return failedSnapshot("the L1 view names no applied point (slot and block hash), or applies kept"
+                        + " landing during its pinned read");
+            }
+            NodeL1View.L1Snapshot snapshot = taken.get().snapshot();
+            Optional<Boolean> flag = committed.exitModeRule(openVault.isPresent());
+            NodeL1View.ThreadMode mode = threadMode(thread, snapshot);
+            boolean exit = flag.orElse(false) || mode == NodeL1View.ThreadMode.EXIT;
+            if (!exit && (flag.isEmpty() || mode != NodeL1View.ThreadMode.NORMAL)) {
+                return unavailableAll("the exit mode cannot be established (ledger flag "
+                        + flag.map(String::valueOf).orElse("unconfirmed") + ", thread " + mode + ")");
+            }
+            if (exit) return exitModeReports(snapshot);
+            List<Report> reports = normalReports(taken.get());
+            // Q46: the flag again, by the same rule. A freeze recorded while committed state was read reports the same
+            // L1 snapshot in exit mode; a flag that cannot be confirmed now leaves no verdict.
+            Optional<Boolean> after = committed.exitModeRule(openVault.isPresent());
+            if (after.isEmpty()) return unavailableAll("the exit-mode flag could not be confirmed after the pass");
+            if (after.get()) return exitModeReports(snapshot);
+            Optional<Long> covered = taken.get().coveredHeight();
+            boolean newer = reports.stream().anyMatch(report -> SHORTFALLS.contains(report.verdict())
+                    && (covered.isEmpty() || report.height() > covered.get()));
+            if (!newer) return reports;
         }
-        NodeL1View.L1Snapshot snapshot = taken.get().snapshot();
-        Optional<Boolean> flag = committed.exitModeRule(openVault.isPresent());
-        NodeL1View.ThreadMode mode = threadMode(thread, snapshot);
-        boolean exit = flag.orElse(false) || mode == NodeL1View.ThreadMode.EXIT;
-        if (!exit && (flag.isEmpty() || mode != NodeL1View.ThreadMode.NORMAL)) {
-            return unavailableAll("the exit mode cannot be established (ledger flag "
-                    + flag.map(String::valueOf).orElse("unconfirmed") + ", thread " + mode + ")");
-        }
-        if (exit) return exitModeReports(snapshot);
-        List<Report> reports = normalReports(taken.get(), thread);
-        // Q46: the flag again, by the same rule. A freeze recorded while committed state was read reports the same L1
-        // snapshot in exit mode; a flag that cannot be confirmed now leaves no verdict.
-        Optional<Boolean> after = committed.exitModeRule(openVault.isPresent());
-        if (after.isEmpty()) return unavailableAll("the exit-mode flag could not be confirmed after the pass");
-        if (after.get()) return exitModeReports(snapshot);
+        return unavailableAll("committed state newer than the L1 snapshot");
+    }
+
+    /** The verdicts a newer committed state could explain away (O19). */
+    private static final Set<Verdict> SHORTFALLS = Set.of(Verdict.DISCREPANCY, Verdict.FLOOR_SHORT, Verdict.IN_FLIGHT);
+
+    /**
+     * Q55: no snapshot could be taken. When the ledger flag establishes exit mode, one address-scoped UNAVAILABLE row
+     * per custody address with the reason and no point; otherwise every report is UNAVAILABLE.
+     */
+    private List<Report> failedSnapshot(String why) {
+        if (!committed.exitModeRule(openVault.isPresent()).orElse(false)) return unavailableAll(why);
+        List<Report> reports = new ArrayList<>();
+        custodyAddresses().forEach((id, address) -> reports.add(Report.unavailableAddress(id, address,
+                Optional.empty(), "exit mode: " + why)));
         return reports;
+    }
+
+    /** Every custody address an exit-mode pass reports: each dedicated vault's, then the open vault's. */
+    private Map<Hash32, byte[]> custodyAddresses() {
+        Map<Hash32, byte[]> addresses = new LinkedHashMap<>();
+        for (VaultPins pins : vaults) addresses.put(pins.vaultId(), pins.vaultAddress());
+        openVault.ifPresent(settings -> {
+            OpenVaultPins open = settings.openVault().orElseThrow().pins();
+            addresses.put(open.openVaultId(), open.address());
+        });
+        return addresses;
     }
 
     private static NodeL1View.ThreadMode threadMode(Optional<NodeL1View.ThreadPins> thread,
@@ -207,58 +239,26 @@ final class ReconciliationTask {
         });
     }
 
-    private List<Report> normalReports(Taken first, Optional<NodeL1View.ThreadPins> thread) {
+    private List<Report> normalReports(Taken taken) {
         List<Report> reports = new ArrayList<>();
         for (VaultPins pins : vaults) {
-            reports.addAll(covered(first, List.of(pins.vaultAddress(), pins.shardAddress()), thread,
-                    taken -> List.of(reconcile(pins, taken.snapshot())), why -> List.of(unavailable(pins, why))));
+            try {
+                reports.add(reconcile(pins, taken.snapshot()));
+            } catch (RuntimeException failure) {
+                reports.add(unavailable(pins, "the pass failed: " + failure));
+            }
         }
         if (openVault.isPresent()) {
             doctor();
             AssetSettlementSettings settings = openVault.get();
-            OpenVaultPins open = settings.openVault().orElseThrow().pins();
-            reports.addAll(covered(first, List.of(open.address(), open.shardAddress()), thread,
-                    taken -> reconcileOpen(settings, taken),
-                    why -> openUnavailable(open, committed.lanes().orElse(List.of()), why)));
+            try {
+                reports.addAll(reconcileOpen(settings, taken));
+            } catch (RuntimeException failure) {
+                reports.addAll(openUnavailable(settings.openVault().orElseThrow().pins(),
+                        committed.lanes().orElse(List.of()), "the pass failed: " + failure));
+            }
         }
         return reports;
-    }
-
-    /** The verdicts a newer committed state could explain away (O19). */
-    private static final Set<Verdict> SHORTFALLS = Set.of(Verdict.DISCREPANCY, Verdict.FLOOR_SHORT, Verdict.IN_FLIGHT);
-
-    /**
-     * O19 (Q51): one vault's reports, read against the pass's snapshot. A shortfall read at a committed height above
-     * the height the snapshot covers may reflect an L1 observation the snapshot predates (a deposit credited after
-     * it), so that vault is read again against a fresh snapshot (with a new covered height and captured groups), at
-     * most {@link #ATTEMPTS} times, and otherwise UNAVAILABLE. A result that is not a shortfall stands.
-     */
-    private List<Report> covered(Taken first, List<byte[]> addresses, Optional<NodeL1View.ThreadPins> thread,
-                                 Function<Taken, List<Report>> run,
-                                 Function<String, List<Report>> unavailable) {
-        List<byte[]> fresh = new ArrayList<>(addresses);
-        thread.ifPresent(pins -> fresh.add(pins.address()));
-        Taken taken = first;
-        for (int attempt = 0; attempt < ATTEMPTS; attempt++) {
-            List<Report> reports;
-            try {
-                reports = run.apply(taken);
-            } catch (RuntimeException failure) {
-                return unavailable.apply("the pass failed: " + failure);
-            }
-            Optional<Long> covered = taken.coveredHeight();
-            boolean newer = reports.stream().anyMatch(report -> SHORTFALLS.contains(report.verdict())
-                    && (covered.isEmpty() || report.height() > covered.get()));
-            if (!newer) return reports;
-            if (attempt + 1 == ATTEMPTS) break;
-            Optional<Taken> again = take(fresh);
-            if (again.isEmpty()) return unavailable.apply("the L1 view could not be read again at one named point");
-            if (threadMode(thread, again.get().snapshot()) != NodeL1View.ThreadMode.NORMAL) {
-                return unavailable.apply("the exit-mode thread is not verified NORMAL in the fresh L1 snapshot");
-            }
-            taken = again.get();
-        }
-        return unavailable.apply("committed state newer than the L1 snapshot");
     }
 
     /**
@@ -270,16 +270,10 @@ final class ReconciliationTask {
         long height = committedHeight().orElse(-1L);
         java.util.OptionalLong frozen = committed.exitModeFrozenHeight();
         List<Report> reports = new ArrayList<>();
-        Map<Hash32, byte[]> addresses = new java.util.LinkedHashMap<>();
-        for (VaultPins pins : vaults) addresses.put(pins.vaultId(), pins.vaultAddress());
-        openVault.ifPresent(settings -> {
-            OpenVaultPins open = settings.openVault().orElseThrow().pins();
-            addresses.put(open.openVaultId(), open.address());
-        });
-        addresses.forEach((id, address) -> reports.add(snapshot.at(address)
+        custodyAddresses().forEach((id, address) -> reports.add(snapshot.at(address)
                 .map(outputs -> VaultReconciliation.exitModeAddress(id, address, snapshot.point(), outputs, height,
                         frozen))
-                .orElseGet(() -> Report.unavailableAddress(id, address, snapshot.point(),
+                .orElseGet(() -> Report.unavailableAddress(id, address, Optional.of(snapshot.point()),
                         "exit mode: the address could not be read whole at the pass's named point: "
                                 + snapshot.failure(address)))));
         return reports;

@@ -26,6 +26,7 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
@@ -148,8 +149,11 @@ final class NodeL1View {
     /** How many times one snapshot is taken again when an output post-dates its named point (Q42). */
     static final int SNAPSHOT_ATTEMPTS = 3;
 
-    /** The default per-address safety cap of a snapshot (Q48, O20): more outputs make the address unreadable. */
-    static final long DEFAULT_MAX_ADDRESS_OUTPUTS = 1_000_000;
+    /**
+     * The default per-address safety cap of a snapshot (Q48, O20, O21): more outputs make the address unreadable. It
+     * is the host listing's own bound; a higher configured cap still meets that bound, so the lower of the two applies.
+     */
+    static final long DEFAULT_MAX_ADDRESS_OUTPUTS = UtxoReadView.MAX_SCANNED_OUTPUTS;
 
     /** The outcome of one pinned read. */
     private sealed interface Pinned permits Taken, Moved, Failed {
@@ -176,8 +180,9 @@ final class NodeL1View {
      * ending early (Q48): an address is read whole only when its listing reached its end without an error. A store
      * without that listing, a listing error, the host's own listing bounds, or more than {@code maxOutputs} outputs
      * make that address unreadable (left out of the snapshot with the reason: its reports are UNAVAILABLE), never a
-     * silent truncation. An output created after the named slot, or a listing that is no longer current, means an
-     * apply (or an apply and a rollback) intervened: the whole read is taken again, at most
+     * silent truncation. An output created after the named slot means an apply (or an apply and a rollback)
+     * intervened, and so does a listing that is no longer current when the store confirms its applied point changed
+     * (Q54; otherwise only that address is unreadable): the whole read is taken again, at most
      * {@link #SNAPSHOT_ATTEMPTS} times (Q42). Empty when the store cannot name its point or the attempts run out.
      * While the callback runs, the host holds L1 apply (O17), so a pass's reads are bounded by the outputs at those
      * addresses and by {@code maxOutputs} per address.
@@ -189,7 +194,8 @@ final class NodeL1View {
             Pinned pinned;
             try {
                 if (!state.isEnabled()) return Optional.empty();
-                pinned = store.readAtLatestAppliedPoint(applied -> read(state, applied, addresses, maxOutputs));
+                pinned = store.readAtLatestAppliedPoint(applied -> read(state, store, applied, addresses,
+                        maxOutputs));
             } catch (RuntimeException unavailable) {
                 return Optional.empty();
             }
@@ -215,7 +221,18 @@ final class NodeL1View {
         }
     }
 
-    private static Pinned read(UtxoState state, RollbackCapableStore.AppliedPoint applied,
+    /** Whether the store now names an applied point other than {@code applied}; false when it cannot tell. */
+    private static boolean pointMoved(RollbackCapableStore store, RollbackCapableStore.AppliedPoint applied) {
+        try {
+            RollbackCapableStore.AppliedPoint now = store.getLatestAppliedPoint();
+            return now != null && (now.slot() != applied.slot()
+                    || !Objects.equals(now.blockHash(), applied.blockHash()));
+        } catch (RuntimeException unknown) {
+            return false;
+        }
+    }
+
+    private static Pinned read(UtxoState state, RollbackCapableStore store, RollbackCapableStore.AppliedPoint applied,
                                Collection<byte[]> addresses, long maxOutputs) {
         if (applied == null || applied.slot() < 0 || applied.blockHash() == null) return new Failed();
         Map<String, List<ResolvedOutput>> byAddress = new LinkedHashMap<>();
@@ -236,8 +253,11 @@ final class NodeL1View {
                 }
                 try {
                     listing.checkCurrent();
-                } catch (RuntimeException moved) {
-                    return new Moved();
+                } catch (RuntimeException stale) {
+                    // Q54: only a confirmed change of the applied point retakes the snapshot; any other failure of
+                    // the final check (this address's listing deadline or bound) makes this address alone unreadable.
+                    if (pointMoved(store, applied)) return new Moved();
+                    throw new Unreadable("the address listing could not be confirmed current: " + stale.getMessage());
                 }
             } catch (Unreadable bounded) {
                 failures.put(key, bounded.getMessage());

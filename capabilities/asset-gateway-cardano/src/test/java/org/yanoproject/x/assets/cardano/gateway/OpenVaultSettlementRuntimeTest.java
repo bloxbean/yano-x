@@ -243,6 +243,12 @@ class OpenVaultSettlementRuntimeTest {
     int pinnedReads;
     /** A store without the consistent address listing (Q48). */
     boolean noListing;
+    /** An address whose listing's final check fails, the applied point unchanged (Q54: its deadline). */
+    String staleListingAt;
+    /** An address whose listing's final check fails once because the applied point moved (Q54). */
+    String movedListingAt;
+    /** The store names no block hash, so no snapshot can be taken (Q55). */
+    boolean noPoint;
     /** Runs once right after the next pinned read (O19). */
     Runnable afterPinnedRead;
     /** An address holding {@code bigPages} full pages of outputs (Q38). */
@@ -354,14 +360,23 @@ class OpenVaultSettlementRuntimeTest {
 
             @Override
             public AppliedPoint getLatestAppliedPoint() {
-                return new AppliedPoint(now / 1_000, String.format("%064x", now / 1_000));
+                return new AppliedPoint(now / 1_000, noPoint ? null : String.format("%064x", now / 1_000));
             }
 
             @Override
             public org.yanoproject.api.utxo.UtxoReadView openUtxoReadView(String subject, boolean credential,
                                                                           boolean descending) {
                 if (noListing) throw new UnsupportedOperationException("Consistent UTxO listing unavailable");
-                return new PagedReadView(this, subject);
+                return new PagedReadView(this, subject, () -> {
+                    if (subject.equals(staleListingAt)) {
+                        throw new IllegalStateException("UTxO query time limit exceeded");
+                    }
+                    if (subject.equals(movedListingAt)) {
+                        movedListingAt = null;
+                        now += 1_000; // an apply landed: the applied point moved
+                        throw new IllegalStateException("Canonical chain changed; retry UTxO query");
+                    }
+                });
             }
 
             @Override
@@ -1383,17 +1398,23 @@ class OpenVaultSettlementRuntimeTest {
         assertThat(pinnedReads).isEqualTo(2);
     }
 
-    /** Q38: an address is read until exhaustion, with no output cap, inside the one pinned read. */
+    /**
+     * Q38, Q48, O21: an address is read until exhaustion inside the one pinned read, up to the configured per-address
+     * cap; over the default cap (the host listing's own bound) it is unreadable with the reason, never truncated.
+     */
     @Test
     void aPinnedSnapshotReadsEveryPageWithoutACap() throws Exception {
         init(OpenVaultBackend.AIKEN).seed(500);
         bigAddress = enterprise(DEDICATED_HASH);
         bigPages = NodeL1View.MAX_CUSTODY_SCAN / NodeL1View.PAGE + 2;
         byte[] raw = new Address(bigAddress).getBytes();
-        Optional<NodeL1View.L1Snapshot> snapshot = new NodeL1View(this::view).snapshot(List.of(raw));
+        Optional<NodeL1View.L1Snapshot> snapshot = new NodeL1View(this::view).snapshot(List.of(raw), 1_000_000);
         assertThat(snapshot).isPresent();
         assertThat(snapshot.get().at(raw).orElseThrow()).hasSize(bigPages * NodeL1View.PAGE);
         assertThat(pinnedReads).isEqualTo(1);
+        NodeL1View.L1Snapshot capped = new NodeL1View(this::view).snapshot(List.of(raw)).orElseThrow();
+        assertThat(capped.at(raw)).isEmpty();
+        assertThat(capped.failure(raw)).contains("more than 100000 outputs");
     }
 
     /**
@@ -1465,6 +1486,72 @@ class OpenVaultSettlementRuntimeTest {
         task.runOnce();
         assertThat(report(task, LANE_A_ID).verdict()).isEqualTo(VaultReconciliation.Verdict.UNAVAILABLE);
         assertThat(report(task, LANE_A_ID).notes()).anyMatch(note -> note.contains("more than 3 outputs"));
+    }
+
+    /**
+     * Q54: a listing whose final check fails while the applied point stands (its deadline) makes that address alone
+     * unreadable; one whose applied point moved retakes the snapshot.
+     */
+    @Test
+    void aListingFailureIsLocalUnlessTheAppliedPointMoved() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.counters.put(LANE_A_ID, owes(1_000_000, 60_000_000));
+        node.ledger.counters.put(LANE_B_ID, owes(1_000_000, 60_000_000));
+        staleListingAt = enterprise(DEDICATED_HASH);
+        ReconciliationTask task = reconciliation(node);
+        task.runOnce();
+        assertThat(pinnedReads).isEqualTo(1);
+        assertThat(report(task, settingsDedicatedId()).verdict()).isEqualTo(VaultReconciliation.Verdict.UNAVAILABLE);
+        assertThat(report(task, settingsDedicatedId()).notes()).anyMatch(note -> note.contains("time limit"));
+        assertThat(report(task, LANE_A_ID).verdict()).isEqualTo(VaultReconciliation.Verdict.BALANCED);
+
+        staleListingAt = null;
+        movedListingAt = enterprise(vaultHash);
+        task.runOnce();
+        assertThat(pinnedReads).isEqualTo(3);
+        assertThat(report(task, LANE_A_ID).verdict()).isEqualTo(VaultReconciliation.Verdict.BALANCED);
+        assertThat(report(task, LANE_A_ID).l1Point().orElseThrow().slot()).isEqualTo(now / 1_000);
+    }
+
+    /**
+     * Q55: with exit mode established by the ledger flag and no snapshot at all, each custody address is an
+     * address-scoped UNAVAILABLE row with the reason, no point and no accounting fields.
+     */
+    @Test
+    void aFailedSnapshotInExitModeGivesAddressScopedRows() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.exitMode = true;
+        noPoint = true;
+        ReconciliationTask task = reconciliation(node);
+        task.runOnce();
+        Map<String, Object> row = report(task, GatewayIds.openVaultId(DOMAIN)).toMap();
+        assertThat(row).containsEntry("status", "UNAVAILABLE").containsKeys("address", "reason")
+                .doesNotContainKeys("l1Slot", "l1BlockHash", "units", "lovelace", "outputs", "verdict");
+        assertThat(report(task, settingsDedicatedId()).toMap()).containsEntry("address",
+                HexFormat.of().formatHex(new Address(enterprise(DEDICATED_HASH)).getBytes()));
+    }
+
+    /** O19 with Q52: a retaken pass whose snapshot verifies the thread in EXIT reports the whole pass in exit mode. */
+    @Test
+    void aRetakenPassThatSeesExitReportsExitModeForEveryRow() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.counters.put(LANE_A_ID, owes(1_000_000, 60_000_000));
+        node.ledger.counters.put(LANE_B_ID, owes(1_000_000, 60_000_000));
+        afterPinnedRead = () -> {
+            node.ledger.counters.put(LANE_A_ID, owes(1_000_700, 61_400_000));
+            node.ledger.height = 8;
+            threadInExit();
+        };
+        ReconciliationTask task = reconciliation(node);
+        task.runOnce();
+        assertThat(pinnedReads).isEqualTo(2);
+        assertThat(task.lastReports()).extracting(VaultReconciliation.Report::verdict)
+                .containsOnly(VaultReconciliation.Verdict.EXIT_MODE);
+        assertThat(task.lastReports()).extracting(VaultReconciliation.Report::l1Point).containsOnly(
+                report(task, GatewayIds.openVaultId(DOMAIN)).l1Point());
     }
 
     /** Q48: a view without the consistent address listing cannot establish completion: no verdict at all. */

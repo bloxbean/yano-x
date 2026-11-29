@@ -20,10 +20,17 @@ final class PagedReadView implements UtxoReadView {
     private int page = 1;
     private Iterator<Utxo> current = Collections.emptyIterator();
     private boolean last;
+    private final Runnable checkCurrent;
 
     PagedReadView(UtxoState state, String address) {
+        this(state, address, () -> { });
+    }
+
+    /** {@code checkCurrent} runs as the listing's final check, and throws to fail it. */
+    PagedReadView(UtxoState state, String address, Runnable checkCurrent) {
         this.state = state;
         this.address = address;
+        this.checkCurrent = checkCurrent;
     }
 
     @Override
@@ -44,6 +51,7 @@ final class PagedReadView implements UtxoReadView {
 
     @Override
     public void checkCurrent() {
+        checkCurrent.run();
     }
 
     @Override
