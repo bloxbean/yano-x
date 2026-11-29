@@ -540,8 +540,8 @@ final class AssetPaymentsDomainApi implements DomainApi {
     /**
      * ADR-065 D7: what the ledger would record for this deposit now, from one committed read of its own checks:
      * credited, held ({@code PENDING_LISTING}: an unlisted token, or a listed lane not yet funded, bootstrapped or
-     * anchored, so claimable later), or never credited (only releasable or sweepable: deposits paused, the credit checks refuse,
-     * or a token of a CIP-113 policy that can never be listed).
+     * anchored, so claimable later), or never credited (only releasable or sweepable: deposits paused, the credit
+     * checks refuse, or a token of a CIP-113 policy that can never be listed).
      */
     private record Outcome(String kind, List<String> codes) {
         static final String CREDITED = "CREDITED";
