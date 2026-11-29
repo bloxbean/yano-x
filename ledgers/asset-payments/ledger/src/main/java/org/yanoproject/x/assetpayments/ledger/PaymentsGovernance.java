@@ -24,7 +24,6 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
@@ -232,7 +231,7 @@ final class PaymentsGovernance {
             RegistryEntryV1 entry = state.get(AssetPaymentsContract.registryKey(vault.vaultId()))
                     .map(RegistryEntryV1::decode).orElse(vault);
             dedicated.add(entry);
-            if (!entry.ticker().isEmpty()) tickers.add(entry.ticker().toLowerCase(Locale.ROOT));
+            if (!entry.ticker().isEmpty()) tickers.add(AssetPaymentsSettings.foldTicker(entry.ticker()));
         }
         List<Hash32> lanes = state.get(AssetPaymentsContract.lanesKey()).map(PaymentsRecords::decodeLanes)
                 .orElse(List.of());
@@ -242,7 +241,7 @@ final class PaymentsGovernance {
                     .map(RegistryEntryV1::decode);
             entry.ifPresent(found -> {
                 laneAssets.add(found.asset());
-                tickers.add(found.ticker().toLowerCase(Locale.ROOT));
+                tickers.add(AssetPaymentsSettings.foldTicker(found.ticker()));
             });
         }
         String refusal = AssetPaymentsSettings.laneRefusal(asset, register.ticker(), register.decimals(), dedicated,

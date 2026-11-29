@@ -406,10 +406,15 @@ final class AssetPaymentsDomainApi implements DomainApi {
         Hash32 vaultId = hash(request, "vault_id");
         Hash32 txId = hash(request, "tx_id");
         long index = parseLong(request.pathParameters().get("output_index"), "output_index", 0, 65_535);
-        if (chain.vault(vaultId).isEmpty()) return error(404, "UNKNOWN_VAULT", "no vault with this id is registered");
+        // ADR-065 D7: a held deposit of an unlisted lane, or an open-vault output under OpenVaultId, has a record under
+        // an id that is no registry entry; derive the DepositId and read the record before refusing the scope.
         Hash32 depositId = GatewayIds.depositId(vaultId, txId, index);
         AppQueryResult result = query(chain.id(), SettlementQueries.DEPOSIT, depositId.bytes());
         Optional<DepositRecordV1> record = SettlementQueries.decodeDeposit(depositId, result.payload());
+        if (record.isEmpty() && chain.vault(vaultId).isEmpty()) {
+            return error(404, "UNKNOWN_VAULT",
+                    "no vault with this id is registered and no deposit is recorded under it");
+        }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("chainId", chain.id());
         out.put("depositId", depositId.hex());
