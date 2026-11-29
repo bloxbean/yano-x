@@ -1,6 +1,6 @@
 # ADR-059 — Cardano asset gateway, with a multi-asset payment ledger as its first consumer
 
-- **Status:** Proposed (2026-11-27, r23). Design approved by reviewer3 (r8), review A, Fable (r11), and review B, Codex (r13). Approved by reviewer3 (r8) and by review A, Fable (r11). The maintainer decided D8 in r3 and the open questions in r4. r15 to r23 record the rules settled while implementing M4 (see the revision history).
+- **Status:** Proposed (2026-11-29, r24). Design approved by reviewer3 (r8), review A, Fable (r11), and review B, Codex (r13). Approved by reviewer3 (r8) and by review A, Fable (r11). The maintainer decided D8 in r3 and the open questions in r4. r15 to r23 record the rules settled while implementing M4 (see the revision history).
 - **Issues:**
   - [#110](https://github.com/bloxbean/yano-x/issues/110): generic Cardano asset ingress and
     settlement framework.
@@ -581,7 +581,9 @@ When a consumer authorizes a withdrawal, the same `apply()` does the following:
      wait is judged only when a later block runs, so it needs regular traffic. *(r20)* A token claim
      whose `vaultLovelace` is below `settlement.min-queued-vault-lovelace` (default 1,300,000, the
      min-UTxO of any single-asset payout at 4,310 lovelace per byte) is never queued: it stays
-     `RESERVED` and payable by `Exit`, and churns no effects (D11).
+     `RESERVED` and payable by `Exit`, and churns no effects (D11). *(r24)* The domain API reports
+     such a claim's lifecycle as `EXIT_ONLY`, and `GET info` reports the threshold as
+     `minQueuedVaultLovelace`, so a client can refuse the withdrawal before it is signed.
    - **Effect results never change claim status** (D10).
 
 **Who authors a claim.** Every field of a claim comes from finalized state. A relayer chooses
@@ -2382,7 +2384,7 @@ Passing tests and benchmarks is not evidence of security. These gates are in add
 
 ## 13. Open questions
 
-**Points needing a maintainer decision:** all decided as of r4.
+**Points needing a maintainer decision:** all decided as of r4, except Q19 (new in r24).
 
 | ID | Question | Options | Lean |
 |---|---|---|---|
@@ -2394,6 +2396,7 @@ Passing tests and benchmarks is not evidence of security. These gates are in add
 | Q5 | Accept `hashed: true` (hardware wallets)? | — | **Decided in r4:** (a), reject in v1. Revisit with the M6 interoperability results. |
 | Q6 | How do public users submit intents? | — | **Decided in r4:** (a), an application gateway with a `SUBMIT` credential. |
 | Q7 | Withdrawal expiry or cancellation? | — | **Decided in r4:** (a), none in v1. |
+| Q19 | *(new in r24)* A token balance received by `TRANSFER` carries no min-ADA credit (D11 binds the credit to the depositing account), so its owner cannot withdraw it through `Settle`: the claim is below `settlement.min-queued-vault-lovelace` and is `EXIT_ONLY`. Found on the DevKit demo: a 5 USDM transfer, then its withdrawal, stayed reserved. | (a) Keep it. The recipient deposits the same asset from L1 to gain credit, or self-relays `Exit` with their own lovelace; clients refuse the withdrawal and label the claim. (b) Let a token withdrawal take its lovelace from the account's ADA-vault balance. That needs lovelace to move between vaults in `Settle`, which breaks per-vault custody (V5, V6). (c) Let `TRANSFER` of a token carry an optional, sender-chosen `vaultLovelace`, moved from the sender's credit to the recipient's in the same vault; the credit stays account-bound and never becomes payment balance (Q1). A new `TRANSFER` body field. (d) The operator funds the payout min-UTxO (`max-supplement-per-payout`), priced by a fee in the token. | **Open.** Lean (c), keeping (a)'s client checks. (b) changes the custody model; (d) needs a fee schedule and reopens the fee-wallet drain D11 closes. |
 | Q14 | How is the membership handoff (D8b) enforced? | — | **Decided in r4:** (a), a framework gate. The CLI and doctor rule applies only until the gate lands, and the gate is an M4 entry gate. |
 
 **Open, not blocking M1:**
@@ -2887,3 +2890,7 @@ names "a direct ZeroJ validity proof" as the selected long-term settlement direc
     because both backends enforce identical semantics; they read the pinned shard hash and address.
   - D2: `asset-gateway-onchain` also carries the Aiken backend. Its costs are in `BUDGETS.md`; the
     `Settle` and `Exit` caps are unchanged.
+- **r24** (2026-11-29): the payments reference client on the DevKit demo found that tokens received
+  by transfer cannot be withdrawn through `Settle` (Q19, open). D7: the domain API reports an
+  unqueued token claim as `EXIT_ONLY` and `GET info` reports `minQueuedVaultLovelace`. These are
+  read-only views; consensus and wire formats are unchanged.
