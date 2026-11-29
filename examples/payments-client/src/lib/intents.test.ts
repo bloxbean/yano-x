@@ -5,7 +5,7 @@ import { encode } from './cbor';
 import { parseCoseSign1 } from './cose';
 import { fromHex, toHex } from './hex';
 import {
-  bodyFromJson, credentialFromAddress, encodeEnvelope, intentId, ownerMessage, sessionMessage,
+  bodyFromJson, credentialFromAddress, depositRefBody, encodeEnvelope, intentId, ownerMessage, sessionMessage,
   type Action, type Authorizer, type IntentDomain
 } from './intents';
 
@@ -42,7 +42,8 @@ const vectors = JSON.parse(readFileSync(VECTORS, 'utf8')) as {
 describe('intent encoding matches the Java vectors', () => {
   it('covers every action', () => {
     expect(new Set(vectors.intents.map((vector) => vector.action))).toEqual(new Set([
-      'REGISTER_ACCOUNT', 'TRANSFER', 'AUTHORIZE_SESSION', 'REVOKE_SESSION', 'REQUEST_WITHDRAWAL', 'ROTATE_OWNER'
+      'REGISTER_ACCOUNT', 'TRANSFER', 'AUTHORIZE_SESSION', 'REVOKE_SESSION', 'REQUEST_WITHDRAWAL', 'ROTATE_OWNER',
+      'CLAIM_DEPOSIT', 'RELEASE_DEPOSIT'
     ]));
   });
 
@@ -62,6 +63,13 @@ describe('intent encoding matches the Java vectors', () => {
       expect(toHex(message)).toBe(vector.messageBodyHex);
     });
   }
+
+  it('encodes the CLAIM_DEPOSIT and RELEASE_DEPOSIT body as [deposit_id] (ADR-065 D8, D9)', () => {
+    expect(toHex(bodyFromJson('CLAIM_DEPOSIT', { depositId: 'd1'.repeat(32) }))).toBe('815820' + 'd1'.repeat(32));
+    expect(toHex(depositRefBody('d1'.repeat(32)))).toBe(toHex(bodyFromJson('RELEASE_DEPOSIT',
+      { depositId: 'd1'.repeat(32) })));
+    expect(() => depositRefBody('d1')).toThrow();
+  });
 
   it('derives account ids from payment, base and reward addresses', () => {
     for (const account of vectors.accounts) {

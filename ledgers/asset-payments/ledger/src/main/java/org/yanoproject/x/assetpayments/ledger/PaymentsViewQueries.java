@@ -35,7 +35,10 @@ import java.util.Set;
  *                                                           payout_observer_id / "", min_ada_payout,
  *                                                           payout_lovelace_cap, [* registry_entry],
  *                                                           domain_status / h'', datum_max_bytes,
- *                                                           datum_max_depth]
+ *                                                           datum_max_depth, min_queued_vault_lovelace,
+ *                                                           ? open_vault]
+ * open_vault = [open_vault_id, script_hash, address, max_lanes, continuation_floor, [* genesis_lane_id], backend]
+ *              (ADR-065 D13; present only with an open vault, so a dedicated-only INFO payload is unchanged)
  * asset-payments/account    account_id(28)            -> [account_record / h'', [* [vault_id, exit_leaf / h'']],
  *                                                           [* [grant, [* [vault_id, used_u64]]]]]
  * asset-payments/receipt    intent_id(32)             -> [receipt / h'']
@@ -105,7 +108,8 @@ final class PaymentsViewQueries {
                 settings.payoutObserverId().orElse(""), BigInteger.valueOf(settings.minAdaPayout()),
                 BigInteger.valueOf(settings.payoutLovelaceCap()), vaults,
                 state.get(AssetPaymentsContract.domainStatusKey()), settings.depositDatumBounds(),
-                BigInteger.valueOf(settings.settlement().minQueuedVaultLovelace())).encode();
+                BigInteger.valueOf(settings.settlement().minQueuedVaultLovelace()),
+                settings.openVault().map(OpenVaultView::of)).encode();
     }
 
     private byte[] account(AssetAccounts.Store state, byte[] accountId) {
@@ -241,16 +245,78 @@ final class PaymentsViewQueries {
         return AssetCbor.encode(array);
     }
 
+    /**
+     * ADR-065 D13: the genesis open-vault settings the domain API shows next to the committed lanes: its id, script
+     * hash and address, {@code max-lanes}, {@code continuation-floor} (the D6 funded gate), the genesis lanes' ids (any
+     * other lane was listed by {@code ASSET_REGISTER}) and the backend. Read-only display data; the ledger reads the
+     * same settings itself.
+     */
+    record OpenVaultView(Hash32 openVaultId, byte[] scriptHash, String address, int maxLanes,
+                         BigInteger continuationFloor, List<Hash32> genesisLanes, String backend) {
+        OpenVaultView {
+            scriptHash = scriptHash.clone();
+            genesisLanes = List.copyOf(genesisLanes);
+        }
+
+        @Override
+        public byte[] scriptHash() {
+            return scriptHash.clone();
+        }
+
+        static OpenVaultView of(AssetPaymentsSettings.OpenVault open) {
+            return new OpenVaultView(open.openVaultId(), open.scriptHash(), open.address(), open.maxLanes(),
+                    BigInteger.valueOf(open.continuationFloor()),
+                    open.lanes().stream().map(RegistryEntryV1::vaultId).toList(), open.backend());
+        }
+
+        Array encode() {
+            Array out = new Array();
+            out.add(AssetCbor.bstr(openVaultId.bytes()));
+            out.add(AssetCbor.bstr(scriptHash));
+            out.add(new UnicodeString(address));
+            out.add(AssetCbor.uint(maxLanes));
+            out.add(AssetCbor.uint(continuationFloor));
+            Array lanes = new Array();
+            genesisLanes.forEach(lane -> lanes.add(AssetCbor.bstr(lane.bytes())));
+            out.add(lanes);
+            out.add(new UnicodeString(backend));
+            return out;
+        }
+
+        static OpenVaultView decode(DataItem item) {
+            List<DataItem> items = AssetCbor.array(item, 7, 7).getDataItems();
+            List<Hash32> lanes = new ArrayList<>();
+            for (DataItem lane : AssetCbor.array(items.get(5), 0, AssetPaymentsContract.MAX_LANES).getDataItems()) {
+                lanes.add(Hash32.of(AssetCbor.bytes(lane, 32, 32)));
+            }
+            long maxLanes = AssetCbor.uintLong(items.get(3));
+            if (maxLanes < 1 || maxLanes > AssetPaymentsContract.MAX_LANES) throw AssetCbor.malformed("max lanes");
+            return new OpenVaultView(Hash32.of(AssetCbor.bytes(items.get(0), 32, 32)),
+                    AssetCbor.bytes(items.get(1), 28, 28), AssetCbor.text(items.get(2), 128), (int) maxLanes,
+                    AssetCbor.uint(items.get(4), Quantities.MAX_U64), lanes, AssetCbor.text(items.get(6), 16));
+        }
+    }
+
     record Info(byte[] domainRecord, long maxIntentTtlMs, String depositObserverId, String payoutObserverId,
                 BigInteger minAdaPayout, BigInteger payoutLovelaceCap, List<RegistryEntryV1> vaults,
                 Optional<byte[]> domainStatus, AssetPaymentsSettings.DatumBounds depositDatumBounds,
-                BigInteger minQueuedVaultLovelace) {
+                BigInteger minQueuedVaultLovelace, Optional<OpenVaultView> openVault) {
         /**
          * ADR-065: the INFO payload is a read-only aggregate, not a consensus record, so it has its own bound: 16
-         * dedicated vaults with CIP-113 pins and 256 lanes with 32-byte names and 16-character tickers fit with room.
+         * dedicated vaults with CIP-113 pins and 256 lanes with 32-byte names and 16-character tickers fit with room,
+         * and so does the open-vault element with 256 genesis lane ids.
          * Every registry entry inside it is still a consensus record of at most 65,536 bytes.
          */
         static final int MAX_INFO_BYTES = 262_144;
+
+        /** A chain without an open vault: exactly the 11-element payload it always was. */
+        Info(byte[] domainRecord, long maxIntentTtlMs, String depositObserverId, String payoutObserverId,
+             BigInteger minAdaPayout, BigInteger payoutLovelaceCap, List<RegistryEntryV1> vaults,
+             Optional<byte[]> domainStatus, AssetPaymentsSettings.DatumBounds depositDatumBounds,
+             BigInteger minQueuedVaultLovelace) {
+            this(domainRecord, maxIntentTtlMs, depositObserverId, payoutObserverId, minAdaPayout, payoutLovelaceCap,
+                    vaults, domainStatus, depositDatumBounds, minQueuedVaultLovelace, Optional.empty());
+        }
 
         byte[] encode() {
             Array out = new Array();
@@ -267,11 +333,12 @@ final class PaymentsViewQueries {
             out.add(AssetCbor.uint(depositDatumBounds.maxBytes()));
             out.add(AssetCbor.uint(depositDatumBounds.maxDepth()));
             out.add(AssetCbor.uint(minQueuedVaultLovelace));
+            openVault.ifPresent(open -> out.add(open.encode()));
             return AssetCbor.encodeBounded(out, MAX_INFO_BYTES);
         }
 
         static Info decode(byte[] payload) {
-            List<DataItem> items = AssetCbor.decodeArrayBounded(payload, MAX_INFO_BYTES, 11).getDataItems();
+            List<DataItem> items = AssetCbor.decodeArrayBounded(payload, MAX_INFO_BYTES, 11, 12).getDataItems();
             List<RegistryEntryV1> vaults = new ArrayList<>();
             for (DataItem item : AssetCbor.array(items.get(6), 0, MAX_VIEW_VAULTS).getDataItems()) {
                 vaults.add(RegistryEntryV1.decode(AssetCbor.bytes(item, 1, AssetCbor.MAX_WIRE_BYTES)));
@@ -284,7 +351,8 @@ final class PaymentsViewQueries {
                     status.length == 0 ? Optional.empty() : Optional.of(status),
                     new AssetPaymentsSettings.DatumBounds((int) AssetCbor.uintLong(items.get(8)),
                             (int) AssetCbor.uintLong(items.get(9))),
-                    AssetCbor.uint(items.get(10), Quantities.MAX_U64));
+                    AssetCbor.uint(items.get(10), Quantities.MAX_U64),
+                    items.size() == 12 ? Optional.of(OpenVaultView.decode(items.get(11))) : Optional.empty());
         }
     }
 

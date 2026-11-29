@@ -1,0 +1,186 @@
+import { useQuery } from '@tanstack/react-query';
+import { Hourglass, Inbox, PackageCheck, Search, Undo2 } from 'lucide-react';
+import { useState } from 'react';
+import { claimDeposit, heldAmount, heldFromLookup, REFUND_STEP, releaseDeposit, scopeOf, type Submitted } from '../flows';
+import type { AccountView, ActionState, HeldDeposit, Info } from '../lib/api';
+import { assetIdText, factOf, laneState, listingBadge, listingText, policyText, short } from '../lib/display';
+import { describeCode } from '../lib/errors';
+import { assetNameText } from '../lib/lanes';
+import { usePayments } from '../state';
+import { Badge, Button, Card, ErrorBox, Field, inputClass, Mono } from '../ui';
+import { ProofCheck, SectionTitle, useAction } from './common';
+
+/** The ledger's refusal codes as one readable line. */
+export function blockedText(state: ActionState | undefined): string | null {
+  if (!state || state.possible) return null;
+  return state.blockedBy.map((code) => describeCode(code) ?? code).join(' ');
+}
+
+/**
+ * ADR-065 D13: the account's held deposits (tokens not yet creditable), each with Claim and Release, one signature
+ * each through the review sheet. The index lists at most 32; a later one is found by its L1 output below.
+ */
+export function HeldDeposits({ info, view }: { info: Info; view: AccountView }) {
+  const held = view.held;
+  if (!held || (held.count === 0 && !info.openVault)) return null;
+  return (
+    <section className="space-y-3" aria-labelledby="held-title" data-testid="held-deposits">
+      <SectionTitle icon={<Hourglass size={18} className="text-amber" />}
+        aside={<span className="text-[11px] text-faint">{held.count} of at most {held.max} indexed</span>}>
+        <span id="held-title">Held deposits</span>
+      </SectionTitle>
+      {info.exitMode?.frozen && (
+        <ErrorBox data-testid="exit-mode-held">{describeCode('EXIT_MODE')} A held deposit is refunded on L1 from its own
+          output (RefundUncredited).</ErrorBox>
+      )}
+      {held.count === 0 && (
+        <p className="flex items-start gap-1.5 text-xs text-muted" data-testid="held-empty">
+          <Inbox size={13} className="mt-0.5 shrink-0" /> No held deposits. A token sent to the open vault before it is
+          listed (or before its lane is creditable) waits here until you claim or release it.
+        </p>
+      )}
+      <div className="grid gap-3">
+        {held.entries.map((entry) => <HeldCard key={entry.depositId} held={entry} view={view} />)}
+      </div>
+      {held.full && (
+        <p className="text-xs text-amber" data-testid="held-full">The index is full: a later held deposit is still
+          recorded and claimable. Find it by its L1 output below.</p>
+      )}
+      <FindDeposit info={info} view={view} />
+    </section>
+  );
+}
+
+export function HeldCard({ held, view }: { held: HeldDeposit; view: AccountView }) {
+  const { flow, track } = usePayments();
+  const action = useAction();
+  const [done, setDone] = useState<Submitted | null>(null);
+  const lane = held.lane;
+  const state = lane ? laneState(lane) : null;
+  const name = assetNameText(held.asset.assetName);
+  const run = (act: typeof claimDeposit) => action.run(async () => {
+    const submitted = await act(flow(), held);
+    track(submitted);
+    setDone(submitted);
+  });
+  return (
+    <Card className="rise space-y-3 p-4" data-testid={`held-${held.depositId}`}>
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0">
+          <div className="font-semibold" data-testid="held-amount">{heldAmount(held)}</div>
+          <div className="truncate font-mono text-[10px] text-faint" title={assetIdText({ asset: held.asset })}
+            data-testid="held-asset">{held.asset.policyId ? `${policyText({ asset: held.asset })} · ${name ?? held.asset.assetName}`
+              : 'no single token'}</div>
+          <div className="text-[11px] text-muted" data-testid="held-listing">
+            {lane ? listingText(lane) : 'Not listed: held until governance lists this token'}</div>
+        </div>
+        <div className="flex flex-wrap justify-end gap-1">
+          {lane ? <Badge tone="cyan" title={listingText(lane)}>{listingBadge(lane.listing) ?? 'Lane'}</Badge>
+            : <Badge tone="amber">Unlisted</Badge>}
+          {state && <Badge tone={state.tone} title={state.title} data-testid="held-lane-state">{state.label}</Badge>}
+          {held.deposit && <Badge title={describeCode(held.deposit.reason)}>{held.deposit.reason}</Badge>}
+        </div>
+      </div>
+      <div className="grid gap-1 text-[11px] text-faint">
+        <span>deposit <Mono className="text-[11px]" title={held.depositId}>{short(held.depositId, 6)}</Mono>
+          {held.deposit?.txId && <> · L1 output <Mono className="text-[11px]" title={held.deposit.txId}>
+            {short(held.deposit.txId, 6)}#{held.deposit.outputIndex}</Mono></>}
+          {' '}· lane <Mono className="text-[11px]" title={held.laneId}>{short(held.laneId, 6)}</Mono></span>
+      </div>
+      {done ? (
+        <p className="text-xs text-accent-strong" data-testid="held-submitted">{done.title} submitted; follow it under
+          Your activity.{done.action === 'RELEASE_DEPOSIT' ? ` Next: ${REFUND_STEP}` : ''}</p>
+      ) : (
+        <div className="flex flex-wrap items-center gap-2">
+          <Button disabled={!held.claim?.possible || action.busy} busy={action.busy} data-testid="held-claim"
+            title={blockedText(held.claim) ?? 'Credit it to this account'} onClick={() => void run(claimDeposit)}>
+            <PackageCheck size={14} /> Claim</Button>
+          <Button variant="ghost" disabled={!held.release?.possible || action.busy} data-testid="held-release"
+            title={blockedText(held.release) ?? 'Give up the credit and refund it on Cardano'}
+            onClick={() => void run(releaseDeposit)}><Undo2 size={14} /> Release</Button>
+        </div>
+      )}
+      {!done && blockedText(held.claim) && (
+        <p className="text-xs text-muted" data-testid="held-claim-blocked">Claim: {blockedText(held.claim)}</p>
+      )}
+      {action.error && <ErrorBox data-testid="action-error">{action.error}</ErrorBox>}
+      <ProofCheck fact={factOf(held.proof, view.committed)} label="Verify record" />
+    </Card>
+  );
+}
+
+/** A deposit read by its L1 output: one beyond the held index, a released one, or any open-vault output. */
+function FindDeposit({ info, view }: { info: Info; view: AccountView }) {
+  const { api } = usePayments();
+  const [txId, setTxId] = useState('');
+  const [index, setIndex] = useState('0');
+  const [unit, setUnit] = useState('');
+  const action = useAction();
+  const [found, setFound] = useState<HeldDeposit | null>(null);
+  const [text, setText] = useState<string | null>(null);
+  const go = () => action.run(async () => {
+    setFound(null);
+    setText(null);
+    const tx = txId.trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(tx)) throw new Error('an L1 transaction id is 32 bytes of hex');
+    const raw = unit.trim().toLowerCase().replace('.', '');
+    if (raw && !/^[0-9a-f]{56}([0-9a-f]{2}){0,32}$/.test(raw)) {
+      throw new Error('the token is its policy id and asset name in hex (policy.name), or empty for no single token');
+    }
+    const asset = raw ? { policyId: raw.slice(0, 56), assetName: raw.slice(56) } : null;
+    const scope = scopeOf(info, asset);
+    const lookup = await api!.deposit(scope, tx, Number(index));
+    if (!lookup.found || !lookup.deposit) {
+      setText(`No deposit is recorded for ${short(tx, 6)}#${index} under ${short(scope, 6)} at height `
+        + `${lookup.committed?.height ?? '?'}.`);
+      return;
+    }
+    const held = heldFromLookup(info, lookup, asset);
+    if (held && lookup.deposit.beneficiary && lookup.deposit.beneficiary !== view.accountId) {
+      setText(`${lookup.deposit.status} (${lookup.deposit.reason}); its beneficiary is another account.`);
+      return;
+    }
+    setFound(held);
+    setText(lookup.refund ? lookup.refund.next : `${lookup.deposit.status} (${lookup.deposit.reason}).`);
+  });
+  return (
+    <details className="rounded-xl border border-line/70 bg-surface-2/60 px-3 py-2 text-sm" data-testid="find-deposit">
+      <summary className="flex cursor-pointer select-none items-center gap-1.5 text-xs font-medium text-muted">
+        <Search size={13} /> Find a deposit by its L1 output</summary>
+      <form className="mt-3 grid gap-2 sm:grid-cols-[1fr_5rem]" onSubmit={(event) => { event.preventDefault(); void go(); }}>
+        <Field label="L1 transaction id"><input className={`${inputClass} font-mono`} value={txId}
+          onChange={(event) => setTxId(event.target.value)} data-testid="find-tx" /></Field>
+        <Field label="Output"><input className={`${inputClass} font-mono`} inputMode="numeric" value={index}
+          onChange={(event) => setIndex(event.target.value)} data-testid="find-index" /></Field>
+        <Field label="Token (policy.name hex)" hint="Empty for a lovelace-only or several-token output."
+          className="sm:col-span-2"><input className={`${inputClass} font-mono`} value={unit}
+            onChange={(event) => setUnit(event.target.value)} data-testid="find-unit" /></Field>
+        <div className="sm:col-span-2"><Button type="submit" variant="ghost" busy={action.busy}
+          data-testid="find-go">Look up</Button></div>
+      </form>
+      {action.error && <div className="mt-2"><ErrorBox>{action.error}</ErrorBox></div>}
+      {text && <p className="mt-2 text-xs text-muted" data-testid="find-result">{text}</p>}
+      {found && <div className="mt-2"><HeldCard held={found} view={view} /></div>}
+    </details>
+  );
+}
+
+/**
+ * After an accepted RELEASE_DEPOSIT: the refund is an L1 RefundReleased transaction the depositor's refund key
+ * signs once an anchor covers the release (ADR-065 D9, V22). Shows the released record and that next step.
+ */
+export function RefundHint({ deposit }: { deposit: NonNullable<Submitted['deposit']> }) {
+  const { api } = usePayments();
+  const record = useQuery({
+    queryKey: ['deposit', api?.chainId, deposit.laneId, deposit.txId, deposit.outputIndex],
+    queryFn: () => api!.deposit(deposit.laneId, deposit.txId!, deposit.outputIndex!),
+    enabled: !!api && deposit.txId !== undefined && deposit.outputIndex !== undefined,
+  });
+  const refund = record.data?.refund;
+  return (
+    <div className="rounded-xl border border-amber/30 bg-amber/5 px-3 py-2 text-xs text-muted" data-testid="refund-hint">
+      <div className="font-semibold text-ink">Next: refund on Cardano</div>
+      <p className="mt-1">{refund ? `Released at height ${refund.releasedAtHeight}. ${refund.next}.` : REFUND_STEP}</p>
+    </div>
+  );
+}

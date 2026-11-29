@@ -7,7 +7,7 @@
 import { useQueries, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
-  DEPOSIT_DEADLINE_MS, forgetSession, loadSessions, ownsAccount, chooseAccount as pickAccount,
+  DEPOSIT_DEADLINE_MS, forgetSession, loadSessions, ownsAccount, chooseAccount as pickAccount, REFUND_STEP,
   type DepositSubmitted, type FlowContext, type ReviewRequest, type Submitted
 } from './flows';
 import { discoverChain, PaymentsApi, type AccountView, type Info, type ReceiptView } from './lib/api';
@@ -285,7 +285,8 @@ export function PaymentsProvider({ children }: { children: ReactNode }) {
         void forgetSession(api.chainId, account.accountId, item.grantId).then(() => invalidateAccount(queries));
       }
       toast(accepted
-        ? { tone: 'accent', title: `${item.title}: accepted`, detail: `Final at height ${receipt.receipt.height}.` }
+        ? { tone: 'accent', title: `${item.title}: accepted`, detail: `Final at height ${receipt.receipt.height}.`
+          + (item.action === 'RELEASE_DEPOSIT' ? ` Next: ${REFUND_STEP}` : '') }
         : { tone: 'rose', title: `${item.title}: rejected (${receipt.receipt.reason})`,
           detail: describeCode(receipt.receipt.reason) });
       invalidateAccount(queries);

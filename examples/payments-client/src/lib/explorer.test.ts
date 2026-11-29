@@ -8,11 +8,12 @@ import {
 import { encode, type CborValue } from './cbor';
 import { MAX_BODY_BYTES, parseMessage, type ChainMessage } from './chain';
 import {
-  contextOf, decodeMessage, depositKeyHex, depositOutcome, GOVERNANCE_TOPIC, involves, receiptKeyHex, receiptOutcome,
-  type DecodedTx
+  contextOf, decodeDepositValue, decodeMessage, depositKeyHex, depositOutcome, GOVERNANCE_TOPIC, involves, receiptKeyHex,
+  receiptOutcome, type DecodedTx
 } from './explorer';
 import { fromHex, toHex } from './hex';
-import { encodeEnvelope, transferBody, type IntentDomain } from './intents';
+import { depositRefBody, encodeEnvelope, transferBody, type IntentDomain } from './intents';
+import { rowView } from './txrow';
 
 const VECTORS = fileURLToPath(new URL(
   '../../../../ledgers/asset-payments/ledger/src/test/resources/asset-payments/intent-vectors-v1.json',
@@ -38,7 +39,8 @@ describe('decoding intents', () => {
   const expected: Record<string, string> = {
     register: 'register', 'transfer-ada': 'transfer', 'transfer-token-max-u64': 'transfer',
     'authorize-session': 'session-authorize', 'revoke-session': 'revoke', 'request-withdrawal': 'withdraw',
-    'rotate-owner': 'rotate', 'session-transfer': 'session-pay',
+    'rotate-owner': 'rotate', 'session-transfer': 'session-pay', 'claim-deposit': 'claim-deposit',
+    'release-deposit': 'release-deposit',
   };
   for (const entry of vectors.intents) {
     it(`${entry.name}: the Java golden message decodes to ${expected[entry.name]} with its intent id`, () => {
@@ -91,6 +93,32 @@ describe('decoding intents', () => {
     expect(tx.from).toBe('cd'.repeat(28));
     expect(tx.intentId).toMatch(/^[0-9a-f]{64}$/);
     expect(tx.error).toMatch(/TRANSFER body/);
+  });
+
+  it('decodes CLAIM_DEPOSIT and RELEASE_DEPOSIT with their deposit id (ADR-065)', () => {
+    for (const [action, kind, label] of [['CLAIM_DEPOSIT', 'claim-deposit', 'Claim deposit'],
+      ['RELEASE_DEPOSIT', 'release-deposit', 'Release deposit']] as const) {
+      // The session form, which the decoder reads without a COSE signature; the ledger refuses a session's claim.
+      const envelope = encodeEnvelope({ domain: vectors.domain, action, accountId: 'cd'.repeat(28),
+        authorizer: { kind: 'SESSION', grantId: 'a1'.repeat(32) }, nonce: '00'.repeat(16), notAfterMs: 1n,
+        body: depositRefBody('d1'.repeat(32)) });
+      const tx = decode(msg('asset-payments.intents', encode([1, 1, envelope, new Uint8Array(64)])));
+      expect(tx.error).toBeUndefined();
+      expect(tx.kind).toBe(kind);
+      expect(tx.depositId).toBe('d1'.repeat(32));
+      const row = rowView(tx, []);
+      expect(row.title).toBe(label);
+      expect(row.to?.title).toBe('d1'.repeat(32));
+    }
+  });
+
+  it('names the open-vault deposit reasons by their codes 16-19', () => {
+    const recordWith = (reason: number) => toHex(encode([1, fromHex('d1'.repeat(32)), fromHex('e5'.repeat(32)),
+      fromHex('c1'.repeat(32)), 0, 9, 9, 0, 1, reason, fromHex('cd'.repeat(28)), 25, 1_500_000, 0,
+      fromHex('00'.repeat(32)), 0, 0]));
+    expect([16, 17, 18, 19].map((code) => decodeDepositValue(recordWith(code)).reason))
+      .toEqual(['PENDING_LISTING', 'RELEASED', 'NOT_A_TOKEN', 'DEDICATED_ASSET']);
+    expect(() => decodeDepositValue(recordWith(20))).toThrow();
   });
 
   it('refuses a session-signed form over an owner envelope', () => {

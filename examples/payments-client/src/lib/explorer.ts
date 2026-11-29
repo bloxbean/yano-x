@@ -27,14 +27,17 @@ export const ASSET_STATUSES = ['ACTIVE', 'DEPOSITS_PAUSED', 'TRANSFERS_PAUSED', 
 export const DEPOSIT_STATUSES = ['CREDITED', 'UNCREDITED', 'UNATTRIBUTED', 'OPERATIONAL'] as const;
 export const DEPOSIT_REASONS = ['NONE', 'NOT_A_DEPOSIT', 'FLOOR_TOP_UP', 'DATUM_MALFORMED', 'UNKNOWN_VAULT',
   'DEPOSITS_PAUSED', 'UNREGISTERED_ASSET', 'MIXED_ASSETS', 'ZERO_AMOUNT', 'UNKNOWN_BENEFICIARY', 'BALANCE_OVERFLOW',
-  'INCONSISTENT_VALUE'] as const;
+  'INCONSISTENT_VALUE', 'WIRING_UNPINNED', 'INELIGIBLE_ACTION', 'UNKNOWN_ACTION', 'ASSET_HELD',
+  // ADR-065 D7, D9 (codes 16-19).
+  'PENDING_LISTING', 'RELEASED', 'NOT_A_TOKEN', 'DEDICATED_ASSET'] as const;
 
 export type TxKind = 'register' | 'transfer' | 'session-pay' | 'session-authorize' | 'revoke' | 'withdraw' | 'rotate'
-  | 'deposit' | 'payout' | 'observation' | 'governance' | 'unknown';
+  | 'claim-deposit' | 'release-deposit' | 'deposit' | 'payout' | 'observation' | 'governance' | 'unknown';
 
 export const KIND_LABELS: Record<TxKind, string> = {
   register: 'Register', transfer: 'Transfer', 'session-pay': 'Session pay', 'session-authorize': 'Session authorize',
-  revoke: 'Revoke session', withdraw: 'Withdraw', rotate: 'Rotate owner', deposit: 'Deposit (L1)',
+  revoke: 'Revoke session', withdraw: 'Withdraw', rotate: 'Rotate owner', 'claim-deposit': 'Claim deposit',
+  'release-deposit': 'Release deposit', deposit: 'Deposit (L1)',
   payout: 'Payout (L1)', observation: 'L1 observation', governance: 'Governance', unknown: 'Unknown message',
 };
 
@@ -266,6 +269,9 @@ function bodyFields(action: string, body: Uint8Array): Partial<DecodedTx> {
       return { vaultId: toHex(bytes(vault, 'vault id', 32)), toAddress: toHex(address), amount: uint(amount, 'amount'),
         lovelace: uint(lovelace, 'vault lovelace') };
     }
+    case 'CLAIM_DEPOSIT':
+    case 'RELEASE_DEPOSIT':
+      return { depositId: toHex(bytes(items(1, 1)[0], 'deposit id', 32)) };
     case 'ROTATE_OWNER': {
       const [kind, keyHash] = items(2, 2);
       return { newOwner: { credentialKind: small(kind, 'credential kind'), keyHash: toHex(bytes(keyHash, 'key hash', 28)) } };
@@ -283,6 +289,8 @@ function intentKind(action: string, authorizer: 'OWNER' | 'SESSION'): TxKind {
     case 'REVOKE_SESSION': return 'revoke';
     case 'REQUEST_WITHDRAWAL': return 'withdraw';
     case 'ROTATE_OWNER': return 'rotate';
+    case 'CLAIM_DEPOSIT': return 'claim-deposit';
+    case 'RELEASE_DEPOSIT': return 'release-deposit';
     default: return 'unknown';
   }
 }

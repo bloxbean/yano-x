@@ -17,7 +17,9 @@ import { fromHex, toHex } from './hex';
 export const INTENT_TAG = 'yano-intent-v1';
 export const INTENT_TOPIC = 'asset-payments.intents';
 export const ACTIONS = [
-  'REGISTER_ACCOUNT', 'AUTHORIZE_SESSION', 'REVOKE_SESSION', 'ROTATE_OWNER', 'TRANSFER', 'REQUEST_WITHDRAWAL'
+  'REGISTER_ACCOUNT', 'AUTHORIZE_SESSION', 'REVOKE_SESSION', 'ROTATE_OWNER', 'TRANSFER', 'REQUEST_WITHDRAWAL',
+  // ADR-065 D8, D9: owner-only, on a chain with an open vault.
+  'CLAIM_DEPOSIT', 'RELEASE_DEPOSIT'
 ] as const;
 export type Action = (typeof ACTIONS)[number];
 
@@ -116,6 +118,9 @@ export function requestWithdrawalBody(vaultId: string, recipient: Uint8Array, am
   return encode([fromHex(vaultId, 32), recipient, amount, vaultLovelace]);
 }
 
+/** {@code [deposit_id]}, PaymentsBodies.DepositRef: the body of CLAIM_DEPOSIT and RELEASE_DEPOSIT (ADR-065). */
+export const depositRefBody = (depositId: string): Uint8Array => encode([fromHex(depositId, 32)]);
+
 /** {@code [credential_kind, key_hash]}, WalletAuthorizer.rotationBody. */
 export function rotateOwnerBody(credentialKind: number, keyHash: string): Uint8Array {
   return encode([credentialKind, fromHex(keyHash, 28)]);
@@ -143,6 +148,9 @@ export function bodyFromJson(action: Action, json: Record<string, unknown>): Uin
       const credential = credentialFromAddress(fromHex(text('address')));
       return rotateOwnerBody(credential.kind, credential.keyHash);
     }
+    case 'CLAIM_DEPOSIT':
+    case 'RELEASE_DEPOSIT':
+      return depositRefBody(text('depositId'));
   }
 }
 

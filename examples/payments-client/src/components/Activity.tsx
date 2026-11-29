@@ -1,16 +1,17 @@
 import { useQuery } from '@tanstack/react-query';
 import clsx from 'clsx';
-import { ArrowDownToLine, ArrowUpFromLine, History, KeyRound, Send, UserPlus, XCircle } from 'lucide-react';
+import { ArrowDownToLine, ArrowUpFromLine, History, KeyRound, PackageCheck, Send, Undo2, UserPlus, XCircle } from 'lucide-react';
 import { short } from '../lib/display';
 import { describeCode } from '../lib/errors';
 import { intentState, receiptQuery, usePayments, type Activity, type IntentActivity } from '../state';
 import { Badge, Card, EmptyState, LiveDot } from '../ui';
 import { ProofCheck, Stepper, type Step } from './common';
 import { DepositTracker } from './flows/DepositFlow';
+import { RefundHint } from './HeldDeposits';
 
 const ICONS = {
   REGISTER_ACCOUNT: UserPlus, TRANSFER: Send, AUTHORIZE_SESSION: KeyRound, REVOKE_SESSION: XCircle,
-  REQUEST_WITHDRAWAL: ArrowUpFromLine, ROTATE_OWNER: KeyRound,
+  REQUEST_WITHDRAWAL: ArrowUpFromLine, ROTATE_OWNER: KeyRound, CLAIM_DEPOSIT: PackageCheck, RELEASE_DEPOSIT: Undo2,
 } as const;
 
 /** What this tab submitted, newest first, each followed to its receipt or deposit record. */
@@ -68,7 +69,8 @@ function IntentCard({ item }: { item: IntentActivity }) {
   ];
   const outcome = state.state === 'accepted' ? 'ACCEPTED' : state.state === 'rejected' ? `REJECTED ${state.reason}`
     : state.state === 'expired' ? 'EXPIRED' : 'PENDING';
-  const summary = item.fields.find(([label]) => ['Send', 'Withdraw', 'Limit', 'Revoke grant', 'Owner (payment key)', 'Owner (stake key)'].includes(label));
+  const summary = item.fields.find(([label]) => ['Send', 'Withdraw', 'Limit', 'Revoke grant', 'Owner (payment key)',
+    'Owner (stake key)', 'Deposit'].includes(label));
   return (
     <Card className={clsx('rise overflow-hidden', state.state === 'rejected' && 'border-rose/40',
       state.state === 'accepted' && 'border-accent/40')} data-testid={`receipt-${item.intentId}`}>
@@ -94,6 +96,9 @@ function IntentCard({ item }: { item: IntentActivity }) {
         {state.state === 'expired' && (
           <p className="text-xs text-rose" data-testid="outcome-detail">Not executed before it expired (refused at
             admission or never sequenced).</p>
+        )}
+        {state.state === 'accepted' && item.action === 'RELEASE_DEPOSIT' && item.deposit && (
+          <RefundHint deposit={item.deposit} />
         )}
         {final && <ProofCheck fact={state.fact} label="Verify receipt" />}
       </div>
