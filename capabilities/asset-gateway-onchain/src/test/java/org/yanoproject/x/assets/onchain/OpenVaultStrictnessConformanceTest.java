@@ -72,6 +72,38 @@ class OpenVaultStrictnessConformanceTest extends OpenVaultTestBase {
         };
     }
 
+    /**
+     * A Settle of one claim from lovelace-only custody of the lane {@code (policy, name)}, whatever that lane is: the
+     * claim debits {@code quantity} of the lane asset and {@code vaultLovelace} lovelace, and the payout carries
+     * exactly {@code vaultLovelace} lovelace. With {@code quantity = 0} it is a credit-only claim; for the ADA "lane"
+     * ({@code ("", "")}) the lane asset is lovelace itself, so {@code quantity = vaultLovelace} keeps every other rule
+     * satisfied. Only the spend script runs (no delegation).
+     */
+    static Supplier<Tx> settleLovelaceLane(byte[] policy, byte[] name, long quantity, long vaultLovelace) {
+        return () -> {
+            Hash32 lane = rawLaneId(policy, name);
+            byte[] recipient = GatewayFixtures.enterpriseKeyAddress(filled(0x81, 28));
+            ClaimFx claim = new ClaimFx(shardId(0, 1), 0, quantity, vaultLovelace, recipient, 101, NOW - 2 * DAY);
+            long inLovelace = FLOOR + vaultLovelace + 10_000_000L;
+            Inserts inserts = new ShardTrie(0).seed(4).plan(List.of(claim.id()));
+            Tx tx = new Tx();
+            tx.spend(vaultInput(VAULT_REF, lovelace(inLovelace), laneContinuation(lane, List.of(shardId(3, 1)))),
+                    settleRedeemer(List.of(claim), 0, PlutusData.constr(0, PlutusData.bytes(policy),
+                            PlutusData.bytes(name))));
+            tx.spend(shardInput(0, inserts), inserts.redeemer());
+            tx.spend(keyInput(FEE_REF, 50_000_000L), null);
+            tx.output(payTo(recipient, lovelace(vaultLovelace)));
+            tx.output(out(vaultAddress(), lovelace(inLovelace - vaultLovelace), laneContinuation(lane,
+                    List.of(claim.id()))));
+            tx.output(shardOutput(0, inserts));
+            tx.output(payTo(GatewayFixtures.enterpriseKeyAddress(filled(0xee, 28)), lovelace(40_000_000L)));
+            tx.reference(anchorInput(anchorDatum(2, filled(0x55, 32), 120, MEMBERS, THRESHOLD, NOW - HOUR)));
+            tx.reference(exitModeInput(normalMode()));
+            tx.signedByMembers(THRESHOLD);
+            return tx;
+        };
+    }
+
     static Supplier<Tx> consolidateWith(Consumer<OpenConsolidate> change) {
         return OpenVaultDelegationConformanceTest.consolidateWith(change);
     }
@@ -223,6 +255,16 @@ class OpenVaultStrictnessConformanceTest extends OpenVaultTestBase {
                 consolidateLovelaceLane(LANE_A.policyId(), LANE_A.assetName())));
         c.add(badAt("9: a real ADA lane: custody and continuation under VaultId(domain, (\"\", \"\"), 1)", E,
                 consolidateLovelaceLane(new byte[0], new byte[0])));
+        // S5: the spend script's own lane checks, each a single change next to a passing twin (no delegation).
+        String spend = "spend:" + HexFormatShort.of(VAULT_REF);
+        c.add(ok("S5: Settle from lovelace-only lane-A custody (credit-only claim)",
+                settleLovelaceLane(LANE_A.policyId(), LANE_A.assetName(), 0, 1_500_000)));
+        c.add(ok("S5: Settle from lovelace-only custody of a lane with a 32-byte name",
+                settleLovelaceLane(policy, filled(0x41, 32), 0, 1_500_000)));
+        c.add(badAt("S5: Settle from lovelace-only custody of a lane with a 33-byte name", spend,
+                settleLovelaceLane(policy, filled(0x41, 33), 0, 1_500_000)));
+        c.add(badAt("S5: a real ADA lane in Settle: custody and continuation under VaultId(domain, (\"\", \"\"), 1)",
+                spend, settleLovelaceLane(new byte[0], new byte[0], 1_500_000, 1_500_000)));
         c.add(ok("9: VaultId(domain, ADA, 1) is the hand-encoded ADA lane id", () -> {
             assertAdaLaneId();
             return consolidateLovelaceLane(LANE_A.policyId(), LANE_A.assetName()).get();
