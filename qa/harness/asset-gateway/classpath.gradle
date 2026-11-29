@@ -3,8 +3,11 @@
 allprojects {
     if (path == ':ledgers:asset-payments:ledger') {
         tasks.register('gatewayDevnetClasspath') {
-            dependsOn 'testClasses', ':capabilities:asset-gateway-cardano-support:testClasses',
-                    ':framework:cardano:classes'
+            // The classpaths themselves, so the module jars they list (asset-gateway-onchain's, with the gateway's
+            // Plutus templates) are built too, not only the classes.
+            dependsOn sourceSets.test.runtimeClasspath,
+                    project(':capabilities:asset-gateway-cardano-support').sourceSets.test.runtimeClasspath,
+                    project(':framework:cardano').sourceSets.main.runtimeClasspath
             doLast {
                 def files = new LinkedHashSet<File>()
                 files.addAll(sourceSets.test.runtimeClasspath.files)

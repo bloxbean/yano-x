@@ -3,7 +3,8 @@
 # A three-node devnet: A is the L1 block producer, the app-chain proposer and the anchor leader; B and C are L1
 # followers of A and app-chain members. C is the asset-settlement owner; B is a non-owner exit relayer.
 # Usage: source this file with JAR, RUN (node data directory) and GW (the GatewayDevnet launcher) set.
-# Ports: HTTP 7371-7373, N2N 13641-13643 (override HTTP_A.., N2N_A..).
+# Ports: HTTP 7371-7373, N2N 13641-13643 (override HTTP_A.., N2N_A..). devkit-demo.sh reuses these helpers with
+# Yaci DevKit as L1 (it overrides l1_args and sets L1_GENESIS_ID, SLOT_MS and ANCHOR_VALIDITY_SLOTS).
 HARNESS_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 SP=${SP:-$RUN}
 source "$HARNESS_DIR/appchain-common.sh"
@@ -12,7 +13,7 @@ N2N_C=${N2N_C:-13643}
 C=http://localhost:$HTTP_C/api/v1
 SEED_C=0505050505050505050505050505050505050505050505050505050505050505
 PUB_C=6e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1
-L1_GENESIS_ID=a0f766a5508a14c7574c8ab6c46b95158ea52f45b790b7f621095beb5e69b6a0
+L1_GENESIS_ID=${L1_GENESIS_ID:-a0f766a5508a14c7574c8ab6c46b95158ea52f45b790b7f621095beb5e69b6a0}
 export GW_DIR=$RUN/gw
 mkdir -p "$GW_DIR"
 
@@ -62,7 +63,7 @@ app_args() { # <node a|b|c>
 -Dyano.app-chain.anchor-profile.version=2
 -Dyano.app-chain.anchor-profile.slot-zero=0
 -Dyano.app-chain.anchor-profile.slot-zero-time-ms=$T
--Dyano.app-chain.anchor-profile.slot-length-ms=200
+-Dyano.app-chain.anchor-profile.slot-length-ms=${SLOT_MS:-200}
 -Dyano.app-chain.state.commitment-profile=mpf-blake2b256-v1
 -Dyano.app-chain.state.format-fingerprint=$FPRINT
 -Dyano.app-chain.state.genesis-id=$GENID
@@ -81,7 +82,7 @@ EOF
 -Dyano.app-chain.anchor.mode=script
 -Dyano.app-chain.anchor.every-blocks=${ANCHOR_EVERY:-4}
 -Dyano.app-chain.anchor.max-interval-minutes=${ANCHOR_MAX_MIN:-2}
--Dyano.app-chain.anchor.validity-slots=150
+-Dyano.app-chain.anchor.validity-slots=${ANCHOR_VALIDITY_SLOTS:-150}
 EOF
   fi
   gw args "$n"
