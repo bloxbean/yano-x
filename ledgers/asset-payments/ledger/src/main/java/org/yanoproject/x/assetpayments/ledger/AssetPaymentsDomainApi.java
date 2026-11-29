@@ -159,6 +159,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
         // ADR-065 D13: a response that combines several committed reads is built from one committed point; when the
         // chain commits in between (a read's height or root differs from the INFO read's), the whole route is read
         // again.
+        Moved last = null;
         for (int attempt = 0; attempt < CONSISTENT_ATTEMPTS; attempt++) {
             Optional<Chain> info = chain(chain);
             if (info.isEmpty()) return error(404, "NOT_A_PAYMENTS_CHAIN", "this chain does not run asset-payments");
@@ -166,7 +167,11 @@ final class AssetPaymentsDomainApi implements DomainApi {
                 return route(info, request);
             } catch (Moved moved) {
                 // Read again at the new committed point.
+                last = moved;
             }
+        }
+        if (last != null && last.inconsistency != null) {
+            throw new DomainApiException(DomainApiException.Code.FAILED, last.inconsistency);
         }
         throw new DomainApiException(DomainApiException.Code.BUSY,
                 "the chain committed new blocks during every read of this response; try again");
@@ -282,7 +287,9 @@ final class AssetPaymentsDomainApi implements DomainApi {
         AssetAccounts keys = keys();
         List<Object> balances = new ArrayList<>();
         for (PaymentsViewQueries.Leaf leaf : view.leaves()) {
-            RegistryEntryV1 vault = chain.vault(leaf.vaultId()).orElseThrow(Moved::new);
+            // Read at INFO's point, an unknown vault means the views disagree: after the last attempt, an error.
+            RegistryEntryV1 vault = chain.vault(leaf.vaultId()).orElseThrow(() -> new Moved(
+                    "the account view names vault " + leaf.vaultId().hex() + ", which INFO does not list"));
             Optional<ExitLeafV1> exit = leaf.exitLeaf().map(ExitLeafV1::decode);
             Map<String, Object> balance = entryView(chain, vault);
             balance.put("available", exit.map(ExitLeafV1::amount).orElse(BigInteger.ZERO).toString());
@@ -524,8 +531,10 @@ final class AssetPaymentsDomainApi implements DomainApi {
         List<String> rules = new ArrayList<>();
         rules.add("one output at vaultAddress with this exact inline datum");
         if (target.resolution().equals(DEDICATED)) {
-            rules.add(vault.asset().isAda() ? "lovelace only; the whole output is credited"
-                    : "the vault's token and lovelace only; the lovelace becomes your min-ADA credit (D11)");
+            rules.add(vault.asset().isAda() ? "lovelace only; the whole output is credited if it fits the account's "
+                    + "balance limits (the builder checks the exact amount)"
+                    : "the vault's token and lovelace only; credited if the amount fits the account's balance limits "
+                    + "(the builder checks the exact amount): the lovelace becomes your min-ADA credit (D11)");
         } else {
             rules.add("this one token and lovelace only. A second token makes the output MIXED_ASSETS and lovelace "
                     + "alone NOT_A_TOKEN: both are never credited, only released");
@@ -689,7 +698,14 @@ final class AssetPaymentsDomainApi implements DomainApi {
                 out.put("claim", actionView(actions.claim()));
                 out.put("release", actionView(actions.release()));
             }
-            if (value.reason() == DepositAdmission.Reason.RELEASED) out.put("refund", refundView(value));
+            // Recovery depends on the mode: in exit mode every uncredited deposit is refunded from its own output
+            // against the frozen root (RefundUncredited); in normal mode only a released open-vault record is.
+            boolean frozen = actions.release().equals("EXIT_MODE");
+            if (frozen && value.status() == DepositRecordV1.Status.UNCREDITED) {
+                out.put("refund", exitRefundView(value));
+            } else if (value.reason() == DepositAdmission.Reason.RELEASED) {
+                out.put("refund", refundView(value));
+            }
         });
         return ok(out);
     }
@@ -720,6 +736,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
      */
     private static Map<String, Object> refundView(DepositRecordV1 value) {
         Map<String, Object> view = new LinkedHashMap<>();
+        view.put("mode", "NORMAL");
         view.put("releasedAtHeight", value.height());
         view.put("redeemer", "RefundReleased");
         view.put("signedBy", "the deposit datum's refundKeyHash");
@@ -727,6 +744,23 @@ final class AssetPaymentsDomainApi implements DomainApi {
         view.put("next", "once an anchor at app height " + value.height() + " or later is on L1, sign a RefundReleased "
                 + "spend of outpoint " + value.txId().hex() + "#" + value.outputIndex() + " with the refund key; it "
                 + "proves deposit/" + value.depositId().hex() + " = UNCREDITED(RELEASED) under that anchor's root");
+        return view;
+    }
+
+    /**
+     * ADR-065 D16, 059-D8g: in exit mode an uncredited deposit, of the open vault or a dedicated vault, held, released
+     * or otherwise, is refunded from its own output by {@code RefundUncredited}, proving its record under the frozen
+     * root; {@code RELEASE_DEPOSIT} is refused then.
+     */
+    private static Map<String, Object> exitRefundView(DepositRecordV1 value) {
+        Map<String, Object> view = new LinkedHashMap<>();
+        view.put("mode", "EXIT");
+        view.put("redeemer", "RefundUncredited");
+        view.put("signedBy", "the deposit datum's refundKeyHash");
+        view.put("paysTo", "the deposit datum's refundAddress");
+        view.put("next", "exit mode is recorded: refund outpoint " + value.txId().hex() + "#" + value.outputIndex()
+                + " on L1 with RefundUncredited, signed by the refund key, proving deposit/" + value.depositId().hex()
+                + " = UNCREDITED under the frozen root (an output with no record at all uses RefundAbsent)");
         return view;
     }
 
@@ -1062,8 +1096,8 @@ final class AssetPaymentsDomainApi implements DomainApi {
                 this.result = at(chain, OpenVaultViews.OPEN_VAULT_STATE, new byte[0]);
                 this.state = OpenVaultViews.OpenVaultState.decode(result.payload());
             } else {
-                // A dedicated-only chain has no open-vault state; its freeze is one fact, proved at its own height.
-                this.result = query(chain.id(), OpenVaultQueries.EXIT_MODE, new byte[0]);
+                // A dedicated-only chain has no open-vault state; its freeze is one fact, read at INFO's point.
+                this.result = at(chain, OpenVaultQueries.EXIT_MODE, new byte[0]);
                 byte[] exit = result.payload();
                 this.state = new OpenVaultViews.OpenVaultState(Optional.empty(),
                         exit.length == 0 ? Optional.empty() : Optional.of(exit), List.of(), Optional.empty());
@@ -1388,8 +1422,16 @@ final class AssetPaymentsDomainApi implements DomainApi {
 
     /** The chain committed between two reads of one response. */
     private static final class Moved extends RuntimeException {
+        /** Set when the reads were at one point and still disagree: not movement, an internal error. */
+        final String inconsistency;
+
         Moved() {
-            super("the committed point moved", null, false, false);
+            this(null);
+        }
+
+        Moved(String inconsistency) {
+            super(inconsistency == null ? "the committed point moved" : inconsistency, null, false, false);
+            this.inconsistency = inconsistency;
         }
     }
 

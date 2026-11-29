@@ -81,6 +81,9 @@ class OpenVaultViewsAgreementTest {
     @Test
     void everyClaimAndReleaseRefusalIsPredictedByTheViewAndWrittenByTheLedger() throws IOException {
         Hash32 unknown = Hash32.ofHex("ee".repeat(32));
+        // W24: an unregistered signer is refused by admission whatever the id names (no receipt is written).
+        assertThat(view(dave, unknown, true)).isEqualTo(OpenVaultViews.ACCOUNT_NOT_REGISTERED);
+        assertThat(view(dave, unknown, false)).isEqualTo(OpenVaultViews.ACCOUNT_NOT_REGISTERED);
         agree(alice, unknown, true, "UNKNOWN_DEPOSIT");
         agree(alice, unknown, false, "UNKNOWN_DEPOSIT");
         Observed small = chain.deposit(alice, Map.of(NEWT, BigInteger.TEN));
@@ -173,6 +176,38 @@ class OpenVaultViewsAgreementTest {
         Observed orphan = chain.deposit(dave, Map.of(NEWT, BigInteger.TEN));
         chain.block(orphan.message());
         assertThat(chain.record(orphan.depositId()).reason()).isEqualTo(Reason.UNKNOWN_BENEFICIARY);
+        // BALANCE_OVERFLOW at admission: the balance is at u64 max, so one more token cannot be credited.
+        chain.block(chain.deposit(alice, Map.of(NEWT, Quantities.MAX_U64.subtract(BigInteger.TEN))).message());
+        assertThat(probe(NEWT_LANE, alice)).containsExactly("BALANCE_OVERFLOW");
+        Observed over = chain.deposit(alice, Map.of(NEWT, BigInteger.ONE));
+        chain.block(over.message());
+        assertThat(chain.record(over.depositId()).reason()).isEqualTo(Reason.BALANCE_OVERFLOW);
+        // A dedicated vault: credited, then paused.
+        assertThat(probe(USDM_VAULT, alice)).isEmpty();
+        Hash32 dedicatedCredited = dedicatedDeposit(alice);
+        assertThat(chain.record(dedicatedCredited).status()).isEqualTo(DepositRecordV1.Status.CREDITED);
+        chain.govern(new PaymentsGovernanceV1.AssetStatusChange(USDM_VAULT, AssetStatus.DEPOSITS_PAUSED));
+        assertThat(probe(USDM_VAULT, alice)).containsExactly("DEPOSITS_PAUSED");
+        assertThat(chain.record(dedicatedDeposit(alice)).reason()).isEqualTo(Reason.DEPOSITS_PAUSED);
+        // Frozen: nothing is credited, by any vault or lane.
+        chain.block(chain.exitMode());
+        assertThat(probe(NEWT_LANE, bob)).startsWith("EXIT_MODE");
+        assertThat(probe(USDM_VAULT, bob)).startsWith("EXIT_MODE");
+        Observed frozen = chain.deposit(bob, Map.of(NEWT, BigInteger.ONE));
+        chain.block(frozen.message());
+        assertThat(chain.record(frozen.depositId()).status()).isEqualTo(DepositRecordV1.Status.UNCREDITED);
+    }
+
+    /** A USDM deposit to its dedicated vault, as the deposit observer reports it; returns its DepositId. */
+    Hash32 dedicatedDeposit(TestWallet beneficiary) {
+        Hash32 tx = chain.nextTx();
+        Hash32 id = GatewayIds.depositId(USDM_VAULT, tx, 0);
+        AssetDepositClaimV1 claim = new AssetDepositClaimV1(id, USDM_VAULT, tx, 0, 1_000, Hash32.of(L1_BLOCK),
+                VaultOutputShape.DEPOSIT, new AssetDepositClaimV1.Account(beneficiary.accountId()), BigInteger.TEN,
+                BigInteger.valueOf(1_500_000), 0, Hash32.of(filled(32, 0xee)));
+        chain.block(deposit(new L1Observation(OBSERVER, new L1Observation.TransactionAnchor(tx.bytes()), 0, 1_000,
+                L1_BLOCK, claim.encode())));
+        return id;
     }
 
     /**
@@ -196,10 +231,22 @@ class OpenVaultViewsAgreementTest {
     static Set<String> ledgerCodes() throws IOException {
         String source = Files.readString(MACHINE);
         Set<String> codes = new TreeSet<>();
-        for (String method : List.of("private Result claimDeposit(", "private Result releaseDeposit(")) {
-            Matcher rejected = Pattern.compile("Result\\.rejected\\(\"([A-Z_]+)\"\\)").matcher(body(source, method));
-            while (rejected.find()) codes.add(rejected.group(1));
+        // Every rejection site is either a literal code or one of the known computed ones: claimDeposit's two (the
+        // credit gate's code and refuseCredit's reason), releaseDeposit's none.
+        for (Map.Entry<String, Integer> method : Map.of("private Result claimDeposit(", 2,
+                "private Result releaseDeposit(", 0).entrySet()) {
+            String body = body(source, method.getKey());
+            int sites = count(Pattern.compile("Result\\.rejected\\(\\s*").matcher(body));
+            Matcher literal = Pattern.compile("Result\\.rejected\\(\\s*\"([A-Z_]+)\"\\s*\\)").matcher(body);
+            int literals = 0;
+            while (literal.find()) {
+                codes.add(literal.group(1));
+                literals++;
+            }
+            assertThat(sites).as(method.getKey()).isEqualTo(literals + method.getValue());
         }
+        assertThat(body(source, "private Result claimDeposit(")).contains("creditGate(", "refuseCredit(", "lane(");
+        assertThat(body(source, "private Result releaseDeposit(")).contains("openVaultRecord(");
         Matcher gate = Pattern.compile("return \"([A-Z_]+)\";").matcher(body(source, "private String creditGate("));
         while (gate.find()) codes.add(gate.group(1));
         Matcher credit = Pattern.compile("DepositAdmission\\.Reason\\.([A-Z_]+)")
@@ -208,6 +255,12 @@ class OpenVaultViewsAgreementTest {
         assertThat(body(source, "private Result execute(")).contains("Result.rejected(\"EXIT_MODE\")");
         codes.add("EXIT_MODE");
         return codes;
+    }
+
+    static int count(Matcher matcher) {
+        int count = 0;
+        while (matcher.find()) count++;
+        return count;
     }
 
     static String body(String source, String signature) {

@@ -10,6 +10,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.yanoproject.x.assetpayments.contracts.AssetPaymentsContract;
+import org.yanoproject.x.assetpayments.contracts.OpenVaultQueries;
 import org.yanoproject.x.assetpayments.contracts.PaymentsBodies;
 import org.yanoproject.x.assetpayments.contracts.PaymentsGovernanceV1;
 import org.yanoproject.x.assetpayments.contracts.PaymentsRecords;
@@ -84,6 +85,8 @@ class AssetPaymentsDomainApiTest {
     /** Which committed reads (by their running number) answer at a later height. */
     java.util.function.IntPredicate moved = read -> false;
     int reads;
+    /** A test's change to a view's payload, to stand in for an inconsistent node. */
+    java.util.function.BiFunction<String, byte[], byte[]> rewrite = (path, payload) -> payload;
     /** The query paths read, in order. */
     final List<String> paths = new ArrayList<>();
     L1TransactionBuilderService.PricingParameters pricing = MAINNET_PRICING;
@@ -121,7 +124,7 @@ class AssetPaymentsDomainApiTest {
                 paths.add(path);
                 long height = ledger.height + (moved.test(reads++) ? 1 : 0);
                 return new AppQueryResult(chainId, AssetPaymentsContract.STATE_MACHINE_ID, height,
-                        filled(32, 0x3c), ledger.query(path, params));
+                        filled(32, 0x3c), rewrite.apply(path, ledger.query(path, params)));
             }
         };
         L1TransactionBuilderService l1 = new L1TransactionBuilderService() {
@@ -1093,6 +1096,26 @@ class AssetPaymentsDomainApiTest {
         JsonNode entry = account(alice).path("held").path("entries").get(0);
         assertThat(texts(entry.path("claim").path("blockedBy"))).startsWith("EXIT_MODE");
         assertThat(texts(entry.path("release").path("blockedBy"))).containsExactly("EXIT_MODE");
+        // W23: in exit mode the recovery is the L1 exit-mode refund against the frozen root, not a release.
+        JsonNode refund = depositAt(held.claim().id(), held).path("refund");
+        assertThat(refund.path("mode").asText()).isEqualTo("EXIT");
+        assertThat(refund.path("redeemer").asText()).isEqualTo("RefundUncredited");
+        assertThat(refund.path("next").asText()).contains("frozen root").doesNotContain("RELEASE_DEPOSIT");
+    }
+
+    @Test
+    void anAccountViewNamingAVaultInfoDoesNotListIsAnInternalErrorNotBusy() throws Exception {
+        ledger.block(T0, register(alice));
+        rewrite = (path, payload) -> {
+            if (!path.equals(PaymentsViewQueries.ACCOUNT)) return payload;
+            PaymentsViewQueries.Account account = PaymentsViewQueries.Account.decode(payload);
+            List<PaymentsViewQueries.Leaf> leaves = new ArrayList<>(account.leaves());
+            leaves.add(new PaymentsViewQueries.Leaf(Hash32.ofHex("ab".repeat(32)), Optional.empty()));
+            return new PaymentsViewQueries.Account(account.record(), leaves, account.grants()).encode();
+        };
+        assertThatThrownBy(() -> account(alice)).isInstanceOfSatisfying(DomainApiException.class,
+                failed -> assertThat(failed.code()).isEqualTo(DomainApiException.Code.FAILED));
+        rewrite = (path, payload) -> payload;
     }
 
     /** The view's verdict on a claim, then the receipt the ledger writes for that claim: they must agree (W2). */
@@ -1210,7 +1233,12 @@ class AssetPaymentsDomainApiTest {
         OpenVaultFixture.Chain chain = openChain();
         JsonNode usdm = assetInstructions(USDM.toString().replace(".", ""), 200);
         assertThat(usdm.path("outcome").asText()).isEqualTo("CREDITED_IF_FITS");
-        assertThat(texts(usdm.path("rules"))).noneMatch(rule -> rule.contains("credited at once"));
+        assertThat(texts(usdm.path("rules"))).noneMatch(rule -> rule.contains("credited at once"))
+                .anyMatch(rule -> rule.contains("credited if the amount fits"));
+        // W21: a dedicated ADA deposit's credit is conditional too.
+        assertThat(texts(assetInstructions("lovelace", 200).path("rules")))
+                .anyMatch(rule -> rule.contains("credited if it fits"))
+                .noneMatch(rule -> rule.endsWith("the whole output is credited"));
         // A balance at u64 max has no headroom: even the smallest credit would overflow, so it is never credited.
         chain.block(chain.topUp(OpenVaultFixture.TOKE_LANE, OpenVaultFixture.FLOOR).message());
         chain.openGate();
@@ -1244,10 +1272,12 @@ class AssetPaymentsDomainApiTest {
         ledger.block(T0, register(alice));
         paths.clear();
         reads = 0;
-        // The freeze fact is read on its own; a block committing meanwhile does not make the answer BUSY.
+        // No open-vault state; the freeze fact is read at INFO's point, so a block committing in between re-reads.
         moved = read -> read == 1;
-        get(AssetPaymentsDomainApi.INFO, "info", Map.of());
-        assertThat(paths).doesNotContain(OpenVaultViews.OPEN_VAULT_STATE).hasSize(2);
+        JsonNode info = get(AssetPaymentsDomainApi.INFO, "info", Map.of());
+        assertThat(paths).doesNotContain(OpenVaultViews.OPEN_VAULT_STATE);
+        assertThat(paths.stream().filter(OpenVaultQueries.EXIT_MODE::equals).count()).isEqualTo(2);
+        assertThat(info.path("exitMode").path("proof").path("height").asLong()).isEqualTo(ledger.height);
         // ACCOUNT is read at INFO's committed point: a move between the two reads re-reads the route.
         paths.clear();
         reads = 0;
