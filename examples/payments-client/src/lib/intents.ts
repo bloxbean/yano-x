@@ -52,7 +52,20 @@ const ascii = new TextEncoder();
 const INTENT_ID_TAG = ascii.encode('yano-asset-gateway-intent-v1\0');
 const ACCOUNT_TAG = ascii.encode('acct\0');
 
+/** ADR-065 D8, D9: the two open-vault actions are the owner's alone, with a body of exactly [deposit_id(32)]. */
+export const OWNER_ONLY_ACTIONS: readonly Action[] = ['CLAIM_DEPOSIT', 'RELEASE_DEPOSIT'];
+
+function checkDepositRef(envelope: Envelope): void {
+  if (!OWNER_ONLY_ACTIONS.includes(envelope.action)) return;
+  if (envelope.authorizer.kind !== 'OWNER') throw new Error(`${envelope.action} is signed by the owner, never a session`);
+  const body = envelope.body;
+  if (body.length !== 35 || body[0] !== 0x81 || body[1] !== 0x58 || body[2] !== 0x20) {
+    throw new Error(`the ${envelope.action} body is exactly [deposit_id(32)]`);
+  }
+}
+
 export function encodeEnvelope(envelope: Envelope): Uint8Array {
+  checkDepositRef(envelope);
   const { domain } = envelope;
   const who: CborValue[] = envelope.authorizer.kind === 'SESSION'
     ? [1, fromHex(envelope.authorizer.grantId, 32)]
@@ -150,6 +163,7 @@ export function bodyFromJson(action: Action, json: Record<string, unknown>): Uin
     }
     case 'CLAIM_DEPOSIT':
     case 'RELEASE_DEPOSIT':
+      if (Object.keys(json).length !== 1) throw new Error(`the ${action} body is exactly {depositId}`);
       return depositRefBody(text('depositId'));
   }
 }

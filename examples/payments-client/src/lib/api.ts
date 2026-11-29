@@ -45,6 +45,8 @@ export interface VaultView {
   transfersEnabled: boolean;
   /** A display-only trust label (e.g. an issuer attestation), when a registry carries one. */
   trustLabel?: string;
+  /** The registry's trust labels; ISSUER_CONTROLLED marks a CIP-113 asset (ADR-061 D14). */
+  trustLabels?: string[];
   proof: ProofRef;
   /** ADR-065: a dedicated vault, or a lane of the open vault. Absent on an older node (a dedicated vault). */
   kind?: 'DEDICATED' | 'LANE';
@@ -116,9 +118,16 @@ export interface HeldDeposit {
   proof: ProofRef;
   claim?: ActionState;
   release?: ActionState;
+  /** For a record read by outpoint: the scope it was read under, and the point the verdicts hold at. */
+  scopeKind?: DepositScopeKind;
+  committed?: Committed;
 }
 
+export type DepositScopeKind = 'DEDICATED' | 'LANE' | 'OPEN_VAULT' | 'UNLISTED_LANE';
+
 export interface HeldIndex {
+  /** The committed point the index, its records and verdicts were read at (one snapshot). */
+  committed?: Committed;
   entries: HeldDeposit[];
   count: number;
   max: number;
@@ -133,7 +142,7 @@ export interface DepositLookup {
   deposit?: DepositRecordView;
   committed?: Committed;
   proof?: ProofRef;
-  scope?: { vaultId: string; kind: 'DEDICATED' | 'LANE' | 'OPEN_VAULT' | 'UNLISTED_LANE' };
+  scope?: { vaultId: string; kind: DepositScopeKind };
   claim?: ActionState;
   release?: ActionState;
   refund?: { releasedAtHeight: number; redeemer: string; signedBy: string; paysTo: string; next: string };
@@ -144,6 +153,8 @@ export interface AssetInstructions {
   vaultId: string;
   vaultAddress: string;
   resolution: 'DEDICATED' | 'LANE' | 'UNLISTED';
+  /** What the ledger would record now: credited, or held and claimable later (never-credited ones are refused). */
+  outcome: 'CREDITED' | 'HELD';
   /** True when the deposit would be held. */
   held: boolean;
   warnings: string[];
@@ -313,7 +324,8 @@ export class PaymentsApi {
   buildDeposit = (request: Record<string, unknown>) => this.post<{
     unsignedTxCborHex: string; transactionId: string; fee: string; outputIndex: number; depositId: string;
     quantity: string; outputLovelace: string; vaultId?: string; vaultAddress?: string;
-    resolution?: AssetInstructions['resolution']; held?: boolean; warnings?: string[];
+    resolution?: AssetInstructions['resolution']; outcome?: AssetInstructions['outcome']; held?: boolean;
+    warnings?: string[];
   }>('deposits/build', request);
   encodeIntent = (request: Record<string, unknown>) =>
     this.post<{ envelopeHex: string; intentId: string }>('intents/encode', request);

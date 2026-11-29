@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { Hourglass, Inbox, PackageCheck, Search, Undo2 } from 'lucide-react';
 import { useState } from 'react';
-import { claimDeposit, heldAmount, heldFromLookup, REFUND_STEP, releaseDeposit, scopeOf, type Submitted } from '../flows';
+import { claimDeposit, heldAmount, heldFromLookup, REFUND_STEP, releaseDeposit, scopesOf, type Submitted } from '../flows';
 import type { AccountView, ActionState, HeldDeposit, Info } from '../lib/api';
 import { assetIdText, factOf, laneState, listingBadge, listingText, policyText, short } from '../lib/display';
 import { describeCode } from '../lib/errors';
@@ -40,7 +40,8 @@ export function HeldDeposits({ info, view }: { info: Info; view: AccountView }) 
         </p>
       )}
       <div className="grid gap-3">
-        {held.entries.map((entry) => <HeldCard key={entry.depositId} held={entry} view={view} />)}
+        {held.entries.map((entry) => <HeldCard key={entry.depositId} held={{ ...entry, committed: held.committed }}
+          view={view} />)}
       </div>
       {held.full && (
         <p className="text-xs text-amber" data-testid="held-full">The index is full: a later held deposit is still
@@ -49,6 +50,21 @@ export function HeldDeposits({ info, view }: { info: Info; view: AccountView }) 
       <FindDeposit info={info} view={view} />
     </section>
   );
+}
+
+/**
+ * What a held or looked-up record is, from its scope and the registry (ADR-065 D7): a listed lane's listing, a held
+ * deposit of a token not listed yet, or an open-vault output that can only be released.
+ */
+export function heldCaption(held: HeldDeposit): string {
+  if (held.lane) return listingText(held.lane);
+  const reason = held.deposit?.reason;
+  if (reason === 'PENDING_LISTING') return 'Not listed: held until governance lists this token';
+  if (held.scopeKind === 'OPEN_VAULT' || !held.asset.policyId) {
+    return 'Open vault, no single token: never credited; release it for a refund';
+  }
+  if (held.scopeKind === 'DEDICATED') return 'Dedicated vault record';
+  return reason ? `Open-vault record (${reason})` : 'Open-vault record';
 }
 
 export function HeldCard({ held, view }: { held: HeldDeposit; view: AccountView }) {
@@ -71,8 +87,7 @@ export function HeldCard({ held, view }: { held: HeldDeposit; view: AccountView 
           <div className="truncate font-mono text-[10px] text-faint" title={assetIdText({ asset: held.asset })}
             data-testid="held-asset">{held.asset.policyId ? `${policyText({ asset: held.asset })} · ${name ?? held.asset.assetName}`
               : 'no single token'}</div>
-          <div className="text-[11px] text-muted" data-testid="held-listing">
-            {lane ? listingText(lane) : 'Not listed: held until governance lists this token'}</div>
+          <div className="text-[11px] text-muted" data-testid="held-listing">{heldCaption(held)}</div>
         </div>
         <div className="flex flex-wrap justify-end gap-1">
           {lane ? <Badge tone="cyan" title={listingText(lane)}>{listingBadge(lane.listing) ?? 'Lane'}</Badge>
@@ -104,7 +119,7 @@ export function HeldCard({ held, view }: { held: HeldDeposit; view: AccountView 
         <p className="text-xs text-muted" data-testid="held-claim-blocked">Claim: {blockedText(held.claim)}</p>
       )}
       {action.error && <ErrorBox data-testid="action-error">{action.error}</ErrorBox>}
-      <ProofCheck fact={factOf(held.proof, view.committed)} label="Verify record" />
+      <ProofCheck fact={factOf(held.proof, held.committed ?? view.committed)} label="Verify record" />
     </Card>
   );
 }
@@ -128,14 +143,24 @@ function FindDeposit({ info, view }: { info: Info; view: AccountView }) {
       throw new Error('the token is its policy id and asset name in hex (policy.name), or empty for no single token');
     }
     const asset = raw ? { policyId: raw.slice(0, 56), assetName: raw.slice(56) } : null;
-    const scope = scopeOf(info, asset);
-    const lookup = await api!.deposit(scope, tx, Number(index));
-    if (!lookup.found || !lookup.deposit) {
-      setText(`No deposit is recorded for ${short(tx, 6)}#${index} under ${short(scope, 6)} at height `
-        + `${lookup.committed?.height ?? '?'}.`);
+    const outputIndex = Number(index);
+    if (!Number.isSafeInteger(outputIndex) || outputIndex < 0) throw new Error('an output index is a natural number');
+    // A dedicated asset's deposit may sit under its vault or, sent to the open address, under its lane id.
+    const scopes = scopesOf(info, asset);
+    let lookup = null;
+    for (const scope of scopes) {
+      const answer = await api!.deposit(scope, tx, outputIndex).catch(() => null);
+      if (answer?.found && answer.deposit) {
+        lookup = answer;
+        break;
+      }
+    }
+    if (!lookup?.deposit) {
+      setText(`No deposit is recorded for ${short(tx, 6)}#${index} under ${scopes.map((scope) => short(scope, 6))
+        .join(' or ')}.`);
       return;
     }
-    const held = heldFromLookup(info, lookup, asset);
+    const held = heldFromLookup(info, lookup, asset, { txId: tx, outputIndex });
     if (held && lookup.deposit.beneficiary && lookup.deposit.beneficiary !== view.accountId) {
       setText(`${lookup.deposit.status} (${lookup.deposit.reason}); its beneficiary is another account.`);
       return;

@@ -6,9 +6,21 @@ export function short(hex: string, keep = 10): string {
   return hex.length <= 2 * keep + 3 ? hex : `${hex.slice(0, keep)}…${hex.slice(-keep)}`;
 }
 
-/** The asset's display name: the registry ticker, ADA, or a shortened unit. Display metadata only. */
-export function vaultLabel(vault: Pick<VaultView, 'ticker' | 'asset'>): string {
+/** The bare ticker (ADA, or a shortened unit): only where the full label is shown next to it. */
+export function tickerOf(vault: Pick<VaultView, 'ticker' | 'asset'>): string {
   return vault.ticker || (vault.asset.ada ? 'ADA' : short(vault.asset.unit, 8));
+}
+
+/**
+ * The asset's display name: the registry ticker, ADA, or a shortened unit. A lane's ticker is never shown alone
+ * (ADR-065 D13): it carries its policy id and listing source, e.g. "NEWT (policy e1e1e1…e1e1e1, governed @12)".
+ * Display metadata only; the ledger acts on the asset id.
+ */
+export function vaultLabel(vault: Pick<VaultView, 'ticker' | 'asset'> & { kind?: string; listing?: Listing }): string {
+  const ticker = tickerOf(vault);
+  if (vault.kind !== 'LANE') return ticker;
+  const listing = vault.listing ? `, ${listingBadge(vault.listing)!.toLowerCase()}` : ', not listed';
+  return `${ticker} (${policyText(vault)}${listing})`;
 }
 
 /** The full AssetId the ledger uses (policy id and asset name hex), independent of the node's ticker. */

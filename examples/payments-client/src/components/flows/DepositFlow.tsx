@@ -1,11 +1,11 @@
 import { useQuery } from '@tanstack/react-query';
 import { ArrowDownToLine, ExternalLink, Hourglass, Info } from 'lucide-react';
 import { useState } from 'react';
-import { deposit, DEPOSIT_DEADLINE_MS, heldNote, unlistedTarget, type DepositSubmitted } from '../../flows';
+import { deposit, DEPOSIT_DEADLINE_MS, depositOutcome, heldNote, unlistedTarget, type DepositSubmitted } from '../../flows';
 import type { VaultView } from '../../lib/api';
 import { formatUnits } from '../../lib/amounts';
 import { walletAssets } from '../../lib/deposit';
-import { explorerLink, short, vaultLabel } from '../../lib/display';
+import { explorerLink, short, tickerOf, vaultLabel } from '../../lib/display';
 import { describeCode, errorMessage } from '../../lib/errors';
 import { assetNameText, type AssetRef } from '../../lib/lanes';
 import { depositQuery, useAccountView, usePayments } from '../../state';
@@ -45,7 +45,8 @@ export function DepositFlow({ onClose, initialVault }: { onClose: () => void; in
   } catch (error) {
     targetError = errorMessage(error);
   }
-  const notes = vault ? heldNote(vault) : [];
+  const notes = vault && info ? heldNote(vault, info) : [];
+  const outcome = vault && info ? depositOutcome(info, vault) : null;
   const frozen = !!info?.exitMode?.frozen;
 
   const go = () => action.run(async () => {
@@ -56,11 +57,14 @@ export function DepositFlow({ onClose, initialVault }: { onClose: () => void; in
 
   return (
     <Modal title="Deposit from Cardano" icon={<ArrowDownToLine size={18} />} onClose={onClose} data-testid="deposit-sheet"
-      subtitle="Your wallet signs an L1 transaction to the asset's vault; the ledger credits it once Cardano is stable."
+      subtitle={outcome?.kind === 'HELD'
+        ? 'Your wallet signs an L1 transaction to the open vault; the ledger holds the deposit until you can claim it.'
+        : 'Your wallet signs an L1 transaction to the asset\'s vault; the ledger credits it once Cardano is stable.'}
       footer={submitted ? <Button variant="ghost" onClick={onClose}>Done</Button> : <>
         <Button variant="ghost" onClick={onClose}>Cancel</Button>
         <Button onClick={() => void go()} busy={action.busy}
-          disabled={!vault || !amount.trim() || !vault.depositsEnabled || frozen} data-testid="deposit-go">
+          disabled={!vault || !amount.trim() || !vault.depositsEnabled || frozen || outcome?.kind === 'NEVER'}
+          data-testid="deposit-go">
           Build &amp; review</Button>
       </>}>
       {submitted ? <DepositTracker item={submitted} testId="deposit-state" /> : (
@@ -103,11 +107,13 @@ export function DepositFlow({ onClose, initialVault }: { onClose: () => void; in
           ))}
           <Field label="Amount" hint={vault?.asset.ada ? 'Converted at lovelace\'s 6 decimals.'
             : asset ? 'In base units: an unlisted token has no registry decimals.' : undefined}>
-            <AmountInput value={amount} onChange={setAmount} ticker={vault ? vaultLabel(vault) : ''} placeholder="10"
+            <AmountInput value={amount} onChange={setAmount} ticker={vault ? tickerOf(vault) : ''} placeholder="10"
               disabled={action.busy} data-testid="deposit-amount" />
           </Field>
           {vault && !vault.asset.ada && (
-            <Field label="Lovelace sent with the token" hint="Becomes your min-ADA credit for this asset; withdrawable later.">
+            <Field label="Lovelace sent with the token" hint={outcome?.kind === 'HELD'
+              ? 'Held with the token; it becomes your min-ADA credit when you claim, or comes back with a release.'
+              : 'Becomes your min-ADA credit for this asset; withdrawable later.'}>
               <input className={`${inputClass} font-mono`} inputMode="numeric" value={lovelace} disabled={action.busy}
                 onChange={(event) => setLovelace(event.target.value)} data-testid="deposit-lovelace" />
             </Field>

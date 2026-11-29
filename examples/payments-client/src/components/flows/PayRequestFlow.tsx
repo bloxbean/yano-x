@@ -3,7 +3,7 @@ import { AlertTriangle, Link2, QrCode, Store } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { transferBase } from '../../flows';
 import { formatUnits, toBaseUnits } from '../../lib/amounts';
-import { assetIdText, vaultLabel } from '../../lib/display';
+import { assetIdText, tickerOf, vaultLabel } from '../../lib/display';
 import { errorMessage } from '../../lib/errors';
 import { MAX_MEMO, parsePayRequest, payRequestLink, requestAsset, type PayRequest } from '../../lib/payrequest';
 import { useAccountView, usePayments } from '../../state';
@@ -135,7 +135,7 @@ function PayRequestCreate() {
           <AssetSelect vaults={vaults} value={vaultId} onChange={setVaultId} data-testid="payreq-vault" />
         </Field>
         <Field label="Amount">
-          <AmountInput value={amount} onChange={setAmount} ticker={vault ? vaultLabel(vault) : ''}
+          <AmountInput value={amount} onChange={setAmount} ticker={vault ? tickerOf(vault) : ''}
             data-testid="payreq-amount" />
         </Field>
       </div>

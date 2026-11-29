@@ -226,6 +226,27 @@ a deposit of an unlisted token, or of a lane that is not creditable yet, is
   signature through the review sheet. The review names the amount, asset id,
   listing, lane id, deposit id and L1 output. Both are refused before the review
   when the ledger would reject them, and `intents/message` pre-checks them again.
+- **What is signed is what was reviewed.** Before a claim or release the client
+  recomputes the deposit's scope (`laneId(domain, asset)`, or the `OpenVaultId`
+  for no single token) and `depositId(scope, tx id, output index)`
+  (`src/lib/lanes.ts`, the Java formula) and refuses if either differs from what
+  the node reported. A deposit found by its L1 output is shown only if it is the
+  record of exactly that output; a dedicated asset is looked up under its vault
+  and then, on a chain with an open vault, under its lane id.
+- **Credited, held or never credited.** A deposit to a dedicated vault or a
+  creditable lane is credited at admission; one of an unlisted token, or of a
+  lane not yet funded, bootstrapped or anchored, is held and claimable later.
+  One the ledger would never credit (deposits paused, exit mode, the deposit
+  credit checks, a token under a CIP-113 policy that can never be listed) is
+  refused by the client and by `deposits/build` (`NEVER_CREDITED`). The client
+  also refuses a change address the open vault cannot refund to
+  (`payableRefundAddress`). The review shows the node's own `outcome` and
+  warnings for the built transaction.
+- **One committed point.** Every API answer that combines several reads (the
+  registry, floors, gate, freeze, held records and their verdicts) is read at one
+  committed height and root; if the chain commits in between, the node reads
+  again, and answers BUSY if it keeps moving. The claim and release verdicts are
+  the ledger's own codes (`asset-payments/deposit-actions`).
 - **Refund after a release.** Releasing does not move funds. The depositor's
   refund key then signs an L1 `RefundReleased` transaction that pays the refund
   address in the deposit datum, once an anchor at or after the release height is
@@ -339,7 +360,7 @@ pinned to the committed height the answer was read at.
 | `GET vaults/{vaultId}/deposit-instructions?address=&account=` | Vault address and exact inline datum. Refused while the beneficiary is unregistered. |
 | `GET assets/{unit}/deposit-instructions?address=&account=` | The same for any asset (`lovelace`, or policy id and asset name in hex): its dedicated vault, its lane, or the open vault for an unlisted token, with `resolution`, `held` and `warnings` |
 | `GET vaults/{vaultId}/deposits/{txId}/{index}` | Deposit record: `CREDITED`, `UNCREDITED` with a reason, and so on. Under a lane id or the `OpenVaultId` also `scope`, `claim`, `release` and, for a released record, `refund` |
-| `POST deposits/build` | Unsigned deposit transaction CBOR built from the wallet's `getUtxos()`, for a `vaultId` or any `asset` |
+| `POST deposits/build` | Unsigned deposit transaction CBOR built from the wallet's `getUtxos()`, for a `vaultId` or any `asset`, with `outcome` (`CREDITED` or `HELD`); a deposit the ledger would never credit is refused (`NEVER_CREDITED`) |
 | `POST intents/encode` | Canonical envelope bytes and intent id for a JSON-described intent |
 | `POST intents/message` | `PaymentsMessageV1` body for a `signData` result or a session signature, after an advisory authorization pre-check |
 

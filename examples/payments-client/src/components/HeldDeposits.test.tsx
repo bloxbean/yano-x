@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AccountView, HeldIndex } from '../lib/api';
 import { ACCOUNT, HELD_NEWT, HELD_UNLISTED, NEWT, OPEN_INFO } from '../test/fixtures';
 import { AssetCaption, assetOptionLabel } from './common';
-import { HeldDeposits, RefundHint } from './HeldDeposits';
+import { heldCaption, HeldDeposits, RefundHint } from './HeldDeposits';
 import { LedgerPanel } from './Ledger';
 
 const payments = vi.hoisted(() => ({
@@ -37,7 +37,7 @@ describe('held deposits', () => {
   it('shows each held deposit with its token, policy id and listing, and Claim only when the ledger would accept it', () => {
     wrap(<HeldDeposits info={OPEN_INFO} view={account(index())} />);
     const newt = screen.getByTestId(`held-${HELD_NEWT.depositId}`);
-    expect(within(newt).getByTestId('held-amount').textContent).toBe('12.5 NEWT');
+    expect(within(newt).getByTestId('held-amount').textContent).toBe('12.5 NEWT (policy e1e1e1…e1e1e1, governed @12)');
     expect(within(newt).getByTestId('held-asset').textContent).toContain('policy e1e1e1');
     expect(within(newt).getByTestId('held-listing').textContent).toBe('open-vault lane, listed by governance at height 12');
     expect((within(newt).getByTestId('held-claim') as HTMLButtonElement).disabled).toBe(false);
@@ -63,11 +63,11 @@ describe('held deposits', () => {
     wrap(<HeldDeposits info={OPEN_INFO} view={account(index())} />);
     fireEvent.click(within(screen.getByTestId(`held-${HELD_NEWT.depositId}`)).getByTestId('held-claim'));
     expect(await screen.findByText(/Claim held deposit submitted/)).toBeTruthy();
-    expect(claim.mock.calls[0][1]).toBe(HELD_NEWT);
+    expect(claim.mock.calls[0][1]).toMatchObject(HELD_NEWT);
     fireEvent.click(within(screen.getByTestId(`held-${HELD_UNLISTED.depositId}`)).getByTestId('held-release'));
     const done = await screen.findByText(/Release held deposit submitted/);
     expect(done.textContent).toMatch(/Next: Refund on Cardano: a RefundReleased transaction/);
-    expect(release.mock.calls[0][1]).toBe(HELD_UNLISTED);
+    expect(release.mock.calls[0][1]).toMatchObject(HELD_UNLISTED);
     expect(payments.track).toHaveBeenCalledTimes(2);
     claim.mockRestore();
     release.mockRestore();
@@ -101,9 +101,25 @@ describe('held deposits', () => {
   });
 });
 
+describe('captions of looked-up records (A4)', () => {
+  it('says "held until listed" only for a held deposit with no lane; the rest come from the scope and registry', () => {
+    expect(heldCaption(HELD_UNLISTED)).toBe('Not listed: held until governance lists this token');
+    expect(heldCaption(HELD_NEWT)).toBe('open-vault lane, listed by governance at height 12');
+    const released = { ...HELD_UNLISTED, deposit: { ...HELD_UNLISTED.deposit!, reason: 'RELEASED' },
+      scopeKind: 'UNLISTED_LANE' as const };
+    expect(heldCaption(released)).toBe('Open-vault record (RELEASED)');
+    const lovelace = { ...HELD_UNLISTED, asset: { policyId: '', assetName: '', unit: 'lovelace', ada: true },
+      deposit: { ...HELD_UNLISTED.deposit!, reason: 'NOT_A_TOKEN' }, scopeKind: 'OPEN_VAULT' as const };
+    expect(heldCaption(lovelace)).toMatch(/no single token: never credited/);
+    expect(heldCaption({ ...HELD_UNLISTED, deposit: { ...HELD_UNLISTED.deposit!, reason: 'DEDICATED_ASSET' } }))
+      .toBe('Open-vault record (DEDICATED_ASSET)');
+  });
+});
+
 describe('lanes next to dedicated vaults', () => {
   it('never names a lane by its ticker alone: the policy id and the listing source go with it', () => {
-    expect(assetOptionLabel(NEWT)).toBe('NEWT · policy e1e1e1…e1e1e1 · lane, governed @12');
+    expect(assetOptionLabel(NEWT)).toBe('NEWT (policy e1e1e1…e1e1e1, governed @12) · lane');
+    expect(assetOptionLabel(OPEN_INFO.vaults[1])).toBe('USDM · policy f0f0f0…f0f0f0');
     expect(assetOptionLabel(OPEN_INFO.vaults[0])).toBe('ADA');
     render(<AssetCaption vault={NEWT} />);
     const caption = screen.getByTestId('asset-caption').textContent!;

@@ -1,18 +1,20 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
-  chooseAccount, claimDeposit, deposit, heldFromLookup, heldNote, releaseDeposit, runIntent, scopeOf, transfer,
-  unlistedTarget, withdraw, type FlowContext
+  chooseAccount, claimDeposit, deposit, depositOutcome, heldFromLookup, heldNote, releaseDeposit, runIntent, scopesOf,
+  transfer, unlistedTarget, withdraw, type FlowContext
 } from './flows';
 import type { PaymentsApi } from './lib/api';
 import { bech32Encode } from './lib/bech32';
 import { accountIdBech32 } from './lib/ids';
 import type { ClientConfig } from './lib/config';
 import { fromHex, toHex } from './lib/hex';
+import { laneId } from './lib/lanes';
 import { bodyFromJson, credentialFromAddress, encodeEnvelope, intentId, sessionMessage, type Action } from './lib/intents';
 import { generateSessionKey, type StoredSession } from './lib/session';
 import type { ConnectedWallet } from './lib/wallet';
 import {
-  ACCOUNT, ADA, HELD_NEWT, HELD_UNLISTED, INFO, NEWT, NEWT_LANE_ID, OPEN_ADDRESS, OPEN_INFO, OPEN_VAULT_ID, USDM
+  ACCOUNT, ADA, HELD_NEWT, HELD_UNLISTED, INFO, NEWT, NEWT_LANE_ID, OPEN_ADDRESS, OPEN_DOMAIN_ID, OPEN_INFO,
+  OPEN_VAULT_ID, USDM
 } from './test/fixtures';
 
 const RECIPIENT = 'ab'.repeat(28);
@@ -181,17 +183,17 @@ describe('held deposits (ADR-065 D8, D9, D13)', () => {
     const encode = vi.spyOn(api, 'encodeIntent');
     const ctx = open(api);
     await expect(claimDeposit(ctx, HELD_NEWT)).rejects.toThrow('cancelled');
-    expect(encode.mock.calls[0][0]).toMatchObject({ action: 'CLAIM_DEPOSIT', body: { depositId: 'd1'.repeat(32) },
+    expect(encode.mock.calls[0][0]).toMatchObject({ action: 'CLAIM_DEPOSIT', body: { depositId: HELD_NEWT.depositId },
       authorizer: { kind: 'OWNER' } });
     const request = (ctx.review as ReturnType<typeof vi.fn>).mock.calls[0][0];
     expect(request.title).toBe('Claim held deposit');
-    expect(request.fields).toContainEqual(['Deposit', '12.5 NEWT']);
+    expect(request.fields).toContainEqual(['Deposit', '12.5 NEWT (policy e1e1e1…e1e1e1, governed @12)']);
     expect(request.fields).toContainEqual(['Asset id', `${'e1'.repeat(28)}.4e455754`]);
     expect(request.fields).toContainEqual(['Listing', 'open-vault lane, listed by governance at height 12']);
     expect(request.fields).toContainEqual(['Lane id', NEWT_LANE_ID]);
-    expect(request.fields).toContainEqual(['Deposit id', 'd1'.repeat(32)]);
+    expect(request.fields).toContainEqual(['Deposit id', HELD_NEWT.depositId]);
     expect(request.fields).toContainEqual(['L1 output', `${'c1'.repeat(32)}#0`]);
-    expect(request.bytesHex).toContain('815820' + 'd1'.repeat(32));
+    expect(request.bytesHex).toContain('815820' + HELD_NEWT.depositId);
     expect(calls.submit).not.toHaveBeenCalled();
   });
 
@@ -200,6 +202,10 @@ describe('held deposits (ADR-065 D8, D9, D13)', () => {
       [OPEN_INFO, HELD_UNLISTED, /LANE_NOT_LISTED/],
       [{ ...OPEN_INFO, exitMode: { frozen: true, proof: NEWT.proof } }, HELD_NEWT, /exit mode/],
       [OPEN_INFO, { ...HELD_NEWT, laneId: 'ab'.repeat(32) }, /lane id that is not this token/],
+      // W1: the id signed must be the id of the output reviewed, and a record must be known.
+      [OPEN_INFO, { ...HELD_NEWT, depositId: 'ab'.repeat(32) }, /not the id of the output shown/],
+      [OPEN_INFO, { ...HELD_NEWT, deposit: { ...HELD_NEWT.deposit!, outputIndex: 3 } }, /not the id of the output/],
+      [OPEN_INFO, { ...HELD_NEWT, deposit: null }, /record is not known/],
     ] as const) {
       const { api, calls } = fakeApi();
       const encode = vi.spyOn(api, 'encodeIntent');
@@ -216,7 +222,7 @@ describe('held deposits (ADR-065 D8, D9, D13)', () => {
     const encode = vi.spyOn(api, 'encodeIntent');
     const ctx = open(api);
     await expect(releaseDeposit(ctx, HELD_UNLISTED)).rejects.toThrow('cancelled');
-    expect(encode.mock.calls[0][0]).toMatchObject({ action: 'RELEASE_DEPOSIT', body: { depositId: 'd2'.repeat(32) } });
+    expect(encode.mock.calls[0][0]).toMatchObject({ action: 'RELEASE_DEPOSIT', body: { depositId: HELD_UNLISTED.depositId } });
     const fields = (ctx.review as ReturnType<typeof vi.fn>).mock.calls[0][0].fields as [string, string][];
     expect(fields).toContainEqual(['Deposit', '25 base units of an unlisted token']);
     expect(fields).toContainEqual(['Listing', 'not listed']);
@@ -261,15 +267,62 @@ describe('held deposits (ADR-065 D8, D9, D13)', () => {
     expect(ctx.review).not.toHaveBeenCalled();
   });
 
-  it('finds a deposit beyond the index by outpoint under its lane, or under OpenVaultId for no single token', () => {
-    expect(scopeOf(OPEN_INFO, { policyId: 'e1'.repeat(28), assetName: '4e455754' })).toBe(NEWT_LANE_ID);
-    expect(scopeOf(OPEN_INFO, null)).toBe(OPEN_VAULT_ID);
-    expect(scopeOf(OPEN_INFO, { policyId: USDM.asset.policyId, assetName: USDM.asset.assetName })).toBe(USDM.vaultId);
-    const held = heldFromLookup(OPEN_INFO, { depositId: 'd1'.repeat(32), deposit: HELD_NEWT.deposit!,
-      scope: { vaultId: NEWT_LANE_ID }, claim: HELD_NEWT.claim, release: HELD_NEWT.release, proof: HELD_NEWT.proof },
-    null);
+  it('looks a deposit up under its dedicated vault and then its lane, or OpenVaultId for no single token', () => {
+    expect(scopesOf(OPEN_INFO, { policyId: 'e1'.repeat(28), assetName: '4e455754' })).toEqual([NEWT_LANE_ID]);
+    expect(scopesOf(OPEN_INFO, null)).toEqual([OPEN_VAULT_ID]);
+    // W4: a dedicated asset sent to the open address is recorded under its lane id (DEDICATED_ASSET).
+    const usdm = { policyId: USDM.asset.policyId, assetName: USDM.asset.assetName };
+    expect(scopesOf(OPEN_INFO, usdm)).toEqual([USDM.vaultId, laneId(OPEN_DOMAIN_ID, usdm)]);
+    expect(scopesOf({ ...OPEN_INFO, openVault: null }, usdm)).toEqual([USDM.vaultId]);
+  });
+
+  it('shows a looked-up record only when it is exactly the output entered', () => {
+    const lookup = { found: true, depositId: HELD_NEWT.depositId, deposit: HELD_NEWT.deposit!,
+      scope: { vaultId: NEWT_LANE_ID, kind: 'LANE' as const }, claim: HELD_NEWT.claim, release: HELD_NEWT.release,
+      proof: HELD_NEWT.proof, committed: { height: 9, stateRoot: '3d'.repeat(32) } };
+    const outpoint = { txId: 'c1'.repeat(32), outputIndex: 0 };
+    const held = heldFromLookup(OPEN_INFO, lookup, null, outpoint);
     expect(held?.listed).toBe(true);
     expect(held?.lane?.ticker).toBe('NEWT');
-    expect(heldFromLookup(OPEN_INFO, { depositId: 'd1'.repeat(32) }, null)).toBeNull();
+    expect(held?.scopeKind).toBe('LANE');
+    expect(held?.committed?.height).toBe(9);
+    expect(() => heldFromLookup(OPEN_INFO, lookup, null, { ...outpoint, outputIndex: 1 })).toThrow(/another deposit/);
+    expect(() => heldFromLookup(OPEN_INFO, { ...lookup, depositId: 'ab'.repeat(32) }, null, outpoint))
+      .toThrow(/another deposit/);
+    expect(heldFromLookup(OPEN_INFO, { found: true, depositId: HELD_NEWT.depositId }, null, outpoint)).toBeNull();
   });
+
+  it('classifies a deposit as credited, held and claimable later, or never credited (W7)', () => {
+    expect(depositOutcome(OPEN_INFO, USDM).kind).toBe('CREDITED');
+    expect(depositOutcome(OPEN_INFO, NEWT).kind).toBe('CREDITED');
+    expect(depositOutcome(OPEN_INFO, { ...NEWT, creditable: false, creditBlockedBy: ['NOT_ANCHORED'] }))
+      .toEqual({ kind: 'HELD', reasons: ['NOT_ANCHORED'] });
+    expect(depositOutcome(OPEN_INFO, { ...NEWT, creditable: false, creditBlockedBy: ['DEPOSITS_PAUSED'] }).kind)
+      .toBe('NEVER');
+    expect(depositOutcome(OPEN_INFO, unlistedTarget(OPEN_INFO, { policyId: 'e3'.repeat(28), assetName: '' })).kind)
+      .toBe('HELD');
+    // A CIP-113 policy can never be listed: an unlisted token under it is never credited.
+    const cip113 = { ...OPEN_INFO, vaults: [...OPEN_INFO.vaults, { ...USDM, vaultId: '09'.repeat(32),
+      asset: { policyId: 'e4'.repeat(28), assetName: '01', unit: 'e4'.repeat(28) + '01', ada: false },
+      trustLabels: ['FEDERATED_COSIGNED_WITH_ESCAPE_HATCH', 'ISSUER_CONTROLLED'] }] };
+    const sibling = unlistedTarget(cip113, { policyId: 'e4'.repeat(28), assetName: '02' });
+    expect(depositOutcome(cip113, sibling)).toEqual({ kind: 'NEVER', reasons: ['CIP113_POLICY'] });
+    expect(heldNote(sibling, cip113)[0][0]).toBe('Never credited');
+    expect(depositOutcome({ ...OPEN_INFO, exitMode: { frozen: true, proof: NEWT.proof } }, USDM).kind).toBe('NEVER');
+  });
+
+  it('refuses to build an open-vault deposit whose refund address the vault cannot pay, or that is never credited',
+    async () => {
+      const build = vi.fn();
+      const ctx = open({ buildDeposit: build });
+      const other = { policyId: 'e3'.repeat(28), assetName: '4f4e45' };
+      const mainnet = { ...ctx, wallet: { ...ctx.wallet, changeAddress: fromHex('61' + OTHER_KEY) } };
+      await expect(deposit(mainnet, { vaultId: '', amount: '1', lovelace: '0', asset: other }))
+        .rejects.toThrow(/cannot refund to this wallet/);
+      const paused = { ...ctx, info: { ...OPEN_INFO, vaults: [{ ...NEWT, creditable: false,
+        creditBlockedBy: ['DEPOSITS_PAUSED'] }] } };
+      await expect(deposit(paused, { vaultId: NEWT.vaultId, amount: '1', lovelace: '0' }))
+        .rejects.toThrow(/never credit this deposit/);
+      expect(build).not.toHaveBeenCalled();
+    });
 });

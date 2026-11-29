@@ -63,22 +63,29 @@ export const OPEN_INFO: Info = {
   exitMode: { frozen: false, proof }
 };
 
-const record = (reason: string, quantity: string) => ({ status: 'UNCREDITED', reason, shape: 'DEPOSIT',
-  beneficiary: ACCOUNT.accountId, height: 9, registeredQuantity: quantity, lovelace: '1500000', creditedAmount: '0',
-  creditedLovelace: '0', txId: 'c1'.repeat(32), outputIndex: 0 });
+const record = (reason: string, quantity: string, vaultId: string, outputIndex: number) => ({ status: 'UNCREDITED',
+  reason, shape: 'DEPOSIT', beneficiary: ACCOUNT.accountId, height: 9, registeredQuantity: quantity,
+  lovelace: '1500000', creditedAmount: '0', creditedLovelace: '0', vaultId, txId: 'c1'.repeat(32), outputIndex });
 
-/** A held NEWT deposit that is claimable now, and an unlisted token's held deposit that is only releasable. */
+const UNLISTED_LANE_ID = '4a1c122b558a90e06aa3d27425021c945f3f59cb5f643c6f9ed7528d709e9ed1';
+
+/**
+ * A held NEWT deposit that is claimable now, and an unlisted token's held deposit that is only releasable. Their ids
+ * are depositId(lane, c1..c1, 0) and depositId(lane, c1..c1, 1), computed with Python hashlib (the first also pinned
+ * by AssetPaymentsDomainApiTest).
+ */
 export const HELD_NEWT: HeldDeposit = {
-  depositId: 'd1'.repeat(32), laneId: NEWT_LANE_ID, asset: NEWT.asset, listed: true,
+  depositId: '28dead2decba739cde9236004855df5f7672bec71d82f2e998985d65dc53e851', laneId: NEWT_LANE_ID,
+  asset: NEWT.asset, listed: true,
   lane: { vaultId: NEWT.vaultId, asset: NEWT.asset, ticker: 'NEWT', decimals: 2, status: 'ACTIVE', kind: 'LANE',
-    listing: { source: 'GOVERNED', height: 12 }, funded: true },
-  deposit: record('PENDING_LISTING', '1250'), proof,
+    listing: { source: 'GOVERNED', height: 12 }, funded: true, creditable: true, creditBlockedBy: [] },
+  deposit: record('PENDING_LISTING', '1250', NEWT_LANE_ID, 0), proof,
   claim: { possible: true, blockedBy: [] }, release: { possible: true, blockedBy: [] }
 };
 
 export const HELD_UNLISTED: HeldDeposit = {
-  depositId: 'd2'.repeat(32), laneId: '4a1c122b558a90e06aa3d27425021c945f3f59cb5f643c6f9ed7528d709e9ed1',
+  depositId: '111dfa6f87dad3265dfb12efb900bd635db5178f7f448594d3680e42a4d11e8f', laneId: UNLISTED_LANE_ID,
   asset: { policyId: 'e3'.repeat(28), assetName: '4f4e45', unit: 'e3'.repeat(28) + '4f4e45', ada: false },
-  listed: false, lane: null, deposit: record('PENDING_LISTING', '25'), proof,
+  listed: false, lane: null, deposit: record('PENDING_LISTING', '25', UNLISTED_LANE_ID, 1), proof,
   claim: { possible: false, blockedBy: ['LANE_NOT_LISTED'] }, release: { possible: true, blockedBy: [] }
 };

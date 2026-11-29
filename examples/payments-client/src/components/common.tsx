@@ -5,7 +5,7 @@ import { useCallback, useState, type ReactNode } from 'react';
 import { verifyFact, type Verdict } from '../flows';
 import type { Balance, VaultView } from '../lib/api';
 import { formatUnits } from '../lib/amounts';
-import { assetIdText, laneState, listingBadge, listingText, policyText, vaultLabel } from '../lib/display';
+import { assetIdText, laneState, listingText, policyText, vaultLabel } from '../lib/display';
 import { errorMessage } from '../lib/errors';
 import type { Fact } from '../lib/proof';
 import { usePayments } from '../state';
@@ -57,8 +57,8 @@ export function AssetSelect({ vaults, value, onChange, balances, disabled, ...re
  */
 export function assetOptionLabel(vault: VaultView): string {
   if (vault.asset.ada) return vaultLabel(vault);
-  const listing = vault.kind === 'LANE' ? ` · lane, ${listingBadge(vault.listing)?.toLowerCase() ?? 'listed'}` : '';
-  return `${vaultLabel(vault)} · ${policyText(vault)}${listing}`;
+  // A lane's label already carries its policy id and listing source.
+  return vault.kind === 'LANE' ? `${vaultLabel(vault)} · lane` : `${vaultLabel(vault)} · ${policyText(vault)}`;
 }
 
 /** The full asset id and listing source of the selected asset, under a select. */

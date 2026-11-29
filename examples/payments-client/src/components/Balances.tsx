@@ -1,7 +1,7 @@
 import { ArrowDownToLine, Coins, Info as InfoIcon } from 'lucide-react';
 import type { AccountView, Balance, VaultView } from '../lib/api';
 import { formatUnits } from '../lib/amounts';
-import { assetIdText, factOf, listingBadge, listingText, vaultLabel, vaultStatus } from '../lib/display';
+import { assetIdText, factOf, listingBadge, listingText, tickerOf, vaultLabel, vaultStatus } from '../lib/display';
 import { Badge, Button, Card, EmptyState, Skeleton } from '../ui';
 import { ProofCheck } from './common';
 
@@ -16,7 +16,7 @@ export function BalanceCard({ balance, view, vault }: { balance: Balance; view: 
       <div className="relative flex items-start justify-between gap-3">
         <div className="flex min-w-0 items-center gap-3">
           <span className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-accent/10 font-display text-sm font-bold text-accent-strong">
-            {vaultLabel(balance).slice(0, 4)}
+            {tickerOf(balance).slice(0, 4)}
           </span>
           <div className="min-w-0">
             <div className="font-display text-lg font-semibold leading-tight">{vaultLabel(balance)}</div>
