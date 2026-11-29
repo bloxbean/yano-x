@@ -204,6 +204,17 @@ class OpenVaultPayoutConfirmationTest {
         assertThat(apply(exit).disposition()).isEqualTo(Disposition.RECORDED);
         assertThat(store.get(confirmation.escapeKey(nullifier))).isPresent();
         assertThat(apply(exit).disposition()).isEqualTo(Disposition.DUPLICATE);
+        // Q8: the dense redemption index names it once, for the reconciliation.
+        assertThat(confirmation.escapeCount(store)).isEqualTo(1);
+        assertThat(store.get(confirmation.escapeIndexKey(0))).contains(nullifier.bytes());
+        byte[] other = filled(28, 0xa2);
+        Hash32 second = GatewayIds.escapeNullifier(NEWT_LANE, other);
+        assertThat(apply(new BalanceExitObservationV1(DOMAIN, NEWT_LANE, Hash32.of(filled(32, 0x74)), 901, BLOCK,
+                second.bytes()[31] & 0x0f, 1, second, other, pays(10, 1_200_000), new Continuation(1, BigInteger.ZERO,
+                BigInteger.valueOf(2_000_000), 0, Hash32.of(filled(32, 1))), true)).disposition())
+                .isEqualTo(Disposition.RECORDED);
+        assertThat(confirmation.escapeCount(store)).isEqualTo(2);
+        assertThat(store.get(confirmation.escapeIndexKey(1))).contains(second.bytes());
     }
 
     @Test
