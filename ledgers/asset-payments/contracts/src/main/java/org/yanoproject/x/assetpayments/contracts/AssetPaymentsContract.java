@@ -78,7 +78,10 @@ public final class AssetPaymentsContract {
     /** The only action a session grant may carry: a session never withdraws (I11). */
     public static final Set<String> SESSION_ACTIONS = Set.of(TRANSFER);
 
-    public static final int MAX_VAULTS = 16;
+    public static final int MAX_VAULTS = org.yanoproject.x.assets.contracts.ShardBootstrapObservationV1
+            .MAX_DEDICATED_VAULTS;
+    /** ADR-065 D6: the open vault's shard-bootstrap event ordinal, past every dedicated vault's (0 .. MAX_VAULTS - 1). */
+    public static final int OPEN_VAULT_BOOTSTRAP_ORDINAL = MAX_VAULTS;
     /** ADR-065 D6: {@code open-vault.max-lanes} defaults to 64 and is at most 256. */
     public static final int DEFAULT_MAX_LANES = 64;
     public static final int MAX_LANES = 256;
