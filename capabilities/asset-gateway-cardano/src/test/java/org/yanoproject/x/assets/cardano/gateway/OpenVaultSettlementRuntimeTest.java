@@ -1,0 +1,1055 @@
+package org.yanoproject.x.assets.cardano.gateway;
+
+import com.bloxbean.cardano.client.address.Address;
+import com.bloxbean.cardano.client.address.AddressProvider;
+import com.bloxbean.cardano.client.address.Credential;
+import com.bloxbean.cardano.client.api.ProtocolParamsSupplier;
+import com.bloxbean.cardano.client.api.UtxoSupplier;
+import com.bloxbean.cardano.client.api.common.OrderEnum;
+import com.bloxbean.cardano.client.api.model.EvaluationResult;
+import com.bloxbean.cardano.client.api.model.ProtocolParams;
+import com.bloxbean.cardano.client.api.model.Result;
+import com.bloxbean.cardano.client.common.model.Networks;
+import com.bloxbean.cardano.client.crypto.Blake2bUtil;
+import com.bloxbean.cardano.client.crypto.KeyGenUtil;
+import com.bloxbean.cardano.client.crypto.config.CryptoConfiguration;
+import com.bloxbean.cardano.client.plutus.spec.BigIntPlutusData;
+import com.bloxbean.cardano.client.plutus.spec.BytesPlutusData;
+import com.bloxbean.cardano.client.plutus.spec.ConstrPlutusData;
+import com.bloxbean.cardano.client.plutus.spec.ListPlutusData;
+import com.bloxbean.cardano.client.plutus.spec.PlutusData;
+import com.bloxbean.cardano.client.plutus.spec.PlutusScript;
+import com.bloxbean.cardano.client.transaction.spec.Asset;
+import com.bloxbean.cardano.client.transaction.spec.MultiAsset;
+import com.bloxbean.cardano.client.transaction.spec.Transaction;
+import com.bloxbean.cardano.client.transaction.spec.TransactionInput;
+import com.bloxbean.cardano.client.transaction.spec.TransactionOutput;
+import com.bloxbean.cardano.client.transaction.spec.VkeyWitness;
+import com.bloxbean.cardano.client.transaction.util.TransactionUtil;
+import com.bloxbean.cardano.yaci.core.model.Block;
+import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
+import org.julclang.clientlib.JulcScriptAdapter;
+import org.julclang.clientlib.eval.JulcTransactionEvaluator;
+import org.julclang.clientlib.eval.SlotConfig;
+import org.julclang.core.Program;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.yanoproject.api.TxEvaluationGateway;
+import org.yanoproject.api.model.TxEvaluationResult;
+import org.yanoproject.api.utxo.UtxoState;
+import org.yanoproject.api.utxo.model.AssetAmount;
+import org.yanoproject.api.utxo.model.Outpoint;
+import org.yanoproject.api.utxo.model.Utxo;
+import org.yanoproject.x.assetpayments.contracts.OpenVaultQueries;
+import org.yanoproject.x.assetpayments.contracts.PaymentsRecords;
+import org.yanoproject.x.assets.cardano.support.settlement.OpenVaultBackend;
+import org.yanoproject.x.assets.cardano.support.settlement.PayoutTxBuilder;
+import org.yanoproject.x.assets.cardano.support.settlement.SettleBodyCheck;
+import org.yanoproject.x.assets.cardano.support.settlement.ShardBackend;
+import org.yanoproject.x.assets.cardano.support.settlement.VaultReconciliation;
+import org.yanoproject.x.assets.contracts.AssetAccounts;
+import org.yanoproject.x.assets.contracts.AssetId;
+import org.yanoproject.x.assets.contracts.AssetValue;
+import org.yanoproject.x.assets.contracts.ClaimKind;
+import org.yanoproject.x.assets.contracts.ClaimLeafV1;
+import org.yanoproject.x.assets.contracts.DepositAdmission;
+import org.yanoproject.x.assets.contracts.DepositDatumV1;
+import org.yanoproject.x.assets.contracts.DepositRecordV1;
+import org.yanoproject.x.assets.contracts.DomainStatusV1;
+import org.yanoproject.x.assets.contracts.GatewayIds;
+import org.yanoproject.x.assets.contracts.Hash32;
+import org.yanoproject.x.assets.contracts.LaneContinuationV1;
+import org.yanoproject.x.assets.contracts.LaneTopUpV1;
+import org.yanoproject.x.assets.contracts.PayoutClaimV1;
+import org.yanoproject.x.assets.contracts.PayoutConfirmation;
+import org.yanoproject.x.assets.contracts.PayoutObservationV1;
+import org.yanoproject.x.assets.contracts.SettlementBatchV1;
+import org.yanoproject.x.assets.contracts.SettlementQueries;
+import org.yanoproject.x.assets.contracts.SettlementRecords;
+import org.yanoproject.x.assets.contracts.VaultOutputShape;
+import org.yanoproject.x.framework.api.appchain.AppQueryResult;
+import org.yanoproject.x.framework.api.appchain.effects.AppEffectExecutor;
+import org.yanoproject.x.framework.api.appchain.effects.EffectExecution;
+import org.yanoproject.x.framework.api.appchain.effects.EffectExecutionContext;
+import org.yanoproject.x.framework.api.appchain.effects.EffectRecord;
+import org.yanoproject.x.framework.api.appchain.effects.FinalityGate;
+import org.yanoproject.x.framework.api.appchain.effects.PendingEffect;
+import org.yanoproject.x.framework.api.appchain.effects.ResultPolicy;
+import org.yanoproject.x.framework.api.appchain.l1view.BridgeDiffusionHandler;
+import org.yanoproject.x.framework.api.appchain.l1view.L1Observation;
+import org.yanoproject.x.framework.api.appchain.signer.SignerProvider;
+import org.yanoproject.x.framework.cardano.api.effects.AppChainEffectContext;
+
+import java.io.InputStream;
+import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.function.IntSupplier;
+import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * ADR-065 OV3 end to end through the settlement runtime: the ledger's {@code asset.settlement.batch} effects of two
+ * lanes on one shard, the open-vault executor (owner) and every member's co-sign service through the real factory, the
+ * members' body check against their own committed state and L1 view, phase-2 evaluation of every built transaction
+ * against the open vault's applied scripts (julc's application of the shipped envelopes), the payout observer on the
+ * real signed bytes, and {@link PayoutConfirmation}. Then a refusal (a claim leaf of lane B under lane A's redeemer)
+ * and a co-signed {@code Accept} of a lane deposit.
+ */
+class OpenVaultSettlementRuntimeTest {
+    static final String CHAIN = "payments-1";
+    static final String GENESIS = "6c".repeat(32);
+    static final Hash32 DOMAIN = GatewayIds.domainId(0, 42, CHAIN, Hash32.ofHex(GENESIS), "asset-payments",
+            "anchored-claim-vault-v1", 1);
+    static final byte[] ANCHOR_NAME = CHAIN.getBytes(StandardCharsets.US_ASCII);
+    static final String ANCHOR_POLICY = "c1".repeat(28);
+    static final byte[] ANCHOR_HASH = filled(28, 0x21);
+    static final String EXIT_POLICY = "d1".repeat(28);
+    static final byte[] EXIT_HASH = filled(28, 0x31);
+    static final String FINGERPRINT = "fa".repeat(32);
+    static final String OPEN_SHARD_POLICY = "a9".repeat(28);
+    static final long OPEN_FLOOR = 2_000_000;
+    static final AssetId LANE_A = AssetId.ofHex("7a".repeat(28), "55534454");
+    static final AssetId LANE_B = AssetId.ofHex("7b".repeat(28), "45555254");
+    static final Hash32 LANE_A_ID = GatewayIds.laneId(DOMAIN, LANE_A);
+    static final Hash32 LANE_B_ID = GatewayIds.laneId(DOMAIN, LANE_B);
+    static final byte[] DEDICATED_HASH = filled(28, 0x02);
+    static final String DEDICATED_SHARD_POLICY = "a2".repeat(28);
+    static final long NOW = 1_764_000_000_000L;
+    static final long SLOT_NOW = NOW / 1_000;
+    static final byte[] OWNER_SEED = filled(32, 0x41);
+    static final byte[] MEMBER_SEED = filled(32, 0x42);
+    static final byte[] FEE_SEED = filled(32, 0x43);
+    static final int SHARD = 3;
+    static final Pattern CBOR_HEX = Pattern.compile("\"cborHex\"\\s*:\\s*\"([0-9a-fA-F]+)\"");
+
+    @TempDir
+    Path temp;
+
+    static byte[] filled(int length, int value) {
+        byte[] out = new byte[length];
+        Arrays.fill(out, (byte) value);
+        return out;
+    }
+
+    static String enterprise(byte[] scriptHash) {
+        return AddressProvider.getEntAddress(Credential.fromScript(scriptHash), Networks.testnet()).getAddress();
+    }
+
+    static byte[] publicKey(byte[] seed) {
+        return KeyGenUtil.getPublicKeyFromPrivateKey(seed);
+    }
+
+    // ------------------------------------------------------------------ the open vault's real scripts (D15)
+
+    OpenVaultBackend backend;
+    byte[] vaultHash;
+    byte[] delegateHash;
+    byte[] shardHash;
+    final Map<String, PlutusScript> scripts = new HashMap<>();
+
+    /** Applies the selected backend's templates with this world's parameters, as the julc evaluator runs them. */
+    OpenVaultSettlementRuntimeTest init(OpenVaultBackend backend) {
+        this.backend = backend;
+        org.julclang.core.PlutusData[] params = julcParams();
+        Program delegate = template(backend == OpenVaultBackend.AIKEN ? "OpenVaultExitDelegateAiken"
+                : "OpenVaultExitDelegate").applyParams(params);
+        delegateHash = HexFormat.of().parseHex(JulcScriptAdapter.scriptHash(delegate));
+        org.julclang.core.PlutusData[] withDelegate = Arrays.copyOf(params, params.length + 1);
+        withDelegate[params.length] = org.julclang.core.PlutusData.bytes(delegateHash);
+        Program vault = template(backend == OpenVaultBackend.AIKEN ? "OpenVaultValidatorAiken"
+                : "OpenVaultValidator").applyParams(withDelegate);
+        vaultHash = HexFormat.of().parseHex(JulcScriptAdapter.scriptHash(vault));
+        Program shard = template("AssetShardValidator").applyParams(
+                org.julclang.core.PlutusData.bytes(HexFormat.of().parseHex(OPEN_SHARD_POLICY)),
+                org.julclang.core.PlutusData.bytes(vaultHash));
+        shardHash = HexFormat.of().parseHex(JulcScriptAdapter.scriptHash(shard));
+        scripts.put(HexFormat.of().formatHex(vaultHash), JulcScriptAdapter.fromProgram(vault));
+        scripts.put(HexFormat.of().formatHex(delegateHash), JulcScriptAdapter.fromProgram(delegate));
+        scripts.put(HexFormat.of().formatHex(shardHash), JulcScriptAdapter.fromProgram(shard));
+        // The runtime derives the same scripts from the shipped envelopes (C3).
+        return this;
+    }
+
+    /** The open vault's parameters as the executor's settings name them (D3 order). */
+    static org.julclang.core.PlutusData[] julcParams() {
+        return new org.julclang.core.PlutusData[] {
+                org.julclang.core.PlutusData.bytes(DOMAIN.bytes()), org.julclang.core.PlutusData.integer(0),
+                org.julclang.core.PlutusData.bytes(HexFormat.of().parseHex(ANCHOR_POLICY)),
+                org.julclang.core.PlutusData.bytes(ANCHOR_NAME), org.julclang.core.PlutusData.bytes(ANCHOR_HASH),
+                org.julclang.core.PlutusData.bytes(HexFormat.of().parseHex(GENESIS)),
+                org.julclang.core.PlutusData.bytes("asset-payments".getBytes(StandardCharsets.UTF_8)),
+                org.julclang.core.PlutusData.bytes("mpf-blake2b256-v1".getBytes(StandardCharsets.US_ASCII)),
+                org.julclang.core.PlutusData.bytes(HexFormat.of().parseHex(FINGERPRINT)),
+                org.julclang.core.PlutusData.bytes(HexFormat.of().parseHex(OPEN_SHARD_POLICY)),
+                org.julclang.core.PlutusData.bytes(HexFormat.of().parseHex(EXIT_POLICY)),
+                org.julclang.core.PlutusData.bytes(EXIT_HASH),
+                org.julclang.core.PlutusData.bytes("ap/claim/".getBytes(StandardCharsets.US_ASCII)),
+                org.julclang.core.PlutusData.bytes("ap/deposit/".getBytes(StandardCharsets.US_ASCII)),
+                org.julclang.core.PlutusData.bytes("ap/x/".getBytes(StandardCharsets.US_ASCII)),
+                org.julclang.core.PlutusData.bytes("ap/domain-status".getBytes(StandardCharsets.US_ASCII)),
+                org.julclang.core.PlutusData.integer(16), org.julclang.core.PlutusData.integer(8),
+                org.julclang.core.PlutusData.integer(OPEN_FLOOR),
+                org.julclang.core.PlutusData.integer(AssetSettlementSettings.EXIT_DELAY_FLOOR_MS),
+                org.julclang.core.PlutusData.integer(AssetSettlementSettings.EXIT_DELAY_CEILING_MS),
+                org.julclang.core.PlutusData.integer(604_800_000L)};
+    }
+
+    private static Program template(String name) {
+        try (InputStream in = Objects.requireNonNull(OpenVaultSettlementRuntimeTest.class.getResourceAsStream(
+                "/META-INF/plutus/" + name + ".plutus.json"), name)) {
+            Matcher matcher = CBOR_HEX.matcher(new String(in.readAllBytes(), StandardCharsets.UTF_8));
+            if (!matcher.find()) throw new IllegalStateException("no cborHex in " + name);
+            return JulcScriptAdapter.toProgram(matcher.group(1));
+        } catch (java.io.IOException failure) {
+            throw new IllegalStateException(failure);
+        }
+    }
+
+    // ------------------------------------------------------------------ the shared L1
+
+    final Map<String, Utxo> l1 = new LinkedHashMap<>();
+    final List<AppMessage> bus = new ArrayList<>();
+    final List<byte[]> submitted = java.util.Collections.synchronizedList(new ArrayList<>());
+    /** Every transaction the nodes' evaluator ran, and whether all of its scripts succeeded. */
+    final List<Boolean> evaluations = java.util.Collections.synchronizedList(new ArrayList<>());
+    long now = NOW;
+    int nextTx = 0x10;
+
+    void put(Utxo utxo) {
+        l1.put(utxo.outpoint().txHash() + "#" + utxo.outpoint().index(), utxo);
+    }
+
+    static Utxo utxo(String txHash, int index, String address, long lovelace, List<AssetAmount> assets, byte[] datum,
+                     String scriptHash) {
+        return new Utxo(new Outpoint(txHash, index), address, BigInteger.valueOf(lovelace), assets, null, datum,
+                scriptHash == null ? null : "00".repeat(5_000), scriptHash, false, 100, 10, "bb".repeat(32));
+    }
+
+    static List<AssetAmount> asset(AssetId asset, long quantity) {
+        return List.of(new AssetAmount(HexFormat.of().formatHex(asset.policyId()),
+                HexFormat.of().formatHex(asset.assetName()), BigInteger.valueOf(quantity)));
+    }
+
+    static byte[] serialize(PlutusData data) {
+        try {
+            return data.serializeToBytes();
+        } catch (Exception failure) {
+            throw new IllegalStateException(failure);
+        }
+    }
+
+    String feeAddress() {
+        return AddressProvider.getEntAddress(Credential.fromKey(Blake2bUtil.blake2bHash224(publicKey(FEE_SEED))),
+                Networks.testnet()).getAddress();
+    }
+
+    /** The world: each lane's custody, the open vault's 16 shards, the anchor, the exit-mode thread, refs, fees. */
+    void seed(long anchorHeight) {
+        String open = enterprise(vaultHash);
+        put(utxo("61".repeat(32), 0, open, 60_000_000, asset(LANE_A, 1_000_000),
+                new LaneContinuationV1(LANE_A_ID, List.of()).encode(), null));
+        put(utxo("61".repeat(32), 1, open, OPEN_FLOOR, List.of(), new LaneTopUpV1(LANE_A_ID).encode(), null));
+        put(utxo("61".repeat(32), 2, open, 60_000_000, asset(LANE_B, 1_000_000),
+                new LaneContinuationV1(LANE_B_ID, List.of()).encode(), null));
+        put(utxo("61".repeat(32), 3, open, OPEN_FLOOR, List.of(), new LaneTopUpV1(LANE_B_ID).encode(), null));
+        for (int shard = 0; shard < 16; shard++) {
+            put(utxo("62".repeat(32), shard, enterprise(shardHash), 2_000_000,
+                    asset(AssetId.ofHex(OPEN_SHARD_POLICY, String.format("%02x", shard)), 1),
+                    serialize(ConstrPlutusData.of(0, BigIntPlutusData.of(1), BigIntPlutusData.of(shard),
+                            BytesPlutusData.of(new byte[32]))), null));
+        }
+        List<PlutusData> members = new ArrayList<>();
+        TreeMap<String, byte[]> keys = new TreeMap<>();
+        for (byte[] seed : List.of(OWNER_SEED, MEMBER_SEED)) {
+            keys.put(HexFormat.of().formatHex(publicKey(seed)), publicKey(seed));
+        }
+        keys.values().forEach(key -> members.add(BytesPlutusData.of(key)));
+        PlutusData anchor = ConstrPlutusData.of(0, BigIntPlutusData.of(2), BytesPlutusData.of(ANCHOR_NAME),
+                BytesPlutusData.of(HexFormat.of().parseHex(GENESIS)), BytesPlutusData.of("asset-payments".getBytes()),
+                BytesPlutusData.of("mpf-blake2b256-v1".getBytes()), BytesPlutusData.of(HexFormat.of().parseHex(
+                        FINGERPRINT)), BigIntPlutusData.of(anchorHeight), BytesPlutusData.of(filled(32, 0x66)),
+                BytesPlutusData.of(filled(32, 0x55)), ListPlutusData.builder().plutusDataList(members).build(),
+                BigIntPlutusData.of(2), BigIntPlutusData.of(NOW - 60_000));
+        put(utxo("63".repeat(32), 0, enterprise(ANCHOR_HASH), 2_000_000,
+                asset(AssetId.of(HexFormat.of().parseHex(ANCHOR_POLICY), ANCHOR_NAME), 1), serialize(anchor), null));
+        put(utxo("64".repeat(32), 0, enterprise(EXIT_HASH), 2_000_000,
+                asset(AssetId.ofHex(EXIT_POLICY, ""), 1), HexFormat.of().parseHex("d87980"), null));
+        put(utxo("66".repeat(32), 0, feeAddress(), 40_000_000, List.of(), null, HexFormat.of().formatHex(vaultHash)));
+        put(utxo("66".repeat(32), 1, feeAddress(), 20_000_000, List.of(), null, HexFormat.of().formatHex(shardHash)));
+        put(utxo("66".repeat(32), 2, feeAddress(), 30_000_000, List.of(), null,
+                HexFormat.of().formatHex(delegateHash)));
+        put(utxo("60".repeat(32), 0, feeAddress(), 80_000_000, List.of(), null, null));
+        put(utxo("60".repeat(32), 1, feeAddress(), 80_000_000, List.of(), null, null));
+    }
+
+    /** Applies a landed transaction to the L1: its inputs are spent and its outputs are new UTxOs. */
+    void land(byte[] signed) throws Exception {
+        Transaction tx = Transaction.deserialize(signed);
+        String txId = TransactionUtil.getTxHash(tx);
+        for (TransactionInput input : tx.getBody().getInputs()) {
+            l1.remove(input.getTransactionId() + "#" + input.getIndex());
+        }
+        List<TransactionOutput> outputs = tx.getBody().getOutputs();
+        for (int i = 0; i < outputs.size(); i++) {
+            TransactionOutput out = outputs.get(i);
+            List<AssetAmount> assets = new ArrayList<>();
+            if (out.getValue().getMultiAssets() != null) {
+                for (MultiAsset multi : out.getValue().getMultiAssets()) {
+                    for (Asset token : multi.getAssets()) {
+                        assets.add(new AssetAmount(multi.getPolicyId(), HexFormat.of().formatHex(
+                                token.getNameAsBytes()), token.getValue()));
+                    }
+                }
+            }
+            put(utxo(txId, i, out.getAddress(), out.getValue().getCoin().longValueExact(), assets,
+                    out.getInlineDatum() == null ? null : serialize(out.getInlineDatum()), null));
+        }
+    }
+
+    interface TippedView extends UtxoState, org.yanoproject.api.rollback.RollbackCapableStore {
+        @Override default String storeName() { return "test-utxo"; }
+
+        @Override default long getRollbackFloorSlot() { return 0; }
+
+        @Override default void rollbackToSlot(long slot) { throw new UnsupportedOperationException(); }
+    }
+
+    UtxoState view() {
+        return new TippedView() {
+            @Override public long getLatestAppliedSlot() { return now / 1_000; }
+
+            @Override
+            public AppliedPoint getLatestAppliedPoint() {
+                return new AppliedPoint(now / 1_000, String.format("%064x", now / 1_000));
+            }
+
+            @Override
+            public List<Utxo> getUtxosByAddress(String address, int page, int count) {
+                if (page > 1) return List.of();
+                return l1.values().stream().filter(u -> u.address().equals(address)).toList();
+            }
+
+            @Override public List<Utxo> getUtxosByPaymentCredential(String credential, int page, int count) {
+                return List.of();
+            }
+
+            @Override public Optional<Utxo> getUtxo(Outpoint outpoint) {
+                return Optional.ofNullable(l1.get(outpoint.txHash() + "#" + outpoint.index()));
+            }
+
+            @Override public List<Utxo> getOutputsByTxHash(String txHash) {
+                return l1.values().stream().filter(u -> u.outpoint().txHash().equals(txHash)).toList();
+            }
+
+            @Override public boolean isEnabled() { return true; }
+        };
+    }
+
+    ProtocolParams params() {
+        ProtocolParams pp = new ProtocolParams();
+        pp.setMinFeeA(44);
+        pp.setMinFeeB(155_381);
+        pp.setMaxTxSize(16_384);
+        pp.setPriceMem(new java.math.BigDecimal("0.0577"));
+        pp.setPriceStep(new java.math.BigDecimal("0.0000721"));
+        pp.setMaxTxExMem("16500000");
+        pp.setMaxTxExSteps("10000000000");
+        pp.setCollateralPercent(new java.math.BigDecimal(150));
+        pp.setCoinsPerUtxoSize("4310");
+        pp.setMinFeeRefScriptCostPerByte(new java.math.BigDecimal(15));
+        pp.setMaxCollateralInputs(3);
+        pp.setProtocolMajorVer(11);
+        pp.setProtocolMinorVer(0);
+        LinkedHashMap<String, List<Long>> raw = new LinkedHashMap<>();
+        // The devnet's PlutusV3 cost model (protocol version 11), which prices every builtin the scripts use.
+        raw.put("PlutusV3", AssetSettlementTasksTest.PLUTUS_V3_COSTS);
+        pp.setCostModelsRaw(raw);
+        return pp;
+    }
+
+    /** The julc phase-2 evaluator over this L1 and the open vault's applied scripts; one slot per second from 0. */
+    Result<List<EvaluationResult>> evaluate(byte[] cbor) throws Exception {
+        Transaction tx = Transaction.deserialize(cbor);
+        Set<com.bloxbean.cardano.client.api.model.Utxo> resolved = new HashSet<>();
+        List<TransactionInput> all = new ArrayList<>(tx.getBody().getInputs());
+        if (tx.getBody().getReferenceInputs() != null) all.addAll(tx.getBody().getReferenceInputs());
+        for (TransactionInput input : all) {
+            Utxo utxo = l1.get(input.getTransactionId() + "#" + input.getIndex());
+            if (utxo != null) resolved.add(PayoutTxBuilder.utxo(NodeL1View.convert(utxo)));
+        }
+        UtxoSupplier supplier = new UtxoSupplier() {
+            @Override
+            public List<com.bloxbean.cardano.client.api.model.Utxo> getPage(String address, Integer count,
+                                                                         Integer page, OrderEnum order) {
+                return List.of();
+            }
+
+            @Override
+            public Optional<com.bloxbean.cardano.client.api.model.Utxo> getTxOutput(String txHash, int index) {
+                return Optional.ofNullable(l1.get(txHash + "#" + index)).map(NodeL1View::convert)
+                        .map(PayoutTxBuilder::utxo);
+            }
+        };
+        ProtocolParamsSupplier pp = this::params;
+        return new JulcTransactionEvaluator(supplier, pp, hash -> Optional.ofNullable(scripts.get(hash)),
+                new SlotConfig(0, 0, 1_000)).evaluateTx(cbor, resolved);
+    }
+
+    // ------------------------------------------------------------------ committed state
+
+    /** A node's committed state, as the payments ledger answers the settlement and open-vault queries. */
+    final class Ledger {
+        final Map<Hash32, ClaimLeafV1> leaves = new LinkedHashMap<>();
+        final Map<Hash32, SettlementRecords.ClaimStatusV1> status = new HashMap<>();
+        final Map<Hash32, DepositRecordV1> deposits = new HashMap<>();
+        /** The committed height the counters are read at; {@code onIndex} runs when the claim index is walked. */
+        long height = 7;
+        Runnable onIndex = () -> { };
+        boolean exitMode;
+        boolean exitModeUnreadable;
+        final Set<Hash32> unresolvable = new HashSet<>();
+        final Map<Hash32, org.yanoproject.x.assets.contracts.AssetAccounts.VaultCounters> counters = new HashMap<>();
+
+        void reserve(ClaimLeafV1 leaf) {
+            leaves.put(leaf.claimId(), leaf);
+            status.put(leaf.claimId(), SettlementRecords.ClaimStatusV1.reserved(leaf.claimId(), leaf.reservedHeight()));
+        }
+
+        void resolve(Hash32 claimId, SettlementRecords.ClaimStatus to, Hash32 txId) {
+            status.put(claimId, status.get(claimId).resolve(to, txId, 600));
+        }
+
+        byte[] answer(String path, byte[] request) {
+            return switch (path) {
+                case SettlementQueries.CLAIM -> {
+                    Hash32 id = Hash32.of(request);
+                    yield SettlementQueries.encodeClaim(Optional.ofNullable(leaves.get(id)).map(ClaimLeafV1::encode),
+                            Optional.ofNullable(status.get(id)).map(SettlementRecords.ClaimStatusV1::encode));
+                }
+                case SettlementQueries.DOMAIN_STATUS ->
+                        new DomainStatusV1(DomainStatusV1.Status.ACTIVE, 0, 0, 86_400_000L).encode();
+                case SettlementQueries.CLAIM_COUNT -> {
+                    onIndex.run();
+                    yield SettlementQueries.encodeCount(leaves.size());
+                }
+                case SettlementQueries.VAULT_COUNTERS -> SettlementQueries.encodeCounters(height, counters.getOrDefault(
+                        Hash32.of(request), org.yanoproject.x.assets.contracts.AssetAccounts.VaultCounters.ZERO));
+                case SettlementQueries.ESCAPE_COUNT -> SettlementQueries.encodeCount(0);
+                case SettlementQueries.CLAIM_BY_SEQUENCE -> new ArrayList<>(leaves.keySet())
+                        .get((int) SettlementQueries.decodeSequence(request)).bytes();
+                case SettlementQueries.DEPOSIT -> Optional.ofNullable(deposits.get(Hash32.of(request)))
+                        .map(DepositRecordV1::encode).orElse(new byte[0]);
+                case SettlementQueries.REGISTRY -> registry(Hash32.of(request));
+                case OpenVaultQueries.LANES -> PaymentsRecords.encodeLanes(List.of(LANE_A_ID, LANE_B_ID));
+                case OpenVaultQueries.EXIT_MODE -> {
+                    if (exitModeUnreadable) throw new IllegalStateException("unavailable");
+                    yield exitMode ? new PaymentsRecords.ExitModeV1(Hash32.of(filled(32, 9)), Hash32.of(filled(32, 8)),
+                            400, NOW - 1_000, 9).encode() : new byte[0];
+                }
+                case OpenVaultQueries.OPEN_VAULT_GATE -> new byte[0];
+                default -> new byte[0];
+            };
+        }
+
+        byte[] registry(Hash32 id) {
+            if (unresolvable.contains(id)) return new byte[0];
+            AssetId asset = id.equals(LANE_A_ID) ? LANE_A : id.equals(LANE_B_ID) ? LANE_B : null;
+            if (asset == null) return new byte[0];
+            return new PaymentsRecords.RegistryEntryV1(id, asset, vaultHash, enterprise(vaultHash),
+                    PaymentsRecords.AssetStatus.ACTIVE, 0, 3, asset == LANE_A ? "USDT" : "EURT", 6).encode();
+        }
+    }
+
+    final class Node implements AppChainEffectContext {
+        final byte[] seed;
+        final Ledger ledger = new Ledger();
+        BridgeDiffusionHandler handler;
+
+        Node(byte[] seed) {
+            this.seed = seed;
+        }
+
+        @Override public String chainId() { return CHAIN; }
+
+        @Override
+        public void diffuse(String topic, byte[] body) {
+            synchronized (bus) {
+                bus.add(AppMessage.builder().chainId(CHAIN).topic(topic).sender(publicKey(seed)).body(body).build());
+            }
+        }
+
+        @Override
+        public SignerProvider memberSigner() {
+            return new SignerProvider() {
+                @Override public byte[] sign(byte[] message) {
+                    return CryptoConfiguration.INSTANCE.getSigningProvider().sign(message, seed);
+                }
+
+                @Override public byte[] publicKey() { return OpenVaultSettlementRuntimeTest.publicKey(seed); }
+            };
+        }
+
+        @Override public Supplier<Set<String>> members() { return Set::of; }
+
+        @Override public IntSupplier threshold() { return () -> 2; }
+
+        @Override
+        public AppQueryResult query(String path, byte[] request) {
+            return new AppQueryResult(CHAIN, "asset-payments", 1, new byte[32], ledger.answer(path, request));
+        }
+
+        @Override public Supplier<UtxoState> l1UtxoView() { return OpenVaultSettlementRuntimeTest.this::view; }
+
+        @Override
+        public Supplier<ProtocolParams> protocolParams() {
+            return OpenVaultSettlementRuntimeTest.this::params;
+        }
+
+        @Override
+        public TxEvaluationGateway txEvaluation() {
+            return new TxEvaluationGateway() {
+                @Override public boolean isTransactionEvaluationAvailable() { return true; }
+
+                @Override
+                public List<TxEvaluationResult> evaluateTransaction(byte[] cbor) throws Exception {
+                    Result<List<EvaluationResult>> result = evaluate(cbor);
+                    evaluations.add(result.isSuccessful());
+                    if (!result.isSuccessful()) throw new IllegalStateException(result.getResponse());
+                    List<TxEvaluationResult> out = new ArrayList<>();
+                    for (EvaluationResult units : result.getValue()) {
+                        out.add(new TxEvaluationResult(units.getRedeemerTag().name().toLowerCase(java.util.Locale.ROOT),
+                                units.getIndex(), units.getExUnits().getMem().longValueExact(),
+                                units.getExUnits().getSteps().longValueExact()));
+                    }
+                    return out;
+                }
+            };
+        }
+
+        @Override
+        public String submitTx(byte[] transactionCbor) {
+            submitted.add(transactionCbor);
+            try {
+                return TransactionUtil.getTxHash(transactionCbor);
+            } catch (Exception failure) {
+                throw new IllegalStateException(failure);
+            }
+        }
+
+        @Override
+        public void registerBridgeDiffusionHandler(BridgeDiffusionHandler handler) {
+            this.handler = handler;
+        }
+    }
+
+    // ------------------------------------------------------------------ settings, effects, co-sign bus
+
+    Map<String, String> config(boolean owner) throws Exception {
+        byte[] dedicatedShard = ShardBackend.JULC.derive(HexFormat.of().parseHex(DEDICATED_SHARD_POLICY),
+                DEDICATED_HASH, 0).scriptHash();
+        Map<String, String> config = new LinkedHashMap<>();
+        config.put("domain.address-network-id", "0");
+        config.put("domain.network-magic", "42");
+        config.put("domain.chain-id", CHAIN);
+        config.put("domain.genesis-id", GENESIS);
+        config.put("vaults.0.asset", "f0".repeat(28) + ".5553444d");
+        config.put("vaults.0.script-hash", HexFormat.of().formatHex(DEDICATED_HASH));
+        config.put("vaults.0.address", enterprise(DEDICATED_HASH));
+        config.put("vaults.0.shard-policy-id", DEDICATED_SHARD_POLICY);
+        config.put("vaults.0.shard-script-hash", HexFormat.of().formatHex(dedicatedShard));
+        config.put("vaults.0.shard-address", enterprise(dedicatedShard));
+        config.put("vaults.0.script-ref", "67".repeat(32) + "#0");
+        config.put("vaults.0.shard-script-ref", "67".repeat(32) + "#1");
+        config.put("anchor.thread-policy-id", ANCHOR_POLICY);
+        config.put("anchor.thread-asset-name", HexFormat.of().formatHex(ANCHOR_NAME));
+        config.put("anchor.script-hash", HexFormat.of().formatHex(ANCHOR_HASH));
+        config.put("anchor.genesis-id", GENESIS);
+        config.put("anchor.application-id", "asset-payments");
+        config.put("anchor.commitment-profile", "mpf-blake2b256-v1");
+        config.put("anchor.format-fingerprint", FINGERPRINT);
+        config.put("exit-mode.policy-id", EXIT_POLICY);
+        config.put("exit-mode.script-hash", HexFormat.of().formatHex(EXIT_HASH));
+        config.put("continuation-floor", "2000000");
+        config.put("round-timeout-ms", "2000");
+        config.put("slot.zero-time-ms", "0");
+        config.put("slot.zero-slot", "0");
+        config.put("slot.length-ms", "1000");
+        config.put("open-vault.script-hash", HexFormat.of().formatHex(vaultHash));
+        config.put("open-vault.address", enterprise(vaultHash));
+        config.put("open-vault.shard-policy", OPEN_SHARD_POLICY);
+        config.put("open-vault.shard-address", enterprise(shardHash));
+        config.put("open-vault.backend", backend.id());
+        config.put("open-vault.exit-delegate-hash", HexFormat.of().formatHex(delegateHash));
+        config.put("open-vault.continuation-floor", Long.toString(OPEN_FLOOR));
+        config.put("open-vault.script-ref", "66".repeat(32) + "#0");
+        config.put("open-vault.shard-script-ref", "66".repeat(32) + "#1");
+        config.put("open-vault.exit-delegate-script-ref", "66".repeat(32) + "#2");
+        if (owner) {
+            Path key = temp.resolve("fee.skey");
+            Files.writeString(key, HexFormat.of().formatHex(FEE_SEED));
+            config.put("owner", "true");
+            config.put("fee-wallet.key-file", key.toString());
+        }
+        return config;
+    }
+
+    /** A product started an hour before {@code now}: past its startup grace, so it assembles at once. */
+    AppEffectExecutor product(Node node, boolean owner) throws Exception {
+        long at = now;
+        now = at - 3_600_000L;
+        try {
+            return AssetSettlementExecutorFactory.create(config(owner), node, () -> now).getFirst();
+        } finally {
+            now = at;
+        }
+    }
+
+    static PendingEffect effect(SettlementBatchV1 batch, int ordinal) {
+        return PendingEffect.of(new EffectRecord(EffectRecord.RECORD_VERSION, CHAIN, 5, ordinal,
+                SettlementBatchV1.EFFECT_TYPE, batch.encode(), SettlementBatchV1.scope(0), FinalityGate.APP_FINAL,
+                ResultPolicy.CHAIN, 100, null));
+    }
+
+    static EffectExecutionContext attempt(int number, byte[] submittedRef) {
+        return new EffectExecutionContext() {
+            @Override public String chainId() { return CHAIN; }
+
+            @Override public long tipHeight() { return 10; }
+
+            @Override public long anchoredHeight() { return 10; }
+
+            @Override public int attempt() { return number; }
+
+            @Override public byte[] submittedRef() { return submittedRef; }
+
+            @Override public Map<String, String> settings() { return Map.of(); }
+        };
+    }
+
+    void pump(Node... nodes) {
+        Thread pump = new Thread(() -> {
+            long until = System.currentTimeMillis() + 60_000;
+            int delivered = 0;
+            while (System.currentTimeMillis() < until) {
+                List<AppMessage> pending;
+                synchronized (bus) {
+                    pending = new ArrayList<>(bus.subList(delivered, bus.size()));
+                }
+                for (AppMessage message : pending) {
+                    for (Node node : nodes) {
+                        if (!Arrays.equals(publicKey(node.seed), message.getSender())) {
+                            node.handler.onBridgeMessage(message);
+                        }
+                    }
+                }
+                delivered += pending.size();
+                try {
+                    Thread.sleep(5);
+                } catch (InterruptedException interrupted) {
+                    return;
+                }
+            }
+        });
+        pump.setDaemon(true);
+        pump.start();
+    }
+
+    // ------------------------------------------------------------------ claims and the payout consumer
+
+    /** A user claim of {@code lane} routed to {@code shard}: its real ClaimId, reserved at height 400. */
+    static ClaimLeafV1 claim(AssetId lane, int shard, int seed) {
+        Hash32 laneId = GatewayIds.laneId(DOMAIN, lane);
+        byte[] recipient = new byte[29];
+        recipient[0] = 0x60;
+        System.arraycopy(filled(28, 0x80 + seed), 0, recipient, 1, 28);
+        AssetValue value = AssetValue.single(lane, BigInteger.valueOf(100L + seed));
+        BigInteger lovelace = BigInteger.valueOf(1_500_000);
+        for (long sequence = 1_000L * seed; ; sequence++) {
+            Hash32 id = GatewayIds.claimId(DOMAIN, laneId, ClaimKind.USER_WITHDRAWAL, new byte[] {1}, recipient, value,
+                    lovelace, sequence);
+            if (SettlementBatchV1.shardOf(id) == shard) {
+                return new ClaimLeafV1(id, laneId, ClaimKind.USER_WITHDRAWAL, value, lovelace, recipient, 400,
+                        NOW - 86_400_000L);
+            }
+        }
+    }
+
+    /** The payments ledger's payout side: PayoutConfirmation over both lanes, open-vault forms enabled. */
+    static final class Consumer {
+        final TreeMap<String, byte[]> state = new TreeMap<>();
+        final AssetAccounts.Store store = new AssetAccounts.Store() {
+            @Override public Optional<byte[]> get(byte[] key) {
+                return Optional.ofNullable(state.get(HexFormat.of().formatHex(key)));
+            }
+
+            @Override public void put(byte[] key, byte[] value) {
+                state.put(HexFormat.of().formatHex(key), value);
+            }
+
+            @Override public void delete(byte[] key) {
+                state.remove(HexFormat.of().formatHex(key));
+            }
+        };
+        final byte[] prefix = "ap/".getBytes(StandardCharsets.US_ASCII);
+        final PayoutConfirmation confirmation = new PayoutConfirmation(prefix, "payouts", DOMAIN, 86_400_000L,
+                id -> id.equals(LANE_A_ID) ? Optional.of(new PayoutConfirmation.VaultBinding(LANE_A_ID, LANE_A))
+                        : id.equals(LANE_B_ID) ? Optional.of(new PayoutConfirmation.VaultBinding(LANE_B_ID, LANE_B))
+                        : Optional.empty(), true);
+        final AssetAccounts accounts = new AssetAccounts(prefix, store);
+
+        void reserve(ClaimLeafV1 leaf) {
+            byte[] holder = filled(28, 0xa1);
+            BigInteger amount = leaf.value().quantityOf(leaf.vaultId().equals(LANE_A_ID) ? LANE_A : LANE_B);
+            accounts.credit(leaf.vaultId(), holder, holder, amount, leaf.vaultLovelace());
+            accounts.reserve(leaf.vaultId(), holder, amount, leaf.vaultLovelace());
+            confirmation.writeReserved(store, leaf);
+        }
+
+        List<PayoutConfirmation.Result> apply(List<L1Observation> observations, long height) {
+            List<PayoutConfirmation.Result> results = new ArrayList<>();
+            for (L1Observation observation : observations) {
+                results.add(confirmation.apply(store, new PayoutConfirmation.ObservedPayout(observation.observerId(),
+                        observation.transactionAnchor().transactionHash(), observation.eventOrdinal(),
+                        observation.slot(), observation.blockHash(), observation.claim()), height, NOW));
+            }
+            return results;
+        }
+    }
+
+    /** The payout observer's settings: the dedicated vault and the open-vault block. */
+    Map<String, String> payoutSettings() throws Exception {
+        Map<String, String> settings = new LinkedHashMap<>();
+        config(false).forEach((key, value) -> {
+            if (key.startsWith("domain.") || (key.startsWith("vaults.0.") && !key.endsWith("-ref"))) {
+                settings.put(key, value);
+            }
+        });
+        settings.put("open-vault.script-hash", HexFormat.of().formatHex(vaultHash));
+        settings.put("open-vault.address", enterprise(vaultHash));
+        settings.put("open-vault.shard-policy", OPEN_SHARD_POLICY);
+        settings.put("open-vault.shard-address", enterprise(shardHash));
+        settings.put("open-vault.backend", backend.id());
+        return settings;
+    }
+
+    /** The payout observer's observations of {@code signed}, parsed from real block bytes by the node's parser. */
+    List<L1Observation> observe(byte[] signed, long blockNumber) throws Exception {
+        byte[] bytes = L1BlockBytes.blockOf(blockNumber, SLOT_NOW + blockNumber, List.of(signed));
+        Block block = L1BlockBytes.parse(bytes);
+        assertThat(block.getTransactionBodies().getFirst().getTxHash())
+                .isEqualTo(TransactionUtil.getTxHash(signed));
+        return new AssetVaultPayoutObserver("payouts", payoutSettings()).observe(SLOT_NOW + blockNumber,
+                filled(32, (int) blockNumber), block);
+    }
+
+    // ------------------------------------------------------------------ the scenario
+
+    record Lane(List<ClaimLeafV1> claims, Hash32 txId) {
+    }
+
+    /** One lane batch from effect to PAID: build, co-sign, evaluate, submit, land, observe, confirm. */
+    Lane settle(AppEffectExecutor executor, Node owner, Node member, Consumer consumer, AssetId lane, int ordinal,
+                int seed, long blockNumber) throws Exception {
+        List<ClaimLeafV1> claims = List.of(claim(lane, SHARD, seed), claim(lane, SHARD, seed + 1));
+        for (ClaimLeafV1 leaf : claims) {
+            owner.ledger.reserve(leaf);
+            member.ledger.reserve(leaf);
+            consumer.reserve(leaf);
+        }
+        PendingEffect effect = effect(new SettlementBatchV1(GatewayIds.laneId(DOMAIN, lane), SHARD,
+                claims.stream().map(ClaimLeafV1::claimId).toList()), ordinal);
+        int before = submitted.size();
+        EffectExecution first = executor.execute(attempt(1, new byte[0]), effect);
+        assertThat(first).as(((AssetSettlementExecutor) executor).lastOutcome())
+                .isInstanceOf(EffectExecution.Submitted.class);
+        assertThat(submitted).hasSize(before + 1);
+        byte[] signed = submitted.getLast();
+        Transaction tx = Transaction.deserialize(signed);
+        byte[] bodyHash = HexFormat.of().parseHex(TransactionUtil.getTxHash(tx));
+        // Both members and the fee wallet signed the exact body; the anchor's members are the required signers.
+        List<VkeyWitness> witnesses = tx.getWitnessSet().getVkeyWitnesses();
+        assertThat(witnesses).hasSize(3);
+        for (VkeyWitness witness : witnesses) {
+            assertThat(CryptoConfiguration.INSTANCE.getSigningProvider().verify(witness.getSignature(), bodyHash,
+                    witness.getVkey())).isTrue();
+        }
+        // The signed transaction, as submitted, passes every applied script.
+        Result<List<EvaluationResult>> evaluation = evaluate(signed);
+        assertThat(evaluation.isSuccessful()).as(String.valueOf(evaluation.getResponse())).isTrue();
+        // Lane-bound: the redeemer and the continuation name the lane.
+        TransactionOutput continuation = tx.getBody().getOutputs().get(claims.size());
+        assertThat(LaneContinuationV1.decode(serialize(continuation.getInlineDatum()))).contains(
+                new LaneContinuationV1(GatewayIds.laneId(DOMAIN, lane), claims.stream().map(ClaimLeafV1::claimId)
+                        .toList()));
+
+        land(signed);
+        List<L1Observation> observations = observe(signed, blockNumber);
+        assertThat(observations).singleElement().satisfies(observation -> {
+            PayoutObservationV1 claim = (PayoutObservationV1) PayoutClaimV1.decode(observation.claim());
+            assertThat(claim.openVault()).isTrue();
+            assertThat(claim.vaultId()).isEqualTo(GatewayIds.laneId(DOMAIN, lane));
+            assertThat(claim.shardIndex()).isEqualTo(SHARD);
+        });
+        List<PayoutConfirmation.Result> results = consumer.apply(observations, 600 + blockNumber);
+        assertThat(results.getFirst().claims()).extracting(PayoutConfirmation.ClaimResult::outcome)
+                .containsOnly(PayoutConfirmation.Outcome.PAID);
+        for (ClaimLeafV1 leaf : claims) {
+            assertThat(consumer.confirmation.claimStatus(consumer.store, leaf.claimId()).orElseThrow().status())
+                    .isEqualTo(SettlementRecords.ClaimStatus.PAID);
+            owner.ledger.resolve(leaf.claimId(), SettlementRecords.ClaimStatus.PAID, Hash32.of(bodyHash));
+            member.ledger.resolve(leaf.claimId(), SettlementRecords.ClaimStatus.PAID, Hash32.of(bodyHash));
+        }
+        byte[] ref = ((EffectExecution.Submitted) first).externalRef();
+        assertThat(executor.execute(attempt(2, ref), effect)).isInstanceOf(EffectExecution.Confirmed.class);
+        return new Lane(claims, Hash32.of(bodyHash));
+    }
+
+    @Test
+    void twoLaneBatchesOnOneShardSettleThroughTheRuntimeAndConfirmPaid() throws Exception {
+        init(OpenVaultBackend.AIKEN).runTwoLanes();
+    }
+
+    @Test
+    void twoLaneBatchesSettleOnTheJulcBackendToo() throws Exception {
+        init(OpenVaultBackend.JULC).runTwoLanes();
+    }
+
+    void runTwoLanes() throws Exception {
+        seed(500);
+        Node owner = new Node(OWNER_SEED);
+        Node member = new Node(MEMBER_SEED);
+        AppEffectExecutor executor = product(owner, true);
+        product(member, false);
+        pump(owner, member);
+        Consumer consumer = new Consumer();
+
+        Lane a = settle(executor, owner, member, consumer, LANE_A, 0, 1, 1);
+        // Lane B's batch on the same shard spends the shard output lane A's Settle left: its mirror is the union.
+        Lane b = settle(executor, owner, member, consumer, LANE_B, 1, 5, 2);
+        Transaction second = Transaction.deserialize(submitted.getLast());
+        Utxo shardAfterA = l1.values().stream().filter(u -> u.outpoint().txHash().equals(a.txId().hex())
+                && u.address().equals(enterprise(shardHash))).findFirst().orElse(null);
+        assertThat(shardAfterA).as("lane B spent the shard output of lane A's Settle").isNull();
+        assertThat(second.getBody().getInputs()).anyMatch(input -> input.getTransactionId().equals(a.txId().hex()));
+        assertThat(b.txId()).isNotEqualTo(a.txId());
+        assertThat(evaluations).isNotEmpty().allMatch(Boolean::booleanValue);
+    }
+
+    @Test
+    void aMemberRefusesASettleWhoseClaimLeafIsOfAnotherLaneUnderTheLanesRedeemer() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node owner = new Node(OWNER_SEED);
+        Node member = new Node(MEMBER_SEED);
+        AppEffectExecutor executor = product(owner, true);
+        product(member, false);
+        pump(owner, member);
+        ClaimLeafV1 leaf = claim(LANE_A, SHARD, 9);
+        owner.ledger.reserve(leaf);
+        // The member's committed leaf for this claim id names lane B: under lane A's redeemer it is refused.
+        member.ledger.reserve(new ClaimLeafV1(leaf.claimId(), LANE_B_ID, leaf.kind(), leaf.value(),
+                leaf.vaultLovelace(), leaf.recipient(), leaf.reservedHeight(), leaf.reservedAtMs()));
+        PendingEffect effect = effect(new SettlementBatchV1(LANE_A_ID, SHARD, List.of(leaf.claimId())), 0);
+        EffectExecution result = executor.execute(attempt(1, new byte[0]), effect);
+        assertThat(result).isInstanceOf(EffectExecution.Failed.class);
+        assertThat(((EffectExecution.Failed) result).reason()).contains("co-sign round incomplete");
+        assertThat(submitted).isEmpty();
+
+        // The member's own check of the owner's request names the reason.
+        byte[] request = bus.stream().filter(message -> Arrays.equals(message.getSender(), publicKey(OWNER_SEED)))
+                .filter(message -> AssetCosignService.TOPIC_SIGN.equals(message.getTopic()))
+                .map(AppMessage::getBody).findFirst().map(AssetCosignService::decodeRequest).orElseThrow();
+        AssetSettlementSettings settings = AssetSettlementSettings.parse(config(false));
+        NodeL1View view = new NodeL1View(this::view);
+        CommittedClaims memberState = new CommittedClaims((path, body) -> member.ledger.answer(path, body));
+        SettleBodyCheck.Outcome outcome = AssetSettlementExecutorFactory.bodyCheck(settings, view, memberState,
+                Blake2bUtil.blake2bHash224(publicKey(MEMBER_SEED)), member, () -> now).apply(request);
+        assertThat(outcome).isInstanceOf(SettleBodyCheck.Refused.class);
+        assertThat(((SettleBodyCheck.Refused) outcome).refusal().detail()).contains("another lane");
+    }
+
+    @Test
+    void aLaneDepositIsAcceptedThroughTheCosignPath() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node owner = new Node(OWNER_SEED);
+        Node member = new Node(MEMBER_SEED);
+        AssetSettlementExecutor executor = (AssetSettlementExecutor) product(owner, true);
+        product(member, false);
+        pump(owner, member);
+        String deposit = "68".repeat(32);
+        byte[] datum = new DepositDatumV1(filled(28, 0xa1), new Address(feeAddress()).getBytes(), filled(28, 0xc1))
+                .encode();
+        put(utxo(deposit, 0, enterprise(vaultHash), 1_400_000, asset(LANE_B, 700), datum, null));
+        Hash32 depositId = GatewayIds.depositId(LANE_B_ID, Hash32.ofHex(deposit), 0);
+        DepositRecordV1 record = new DepositRecordV1(depositId, LANE_B_ID, Hash32.ofHex(deposit), 0, SLOT_NOW - 600,
+                450, VaultOutputShape.DEPOSIT, DepositRecordV1.Status.CREDITED, DepositAdmission.Reason.NONE,
+                filled(28, 0xa1), BigInteger.valueOf(700), BigInteger.valueOf(1_400_000), 0, Hash32.of(filled(32, 5)),
+                BigInteger.valueOf(700), BigInteger.valueOf(1_400_000));
+        owner.ledger.deposits.put(depositId, record);
+        member.ledger.deposits.put(depositId, record);
+
+        String outcome = executor.acceptor().orElseThrow().runOnce();
+        assertThat(outcome).contains("accepted (co-signed) 1 deposits");
+        byte[] signed = submitted.getLast();
+        Transaction tx = Transaction.deserialize(signed);
+        assertThat(tx.getWitnessSet().getVkeyWitnesses()).hasSize(3);
+        Result<List<EvaluationResult>> evaluation = evaluate(signed);
+        assertThat(evaluation.isSuccessful()).as(String.valueOf(evaluation.getResponse())).isTrue();
+        TransactionOutput continuation = tx.getBody().getOutputs().getFirst();
+        assertThat(LaneContinuationV1.decode(serialize(continuation.getInlineDatum())))
+                .contains(new LaneContinuationV1(LANE_B_ID, List.of()));
+        // V25: the 1,400,000 deposit does not cover the continuation's min-UTxO; the fee wallet adds the rest.
+        assertThat(continuation.getValue().getCoin()).isGreaterThanOrEqualTo(BigInteger.valueOf(1_400_000));
+        assertThat(continuation.getValue().getMultiAssets()).singleElement().satisfies(multi -> assertThat(
+                multi.getAssets().getFirst().getValue()).isEqualTo(BigInteger.valueOf(700)));
+    }
+
+    // ------------------------------------------------------------------ review round 1 (Q1, Q9, Q10, O4)
+
+    /** Q1: after the freeze, or with an unreadable flag on this open-vault domain, members refuse any request. */
+    @Test
+    void membersRefuseEveryRequestOnceTheFreezeIsRecordedOrUnreadable() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node owner = new Node(OWNER_SEED);
+        Node member = new Node(MEMBER_SEED);
+        AppEffectExecutor executor = product(owner, true);
+        product(member, false);
+        pump(owner, member);
+        AssetSettlementSettings settings = AssetSettlementSettings.parse(config(false));
+        NodeL1View view = new NodeL1View(this::view);
+        CommittedClaims memberState = new CommittedClaims((path, body) -> member.ledger.answer(path, body));
+        var check = AssetSettlementExecutorFactory.bodyCheck(settings, view, memberState,
+                Blake2bUtil.blake2bHash224(publicKey(MEMBER_SEED)), member, () -> now);
+        // The check refuses before it even decodes the request: dedicated vault or lane alike.
+        member.ledger.exitMode = true;
+        assertThat(((SettleBodyCheck.Refused) check.apply(new byte[] {0x00})).refusal().detail())
+                .contains("exit-mode freeze");
+        member.ledger.exitMode = false;
+        member.ledger.exitModeUnreadable = true;
+        assertThat(((SettleBodyCheck.Refused) check.apply(new byte[] {0x00})).refusal().detail())
+                .contains("cannot be read");
+
+        // The owner stops building Settles, recorded or unreadable alike.
+        ClaimLeafV1 leaf = claim(LANE_A, SHARD, 3);
+        owner.ledger.reserve(leaf);
+        owner.ledger.exitMode = true;
+        EffectExecution stopped = executor.execute(attempt(1, new byte[0]), effect(new SettlementBatchV1(LANE_A_ID,
+                SHARD, List.of(leaf.claimId())), 0));
+        assertThat(stopped).isInstanceOf(EffectExecution.Retry.class);
+        assertThat(((AssetSettlementExecutor) executor).lastOutcome()).contains("Settle stops");
+        assertThat(submitted).isEmpty();
+    }
+
+    ReconciliationTask reconciliation(Node node) throws Exception {
+        AssetSettlementSettings settings = AssetSettlementSettings.parse(config(false));
+        return new ReconciliationTask(new NodeL1View(this::view),
+                new CommittedClaims((path, body) -> node.ledger.answer(path, body)), settings.pins(), Optional.empty(),
+                () -> now, Optional.of(settings));
+    }
+
+    static org.yanoproject.x.assets.contracts.AssetAccounts.VaultCounters owes(long quantity, long lovelace) {
+        return new org.yanoproject.x.assets.contracts.AssetAccounts.VaultCounters(BigInteger.valueOf(quantity),
+                BigInteger.ZERO, BigInteger.valueOf(quantity), BigInteger.ZERO, BigInteger.valueOf(lovelace),
+                BigInteger.ZERO, BigInteger.valueOf(lovelace), BigInteger.ZERO);
+    }
+
+    /** Q9: committed state that moves during the open-vault pass is read again, never compared across heights. */
+    @Test
+    void anOpenVaultPassIsReadAtOneCommittedHeight() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.counters.put(LANE_A_ID, owes(1_000_000, 60_000_000));
+        node.ledger.counters.put(LANE_B_ID, owes(1_000_000, 60_000_000));
+        int[] walks = {0};
+        node.ledger.onIndex = () -> {
+            if (walks[0]++ == 1) node.ledger.height++; // the first open-vault walk races a new block
+        };
+        ReconciliationTask task = reconciliation(node);
+        task.runOnce();
+        List<VaultReconciliation.Report> open = task.lastReports().stream()
+                .filter(report -> report.vaultId().equals(LANE_A_ID) || report.vaultId().equals(LANE_B_ID)).toList();
+        assertThat(open).as(open.toString()).extracting(VaultReconciliation.Report::verdict)
+                .containsOnly(VaultReconciliation.Verdict.BALANCED);
+        assertThat(open).allMatch(report -> report.height() == node.ledger.height);
+        assertThat(walks[0]).isGreaterThan(2);
+    }
+
+    /** Q10 (O2): a listed lane this node cannot resolve makes the whole open-vault pass UNAVAILABLE. */
+    @Test
+    void anUnresolvableListedLaneMakesTheOpenVaultUnavailable() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.counters.put(LANE_A_ID, owes(1_000_000, 60_000_000));
+        node.ledger.unresolvable.add(LANE_B_ID);
+        ReconciliationTask task = reconciliation(node);
+        task.runOnce();
+        Hash32 dedicated = settingsDedicatedId();
+        List<VaultReconciliation.Report> open = task.lastReports().stream()
+                .filter(report -> !report.vaultId().equals(dedicated)).toList();
+        assertThat(open).isNotEmpty().extracting(VaultReconciliation.Report::verdict)
+                .containsOnly(VaultReconciliation.Verdict.UNAVAILABLE);
+        assertThat(open).extracting(VaultReconciliation.Report::vaultId).contains(LANE_A_ID, LANE_B_ID);
+    }
+
+    Hash32 settingsDedicatedId() throws Exception {
+        return AssetSettlementSettings.parse(config(false)).pins().getFirst().vaultId();
+    }
+
+    /**
+     * O4: a relaying non-owner counts its delay for a lane deposit from when it first saw the record CREDITED (a
+     * CLAIM_DEPOSIT can credit a deposit long after it landed), not from the deposit's L1 slot.
+     */
+    @Test
+    void aRelayersDelayForAClaimedDepositCountsFromTheCredit() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node relayer = new Node(MEMBER_SEED);
+        Map<String, String> config = config(false);
+        Path key = temp.resolve("relayer.skey");
+        Files.writeString(key, HexFormat.of().formatHex(filled(32, 0x47)));
+        config.put("exit-relayer.enabled", "true");
+        config.put("exit-relayer.fee-wallet.key-file", key.toString());
+        config.put("accept.interval-ms", "60000");
+        config.put("accept.relayer-delay-ms", "600000");
+        long at = now;
+        now = at - 3_600_000L;
+        AssetSettlementExecutorFactory.CosignOnly product;
+        try {
+            product = (AssetSettlementExecutorFactory.CosignOnly) AssetSettlementExecutorFactory.create(config,
+                    relayer, () -> now).getFirst();
+        } finally {
+            now = at;
+        }
+        DepositAcceptor acceptor = product.acceptor().orElseThrow();
+        String deposit = "69".repeat(32);
+        byte[] datum = new DepositDatumV1(filled(28, 0xa1), new Address(feeAddress()).getBytes(), filled(28, 0xc1))
+                .encode();
+        put(utxo(deposit, 0, enterprise(vaultHash), 2_000_000, asset(LANE_A, 70), datum, null));
+        Hash32 depositId = GatewayIds.depositId(LANE_A_ID, Hash32.ofHex(deposit), 0);
+        // Landed a day ago, claimed (credited) only now, at height 450.
+        relayer.ledger.deposits.put(depositId, new DepositRecordV1(depositId, LANE_A_ID, Hash32.ofHex(deposit), 0,
+                SLOT_NOW - 86_400, 450, VaultOutputShape.DEPOSIT, DepositRecordV1.Status.CREDITED,
+                DepositAdmission.Reason.NONE, filled(28, 0xa1), BigInteger.valueOf(70), BigInteger.valueOf(2_000_000),
+                0, Hash32.of(filled(32, 5)), BigInteger.valueOf(70), BigInteger.valueOf(2_000_000)));
+        // One outcome per vault: the dedicated vault, lane A, lane B. Lane A's deposit waits for the delay...
+        assertThat(acceptor.runOnce().split("; ")[1]).isEqualTo("nothing to accept");
+        now += 600_001;
+        // ...then it is taken (and this relayer's unfunded wallet is the next thing it reports).
+        assertThat(acceptor.runOnce().split("; ")[1]).isNotEqualTo("nothing to accept");
+    }
+}

@@ -1637,6 +1637,11 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                         SettlementQueries.decodeSequence(request))).orElse(new byte[0]);
                 case SettlementQueries.DEPOSIT -> store.get(depositRecordKey(Hash32.of(request)))
                         .orElse(new byte[0]);
+                // ADR-065 Q8: the redeemed balance exits, which the reconciliation nets out of the liabilities.
+                case SettlementQueries.ESCAPE_COUNT -> SettlementQueries.encodeCount(records.escapeCount(store));
+                case SettlementQueries.ESCAPE_BY_SEQUENCE -> store.get(records.escapeIndexKey(
+                        SettlementQueries.decodeSequence(request))).orElse(new byte[0]);
+                case SettlementQueries.ESCAPE -> store.get(records.escapeKey(Hash32.of(request))).orElse(new byte[0]);
                 case SettlementQueries.REGISTRY -> store.get(AssetPaymentsContract.registryKey(Hash32.of(request)))
                         .orElse(new byte[0]);
                 // ADR-061 D14: a CIP-113 asset's hold, which members read before they co-sign a Settle.

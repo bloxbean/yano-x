@@ -105,7 +105,8 @@ final class DepositAcceptor {
                 return lastOutcome = OwnerAssembly.WARMING_UP;
             }
             List<String> outcomes = new ArrayList<>();
-            for (VaultPins pins : node.settings().pins()) {
+            // ADR-065 D12: the dedicated vaults, then each listed lane of the open vault (one lane per Accept).
+            for (VaultPins pins : OpenVaultLanes.all(node.settings(), node.committed())) {
                 try {
                     outcomes.add(accept(pins));
                 } catch (InterruptedException interrupted) {
@@ -125,7 +126,7 @@ final class DepositAcceptor {
         if (anchor.isEmpty()) return "no live anchor";
         Optional<ResolvedOutput> exitMode = node.l1().exitMode(pins);
         if (exitMode.isEmpty() || !normal(exitMode.get())) return "exit mode: acceptance by proof is M4a";
-        AssetSettlementSettings.ScriptRefs refs = node.settings().scriptRefs().get(pins.vaultId());
+        AssetSettlementSettings.ScriptRefs refs = node.settings().scriptRefs(pins);
         Optional<ResolvedOutput> vaultRef = node.l1().resolve(refs.vault());
         if (vaultRef.isEmpty()) return "no vault reference script";
         // ADR-061: a CIP-113 vault's Accept runs the deployment's scripts too, under the live wiring.
@@ -153,7 +154,11 @@ final class DepositAcceptor {
 
         // The co-signed Accept, the everyday path; a relayer that is not the owner only proves (Fable P2-2).
         String roundNote = "proved only";
-        if (cosign != null) {
+        // ADR-065 D16: once the ledger records the exit-mode freeze, no co-signed Accept is built.
+        Optional<String> freeze = AssetSettlementExecutorFactory.frozen(node.settings(), node.committed());
+        boolean frozen = freeze.isPresent();
+        if (frozen) roundNote = "co-signed Accept stops: " + freeze.get();
+        if (cosign != null && !frozen) {
             AcceptTxBuilder.Context context = context(pins, anchor.get(), exitMode.get(), scriptRefs, funding, pp);
             ProgrammableSettlement.Cip113 programmable = cip113;
             AssetSettlementExecutor.SignerMemory memory = signerMemory.getOrDefault(pins.vaultId(),
@@ -236,13 +241,34 @@ final class DepositAcceptor {
                     && record.get().outputIndex() == out.outpoint().index());
             if (record.isPresent() && record.get().status() == DepositRecordV1.Status.CREDITED
                     && record.get().vaultId().equals(pins.vaultId()) && record.get().height() <= anchorHeight
-                    && sameOutput && node.timeOf(record.get().slot()) <= youngest) {
+                    && sameOutput && node.timeOf(record.get().slot()) <= youngest
+                    && creditOldEnough(pins, id.get(), now)) {
                 credited.add(out);
             }
         }
         credited.sort((a, b) -> a.outpoint().compareTo(b.outpoint()));
         return credited;
     }
+
+    /**
+     * ADR-065 D10 (O4): a lane's deposit may have been credited long after it landed, by {@code CLAIM_DEPOSIT}, so a
+     * relaying non-owner also counts its delay from when it first saw the record {@code CREDITED} (the committed
+     * record carries the credit's app height, not its time). The owner, and a dedicated vault (whose records are
+     * credited at observation), are unaffected. Node-local and conservative: a restart starts the count again.
+     */
+    private boolean creditOldEnough(VaultPins pins, Hash32 depositId, long now) {
+        if (cosign != null || !pins.openVault()) return true;
+        long first = creditedSince.computeIfAbsent(depositId, ignored -> now);
+        return first + node.settings().tasks().relayerAcceptDelayMs() <= now;
+    }
+
+    /** When this relayer first saw each lane deposit {@code CREDITED}; the least recently seen is dropped first. */
+    private final Map<Hash32, Long> creditedSince = new java.util.LinkedHashMap<>(16, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Hash32, Long> eldest) {
+            return size() > 65_536;
+        }
+    };
 
     /** A built {@code Accept}, or why none was built. */
     record Attempt(AcceptTxBuilder.Built built, String failure) {

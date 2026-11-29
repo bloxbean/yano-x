@@ -51,6 +51,14 @@ public final class SettlementQueries {
     public static final String VAULT_COUNTERS = "asset-gateway/vault-counters";
     public static final String VAULT_HOLD = "asset-gateway/vault-hold";
     public static final String CIP113_WIRING = "asset-gateway/cip113-wiring";
+    /**
+     * ADR-065 Q8: the dense index of recorded balance-exit redemptions: {@code [count]} for an empty request, the
+     * escape nullifier at a {@code [sequence]} request, and the {@code EscapeRedemptionV1} record at a 32-byte
+     * nullifier request (empty when absent).
+     */
+    public static final String ESCAPE_COUNT = "asset-gateway/escape-count";
+    public static final String ESCAPE_BY_SEQUENCE = "asset-gateway/escape-by-sequence";
+    public static final String ESCAPE = "asset-gateway/escape";
 
     /** {@code [held]}: whether a CIP-113 vault's asset is in {@code ISSUER_HOLD} (ADR-061 D14). */
     public static byte[] encodeHold(boolean held) {

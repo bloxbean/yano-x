@@ -48,6 +48,12 @@ tasks.named('processResources', ProcessResources) {
                 'ProgrammableVaultExitDelegateAiken.plutus.json', 'ProgrammableVaultValidatorAiken.plutus.json'
         into 'META-INF/yano/asset-gateway/programmable-templates'
     }
+    // The ADR-065 open vault's backend templates (D15), for OpenVaultBackend; never a hard-coded hash.
+    from(rootProject.file('capabilities/asset-gateway-onchain/src/main/resources/META-INF/plutus')) {
+        include 'OpenVaultExitDelegate.plutus.json', 'OpenVaultValidator.plutus.json',
+                'OpenVaultExitDelegateAiken.plutus.json', 'OpenVaultValidatorAiken.plutus.json'
+        into 'META-INF/yano/asset-gateway/open-vault-templates'
+    }
 }
 
 java {

@@ -32,13 +32,16 @@ import java.util.Optional;
  *                           script {@code h}, whose {@code vaultAddress} is the 57-byte vault smart wallet
  *                           {@code base(Script(PLB), Script(h))}, and whose shard is the binding variant
  *                           ({@link ShardBackend#deriveProgrammable})
+ * @param open               ADR-065: present for one lane of the open vault. {@code vaultId} is then the lane id
+ *                           {@code laneId(asset)}, {@code asset} the lane asset, and the script, address and shard pins
+ *                           are the open vault's own, shared by every lane ({@link #shardSetId()})
  */
 public record VaultPins(Hash32 vaultId, AssetId asset, int addressNetworkId, byte[] vaultScriptHash,
                         byte[] vaultAddress, byte[] shardPolicyId, byte[] shardScriptHash, byte[] shardAddress,
                         Anchor anchor, byte[] exitModePolicyId, byte[] exitModeScriptHash, byte[] claimKeyPrefix,
                         byte[] depositKeyPrefix, byte[] domainStatusKey, BigInteger continuationFloor,
                         int maxSettleBatch, int maxExitBatch, long maxPauseMs, ShardBackend shardBackend,
-                        Optional<Programmable> programmable) {
+                        Optional<Programmable> programmable, Optional<Open> open) {
     /** The on-chain bound of a continuation's id list, whatever the profile says (r16). */
     public static final int ON_CHAIN_MAX_BATCH = 64;
 
@@ -77,6 +80,84 @@ public record VaultPins(Hash32 vaultId, AssetId asset, int addressNetworkId, byt
         }
     }
 
+    /**
+     * ADR-065: the open vault a lane belongs to. Its pins are derived at runtime from the committed registry (D12): the
+     * open vault's own pins with the lane asset and {@code laneId}. Node settings list only the open vault.
+     *
+     * @param domainId         the {@code GatewayDomain} the lane and open-vault ids derive from
+     * @param exitDelegateHash the exit delegate {@code e} (D14) the open vault takes as its last parameter
+     * @param backend          the backend that derived the open vault and {@code e} (D15)
+     */
+    public record Open(Hash32 domainId, byte[] exitDelegateHash, OpenVaultBackend backend) {
+        public Open {
+            Objects.requireNonNull(domainId, "domain id");
+            exitDelegateHash = hash(exitDelegateHash, "exit delegate hash");
+            Objects.requireNonNull(backend, "backend");
+        }
+
+        @Override
+        public byte[] exitDelegateHash() {
+            return exitDelegateHash.clone();
+        }
+
+        /** {@code OpenVaultId} (D2): the id of open-vault outputs that do not carry exactly one native asset. */
+        public Hash32 openVaultId() {
+            return org.yanoproject.x.assets.contracts.GatewayIds.openVaultId(domainId);
+        }
+    }
+
+    /** A dedicated vault's pins, native or CIP-113. */
+    public VaultPins(Hash32 vaultId, AssetId asset, int addressNetworkId, byte[] vaultScriptHash,
+                     byte[] vaultAddress, byte[] shardPolicyId, byte[] shardScriptHash, byte[] shardAddress,
+                     Anchor anchor, byte[] exitModePolicyId, byte[] exitModeScriptHash, byte[] claimKeyPrefix,
+                     byte[] depositKeyPrefix, byte[] domainStatusKey, BigInteger continuationFloor,
+                     int maxSettleBatch, int maxExitBatch, long maxPauseMs, ShardBackend shardBackend,
+                     Optional<Programmable> programmable) {
+        this(vaultId, asset, addressNetworkId, vaultScriptHash, vaultAddress, shardPolicyId, shardScriptHash,
+                shardAddress, anchor, exitModePolicyId, exitModeScriptHash, claimKeyPrefix, depositKeyPrefix,
+                domainStatusKey, continuationFloor, maxSettleBatch, maxExitBatch, maxPauseMs, shardBackend,
+                programmable, Optional.empty());
+    }
+
+    /**
+     * ADR-065 D12: the pins of {@code lane} in the open vault named by {@code open}: {@code vaultId = laneId(lane)}, and
+     * the open vault's script, address, shard, anchor, exit-mode thread and profile.
+     */
+    public static VaultPins openLane(Open open, AssetId lane, int addressNetworkId, byte[] openVaultScriptHash,
+                                     byte[] openVaultAddress, byte[] shardPolicyId, byte[] shardScriptHash,
+                                     byte[] shardAddress, Anchor anchor, byte[] exitModePolicyId,
+                                     byte[] exitModeScriptHash, byte[] claimKeyPrefix, byte[] depositKeyPrefix,
+                                     byte[] domainStatusKey, BigInteger continuationFloor, int maxSettleBatch,
+                                     int maxExitBatch, long maxPauseMs, ShardBackend shardBackend) {
+        return new VaultPins(org.yanoproject.x.assets.contracts.GatewayIds.laneId(open.domainId(), lane), lane,
+                addressNetworkId, openVaultScriptHash, openVaultAddress, shardPolicyId, shardScriptHash, shardAddress,
+                anchor, exitModePolicyId, exitModeScriptHash, claimKeyPrefix, depositKeyPrefix, domainStatusKey,
+                continuationFloor, maxSettleBatch, maxExitBatch, maxPauseMs, shardBackend, Optional.empty(),
+                Optional.of(open));
+    }
+
+    /** ADR-065: these pins for another lane of the same open vault. */
+    public VaultPins withLane(AssetId lane) {
+        Open pinned = open.orElseThrow(() -> new IllegalStateException("not a lane of the open vault"));
+        return openLane(pinned, lane, addressNetworkId, vaultScriptHash, vaultAddress, shardPolicyId,
+                shardScriptHash, shardAddress, anchor, exitModePolicyId, exitModeScriptHash, claimKeyPrefix,
+                depositKeyPrefix, domainStatusKey, continuationFloor, maxSettleBatch, maxExitBatch, maxPauseMs,
+                shardBackend);
+    }
+
+    /** ADR-065: true for a lane of the open vault. */
+    public boolean openVault() {
+        return open.isPresent();
+    }
+
+    /**
+     * The id that names this vault's shard set: the vault id of a dedicated vault, and {@code OpenVaultId} for a lane,
+     * whose shards every lane shares (D12: a shard mirror is the union of every lane's paid ids).
+     */
+    public Hash32 shardSetId() {
+        return open.map(Open::openVaultId).orElse(vaultId);
+    }
+
     /** A native vault's pins. */
     public VaultPins(Hash32 vaultId, AssetId asset, int addressNetworkId, byte[] vaultScriptHash,
                      byte[] vaultAddress, byte[] shardPolicyId, byte[] shardScriptHash, byte[] shardAddress,
@@ -109,6 +190,14 @@ public record VaultPins(Hash32 vaultId, AssetId asset, int addressNetworkId, byt
         Objects.requireNonNull(anchor, "anchor");
         Objects.requireNonNull(shardBackend, "shard backend");
         Objects.requireNonNull(programmable, "programmable");
+        Objects.requireNonNull(open, "open");
+        if (open.isPresent()) {
+            if (programmable.isPresent()) throw new IllegalArgumentException("an open-vault lane is native custody");
+            if (asset.isAda()) throw new IllegalArgumentException("there is no ADA lane (ADR-065 D2)");
+            if (!vaultId.equals(org.yanoproject.x.assets.contracts.GatewayIds.laneId(open.get().domainId(), asset))) {
+                throw new IllegalArgumentException("an open-vault lane's vault id is laneId(asset) (ADR-065 D2)");
+            }
+        }
         vaultScriptHash = hash(vaultScriptHash, "vault script hash");
         shardPolicyId = hash(shardPolicyId, "shard policy id");
         shardScriptHash = hash(shardScriptHash, "shard script hash");

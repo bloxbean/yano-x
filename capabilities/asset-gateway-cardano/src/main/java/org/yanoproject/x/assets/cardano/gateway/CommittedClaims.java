@@ -1,18 +1,23 @@
 package org.yanoproject.x.assets.cardano.gateway;
 
+import co.nstant.in.cbor.model.DataItem;
 import org.yanoproject.x.assets.cardano.support.settlement.AcceptBodyCheck;
 import org.yanoproject.x.assets.cardano.support.settlement.ExitRelayer;
 import org.yanoproject.x.assets.cardano.support.settlement.SettleBodyCheck;
+import org.yanoproject.x.assets.contracts.AssetId;
 import org.yanoproject.x.assets.contracts.DepositRecordV1;
 import org.yanoproject.x.assets.contracts.DomainStatusV1;
 import org.yanoproject.x.assets.contracts.Hash32;
 import org.yanoproject.x.assets.contracts.SettlementBatchV1;
 import org.yanoproject.x.assets.contracts.SettlementQueries;
+import org.yanoproject.x.assets.contracts.SettlementRecords;
 import org.yanoproject.x.assets.contracts.SettlementRecords.ClaimStatus;
+import org.yanoproject.x.assets.contracts.internal.AssetCbor;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.BiFunction;
 
 /**
@@ -113,6 +118,20 @@ final class CommittedClaims implements SettleBodyCheck.Committed, AcceptBodyChec
             return reserved;
         }
 
+        /** The confirmed inserts of one shard of a shard set: the union over {@code vaultIds} (ADR-065 D12). */
+        List<Hash32> paid(Set<Hash32> vaultIds, int shard) {
+            List<Hash32> paid = new ArrayList<>();
+            for (SettlementQueries.ClaimView view : claims) {
+                ClaimStatus status = view.status().status();
+                if (SettlementBatchV1.shardOf(view.leaf().claimId()) == shard
+                        && vaultIds.contains(view.leaf().vaultId())
+                        && (status == ClaimStatus.PAID || status == ClaimStatus.PAID_MISMATCH)) {
+                    paid.add(view.leaf().claimId());
+                }
+            }
+            return paid;
+        }
+
         /** The confirmed nullifier inserts of one shard, as {@link CommittedClaims#paid} reads them. */
         List<Hash32> paid(Hash32 vaultId, int shard) {
             List<Hash32> paid = new ArrayList<>();
@@ -125,6 +144,148 @@ final class CommittedClaims implements SettleBodyCheck.Committed, AcceptBodyChec
             }
             return paid;
         }
+    }
+
+    // ------------------------------------------------------------------ ADR-065 open vault
+
+    /**
+     * The asset-payments ledger's open-vault queries (ADR-065, {@code OpenVaultQueries}). The paths are the ledger's
+     * contract; this runtime decodes their small records itself so the gateway bundle carries no ledger classes
+     * ({@code OpenVaultRuntimeTest} cross-checks both against the ledger's own codecs).
+     */
+    static final String LANES = "asset-payments/lanes";
+    static final String EXIT_MODE = "asset-payments/exit-mode";
+
+    /**
+     * ADR-065 D6, D12: the listed lane ids in listing order ({@code ap/lanes}, {@code [* lane_id]}); an empty list when
+     * none is listed (an absent key), empty when the read fails or does not decode.
+     */
+    Optional<List<Hash32>> lanes() {
+        Optional<byte[]> answer = payload(LANES, new byte[0]);
+        if (answer.isEmpty()) return Optional.empty();
+        if (answer.get().length == 0) return Optional.of(List.of());
+        try {
+            List<Hash32> lanes = new ArrayList<>();
+            for (DataItem item : AssetCbor
+                    .array(AssetCbor.decodeArray(answer.get(),
+                            arities(MAX_LANES)), 0, MAX_LANES).getDataItems()) {
+                lanes.add(Hash32.of(AssetCbor.bytes(item, 32, 32)));
+            }
+            return Optional.of(List.copyOf(lanes));
+        } catch (RuntimeException malformed) {
+            return Optional.empty();
+        }
+    }
+
+    /** The bound of {@code ap/lanes} (ADR-065 D6: {@code open-vault.max-lanes} is at most 256). */
+    static final int MAX_LANES = 256;
+
+    private static int[] arities(int max) {
+        int[] out = new int[max + 1];
+        for (int i = 0; i <= max; i++) out[i] = i;
+        return out;
+    }
+
+    /**
+     * ADR-065 D12: a registry entry's asset and script hash, read from its leading fields
+     * ({@code [1, vault_id, [policy, name], script_hash, ...]}); empty when absent, unreadable, or not this id's.
+     */
+    Optional<RegistryAsset> registry(Hash32 vaultId) {
+        Optional<byte[]> answer = payload(SettlementQueries.REGISTRY, vaultId.bytes());
+        if (answer.isEmpty() || answer.get().length == 0) return Optional.empty();
+        try {
+            List<DataItem> items = AssetCbor
+                    .decodeArray(answer.get(), 10, 11).getDataItems();
+            if (AssetCbor.uintLong(items.get(0)) != 1) {
+                return Optional.empty();
+            }
+            Hash32 id = Hash32.of(AssetCbor.bytes(items.get(1), 32, 32));
+            List<DataItem> pair = AssetCbor
+                    .array(items.get(2), 2, 2).getDataItems();
+            AssetId asset = AssetId.of(
+                    AssetCbor.bytes(pair.get(0), 0, 28),
+                    AssetCbor.bytes(pair.get(1), 0, 32));
+            byte[] scriptHash = AssetCbor.bytes(items.get(3), 28, 28);
+            if (!id.equals(vaultId)) return Optional.empty();
+            return Optional.of(new RegistryAsset(id, asset, scriptHash));
+        } catch (RuntimeException malformed) {
+            return Optional.empty();
+        }
+    }
+
+    /** The leading fields of a registry entry the runtime reads. */
+    record RegistryAsset(Hash32 vaultId, AssetId asset, byte[] scriptHash) {
+    }
+
+    static final String OPEN_VAULT_GATE = "asset-payments/open-vault-gate";
+
+    /**
+     * ADR-065 D6 gates 2 and 3: which of the open vault's shard bootstrap and anchor bootstrap the ledger has recorded
+     * ({@code ap/open-vault-gate}, {@code [1, shard_bootstrap_tx, anchor_bootstrap_tx, height, anchor_advance_tx]}, each
+     * transaction empty until recorded); empty when the read fails or does not decode.
+     */
+    Optional<Gate> openVaultGate() {
+        Optional<byte[]> answer = payload(OPEN_VAULT_GATE, new byte[0]);
+        if (answer.isEmpty()) return Optional.empty();
+        if (answer.get().length == 0) return Optional.of(new Gate(false, false));
+        try {
+            List<DataItem> items = AssetCbor.decodeArray(answer.get(), 5).getDataItems();
+            if (AssetCbor.uintLong(items.get(0)) != 1) return Optional.empty();
+            return Optional.of(new Gate(AssetCbor.bytes(items.get(1), 0, 32).length == 32,
+                    AssetCbor.bytes(items.get(2), 0, 32).length == 32));
+        } catch (RuntimeException malformed) {
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * ADR-065 Q8: every recorded balance-exit redemption, in one walk of the dense index; empty when the walk cannot
+     * complete, so the reconciliation never nets from a partial list.
+     */
+    Optional<List<SettlementRecords.EscapeRedemptionV1>> redemptions() {
+        Optional<Long> count = payload(SettlementQueries.ESCAPE_COUNT, new byte[0]).map(bytes -> {
+            try {
+                return SettlementQueries.decodeCount(bytes);
+            } catch (RuntimeException malformed) {
+                return -1L;
+            }
+        });
+        if (count.isEmpty() || count.get() < 0) return Optional.empty();
+        List<SettlementRecords.EscapeRedemptionV1> out = new ArrayList<>();
+        for (long sequence = 0; sequence < count.get(); sequence++) {
+            Optional<byte[]> id = payload(SettlementQueries.ESCAPE_BY_SEQUENCE,
+                    SettlementQueries.encodeSequence(sequence));
+            if (id.isEmpty() || id.get().length != Hash32.BYTES) return Optional.empty();
+            Optional<byte[]> record = payload(SettlementQueries.ESCAPE, id.get());
+            if (record.isEmpty() || record.get().length == 0) return Optional.empty();
+            try {
+                out.add(SettlementRecords.EscapeRedemptionV1.decode(record.get()));
+            } catch (RuntimeException malformed) {
+                return Optional.empty();
+            }
+        }
+        return Optional.of(List.copyOf(out));
+    }
+
+    /** The recorded open-vault bootstraps. */
+    record Gate(boolean shardBootstrap, boolean anchorBootstrap) {
+    }
+
+    /**
+     * ADR-065 D16: whether the ledger has recorded the exit-mode freeze ({@code ap/exit-mode} is present). A failed
+     * read is empty, which callers treat as a reason to wait.
+     */
+    Optional<Boolean> exitModeRecorded() {
+        return payload(EXIT_MODE, new byte[0]).map(bytes -> bytes.length > 0);
+    }
+
+    /**
+     * The confirmed nullifier inserts of one shard of a shard set: every {@code PAID} or {@code PAID_MISMATCH} claim
+     * whose vault id is in {@code vaultIds} (ADR-065 D12: an open-vault shard's mirror is the union of every lane's).
+     */
+    Optional<List<Hash32>> paid(Set<Hash32> vaultIds, int shard) {
+        Optional<Index> index = index();
+        return index.map(found -> found.paid(vaultIds, shard));
     }
 
     /**

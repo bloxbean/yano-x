@@ -78,6 +78,9 @@ public final class PayoutConfirmation {
     private static final byte[] STATUS_SEGMENT = ascii("claim-status/");
     private static final byte[] PAYOUT_SEGMENT = ascii("payout/");
     private static final byte[] ESCAPE_SEGMENT = ascii("escape/");
+    /** The dense index of redeemed escape nullifiers (ADR-065 Q8): a count and one key per sequence. */
+    private static final byte[] ESCAPE_COUNT_SEGMENT = ascii("escape-count");
+    private static final byte[] ESCAPE_INDEX_SEGMENT = ascii("escape-index/");
     private static final byte[] DOMAIN_STATUS_SEGMENT = ascii("domain-status");
     private static final int MAX_PREFIX_BYTES = 64;
 
@@ -261,6 +264,21 @@ public final class PayoutConfirmation {
 
     public byte[] escapeKey(Hash32 escapeNullifier) {
         return concat(prefix, ESCAPE_SEGMENT, escapeNullifier.bytes());
+    }
+
+    /** The number of recorded balance-exit redemptions, the dense index's size. */
+    public byte[] escapeCountKey() {
+        return concat(prefix, ESCAPE_COUNT_SEGMENT);
+    }
+
+    /** The escape nullifier of the redemption recorded {@code sequence}-th, from 0. */
+    public byte[] escapeIndexKey(long sequence) {
+        return concat(prefix, ESCAPE_INDEX_SEGMENT, java.nio.ByteBuffer.allocate(Long.BYTES).putLong(sequence).array());
+    }
+
+    /** The recorded redemptions' count, 0 before the first. */
+    public long escapeCount(AssetAccounts.Store store) {
+        return store.get(escapeCountKey()).map(SettlementQueries::decodeCount).orElse(0L);
     }
 
     /** The domain status leaf's key, the vault script's pinned {@code domainStatusKey} (D8a). */
@@ -611,8 +629,23 @@ public final class PayoutConfirmation {
             // A re-redemption after a rolled-back exit is a no-op; the first record stays.
             return Result.of(Disposition.DUPLICATE, sameTx ? "already recorded" : "already redeemed");
         }
+        // ADR-065 Q8: the redeemed leaf's amounts are what left custody (the script debits the continuation by the
+        // leaf's vaultLovelace exactly); the payout output may carry more, a builder's min-UTxO top-up.
+        Optional<ExitLeafV1> leaf;
+        try {
+            leaf = new AssetAccounts(prefix, store).balance(exit.vaultId(), exit.holderId());
+        } catch (RuntimeException unreadable) {
+            leaf = Optional.empty();
+        }
+        BigInteger quantity = leaf.map(ExitLeafV1::amount).orElse(exit.payout().quantity());
+        BigInteger lovelace = leaf.map(ExitLeafV1::vaultLovelace).orElse(exit.payout().lovelace());
         store.put(key, new EscapeRedemptionV1(exit.escapeNullifier(), exit.vaultId(), exit.holderId(), exit.txId(),
-                exit.payout().recipient(), exit.payout().quantity(), exit.payout().lovelace(), height).encode());
+                exit.payout().recipient(), quantity, lovelace, height).encode());
+        // ADR-065 Q8: a dense index of redemptions, so the reconciliation (D15, 059-D8g §6) can net the balances that
+        // have left on L1 out of the liabilities without a range scan.
+        long sequence = escapeCount(store);
+        store.put(escapeIndexKey(sequence), exit.escapeNullifier().bytes());
+        store.put(escapeCountKey(), SettlementQueries.encodeCount(sequence + 1));
         return Result.of(Disposition.RECORDED, "balance exit recorded");
     }
 

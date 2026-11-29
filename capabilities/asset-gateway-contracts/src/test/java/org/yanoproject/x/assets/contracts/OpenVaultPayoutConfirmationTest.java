@@ -204,6 +204,38 @@ class OpenVaultPayoutConfirmationTest {
         assertThat(apply(exit).disposition()).isEqualTo(Disposition.RECORDED);
         assertThat(store.get(confirmation.escapeKey(nullifier))).isPresent();
         assertThat(apply(exit).disposition()).isEqualTo(Disposition.DUPLICATE);
+        // Q8: the dense redemption index names it once, for the reconciliation.
+        assertThat(confirmation.escapeCount(store)).isEqualTo(1);
+        assertThat(store.get(confirmation.escapeIndexKey(0))).contains(nullifier.bytes());
+        byte[] other = filled(28, 0xa2);
+        Hash32 second = GatewayIds.escapeNullifier(NEWT_LANE, other);
+        assertThat(apply(new BalanceExitObservationV1(DOMAIN, NEWT_LANE, Hash32.of(filled(32, 0x74)), 901, BLOCK,
+                second.bytes()[31] & 0x0f, 1, second, other, pays(10, 1_200_000), new Continuation(1, BigInteger.ZERO,
+                BigInteger.valueOf(2_000_000), 0, Hash32.of(filled(32, 1))), true)).disposition())
+                .isEqualTo(Disposition.RECORDED);
+        assertThat(confirmation.escapeCount(store)).isEqualTo(2);
+        assertThat(store.get(confirmation.escapeIndexKey(1))).contains(second.bytes());
+    }
+
+    /**
+     * Q8: a redemption records the redeemed exit leaf's amount and vaultLovelace, what custody paid, not the payout
+     * output's lovelace, which carries the builder's min-UTxO top-up.
+     */
+    @Test
+    void aRedemptionRecordsTheExitLeafsAmountsNotTheToppedUpPayout() {
+        byte[] holder = filled(28, 0xa3);
+        store.put(accounts.exitLeafKey(NEWT_LANE, holder), new ExitLeafV1(filled(28, 0xb3), NEWT_LANE,
+                BigInteger.valueOf(40), BigInteger.valueOf(1_000_000)).encode());
+        Hash32 nullifier = GatewayIds.escapeNullifier(NEWT_LANE, holder);
+        BalanceExitObservationV1 exit = new BalanceExitObservationV1(DOMAIN, NEWT_LANE, Hash32.of(filled(32, 0x75)),
+                902, BLOCK, nullifier.bytes()[31] & 0x0f, 1, nullifier, holder, pays(40, 1_234_567),
+                new Continuation(1, BigInteger.ZERO, BigInteger.valueOf(2_000_000), 0, Hash32.of(filled(32, 1))),
+                true);
+        assertThat(apply(exit).disposition()).isEqualTo(Disposition.RECORDED);
+        SettlementRecords.EscapeRedemptionV1 record = SettlementRecords.EscapeRedemptionV1.decode(
+                store.get(confirmation.escapeKey(nullifier)).orElseThrow());
+        assertThat(record.quantity()).isEqualTo(BigInteger.valueOf(40));
+        assertThat(record.lovelace()).isEqualTo(BigInteger.valueOf(1_000_000));
     }
 
     @Test
