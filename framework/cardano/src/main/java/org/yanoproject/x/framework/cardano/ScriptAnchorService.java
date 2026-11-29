@@ -509,13 +509,18 @@ final class ScriptAnchorService {
      * (ADR 008.4 §2.5). Identity — thread policy id + validator hash — derives
      * from the seed UTxO consumed here; it is persisted on L1 confirmation.
      * Needs no member signatures: identity starts at the minted token.
+     *
+     * <p>With a pinned identity (ADR-059 D8b) the identity is installed from configuration before
+     * its thread exists on L1. The leader then still mints that thread, once: only while nothing
+     * has been anchored and no thread UTxO of the pinned policy is live, and only if the seed it
+     * would consume derives exactly the pinned policy, validator and thread name.
      */
     Map<String, Object> bootstrap() {
         if (!leader)
             throw new IllegalStateException("Script-anchor bootstrap must run on the anchor node "
                     + "(anchor.enabled: true)");
         synchronized (anchorLock) {
-            if (bootstrapped()) {
+            if (bootstrapped() && pendingBootstrap == null && !pinnedThreadUnminted()) {
                 Map<String, Object> existing = identityStatus();
                 existing.put("alreadyBootstrapped", true);
                 return existing;
@@ -527,6 +532,14 @@ final class ScriptAnchorService {
             }
             try {
                 BuiltBootstrap built = buildBootstrapTx();
+                AnchorProfileSettings.PinnedIdentity pinned = profile.pinned();
+                if (pinned != null && (!Arrays.equals(built.policyId(), pinned.threadPolicyId())
+                        || !Arrays.equals(built.scriptHash(), pinned.scriptHash())
+                        || !Arrays.equals(threadTokenName(), pinned.threadAssetName()))) {
+                    throw new IllegalStateException("the anchor wallet's seed UTxO derives thread policy "
+                            + HexUtil.encodeHexString(built.policyId()) + ", not the pinned "
+                            + pinned.threadPolicyHex() + " (or the thread name differs from the pin)");
+                }
                 String txHash = txSubmitter.apply(built.txCbor());
                 pendingBootstrap = new PendingBootstrap(txHash, built.policyId(), built.scriptHash(),
                         built.datumHeight(), System.currentTimeMillis());
@@ -545,6 +558,39 @@ final class ScriptAnchorService {
                 throw new IllegalStateException(lastError, failure);
             }
         }
+    }
+
+    /**
+     * A pinned identity whose thread was never minted: nothing anchored, no bootstrap observed, and
+     * no live thread UTxO of the pinned policy at the pinned validator. An unreadable L1 view counts
+     * as minted (fail closed).
+     */
+    private boolean pinnedThreadUnminted() {
+        AnchorProfileSettings.PinnedIdentity pinned = profile.pinned();
+        if (pinned == null || lastAnchoredHeight() != 0L
+                || ledger.metaLong(META_SCRIPT_BOOTSTRAP_SLOT, 0L) != 0L
+                || loadObservedBootstrap() != null) {
+            return false;
+        }
+        UtxoState utxoState = utxoStateSupplier.get();
+        if (utxoState == null) {
+            return false;
+        }
+        String scriptAddress = AddressProvider.getEntAddress(
+                Credential.fromScript(pinned.scriptHash()), network).getAddress();
+        String policyHex = pinned.threadPolicyHex();
+        for (int page = 1; page <= ANCHOR_UTXO_MAX_PAGES; page++) {
+            List<Utxo> candidates = utxoState.getUtxosByAddress(scriptAddress, page, ANCHOR_UTXO_PAGE_SIZE);
+            for (Utxo candidate : candidates) {
+                if (isThreadUtxo(candidate, scriptAddress, policyHex)) {
+                    return false;
+                }
+            }
+            if (candidates.size() < ANCHOR_UTXO_PAGE_SIZE) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private record BuiltBootstrap(byte[] txCbor, byte[] policyId, byte[] scriptHash,

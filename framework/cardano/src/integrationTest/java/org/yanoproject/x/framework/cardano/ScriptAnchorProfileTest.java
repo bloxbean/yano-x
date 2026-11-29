@@ -588,6 +588,45 @@ class ScriptAnchorProfileTest {
     }
 
     @Test
+    void pinnedLeaderMintsItsPinnedThreadOnceWhenItIsNotYetOnL1() throws Exception {
+        // A chain that pins its identity from genesis (an ADR-065 open vault requires it) installs the pin before the
+        // thread exists; the leader must still be able to mint exactly that thread from the pinned seed.
+        AnchorScriptArtifacts artifacts = new AnchorScriptArtifacts(AppChainConfig.AnchorScriptConfig.defaults());
+        byte[] policy = AnchorScriptArtifacts.scriptHash(artifacts.threadPolicy(
+                HexUtil.decodeHexString("cc".repeat(32)), 0));
+        byte[] scriptHash = AnchorScriptArtifacts.scriptHash(artifacts.validator(policy));
+        AnchorProfileSettings pinned = pinnedProfile(policy, CHAIN_ID.getBytes(StandardCharsets.UTF_8), scriptHash);
+        Pair pair = pair(pinned, false, Optional::empty);
+        pair.leader().installPinnedIdentity();
+        assertThat(pair.leader().bootstrapped()).isTrue();
+
+        Fixture fixture = bootstrap(pair);
+        assertThat(fixture.policy()).isEqualTo(HexUtil.encodeHexString(policy));
+        assertThat(fixture.scriptHash()).isEqualTo(HexUtil.encodeHexString(scriptHash));
+        assertThat(submitted).hasSize(1);
+
+        // Once the thread is live, the pinned leader never mints again.
+        assertThat(pair.leader().bootstrap()).containsEntry("alreadyBootstrapped", true);
+        assertThat(submitted).hasSize(1);
+    }
+
+    @Test
+    void pinnedLeaderRefusesToMintAThreadOtherThanThePinnedOne() {
+        byte[] other = fill(28, 0x42);
+        byte[] otherScript = AnchorScriptArtifacts.scriptHash(
+                new AnchorScriptArtifacts(AppChainConfig.AnchorScriptConfig.defaults()).validator(other));
+        Pair pair = pair(pinnedProfile(other, CHAIN_ID.getBytes(StandardCharsets.UTF_8), otherScript), false,
+                Optional::empty);
+        pair.leader().installPinnedIdentity();
+        utxoState.put(wallet, List.of(walletUtxo("cc".repeat(32), 0, 100_000_000)));
+
+        assertThatThrownBy(() -> pair.leader().bootstrap())
+                .isInstanceOf(IllegalStateException.class)
+                .hasStackTraceContaining("not the pinned");
+        assertThat(submitted).isEmpty();
+    }
+
+    @Test
     void pinnedIdentityFailsClosedOnEveryMismatch() throws Exception {
         Pair pair = pair(AnchorProfileSettings.defaults(), false, Optional::empty);
         Fixture fixture = bootstrapAndAdvance(pair, 9);
