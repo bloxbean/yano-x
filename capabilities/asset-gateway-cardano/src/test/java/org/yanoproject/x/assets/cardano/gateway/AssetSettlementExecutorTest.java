@@ -147,6 +147,12 @@ class AssetSettlementExecutorTest {
         @Override default long getRollbackFloorSlot() { return 0; }
 
         @Override default void rollbackToSlot(long slot) { throw new UnsupportedOperationException(); }
+
+        @Override
+        default org.yanoproject.api.utxo.UtxoReadView openUtxoReadView(String subject, boolean credential,
+                                                                       boolean descending) {
+            return new PagedReadView(this, subject);
+        }
     }
 
     UtxoState view() {
@@ -284,7 +290,8 @@ class AssetSettlementExecutorTest {
                 case SettlementQueries.CIP113_WIRING -> approved != null
                         && Arrays.equals(approved.fields().dispatcher(), request)
                         ? SettlementQueries.encodeWiring(approved) : new byte[0];
-                default -> throw new IllegalArgumentException(path);
+                default -> throw new org.yanoproject.x.framework.api.appchain.AppQueryException(
+                        org.yanoproject.x.framework.api.appchain.AppQueryException.Code.UNSUPPORTED, path);
             };
         }
     }

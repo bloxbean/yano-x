@@ -13,6 +13,9 @@ import org.yanoproject.x.assets.contracts.DepositAdmission;
 import org.yanoproject.x.assets.contracts.DepositDatumV1;
 import org.yanoproject.x.assets.contracts.GatewayIds;
 import org.yanoproject.x.assets.contracts.Hash32;
+import org.yanoproject.x.assets.contracts.LaneContinuationV1;
+import org.yanoproject.x.assets.contracts.LaneTopUpV1;
+import org.yanoproject.x.assets.contracts.OpenDepositClaimV1;
 import org.yanoproject.x.assets.contracts.VaultOutputShape;
 import org.yanoproject.x.framework.api.appchain.l1view.L1Observation;
 import org.yanoproject.x.framework.api.appchain.l1view.L1Observer;
@@ -92,6 +95,25 @@ final class AssetVaultDepositObserver implements L1Observer {
             List<TransactionOutput> outputs = transaction.getOutputs();
             for (int index = 0; index < outputs.size(); index++) {
                 TransactionOutput output = outputs.get(index);
+                if (output != null && output.getAddress() != null && settings.openVault()
+                        .filter(open -> open.address().equals(output.getAddress())).isPresent()) {
+                    // ADR-065 D5: an output at the open address, reported with the open-vault claim schema.
+                    OpenDepositClaimV1 open;
+                    try {
+                        open = openClaim(settings.openVault().get(), txId, index, slot, blockId, output);
+                    } catch (RuntimeException unreadable) {
+                        counters.count("unreadable");
+                        continue; // deterministic on every member; never a halt (I2)
+                    }
+                    if (open == null) {
+                        counters.count("custody");
+                        continue;
+                    }
+                    counters.count("open." + open.shape().name());
+                    observations.add(L1Observation.transaction(observerId, txId.bytes(), index, slot, blockHash,
+                            open.encode()));
+                    continue;
+                }
                 AssetVaultDepositSettings.Vault vault = output == null || output.getAddress() == null
                         ? null : vaultsByAddress.get(output.getAddress());
                 if (vault == null) continue;
@@ -154,6 +176,47 @@ final class AssetVaultDepositObserver implements L1Observer {
         return new AssetDepositClaimV1(GatewayIds.depositId(vault.vaultId(), txId, index), vault.vaultId(), txId,
                 index, slot, blockId, shape, beneficiary, summary.registeredQuantity(), summary.lovelace(),
                 summary.otherAssetCount(), summary.valueHash());
+    }
+
+    /**
+     * ADR-065 D5: the claim of one output at the open address, read from the block alone (I51), or null for a lane
+     * continuation with a lane-clean value (custody of the lane its datum names). The shape is the D4 shape of the
+     * datum; the id is the datum's lane for a lovelace-only top-up and {@code laneOf(value)} for every other output
+     * ({@link OpenDepositClaimV1#of}). An output with a value entry the observer cannot represent is unreadable and
+     * skipped (the ledger never creates one), so a hidden entry can never change the lane a value is keyed by.
+     */
+    private OpenDepositClaimV1 openClaim(OpenVaultObserverSettings open, Hash32 txId, int index, long slot,
+                                         Hash32 blockId, TransactionOutput output) {
+        byte[] datum = inlineDatum(output.getInlineDatum());
+        VaultOutputShape shape = VaultOutputShape.classifyOpen(datum);
+        OutputValues.ObservedValue value = OutputValues.of(output.getAmounts());
+        if (value.unrepresentable() > 0) throw new IllegalArgumentException("unrepresentable value entry");
+        Optional<Hash32> datumLane = switch (shape) {
+            case LANE_CONTINUATION -> LaneContinuationV1.decode(datum).map(LaneContinuationV1::laneId);
+            case LANE_TOP_UP -> LaneTopUpV1.decode(datum).map(LaneTopUpV1::laneId);
+            default -> Optional.empty();
+        };
+        if (shape == VaultOutputShape.LANE_CONTINUATION && (value.assets().isEmpty()
+                || (value.assets().size() == 1 && GatewayIds.laneId(settings.domainId(),
+                value.assets().firstKey()).equals(datumLane.orElseThrow())))) {
+            return null; // D4: custody of the lane its datum names, never a deposit
+        }
+        OpenDepositClaimV1.Beneficiary beneficiary;
+        if (shape != VaultOutputShape.DEPOSIT) {
+            beneficiary = new OpenDepositClaimV1.NotApplicable();
+        } else if (!settings.datumBounds().accepts(datum)) {
+            beneficiary = new OpenDepositClaimV1.Malformed(AssetDepositClaimV1.MalformedReason.DATUM_OUT_OF_BOUNDS);
+        } else {
+            OpenDepositClaimV1.Beneficiary decoded;
+            try {
+                decoded = new OpenDepositClaimV1.Datum(DepositDatumV1.decode(datum));
+            } catch (IllegalArgumentException undecodable) {
+                decoded = new OpenDepositClaimV1.Malformed(AssetDepositClaimV1.MalformedReason.DATUM_UNDECODABLE);
+            }
+            beneficiary = decoded;
+        }
+        return OpenDepositClaimV1.of(settings.domainId(), txId, index, slot, blockId, shape, datumLane, beneficiary,
+                value.lovelace(), value.assets());
     }
 
     /**
@@ -228,6 +291,7 @@ final class AssetVaultDepositObserver implements L1Observer {
                 "domainId", settings.domainId().hex(),
                 "chainId", settings.chainId(),
                 "vaults", settings.vaults().size(),
+                "openVault", settings.openVault().map(open -> open.openVaultId().hex()).orElse(""),
                 "claimSchema", AssetDepositClaimV1.CLAIM_SCHEMA,
                 "observed", counters.snapshot());
     }

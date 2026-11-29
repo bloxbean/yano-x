@@ -1,7 +1,8 @@
 # Asset gateway, Cardano runtime plugin
 
 This module is the runtime bundle `org.yanoproject.x.asset-gateway.cardano` of ADR-059. It contributes the gateway's
-L1 observers (`asset-vault-deposit-v1`, `asset-vault-payout-v1`, `asset-anchor-v1`, `asset-shard-bootstrap-v1`), the
+L1 observers (`asset-vault-deposit-v1`, `asset-vault-payout-v1`, `asset-anchor-v1`, `asset-shard-bootstrap-v1`,
+`asset-exit-mode-v1`), the
 `asset-anchor-handoff-v1` membership-handoff gate, and the `asset-settlement` effect executor. The settlement
 builders and the members' body check live in the pure support library `asset-gateway-cardano-support`.
 
@@ -142,3 +143,120 @@ valid file (missing, unreadable, negative, or further ahead of the tip than any 
 until its applied tip is 10 minutes past its start slot. A `Settle` submitted before the restart is still followed
 from the reference the effect runtime persisted. Pending inserts are not persisted: after a restart, the next payout on
 a shard whose payout is still unconfirmed waits for the payout observer, about the stability window.
+
+## The open vault (ADR-065)
+
+One genesis open vault holds any listed native token in lanes. Node settings name only the open vault; every lane's
+pins are derived at runtime from the committed registry (`asset-payments/lanes` and each lane's registry entry).
+
+- **Observers.** The deposit, payout and shard-bootstrap observers take an optional `open-vault.*` block
+  (`script-hash`, `address`, `shard-policy`, `shard-address`, `backend`), exactly the keys the payments ledger
+  compares with its genesis. The block is part of each observer's consensus identity; without it the identity bytes
+  are unchanged. The deposit observer emits `OpenDepositClaimV1` (lane-clean continuations are custody and skipped;
+  lovelace-only top-ups are keyed by their datum lane, everything else by `laneOf(value)`); the payout observer reports
+  the open forms (paid ids from `LaneContinuationV1` or `SweepPaidV1`, the lane quantity found by hashing each payout
+  asset, the swept-assets digest, the balance-exit form); the bootstrap observer reports the open vault's shards under
+  `OpenVaultId` at event ordinal 16. `asset-exit-mode-v1` (`exit-mode.policy-id`, `exit-mode.script-hash`,
+  `min-stability-depth`) reports the exit-mode thread moving to `EXIT`. All are pure functions of the L1 block.
+- **Executor.** `effects.executors.asset-settlement.open-vault.*` adds `exit-delegate-hash`, `continuation-floor` (the
+  genesis value) and the three reference-script outpoints (`script-ref`, `shard-script-ref`,
+  `exit-delegate-script-ref`). At startup the selected backend's exit delegate and open vault for the configured
+  parameters must equal the pins, and each applied script must be below the 15,500-byte guard (otherwise select
+  `open-vault.backend = aiken`). One executor scope serves every lane; batches are per `(lane, shard)` and submissions
+  are serialised per shard by the shared assembly; a shard mirror is the union of every lane's paid ids. Members check
+  a lane request against the lane its lead redeemer names, which must be listed in their own state. After the ledger
+  records the exit-mode freeze, or while the flag cannot be confirmed (any failed read on a domain with an open vault;
+  any failure but a confirmed `UNSUPPORTED` on a domain without one), no `Settle` or co-signed `Accept` is built or
+  signed.
+- **Builders.** `OpenVaultTxBuilder` builds `RefundReleased`, `RefundUncredited`, `RefundAbsent`, `Consolidate` and
+  `BalanceExit` (the last four through the exit delegate's withdrawal). Refunds need the deposit's refund key and a
+  `BalanceExit` the holder's key, so they are user transactions; the relayer relays lane `Exit`s.
+- **Reconciliation.** Each listed lane is reconciled like a dedicated vault against its own counters: its backing is
+  its datum-bound accepted custody plus its live `CREDITED` deposits; every other output at the open address goes to
+  one open-vault bucket (held, released, malformed, unattributed, operational, in flight) that never alerts. A pass
+  reads one committed height, resolves exactly the lanes it listed, and retries its committed reads when the height or
+  the lane list moved; a listed lane it cannot resolve, or an address the pass's L1 snapshot could not read whole,
+  makes the pass `UNAVAILABLE`. A lane's in-flight payouts are only its reserved claims whose nullifiers, with the
+  committed inserts, the live lane continuations' paid ids and this node's own pending inserts, explain the shard's
+  live root; a shard that cannot be explained (for example chained payouts of one lane) falls back, for that shard
+  only, to counting its reserved claims as possibly in flight, with a note. Only accepted custody of a listed lane is
+  payout evidence, and this node's pending inserts count one transaction at a time. Those pending inserts are
+  captured before the pass's L1 snapshot and never change during it; retiring the ones committed state accounts for,
+  or that can never land, is the executor's and relayer's job, not the reconciliation's.
+- **One L1 point per pass.** Every L1 read of a pass (the exit-mode thread, every dedicated vault address, the open
+  vault address and the shard addresses) is taken inside ONE call of the host's point-pinned read
+  (`readAtLatestAppliedPoint`), so all of them share one named point (slot and block hash) by construction. Each
+  address is read through the host's consistent address listing (`openUtxoReadView`), which reports a failure instead
+  of ending early; an address is read whole only when its listing reached its end without an error. A view without
+  that listing, a listing error, the host's own listing bounds (100,000 outputs and 5 s per address in Yano
+  0.1.0-pre20), or more than `reconciliation.max-address-outputs` outputs make that address unreadable: its reports
+  are `UNAVAILABLE` with the reason, never computed from a truncated read. The setting defaults to the host's bound
+  (100,000); the lower of the two always applies, so a higher setting only matters on a host with a higher bound. The
+  payout builder's custody selection keeps its own cap. An output created after the named slot, or a listing no longer
+  current while the store names a known, different applied point (another slot, or the same slot with two known and
+  different block hashes), means an apply, or an apply and a rollback back to the same point, intervened: the whole
+  read is taken again, at most 3 times, before every report is `UNAVAILABLE`. A listing's final check that fails while
+  the applied point stands or cannot be told (its deadline, a missing hash, an unreadable point) makes that address
+  alone unreadable. A view that cannot be acquired, or that names no point, fails the snapshot: every report is
+  `UNAVAILABLE` (a failed pass never keeps the previous pass's verdicts), and when the ledger flag establishes exit
+  mode each custody address is an `UNAVAILABLE` row with the reason and no point. Every row carries the point of the
+  snapshot its attempt acquired, `UNAVAILABLE` rows included, and no point when that attempt acquired none. The open
+  vault's bootstrap doctor runs once per pass, after the checked reports are published and outside the retakes. The
+  host holds L1 apply while the pinned read runs, so a pass delays block application for the time it takes to list
+  those addresses: its size is bounded by the outputs at the thread, vault, open-vault and shard addresses, at most
+  the per-address cap each. Keep `reconciliation.interval-ms` well above that time on a vault that holds many outputs,
+  and consolidate custody that grows without bound.
+- **Committed state against the snapshot.** The committed height is read immediately before the snapshot; committed
+  state at that height reflects only L1 observations that were stable before the snapshot, so the snapshot covers it.
+  Committed reads are not part of the pinned read: in normal mode they are pinned per vault to one committed height.
+  When any report is an alerting shortfall (`DISCREPANCY` or `FLOOR_SHORT`) computed from committed state above that
+  height, for example a deposit credited after the snapshot, the WHOLE pass is taken again (a new covered height, a
+  new full snapshot, a new mode decision and every report), at most 3 times, and otherwise every report is
+  `UNAVAILABLE` ("committed state newer than the L1 snapshot"). A retake reads the vaults (or the open vault) whose
+  shortfall triggered it first, right after its snapshot, so it converges while blocks keep landing. `IN_FLIGHT` is
+  not an alert and stands at any height. So every row of a pass has one L1 point and one mode. Known limit: when one
+  snapshot takes longer than the app block interval and traffic keeps committing blocks, even the retake's first reads
+  can land above its covered height, and a persistent alert then shows as `UNAVAILABLE`. A unit (a dedicated vault, or
+  the open vault) still triggering when a pass exhausts its retakes, as it was when the previous pass exhausted them,
+  is persistent: the vaults or lanes whose shortfall it is are marked `persistent` in their notes and in the task
+  summary (a lane names its open vault as the persistent unit and itself as this pass's trigger), never their healthy
+  siblings; an exhausted pass reports one row per row of its final attempt, without reading the lane list again, and
+  the unit's transition is logged once at WARN; any pass that does not exhaust its retakes resets this. Operators
+  should treat a persistent unit like the alert. A covered height that cannot be read also retakes and ends
+  `UNAVAILABLE`, with the reason "covered height unknown", but never counts toward persistence: only a shortfall whose
+  two heights are known and ordered does. In exit mode the committed height is informational only and never
+  invalidates the raw L1 totals.
+- **Exit mode.** Exit mode is the ledger's recorded freeze, or the exit-mode thread verified in `EXIT` in the pass's
+  snapshot by the exit-mode observer's own strict decoder (a 32-byte frozen root and in-range height and timestamp; a
+  malformed datum is neither `EXIT` nor `NORMAL`). Then every pass reports, per address (each dedicated vault's and
+  the open vault's), the raw custody at the snapshot's point: the address, the L1 point, the output count, the
+  lovelace and every native asset unit with its total, unclassified, with status `EXIT_MODE` and no verdict (ADR-065
+  D16 r12); the normal-mode accounting fields (asset, liabilities, accepted custody, difference) are left out of those
+  rows. An address the snapshot could not read whole is a row of its own: status `UNAVAILABLE`, the address, the
+  snapshot's point and the reason, with no totals. Normal mode needs the thread verified `NORMAL` and the ledger flag
+  confirmed not recorded; otherwise the mode cannot be established and every report is `UNAVAILABLE`. The flag
+  follows the members' rule, by the query's failure code: on a domain with an open vault any failed read fails
+  closed; on a domain without one, a consumer that confirms it does not serve the exit-mode query (`UNSUPPORTED`) is
+  not frozen (`asset-payments` always serves it), while `BUSY`, `TIMEOUT` and every other failure are unknown and
+  leave no verdict. The flag is read again by the same rule after a normal pass: recorded, the same snapshot is
+  reported in exit mode; unconfirmed, every report is `UNAVAILABLE`. There is no redemption index; the ledger's
+  escape records are unchanged.
+- **Relayer delay.** A relaying non-owner proves a lane deposit only `accept.relayer-delay-ms` after its credit: the
+  credit height, mapped to when this node first saw that committed height. The node keeps those observations until
+  the delay has elapsed for them (at most delay / pass interval + 2 of them), so any delay expires.
+- **Reward balances.** As for CIP-113 vaults, the runtime cannot read the exit delegate's reward balance and builds
+  with zero; anyone can credit that balance, and a positive one makes the transaction fail on L1 until it is rebuilt
+  with the live balance.
+
+### Open vault bootstrap order
+
+Register the exit delegate's reward credential (`Script(open-vault.exit-delegate-hash)`, a stake registration that
+`e`'s publish handler accepts) as part of the open vault's bootstrap. Every `EXIT`-only action (`RefundAbsent`,
+`RefundUncredited`, `BalanceExit`, `Consolidate`) withdraws from it and fails on L1 until it is registered; the
+runtime logs this note at startup.
+
+The credit gate opens only on finalized observations of the open vault's shard bootstrap and of the anchor bootstrap
+(ADR-065 D6). An observer reports blocks at or after the chain's L1 start point only, so both bootstrap transactions
+must land **after** that start point: configure the chain's L1 start point before the bootstraps, or re-bootstrap
+behind it. The runtime cannot read the start point; it logs this note at startup and, on every reconciliation pass,
+warns when the 16 open shards or the pinned anchor are live on L1 while the ledger has recorded no bootstrap.

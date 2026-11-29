@@ -66,8 +66,10 @@ public final class AcceptTxBuilder {
     /**
      * The L1 context of an {@code Accept}.
      *
-     * @param anchor        the live, pinned anchor UTxO (reference input; V9 members, or the root proofs are under)
-     * @param exitMode      the exit-mode thread UTxO (reference input; {@code NORMAL} for this builder)
+     * @param anchor        the live, pinned anchor UTxO (reference input; V9 members, or the root proofs are under);
+     *                      null for a proved {@code Accept} in {@code EXIT}, whose proofs are under the frozen root
+     * @param exitMode      the exit-mode thread UTxO (reference input; {@code NORMAL}, or {@code EXIT} for a proved
+     *                      {@code Accept})
      * @param scriptRefs    the outputs carrying the vault reference script (reference inputs)
      * @param validFromSlot the validity lower bound
      * @param ttlSlot       the validity upper bound
@@ -77,7 +79,6 @@ public final class AcceptTxBuilder {
                           long ttlSlot, ProtocolParams protocolParams) {
         public Context {
             Objects.requireNonNull(pins, "pins");
-            Objects.requireNonNull(anchor, "anchor");
             Objects.requireNonNull(exitMode, "exit mode");
             scriptRefs = List.copyOf(scriptRefs);
             Objects.requireNonNull(funding, "funding");
@@ -128,7 +129,9 @@ public final class AcceptTxBuilder {
             throw new PayoutTxBuilder.BuildException("a co-signed Accept needs the members as required signers");
         }
         List<ResolvedOutput> ordered = ordered(context.pins(), deposits);
-        return build(context, ordered, GatewayPlutus.acceptCosigned(), requiredSigners, evaluator);
+        PlutusData action = context.pins().openVault() ? OpenVaultPlutus.acceptCosigned(context.pins().asset())
+                : GatewayPlutus.acceptCosigned();
+        return build(context, ordered, action, requiredSigners, true, evaluator);
     }
 
     /**
@@ -155,7 +158,9 @@ public final class AcceptTxBuilder {
             }
             inclusion.add(proof);
         }
-        return build(context, ordered, GatewayPlutus.acceptProved(inclusion), List.of(), evaluator);
+        PlutusData action = pins.openVault() ? OpenVaultPlutus.acceptProved(inclusion, pins.asset())
+                : GatewayPlutus.acceptProved(inclusion);
+        return build(context, ordered, action, List.of(), false, evaluator);
     }
 
     /** The vault's {@code DepositId} of {@code outpoint}, as the script computes it from the spent outRef (D8f). */
@@ -178,6 +183,12 @@ public final class AcceptTxBuilder {
      */
     public static boolean depositShaped(ResolvedOutput utxo, VaultPins pins) {
         if (!utxo.sameAddress(pins.vaultAddress()) || utxo.inlineDatum().isEmpty()) return false;
+        if (pins.openVault()) {
+            // ADR-065 V19: a lane's Accept spends deposit-shaped outputs whose laneOf(value) is the lane, so exactly
+            // the lane asset (one native asset) and lovelace.
+            return VaultOutputShape.classifyOpen(utxo.inlineDatum().get()) == VaultOutputShape.DEPOSIT
+                    && utxo.assets().size() == 1 && utxo.assets().containsKey(pins.asset());
+        }
         if (VaultOutputShape.classify(utxo.inlineDatum().get()) != VaultOutputShape.DEPOSIT) return false;
         return utxo.assets().isEmpty()
                 || (!pins.adaVault() && utxo.assets().size() == 1 && utxo.assets().containsKey(pins.asset()));
@@ -212,10 +223,16 @@ public final class AcceptTxBuilder {
     }
 
     private static Built build(Context context, List<ResolvedOutput> deposits, PlutusData action,
-                               List<byte[]> requiredSigners, TransactionEvaluator evaluator) {
+                               List<byte[]> requiredSigners, boolean cosigned, TransactionEvaluator evaluator) {
         VaultPins pins = context.pins();
         ProtocolParams pp = context.protocolParams();
-        ExitRelayer.requireNormalMode(context.exitMode());
+        // A co-signed Accept runs in NORMAL only, under the live anchor's members. A proved Accept also runs in EXIT,
+        // its proofs under the frozen root and no anchor referenced (059-D8f, ADR-065 Q6).
+        boolean exit = context.exitMode().inlineDatum().map(OpenVaultTxBuilder::isExitMode).orElse(false);
+        if (cosigned || !exit) {
+            ExitRelayer.requireNormalMode(context.exitMode());
+            if (context.anchor() == null) throw new PayoutTxBuilder.BuildException("no live anchor referenced");
+        }
         BigInteger lovelace = BigInteger.ZERO;
         BigInteger asset = BigInteger.ZERO;
         for (ResolvedOutput deposit : deposits) {
@@ -224,9 +241,18 @@ public final class AcceptTxBuilder {
         }
         Map<AssetId, BigInteger> assets = asset.signum() == 0 ? Map.of() : Map.of(pins.asset(), asset);
         TransactionOutput continuation = PayoutTxBuilder.output(pins.vaultAddress(), lovelace, assets,
-                GatewayPlutus.continuation(List.of()));
-        if (lovelace.compareTo(new MinAdaCalculator(pp).calculateMinAda(continuation)) < 0) {
-            throw new PayoutTxBuilder.BuildException("the merged deposits do not cover the continuation's min-UTxO");
+                PayoutTxBuilder.continuationDatum(pins, List.of()));
+        BigInteger supplement = BigInteger.ZERO;
+        BigInteger minUtxo = new MinAdaCalculator(pp).calculateMinAda(continuation);
+        if (lovelace.compareTo(minUtxo) < 0) {
+            if (!pins.openVault()) {
+                throw new PayoutTxBuilder.BuildException("the merged deposits do not cover the continuation's"
+                        + " min-UTxO");
+            }
+            // ADR-065 V25: the open vault's continuation may hold more lovelace than its inputs, never less; the
+            // shortfall at today's byte price comes from the fee wallet, so an Accept never fails for it.
+            BigInteger coin = PayoutTxBuilder.coveredMinAda(continuation, pp);
+            supplement = coin.subtract(lovelace);
         }
         List<TransactionOutput> outputs = new ArrayList<>();
         outputs.add(continuation);
@@ -262,7 +288,7 @@ public final class AcceptTxBuilder {
         ResolvedOutput collateral = context.funding().inputs().stream()
                 .max((a, b) -> a.lovelace().compareTo(b.lovelace())).orElseThrow();
         TreeSet<ResolvedOutput.Outpoint> referenced = new TreeSet<>();
-        referenced.add(context.anchor().outpoint());
+        if (context.anchor() != null) referenced.add(context.anchor().outpoint());
         referenced.add(context.exitMode().outpoint());
         context.scriptRefs().forEach(ref -> referenced.add(ref.outpoint()));
         List<TransactionInput> referenceInputs = referenced.stream().map(PayoutTxBuilder::input).toList();
@@ -282,10 +308,10 @@ public final class AcceptTxBuilder {
         Transaction tx = Transaction.builder().body(body).witnessSet(witnesses).isValid(true).build();
 
         Map<ResolvedOutput.Outpoint, ResolvedOutput> resolved = new LinkedHashMap<>(spent);
-        resolved.put(context.anchor().outpoint(), context.anchor());
+        if (context.anchor() != null) resolved.put(context.anchor().outpoint(), context.anchor());
         resolved.put(context.exitMode().outpoint(), context.exitMode());
         context.scriptRefs().forEach(ref -> resolved.put(ref.outpoint(), ref));
-        BigInteger fee = PayoutTxBuilder.balance(tx, changeIndex, context.funding(), BigInteger.ZERO, collateral,
+        BigInteger fee = PayoutTxBuilder.balance(tx, changeIndex, context.funding(), supplement, collateral,
                 resolved.values(), pp, evaluator, requiredSigners.size());
         byte[] cbor = PayoutTxBuilder.serialize(tx);
         List<Hash32> ids = deposits.stream().map(deposit -> depositId(pins, deposit.outpoint())).toList();

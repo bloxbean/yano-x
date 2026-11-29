@@ -180,7 +180,9 @@ class AssetReconciliationTaskTest {
         task.runOnce();
         VaultReconciliation.Report report = task.lastReports().getFirst();
         assertThat(report.verdict()).isEqualTo(Verdict.UNAVAILABLE);
-        assertThat(report.notes()).anyMatch(note -> note.contains("slot and block hash"));
+        // ADR-065 Q30: without a named point not even the exit-mode thread can be verified, so no verdict is given.
+        assertThat(report.notes()).anyMatch(note -> note.contains("slot and block hash")
+                || note.contains("exit mode cannot be established"));
         // No applied point at all.
         world.appliedHashUnknown = false;
         world.frozenTipSlot = -1L;
@@ -193,6 +195,25 @@ class AssetReconciliationTaskTest {
         world.frozenTipSlot = null;
         task.runOnce();
         assertThat(task.lastReports().getFirst().verdict()).isEqualTo(Verdict.DISCREPANCY);
+    }
+
+    /**
+     * O18: on a domain without an open vault, a consumer that does not serve the exit-mode flag is not frozen (the
+     * members' rule); the thread verified NORMAL on L1 still gates the verdict.
+     */
+    @Test
+    void anUnservedExitModeFlagWithoutAnOpenVaultFollowsTheMembersRule() throws Exception {
+        node.ledger.counters = counters(250_000, 0, 0, 0);
+        node.ledger.exitModeUnserved = true;
+        ReconciliationTask task = task(products(Map.of()));
+        task.runOnce();
+        assertThat(task.lastReports().getFirst().verdict()).isEqualTo(Verdict.DISCREPANCY);
+        // Q47: only a confirmed UNSUPPORTED answer is "not served"; a busy flag query is unknown, so no verdict.
+        node.ledger.exitModeUnserved = false;
+        node.ledger.exitModeBusy = true;
+        task.runOnce();
+        assertThat(task.lastReports().getFirst().verdict()).isEqualTo(Verdict.UNAVAILABLE);
+        assertThat(task.lastReports().getFirst().notes()).anyMatch(note -> note.contains("unconfirmed"));
     }
 
     @Test

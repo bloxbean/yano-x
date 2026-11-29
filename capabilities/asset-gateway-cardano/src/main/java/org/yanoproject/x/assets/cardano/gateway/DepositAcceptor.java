@@ -105,7 +105,13 @@ final class DepositAcceptor {
                 return lastOutcome = OwnerAssembly.WARMING_UP;
             }
             List<String> outcomes = new ArrayList<>();
-            for (VaultPins pins : node.settings().pins()) {
+            if (!node.settings().pins().isEmpty()) {
+                node.committed().counters(node.settings().pins().getFirst().vaultId())
+                        .ifPresent(view -> heights.observe(view.height(), node.clock().getAsLong(),
+                                node.settings().tasks().relayerAcceptDelayMs()));
+            }
+            // ADR-065 D12: the dedicated vaults, then each listed lane of the open vault (one lane per Accept).
+            for (VaultPins pins : OpenVaultLanes.all(node.settings(), node.committed())) {
                 try {
                     outcomes.add(accept(pins));
                 } catch (InterruptedException interrupted) {
@@ -125,7 +131,7 @@ final class DepositAcceptor {
         if (anchor.isEmpty()) return "no live anchor";
         Optional<ResolvedOutput> exitMode = node.l1().exitMode(pins);
         if (exitMode.isEmpty() || !normal(exitMode.get())) return "exit mode: acceptance by proof is M4a";
-        AssetSettlementSettings.ScriptRefs refs = node.settings().scriptRefs().get(pins.vaultId());
+        AssetSettlementSettings.ScriptRefs refs = node.settings().scriptRefs(pins);
         Optional<ResolvedOutput> vaultRef = node.l1().resolve(refs.vault());
         if (vaultRef.isEmpty()) return "no vault reference script";
         // ADR-061: a CIP-113 vault's Accept runs the deployment's scripts too, under the live wiring.
@@ -153,7 +159,11 @@ final class DepositAcceptor {
 
         // The co-signed Accept, the everyday path; a relayer that is not the owner only proves (Fable P2-2).
         String roundNote = "proved only";
-        if (cosign != null) {
+        // ADR-065 D16: once the ledger records the exit-mode freeze, no co-signed Accept is built.
+        Optional<String> freeze = AssetSettlementExecutorFactory.frozen(node.settings(), node.committed());
+        boolean frozen = freeze.isPresent();
+        if (frozen) roundNote = "co-signed Accept stops: " + freeze.get();
+        if (cosign != null && !frozen) {
             AcceptTxBuilder.Context context = context(pins, anchor.get(), exitMode.get(), scriptRefs, funding, pp);
             ProgrammableSettlement.Cip113 programmable = cip113;
             AssetSettlementExecutor.SignerMemory memory = signerMemory.getOrDefault(pins.vaultId(),
@@ -236,13 +246,64 @@ final class DepositAcceptor {
                     && record.get().outputIndex() == out.outpoint().index());
             if (record.isPresent() && record.get().status() == DepositRecordV1.Status.CREDITED
                     && record.get().vaultId().equals(pins.vaultId()) && record.get().height() <= anchorHeight
-                    && sameOutput && node.timeOf(record.get().slot()) <= youngest) {
+                    && sameOutput && node.timeOf(record.get().slot()) <= youngest
+                    && creditOldEnough(pins, record.get(), now)) {
                 credited.add(out);
             }
         }
         credited.sort((a, b) -> a.outpoint().compareTo(b.outpoint()));
         return credited;
     }
+
+    /**
+     * ADR-065 D10 (O4, Q21): a lane's deposit may have been credited long after it landed, by {@code CLAIM_DEPOSIT},
+     * so a relaying non-owner also counts its delay from the credit: the committed record's credit height, mapped to
+     * the time this node first saw committed state at or above that height ({@link HeightClock}). It is keyed by
+     * height, not by deposit, so no number of deposits evicts it. The owner, and a dedicated vault (whose records are
+     * credited at observation), are unaffected.
+     */
+    private boolean creditOldEnough(VaultPins pins, DepositRecordV1 record, long now) {
+        if (cosign != null || !pins.openVault()) return true;
+        return heights.timeOf(record.height(), now) + node.settings().tasks().relayerAcceptDelayMs() <= now;
+    }
+
+    /**
+     * A node-local map from committed app heights to the time this node first saw them, read once per pass (Q27). The
+     * node exposes no block time by height, so the observations themselves are the clock: a height newer than every
+     * entry is "now"; an entry is kept until the configured delay has elapsed for it, and only then compacted into
+     * one watermark entry (the newest elapsed one), whose time is at least the delay ago, so every height at or below
+     * it has its delay elapsed. Bound: the retained entries are those of the last {@code delay} of passes, at most
+     * {@code delay / pass interval + 2} (a 7-day delay with 1-minute passes keeps at most 10,082). A height older than
+     * every entry maps to the oldest entry (this node's start), conservative across a restart.
+     */
+    static final class HeightClock {
+        private final java.util.TreeMap<Long, Long> seen = new java.util.TreeMap<>();
+
+        synchronized void observe(long height, long now, long delayMs) {
+            if (height >= 0 && (seen.isEmpty() || seen.lastKey() < height)) seen.put(height, now);
+            // Compact: of the entries whose delay has elapsed, keep the newest as the watermark.
+            Map.Entry<Long, Long> watermark = null;
+            for (Map.Entry<Long, Long> entry : seen.entrySet()) {
+                if (entry.getValue() + delayMs <= now) {
+                    watermark = entry;
+                } else {
+                    break;
+                }
+            }
+            if (watermark != null) seen.headMap(watermark.getKey(), false).clear();
+        }
+
+        synchronized long timeOf(long height, long now) {
+            Map.Entry<Long, Long> at = seen.ceilingEntry(height);
+            return at == null ? now : at.getValue();
+        }
+
+        synchronized int size() {
+            return seen.size();
+        }
+    }
+
+    private final HeightClock heights = new HeightClock();
 
     /** A built {@code Accept}, or why none was built. */
     record Attempt(AcceptTxBuilder.Built built, String failure) {
