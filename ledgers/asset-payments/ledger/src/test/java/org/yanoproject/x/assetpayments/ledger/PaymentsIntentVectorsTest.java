@@ -143,6 +143,16 @@ class PaymentsIntentVectorsTest {
                 new IntentEnvelopeV1.Session(grant), 8,
                 new PaymentsBodies.Transfer(AssetId.ADA, bob.accountId(), BigInteger.valueOf(250_000)).encode(),
                 sessionPay);
+        // ADR-065 D8, D9: the open vault's owner-only commands, one deposit id each.
+        Hash32 deposit = Hash32.ofHex("d1".repeat(32));
+        ObjectNode claim = json.createObjectNode();
+        claim.put("depositId", deposit.hex());
+        intent(intents, "claim-deposit", alice, AssetPaymentsContract.CLAIM_DEPOSIT, owner(), 9,
+                new PaymentsBodies.DepositRef(deposit).encode(), claim);
+        ObjectNode release = json.createObjectNode();
+        release.put("depositId", deposit.hex());
+        intent(intents, "release-deposit", alice, AssetPaymentsContract.RELEASE_DEPOSIT, owner(), 10,
+                new PaymentsBodies.DepositRef(deposit).encode(), release);
         root.put("sessionSeedHex", HEX.formatHex(SESSION_SEED));
         root.put("sessionPublicKeyHex", HEX.formatHex(sessionKey));
         return root;

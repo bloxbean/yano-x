@@ -1,28 +1,55 @@
 import { useQuery } from '@tanstack/react-query';
-import { ArrowDownToLine, ExternalLink, Info } from 'lucide-react';
+import { ArrowDownToLine, ExternalLink, Hourglass, Info } from 'lucide-react';
 import { useState } from 'react';
-import { deposit, DEPOSIT_DEADLINE_MS, type DepositSubmitted } from '../../flows';
+import { deposit, DEPOSIT_DEADLINE_MS, heldNote, unlistedTarget, type DepositSubmitted } from '../../flows';
+import type { VaultView } from '../../lib/api';
 import { formatUnits } from '../../lib/amounts';
+import { walletAssets } from '../../lib/deposit';
 import { explorerLink, short, vaultLabel } from '../../lib/display';
-import { describeCode } from '../../lib/errors';
+import { describeCode, errorMessage } from '../../lib/errors';
+import { assetNameText, type AssetRef } from '../../lib/lanes';
 import { depositQuery, useAccountView, usePayments } from '../../state';
 import { Button, ErrorBox, Field, inputClass, Modal } from '../../ui';
-import { AmountInput, AssetSelect, Stepper, useAction, type Step } from '../common';
+import { AmountInput, AssetCaption, assetOptionLabel, Stepper, useAction, type Step } from '../common';
+
+/** The select value of a token the registry does not list: "unit:" and its policy id and asset name in hex. */
+const UNLISTED = 'unit:';
 
 export function DepositFlow({ onClose, initialVault }: { onClose: () => void; initialVault?: string }) {
-  const { info, flow, track } = usePayments();
+  const { info, flow, track, wallet } = usePayments();
   const view = useAccountView().data;
   const vaults = info?.vaults ?? [];
-  const [vaultId, setVaultId] = useState(initialVault ?? vaults[0]?.vaultId ?? '');
+  const [choice, setChoice] = useState(initialVault ?? vaults[0]?.vaultId ?? '');
   const [amount, setAmount] = useState('');
   const [lovelace, setLovelace] = useState('1500000');
   const [step, setStep] = useState<string | null>(null);
   const [submitted, setSubmitted] = useState<DepositSubmitted | null>(null);
   const action = useAction();
-  const vault = vaults.find((entry) => entry.vaultId === vaultId);
+  // ADR-065 D13: any token the wallet holds; one the registry does not list goes to the open vault and is held.
+  const openAddress = info?.openVault?.address;
+  const walletTokens = useQuery({
+    queryKey: ['wallet-assets', wallet?.key, wallet?.name],
+    queryFn: async () => walletAssets((await wallet!.api.getUtxos()) ?? []),
+    enabled: !!wallet && !!openAddress,
+    staleTime: 30_000,
+  });
+  const unlisted = (walletTokens.data ?? []).filter((token) => !vaults.some((vault) =>
+    vault.asset.policyId === token.policyId && vault.asset.assetName === token.assetName));
+  const asset: AssetRef | undefined = choice.startsWith(UNLISTED)
+    ? { policyId: choice.slice(UNLISTED.length, UNLISTED.length + 56), assetName: choice.slice(UNLISTED.length + 56) }
+    : undefined;
+  let vault: VaultView | undefined;
+  let targetError: string | null = null;
+  try {
+    vault = asset ? (info ? unlistedTarget(info, asset) : undefined) : vaults.find((entry) => entry.vaultId === choice);
+  } catch (error) {
+    targetError = errorMessage(error);
+  }
+  const notes = vault ? heldNote(vault) : [];
+  const frozen = !!info?.exitMode?.frozen;
 
   const go = () => action.run(async () => {
-    const result = await deposit(flow(), { vaultId, amount, lovelace }, setStep);
+    const result = await deposit(flow(), { vaultId: asset ? '' : choice, amount, lovelace, asset }, setStep);
     track(result);
     setSubmitted(result);
   }).finally(() => setStep(null));
@@ -32,19 +59,50 @@ export function DepositFlow({ onClose, initialVault }: { onClose: () => void; in
       subtitle="Your wallet signs an L1 transaction to the asset's vault; the ledger credits it once Cardano is stable."
       footer={submitted ? <Button variant="ghost" onClick={onClose}>Done</Button> : <>
         <Button variant="ghost" onClick={onClose}>Cancel</Button>
-        <Button onClick={() => void go()} busy={action.busy} disabled={!vault || !amount.trim() || !vault.depositsEnabled}
-          data-testid="deposit-go">Build &amp; review</Button>
+        <Button onClick={() => void go()} busy={action.busy}
+          disabled={!vault || !amount.trim() || !vault.depositsEnabled || frozen} data-testid="deposit-go">
+          Build &amp; review</Button>
       </>}>
       {submitted ? <DepositTracker item={submitted} testId="deposit-state" /> : (
         <form className="space-y-4" onSubmit={(event) => { event.preventDefault(); void go(); }}>
           <Field label="Asset">
-            <AssetSelect vaults={vaults} value={vaultId} onChange={setVaultId} balances={view?.balances}
-              disabled={action.busy} data-testid="deposit-vault" />
+            <select className={inputClass} value={choice} disabled={action.busy} data-testid="deposit-vault"
+              onChange={(event) => setChoice(event.target.value)}>
+              <optgroup label="Listed on this ledger">
+                {vaults.map((entry) => {
+                  const balance = view?.balances.find((item) => item.vaultId === entry.vaultId);
+                  return <option key={entry.vaultId} value={entry.vaultId}>{assetOptionLabel(entry)}
+                    {balance ? ` · ${formatUnits(balance.available, balance.decimals)} available` : ''}
+                    {entry.status !== 'ACTIVE' ? ` (${entry.status.toLowerCase().replace('_', ' ')})` : ''}</option>;
+                })}
+              </optgroup>
+              {unlisted.length > 0 && (
+                <optgroup label="Other tokens in your wallet (not listed: held)">
+                  {unlisted.map((token) => (
+                    <option key={`${token.policyId}.${token.assetName}`} value={UNLISTED + token.policyId + token.assetName}
+                      data-testid="deposit-unlisted-option">
+                      {assetNameText(token.assetName) ?? (short(token.assetName, 6) || '(no name)')} · policy{' '}
+                      {short(token.policyId, 6)} · {token.quantity.toString()} in wallet · not listed
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+            </select>
+            <AssetCaption vault={vault} />
           </Field>
+          {frozen && <ErrorBox>{describeCode('EXIT_MODE')}</ErrorBox>}
+          {targetError && <ErrorBox>{targetError}</ErrorBox>}
           {vault && !vault.depositsEnabled && (
             <ErrorBox>Deposits of {vaultLabel(vault)} are paused ({vault.status}). {describeCode('DEPOSITS_PAUSED')}</ErrorBox>
           )}
-          <Field label="Amount" hint={vault?.asset.ada ? 'Converted at lovelace\'s 6 decimals.' : undefined}>
+          {notes.map(([label, text]) => (
+            <div key={label} role="note" data-testid="deposit-held-warning"
+              className="flex gap-2 rounded-xl border border-amber/30 bg-amber/5 px-3 py-2 text-xs text-muted">
+              <Hourglass size={14} className="mt-0.5 shrink-0 text-amber" /><span><b className="text-ink">{label}.</b> {text}</span>
+            </div>
+          ))}
+          <Field label="Amount" hint={vault?.asset.ada ? 'Converted at lovelace\'s 6 decimals.'
+            : asset ? 'In base units: an unlisted token has no registry decimals.' : undefined}>
             <AmountInput value={amount} onChange={setAmount} ticker={vault ? vaultLabel(vault) : ''} placeholder="10"
               disabled={action.busy} data-testid="deposit-amount" />
           </Field>
@@ -77,14 +135,16 @@ export function DepositTracker({ item, testId, compact }: { item: DepositSubmitt
   const decimals = info?.vaults.find((vault) => vault.vaultId === item.vaultId)?.decimals ?? 0;
   const vault = info?.vaults.find((entry) => entry.vaultId === item.vaultId);
   const credited = deposit?.status === 'CREDITED';
+  const held = deposit?.reason === 'PENDING_LISTING';
   const steps: Step[] = [
     { label: 'Signed', state: 'done' },
     { label: 'On Cardano', state: 'done' },
-    { label: deposit && !credited ? deposit.status.toLowerCase() : 'Credited',
-      state: credited ? 'done' : deposit ? 'failed' : late ? 'todo' : 'active' },
+    { label: held ? 'Held' : deposit && !credited ? deposit.status.toLowerCase() : 'Credited',
+      state: credited || held ? 'done' : deposit ? 'failed' : late ? 'todo' : 'active' },
   ];
   const link = explorerLink(config?.explorerTxUrl ?? '', item.txId);
   const text = credited ? `CREDITED ${formatUnits(deposit.creditedAmount, decimals)} ${vault ? vaultLabel(vault) : ''}`.trim()
+    : held ? 'HELD (PENDING_LISTING): claim it under Held deposits once the token is listed and creditable'
     : deposit ? `${deposit.status} (${deposit.reason})`
       : late ? 'not credited within 10 minutes; check the deposit record later'
         : 'waiting for L1 stability and the next app-ledger block…';
@@ -92,7 +152,8 @@ export function DepositTracker({ item, testId, compact }: { item: DepositSubmitt
     <div className="space-y-3">
       {!compact && <div className="text-sm">Deposit of <b>{item.label}</b> submitted.</div>}
       <Stepper steps={steps} />
-      <p className={credited ? 'text-sm font-semibold text-accent-strong' : deposit ? 'text-sm text-rose' : 'text-sm text-muted'}
+      <p className={credited ? 'text-sm font-semibold text-accent-strong' : held ? 'text-sm text-amber'
+        : deposit ? 'text-sm text-rose' : 'text-sm text-muted'}
         data-testid={testId} aria-live="polite">{text}</p>
       {deposit && !credited && describeCode(deposit.reason) && <p className="text-xs text-muted">{describeCode(deposit.reason)}</p>}
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-faint" data-testid="deposit-tx">

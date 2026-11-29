@@ -1,7 +1,7 @@
 import { ArrowDownToLine, Coins, Info as InfoIcon } from 'lucide-react';
 import type { AccountView, Balance, VaultView } from '../lib/api';
 import { formatUnits } from '../lib/amounts';
-import { assetIdText, factOf, vaultLabel, vaultStatus } from '../lib/display';
+import { assetIdText, factOf, listingBadge, listingText, vaultLabel, vaultStatus } from '../lib/display';
 import { Badge, Button, Card, EmptyState, Skeleton } from '../ui';
 import { ProofCheck } from './common';
 
@@ -21,11 +21,15 @@ export function BalanceCard({ balance, view, vault }: { balance: Balance; view: 
           <div className="min-w-0">
             <div className="font-display text-lg font-semibold leading-tight">{vaultLabel(balance)}</div>
             <div className="truncate font-mono text-[10px] text-faint" title={assetIdText(balance)}>{assetIdText(balance)}</div>
+            {balance.kind === 'LANE' && <div className="text-[10px] text-faint" data-testid="balance-listing">
+              {listingText(balance)}</div>}
           </div>
         </div>
         <div className="flex flex-wrap justify-end gap-1">
           <Badge tone={status.tone} title={`Registry status ${balance.status}`}>{status.label}</Badge>
           {trust && <Badge tone="cyan">{trust}</Badge>}
+          {balance.kind === 'LANE' && <Badge tone="cyan" title={listingText(balance)}>
+            {listingBadge(balance.listing) ?? 'Lane'}</Badge>}
         </div>
       </div>
       <div className="relative mt-4">
