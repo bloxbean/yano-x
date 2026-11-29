@@ -1206,7 +1206,7 @@ class AssetPaymentsDomainApiTest {
     }
 
     @Test
-    void inExitModeACreditIsBalanceExitOnlyWhileTheHoldersExitLeafHoldsIt() throws Exception {
+    void inExitModeACreditIsBalanceExitByTheFrozenRootsExitLeaf() throws Exception {
         OpenVaultFixture.Chain chain = openChain();
         Hash32 alices = dedicatedDeposit(chain, alice, BigInteger.TEN);
         Hash32 bobs = dedicatedDeposit(chain, bob, BigInteger.TEN);
@@ -1216,13 +1216,44 @@ class AssetPaymentsDomainApiTest {
                         BigInteger.valueOf(1_500_000)).encode());
         chain.block(chain.owner(alice, withdraw));
         assertThat(chain.reason(withdraw)).isEmpty();
-        chain.block(freezeAt(chain, ledger.height));
+        // The freeze is recorded at its frozen height: the live leaf is the frozen root's, so it is established.
+        chain.block(freezeAt(chain, ledger.height + 1));
         JsonNode gone = recoveryAt(USDM_VAULT, alices);
         assertThat(gone.path("mode").asText()).isEqualTo("EXIT");
         assertThat(gone.path("options")).isEmpty();
         assertThat(gone.path("note").asText()).isEqualTo("CREDIT_NOT_IN_HOLDER_BALANCE");
-        assertThat(recoveryAt(USDM_VAULT, bobs).path("options").findValuesAsText("action"))
-                .containsExactly("BALANCE_EXIT");
+        assertThat(recoveryAt(USDM_VAULT, bobs).path("options").findValuesAsText("when")).containsExactly("NOW");
+    }
+
+    @Test
+    void aFreezeRecordedAboveItsFrozenHeightNamesTheFrozenRootsExitLeafAsTheCondition() throws Exception {
+        OpenVaultFixture.Chain chain = openChain();
+        Hash32 alices = dedicatedDeposit(chain, alice, BigInteger.TEN);
+        IntentEnvelopeV1 withdraw = chain.env(alice, AssetPaymentsContract.REQUEST_WITHDRAWAL,
+                new PaymentsBodies.RequestWithdrawal(USDM_VAULT, alice.address(), BigInteger.TEN,
+                        BigInteger.valueOf(1_500_000)).encode());
+        long frozenHeight = ledger.height;
+        chain.block(chain.owner(alice, withdraw));
+        // Recorded later than the frozen root: the live leaf (emptied after it) is not the frozen one, so no definite
+        // note; the frozen root's exit leaf is the condition (W44).
+        chain.block(freezeAt(chain, frozenHeight));
+        JsonNode recovery = recoveryAt(USDM_VAULT, alices);
+        assertThat(recovery.path("options").findValuesAsText("when")).containsExactly("IF_IN_FROZEN_EXIT_LEAF");
+        assertThat(recovery.path("note").isNull()).isTrue();
+    }
+
+    @Test
+    void releaseGuidanceFollowsTheLedgersReleaseVerdict() throws Exception {
+        OpenVaultFixture.Chain chain = openChain();
+        chain.creditable(OpenVaultFixture.NEWT, "NEWT");
+        TestWallet dave = TestWallet.of(5);
+        OpenVaultFixture.Observed orphan = chain.deposit(dave, Map.of(OpenVaultFixture.NEWT, BigInteger.TEN));
+        chain.block(orphan.message());
+        assertThat(recoveryAt(OpenVaultFixture.NEWT_LANE, orphan.claim().txId()).path("options")
+                .findValuesAsText("when")).containsExactly("AFTER_REGISTERING");
+        chain.block(chain.register(dave));
+        assertThat(recoveryAt(OpenVaultFixture.NEWT_LANE, orphan.claim().txId()).path("options")
+                .findValuesAsText("when")).containsExactly("NOW");
     }
 
     @Test
@@ -1232,6 +1263,11 @@ class AssetPaymentsDomainApiTest {
         JsonNode never = assetInstructions(USDM.toString().replace(".", ""), 409);
         assertThat(never.path("error").asText()).isEqualTo("NEVER_CREDITED");
         assertThat(never.path("message").asText()).contains("governed sweep").doesNotContain("released");
+        // W54: a refusal names its target and the committed point it was judged at.
+        assertThat(never.path("vaultId").asText()).isEqualTo(USDM_VAULT.hex());
+        assertThat(never.path("committed").path("height").asLong()).isEqualTo(ledger.height);
+        assertThat(never.path("committed").path("stateRoot").asText()).hasSize(64);
+        assertThat(never.has("status")).isFalse();
     }
 
     @Test

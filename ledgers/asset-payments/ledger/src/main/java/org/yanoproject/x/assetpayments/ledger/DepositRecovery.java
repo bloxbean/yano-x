@@ -15,8 +15,10 @@ import java.util.Set;
  * ADR-065 D7-D9, D16 and 059-D8g: what the owner of a deposit can do to recover it. The node computes it from the
  * facts it holds at the response's committed point: the mode (the recorded exit-mode freeze and its frozen height),
  * the record (status, reason, height), the vault kind, the lane's state, the ledger's own verdict on a claim of this
- * record, whether the token can be listed, and, for a credited record in exit mode, whether the holder's exit leaf
- * still holds a balance. The reference client renders this guidance; it does not compute it.
+ * record and on a release of it, whether the token can be listed, and, for a credited record in exit mode, whether
+ * the holder's exit leaf in the frozen root holds a balance (known only when the freeze was recorded at the frozen
+ * height; otherwise the frozen root is named as the condition). The reference client renders this guidance; it does
+ * not compute it.
  * {@code recovery-vectors-v1.json} pins the guidance's shape and every case.
  *
  * <ul>
@@ -29,8 +31,8 @@ import java.util.Set;
  *       A released record is refunded on L1 with {@code RefundReleased} once an anchor at or above its release height
  *       is on L1. Anything else is a governed sweep.</li>
  *   <li>Exit mode. Never a release or {@code RefundReleased}. A record at or below the frozen height: credited, its
- *       value is the holder's exit balance ({@code BalanceExit}) while the holder's exit leaf holds one, otherwise
- *       the credit is no longer in this holder's balance; uncredited, {@code RefundUncredited}. A record written after
+ *       value is the holder's exit balance ({@code BalanceExit}) if the holder's exit leaf in the frozen root holds
+ *       one (said as a condition unless established); uncredited, {@code RefundUncredited}. A record written after
  *       the frozen height is absent from the frozen root ({@code RefundAbsent}), except an open-vault record whose
  *       height a claim or release rewrote, and any record when the frozen height is unknown: then every frozen-root
  *       alternative is given with its condition, none picked. An output with no record is {@code RefundAbsent}.</li>
@@ -46,7 +48,7 @@ final class DepositRecovery {
         BALANCE_EXIT }
 
     enum When { NOW, WHEN_CREDITABLE, ONCE_LISTED, IF_LISTABLE, AFTER_REGISTERING, AFTER_MAKING_ROOM, ONCE_ANCHORED,
-        IF_CREDITED_AT_FROZEN_ROOT, IF_UNCREDITED_AT_FROZEN_ROOT, IF_ABSENT_AT_FROZEN_ROOT, IF_IN_HOLDER_EXIT_BALANCE }
+        IF_CREDITED_AT_FROZEN_ROOT, IF_UNCREDITED_AT_FROZEN_ROOT, IF_ABSENT_AT_FROZEN_ROOT, IF_IN_FROZEN_EXIT_LEAF }
 
     enum Needs { PAYABLE_REFUND_ADDRESS, VALID_REFUND_ADDRESS_AND_KEY }
 
@@ -76,12 +78,14 @@ final class DepositRecovery {
      * @param dedicated    the record is a dedicated vault's
      * @param lane         the record's lane, when it is listed now
      * @param listability  whether the record's token, when not listed, can be listed
-     * @param claimVerdict the ledger's verdict on a claim of this record by its beneficiary ("" when it applies)
-     * @param exitBalance  whether the holder's exit leaf for the record's vault holds a balance, when known
+     * @param claimVerdict   the ledger's verdict on a claim of this record by its beneficiary ("" when it applies)
+     * @param releaseVerdict the ledger's verdict on a release of this record by its beneficiary ("" when it applies)
+     * @param exitBalance    whether the holder's exit leaf for the record's vault in the frozen root holds a balance,
+     *                       when established
      */
     record Input(boolean frozen, OptionalLong frozenHeight, Optional<Record> record, boolean dedicated,
                  Optional<Lane> lane, Listability listability, Optional<String> claimVerdict,
-                 Optional<Boolean> exitBalance) { }
+                 Optional<String> releaseVerdict, Optional<Boolean> exitBalance) { }
 
     record Option(Action action, When when) { }
 
@@ -145,13 +149,14 @@ final class DepositRecovery {
             } else if (input.listability() == Listability.UNKNOWN) {
                 options.add(new Option(Action.CLAIM_DEPOSIT, When.IF_LISTABLE));
             }
-            options.add(new Option(Action.RELEASE_DEPOSIT, When.NOW));
-            return guidance(Mode.NORMAL, options, Needs.PAYABLE_REFUND_ADDRESS, null, null);
+            releaseWhen(input.releaseVerdict(), When.NOW)
+                    .ifPresent(when -> options.add(new Option(Action.RELEASE_DEPOSIT, when)));
+            return guidance(Mode.NORMAL, options, releasable(options), null, null);
         }
         if (DepositRecordV1.RELEASABLE.contains(reason)) {
-            options.add(new Option(Action.RELEASE_DEPOSIT, reason == Reason.UNKNOWN_BENEFICIARY
-                    ? When.AFTER_REGISTERING : When.NOW));
-            return guidance(Mode.NORMAL, options, Needs.PAYABLE_REFUND_ADDRESS, null, null);
+            releaseWhen(input.releaseVerdict(), reason == Reason.UNKNOWN_BENEFICIARY ? When.AFTER_REGISTERING
+                    : When.NOW).ifPresent(when -> options.add(new Option(Action.RELEASE_DEPOSIT, when)));
+            return guidance(Mode.NORMAL, options, releasable(options), null, null);
         }
         options.add(new Option(Action.GOVERNED_SWEEP, When.NOW));
         return guidance(Mode.NORMAL, options, null, null, null);
@@ -168,6 +173,20 @@ final class DepositRecovery {
             return Optional.of(When.AFTER_REGISTERING);
         }
         return Optional.empty();
+    }
+
+    /** When the ledger's release verdict lets the release apply; the fallback when no verdict is given. */
+    private static Optional<When> releaseWhen(Optional<String> verdict, When fallback) {
+        if (verdict.isEmpty()) return Optional.of(fallback);
+        if (verdict.get().isEmpty()) return Optional.of(When.NOW);
+        if (verdict.get().equals(OpenVaultViews.ACCOUNT_NOT_REGISTERED)) return Optional.of(When.AFTER_REGISTERING);
+        return Optional.empty();
+    }
+
+    /** A release leads to a refund to the datum's refund address. */
+    private static Needs releasable(List<Option> options) {
+        return options.stream().anyMatch(option -> option.action() == Action.RELEASE_DEPOSIT)
+                ? Needs.PAYABLE_REFUND_ADDRESS : null;
     }
 
     private static Guidance exit(Input input) {
@@ -190,7 +209,7 @@ final class DepositRecovery {
         if (frozenHeight.isPresent() && record.height() <= frozenHeight.getAsLong()) {
             if (credited) {
                 if (input.exitBalance().isEmpty()) {
-                    options.add(new Option(Action.BALANCE_EXIT, When.IF_IN_HOLDER_EXIT_BALANCE));
+                    options.add(new Option(Action.BALANCE_EXIT, When.IF_IN_FROZEN_EXIT_LEAF));
                     return guidance(Mode.EXIT, options, null, null, null);
                 }
                 if (!input.exitBalance().get()) {

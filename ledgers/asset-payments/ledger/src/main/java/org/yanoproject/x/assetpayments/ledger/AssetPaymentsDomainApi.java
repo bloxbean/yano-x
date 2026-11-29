@@ -336,7 +336,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
             }).orElse(null));
             putActions(chain, result, view, actions);
             view.put("recovery", recovery(chain, open, actions.record().map(DepositRecordV1::decode), entry.laneId(),
-                    Optional.of(entry.asset()), Optional.of(actions.claim())));
+                    Optional.of(entry.asset()), Optional.of(actions.claim()), Optional.of(actions.release())));
             views.add(view);
         }
         Map<String, Object> out = new LinkedHashMap<>();
@@ -607,9 +607,23 @@ final class AssetPaymentsDomainApi implements DomainApi {
                 && Arrays.equals(vault.asset().policyId(), asset.policyId()));
     }
 
-    /** The freeze, pause, never-credited and activation refusals shared by the instructions and the builder. */
+    /**
+     * The freeze, pause, never-credited and activation refusals shared by the instructions and the builder, each
+     * naming its target ({@code vaultId}) and the committed point it was judged at, so a client can tell that the
+     * refusal answers its request at the point it shows.
+     */
     private DomainApiResponse depositRefusal(Chain chain, Target target, Outcome outcome, byte[] depositor,
                                              OptionalLong tip) {
+        Map<String, Object> body = refusalBody(chain, target, outcome, depositor, tip);
+        if (body == null) return null;
+        int status = (int) body.remove("status");
+        body.put("vaultId", target.entry().vaultId().hex());
+        body.put("committed", committed(chain.result()));
+        return respond(status, body);
+    }
+
+    private Map<String, Object> refusalBody(Chain chain, Target target, Outcome outcome, byte[] depositor,
+                                            OptionalLong tip) {
         RegistryEntryV1 vault = target.entry();
         if (outcome.codes().contains("EXIT_MODE")) {
             Map<String, Object> body = new LinkedHashMap<>();
@@ -618,11 +632,12 @@ final class AssetPaymentsDomainApi implements DomainApi {
                     + "now is in no frozen root, so it could only be refunded with RefundAbsent to a payable refund "
                     + "address");
             body.put("recovery", recovery(chain, openState(chain), Optional.empty(), vault.vaultId(),
-                    Optional.of(vault.asset()), Optional.empty()));
-            return respond(409, body);
+                    Optional.of(vault.asset()), Optional.empty(), Optional.empty()));
+            body.put("status", 409);
+            return body;
         }
         if (!vault.status().depositsEnabled() || outcome.codes().contains("DEPOSITS_PAUSED")) {
-            return error(409, "DEPOSITS_PAUSED", "this vault does not credit deposits now");
+            return errorBody(409, "DEPOSITS_PAUSED", "this vault does not credit deposits now");
         }
         if (outcome.kind().equals(Outcome.NEVER_CREDITED)) {
             Map<String, Object> body = new LinkedHashMap<>();
@@ -634,15 +649,16 @@ final class AssetPaymentsDomainApi implements DomainApi {
                     : "at best it is held and can only be released for a refund, never claimed, on this chain")
                     + "; so this API does not build it");
             body.put("blockedBy", outcome.codes());
-            return respond(409, body);
+            body.put("status", 409);
+            return body;
         }
-        DomainApiResponse inactive = notActive(vault, tip);
+        Map<String, Object> inactive = notActive(vault, tip);
         if (inactive != null) return inactive;
         // ADR-065 D7: an open-vault deposit whose refund address the vault cannot pay is DATUM_MALFORMED.
         if (!target.resolution().equals(DEDICATED) && !CardanoAddresses.payableRefundAddress(depositor,
                 chain.domain().addressNetworkId(), vault.scriptHash())) {
-            return error(422, "UNPAYABLE_REFUND_ADDRESS", "the open vault cannot refund to this address; deposit from "
-                    + "a payment address of this network (a deposit with it would be recorded DATUM_MALFORMED)");
+            return errorBody(422, "UNPAYABLE_REFUND_ADDRESS", "the open vault cannot refund to this address; deposit "
+                    + "from a payment address of this network (a deposit with it would be recorded DATUM_MALFORMED)");
         }
         return null;
     }
@@ -721,7 +737,8 @@ final class AssetPaymentsDomainApi implements DomainApi {
         // W38: the token from the beneficiary's held-index entry, else a unit whose lane id is this scope.
         out.put("recovery", recovery(chain, openState(chain), record, vaultId,
                 resolveAsset(chain, record, vaultId, request.queryParameters()),
-                record.isPresent() ? Optional.of(actions.claim()) : Optional.empty()));
+                record.isPresent() ? Optional.of(actions.claim()) : Optional.empty(),
+                record.isPresent() ? Optional.of(actions.release()) : Optional.empty()));
         return ok(out);
     }
 
@@ -751,7 +768,8 @@ final class AssetPaymentsDomainApi implements DomainApi {
      * the token is not known), and, for a credited record in exit mode, whether its holder's exit leaf holds a balance.
      */
     private Map<String, Object> recovery(Chain chain, OpenState open, Optional<DepositRecordV1> record, Hash32 scope,
-                                         Optional<AssetId> asset, Optional<String> claimVerdict) {
+                                         Optional<AssetId> asset, Optional<String> claimVerdict,
+                                         Optional<String> releaseVerdict) {
         boolean dedicated = isDedicated(chain, scope);
         Optional<RegistryEntryV1> lane = chain.vault(scope).filter(entry -> isLane(chain, entry));
         Optional<DepositRecovery.Lane> state = lane.map(entry -> new DepositRecovery.Lane(entry.status().name(),
@@ -765,14 +783,18 @@ final class AssetPaymentsDomainApi implements DomainApi {
         } else {
             listability = DepositRecovery.Listability.UNKNOWN;
         }
+        // W44: the frozen root's exit leaf is what BalanceExit proves. The live leaf equals it only when the freeze was
+        // recorded at the frozen height; otherwise nothing is established and the frozen root is named as condition.
         Optional<Boolean> exitBalance = Optional.empty();
-        if (open.frozen() && record.filter(value -> value.status() == DepositRecordV1.Status.CREDITED
+        if (open.frozen() && open.exitRecordedHeight() <= open.frozenHeight()
+                && record.filter(value -> value.status() == DepositRecordV1.Status.CREDITED
                 && value.beneficiary().length == 28).isPresent()) {
             exitBalance = Optional.of(holdsExitBalance(chain, record.get().vaultId(), record.get().beneficiary()));
         }
         return DepositRecovery.of(new DepositRecovery.Input(open.frozen(),
                 open.frozen() ? OptionalLong.of(open.frozenHeight()) : OptionalLong.empty(),
-                record.map(DepositRecovery.Record::of), dedicated, state, listability, claimVerdict, exitBalance))
+                record.map(DepositRecovery.Record::of), dedicated, state, listability, claimVerdict, releaseVerdict,
+                exitBalance))
                 .view();
     }
 
@@ -1153,6 +1175,12 @@ final class AssetPaymentsDomainApi implements DomainApi {
             return state.exitMode().isPresent();
         }
 
+        /** The app height that recorded exit mode; 0 before. */
+        long exitRecordedHeight() {
+            return state.exitMode().map(PaymentsRecords.ExitModeV1::decode).map(PaymentsRecords.ExitModeV1::height)
+                    .orElse(0L);
+        }
+
         /** The frozen root's app height, once exit mode is recorded; 0 before. */
         long frozenHeight() {
             return state.exitMode().map(PaymentsRecords.ExitModeV1::decode)
@@ -1427,7 +1455,15 @@ final class AssetPaymentsDomainApi implements DomainApi {
      * D5: the observer credits a vault's deposit only from its {@code activeFromSlot}. A vault active from slot 0 is
      * always active; any later activation needs a known tip at or past it.
      */
-    private DomainApiResponse notActive(RegistryEntryV1 vault, OptionalLong tip) {
+    private static Map<String, Object> errorBody(int status, String code, String message) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("error", code);
+        body.put("message", message);
+        body.put("status", status);
+        return body;
+    }
+
+    private static Map<String, Object> notActive(RegistryEntryV1 vault, OptionalLong tip) {
         if (vault.activeFromSlot() == 0) return null;
         if (tip.isPresent() && tip.getAsLong() >= vault.activeFromSlot()) return null;
         Map<String, Object> body = new LinkedHashMap<>();
@@ -1437,7 +1473,8 @@ final class AssetPaymentsDomainApi implements DomainApi {
                 : "the vault credits deposits from L1 slot " + vault.activeFromSlot() + "; the tip is "
                 + tip.getAsLong());
         body.put("activeFromSlot", vault.activeFromSlot());
-        return respond(409, body);
+        body.put("status", 409);
+        return body;
     }
 
     private OptionalLong tipSlot() {

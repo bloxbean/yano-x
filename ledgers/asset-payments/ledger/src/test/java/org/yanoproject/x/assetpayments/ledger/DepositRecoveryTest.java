@@ -39,7 +39,7 @@ class DepositRecoveryTest {
                                         String verdict) {
         return new DepositRecovery.Input(false, OptionalLong.empty(), Optional.of(new DepositRecovery.Record(status,
                 reason, height)), dedicated, Optional.ofNullable(lane), listability, Optional.ofNullable(verdict),
-                Optional.empty());
+                Optional.empty(), Optional.empty());
     }
 
     static DepositRecovery.Input exit(Status status, Reason reason, long height, boolean dedicated) {
@@ -50,7 +50,7 @@ class DepositRecoveryTest {
                                       OptionalLong frozenHeight, Optional<Boolean> exitBalance) {
         return new DepositRecovery.Input(true, frozenHeight, Optional.of(new DepositRecovery.Record(status, reason,
                 height)), dedicated, Optional.empty(), DepositRecovery.Listability.LISTABLE, Optional.empty(),
-                exitBalance);
+                Optional.empty(), exitBalance);
     }
 
     static DepositRecovery.Option o(DepositRecovery.Action action, DepositRecovery.When when) {
@@ -70,7 +70,7 @@ class DepositRecoveryTest {
                 new Case("normal-credited", normal(c, Reason.NONE, 9, false, CREDITABLE, false), List.of()),
                 new Case("normal-no-record", new DepositRecovery.Input(false, OptionalLong.empty(), Optional.empty(),
                         false, Optional.empty(), DepositRecovery.Listability.LISTABLE, Optional.empty(),
-                        Optional.empty()), List.of()),
+                        Optional.empty(), Optional.empty()), List.of()),
                 new Case("normal-held-verdict-ok", normal(u, Reason.PENDING_LISTING, 9, false, GATED,
                         DepositRecovery.Listability.LISTABLE, ""), List.of(o(CLAIM_DEPOSIT, NOW), o(RELEASE_DEPOSIT,
                         NOW))),
@@ -86,6 +86,15 @@ class DepositRecoveryTest {
                 new Case("normal-held-verdict-not-beneficiary", normal(u, Reason.PENDING_LISTING, 9, false,
                         CREDITABLE, DepositRecovery.Listability.LISTABLE, "NOT_BENEFICIARY"),
                         List.of(o(RELEASE_DEPOSIT, NOW))),
+                new Case("normal-release-verdict-unregistered", new DepositRecovery.Input(false,
+                        OptionalLong.empty(), Optional.of(new DepositRecovery.Record(u, Reason.UNKNOWN_BENEFICIARY, 9)),
+                        false, Optional.of(CREDITABLE), DepositRecovery.Listability.LISTABLE, Optional.empty(),
+                        Optional.of("ACCOUNT_NOT_REGISTERED"), Optional.empty()),
+                        List.of(o(RELEASE_DEPOSIT, AFTER_REGISTERING))),
+                new Case("normal-release-verdict-registered", new DepositRecovery.Input(false,
+                        OptionalLong.empty(), Optional.of(new DepositRecovery.Record(u, Reason.UNKNOWN_BENEFICIARY, 9)),
+                        false, Optional.of(CREDITABLE), DepositRecovery.Listability.LISTABLE, Optional.empty(),
+                        Optional.of(""), Optional.empty()), List.of(o(RELEASE_DEPOSIT, NOW))),
                 new Case("normal-held-unknown-token", normal(u, Reason.PENDING_LISTING, 9, false, null,
                         DepositRecovery.Listability.UNKNOWN, "LANE_NOT_LISTED"),
                         List.of(o(CLAIM_DEPOSIT, IF_LISTABLE), o(RELEASE_DEPOSIT, NOW))),
@@ -120,11 +129,11 @@ class DepositRecoveryTest {
                 new Case("normal-dedicated-credited", normal(c, Reason.NONE, 9, true, null, false), List.of()),
                 new Case("exit-no-record", new DepositRecovery.Input(true, OptionalLong.of(50), Optional.empty(),
                         false, Optional.empty(), DepositRecovery.Listability.LISTABLE, Optional.empty(),
-                        Optional.empty()), List.of(o(REFUND_ABSENT, NOW))),
+                        Optional.empty(), Optional.empty()), List.of(o(REFUND_ABSENT, NOW))),
                 new Case("exit-credited-balance-moved", exit(c, Reason.NONE, 40, false, OptionalLong.of(50),
                         Optional.of(false)), List.of()),
                 new Case("exit-credited-balance-unknown", exit(c, Reason.NONE, 40, true, OptionalLong.of(50),
-                        Optional.empty()), List.of(o(BALANCE_EXIT, IF_IN_HOLDER_EXIT_BALANCE))),
+                        Optional.empty()), List.of(o(BALANCE_EXIT, IF_IN_FROZEN_EXIT_LEAF))),
                 new Case("exit-frozen-height-unknown-held", exit(u, Reason.PENDING_LISTING, 40, false,
                         OptionalLong.empty(), Optional.empty()), List.of(o(REFUND_UNCREDITED,
                         IF_UNCREDITED_AT_FROZEN_ROOT), o(REFUND_ABSENT, IF_ABSENT_AT_FROZEN_ROOT))),
@@ -221,6 +230,7 @@ class DepositRecoveryTest {
             }, () -> input.putNull("lane"));
             input.put("listability", entry.input().listability().name());
             input.put("claimVerdict", entry.input().claimVerdict().orElse(null));
+            input.put("releaseVerdict", entry.input().releaseVerdict().orElse(null));
             if (entry.input().exitBalance().isPresent()) {
                 input.put("exitBalance", entry.input().exitBalance().get());
             } else {
