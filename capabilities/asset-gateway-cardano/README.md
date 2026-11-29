@@ -189,11 +189,15 @@ pins are derived at runtime from the committed registry (`asset-payments/lanes` 
   address is read through the host's consistent address listing (`openUtxoReadView`), which reports a failure
   instead of ending early; an address is read whole only when its listing reached its end without an error. A view
   without that listing, a listing error, the host's own listing bounds (100,000 outputs and 5 s per address in Yano
-  0.1.0-pre20), or more than `reconciliation.max-address-outputs` outputs (default 1,000,000) make that address
-  unreadable: its reports are `UNAVAILABLE` with the reason, never computed from a truncated read. The payout
-  builder's custody selection keeps its own cap. An output created after the named slot, or a listing no longer
-  current, means an apply, or an apply and a rollback back to the same point, intervened: the whole read is taken
-  again, at most 3 times, before every report is `UNAVAILABLE`. The host holds L1 apply while the pinned read runs,
+  0.1.0-pre20), or more than `reconciliation.max-address-outputs` outputs make that address unreadable: its reports
+  are `UNAVAILABLE` with the reason, never computed from a truncated read. The setting defaults to the host's bound
+  (100,000); the lower of the two always applies, so a higher setting only matters on a host with a higher bound. The
+  payout builder's custody selection keeps its own cap. An output created after the named slot, or a listing no
+  longer current while the store names a different applied point, means an apply, or an apply and a rollback back to
+  the same point, intervened: the whole read is taken again, at most 3 times, before every report is `UNAVAILABLE`.
+  A listing's final check that fails while the applied point stands (its deadline, for example) makes that address
+  alone unreadable. When no snapshot can be taken and the ledger flag establishes exit mode, each custody address is
+  an `UNAVAILABLE` row with the reason and no point. The host holds L1 apply while the pinned read runs,
   so a pass delays block application for the time it takes to list those addresses: its size is bounded by the
   outputs at the thread, vault, open-vault and shard addresses, at most the per-address cap each. Keep
   `reconciliation.interval-ms` well above that time on a vault that holds many outputs, and consolidate custody that
@@ -201,10 +205,11 @@ pins are derived at runtime from the committed registry (`asset-payments/lanes` 
 - **Committed state against the snapshot.** The committed height is read immediately before the snapshot; committed
   state at that height reflects only L1 observations that were stable before the snapshot, so the snapshot covers
   it. Committed reads are not part of the pinned read: in normal mode they are pinned per vault to one committed
-  height. When a vault's (or the open vault's) committed reads land at a newer height and its verdict is a shortfall
-  (`DISCREPANCY`, `FLOOR_SHORT` or `IN_FLIGHT`), for example a deposit credited after the snapshot, that vault is
-  read again against a fresh snapshot, at most 3 times, and is otherwise `UNAVAILABLE` ("committed state newer than
-  the L1 snapshot"); a `BALANCED` or `SURPLUS` result stands. In exit mode the committed height is informational
+  height. When any report is a shortfall (`DISCREPANCY`, `FLOOR_SHORT` or `IN_FLIGHT`) computed from committed
+  state above that height, for example a deposit credited after the snapshot, the WHOLE pass is taken again (a new
+  covered height, a new full snapshot, a new mode decision and every report), at most 3 times, and otherwise every
+  report is `UNAVAILABLE` ("committed state newer than the L1 snapshot"). So every row of a pass has one L1 point and
+  one mode. In exit mode the committed height is informational
   only and never invalidates the raw L1 totals.
 - **Exit mode.** Exit mode is the ledger's recorded freeze, or the exit-mode thread verified in `EXIT` in the pass's
   snapshot by the exit-mode observer's own strict decoder (a 32-byte frozen root and in-range height and timestamp; a
