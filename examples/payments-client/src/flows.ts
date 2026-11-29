@@ -14,6 +14,8 @@ import { depositDatum, verifyDeposit, type DecodedDeposit } from './lib/deposit'
 import { assetIdText, listingText, short, vaultLabel } from './lib/display';
 import { describeCode } from './lib/errors';
 import { assetView, depositId, laneId, openVaultId, payableRefundAddress, unitOf, type AssetRef } from './lib/lanes';
+import { recover, recoveryText, type Guidance } from './lib/recovery';
+import { depositKeyHex } from './lib/explorer';
 import { fromHex, randomBytes, toHex } from './lib/hex';
 import { accountIdBech32, ownerAddress, parseAccountId, parseAddress, parseRecipient, recipientAccountId,
   shortId } from './lib/ids';
@@ -396,23 +398,33 @@ export function neverListable(info: Info, asset: Pick<AssetView, 'policyId'>): '
 }
 
 /**
- * How an uncredited deposit is recovered, by mode and vault kind (ADR-065 D9, D16): in exit mode, the L1 exit-mode
- * refund from its own output against the frozen root (RELEASE_DEPOSIT is refused then); a dedicated vault's record is
- * never released; an open-vault record by its reason. Null when there is nothing to recover.
+ * The recovery guidance (lib/recovery.ts, the mirror of the API's DepositRecovery) for a record under {@code scope},
+ * from the chain info as it is now: the freeze and its frozen height, the vault kind, the lane's current state, and
+ * whether the token can ever be listed. {@code record} null means an output with no record. Never from a hint cached
+ * earlier, so a freeze or a listing that arrives while a card is open changes what it says.
  */
-export function recoveryText(info: Info, record: { status: string; reason: string } | undefined,
-                             scopeKind: 'DEDICATED' | 'OPEN' | undefined): string | null {
-  if (!record || record.status !== 'UNCREDITED') return null;
-  if (info.exitMode?.frozen) {
-    return 'Exit mode is recorded: refund it on Cardano from its own output with RefundUncredited, signed by its refund '
-      + 'key against the frozen root (an output with no record uses RefundAbsent). Releases are refused now.';
-  }
-  if (scopeKind === 'DEDICATED') {
-    return 'A dedicated vault\'s record never changes and is never released: an uncredited deposit there leaves through '
-      + 'a governed sweep, or in exit mode through RefundUncredited.';
-  }
-  if (record.reason === 'RELEASED') return REFUND_STEP;
-  return describeCode(record.reason) ?? null;
+export function guidanceFor(info: Info, record: { status: string; reason: string; height?: number } | null,
+                            scope: string, asset?: Pick<AssetView, 'policyId'> | null): Guidance | null {
+  const vault = info.vaults.find((entry) => entry.vaultId === scope);
+  const dedicated = !!vault && vault.kind !== 'LANE';
+  const lane = vault && vault.kind === 'LANE'
+    ? { status: vault.status, creditable: vault.creditable === true } : null;
+  const never = !vault && !!info.openVault && neverListable(info, asset ?? { policyId: '' }) !== null;
+  const frozen = !!info.exitMode?.frozen;
+  if (record && record.height === undefined && frozen) return null;
+  return recover({ frozen, frozenHeight: info.exitMode?.frozenHeight ?? 0,
+    record: record ? { status: record.status, reason: record.reason, height: record.height ?? 0 } : null,
+    dedicated, lane, neverListable: never });
+}
+
+/** The guidance as text, or the exit-mode conditions spelled out when the record's height is not known. */
+export function recoveryFor(info: Info, record: { status: string; reason: string; height?: number } | null,
+                            scope: string, asset?: Pick<AssetView, 'policyId'> | null): string | null {
+  const guidance = guidanceFor(info, record, scope, asset);
+  if (guidance) return recoveryText(guidance);
+  return 'Exit mode is recorded: claims and releases are refused. Refund it on Cardano from its own output with '
+    + 'RefundUncredited if the frozen root records it uncredited, or with RefundAbsent if the frozen root has no '
+    + 'record of it. A refund pays the refund address in the deposit datum, which must be payable on this network.';
 }
 
 export function depositOutcome(info: Info, vault: VaultView): DepositOutcome {
@@ -434,6 +446,10 @@ export function heldNote(vault: VaultView, info?: Info): Field[] {
   if (vault.kind !== 'LANE') return [];
   const outcome = info ? depositOutcome(info, vault) : { kind: vault.status === 'UNLISTED' ? 'HELD'
     : (vault.creditBlockedBy ?? []).length > 0 ? 'HELD' : 'CREDITED', reasons: vault.creditBlockedBy ?? [] };
+  if (outcome.kind === 'NEVER' && outcome.reasons.includes('EXIT_MODE')) {
+    return [['Never credited', 'Exit mode is recorded: no deposit is credited, and an output sent now is in no '
+      + 'frozen root, so it could only be refunded with RefundAbsent. This client does not build it.']];
+  }
   if (outcome.kind === 'NEVER') {
     return [['Never credited', `The ledger would never credit this deposit (${outcome.reasons.join(', ')}): at best it `
       + 'is held and can only be released for a refund, never claimed, on this chain. This client does not build it.']];
@@ -619,22 +635,31 @@ export function heldFromLookup(info: Info, lookup: DepositLookup, asset: AssetRe
                                outpoint: { txId: string; outputIndex: number }, scope: string): HeldDeposit | null {
   if (!lookup.depositId || !lookup.deposit || !lookup.scope || !lookup.proof) return null;
   const record = lookup.deposit;
-  // Bound to the scope the request named: the answer's scope, the record's vault and the recomputed id all match it.
-  if (record.txId !== outpoint.txId || record.outputIndex !== outpoint.outputIndex || lookup.scope.vaultId !== scope
-    || (record.vaultId !== undefined && record.vaultId !== scope)
-    || depositId(scope, outpoint.txId, outpoint.outputIndex) !== lookup.depositId) {
-    throw new Error('the node answered with another deposit than the output entered; not shown');
+  // Bound to the request: the answer's scope is the scope asked, the id is depositId(scope, tx, index), the record
+  // names that scope and that output, and its proof is of this deposit's key with a present value.
+  const id = depositId(scope, outpoint.txId, outpoint.outputIndex);
+  if (lookup.scope.vaultId !== scope || lookup.depositId !== id || record.vaultId === undefined
+    || record.vaultId !== scope || record.txId !== outpoint.txId || record.outputIndex !== outpoint.outputIndex
+    || lookup.proof.keyHex !== depositKeyHex(id) || lookup.proof.valueHex === null) {
+    return null;
   }
   // The asset is the one entered, never the node's: a registry lane under this scope must be that asset.
   const entered = assetView(asset ?? { policyId: '', assetName: '' });
   const lane = info.vaults.find((vault) => vault.vaultId === scope && vault.kind === 'LANE') ?? null;
-  if (lane && unitOf(lane.asset) !== entered.unit) {
-    throw new Error('the lane under this scope is another token than the one entered; not shown');
-  }
-  const view: AssetView = entered;
-  return { depositId: lookup.depositId, laneId: lookup.scope.vaultId, asset: view, listed: !!lane, lane,
+  if (lane && unitOf(lane.asset) !== entered.unit) return null;
+  return { depositId: id, laneId: scope, asset: entered, listed: !!lane, lane,
     deposit: record, proof: lookup.proof, claim: lookup.claim, release: lookup.release, scopeKind: lookup.scope.kind,
     committed: lookup.committed };
+}
+
+/**
+ * Whether a negative answer is a definitive miss for this request: {@code found: false}, or a 404 UNKNOWN_VAULT
+ * body, naming exactly the scope asked and depositId(scope, tx, index). Anything else is not an answer.
+ */
+export function definitiveMiss(answer: { found?: unknown; scope?: { vaultId?: unknown }; depositId?: unknown },
+                               scope: string, outpoint: { txId: string; outputIndex: number }): boolean {
+  return answer.scope?.vaultId === scope
+    && answer.depositId === depositId(scope, outpoint.txId, outpoint.outputIndex);
 }
 
 /**

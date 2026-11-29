@@ -147,9 +147,8 @@ export interface DepositLookup {
   scope?: { vaultId: string; kind: DepositScopeKind };
   claim?: ActionState;
   release?: ActionState;
-  /** NORMAL: a released record's RefundReleased; EXIT: any uncredited record's RefundUncredited (frozen root). */
-  refund?: { mode?: 'NORMAL' | 'EXIT'; releasedAtHeight?: number; redeemer: string; signedBy: string; paysTo: string;
-    next: string };
+  /** What the record's owner can do now (DepositRecovery); the client recomputes it from current data. */
+  recovery?: unknown;
 }
 
 /** Deposit instructions for any asset (ADR-065 D13). */
@@ -259,7 +258,9 @@ export interface AddressView {
 }
 
 export class ApiError extends Error {
-  constructor(readonly status: number, readonly code: string, message: string) {
+  /** The error's JSON body, when it had one (e.g. a deposit miss names its scope and deposit id). */
+  constructor(readonly status: number, readonly code: string, message: string,
+              readonly body: Record<string, unknown> = {}) {
     super(message);
   }
 }
@@ -409,7 +410,7 @@ export class PaymentsApi {
     if (!response.ok) {
       const code = String(body.error ?? body.code ?? response.status);
       const message = String(body.message ?? body.error ?? body.details ?? text ?? response.statusText);
-      throw new ApiError(response.status, code, message);
+      throw new ApiError(response.status, code, message, body);
     }
     return body as T;
   }

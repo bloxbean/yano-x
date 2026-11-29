@@ -2,7 +2,7 @@ import { useQuery } from '@tanstack/react-query';
 import { ArrowDownToLine, ExternalLink, Hourglass, Info } from 'lucide-react';
 import { useState } from 'react';
 import {
-  deposit, DEPOSIT_DEADLINE_MS, depositOutcome, heldNote, neverListable, recoveryText, unlistedTarget,
+  deposit, DEPOSIT_DEADLINE_MS, depositOutcome, heldNote, neverListable, recoveryFor, unlistedTarget,
   type DepositOutcome, type DepositSubmitted
 } from '../../flows';
 import type { VaultView } from '../../lib/api';
@@ -21,14 +21,13 @@ export const SUBTITLES: Record<DepositOutcome['kind'], string> = {
     + 'if the amount fits your balance limits (checked when it is built).',
   HELD: 'Your wallet signs an L1 transaction to the open vault; the ledger holds the deposit until you can claim it, '
     + 'or you release it for a refund.',
-  NEVER: 'The ledger would never credit a deposit of this asset now; it could only be released for a refund, so this '
-    + 'client does not build it.',
+  NEVER: 'The ledger would never credit a deposit of this asset now, so this client does not build it.',
 };
 
 export const MIN_ADA_HINTS: Record<DepositOutcome['kind'], string> = {
   CREDITED: 'Becomes your min-ADA credit for this asset; withdrawable later.',
   HELD: 'Held with the token; it becomes your min-ADA credit when you claim, or comes back with a release.',
-  NEVER: 'Nothing is built: a deposit of this asset would only come back through a release.',
+  NEVER: 'Nothing is built.',
 };
 
 /** The select value of a token the registry does not list: "unit:" and its policy id and asset name in hex. */
@@ -160,8 +159,8 @@ export function DepositTracker({ item, testId, compact }: { item: DepositSubmitt
   // W22: with the current registry, an unlisted token that can never be listed is release-only.
   const tracked = info?.vaults.find((entry) => entry.vaultId === item.vaultId);
   const never = held && info && !tracked && item.asset ? neverListable(info, item.asset) : null;
-  const recovery = info && deposit && !credited
-    ? recoveryText(info, deposit, tracked && tracked.kind !== 'LANE' ? 'DEDICATED' : 'OPEN') : null;
+  // From the record and the current chain info: a freeze arriving while the tracker is open changes it at once.
+  const recovery = info && deposit && !credited ? recoveryFor(info, deposit, item.vaultId, item.asset) : null;
   const steps: Step[] = [
     { label: 'Signed', state: 'done' },
     { label: 'On Cardano', state: 'done' },
@@ -171,7 +170,7 @@ export function DepositTracker({ item, testId, compact }: { item: DepositSubmitt
   const link = explorerLink(config?.explorerTxUrl ?? '', item.txId);
   const text = credited ? `CREDITED ${formatUnits(deposit.creditedAmount, decimals)} ${vault ? vaultLabel(vault) : ''}`.trim()
     : never ? `HELD (PENDING_LISTING), release only: this token can never be listed here (${never})`
-    : held && info?.exitMode?.frozen ? 'HELD (PENDING_LISTING): exit mode is recorded, so it is refunded on L1'
+    : held && info?.exitMode?.frozen ? 'HELD (PENDING_LISTING): exit mode is recorded; its L1 refund is below'
     : held ? 'HELD (PENDING_LISTING): claim it under Held deposits once the token is listed and creditable'
     : deposit ? `${deposit.status} (${deposit.reason})`
       : late ? 'not credited within 10 minutes; check the deposit record later'

@@ -231,12 +231,14 @@ a deposit of an unlisted token, or of a lane that is not creditable yet, is
   for no single token) and `depositId(scope, tx id, output index)`
   (`src/lib/lanes.ts`, the Java formula) and refuses if either differs from what
   the node reported. A deposit found by its L1 output is shown only if it is the
-  record of exactly that output, under the scope the request named, for the
-  token the user entered; a dedicated asset is looked up under its vault and
-  then, on a chain with an open vault, under its lane id. The lookup moves on
-  only after a definitive miss (`404 UNKNOWN_VAULT` or `found: false`); any
-  other answer, an incomplete one, or one that does not verify shows
-  "Unavailable" and nothing of its content, never "No deposit is recorded".
+  record of exactly that output: the answer's scope is the scope asked, its id
+  is `depositId(scope, tx, index)`, its record names that scope and output, and
+  its proof is of that deposit's key with a present value, for the token the
+  user entered. A dedicated asset is looked up under its vault and then, on a
+  chain with an open vault, under its lane id. The lookup moves on only after a
+  miss that names the same scope and id (`404 UNKNOWN_VAULT` or
+  `found: false`); anything else shows "Unavailable" and nothing of its
+  content, never "No deposit is recorded".
 - **Credited, held or never credited.** A deposit to a dedicated vault or a
   creditable lane is credited at admission if the amount fits the account's
   balance limits: the instructions say `CREDITED_IF_FITS` (they probe the
@@ -262,6 +264,20 @@ a deposit of an unlisted token, or of a lane that is not creditable yet, is
   address in the deposit datum, once an anchor at or after the release height is
   on L1. The client shows this as the next step (in the toast, the activity card
   and the deposit lookup); it does not build that transaction yet.
+- **Recovery guidance.** What the owner of a deposit can do is one function,
+  `DepositRecovery` in the domain API (the deposit route's and held entries'
+  `recovery`) and its mirror `src/lib/recovery.ts`, both checked against
+  `recovery-vectors-v1.json`. The client computes it from current data only
+  (the freeze and its frozen height, the lane's state, whether the token can
+  ever be listed), so a listing or a freeze that arrives while a card is open
+  changes it at once. Normal mode: claim now, when the lane is creditable, or
+  once listed; release; release only; `RefundReleased` once an anchor covers the
+  release; a dedicated record only through a governed sweep. Exit mode: never a
+  release; `RefundUncredited` for an uncredited record in the frozen root,
+  `RefundAbsent` for one written after it, both conditions when a claim or
+  release rewrote the height, and `BalanceExit` for a credited one. Every
+  refund needs a payable refund address (a malformed datum: a valid address
+  and key).
 - **Exit mode.** Once the ledger records exit mode, every claim, release and
   credit is refused. The client shows a banner and disables both actions; held
   deposits are refunded on L1 from their own outputs (`RefundUncredited`)

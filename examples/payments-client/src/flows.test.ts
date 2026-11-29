@@ -8,6 +8,7 @@ import { bech32Encode } from './lib/bech32';
 import { accountIdBech32 } from './lib/ids';
 import type { ClientConfig } from './lib/config';
 import { fromHex, toHex } from './lib/hex';
+import { depositKeyHex } from './lib/explorer';
 import { laneId } from './lib/lanes';
 import { bodyFromJson, credentialFromAddress, encodeEnvelope, intentId, sessionMessage, type Action } from './lib/intents';
 import { generateSessionKey, type StoredSession } from './lib/session';
@@ -276,10 +277,11 @@ describe('held deposits (ADR-065 D8, D9, D13)', () => {
     expect(scopesOf({ ...OPEN_INFO, openVault: null }, usdm)).toEqual([USDM.vaultId]);
   });
 
-  it('shows a looked-up record only when it is exactly the output entered, under the scope asked (W11)', () => {
+  it('shows a looked-up record only when it is exactly the output entered, under the scope asked (W11, W27)', () => {
+    const proofOf = { keyHex: depositKeyHex(HELD_NEWT.depositId), valueHex: 'bb', height: 9, proofPath: '' };
     const lookup = { found: true, depositId: HELD_NEWT.depositId, deposit: HELD_NEWT.deposit!,
       scope: { vaultId: NEWT_LANE_ID, kind: 'LANE' as const }, claim: HELD_NEWT.claim, release: HELD_NEWT.release,
-      proof: HELD_NEWT.proof, committed: { height: 9, stateRoot: '3d'.repeat(32) } };
+      proof: proofOf, committed: { height: 9, stateRoot: '3d'.repeat(32) } };
     const outpoint = { txId: 'c1'.repeat(32), outputIndex: 0 };
     const newt = { policyId: 'e1'.repeat(28), assetName: '4e455754' };
     const held = heldFromLookup(OPEN_INFO, lookup, newt, outpoint, NEWT_LANE_ID);
@@ -288,20 +290,22 @@ describe('held deposits (ADR-065 D8, D9, D13)', () => {
     expect(held?.asset.unit).toBe('e1'.repeat(28) + '4e455754');
     expect(held?.scopeKind).toBe('LANE');
     expect(held?.committed?.height).toBe(9);
-    const another = /another deposit/;
-    expect(() => heldFromLookup(OPEN_INFO, lookup, newt, { ...outpoint, outputIndex: 1 }, NEWT_LANE_ID))
-      .toThrow(another);
-    expect(() => heldFromLookup(OPEN_INFO, { ...lookup, depositId: 'ab'.repeat(32) }, newt, outpoint, NEWT_LANE_ID))
-      .toThrow(another);
-    // The answer must be under the scope the request named, and its record's vault must be that scope.
-    expect(() => heldFromLookup(OPEN_INFO, lookup, newt, outpoint, OPEN_VAULT_ID)).toThrow(another);
-    expect(() => heldFromLookup(OPEN_INFO, { ...lookup, scope: { vaultId: OPEN_VAULT_ID, kind: 'OPEN_VAULT' } }, newt,
-      outpoint, NEWT_LANE_ID)).toThrow(another);
-    expect(() => heldFromLookup(OPEN_INFO, { ...lookup, deposit: { ...HELD_NEWT.deposit!, vaultId: OPEN_VAULT_ID } },
-      newt, outpoint, NEWT_LANE_ID)).toThrow(another);
+    // Anything not bound to the request is not shown: no throw, no partial render.
+    for (const [bad, scope, entered] of [
+      [lookup, NEWT_LANE_ID, { ...outpoint, outputIndex: 1 }],
+      [{ ...lookup, depositId: 'ab'.repeat(32) }, NEWT_LANE_ID, outpoint],
+      [lookup, OPEN_VAULT_ID, outpoint],
+      [{ ...lookup, scope: { vaultId: OPEN_VAULT_ID, kind: 'OPEN_VAULT' as const } }, NEWT_LANE_ID, outpoint],
+      [{ ...lookup, deposit: { ...HELD_NEWT.deposit!, vaultId: OPEN_VAULT_ID } }, NEWT_LANE_ID, outpoint],
+      [{ ...lookup, deposit: { ...HELD_NEWT.deposit!, vaultId: undefined } }, NEWT_LANE_ID, outpoint],
+      [{ ...lookup, proof: { ...proofOf, valueHex: null } }, NEWT_LANE_ID, outpoint],
+      [{ ...lookup, proof: { ...proofOf, keyHex: 'aa' } }, NEWT_LANE_ID, outpoint],
+    ] as const) {
+      expect(heldFromLookup(OPEN_INFO, bad, newt, entered, scope)).toBeNull();
+    }
     // The entered asset is kept: a lane of another token under the scope is refused, never adopted.
-    expect(() => heldFromLookup(OPEN_INFO, lookup, { policyId: 'e3'.repeat(28), assetName: '' }, outpoint,
-      NEWT_LANE_ID)).toThrow(/another token/);
+    expect(heldFromLookup(OPEN_INFO, lookup, { policyId: 'e3'.repeat(28), assetName: '' }, outpoint, NEWT_LANE_ID))
+      .toBeNull();
     expect(heldFromLookup(OPEN_INFO, { found: true, depositId: HELD_NEWT.depositId }, newt, outpoint, NEWT_LANE_ID))
       .toBeNull();
   });
