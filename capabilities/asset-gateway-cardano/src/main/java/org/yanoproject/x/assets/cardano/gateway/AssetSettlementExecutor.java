@@ -316,8 +316,20 @@ final class AssetSettlementExecutor implements AppEffectExecutor {
             return outcome(EffectExecution.retry(WAIT_FOR_ANCHOR), OwnerAssembly.WARMING_UP);
         }
 
-        VaultPins pins = settings.vault(batch.vaultId()).orElse(null);
-        if (pins == null) return outcome(EffectExecution.failed("the batch names an unknown vault", false), "vault");
+        // ADR-065 D12: a batch of a lane names its lane id; its pins come from the committed registry.
+        VaultPins pins = settings.vault(batch.vaultId())
+                .or(() -> OpenVaultLanes.lane(settings, committed, batch.vaultId())).orElse(null);
+        if (pins == null) {
+            if (settings.openVault().isPresent() && committed.lanes().isEmpty()) {
+                return outcome(EffectExecution.retry(WAIT_FOR_ANCHOR), "committed lanes unavailable");
+            }
+            return outcome(EffectExecution.failed("the batch names an unknown vault", false), "vault");
+        }
+        if (committed.exitModeRecorded().orElse(false)) {
+            // ADR-065 D16, 059-D8g §4: after the ledger records the exit-mode freeze no Settle is built; the claims
+            // stay RESERVED and are paid from the frozen root by Exit.
+            return outcome(EffectExecution.retry(LEFT_FOR_EXIT), "exit mode recorded: Settle stops (D16)");
+        }
         List<ClaimLeafV1> claims = new ArrayList<>();
         for (Hash32 claimId : batch.claimIds()) {
             Optional<SettlementQueries.ClaimView> view = committed.claim(claimId);
@@ -341,7 +353,7 @@ final class AssetSettlementExecutor implements AppEffectExecutor {
         }
         Optional<ResolvedOutput> exitMode = l1.exitMode(pins);
         Optional<ResolvedOutput> shardInput = l1.shard(pins, batch.shardIndex());
-        AssetSettlementSettings.ScriptRefs refs = settings.scriptRefs().get(pins.vaultId());
+        AssetSettlementSettings.ScriptRefs refs = settings.scriptRefs(pins);
         Optional<ResolvedOutput> vaultRef = l1.resolve(refs.vault());
         Optional<ResolvedOutput> shardRef = l1.resolve(refs.shard());
         if (exitMode.isEmpty() || shardInput.isEmpty() || vaultRef.isEmpty() || shardRef.isEmpty()) {
@@ -448,7 +460,8 @@ final class AssetSettlementExecutor implements AppEffectExecutor {
                 submittedAt + settings.inclusionTimeout().toMillis(), spends);
         journal.put(key, submitted);
         // Held until the L1 view shows it landed or past its TTL; its inserts until committed state accounts for them.
-        assembly.hold(holdKey(key), OwnerAssembly.Pending.payout(built.transaction(), built.txId(), batch.vaultId(),
+        // Keyed by the shard set: every lane of the open vault shares its shards (ADR-065 D12).
+        assembly.hold(holdKey(key), OwnerAssembly.Pending.payout(built.transaction(), built.txId(), pins.shardSetId(),
                 batch.shardIndex(), built.claimIds()));
         return outcome(EffectExecution.submitted(submitted.ref()), "submitted " + built.txId());
     }
@@ -507,10 +520,13 @@ final class AssetSettlementExecutor implements AppEffectExecutor {
         Optional<Hash32> liveRoot = shardInput.inlineDatum()
                 .flatMap(org.yanoproject.x.assets.contracts.GatewayDatums::shardDatum)
                 .map(org.yanoproject.x.assets.contracts.GatewayDatums.ShardDatum::nullifierRoot);
-        Optional<List<Hash32>> paid = committed.paid(pins.vaultId(), shard);
+        // ADR-065 D12: an open-vault shard's mirror is the union of every lane's paid ids.
+        Optional<List<Hash32>> paid = pins.openVault()
+                ? OpenVaultLanes.shardSet(pins, committed).flatMap(ids -> committed.paid(ids, shard))
+                : committed.paid(pins.vaultId(), shard);
         if (liveRoot.isEmpty() || paid.isEmpty()) return Optional.empty();
         LinkedHashSet<Hash32> withOwn = new LinkedHashSet<>(paid.get());
-        withOwn.addAll(assembly.inserts(pins.vaultId(), shard, paid.get(), l1));
+        withOwn.addAll(assembly.inserts(pins.shardSetId(), shard, paid.get(), l1));
         ShardMirror optimisticMirror = ShardMirror.of(shard, withOwn);
         if (optimisticMirror.matches(liveRoot.get())) return Optional.of(optimisticMirror);
         ShardMirror confirmed = ShardMirror.of(shard, paid.get());

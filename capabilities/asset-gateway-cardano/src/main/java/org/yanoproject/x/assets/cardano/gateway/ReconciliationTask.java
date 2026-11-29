@@ -3,6 +3,7 @@ package org.yanoproject.x.assets.cardano.gateway;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.yanoproject.x.assets.cardano.support.settlement.ExitRelayer;
+import org.yanoproject.x.assets.cardano.support.settlement.OpenVaultPins;
 import org.yanoproject.x.assets.cardano.support.settlement.PayoutTxBuilder;
 import org.yanoproject.x.assets.cardano.support.settlement.ProgrammableSettlement;
 import org.yanoproject.x.assets.cardano.support.settlement.ResolvedOutput;
@@ -11,11 +12,13 @@ import org.yanoproject.x.assets.cardano.support.settlement.VaultPins;
 import org.yanoproject.x.assets.cardano.support.settlement.VaultReconciliation;
 import org.yanoproject.x.assets.cardano.support.settlement.VaultReconciliation.Report;
 import org.yanoproject.x.assets.cardano.support.settlement.VaultReconciliation.Verdict;
+import org.yanoproject.x.assets.contracts.AssetId;
 import org.yanoproject.x.assets.contracts.ClaimLeafV1;
 import org.yanoproject.x.assets.contracts.DepositRecordV1;
 import org.yanoproject.x.assets.contracts.GatewayDatums;
 import org.yanoproject.x.assets.contracts.GatewayIds;
 import org.yanoproject.x.assets.contracts.Hash32;
+import org.yanoproject.x.assets.contracts.LaneTopUpV1;
 import org.yanoproject.x.assets.contracts.SettlementBatchV1;
 import org.yanoproject.x.assets.contracts.SettlementQueries;
 
@@ -27,6 +30,7 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -66,8 +70,18 @@ final class ReconciliationTask {
     private final Map<Hash32, Verdict> verdicts = new HashMap<>();
     private volatile List<Report> last = List.of();
 
+    /** ADR-065: the open vault, reconciled per listed lane with one open-vault bucket; empty without one. */
+    private final Optional<AssetSettlementSettings> openVault;
+    private List<String> lastDoctor = List.of();
+
     ReconciliationTask(NodeL1View l1, CommittedClaims committed, List<VaultPins> vaults, Optional<Path> reportFile,
                        LongSupplier clock) {
+        this(l1, committed, vaults, reportFile, clock, Optional.empty());
+    }
+
+    ReconciliationTask(NodeL1View l1, CommittedClaims committed, List<VaultPins> vaults, Optional<Path> reportFile,
+                       LongSupplier clock, Optional<AssetSettlementSettings> openVault) {
+        this.openVault = openVault.filter(settings -> settings.openVault().isPresent());
         this.l1 = Objects.requireNonNull(l1, "l1");
         this.committed = Objects.requireNonNull(committed, "committed");
         this.vaults = List.copyOf(vaults);
@@ -95,6 +109,28 @@ final class ReconciliationTask {
             }
             reports.add(report);
             log(report);
+        }
+        if (openVault.isPresent()) {
+            try {
+                // ADR-065 C7: the doctor check of the bootstraps, logged when it changes.
+                List<String> warnings = OpenVaultDoctor.check(openVault.get().openVault().orElseThrow().pins(), l1,
+                        committed);
+                if (!warnings.equals(lastDoctor)) warnings.forEach(warning -> LOG.warn("{}", warning));
+                lastDoctor = warnings;
+            } catch (RuntimeException unavailable) {
+                // The doctor reads only; an unavailable view is told by the reports below.
+            }
+            List<Report> open;
+            try {
+                open = reconcileOpen(openVault.get());
+            } catch (RuntimeException failure) {
+                OpenVaultPins pins = openVault.get().openVault().orElseThrow().pins();
+                open = List.of(Report.unavailable(pins.openVaultId(), AssetId.ADA, "the pass failed: " + failure));
+            }
+            for (Report report : open) {
+                reports.add(report);
+                log(report);
+            }
         }
         last = List.copyOf(reports);
         boolean conflict = reports.stream().anyMatch(report -> report.verdict() == Verdict.DISCREPANCY);
@@ -163,6 +199,79 @@ final class ReconciliationTask {
             return VaultReconciliation.reconcile(VaultReconciliation.Vault.of(pins), consensus, scan);
         }
         return unavailable(pins, "committed state or the L1 view kept moving during the scan");
+    }
+
+    /**
+     * ADR-065 D12, D16: the open vault's pass. One complete scan of the open address at one named L1 point and one
+     * committed height; every listed lane's counters, reserved claims and shards ahead (against the union mirror);
+     * every output's record under the id the deposit observer reports. Then {@link VaultReconciliation#reconcileOpen}:
+     * one report per lane and one for the open-vault bucket.
+     */
+    private List<Report> reconcileOpen(AssetSettlementSettings settings) {
+        OpenVaultPins open = settings.openVault().orElseThrow().pins();
+        Hash32 openId = open.openVaultId();
+        for (int attempt = 0; attempt < ATTEMPTS; attempt++) {
+            Optional<VaultReconciliation.L1Point> pointBefore = l1.appliedPoint();
+            Optional<List<Hash32>> listed = committed.lanes();
+            if (pointBefore.isEmpty() || listed.isEmpty()) {
+                return List.of(Report.unavailable(openId, AssetId.ADA, "the L1 point or the committed lanes are"
+                        + " unavailable"));
+            }
+            List<VaultPins> lanes = OpenVaultLanes.lanes(settings, committed);
+            Map<Hash32, SettlementQueries.CountersView> counters = new HashMap<>();
+            long height = -1;
+            for (VaultPins lane : lanes) {
+                Optional<SettlementQueries.CountersView> view = committed.counters(lane.vaultId());
+                if (view.isEmpty()) return List.of(Report.unavailable(openId, AssetId.ADA, "lane counters unavailable"));
+                if (height >= 0 && view.get().height() != height) height = -2;
+                if (height != -2) height = view.get().height();
+                counters.put(lane.vaultId(), view.get());
+            }
+            if (height == -2) continue; // committed state moved between the lanes' reads
+            Optional<List<ResolvedOutput>> outputs = l1.scan(open.address());
+            Optional<CommittedClaims.Index> index = committed.index();
+            if (outputs.isEmpty() || index.isEmpty()) {
+                return List.of(Report.unavailable(openId, AssetId.ADA, "the open address or the claim index could"
+                        + " not be read whole"));
+            }
+            Map<Hash32, Optional<DepositRecordV1>> records = new HashMap<>();
+            for (ResolvedOutput out : outputs.get()) {
+                if (lanes.stream().anyMatch(lane -> PayoutTxBuilder.accepted(out, lane))) continue;
+                Hash32 id = out.assets().isEmpty() ? out.inlineDatum().flatMap(LaneTopUpV1::decode)
+                        .map(LaneTopUpV1::laneId).orElse(open.laneOf(out.assets())) : open.laneOf(out.assets());
+                Hash32 depositId = GatewayIds.depositId(id, out.outpoint().txId(), out.outpoint().index());
+                Optional<Optional<DepositRecordV1>> record = committed.depositLookup(depositId);
+                if (record.isEmpty()) {
+                    return List.of(Report.unavailable(openId, AssetId.ADA, "a committed deposit record is"
+                            + " unavailable"));
+                }
+                records.put(depositId, record.get());
+            }
+            Set<Hash32> union = new LinkedHashSet<>(listed.get());
+            Set<Integer> ahead = new TreeSet<>();
+            VaultPins any = lanes.isEmpty() ? null : lanes.getFirst();
+            for (int shard = 0; any != null && shard < SettlementBatchV1.SHARDS; shard++) {
+                Optional<Hash32> root = l1.shard(any, shard).flatMap(ResolvedOutput::inlineDatum)
+                        .flatMap(GatewayDatums::shardDatum).map(GatewayDatums.ShardDatum::nullifierRoot);
+                if (root.isPresent() && !ShardMirror.of(shard, index.get().paid(union, shard)).matches(root.get())) {
+                    ahead.add(shard);
+                }
+            }
+            Optional<VaultReconciliation.L1Point> pointAfter = l1.appliedPoint();
+            if (!pointBefore.equals(pointAfter)) continue;
+            List<VaultReconciliation.OpenLane> openLanes = new ArrayList<>();
+            for (VaultPins lane : lanes) {
+                List<ClaimLeafV1> reserved = index.get().reserved(lane.vaultId()).stream()
+                        .map(ExitRelayer.Candidate::leaf).toList();
+                SettlementQueries.CountersView view = counters.get(lane.vaultId());
+                openLanes.add(new VaultReconciliation.OpenLane(lane, new VaultReconciliation.Consensus(view.height(),
+                        view.counters(), id -> records.getOrDefault(id, Optional.empty()), reserved, ahead)));
+            }
+            return VaultReconciliation.reconcileOpen(open, openLanes, id -> records.getOrDefault(id,
+                    Optional.empty()), new VaultReconciliation.L1Scan(pointBefore, outputs.get(), true),
+                    Math.max(height, 0)).all();
+        }
+        return List.of(Report.unavailable(openId, AssetId.ADA, "committed state or the L1 view kept moving"));
     }
 
     private static Report unavailable(VaultPins pins, String why) {

@@ -1,7 +1,8 @@
 # Asset gateway, Cardano runtime plugin
 
 This module is the runtime bundle `org.yanoproject.x.asset-gateway.cardano` of ADR-059. It contributes the gateway's
-L1 observers (`asset-vault-deposit-v1`, `asset-vault-payout-v1`, `asset-anchor-v1`, `asset-shard-bootstrap-v1`), the
+L1 observers (`asset-vault-deposit-v1`, `asset-vault-payout-v1`, `asset-anchor-v1`, `asset-shard-bootstrap-v1`,
+`asset-exit-mode-v1`), the
 `asset-anchor-handoff-v1` membership-handoff gate, and the `asset-settlement` effect executor. The settlement
 builders and the members' body check live in the pure support library `asset-gateway-cardano-support`.
 
@@ -142,3 +143,40 @@ valid file (missing, unreadable, negative, or further ahead of the tip than any 
 until its applied tip is 10 minutes past its start slot. A `Settle` submitted before the restart is still followed
 from the reference the effect runtime persisted. Pending inserts are not persisted: after a restart, the next payout on
 a shard whose payout is still unconfirmed waits for the payout observer, about the stability window.
+
+## The open vault (ADR-065)
+
+One genesis open vault holds any listed native token in lanes. Node settings name only the open vault; every lane's
+pins are derived at runtime from the committed registry (`asset-payments/lanes` and each lane's registry entry).
+
+- **Observers.** The deposit, payout and shard-bootstrap observers take an optional `open-vault.*` block
+  (`script-hash`, `address`, `shard-policy`, `shard-address`, `backend`), exactly the keys the payments ledger
+  compares with its genesis. The block is part of each observer's consensus identity; without it the identity bytes
+  are unchanged. The deposit observer emits `OpenDepositClaimV1` (lane-clean continuations are custody and skipped;
+  lovelace-only top-ups are keyed by their datum lane, everything else by `laneOf(value)`); the payout observer reports
+  the open forms (paid ids from `LaneContinuationV1` or `SweepPaidV1`, the lane quantity found by hashing each payout
+  asset, the swept-assets digest, the balance-exit form); the bootstrap observer reports the open vault's shards under
+  `OpenVaultId` at event ordinal 16. `asset-exit-mode-v1` (`exit-mode.policy-id`, `exit-mode.script-hash`,
+  `min-stability-depth`) reports the exit-mode thread moving to `EXIT`. All are pure functions of the L1 block.
+- **Executor.** `effects.executors.asset-settlement.open-vault.*` adds `exit-delegate-hash`, `continuation-floor` (the
+  genesis value) and the three reference-script outpoints (`script-ref`, `shard-script-ref`,
+  `exit-delegate-script-ref`). At startup the selected backend's exit delegate and open vault for the configured
+  parameters must equal the pins, and each applied script must be below the 15,500-byte guard (otherwise select
+  `open-vault.backend = aiken`). One executor scope serves every lane; batches are per `(lane, shard)` and submissions
+  are serialised per shard by the shared assembly; a shard mirror is the union of every lane's paid ids. Members check
+  a lane request against the lane its lead redeemer names, which must be listed in their own state. After the ledger
+  records the exit-mode freeze, no `Settle` or co-signed `Accept` is built or signed.
+- **Builders.** `OpenVaultTxBuilder` builds `RefundReleased`, `RefundUncredited`, `RefundAbsent`, `Consolidate` and
+  `BalanceExit` (the last four through the exit delegate's withdrawal). Refunds need the deposit's refund key and a
+  `BalanceExit` the holder's key, so they are user transactions; the relayer relays lane `Exit`s.
+- **Reward balances.** As for CIP-113 vaults, the runtime cannot read the exit delegate's reward balance and builds
+  with zero; anyone can credit that balance, and a positive one makes the transaction fail on L1 until it is rebuilt
+  with the live balance.
+
+### Open vault bootstrap order
+
+The credit gate opens only on finalized observations of the open vault's shard bootstrap and of the anchor bootstrap
+(ADR-065 D6). An observer reports blocks at or after the chain's L1 start point only, so both bootstrap transactions
+must land **after** that start point: configure the chain's L1 start point before the bootstraps, or re-bootstrap
+behind it. The runtime cannot read the start point; it logs this note at startup and, on every reconciliation pass,
+warns when the 16 open shards or the pinned anchor are live on L1 while the ledger has recorded no bootstrap.

@@ -105,7 +105,8 @@ final class DepositAcceptor {
                 return lastOutcome = OwnerAssembly.WARMING_UP;
             }
             List<String> outcomes = new ArrayList<>();
-            for (VaultPins pins : node.settings().pins()) {
+            // ADR-065 D12: the dedicated vaults, then each listed lane of the open vault (one lane per Accept).
+            for (VaultPins pins : OpenVaultLanes.all(node.settings(), node.committed())) {
                 try {
                     outcomes.add(accept(pins));
                 } catch (InterruptedException interrupted) {
@@ -125,7 +126,7 @@ final class DepositAcceptor {
         if (anchor.isEmpty()) return "no live anchor";
         Optional<ResolvedOutput> exitMode = node.l1().exitMode(pins);
         if (exitMode.isEmpty() || !normal(exitMode.get())) return "exit mode: acceptance by proof is M4a";
-        AssetSettlementSettings.ScriptRefs refs = node.settings().scriptRefs().get(pins.vaultId());
+        AssetSettlementSettings.ScriptRefs refs = node.settings().scriptRefs(pins);
         Optional<ResolvedOutput> vaultRef = node.l1().resolve(refs.vault());
         if (vaultRef.isEmpty()) return "no vault reference script";
         // ADR-061: a CIP-113 vault's Accept runs the deployment's scripts too, under the live wiring.
@@ -153,7 +154,10 @@ final class DepositAcceptor {
 
         // The co-signed Accept, the everyday path; a relayer that is not the owner only proves (Fable P2-2).
         String roundNote = "proved only";
-        if (cosign != null) {
+        // ADR-065 D16: once the ledger records the exit-mode freeze, no co-signed Accept is built.
+        boolean frozen = node.committed().exitModeRecorded().orElse(false);
+        if (frozen) roundNote = "exit mode recorded: co-signed Accept stops (D16)";
+        if (cosign != null && !frozen) {
             AcceptTxBuilder.Context context = context(pins, anchor.get(), exitMode.get(), scriptRefs, funding, pp);
             ProgrammableSettlement.Cip113 programmable = cip113;
             AssetSettlementExecutor.SignerMemory memory = signerMemory.getOrDefault(pins.vaultId(),
