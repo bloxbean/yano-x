@@ -110,9 +110,30 @@ final class ReconciliationTask {
         this.assembly = assembly;
     }
 
-    /** One pass over every vault; returns one line per vault. */
+    /** The L1 point of the current pass's latest snapshot, once one was established (Q57). */
+    private Optional<VaultReconciliation.L1Point> passPoint = Optional.empty();
+    /** The units whose newer shortfall triggered a retake in the previous pass (O24). */
+    private Set<Hash32> triggeredLastPass = Set.of();
+
+    /**
+     * One pass over every vault; returns one line per vault. A pass that fails in any way replaces the previous
+     * verdicts with UNAVAILABLE (Q58); every row carries the pass's snapshot point once one was established (Q57). The
+     * open vault's doctor runs once, after the reconciliation reads and outside its retries (Q59).
+     */
     synchronized String runOnce() {
-        List<Report> reports = pass();
+        passPoint = Optional.empty();
+        List<Report> reports;
+        try {
+            reports = pass();
+        } catch (RuntimeException failure) {
+            reports = unavailableAll("the pass failed: " + failure);
+        }
+        Optional<VaultReconciliation.L1Point> point = passPoint;
+        if (point.isPresent()) {
+            reports = reports.stream().map(report -> report.l1Point().isPresent() ? report
+                    : report.withPoint(point.get())).toList();
+        }
+        if (openVault.isPresent()) doctor();
         reports.forEach(this::log);
         last = List.copyOf(reports);
         boolean conflict = reports.stream().anyMatch(report -> report.verdict() == Verdict.DISCREPANCY);
@@ -171,14 +192,17 @@ final class ReconciliationTask {
             addresses.add(open.address());
             addresses.add(open.shardAddress());
         });
-        Set<Hash32> first = Set.of();
+        Set<Hash32> first = new LinkedHashSet<>();
+        Set<Hash32> previous = triggeredLastPass;
+        triggeredLastPass = Set.of();
         for (int attempt = 0; attempt < ATTEMPTS; attempt++) {
             Optional<Taken> taken = take(addresses);
             if (taken.isEmpty()) {
-                return failedSnapshot("the L1 view names no applied point (slot and block hash), or applies kept"
-                        + " landing during its pinned read");
+                return failedSnapshot("the L1 view could not be acquired or names no applied point (slot and block"
+                        + " hash), or applies kept landing during its pinned read");
             }
             NodeL1View.L1Snapshot snapshot = taken.get().snapshot();
+            passPoint = Optional.of(snapshot.point());
             Optional<Boolean> flag = committed.exitModeRule(openVault.isPresent());
             NodeL1View.ThreadMode mode = threadMode(thread, snapshot);
             boolean exit = flag.orElse(false) || mode == NodeL1View.ThreadMode.EXIT;
@@ -202,9 +226,19 @@ final class ReconciliationTask {
                 }
             }
             if (newer.isEmpty()) return reports;
-            first = newer; // O22: the retake reads these right after its snapshot, before committed state moves on
+            // O22, O23: the retake reads every unit that triggered so far right after its snapshot, before committed
+            // state moves on.
+            first.addAll(newer);
+            triggeredLastPass = Set.copyOf(first);
         }
-        return unavailableAll("committed state newer than the L1 snapshot");
+        // O24: a unit that also triggered in the previous pass is marked persistent: an alert that a snapshot slower
+        // than the app block interval keeps turning into UNAVAILABLE.
+        return unavailableAll("committed state newer than the L1 snapshot").stream()
+                .map(report -> first.contains(unitOf(report.vaultId())) && previous.contains(unitOf(report.vaultId()))
+                        ? report.withNote("persistent: this vault's shortfall was newer than the L1 snapshot on"
+                        + " consecutive passes")
+                        : report)
+                .toList();
     }
 
     /**
@@ -278,7 +312,6 @@ final class ReconciliationTask {
         openVault.ifPresent(settings -> {
             OpenVaultPins open = settings.openVault().orElseThrow().pins();
             units.put(open.openVaultId(), () -> {
-                doctor();
                 try {
                     return reconcileOpen(settings, taken);
                 } catch (RuntimeException failure) {

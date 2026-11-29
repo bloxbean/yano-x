@@ -321,6 +321,12 @@ public final class VaultReconciliation {
                     claimsPendingOnL1, notes, Optional.empty());
         }
 
+        /** The same report naming {@code point}, the L1 point of the pass that produced it (Q57). */
+        public Report withPoint(L1Point point) {
+            return new Report(vaultId, asset, height, Optional.of(point), verdict, units, outputs, reservedClaims,
+                    oldestReservedAtMs, claimsPendingOnL1, notes, address);
+        }
+
         /** The same report with one more note. */
         public Report withNote(String note) {
             List<String> more = new ArrayList<>(notes);

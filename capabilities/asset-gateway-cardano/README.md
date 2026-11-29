@@ -186,20 +186,24 @@ pins are derived at runtime from the committed registry (`asset-payments/lanes` 
 - **One L1 point per pass.** Every L1 read of a pass (the exit-mode thread, every dedicated vault address, the open
   vault address and the shard addresses) is taken inside ONE call of the host's point-pinned read
   (`readAtLatestAppliedPoint`), so all of them share one named point (slot and block hash) by construction. Each
-  address is read through the host's consistent address listing (`openUtxoReadView`), which reports a failure
-  instead of ending early; an address is read whole only when its listing reached its end without an error. A view
-  without that listing, a listing error, the host's own listing bounds (100,000 outputs and 5 s per address in Yano
+  address is read through the host's consistent address listing (`openUtxoReadView`), which reports a failure instead
+  of ending early; an address is read whole only when its listing reached its end without an error. A view without
+  that listing, a listing error, the host's own listing bounds (100,000 outputs and 5 s per address in Yano
   0.1.0-pre20), or more than `reconciliation.max-address-outputs` outputs make that address unreadable: its reports
   are `UNAVAILABLE` with the reason, never computed from a truncated read. The setting defaults to the host's bound
   (100,000); the lower of the two always applies, so a higher setting only matters on a host with a higher bound. The
-  payout builder's custody selection keeps its own cap. An output created after the named slot, or a listing no
-  longer current while the store names a different applied point, means an apply, or an apply and a rollback back to
-  the same point, intervened: the whole read is taken again, at most 3 times, before every report is `UNAVAILABLE`.
-  A listing's final check that fails while the applied point stands (its deadline, for example) makes that address
-  alone unreadable. When no snapshot can be taken and the ledger flag establishes exit mode, each custody address is
-  an `UNAVAILABLE` row with the reason and no point. The host holds L1 apply while the pinned read runs,
-  so a pass delays block application for the time it takes to list those addresses: its size is bounded by the
-  outputs at the thread, vault, open-vault and shard addresses, at most the per-address cap each. Keep
+  payout builder's custody selection keeps its own cap. An output created after the named slot, or a listing no longer
+  current while the store names a known, different applied point (another slot, or the same slot with two known and
+  different block hashes), means an apply, or an apply and a rollback back to the same point, intervened: the whole
+  read is taken again, at most 3 times, before every report is `UNAVAILABLE`. A listing's final check that fails while
+  the applied point stands or cannot be told (its deadline, a missing hash, an unreadable point) makes that address
+  alone unreadable. A view that cannot be acquired, or that names no point, fails the snapshot: every report is
+  `UNAVAILABLE` (a failed pass never keeps the previous pass's verdicts), and when the ledger flag establishes exit
+  mode each custody address is an `UNAVAILABLE` row with the reason and no point. Once a snapshot was taken, every row
+  of the pass carries its point, `UNAVAILABLE` rows included. The open vault's bootstrap doctor runs once per pass,
+  after the reconciliation reads and outside the retakes. The host holds L1 apply while the pinned read runs, so a
+  pass delays block application for the time it takes to list those addresses: its size is bounded by the outputs at
+  the thread, vault, open-vault and shard addresses, at most the per-address cap each. Keep
   `reconciliation.interval-ms` well above that time on a vault that holds many outputs, and consolidate custody that
   grows without bound.
 - **Committed state against the snapshot.** The committed height is read immediately before the snapshot; committed
@@ -210,8 +214,11 @@ pins are derived at runtime from the committed registry (`asset-payments/lanes` 
   height, a new full snapshot, a new mode decision and every report), at most 3 times, and otherwise every report is
   `UNAVAILABLE` ("committed state newer than the L1 snapshot"). A retake reads the vaults (or the open vault) whose
   shortfall triggered it first, right after its snapshot, so it converges while blocks keep landing. `IN_FLIGHT` is
-  not an alert and stands at any height. So every row of a pass has one L1 point and one mode. In exit mode the
-  committed height is informational only and never invalidates the raw L1 totals.
+  not an alert and stands at any height. So every row of a pass has one L1 point and one mode. Known limit: when one
+  snapshot takes longer than the app block interval and traffic keeps committing blocks, even the retake's first
+  reads can land above its covered height, and a persistent alert then shows as `UNAVAILABLE`; a unit that exhausts
+  the retakes on consecutive passes is marked `persistent` in its notes, which operators should treat like
+  the alert. In exit mode the committed height is informational only and never invalidates the raw L1 totals.
 - **Exit mode.** Exit mode is the ledger's recorded freeze, or the exit-mode thread verified in `EXIT` in the pass's
   snapshot by the exit-mode observer's own strict decoder (a 32-byte frozen root and in-range height and timestamp; a
   malformed datum is neither `EXIT` nor `NORMAL`). Then every pass reports, per address (each dedicated vault's and

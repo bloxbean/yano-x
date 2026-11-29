@@ -26,7 +26,6 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
@@ -188,7 +187,12 @@ final class NodeL1View {
      * addresses and by {@code maxOutputs} per address.
      */
     Optional<L1Snapshot> snapshot(Collection<byte[]> addresses, long maxOutputs) {
-        UtxoState state = view.get();
+        UtxoState state;
+        try {
+            state = view.get(); // Q58: a view that cannot be acquired is a failed snapshot, never a failed pass
+        } catch (RuntimeException unavailable) {
+            return Optional.empty();
+        }
         if (!(state instanceof RollbackCapableStore store)) return Optional.empty();
         for (int attempt = 0; attempt < SNAPSHOT_ATTEMPTS; attempt++) {
             Pinned pinned;
@@ -221,12 +225,17 @@ final class NodeL1View {
         }
     }
 
-    /** Whether the store now names an applied point other than {@code applied}; false when it cannot tell. */
+    /**
+     * Whether the store now names a known point other than {@code applied} (Q56): a different slot, or the same slot
+     * with two known and different block hashes. A missing hash or an unreadable point is inconclusive (false).
+     */
     private static boolean pointMoved(RollbackCapableStore store, RollbackCapableStore.AppliedPoint applied) {
         try {
             RollbackCapableStore.AppliedPoint now = store.getLatestAppliedPoint();
-            return now != null && (now.slot() != applied.slot()
-                    || !Objects.equals(now.blockHash(), applied.blockHash()));
+            if (now == null || now.slot() < 0) return false;
+            if (now.slot() != applied.slot()) return true;
+            return now.blockHash() != null && applied.blockHash() != null
+                    && !now.blockHash().equalsIgnoreCase(applied.blockHash());
         } catch (RuntimeException unknown) {
             return false;
         }
