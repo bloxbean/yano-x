@@ -1,0 +1,135 @@
+// @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import type { ReactNode } from 'react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { AccountView, HeldIndex } from '../lib/api';
+import { ACCOUNT, HELD_NEWT, HELD_UNLISTED, NEWT, OPEN_INFO } from '../test/fixtures';
+import { AssetCaption, assetOptionLabel } from './common';
+import { HeldDeposits, RefundHint } from './HeldDeposits';
+import { LedgerPanel } from './Ledger';
+
+const payments = vi.hoisted(() => ({
+  flow: vi.fn(), track: vi.fn(), api: undefined as unknown, info: undefined as unknown,
+}));
+vi.mock('../state', () => ({ usePayments: () => payments }));
+
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+});
+
+const proof = { keyHex: 'aa', valueHex: null, height: 7, proofPath: '' };
+
+function account(held: HeldIndex): AccountView {
+  return { accountId: ACCOUNT.accountId, committed: { height: 7, stateRoot: '3c'.repeat(32) }, registered: true,
+    balances: [], proof, held };
+}
+
+function wrap(node: ReactNode) {
+  return render(<QueryClientProvider client={new QueryClient()}>{node}</QueryClientProvider>);
+}
+
+const index = (entries = [HELD_NEWT, HELD_UNLISTED], full = false): HeldIndex =>
+  ({ entries, count: entries.length, max: 32, full, proof });
+
+describe('held deposits', () => {
+  it('shows each held deposit with its token, policy id and listing, and Claim only when the ledger would accept it', () => {
+    wrap(<HeldDeposits info={OPEN_INFO} view={account(index())} />);
+    const newt = screen.getByTestId(`held-${HELD_NEWT.depositId}`);
+    expect(within(newt).getByTestId('held-amount').textContent).toBe('12.5 NEWT');
+    expect(within(newt).getByTestId('held-asset').textContent).toContain('policy e1e1e1');
+    expect(within(newt).getByTestId('held-listing').textContent).toBe('open-vault lane, listed by governance at height 12');
+    expect((within(newt).getByTestId('held-claim') as HTMLButtonElement).disabled).toBe(false);
+    expect(within(newt).getByTestId('held-unverified').textContent).toMatch(/floor is not visible/);
+
+    const unlisted = screen.getByTestId(`held-${HELD_UNLISTED.depositId}`);
+    expect(within(unlisted).getByTestId('held-amount').textContent).toBe('25 base units of an unlisted token');
+    expect(within(unlisted).getByTestId('held-asset').textContent).toContain('policy e3e3e3');
+    expect(within(unlisted).getByText('Unlisted')).toBeTruthy();
+    expect((within(unlisted).getByTestId('held-claim') as HTMLButtonElement).disabled).toBe(true);
+    expect(within(unlisted).getByTestId('held-claim-blocked').textContent).toMatch(/governance must list it/);
+    expect((within(unlisted).getByTestId('held-release') as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('claims and releases with one click each through the flow, then names the refund as the next step', async () => {
+    const review = vi.fn();
+    payments.flow.mockReturnValue({ review });
+    // The flow's pipeline is tested in flows.test.ts; here the card hands the entry to it and shows the result.
+    const flows = await import('../flows');
+    const claim = vi.spyOn(flows, 'claimDeposit').mockResolvedValue({ intentId: '01'.repeat(32),
+      action: 'CLAIM_DEPOSIT', title: 'Claim held deposit', fields: [], notAfterMs: 0 });
+    const release = vi.spyOn(flows, 'releaseDeposit').mockResolvedValue({ intentId: '02'.repeat(32),
+      action: 'RELEASE_DEPOSIT', title: 'Release held deposit', fields: [], notAfterMs: 0 });
+    wrap(<HeldDeposits info={OPEN_INFO} view={account(index())} />);
+    fireEvent.click(within(screen.getByTestId(`held-${HELD_NEWT.depositId}`)).getByTestId('held-claim'));
+    expect(await screen.findByText(/Claim held deposit submitted/)).toBeTruthy();
+    expect(claim.mock.calls[0][1]).toBe(HELD_NEWT);
+    fireEvent.click(within(screen.getByTestId(`held-${HELD_UNLISTED.depositId}`)).getByTestId('held-release'));
+    const done = await screen.findByText(/Release held deposit submitted/);
+    expect(done.textContent).toMatch(/Next: Refund on Cardano: a RefundReleased transaction/);
+    expect(release.mock.calls[0][1]).toBe(HELD_UNLISTED);
+    expect(payments.track).toHaveBeenCalledTimes(2);
+    claim.mockRestore();
+    release.mockRestore();
+  });
+
+  it('says when the index is full and offers a lookup by L1 output; disables both actions in exit mode', () => {
+    const frozen = { ...OPEN_INFO, exitMode: { frozen: true, height: 30, proof } };
+    const blocked = { ...HELD_NEWT, claim: { possible: false, blockedBy: ['EXIT_MODE'] },
+      release: { possible: false, blockedBy: ['EXIT_MODE'] } };
+    wrap(<HeldDeposits info={frozen} view={account(index([blocked], true))} />);
+    expect(screen.getByTestId('held-full').textContent).toMatch(/Find it by its L1 output below/);
+    expect(screen.getByTestId('find-deposit')).toBeTruthy();
+    expect(screen.getByTestId('exit-mode-held').textContent).toMatch(/exit mode/);
+    expect((screen.getByTestId('held-claim') as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId('held-release') as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('shows nothing on a chain without an open vault and no held deposits', () => {
+    const { container } = wrap(<HeldDeposits info={{ ...OPEN_INFO, openVault: null }} view={account(index([]))} />);
+    expect(container.textContent).toBe('');
+  });
+
+  it('explains the refund after a release, from the released record when the node has it', async () => {
+    payments.api = { chainId: 'c', deposit: vi.fn(async () => ({ found: true, refund: { releasedAtHeight: 41,
+      redeemer: 'RefundReleased', signedBy: 'k', paysTo: 'a', next: 'once an anchor at app height 41 or later is on L1, '
+        + 'sign a RefundReleased spend' } })) };
+    wrap(<RefundHint deposit={{ depositId: 'd2'.repeat(32), laneId: HELD_UNLISTED.laneId, txId: 'c1'.repeat(32),
+      outputIndex: 0 }} />);
+    expect(await screen.findByText(/Released at height 41/)).toBeTruthy();
+    payments.api = undefined;
+  });
+});
+
+describe('lanes next to dedicated vaults', () => {
+  it('never names a lane by its ticker alone: the policy id and the listing source go with it', () => {
+    expect(assetOptionLabel(NEWT)).toBe('NEWT · policy e1e1e1…e1e1e1 · lane, governed @12');
+    expect(assetOptionLabel(OPEN_INFO.vaults[0])).toBe('ADA');
+    render(<AssetCaption vault={NEWT} />);
+    const caption = screen.getByTestId('asset-caption').textContent!;
+    expect(caption).toContain(`${'e1'.repeat(28)}.4e455754`);
+    expect(caption).toContain('listed by governance at height 12');
+    expect(caption).toContain('Funded?');
+  });
+
+  it('lists the registry with each entry\'s kind, listing and lane state, and the open vault\'s gate', () => {
+    payments.api = undefined;
+    const unfunded = { ...NEWT, funded: false, creditable: false, creditBlockedBy: ['LANE_NOT_FUNDED'] };
+    wrap(<LedgerPanel info={{ ...OPEN_INFO, vaults: [...OPEN_INFO.vaults.slice(0, 2), unfunded] }} />);
+    const lane = within(screen.getByTestId(`registry-${NEWT.vaultId}`)).getByTestId('registry-kind').textContent;
+    expect(lane).toContain('Lane');
+    expect(lane).toContain('Governed @12');
+    expect(lane).toContain('Not funded');
+    expect(lane).not.toContain('id mismatch');
+    const usdm = within(screen.getByTestId(`registry-${OPEN_INFO.vaults[1].vaultId}`)).getByTestId('registry-kind');
+    expect(usdm.textContent).toContain('Dedicated');
+    expect(usdm.textContent).toContain('Genesis');
+    expect(screen.getByTestId('open-vault').textContent).toContain(OPEN_INFO.openVault!.openVaultId);
+  });
+
+  it('flags a lane whose id the node misreports', () => {
+    wrap(<LedgerPanel info={{ ...OPEN_INFO, vaults: [{ ...NEWT, vaultId: 'ab'.repeat(32) }] }} />);
+    expect(screen.getByText('id mismatch')).toBeTruthy();
+  });
+});

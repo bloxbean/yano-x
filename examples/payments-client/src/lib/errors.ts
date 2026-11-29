@@ -62,7 +62,26 @@ const MESSAGES: Record<string, string> = {
   MIXED_ASSETS: 'The output carries more than one asset.',
   ZERO_AMOUNT: 'The output deposits nothing.',
   UNKNOWN_BENEFICIARY: 'The beneficiary account was not registered when the deposit was observed.',
-  INCONSISTENT_VALUE: 'The output\'s value is inconsistent.'
+  INCONSISTENT_VALUE: 'The output\'s value is inconsistent.',
+  // ADR-065: the open vault, held deposits, claims and releases.
+  PENDING_LISTING: 'Held: the token is not listed yet, or its lane is not creditable yet. Claim it once it is, or '
+    + 'release it for a refund.',
+  RELEASED: 'Released by its owner: refund it on Cardano with RefundReleased, signed by the deposit\'s refund key, '
+    + 'once an anchor covers the release.',
+  NOT_A_TOKEN: 'A lovelace-only output at the open vault is never credited; release it for a refund.',
+  DEDICATED_ASSET: 'This asset has its own vault; sent to the open vault it is never credited. Release it for a refund.',
+  LANE_NOT_LISTED: 'The token is not listed yet: governance must list it before the deposit can be claimed.',
+  LANE_NOT_FUNDED: 'The lane\'s floor is not funded yet: the operator must top it up before deposits are credited.',
+  NOT_BOOTSTRAPPED: 'The open vault\'s settlement shards are not bootstrapped yet.',
+  NOT_ANCHORED: 'The chain\'s L1 anchor gate has not opened yet.',
+  NOT_HELD: 'The deposit is not held: it was already credited, released, or never claimable.',
+  NOT_BENEFICIARY: 'Only the deposit\'s beneficiary account can do this.',
+  NOT_RELEASABLE: 'The deposit cannot be released: it is credited, already released, or of a kind that is swept.',
+  NOT_OPEN_VAULT: 'Only an open-vault deposit can be released; a dedicated vault\'s record never changes.',
+  UNKNOWN_DEPOSIT: 'No deposit is recorded under this id.',
+  EXIT_MODE: 'The ledger has recorded exit mode: no claim, release, transfer or credit is possible; exits run on L1.',
+  UNLISTED_ASSET: 'This token is not listed, and the node knows no open vault to hold it.',
+  UNPAYABLE_REFUND_ADDRESS: 'The open vault cannot refund to this wallet\'s address.'
 };
 
 /** The explanation of a ledger or API code, or undefined for a code this client does not know. */

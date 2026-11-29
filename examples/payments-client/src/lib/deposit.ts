@@ -163,6 +163,33 @@ export function walletOutpoints(utxos: string[]): Set<string> {
   return out;
 }
 
+/** One native token the wallet holds, summed over its UTxOs. */
+export interface WalletAsset {
+  policyId: string;
+  assetName: string;
+  quantity: bigint;
+}
+
+/**
+ * The native tokens in CIP-30 getUtxos() entries, summed per asset and sorted by policy id and name, so the deposit
+ * sheet can offer any token the wallet holds (ADR-065 D13), not only the registry's.
+ */
+export function walletAssets(utxos: string[]): WalletAsset[] {
+  const totals = new Map<string, WalletAsset>();
+  for (const hex of utxos) {
+    const pair = readAll(fromHex(hex));
+    if (pair.kind !== 'array' || pair.items.length !== 2) throw new Error('the wallet returned a malformed UTxO');
+    for (const asset of output(pair.items[1], 0).value.assets) {
+      const key = `${asset.policyId}.${asset.assetName}`;
+      const total = totals.get(key);
+      totals.set(key, { policyId: asset.policyId, assetName: asset.assetName,
+        quantity: (total?.quantity ?? 0n) + asset.quantity });
+    }
+  }
+  return [...totals.values()].sort((a, b) => a.policyId === b.policyId
+    ? a.assetName.localeCompare(b.assetName) : a.policyId.localeCompare(b.policyId));
+}
+
 /** Decodes the unsigned deposit and checks it against what the user asked for; throws DepositMismatch otherwise. */
 export function verifyDeposit(unsignedTxHex: string, expected: DepositExpectation): DecodedDeposit {
   const tx = fromHex(unsignedTxHex);

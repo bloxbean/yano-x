@@ -5,7 +5,7 @@ import { encode } from './cbor';
 import { parseCoseSign1 } from './cose';
 import { fromHex, toHex } from './hex';
 import {
-  bodyFromJson, credentialFromAddress, encodeEnvelope, intentId, ownerMessage, sessionMessage,
+  bodyFromJson, credentialFromAddress, depositRefBody, encodeEnvelope, intentId, ownerMessage, sessionMessage,
   type Action, type Authorizer, type IntentDomain
 } from './intents';
 
@@ -62,6 +62,23 @@ describe('intent encoding matches the Java vectors', () => {
       expect(toHex(message)).toBe(vector.messageBodyHex);
     });
   }
+
+  it('encodes CLAIM_DEPOSIT and RELEASE_DEPOSIT exactly as the Java envelope (ADR-065 D8, D9)', () => {
+    // AssetPaymentsDomainApiTest.CLAIM_DEPOSIT_VECTOR: the vectors' domain and first account, deposit d1..d1.
+    const java = '8c6e79616e6f2d696e74656e742d7631182a00717061796d656e74732d6465766e'
+      + '65742d3158206c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6e61737365742d7061796d'
+      + '656e74736d434c41494d5f4445504f534954581c6606b7b53e71d498faa0f1fcff2116f3f10d45b232c7b5d3d821548f81'
+      + '0050a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a91b0000019ab6a10fc05823815820d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1'
+      + 'd1d1d1d1d1d1d1d1d1d1d1d1d1d1d1';
+    const body = bodyFromJson('CLAIM_DEPOSIT', { depositId: 'd1'.repeat(32) });
+    expect(toHex(body)).toBe('815820' + 'd1'.repeat(32));
+    expect(toHex(depositRefBody('d1'.repeat(32)))).toBe(toHex(bodyFromJson('RELEASE_DEPOSIT', { depositId: 'd1'.repeat(32) })));
+    const envelope = encodeEnvelope({ domain: vectors.domain, action: 'CLAIM_DEPOSIT',
+      accountId: vectors.accounts[0].accountId, authorizer: { kind: 'OWNER' }, nonce: 'a9'.repeat(16),
+      notAfterMs: 1_764_000_600_000, body });
+    expect(toHex(envelope)).toBe(java);
+    expect(() => depositRefBody('d1')).toThrow();
+  });
 
   it('derives account ids from payment, base and reward addresses', () => {
     for (const account of vectors.accounts) {

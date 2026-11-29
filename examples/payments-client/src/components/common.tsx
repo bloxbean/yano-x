@@ -5,7 +5,7 @@ import { useCallback, useState, type ReactNode } from 'react';
 import { verifyFact, type Verdict } from '../flows';
 import type { Balance, VaultView } from '../lib/api';
 import { formatUnits } from '../lib/amounts';
-import { vaultLabel } from '../lib/display';
+import { assetIdText, laneState, listingBadge, listingText, policyText, vaultLabel } from '../lib/display';
 import { errorMessage } from '../lib/errors';
 import type { Fact } from '../lib/proof';
 import { usePayments } from '../state';
@@ -34,19 +34,43 @@ export function AssetSelect({ vaults, value, onChange, balances, disabled, ...re
   vaults: VaultView[]; value: string; onChange: (vaultId: string) => void; balances?: Balance[]; disabled?: boolean;
   'data-testid'?: string; id?: string;
 }) {
-  return (
+  return (<>
     <select className={inputClass} value={value} disabled={disabled} onChange={(event) => onChange(event.target.value)}
       {...rest}>
       {vaults.map((vault) => {
         const balance = balances?.find((entry) => entry.vaultId === vault.vaultId);
         return (
           <option key={vault.vaultId} value={vault.vaultId}>
-            {vaultLabel(vault)}{balance ? ` · ${formatUnits(balance.available, balance.decimals)} available` : ''}
+            {assetOptionLabel(vault)}{balance ? ` · ${formatUnits(balance.available, balance.decimals)} available` : ''}
             {vault.status !== 'ACTIVE' ? ` (${vault.status.toLowerCase().replace('_', ' ')})` : ''}
           </option>
         );
       })}
     </select>
+    <AssetCaption vault={vaults.find((vault) => vault.vaultId === value)} />
+  </>);
+}
+
+/**
+ * An asset's option text: the ticker with its policy id, and for a lane its listing source, so a lane is never chosen
+ * by its ticker alone (ADR-065 D13).
+ */
+export function assetOptionLabel(vault: VaultView): string {
+  if (vault.asset.ada) return vaultLabel(vault);
+  const listing = vault.kind === 'LANE' ? ` · lane, ${listingBadge(vault.listing)?.toLowerCase() ?? 'listed'}` : '';
+  return `${vaultLabel(vault)} · ${policyText(vault)}${listing}`;
+}
+
+/** The full asset id and listing source of the selected asset, under a select. */
+export function AssetCaption({ vault }: { vault: VaultView | undefined }) {
+  if (!vault) return null;
+  const state = laneState(vault);
+  return (
+    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-faint" data-testid="asset-caption">
+      <span className="break-all font-mono">{assetIdText(vault)}</span>
+      <span>· {listingText(vault)}</span>
+      {state && <Badge tone={state.tone} title={state.title}>{state.label}</Badge>}
+    </div>
   );
 }
 

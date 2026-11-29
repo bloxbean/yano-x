@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { chooseAccount, runIntent, transfer, withdraw, type FlowContext } from './flows';
+import {
+  chooseAccount, claimDeposit, deposit, heldFromLookup, heldNote, releaseDeposit, runIntent, scopeOf, transfer,
+  unlistedTarget, withdraw, type FlowContext
+} from './flows';
 import type { PaymentsApi } from './lib/api';
 import { bech32Encode } from './lib/bech32';
 import { accountIdBech32 } from './lib/ids';
@@ -8,7 +11,9 @@ import { fromHex, toHex } from './lib/hex';
 import { bodyFromJson, credentialFromAddress, encodeEnvelope, intentId, sessionMessage, type Action } from './lib/intents';
 import { generateSessionKey, type StoredSession } from './lib/session';
 import type { ConnectedWallet } from './lib/wallet';
-import { ACCOUNT, ADA, INFO, USDM } from './test/fixtures';
+import {
+  ACCOUNT, ADA, HELD_NEWT, HELD_UNLISTED, INFO, NEWT, NEWT_LANE_ID, OPEN_ADDRESS, OPEN_INFO, OPEN_VAULT_ID, USDM
+} from './test/fixtures';
 
 const RECIPIENT = 'ab'.repeat(28);
 const OTHER_KEY = '0e'.repeat(28);
@@ -164,5 +169,107 @@ describe('the intent pipeline', () => {
     const { api } = fakeApi();
     const ctx = { ...context(api), view: { registered: true, owner: { credentialKind: 'PAYMENT_KEY', keyHash: '00'.repeat(28) } } } as FlowContext;
     await expect(runIntent(ctx, 'TRANSFER', body, [])).rejects.toThrow(/does not own/);
+  });
+});
+
+describe('held deposits (ADR-065 D8, D9, D13)', () => {
+  const cancelled = () => vi.fn(async () => { throw new Error('cancelled'); });
+  const open = (api: unknown, review = cancelled()): FlowContext => ({ ...context(api, review), info: OPEN_INFO });
+
+  it('claims a held deposit with one owner signature through the review, naming the deposit and its lane', async () => {
+    const { api, calls } = fakeApi();
+    const encode = vi.spyOn(api, 'encodeIntent');
+    const ctx = open(api);
+    await expect(claimDeposit(ctx, HELD_NEWT)).rejects.toThrow('cancelled');
+    expect(encode.mock.calls[0][0]).toMatchObject({ action: 'CLAIM_DEPOSIT', body: { depositId: 'd1'.repeat(32) },
+      authorizer: { kind: 'OWNER' } });
+    const request = (ctx.review as ReturnType<typeof vi.fn>).mock.calls[0][0];
+    expect(request.title).toBe('Claim held deposit');
+    expect(request.fields).toContainEqual(['Deposit', '12.5 NEWT']);
+    expect(request.fields).toContainEqual(['Asset id', `${'e1'.repeat(28)}.4e455754`]);
+    expect(request.fields).toContainEqual(['Listing', 'open-vault lane, listed by governance at height 12']);
+    expect(request.fields).toContainEqual(['Lane id', NEWT_LANE_ID]);
+    expect(request.fields).toContainEqual(['Deposit id', 'd1'.repeat(32)]);
+    expect(request.fields).toContainEqual(['L1 output', `${'c1'.repeat(32)}#0`]);
+    expect(request.bytesHex).toContain('815820' + 'd1'.repeat(32));
+    expect(calls.submit).not.toHaveBeenCalled();
+  });
+
+  it('refuses a claim the ledger would reject, in exit mode, or under a lane id that is not the token\'s', async () => {
+    for (const [ctxInfo, held, reason] of [
+      [OPEN_INFO, HELD_UNLISTED, /LANE_NOT_LISTED/],
+      [{ ...OPEN_INFO, exitMode: { frozen: true, proof: NEWT.proof } }, HELD_NEWT, /exit mode/],
+      [OPEN_INFO, { ...HELD_NEWT, laneId: 'ab'.repeat(32) }, /lane id that is not this token/],
+    ] as const) {
+      const { api, calls } = fakeApi();
+      const encode = vi.spyOn(api, 'encodeIntent');
+      const ctx = { ...open(api), info: ctxInfo };
+      await expect(claimDeposit(ctx, held)).rejects.toThrow(reason);
+      expect(encode).not.toHaveBeenCalled();
+      expect(ctx.review).not.toHaveBeenCalled();
+      expect(calls.submit).not.toHaveBeenCalled();
+    }
+  });
+
+  it('releases an unlisted token\'s deposit and shows the L1 refund as the next step', async () => {
+    const { api } = fakeApi();
+    const encode = vi.spyOn(api, 'encodeIntent');
+    const ctx = open(api);
+    await expect(releaseDeposit(ctx, HELD_UNLISTED)).rejects.toThrow('cancelled');
+    expect(encode.mock.calls[0][0]).toMatchObject({ action: 'RELEASE_DEPOSIT', body: { depositId: 'd2'.repeat(32) } });
+    const fields = (ctx.review as ReturnType<typeof vi.fn>).mock.calls[0][0].fields as [string, string][];
+    expect(fields).toContainEqual(['Deposit', '25 base units of an unlisted token']);
+    expect(fields).toContainEqual(['Listing', 'not listed']);
+    expect(fields.find(([label]) => label === 'Next step')?.[1]).toMatch(/RefundReleased.*refund key/);
+    await expect(releaseDeposit(ctx, { ...HELD_UNLISTED, release: { possible: false, blockedBy: ['NOT_RELEASABLE'] } }))
+      .rejects.toThrow(/NOT_RELEASABLE/);
+  });
+
+  it('targets an unlisted wallet token at the open vault under its recomputed lane id, and says it is held', () => {
+    const token = { policyId: 'e1'.repeat(28), assetName: '4e455754' };
+    // NEWT is listed in OPEN_INFO; an unlisted token is any other.
+    expect(() => unlistedTarget(OPEN_INFO, token)).toThrow(/in the registry/);
+    const other = { policyId: 'e3'.repeat(28), assetName: '4f4e45' };
+    const target = unlistedTarget(OPEN_INFO, other);
+    expect(target.address).toBe(OPEN_ADDRESS);
+    expect(target.kind).toBe('LANE');
+    expect(target.status).toBe('UNLISTED');
+    expect(heldNote(target)[0][1]).toMatch(/not listed: the deposit is held until governance lists it/);
+    expect(() => unlistedTarget(INFO, other)).toThrow(/no open vault/);
+    expect(heldNote(NEWT)).toEqual([]);
+    expect(heldNote({ ...NEWT, creditBlockedBy: ['LANE_NOT_FUNDED'] })[0][1]).toMatch(/LANE_NOT_FUNDED/);
+    expect(heldNote(USDM)).toEqual([]);
+  });
+
+  it('builds an unlisted token\'s deposit by asset and refuses one the node built for another lane', async () => {
+    const other = { policyId: 'e3'.repeat(28), assetName: '4f4e45' };
+    const build = vi.fn(async (request: Record<string, unknown>) => ({ unsignedTxCborHex: '80', transactionId: '00',
+      fee: '0', outputIndex: 0, depositId: '00', quantity: '25', outputLovelace: '0', resolution: 'UNLISTED',
+      vaultId: request.asset ? 'ab'.repeat(32) : '' }));
+    const ctx = open({ buildDeposit: build });
+    (ctx.wallet.api as unknown as { getUtxos: () => Promise<string[]> }).getUtxos = async () => ['00'];
+    await expect(deposit(ctx, { vaultId: '', amount: '25', lovelace: '1500000', asset: other }))
+      .rejects.toThrow(/built a deposit for .* rather than/);
+    expect(build.mock.calls[0][0]).toMatchObject({ asset: other, quantity: '25', lovelace: '1500000' });
+    expect(build.mock.calls[0][0]).not.toHaveProperty('vaultId');
+    // With the right lane id the client goes on to decode the transaction itself (here: refuses the bogus bytes).
+    build.mockImplementation(async () => ({ unsignedTxCborHex: '80', transactionId: '00', fee: '0', outputIndex: 0,
+      depositId: '00', quantity: '25', outputLovelace: '0', resolution: 'UNLISTED',
+      vaultId: unlistedTarget(OPEN_INFO, other).vaultId }));
+    await expect(deposit(ctx, { vaultId: '', amount: '25', lovelace: '1500000', asset: other }))
+      .rejects.toThrow(/refusing to sign the deposit/);
+    expect(ctx.review).not.toHaveBeenCalled();
+  });
+
+  it('finds a deposit beyond the index by outpoint under its lane, or under OpenVaultId for no single token', () => {
+    expect(scopeOf(OPEN_INFO, { policyId: 'e1'.repeat(28), assetName: '4e455754' })).toBe(NEWT_LANE_ID);
+    expect(scopeOf(OPEN_INFO, null)).toBe(OPEN_VAULT_ID);
+    expect(scopeOf(OPEN_INFO, { policyId: USDM.asset.policyId, assetName: USDM.asset.assetName })).toBe(USDM.vaultId);
+    const held = heldFromLookup(OPEN_INFO, { depositId: 'd1'.repeat(32), deposit: HELD_NEWT.deposit!,
+      scope: { vaultId: NEWT_LANE_ID }, claim: HELD_NEWT.claim, release: HELD_NEWT.release, proof: HELD_NEWT.proof },
+    null);
+    expect(held?.listed).toBe(true);
+    expect(held?.lane?.ticker).toBe('NEWT');
+    expect(heldFromLookup(OPEN_INFO, { depositId: 'd1'.repeat(32) }, null)).toBeNull();
   });
 });

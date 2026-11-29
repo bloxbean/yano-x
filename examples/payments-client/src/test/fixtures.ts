@@ -1,5 +1,5 @@
 /** Shared test fixtures: a chain info in the shape of payments/info, on the Java vectors' intent domain. */
-import type { Info, VaultView } from '../lib/api';
+import type { HeldDeposit, Info, VaultView } from '../lib/api';
 import type { IntentDomain } from '../lib/intents';
 
 export const DOMAIN: IntentDomain = {
@@ -33,4 +33,52 @@ export const INFO: Info = {
   chainId: DOMAIN.chainId, committed: { height: 7, stateRoot: '3c'.repeat(32) }, intentTopic: 'asset-payments.intents',
   intentDomain: DOMAIN, maxIntentTtlMs: 600_000, withdrawalsEnabled: true, minAdaPayout: '1000000',
   payoutLovelaceCap: '5000000', minQueuedVaultLovelace: '1300000', vaults: [ADA, USDM]
+};
+
+// ------------------------------------------------------------------ ADR-065: an open vault with lanes
+
+/** AssetPaymentsDomainApiTest's chain: its domain id, NEWT's lane id and the OpenVaultId (pinned there in Java). */
+export const OPEN_DOMAIN_ID = '4b07f7930fd48186063f7df7aa946ccd2401a989b522f33bcc6385e89420de2a';
+export const NEWT_LANE_ID = '8cbd52e04bd1efdfc0c1630b7e80a01bbabcc3dee8a9be94dd0ac2652f746e07';
+export const OPEN_VAULT_ID = '926d0043229bce3fc7c5d8aa6feb1a209311f28d697261202481334bc6800886';
+export const OPEN_ADDRESS = 'addr_test1wq8s7rc0pu8s7rc0pu8s7rc0pu8s7rc0pu8s7rc0pu8s7rcl833d2';
+
+/** NEWT, listed by governance at height 12, funded as far as the node can tell (no blocker known). */
+export const NEWT: VaultView = {
+  vaultId: NEWT_LANE_ID,
+  asset: { policyId: 'e1'.repeat(28), assetName: '4e455754', unit: 'e1'.repeat(28) + '4e455754', ada: false },
+  ticker: 'NEWT', decimals: 2, status: 'ACTIVE', address: OPEN_ADDRESS, depositsEnabled: true, transfersEnabled: true,
+  proof, kind: 'LANE', listing: { source: 'GOVERNED', height: 12 }, funded: null, creditable: null, creditBlockedBy: [],
+  floor: { recordedLovelace: '2400000', requiredLovelace: null, proof }
+};
+
+export const OPEN_INFO: Info = {
+  ...INFO, domainId: OPEN_DOMAIN_ID,
+  vaults: [{ ...ADA, kind: 'DEDICATED', listing: { source: 'GENESIS', height: 0 } },
+    { ...USDM, kind: 'DEDICATED', listing: { source: 'GENESIS', height: 0 } }, NEWT],
+  openVault: { openVaultId: OPEN_VAULT_ID, address: OPEN_ADDRESS, scriptHash: '0f'.repeat(28), maxLanes: null,
+    continuationFloor: null, laneCount: 1, lanesProof: proof,
+    gate: { bootstrapped: true, anchored: true, anchorBootstrapHeight: 5, proof, shardBootstrapTx: null,
+      anchorBootstrapTx: null, anchorAdvanceTx: null } },
+  exitMode: { frozen: false, proof }
+};
+
+const record = (reason: string, quantity: string) => ({ status: 'UNCREDITED', reason, shape: 'DEPOSIT',
+  beneficiary: ACCOUNT.accountId, height: 9, registeredQuantity: quantity, lovelace: '1500000', creditedAmount: '0',
+  creditedLovelace: '0', txId: 'c1'.repeat(32), outputIndex: 0 });
+
+/** A held NEWT deposit that is claimable now, and an unlisted token's held deposit that is only releasable. */
+export const HELD_NEWT: HeldDeposit = {
+  depositId: 'd1'.repeat(32), laneId: NEWT_LANE_ID, asset: NEWT.asset, listed: true,
+  lane: { vaultId: NEWT.vaultId, asset: NEWT.asset, ticker: 'NEWT', decimals: 2, status: 'ACTIVE', kind: 'LANE',
+    listing: { source: 'GOVERNED', height: 12 }, funded: null },
+  deposit: record('PENDING_LISTING', '1250'), proof,
+  claim: { possible: true, blockedBy: [], unverified: ['LANE_FUNDED'] }, release: { possible: true, blockedBy: [] }
+};
+
+export const HELD_UNLISTED: HeldDeposit = {
+  depositId: 'd2'.repeat(32), laneId: '4a1c122b558a90e06aa3d27425021c945f3f59cb5f643c6f9ed7528d709e9ed1',
+  asset: { policyId: 'e3'.repeat(28), assetName: '4f4e45', unit: 'e3'.repeat(28) + '4f4e45', ada: false },
+  listed: false, lane: null, deposit: record('PENDING_LISTING', '25'), proof,
+  claim: { possible: false, blockedBy: ['LANE_NOT_LISTED'] }, release: { possible: true, blockedBy: [] }
 };
