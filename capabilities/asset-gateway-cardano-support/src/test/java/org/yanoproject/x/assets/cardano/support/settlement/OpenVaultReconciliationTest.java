@@ -204,22 +204,24 @@ class OpenVaultReconciliationTest {
         assertThat(attribution.pending()).containsExactly(open.claimId());
     }
 
-    /** The exit-mode decision: in EXIT a lane or a dedicated vault reports EXIT_MODE and observed custody only. */
+    /** ADR-065 D16 r12: an exit-mode address report is the raw custody per unit, unclassified, with no verdict. */
     @Test
-    void anExitModePassReportsObservedCustodyAndNeverADiscrepancy() {
+    void anExitModeAddressReportIsRawCustodyAndNeverADiscrepancy() {
         OpenVaultWorld world = new OpenVaultWorld(OpenVaultBackend.AIKEN);
-        VaultReconciliation.Report lane = VaultReconciliation.exitMode(VaultReconciliation.Vault.of(world.laneA),
-                scan(world.custody), 1_000, java.util.OptionalLong.of(900));
-        assertThat(lane.verdict()).isEqualTo(VaultReconciliation.Verdict.EXIT_MODE);
-        assertThat(lane.units()).extracting(VaultReconciliation.Unit::verdict)
+        List<ResolvedOutput> outputs = new ArrayList<>(world.custody);
+        outputs.add(world.deposit(1_500_000, Map.of(LANE_A, n(7), OpenVaultWorld.STRAY, n(2))));
+        VaultReconciliation.Report report = VaultReconciliation.exitModeAddress(OpenVaultWorld.OPEN_ID,
+                world.pins.address(), new VaultReconciliation.L1Point(10, "ab".repeat(32)), outputs, 1_000,
+                java.util.OptionalLong.of(900));
+        assertThat(report.verdict()).isEqualTo(VaultReconciliation.Verdict.EXIT_MODE);
+        assertThat(report.outputs()).isEqualTo(5);
+        Map<String, BigInteger> totals = new TreeMap<>();
+        report.units().forEach(unit -> totals.put(unit.unit(), unit.l1Total()));
+        assertThat(totals).containsEntry("lovelace", n(2 * 60_000_000L + 2 * OpenVaultWorld.FLOOR + 1_500_000))
+                .containsEntry(LANE_A.toString(), n(1_000_007)).containsEntry(LANE_B.toString(), n(1_000_000))
+                .containsEntry(OpenVaultWorld.STRAY.toString(), n(2));
+        assertThat(report.units()).extracting(VaultReconciliation.Unit::verdict)
                 .containsOnly(VaultReconciliation.Verdict.EXIT_MODE);
-        assertThat(lane.units().getFirst().accepted()).isEqualTo(n(1_000_000));
-        assertThat(lane.units().get(1).accepted()).isEqualTo(n(60_000_000 + OpenVaultWorld.FLOOR));
-        PayoutWorld dedicated = new PayoutWorld(PayoutWorld.TOKEN);
-        VaultReconciliation.Report vault = VaultReconciliation.exitMode(VaultReconciliation.Vault.of(dedicated.pins),
-                scan(dedicated.vaultUtxos), 1_000, java.util.OptionalLong.empty());
-        assertThat(vault.verdict()).isEqualTo(VaultReconciliation.Verdict.EXIT_MODE);
-        assertThat(vault.units().getFirst().accepted()).isEqualTo(n(1_000_000));
     }
 
     /**

@@ -180,7 +180,9 @@ class AssetReconciliationTaskTest {
         task.runOnce();
         VaultReconciliation.Report report = task.lastReports().getFirst();
         assertThat(report.verdict()).isEqualTo(Verdict.UNAVAILABLE);
-        assertThat(report.notes()).anyMatch(note -> note.contains("slot and block hash"));
+        // ADR-065 Q30: without a named point not even the exit-mode thread can be verified, so no verdict is given.
+        assertThat(report.notes()).anyMatch(note -> note.contains("slot and block hash")
+                || note.contains("exit mode cannot be established"));
         // No applied point at all.
         world.appliedHashUnknown = false;
         world.frozenTipSlot = -1L;

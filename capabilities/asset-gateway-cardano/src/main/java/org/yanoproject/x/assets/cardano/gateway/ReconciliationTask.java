@@ -4,7 +4,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.yanoproject.x.assets.cardano.support.settlement.ExitRelayer;
 import org.yanoproject.x.assets.cardano.support.settlement.OpenVaultPins;
-import org.yanoproject.x.assets.cardano.support.settlement.OpenVaultTxBuilder;
 import org.yanoproject.x.assets.cardano.support.settlement.PayoutTxBuilder;
 import org.yanoproject.x.assets.cardano.support.settlement.ProgrammableSettlement;
 import org.yanoproject.x.assets.cardano.support.settlement.ResolvedOutput;
@@ -121,42 +120,26 @@ final class ReconciliationTask {
     }
 
     /**
-     * One pass at one committed height, one exit mode and one L1 point (Q23): the height, the ledger's exit-mode flag
-     * and the applied point are read before and after, and the pass is read again when any moved. Exit mode is the
-     * ledger's recorded freeze or this node's own L1 view of the exit-mode thread in {@code EXIT} (O14); then every
-     * report is an EXIT_MODE report of the same observed figures, with no shortfall verdict (the exit-mode decision,
-     * Q24). When the mode cannot be established, no verdict is given at all: every report is UNAVAILABLE.
+     * One pass at one committed height, one exit mode and one L1 point (Q23, Q30, Q32): the height, the ledger's
+     * exit-mode flag and the applied point are read before and after, and the pass is read again when any moved; every
+     * address is read whole at a named point. Exit mode is the ledger's recorded freeze, or the exit-mode thread
+     * verified in {@code EXIT} by a complete read of its address (O14, Q30); then the pass reports, per address, the
+     * raw custody and no verdict (ADR-065 D16 r12). Normal mode needs the flag read as not recorded and the thread
+     * verified {@code NORMAL}; otherwise the mode cannot be established and every report is UNAVAILABLE.
      */
     private List<Report> pass() {
         for (int attempt = 0; attempt < ATTEMPTS; attempt++) {
             Optional<Long> height = committedHeight();
             Optional<VaultReconciliation.L1Point> point = l1.appliedPoint();
             Optional<Boolean> flag = committed.exitModeRecorded();
-            boolean threadInExit = threadInExit();
-            if (flag.isEmpty() && !threadInExit) return unavailableAll("the exit mode cannot be established");
-            boolean exit = flag.orElse(false) || threadInExit;
-            java.util.OptionalLong frozen = committed.exitModeFrozenHeight();
-            List<Report> reports = new ArrayList<>();
-            for (VaultPins pins : vaults) {
-                Report report;
-                try {
-                    report = reconcile(pins);
-                } catch (RuntimeException failure) {
-                    report = Report.unavailable(pins.vaultId(), pins.asset(), "the pass failed: " + failure);
-                }
-                reports.add(exit ? VaultReconciliation.asExitMode(report, frozen) : report);
+            NodeL1View.ThreadMode thread = vaults.isEmpty() ? NodeL1View.ThreadMode.UNKNOWN
+                    : l1.exitModeThread(vaults.getFirst());
+            boolean exit = flag.orElse(false) || thread == NodeL1View.ThreadMode.EXIT;
+            if (!exit && (flag.isEmpty() || thread != NodeL1View.ThreadMode.NORMAL)) {
+                return unavailableAll("the exit mode cannot be established (ledger flag "
+                        + flag.map(String::valueOf).orElse("unreadable") + ", thread " + thread + ")");
             }
-            if (openVault.isPresent()) {
-                if (!exit) doctor();
-                List<Report> open;
-                try {
-                    open = reconcileOpen(openVault.get(), exit);
-                } catch (RuntimeException failure) {
-                    open = openUnavailable(openVault.get().openVault().orElseThrow().pins(),
-                            committed.lanes().orElse(List.of()), "the pass failed: " + failure);
-                }
-                for (Report report : open) reports.add(exit ? VaultReconciliation.asExitMode(report, frozen) : report);
-            }
+            List<Report> reports = exit ? exitModeReports(height.orElse(-1L)) : normalReports();
             if (!height.equals(committedHeight()) || !flag.equals(committed.exitModeRecorded())
                     || !point.equals(l1.appliedPoint())) {
                 continue; // the height, the mode or the L1 view moved during the pass: read it again
@@ -166,15 +149,47 @@ final class ReconciliationTask {
         return unavailableAll("committed state, the exit mode or the L1 view kept moving during the pass");
     }
 
-    /** This node's own L1 view shows the domain's exit-mode thread in {@code EXIT} (O14). */
-    private boolean threadInExit() {
-        if (vaults.isEmpty()) return false;
-        try {
-            return l1.exitMode(vaults.getFirst()).flatMap(ResolvedOutput::inlineDatum)
-                    .map(OpenVaultTxBuilder::isExitMode).orElse(false);
-        } catch (RuntimeException unavailable) {
-            return false;
+    private List<Report> normalReports() {
+        List<Report> reports = new ArrayList<>();
+        for (VaultPins pins : vaults) {
+            try {
+                reports.add(reconcile(pins));
+            } catch (RuntimeException failure) {
+                reports.add(Report.unavailable(pins.vaultId(), pins.asset(), "the pass failed: " + failure));
+            }
         }
+        if (openVault.isPresent()) {
+            doctor();
+            try {
+                reports.addAll(reconcileOpen(openVault.get()));
+            } catch (RuntimeException failure) {
+                reports.addAll(openUnavailable(openVault.get().openVault().orElseThrow().pins(),
+                        committed.lanes().orElse(List.of()), "the pass failed: " + failure));
+            }
+        }
+        return reports;
+    }
+
+    /**
+     * ADR-065 D16 (r12): the exit-mode pass. Per address (each dedicated vault's and the open vault's), the raw custody
+     * at one named point, unclassified and with no verdict; a failed read makes only that address UNAVAILABLE.
+     */
+    private List<Report> exitModeReports(long height) {
+        java.util.OptionalLong frozen = committed.exitModeFrozenHeight();
+        List<Report> reports = new ArrayList<>();
+        Map<Hash32, byte[]> addresses = new java.util.LinkedHashMap<>();
+        for (VaultPins pins : vaults) addresses.put(pins.vaultId(), pins.vaultAddress());
+        openVault.ifPresent(settings -> {
+            OpenVaultPins open = settings.openVault().orElseThrow().pins();
+            addresses.put(open.openVaultId(), open.address());
+        });
+        addresses.forEach((id, address) -> {
+            Optional<NodeL1View.PinnedScan> scan = l1.scanPinned(address);
+            reports.add(scan.map(read -> VaultReconciliation.exitModeAddress(id, address, read.point(),
+                    read.outputs(), height, frozen)).orElseGet(() -> Report.unavailable(id, AssetId.ADA,
+                    "exit mode: the address could not be read whole at one named point")));
+        });
+        return reports;
     }
 
     private void doctor() {
@@ -202,7 +217,7 @@ final class ReconciliationTask {
      * so a truncated page never hides a shard thread.
      */
     private Optional<Map<Integer, Optional<Hash32>>> shardRoots(VaultPins pins) {
-        Optional<List<ResolvedOutput>> outputs = l1.scan(pins.shardAddress());
+        Optional<List<ResolvedOutput>> outputs = l1.scanPinned(pins.shardAddress()).map(NodeL1View.PinnedScan::outputs);
         if (outputs.isEmpty()) return Optional.empty();
         Map<Integer, Optional<Hash32>> roots = new HashMap<>();
         for (int shard = 0; shard < SettlementBatchV1.SHARDS; shard++) {
@@ -223,8 +238,11 @@ final class ReconciliationTask {
             if (pointBefore.isEmpty()) {
                 return unavailable(pins, "the L1 view names no applied point (slot and block hash)");
             }
-            Optional<List<ResolvedOutput>> outputs = l1.scan(pins.vaultAddress());
-            if (outputs.isEmpty()) return unavailable(pins, "the L1 view could not read the whole vault address");
+            // Q32: the address is read whole at a named point, which must be the point the pass started from.
+            Optional<NodeL1View.PinnedScan> pinned = l1.scanPinned(pins.vaultAddress());
+            // An apply or rollback during the read, or a read that failed: read again.
+            if (pinned.isEmpty() || !pointBefore.equals(Optional.of(pinned.get().point()))) continue;
+            Optional<List<ResolvedOutput>> outputs = Optional.of(pinned.get().outputs());
             Optional<CommittedClaims.Index> index = committed.index();
             if (index.isEmpty()) return unavailable(pins, "the committed claim index is unavailable");
             Map<Hash32, Optional<DepositRecordV1>> records = new HashMap<>();
@@ -272,7 +290,8 @@ final class ReconciliationTask {
             }
             return VaultReconciliation.reconcile(VaultReconciliation.Vault.of(pins), consensus, scan);
         }
-        return unavailable(pins, "committed state or the L1 view kept moving during the scan");
+        return unavailable(pins, "the address could not be read whole at one named point, or committed state or"
+                + " the L1 view kept moving during the scan");
     }
 
     /** The committed height this node reads now (the first dedicated vault's counters), or empty. */
@@ -289,7 +308,7 @@ final class ReconciliationTask {
      * attributed per shard (Q11, Q20); then {@link VaultReconciliation#reconcileOpen}: one report per lane and one for
      * the open-vault bucket.
      */
-    private List<Report> reconcileOpen(AssetSettlementSettings settings, boolean exit) {
+    private List<Report> reconcileOpen(AssetSettlementSettings settings) {
         OpenVaultPins open = settings.openVault().orElseThrow().pins();
         for (int attempt = 0; attempt < ATTEMPTS; attempt++) {
             Optional<VaultReconciliation.L1Point> pointBefore = l1.appliedPoint();
@@ -300,36 +319,24 @@ final class ReconciliationTask {
                         + " committed lanes are unavailable");
             }
             List<VaultPins> resolved = OpenVaultLanes.resolve(settings, committed, listed.get());
-            if (resolved.size() != listed.get().size() && !exit) {
+            if (resolved.size() != listed.get().size()) {
                 // Q10 (O2): a listed lane whose registry entry this node cannot resolve is never left out.
                 return openUnavailable(open, listed.get(), "a listed lane's registry entry cannot be resolved");
-            }
-            // Q26: in exit mode a lane that cannot be read is UNAVAILABLE alone; the others report their custody.
-            List<Report> alone = new ArrayList<>();
-            Set<Hash32> resolvedIds = new LinkedHashSet<>();
-            resolved.forEach(lane -> resolvedIds.add(lane.vaultId()));
-            for (Hash32 id : listed.get()) {
-                if (!resolvedIds.contains(id)) {
-                    alone.add(Report.unavailable(id, AssetId.ADA, "this lane's registry entry cannot be resolved"));
-                }
             }
             Map<Hash32, SettlementQueries.CountersView> counters = new HashMap<>();
             List<VaultPins> lanes = new ArrayList<>();
             boolean moved = false;
             for (VaultPins lane : resolved) {
                 Optional<SettlementQueries.CountersView> view = committed.counters(lane.vaultId());
-                if (view.isEmpty()) {
-                    if (!exit) return openUnavailable(open, listed.get(), "lane counters unavailable");
-                    alone.add(Report.unavailable(lane.vaultId(), lane.asset(), "this lane's counters are"
-                            + " unavailable"));
-                    continue;
-                }
+                if (view.isEmpty()) return openUnavailable(open, listed.get(), "lane counters unavailable");
                 if (view.get().height() != height.get()) moved = true;
                 counters.put(lane.vaultId(), view.get());
                 lanes.add(lane);
             }
             if (moved) continue;
-            Optional<List<ResolvedOutput>> outputs = l1.scan(open.address());
+            Optional<NodeL1View.PinnedScan> pinned = l1.scanPinned(open.address());
+            if (pinned.isEmpty() || !pointBefore.equals(Optional.of(pinned.get().point()))) continue; // Q32
+            Optional<List<ResolvedOutput>> outputs = pinned.map(NodeL1View.PinnedScan::outputs);
             Optional<CommittedClaims.Index> index = committed.index();
             if (outputs.isEmpty() || index.isEmpty()) {
                 return openUnavailable(open, listed.get(), "the open address or the claim index could not be read"
@@ -359,8 +366,7 @@ final class ReconciliationTask {
             List<List<Hash32>> continuations = VaultReconciliation.continuationGroups(outputs.get(), lanes);
             Set<Hash32> pendingIds = new java.util.HashSet<>();
             List<String> fallbacks = new ArrayList<>();
-            // In exit mode no shortfall verdict is given, so nothing is attributed.
-            if (!lanes.isEmpty() && !exit) {
+            if (!lanes.isEmpty()) {
                 Optional<Map<Integer, Optional<Hash32>>> roots = shardRoots(lanes.getFirst());
                 if (roots.isEmpty()) {
                     return openUnavailable(open, listed.get(), "the L1 view could not read the whole shard address");
@@ -406,7 +412,6 @@ final class ReconciliationTask {
             List<Report> reports = new ArrayList<>(VaultReconciliation.reconcileOpen(open, openLanes,
                     id -> records.getOrDefault(id, Optional.empty()), new VaultReconciliation.L1Scan(pointBefore,
                     outputs.get(), true), height.get()).all());
-            reports.addAll(alone);
             if (fallbacks.isEmpty()) return reports;
             String note = "shards " + fallbacks + " hold inserts this scan cannot attribute to a lane; their reserved"
                     + " claims are counted as possibly in flight (conservative)";

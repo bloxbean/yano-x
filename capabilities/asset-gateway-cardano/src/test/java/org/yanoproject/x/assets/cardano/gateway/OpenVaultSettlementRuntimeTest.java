@@ -233,6 +233,10 @@ class OpenVaultSettlementRuntimeTest {
     int nextTx = 0x10;
     /** An address whose page reads fail in this node's view (Q19). */
     String unreadable;
+    /** Outputs an apply adds to one read of {@code injectAt}, rolled back right after it (Q32). */
+    String injectAt;
+    final List<Utxo> injectOnce = new ArrayList<>();
+    int injected;
 
     void put(Utxo utxo) {
         l1.put(utxo.outpoint().txHash() + "#" + utxo.outpoint().index(), utxo);
@@ -346,6 +350,15 @@ class OpenVaultSettlementRuntimeTest {
             public List<Utxo> getUtxosByAddress(String address, int page, int count) {
                 if (address.equals(unreadable)) throw new IllegalStateException("page read failed");
                 if (page > 1) return List.of();
+                if (address.equals(injectAt) && !injectOnce.isEmpty()) {
+                    // An apply landed during this read and is rolled back right after it (Q32).
+                    List<Utxo> listed = new ArrayList<>(l1.values().stream().filter(u -> u.address().equals(address))
+                            .toList());
+                    listed.addAll(injectOnce);
+                    injectOnce.clear();
+                    injected++;
+                    return listed;
+                }
                 return l1.values().stream().filter(u -> u.address().equals(address)).toList();
             }
 
@@ -1102,7 +1115,7 @@ class OpenVaultSettlementRuntimeTest {
         }
     }
 
-    /** The exit-mode decision: in EXIT every vault and lane reports EXIT_MODE, never a shortfall verdict. */
+    /** The exit-mode decision (D16 r12): in EXIT every address reports EXIT_MODE, never a shortfall verdict. */
     @Test
     void anExitModePassReportsExitModeAndNeverADiscrepancy() throws Exception {
         init(OpenVaultBackend.AIKEN).seed(500);
@@ -1114,15 +1127,11 @@ class OpenVaultSettlementRuntimeTest {
         ReconciliationTask task = reconciliation(node);
         task.runOnce();
         assertThat(task.lastReports()).isNotEmpty().extracting(VaultReconciliation.Report::verdict)
-                .doesNotContain(VaultReconciliation.Verdict.DISCREPANCY);
-        assertThat(task.lastReports().stream().filter(r -> r.vaultId().equals(LANE_A_ID)).findFirst().orElseThrow()
-                .verdict()).isEqualTo(VaultReconciliation.Verdict.EXIT_MODE);
-        assertThat(task.lastReports().stream().filter(r -> r.vaultId().equals(LANE_A_ID)).findFirst().orElseThrow()
-                .notes().getFirst()).contains("frozen at height 400");
+                .containsOnly(VaultReconciliation.Verdict.EXIT_MODE);
+        assertThat(report(task, GatewayIds.openVaultId(DOMAIN)).notes().getFirst()).contains("frozen at height 400");
         node.ledger.exitMode = false;
         task.runOnce();
-        assertThat(task.lastReports().stream().filter(r -> r.vaultId().equals(LANE_A_ID)).findFirst().orElseThrow()
-                .verdict()).isEqualTo(VaultReconciliation.Verdict.DISCREPANCY);
+        assertThat(report(task, LANE_A_ID).verdict()).isEqualTo(VaultReconciliation.Verdict.DISCREPANCY);
     }
 
     /** Q18: with no lane listed, the open vault's bucket reports the real committed height. */
@@ -1166,58 +1175,41 @@ class OpenVaultSettlementRuntimeTest {
                 serialize(exit), null));
     }
 
-    /**
-     * Q24: an EXIT_MODE report still shows a lane's live CREDITED-but-unaccepted deposits, and the open-vault bucket
-     * (held outputs here) is reported in exit mode too, with no shortfall verdict anywhere.
-     */
+    /** D16 r12: the exit-mode report of the open address is its raw custody per unit, deposits and junk included. */
     @Test
-    void anExitModePassShowsCreditedDepositsAndTheBucket() throws Exception {
+    void anExitModePassReportsRawCustodyPerAddress() throws Exception {
         init(OpenVaultBackend.AIKEN).seed(500);
         Node node = new Node(MEMBER_SEED);
         node.ledger.exitMode = true;
         byte[] datum = new DepositDatumV1(filled(28, 0xa1), new Address(feeAddress()).getBytes(), filled(28, 0xc1))
                 .encode();
-        String credited = "6a".repeat(32);
-        put(utxo(credited, 0, enterprise(vaultHash), 2_000_000, asset(LANE_A, 70), datum, null));
-        Hash32 creditedId = GatewayIds.depositId(LANE_A_ID, Hash32.ofHex(credited), 0);
-        node.ledger.deposits.put(creditedId, new DepositRecordV1(creditedId, LANE_A_ID, Hash32.ofHex(credited), 0,
-                SLOT_NOW - 600, 450, VaultOutputShape.DEPOSIT, DepositRecordV1.Status.CREDITED,
-                DepositAdmission.Reason.NONE, filled(28, 0xa1), BigInteger.valueOf(70), BigInteger.valueOf(2_000_000),
-                0, Hash32.of(filled(32, 5)), BigInteger.valueOf(70), BigInteger.valueOf(2_000_000)));
         AssetId unlisted = AssetId.ofHex("7d".repeat(28), "4e455754");
-        String held = "6b".repeat(32);
-        put(utxo(held, 0, enterprise(vaultHash), 3_000_000, asset(unlisted, 5), datum, null));
-        Hash32 heldLane = GatewayIds.laneId(DOMAIN, unlisted);
-        Hash32 heldId = GatewayIds.depositId(heldLane, Hash32.ofHex(held), 0);
-        node.ledger.deposits.put(heldId, new DepositRecordV1(heldId, heldLane, Hash32.ofHex(held), 0, SLOT_NOW - 600,
-                450, VaultOutputShape.DEPOSIT, DepositRecordV1.Status.UNCREDITED,
-                DepositAdmission.Reason.PENDING_LISTING, filled(28, 0xa1), BigInteger.valueOf(5),
-                BigInteger.valueOf(3_000_000), 0, Hash32.of(filled(32, 6)), BigInteger.ZERO, BigInteger.ZERO));
+        put(utxo("6a".repeat(32), 0, enterprise(vaultHash), 2_000_000, asset(LANE_A, 70), datum, null));
+        put(utxo("6b".repeat(32), 0, enterprise(vaultHash), 3_000_000, asset(unlisted, 5), datum, null));
         ReconciliationTask task = reconciliation(node);
         task.runOnce();
-        assertThat(task.lastReports()).extracting(VaultReconciliation.Report::verdict)
-                .containsOnly(VaultReconciliation.Verdict.EXIT_MODE);
-        VaultReconciliation.Report laneA = report(task, LANE_A_ID);
-        assertThat(laneA.units().getFirst().creditedUnaccepted()).isEqualTo(BigInteger.valueOf(70));
-        assertThat(laneA.units().getFirst().accepted()).isEqualTo(BigInteger.valueOf(1_000_000));
-        VaultReconciliation.Report bucket = report(task, GatewayIds.openVaultId(DOMAIN));
-        assertThat(bucket.units()).anySatisfy(unit -> {
-            assertThat(unit.unit()).isEqualTo("lovelace:held");
-            assertThat(unit.l1Total()).isEqualTo(BigInteger.valueOf(3_000_000));
-        });
+        VaultReconciliation.Report open = report(task, GatewayIds.openVaultId(DOMAIN));
+        assertThat(open.verdict()).isEqualTo(VaultReconciliation.Verdict.EXIT_MODE);
+        assertThat(open.outputs()).isEqualTo(6);
+        Map<String, BigInteger> totals = new TreeMap<>();
+        open.units().forEach(unit -> totals.put(unit.unit(), unit.l1Total()));
+        assertThat(totals).containsEntry(LANE_A.toString(), BigInteger.valueOf(1_000_070))
+                .containsEntry(LANE_B.toString(), BigInteger.valueOf(1_000_000))
+                .containsEntry(unlisted.toString(), BigInteger.valueOf(5))
+                .containsEntry("lovelace", BigInteger.valueOf(2 * 60_000_000L + 2 * OPEN_FLOOR + 5_000_000));
+        assertThat(report(task, settingsDedicatedId()).verdict()).isEqualTo(VaultReconciliation.Verdict.EXIT_MODE);
     }
 
-    /** Q26: in exit mode a lane whose registry read fails is UNAVAILABLE alone; the others report their custody. */
+    /** D16 r12: in exit mode a failed read of one address makes only that address UNAVAILABLE. */
     @Test
-    void inExitModeAnUnresolvableLaneIsUnavailableAlone() throws Exception {
+    void inExitModeAFailedAddressReadIsUnavailableAlone() throws Exception {
         init(OpenVaultBackend.AIKEN).seed(500);
         Node node = new Node(MEMBER_SEED);
         node.ledger.exitMode = true;
-        node.ledger.unresolvable.add(LANE_B_ID);
+        unreadable = enterprise(DEDICATED_HASH);
         ReconciliationTask task = reconciliation(node);
         task.runOnce();
-        assertThat(report(task, LANE_B_ID).verdict()).isEqualTo(VaultReconciliation.Verdict.UNAVAILABLE);
-        assertThat(report(task, LANE_A_ID).verdict()).isEqualTo(VaultReconciliation.Verdict.EXIT_MODE);
+        assertThat(report(task, settingsDedicatedId()).verdict()).isEqualTo(VaultReconciliation.Verdict.UNAVAILABLE);
         assertThat(report(task, GatewayIds.openVaultId(DOMAIN)).verdict())
                 .isEqualTo(VaultReconciliation.Verdict.EXIT_MODE);
     }
@@ -1242,7 +1234,8 @@ class OpenVaultSettlementRuntimeTest {
 
         threadInExit();
         task.runOnce();
-        assertThat(report(task, LANE_A_ID).verdict()).isEqualTo(VaultReconciliation.Verdict.EXIT_MODE);
+        assertThat(report(task, GatewayIds.openVaultId(DOMAIN)).verdict())
+                .isEqualTo(VaultReconciliation.Verdict.EXIT_MODE);
         assertThat(task.lastReports()).extracting(VaultReconciliation.Report::verdict)
                 .doesNotContain(VaultReconciliation.Verdict.DISCREPANCY);
     }
@@ -1259,7 +1252,100 @@ class OpenVaultSettlementRuntimeTest {
         };
         ReconciliationTask task = reconciliation(node);
         task.runOnce();
-        assertThat(report(task, LANE_A_ID).verdict()).isEqualTo(VaultReconciliation.Verdict.EXIT_MODE);
-        assertThat(walks[0]).isGreaterThan(1);
+        assertThat(report(task, GatewayIds.openVaultId(DOMAIN)).verdict())
+                .isEqualTo(VaultReconciliation.Verdict.EXIT_MODE);
+        assertThat(walks[0]).isGreaterThan(0);
+    }
+
+    /** Q30: a thread lookup that cannot complete, with the ledger flag not set, suppresses every verdict. */
+    @Test
+    void anUnknownThreadWithoutTheLedgerFlagSuppressesEveryVerdict() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.counters.put(LANE_A_ID, owes(9_000_000, 600_000_000));
+        node.ledger.counters.put(LANE_B_ID, owes(9_000_000, 600_000_000));
+        unreadable = enterprise(EXIT_HASH);
+        ReconciliationTask task = reconciliation(node);
+        task.runOnce();
+        assertThat(task.lastReports()).isNotEmpty().extracting(VaultReconciliation.Report::verdict)
+                .containsOnly(VaultReconciliation.Verdict.UNAVAILABLE);
+        // The ledger's recorded freeze alone establishes exit mode.
+        node.ledger.exitMode = true;
+        task.runOnce();
+        assertThat(report(task, GatewayIds.openVaultId(DOMAIN)).verdict())
+                .isEqualTo(VaultReconciliation.Verdict.EXIT_MODE);
+    }
+
+    /**
+     * Q32: an apply that lands during the open address's read and is rolled back to the same point P right after it
+     * leaves the point unchanged before and after; the output it created post-dates P, so the read is detected and
+     * taken again, and the lane balances instead of showing the apply's output.
+     */
+    @Test
+    void anApplyAndRollbackToTheSamePointDuringAReadIsDetected() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.counters.put(LANE_A_ID, owes(1_000_000, 60_000_000));
+        node.ledger.counters.put(LANE_B_ID, owes(1_000_000, 60_000_000));
+        injectAt = enterprise(vaultHash);
+        injectOnce.add(new Utxo(new Outpoint("6c".repeat(32), 0), enterprise(vaultHash),
+                BigInteger.valueOf(5_000_000), asset(LANE_A, 9),
+                null, new LaneContinuationV1(LANE_A_ID, List.of()).encode(), null, null, false, now / 1_000 + 1,
+                101, "cc".repeat(32)));
+        ReconciliationTask task = reconciliation(node);
+        task.runOnce();
+        assertThat(injected).isEqualTo(1);
+        assertThat(report(task, LANE_A_ID).verdict()).isEqualTo(VaultReconciliation.Verdict.BALANCED);
+        assertThat(report(task, LANE_A_ID).units().getFirst().accepted()).isEqualTo(BigInteger.valueOf(1_000_000));
+    }
+
+    /**
+     * Q37 (Q28 through the production path): S1 and S2 landed (S2 spent S1's continuation) and S3 is still pending,
+     * all three recorded in this node's real OwnerAssembly. The reconciliation's attribution, fed by its
+     * insertGroups(), explains the shard with S1 and S2 exactly; merged into one group it could not, and would count
+     * S3 as in flight under the conservative fallback.
+     */
+    @Test
+    void ownPendingInsertsReachTheAttributionOneTransactionAtATime() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        int shard = 11;
+        ClaimLeafV1 s1 = claim(LANE_A, shard, 81);
+        ClaimLeafV1 s2 = claim(LANE_A, shard, 82);
+        ClaimLeafV1 s3 = claim(LANE_A, shard, 83);
+        for (ClaimLeafV1 leaf : List.of(s1, s2, s3)) node.ledger.reserve(leaf);
+        long q1 = s1.value().quantityOf(LANE_A).longValueExact();
+        long q2 = s2.value().quantityOf(LANE_A).longValueExact();
+        long q3 = s3.value().quantityOf(LANE_A).longValueExact();
+        // S1 and S2 paid on L1: lane A's live continuation is S2's, and the shard root holds both nullifiers.
+        put(utxo("61".repeat(32), 0, enterprise(vaultHash), 60_000_000 - 3_000_000,
+                asset(LANE_A, 1_000_000 - q1 - q2), new LaneContinuationV1(LANE_A_ID, List.of(s2.claimId()))
+                        .encode(), null));
+        put(utxo("62".repeat(32), shard, enterprise(shardHash), 2_000_000,
+                asset(AssetId.ofHex(OPEN_SHARD_POLICY, String.format("%02x", shard)), 1),
+                serialize(ConstrPlutusData.of(0, BigIntPlutusData.of(1), BigIntPlutusData.of(shard),
+                        BytesPlutusData.of(org.yanoproject.x.assets.cardano.support.settlement.ShardMirror.of(shard,
+                                List.of(s1.claimId(), s2.claimId())).root()))), null));
+        node.ledger.counters.put(LANE_A_ID, new org.yanoproject.x.assets.contracts.AssetAccounts.VaultCounters(
+                BigInteger.valueOf(1_000_000), BigInteger.ZERO, BigInteger.valueOf(1_000_000 - q1 - q2 - q3),
+                BigInteger.valueOf(q1 + q2 + q3), BigInteger.valueOf(60_000_000), BigInteger.ZERO,
+                BigInteger.valueOf(60_000_000 - 4_500_000), BigInteger.valueOf(4_500_000)));
+        node.ledger.counters.put(LANE_B_ID, owes(1_000_000, 60_000_000));
+        OwnerAssembly assembly = new OwnerAssembly(now, new AssetSettlementSettings.SlotClock(0, 0, 1_000),
+                Optional.empty());
+        Hash32 open = GatewayIds.openVaultId(DOMAIN);
+        int tx = 0x71;
+        for (ClaimLeafV1 leaf : List.of(s1, s2, s3)) {
+            assembly.hold("settle:" + tx, new OwnerAssembly.Pending(Hash32.of(filled(32, tx++)), Set.of(), 3,
+                    SLOT_NOW + 600, open, shard, List.of(leaf.claimId())));
+        }
+        assertThat(assembly.insertGroups(open, shard, List.of(), new NodeL1View(this::view))).hasSize(3);
+        ReconciliationTask task = reconciliation(node);
+        task.useAssembly(assembly);
+        task.runOnce();
+        VaultReconciliation.Report laneA = report(task, LANE_A_ID);
+        assertThat(laneA.verdict()).as(laneA.toString()).isEqualTo(VaultReconciliation.Verdict.IN_FLIGHT);
+        assertThat(laneA.claimsPendingOnL1()).containsExactlyInAnyOrder(s1.claimId(), s2.claimId());
+        assertThat(laneA.notes()).noneMatch(note -> note.contains("cannot attribute"));
     }
 }

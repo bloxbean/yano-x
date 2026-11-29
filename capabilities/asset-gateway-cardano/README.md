@@ -182,6 +182,21 @@ pins are derived at runtime from the committed registry (`asset-payments/lanes` 
 - **Relayer delay.** A relaying non-owner proves a lane deposit only `accept.relayer-delay-ms` after its credit: the
   credit height, mapped to when this node first saw that committed height. The node keeps those observations until
   the delay has elapsed for them (at most delay / pass interval + 2 of them), so any delay expires.
+- **Exit mode.** Exit mode is the ledger's recorded freeze, or the exit-mode thread verified in `EXIT` by a complete
+  read of its address. Then every pass reports, per address (each dedicated vault's and the open vault's), the raw
+  custody at one named L1 point: the output count, the lovelace and every native asset unit with its quantity,
+  unclassified, with status `EXIT_MODE` and no verdict (ADR-065 D16 r12). A failed read of one address makes only
+  that address `UNAVAILABLE`. Normal mode needs the ledger flag read as not recorded and the thread verified `NORMAL`;
+  otherwise the mode cannot be established and every report is `UNAVAILABLE`. The mode, the committed height and
+  the L1 point are read before and after a pass, which runs again if any moved.
+- **One L1 point.** Every address is read whole inside the store's point-pinned read
+  (`readAtLatestAppliedPoint`), and an output created after the named point fails the read, which is taken again;
+  so an apply, or an apply and a rollback back to the same point, during a read is detected. Residual limit: a host
+  whose pinned read is not exclusive could let an output spent and restored by such an apply and rollback be missed
+  for one pass.
+- **Relayer delay.** A relaying non-owner proves a lane deposit only `accept.relayer-delay-ms` after its credit: the
+  credit height, mapped to when this node first saw that committed height. The node keeps those observations until
+  the delay has elapsed for them (at most delay / pass interval + 2 of them), so any delay expires.
 - **Exit mode.** Once the ledger records the exit-mode freeze, or this node's own L1 view shows the exit-mode thread
   in `EXIT`, every pass reports `EXIT_MODE` for each dedicated vault, CIP-113 vault and lane, and for the open-vault
   bucket, with the observed figures (accepted custody, credited-but-unaccepted deposits, the bucket's categories)

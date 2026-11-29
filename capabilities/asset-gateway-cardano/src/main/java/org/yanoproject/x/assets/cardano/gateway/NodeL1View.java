@@ -6,6 +6,8 @@ import org.yanoproject.api.utxo.UtxoState;
 import org.yanoproject.api.utxo.model.AssetAmount;
 import org.yanoproject.api.utxo.model.Outpoint;
 import org.yanoproject.api.utxo.model.Utxo;
+import org.yanoproject.x.assets.cardano.support.settlement.GatewayPlutus;
+import org.yanoproject.x.assets.cardano.support.settlement.OpenVaultTxBuilder;
 import org.yanoproject.x.assets.cardano.support.settlement.PayoutTxBuilder;
 import org.yanoproject.x.assets.cardano.support.settlement.ResolvedOutput;
 import org.yanoproject.x.assets.cardano.support.settlement.VaultPins;
@@ -153,6 +155,80 @@ final class NodeL1View {
             return Optional.empty();
         }
         return Optional.empty();
+    }
+
+    /** One complete read of an address at one named point (ADR-065 Q32). */
+    record PinnedScan(VaultReconciliation.L1Point point, List<ResolvedOutput> outputs) {
+        PinnedScan {
+            outputs = List.copyOf(outputs);
+        }
+    }
+
+    /**
+     * Every output at the address, read at one named L1 point (ADR-065 Q32): the read runs inside the store's
+     * {@code readAtLatestAppliedPoint}, the host's point-pinned read, and every output it returns must have been created
+     * at or before that point's slot, so an apply (or an apply and a rollback) that lands during the read is detected
+     * rather than mixed into the scan. Empty when the store cannot name its point, the read is incomplete or fails, or
+     * an output post-dates the point. Residual limit: a host whose pinned read is not exclusive could still let an
+     * output spent and restored by an intervening apply and rollback be missed; callers also compare the point read
+     * before and after their whole pass.
+     */
+    Optional<PinnedScan> scanPinned(byte[] rawAddress) {
+        UtxoState state = view.get();
+        if (!(state instanceof RollbackCapableStore store)) return Optional.empty();
+        String bech32 = new Address(rawAddress).toBech32();
+        try {
+            if (!state.isEnabled()) return Optional.empty();
+            return store.readAtLatestAppliedPoint(applied -> {
+                if (applied == null || applied.slot() < 0 || applied.blockHash() == null) {
+                    return Optional.<PinnedScan>empty();
+                }
+                List<ResolvedOutput> out = new ArrayList<>();
+                for (int page = 1; page <= MAX_CUSTODY_SCAN / PAGE; page++) {
+                    List<Utxo> utxos = state.getUtxosByAddress(bech32, page, PAGE);
+                    for (Utxo utxo : utxos) {
+                        if (utxo.slot() > applied.slot()) return Optional.<PinnedScan>empty();
+                        out.add(convert(utxo));
+                    }
+                    if (utxos.size() < PAGE) {
+                        return Optional.of(new PinnedScan(new VaultReconciliation.L1Point(applied.slot(),
+                                applied.blockHash()), out));
+                    }
+                }
+                return Optional.<PinnedScan>empty();
+            });
+        } catch (RuntimeException unavailable) {
+            return Optional.empty();
+        }
+    }
+
+    /** The exit-mode thread as one complete read establishes it (ADR-065 Q30). */
+    enum ThreadMode { NORMAL, EXIT, UNKNOWN }
+
+    /**
+     * The pinned exit-mode thread, from a complete read of the thread address with no page cap: exactly one output
+     * holding the thread token, with a {@code NORMAL} or {@code EXIT} datum; {@link ThreadMode#UNKNOWN} when the read
+     * is incomplete or fails, or the thread is not there exactly once with one of those datums.
+     */
+    ThreadMode exitModeThread(VaultPins pins) {
+        byte[] address = new byte[29];
+        address[0] = (byte) (0x70 | pins.addressNetworkId());
+        System.arraycopy(pins.exitModeScriptHash(), 0, address, 1, 28);
+        Optional<PinnedScan> scan = scanPinned(address);
+        if (scan.isEmpty()) return ThreadMode.UNKNOWN;
+        List<ResolvedOutput> threads = scan.get().outputs().stream()
+                .filter(out -> out.quantityOf(pins.exitModeToken()).equals(BigInteger.ONE)).toList();
+        if (threads.size() != 1 || threads.getFirst().inlineDatum().isEmpty()) return ThreadMode.UNKNOWN;
+        byte[] datum = threads.getFirst().inlineDatum().get();
+        if (OpenVaultTxBuilder.isExitMode(datum)) return ThreadMode.EXIT;
+        try {
+            if (GatewayPlutus.isNormalMode(com.bloxbean.cardano.client.plutus.spec.PlutusData.deserialize(datum))) {
+                return ThreadMode.NORMAL;
+            }
+        } catch (Exception malformed) {
+            return ThreadMode.UNKNOWN;
+        }
+        return ThreadMode.UNKNOWN;
     }
 
     /** The first {@link #MAX_PAGES} pages of outputs at the address. */

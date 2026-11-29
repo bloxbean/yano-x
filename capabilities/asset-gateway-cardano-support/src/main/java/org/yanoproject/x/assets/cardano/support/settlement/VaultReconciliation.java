@@ -207,63 +207,34 @@ public final class VaultReconciliation {
     }
 
     /**
-     * ADR-065 (exit-mode decision, Q24): {@code report} as an exit-mode report: the same observed figures (accepted
-     * custody, credited-but-unaccepted deposits, the bucket's categories) with every verdict {@link Verdict#EXIT_MODE}
-     * and no shortfall: exit mode is terminal and every payout proves against the frozen root. An UNAVAILABLE report
-     * stays UNAVAILABLE.
+     * ADR-065 D16 (r12, the exit-mode decision): once exit mode is established, the reconciliation reports per address
+     * the raw custody at one named L1 point and no verdict: the output count, the lovelace and every native asset unit
+     * ({@code policy.name}) with its total quantity, unclassified (no lanes, deposits or buckets).
+     *
+     * @param id the id that names the address in the report: a dedicated vault's id, or {@code OpenVaultId}
      */
-    public static Report asExitMode(Report report, OptionalLong frozenHeight) {
-        if (report.verdict() == Verdict.UNAVAILABLE) return report;
-        String frozen = frozenHeight.isPresent() ? " (frozen at height " + frozenHeight.getAsLong() + ")" : "";
-        String explanation = "exit mode" + frozen + ": observed custody, no shortfall verdict";
-        List<Unit> units = new ArrayList<>();
-        for (Unit unit : report.units()) {
-            units.add(new Unit(unit.unit(), unit.liabilities(), unit.floor(), unit.accepted(),
-                    unit.creditedUnaccepted(), unit.pendingPayouts(), BigInteger.ZERO, unit.uncredited(),
-                    unit.unattributed(), unit.inFlight(), unit.l1Total(), BigInteger.ZERO, Verdict.EXIT_MODE,
-                    explanation));
-        }
-        List<String> notes = new ArrayList<>();
-        notes.add(explanation + "; every payout proves against the frozen root");
-        notes.addAll(report.notes());
-        return new Report(report.vaultId(), report.asset(), report.height(), report.l1Point(), Verdict.EXIT_MODE,
-                units, report.outputs(), report.reservedClaims(), report.oldestReservedAtMs(), List.of(), notes);
-    }
-
-    /**
-     * ADR-065 (exit-mode decision): in {@code EXIT}, which is terminal and where every payout proves against the
-     * frozen root, the reconciliation reports the observed accepted custody of the vault or lane and no shortfall
-     * verdict: {@link Verdict#EXIT_MODE}, for dedicated vaults, CIP-113 vaults and lanes alike.
-     */
-    public static Report exitMode(Vault vault, L1Scan scan, long height, OptionalLong frozenHeight) {
-        if (!scan.complete() || scan.point().isEmpty()) {
-            return Report.unavailable(vault.vaultId(), vault.asset(), "the L1 scan is incomplete or names no point");
-        }
-        BigInteger quantity = BigInteger.ZERO;
+    public static Report exitModeAddress(Hash32 id, byte[] address, L1Point point, List<ResolvedOutput> outputs,
+                                         long height, OptionalLong frozenHeight) {
+        java.util.TreeMap<String, BigInteger> totals = new java.util.TreeMap<>();
         BigInteger coins = BigInteger.ZERO;
         int counted = 0;
         TreeSet<ResolvedOutput.Outpoint> seen = new TreeSet<>();
-        for (ResolvedOutput out : scan.outputs()) {
-            if (!out.sameAddress(vault.vaultAddress()) || !seen.add(out.outpoint())) continue;
+        for (ResolvedOutput out : outputs) {
+            if (!out.sameAddress(address) || !seen.add(out.outpoint())) continue;
             counted++;
-            boolean accepted = vault.lane()
-                    ? PayoutTxBuilder.acceptedLane(out, vault.vaultAddress(), vault.vaultId(), vault.asset())
-                    : PayoutTxBuilder.accepted(out, vault.vaultAddress(), vault.asset());
-            if (!accepted) continue;
-            quantity = quantity.add(vault.asset().isAda() ? BigInteger.ZERO : out.quantityOf(vault.asset()));
             coins = coins.add(out.lovelace());
+            out.assets().forEach((asset, quantity) -> totals.merge(asset.toString(), quantity, BigInteger::add));
         }
         String frozen = frozenHeight.isPresent() ? " (frozen at height " + frozenHeight.getAsLong() + ")" : "";
-        String explanation = "exit mode" + frozen + ": observed accepted custody, no shortfall verdict";
+        String explanation = "exit mode" + frozen + ": raw custody at this address, unclassified, no verdict";
         List<Unit> units = new ArrayList<>();
         BigInteger z = BigInteger.ZERO;
-        if (!vault.asset().isAda()) {
-            units.add(new Unit(vault.asset().toString(), z, z, quantity, z, z, z, z, z, z, quantity, z,
-                    Verdict.EXIT_MODE, explanation));
-        }
-        units.add(new Unit("lovelace", z, z, coins, z, z, z, z, z, z, coins, z, Verdict.EXIT_MODE, explanation));
-        return new Report(vault.vaultId(), vault.asset(), height, scan.point(), Verdict.EXIT_MODE, units, counted, 0,
-                OptionalLong.empty(), List.of(), List.of(explanation + "; every payout proves against the frozen root"));
+        units.add(new Unit("lovelace", z, z, z, z, z, z, z, z, z, coins, z, Verdict.EXIT_MODE, explanation));
+        totals.forEach((unit, quantity) -> units.add(new Unit(unit, z, z, z, z, z, z, z, z, z, quantity, z,
+                Verdict.EXIT_MODE, explanation)));
+        return new Report(id, AssetId.ADA, height, Optional.of(point), Verdict.EXIT_MODE, units, counted, 0,
+                OptionalLong.empty(), List.of(), List.of(explanation + "; every payout proves against the frozen root",
+                "address " + java.util.HexFormat.of().formatHex(address)));
     }
 
     /** A named L1 point: the slot and hash of the last block applied to the view that was scanned. */
