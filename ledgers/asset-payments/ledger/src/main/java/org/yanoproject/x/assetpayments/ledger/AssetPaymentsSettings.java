@@ -350,6 +350,7 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
             checkObserverType(all, exitModeId, EXIT_MODE_OBSERVER_TYPE, true);
             checkObserverType(all, open.shardBootstrapObserverId(), SHARD_BOOTSTRAP_OBSERVER_TYPE, true);
             checkObserverType(all, open.anchorObserverId(), ANCHOR_OBSERVER_TYPE, true);
+            checkPinnedAnchor(all, open.anchorObserverId());
         });
         return parsed;
     }
@@ -609,6 +610,34 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
      * ADR-065 D5: an observer the open vault requires (or, when {@code required} is false, one that is configured)
      * must have the expected type; with an open vault the deposit and payout observers must pin the same open vault.
      */
+    /** The anchor identity keys of an {@code asset-anchor-v1} observer, as the chain pins them. */
+    private static final List<String> ANCHOR_IDENTITY = List.of("thread-policy-id", "thread-asset-name", "script-hash",
+            "genesis-id", "application-id", "commitment-profile", "format-fingerprint");
+
+    /**
+     * ADR-065 C2 (node startup): the anchor observer whose facts open the credit gate must watch exactly the chain's
+     * pinned anchor identity ({@code anchor-profile.pinned.*}, which the framework enforces against the anchor itself),
+     * whatever the membership-handoff configuration. A configured observer ({@code observers.<id>.anchor.*}) whose
+     * identity differs, or a chain that pins none, fails startup.
+     */
+    private static void checkPinnedAnchor(Map<String, String> all, String observerId) {
+        String observer = "observers." + observerId + ".anchor.";
+        if (all.keySet().stream().noneMatch(key -> key.startsWith(observer))) return;
+        for (String key : ANCHOR_IDENTITY) {
+            String watched = all.get(observer + key);
+            String pinned = all.get("anchor-profile.pinned." + key);
+            boolean text = key.equals("application-id") || key.equals("commitment-profile");
+            String w = watched == null ? (key.equals("thread-asset-name") ? "" : null) : watched.trim();
+            String p = pinned == null ? null : pinned.trim();
+            if (w != null && !text) w = w.toLowerCase(Locale.ROOT);
+            if (p != null && !text) p = p.toLowerCase(Locale.ROOT);
+            if (p == null || !p.equals(w)) {
+                throw new IllegalArgumentException(observer + key + " must equal the chain's anchor-profile.pinned."
+                        + key + " (ADR-065 C2: the credit gate reads the pinned anchor only)");
+            }
+        }
+    }
+
     private static void checkObserverType(Map<String, String> all, String observerId, String type, boolean required) {
         String key = "observers." + observerId + ".type";
         String actual = all.get(key);
