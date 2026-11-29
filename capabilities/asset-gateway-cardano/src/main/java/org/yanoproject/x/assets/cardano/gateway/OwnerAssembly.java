@@ -268,6 +268,23 @@ final class OwnerAssembly {
         }
     }
 
+    /**
+     * ADR-065 Q28: the same pending inserts as {@link #inserts}, one list per pending transaction, in submission
+     * order: each transaction inserts all of its ids or none, which the reconciliation's attribution relies on.
+     */
+    List<List<Hash32>> insertGroups(Hash32 vaultId, int shard, Collection<Hash32> paid, NodeL1View l1) {
+        synchronized (lock) {
+            inserts(vaultId, shard, paid, l1); // retires what committed state accounts for or can never land
+            List<List<Hash32>> groups = new java.util.ArrayList<>();
+            for (Pending pending : inserting.values()) {
+                if (vaultId.equals(pending.vaultId()) && pending.shard() == shard && !pending.inserts().isEmpty()) {
+                    groups.add(List.copyOf(pending.inserts()));
+                }
+            }
+            return groups;
+        }
+    }
+
     /** The applied tip is past the TTL slot: the transaction can never land (any more). */
     private static boolean pastTtl(Pending pending, OptionalLong tip) {
         return tip.isPresent() && tip.getAsLong() > pending.ttlSlot();

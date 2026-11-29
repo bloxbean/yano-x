@@ -410,6 +410,8 @@ class AssetSettlementTasksTest {
                         .get((int) SettlementQueries.decodeSequence(request)).bytes();
                 case SettlementQueries.DEPOSIT -> Optional.ofNullable(deposits.get(Hash32.of(request)))
                         .map(DepositRecordV1::encode).orElse(new byte[0]);
+                // The payments ledger answers the exit-mode flag on every chain (empty until the freeze).
+                case CommittedClaims.EXIT_MODE -> new byte[0];
                 default -> throw new IllegalArgumentException(path);
             };
         }

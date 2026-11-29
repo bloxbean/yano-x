@@ -190,6 +190,47 @@ public final class VaultReconciliation {
     }
 
     /**
+     * ADR-065 Q29: the attribution groups that live lane continuations offer: the paid ids of each output that is
+     * accepted custody (D4's datum-and-value predicate) of a <b>listed</b> lane. A look-alike (an unlisted lane id, a
+     * value that is not lane-clean, another address) is never payout evidence.
+     */
+    public static List<List<Hash32>> continuationGroups(List<ResolvedOutput> outputs, List<VaultPins> listedLanes) {
+        List<List<Hash32>> groups = new ArrayList<>();
+        for (ResolvedOutput out : outputs) {
+            boolean custody = listedLanes.stream().anyMatch(lane -> PayoutTxBuilder.accepted(out, lane));
+            if (!custody) continue;
+            out.inlineDatum().flatMap(org.yanoproject.x.assets.contracts.LaneContinuationV1::decode)
+                    .filter(continuation -> !continuation.claimIds().isEmpty())
+                    .ifPresent(continuation -> groups.add(continuation.claimIds()));
+        }
+        return groups;
+    }
+
+    /**
+     * ADR-065 (exit-mode decision, Q24): {@code report} as an exit-mode report: the same observed figures (accepted
+     * custody, credited-but-unaccepted deposits, the bucket's categories) with every verdict {@link Verdict#EXIT_MODE}
+     * and no shortfall: exit mode is terminal and every payout proves against the frozen root. An UNAVAILABLE report
+     * stays UNAVAILABLE.
+     */
+    public static Report asExitMode(Report report, OptionalLong frozenHeight) {
+        if (report.verdict() == Verdict.UNAVAILABLE) return report;
+        String frozen = frozenHeight.isPresent() ? " (frozen at height " + frozenHeight.getAsLong() + ")" : "";
+        String explanation = "exit mode" + frozen + ": observed custody, no shortfall verdict";
+        List<Unit> units = new ArrayList<>();
+        for (Unit unit : report.units()) {
+            units.add(new Unit(unit.unit(), unit.liabilities(), unit.floor(), unit.accepted(),
+                    unit.creditedUnaccepted(), unit.pendingPayouts(), BigInteger.ZERO, unit.uncredited(),
+                    unit.unattributed(), unit.inFlight(), unit.l1Total(), BigInteger.ZERO, Verdict.EXIT_MODE,
+                    explanation));
+        }
+        List<String> notes = new ArrayList<>();
+        notes.add(explanation + "; every payout proves against the frozen root");
+        notes.addAll(report.notes());
+        return new Report(report.vaultId(), report.asset(), report.height(), report.l1Point(), Verdict.EXIT_MODE,
+                units, report.outputs(), report.reservedClaims(), report.oldestReservedAtMs(), List.of(), notes);
+    }
+
+    /**
      * ADR-065 (exit-mode decision): in {@code EXIT}, which is terminal and where every payout proves against the
      * frozen root, the reconciliation reports the observed accepted custody of the vault or lane and no shortfall
      * verdict: {@link Verdict#EXIT_MODE}, for dedicated vaults, CIP-113 vaults and lanes alike.

@@ -221,4 +221,64 @@ class OpenVaultReconciliationTest {
         assertThat(vault.verdict()).isEqualTo(VaultReconciliation.Verdict.EXIT_MODE);
         assertThat(vault.units().getFirst().accepted()).isEqualTo(n(1_000_000));
     }
+
+    /**
+     * Q28: this node's pending inserts are one group per transaction. S1 and S2 landed (S2 spent S1's continuation, so
+     * S1's ids are on no live continuation) and S3 is still pending: per-transaction groups explain the root with S1 and
+     * S2 exactly, and S3 is not counted as in flight.
+     */
+    @Test
+    void ownPendingInsertsAreOneGroupPerTransaction() {
+        OpenVaultWorld world = new OpenVaultWorld(OpenVaultBackend.AIKEN);
+        int shard = 9;
+        ClaimLeafV1 s1 = world.claim(LANE_A, shard, 51);
+        ClaimLeafV1 s2 = world.claim(LANE_A, shard, 52);
+        ClaimLeafV1 s3 = world.claim(LANE_A, shard, 53);
+        Hash32 root = Hash32.of(ShardMirror.of(shard, List.of(s1.claimId(), s2.claimId())).root());
+        List<List<Hash32>> groups = List.of(List.of(s2.claimId()), // S2's live continuation
+                List.of(s1.claimId()), List.of(s2.claimId()), List.of(s3.claimId())); // this node's three pending txs
+        VaultReconciliation.Attribution attribution = VaultReconciliation.attributeShard(shard, root, List.of(),
+                groups, List.of(s1, s2, s3));
+        assertThat(attribution.conservative()).isFalse();
+        assertThat(attribution.pending()).containsExactlyInAnyOrder(s1.claimId(), s2.claimId());
+        // One merged group of every pending insert could never explain the root: the shard would fall back.
+        assertThat(VaultReconciliation.attributeShard(shard, root, List.of(), List.of(List.of(s2.claimId()),
+                List.of(s1.claimId(), s2.claimId(), s3.claimId())), List.of(s1, s2, s3)).conservative()).isTrue();
+    }
+
+    /**
+     * Q29: only accepted custody of a listed lane is payout evidence. Eight look-alikes (unlisted lane ids, a value
+     * that is not lane-clean, another address) plus one genuine continuation give exactly the genuine group.
+     */
+    @Test
+    void lookAlikeContinuationsAreNeverAttributionGroups() {
+        OpenVaultWorld world = new OpenVaultWorld(OpenVaultBackend.AIKEN);
+        int shard = 10;
+        ClaimLeafV1 genuine = world.claim(LANE_A, shard, 61);
+        List<ResolvedOutput> outputs = new ArrayList<>();
+        for (int i = 0; i < 6; i++) {
+            Hash32 unlisted = org.yanoproject.x.assets.contracts.GatewayIds.laneId(PayoutWorld.DOMAIN,
+                    AssetId.of(PayoutWorld.filled(28, 0x40 + i), "X".getBytes()));
+            outputs.add(new ResolvedOutput(PayoutWorld.outpoint(0x74, i), world.pins.address(), n(2_000_000),
+                    new TreeMap<>(), Optional.of(new org.yanoproject.x.assets.contracts.LaneContinuationV1(unlisted,
+                    List.of(world.claim(LANE_A, shard, 70 + i).claimId())).encode()), Optional.empty()));
+        }
+        byte[] laneADatum = new org.yanoproject.x.assets.contracts.LaneContinuationV1(OpenVaultWorld.LANE_A_ID,
+                List.of(genuine.claimId())).encode();
+        outputs.add(new ResolvedOutput(PayoutWorld.outpoint(0x74, 6), world.pins.address(), n(2_000_000),
+                new TreeMap<>(Map.of(LANE_A, n(5), OpenVaultWorld.STRAY, n(1))), Optional.of(laneADatum),
+                Optional.empty())); // not lane-clean
+        outputs.add(new ResolvedOutput(PayoutWorld.outpoint(0x74, 7), PayoutWorld.FEE_ADDRESS, n(2_000_000),
+                new TreeMap<>(), Optional.of(laneADatum), Optional.empty())); // another address
+        outputs.add(new ResolvedOutput(PayoutWorld.outpoint(0x74, 8), world.pins.address(), n(2_000_000),
+                new TreeMap<>(Map.of(LANE_A, n(5))), Optional.of(laneADatum), Optional.empty())); // genuine
+        List<List<Hash32>> groups = VaultReconciliation.continuationGroups(outputs, List.of(world.laneA,
+                world.laneB));
+        assertThat(groups).containsExactly(List.of(genuine.claimId()));
+        Hash32 root = Hash32.of(ShardMirror.of(shard, List.of(genuine.claimId())).root());
+        VaultReconciliation.Attribution attribution = VaultReconciliation.attributeShard(shard, root, List.of(),
+                groups, List.of(genuine));
+        assertThat(attribution.conservative()).isFalse();
+        assertThat(attribution.pending()).containsExactly(genuine.claimId());
+    }
 }

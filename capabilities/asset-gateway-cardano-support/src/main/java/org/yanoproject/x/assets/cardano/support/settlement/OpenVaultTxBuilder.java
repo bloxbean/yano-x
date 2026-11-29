@@ -453,7 +453,7 @@ public final class OpenVaultTxBuilder {
     }
 
     /** {@code EXIT(frozenRoot, frozenHeight, frozenAtMs)}: constructor 1 with three fields. */
-    static boolean isExitMode(byte[] datum) {
+    public static boolean isExitMode(byte[] datum) {
         try {
             PlutusData data = PlutusData.deserialize(datum);
             GatewayPlutus.constr(data, 1, 3);
