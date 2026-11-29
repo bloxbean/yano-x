@@ -557,12 +557,12 @@ final class ScriptAnchorService {
                 return result;
             } catch (PinnedBootstrapRefusal refusal) {
                 // A known refusal: the fixed reason code tells a spent seed from a retryable read.
-                lastError = "Script-anchor bootstrap refused (reason=" + refusal.reason() + ")";
+                String reason = "Script-anchor bootstrap refused (reason=" + refusal.reason() + ")";
+                lastError = reason;
                 log.warn("Script-anchor bootstrap refused (reason={})", refusal.reason());
-                throw new IllegalStateException(lastError, refusal);
+                throw new IllegalStateException(reason, refusal);
             } catch (Throwable failure) {
-                recordFailure("bootstrap", failure);
-                throw new IllegalStateException(lastError, failure);
+                throw new IllegalStateException(recordFailure("bootstrap", failure), failure);
             }
         }
     }
@@ -570,7 +570,8 @@ final class ScriptAnchorService {
     /**
      * A known pinned-bootstrap refusal, with an application-owned reason code:
      * {@code pinned-thread-state-unknown} and {@code pinned-seed-unreadable} (retryable reads),
-     * {@code pinned-seed-missing} (the seed is spent), and
+     * {@code pinned-seed-missing} (absent from the configured wallet's current view: a wrong wallet
+     * or seed, or a spent seed), and
      * {@code pinned-thread-policy-mismatch}, {@code pinned-validator-hash-mismatch} or
      * {@code pinned-thread-name-mismatch} (configuration).
      */
@@ -2809,7 +2810,8 @@ final class ScriptAnchorService {
     }
 
     static final String PINNED_SEED_UNREADABLE = "the pinned seed could not be read from the anchor wallet's current view";
-    static final String PINNED_SEED_MISSING = "the pinned seed UTxO is not in the anchor wallet";
+    static final String PINNED_SEED_MISSING = "the pinned seed is absent from the configured anchor wallet's current"
+            + " view: verify the wallet address (anchor signing key) and the seed outpoint before concluding it was spent";
 
     /**
      * The wallet UTxO whose one-shot thread policy is the pinned one, whatever its size, from one
@@ -2981,10 +2983,12 @@ final class ScriptAnchorService {
      * causes remain attached to synchronous exceptions where applicable, but
      * their text is never copied into status or routine logs.
      */
-    private void recordFailure(String phase, Throwable failure) {
+    /** Records a sanitized failure as {@code lastError}; returns that message (never re-read the shared field). */
+    private String recordFailure(String phase, Throwable failure) {
         preserveInterruptAndRethrowProcessFatal(failure);
         String errorType = failure.getClass().getName();
-        lastError = "Script-anchor " + phase + " failed (errorType=" + errorType + ")";
+        String message = "Script-anchor " + phase + " failed (errorType=" + errorType + ")";
+        lastError = message;
         Throwable outcome = failure;
         try {
             log.warn("Script-anchor {} failed (errorType={})", phase, errorType);
@@ -2993,6 +2997,7 @@ final class ScriptAnchorService {
             outcome = LifecycleFailures.merge(outcome, diagnosticFailure);
         }
         LifecycleFailures.rethrowIfProcessFatal(outcome);
+        return message;
     }
 
     private void logFailure(String phase, Throwable failure) {

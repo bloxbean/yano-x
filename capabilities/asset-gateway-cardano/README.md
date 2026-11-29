@@ -186,13 +186,16 @@ wallet. The anchor leader still mints that pinned thread once, with `POST /app-c
   of the wallet:
   - if that read cannot be made, the bootstrap fails with "the pinned seed could not be read from the anchor wallet's
     current view";
-  - if a complete read finds no such UTxO, it fails with "the pinned seed UTxO is not in the anchor wallet".
+  - if a complete read finds no such UTxO, it fails: the pinned seed is absent from the configured anchor wallet's
+    current view.
 - It mints only when a consistent read of the pinned validator address shows no token of the pinned policy. If that
   read cannot be made, it fails with "pinned thread state unknown: L1 view unreadable".
 - In each of these failures it submits nothing. The admin route answers HTTP 409, and the node log and `lastError`
   name a fixed reason code:
   - `pinned-thread-state-unknown` and `pinned-seed-unreadable`: retry once the node's L1 view is readable;
-  - `pinned-seed-missing`: the seed is spent; the pin can no longer be minted;
+  - `pinned-seed-missing`: the pinned seed is absent from the configured anchor wallet's current view. Verify the
+    wallet address (anchor signing key) and the seed outpoint before concluding it was spent; a spent seed means the
+    pin can no longer be minted;
   - `pinned-thread-policy-mismatch`, `pinned-validator-hash-mismatch` or `pinned-thread-name-mismatch`: the
     configuration is wrong.
 
