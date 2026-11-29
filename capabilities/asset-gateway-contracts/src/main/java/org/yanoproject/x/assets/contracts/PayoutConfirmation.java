@@ -629,8 +629,18 @@ public final class PayoutConfirmation {
             // A re-redemption after a rolled-back exit is a no-op; the first record stays.
             return Result.of(Disposition.DUPLICATE, sameTx ? "already recorded" : "already redeemed");
         }
+        // ADR-065 Q8: the redeemed leaf's amounts are what left custody (the script debits the continuation by the
+        // leaf's vaultLovelace exactly); the payout output may carry more, a builder's min-UTxO top-up.
+        Optional<ExitLeafV1> leaf;
+        try {
+            leaf = new AssetAccounts(prefix, store).balance(exit.vaultId(), exit.holderId());
+        } catch (RuntimeException unreadable) {
+            leaf = Optional.empty();
+        }
+        BigInteger quantity = leaf.map(ExitLeafV1::amount).orElse(exit.payout().quantity());
+        BigInteger lovelace = leaf.map(ExitLeafV1::vaultLovelace).orElse(exit.payout().lovelace());
         store.put(key, new EscapeRedemptionV1(exit.escapeNullifier(), exit.vaultId(), exit.holderId(), exit.txId(),
-                exit.payout().recipient(), exit.payout().quantity(), exit.payout().lovelace(), height).encode());
+                exit.payout().recipient(), quantity, lovelace, height).encode());
         // ADR-065 Q8: a dense index of redemptions, so the reconciliation (D15, 059-D8g §6) can net the balances that
         // have left on L1 out of the liabilities without a range scan.
         long sequence = escapeCount(store);
