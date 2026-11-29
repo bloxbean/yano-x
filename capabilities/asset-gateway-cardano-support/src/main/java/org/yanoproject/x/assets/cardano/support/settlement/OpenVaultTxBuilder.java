@@ -18,7 +18,6 @@ import com.bloxbean.cardano.client.transaction.spec.Withdrawal;
 import com.bloxbean.cardano.client.transaction.util.TransactionUtil;
 import org.yanoproject.x.assets.contracts.AssetId;
 import org.yanoproject.x.assets.contracts.DepositAdmission;
-import org.yanoproject.x.assets.contracts.DepositDatumV1;
 import org.yanoproject.x.assets.contracts.DepositRecordV1;
 import org.yanoproject.x.assets.contracts.ExitLeafV1;
 import org.yanoproject.x.assets.contracts.GatewayDatums;
@@ -181,12 +180,7 @@ public final class OpenVaultTxBuilder {
                 || VaultOutputShape.classifyOpen(deposit.inlineDatum().get()) != VaultOutputShape.DEPOSIT) {
             throw new PayoutTxBuilder.BuildException("a refund spends one deposit-shaped open-vault output");
         }
-        DepositDatumV1 datum;
-        try {
-            datum = DepositDatumV1.decode(deposit.inlineDatum().get());
-        } catch (RuntimeException malformed) {
-            throw new PayoutTxBuilder.BuildException("the deposit's datum does not decode: no refund address");
-        }
+        RefundPins datum = refundPins(deposit.inlineDatum().get());
         TransactionOutput refund = PayoutTxBuilder.output(datum.refundAddress(), deposit.lovelace(),
                 deposit.assets(), null);
         // V25: exactly the input's native assets and at least its lovelace; the shortfall comes from the funding.
@@ -196,6 +190,43 @@ public final class OpenVaultTxBuilder {
         outputs.add(refund);
         return assemble(context, List.of(deposit), action, delegated, null, null, outputs, supplement,
                 List.of(datum.refundKeyHash()), references, Optional.empty(), -1, evaluator);
+    }
+
+    /** The refund pins of a deposit datum: where a refund pays and whose key signs it. */
+    public record RefundPins(byte[] refundAddress, byte[] refundKeyHash) {
+        public RefundPins {
+            refundAddress = refundAddress.clone();
+            refundKeyHash = refundKeyHash.clone();
+        }
+
+        @Override
+        public byte[] refundAddress() {
+            return refundAddress.clone();
+        }
+
+        @Override
+        public byte[] refundKeyHash() {
+            return refundKeyHash.clone();
+        }
+    }
+
+    /**
+     * The refund address and refund key of a deposit datum, read positionally as the scripts read them:
+     * {@code Constr 0} of exactly three fields, the second the refund address and the third a 28-byte key hash. The
+     * beneficiary (the first field) is not required to be well formed (ADR-065 r8 D7: a deposit recorded
+     * {@code DATUM_MALFORMED} only for its beneficiary is refundable in {@code EXIT} to its own refund address).
+     */
+    public static RefundPins refundPins(byte[] datum) {
+        try {
+            List<PlutusData> fields = GatewayPlutus.constr(PlutusData.deserialize(datum), 0, 3).getData()
+                    .getPlutusDataList();
+            byte[] address = GatewayPlutus.bytes(fields.get(1));
+            byte[] key = GatewayPlutus.bytes(fields.get(2));
+            if (address.length == 0 || key.length != 28) throw new IllegalArgumentException("refund pins");
+            return new RefundPins(address, key);
+        } catch (Exception malformed) {
+            throw new PayoutTxBuilder.BuildException("the deposit's datum names no refund address and key");
+        }
     }
 
     // ------------------------------------------------------------------ Consolidate (EXIT)
@@ -304,8 +335,10 @@ public final class OpenVaultTxBuilder {
         List<TransactionOutput> outputs = new ArrayList<>();
         outputs.add(payout);
         outputs.add(continuation);
-        outputs.add(PayoutTxBuilder.output(pins.shardAddress(), shardInput.lovelace(),
-                Map.of(pins.shardToken(shard), BigInteger.ONE), GatewayPlutus.shardDatum(shard, plan.after())));
+        TransactionOutput shardOut = PayoutTxBuilder.shardOutput(pins, shardInput, shard, plan.after(),
+                context.protocolParams());
+        supplement = supplement.add(shardOut.getValue().getCoin().subtract(shardInput.lovelace()));
+        outputs.add(shardOut);
         PlutusData action = OpenVaultPlutus.balanceExit(exit.holderId(), leaf.holderKeyHash(), leaf.amount(),
                 leaf.vaultLovelace(), exit.recipient(), proof, shard, lane);
         return assemble(context, vaultInputs, action, true, shardInput, GatewayPlutus.shardRedeemer(plan.inserts()),

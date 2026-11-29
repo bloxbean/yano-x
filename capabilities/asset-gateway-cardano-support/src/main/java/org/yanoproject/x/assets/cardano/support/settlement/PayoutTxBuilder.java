@@ -306,8 +306,9 @@ public final class PayoutTxBuilder {
         }
         outputs.add(continuation);
         ResolvedOutput shardIn = context.shardInput();
-        outputs.add(output(pins.shardAddress(), shardIn.lovelace(), Map.of(pins.shardToken(shard), BigInteger.ONE),
-                GatewayPlutus.shardDatum(shard, plan.after())));
+        TransactionOutput shardOut = shardOutput(pins, shardIn, shard, plan.after(), pp);
+        supplements = supplements.add(shardOut.getValue().getCoin().subtract(shardIn.lovelace()));
+        outputs.add(shardOut);
         int changeIndex = outputs.size();
         outputs.add(output(context.funding().changeAddress(), BigInteger.ZERO, Map.of(), null));
 
@@ -539,6 +540,19 @@ public final class PayoutTxBuilder {
             out.getValue().setCoin(required);
         }
         return out.getValue().getCoin();
+    }
+
+    /**
+     * The replaced shard output: the shard's thread token and new root, holding the input's lovelace or, when the
+     * current byte price needs more, the output's min-UTxO (059-D8h §1 step 5 allows at least the input's). The
+     * difference is the caller's to fund from its funding inputs.
+     */
+    static TransactionOutput shardOutput(VaultPins pins, ResolvedOutput shardIn, int shard, byte[] root,
+                                         ProtocolParams pp) {
+        TransactionOutput out = output(pins.shardAddress(), shardIn.lovelace(),
+                Map.of(pins.shardToken(shard), BigInteger.ONE), GatewayPlutus.shardDatum(shard, root));
+        coveredMinAda(out, pp);
+        return out;
     }
 
     /** The continuation datum a payout of {@code pins} creates: {@code LaneContinuationV1} for a lane (D4). */
