@@ -25,6 +25,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.yanoproject.api.rollback.RollbackCapableStore;
+import org.yanoproject.api.utxo.UtxoReadView;
 import org.yanoproject.api.utxo.UtxoState;
 import org.yanoproject.api.utxo.model.AssetAmount;
 import org.yanoproject.api.utxo.model.Outpoint;
@@ -100,6 +101,8 @@ class ScriptAnchorProfileTest {
     private final long[] tip = {5};
     private final AtomicLong l1Slot = new AtomicLong(500);
     private final AddressedUtxoState utxoState = new AddressedUtxoState();
+    /** While cleared, the services see no L1 view (the supplier returns null). */
+    private final AtomicBoolean l1Readable = new AtomicBoolean(true);
 
     private final List<AppLedgerStore> ledgers = new ArrayList<>();
     private final AppMessageSigner leaderSigner = signer("11".repeat(32));
@@ -591,39 +594,107 @@ class ScriptAnchorProfileTest {
     void pinnedLeaderMintsItsPinnedThreadOnceWhenItIsNotYetOnL1() throws Exception {
         // A chain that pins its identity from genesis (an ADR-065 open vault requires it) installs the pin before the
         // thread exists; the leader must still be able to mint exactly that thread from the pinned seed.
-        AnchorScriptArtifacts artifacts = new AnchorScriptArtifacts(AppChainConfig.AnchorScriptConfig.defaults());
-        byte[] policy = AnchorScriptArtifacts.scriptHash(artifacts.threadPolicy(
-                HexUtil.decodeHexString("cc".repeat(32)), 0));
-        byte[] scriptHash = AnchorScriptArtifacts.scriptHash(artifacts.validator(policy));
-        AnchorProfileSettings pinned = pinnedProfile(policy, CHAIN_ID.getBytes(StandardCharsets.UTF_8), scriptHash);
-        Pair pair = pair(pinned, false, Optional::empty);
-        pair.leader().installPinnedIdentity();
+        Pair pair = pinnedPair("cc".repeat(32), 0);
         assertThat(pair.leader().bootstrapped()).isTrue();
 
         Fixture fixture = bootstrap(pair);
-        assertThat(fixture.policy()).isEqualTo(HexUtil.encodeHexString(policy));
-        assertThat(fixture.scriptHash()).isEqualTo(HexUtil.encodeHexString(scriptHash));
+        assertThat(fixture.policy()).isEqualTo(HexUtil.encodeHexString(pinnedPolicy("cc".repeat(32), 0)));
         assertThat(submitted).hasSize(1);
 
-        // Once the thread is live, the pinned leader never mints again.
+        // Once the thread is live, the pinned leader never mints again, even after the pin is re-installed (a
+        // restart), which clears the bootstrap slot: the live thread alone decides.
+        assertThat(pair.leader().bootstrap()).containsEntry("alreadyBootstrapped", true);
+        pair.leader().installPinnedIdentity();
         assertThat(pair.leader().bootstrap()).containsEntry("alreadyBootstrapped", true);
         assertThat(submitted).hasSize(1);
     }
 
     @Test
-    void pinnedLeaderRefusesToMintAThreadOtherThanThePinnedOne() {
-        byte[] other = fill(28, 0x42);
-        byte[] otherScript = AnchorScriptArtifacts.scriptHash(
-                new AnchorScriptArtifacts(AppChainConfig.AnchorScriptConfig.defaults()).validator(other));
-        Pair pair = pair(pinnedProfile(other, CHAIN_ID.getBytes(StandardCharsets.UTF_8), otherScript), false,
+    void pinnedLeaderUsesThePinnedSeedAmongLargerWalletOutputs() throws Exception {
+        Pair pair = pinnedPair("cc".repeat(32), 1);
+        utxoState.put(wallet, List.of(walletUtxo("dd".repeat(32), 0, 900_000_000),
+                walletUtxo("cc".repeat(32), 1, 50_000_000), walletUtxo("ee".repeat(32), 3, 500_000_000)));
+
+        Map<String, Object> boot = pair.leader().bootstrap();
+
+        assertThat(boot).containsEntry("threadPolicyId", HexUtil.encodeHexString(pinnedPolicy("cc".repeat(32), 1)));
+        Transaction tx = Transaction.deserialize(submitted.getFirst());
+        assertThat(tx.getBody().getInputs()).anyMatch(input -> input.getTransactionId().equals("cc".repeat(32))
+                && input.getIndex() == 1);
+    }
+
+    @Test
+    void pinnedLeaderRefusesWhenThePinnedSeedIsSpentAndTheThreadIsNotVisible() {
+        Pair pair = pinnedPair("cc".repeat(32), 0);
+        utxoState.put(wallet, List.of(walletUtxo("dd".repeat(32), 0, 900_000_000)));
+
+        assertThatThrownBy(() -> pair.leader().bootstrap())
+                .isInstanceOf(IllegalStateException.class)
+                .hasStackTraceContaining("the pinned seed UTxO is not in the anchor wallet");
+        assertThat(submitted).isEmpty();
+    }
+
+    @Test
+    void pinnedLeaderSubmitsNothingWhileTheThreadStateIsUnknown() {
+        Pair pair = pinnedPair("cc".repeat(32), 0);
+        utxoState.put(wallet, List.of(walletUtxo("cc".repeat(32), 0, 100_000_000)));
+
+        l1Readable.set(false);
+        assertThat(pair.leader().bootstrap()).containsEntry("pinnedThreadState", "UNKNOWN")
+                .containsEntry("error", ScriptAnchorService.PINNED_THREAD_UNKNOWN)
+                .doesNotContainKey("alreadyBootstrapped");
+        l1Readable.set(true);
+        utxoState.staleReads.set(true);
+        assertThat(pair.leader().bootstrap()).containsEntry("pinnedThreadState", "UNKNOWN");
+        assertThat(submitted).isEmpty();
+        assertThat(pair.leader().status()).containsEntry("lastError", ScriptAnchorService.PINNED_THREAD_UNKNOWN);
+    }
+
+    @Test
+    void anyLiveTokenOfThePinnedPolicyCountsAsMinted() {
+        Pair pair = pinnedPair("cc".repeat(32), 0);
+        utxoState.put(wallet, List.of(walletUtxo("cc".repeat(32), 0, 100_000_000)));
+        String policy = HexUtil.encodeHexString(pinnedPolicy("cc".repeat(32), 0));
+        String scriptAddress = AddressProvider.getEntAddress(Credential.fromScript(AnchorScriptArtifacts.scriptHash(
+                new AnchorScriptArtifacts(AppChainConfig.AnchorScriptConfig.defaults())
+                        .validator(pinnedPolicy("cc".repeat(32), 0)))), NETWORK).getAddress();
+        utxoState.put(scriptAddress, List.of(new Utxo(new Outpoint("ab".repeat(32), 0), scriptAddress,
+                BigInteger.valueOf(2_000_000), List.of(new AssetAmount(policy, "6f74686572", BigInteger.ONE)),
+                null, null, null, null, false, 90, 0, null)));
+
+        assertThat(pair.leader().bootstrap()).containsEntry("alreadyBootstrapped", true);
+        assertThat(submitted).isEmpty();
+    }
+
+    @Test
+    void pinnedLeaderNamesTheFieldThatDiffersFromThePin() {
+        byte[] policy = pinnedPolicy("cc".repeat(32), 0);
+        byte[] scriptHash = AnchorScriptArtifacts.scriptHash(
+                new AnchorScriptArtifacts(AppChainConfig.AnchorScriptConfig.defaults()).validator(policy));
+        Pair pair = pair(pinnedProfile(policy, "other".getBytes(StandardCharsets.UTF_8), scriptHash), false,
                 Optional::empty);
         pair.leader().installPinnedIdentity();
         utxoState.put(wallet, List.of(walletUtxo("cc".repeat(32), 0, 100_000_000)));
 
         assertThatThrownBy(() -> pair.leader().bootstrap())
-                .isInstanceOf(IllegalStateException.class)
-                .hasStackTraceContaining("not the pinned");
+                .hasStackTraceContaining("the bootstrap's thread name is not the pinned thread name");
         assertThat(submitted).isEmpty();
+    }
+
+    /** A leader and follower pinned to the identity the wallet output {@code txHash#index} derives. */
+    private Pair pinnedPair(String txHash, int index) {
+        byte[] policy = pinnedPolicy(txHash, index);
+        byte[] scriptHash = AnchorScriptArtifacts.scriptHash(
+                new AnchorScriptArtifacts(AppChainConfig.AnchorScriptConfig.defaults()).validator(policy));
+        Pair pair = pair(pinnedProfile(policy, CHAIN_ID.getBytes(StandardCharsets.UTF_8), scriptHash), false,
+                Optional::empty);
+        pair.leader().installPinnedIdentity();
+        return pair;
+    }
+
+    private static byte[] pinnedPolicy(String txHash, int index) {
+        return AnchorScriptArtifacts.scriptHash(new AnchorScriptArtifacts(AppChainConfig.AnchorScriptConfig.defaults())
+                .threadPolicy(HexUtil.decodeHexString(txHash), index));
     }
 
     @Test
@@ -785,7 +856,7 @@ class ScriptAnchorProfileTest {
                 } : cbor -> {
                     throw new AssertionError("A follower never submits");
                 },
-                () -> utxoState, this::blockAt, () -> tip[0], artifacts, member, () -> members, () -> 2,
+                () -> l1Readable.get() ? utxoState : null, this::blockAt, () -> tip[0], artifacts, member, () -> members, () -> 2,
                 diffuser, leader, 42, log);
         service.wireTxPricing(() -> DEVNET_PARAMS, () -> new AppChainEngine.L1Ref(l1Slot.get(), L1_TIP_HASH));
         service.wireCanonicalHashAtSlot(ScriptAnchorProfileTest::l1Hash);
@@ -961,6 +1032,7 @@ class ScriptAnchorProfileTest {
     /** Address-keyed UTxO view (the shared fake "L1"). */
     private final class AddressedUtxoState implements UtxoState, RollbackCapableStore {
         private final Map<String, List<Utxo>> byAddress = new HashMap<>();
+        private final AtomicBoolean staleReads = new AtomicBoolean();
 
         void put(String address, List<Utxo> utxos) {
             byAddress.put(address, new ArrayList<>(utxos));
@@ -974,6 +1046,24 @@ class ScriptAnchorProfileTest {
         @Override
         public List<Utxo> getUtxosByPaymentCredential(String credential, int page, int pageSize) {
             return List.of();
+        }
+
+        /** A consistent read of one address; {@link #staleReads} makes its final currency check fail. */
+        @Override
+        public UtxoReadView openUtxoReadView(String subject, boolean credential, boolean descending) {
+            java.util.Iterator<Utxo> outputs = List.copyOf(byAddress.getOrDefault(subject, List.of())).iterator();
+            return new UtxoReadView() {
+                @Override public Optional<Utxo> next() {
+                    return outputs.hasNext() ? Optional.of(outputs.next()) : Optional.empty();
+                }
+                @Override public Optional<Utxo> getUtxo(Outpoint outpoint) {
+                    return AddressedUtxoState.this.getUtxo(outpoint);
+                }
+                @Override public void checkCurrent() {
+                    if (staleReads.get()) throw new IllegalStateException("the chain moved");
+                }
+                @Override public void close() { }
+            };
         }
 
         @Override

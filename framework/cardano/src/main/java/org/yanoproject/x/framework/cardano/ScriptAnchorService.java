@@ -37,6 +37,7 @@ import org.julclang.clientlib.eval.JulcTransactionEvaluator;
 import org.rocksdb.WriteBatch;
 import org.slf4j.Logger;
 import org.yanoproject.api.rollback.RollbackCapableStore;
+import org.yanoproject.api.utxo.UtxoReadView;
 import org.yanoproject.api.utxo.UtxoState;
 import org.yanoproject.api.utxo.model.Utxo;
 import org.yanoproject.runtime.util.LifecycleFailures;
@@ -511,35 +512,40 @@ final class ScriptAnchorService {
      * Needs no member signatures: identity starts at the minted token.
      *
      * <p>With a pinned identity (ADR-059 D8b) the identity is installed from configuration before
-     * its thread exists on L1. The leader then still mints that thread, once: only while nothing
-     * has been anchored and no thread UTxO of the pinned policy is live, and only if the seed it
-     * would consume derives exactly the pinned policy, validator and thread name.
+     * its thread exists on L1. The leader then still mints that thread, once: only when a
+     * consistent read of the pinned validator address shows no output carrying any token of the
+     * pinned policy, and only from the wallet UTxO whose one-shot policy is the pinned one, with
+     * the pinned validator and thread name. When that read cannot be made, it reports the thread
+     * state as unknown and submits nothing.
      */
     Map<String, Object> bootstrap() {
         if (!leader)
             throw new IllegalStateException("Script-anchor bootstrap must run on the anchor node "
                     + "(anchor.enabled: true)");
         synchronized (anchorLock) {
-            if (bootstrapped() && pendingBootstrap == null && !pinnedThreadUnminted()) {
-                Map<String, Object> existing = identityStatus();
-                existing.put("alreadyBootstrapped", true);
-                return existing;
-            }
             if (pendingBootstrap != null) {
                 Map<String, Object> pending = new LinkedHashMap<>();
                 pending.put("pendingTx", pendingBootstrap.txHash());
                 return pending;
             }
             try {
-                BuiltBootstrap built = buildBootstrapTx();
-                AnchorProfileSettings.PinnedIdentity pinned = profile.pinned();
-                if (pinned != null && (!Arrays.equals(built.policyId(), pinned.threadPolicyId())
-                        || !Arrays.equals(built.scriptHash(), pinned.scriptHash())
-                        || !Arrays.equals(threadTokenName(), pinned.threadAssetName()))) {
-                    throw new IllegalStateException("the anchor wallet's seed UTxO derives thread policy "
-                            + HexUtil.encodeHexString(built.policyId()) + ", not the pinned "
-                            + pinned.threadPolicyHex() + " (or the thread name differs from the pin)");
+                if (bootstrapped()) {
+                    PinnedThread thread = profile.pinned() == null ? PinnedThread.MINTED : pinnedThreadState();
+                    if (thread == PinnedThread.MINTED) {
+                        Map<String, Object> existing = identityStatus();
+                        existing.put("alreadyBootstrapped", true);
+                        return existing;
+                    }
+                    if (thread == PinnedThread.UNKNOWN) {
+                        lastError = PINNED_THREAD_UNKNOWN;
+                        Map<String, Object> unknown = identityStatus();
+                        unknown.put("pinnedThreadState", "UNKNOWN");
+                        unknown.put("error", PINNED_THREAD_UNKNOWN);
+                        return unknown;
+                    }
                 }
+                BuiltBootstrap built = buildBootstrapTx();
+                requirePinned(built);
                 String txHash = txSubmitter.apply(built.txCbor());
                 pendingBootstrap = new PendingBootstrap(txHash, built.policyId(), built.scriptHash(),
                         built.datumHeight(), System.currentTimeMillis());
@@ -560,37 +566,60 @@ final class ScriptAnchorService {
         }
     }
 
+    static final String PINNED_THREAD_UNKNOWN = "pinned thread state unknown: L1 view unreadable";
+
+    /** What a consistent L1 read says about a pinned identity's thread. */
+    enum PinnedThread { MINTED, UNMINTED, UNKNOWN }
+
     /**
-     * A pinned identity whose thread was never minted: nothing anchored, no bootstrap observed, and
-     * no live thread UTxO of the pinned policy at the pinned validator. An unreadable L1 view counts
-     * as minted (fail closed).
+     * The pinned thread's state from one consistent read of the pinned validator address: MINTED
+     * when anything was ever anchored or observed, or when any output there carries a positive
+     * quantity under the pinned policy (whatever its token name or datum); UNMINTED only when the
+     * whole address was read and the view was still current; UNKNOWN otherwise.
      */
-    private boolean pinnedThreadUnminted() {
+    PinnedThread pinnedThreadState() {
         AnchorProfileSettings.PinnedIdentity pinned = profile.pinned();
         if (pinned == null || lastAnchoredHeight() != 0L
                 || ledger.metaLong(META_SCRIPT_BOOTSTRAP_SLOT, 0L) != 0L
                 || loadObservedBootstrap() != null) {
-            return false;
+            return PinnedThread.MINTED;
         }
         UtxoState utxoState = utxoStateSupplier.get();
         if (utxoState == null) {
-            return false;
+            return PinnedThread.UNKNOWN;
         }
         String scriptAddress = AddressProvider.getEntAddress(
                 Credential.fromScript(pinned.scriptHash()), network).getAddress();
         String policyHex = pinned.threadPolicyHex();
-        for (int page = 1; page <= ANCHOR_UTXO_MAX_PAGES; page++) {
-            List<Utxo> candidates = utxoState.getUtxosByAddress(scriptAddress, page, ANCHOR_UTXO_PAGE_SIZE);
-            for (Utxo candidate : candidates) {
-                if (isThreadUtxo(candidate, scriptAddress, policyHex)) {
-                    return false;
+        try (UtxoReadView view = utxoState.openUtxoReadView(scriptAddress, false, false)) {
+            for (Optional<Utxo> next = view.next(); next.isPresent(); next = view.next()) {
+                Utxo output = next.get();
+                if (output.assets() != null && output.assets().stream().anyMatch(asset ->
+                        policyHex.equalsIgnoreCase(asset.policyId()) && asset.quantity() != null
+                                && asset.quantity().signum() > 0)) {
+                    return PinnedThread.MINTED;
                 }
             }
-            if (candidates.size() < ANCHOR_UTXO_PAGE_SIZE) {
-                return true;
-            }
+            view.checkCurrent();
+            return PinnedThread.UNMINTED;
+        } catch (RuntimeException unreadable) {
+            logFailure("pinned thread read", unreadable);
+            return PinnedThread.UNKNOWN;
         }
-        return false;
+    }
+
+    /** A pinned bootstrap must mint exactly the pinned identity; names the first field that differs. */
+    private void requirePinned(BuiltBootstrap built) {
+        AnchorProfileSettings.PinnedIdentity pinned = profile.pinned();
+        if (pinned == null) {
+            return;
+        }
+        String field = !Arrays.equals(built.policyId(), pinned.threadPolicyId()) ? "thread policy"
+                : !Arrays.equals(built.scriptHash(), pinned.scriptHash()) ? "validator hash"
+                : !Arrays.equals(threadTokenName(), pinned.threadAssetName()) ? "thread name" : null;
+        if (field != null) {
+            throw new IllegalStateException("the bootstrap's " + field + " is not the pinned " + field);
+        }
     }
 
     private record BuiltBootstrap(byte[] txCbor, byte[] policyId, byte[] scriptHash,
@@ -608,12 +637,14 @@ final class ScriptAnchorService {
     }
 
     private BuiltBootstrap buildBootstrapTx() throws Exception {
-        List<Utxo> candidates = usableWalletUtxos();
-        if (candidates.isEmpty())
-            throw new IllegalStateException("No usable UTxO (pure ADA, >= " + MIN_INPUT_LOVELACE
-                    + " lovelace) at anchor wallet " + walletAddress.getAddress() + " — fund the wallet");
-
-        Utxo seed = candidates.get(0);
+        Utxo seed = profile.pinned() != null ? pinnedSeed() : null;
+        if (seed == null) {
+            List<Utxo> candidates = usableWalletUtxos();
+            if (candidates.isEmpty())
+                throw new IllegalStateException("No usable UTxO (pure ADA, >= " + MIN_INPUT_LOVELACE
+                        + " lovelace) at anchor wallet " + walletAddress.getAddress() + " — fund the wallet");
+            seed = candidates.get(0);
+        }
         byte[] seedTxId = HexUtil.decodeHexString(seed.outpoint().txHash());
         PlutusV3Script policy = artifacts.threadPolicy(seedTxId, seed.outpoint().index());
         byte[] policyId = AnchorScriptArtifacts.scriptHash(policy);
@@ -2746,6 +2777,32 @@ final class ScriptAnchorService {
                                 && BigInteger.ONE.equals(asset.quantity())
                                 && (pinned == null || pinned.threadAssetNameHex().equalsIgnoreCase(
                                         asset.assetName() != null ? asset.assetName() : "")));
+    }
+
+    /**
+     * The wallet UTxO whose one-shot thread policy is the pinned one (every page of the wallet),
+     * whatever its size; fails when the wallet no longer holds it.
+     */
+    private Utxo pinnedSeed() {
+        UtxoState utxoState = utxoStateSupplier.get();
+        if (utxoState == null)
+            throw new IllegalStateException("UTXO state unavailable — cannot find the pinned seed UTxO");
+        byte[] pinnedPolicy = profile.pinned().threadPolicyId();
+        for (int page = 1; page <= ANCHOR_UTXO_MAX_PAGES; page++) {
+            List<Utxo> candidates = utxoState.getUtxosByAddress(walletAddress.getAddress(), page,
+                    ANCHOR_UTXO_PAGE_SIZE);
+            for (Utxo candidate : candidates) {
+                PlutusV3Script policy = artifacts.threadPolicy(
+                        HexUtil.decodeHexString(candidate.outpoint().txHash()), candidate.outpoint().index());
+                if (Arrays.equals(AnchorScriptArtifacts.scriptHash(policy), pinnedPolicy)) {
+                    return candidate;
+                }
+            }
+            if (candidates.size() < ANCHOR_UTXO_PAGE_SIZE) {
+                break;
+            }
+        }
+        throw new IllegalStateException("the pinned seed UTxO is not in the anchor wallet");
     }
 
     private List<Utxo> usableWalletUtxos() {
