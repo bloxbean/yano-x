@@ -323,7 +323,9 @@ public final class PayoutConfirmation {
                 case PayoutObservationV1 payout -> confirmLane(store, payout, height, blockTimeMs);
             };
         }
-        Optional<VaultBinding> vault = registry.vault(claim.vaultId());
+        // A dedicated vault's form never names a lane of the open vault (ADR-065 D2: lanes use ordinal 1).
+        Optional<VaultBinding> vault = registry.vault(claim.vaultId()).filter(binding -> binding.asset().isAda()
+                || !GatewayIds.laneId(domainId, binding.asset()).equals(claim.vaultId()));
         if (vault.isEmpty()) return Result.of(Disposition.IGNORED, "vault is not in the registry");
         return switch (claim) {
             case PayoutObservationV1 payout -> confirm(store, payout, vault.get(), height, blockTimeMs,

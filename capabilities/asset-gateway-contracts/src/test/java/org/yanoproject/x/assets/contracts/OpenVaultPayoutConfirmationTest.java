@@ -183,6 +183,15 @@ class OpenVaultPayoutConfirmationTest {
     }
 
     @Test
+    void aDedicatedFormNamingALaneIsIgnored() {
+        ClaimLeafV1 leaf = reserve(NEWT_LANE, NEWT, 40, 1_200_000);
+        PayoutConfirmation.Result result = apply(PayoutConfirmationTest.payout(NEWT_LANE, 0x5a,
+                List.of(leaf.claimId()), List.of(pays(40, 1_300_000))));
+        assertThat(result.disposition()).isEqualTo(Disposition.IGNORED);
+        assertThat(status(leaf.claimId())).isEqualTo(ClaimStatus.RESERVED);
+    }
+
+    @Test
     void aConsumerWithoutAnOpenVaultIgnoresEveryOpenForm() {
         PayoutConfirmation dedicatedOnly = new PayoutConfirmation(PREFIX, "payouts", DOMAIN, 86_400_000L,
                 id -> Optional.ofNullable(registry.get(id)));
