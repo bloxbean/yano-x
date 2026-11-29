@@ -11,6 +11,7 @@ import org.yanoproject.x.assetpayments.contracts.PaymentsRecords.ReceiptV1;
 import org.yanoproject.x.assetpayments.contracts.PaymentsRecords.RegistryEntryV1;
 import co.nstant.in.cbor.model.Array;
 import co.nstant.in.cbor.model.DataItem;
+import org.yanoproject.x.assets.contracts.AnchorObservationV1;
 import org.yanoproject.x.assets.contracts.AssetAccounts;
 import org.yanoproject.x.assets.contracts.AssetId;
 import org.yanoproject.x.assets.contracts.AssetValue;
@@ -23,6 +24,10 @@ import org.yanoproject.x.assets.contracts.ProgrammableDepositAdmission;
 import org.yanoproject.x.assets.contracts.ProgrammableDepositClaimV1;
 import org.yanoproject.x.assets.contracts.ProgrammableDepositDatumV1;
 import org.yanoproject.x.assets.contracts.DepositAdmission;
+import org.yanoproject.x.assets.contracts.DepositRecordV1;
+import org.yanoproject.x.assets.contracts.ExitModeObservationV1;
+import org.yanoproject.x.assets.contracts.OpenDepositClaimV1;
+import org.yanoproject.x.assets.contracts.ShardBootstrapObservationV1;
 import org.yanoproject.x.assets.contracts.DomainStatusV1;
 import org.yanoproject.x.assets.contracts.ExitLeafV1;
 import org.yanoproject.x.assets.contracts.GatewayIds;
@@ -36,6 +41,7 @@ import org.yanoproject.x.assets.contracts.internal.AssetCbor;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
 import org.yanoproject.x.framework.api.appchain.AppChainInfo;
+import org.yanoproject.x.framework.api.appchain.AppChainMembershipEpoch;
 import org.yanoproject.x.framework.api.appchain.AppChainMembershipView;
 import org.yanoproject.x.framework.api.appchain.AppQueryContext;
 import org.yanoproject.x.framework.api.appchain.AppQueryException;
@@ -62,11 +68,14 @@ import org.slf4j.LoggerFactory;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * The #109 multi-asset payment ledger (ADR-059 D14): a genesis asset registry, accounts owned by
@@ -110,6 +119,19 @@ import java.util.Optional;
  * authenticate, has expired, or was already used writes nothing; an authenticated, unused intent
  * writes {@code used/<IntentId>} and exactly one receipt, accepted or rejected (D14).
  *
+ * <p><b>Open vault</b> (ADR-065). With an open vault in the genesis, the ledger also admits
+ * {@code OpenDepositClaimV1} observations ({@link DepositAdmission#admitOpen}), lists lanes by the governed
+ * {@code ASSET_REGISTER}, records lane top-ups in {@code ap/lane-floor/}, the open vault's shard bootstrap and the
+ * 059-D8b anchor gate in {@code ap/open-vault-gate}, holds deposits of lanes that are not creditable in
+ * {@code ap/held/}, and executes the owner-signed {@code CLAIM_DEPOSIT} and {@code RELEASE_DEPOSIT}. A lane is
+ * creditable when its recorded top-ups reach {@code open-vault.continuation-floor}, the shard bootstrap and the anchor
+ * gate are committed, and its status admits deposits (D6). Every per-vault loop visits the dedicated vaults, then
+ * {@code ap/lanes}; the lanes' settlement queues are flushed round-robin from {@code ap/active-queues}. A chain
+ * without an open vault writes none of these keys (I55).
+ *
+ * <p><b>Exit mode</b> (ADR-065 D16, 059-D8g §3). A finalized {@code asset-exit-mode-v1} observation is recorded once
+ * in {@code ap/exit-mode}; from then on every intent is rejected ({@code EXIT_MODE}) and no deposit is credited.
+ *
  * <p><b>Diagnostics</b> (D15a). {@link #operationalStatus()} reports node-local counts of what this node executed
  * (deposits credited, uncredited or unattributed by reason, payouts paid, no-op or mismatched by reason, intents by
  * outcome, governance decisions, settlement batches), the reservation-to-{@code PAID} latency, the per-vault withdrawal
@@ -128,6 +150,9 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     private final PaymentsViewQueries views;
     private final PaymentsGovernance governance;
     private final LedgerDiagnostics diagnostics = new LedgerDiagnostics();
+    private final AppChainMembershipView membership;
+    /** The genesis dedicated vault ids; every other registry entry is a lane of the open vault (ADR-065). */
+    private final Set<Hash32> dedicatedIds = new HashSet<>();
 
     AssetPaymentsStateMachine(AssetPaymentsSettings settings, long maxForwardSkewMs, boolean batching, int batchCap,
                               AppChainMembershipView membership) {
@@ -146,7 +171,22 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         this.views = new PaymentsViewQueries(settings);
         this.governance = new PaymentsGovernance(membership, AssetPaymentsContract.domainStatusKey(),
                 settings.retireAfterWindDownMs(), policy -> settings.cip113ParamsPolicy()
-                .filter(pinned -> Arrays.equals(pinned, policy)).map(this::wiring));
+                .filter(pinned -> Arrays.equals(pinned, policy)).map(this::wiring), Optional.of(settings));
+        this.membership = membership;
+        settings.vaults().forEach(vault -> dedicatedIds.add(vault.vaultId()));
+    }
+
+    /** The user actions this chain executes: ADR-065's two only with an open vault, so I55 keeps every other chain. */
+    private boolean supported(String action) {
+        return AssetPaymentsContract.ACTIONS.contains(action) || (settings.openVault().isPresent()
+                && AssetPaymentsContract.OPEN_VAULT_ACTIONS.contains(action));
+    }
+
+    /** The ~l1 topics of the observers this ledger reads beside deposits, wiring and payouts (ADR-065). */
+    private boolean gateTopic(String topic) {
+        return settings.exitModeTopic().filter(topic::equals).isPresent() || settings.openVault()
+                .filter(open -> open.shardBootstrapTopic().equals(topic) || open.anchorTopic().equals(topic))
+                .isPresent();
     }
 
     @Override
@@ -171,7 +211,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             return validatePrivilegedSystemSubmission(message.getTopic(), message.getBody());
         }
         if (settings.depositTopic().equals(message.getTopic())
-                || settings.payoutTopic().filter(message.getTopic()::equals).isPresent()) {
+                || settings.payoutTopic().filter(message.getTopic()::equals).isPresent()
+                || gateTopic(message.getTopic())) {
             return AdmissionResult.accept();
         }
         if (!AssetPaymentsContract.INTENT_TOPIC.equals(message.getTopic())) {
@@ -186,7 +227,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                         CoseSign1Verifier.verify(rotation.currentSign1(), rotation.currentKey()).payload());
             };
             if (!envelope.domain().equals(settings.intentDomain())) return AdmissionResult.reject("WRONG_DOMAIN");
-            if (!AssetPaymentsContract.ACTIONS.contains(envelope.action())) {
+            if (!supported(envelope.action())) {
                 return AdmissionResult.reject("UNSUPPORTED_ACTION");
             }
             return AdmissionResult.accept();
@@ -221,7 +262,9 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     /**
      * The local operator's submission check for a governed command (D14): a decodable {@link PaymentsGovernanceV1}
      * command whose vault, if any, is in this chain's registry. Authority is decided in {@code apply()} by the
-     * membership epoch's threshold, never here.
+     * membership epoch's threshold, never here. With an open vault (ADR-065 D6) the vault check is structural: lanes
+     * are listed after genesis, so whether the id names a registry entry is decided in {@code apply()} against
+     * committed state, which refuses an unknown vault with a decision record.
      */
     @Override
     public AdmissionResult validatePrivilegedSystemSubmission(String topic, byte[] body) {
@@ -236,7 +279,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 case PaymentsGovernanceV1.AssetResume resume -> Optional.of(resume.vaultId());
                 default -> Optional.empty();
             };
-            if (subject.isPresent()
+            if (subject.isPresent() && settings.openVault().isEmpty()
                     && settings.vaults().stream().noneMatch(vault -> vault.vaultId().equals(subject.get()))) {
                 return AdmissionResult.reject("UNKNOWN_VAULT");
             }
@@ -276,6 +319,10 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 context.l1ObservationAt(context.originalMessageIndex(visible))
                         .map(SequencedL1Observation::observation)
                         .ifPresent(observation -> confirmPayout(state, observation, block));
+            } else if (gateTopic(topic)) {
+                context.l1ObservationAt(context.originalMessageIndex(visible))
+                        .map(SequencedL1Observation::observation)
+                        .ifPresent(observation -> recordGateFact(state, topic, observation, block));
             } else if (AssetPaymentsContract.INTENT_TOPIC.equals(topic)) {
                 processIntent(state, message.getBody(), block);
             } else if (PaymentsGovernanceV1.TOPIC.equals(topic)) {
@@ -297,7 +344,9 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         try {
             AssetAccounts accounts = new AssetAccounts(AssetPaymentsContract.PREFIX, state);
             Map<String, Object> vaults = new LinkedHashMap<>();
-            for (RegistryEntryV1 vault : settings.vaults()) {
+            List<RegistryEntryV1> entries = new ArrayList<>(settings.vaults());
+            for (Hash32 laneId : lanes(state)) registry(state, laneId).ifPresent(entries::add);
+            for (RegistryEntryV1 vault : entries) {
                 AssetAccounts.VaultCounters counters = accounts.counters(vault.vaultId());
                 long queued = 0;
                 for (int shard = 0; shard < SettlementBatchV1.SHARDS; shard++) {
@@ -364,6 +413,18 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         }
         state.put(AssetPaymentsContract.domainStatusKey(),
                 new DomainStatusV1(DomainStatusV1.Status.ACTIVE, 0, 0, settings.exitDelayMs()).encode());
+        // ADR-065 D6: genesis lanes are listed like governed ones, so they pass the same credit gate.
+        settings.openVault().filter(open -> !open.lanes().isEmpty()).ifPresent(open -> {
+            for (RegistryEntryV1 lane : open.lanes()) {
+                state.put(AssetPaymentsContract.registryKey(lane.vaultId()), lane.encode());
+                if (lane.status() == PaymentsRecords.AssetStatus.WIND_DOWN) {
+                    state.put(AssetPaymentsContract.windDownKey(lane.vaultId()),
+                            PaymentsRecords.encodeU64s(block.height(), block.timestamp()));
+                }
+            }
+            state.put(AssetPaymentsContract.lanesKey(),
+                    PaymentsRecords.encodeLanes(open.lanes().stream().map(RegistryEntryV1::vaultId).toList()));
+        });
     }
 
     /**
@@ -478,11 +539,13 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         if (entry.isEmpty() || entry.get().custody().isEmpty()) return false;
         PaymentsRecords.Cip113Custody custody = entry.get().custody().get();
         long slot = observation.slot();
+        boolean frozen = frozen(staged);
         ProgrammableDepositAdmission admission = new ProgrammableDepositAdmission(AssetPaymentsContract.PREFIX,
                 settings.depositObserverId(), vaultId -> registry(staged, vaultId)
                 .filter(found -> found.custody().isPresent())
                 .map(found -> new ProgrammableDepositAdmission.VaultBinding(found.vaultId(), found.asset(),
-                        found.status().depositsEnabled() && slot >= found.activeFromSlot(), found.status().held())),
+                        !frozen && found.status().depositsEnabled() && slot >= found.activeFromSlot(),
+                        found.status().held())),
                 wiring(custody));
         AssetAccounts accounts = new AssetAccounts(AssetPaymentsContract.PREFIX, staged);
         byte[] anchor = observation.anchor() instanceof L1Observation.TransactionAnchor tx
@@ -504,13 +567,20 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 staged.commit();
                 return;
             }
+            if (creditOpenDeposit(staged, observation, height)) {
+                staged.commit();
+                return;
+            }
             byte[] anchor = observation.anchor() instanceof L1Observation.TransactionAnchor tx
                     ? tx.transactionHash() : null;
             long slot = observation.slot();
+            // ADR-065 D16: after the exit-mode freeze nothing is credited; deposits are recorded as paused.
+            boolean frozen = frozen(staged);
             DepositAdmission admission = new DepositAdmission(AssetPaymentsContract.PREFIX,
-                    settings.depositObserverId(), vaultId -> registry(staged, vaultId).map(entry ->
+                    settings.depositObserverId(), vaultId -> registry(staged, vaultId)
+                    .filter(entry -> dedicatedIds.contains(entry.vaultId())).map(entry ->
                     new DepositAdmission.VaultBinding(entry.vaultId(), entry.asset(),
-                            entry.status().depositsEnabled() && slot >= entry.activeFromSlot())));
+                            !frozen && entry.status().depositsEnabled() && slot >= entry.activeFromSlot())));
             AssetAccounts accounts = new AssetAccounts(AssetPaymentsContract.PREFIX, staged);
             outcome = admission.admit(staged, new DepositAdmission.ObservedDeposit(
                     observation.observerId(), anchor, observation.eventOrdinal(), slot, observation.blockHash(),
@@ -525,6 +595,224 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             return;
         }
         observe("deposit", () -> diagnostics.count(depositKey(outcome)));
+    }
+
+    /**
+     * ADR-065 D7: an {@link OpenDepositClaimV1} at the open vault, admitted against the registry and the credit gate
+     * as committed now, with its credit, held-index entry and floor top-up in the same transition. Returns false when
+     * the claim is not an open-vault claim (or the chain has no open vault), so the dedicated path decides.
+     */
+    private boolean creditOpenDeposit(StagedStore staged, L1Observation observation, long height) {
+        if (settings.openVault().isEmpty()) return false;
+        try {
+            OpenDepositClaimV1.decode(observation.claim());
+        } catch (IllegalArgumentException | ArithmeticException notOpen) {
+            return false;
+        }
+        AssetPaymentsSettings.OpenVault open = settings.openVault().get();
+        boolean frozen = frozen(staged);
+        DepositAdmission admission = new DepositAdmission(AssetPaymentsContract.PREFIX, settings.depositObserverId(),
+                vaultId -> Optional.empty());
+        AssetAccounts accounts = new AssetAccounts(AssetPaymentsContract.PREFIX, staged);
+        byte[] anchor = observation.anchor() instanceof L1Observation.TransactionAnchor tx
+                ? tx.transactionHash() : null;
+        DepositAdmission.OpenOutcome outcome = admission.admitOpen(staged, new DepositAdmission.ObservedDeposit(
+                observation.observerId(), anchor, observation.eventOrdinal(), observation.slot(),
+                observation.blockHash(), observation.claim()), height,
+                new DepositAdmission.OpenVault(settings.domainId(), open.openVaultId(), open.scriptHash(),
+                        settings.addressNetworkId()),
+                new DepositAdmission.OpenRegistry() {
+                    @Override
+                    public Optional<DepositAdmission.LaneBinding> lane(Hash32 laneId) {
+                        return AssetPaymentsStateMachine.this.lane(staged, laneId).map(entry ->
+                                new DepositAdmission.LaneBinding(entry.vaultId(),
+                                entry.asset(), !frozen && entry.status().depositsEnabled(),
+                                creditGate(staged, entry.vaultId()) == null));
+                    }
+
+                    @Override
+                    public boolean dedicated(AssetId asset) {
+                        return registry(staged, GatewayIds.vaultId(settings.domainId(), asset,
+                                GatewayIds.DEDICATED_ORDINAL)).isPresent();
+                    }
+                }, candidate -> refuseCredit(staged, accounts, candidate));
+        outcome.credit().ifPresent(credit -> accounts.credit(credit.vaultId(), credit.beneficiary(),
+                account(staged, credit.beneficiary()).orElseThrow().keyHash(), credit.amount(),
+                credit.minAdaCredit()));
+        outcome.held().ifPresent(held -> addHeld(staged, held));
+        outcome.floorTopUp().ifPresent(floor -> {
+            byte[] key = AssetPaymentsContract.laneFloorKey(floor.laneId());
+            BigInteger recorded = staged.get(key).map(PaymentsRecords::decodeAmount).orElse(BigInteger.ZERO);
+            staged.put(key, PaymentsRecords.encodeAmount(recorded.add(floor.lovelace()).min(Quantities.MAX_U64)));
+        });
+        observe("deposit", () -> diagnostics.count(outcome.record().map(record -> "deposits.open."
+                + record.status().name() + "." + record.reason().name())
+                .orElse("deposits.open." + outcome.disposition().name())));
+        return true;
+    }
+
+    /** A listed lane's registry entry: a registry entry that is not a dedicated vault (ADR-065). */
+    private Optional<RegistryEntryV1> lane(AssetAccounts.Store state, Hash32 laneId) {
+        if (settings.openVault().isEmpty() || dedicatedIds.contains(laneId)) return Optional.empty();
+        return registry(state, laneId).filter(settings::isLane);
+    }
+
+    /**
+     * ADR-065 D6 gates 1-3 for a listed lane: null when it is funded, the open vault's shards are bootstrapped and the
+     * 059-D8b anchor gate holds; otherwise the first unmet gate. Gate 4 (deposits enabled) is the lane's status.
+     */
+    private String creditGate(AssetAccounts.Store state, Hash32 laneId) {
+        AssetPaymentsSettings.OpenVault open = settings.openVault().orElseThrow();
+        BigInteger funded = state.get(AssetPaymentsContract.laneFloorKey(laneId)).map(PaymentsRecords::decodeAmount)
+                .orElse(BigInteger.ZERO);
+        if (funded.compareTo(BigInteger.valueOf(open.continuationFloor())) < 0) return "LANE_NOT_FUNDED";
+        PaymentsRecords.OpenVaultGateV1 gate = gate(state);
+        if (!gate.bootstrapped()) return "NOT_BOOTSTRAPPED";
+        if (!gate.anchored()) return "NOT_ANCHORED";
+        return null;
+    }
+
+    private static PaymentsRecords.OpenVaultGateV1 gate(AssetAccounts.Store state) {
+        return state.get(AssetPaymentsContract.openVaultGateKey()).map(PaymentsRecords.OpenVaultGateV1::decode)
+                .orElse(PaymentsRecords.OpenVaultGateV1.NONE);
+    }
+
+    /** ADR-065 D16: whether the ledger has recorded the exit-mode freeze. */
+    private static boolean frozen(AssetAccounts.Store state) {
+        return state.get(AssetPaymentsContract.exitModeKey()).isPresent();
+    }
+
+    /** ADR-065 D7: appends a held deposit to its beneficiary's index, unless the index is full (it stays claimable). */
+    private static void addHeld(AssetAccounts.Store state, DepositAdmission.HeldDeposit held) {
+        byte[] key = AssetPaymentsContract.heldKey(held.beneficiary());
+        List<PaymentsRecords.HeldEntry> entries = new ArrayList<>(state.get(key).map(PaymentsRecords::decodeHeld)
+                .orElse(List.of()));
+        if (entries.size() >= AssetPaymentsContract.MAX_HELD) return;
+        entries.add(new PaymentsRecords.HeldEntry(held.depositId(), held.laneId(), held.asset()));
+        state.put(key, PaymentsRecords.encodeHeld(entries));
+    }
+
+    /** ADR-065 D8, D9: claiming or releasing removes the deposit's held-index entry, if it has one. */
+    private static void removeHeld(AssetAccounts.Store state, byte[] accountId, Hash32 depositId) {
+        byte[] key = AssetPaymentsContract.heldKey(accountId);
+        Optional<List<PaymentsRecords.HeldEntry>> stored = state.get(key).map(PaymentsRecords::decodeHeld);
+        if (stored.isEmpty()) return;
+        List<PaymentsRecords.HeldEntry> kept = stored.get().stream()
+                .filter(entry -> !entry.depositId().equals(depositId)).toList();
+        if (kept.size() == stored.get().size()) return;
+        if (kept.isEmpty()) {
+            state.delete(key);
+        } else {
+            state.put(key, PaymentsRecords.encodeHeld(kept));
+        }
+    }
+
+    // ------------------------------------------------------------------ gate facts (ADR-065 D6, D16)
+
+    /**
+     * Records one finalized fact the open vault's credit gate or the exit-mode freeze reads: the verified bootstrap of
+     * the open vault's 16 shards (vault id {@code OpenVaultId}, event ordinal 16), the stable anchor bootstrap and the
+     * first verified advance carrying the approved members (059-D8b), or the exit-mode thread moving to {@code EXIT}.
+     * Each is checked against its envelope and recorded once; anything else changes nothing.
+     */
+    private void recordGateFact(AssetAccounts.Store state, String topic, L1Observation observation, AppBlock block) {
+        StagedStore staged = new StagedStore(state);
+        String counted;
+        try {
+            byte[] anchor = observation.anchor() instanceof L1Observation.TransactionAnchor tx
+                    ? tx.transactionHash() : null;
+            if (settings.exitModeTopic().filter(topic::equals).isPresent()) {
+                counted = recordExitMode(staged, observation, anchor, block.height());
+            } else if (settings.openVault().orElseThrow().shardBootstrapTopic().equals(topic)) {
+                counted = recordShardBootstrap(staged, observation, anchor);
+            } else {
+                counted = recordAnchor(staged, observation, anchor, block.height());
+            }
+            staged.commit();
+        } catch (RuntimeException unexpected) {
+            dropped("gate", block.height(), unexpected);
+            return;
+        }
+        observe("gate", () -> diagnostics.count("gate." + counted));
+    }
+
+    private static boolean envelope(L1Observation observation, byte[] anchor, Hash32 txId, long ordinal, long slot,
+                                    Hash32 blockHash) {
+        return anchor != null && Arrays.equals(anchor, txId.bytes()) && observation.eventOrdinal() == ordinal
+                && observation.slot() == slot && Arrays.equals(observation.blockHash(), blockHash.bytes());
+    }
+
+    private String recordExitMode(AssetAccounts.Store state, L1Observation observation, byte[] anchor, long height) {
+        ExitModeObservationV1 claim;
+        try {
+            claim = ExitModeObservationV1.decode(observation.claim());
+        } catch (IllegalArgumentException | ArithmeticException undecodable) {
+            return "exitMode.ignored";
+        }
+        if (!envelope(observation, anchor, claim.txId(), claim.outputIndex(), claim.slot(), claim.blockHash())) {
+            return "exitMode.ignored";
+        }
+        if (frozen(state)) return "exitMode.duplicate";
+        state.put(AssetPaymentsContract.exitModeKey(), new PaymentsRecords.ExitModeV1(claim.txId(), claim.frozenRoot(),
+                claim.frozenHeight(), claim.frozenAtMs(), height).encode());
+        return "exitMode.recorded";
+    }
+
+    private String recordShardBootstrap(AssetAccounts.Store state, L1Observation observation, byte[] anchor) {
+        ShardBootstrapObservationV1 claim;
+        try {
+            claim = ShardBootstrapObservationV1.decode(observation.claim());
+        } catch (IllegalArgumentException | ArithmeticException undecodable) {
+            return "bootstrap.ignored";
+        }
+        // ADR-065 D6 (r4, F21): the open vault's bootstrap carries OpenVaultId and event ordinal 16.
+        if (!envelope(observation, anchor, claim.txId(), ShardBootstrapObservationV1.SHARDS, claim.slot(),
+                claim.blockHash()) || !settings.domainId().equals(claim.domainId())
+                || !settings.openVault().orElseThrow().openVaultId().equals(claim.vaultId())) {
+            return "bootstrap.ignored";
+        }
+        if (claim.status() != ShardBootstrapObservationV1.Status.VERIFIED) return "bootstrap.rejected";
+        PaymentsRecords.OpenVaultGateV1 gate = gate(state);
+        if (gate.bootstrapped()) return "bootstrap.duplicate";
+        state.put(AssetPaymentsContract.openVaultGateKey(), new PaymentsRecords.OpenVaultGateV1(
+                Optional.of(claim.txId()), gate.anchorBootstrapTx(), gate.anchorAdvanceTx()).encode());
+        return "bootstrap.recorded";
+    }
+
+    /**
+     * The 059-D8b deposit gate: first a stable, accepted anchor output of the bootstrap (mint) transaction, then the
+     * first accepted advance whose member set and threshold are exactly the membership epoch's at this height.
+     */
+    private String recordAnchor(AssetAccounts.Store state, L1Observation observation, byte[] anchor, long height) {
+        AnchorObservationV1 claim;
+        try {
+            claim = AnchorObservationV1.decode(observation.claim());
+        } catch (IllegalArgumentException | ArithmeticException undecodable) {
+            return "anchor.ignored";
+        }
+        if (!envelope(observation, anchor, claim.txId(), claim.outputIndex(), claim.slot(), claim.blockHash())
+                || claim.anchored().isEmpty()) {
+            return "anchor.ignored";
+        }
+        PaymentsRecords.OpenVaultGateV1 gate = gate(state);
+        if (gate.anchorBootstrapTx().isEmpty()) {
+            if (!claim.minted()) return "anchor.beforeBootstrap";
+            state.put(AssetPaymentsContract.openVaultGateKey(), new PaymentsRecords.OpenVaultGateV1(
+                    gate.shardBootstrapTx(), Optional.of(claim.txId()), Optional.empty()).encode());
+            return "anchor.bootstrap";
+        }
+        if (gate.anchored() || claim.minted()) return "anchor.noop";
+        AppChainMembershipEpoch epoch = membership == null ? null : membership.epochAt(height);
+        if (epoch == null) return "anchor.noMembership";
+        Set<String> approved = new HashSet<>();
+        epoch.members().forEach(member -> approved.add(member.toLowerCase(Locale.ROOT)));
+        AnchorObservationV1.Anchored anchored = claim.anchored().get();
+        if (!anchored.memberKeysHex().equals(approved) || anchored.threshold() != epoch.threshold()) {
+            return "anchor.otherMembers";
+        }
+        state.put(AssetPaymentsContract.openVaultGateKey(), new PaymentsRecords.OpenVaultGateV1(
+                gate.shardBootstrapTx(), gate.anchorBootstrapTx(), Optional.of(claim.txId())).encode());
+        return "anchor.advance";
     }
 
     private static String depositKey(DepositAdmission.Outcome outcome) {
@@ -557,7 +845,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             PayoutConfirmation confirmation = new PayoutConfirmation(AssetPaymentsContract.PREFIX,
                     settings.payoutObserverId().orElseThrow(), settings.domainId(), settings.exitDelayMs(),
                     vaultId -> registry(staged, vaultId).map(entry ->
-                            new PayoutConfirmation.VaultBinding(entry.vaultId(), entry.asset())));
+                            new PayoutConfirmation.VaultBinding(entry.vaultId(), entry.asset())),
+                    settings.openVault().isPresent());
             result = confirmation.apply(staged, new PayoutConfirmation.ObservedPayout(
                     observation.observerId(), anchor, observation.eventOrdinal(), observation.slot(),
                     observation.blockHash(), observation.claim()), block.height(), block.timestamp());
@@ -681,7 +970,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             case PaymentsMessageV1.Rotation rotation -> auth.authorizeRotation(rotation.currentSign1(),
                     rotation.currentKey(), rotation.newSign1(), rotation.newKey(), owners, time);
         };
-        if (!AssetPaymentsContract.ACTIONS.contains(authorized.envelope().action())) {
+        if (!supported(authorized.envelope().action())) {
             throw new WalletAuthException("action is not supported by this ledger");
         }
         return authorized;
@@ -690,6 +979,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     private Result execute(StagedStore state, WalletAuthorizer.Authorized authorized, AppBlock block) {
         IntentEnvelopeV1 envelope = authorized.envelope();
         byte[] accountId = envelope.accountId();
+        // ADR-065 D16, 059-D8g §3: once exit mode is recorded, every intent, reservation and credit is refused.
+        if (frozen(state)) return Result.rejected("EXIT_MODE");
         return switch (envelope.action()) {
             case WalletAuthorizer.REGISTER_ACCOUNT -> registerAccount(state, authorized, block.height());
             case WalletAuthorizer.AUTHORIZE_SESSION -> authorizeSession(state, authorized, block.timestamp());
@@ -697,6 +988,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             case WalletAuthorizer.ROTATE_OWNER -> rotateOwner(state, authorized);
             case AssetPaymentsContract.TRANSFER -> transfer(state, authorized, block.timestamp());
             case AssetPaymentsContract.REQUEST_WITHDRAWAL -> requestWithdrawal(state, authorized, block);
+            case AssetPaymentsContract.CLAIM_DEPOSIT -> claimDeposit(state, authorized, block.height());
+            case AssetPaymentsContract.RELEASE_DEPOSIT -> releaseDeposit(state, authorized, block.height());
             default -> Result.rejected("UNSUPPORTED_ACTION");
         };
     }
@@ -798,8 +1091,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                     .ifPresent(grant -> deleteGrant(state, grant));
         }
         AssetAccounts accounts = new AssetAccounts(AssetPaymentsContract.PREFIX, state);
-        for (RegistryEntryV1 vault : settings.vaults()) {
-            accounts.rotateHolderKey(vault.vaultId(), accountId, next.keyHash());
+        for (Hash32 vaultId : vaultIds(state)) {
+            accounts.rotateHolderKey(vaultId, accountId, next.keyHash());
         }
         state.put(AssetPaymentsContract.accountKey(accountId), new AccountRecordV1(next.kind().code(), next.keyHash(),
                 account.createdHeight(), account.rotations() + 1, List.of()).encode());
@@ -813,9 +1106,9 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         } catch (IllegalArgumentException invalid) {
             return Result.rejected("BAD_BODY");
         }
-        Hash32 vaultId = GatewayIds.vaultId(settings.domainId(), body.asset(), 0);
-        Optional<RegistryEntryV1> entry = registry(state, vaultId);
+        Optional<RegistryEntryV1> entry = resolve(state, body.asset());
         if (entry.isEmpty()) return Result.rejected("UNKNOWN_ASSET").about(body.asset(), body.amount());
+        Hash32 vaultId = entry.get().vaultId();
         if (!entry.get().status().transfersEnabled()) {
             return Result.rejected("TRANSFERS_PAUSED").about(body.asset(), body.amount());
         }
@@ -846,6 +1139,112 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         }
         accounts.transfer(vaultId, from, to, recipient.get().keyHash(), body.amount());
         return Result.accepted().about(body.asset(), body.amount());
+    }
+
+    /**
+     * ADR-065 D2: an asset's registry entry by formula, {@code vaultId(asset, 0)} then {@code laneId(asset)}. I29
+     * allows at most one hit; no asset index is stored, so a chain without an open vault reads exactly what it read
+     * before.
+     */
+    private Optional<RegistryEntryV1> resolve(AssetAccounts.Store state, AssetId asset) {
+        Optional<RegistryEntryV1> dedicated = registry(state, GatewayIds.vaultId(settings.domainId(), asset,
+                GatewayIds.DEDICATED_ORDINAL));
+        if (dedicated.isPresent() || asset.isAda() || settings.openVault().isEmpty()) return dedicated;
+        return lane(state, GatewayIds.laneId(settings.domainId(), asset));
+    }
+
+    /** ADR-065 D6: every per-vault loop visits the dedicated vaults, then the listed lanes in listing order. */
+    private List<Hash32> vaultIds(AssetAccounts.Store state) {
+        List<Hash32> ids = new ArrayList<>();
+        settings.vaults().forEach(vault -> ids.add(vault.vaultId()));
+        ids.addAll(lanes(state));
+        return ids;
+    }
+
+    private List<Hash32> lanes(AssetAccounts.Store state) {
+        if (settings.openVault().isEmpty()) return List.of();
+        return state.get(AssetPaymentsContract.lanesKey()).map(PaymentsRecords::decodeLanes).orElse(List.of());
+    }
+
+    /**
+     * ADR-065 D8 {@code CLAIM_DEPOSIT(depositId)}: owner-signed, never by a session. It credits a held
+     * ({@code UNCREDITED(PENDING_LISTING)}) deposit whose beneficiary is the signer, once its lane is listed and
+     * creditable and the credit passes the deposit credit checks: the record becomes {@code CREDITED} at the claim's
+     * height (I56), the account is credited the amount and the min-ADA credit, and the held entry is removed.
+     */
+    private Result claimDeposit(StagedStore state, WalletAuthorizer.Authorized authorized, long height) {
+        if (authorized.grant().isPresent()) return Result.rejected("OWNER_ONLY");
+        Hash32 depositId;
+        try {
+            depositId = PaymentsBodies.DepositRef.decode(authorized.envelope().body()).depositId();
+        } catch (IllegalArgumentException invalid) {
+            return Result.rejected("BAD_BODY");
+        }
+        Optional<DepositRecordV1> found = state.get(depositRecordKey(depositId)).map(DepositRecordV1::decode);
+        if (found.isEmpty()) return Result.rejected("UNKNOWN_DEPOSIT");
+        DepositRecordV1 record = found.get();
+        if (record.status() != DepositRecordV1.Status.UNCREDITED
+                || record.reason() != DepositAdmission.Reason.PENDING_LISTING) {
+            return Result.rejected("NOT_HELD");
+        }
+        byte[] accountId = authorized.envelope().accountId();
+        if (!Arrays.equals(record.beneficiary(), accountId)) return Result.rejected("NOT_BENEFICIARY");
+        Optional<RegistryEntryV1> lane = lane(state, record.vaultId());
+        if (lane.isEmpty()) return Result.rejected("LANE_NOT_LISTED");
+        AssetId asset = lane.get().asset();
+        BigInteger amount = record.registeredQuantity();
+        if (!lane.get().status().depositsEnabled()) return Result.rejected("DEPOSITS_PAUSED").about(asset, amount);
+        String gate = creditGate(state, lane.get().vaultId());
+        if (gate != null) return Result.rejected(gate).about(asset, amount);
+        AssetAccounts accounts = new AssetAccounts(AssetPaymentsContract.PREFIX, state);
+        DepositAdmission.CreditInstruction credit = new DepositAdmission.CreditInstruction(depositId,
+                lane.get().vaultId(), asset, accountId, amount, record.lovelace());
+        Optional<DepositAdmission.Reason> refused = refuseCredit(state, accounts, credit);
+        if (refused.isPresent()) return Result.rejected(refused.get().name()).about(asset, amount);
+        state.put(depositRecordKey(depositId), record.claimed(height).encode());
+        accounts.credit(credit.vaultId(), accountId, account(state, accountId).orElseThrow().keyHash(), amount,
+                record.lovelace());
+        removeHeld(state, accountId, depositId);
+        return Result.accepted().about(asset, amount);
+    }
+
+    /**
+     * ADR-065 D9 {@code RELEASE_DEPOSIT(depositId)}: owner-signed, never by a session. It moves an uncredited
+     * open-vault deposit of the signer with a releasable reason to {@code UNCREDITED(RELEASED)} at this height, for a
+     * {@code RefundReleased} signed by the deposit's refund key once an anchor covers it, and removes its held entry.
+     * A dedicated vault's record never changes.
+     */
+    private Result releaseDeposit(StagedStore state, WalletAuthorizer.Authorized authorized, long height) {
+        if (authorized.grant().isPresent()) return Result.rejected("OWNER_ONLY");
+        Hash32 depositId;
+        try {
+            depositId = PaymentsBodies.DepositRef.decode(authorized.envelope().body()).depositId();
+        } catch (IllegalArgumentException invalid) {
+            return Result.rejected("BAD_BODY");
+        }
+        Optional<DepositRecordV1> found = state.get(depositRecordKey(depositId)).map(DepositRecordV1::decode);
+        if (found.isEmpty()) return Result.rejected("UNKNOWN_DEPOSIT");
+        DepositRecordV1 record = found.get();
+        if (record.status() != DepositRecordV1.Status.UNCREDITED
+                || !DepositRecordV1.RELEASABLE.contains(record.reason())) {
+            return Result.rejected("NOT_RELEASABLE");
+        }
+        if (!openVaultRecord(record)) return Result.rejected("NOT_OPEN_VAULT");
+        byte[] accountId = authorized.envelope().accountId();
+        if (!Arrays.equals(record.beneficiary(), accountId)) return Result.rejected("NOT_BENEFICIARY");
+        state.put(depositRecordKey(depositId), record.released(height).encode());
+        removeHeld(state, accountId, depositId);
+        return Result.accepted();
+    }
+
+    /**
+     * Whether an uncredited record with a releasable reason is the open vault's: deposit-shaped, and not under a
+     * dedicated vault. The dedicated path records a releasable reason only under a registered dedicated vault (any
+     * other id is {@code UNKNOWN_VAULT}), so every other such record is under {@code OpenVaultId} or a lane id.
+     */
+    private boolean openVaultRecord(DepositRecordV1 record) {
+        return record.shape() == org.yanoproject.x.assets.contracts.VaultOutputShape.DEPOSIT
+                && !dedicatedIds.contains(record.vaultId());
     }
 
     // ------------------------------------------------------------------ withdrawals (D7, D11)
@@ -950,6 +1349,33 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         long[] meta = state.get(metaKey).map(bytes -> PaymentsRecords.decodeU64s(bytes, 2)).orElse(new long[] {0, 0});
         state.put(AssetPaymentsContract.settleQueueKey(vaultId, shard, meta[1]), queueEntry(claimId, queuedAtMs));
         state.put(metaKey, PaymentsRecords.encodeU64s(meta[0], meta[1] + 1));
+        // ADR-065 D6: a lane's queue with work joins the active set the flush visits.
+        if (!dedicatedIds.contains(vaultId)) markActive(state, vaultId, shard);
+    }
+
+    private static PaymentsRecords.ActiveQueuesV1 activeQueues(AssetAccounts.Store state) {
+        return state.get(AssetPaymentsContract.activeQueuesKey()).map(PaymentsRecords.ActiveQueuesV1::decode)
+                .orElse(PaymentsRecords.ActiveQueuesV1.EMPTY);
+    }
+
+    private static void markActive(AssetAccounts.Store state, Hash32 laneId, int shard) {
+        PaymentsRecords.ActiveQueuesV1 active = activeQueues(state);
+        List<PaymentsRecords.ActiveLane> lanes = new ArrayList<>(active.lanes());
+        boolean found = false;
+        for (int i = 0; i < lanes.size(); i++) {
+            if (lanes.get(i).laneId().equals(laneId)) {
+                lanes.set(i, new PaymentsRecords.ActiveLane(laneId, lanes.get(i).shards() | (1 << shard)));
+                found = true;
+            }
+        }
+        if (!found) lanes.add(new PaymentsRecords.ActiveLane(laneId, 1 << shard));
+        state.put(AssetPaymentsContract.activeQueuesKey(),
+                new PaymentsRecords.ActiveQueuesV1(active.cursor(), lanes).encode());
+    }
+
+    private static boolean queueEmpty(AssetAccounts.Store state, Hash32 vaultId, int shard) {
+        return state.get(AssetPaymentsContract.settleQueueMetaKey(vaultId, shard))
+                .map(bytes -> PaymentsRecords.decodeU64s(bytes, 2)).map(meta -> meta[1] <= meta[0]).orElse(true);
     }
 
     /**
@@ -961,6 +1387,63 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     private void flushSettlementBatches(AssetAccounts.Store state, AppBlock block, AppEffectEmitter effects) {
         if (!batching || effects == null) return;
         AssetPaymentsSettings.Settlement policy = settings.settlement();
+        flushDedicated(state, block, effects, policy);
+        if (settings.openVault().isPresent()) flushLanes(state, block, effects, policy);
+    }
+
+    /**
+     * ADR-065 D6: the lanes' queues, visited round-robin from {@code ap/active-queues}'s cursor, so the reads scale
+     * with the queues that hold work and a lane refused by an effect limit goes first in the next block. A queue left
+     * empty leaves the set.
+     */
+    private void flushLanes(AssetAccounts.Store state, AppBlock block, AppEffectEmitter effects,
+                            AssetPaymentsSettings.Settlement policy) {
+        PaymentsRecords.ActiveQueuesV1 active = activeQueues(state);
+        int count = active.lanes().size();
+        if (count == 0) return;
+        int start = (int) (active.cursor() % count);
+        int[] shards = new int[count];
+        int firstRefused = -1;
+        boolean emitted = false;
+        for (int step = 0; step < count; step++) {
+            int index = (start + step) % count;
+            PaymentsRecords.ActiveLane lane = active.lanes().get(index);
+            int remaining = lane.shards();
+            for (int shard = 0; shard < SettlementBatchV1.SHARDS; shard++) {
+                if ((lane.shards() & (1 << shard)) == 0) continue;
+                StagedStore staged = new StagedStore(state);
+                try {
+                    if (flushQueue(staged, lane.laneId(), shard, block, effects, policy)) {
+                        staged.commit();
+                        emitted = true;
+                    }
+                } catch (RuntimeException refused) {
+                    diagnostics.count("batches.notEmitted");
+                    if (firstRefused < 0) firstRefused = index;
+                }
+                if (queueEmpty(state, lane.laneId(), shard)) remaining &= ~(1 << shard);
+            }
+            shards[index] = remaining;
+        }
+        int target = firstRefused >= 0 ? firstRefused : emitted ? (start + 1) % count : start;
+        List<PaymentsRecords.ActiveLane> kept = new ArrayList<>();
+        int cursor = 0;
+        for (int index = 0; index < count; index++) {
+            if (shards[index] == 0) continue;
+            if (index < target) cursor++;
+            kept.add(new PaymentsRecords.ActiveLane(active.lanes().get(index).laneId(), shards[index]));
+        }
+        PaymentsRecords.ActiveQueuesV1 next = new PaymentsRecords.ActiveQueuesV1(
+                kept.isEmpty() ? 0 : cursor % kept.size(), kept);
+        if (kept.isEmpty()) {
+            state.delete(AssetPaymentsContract.activeQueuesKey());
+        } else if (!Arrays.equals(next.encode(), active.encode())) {
+            state.put(AssetPaymentsContract.activeQueuesKey(), next.encode());
+        }
+    }
+
+    private void flushDedicated(AssetAccounts.Store state, AppBlock block, AppEffectEmitter effects,
+                                AssetPaymentsSettings.Settlement policy) {
         for (RegistryEntryV1 vault : settings.vaults()) {
             for (int shard = 0; shard < SettlementBatchV1.SHARDS; shard++) {
                 StagedStore staged = new StagedStore(state);

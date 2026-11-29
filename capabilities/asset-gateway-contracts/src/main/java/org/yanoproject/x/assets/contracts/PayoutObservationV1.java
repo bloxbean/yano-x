@@ -26,7 +26,8 @@ import java.util.Optional;
  */
 public record PayoutObservationV1(Hash32 domainId, Hash32 vaultId, Hash32 txId, long slot, Hash32 blockHash,
                                   int shardIndex, long shardOutputIndex, Source source, List<Hash32> claimIds,
-                                  List<Payout> payouts, Optional<Continuation> continuation) implements PayoutClaimV1 {
+                                  List<Payout> payouts, Optional<Continuation> continuation, boolean openVault)
+        implements PayoutClaimV1 {
 
     /** Where the paid claim ids were read. The code is the wire value. */
     public enum Source {
@@ -47,6 +48,14 @@ public record PayoutObservationV1(Hash32 domainId, Hash32 vaultId, Hash32 txId, 
             for (Source source : values()) if (source.code == code) return source;
             throw AssetCbor.malformed("unknown payout source");
         }
+    }
+
+    /** A dedicated vault's payout (form {@value PayoutClaimV1#PAYOUT}). */
+    public PayoutObservationV1(Hash32 domainId, Hash32 vaultId, Hash32 txId, long slot, Hash32 blockHash,
+                               int shardIndex, long shardOutputIndex, Source source, List<Hash32> claimIds,
+                               List<Payout> payouts, Optional<Continuation> continuation) {
+        this(domainId, vaultId, txId, slot, blockHash, shardIndex, shardOutputIndex, source, claimIds, payouts,
+                continuation, false);
     }
 
     public PayoutObservationV1 {
@@ -72,7 +81,7 @@ public record PayoutObservationV1(Hash32 domainId, Hash32 vaultId, Hash32 txId, 
     @Override
     public byte[] encode() {
         Array array = new Array();
-        PayoutClaims.header(array, PAYOUT, this);
+        PayoutClaims.header(array, openVault ? OPEN_PAYOUT : PAYOUT, this);
         array.add(AssetCbor.uint(source.code()));
         Array ids = new Array();
         claimIds.forEach(id -> ids.add(AssetCbor.bstr(id.bytes())));
@@ -84,7 +93,7 @@ public record PayoutObservationV1(Hash32 domainId, Hash32 vaultId, Hash32 txId, 
         return AssetCbor.encode(array);
     }
 
-    static PayoutObservationV1 decodeItems(List<DataItem> items) {
+    static PayoutObservationV1 decodeItems(List<DataItem> items, boolean openVault) {
         List<DataItem> ids = AssetCbor.array(items.get(10), 1, MAX_CLAIMS).getDataItems();
         List<DataItem> outputs = AssetCbor.array(items.get(11), 1, MAX_CLAIMS).getDataItems();
         List<DataItem> rest = AssetCbor.array(items.get(12), 0, 5).getDataItems();
@@ -97,7 +106,7 @@ public record PayoutObservationV1(Hash32 domainId, Hash32 vaultId, Hash32 txId, 
                 PayoutClaims.hash(items.get(4)), AssetCbor.uintLong(items.get(5)), PayoutClaims.hash(items.get(6)),
                 PayoutClaims.shard(items.get(7)), AssetCbor.uintLong(items.get(8)),
                 Source.fromCode(AssetCbor.uintLong(items.get(9))), claimIds, payouts,
-                rest.isEmpty() ? Optional.empty() : Optional.of(Continuation.fromFields(rest)));
+                rest.isEmpty() ? Optional.empty() : Optional.of(Continuation.fromFields(rest)), openVault);
     }
 
     public static PayoutObservationV1 decode(byte[] cbor) {

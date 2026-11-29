@@ -1,0 +1,94 @@
+package org.yanoproject.x.assetpayments.contracts;
+
+import org.junit.jupiter.api.Test;
+import org.yanoproject.x.assetpayments.contracts.PaymentsGovernanceV1.AssetRegister;
+import org.yanoproject.x.assetpayments.contracts.PaymentsGovernanceV1.Command;
+import org.yanoproject.x.assets.contracts.AssetId;
+import org.yanoproject.x.assets.contracts.Hash32;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Optional;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** ADR-065 OV1 ledger codecs: {@code ASSET_REGISTER}, the deposit-action bodies and the open-vault state records. */
+class OpenVaultLedgerCodecsTest {
+    static final AssetId NEWT = AssetId.ofHex("e1".repeat(28), "4e455754");
+
+    static Hash32 id(int value) {
+        byte[] bytes = new byte[32];
+        Arrays.fill(bytes, (byte) value);
+        return Hash32.of(bytes);
+    }
+
+    @Test
+    void assetRegisterBytesArePinnedAndFitTheCommandBound() {
+        byte[] bytes = new Command(4, new AssetRegister(NEWT, "NEWT", 6)).encode();
+        assertThat(HexFormat.of().formatHex(bytes)).isEqualTo("830104" + "8406" + "82581c" + "e1".repeat(28)
+                + "444e455754" + "644e455754" + "06");
+        assertThat(Command.decode(bytes).action()).isEqualTo(new AssetRegister(NEWT, "NEWT", 6));
+        // The largest listing (a 32-byte name, a 16-character ticker) fits MAX_COMMAND_BYTES.
+        AssetId longest = AssetId.ofHex("e1".repeat(28), "ab".repeat(32));
+        assertThat(new Command(Long.MAX_VALUE, new AssetRegister(longest, "X".repeat(16), 19)).encode().length)
+                .isLessThan(PaymentsGovernanceV1.MAX_COMMAND_BYTES);
+        // The ticker and decimals rules are decided in apply(), so out-of-rule values still decode.
+        assertThat(Command.decode(new Command(0, new AssetRegister(AssetId.ADA, "", 20)).encode()).action())
+                .isEqualTo(new AssetRegister(AssetId.ADA, "", 20));
+        assertThatThrownBy(() -> Command.decode(HexFormat.of().parseHex("830100830682404040")))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void depositActionBodiesRoundTrip() {
+        PaymentsBodies.DepositRef body = new PaymentsBodies.DepositRef(id(0x33));
+        assertThat(HexFormat.of().formatHex(body.encode())).isEqualTo("815820" + "33".repeat(32));
+        assertThat(PaymentsBodies.DepositRef.decode(body.encode())).isEqualTo(body);
+        assertThatThrownBy(() -> PaymentsBodies.DepositRef.decode(HexFormat.of().parseHex("80")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(AssetPaymentsContract.ACTIONS).doesNotContainAnyElementsOf(AssetPaymentsContract.OPEN_VAULT_ACTIONS);
+        assertThat(AssetPaymentsContract.SESSION_ACTIONS).doesNotContainAnyElementsOf(
+                AssetPaymentsContract.OPEN_VAULT_ACTIONS);
+    }
+
+    @Test
+    void openVaultRecordsRoundTripWithinTheirBounds() {
+        List<Hash32> lanes = new ArrayList<>();
+        for (int i = 0; i < AssetPaymentsContract.MAX_LANES; i++) lanes.add(id(i));
+        assertThat(PaymentsRecords.decodeLanes(PaymentsRecords.encodeLanes(lanes))).isEqualTo(lanes);
+        lanes.add(id(0xff));
+        assertThatThrownBy(() -> PaymentsRecords.encodeLanes(lanes)).isInstanceOf(IllegalArgumentException.class);
+
+        List<PaymentsRecords.HeldEntry> held = new ArrayList<>();
+        for (int i = 0; i < AssetPaymentsContract.MAX_HELD; i++) {
+            held.add(new PaymentsRecords.HeldEntry(id(i), id(0x80), NEWT));
+        }
+        assertThat(PaymentsRecords.decodeHeld(PaymentsRecords.encodeHeld(held))).isEqualTo(held);
+        held.add(new PaymentsRecords.HeldEntry(id(0x40), id(0x80), NEWT));
+        assertThatThrownBy(() -> PaymentsRecords.encodeHeld(held)).isInstanceOf(IllegalArgumentException.class);
+
+        List<PaymentsRecords.ActiveLane> active = new ArrayList<>();
+        for (int i = 0; i < AssetPaymentsContract.MAX_LANES; i++) {
+            active.add(new PaymentsRecords.ActiveLane(id(i), 0xFFFF));
+        }
+        PaymentsRecords.ActiveQueuesV1 queues = new PaymentsRecords.ActiveQueuesV1(255, active);
+        assertThat(PaymentsRecords.ActiveQueuesV1.decode(queues.encode())).isEqualTo(queues);
+        assertThatThrownBy(() -> new PaymentsRecords.ActiveLane(id(1), 0)).isInstanceOf(IllegalArgumentException.class);
+
+        PaymentsRecords.OpenVaultGateV1 gate = new PaymentsRecords.OpenVaultGateV1(Optional.of(id(1)),
+                Optional.of(id(2)), Optional.empty());
+        assertThat(PaymentsRecords.OpenVaultGateV1.decode(gate.encode())).isEqualTo(gate);
+        assertThat(gate.bootstrapped()).isTrue();
+        assertThat(gate.anchored()).isFalse();
+        assertThatThrownBy(() -> new PaymentsRecords.OpenVaultGateV1(Optional.empty(), Optional.empty(),
+                Optional.of(id(3)))).isInstanceOf(IllegalArgumentException.class);
+
+        PaymentsRecords.ExitModeV1 exit = new PaymentsRecords.ExitModeV1(id(4), id(5), 7, 8, 9);
+        assertThat(PaymentsRecords.ExitModeV1.decode(exit.encode())).isEqualTo(exit);
+        assertThat(AssetPaymentsContract.heldKey(new byte[28])).startsWith("ap/held/".getBytes(
+                java.nio.charset.StandardCharsets.US_ASCII));
+    }
+}

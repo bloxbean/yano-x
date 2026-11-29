@@ -36,19 +36,32 @@ import java.util.List;
  * clean: lovelace alone for a {@code FloorTopUpV1}, lovelace and the vault asset for a
  * continuation, as {@link DepositAdmission} does. {@link #MIGRATION_IN} is never accepted custody
  * before M4b: the validator does not accept it and admission records it {@code UNATTRIBUTED}.
+ *
+ * <p><b>The open vault (ADR-065 D4)</b> uses its own classification, {@link #classifyOpen}: constructor 0 is a
+ * deposit, constructor 4 {@code [laneId: bytes(32), claimIds: list<bytes(32)>]} (at most 64 ids) a
+ * {@link #LANE_CONTINUATION} and constructor 5 {@code [laneId: bytes(32)]} a {@link #LANE_TOP_UP}; everything else,
+ * {@code VaultContinuationV1}, {@code FloorTopUpV1} and {@code MigrationInV1} included, is {@link #OTHER}. A dedicated
+ * vault's {@link #classify} never returns the two lane shapes.
  */
 public enum VaultOutputShape {
     DEPOSIT(0),
     CONTINUATION(1),
     FLOOR_TOP_UP(2),
     MIGRATION_IN(3),
-    OTHER(4);
+    OTHER(4),
+    /** ADR-065 D4: {@code LaneContinuationV1(laneId, claimIds)} at the open vault. */
+    LANE_CONTINUATION(5),
+    /** ADR-065 D4: {@code LaneTopUpV1(laneId)} at the open vault, operational lovelace of one lane. */
+    LANE_TOP_UP(6);
 
     /** Plutus-Data compact constructor tags: 121 + constructor index. */
     public static final int DEPOSIT_CONSTRUCTOR_TAG = 121;
     public static final int CONTINUATION_CONSTRUCTOR_TAG = 122;
     public static final int FLOOR_TOP_UP_CONSTRUCTOR_TAG = 123;
     public static final int MIGRATION_IN_CONSTRUCTOR_TAG = 124;
+    /** ADR-065 D4: {@code LaneContinuationV1} is constructor 4 and {@code LaneTopUpV1} constructor 5. */
+    public static final int LANE_CONTINUATION_CONSTRUCTOR = 4;
+    public static final int LANE_TOP_UP_CONSTRUCTOR = 5;
     /** Bound on the claim ids one continuation datum may list. */
     public static final int MAX_CONTINUATION_CLAIMS = 64;
 
@@ -90,6 +103,28 @@ public enum VaultOutputShape {
         if (constr.index() == 2) return fields.isEmpty() ? FLOOR_TOP_UP : OTHER;
         if (constr.index() == 3) {
             return fields.size() == 2 && hash32(fields.get(0)) && hash32(fields.get(1)) ? MIGRATION_IN : OTHER;
+        }
+        return OTHER;
+    }
+
+    /**
+     * ADR-065 D4: classifies an inline datum of an output at the <b>open vault</b> address by its decoded Plutus Data.
+     * Only the datum decides the shape; whether the output is accepted custody also depends on its value (a
+     * lane-clean value for the lane its datum names), which {@link DepositAdmission} judges.
+     */
+    public static VaultOutputShape classifyOpen(byte[] inlineDatum) {
+        if (!(PlutusDataReader.read(inlineDatum) instanceof PlutusDataReader.Constr constr)) {
+            return PlutusDataReader.outerConstructor(inlineDatum) == 0 ? DEPOSIT : OTHER;
+        }
+        List<Object> fields = constr.fields();
+        if (constr.index() == 0) return DEPOSIT;
+        if (constr.index() == LANE_CONTINUATION_CONSTRUCTOR) {
+            return fields.size() == 2 && hash32(fields.get(0)) && fields.get(1) instanceof List<?> ids
+                    && ids.size() <= MAX_CONTINUATION_CLAIMS && ids.stream().allMatch(VaultOutputShape::hash32)
+                    ? LANE_CONTINUATION : OTHER;
+        }
+        if (constr.index() == LANE_TOP_UP_CONSTRUCTOR) {
+            return fields.size() == 1 && hash32(fields.getFirst()) ? LANE_TOP_UP : OTHER;
         }
         return OTHER;
     }

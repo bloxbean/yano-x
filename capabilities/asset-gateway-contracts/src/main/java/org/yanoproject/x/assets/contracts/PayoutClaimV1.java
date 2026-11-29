@@ -23,12 +23,23 @@ import java.util.Objects;
  *       escape nullifier, not a {@code ClaimId}, so it never confirms a claim.</li>
  * </ul>
  * Both are in the strict contract subset ({@code asset-gateway-settlement-v1.cddl}).
+ *
+ * <p><b>The open vault (ADR-065 D5)</b> reports the same two forms with their own codes, {@value #OPEN_PAYOUT} and
+ * {@value #OPEN_BALANCE_EXIT} ({@link #openVault()} true). There {@code vaultId} is the lane id the
+ * {@code LaneContinuationV1} datum names ({@code Settle}, {@code Exit}, {@code BalanceExit}), or, for a
+ * {@code SweepExit}, {@code laneOf(output 0 value)}, which may be {@code OpenVaultId} or an unlisted lane; and each
+ * payout's {@code quantity} is the <b>lane quantity</b>: the quantity of the one asset {@code a} of that output with
+ * {@code laneId(a)} equal to the reported lane, or 0 if none, so an extra token in a payout output never hides it.
  */
 public sealed interface PayoutClaimV1 permits PayoutObservationV1, BalanceExitObservationV1 {
     int VERSION = 1;
     String CLAIM_SCHEMA = "asset-payout-claim-v1";
     int PAYOUT = 0;
     int BALANCE_EXIT = 1;
+    /** ADR-065 D5: the open vault's payout form. */
+    int OPEN_PAYOUT = 2;
+    /** ADR-065 D5: the open vault's balance-exit form. */
+    int OPEN_BALANCE_EXIT = 3;
     /** The bound of a continuation's id list, and so of the claims one payout transaction can pay (V7). */
     int MAX_CLAIMS = VaultOutputShape.MAX_CONTINUATION_CLAIMS;
     /** Largest output index a claim carries (far beyond any L1 transaction). */
@@ -50,6 +61,9 @@ public sealed interface PayoutClaimV1 permits PayoutObservationV1, BalanceExitOb
     /** The index of the shard's continuation output; it is the observation's {@code eventOrdinal}. */
     long shardOutputIndex();
 
+    /** ADR-065: whether the shard that authenticated it is one of the open vault's. */
+    boolean openVault();
+
     byte[] encode();
 
     /** Decodes either form from its exact canonical bytes. */
@@ -58,8 +72,12 @@ public sealed interface PayoutClaimV1 permits PayoutObservationV1, BalanceExitOb
         if (AssetCbor.uintLong(items.get(0)) != VERSION) throw AssetCbor.malformed("payout claim version");
         long form = AssetCbor.uintLong(items.get(1));
         try {
-            if (form == PAYOUT) return PayoutObservationV1.decodeItems(items);
-            if (form == BALANCE_EXIT) return BalanceExitObservationV1.decodeItems(items);
+            if (form == PAYOUT || form == OPEN_PAYOUT) {
+                return PayoutObservationV1.decodeItems(items, form == OPEN_PAYOUT);
+            }
+            if (form == BALANCE_EXIT || form == OPEN_BALANCE_EXIT) {
+                return BalanceExitObservationV1.decodeItems(items, form == OPEN_BALANCE_EXIT);
+            }
         } catch (IllegalArgumentException | ArithmeticException invalid) {
             throw AssetCbor.malformed(invalid.getMessage());
         }
