@@ -232,9 +232,10 @@ public final class VaultReconciliation {
         units.add(new Unit("lovelace", z, z, z, z, z, z, z, z, z, coins, z, Verdict.EXIT_MODE, explanation));
         totals.forEach((unit, quantity) -> units.add(new Unit(unit, z, z, z, z, z, z, z, z, z, quantity, z,
                 Verdict.EXIT_MODE, explanation)));
+        String hex = java.util.HexFormat.of().formatHex(address);
         return new Report(id, AssetId.ADA, height, Optional.of(point), Verdict.EXIT_MODE, units, counted, 0,
                 OptionalLong.empty(), List.of(), List.of(explanation + "; every payout proves against the frozen root",
-                "address " + java.util.HexFormat.of().formatHex(address)));
+                "address " + hex), Optional.of(hex));
     }
 
     /** A named L1 point: the slot and hash of the last block applied to the view that was scanned. */
@@ -298,15 +299,34 @@ public final class VaultReconciliation {
         }
     }
 
-    /** The report of one vault. */
+    /**
+     * The report of one vault, or in exit mode of one address ({@code address}, hex of its raw bytes, present only
+     * then).
+     */
     public record Report(Hash32 vaultId, AssetId asset, long height, Optional<L1Point> l1Point, Verdict verdict,
                          List<Unit> units, int outputs, int reservedClaims, OptionalLong oldestReservedAtMs,
-                         List<Hash32> claimsPendingOnL1, List<String> notes) {
+                         List<Hash32> claimsPendingOnL1, List<String> notes, Optional<String> address) {
         public Report {
             Objects.requireNonNull(l1Point, "L1 point");
+            Objects.requireNonNull(address, "address");
             units = List.copyOf(units);
             claimsPendingOnL1 = List.copyOf(claimsPendingOnL1);
             notes = List.copyOf(notes);
+        }
+
+        public Report(Hash32 vaultId, AssetId asset, long height, Optional<L1Point> l1Point, Verdict verdict,
+                      List<Unit> units, int outputs, int reservedClaims, OptionalLong oldestReservedAtMs,
+                      List<Hash32> claimsPendingOnL1, List<String> notes) {
+            this(vaultId, asset, height, l1Point, verdict, units, outputs, reservedClaims, oldestReservedAtMs,
+                    claimsPendingOnL1, notes, Optional.empty());
+        }
+
+        /** The same report with one more note. */
+        public Report withNote(String note) {
+            List<String> more = new ArrayList<>(notes);
+            more.add(note);
+            return new Report(vaultId, asset, height, l1Point, verdict, units, outputs, reservedClaims,
+                    oldestReservedAtMs, claimsPendingOnL1, more, address);
         }
 
         public static Report unavailable(Hash32 vaultId, AssetId asset, String why) {
@@ -315,6 +335,7 @@ public final class VaultReconciliation {
         }
 
         public Map<String, Object> toMap() {
+            if (verdict == Verdict.EXIT_MODE) return exitModeMap();
             Map<String, Object> map = new LinkedHashMap<>();
             map.put("vaultId", vaultId.hex());
             map.put("asset", asset.isAda() ? "lovelace" : asset.toString());
@@ -327,6 +348,35 @@ public final class VaultReconciliation {
             map.put("oldestReservedAtMs", oldestReservedAtMs.isPresent() ? oldestReservedAtMs.getAsLong() : -1);
             map.put("claimsPendingOnL1", claimsPendingOnL1.stream().map(Hash32::hex).toList());
             map.put("units", units.stream().map(Unit::toMap).toList());
+            map.put("notes", notes);
+            return map;
+        }
+
+        /**
+         * ADR-065 Q44: an exit-mode row is the address, the L1 point, the output count, the lovelace and the per-unit
+         * totals with status {@code EXIT_MODE}; the normal-mode accounting fields (asset, liabilities, accepted
+         * custody, difference, verdict) do not apply and are left out. The committed height is informational (Q43).
+         */
+        private Map<String, Object> exitModeMap() {
+            Map<String, Object> map = new LinkedHashMap<>();
+            map.put("vaultId", vaultId.hex());
+            map.put("status", Verdict.EXIT_MODE.name());
+            map.put("address", address.orElse(""));
+            map.put("l1Slot", l1Point.map(L1Point::slot).orElse(-1L));
+            map.put("l1BlockHash", l1Point.map(L1Point::blockHash).orElse(""));
+            map.put("outputs", outputs);
+            map.put("lovelace", units.stream().filter(unit -> unit.unit().equals("lovelace")).findFirst()
+                    .map(unit -> unit.l1Total().toString()).orElse("0"));
+            List<Map<String, Object>> totals = new ArrayList<>();
+            for (Unit unit : units) {
+                if (unit.unit().equals("lovelace")) continue;
+                Map<String, Object> total = new LinkedHashMap<>();
+                total.put("unit", unit.unit());
+                total.put("total", unit.l1Total().toString());
+                totals.add(total);
+            }
+            map.put("units", totals);
+            map.put("committedHeight", height); // informational only (Q43)
             map.put("notes", notes);
             return map;
         }

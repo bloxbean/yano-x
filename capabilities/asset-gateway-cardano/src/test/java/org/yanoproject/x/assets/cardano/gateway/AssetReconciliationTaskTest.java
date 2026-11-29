@@ -197,6 +197,19 @@ class AssetReconciliationTaskTest {
         assertThat(task.lastReports().getFirst().verdict()).isEqualTo(Verdict.DISCREPANCY);
     }
 
+    /**
+     * O18: on a domain without an open vault, a consumer that does not serve the exit-mode flag is not frozen (the
+     * members' rule); the thread verified NORMAL on L1 still gates the verdict.
+     */
+    @Test
+    void anUnservedExitModeFlagWithoutAnOpenVaultFollowsTheMembersRule() throws Exception {
+        node.ledger.counters = counters(250_000, 0, 0, 0);
+        node.ledger.exitModeUnserved = true;
+        ReconciliationTask task = task(products(Map.of()));
+        task.runOnce();
+        assertThat(task.lastReports().getFirst().verdict()).isEqualTo(Verdict.DISCREPANCY);
+    }
+
     @Test
     void anUnreadableViewIsUnavailableNotAnAlertAndTheTaskCanBeTurnedOff() throws Exception {
         node.ledger.counters = counters(250_000, 0, 0, 0);

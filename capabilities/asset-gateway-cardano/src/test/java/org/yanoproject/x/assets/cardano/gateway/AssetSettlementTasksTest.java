@@ -392,6 +392,8 @@ class AssetSettlementTasksTest {
         org.yanoproject.x.assets.contracts.AssetAccounts.VaultCounters counters =
                 org.yanoproject.x.assets.contracts.AssetAccounts.VaultCounters.ZERO;
         long height = 1_000;
+        /** A consumer that does not serve the exit-mode flag (O18). */
+        boolean exitModeUnserved;
 
         byte[] answer(String path, byte[] request) {
             return switch (path) {
@@ -411,7 +413,10 @@ class AssetSettlementTasksTest {
                 case SettlementQueries.DEPOSIT -> Optional.ofNullable(deposits.get(Hash32.of(request)))
                         .map(DepositRecordV1::encode).orElse(new byte[0]);
                 // The payments ledger answers the exit-mode flag on every chain (empty until the freeze).
-                case CommittedClaims.EXIT_MODE -> new byte[0];
+                case CommittedClaims.EXIT_MODE -> {
+                    if (exitModeUnserved) throw new IllegalArgumentException(path);
+                    yield new byte[0];
+                }
                 default -> throw new IllegalArgumentException(path);
             };
         }

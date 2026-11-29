@@ -237,6 +237,13 @@ class OpenVaultSettlementRuntimeTest {
     String injectAt;
     final List<Utxo> injectOnce = new ArrayList<>();
     int injected;
+    /** Every read of {@code injectAt} adds an output created after the named point (Q42: an apply on every read). */
+    boolean injectAlways;
+    /** The point-pinned reads this node's view served (Q40). */
+    int pinnedReads;
+    /** An address holding {@code bigPages} full pages of outputs (Q38). */
+    String bigAddress;
+    int bigPages;
 
     void put(Utxo utxo) {
         l1.put(utxo.outpoint().txHash() + "#" + utxo.outpoint().index(), utxo);
@@ -347,9 +354,33 @@ class OpenVaultSettlementRuntimeTest {
             }
 
             @Override
+            public <T> T readAtLatestAppliedPoint(java.util.function.Function<AppliedPoint, T> read) {
+                pinnedReads++;
+                return read.apply(getLatestAppliedPoint());
+            }
+
+            @Override
             public List<Utxo> getUtxosByAddress(String address, int page, int count) {
                 if (address.equals(unreadable)) throw new IllegalStateException("page read failed");
+                if (address.equals(bigAddress)) {
+                    if (page > bigPages) return List.of();
+                    List<Utxo> full = new ArrayList<>();
+                    for (int i = 0; i < count; i++) {
+                        full.add(new Utxo(new Outpoint(String.format("%064x", page), i), address,
+                                BigInteger.valueOf(2_000_000), List.of(), null, null, null, null, false, 100, 10,
+                                "bb".repeat(32)));
+                    }
+                    return full;
+                }
                 if (page > 1) return List.of();
+                if (address.equals(injectAt) && injectAlways) {
+                    injected++;
+                    List<Utxo> listed = new ArrayList<>(l1.values().stream().filter(u -> u.address().equals(address))
+                            .toList());
+                    listed.add(new Utxo(new Outpoint("6d".repeat(32), injected), address, BigInteger.valueOf(2_000_000),
+                            List.of(), null, null, null, null, false, now / 1_000 + 1, 101, "cd".repeat(32)));
+                    return listed;
+                }
                 if (address.equals(injectAt) && !injectOnce.isEmpty()) {
                     // An apply landed during this read and is rolled back right after it (Q32).
                     List<Utxo> listed = new ArrayList<>(l1.values().stream().filter(u -> u.address().equals(address))
@@ -440,6 +471,7 @@ class OpenVaultSettlementRuntimeTest {
         Runnable onIndex = () -> { };
         boolean exitMode;
         boolean exitModeUnreadable;
+        boolean countersUnreadable;
         final Set<Hash32> unresolvable = new HashSet<>();
         List<Hash32> lanes = List.of(LANE_A_ID, LANE_B_ID);
         final Map<Hash32, org.yanoproject.x.assets.contracts.AssetAccounts.VaultCounters> counters = new HashMap<>();
@@ -466,8 +498,11 @@ class OpenVaultSettlementRuntimeTest {
                     onIndex.run();
                     yield SettlementQueries.encodeCount(leaves.size());
                 }
-                case SettlementQueries.VAULT_COUNTERS -> SettlementQueries.encodeCounters(height, counters.getOrDefault(
-                        Hash32.of(request), org.yanoproject.x.assets.contracts.AssetAccounts.VaultCounters.ZERO));
+                case SettlementQueries.VAULT_COUNTERS -> {
+                    if (countersUnreadable) throw new IllegalStateException("unavailable");
+                    yield SettlementQueries.encodeCounters(height, counters.getOrDefault(Hash32.of(request),
+                            org.yanoproject.x.assets.contracts.AssetAccounts.VaultCounters.ZERO));
+                }
                 case SettlementQueries.CLAIM_BY_SEQUENCE -> new ArrayList<>(leaves.keySet())
                         .get((int) SettlementQueries.decodeSequence(request)).bytes();
                 case SettlementQueries.DEPOSIT -> Optional.ofNullable(deposits.get(Hash32.of(request)))
@@ -1297,6 +1332,94 @@ class OpenVaultSettlementRuntimeTest {
         assertThat(injected).isEqualTo(1);
         assertThat(report(task, LANE_A_ID).verdict()).isEqualTo(VaultReconciliation.Verdict.BALANCED);
         assertThat(report(task, LANE_A_ID).units().getFirst().accepted()).isEqualTo(BigInteger.valueOf(1_000_000));
+    }
+
+    /**
+     * Q40 (Q25, O16): every L1 read of a pass (the thread, the dedicated vault and its shards, the open address and its
+     * shards) is taken inside ONE point-pinned read, in normal mode and in exit mode.
+     */
+    @Test
+    void everyL1ReadOfAPassSharesOnePinnedRead() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.counters.put(LANE_A_ID, owes(1_000_000, 60_000_000));
+        node.ledger.counters.put(LANE_B_ID, owes(1_000_000, 60_000_000));
+        ReconciliationTask task = reconciliation(node);
+        task.runOnce();
+        assertThat(report(task, LANE_A_ID).verdict()).isEqualTo(VaultReconciliation.Verdict.BALANCED);
+        assertThat(pinnedReads).isEqualTo(1);
+        node.ledger.exitMode = true;
+        task.runOnce();
+        assertThat(report(task, GatewayIds.openVaultId(DOMAIN)).verdict())
+                .isEqualTo(VaultReconciliation.Verdict.EXIT_MODE);
+        assertThat(pinnedReads).isEqualTo(2);
+    }
+
+    /** Q38: an address is read until exhaustion, with no output cap, inside the one pinned read. */
+    @Test
+    void aPinnedSnapshotReadsEveryPageWithoutACap() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        bigAddress = enterprise(DEDICATED_HASH);
+        bigPages = NodeL1View.MAX_CUSTODY_SCAN / NodeL1View.PAGE + 2;
+        byte[] raw = new Address(bigAddress).getBytes();
+        Optional<NodeL1View.L1Snapshot> snapshot = new NodeL1View(this::view).snapshot(List.of(raw));
+        assertThat(snapshot).isPresent();
+        assertThat(snapshot.get().at(raw).orElseThrow()).hasSize(bigPages * NodeL1View.PAGE);
+        assertThat(pinnedReads).isEqualTo(1);
+    }
+
+    /** Q42: an apply landing during every attempt of the pinned read leaves no verdict, after a bounded retry. */
+    @Test
+    void anApplyOnEveryPinnedReadIsRetriedThenUnavailable() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.counters.put(LANE_A_ID, owes(1_000_000, 60_000_000));
+        node.ledger.counters.put(LANE_B_ID, owes(1_000_000, 60_000_000));
+        node.ledger.exitMode = true;
+        injectAt = enterprise(vaultHash);
+        injectAlways = true;
+        ReconciliationTask task = reconciliation(node);
+        task.runOnce();
+        assertThat(pinnedReads).isEqualTo(NodeL1View.SNAPSHOT_ATTEMPTS);
+        assertThat(task.lastReports()).isNotEmpty().extracting(VaultReconciliation.Report::verdict)
+                .containsOnly(VaultReconciliation.Verdict.UNAVAILABLE);
+    }
+
+    /** Q39: a thread datum shaped like EXIT but failing the observer's strict checks is UNKNOWN, never exit mode. */
+    @Test
+    void aMalformedExitThreadIsUnknown() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.counters.put(LANE_A_ID, owes(1_000_000, 60_000_000));
+        node.ledger.counters.put(LANE_B_ID, owes(1_000_000, 60_000_000));
+        PlutusData shortRoot = ConstrPlutusData.of(1, BytesPlutusData.of(filled(31, 0x55)), BigIntPlutusData.of(400),
+                BigIntPlutusData.of(NOW - 1_000));
+        put(utxo("64".repeat(32), 0, enterprise(EXIT_HASH), 2_000_000, asset(AssetId.ofHex(EXIT_POLICY, ""), 1),
+                serialize(shortRoot), null));
+        ReconciliationTask task = reconciliation(node);
+        task.runOnce();
+        assertThat(task.lastReports()).isNotEmpty().extracting(VaultReconciliation.Report::verdict)
+                .containsOnly(VaultReconciliation.Verdict.UNAVAILABLE);
+        assertThat(report(task, LANE_A_ID).notes()).anyMatch(note -> note.contains("thread UNKNOWN"));
+    }
+
+    /** Q43: in exit mode the committed height is informational; unreadable, it never invalidates the L1 totals. */
+    @Test
+    void inExitModeAnUnreadableCommittedHeightKeepsTheRawTotals() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.exitMode = true;
+        node.ledger.countersUnreadable = true;
+        ReconciliationTask task = reconciliation(node);
+        task.runOnce();
+        VaultReconciliation.Report open = report(task, GatewayIds.openVaultId(DOMAIN));
+        assertThat(open.verdict()).isEqualTo(VaultReconciliation.Verdict.EXIT_MODE);
+        assertThat(open.height()).isEqualTo(-1);
+        assertThat(open.outputs()).isEqualTo(4);
+        Map<String, Object> row = open.toMap();
+        assertThat(row).containsEntry("status", "EXIT_MODE").containsKeys("address", "l1Slot", "l1BlockHash",
+                "outputs", "lovelace", "units").doesNotContainKeys("verdict", "asset");
+        assertThat(row.get("lovelace")).isEqualTo(String.valueOf(2 * 60_000_000L + 2 * OPEN_FLOOR));
     }
 
     /**

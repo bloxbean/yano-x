@@ -1,13 +1,13 @@
 package org.yanoproject.x.assets.cardano.gateway;
 
 import com.bloxbean.cardano.client.address.Address;
+import com.bloxbean.cardano.client.plutus.spec.PlutusData;
 import org.yanoproject.api.rollback.RollbackCapableStore;
 import org.yanoproject.api.utxo.UtxoState;
 import org.yanoproject.api.utxo.model.AssetAmount;
 import org.yanoproject.api.utxo.model.Outpoint;
 import org.yanoproject.api.utxo.model.Utxo;
 import org.yanoproject.x.assets.cardano.support.settlement.GatewayPlutus;
-import org.yanoproject.x.assets.cardano.support.settlement.OpenVaultTxBuilder;
 import org.yanoproject.x.assets.cardano.support.settlement.PayoutTxBuilder;
 import org.yanoproject.x.assets.cardano.support.settlement.ResolvedOutput;
 import org.yanoproject.x.assets.cardano.support.settlement.VaultPins;
@@ -19,8 +19,12 @@ import org.yanoproject.x.assets.contracts.Hash32;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
@@ -78,25 +82,6 @@ final class NodeL1View {
     }
 
     /**
-     * The last L1 block applied to this node's UTxO view, slot <b>and</b> block hash, read under the store's own
-     * exclusion; empty when either is unknown (no view, a disabled store, no applied point yet, a store that does not
-     * name the block hash, or a failed read). The reconciliation (D15) names this point, so a scan whose point cannot
-     * be established is never compared.
-     */
-    Optional<VaultReconciliation.L1Point> appliedPoint() {
-        UtxoState state = view.get();
-        if (!(state instanceof RollbackCapableStore store)) return Optional.empty();
-        try {
-            if (!state.isEnabled()) return Optional.empty();
-            RollbackCapableStore.AppliedPoint point = store.readAtLatestAppliedPoint(applied -> applied);
-            if (point == null || point.slot() < 0 || point.blockHash() == null) return Optional.empty();
-            return Optional.of(new VaultReconciliation.L1Point(point.slot(), point.blockHash()));
-        } catch (RuntimeException unavailable) {
-            return Optional.empty();
-        }
-    }
-
-    /**
      * Whether the view has ever held {@code outpoint}, spent or unspent: the output of a transaction it applied. The
      * host's point reads answer empty on a failure too, so an empty answer is {@link Read#ABSENT} only while the
      * applied tip can be read, and {@link Read#UNKNOWN} otherwise.
@@ -136,93 +121,133 @@ final class NodeL1View {
     }
 
     /**
-     * Every output at the address, for the reconciliation (D15): empty unless the whole address was read, so a view
-     * that is unavailable, a read that fails, an output this node cannot represent, or more than
-     * {@link #MAX_CUSTODY_SCAN} outputs never pass for a complete scan.
+     * Every L1 read of one reconciliation pass, taken at one named point (ADR-065 Q25, Q32, Q40-Q42, O16): each
+     * requested address read whole, by hex of its raw bytes.
      */
-    Optional<List<ResolvedOutput>> scan(byte[] rawAddress) {
+    record L1Snapshot(VaultReconciliation.L1Point point, Map<String, List<ResolvedOutput>> byAddress) {
+        L1Snapshot {
+            Map<String, List<ResolvedOutput>> copy = new LinkedHashMap<>();
+            byAddress.forEach((address, outputs) -> copy.put(address, List.copyOf(outputs)));
+            byAddress = Collections.unmodifiableMap(copy);
+        }
+
+        /** The outputs read at {@code rawAddress}, or empty when the address was not part of the snapshot. */
+        Optional<List<ResolvedOutput>> at(byte[] rawAddress) {
+            return Optional.ofNullable(byAddress.get(HexFormat.of().formatHex(rawAddress)));
+        }
+    }
+
+    /** How many times one snapshot is taken again when an output post-dates its named point (Q42). */
+    static final int SNAPSHOT_ATTEMPTS = 3;
+
+    /** The outcome of one pinned read. */
+    private sealed interface Pinned permits Taken, Moved, Failed {
+    }
+
+    private record Taken(L1Snapshot snapshot) implements Pinned {
+    }
+
+    private record Moved() implements Pinned {
+    }
+
+    private record Failed() implements Pinned {
+    }
+
+    /**
+     * Every address of {@code addresses} read whole inside ONE call of the store's point-pinned read
+     * ({@code readAtLatestAppliedPoint}), so all of them share one named L1 point by construction. Each address is
+     * paged until exhaustion or an actual read failure, with no output cap (Q38). An output created after the named
+     * slot means an apply (or an apply and a rollback) intervened: the whole read is taken again, at most
+     * {@link #SNAPSHOT_ATTEMPTS} times (Q42). An address whose own read fails is left out of the snapshot (its
+     * reports are UNAVAILABLE); empty when the store cannot name its point or the attempts run out. While the
+     * callback runs, the host holds L1 apply (O17), so a pass's reads are bounded by the outputs at those addresses.
+     */
+    Optional<L1Snapshot> snapshot(Collection<byte[]> addresses) {
         UtxoState state = view.get();
-        if (state == null) return Optional.empty();
-        String bech32 = new Address(rawAddress).toBech32();
-        List<ResolvedOutput> out = new ArrayList<>();
-        try {
-            for (int page = 1; page <= MAX_CUSTODY_SCAN / PAGE; page++) {
-                List<Utxo> utxos = state.getUtxosByAddress(bech32, page, PAGE);
-                for (Utxo utxo : utxos) out.add(convert(utxo));
-                if (utxos.size() < PAGE) return Optional.of(out);
+        if (!(state instanceof RollbackCapableStore store)) return Optional.empty();
+        for (int attempt = 0; attempt < SNAPSHOT_ATTEMPTS; attempt++) {
+            Pinned pinned;
+            try {
+                if (!state.isEnabled()) return Optional.empty();
+                pinned = store.readAtLatestAppliedPoint(applied -> read(state, applied, addresses));
+            } catch (RuntimeException unavailable) {
+                return Optional.empty();
             }
-        } catch (RuntimeException unavailable) {
-            return Optional.empty();
+            switch (pinned) {
+                case Taken taken -> {
+                    return Optional.of(taken.snapshot());
+                }
+                case Failed failed -> {
+                    return Optional.empty();
+                }
+                case Moved moved -> {
+                    // an apply intervened: take the whole snapshot again
+                }
+            }
         }
         return Optional.empty();
     }
 
-    /** One complete read of an address at one named point (ADR-065 Q32). */
-    record PinnedScan(VaultReconciliation.L1Point point, List<ResolvedOutput> outputs) {
-        PinnedScan {
-            outputs = List.copyOf(outputs);
-        }
-    }
-
-    /**
-     * Every output at the address, read at one named L1 point (ADR-065 Q32): the read runs inside the store's
-     * {@code readAtLatestAppliedPoint}, the host's point-pinned read, and every output it returns must have been created
-     * at or before that point's slot, so an apply (or an apply and a rollback) that lands during the read is detected
-     * rather than mixed into the scan. Empty when the store cannot name its point, the read is incomplete or fails, or
-     * an output post-dates the point. Residual limit: a host whose pinned read is not exclusive could still let an
-     * output spent and restored by an intervening apply and rollback be missed; callers also compare the point read
-     * before and after their whole pass.
-     */
-    Optional<PinnedScan> scanPinned(byte[] rawAddress) {
-        UtxoState state = view.get();
-        if (!(state instanceof RollbackCapableStore store)) return Optional.empty();
-        String bech32 = new Address(rawAddress).toBech32();
-        try {
-            if (!state.isEnabled()) return Optional.empty();
-            return store.readAtLatestAppliedPoint(applied -> {
-                if (applied == null || applied.slot() < 0 || applied.blockHash() == null) {
-                    return Optional.<PinnedScan>empty();
-                }
-                List<ResolvedOutput> out = new ArrayList<>();
-                for (int page = 1; page <= MAX_CUSTODY_SCAN / PAGE; page++) {
+    private static Pinned read(UtxoState state, RollbackCapableStore.AppliedPoint applied,
+                               Collection<byte[]> addresses) {
+        if (applied == null || applied.slot() < 0 || applied.blockHash() == null) return new Failed();
+        Map<String, List<ResolvedOutput>> byAddress = new LinkedHashMap<>();
+        for (byte[] raw : addresses) {
+            String key = HexFormat.of().formatHex(raw);
+            if (byAddress.containsKey(key)) continue;
+            List<ResolvedOutput> out = new ArrayList<>();
+            try {
+                String bech32 = new Address(raw).toBech32();
+                for (int page = 1; ; page++) {
                     List<Utxo> utxos = state.getUtxosByAddress(bech32, page, PAGE);
+                    if (utxos == null) throw new IllegalStateException("no page");
                     for (Utxo utxo : utxos) {
-                        if (utxo.slot() > applied.slot()) return Optional.<PinnedScan>empty();
+                        if (utxo.slot() > applied.slot()) return new Moved();
                         out.add(convert(utxo));
                     }
-                    if (utxos.size() < PAGE) {
-                        return Optional.of(new PinnedScan(new VaultReconciliation.L1Point(applied.slot(),
-                                applied.blockHash()), out));
-                    }
+                    if (utxos.size() < PAGE) break;
                 }
-                return Optional.<PinnedScan>empty();
-            });
-        } catch (RuntimeException unavailable) {
-            return Optional.empty();
+            } catch (RuntimeException failed) {
+                continue; // this address alone could not be read whole: it is absent from the snapshot
+            }
+            byAddress.put(key, out);
         }
+        return new Taken(new L1Snapshot(new VaultReconciliation.L1Point(applied.slot(), applied.blockHash()),
+                byAddress));
     }
 
     /** The exit-mode thread as one complete read establishes it (ADR-065 Q30). */
     enum ThreadMode { NORMAL, EXIT, UNKNOWN }
 
+    /** The pinned exit-mode thread: its validator's enterprise address and its token (policy, empty name). */
+    record ThreadPins(byte[] address, AssetId token) {
+        static ThreadPins of(int addressNetworkId, byte[] scriptHash, byte[] policyId) {
+            byte[] address = new byte[29];
+            address[0] = (byte) (0x70 | addressNetworkId);
+            System.arraycopy(scriptHash, 0, address, 1, 28);
+            return new ThreadPins(address, AssetId.of(policyId, new byte[0]));
+        }
+
+        static ThreadPins of(VaultPins pins) {
+            return of(pins.addressNetworkId(), pins.exitModeScriptHash(), pins.exitModePolicyId());
+        }
+    }
+
     /**
-     * The pinned exit-mode thread, from a complete read of the thread address with no page cap: exactly one output
-     * holding the thread token, with a {@code NORMAL} or {@code EXIT} datum; {@link ThreadMode#UNKNOWN} when the read
-     * is incomplete or fails, or the thread is not there exactly once with one of those datums.
+     * The pinned exit-mode thread in {@code snapshot} (Q30, Q39): exactly one output holding the thread token, whose
+     * datum is {@code NORMAL}, or {@code EXIT} by the observer's own strict decoder
+     * ({@link AssetExitModeObserver#decodeExit}); {@link ThreadMode#UNKNOWN} otherwise, a malformed datum included.
      */
-    ThreadMode exitModeThread(VaultPins pins) {
-        byte[] address = new byte[29];
-        address[0] = (byte) (0x70 | pins.addressNetworkId());
-        System.arraycopy(pins.exitModeScriptHash(), 0, address, 1, 28);
-        Optional<PinnedScan> scan = scanPinned(address);
-        if (scan.isEmpty()) return ThreadMode.UNKNOWN;
-        List<ResolvedOutput> threads = scan.get().outputs().stream()
-                .filter(out -> out.quantityOf(pins.exitModeToken()).equals(BigInteger.ONE)).toList();
+    static ThreadMode threadMode(L1Snapshot snapshot, ThreadPins thread) {
+        Optional<List<ResolvedOutput>> outputs = snapshot.at(thread.address());
+        if (outputs.isEmpty()) return ThreadMode.UNKNOWN;
+        List<ResolvedOutput> threads = outputs.get().stream()
+                .filter(out -> out.quantityOf(thread.token()).equals(BigInteger.ONE)).toList();
         if (threads.size() != 1 || threads.getFirst().inlineDatum().isEmpty()) return ThreadMode.UNKNOWN;
         byte[] datum = threads.getFirst().inlineDatum().get();
-        if (OpenVaultTxBuilder.isExitMode(datum)) return ThreadMode.EXIT;
+        if (AssetExitModeObserver.decodeExit(datum).isPresent()) return ThreadMode.EXIT;
         try {
-            if (GatewayPlutus.isNormalMode(com.bloxbean.cardano.client.plutus.spec.PlutusData.deserialize(datum))) {
+            if (GatewayPlutus.isNormalMode(PlutusData.deserialize(datum))) {
                 return ThreadMode.NORMAL;
             }
         } catch (Exception malformed) {
