@@ -27,11 +27,12 @@ export function LedgerPanel({ info }: { info: Info }) {
           <div className="text-sm font-semibold">Open vault</div>
           <Facts rows={[
             ['OpenVaultId', info.openVault.openVaultId],
-            ['Address', info.openVault.address ?? 'not known until a lane is listed'],
-            ['Lanes', `${info.openVault.laneCount}${info.openVault.maxLanes !== null ? ` of at most ${info.openVault.maxLanes}`
-              : ''}`],
-            ['Continuation floor', info.openVault.continuationFloor !== null
-              ? `${formatUnits(info.openVault.continuationFloor, 6)} ADA` : 'not reported by this node'],
+            ['Address', info.openVault.address],
+            ['Lanes', `${info.openVault.laneCount} of at most ${info.openVault.maxLanes} `
+              + `(${info.openVault.genesisLanes.length} listed at genesis)`],
+            ['Continuation floor', `${formatUnits(info.openVault.continuationFloor, 6)} ADA (a lane is funded once its `
+              + 'top-ups reach it)'],
+            ['Backend', info.openVault.backend],
             ['Shard bootstrap', info.openVault.gate.bootstrapped ? 'committed' : 'not yet'],
             ['Anchor gate', info.openVault.gate.anchored ? 'open' : 'not yet'],
           ]} />

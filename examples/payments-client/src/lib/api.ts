@@ -49,11 +49,11 @@ export interface VaultView {
   /** ADR-065: a dedicated vault, or a lane of the open vault. Absent on an older node (a dedicated vault). */
   kind?: 'DEDICATED' | 'LANE';
   listing?: Listing;
-  /** A lane: whether its recorded top-ups reach the floor; null when the node cannot tell (D6). */
-  funded?: boolean | null;
-  floor?: { recordedLovelace: string; requiredLovelace: string | null; proof: ProofRef };
-  /** A lane: whether it credits deposits now; null when only the funded gate is unknown. */
-  creditable?: boolean | null;
+  /** A lane: whether its recorded top-ups reach the open vault's continuation floor (D6 gate 1). */
+  funded?: boolean;
+  floor?: { recordedLovelace: string; requiredLovelace: string; proof: ProofRef };
+  /** A lane: whether it credits deposits now (every D6 gate holds). */
+  creditable?: boolean;
   /** A lane: the ledger's codes for each unmet credit gate (DEPOSITS_PAUSED, LANE_NOT_FUNDED, ...). */
   creditBlockedBy?: string[];
 }
@@ -61,11 +61,14 @@ export interface VaultView {
 /** ADR-065 D13: the open vault, which holds every listed lane's token and any unlisted token. */
 export interface OpenVaultView {
   openVaultId: string;
-  /** Null until a lane is listed (the node reads the address from a lane's registry entry). */
-  address: string | null;
-  scriptHash: string | null;
-  maxLanes: number | null;
-  continuationFloor: string | null;
+  address: string;
+  scriptHash: string;
+  backend: string;
+  maxLanes: number;
+  /** Lovelace: a lane is funded once its recorded top-ups reach it. */
+  continuationFloor: string;
+  /** Lanes listed at genesis; every other lane was listed by governance. */
+  genesisLanes: string[];
   laneCount: number;
   lanesProof: ProofRef;
   gate: { bootstrapped: boolean; anchored: boolean; anchorBootstrapHeight: number; proof: ProofRef;
@@ -85,8 +88,6 @@ export interface ExitModeView {
 export interface ActionState {
   possible: boolean;
   blockedBy: string[];
-  /** Gates this node could not check (LANE_FUNDED: the required floor is not in its views). */
-  unverified?: string[];
 }
 
 export interface DepositRecordView {
@@ -143,8 +144,8 @@ export interface AssetInstructions {
   vaultId: string;
   vaultAddress: string;
   resolution: 'DEDICATED' | 'LANE' | 'UNLISTED';
-  /** True when the deposit would be held; null when the node cannot tell. */
-  held: boolean | null;
+  /** True when the deposit would be held. */
+  held: boolean;
   warnings: string[];
   datumHex: string;
 }
@@ -312,7 +313,7 @@ export class PaymentsApi {
   buildDeposit = (request: Record<string, unknown>) => this.post<{
     unsignedTxCborHex: string; transactionId: string; fee: string; outputIndex: number; depositId: string;
     quantity: string; outputLovelace: string; vaultId?: string; vaultAddress?: string;
-    resolution?: AssetInstructions['resolution']; held?: boolean | null; warnings?: string[];
+    resolution?: AssetInstructions['resolution']; held?: boolean; warnings?: string[];
   }>('deposits/build', request);
   encodeIntent = (request: Record<string, unknown>) =>
     this.post<{ envelopeHex: string; intentId: string }>('intents/encode', request);

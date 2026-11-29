@@ -43,21 +43,21 @@ export const NEWT_LANE_ID = '8cbd52e04bd1efdfc0c1630b7e80a01bbabcc3dee8a9be94dd0
 export const OPEN_VAULT_ID = '926d0043229bce3fc7c5d8aa6feb1a209311f28d697261202481334bc6800886';
 export const OPEN_ADDRESS = 'addr_test1wq8s7rc0pu8s7rc0pu8s7rc0pu8s7rc0pu8s7rc0pu8s7rcl833d2';
 
-/** NEWT, listed by governance at height 12, funded as far as the node can tell (no blocker known). */
+/** NEWT, listed by governance at height 12, funded and creditable. */
 export const NEWT: VaultView = {
   vaultId: NEWT_LANE_ID,
   asset: { policyId: 'e1'.repeat(28), assetName: '4e455754', unit: 'e1'.repeat(28) + '4e455754', ada: false },
   ticker: 'NEWT', decimals: 2, status: 'ACTIVE', address: OPEN_ADDRESS, depositsEnabled: true, transfersEnabled: true,
-  proof, kind: 'LANE', listing: { source: 'GOVERNED', height: 12 }, funded: null, creditable: null, creditBlockedBy: [],
-  floor: { recordedLovelace: '2400000', requiredLovelace: null, proof }
+  proof, kind: 'LANE', listing: { source: 'GOVERNED', height: 12 }, funded: true, creditable: true, creditBlockedBy: [],
+  floor: { recordedLovelace: '2400000', requiredLovelace: '2400000', proof }
 };
 
 export const OPEN_INFO: Info = {
   ...INFO, domainId: OPEN_DOMAIN_ID,
   vaults: [{ ...ADA, kind: 'DEDICATED', listing: { source: 'GENESIS', height: 0 } },
     { ...USDM, kind: 'DEDICATED', listing: { source: 'GENESIS', height: 0 } }, NEWT],
-  openVault: { openVaultId: OPEN_VAULT_ID, address: OPEN_ADDRESS, scriptHash: '0f'.repeat(28), maxLanes: null,
-    continuationFloor: null, laneCount: 1, lanesProof: proof,
+  openVault: { openVaultId: OPEN_VAULT_ID, address: OPEN_ADDRESS, scriptHash: '0f'.repeat(28), backend: 'aiken',
+    maxLanes: 64, continuationFloor: '2400000', genesisLanes: [], laneCount: 1, lanesProof: proof,
     gate: { bootstrapped: true, anchored: true, anchorBootstrapHeight: 5, proof, shardBootstrapTx: null,
       anchorBootstrapTx: null, anchorAdvanceTx: null } },
   exitMode: { frozen: false, proof }
@@ -71,9 +71,9 @@ const record = (reason: string, quantity: string) => ({ status: 'UNCREDITED', re
 export const HELD_NEWT: HeldDeposit = {
   depositId: 'd1'.repeat(32), laneId: NEWT_LANE_ID, asset: NEWT.asset, listed: true,
   lane: { vaultId: NEWT.vaultId, asset: NEWT.asset, ticker: 'NEWT', decimals: 2, status: 'ACTIVE', kind: 'LANE',
-    listing: { source: 'GOVERNED', height: 12 }, funded: null },
+    listing: { source: 'GOVERNED', height: 12 }, funded: true },
   deposit: record('PENDING_LISTING', '1250'), proof,
-  claim: { possible: true, blockedBy: [], unverified: ['LANE_FUNDED'] }, release: { possible: true, blockedBy: [] }
+  claim: { possible: true, blockedBy: [] }, release: { possible: true, blockedBy: [] }
 };
 
 export const HELD_UNLISTED: HeldDeposit = {

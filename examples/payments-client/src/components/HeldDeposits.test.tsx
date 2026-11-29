@@ -41,7 +41,6 @@ describe('held deposits', () => {
     expect(within(newt).getByTestId('held-asset').textContent).toContain('policy e1e1e1');
     expect(within(newt).getByTestId('held-listing').textContent).toBe('open-vault lane, listed by governance at height 12');
     expect((within(newt).getByTestId('held-claim') as HTMLButtonElement).disabled).toBe(false);
-    expect(within(newt).getByTestId('held-unverified').textContent).toMatch(/floor is not visible/);
 
     const unlisted = screen.getByTestId(`held-${HELD_UNLISTED.depositId}`);
     expect(within(unlisted).getByTestId('held-amount').textContent).toBe('25 base units of an unlisted token');
@@ -110,7 +109,7 @@ describe('lanes next to dedicated vaults', () => {
     const caption = screen.getByTestId('asset-caption').textContent!;
     expect(caption).toContain(`${'e1'.repeat(28)}.4e455754`);
     expect(caption).toContain('listed by governance at height 12');
-    expect(caption).toContain('Funded?');
+    expect(caption).toContain('Creditable');
   });
 
   it('lists the registry with each entry\'s kind, listing and lane state, and the open vault\'s gate', () => {
@@ -125,7 +124,10 @@ describe('lanes next to dedicated vaults', () => {
     const usdm = within(screen.getByTestId(`registry-${OPEN_INFO.vaults[1].vaultId}`)).getByTestId('registry-kind');
     expect(usdm.textContent).toContain('Dedicated');
     expect(usdm.textContent).toContain('Genesis');
-    expect(screen.getByTestId('open-vault').textContent).toContain(OPEN_INFO.openVault!.openVaultId);
+    const open = screen.getByTestId('open-vault').textContent!;
+    expect(open).toContain(OPEN_INFO.openVault!.openVaultId);
+    expect(open).toContain('1 of at most 64');
+    expect(open).toContain('2.4 ADA');
   });
 
   it('flags a lane whose id the node misreports', () => {

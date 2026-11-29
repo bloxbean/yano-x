@@ -80,7 +80,7 @@ const MESSAGES: Record<string, string> = {
   NOT_OPEN_VAULT: 'Only an open-vault deposit can be released; a dedicated vault\'s record never changes.',
   UNKNOWN_DEPOSIT: 'No deposit is recorded under this id.',
   EXIT_MODE: 'The ledger has recorded exit mode: no claim, release, transfer or credit is possible; exits run on L1.',
-  UNLISTED_ASSET: 'This token is not listed, and the node knows no open vault to hold it.',
+  UNLISTED_ASSET: 'This token is not listed, and this chain has no open vault to hold it.',
   UNPAYABLE_REFUND_ADDRESS: 'The open vault cannot refund to this wallet\'s address.'
 };
 

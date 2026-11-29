@@ -74,7 +74,7 @@ JetBrains Mono), cards, badges and header.
 | Wallet picker | Every CIP-30 wallet injected into the page (`yano`, `yacidevkit`, Eternl, Lace, ...), the stake-key option, and the "Unsupported wallet" message for a wallet without `signData` or on another network. |
 | Onboarding | Registration as one step: sign a message, no L1 transaction and no fee. |
 | Dashboard | The account id (bech32, with its hex and the owner's address under **hex and owner**), **Your wallet address**, per-asset balance cards (available, reserved with a "partial" badge, min-ADA credit, registry status, the full asset id, a lane's listing badge and a **Verify proof** button), the held deposits, action buttons, and tabs for sessions, withdrawals and the ledger (intent domain and vault registry, each vault with its kind, listing source, lane state and proof, and the open vault's id, address, lane count and credit gate). |
-| Held deposits | ADR-065: deposits of a token that the ledger does not credit yet (`UNCREDITED(PENDING_LISTING)`), from the account's held index. Each card shows the amount, the policy id and asset name, the listing source (or **Unlisted**), the lane's state (**Creditable**, **Not funded**, **Deposits held**, **Funded?**), the record's reason, and **Claim** and **Release** buttons, each enabled only when the ledger would accept it now. A disabled button says why in the ledger's own words. **Find a deposit by its L1 output** reads a deposit beyond the 32-entry index, or a lovelace-only one, by transaction id, output index and token. An exit-mode banner disables both actions. |
+| Held deposits | ADR-065: deposits of a token that the ledger does not credit yet (`UNCREDITED(PENDING_LISTING)`), from the account's held index. Each card shows the amount, the policy id and asset name, the listing source (or **Unlisted**), the lane's state (**Creditable**, **Not funded**, **Deposits held**), the record's reason, and **Claim** and **Release** buttons, each enabled only when the ledger would accept it now. A disabled button says why in the ledger's own words. **Find a deposit by its L1 output** reads a deposit beyond the 32-entry index, or a lovelace-only one, by transaction id, output index and token. An exit-mode banner disables both actions. |
 | Activity | Every action this tab submitted, followed to its receipt (`ACCEPTED`, `REJECTED <reason>` with a readable explanation, or `EXPIRED`) or deposit record, with a **Verify receipt** button. |
 | Deposit | Asset and amount, then the review decoded from the transaction, `signTx`, and a status that follows the deposit to `CREDITED` (or **HELD** for a held deposit). The asset list has the registry's dedicated vaults and lanes, each with its policy id and, for a lane, its listing source, and then **Other tokens in your wallet**: any token the wallet holds that the registry does not list. Choosing one, or a lane that is not creditable yet, shows the held warning before anything is built. |
 | Send | Recipient (account id, bech32 or hex, or a Cardano address), resolved to its account with its registration before the review; asset and amount; then the review with the address and the account in both forms. |
@@ -215,10 +215,12 @@ a deposit of an unlisted token, or of a lane that is not creditable yet, is
   id as `laneId(domainId, asset)` (`src/lib/lanes.ts`) and marks a mismatch.
 - **Funded and the gate.** A lane credits only when its recorded top-ups reach
   the open vault's continuation floor, its shards are bootstrapped, the anchor
-  gate is open and its status admits deposits (D6). `creditBlockedBy` lists the
-  unmet gates by the ledger's codes. The node's views do not carry the floor
-  itself, so a lane with any recorded top-up has `funded: null` (**Funded?**):
-  the ledger decides.
+  gate is open and its status admits deposits (D6). `funded` is exactly gate 1;
+  `creditBlockedBy` lists every unmet gate by the ledger's codes. `openVault`
+  carries the genesis settings (address, script hash, backend, `maxLanes`,
+  `continuationFloor`, `genesisLanes`), so an unlisted token can be deposited
+  before any lane is listed, and a lane not among the genesis lanes is
+  `GOVERNED`.
 - **Held deposits.** The account view lists the held index (at most 32). **Claim**
   sends `CLAIM_DEPOSIT` and **Release** sends `RELEASE_DEPOSIT`, each one owner
   signature through the review sheet. The review names the amount, asset id,
@@ -258,9 +260,8 @@ state (a receipt, a deposit record, `PAID`), so a status never stops half way.
 
 1. The client encodes the `IntentEnvelopeV1` itself (`src/lib/intents.ts`). The
    encoder is tested byte for byte against the Java vectors in
-   `ledgers/asset-payments/ledger/src/test/resources/asset-payments/intent-vectors-v1.json`;
-   `CLAIM_DEPOSIT` and `RELEASE_DEPOSIT` against the envelope pinned in
-   `AssetPaymentsDomainApiTest` (`CLAIM_DEPOSIT_VECTOR`).
+   `ledgers/asset-payments/ledger/src/test/resources/asset-payments/intent-vectors-v1.json`,
+   which cover every action including `CLAIM_DEPOSIT` and `RELEASE_DEPOSIT`.
 2. It asks the node's `intents/encode` route to encode the same intent, and
    refuses to sign if the two encodings differ.
 3. It shows the review sheet with the fields that matter: action, the amount in

@@ -60,16 +60,15 @@ export function policyText(vault: Pick<VaultView, 'asset'>): string {
   return vault.asset.ada ? 'lovelace' : `policy ${short(vault.asset.policyId, 6)}`;
 }
 
-/** A lane's credit state as a badge: creditable, held (with the first reason), or unknown. */
+/** A lane's credit state as a badge: creditable, or held with the reason (D6 gates). */
 export function laneState(vault: Pick<VaultView, 'kind' | 'creditable' | 'creditBlockedBy' | 'funded'>):
   { label: string; tone: 'accent' | 'amber' | 'default'; title: string } | null {
   if (vault.kind !== 'LANE') return null;
-  if (vault.creditable === true) return { label: 'Creditable', tone: 'accent', title: 'Deposits are credited now' };
   const blockers = vault.creditBlockedBy ?? [];
-  if (blockers.length > 0) {
-    return { label: blockers.includes('LANE_NOT_FUNDED') ? 'Not funded' : 'Deposits held', tone: 'amber',
-      title: `Deposits are held until: ${blockers.join(', ')}` };
+  if (vault.creditable === true) return { label: 'Creditable', tone: 'accent', title: 'Deposits are credited now' };
+  if (blockers.length > 0 || vault.creditable === false) {
+    return { label: vault.funded === false ? 'Not funded' : 'Deposits held', tone: 'amber',
+      title: `Deposits are held until: ${blockers.join(', ') || 'the lane is creditable'}` };
   }
-  return { label: 'Funded?', tone: 'default',
-    title: 'The node cannot read the lane\'s required floor; if it is not funded yet, deposits are held' };
+  return { label: 'Lane', tone: 'default', title: 'The node did not report the lane\'s credit state' };
 }

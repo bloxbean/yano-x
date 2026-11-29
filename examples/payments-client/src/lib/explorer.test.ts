@@ -39,7 +39,8 @@ describe('decoding intents', () => {
   const expected: Record<string, string> = {
     register: 'register', 'transfer-ada': 'transfer', 'transfer-token-max-u64': 'transfer',
     'authorize-session': 'session-authorize', 'revoke-session': 'revoke', 'request-withdrawal': 'withdraw',
-    'rotate-owner': 'rotate', 'session-transfer': 'session-pay',
+    'rotate-owner': 'rotate', 'session-transfer': 'session-pay', 'claim-deposit': 'claim-deposit',
+    'release-deposit': 'release-deposit',
   };
   for (const entry of vectors.intents) {
     it(`${entry.name}: the Java golden message decodes to ${expected[entry.name]} with its intent id`, () => {

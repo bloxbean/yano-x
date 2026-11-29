@@ -98,10 +98,6 @@ export function HeldCard({ held, view }: { held: HeldDeposit; view: AccountView 
           <Button variant="ghost" disabled={!held.release?.possible || action.busy} data-testid="held-release"
             title={blockedText(held.release) ?? 'Give up the credit and refund it on Cardano'}
             onClick={() => void run(releaseDeposit)}><Undo2 size={14} /> Release</Button>
-          {held.claim?.possible && (held.claim.unverified ?? []).length > 0 && (
-            <span className="text-[11px] text-faint" data-testid="held-unverified">The lane's floor is not visible to
-              this node; the ledger checks it.</span>
-          )}
         </div>
       )}
       {!done && blockedText(held.claim) && (
