@@ -10,6 +10,7 @@ import org.yanoproject.x.assets.contracts.DomainStatusV1;
 import org.yanoproject.x.assets.contracts.Hash32;
 import org.yanoproject.x.assets.contracts.SettlementBatchV1;
 import org.yanoproject.x.assets.contracts.SettlementQueries;
+import org.yanoproject.x.assets.contracts.SettlementRecords;
 import org.yanoproject.x.assets.contracts.SettlementRecords.ClaimStatus;
 import org.yanoproject.x.assets.contracts.internal.AssetCbor;
 
@@ -235,6 +236,35 @@ final class CommittedClaims implements SettleBodyCheck.Committed, AcceptBodyChec
         } catch (RuntimeException malformed) {
             return Optional.empty();
         }
+    }
+
+    /**
+     * ADR-065 Q8: every recorded balance-exit redemption, in one walk of the dense index; empty when the walk cannot
+     * complete, so the reconciliation never nets from a partial list.
+     */
+    Optional<List<SettlementRecords.EscapeRedemptionV1>> redemptions() {
+        Optional<Long> count = payload(SettlementQueries.ESCAPE_COUNT, new byte[0]).map(bytes -> {
+            try {
+                return SettlementQueries.decodeCount(bytes);
+            } catch (RuntimeException malformed) {
+                return -1L;
+            }
+        });
+        if (count.isEmpty() || count.get() < 0) return Optional.empty();
+        List<SettlementRecords.EscapeRedemptionV1> out = new ArrayList<>();
+        for (long sequence = 0; sequence < count.get(); sequence++) {
+            Optional<byte[]> id = payload(SettlementQueries.ESCAPE_BY_SEQUENCE,
+                    SettlementQueries.encodeSequence(sequence));
+            if (id.isEmpty() || id.get().length != Hash32.BYTES) return Optional.empty();
+            Optional<byte[]> record = payload(SettlementQueries.ESCAPE, id.get());
+            if (record.isEmpty() || record.get().length == 0) return Optional.empty();
+            try {
+                out.add(SettlementRecords.EscapeRedemptionV1.decode(record.get()));
+            } catch (RuntimeException malformed) {
+                return Optional.empty();
+            }
+        }
+        return Optional.of(List.copyOf(out));
     }
 
     /** The recorded open-vault bootstraps. */

@@ -18,11 +18,14 @@ import org.yanoproject.x.assets.contracts.DepositRecordV1;
 import org.yanoproject.x.assets.contracts.GatewayDatums;
 import org.yanoproject.x.assets.contracts.GatewayIds;
 import org.yanoproject.x.assets.contracts.Hash32;
+import org.yanoproject.x.assets.contracts.LaneContinuationV1;
 import org.yanoproject.x.assets.contracts.LaneTopUpV1;
 import org.yanoproject.x.assets.contracts.SettlementBatchV1;
 import org.yanoproject.x.assets.contracts.SettlementQueries;
+import org.yanoproject.x.assets.contracts.SettlementRecords;
 
 import java.io.IOException;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -154,6 +157,10 @@ final class ReconciliationTask {
             if (outputs.isEmpty()) return unavailable(pins, "the L1 view could not read the whole vault address");
             Optional<CommittedClaims.Index> index = committed.index();
             if (index.isEmpty()) return unavailable(pins, "the committed claim index is unavailable");
+            Optional<List<SettlementRecords.EscapeRedemptionV1>> redemptions = committed.redemptions();
+            if (redemptions.isEmpty()) return unavailable(pins, "the recorded balance exits are unavailable");
+            List<SettlementRecords.EscapeRedemptionV1> redeemed = redemptions.get().stream()
+                    .filter(r -> r.vaultId().equals(pins.vaultId())).toList();
             Map<Hash32, Optional<DepositRecordV1>> records = new HashMap<>();
             for (ResolvedOutput out : outputs.get()) {
                 if (PayoutTxBuilder.accepted(out, pins)) continue;
@@ -172,9 +179,13 @@ final class ReconciliationTask {
             for (int shard = 0; shard < SettlementBatchV1.SHARDS; shard++) {
                 Optional<Hash32> root = l1.shard(pins, shard).flatMap(ResolvedOutput::inlineDatum)
                         .flatMap(GatewayDatums::shardDatum).map(GatewayDatums.ShardDatum::nullifierRoot);
-                // A shard not on L1 (not bootstrapped) has paid nothing, so it is never ahead.
-                if (root.isPresent() && !ShardMirror.of(shard, index.get().paid(pins.vaultId(), shard))
-                        .matches(root.get())) {
+                // A shard not on L1 (not bootstrapped) has paid nothing, so it is never ahead. A recorded balance
+                // exit's escape nullifier is an insert too (Q8).
+                List<Hash32> inserted = new ArrayList<>(index.get().paid(pins.vaultId(), shard));
+                int s = shard;
+                redeemed.stream().map(SettlementRecords.EscapeRedemptionV1::escapeNullifier)
+                        .filter(id -> SettlementBatchV1.shardOf(id) == s).forEach(inserted::add);
+                if (root.isPresent() && !ShardMirror.of(shard, inserted).matches(root.get())) {
                     ahead.add(shard);
                 }
             }
@@ -189,7 +200,9 @@ final class ReconciliationTask {
             List<ClaimLeafV1> reserved = index.get().reserved(pins.vaultId()).stream()
                     .map(ExitRelayer.Candidate::leaf).toList();
             VaultReconciliation.Consensus consensus = new VaultReconciliation.Consensus(before.get().height(),
-                    before.get().counters(), id -> records.getOrDefault(id, Optional.empty()), reserved, ahead);
+                    before.get().counters(), id -> records.getOrDefault(id, Optional.empty()), reserved, ahead,
+                    sum(redeemed, SettlementRecords.EscapeRedemptionV1::quantity),
+                    sum(redeemed, SettlementRecords.EscapeRedemptionV1::lovelace), Optional.empty());
             VaultReconciliation.L1Scan scan = new VaultReconciliation.L1Scan(pointBefore, outputs.get(), true);
             if (pins.cip113()) {
                 var deployment = pins.programmable().orElseThrow().deployment();
@@ -214,27 +227,27 @@ final class ReconciliationTask {
             Optional<VaultReconciliation.L1Point> pointBefore = l1.appliedPoint();
             Optional<List<Hash32>> listed = committed.lanes();
             if (pointBefore.isEmpty() || listed.isEmpty()) {
-                return List.of(Report.unavailable(openId, AssetId.ADA, "the L1 point or the committed lanes are"
-                        + " unavailable"));
+                return openUnavailable(open, listed.orElse(List.of()), "the L1 point or the committed lanes are"
+                        + " unavailable");
             }
             List<VaultPins> lanes = OpenVaultLanes.lanes(settings, committed);
-            Map<Hash32, SettlementQueries.CountersView> counters = new HashMap<>();
-            long height = -1;
-            for (VaultPins lane : lanes) {
-                Optional<SettlementQueries.CountersView> view = committed.counters(lane.vaultId());
-                if (view.isEmpty()) return List.of(Report.unavailable(openId, AssetId.ADA, "lane counters unavailable"));
-                if (height >= 0 && view.get().height() != height) height = -2;
-                if (height != -2) height = view.get().height();
-                counters.put(lane.vaultId(), view.get());
+            if (lanes.size() != listed.get().size()) {
+                // Q10 (O2): a listed lane whose registry entry this node cannot resolve is never left out.
+                return openUnavailable(open, listed.get(), "a listed lane's registry entry cannot be resolved");
             }
-            if (height == -2) continue; // committed state moved between the lanes' reads
+            Map<Hash32, SettlementQueries.CountersView> counters = new HashMap<>();
+            Optional<Long> height = heightOf(lanes, counters);
+            if (height.isEmpty()) return openUnavailable(open, listed.get(), "lane counters unavailable");
+            if (height.get() < 0) continue; // committed state moved between the lanes' reads
             Optional<List<ResolvedOutput>> outputs = l1.scan(open.address());
             Optional<CommittedClaims.Index> index = committed.index();
-            if (outputs.isEmpty() || index.isEmpty()) {
-                return List.of(Report.unavailable(openId, AssetId.ADA, "the open address or the claim index could"
-                        + " not be read whole"));
+            Optional<List<SettlementRecords.EscapeRedemptionV1>> redemptions = committed.redemptions();
+            if (outputs.isEmpty() || index.isEmpty() || redemptions.isEmpty()) {
+                return openUnavailable(open, listed.get(), "the open address, the claim index or the recorded"
+                        + " balance exits could not be read whole");
             }
             Map<Hash32, Optional<DepositRecordV1>> records = new HashMap<>();
+            boolean missing = false;
             for (ResolvedOutput out : outputs.get()) {
                 if (lanes.stream().anyMatch(lane -> PayoutTxBuilder.accepted(out, lane))) continue;
                 Hash32 id = out.assets().isEmpty() ? out.inlineDatum().flatMap(LaneTopUpV1::decode)
@@ -242,36 +255,108 @@ final class ReconciliationTask {
                 Hash32 depositId = GatewayIds.depositId(id, out.outpoint().txId(), out.outpoint().index());
                 Optional<Optional<DepositRecordV1>> record = committed.depositLookup(depositId);
                 if (record.isEmpty()) {
-                    return List.of(Report.unavailable(openId, AssetId.ADA, "a committed deposit record is"
-                            + " unavailable"));
+                    missing = true;
+                    break;
                 }
                 records.put(depositId, record.get());
             }
-            Set<Hash32> union = new LinkedHashSet<>(listed.get());
-            Set<Integer> ahead = new TreeSet<>();
+            if (missing) return openUnavailable(open, listed.get(), "a committed deposit record is unavailable");
+
+            // Q11 (O3): the in-flight payouts of each lane are the reserved claims whose nullifiers explain the live
+            // shard roots, read from the live lane continuations' paid ids, never "every reserved claim of a shard
+            // that is ahead" for every lane.
+            Set<Hash32> laneIds = new LinkedHashSet<>(listed.get());
+            Set<Hash32> reservedIds = new java.util.HashSet<>();
+            for (Hash32 lane : laneIds) {
+                index.get().reserved(lane).forEach(candidate -> reservedIds.add(candidate.leaf().claimId()));
+            }
+            List<List<Hash32>> groups = new ArrayList<>();
+            for (ResolvedOutput out : outputs.get()) {
+                out.inlineDatum().flatMap(LaneContinuationV1::decode).filter(c -> !c.claimIds().isEmpty())
+                        .ifPresent(c -> groups.add(c.claimIds()));
+            }
+            List<SettlementRecords.EscapeRedemptionV1> openRedeemed = redemptions.get().stream()
+                    .filter(r -> laneIds.contains(r.vaultId())).toList();
+            Set<Hash32> pendingIds = new java.util.HashSet<>();
             VaultPins any = lanes.isEmpty() ? null : lanes.getFirst();
+            String unattributed = null;
             for (int shard = 0; any != null && shard < SettlementBatchV1.SHARDS; shard++) {
                 Optional<Hash32> root = l1.shard(any, shard).flatMap(ResolvedOutput::inlineDatum)
                         .flatMap(GatewayDatums::shardDatum).map(GatewayDatums.ShardDatum::nullifierRoot);
-                if (root.isPresent() && !ShardMirror.of(shard, index.get().paid(union, shard)).matches(root.get())) {
-                    ahead.add(shard);
+                if (root.isEmpty()) continue;
+                int s = shard;
+                List<Hash32> inserted = new ArrayList<>(index.get().paid(laneIds, shard));
+                openRedeemed.stream().map(SettlementRecords.EscapeRedemptionV1::escapeNullifier)
+                        .filter(id -> SettlementBatchV1.shardOf(id) == s).forEach(inserted::add);
+                List<List<Hash32>> onShard = groups.stream()
+                        .map(group -> group.stream().filter(id -> SettlementBatchV1.shardOf(id) == s).toList())
+                        .filter(group -> !group.isEmpty()).toList();
+                Optional<java.util.Set<Hash32>> explained = VaultReconciliation.attribute(shard, root.get(),
+                        inserted, onShard);
+                if (explained.isEmpty()) {
+                    unattributed = "shard " + shard + " holds inserts this scan cannot attribute to a lane";
+                    break;
                 }
+                explained.get().stream().filter(reservedIds::contains).forEach(pendingIds::add);
             }
+            if (unattributed != null) return openUnavailable(open, listed.get(), unattributed);
+
+            // Q9: every committed read of this pass is at one height, and the L1 view did not move under it.
+            Map<Hash32, SettlementQueries.CountersView> countersAfter = new HashMap<>();
+            Optional<Long> heightAfter = heightOf(lanes, countersAfter);
             Optional<VaultReconciliation.L1Point> pointAfter = l1.appliedPoint();
-            if (!pointBefore.equals(pointAfter)) continue;
+            if (heightAfter.isEmpty() || !heightAfter.equals(height) || !pointBefore.equals(pointAfter)) continue;
+
             List<VaultReconciliation.OpenLane> openLanes = new ArrayList<>();
             for (VaultPins lane : lanes) {
                 List<ClaimLeafV1> reserved = index.get().reserved(lane.vaultId()).stream()
                         .map(ExitRelayer.Candidate::leaf).toList();
+                List<SettlementRecords.EscapeRedemptionV1> redeemed = openRedeemed.stream()
+                        .filter(r -> r.vaultId().equals(lane.vaultId())).toList();
                 SettlementQueries.CountersView view = counters.get(lane.vaultId());
                 openLanes.add(new VaultReconciliation.OpenLane(lane, new VaultReconciliation.Consensus(view.height(),
-                        view.counters(), id -> records.getOrDefault(id, Optional.empty()), reserved, ahead)));
+                        view.counters(), id -> records.getOrDefault(id, Optional.empty()), reserved, Set.of(),
+                        sum(redeemed, SettlementRecords.EscapeRedemptionV1::quantity),
+                        sum(redeemed, SettlementRecords.EscapeRedemptionV1::lovelace), Optional.of(pendingIds))));
             }
             return VaultReconciliation.reconcileOpen(open, openLanes, id -> records.getOrDefault(id,
                     Optional.empty()), new VaultReconciliation.L1Scan(pointBefore, outputs.get(), true),
-                    Math.max(height, 0)).all();
+                    Math.max(height.get(), 0)).all();
         }
-        return List.of(Report.unavailable(openId, AssetId.ADA, "committed state or the L1 view kept moving"));
+        return openUnavailable(open, committed.lanes().orElse(List.of()), "committed state or the L1 view kept"
+                + " moving");
+    }
+
+    /**
+     * The one committed height of every lane's counters, filling {@code counters}; -1 when they differ (state moved
+     * between the reads), empty when one is unavailable. Without lanes it is 0.
+     */
+    private Optional<Long> heightOf(List<VaultPins> lanes, Map<Hash32, SettlementQueries.CountersView> counters) {
+        long height = lanes.isEmpty() ? 0 : -2;
+        for (VaultPins lane : lanes) {
+            Optional<SettlementQueries.CountersView> view = committed.counters(lane.vaultId());
+            if (view.isEmpty()) return Optional.empty();
+            if (height == -2) {
+                height = view.get().height();
+            } else if (height != view.get().height()) {
+                return Optional.of(-1L);
+            }
+            counters.put(lane.vaultId(), view.get());
+        }
+        return Optional.of(height);
+    }
+
+    /** The open vault's pass is UNAVAILABLE: every listed lane and the bucket (Q10). */
+    private static List<Report> openUnavailable(OpenVaultPins open, List<Hash32> lanes, String why) {
+        List<Report> reports = new ArrayList<>();
+        for (Hash32 lane : lanes) reports.add(Report.unavailable(lane, AssetId.ADA, why));
+        reports.add(Report.unavailable(open.openVaultId(), AssetId.ADA, why));
+        return reports;
+    }
+
+    private static BigInteger sum(List<SettlementRecords.EscapeRedemptionV1> records,
+                                  java.util.function.Function<SettlementRecords.EscapeRedemptionV1, BigInteger> field) {
+        return records.stream().map(field).reduce(BigInteger.ZERO, BigInteger::add);
     }
 
     private static Report unavailable(VaultPins pins, String why) {

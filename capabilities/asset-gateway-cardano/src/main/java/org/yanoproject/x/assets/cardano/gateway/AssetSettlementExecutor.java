@@ -325,10 +325,12 @@ final class AssetSettlementExecutor implements AppEffectExecutor {
             }
             return outcome(EffectExecution.failed("the batch names an unknown vault", false), "vault");
         }
-        if (committed.exitModeRecorded().orElse(false)) {
+        Optional<String> frozen = AssetSettlementExecutorFactory.frozen(settings, committed);
+        if (frozen.isPresent()) {
             // ADR-065 D16, 059-D8g §4: after the ledger records the exit-mode freeze no Settle is built; the claims
-            // stay RESERVED and are paid from the frozen root by Exit.
-            return outcome(EffectExecution.retry(LEFT_FOR_EXIT), "exit mode recorded: Settle stops (D16)");
+            // stay RESERVED and are paid from the frozen root by Exit. An unreadable flag waits (fail closed).
+            return outcome(EffectExecution.retry(committed.exitModeRecorded().orElse(false) ? LEFT_FOR_EXIT
+                    : WAIT_FOR_ANCHOR), "Settle stops: " + frozen.get());
         }
         List<ClaimLeafV1> claims = new ArrayList<>();
         for (Hash32 claimId : batch.claimIds()) {

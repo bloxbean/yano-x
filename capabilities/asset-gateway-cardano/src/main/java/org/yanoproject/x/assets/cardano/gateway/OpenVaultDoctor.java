@@ -25,6 +25,11 @@ final class OpenVaultDoctor {
             + " transactions must lie at or after the observers' L1 start point, or the credit gate never opens"
             + " (ADR-065 D6, C7); see the asset-gateway-cardano README, \"Open vault bootstrap order\"";
 
+    static final String DELEGATE_NOTE = "open vault: register the exit delegate's reward credential"
+            + " (Script(open-vault.exit-delegate-hash)) at bootstrap; every EXIT-only action (RefundAbsent,"
+            + " RefundUncredited, BalanceExit, Consolidate) withdraws from it and fails on L1 until it is registered"
+            + " (ADR-065 D14); see the asset-gateway-cardano README, \"Open vault bootstrap order\"";
+
     private OpenVaultDoctor() {
     }
 

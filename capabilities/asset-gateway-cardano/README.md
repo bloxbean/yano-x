@@ -175,6 +175,11 @@ pins are derived at runtime from the committed registry (`asset-payments/lanes` 
 
 ### Open vault bootstrap order
 
+Register the exit delegate's reward credential (`Script(open-vault.exit-delegate-hash)`, a stake registration that
+`e`'s publish handler accepts) as part of the open vault's bootstrap. Every `EXIT`-only action (`RefundAbsent`,
+`RefundUncredited`, `BalanceExit`, `Consolidate`) withdraws from it and fails on L1 until it is registered; the
+runtime logs this note at startup.
+
 The credit gate opens only on finalized observations of the open vault's shard bootstrap and of the anchor bootstrap
 (ADR-065 D6). An observer reports blocks at or after the chain's L1 start point only, so both bootstrap transactions
 must land **after** that start point: configure the chain's L1 start point before the bootstraps, or re-bootstrap

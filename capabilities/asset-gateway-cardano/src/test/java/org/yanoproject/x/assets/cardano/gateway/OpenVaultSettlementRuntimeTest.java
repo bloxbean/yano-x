@@ -46,6 +46,7 @@ import org.yanoproject.x.assets.cardano.support.settlement.OpenVaultBackend;
 import org.yanoproject.x.assets.cardano.support.settlement.PayoutTxBuilder;
 import org.yanoproject.x.assets.cardano.support.settlement.SettleBodyCheck;
 import org.yanoproject.x.assets.cardano.support.settlement.ShardBackend;
+import org.yanoproject.x.assets.cardano.support.settlement.VaultReconciliation;
 import org.yanoproject.x.assets.contracts.AssetAccounts;
 import org.yanoproject.x.assets.contracts.AssetId;
 import org.yanoproject.x.assets.contracts.AssetValue;
@@ -335,6 +336,11 @@ class OpenVaultSettlementRuntimeTest {
             @Override public long getLatestAppliedSlot() { return now / 1_000; }
 
             @Override
+            public AppliedPoint getLatestAppliedPoint() {
+                return new AppliedPoint(now / 1_000, String.format("%064x", now / 1_000));
+            }
+
+            @Override
             public List<Utxo> getUtxosByAddress(String address, int page, int count) {
                 if (page > 1) return List.of();
                 return l1.values().stream().filter(u -> u.address().equals(address)).toList();
@@ -413,6 +419,13 @@ class OpenVaultSettlementRuntimeTest {
         final Map<Hash32, ClaimLeafV1> leaves = new LinkedHashMap<>();
         final Map<Hash32, SettlementRecords.ClaimStatusV1> status = new HashMap<>();
         final Map<Hash32, DepositRecordV1> deposits = new HashMap<>();
+        /** The committed height the counters are read at; {@code onIndex} runs when the claim index is walked. */
+        long height = 7;
+        Runnable onIndex = () -> { };
+        boolean exitMode;
+        boolean exitModeUnreadable;
+        final Set<Hash32> unresolvable = new HashSet<>();
+        final Map<Hash32, org.yanoproject.x.assets.contracts.AssetAccounts.VaultCounters> counters = new HashMap<>();
 
         void reserve(ClaimLeafV1 leaf) {
             leaves.put(leaf.claimId(), leaf);
@@ -432,19 +445,31 @@ class OpenVaultSettlementRuntimeTest {
                 }
                 case SettlementQueries.DOMAIN_STATUS ->
                         new DomainStatusV1(DomainStatusV1.Status.ACTIVE, 0, 0, 86_400_000L).encode();
-                case SettlementQueries.CLAIM_COUNT -> SettlementQueries.encodeCount(leaves.size());
+                case SettlementQueries.CLAIM_COUNT -> {
+                    onIndex.run();
+                    yield SettlementQueries.encodeCount(leaves.size());
+                }
+                case SettlementQueries.VAULT_COUNTERS -> SettlementQueries.encodeCounters(height, counters.getOrDefault(
+                        Hash32.of(request), org.yanoproject.x.assets.contracts.AssetAccounts.VaultCounters.ZERO));
+                case SettlementQueries.ESCAPE_COUNT -> SettlementQueries.encodeCount(0);
                 case SettlementQueries.CLAIM_BY_SEQUENCE -> new ArrayList<>(leaves.keySet())
                         .get((int) SettlementQueries.decodeSequence(request)).bytes();
                 case SettlementQueries.DEPOSIT -> Optional.ofNullable(deposits.get(Hash32.of(request)))
                         .map(DepositRecordV1::encode).orElse(new byte[0]);
                 case SettlementQueries.REGISTRY -> registry(Hash32.of(request));
                 case OpenVaultQueries.LANES -> PaymentsRecords.encodeLanes(List.of(LANE_A_ID, LANE_B_ID));
-                case OpenVaultQueries.EXIT_MODE, OpenVaultQueries.OPEN_VAULT_GATE -> new byte[0];
+                case OpenVaultQueries.EXIT_MODE -> {
+                    if (exitModeUnreadable) throw new IllegalStateException("unavailable");
+                    yield exitMode ? new PaymentsRecords.ExitModeV1(Hash32.of(filled(32, 9)), Hash32.of(filled(32, 8)),
+                            400, NOW - 1_000, 9).encode() : new byte[0];
+                }
+                case OpenVaultQueries.OPEN_VAULT_GATE -> new byte[0];
                 default -> new byte[0];
             };
         }
 
         byte[] registry(Hash32 id) {
+            if (unresolvable.contains(id)) return new byte[0];
             AssetId asset = id.equals(LANE_A_ID) ? LANE_A : id.equals(LANE_B_ID) ? LANE_B : null;
             if (asset == null) return new byte[0];
             return new PaymentsRecords.RegistryEntryV1(id, asset, vaultHash, enterprise(vaultHash),
@@ -893,5 +918,138 @@ class OpenVaultSettlementRuntimeTest {
         assertThat(continuation.getValue().getCoin()).isGreaterThanOrEqualTo(BigInteger.valueOf(1_400_000));
         assertThat(continuation.getValue().getMultiAssets()).singleElement().satisfies(multi -> assertThat(
                 multi.getAssets().getFirst().getValue()).isEqualTo(BigInteger.valueOf(700)));
+    }
+
+    // ------------------------------------------------------------------ review round 1 (Q1, Q9, Q10, O4)
+
+    /** Q1: after the freeze, or with an unreadable flag on this open-vault domain, members refuse any request. */
+    @Test
+    void membersRefuseEveryRequestOnceTheFreezeIsRecordedOrUnreadable() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node owner = new Node(OWNER_SEED);
+        Node member = new Node(MEMBER_SEED);
+        AppEffectExecutor executor = product(owner, true);
+        product(member, false);
+        pump(owner, member);
+        AssetSettlementSettings settings = AssetSettlementSettings.parse(config(false));
+        NodeL1View view = new NodeL1View(this::view);
+        CommittedClaims memberState = new CommittedClaims((path, body) -> member.ledger.answer(path, body));
+        var check = AssetSettlementExecutorFactory.bodyCheck(settings, view, memberState,
+                Blake2bUtil.blake2bHash224(publicKey(MEMBER_SEED)), member, () -> now);
+        // The check refuses before it even decodes the request: dedicated vault or lane alike.
+        member.ledger.exitMode = true;
+        assertThat(((SettleBodyCheck.Refused) check.apply(new byte[] {0x00})).refusal().detail())
+                .contains("exit-mode freeze");
+        member.ledger.exitMode = false;
+        member.ledger.exitModeUnreadable = true;
+        assertThat(((SettleBodyCheck.Refused) check.apply(new byte[] {0x00})).refusal().detail())
+                .contains("cannot be read");
+
+        // The owner stops building Settles, recorded or unreadable alike.
+        ClaimLeafV1 leaf = claim(LANE_A, SHARD, 3);
+        owner.ledger.reserve(leaf);
+        owner.ledger.exitMode = true;
+        EffectExecution stopped = executor.execute(attempt(1, new byte[0]), effect(new SettlementBatchV1(LANE_A_ID,
+                SHARD, List.of(leaf.claimId())), 0));
+        assertThat(stopped).isInstanceOf(EffectExecution.Retry.class);
+        assertThat(((AssetSettlementExecutor) executor).lastOutcome()).contains("Settle stops");
+        assertThat(submitted).isEmpty();
+    }
+
+    ReconciliationTask reconciliation(Node node) throws Exception {
+        AssetSettlementSettings settings = AssetSettlementSettings.parse(config(false));
+        return new ReconciliationTask(new NodeL1View(this::view),
+                new CommittedClaims((path, body) -> node.ledger.answer(path, body)), settings.pins(), Optional.empty(),
+                () -> now, Optional.of(settings));
+    }
+
+    static org.yanoproject.x.assets.contracts.AssetAccounts.VaultCounters owes(long quantity, long lovelace) {
+        return new org.yanoproject.x.assets.contracts.AssetAccounts.VaultCounters(BigInteger.valueOf(quantity),
+                BigInteger.ZERO, BigInteger.valueOf(quantity), BigInteger.ZERO, BigInteger.valueOf(lovelace),
+                BigInteger.ZERO, BigInteger.valueOf(lovelace), BigInteger.ZERO);
+    }
+
+    /** Q9: committed state that moves during the open-vault pass is read again, never compared across heights. */
+    @Test
+    void anOpenVaultPassIsReadAtOneCommittedHeight() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.counters.put(LANE_A_ID, owes(1_000_000, 60_000_000));
+        node.ledger.counters.put(LANE_B_ID, owes(1_000_000, 60_000_000));
+        int[] walks = {0};
+        node.ledger.onIndex = () -> {
+            if (walks[0]++ == 1) node.ledger.height++; // the first open-vault walk races a new block
+        };
+        ReconciliationTask task = reconciliation(node);
+        task.runOnce();
+        List<VaultReconciliation.Report> open = task.lastReports().stream()
+                .filter(report -> report.vaultId().equals(LANE_A_ID) || report.vaultId().equals(LANE_B_ID)).toList();
+        assertThat(open).as(open.toString()).extracting(VaultReconciliation.Report::verdict)
+                .containsOnly(VaultReconciliation.Verdict.BALANCED);
+        assertThat(open).allMatch(report -> report.height() == node.ledger.height);
+        assertThat(walks[0]).isGreaterThan(2);
+    }
+
+    /** Q10 (O2): a listed lane this node cannot resolve makes the whole open-vault pass UNAVAILABLE. */
+    @Test
+    void anUnresolvableListedLaneMakesTheOpenVaultUnavailable() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.counters.put(LANE_A_ID, owes(1_000_000, 60_000_000));
+        node.ledger.unresolvable.add(LANE_B_ID);
+        ReconciliationTask task = reconciliation(node);
+        task.runOnce();
+        Hash32 dedicated = settingsDedicatedId();
+        List<VaultReconciliation.Report> open = task.lastReports().stream()
+                .filter(report -> !report.vaultId().equals(dedicated)).toList();
+        assertThat(open).isNotEmpty().extracting(VaultReconciliation.Report::verdict)
+                .containsOnly(VaultReconciliation.Verdict.UNAVAILABLE);
+        assertThat(open).extracting(VaultReconciliation.Report::vaultId).contains(LANE_A_ID, LANE_B_ID);
+    }
+
+    Hash32 settingsDedicatedId() throws Exception {
+        return AssetSettlementSettings.parse(config(false)).pins().getFirst().vaultId();
+    }
+
+    /**
+     * O4: a relaying non-owner counts its delay for a lane deposit from when it first saw the record CREDITED (a
+     * CLAIM_DEPOSIT can credit a deposit long after it landed), not from the deposit's L1 slot.
+     */
+    @Test
+    void aRelayersDelayForAClaimedDepositCountsFromTheCredit() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node relayer = new Node(MEMBER_SEED);
+        Map<String, String> config = config(false);
+        Path key = temp.resolve("relayer.skey");
+        Files.writeString(key, HexFormat.of().formatHex(filled(32, 0x47)));
+        config.put("exit-relayer.enabled", "true");
+        config.put("exit-relayer.fee-wallet.key-file", key.toString());
+        config.put("accept.interval-ms", "60000");
+        config.put("accept.relayer-delay-ms", "600000");
+        long at = now;
+        now = at - 3_600_000L;
+        AssetSettlementExecutorFactory.CosignOnly product;
+        try {
+            product = (AssetSettlementExecutorFactory.CosignOnly) AssetSettlementExecutorFactory.create(config,
+                    relayer, () -> now).getFirst();
+        } finally {
+            now = at;
+        }
+        DepositAcceptor acceptor = product.acceptor().orElseThrow();
+        String deposit = "69".repeat(32);
+        byte[] datum = new DepositDatumV1(filled(28, 0xa1), new Address(feeAddress()).getBytes(), filled(28, 0xc1))
+                .encode();
+        put(utxo(deposit, 0, enterprise(vaultHash), 2_000_000, asset(LANE_A, 70), datum, null));
+        Hash32 depositId = GatewayIds.depositId(LANE_A_ID, Hash32.ofHex(deposit), 0);
+        // Landed a day ago, claimed (credited) only now, at height 450.
+        relayer.ledger.deposits.put(depositId, new DepositRecordV1(depositId, LANE_A_ID, Hash32.ofHex(deposit), 0,
+                SLOT_NOW - 86_400, 450, VaultOutputShape.DEPOSIT, DepositRecordV1.Status.CREDITED,
+                DepositAdmission.Reason.NONE, filled(28, 0xa1), BigInteger.valueOf(70), BigInteger.valueOf(2_000_000),
+                0, Hash32.of(filled(32, 5)), BigInteger.valueOf(70), BigInteger.valueOf(2_000_000)));
+        // One outcome per vault: the dedicated vault, lane A, lane B. Lane A's deposit waits for the delay...
+        assertThat(acceptor.runOnce().split("; ")[1]).isEqualTo("nothing to accept");
+        now += 600_001;
+        // ...then it is taken (and this relayer's unfunded wallet is the next thing it reports).
+        assertThat(acceptor.runOnce().split("; ")[1]).isNotEqualTo("nothing to accept");
     }
 }

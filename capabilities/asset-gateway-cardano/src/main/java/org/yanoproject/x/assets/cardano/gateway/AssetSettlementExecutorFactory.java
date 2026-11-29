@@ -91,7 +91,10 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
                                           LongSupplier clock, boolean schedule) {
         if (context == null) return List.of();
         AssetSettlementSettings settings = AssetSettlementSettings.parse(config);
-        if (settings.openVault().isPresent()) LOG.warn("{}", OpenVaultDoctor.STARTUP_NOTE);
+        if (settings.openVault().isPresent()) {
+            LOG.warn("{}", OpenVaultDoctor.STARTUP_NOTE);
+            LOG.warn("{}", OpenVaultDoctor.DELEGATE_NOTE);
+        }
         NodeL1View l1 = new NodeL1View(context.l1UtxoView());
         CommittedClaims committed = new CommittedClaims((path, request) -> {
             AppQueryResult result = context.query(path, request);
@@ -201,6 +204,10 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
             }
             SettleBodyCheck.Tip tip = new SettleBodyCheck.Tip(settings.slots().slotAt(clock.getAsLong()),
                     settings.slots().slotLengthMs());
+            // ADR-065 D16 (Q1): once the ledger records the exit-mode freeze, members sign no Settle and no co-signed
+            // Accept of any vault, dedicated or lane; a freeze-enabled domain whose flag cannot be read refuses too.
+            Optional<String> frozen = frozen(settings, committed);
+            if (frozen.isPresent()) return refusal(frozen.get());
             Optional<VaultPins> spent = spentVault(tx, settings.pins(), l1);
             if (spent.isEmpty() && settings.openVault().isPresent()) {
                 Optional<SettleBodyCheck.Outcome> open = openBodyCheck(tx, settings, l1, committed, memberKeyHash,
@@ -288,9 +295,6 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
             }
         }
         if (lead < 0) return Optional.empty();
-        if (committed.exitModeRecorded().orElse(false)) {
-            return Optional.of(refusal("the ledger has recorded the exit-mode freeze (ADR-065 D16)"));
-        }
         int leadIndex = lead;
         Optional<AssetId> lane = decoded.getWitnessSet() == null || decoded.getWitnessSet().getRedeemers() == null
                 ? Optional.empty() : decoded.getWitnessSet().getRedeemers().stream()
@@ -305,6 +309,22 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
         }
         return Optional.of(SettleBodyCheck.check(tx, pins.get(), memberKeyHash, l1::resolve, committed,
                 PayoutTxBuilder.costModels(params), tip));
+    }
+
+    /**
+     * Why no Settle or co-signed Accept may be built or signed now, or empty: the ledger has recorded the exit-mode
+     * freeze, or the flag cannot be read on a freeze-enabled domain (one with an open vault, whose genesis requires
+     * the exit-mode observer). A domain without an open vault whose consumer does not serve the flag is not frozen.
+     */
+    static Optional<String> frozen(AssetSettlementSettings settings, CommittedClaims committed) {
+        Optional<Boolean> recorded = committed.exitModeRecorded();
+        if (recorded.orElse(false)) {
+            return Optional.of("the ledger has recorded the exit-mode freeze (ADR-065 D16)");
+        }
+        if (recorded.isEmpty() && settings.openVault().isPresent()) {
+            return Optional.of("the exit-mode freeze flag cannot be read (ADR-065 D16, fail closed)");
+        }
+        return Optional.empty();
     }
 
     private static SettleBodyCheck.Outcome refusal(String detail) {

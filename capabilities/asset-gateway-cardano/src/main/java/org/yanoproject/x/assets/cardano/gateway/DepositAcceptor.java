@@ -155,8 +155,9 @@ final class DepositAcceptor {
         // The co-signed Accept, the everyday path; a relayer that is not the owner only proves (Fable P2-2).
         String roundNote = "proved only";
         // ADR-065 D16: once the ledger records the exit-mode freeze, no co-signed Accept is built.
-        boolean frozen = node.committed().exitModeRecorded().orElse(false);
-        if (frozen) roundNote = "exit mode recorded: co-signed Accept stops (D16)";
+        Optional<String> freeze = AssetSettlementExecutorFactory.frozen(node.settings(), node.committed());
+        boolean frozen = freeze.isPresent();
+        if (frozen) roundNote = "co-signed Accept stops: " + freeze.get();
         if (cosign != null && !frozen) {
             AcceptTxBuilder.Context context = context(pins, anchor.get(), exitMode.get(), scriptRefs, funding, pp);
             ProgrammableSettlement.Cip113 programmable = cip113;
@@ -240,13 +241,34 @@ final class DepositAcceptor {
                     && record.get().outputIndex() == out.outpoint().index());
             if (record.isPresent() && record.get().status() == DepositRecordV1.Status.CREDITED
                     && record.get().vaultId().equals(pins.vaultId()) && record.get().height() <= anchorHeight
-                    && sameOutput && node.timeOf(record.get().slot()) <= youngest) {
+                    && sameOutput && node.timeOf(record.get().slot()) <= youngest
+                    && creditOldEnough(pins, id.get(), now)) {
                 credited.add(out);
             }
         }
         credited.sort((a, b) -> a.outpoint().compareTo(b.outpoint()));
         return credited;
     }
+
+    /**
+     * ADR-065 D10 (O4): a lane's deposit may have been credited long after it landed, by {@code CLAIM_DEPOSIT}, so a
+     * relaying non-owner also counts its delay from when it first saw the record {@code CREDITED} (the committed
+     * record carries the credit's app height, not its time). The owner, and a dedicated vault (whose records are
+     * credited at observation), are unaffected. Node-local and conservative: a restart starts the count again.
+     */
+    private boolean creditOldEnough(VaultPins pins, Hash32 depositId, long now) {
+        if (cosign != null || !pins.openVault()) return true;
+        long first = creditedSince.computeIfAbsent(depositId, ignored -> now);
+        return first + node.settings().tasks().relayerAcceptDelayMs() <= now;
+    }
+
+    /** When this relayer first saw each lane deposit {@code CREDITED}; the least recently seen is dropped first. */
+    private final Map<Hash32, Long> creditedSince = new java.util.LinkedHashMap<>(16, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Hash32, Long> eldest) {
+            return size() > 65_536;
+        }
+    };
 
     /** A built {@code Accept}, or why none was built. */
     record Attempt(AcceptTxBuilder.Built built, String failure) {
