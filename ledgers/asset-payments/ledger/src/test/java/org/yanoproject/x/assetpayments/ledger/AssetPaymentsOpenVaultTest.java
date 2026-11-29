@@ -408,7 +408,7 @@ class AssetPaymentsOpenVaultTest {
         }
         PaymentsViewQueries.Info info = new PaymentsViewQueries.Info(filled(400, 1), Long.MAX_VALUE,
                 "d".repeat(64), "p".repeat(64), Quantities.MAX_U64, Quantities.MAX_U64, vaults,
-                Optional.of(filled(40, 2)), new AssetPaymentsSettings.DatumBounds(65_536, 64));
+                Optional.of(filled(40, 2)), new AssetPaymentsSettings.DatumBounds(65_536, 64), Quantities.MAX_U64);
         byte[] encoded = info.encode();
         assertThat(encoded.length).isGreaterThan(65_536).isLessThan(PaymentsViewQueries.Info.MAX_INFO_BYTES);
         assertThat(PaymentsViewQueries.Info.decode(encoded).vaults()).isEqualTo(vaults);

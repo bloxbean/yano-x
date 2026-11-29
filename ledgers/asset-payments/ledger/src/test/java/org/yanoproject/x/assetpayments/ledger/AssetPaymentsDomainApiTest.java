@@ -259,6 +259,7 @@ class AssetPaymentsDomainApiTest {
         assertThat(info.path("domainId").asText()).isEqualTo(DOMAIN.hex());
         assertThat(info.path("withdrawalsEnabled").asBoolean()).isTrue();
         assertThat(info.path("maxIntentTtlMs").asLong()).isEqualTo(600_000);
+        assertThat(info.path("minQueuedVaultLovelace").asText()).isEqualTo("1300000");
         assertThat(info.path("vaults")).hasSize(3);
         JsonNode usdm = info.path("vaults").get(1);
         assertThat(usdm.path("vaultId").asText()).isEqualTo(USDM_VAULT.hex());
@@ -702,6 +703,30 @@ class AssetPaymentsDomainApiTest {
     }
 
     static final Object NONE = new Object();
+
+    @Test
+    void aTokenClaimBelowTheQueueThresholdIsExitOnly() throws Exception {
+        ledger.block(T0, register(alice));
+        depositVia(USDM_VAULT, 400, 3_000_000, List.of(
+                cip30Utxo(filled(32, 0x11), 0, alice.address(), 50_000_000, null, 0),
+                cip30Utxo(filled(32, 0x12), 1, alice.address(), 3_000_000, USDM, 1_000)));
+        // D11: without enough min-ADA the claim never joins a settlement queue; only Exit pays it.
+        IntentEnvelopeV1 bare = env(alice, AssetPaymentsContract.REQUEST_WITHDRAWAL, new PaymentsBodies.RequestWithdrawal(
+                USDM_VAULT, alice.address(), BigInteger.valueOf(100), BigInteger.valueOf(1_299_999)).encode());
+        IntentEnvelopeV1 funded = env(alice, AssetPaymentsContract.REQUEST_WITHDRAWAL, new PaymentsBodies
+                .RequestWithdrawal(USDM_VAULT, alice.address(), BigInteger.valueOf(100), BigInteger.valueOf(1_300_000))
+                .encode());
+        ledger.block(T0 + 5_000, intent(owner(alice, bare)), intent(owner(alice, funded)));
+
+        Map<String, String> lifecycles = new LinkedHashMap<>();
+        for (IntentEnvelopeV1 withdrawal : List.of(bare, funded)) {
+            JsonNode receipt = get(AssetPaymentsDomainApi.RECEIPT, "receipts/x",
+                    Map.of("intent_id", intentId(withdrawal).hex()));
+            JsonNode claim = receipt.path("withdrawals").get(0);
+            lifecycles.put(claim.path("vaultLovelace").asText(), claim.path("lifecycle").asText());
+        }
+        assertThat(lifecycles).containsExactly(Map.entry("1299999", "EXIT_ONLY"), Map.entry("1300000", "RESERVED"));
+    }
 
     @Test
     void eachWithdrawalReceiptLinksToItsOwnClaimWithinOneBlock() throws Exception {
