@@ -1,6 +1,6 @@
 # ADR-065 — Open asset vault: one genesis vault for any native token, credited only after a governed listing
 
-- **Status:** Proposed (2026-11-29, r4). r2–r4 answer review rounds 1–3 by Fable and Codex
+- **Status:** Proposed (2026-11-29, r5). r2–r5 answer review rounds 1–4 by Fable and Codex
   (revision history).
 - **Extends:** ADR-059 r24 (the Cardano asset gateway, custody profile `anchored-claim-vault-v1`, and
   the `asset-payments` ledger, PR #111) and ADR-061 r5 (CIP-113 custody, PR #115).
@@ -328,24 +328,29 @@ ledger state, and listing never changes their settings (I51).
     hashes each native asset of the output to find it, so extra tokens in a payout output (which
     059-V5 allows: the script checks only the lane asset's quantity) never hide the lane quantity.
 
-  `PayoutConfirmation`, during ledger application:
-  - confirms `Settle`, `Exit` and `BalanceExit` payouts by their ids, resolving `laneId` to its
-    registry entry and comparing each claim's quantity with the reported lane quantity;
-  - *(r4, OV-19)* for an observation from an authenticated open-vault shard spend, resolves the paid
-    ids **before** the lane: if any paid id is a known claim whose `vaultId` differs from the reported
-    `laneId`, or the `laneId` has no registry entry while a paid id is a known claim, it records
-    `PAID_MISMATCH(WRONG_VAULT)` and applies the existing halt rule. Only when no paid id is known
-    and the `laneId` is unlisted is the observation `IGNORED`. A donated output never reaches this
-    logic, because only a spend of a thread-authenticated shard produces an observation;
-  - confirms a `SweepExit` by its `SweepPaidV1` claim id against the reserved governed claim and its
-    committed sweep value, with no registry lookup, because a sweep's id may be `OpenVaultId` or an
-    unlisted lane (D11).
+  `PayoutConfirmation`, during ledger application, *(r5, OV-15)* first dispatches on the
+  authenticated payout form. Only a spend of a thread-authenticated open-vault shard produces an
+  observation, so a donated output never reaches these rules.
+  - **Sweep form** (output 0 carries `SweepPaidV1`): it confirms the claim id against the reserved
+    governed claim, its value-derived scope (`laneOf(output 0 value)`, which may be `OpenVaultId` or an
+    unlisted lane, D11) and its committed sweep value, with no registry lookup.
+  - **Ordinary form** (a `LaneContinuationV1` continuation: `Settle`, `Exit`, `BalanceExit`):
+    - *(r4, OV-19)* it resolves the paid ids **before** the lane: if any paid id is a known claim
+      whose `vaultId` differs from the reported `laneId`, or the `laneId` has no registry entry while a
+      paid id is a known claim, it records `PAID_MISMATCH(WRONG_VAULT)` and applies the existing halt
+      rule;
+    - only when no paid id is known and the `laneId` is unlisted is the observation `IGNORED`;
+    - otherwise it confirms the claims by id, resolving `laneId` to its registry entry and comparing
+      each claim's quantity with the reported lane quantity.
 - **Shard-bootstrap observer.** It verifies the open vault's 16 shard outputs once, as for any vault.
   *(r3, OV-14)* Unlike today's dedicated vaults (§15), the ledger consumes this observation for the
   open vault: it is part of the credit gate (D6).
 - **Exit-mode observer.** *(r3, OV-03)* `asset-exit-mode-v1` (059-D8g §3) is a prerequisite of the
   open vault: a genesis with an open vault must also configure it, and OV1 builds it if it is still
   missing (§15). It reports the domain's exit-mode thread moving to `EXIT`, from the genesis pins.
+- *(r5, F24)* **All four are required.** Genesis validation refuses an open vault unless the
+  shard-bootstrap, anchor (`asset-anchor-v1`) and exit-mode observers are configured next to the deposit
+  and payout observers, because the credit gate (D6) and the freeze (D16) read their facts.
 
 ### D6. Governed listing: `ASSET_REGISTER` (decided by the maintainer)
 
@@ -448,8 +453,9 @@ For an output at the open address:
 | Anything else, including a lane top-up or continuation look-alike carrying a token | `UNATTRIBUTED` under `laneOf(value)`, as today; sweepable (D11) |
 
 - *(r2, OV-09; r3, F19; r4, OV-09 reopened)* **A payable refund address.** For **every** open-vault
-  deposit, the datum is valid only if `refundAddress` is a Shelley address of the domain's network id
-  whose payment credential is not the open vault's script hash, and `refundKeyHash` is 28 bytes.
+  deposit, the datum is valid only if `refundAddress` is a payment-bearing Shelley address (header
+  types 0–7, pointers in canonical form; never a reward address) of the domain's network id whose
+  payment credential is not the open vault's script hash, and `refundKeyHash` is 28 bytes *(r5, F23)*.
   Otherwise the deposit is `UNCREDITED(DATUM_MALFORMED)` and takes the governed-sweep path. A credited
   deposit also needs a payable refund address: if exit mode freezes at a root before its credit, its
   only recovery is `RefundAbsent`, which pays that address. r3's exemption for deposits credited at
@@ -576,9 +582,16 @@ write-once.
     `vaultId == laneId(redeemer.lane)`, kind `USER_WITHDRAWAL`, and the other 059-D8h checks; the
     continuation is `LaneContinuationV1(laneId, ids)` with the paid ids.
   - `AcceptCosigned`: every input is deposit-shaped with `laneOf(value) == laneId(redeemer.lane)`,
-    and its record is `CREDITED` at or below the anchor height.
+    and its record is `CREDITED` at or below the anchor height. *(r5, OV-17)* The continuation holds
+    exactly the inputs' native assets and **at least** their lovelace (V25), and every other input is
+    a non-script input of the builder. This replaces the dedicated vaults' exact-value comparison
+    (`AcceptBodyCheck.java:187-195`) for the open vault.
   - A member resolves every input and refuses anything else.
-- **Acceptor:** `Accept` batches only deposits of one lane.
+- **Acceptor and refund builders:** `Accept` batches only deposits of one lane. *(r5, OV-17)* When the
+  continuation (or a refund output) needs more lovelace than its vault inputs hold at the current L1
+  byte price, the builder adds the shortfall from its fee wallet as a non-script input, keeping the
+  native assets exact (V25). It never fails for that reason, as `AcceptTxBuilder.java:219-229` does
+  today for dedicated vaults.
 - **Floor:** to fund a lane (D6 credit gate), the owner posts one lovelace-only `LaneTopUpV1(laneId)`
   of at least `open-vault.continuation-floor` from its fee wallet, before or after the listing. It is operational ADA,
   recoverable only by `SWEEP_OPERATIONAL`.
@@ -713,7 +726,7 @@ Lanes carry the domain's trust label (`FEDERATED_COSIGNED_WITH_ESCAPE_HATCH`), w
   The CDDL files and golden vectors grow additively.
 - **Open-vault genesis settings:** the vault's pins and backend, `max-lanes`, `continuation-floor`,
   `coins-per-utxo-byte-bound`, and optional initial lanes. A genesis with an open vault must also
-  configure the exit-mode observer (D5).
+  configure the shard-bootstrap, anchor and exit-mode observers (D5).
 - **Settings:** the "distinct script hashes" check (`AssetPaymentsSettings.java:205-207`) applies to
   dedicated vaults. Lanes share the open vault's hash by design.
 
@@ -776,14 +789,15 @@ against values the code under test produced.
 5. A `RefundAbsent` whose deposit holds one asset, proving absence under `OpenVaultId` (or the
    reverse); a `RefundUncredited` of a credited deposit.
 6. `RefundReleased` with a `PENDING_LISTING` or `CREDITED` record, with a record of another
-   `DepositId`, without the refund key, with a second script input, with a shard input, or with a
-   changed value.
+   `DepositId`, without the refund key, with a second script input, with a shard input, with a
+   changed native asset, or with less lovelace than the input (more is valid, V25).
 7. `AcceptProved` of a held deposit (its record is not `CREDITED`), or mixing two lanes' deposits.
 8. An exit-mode `Consolidate` across lanes; a `BalanceExit` for lane A against lane B custody.
 9. A lane asset with an empty policy (an ADA lane).
 10. A lane id built with ordinal 0, which equals a dedicated vault's id.
 11. A `Settle`, `Exit` or `BalanceExit` whose continuation is below the floor; an `Accept` or
-    `Consolidate` that is not an exact merge.
+    `Consolidate` whose continuation changes a native asset quantity or holds less lovelace than its
+    vault inputs (more is valid, V25).
 12. Under the D14 layout: an `EXIT`-only action without `e`'s withdrawal, with a second withdrawal,
     with a `DelegatedActionV1` naming another script hash or another action, or a delegate
     registration that delegates; and the positive case of a withdrawal of a non-zero reward balance.
@@ -791,7 +805,7 @@ against values the code under test produced.
     ledger case below must confirm it).
 14. V25: an `Accept`, `Consolidate` or refund that takes lovelace (fails), and one that adds lovelace
     from a non-script input (passes); a deposit made at 4,310 lovelace per byte accepted and refunded
-    at the genesis bound.
+    at the genesis bound, built by the open-vault builders and signed through the members' body check.
 
 **Ledger cases:**
 - `ASSET_REGISTER` refusals: no open vault, ADA, duplicate asset (dedicated or lane), cap reached,
@@ -802,8 +816,9 @@ against values the code under test produced.
   bootstrap is committed; a top-up before the listing counts; genesis rejects a floor below the
   last-holder continuation minimum; a token-bearing top-up look-alike is `UNATTRIBUTED` under
   `laneOf(value)`.
-- Admission: an unpayable refund address on a deposit that is credited at admission is ignored; on a
-  deposit that would be held it gives `DATUM_MALFORMED`.
+- Admission *(r5, OV-09)*: an unpayable refund address (another network, the open vault's own
+  credential, a reward address) gives `UNCREDITED(DATUM_MALFORMED)` and zero credit, both in a
+  creditable lane and in a lane that would otherwise hold the deposit.
 - `CLAIM_DEPOSIT`: success; lane not listed; not funded; lane paused or `WIND_DOWN`; wrong signer;
   session-signed; after `RELEASE_DEPOSIT`; twice; after the exit-mode freeze; the record's height
   becomes the claim height.
@@ -943,3 +958,11 @@ three observers producing identical claims on two nodes at different ledger heig
     lane is `WRONG_VAULT`.
   - F21 → the bootstrap observation's id and ordinal; F22 → genesis and doctor check of the bootstrap
     position.
+- r5 (2026-11-29, responds to review round 4 of `95101904`: Fable APPROVED with F23–F24 (P3);
+  Codex OV-09, OV-17 partially resolved, OV-15 regressed, OV-18 and OV-19 resolved):
+  - OV-09 → the §10 admission case now requires `DATUM_MALFORMED` and zero credit in every lane state.
+  - OV-17 → V25 carried into the `AcceptCosigned` body check and the open-vault builders (D12); §10
+    cases 6, 11 and 14 narrowed to native-asset changes and lovelace decreases.
+  - OV-15 → D5 confirmation dispatches on the payout form; sweeps are confirmed before the OV-19 rule.
+  - F23 → refund addresses must be payment-bearing (types 0–7), never reward addresses.
+  - F24 → genesis requires the shard-bootstrap, anchor and exit-mode observers with an open vault.
