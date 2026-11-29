@@ -63,7 +63,18 @@ public final class DepositAdmission {
         /** ADR-061: the creating action could not be classified (no recorded version referenced, a list over its cap). */
         UNKNOWN_ACTION(14),
         /** ADR-061 D14: the asset is in {@code ISSUER_HOLD}. */
-        ASSET_HELD(15);
+        ASSET_HELD(15),
+        /**
+         * ADR-065 D7: an open-vault deposit of a token whose lane is not listed, or listed but not yet creditable
+         * (D6 credit gate). A <b>held</b> deposit: its owner credits it with {@code CLAIM_DEPOSIT} or releases it.
+         */
+        PENDING_LISTING(16),
+        /** ADR-065 D9: an open-vault deposit its owner released for a {@code RefundReleased}. Terminal. */
+        RELEASED(17),
+        /** ADR-065 D7: a lovelace-only deposit to the open vault, recorded under {@code OpenVaultId}. */
+        NOT_A_TOKEN(18),
+        /** ADR-065 D7: an open-vault deposit of an asset that has a dedicated vault, so it can never be listed. */
+        DEDICATED_ASSET(19);
 
         private final int code;
 
@@ -171,6 +182,76 @@ public final class DepositAdmission {
                           Optional<CreditInstruction> credit, String detail) {
         static Outcome ignored(String detail) {
             return new Outcome(Disposition.IGNORED, Optional.empty(), Optional.empty(), detail);
+        }
+    }
+
+    /** ADR-065: the domain's one open vault, as the consumer's genesis configures it. */
+    public record OpenVault(Hash32 domainId, Hash32 openVaultId, byte[] scriptHash, int networkId) {
+        public OpenVault {
+            Objects.requireNonNull(domainId, "domain id");
+            Objects.requireNonNull(openVaultId, "open vault id");
+            if (scriptHash == null || scriptHash.length != 28) throw new IllegalArgumentException("script hash");
+            if (networkId < 0 || networkId > 15) throw new IllegalArgumentException("network id");
+            scriptHash = scriptHash.clone();
+        }
+
+        @Override
+        public byte[] scriptHash() {
+            return scriptHash.clone();
+        }
+    }
+
+    /**
+     * ADR-065 D6: a listed lane, whether its status admits deposits, and whether the rest of the credit gate holds
+     * (funded, the open vault's shards bootstrapped, the anchor gate). Both are judged on committed state.
+     */
+    public record LaneBinding(Hash32 laneId, AssetId asset, boolean depositsEnabled, boolean creditable) {
+        public LaneBinding {
+            Objects.requireNonNull(laneId, "lane id");
+            Objects.requireNonNull(asset, "asset");
+        }
+    }
+
+    /** The consumer's view of the open vault's registry, read through its staged writer. */
+    public interface OpenRegistry {
+        /** The listed lane with this id. */
+        Optional<LaneBinding> lane(Hash32 laneId);
+
+        /** Whether {@code asset} has a dedicated vault, so it can never be listed (I29). */
+        boolean dedicated(AssetId asset);
+    }
+
+    /** ADR-065 D7: a held deposit, for the beneficiary's held index (the record names no asset). */
+    public record HeldDeposit(Hash32 depositId, Hash32 laneId, AssetId asset, byte[] beneficiary) {
+        public HeldDeposit {
+            Objects.requireNonNull(depositId, "deposit id");
+            Objects.requireNonNull(laneId, "lane id");
+            Objects.requireNonNull(asset, "asset");
+            if (beneficiary == null || beneficiary.length != 28) throw new IllegalArgumentException("beneficiary");
+            beneficiary = beneficiary.clone();
+        }
+
+        @Override
+        public byte[] beneficiary() {
+            return beneficiary.clone();
+        }
+    }
+
+    /** ADR-065 D6: lovelace of a clean {@code LaneTopUpV1}, to add to the lane's recorded floor. */
+    public record FloorTopUp(Hash32 laneId, BigInteger lovelace) {
+        public FloorTopUp {
+            Objects.requireNonNull(laneId, "lane id");
+            Quantities.requireU64(lovelace, "lovelace");
+        }
+    }
+
+    /** What {@link #admitOpen} did; the caller applies the credit, the held entry and the floor in one transition. */
+    public record OpenOutcome(Disposition disposition, Optional<DepositRecordV1> record,
+                              Optional<CreditInstruction> credit, Optional<HeldDeposit> held,
+                              Optional<FloorTopUp> floorTopUp, String detail) {
+        static OpenOutcome ignored(String detail) {
+            return new OpenOutcome(Disposition.IGNORED, Optional.empty(), Optional.empty(), Optional.empty(),
+                    Optional.empty(), detail);
         }
     }
 
@@ -301,6 +382,148 @@ public final class DepositAdmission {
         // Step 6: the credit the caller applies in the same transition.
         return new Outcome(Disposition.RECORDED, Optional.of(record), Optional.ofNullable(instruction),
                 status.name());
+    }
+
+    /**
+     * ADR-065 D7: admission of one {@link OpenDepositClaimV1} at the open vault, deciding with the registry as
+     * committed at {@code height}. Steps 1-3 are those of {@link #admit}, with the id rule of D5 (the datum's lane for
+     * a lovelace-only top-up, {@code laneOf(value)} otherwise). Then:
+     * <ul>
+     *   <li>a lane continuation with a lane-clean value (lovelace, plus optionally the lane's own asset) is custody:
+     *       {@link Disposition#VAULT_CUSTODY}, nothing written;</li>
+     *   <li>a lovelace-only lane top-up is {@code OPERATIONAL} under its datum's lane, listed or not, and returns its
+     *       lovelace as a {@link FloorTopUp};</li>
+     *   <li>every other non-deposit output, look-alikes carrying a token included, is {@code UNATTRIBUTED} under
+     *       {@code laneOf(value)};</li>
+     *   <li>a deposit whose datum is malformed, or whose refund address the vault cannot pay
+     *       ({@link CardanoAddresses#payableRefundAddress}), is {@code UNCREDITED(DATUM_MALFORMED)};</li>
+     *   <li>a valid deposit of lovelace only is {@code NOT_A_TOKEN}, of two or more assets {@code MIXED_ASSETS}, both
+     *       under {@code OpenVaultId}; of one asset with a dedicated vault {@code DEDICATED_ASSET}; of a listed lane
+     *       whose deposits are disabled {@code DEPOSITS_PAUSED}; of an unlisted or not yet creditable lane
+     *       {@code PENDING_LISTING}, a held deposit returned as {@link HeldDeposit}; otherwise the consumer's
+     *       {@link CreditCheck} decides between {@code CREDITED} and its refusal.</li>
+     * </ul>
+     * As {@link #admit}, nothing about L1 content makes it throw.
+     */
+    public OpenOutcome admitOpen(AssetAccounts.Store store, ObservedDeposit observed, long height, OpenVault open,
+                                 OpenRegistry lanes, CreditCheck check) {
+        Objects.requireNonNull(store, "store");
+        Objects.requireNonNull(open, "open vault");
+        Objects.requireNonNull(lanes, "lanes");
+        Objects.requireNonNull(check, "check");
+        if (height < 0) throw new IllegalArgumentException("height must be non-negative");
+        if (observed == null || observed.claim() == null) return OpenOutcome.ignored("no observation");
+        if (!observerId.equals(observed.observerId())) return OpenOutcome.ignored("another observer");
+        OpenDepositClaimV1 claim;
+        try {
+            claim = OpenDepositClaimV1.decode(observed.claim());
+        } catch (IllegalArgumentException | ArithmeticException undecodable) {
+            return OpenOutcome.ignored("claim does not decode");
+        }
+        if (observed.anchorTxId() == null || !Arrays.equals(observed.anchorTxId(), claim.txId().bytes())) {
+            return OpenOutcome.ignored("anchor differs from the claim's transaction");
+        }
+        if (observed.eventOrdinal() != claim.outputIndex()) {
+            return OpenOutcome.ignored("event ordinal differs from the output index");
+        }
+        if (observed.slot() != claim.slot() || observed.blockHash() == null
+                || !Arrays.equals(observed.blockHash(), claim.blockHash().bytes())) {
+            return OpenOutcome.ignored("slot or block hash differs from the claim");
+        }
+        Hash32 id;
+        try {
+            id = claim.expectedId(open.domainId());
+        } catch (IllegalArgumentException invalid) {
+            return OpenOutcome.ignored("the claim's id cannot be derived");
+        }
+        if (!id.equals(claim.id())) return OpenOutcome.ignored("the claim's id is not the one D5 derives");
+        Hash32 depositId = GatewayIds.depositId(id, claim.txId(), claim.outputIndex());
+        if (!depositId.equals(claim.depositId())) return OpenOutcome.ignored("deposit id does not recompute");
+
+        // A lane-clean continuation is custody of the lane its datum names (D4): no record.
+        if (claim.shape() == VaultOutputShape.LANE_CONTINUATION && laneClean(claim, open)) {
+            return new OpenOutcome(Disposition.VAULT_CUSTODY, Optional.empty(), Optional.empty(), Optional.empty(),
+                    Optional.empty(), claim.shape().name());
+        }
+
+        byte[] key = recordKey(depositId);
+        if (store.get(key).isPresent()) {
+            return new OpenOutcome(Disposition.DUPLICATE, Optional.empty(), Optional.empty(), Optional.empty(),
+                    Optional.empty(), "already processed");
+        }
+
+        DepositRecordV1.Status status;
+        Reason reason;
+        CreditInstruction instruction = null;
+        HeldDeposit held = null;
+        FloorTopUp floor = null;
+        byte[] beneficiary = claim.beneficiary() instanceof OpenDepositClaimV1.Datum datum
+                ? datum.datum().beneficiaryAccount() : new byte[0];
+        if (claim.cleanTopUp()) {
+            status = DepositRecordV1.Status.OPERATIONAL;
+            reason = Reason.FLOOR_TOP_UP;
+            floor = new FloorTopUp(id, claim.lovelace());
+        } else if (claim.shape() != VaultOutputShape.DEPOSIT) {
+            // OTHER, a token-bearing top-up, or a continuation whose value is not clean for its datum's lane.
+            status = DepositRecordV1.Status.UNATTRIBUTED;
+            reason = claim.shape() == VaultOutputShape.OTHER ? Reason.NOT_A_DEPOSIT : Reason.MIXED_ASSETS;
+        } else {
+            status = DepositRecordV1.Status.UNCREDITED;
+            if (!(claim.beneficiary() instanceof OpenDepositClaimV1.Datum datum)
+                    || !CardanoAddresses.payableRefundAddress(datum.datum().refundAddress(), open.networkId(),
+                    open.scriptHash())) {
+                reason = Reason.DATUM_MALFORMED;
+            } else if (claim.nativeAssetCount() == 0) {
+                reason = Reason.NOT_A_TOKEN;
+            } else if (claim.nativeAssetCount() > 1) {
+                reason = Reason.MIXED_ASSETS;
+            } else {
+                AssetId asset = claim.asset().orElseThrow();
+                Optional<LaneBinding> lane = lanes.lane(id).filter(found -> found.asset().equals(asset)
+                        && found.laneId().equals(id));
+                if (lanes.dedicated(asset)) {
+                    reason = Reason.DEDICATED_ASSET;
+                } else if (lane.isPresent() && !lane.get().depositsEnabled()) {
+                    reason = Reason.DEPOSITS_PAUSED;
+                } else if (lane.isEmpty() || !lane.get().creditable()) {
+                    reason = Reason.PENDING_LISTING;
+                    held = new HeldDeposit(depositId, id, asset, beneficiary);
+                } else {
+                    instruction = new CreditInstruction(depositId, id, asset, beneficiary, claim.assetQuantity(),
+                            claim.lovelace());
+                    Optional<Reason> refused = check.refuse(instruction);
+                    if (refused.isPresent()) {
+                        if (refused.get() == Reason.NONE) {
+                            throw new IllegalStateException("a credit check refusal needs a reason");
+                        }
+                        reason = refused.get();
+                        instruction = null;
+                    } else {
+                        reason = Reason.NONE;
+                        status = DepositRecordV1.Status.CREDITED;
+                    }
+                }
+            }
+        }
+
+        // Against the record's own id, the sole asset (if any) is the lane asset and everything else is "other".
+        boolean laneAsset = claim.nativeAssetCount() == 1;
+        DepositRecordV1 record = new DepositRecordV1(depositId, id, claim.txId(), claim.outputIndex(), claim.slot(),
+                height, claim.shape(), status, reason, beneficiary,
+                laneAsset ? claim.assetQuantity() : BigInteger.ZERO, claim.lovelace(),
+                laneAsset ? 0 : claim.nativeAssetCount(), claim.valueHash(),
+                instruction == null ? BigInteger.ZERO : instruction.amount(),
+                instruction == null ? BigInteger.ZERO : instruction.minAdaCredit());
+        store.put(key, record.encode());
+        return new OpenOutcome(Disposition.RECORDED, Optional.of(record), Optional.ofNullable(instruction),
+                Optional.ofNullable(held), Optional.ofNullable(floor), status.name());
+    }
+
+    /** D4: lovelace plus optionally a positive quantity of the datum lane's own asset, and nothing else. */
+    private static boolean laneClean(OpenDepositClaimV1 claim, OpenVault open) {
+        if (claim.nativeAssetCount() == 0) return true;
+        return claim.nativeAssetCount() == 1 && claim.datumLane().isPresent()
+                && GatewayIds.laneId(open.domainId(), claim.asset().orElseThrow()).equals(claim.datumLane().get());
     }
 
     /**

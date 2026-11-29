@@ -26,6 +26,8 @@ vault_output_shape = 0   ; DEPOSIT
                    / 2   ; FLOOR_TOP_UP
                    / 3   ; MIGRATION_IN
                    / 4   ; OTHER: no inline datum, a datum hash, or any other datum
+                   / 5   ; LANE_CONTINUATION (ADR-065, open vault only; asset-gateway-open-vault-v1.cddl)
+                   / 6   ; LANE_TOP_UP (ADR-065, open vault only)
 
 ; ---------------------------------------------------------------------------
 ; Canonical Cardano value, hashed into the claim (blake2b-256). Maps are
@@ -77,6 +79,14 @@ deposit_reason = 0    ; NONE (only with CREDITED)
                / 9    ; UNKNOWN_BENEFICIARY
                / 10   ; BALANCE_OVERFLOW
                / 11   ; INCONSISTENT_VALUE (ADA vault: registered_quantity != lovelace)
+               / 12   ; WIRING_UNPINNED (ADR-061)
+               / 13   ; INELIGIBLE_ACTION (ADR-061)
+               / 14   ; UNKNOWN_ACTION (ADR-061)
+               / 15   ; ASSET_HELD (ADR-061 D14)
+               / 16   ; PENDING_LISTING (ADR-065 D7: a held open-vault deposit)
+               / 17   ; RELEASED (ADR-065 D9: released by its owner for RefundReleased; terminal)
+               / 18   ; NOT_A_TOKEN (ADR-065 D7: lovelace only, under OpenVaultId)
+               / 19   ; DEDICATED_ASSET (ADR-065 D7: the asset has a dedicated vault)
 
 ; A CONTINUATION with a clean value (no foreign asset; for the ADA vault
 ; registered_quantity == lovelace) is vault custody: no record is written and the
