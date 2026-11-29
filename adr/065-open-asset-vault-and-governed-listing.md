@@ -1,6 +1,6 @@
 # ADR-065 — Open asset vault: one genesis vault for any native token, credited only after a governed listing
 
-- **Status:** Proposed (2026-11-30, r7). r2–r6 answer review rounds 1–5; r7 is an implementation-review clarification by Fable and Codex
+- **Status:** Proposed (2026-11-30, r8). r2–r6 answer review rounds 1–5; r7 and r8 are implementation-review clarifications by Fable and Codex
   (revision history).
 - **Extends:** ADR-059 r24 (the Cardano asset gateway, custody profile `anchored-claim-vault-v1`, and
   the `asset-payments` ledger, PR #111) and ADR-061 r5 (CIP-113 custody, PR #115).
@@ -453,7 +453,7 @@ For an output at the open address:
 | Same, but the credit is refused by the counter checks (`refuseCredit`: unknown beneficiary, balance overflow) | `UNCREDITED(UNKNOWN_BENEFICIARY)` or `UNCREDITED(BALANCE_OVERFLOW)`, as today |
 | Deposit-shaped, datum valid, lovelace only | `UNCREDITED(NOT_A_TOKEN)` under `OpenVaultId` (new reason 18) |
 | Deposit-shaped, datum valid, two or more native assets | `UNCREDITED(MIXED_ASSETS)` under `OpenVaultId` |
-| Deposit-shaped, datum malformed or refund address not payable (below) | `UNCREDITED(DATUM_MALFORMED)`, as today: governed sweep only |
+| Deposit-shaped, datum malformed or refund address not payable (below) | `UNCREDITED(DATUM_MALFORMED)`, as today: governed sweep in `NORMAL`. *(r8)* In `EXIT`, where governed sweeps never run, `RefundUncredited` may refund it if its refund address and refund key are valid (only its beneficiary was malformed): that pays the depositor's own address, signed by its own key, and is the only way the value is not stranded. |
 | Lane top-up (lovelace only) | `OPERATIONAL` under its datum's `laneId`, listed or not; its lovelace is added to `ap/lane-floor/<laneId>` |
 | Anything else, including a lane top-up or continuation look-alike carrying a token | `UNATTRIBUTED` under `laneOf(value)`, as today; sweepable (D11) |
 
@@ -980,3 +980,7 @@ three observers producing identical claims on two nodes at different ledger heig
 - r7 (2026-11-30, from the OV1 implementation review): D6 tickers exclude spaces, because a space makes
   look-alikes such as `USDM ` easy, and only `A`–`Z` fold for the clash check, so the result never
   depends on Unicode tables.
+- r8 (2026-11-30, from the OV2 implementation review): D7 states that in `EXIT` a deposit recorded
+  `DATUM_MALFORMED` only for its beneficiary is refundable by `RefundUncredited` to its own valid refund
+  address; the governed-sweep path applies in `NORMAL`. The scripts already behave this way, like the
+  dedicated vault's refund.
