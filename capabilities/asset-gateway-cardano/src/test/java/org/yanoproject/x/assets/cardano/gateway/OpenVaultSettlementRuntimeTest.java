@@ -1069,13 +1069,37 @@ class OpenVaultSettlementRuntimeTest {
     @Test
     void theHeightClockMapsACreditHeightToTheFirstPassThatSawIt() {
         DepositAcceptor.HeightClock clock = new DepositAcceptor.HeightClock();
-        clock.observe(10, 1_000);
-        clock.observe(10, 2_000);
-        clock.observe(15, 3_000);
+        long delay = 1_000_000;
+        clock.observe(10, 1_000, delay);
+        clock.observe(10, 2_000, delay);
+        clock.observe(15, 3_000, delay);
         assertThat(clock.timeOf(10, 9_000)).isEqualTo(1_000);
         assertThat(clock.timeOf(12, 9_000)).isEqualTo(3_000);
         assertThat(clock.timeOf(16, 9_000)).isEqualTo(9_000);
         assertThat(clock.timeOf(3, 9_000)).isEqualTo(1_000);
+    }
+
+    /**
+     * Q27: a 7-day relayer delay with 1-minute passes. The credit's observation is kept until its delay has elapsed,
+     * so the delay does expire, and the retained observations stay within delay / interval + 2.
+     */
+    @Test
+    void aSevenDayDelayExpiresWithOneMinutePasses() {
+        DepositAcceptor.HeightClock clock = new DepositAcceptor.HeightClock();
+        long delay = 7 * 86_400_000L;
+        long interval = 60_000;
+        long t0 = 1_000_000_000L;
+        long creditHeight = 100;
+        long now = t0;
+        long height = creditHeight;
+        int passes = (int) (delay / interval) + 1;
+        for (int pass = 0; pass <= passes + 50; pass++) {
+            clock.observe(height++, now, delay);
+            assertThat(clock.size()).isLessThanOrEqualTo((int) (delay / interval) + 2);
+            boolean elapsed = clock.timeOf(creditHeight, now) + delay <= now;
+            assertThat(elapsed).isEqualTo(now - t0 >= delay);
+            now += interval;
+        }
     }
 
     /** The exit-mode decision: in EXIT every vault and lane reports EXIT_MODE, never a shortfall verdict. */
@@ -1128,5 +1152,114 @@ class OpenVaultSettlementRuntimeTest {
         task.runOnce();
         assertThat(task.lastReports().stream().filter(r -> r.vaultId().equals(LANE_A_ID)).findFirst().orElseThrow()
                 .verdict()).isEqualTo(VaultReconciliation.Verdict.UNAVAILABLE);
+    }
+
+    VaultReconciliation.Report report(ReconciliationTask task, Hash32 id) {
+        return task.lastReports().stream().filter(r -> r.vaultId().equals(id)).findFirst().orElseThrow();
+    }
+
+    /** Puts the exit-mode thread in EXIT in this node's own L1 view. */
+    void threadInExit() {
+        PlutusData exit = ConstrPlutusData.of(1, BytesPlutusData.of(filled(32, 0x55)), BigIntPlutusData.of(400),
+                BigIntPlutusData.of(NOW - 1_000));
+        put(utxo("64".repeat(32), 0, enterprise(EXIT_HASH), 2_000_000, asset(AssetId.ofHex(EXIT_POLICY, ""), 1),
+                serialize(exit), null));
+    }
+
+    /**
+     * Q24: an EXIT_MODE report still shows a lane's live CREDITED-but-unaccepted deposits, and the open-vault bucket
+     * (held outputs here) is reported in exit mode too, with no shortfall verdict anywhere.
+     */
+    @Test
+    void anExitModePassShowsCreditedDepositsAndTheBucket() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.exitMode = true;
+        byte[] datum = new DepositDatumV1(filled(28, 0xa1), new Address(feeAddress()).getBytes(), filled(28, 0xc1))
+                .encode();
+        String credited = "6a".repeat(32);
+        put(utxo(credited, 0, enterprise(vaultHash), 2_000_000, asset(LANE_A, 70), datum, null));
+        Hash32 creditedId = GatewayIds.depositId(LANE_A_ID, Hash32.ofHex(credited), 0);
+        node.ledger.deposits.put(creditedId, new DepositRecordV1(creditedId, LANE_A_ID, Hash32.ofHex(credited), 0,
+                SLOT_NOW - 600, 450, VaultOutputShape.DEPOSIT, DepositRecordV1.Status.CREDITED,
+                DepositAdmission.Reason.NONE, filled(28, 0xa1), BigInteger.valueOf(70), BigInteger.valueOf(2_000_000),
+                0, Hash32.of(filled(32, 5)), BigInteger.valueOf(70), BigInteger.valueOf(2_000_000)));
+        AssetId unlisted = AssetId.ofHex("7d".repeat(28), "4e455754");
+        String held = "6b".repeat(32);
+        put(utxo(held, 0, enterprise(vaultHash), 3_000_000, asset(unlisted, 5), datum, null));
+        Hash32 heldLane = GatewayIds.laneId(DOMAIN, unlisted);
+        Hash32 heldId = GatewayIds.depositId(heldLane, Hash32.ofHex(held), 0);
+        node.ledger.deposits.put(heldId, new DepositRecordV1(heldId, heldLane, Hash32.ofHex(held), 0, SLOT_NOW - 600,
+                450, VaultOutputShape.DEPOSIT, DepositRecordV1.Status.UNCREDITED,
+                DepositAdmission.Reason.PENDING_LISTING, filled(28, 0xa1), BigInteger.valueOf(5),
+                BigInteger.valueOf(3_000_000), 0, Hash32.of(filled(32, 6)), BigInteger.ZERO, BigInteger.ZERO));
+        ReconciliationTask task = reconciliation(node);
+        task.runOnce();
+        assertThat(task.lastReports()).extracting(VaultReconciliation.Report::verdict)
+                .containsOnly(VaultReconciliation.Verdict.EXIT_MODE);
+        VaultReconciliation.Report laneA = report(task, LANE_A_ID);
+        assertThat(laneA.units().getFirst().creditedUnaccepted()).isEqualTo(BigInteger.valueOf(70));
+        assertThat(laneA.units().getFirst().accepted()).isEqualTo(BigInteger.valueOf(1_000_000));
+        VaultReconciliation.Report bucket = report(task, GatewayIds.openVaultId(DOMAIN));
+        assertThat(bucket.units()).anySatisfy(unit -> {
+            assertThat(unit.unit()).isEqualTo("lovelace:held");
+            assertThat(unit.l1Total()).isEqualTo(BigInteger.valueOf(3_000_000));
+        });
+    }
+
+    /** Q26: in exit mode a lane whose registry read fails is UNAVAILABLE alone; the others report their custody. */
+    @Test
+    void inExitModeAnUnresolvableLaneIsUnavailableAlone() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.exitMode = true;
+        node.ledger.unresolvable.add(LANE_B_ID);
+        ReconciliationTask task = reconciliation(node);
+        task.runOnce();
+        assertThat(report(task, LANE_B_ID).verdict()).isEqualTo(VaultReconciliation.Verdict.UNAVAILABLE);
+        assertThat(report(task, LANE_A_ID).verdict()).isEqualTo(VaultReconciliation.Verdict.EXIT_MODE);
+        assertThat(report(task, GatewayIds.openVaultId(DOMAIN)).verdict())
+                .isEqualTo(VaultReconciliation.Verdict.EXIT_MODE);
+    }
+
+    /**
+     * Q23 (O14): the exit mode is read at the pass's height. This node's own L1 view of the thread in EXIT is exit
+     * mode too; a flag that cannot be read and an L1 thread in NORMAL leave no verdict at all; a flag that moves during
+     * the pass is read again.
+     */
+    @Test
+    void theExitModeIsEstablishedAtThePassesHeightOrNoVerdictIsGiven() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.counters.put(LANE_A_ID, owes(9_000_000, 600_000_000));
+        node.ledger.counters.put(LANE_B_ID, owes(9_000_000, 600_000_000));
+        ReconciliationTask task = reconciliation(node);
+
+        node.ledger.exitModeUnreadable = true;
+        task.runOnce();
+        assertThat(task.lastReports()).isNotEmpty().extracting(VaultReconciliation.Report::verdict)
+                .containsOnly(VaultReconciliation.Verdict.UNAVAILABLE);
+
+        threadInExit();
+        task.runOnce();
+        assertThat(report(task, LANE_A_ID).verdict()).isEqualTo(VaultReconciliation.Verdict.EXIT_MODE);
+        assertThat(task.lastReports()).extracting(VaultReconciliation.Report::verdict)
+                .doesNotContain(VaultReconciliation.Verdict.DISCREPANCY);
+    }
+
+    @Test
+    void anExitModeFlagThatMovesDuringThePassIsReadAgain() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.counters.put(LANE_A_ID, owes(9_000_000, 600_000_000));
+        node.ledger.counters.put(LANE_B_ID, owes(9_000_000, 600_000_000));
+        int[] walks = {0};
+        node.ledger.onIndex = () -> {
+            if (walks[0]++ == 0) node.ledger.exitMode = true; // the freeze lands mid-pass
+        };
+        ReconciliationTask task = reconciliation(node);
+        task.runOnce();
+        assertThat(report(task, LANE_A_ID).verdict()).isEqualTo(VaultReconciliation.Verdict.EXIT_MODE);
+        assertThat(walks[0]).isGreaterThan(1);
     }
 }

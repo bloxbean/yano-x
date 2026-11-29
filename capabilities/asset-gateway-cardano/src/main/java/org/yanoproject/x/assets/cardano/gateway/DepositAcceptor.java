@@ -107,7 +107,8 @@ final class DepositAcceptor {
             List<String> outcomes = new ArrayList<>();
             if (!node.settings().pins().isEmpty()) {
                 node.committed().counters(node.settings().pins().getFirst().vaultId())
-                        .ifPresent(view -> heights.observe(view.height(), node.clock().getAsLong()));
+                        .ifPresent(view -> heights.observe(view.height(), node.clock().getAsLong(),
+                                node.settings().tasks().relayerAcceptDelayMs()));
             }
             // ADR-065 D12: the dedicated vaults, then each listed lane of the open vault (one lane per Accept).
             for (VaultPins pins : OpenVaultLanes.all(node.settings(), node.committed())) {
@@ -267,23 +268,38 @@ final class DepositAcceptor {
     }
 
     /**
-     * A node-local watermark from committed app heights to the time this node first saw them, read once per pass. A
-     * height newer than every entry is "now"; one older than every entry maps to the oldest entry (this node's start),
-     * so the count is conservative across a restart. At most {@link #MAX_HEIGHTS} entries, the oldest dropped first.
+     * A node-local map from committed app heights to the time this node first saw them, read once per pass (Q27). The
+     * node exposes no block time by height, so the observations themselves are the clock: a height newer than every
+     * entry is "now"; an entry is kept until the configured delay has elapsed for it, and only then compacted into
+     * one watermark entry (the newest elapsed one), whose time is at least the delay ago, so every height at or below
+     * it has its delay elapsed. Bound: the retained entries are those of the last {@code delay} of passes, at most
+     * {@code delay / pass interval + 2} (a 7-day delay with 1-minute passes keeps at most 10,082). A height older than
+     * every entry maps to the oldest entry (this node's start), conservative across a restart.
      */
     static final class HeightClock {
-        static final int MAX_HEIGHTS = 8_192;
         private final java.util.TreeMap<Long, Long> seen = new java.util.TreeMap<>();
 
-        synchronized void observe(long height, long now) {
-            if (height < 0 || (!seen.isEmpty() && seen.lastKey() >= height)) return;
-            seen.put(height, now);
-            while (seen.size() > MAX_HEIGHTS) seen.pollFirstEntry();
+        synchronized void observe(long height, long now, long delayMs) {
+            if (height >= 0 && (seen.isEmpty() || seen.lastKey() < height)) seen.put(height, now);
+            // Compact: of the entries whose delay has elapsed, keep the newest as the watermark.
+            Map.Entry<Long, Long> watermark = null;
+            for (Map.Entry<Long, Long> entry : seen.entrySet()) {
+                if (entry.getValue() + delayMs <= now) {
+                    watermark = entry;
+                } else {
+                    break;
+                }
+            }
+            if (watermark != null) seen.headMap(watermark.getKey(), false).clear();
         }
 
         synchronized long timeOf(long height, long now) {
             Map.Entry<Long, Long> at = seen.ceilingEntry(height);
             return at == null ? now : at.getValue();
+        }
+
+        synchronized int size() {
+            return seen.size();
         }
     }
 
