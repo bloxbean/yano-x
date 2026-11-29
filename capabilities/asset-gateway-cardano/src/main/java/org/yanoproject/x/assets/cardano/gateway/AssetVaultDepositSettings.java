@@ -49,6 +49,7 @@ import static org.yanoproject.x.assets.cardano.gateway.SettingsValues.required;
  * datum.max-bytes             default 16384
  * datum.max-depth             default 16
  * min-stability-depth         1..100000, default 1; the consuming machine checks the chain's l1.stability-depth
+ * open-vault.*                ADR-065: the optional open vault ({@link OpenVaultObserverSettings})
  * </pre>
  *
  * v1 has exactly one vault per asset (I29) and vault ordinal 0. Every value is part of the
@@ -57,7 +58,8 @@ import static org.yanoproject.x.assets.cardano.gateway.SettingsValues.required;
 public record AssetVaultDepositSettings(int addressNetworkId, long networkMagic, String chainId, Hash32 genesisId,
                                         String applicationId, String profileId, long profileVersion,
                                         Hash32 domainId, List<Vault> vaults, DatumPreflight datumBounds,
-                                        int minStabilityDepth, ProgrammableBackend programmableBackend) {
+                                        int minStabilityDepth, ProgrammableBackend programmableBackend,
+                                        Optional<OpenVaultObserverSettings> openVault) {
     public static final int MAX_VAULTS = 16;
     public static final String DEFAULT_APPLICATION_ID = "asset-payments";
     public static final String DEFAULT_PROFILE_ID = "anchored-claim-vault-v1";
@@ -228,9 +230,16 @@ public record AssetVaultDepositSettings(int addressNetworkId, long networkMagic,
         // Depth 0 would credit deposits from blocks that can still roll back (ADR-059 D5).
         int minDepth = (int) bounded(optional(settings, "min-stability-depth", "1"), 1, 100_000,
                 "min-stability-depth");
+        Optional<OpenVaultObserverSettings> openVault = OpenVaultObserverSettings.parse(settings, domainId, networkId,
+                Optional.empty());
+        openVault.ifPresent(open -> {
+            if (addresses.contains(open.address()) || addresses.contains(open.shardAddress())) {
+                throw new IllegalArgumentException("the open-vault addresses must differ from every vault's");
+            }
+        });
         return new AssetVaultDepositSettings(networkId, magic, chainId, genesis, applicationId, profileId,
                 profileVersion, domainId, vaults, bounds, minDepth,
-                ProgrammableBackend.parse(settings.get("programmable-backend")));
+                ProgrammableBackend.parse(settings.get("programmable-backend")), openVault);
     }
 
     /** Every consensus-relevant value in a fixed order and normalized form. */
@@ -264,6 +273,8 @@ public record AssetVaultDepositSettings(int addressNetworkId, long networkMagic,
         if (vaults.stream().anyMatch(vault -> vault.cip113().isPresent())) {
             fields.put("programmable-backend", programmableBackend.id());
         }
+        // ADR-065 D5: the open-vault block; absent, the identity bytes are unchanged (I55).
+        openVault.ifPresent(open -> open.identityFields(fields));
         fields.put("datum.max-bytes", String.valueOf(datumBounds.maxBytes()));
         fields.put("datum.max-depth", String.valueOf(datumBounds.maxDepth()));
         fields.put("min-stability-depth", String.valueOf(minStabilityDepth));

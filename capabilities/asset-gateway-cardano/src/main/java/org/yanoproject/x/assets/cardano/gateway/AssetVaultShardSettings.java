@@ -43,6 +43,8 @@ import static org.yanoproject.x.assets.cardano.gateway.SettingsValues.required;
  * vaults.N.cip113.exit-delegate-hash  56 hex, for cip113: the exit delegate e the custody script h takes
  * programmable-backend         julc | aiken, default julc: the custody backend of every CIP-113 vault (ADR-061 D3)
  * min-stability-depth          1..100000, default 1
+ * open-vault.*                 ADR-065: the optional open vault, its shard the shard-backend's shard of it
+ *                              ({@link OpenVaultObserverSettings})
  * </pre>
  *
  * The vault set is fixed at genesis (D5). Every value is part of the observer's consensus identity; invalid settings
@@ -52,7 +54,8 @@ import static org.yanoproject.x.assets.cardano.gateway.SettingsValues.required;
  * members with different backends have different consensus identities.
  */
 record AssetVaultShardSettings(DomainSettings domain, ShardBackend shardBackend, List<Vault> vaults,
-                               int minStabilityDepth, ProgrammableBackend programmableBackend) {
+                               int minStabilityDepth, ProgrammableBackend programmableBackend,
+                               Optional<OpenVaultObserverSettings> openVault) {
     /** The nullifier-shard backend setting (ADR-059 r23). */
     static final String SHARD_BACKEND = "shard-backend";
     /** The CIP-113 custody backend setting (ADR-061 D3). */
@@ -202,7 +205,15 @@ record AssetVaultShardSettings(DomainSettings domain, ShardBackend shardBackend,
         }
         int minDepth = (int) bounded(optional(settings, "min-stability-depth", "1"), 1, 100_000,
                 "min-stability-depth");
-        return new AssetVaultShardSettings(domain, backend, vaults, minDepth, programmableBackend);
+        Optional<OpenVaultObserverSettings> openVault = OpenVaultObserverSettings.parse(settings, domain.domainId(),
+                domain.addressNetworkId(), Optional.of(backend));
+        openVault.ifPresent(open -> {
+            if (addresses.contains(open.address()) || addresses.contains(open.shardAddress())
+                    || policies.contains(open.shardPolicyHex())) {
+                throw new IllegalArgumentException("the open vault has its own addresses and shard policy (D1)");
+            }
+        });
+        return new AssetVaultShardSettings(domain, backend, vaults, minDepth, programmableBackend, openVault);
     }
 
     /** Every consensus-relevant value in a fixed order and normalized form. */
@@ -231,6 +242,8 @@ record AssetVaultShardSettings(DomainSettings domain, ShardBackend shardBackend,
         if (vaults.stream().anyMatch(Vault::programmable)) {
             fields.put(PROGRAMMABLE_BACKEND, programmableBackend.id());
         }
+        // ADR-065 D5: the open-vault block; absent, the identity bytes are unchanged (I55).
+        openVault.ifPresent(open -> open.identityFields(fields));
         fields.put("min-stability-depth", String.valueOf(minStabilityDepth));
         List<String> out = new ArrayList<>();
         fields.forEach((key, value) -> out.add(key + "=" + value));
