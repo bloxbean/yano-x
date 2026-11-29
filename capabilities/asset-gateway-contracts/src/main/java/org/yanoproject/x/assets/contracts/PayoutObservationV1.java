@@ -23,10 +23,16 @@ import java.util.Optional;
  * <p>Wire form: {@code [1, 0, domain_id, vault_id, tx_id, slot, block_hash, shard_index, shard_output_index,
  * source, [+ claim_id], [+ [recipient, quantity, lovelace]], [] / [output_index, registered_quantity, lovelace,
  * other_asset_count, value_hash]]}, one payout per claim id, in the same order.
+ *
+ * <p><b>The open vault's sweep (ADR-065 D5, D11)</b> adds a 14th element, {@code swept_assets}: blake2b-256 of the
+ * canonical {@link AssetValue} CBOR of output 0's native assets ({@link #sweptAssetsDigest}). A sweep claim's scope
+ * ({@code laneOf(value)}) cannot tell 1A+2B from 1A+1B, so confirmation compares this digest with the reserved
+ * {@code SWEEP_UNATTRIBUTED} leaf's committed value. It is present exactly in that form.
  */
 public record PayoutObservationV1(Hash32 domainId, Hash32 vaultId, Hash32 txId, long slot, Hash32 blockHash,
                                   int shardIndex, long shardOutputIndex, Source source, List<Hash32> claimIds,
-                                  List<Payout> payouts, Optional<Continuation> continuation, boolean openVault)
+                                  List<Payout> payouts, Optional<Continuation> continuation, boolean openVault,
+                                  Optional<Hash32> sweptAssets)
         implements PayoutClaimV1 {
 
     /** Where the paid claim ids were read. The code is the wire value. */
@@ -55,7 +61,23 @@ public record PayoutObservationV1(Hash32 domainId, Hash32 vaultId, Hash32 txId, 
                                int shardIndex, long shardOutputIndex, Source source, List<Hash32> claimIds,
                                List<Payout> payouts, Optional<Continuation> continuation) {
         this(domainId, vaultId, txId, slot, blockHash, shardIndex, shardOutputIndex, source, claimIds, payouts,
-                continuation, false);
+                continuation, false, Optional.empty());
+    }
+
+    /** A payout of either custody without the swept-assets digest: every form but the open vault's sweep. */
+    public PayoutObservationV1(Hash32 domainId, Hash32 vaultId, Hash32 txId, long slot, Hash32 blockHash,
+                               int shardIndex, long shardOutputIndex, Source source, List<Hash32> claimIds,
+                               List<Payout> payouts, Optional<Continuation> continuation, boolean openVault) {
+        this(domainId, vaultId, txId, slot, blockHash, shardIndex, shardOutputIndex, source, claimIds, payouts,
+                continuation, openVault, Optional.empty());
+    }
+
+    /** ADR-065: blake2b-256 of the canonical {@link AssetValue} CBOR of a swept output's native assets. */
+    public static Hash32 sweptAssetsDigest(AssetValue nativeAssets) {
+        if (nativeAssets.quantityOf(AssetId.ADA).signum() != 0) {
+            throw new IllegalArgumentException("the swept assets are native assets only");
+        }
+        return Hash32.of(com.bloxbean.cardano.client.crypto.Blake2bUtil.blake2bHash256(nativeAssets.encode()));
     }
 
     public PayoutObservationV1 {
@@ -76,6 +98,10 @@ public record PayoutObservationV1(Hash32 domainId, Hash32 vaultId, Hash32 txId, 
         if (source == Source.CONTINUATION && continuation.isEmpty()) {
             throw new IllegalArgumentException("a continuation-sourced payout carries its continuation");
         }
+        Objects.requireNonNull(sweptAssets, "swept assets");
+        if (sweptAssets.isPresent() != (openVault && source == Source.SWEEP_PAID)) {
+            throw new IllegalArgumentException("exactly an open-vault sweep carries its swept-assets digest");
+        }
     }
 
     @Override
@@ -90,6 +116,7 @@ public record PayoutObservationV1(Hash32 domainId, Hash32 vaultId, Hash32 txId, 
         payouts.forEach(payout -> outputs.add(payout.toItem()));
         array.add(outputs);
         array.add(continuation.map(Continuation::toItem).orElseGet(Array::new));
+        sweptAssets.ifPresent(digest -> array.add(AssetCbor.bstr(digest.bytes())));
         return AssetCbor.encode(array);
     }
 
@@ -106,7 +133,8 @@ public record PayoutObservationV1(Hash32 domainId, Hash32 vaultId, Hash32 txId, 
                 PayoutClaims.hash(items.get(4)), AssetCbor.uintLong(items.get(5)), PayoutClaims.hash(items.get(6)),
                 PayoutClaims.shard(items.get(7)), AssetCbor.uintLong(items.get(8)),
                 Source.fromCode(AssetCbor.uintLong(items.get(9))), claimIds, payouts,
-                rest.isEmpty() ? Optional.empty() : Optional.of(Continuation.fromFields(rest)), openVault);
+                rest.isEmpty() ? Optional.empty() : Optional.of(Continuation.fromFields(rest)), openVault,
+                items.size() == 14 ? Optional.of(PayoutClaims.hash(items.get(13))) : Optional.empty());
     }
 
     public static PayoutObservationV1 decode(byte[] cbor) {

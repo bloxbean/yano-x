@@ -29,7 +29,8 @@ class OpenVaultVectorTest {
         HexFormat hex = HexFormat.of();
         for (String name : committed.stringPropertyNames()) {
             byte[] bytes = hex.parseHex(committed.getProperty(name));
-            if (name.startsWith("claim.open-payout")) {
+            if (name.startsWith("claim.open-payout") || name.startsWith("claim.open-balance-exit")
+                    || name.startsWith("claim.open-sweep")) {
                 assertThat(PayoutClaimV1.decode(bytes).encode()).as(name).isEqualTo(bytes);
                 assertThat(PayoutClaimV1.decode(bytes).openVault()).as(name).isTrue();
             } else if (name.startsWith("claim.exit-mode")) {

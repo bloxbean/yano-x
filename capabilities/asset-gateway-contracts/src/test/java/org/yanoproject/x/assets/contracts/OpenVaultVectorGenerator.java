@@ -77,6 +77,18 @@ public final class OpenVaultVectorGenerator {
                 List.of(new PayoutClaimV1.Payout(recipient, BigInteger.valueOf(40), BigInteger.valueOf(1_200_000))),
                 Optional.of(new PayoutClaimV1.Continuation(2, BigInteger.valueOf(60), BigInteger.valueOf(2_000_000),
                         0, single)), true).encode()));
+        Hash32 nullifier = GatewayIds.escapeNullifier(lane, keyHash);
+        out.put("claim.open-balance-exit", hex.formatHex(new BalanceExitObservationV1(domain, lane, tx, 4_242_424,
+                block, 3, 1, nullifier, keyHash, new PayoutClaimV1.Payout(recipient, BigInteger.valueOf(40),
+                BigInteger.valueOf(1_200_000)), new PayoutClaimV1.Continuation(2, BigInteger.valueOf(60),
+                BigInteger.valueOf(2_000_000), 0, single), true).encode()));
+        AssetValue swept = AssetValue.of(Map.of(usdm, BigInteger.TWO, ff, BigInteger.ONE));
+        Hash32 sweptDigest = PayoutObservationV1.sweptAssetsDigest(swept);
+        out.put("value.swept-assets.hash", sweptDigest.hex());
+        out.put("claim.open-sweep", hex.formatHex(new PayoutObservationV1(domain, open, tx, 4_242_424, block, 4, 1,
+                PayoutObservationV1.Source.SWEEP_PAID, List.of(claimId), List.of(new PayoutClaimV1.Payout(recipient,
+                BigInteger.ZERO, BigInteger.valueOf(3_000_000))), Optional.empty(), true, Optional.of(sweptDigest))
+                .encode()));
         out.put("claim.exit-mode", hex.formatHex(new ExitModeObservationV1(tx, 0, 4_242_424, block,
                 Hash32.ofHex(FROZEN_ROOT), 1_234, 1_764_000_000_000L).encode()));
         return out;

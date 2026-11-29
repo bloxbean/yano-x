@@ -46,8 +46,9 @@ import java.util.Optional;
  * authenticated payout form before any registry lookup:
  * <ul>
  *   <li><b>sweep</b> ({@code SweepPaidV1}): the one claim id is confirmed against the reserved governed sweep claim,
- *       its value-derived scope (the reported id, which may be {@code OpenVaultId} or an unlisted lane) and its
- *       committed value, with no registry lookup;</li>
+ *       its value-derived scope (the reported id, which may be {@code OpenVaultId} or an unlisted lane), its
+ *       committed native-asset map (the observation's swept-assets digest) and at least its lovelace, with no
+ *       registry lookup;</li>
  *   <li><b>balance exit</b>: the escape nullifier is checked against the reported lane id and recorded once, as
  *       above;</li>
  *   <li><b>ordinary</b> ({@code Settle}, {@code Exit}): if the lane is listed, the claims are confirmed by id as for a
@@ -319,7 +320,8 @@ public final class PayoutConfirmation {
                 case BalanceExitObservationV1 exit -> redeem(store, exit, height);
                 case PayoutObservationV1 payout when payout.source() == PayoutObservationV1.Source.SWEEP_PAID ->
                         confirm(store, payout, new VaultBinding(payout.vaultId(), AssetId.ADA), height, blockTimeMs,
-                                (id, out) -> planSweep(store, id, out, payout.vaultId()));
+                                (id, out) -> planSweep(store, id, out, payout.vaultId(),
+                                        payout.sweptAssets().orElseThrow()));
                 case PayoutObservationV1 payout -> confirmLane(store, payout, height, blockTimeMs);
             };
         }
@@ -389,7 +391,8 @@ public final class PayoutConfirmation {
      * ADR-065 D5 sweep form: the claim must be a reserved governed sweep whose leaf names the value-derived scope,
      * pays the same recipient, and commits the lane quantity and at most the lovelace the payout carries.
      */
-    private Planned planSweep(AssetAccounts.Store store, Hash32 claimId, PayoutClaimV1.Payout payout, Hash32 scope) {
+    private Planned planSweep(AssetAccounts.Store store, Hash32 claimId, PayoutClaimV1.Payout payout, Hash32 scope,
+                              Hash32 sweptAssets) {
         Optional<ClaimStatusV1> status;
         Optional<ClaimLeafV1> leaf;
         try {
@@ -411,7 +414,10 @@ public final class PayoutConfirmation {
             mismatch = Reason.WRONG_VAULT;
         } else if (!Arrays.equals(leaf.get().recipient(), payout.recipient())) {
             mismatch = Reason.RECIPIENT;
-        } else if (!laneQuantity(leaf.get().value(), scope).equals(payout.quantity())) {
+        } else if (!laneQuantity(leaf.get().value(), scope).equals(payout.quantity())
+                || leaf.get().value().quantityOf(AssetId.ADA).signum() != 0
+                || !PayoutObservationV1.sweptAssetsDigest(leaf.get().value()).equals(sweptAssets)) {
+            // The committed asset map, not just the lane quantity: 1A+2B never confirms a 1A+1B sweep.
             mismatch = Reason.QUANTITY;
         } else if (payout.lovelace().compareTo(leaf.get().vaultLovelace()) < 0) {
             mismatch = Reason.LOVELACE;
