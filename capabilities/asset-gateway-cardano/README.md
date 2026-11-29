@@ -199,26 +199,28 @@ pins are derived at runtime from the committed registry (`asset-payments/lanes` 
   the applied point stands or cannot be told (its deadline, a missing hash, an unreadable point) makes that address
   alone unreadable. A view that cannot be acquired, or that names no point, fails the snapshot: every report is
   `UNAVAILABLE` (a failed pass never keeps the previous pass's verdicts), and when the ledger flag establishes exit
-  mode each custody address is an `UNAVAILABLE` row with the reason and no point. Once a snapshot was taken, every row
-  of the pass carries its point, `UNAVAILABLE` rows included. The open vault's bootstrap doctor runs once per pass,
-  after the reconciliation reads and outside the retakes. The host holds L1 apply while the pinned read runs, so a
-  pass delays block application for the time it takes to list those addresses: its size is bounded by the outputs at
-  the thread, vault, open-vault and shard addresses, at most the per-address cap each. Keep
-  `reconciliation.interval-ms` well above that time on a vault that holds many outputs, and consolidate custody that
-  grows without bound.
+  mode each custody address is an `UNAVAILABLE` row with the reason and no point. Every row carries the point of the
+  snapshot its attempt acquired, `UNAVAILABLE` rows included, and no point when that attempt acquired none. The open
+  vault's bootstrap doctor runs once per pass, after the checked reports are published and outside the retakes. The
+  host holds L1 apply while the pinned read runs, so a pass delays block application for the time it takes to list
+  those addresses: its size is bounded by the outputs at the thread, vault, open-vault and shard addresses, at most
+  the per-address cap each. Keep `reconciliation.interval-ms` well above that time on a vault that holds many outputs,
+  and consolidate custody that grows without bound.
 - **Committed state against the snapshot.** The committed height is read immediately before the snapshot; committed
-  state at that height reflects only L1 observations that were stable before the snapshot, so the snapshot covers
-  it. Committed reads are not part of the pinned read: in normal mode they are pinned per vault to one committed
-  height. When any report is an alerting shortfall (`DISCREPANCY` or `FLOOR_SHORT`) computed from committed state
-  above that height, for example a deposit credited after the snapshot, the WHOLE pass is taken again (a new covered
-  height, a new full snapshot, a new mode decision and every report), at most 3 times, and otherwise every report is
+  state at that height reflects only L1 observations that were stable before the snapshot, so the snapshot covers it.
+  Committed reads are not part of the pinned read: in normal mode they are pinned per vault to one committed height.
+  When any report is an alerting shortfall (`DISCREPANCY` or `FLOOR_SHORT`) computed from committed state above that
+  height, for example a deposit credited after the snapshot, the WHOLE pass is taken again (a new covered height, a
+  new full snapshot, a new mode decision and every report), at most 3 times, and otherwise every report is
   `UNAVAILABLE` ("committed state newer than the L1 snapshot"). A retake reads the vaults (or the open vault) whose
   shortfall triggered it first, right after its snapshot, so it converges while blocks keep landing. `IN_FLIGHT` is
   not an alert and stands at any height. So every row of a pass has one L1 point and one mode. Known limit: when one
-  snapshot takes longer than the app block interval and traffic keeps committing blocks, even the retake's first
-  reads can land above its covered height, and a persistent alert then shows as `UNAVAILABLE`; a unit that exhausts
-  the retakes on consecutive passes is marked `persistent` in its notes, which operators should treat like
-  the alert. In exit mode the committed height is informational only and never invalidates the raw L1 totals.
+  snapshot takes longer than the app block interval and traffic keeps committing blocks, even the retake's first reads
+  can land above its covered height, and a persistent alert then shows as `UNAVAILABLE`. A unit still triggering when
+  a pass exhausts its retakes, as it was when the previous pass exhausted them, is marked `persistent` in its notes
+  and in the task summary, and the transition is logged once at WARN; any pass that does not exhaust its retakes
+  resets this. Operators should treat a persistent unit like the alert. In exit mode the committed height is
+  informational only and never invalidates the raw L1 totals.
 - **Exit mode.** Exit mode is the ledger's recorded freeze, or the exit-mode thread verified in `EXIT` in the pass's
   snapshot by the exit-mode observer's own strict decoder (a 32-byte frozen root and in-range height and timestamp; a
   malformed datum is neither `EXIT` nor `NORMAL`). Then every pass reports, per address (each dedicated vault's and

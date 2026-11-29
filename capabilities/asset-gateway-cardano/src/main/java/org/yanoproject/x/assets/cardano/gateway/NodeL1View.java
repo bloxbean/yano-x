@@ -226,19 +226,24 @@ final class NodeL1View {
     }
 
     /**
-     * Whether the store now names a known point other than {@code applied} (Q56): a different slot, or the same slot
-     * with two known and different block hashes. A missing hash or an unreadable point is inconclusive (false).
+     * Whether the store now names a known point other than {@code applied} (Q56, Q61): a different slot, or the same
+     * slot with two valid (32-byte hex) and different block hashes. A missing, empty or malformed hash, or an
+     * unreadable point, is inconclusive (false).
      */
     private static boolean pointMoved(RollbackCapableStore store, RollbackCapableStore.AppliedPoint applied) {
         try {
             RollbackCapableStore.AppliedPoint now = store.getLatestAppliedPoint();
             if (now == null || now.slot() < 0) return false;
             if (now.slot() != applied.slot()) return true;
-            return now.blockHash() != null && applied.blockHash() != null
+            return validHash(now.blockHash()) && validHash(applied.blockHash())
                     && !now.blockHash().equalsIgnoreCase(applied.blockHash());
         } catch (RuntimeException unknown) {
             return false;
         }
+    }
+
+    private static boolean validHash(String hash) {
+        return hash != null && hash.matches("[0-9a-fA-F]{64}");
     }
 
     private static Pinned read(UtxoState state, RollbackCapableStore store, RollbackCapableStore.AppliedPoint applied,

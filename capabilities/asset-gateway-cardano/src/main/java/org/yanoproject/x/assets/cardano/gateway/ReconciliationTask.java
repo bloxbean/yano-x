@@ -112,13 +112,22 @@ final class ReconciliationTask {
 
     /** The L1 point of the current pass's latest snapshot, once one was established (Q57). */
     private Optional<VaultReconciliation.L1Point> passPoint = Optional.empty();
-    /** The units whose newer shortfall triggered a retake in the previous pass (O24). */
-    private Set<Hash32> triggeredLastPass = Set.of();
+    /**
+     * The units still triggering when the previous pass exhausted its retakes (O24, Q62); empty after any pass that
+     * did not exhaust them.
+     */
+    private Set<Hash32> exhaustedLastPass = Set.of();
+    /** The units currently marked persistent, so the transition into persistence is logged once (Q63). */
+    private Set<Hash32> persistent = Set.of();
+    /** The note that marks a unit's report persistent (O24). */
+    static final String PERSISTENT = "persistent: this vault's shortfall was newer than the L1 snapshot on"
+            + " consecutive passes";
 
     /**
      * One pass over every vault; returns one line per vault. A pass that fails in any way replaces the previous
-     * verdicts with UNAVAILABLE (Q58); every row carries the pass's snapshot point once one was established (Q57). The
-     * open vault's doctor runs once, after the reconciliation reads and outside its retries (Q59).
+     * verdicts with UNAVAILABLE (Q58); every row carries the point of the snapshot its attempt acquired, when it
+     * acquired one (Q57, Q60). The checked reports are published first; the open vault's doctor then runs once, after
+     * the reconciliation reads and outside its retries, and cannot change them (Q59, Q64).
      */
     synchronized String runOnce() {
         passPoint = Optional.empty();
@@ -133,16 +142,27 @@ final class ReconciliationTask {
             reports = reports.stream().map(report -> report.l1Point().isPresent() ? report
                     : report.withPoint(point.get())).toList();
         }
-        if (openVault.isPresent()) doctor();
         reports.forEach(this::log);
+        // Q63: the transition into persistence is logged once, even while the verdict stays UNAVAILABLE.
+        Set<Hash32> nowPersistent = new LinkedHashSet<>();
+        for (Report report : reports) {
+            if (report.notes().contains(PERSISTENT) && nowPersistent.add(report.vaultId())
+                    && !persistent.contains(report.vaultId())) {
+                LOG.warn("asset reconciliation: vault {} is persistently newer than the L1 snapshot (treat as a"
+                        + " possible alert)", report.vaultId());
+            }
+        }
+        persistent = Set.copyOf(nowPersistent);
         last = List.copyOf(reports);
         boolean conflict = reports.stream().anyMatch(report -> report.verdict() == Verdict.DISCREPANCY);
         boolean unavailable = reports.stream().anyMatch(report -> report.verdict() == Verdict.UNAVAILABLE);
         product.record(conflict ? TaskProduct.Pass.CONFLICT
                 : unavailable ? TaskProduct.Pass.WAITING : TaskProduct.Pass.ACTED);
         reportFile.ifPresent(this::write);
+        // Q64: diagnostics only after the checked reports are published.
+        if (openVault.isPresent()) doctor();
         return String.join("; ", reports.stream().map(report -> "vault " + report.vaultId() + " "
-                + report.verdict()).toList());
+                + report.verdict() + (report.notes().contains(PERSISTENT) ? " (persistent)" : "")).toList());
     }
 
     /**
@@ -193,9 +213,11 @@ final class ReconciliationTask {
             addresses.add(open.shardAddress());
         });
         Set<Hash32> first = new LinkedHashSet<>();
-        Set<Hash32> previous = triggeredLastPass;
-        triggeredLastPass = Set.of();
+        Set<Hash32> previous = exhaustedLastPass;
+        exhaustedLastPass = Set.of(); // Q62: only a pass that exhausts its retakes sets it again
+        Set<Hash32> stillTriggering = Set.of();
         for (int attempt = 0; attempt < ATTEMPTS; attempt++) {
+            passPoint = Optional.empty(); // Q60: a failed attempt never carries a discarded attempt's point
             Optional<Taken> taken = take(addresses);
             if (taken.isEmpty()) {
                 return failedSnapshot("the L1 view could not be acquired or names no applied point (slot and block"
@@ -229,15 +251,16 @@ final class ReconciliationTask {
             // O22, O23: the retake reads every unit that triggered so far right after its snapshot, before committed
             // state moves on.
             first.addAll(newer);
-            triggeredLastPass = Set.copyOf(first);
+            stillTriggering = Set.copyOf(newer);
         }
-        // O24: a unit that also triggered in the previous pass is marked persistent: an alert that a snapshot slower
-        // than the app block interval keeps turning into UNAVAILABLE.
+        // O24, Q62: a unit still triggering when this pass exhausted its retakes, as it was when the previous pass
+        // exhausted them, is marked persistent: an alert that a snapshot slower than the app block interval keeps
+        // turning into UNAVAILABLE.
+        Set<Hash32> exhausted = stillTriggering;
+        exhaustedLastPass = exhausted;
         return unavailableAll("committed state newer than the L1 snapshot").stream()
-                .map(report -> first.contains(unitOf(report.vaultId())) && previous.contains(unitOf(report.vaultId()))
-                        ? report.withNote("persistent: this vault's shortfall was newer than the L1 snapshot on"
-                        + " consecutive passes")
-                        : report)
+                .map(report -> exhausted.contains(unitOf(report.vaultId()))
+                        && previous.contains(unitOf(report.vaultId())) ? report.withNote(PERSISTENT) : report)
                 .toList();
     }
 

@@ -251,6 +251,9 @@ class OpenVaultSettlementRuntimeTest {
     boolean noPoint;
     /** An address whose listing's final check fails while the store stops naming its block hash (Q56). */
     String hashLostAt;
+    /** An address whose listing's final check fails while the store names a malformed hash at the same slot (Q61). */
+    String hashMalformedAt;
+    String hashOverride;
     /** Acquiring the L1 view throws (Q58). */
     boolean viewThrows;
     /** Runs once right after the next pinned read (O19). */
@@ -365,7 +368,8 @@ class OpenVaultSettlementRuntimeTest {
 
             @Override
             public AppliedPoint getLatestAppliedPoint() {
-                return new AppliedPoint(now / 1_000, noPoint ? null : String.format("%064x", now / 1_000));
+                return new AppliedPoint(now / 1_000, noPoint ? null
+                        : hashOverride != null ? hashOverride : String.format("%064x", now / 1_000));
             }
 
             @Override
@@ -375,6 +379,10 @@ class OpenVaultSettlementRuntimeTest {
                 return new PagedReadView(this, subject, () -> {
                     if (subject.equals(staleListingAt)) {
                         throw new IllegalStateException("UTxO query time limit exceeded");
+                    }
+                    if (subject.equals(hashMalformedAt)) {
+                        hashOverride = "zz"; // the same slot, a malformed hash: inconclusive
+                        throw new IllegalStateException("UTxO read view is no longer current");
                     }
                     if (subject.equals(hashLostAt)) {
                         noPoint = true; // the same slot, its hash unknown: inconclusive
@@ -511,8 +519,9 @@ class OpenVaultSettlementRuntimeTest {
         boolean exitMode;
         boolean exitModeUnreadable;
         boolean countersUnreadable;
-        /** How often the doctor's gate was read (Q59). */
+        /** How often the doctor's gate was read (Q59), and what runs then (Q64). */
         int gateReads;
+        Runnable onGate = () -> { };
         /** Runs when the record of {@code depositHook} is looked up (O22: a block landing mid-pass). */
         Hash32 depositHook;
         Runnable onDeposit = () -> { };
@@ -563,6 +572,7 @@ class OpenVaultSettlementRuntimeTest {
                 }
                 case OpenVaultQueries.OPEN_VAULT_GATE -> {
                     gateReads++;
+                    onGate.run();
                     yield new byte[0];
                 }
                 default -> new byte[0];
@@ -1495,9 +1505,63 @@ class OpenVaultSettlementRuntimeTest {
         assertThat(pinnedReads).isEqualTo(ReconciliationTask.ATTEMPTS);
         assertThat(report(lagging, LANE_A_ID).notes()).noneMatch(note -> note.contains("persistent"));
         // O24: the same unit exhausting the retakes on consecutive passes is marked persistent.
-        lagging.runOnce();
+        String summary = lagging.runOnce();
         assertThat(report(lagging, LANE_A_ID).notes()).anyMatch(note -> note.contains("persistent"));
         assertThat(report(lagging, settingsDedicatedId()).notes()).noneMatch(note -> note.contains("persistent"));
+        // Q63: the task summary names the persistence.
+        assertThat(summary).contains("vault " + LANE_A_ID + " UNAVAILABLE (persistent)");
+
+        // Q62: a converged pass (traffic pauses; the shortfall is then read at the covered height) resets it, so the
+        // next exhausted pass is not persistent, and the one after it is again.
+        afterPinnedRead = null;
+        lagging.runOnce();
+        assertThat(report(lagging, LANE_A_ID).verdict()).isEqualTo(VaultReconciliation.Verdict.DISCREPANCY);
+        afterPinnedRead = advance[0];
+        lagging.runOnce();
+        assertThat(report(lagging, LANE_A_ID).verdict()).isEqualTo(VaultReconciliation.Verdict.UNAVAILABLE);
+        assertThat(report(lagging, LANE_A_ID).notes()).noneMatch(note -> note.contains("persistent"));
+        lagging.runOnce();
+        assertThat(report(lagging, LANE_A_ID).notes()).anyMatch(note -> note.contains("persistent"));
+    }
+
+    /**
+     * Q60: an attempt whose snapshot fails after an earlier attempt acquired one leaves no point on the rows: a
+     * discarded attempt's point is never reported.
+     */
+    @Test
+    void aFailedRetakeCarriesNoDiscardedPoint() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.counters.put(LANE_A_ID, owes(1_000_000, 60_000_000));
+        node.ledger.counters.put(LANE_B_ID, owes(1_000_000, 60_000_000));
+        afterPinnedRead = () -> {
+            node.ledger.counters.put(LANE_A_ID, owes(1_000_700, 61_400_000));
+            node.ledger.height = 8;
+            noPoint = true; // the retake's snapshot cannot name its point
+        };
+        ReconciliationTask task = reconciliation(node);
+        task.runOnce();
+        assertThat(pinnedReads).isEqualTo(2);
+        assertThat(task.lastReports()).isNotEmpty().allSatisfy(report -> {
+            assertThat(report.verdict()).isEqualTo(VaultReconciliation.Verdict.UNAVAILABLE);
+            assertThat(report.l1Point()).isEmpty();
+        });
+    }
+
+    /** Q64: the checked reports are published before the doctor runs, so the doctor sees this pass's reports. */
+    @Test
+    void theReportsArePublishedBeforeTheDoctorRuns() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.counters.put(LANE_A_ID, owes(1_000_000, 60_000_000));
+        node.ledger.counters.put(LANE_B_ID, owes(1_000_000, 60_000_000));
+        ReconciliationTask task = reconciliation(node);
+        task.runOnce();
+        node.ledger.exitMode = true;
+        List<VaultReconciliation.Verdict> seenByDoctor = new ArrayList<>();
+        node.ledger.onGate = () -> task.lastReports().forEach(report -> seenByDoctor.add(report.verdict()));
+        task.runOnce();
+        assertThat(seenByDoctor).isNotEmpty().containsOnly(VaultReconciliation.Verdict.EXIT_MODE);
     }
 
     /** Q48, O20: an address over the per-address cap is UNAVAILABLE with the reason, never a silent truncation. */
@@ -1553,6 +1617,21 @@ class OpenVaultSettlementRuntimeTest {
         node.ledger.counters.put(LANE_A_ID, owes(1_000_000, 60_000_000));
         node.ledger.counters.put(LANE_B_ID, owes(1_000_000, 60_000_000));
         hashLostAt = enterprise(DEDICATED_HASH);
+        ReconciliationTask task = reconciliation(node);
+        task.runOnce();
+        assertThat(pinnedReads).isEqualTo(1);
+        assertThat(report(task, settingsDedicatedId()).verdict()).isEqualTo(VaultReconciliation.Verdict.UNAVAILABLE);
+        assertThat(report(task, LANE_A_ID).verdict()).isEqualTo(VaultReconciliation.Verdict.BALANCED);
+    }
+
+    /** Q61: at the same slot, a malformed hash is inconclusive too: that address alone is unreadable. */
+    @Test
+    void aFinalCheckWithAMalformedHashIsAddressLocal() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.counters.put(LANE_A_ID, owes(1_000_000, 60_000_000));
+        node.ledger.counters.put(LANE_B_ID, owes(1_000_000, 60_000_000));
+        hashMalformedAt = enterprise(DEDICATED_HASH);
         ReconciliationTask task = reconciliation(node);
         task.runOnce();
         assertThat(pinnedReads).isEqualTo(1);
