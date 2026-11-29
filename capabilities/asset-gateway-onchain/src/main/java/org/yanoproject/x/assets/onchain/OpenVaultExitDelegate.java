@@ -148,7 +148,12 @@ public final class OpenVaultExitDelegate {
         PlutusData mode = GatewayTx.exitModeDatum(tx.referenceInputs(), exitModeThreadPolicyId, exitModeScriptHash);
         long tag = Builtins.constrTag(action);
         PlutusData withdrawals = (PlutusData) (Object) tx.withdrawals();
+        // DelegatedActionV1 is exactly Constr 0 [hash, action]; the action has exactly its D3 field count.
         if (Builtins.constrTag(credential) != 1 || Builtins.constrTag(mode) != 1 || tag < 5 || tag > 8
+                || Builtins.constrTag(redeemer) != 0
+                || !Builtins.nullList(Builtins.tailList(Builtins.tailList(Builtins.constrFields(redeemer))))
+                || lengthOf(Builtins.constrFields(action))
+                != Builtins.indexByteString("34912118101".getBytes(), tag) - 48
                 || vaults.isEmpty()
                 || Builtins.lengthOfByteString(vaultHash) != 28
                 || !Builtins.equalsData(GatewayTx.spendRedeemer(tx, vaults.head().outRef()), action)
@@ -167,9 +172,9 @@ public final class OpenVaultExitDelegate {
                     && MpfOnChainVerifier.verifyAbsence(refund.proof(), frozenRoot);
             case RefundUncredited refund -> refundShapeValid(tx, vaultHash, vaults)
                     && depositRecordProved(refund.proof(), vaults.head(), frozenRoot);
-            case BalanceExit exit -> Builtins.lengthOfByteString(exit.lane().policyId()) == 28
+            case BalanceExit exit -> laneValid(exit.lane())
                     && balanceExitValid(exit, frozenRoot, tx, vaultHash, vaults);
-            case Consolidate consolidate -> Builtins.lengthOfByteString(consolidate.lane().policyId()) == 28
+            case Consolidate consolidate -> laneValid(consolidate.lane())
                     && !vaults.tail().isEmpty()
                     && vaultsAccepted(vaults, laneIdOf(consolidate.lane()))
                     && mergeValid(tx, vaultHash, vaults, consolidate.lane());
@@ -179,6 +184,22 @@ public final class OpenVaultExitDelegate {
             case A3 a -> false;
             case A4 a -> false;
         };
+    }
+
+    /** As {@code OpenVaultValidator.laneValid}: exactly {@code Constr 0 [policy(28), name(<= 32)]}. */
+    private static boolean laneValid(Lane lane) {
+        PlutusData data = (PlutusData) (Object) lane;
+        return Builtins.constrTag(data) == 0
+                && Builtins.nullList(Builtins.tailList(Builtins.tailList(Builtins.constrFields(data))))
+                && Builtins.lengthOfByteString(lane.policyId()) == 28
+                && Builtins.lengthOfByteString(lane.assetName()) <= 32;
+    }
+
+    private static long lengthOf(PlutusData list) {
+        if (Builtins.nullList(list)) {
+            return 0;
+        }
+        return 1 + lengthOf(Builtins.tailList(list));
     }
 
     private static byte[] laneIdOf(Lane lane) {
@@ -436,8 +457,17 @@ public final class OpenVaultExitDelegate {
                 && idChunks(encoded, at + 34, end);
     }
 
+    /** As {@code OpenVaultValidator.laneClean}: lovelace alone, or exactly one native asset of {@code laneId}. */
     private static boolean laneClean(Value value, byte[] laneId) {
-        return Builtins.nullList(Builtins.tailList(Builtins.unMapData(value)))
-                || Builtins.equalsByteString(OpenVaultCodec.laneOf(gatewayDomainId, value), laneId);
+        PlutusData rest = Builtins.tailList(Builtins.unMapData(value));
+        return Builtins.nullList(rest)
+                || (Builtins.nullList(Builtins.tailList(rest)) && onlyLane(Builtins.headList(rest), laneId));
+    }
+
+    private static boolean onlyLane(PlutusData policy, byte[] laneId) {
+        PlutusData tokens = Builtins.unMapData(Builtins.sndPair(policy));
+        return Builtins.nullList(Builtins.tailList(tokens))
+                && Builtins.equalsByteString(OpenVaultCodec.laneId(gatewayDomainId, Builtins.unBData(
+                Builtins.fstPair(policy)), Builtins.unBData(Builtins.fstPair(Builtins.headList(tokens)))), laneId);
     }
 }

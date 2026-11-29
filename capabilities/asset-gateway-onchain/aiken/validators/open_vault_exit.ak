@@ -76,6 +76,13 @@ validator open_vault_exit(
               builtin.unconstr_index(mode) != 1,
               tag < 5,
               tag > 8,
+              // DelegatedActionV1 is exactly Constr 0 [hash, action]; the
+              // action has exactly its D3 field count.
+              builtin.unconstr_index(redeemer) != 0,
+              !builtin.null_list(
+                builtin.tail_list(builtin.tail_list(delegated)),
+              ),
+              !ov.arity_valid(action, tag),
               builtin.length_of_bytearray(vault_hash) != 28,
               !builtin.equals_data(
                 gateway_tx.spend_redeemer(self.redeemers, lead.output_reference),
@@ -138,7 +145,7 @@ validator open_vault_exit(
                 // BalanceExit (059-D8g §4, D16).
                 let lane = builtin.unconstr_fields(field(fields, 7))
                 let policy = builtin.un_b_data(builtin.head_list(lane))
-                builtin.length_of_bytearray(policy) == 28 && balance_exit_valid(
+                ov.lane_valid(field(fields, 7)) && balance_exit_valid(
                   fields,
                   policy,
                   builtin.un_b_data(field(lane, 1)),
@@ -157,7 +164,7 @@ validator open_vault_exit(
                 let lane = builtin.unconstr_fields(builtin.head_list(fields))
                 let policy = builtin.un_b_data(builtin.head_list(lane))
                 and {
-                  builtin.length_of_bytearray(policy) == 28,
+                  ov.lane_valid(builtin.head_list(fields)),
                   {
                     let name = builtin.un_b_data(field(lane, 1))
                     and {
