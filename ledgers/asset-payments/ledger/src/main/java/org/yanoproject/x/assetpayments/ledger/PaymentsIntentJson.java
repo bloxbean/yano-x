@@ -34,7 +34,12 @@ import java.util.Locale;
  * REVOKE_SESSION      {"grantId": hex32}
  * REQUEST_WITHDRAWAL  {"vaultId": hex32, "recipient": hex | bech32, "amount": "n", "vaultLovelace": "n"}
  * ROTATE_OWNER        {"address": hex | bech32}   (the new owner's signing address)
+ * CLAIM_DEPOSIT       {"depositId": hex32}        (ADR-065 D8; owner only)
+ * RELEASE_DEPOSIT     {"depositId": hex32}        (ADR-065 D9; owner only)
  * </pre>
+ *
+ * <p>The two ADR-065 actions are encoded on every chain (encoding is pure bytes); a chain without an open vault
+ * rejects them at execution ({@code AssetPaymentsStateMachine#supported}).
  */
 final class PaymentsIntentJson {
     static final int UP_TO_32 = -1;
@@ -47,8 +52,10 @@ final class PaymentsIntentJson {
 
     static IntentEnvelopeV1 envelope(JsonNode json, IntentEnvelopeV1.Domain domain) {
         String action = text(json, "action");
-        if (!AssetPaymentsContract.ACTIONS.contains(action)) {
-            throw new IllegalArgumentException("action is not one of " + AssetPaymentsContract.ACTIONS);
+        if (!AssetPaymentsContract.ACTIONS.contains(action)
+                && !AssetPaymentsContract.OPEN_VAULT_ACTIONS.contains(action)) {
+            throw new IllegalArgumentException("action is not one of " + AssetPaymentsContract.ACTIONS + " or "
+                    + AssetPaymentsContract.OPEN_VAULT_ACTIONS);
         }
         JsonNode who = json.path("authorizer");
         IntentEnvelopeV1.Authorizer authorizer = switch (who.path("kind").asText("OWNER")) {
@@ -102,6 +109,8 @@ final class PaymentsIntentJson {
                 }
                 yield WalletAuthorizer.rotationBody(target);
             }
+            case AssetPaymentsContract.CLAIM_DEPOSIT, AssetPaymentsContract.RELEASE_DEPOSIT ->
+                    new PaymentsBodies.DepositRef(Hash32.of(hex(body, "depositId", 32))).encode();
             default -> throw new IllegalArgumentException("unsupported action");
         };
     }
