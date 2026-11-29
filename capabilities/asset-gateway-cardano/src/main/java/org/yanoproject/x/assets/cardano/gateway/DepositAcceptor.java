@@ -105,6 +105,10 @@ final class DepositAcceptor {
                 return lastOutcome = OwnerAssembly.WARMING_UP;
             }
             List<String> outcomes = new ArrayList<>();
+            if (!node.settings().pins().isEmpty()) {
+                node.committed().counters(node.settings().pins().getFirst().vaultId())
+                        .ifPresent(view -> heights.observe(view.height(), node.clock().getAsLong()));
+            }
             // ADR-065 D12: the dedicated vaults, then each listed lane of the open vault (one lane per Accept).
             for (VaultPins pins : OpenVaultLanes.all(node.settings(), node.committed())) {
                 try {
@@ -242,7 +246,7 @@ final class DepositAcceptor {
             if (record.isPresent() && record.get().status() == DepositRecordV1.Status.CREDITED
                     && record.get().vaultId().equals(pins.vaultId()) && record.get().height() <= anchorHeight
                     && sameOutput && node.timeOf(record.get().slot()) <= youngest
-                    && creditOldEnough(pins, id.get(), now)) {
+                    && creditOldEnough(pins, record.get(), now)) {
                 credited.add(out);
             }
         }
@@ -251,24 +255,39 @@ final class DepositAcceptor {
     }
 
     /**
-     * ADR-065 D10 (O4): a lane's deposit may have been credited long after it landed, by {@code CLAIM_DEPOSIT}, so a
-     * relaying non-owner also counts its delay from when it first saw the record {@code CREDITED} (the committed
-     * record carries the credit's app height, not its time). The owner, and a dedicated vault (whose records are
-     * credited at observation), are unaffected. Node-local and conservative: a restart starts the count again.
+     * ADR-065 D10 (O4, Q21): a lane's deposit may have been credited long after it landed, by {@code CLAIM_DEPOSIT},
+     * so a relaying non-owner also counts its delay from the credit: the committed record's credit height, mapped to
+     * the time this node first saw committed state at or above that height ({@link HeightClock}). It is keyed by
+     * height, not by deposit, so no number of deposits evicts it. The owner, and a dedicated vault (whose records are
+     * credited at observation), are unaffected.
      */
-    private boolean creditOldEnough(VaultPins pins, Hash32 depositId, long now) {
+    private boolean creditOldEnough(VaultPins pins, DepositRecordV1 record, long now) {
         if (cosign != null || !pins.openVault()) return true;
-        long first = creditedSince.computeIfAbsent(depositId, ignored -> now);
-        return first + node.settings().tasks().relayerAcceptDelayMs() <= now;
+        return heights.timeOf(record.height(), now) + node.settings().tasks().relayerAcceptDelayMs() <= now;
     }
 
-    /** When this relayer first saw each lane deposit {@code CREDITED}; the least recently seen is dropped first. */
-    private final Map<Hash32, Long> creditedSince = new java.util.LinkedHashMap<>(16, 0.75f, true) {
-        @Override
-        protected boolean removeEldestEntry(Map.Entry<Hash32, Long> eldest) {
-            return size() > 65_536;
+    /**
+     * A node-local watermark from committed app heights to the time this node first saw them, read once per pass. A
+     * height newer than every entry is "now"; one older than every entry maps to the oldest entry (this node's start),
+     * so the count is conservative across a restart. At most {@link #MAX_HEIGHTS} entries, the oldest dropped first.
+     */
+    static final class HeightClock {
+        static final int MAX_HEIGHTS = 8_192;
+        private final java.util.TreeMap<Long, Long> seen = new java.util.TreeMap<>();
+
+        synchronized void observe(long height, long now) {
+            if (height < 0 || (!seen.isEmpty() && seen.lastKey() >= height)) return;
+            seen.put(height, now);
+            while (seen.size() > MAX_HEIGHTS) seen.pollFirstEntry();
         }
-    };
+
+        synchronized long timeOf(long height, long now) {
+            Map.Entry<Long, Long> at = seen.ceilingEntry(height);
+            return at == null ? now : at.getValue();
+        }
+    }
+
+    private final HeightClock heights = new HeightClock();
 
     /** A built {@code Accept}, or why none was built. */
     record Attempt(AcceptTxBuilder.Built built, String failure) {

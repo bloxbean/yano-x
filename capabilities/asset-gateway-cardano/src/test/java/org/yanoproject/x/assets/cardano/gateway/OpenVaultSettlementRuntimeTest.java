@@ -1039,21 +1039,43 @@ class OpenVaultSettlementRuntimeTest {
             now = at;
         }
         DepositAcceptor acceptor = product.acceptor().orElseThrow();
-        String deposit = "69".repeat(32);
+        relayer.ledger.height = 440;
+        assertThat(acceptor.runOnce()).isNotEmpty(); // the relayer has watched committed height 440 from now on
+        // 80 lane deposits that landed a day ago, all claimed (credited) at height 450, after a minute.
+        now += 60_000;
+        relayer.ledger.height = 450;
         byte[] datum = new DepositDatumV1(filled(28, 0xa1), new Address(feeAddress()).getBytes(), filled(28, 0xc1))
                 .encode();
-        put(utxo(deposit, 0, enterprise(vaultHash), 2_000_000, asset(LANE_A, 70), datum, null));
-        Hash32 depositId = GatewayIds.depositId(LANE_A_ID, Hash32.ofHex(deposit), 0);
-        // Landed a day ago, claimed (credited) only now, at height 450.
-        relayer.ledger.deposits.put(depositId, new DepositRecordV1(depositId, LANE_A_ID, Hash32.ofHex(deposit), 0,
-                SLOT_NOW - 86_400, 450, VaultOutputShape.DEPOSIT, DepositRecordV1.Status.CREDITED,
-                DepositAdmission.Reason.NONE, filled(28, 0xa1), BigInteger.valueOf(70), BigInteger.valueOf(2_000_000),
-                0, Hash32.of(filled(32, 5)), BigInteger.valueOf(70), BigInteger.valueOf(2_000_000)));
-        // One outcome per vault: the dedicated vault, lane A, lane B. Lane A's deposit waits for the delay...
+        for (int i = 0; i < 80; i++) {
+            String deposit = String.format("%064x", 0x6900 + i);
+            put(utxo(deposit, 0, enterprise(vaultHash), 2_000_000, asset(LANE_A, 70 + i), datum, null));
+            Hash32 depositId = GatewayIds.depositId(LANE_A_ID, Hash32.ofHex(deposit), 0);
+            relayer.ledger.deposits.put(depositId, new DepositRecordV1(depositId, LANE_A_ID, Hash32.ofHex(deposit),
+                    0, SLOT_NOW - 86_400, 450, VaultOutputShape.DEPOSIT, DepositRecordV1.Status.CREDITED,
+                    DepositAdmission.Reason.NONE, filled(28, 0xa1), BigInteger.valueOf(70 + i),
+                    BigInteger.valueOf(2_000_000), 0, Hash32.of(filled(32, 5)), BigInteger.valueOf(70 + i),
+                    BigInteger.valueOf(2_000_000)));
+        }
+        // One outcome per vault: the dedicated vault, lane A, lane B. The credit is fresh, whatever the L1 slot...
         assertThat(acceptor.runOnce().split("; ")[1]).isEqualTo("nothing to accept");
-        now += 600_001;
-        // ...then it is taken (and this relayer's unfunded wallet is the next thing it reports).
+        now += 300_000;
+        relayer.ledger.height = 460;
+        assertThat(acceptor.runOnce().split("; ")[1]).isEqualTo("nothing to accept");
+        // ...and the delay counts from the pass that first saw height 450, for every one of the 80 deposits.
+        now += 300_001;
         assertThat(acceptor.runOnce().split("; ")[1]).isNotEqualTo("nothing to accept");
+    }
+
+    @Test
+    void theHeightClockMapsACreditHeightToTheFirstPassThatSawIt() {
+        DepositAcceptor.HeightClock clock = new DepositAcceptor.HeightClock();
+        clock.observe(10, 1_000);
+        clock.observe(10, 2_000);
+        clock.observe(15, 3_000);
+        assertThat(clock.timeOf(10, 9_000)).isEqualTo(1_000);
+        assertThat(clock.timeOf(12, 9_000)).isEqualTo(3_000);
+        assertThat(clock.timeOf(16, 9_000)).isEqualTo(9_000);
+        assertThat(clock.timeOf(3, 9_000)).isEqualTo(1_000);
     }
 
     /** The exit-mode decision: in EXIT every vault and lane reports EXIT_MODE, never a shortfall verdict. */
