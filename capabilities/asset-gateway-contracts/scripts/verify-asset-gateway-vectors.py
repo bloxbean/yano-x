@@ -380,7 +380,9 @@ def compute_ledger():
     out["body.deposit-ref"] = enc([ident(0x33)]).hex()
     out["record.lanes"] = enc([ident(0x41), ident(0x42)]).hex()
     out["record.held"] = enc([[ident(0x51), ident(0x41), newt]]).hex()
-    out["record.active-queues"] = enc([[1, 3], [[ident(0x61), 0x0005], [ident(0x41), 0x8000]]]).hex()
+    # [[cursor_id / h'', cursor_shard], entries strictly ascending by id]
+    out["record.active-queues"] = enc([[ident(0x61), 2], [[ident(0x41), 0x8000], [ident(0x61), 0x0005]]]).hex()
+    out["record.active-queues-start"] = enc([[b"", 0], [[ident(0x41), 1 << 15], [ident(0x61), 1]]]).hex()
     out["record.open-vault-gate"] = enc([1, ident(0x71), ident(0x72), 5, b""]).hex()
     out["record.open-vault-gate-open"] = enc([1, ident(0x71), ident(0x72), 5, ident(0x73)]).hex()
     out["record.exit-mode"] = enc([1, ident(0x81), ident(0x82), 7, 8, 9]).hex()

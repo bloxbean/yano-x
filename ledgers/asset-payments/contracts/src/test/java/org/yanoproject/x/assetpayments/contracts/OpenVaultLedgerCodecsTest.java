@@ -85,14 +85,25 @@ class OpenVaultLedgerCodecsTest {
 
         List<PaymentsRecords.ActiveQueue> active = new ArrayList<>();
         for (int i = 0; i < PaymentsRecords.ActiveQueuesV1.MAX_ENTRIES; i++) {
-            active.add(new PaymentsRecords.ActiveQueue(id(i), 0xFFFF));
+            byte[] key = new byte[32];
+            key[0] = (byte) (i >>> 8);
+            key[1] = (byte) i;
+            active.add(new PaymentsRecords.ActiveQueue(Hash32.of(key), 0xFFFF));
         }
-        PaymentsRecords.ActiveQueuesV1 queues = new PaymentsRecords.ActiveQueuesV1(271, 15, active);
+        PaymentsRecords.ActiveQueuesV1 queues = new PaymentsRecords.ActiveQueuesV1(Optional.of(id(9)), 15, active);
         assertThat(PaymentsRecords.ActiveQueuesV1.decode(queues.encode())).isEqualTo(queues);
+        // Entries keep their key order whatever order they become active in.
+        PaymentsRecords.ActiveQueuesV1 grown = PaymentsRecords.ActiveQueuesV1.EMPTY.with(id(3), 1).with(id(1), 2)
+                .with(id(3), 4);
+        assertThat(grown.entries()).containsExactly(new PaymentsRecords.ActiveQueue(id(1), 1 << 2),
+                new PaymentsRecords.ActiveQueue(id(3), (1 << 1) | (1 << 4)));
+        assertThatThrownBy(() -> new PaymentsRecords.ActiveQueuesV1(Optional.empty(), 0, List.of(
+                new PaymentsRecords.ActiveQueue(id(3), 1), new PaymentsRecords.ActiveQueue(id(1), 1))))
+                .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new PaymentsRecords.ActiveQueue(id(1), 0))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new PaymentsRecords.ActiveQueuesV1(1, 0, List.of(new PaymentsRecords.ActiveQueue(
-                id(1), 1)))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new PaymentsRecords.ActiveQueuesV1(Optional.empty(), 1, List.of()))
+                .isInstanceOf(IllegalArgumentException.class);
 
         PaymentsRecords.OpenVaultGateV1 gate = PaymentsRecords.OpenVaultGateV1.NONE.withShardBootstrap(id(1))
                 .withAnchorBootstrap(id(2), 5);

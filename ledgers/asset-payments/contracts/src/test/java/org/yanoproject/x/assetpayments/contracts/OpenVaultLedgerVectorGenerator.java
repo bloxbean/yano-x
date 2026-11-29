@@ -8,6 +8,7 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Generates the ADR-065 OV1 ledger vectors: the {@code ASSET_REGISTER} command, the deposit-action body and the
@@ -35,9 +36,11 @@ public final class OpenVaultLedgerVectorGenerator {
         out.put("record.lanes", hex.formatHex(PaymentsRecords.encodeLanes(List.of(id(0x41), id(0x42)))));
         out.put("record.held", hex.formatHex(PaymentsRecords.encodeHeld(List.of(
                 new PaymentsRecords.HeldEntry(id(0x51), id(0x41), newt)))));
-        out.put("record.active-queues", hex.formatHex(new PaymentsRecords.ActiveQueuesV1(1, 3, List.of(
-                new PaymentsRecords.ActiveQueue(id(0x61), 0x0005),
-                new PaymentsRecords.ActiveQueue(id(0x41), 0x8000))).encode()));
+        out.put("record.active-queues", hex.formatHex(new PaymentsRecords.ActiveQueuesV1(Optional.of(id(0x61)), 2,
+                List.of(new PaymentsRecords.ActiveQueue(id(0x41), 0x8000),
+                        new PaymentsRecords.ActiveQueue(id(0x61), 0x0005))).encode()));
+        out.put("record.active-queues-start", hex.formatHex(PaymentsRecords.ActiveQueuesV1.EMPTY
+                .with(id(0x61), 0).with(id(0x41), 15).encode()));
         out.put("record.open-vault-gate", hex.formatHex(PaymentsRecords.OpenVaultGateV1.NONE
                 .withShardBootstrap(id(0x71)).withAnchorBootstrap(id(0x72), 5).encode()));
         out.put("record.open-vault-gate-open", hex.formatHex(PaymentsRecords.OpenVaultGateV1.NONE
