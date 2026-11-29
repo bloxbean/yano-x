@@ -1,7 +1,7 @@
 import { useMutation } from '@tanstack/react-query';
 import clsx from 'clsx';
 import { CheckCircle2, CircleDashed, ShieldCheck, ShieldX, XCircle } from 'lucide-react';
-import { useCallback, useState, type ReactNode } from 'react';
+import { useCallback, useRef, useState, type ReactNode } from 'react';
 import { verifyFact, type Verdict } from '../flows';
 import type { Balance, VaultView } from '../lib/api';
 import { formatUnits } from '../lib/amounts';
@@ -150,4 +150,11 @@ export function SectionTitle({ icon, children, aside }: { icon?: ReactNode; chil
       {aside}
     </div>
   );
+}
+
+/** The last value seen (kept across re-reads that are pending or failed). */
+export function useLastVerified<T>(value: T | undefined): T | undefined {
+  const last = useRef<T | undefined>(undefined);
+  if (value !== undefined) last.current = value;
+  return last.current;
 }

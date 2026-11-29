@@ -97,6 +97,7 @@ export interface ActionState {
 
 export interface DepositRecordView {
   status: string;
+  slot?: number;
   reason: string;
   shape?: string;
   beneficiary?: string;
@@ -166,6 +167,8 @@ export interface AssetInstructions {
   outcome: 'CREDITED' | 'CREDITED_IF_FITS' | 'HELD';
   /** True when the deposit would be held. */
   held: boolean;
+  /** The committed point the verdict was read at. */
+  committed?: Committed;
   warnings: string[];
   datumHex: string;
 }
@@ -308,8 +311,8 @@ export class PaymentsApi {
     this.get<Record<string, unknown>>(`vaults/${vaultId}/deposit-instructions?address=${addressHex}`
       + `&account=${accountId}`);
   /** One deposit record by outpoint, under its vault id, lane id or OpenVaultId. */
-  deposit = (vaultId: string, txId: string, index: number) =>
-    this.get<DepositLookup>(`vaults/${vaultId}/deposits/${txId}/${index}`);
+  deposit = (vaultId: string, txId: string, index: number, unit?: string) =>
+    this.get<DepositLookup>(`vaults/${vaultId}/deposits/${txId}/${index}${unit ? `?unit=${unit}` : ''}`);
   /** ADR-065 D13: where a deposit of this asset goes, and whether it would be held. */
   assetDepositInstructions = (unit: string, addressHex: string, accountId: string) =>
     this.get<AssetInstructions>(`assets/${unit}/deposit-instructions?address=${addressHex}&account=${accountId}`);

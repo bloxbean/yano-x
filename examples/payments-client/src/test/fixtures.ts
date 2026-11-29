@@ -4,6 +4,7 @@ import { encode } from '../lib/cbor';
 import { DEPOSIT_REASONS, depositKeyHex } from '../lib/explorer';
 import { fromHex, toHex } from '../lib/hex';
 import type { IntentDomain } from '../lib/intents';
+import type { Fact } from '../lib/proof';
 
 export const DOMAIN: IntentDomain = {
   networkMagic: 42, addressNetworkId: 0, chainId: 'payments-devnet-1',
@@ -74,7 +75,7 @@ const STATUS_CODES: Record<string, number> = { CREDITED: 0, UNCREDITED: 1, UNATT
  */
 export function provenRecord(id: string, vaultId: string, outputIndex: number, status: string, reason: string,
                              quantity: string, height = 9) {
-  const json = { status, reason, shape: 'DEPOSIT', beneficiary: ACCOUNT.accountId, height,
+  const json = { status, reason, shape: 'DEPOSIT', slot: 1000, beneficiary: ACCOUNT.accountId, height,
     registeredQuantity: quantity, lovelace: '1500000', creditedAmount: status === 'CREDITED' ? quantity : '0',
     creditedLovelace: status === 'CREDITED' ? '1500000' : '0', vaultId, txId: 'c1'.repeat(32), outputIndex };
   const value = encode([1, fromHex(id), fromHex(vaultId), fromHex(json.txId), outputIndex, 1000, height, 0,
@@ -115,3 +116,15 @@ export const HELD_UNLISTED: HeldDeposit = {
     when: 'NOW' }], refundNeeds: 'PAYABLE_REFUND_ADDRESS', anchorHeight: null, note: null },
   committed: { height: 7, stateRoot: '3c'.repeat(32) }
 };
+
+/**
+ * A node proof endpoint that proves every fact as stated (the verifier and proofMismatch are tested on their own);
+ * {@code refuse} makes the verifier refuse, so a client must not accept what it was asked to verify.
+ */
+export function proofEndpoint(refuse = false) {
+  return async (fact: Fact) => ({
+    proof: { committedHeight: fact.height, stateRoot: fact.stateRoot, key: fact.keyHex,
+      presence: fact.valueHex === null ? 'ABSENT' : 'PRESENT', valueHex: fact.valueHex },
+    verification: { valid: !refuse },
+  });
+}

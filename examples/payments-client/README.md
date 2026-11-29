@@ -230,17 +230,29 @@ a deposit of an unlisted token, or of a lane that is not creditable yet, is
   recomputes the deposit's scope (`laneId(domain, asset)`, or the `OpenVaultId`
   for no single token) and `depositId(scope, tx id, output index)`
   (`src/lib/lanes.ts`, the Java formula) and refuses if either differs from what
-  the node reported. A deposit found by its L1 output is shown only if it is the
-  record of exactly that output: the answer's scope is the scope asked, its id
-  is `depositId(scope, tx, index)`, and the record is decoded from its proof's
-  value (the proven `DepositRecordV1` bytes of that deposit's key), names that
-  scope and output, and agrees with the node's JSON field by field; only the
-  decoded record is rendered, for the token the user entered. Held-index
-  entries are verified the same way. A dedicated asset is looked up under its vault and then, on a
-  chain with an open vault, under its lane id. The lookup moves on only after a
-  miss that names the same scope and id (`404 UNKNOWN_VAULT` or
-  `found: false`) and carries no record and no proven value; anything else shows "Unavailable" and nothing of its
-  content, never "No deposit is recorded".
+  the node reported.
+- **Proof-verified records.** Every deposit record the client renders (lookup
+  results, held entries, the deposit tracker, the refund hint) passes one
+  validator (`validateRead` in `src/flows.ts`) on its first read and on every
+  re-read: the answer names the scope asked and `depositId(scope, tx, index)`;
+  its proof is of that deposit's key at the answer's committed height; the
+  record is decoded from the proof's value (`DepositRecordV1`), and its id,
+  vault, output and shape (`DEPOSIT`) are the request's; and the inclusion
+  proof is verified automatically against the committed state root through the
+  node's proof routes before anything is shown. Only the decoded fields are
+  rendered; the JSON is a consistency check (slot, shape and every other field),
+  and a mismatch shows "Unavailable". A negative answer is a miss only with
+  `found: false` (or `404 UNKNOWN_VAULT`) for that scope and id, no record, and,
+  if it carries an absence proof, one of this key that verifies. A lane's
+  ticker, decimals and listing come from the chain info as it is now, by lane id
+  and asset; a held entry whose lane object disagrees shows "Unavailable".
+- **Lookups stay current.** A dedicated asset is looked up under its vault and
+  then, on a chain with an open vault, under its lane id, with the entered token
+  sent as `unit` on every read. The lookup (scopes and token) is kept and run
+  again at every new committed point, a miss included. While a record is re-read
+  the last verified one stays shown with its guidance marked as re-reading; a
+  failed read shows "Unavailable" with Retry and is retried, never "No deposit
+  is recorded".
 - **Credited, held or never credited.** A deposit to a dedicated vault or a
   creditable lane is credited at admission if the amount fits the account's
   balance limits: the instructions say `CREDITED_IF_FITS` (they probe the
@@ -253,7 +265,10 @@ a deposit of an unlisted token, or of a lane that is not creditable yet, is
   instructions and `deposits/build` (`NEVER_CREDITED`), with the reason. The
   deposit sheet shows the node's instructions verdict (re-read whenever the
   chain's committed point or freeze changes) and builds nothing while it is
-  being read or when it refuses. The client also refuses a change address the open vault cannot refund to
+  being read or when it refuses. The verdict counts only if it is a known
+  outcome (or refusal) for exactly the target asked (`vaultId`) at the chain
+  info's committed point (refusals carry `vaultId` and `committed` too); a
+  failed read shows Retry and is retried. The client also refuses a change address the open vault cannot refund to
   (`payableRefundAddress`). The review shows the node's own `outcome` and
   warnings for the built transaction.
 - **One committed point.** Every API answer that combines several reads (the
@@ -266,8 +281,9 @@ a deposit of an unlisted token, or of a lane that is not creditable yet, is
 - **Refund after a release.** Releasing does not move funds. The depositor's
   refund key then signs an L1 `RefundReleased` transaction that pays the refund
   address in the deposit datum, once an anchor at or after the release height is
-  on L1. The client shows this as the next step (in the toast, the activity card
-  and the deposit lookup); it does not build that transaction yet.
+  on L1. The client shows the node's guidance for it under the accepted release
+  in the activity list, and in the deposit lookup; toasts state only what
+  happened. It does not build that transaction yet.
 - **Recovery guidance.** What the owner of a deposit can do is computed by the
   node, which has every fact (`DepositRecovery`: the deposit route's and held
   entries' `recovery`; shape and cases in `recovery-vectors-v1.json`). The
@@ -277,13 +293,16 @@ a deposit of an unlisted token, or of a lane that is not creditable yet, is
   buttons are disabled. Normal mode: claim as the ledger's own claim verdict
   allows (now; when the lane is creditable; after making room; after
   registering), once listed, or only if governance can list an unknown token;
-  release; release only; `RefundReleased` once an anchor covers the release; a
+  release now, or after registering, as the ledger's release verdict allows;
+  release only; `RefundReleased` once an anchor covers the release; a
   dedicated record only through a governed sweep. Exit mode: never a release;
   `RefundUncredited` for an uncredited record in the frozen root,
   `RefundAbsent` for one written after it, every alternative with its condition
   when the frozen root cannot be established, and `BalanceExit` for a credited
-  one while the holder's exit leaf holds it (otherwise it says the credit left
-  this balance). Every refund needs a payable refund address (a malformed
+  one if the holder's exit leaf in the frozen root holds it. That leaf is read
+  only when the freeze was recorded at its frozen height (the live leaf is then
+  the frozen one; otherwise the frozen root's leaf is named as the condition).
+  The tracker shows this guidance for credited deposits too. Every refund needs a payable refund address (a malformed
   datum: a valid refund address and refund key).
 - **Exit mode.** Once the ledger records exit mode, every claim, release and
   credit is refused. The client shows a banner and disables both actions; held

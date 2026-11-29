@@ -1,13 +1,15 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../../lib/api';
 import { concat, encode, head } from '../../lib/cbor';
 import { inputTicker } from '../../lib/display';
 import { fromHex, toHex } from '../../lib/hex';
-import { ACCOUNT, NEWT, OPEN_INFO } from '../../test/fixtures';
-import { DepositFlow, MIN_ADA_HINTS, sheetOutcome, SUBTITLES } from './DepositFlow';
+import { laneId } from '../../lib/lanes';
+import type { Guidance } from '../../lib/recovery';
+import { ACCOUNT, NEWT, OPEN_DOMAIN_ID, OPEN_INFO } from '../../test/fixtures';
+import { DepositFlow, DepositTracker, MIN_ADA_HINTS, sheetOutcome, SUBTITLES } from './DepositFlow';
 
 /** A wallet UTxO holding 2 ADA and 40 of a token the registry does not list (e3..e3.ONE). */
 const tokenUtxo = toHex(concat(head(4, 2n), encode([fromHex('aa'.repeat(32)), 0]), head(4, 2n),
@@ -15,17 +17,19 @@ const tokenUtxo = toHex(concat(head(4, 2n), encode([fromHex('aa'.repeat(32)), 0]
   head(5, 1n), encode(fromHex('4f4e45')), encode(40)));
 
 const payments = vi.hoisted(() => ({ info: undefined as unknown, wallet: undefined as unknown, flow: vi.fn(),
-  track: vi.fn(), api: undefined as unknown, account: { accountId: 'cd'.repeat(28) } }));
+  track: vi.fn(), api: undefined as unknown, account: { accountId: 'cd'.repeat(28) }, now: 0, config: undefined,
+  record: (async () => ({ found: false })) as () => Promise<unknown> }));
 vi.mock('../../state', () => ({
   usePayments: () => payments,
   useAccountView: () => ({ data: undefined }),
-  depositQuery: () => ({ queryKey: ['deposit'], queryFn: async () => ({ found: false }) }),
+  depositQuery: (_api: unknown, _info: unknown, _item: unknown, point: string) => ({ queryKey: ['deposit', point],
+    queryFn: () => payments.record(), retry: false }),
 }));
 
 afterEach(cleanup);
 
 /** The sheet against a node whose deposit-instructions verdict is {@code verdict}. */
-function open(verdict: () => Promise<unknown>, info = OPEN_INFO) {
+function open(verdict: (unit: string) => Promise<unknown>, info = OPEN_INFO) {
   payments.info = info;
   payments.api = { chainId: 'c', assetDepositInstructions: vi.fn(verdict) };
   payments.wallet = { key: 'w', name: 'W', changeAddress: fromHex(ACCOUNT.addressHex),
@@ -33,9 +37,12 @@ function open(verdict: () => Promise<unknown>, info = OPEN_INFO) {
   return render(<QueryClientProvider client={new QueryClient()}><DepositFlow onClose={() => {}} /></QueryClientProvider>);
 }
 
-const credited = async () => ({ outcome: 'CREDITED_IF_FITS', held: false, warnings: [] });
-const held = async () => ({ outcome: 'HELD', held: true, warnings: ['HELD_UNTIL_LISTED: held until governance '
-  + 'lists the token'] });
+/** The target of a unit: its lane id (every token in these tests is a lane or unlisted). */
+const target = (unit: string) => laneId(OPEN_DOMAIN_ID, { policyId: unit.slice(0, 56), assetName: unit.slice(56) });
+const credited = async (unit: string) => ({ vaultId: target(unit), resolution: 'LANE', outcome: 'CREDITED_IF_FITS',
+  held: false, committed: OPEN_INFO.committed, warnings: [] });
+const held = async (unit: string) => ({ vaultId: target(unit), resolution: 'UNLISTED', outcome: 'HELD', held: true,
+  committed: OPEN_INFO.committed, warnings: ['HELD_UNTIL_LISTED: held until governance lists the token'] });
 
 describe('the deposit sheet (ADR-065 D13): the node\'s verdict, never a local guess (W43)', () => {
   it('offers a token from the wallet that the registry does not list, with the node\'s held warning', async () => {
@@ -59,14 +66,44 @@ describe('the deposit sheet (ADR-065 D13): the node\'s verdict, never a local gu
       expect(await screen.findByText(SUBTITLES.CREDITED)).toBeTruthy();
       expect(SUBTITLES.CREDITED).toMatch(/if the amount fits/);
       cleanup();
-      open(async () => { throw new ApiError(409, 'NEVER_CREDITED', 'the ledger would never credit this deposit'); },
-        { ...OPEN_INFO, vaults: [NEWT] });
+      open(async (unit) => {
+        throw new ApiError(409, 'NEVER_CREDITED', 'the ledger would never credit this deposit',
+          { error: 'NEVER_CREDITED', vaultId: target(unit), committed: OPEN_INFO.committed });
+      }, { ...OPEN_INFO, vaults: [NEWT] });
       expect(await screen.findByText(SUBTITLES.NEVER)).toBeTruthy();
       expect(screen.getByTestId('deposit-held-warning').textContent).toMatch(/NEVER_CREDITED/);
       for (const text of [SUBTITLES.NEVER, MIN_ADA_HINTS.NEVER]) expect(text).not.toMatch(/credits it|becomes your/);
       fireEvent.change(screen.getByTestId('deposit-amount'), { target: { value: '1' } });
       expect((screen.getByTestId('deposit-go') as HTMLButtonElement).disabled).toBe(true);
     });
+
+  it('promises nothing on a verdict for another target or point, or of an unknown kind (W54)', async () => {
+    for (const verdict of [async (unit: string) => ({ ...(await credited(unit)), vaultId: 'ab'.repeat(32) }),
+      async (unit: string) => ({ ...(await credited(unit)), committed: { height: 6, stateRoot: '3c'.repeat(32) } }),
+      async (unit: string) => ({ ...(await credited(unit)), outcome: 'MAYBE' }),
+      async (unit: string) => {
+        throw new ApiError(409, 'NEVER_CREDITED', 'x', { vaultId: target(unit) });
+      }]) {
+      open(verdict, { ...OPEN_INFO, vaults: [NEWT] });
+      expect(await screen.findByTestId('deposit-verdict-error')).toBeTruthy();
+      expect(screen.getByText(SUBTITLES.UNAVAILABLE)).toBeTruthy();
+      expect(screen.queryByText(SUBTITLES.CREDITED)).toBeNull();
+      cleanup();
+    }
+  });
+
+  it('shows a failed verdict read with Retry, and reads again (A23)', async () => {
+    let fail = true;
+    open(async (unit) => {
+      if (fail) throw new Error('connection reset');
+      return credited(unit);
+    }, { ...OPEN_INFO, vaults: [NEWT] });
+    expect((await screen.findByTestId('deposit-verdict-error')).textContent).toMatch(/connection reset/);
+    fail = false;
+    fireEvent.click(screen.getByTestId('deposit-verdict-retry'));
+    expect(await screen.findByText(SUBTITLES.CREDITED)).toBeTruthy();
+    expect(screen.queryByTestId('deposit-verdict-error')).toBeNull();
+  });
 
   it('lists no unlisted tokens on a chain without an open vault, and refuses in exit mode', async () => {
     open(credited, { ...OPEN_INFO, openVault: null, exitMode: { frozen: true, proof: NEWT.proof } });
@@ -86,5 +123,31 @@ describe('the deposit sheet (ADR-065 D13): the node\'s verdict, never a local gu
   it('never shows a bare lane ticker as an amount suffix (W17)', () => {
     expect(inputTicker(NEWT)).toBe('');
     expect(inputTicker(OPEN_INFO.vaults[1])).toBe('USDM');
+  });
+});
+
+describe('the deposit tracker (W53, A22)', () => {
+  const item = { vaultId: NEWT.vaultId, txId: 'c1'.repeat(32), outputIndex: 0, label: '10 NEWT', submittedAtMs: 0 };
+  const credit = { status: 'CREDITED', reason: 'NONE', creditedAmount: '1000', height: 9 };
+  const exit: Guidance = { mode: 'EXIT', options: [{ action: 'BALANCE_EXIT', when: 'NOW' }], refundNeeds: null,
+    anchorHeight: null, note: null };
+  const frozen = { ...OPEN_INFO, committed: { height: 60, stateRoot: '3e'.repeat(32) },
+    exitMode: { frozen: true, frozenHeight: 50, height: 60, proof: NEWT.proof } };
+  const tracker = () => <DepositTracker item={item} testId="deposit-state" />;
+
+  it('shows the node\'s guidance for a credited record too, only at the current point', async () => {
+    payments.api = { chainId: 'c' };
+    payments.info = frozen;
+    payments.record = async () => ({ found: true, deposit: credit, recovery: exit, committed: frozen.committed });
+    const client = new QueryClient();
+    const view = render(<QueryClientProvider client={client}>{tracker()}</QueryClientProvider>);
+    await waitFor(() => expect(screen.getByTestId('deposit-recovery').textContent).toMatch(/BalanceExit/));
+    expect(screen.getByTestId('deposit-state').textContent).toMatch(/^CREDITED/);
+    // A new point: the credit stays shown, its guidance is re-read, and a failed re-read is never "not found".
+    payments.info = { ...frozen, committed: { height: 61, stateRoot: '3f'.repeat(32) } };
+    payments.record = async () => { throw new Error('connection reset'); };
+    view.rerender(<QueryClientProvider client={client}>{tracker()}</QueryClientProvider>);
+    await waitFor(() => expect(screen.getByTestId('deposit-recovery').textContent).toMatch(/re-read failed/));
+    expect(screen.getByTestId('deposit-state').textContent).toMatch(/^CREDITED/);
   });
 });

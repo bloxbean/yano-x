@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
-  chooseAccount, claimDeposit, definitiveMiss, deposit, heldFromLookup, releaseDeposit, runIntent, scopesOf,
-  transfer, unlistedTarget, verifiedHeld, withdraw, type FlowContext
+  checkedHeld, checkVerdict, chooseAccount, claimDeposit, deposit, findDeposit, readDeposit, releaseDeposit, runIntent,
+  scopesOf, transfer, unlistedTarget, Unverified, validateRead, withdraw, type FlowContext
 } from './flows';
-import type { PaymentsApi } from './lib/api';
+import { ApiError, type AssetInstructions, type DepositLookup, type PaymentsApi } from './lib/api';
 import { bech32Encode } from './lib/bech32';
 import { accountIdBech32 } from './lib/ids';
 import type { ClientConfig } from './lib/config';
@@ -14,7 +14,7 @@ import { generateSessionKey, type StoredSession } from './lib/session';
 import type { ConnectedWallet } from './lib/wallet';
 import {
   ACCOUNT, ADA, HELD_NEWT, HELD_UNLISTED, INFO, NEWT, NEWT_LANE_ID, OPEN_ADDRESS, OPEN_DOMAIN_ID, OPEN_INFO,
-  OPEN_VAULT_ID, provenRecord, USDM
+  OPEN_VAULT_ID, proofEndpoint, provenRecord, USDM
 } from './test/fixtures';
 
 const RECIPIENT = 'ab'.repeat(28);
@@ -272,56 +272,152 @@ describe('held deposits (ADR-065 D8, D9, D13)', () => {
     expect(scopesOf({ ...OPEN_INFO, openVault: null }, usdm)).toEqual([USDM.vaultId]);
   });
 
-  it('shows a looked-up record only as decoded from its proof and bound to the request (W11, W27, W35)', () => {
-    const lookup = { found: true, depositId: HELD_NEWT.depositId, deposit: HELD_NEWT.deposit!,
-      scope: { vaultId: NEWT_LANE_ID, kind: 'LANE' as const }, claim: HELD_NEWT.claim, release: HELD_NEWT.release,
-      proof: HELD_NEWT.proof, recovery: HELD_NEWT.recovery, committed: { height: 9, stateRoot: '3d'.repeat(32) } };
-    const outpoint = { txId: 'c1'.repeat(32), outputIndex: 0 };
-    const newt = { policyId: 'e1'.repeat(28), assetName: '4e455754' };
-    const held = heldFromLookup(OPEN_INFO, lookup, newt, outpoint, NEWT_LANE_ID);
-    expect(held?.listed).toBe(true);
-    expect(held?.deposit?.registeredQuantity).toBe('1250');
-    expect(held?.recovery?.options[0].action).toBe('CLAIM_DEPOSIT');
-    expect(held?.committed?.height).toBe(9);
-    // Anything not bound to the request, or a JSON record that is not the proven one, is not shown.
-    const decoded = provenRecord(HELD_NEWT.depositId, NEWT_LANE_ID, 0, 'UNCREDITED', 'RELEASED', '1250');
-    for (const [bad, scope, entered] of [
-      [lookup, NEWT_LANE_ID, { ...outpoint, outputIndex: 1 }],
-      [{ ...lookup, depositId: 'ab'.repeat(32) }, NEWT_LANE_ID, outpoint],
-      [lookup, OPEN_VAULT_ID, outpoint],
-      [{ ...lookup, scope: { vaultId: OPEN_VAULT_ID, kind: 'OPEN_VAULT' as const } }, NEWT_LANE_ID, outpoint],
-      [{ ...lookup, deposit: { ...HELD_NEWT.deposit!, vaultId: undefined } }, NEWT_LANE_ID, outpoint],
-      [{ ...lookup, deposit: { ...HELD_NEWT.deposit!, reason: 'RELEASED' } }, NEWT_LANE_ID, outpoint],
-      [{ ...lookup, deposit: { ...HELD_NEWT.deposit!, registeredQuantity: '9999' } }, NEWT_LANE_ID, outpoint],
-      [{ ...lookup, proof: decoded.proof }, NEWT_LANE_ID, outpoint],
-      [{ ...lookup, proof: { ...HELD_NEWT.proof, valueHex: null } }, NEWT_LANE_ID, outpoint],
-      [{ ...lookup, proof: { ...HELD_NEWT.proof, valueHex: undefined } }, NEWT_LANE_ID, outpoint],
-      [{ ...lookup, proof: { ...HELD_NEWT.proof, valueHex: 'bb' } }, NEWT_LANE_ID, outpoint],
-      [{ ...lookup, proof: { ...HELD_NEWT.proof, keyHex: 'aa' } }, NEWT_LANE_ID, outpoint],
-    ] as const) {
-      expect(heldFromLookup(OPEN_INFO, bad as typeof lookup, newt, entered, scope)).toBeNull();
-    }
-    expect(heldFromLookup(OPEN_INFO, lookup, { policyId: 'e3'.repeat(28), assetName: '' }, outpoint, NEWT_LANE_ID))
-      .toBeNull();
-    // A verified held-index entry, and one whose JSON disagrees with its proof.
-    expect(verifiedHeld(HELD_NEWT)?.deposit?.status).toBe('UNCREDITED');
-    expect(verifiedHeld({ ...HELD_NEWT, deposit: { ...HELD_NEWT.deposit!, status: 'CREDITED' } })).toBeNull();
+  const outpoint = { txId: 'c1'.repeat(32), outputIndex: 0 };
+  const newt = { policyId: 'e1'.repeat(28), assetName: '4e455754' };
+  const request = { scope: NEWT_LANE_ID, ...outpoint, asset: newt };
+  const at = { height: 7, stateRoot: '3c'.repeat(32) };
+  const good: DepositLookup = { found: true, depositId: HELD_NEWT.depositId, deposit: HELD_NEWT.deposit!,
+    scope: { vaultId: NEWT_LANE_ID, kind: 'LANE' }, claim: HELD_NEWT.claim, release: HELD_NEWT.release,
+    proof: HELD_NEWT.proof, recovery: HELD_NEWT.recovery, committed: at };
+  const proving = (refuse = false) => ({ proof: vi.fn(proofEndpoint(refuse)) }) as unknown as PaymentsApi;
+
+  it('accepts a record only once its inclusion proof verifies at the answer\'s committed point (W46, W47)',
+    async () => {
+      const api = proving();
+      const read = await validateRead(api, OPEN_INFO, request, good);
+      expect(read.kind).toBe('record');
+      const held = read.kind === 'record' ? read.held : null;
+      expect(held?.listed).toBe(true);
+      expect(held?.lane?.ticker).toBe('NEWT');
+      expect(held?.deposit?.registeredQuantity).toBe('1250');
+      expect(held?.deposit?.slot).toBe(1000);
+      expect(held?.recovery?.options[0].action).toBe('CLAIM_DEPOSIT');
+      // The proof was checked automatically, for this key and value at this height and root.
+      expect((api.proof as ReturnType<typeof vi.fn>).mock.calls[0][0]).toEqual({ keyHex: HELD_NEWT.proof.keyHex,
+        valueHex: HELD_NEWT.proof.valueHex, height: 7, stateRoot: at.stateRoot });
+      // A verifier that refuses, or a proof at another height than the answer's point: not shown.
+      await expect(validateRead(proving(true), OPEN_INFO, request, good)).rejects.toBeInstanceOf(Unverified);
+      await expect(validateRead(api, OPEN_INFO, request, { ...good, committed: { ...at, height: 8 } }))
+        .rejects.toBeInstanceOf(Unverified);
+    });
+
+  it('shows only the decoded record, bound to the request: id, vault, outpoint, shape and slot (W11, W35, W46)',
+    async () => {
+      const api = proving();
+      const released = provenRecord(HELD_NEWT.depositId, NEWT_LANE_ID, 0, 'UNCREDITED', 'RELEASED', '1250');
+      const truncated = { ...HELD_NEWT.proof, valueHex: HELD_NEWT.proof.valueHex!.slice(0, -2) };
+      for (const [bad, req] of [
+        [good, { ...request, outputIndex: 1 }],
+        [{ ...good, depositId: 'ab'.repeat(32) }, request],
+        [good, { ...request, scope: OPEN_VAULT_ID }],
+        [{ ...good, scope: { vaultId: OPEN_VAULT_ID, kind: 'OPEN_VAULT' as const } }, request],
+        [{ ...good, deposit: { ...HELD_NEWT.deposit!, vaultId: undefined } }, request],
+        [{ ...good, deposit: { ...HELD_NEWT.deposit!, reason: 'RELEASED' } }, request],
+        [{ ...good, deposit: { ...HELD_NEWT.deposit!, slot: 1001 } }, request],
+        [{ ...good, deposit: { ...HELD_NEWT.deposit!, shape: 'CONTINUATION' } }, request],
+        [{ ...good, deposit: { ...HELD_NEWT.deposit!, registeredQuantity: '9999' } }, request],
+        [{ ...good, proof: released.proof }, request],
+        [{ ...good, proof: truncated }, request],
+        [{ ...good, proof: { ...HELD_NEWT.proof, valueHex: null } }, request],
+        [{ ...good, proof: { ...HELD_NEWT.proof, valueHex: 'bb' } }, request],
+        [{ ...good, proof: { ...HELD_NEWT.proof, keyHex: 'aa' } }, request],
+        [{ ...good, committed: undefined }, request],
+        // W49: the lane under this scope is another token than the one entered.
+        [good, { ...request, asset: { policyId: 'e3'.repeat(28), assetName: '' } }],
+      ] as const) {
+        await expect(validateRead(api, OPEN_INFO, req, bad as DepositLookup)).rejects.toBeInstanceOf(Unverified);
+      }
+    });
+
+  it('decodes a record\'s shape and refuses a record that is not a deposit output', async () => {
+    // The same record with shape LANE_CONTINUATION (5) instead of DEPOSIT (0): slot 1000, height 9, then the shape.
+    const record = provenRecord(HELD_NEWT.depositId, NEWT_LANE_ID, 0, 'UNCREDITED', 'PENDING_LISTING', '1250');
+    const hex = record.proof.valueHex;
+    const at = hex.indexOf('1903e80900');
+    expect(at).toBeGreaterThan(0);
+    const continuation = hex.slice(0, at) + '1903e80905' + hex.slice(at + 10);
+    await expect(validateRead(proving(), OPEN_INFO, request, { ...good,
+      deposit: { ...HELD_NEWT.deposit!, shape: 'LANE_CONTINUATION' },
+      proof: { ...HELD_NEWT.proof, valueHex: continuation } })).rejects.toThrow(/not the record of this output/);
   });
 
-  it('counts a negative answer as a miss only when it is bound and carries no record or proven value (W36)', () => {
-    const outpoint = { txId: 'c1'.repeat(32), outputIndex: 0 };
-    const miss = { found: false, scope: { vaultId: NEWT_LANE_ID }, depositId: HELD_NEWT.depositId,
-      proof: { valueHex: null } };
-    expect(definitiveMiss(miss, NEWT_LANE_ID, outpoint)).toBe(true);
-    expect(definitiveMiss({ ...miss, deposit: HELD_NEWT.deposit }, NEWT_LANE_ID, outpoint)).toBe(false);
-    expect(definitiveMiss({ ...miss, proof: { valueHex: 'bb' } }, NEWT_LANE_ID, outpoint)).toBe(false);
-    expect(definitiveMiss({ ...miss, proof: {} }, NEWT_LANE_ID, outpoint)).toBe(false);
-    expect(definitiveMiss({ ...miss, depositId: 'ab'.repeat(32) }, NEWT_LANE_ID, outpoint)).toBe(false);
-    expect(definitiveMiss({ ...miss, found: true }, NEWT_LANE_ID, outpoint)).toBe(false);
+  it('counts a negative answer as a miss only when it is bound, carries no record and its absence proof holds '
+    + '(W36, W46)', async () => {
+    const api = proving();
+    const miss = { found: false, scope: { vaultId: NEWT_LANE_ID, kind: 'LANE' as const },
+      depositId: HELD_NEWT.depositId, committed: at,
+      proof: { keyHex: HELD_NEWT.proof.keyHex, valueHex: null, height: 7, proofPath: '' } };
+    expect((await validateRead(api, OPEN_INFO, request, miss)).kind).toBe('miss');
+    for (const bad of [{ ...miss, deposit: HELD_NEWT.deposit }, { ...miss, proof: { ...miss.proof, valueHex: 'bb' } },
+      { ...miss, proof: { ...miss.proof, keyHex: 'aa'.repeat(32) } }, { ...miss, depositId: 'ab'.repeat(32) },
+      { ...miss, found: true }, { ...miss, committed: undefined }]) {
+      await expect(validateRead(api, OPEN_INFO, request, bad as DepositLookup)).rejects.toBeInstanceOf(Unverified);
+    }
+    await expect(validateRead(proving(true), OPEN_INFO, request, miss)).rejects.toBeInstanceOf(Unverified);
     const body = { scope: { vaultId: NEWT_LANE_ID }, depositId: HELD_NEWT.depositId };
-    expect(definitiveMiss(body, NEWT_LANE_ID, outpoint, true)).toBe(true);
-    expect(definitiveMiss(body, NEWT_LANE_ID, outpoint)).toBe(false);
+    expect((await validateRead(api, OPEN_INFO, request, 'not-found', body)).kind).toBe('miss');
+    await expect(validateRead(api, OPEN_INFO, request, 'not-found', { ...body, depositId: 'ab'.repeat(32) }))
+      .rejects.toBeInstanceOf(Unverified);
   });
+
+  it('forwards the entered unit on every read and scans scopes until a record, stopping at anything unverified '
+    + '(W36, W50)', async () => {
+    const deposit = vi.fn(async (scope: string, _txId?: string, _index?: number, _unit?: string) => {
+      if (scope === USDM.vaultId) {
+        throw new ApiError(404, 'UNKNOWN_VAULT', 'no', { scope: { vaultId: scope },
+          depositId: (await import('./lib/lanes')).depositId(scope, outpoint.txId, 0) });
+      }
+      return { ...good, scope: { vaultId: scope, kind: 'LANE' as const } };
+    });
+    const api = { ...proving(), deposit } as unknown as PaymentsApi;
+    const usdm = { policyId: USDM.asset.policyId, assetName: USDM.asset.assetName };
+    const lane = laneId(OPEN_DOMAIN_ID, usdm);
+    // The lane read answers NEWT's record: bound to another scope, so unverified, never a miss.
+    await expect(findDeposit(api, OPEN_INFO, [USDM.vaultId, lane], outpoint.txId, 0, usdm))
+      .rejects.toBeInstanceOf(Unverified);
+    expect(deposit.mock.calls.map((call) => call[3])).toEqual([USDM.asset.policyId + USDM.asset.assetName,
+      USDM.asset.policyId + USDM.asset.assetName]);
+    deposit.mockClear();
+    expect((await readDeposit(api, OPEN_INFO, request)).kind).toBe('record');
+    expect(deposit.mock.calls[0]).toEqual([NEWT_LANE_ID, outpoint.txId, 0, 'e1'.repeat(28) + '4e455754']);
+    // A failed read is an error, never a miss (A22).
+    deposit.mockRejectedValueOnce(new Error('connection reset'));
+    await expect(readDeposit(api, OPEN_INFO, request)).rejects.toThrow('connection reset');
+  });
+
+  it('checks a held-index entry against its proof and refuses a lane object the chain info does not show (W49)', () => {
+    expect(checkedHeld(OPEN_INFO, HELD_NEWT)?.deposit?.status).toBe('UNCREDITED');
+    expect(checkedHeld(OPEN_INFO, HELD_NEWT)?.lane?.ticker).toBe('NEWT');
+    expect(checkedHeld(OPEN_INFO, { ...HELD_NEWT, deposit: { ...HELD_NEWT.deposit!, status: 'CREDITED' } }))
+      .toBeNull();
+    expect(checkedHeld(OPEN_INFO, { ...HELD_NEWT, lane: { ...HELD_NEWT.lane!, ticker: 'FAKE' } })).toBeNull();
+    expect(checkedHeld(OPEN_INFO, { ...HELD_NEWT, lane: { ...HELD_NEWT.lane!, decimals: 6 } })).toBeNull();
+    expect(checkedHeld(OPEN_INFO, { ...HELD_UNLISTED, lane: HELD_NEWT.lane })).toBeNull();
+    // An unlisted entry whose token the chain info now lists under its lane id takes the info's lane.
+    expect(checkedHeld(OPEN_INFO, { ...HELD_NEWT, lane: null, listed: false })?.lane?.ticker).toBe('NEWT');
+  });
+
+  it('accepts a deposit verdict only for the target asked, at the chain info\'s point, with a known outcome (W54)',
+    () => {
+      const instructions = { vaultId: NEWT_LANE_ID, resolution: 'LANE', outcome: 'CREDITED_IF_FITS', held: false,
+        committed: OPEN_INFO.committed, warnings: [], datumHex: '', vaultAddress: '' } as AssetInstructions;
+      expect(checkVerdict({ instructions }, NEWT_LANE_ID, OPEN_INFO)).toEqual({ instructions });
+      for (const bad of [{ ...instructions, vaultId: OPEN_VAULT_ID }, { ...instructions, outcome: 'MAYBE' },
+        { ...instructions, resolution: 'ELSEWHERE' }, { ...instructions, held: true },
+        { ...instructions, committed: { ...OPEN_INFO.committed, height: 6 } },
+        { ...instructions, committed: undefined }]) {
+        expect(() => checkVerdict({ instructions: bad as AssetInstructions }, NEWT_LANE_ID, OPEN_INFO))
+          .toThrow(Unverified);
+      }
+      const refusal = (code: string, extra: Record<string, unknown> = {}) => ({ refused: new ApiError(409, code, 'no',
+        { error: code, vaultId: NEWT_LANE_ID, committed: OPEN_INFO.committed, ...extra }) });
+      expect('refused' in checkVerdict(refusal('NEVER_CREDITED'), NEWT_LANE_ID, OPEN_INFO)).toBe(true);
+      expect(() => checkVerdict(refusal('SOMETHING_ELSE'), NEWT_LANE_ID, OPEN_INFO)).toThrow(Unverified);
+      expect(() => checkVerdict(refusal('NEVER_CREDITED', { vaultId: OPEN_VAULT_ID }), NEWT_LANE_ID, OPEN_INFO))
+        .toThrow(Unverified);
+      expect(() => checkVerdict(refusal('EXIT_MODE', { committed: undefined }), NEWT_LANE_ID, OPEN_INFO))
+        .toThrow(Unverified);
+    });
 
   it('refuses to build an open-vault deposit whose refund address the vault cannot pay',
     async () => {

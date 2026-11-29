@@ -1,8 +1,10 @@
 import { useQuery } from '@tanstack/react-query';
 import { ArrowDownToLine, ExternalLink, Hourglass, Info } from 'lucide-react';
 import { useState } from 'react';
-import { deposit, DEPOSIT_DEADLINE_MS, unlistedTarget, type DepositSubmitted } from '../../flows';
-import { ApiError, type AssetInstructions, type VaultView } from '../../lib/api';
+import {
+  deposit, DEPOSIT_DEADLINE_MS, readVerdict, unlistedTarget, type DepositSubmitted, type DepositVerdict as Verdict
+} from '../../flows';
+import type { VaultView } from '../../lib/api';
 import { toHex } from '../../lib/hex';
 import { recoveryText } from '../../lib/recovery';
 import { formatUnits } from '../../lib/amounts';
@@ -12,7 +14,9 @@ import { describeCode, errorMessage } from '../../lib/errors';
 import { assetNameText, unitOf, type AssetRef } from '../../lib/lanes';
 import { depositQuery, useAccountView, usePayments } from '../../state';
 import { Button, ErrorBox, Field, inputClass, Modal } from '../../ui';
-import { AmountInput, AssetCaption, assetOptionLabel, Stepper, useAction, type Step } from '../common';
+import {
+  AmountInput, AssetCaption, assetOptionLabel, Stepper, useAction, useLastVerified, type Step
+} from '../common';
 import { infoPoint, stale } from '../HeldDeposits';
 
 /**
@@ -37,9 +41,6 @@ export const MIN_ADA_HINTS: Record<SheetOutcome, string> = {
   NEVER: 'Nothing is built.',
   UNAVAILABLE: 'Unavailable until the node\'s verdict is read.',
 };
-
-/** The node's verdict for a deposit of this asset, or its refusal (a 409 or 404 with the reason). */
-type Verdict = { instructions: AssetInstructions } | { refused: ApiError };
 
 export function sheetOutcome(verdict: Verdict | undefined, pending: boolean): SheetOutcome {
   if (!verdict || pending) return 'UNAVAILABLE';
@@ -82,22 +83,15 @@ export function DepositFlow({ onClose, initialVault }: { onClose: () => void; in
   }
   const frozen = !!info?.exitMode?.frozen;
   const unit = vault ? unitOf(vault.asset) : null;
-  // The node's verdict, re-read whenever the chain's committed point or freeze changes.
+  // The node's verdict for exactly this target at the chain's current point, re-read whenever the point or freeze
+  // changes; a failed read is shown with Retry and retried on an interval while it fails.
   const verdict = useQuery({
-    queryKey: ['instructions', api?.chainId, unit, account?.accountId, infoPoint(info)],
-    queryFn: async (): Promise<Verdict> => {
-      try {
-        return { instructions: await api!.assetDepositInstructions(unit!, toHex(wallet!.changeAddress),
-          account!.accountId) };
-      } catch (error) {
-        if (error instanceof ApiError && (error.status === 409 || error.status === 404 || error.status === 422)) {
-          return { refused: error };
-        }
-        throw error;
-      }
-    },
-    enabled: !!api && !!unit && !!wallet && !!account,
+    queryKey: ['instructions', api?.chainId, unit, vault?.vaultId, account?.accountId, infoPoint(info)],
+    queryFn: (): Promise<Verdict> => readVerdict(api!, info!, unit!, vault!.vaultId, toHex(wallet!.changeAddress),
+      account!.accountId),
+    enabled: !!api && !!info && !!unit && !!vault && !!wallet && !!account,
     retry: false,
+    refetchInterval: (query) => query.state.status === 'error' ? 5_000 : false,
   });
   const outcome = sheetOutcome(verdict.data, verdict.isPending || verdict.isFetching || verdict.isError);
   const notes: [string, string][] = verdict.data && 'refused' in verdict.data
@@ -153,6 +147,14 @@ export function DepositFlow({ onClose, initialVault }: { onClose: () => void; in
           {vault && !vault.depositsEnabled && (
             <ErrorBox>Deposits of {vaultLabel(vault)} are paused ({vault.status}). {describeCode('DEPOSITS_PAUSED')}</ErrorBox>
           )}
+          {verdict.isError && !verdict.isFetching && (
+            <div className="flex flex-wrap items-center gap-2" data-testid="deposit-verdict-error">
+              <ErrorBox>Unavailable: the node's verdict for this deposit could not be read
+                ({errorMessage(verdict.error)}). Retrying.</ErrorBox>
+              <Button variant="ghost" onClick={() => void verdict.refetch()} data-testid="deposit-verdict-retry">
+                Retry</Button>
+            </div>
+          )}
           {notes.map(([label, text]) => (
             <div key={label} role="note" data-testid="deposit-held-warning"
               className="flex gap-2 rounded-xl border border-amber/30 bg-amber/5 px-3 py-2 text-xs text-muted">
@@ -191,17 +193,22 @@ export function DepositFlow({ onClose, initialVault }: { onClose: () => void; in
  */
 export function DepositTracker({ item, testId, compact }: { item: DepositSubmitted; testId: string; compact?: boolean }) {
   const { api, config, info, now } = usePayments();
-  const record = useQuery({ ...depositQuery(api!, item, infoPoint(info)), enabled: !!api });
-  const deposit = record.data?.deposit;
+  const record = useQuery({ ...depositQuery(api!, info!, item, infoPoint(info)), enabled: !!api && !!info });
+  // The last verified record stays shown while the chain's new point is re-read; a failed read never unshows it.
+  const shown = useLastVerified(record.data?.found ? record.data : undefined);
+  const deposit = shown?.deposit;
   const late = !deposit && now > item.submittedAtMs + DEPOSIT_DEADLINE_MS;
   const vault = info?.vaults.find((entry) => entry.vaultId === item.vaultId);
   const decimals = vault?.decimals ?? 0;
   const credited = deposit?.status === 'CREDITED';
   const held = deposit?.reason === 'PENDING_LISTING';
-  const guidance = record.data?.recovery;
-  const recovery = !deposit || credited ? null
-    : record.isFetching || stale(record.data?.committed, guidance, info) || !guidance
-      ? 'Unavailable: re-reading the deposit at the chain\'s current height.'
+  const guidance = shown?.recovery;
+  // The node's guidance, credited records included (exit mode turns a credit into a BalanceExit), only at the
+  // chain's current point and freeze.
+  const recovery = !deposit ? null
+    : record.isError ? `Unavailable: the re-read failed (${errorMessage(record.error)}); retrying.`
+      : record.isPlaceholderData || record.isFetching || stale(shown?.committed, guidance, info) || !guidance
+        ? 'Unavailable: re-reading the deposit at the chain\'s current height.'
       : recoveryText(guidance);
   const steps: Step[] = [
     { label: 'Signed', state: 'done' },
@@ -212,7 +219,7 @@ export function DepositTracker({ item, testId, compact }: { item: DepositSubmitt
   const link = explorerLink(config?.explorerTxUrl ?? '', item.txId);
   const text = credited ? `CREDITED ${formatUnits(deposit.creditedAmount, decimals)} ${vault ? vaultLabel(vault) : ''}`.trim()
     : deposit ? `${deposit.status} (${deposit.reason})`
-      : record.data?.unverified ? 'Unavailable: the node\'s record for this deposit does not verify'
+      : record.isError ? `Unavailable: ${errorMessage(record.error)}. Retrying.`
         : late ? 'not credited within 10 minutes; check the deposit record later'
           : 'waiting for L1 stability and the next app-ledger block…';
   return (

@@ -9,7 +9,7 @@ export type RecoveryAction = 'CLAIM_DEPOSIT' | 'RELEASE_DEPOSIT' | 'REFUND_RELEA
   | 'REFUND_UNCREDITED' | 'REFUND_ABSENT' | 'BALANCE_EXIT';
 export type RecoveryWhen = 'NOW' | 'WHEN_CREDITABLE' | 'ONCE_LISTED' | 'IF_LISTABLE' | 'AFTER_REGISTERING'
   | 'AFTER_MAKING_ROOM' | 'ONCE_ANCHORED' | 'IF_CREDITED_AT_FROZEN_ROOT' | 'IF_UNCREDITED_AT_FROZEN_ROOT'
-  | 'IF_ABSENT_AT_FROZEN_ROOT' | 'IF_IN_HOLDER_EXIT_BALANCE';
+  | 'IF_ABSENT_AT_FROZEN_ROOT' | 'IF_IN_FROZEN_EXIT_LEAF';
 export type RefundNeeds = 'PAYABLE_REFUND_ADDRESS' | 'VALID_REFUND_ADDRESS_AND_KEY';
 
 export interface Guidance {
@@ -31,7 +31,7 @@ const WHEN_TEXT: Record<RecoveryWhen, string> = {
   IF_CREDITED_AT_FROZEN_ROOT: 'if the frozen root records it credited',
   IF_UNCREDITED_AT_FROZEN_ROOT: 'if the frozen root records it uncredited',
   IF_ABSENT_AT_FROZEN_ROOT: 'if the frozen root has no record of it',
-  IF_IN_HOLDER_EXIT_BALANCE: 'if the holder\'s exit balance still holds it',
+  IF_IN_FROZEN_EXIT_LEAF: 'if the holder\'s exit leaf in the frozen root holds it',
 };
 
 const ACTION_TEXT: Record<RecoveryAction, string> = {

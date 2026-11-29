@@ -4,17 +4,16 @@
  * until their state is terminal (a receipt, a deposit record, a paid claim) and keep polling in a background tab, so
  * a status never freezes half way.
  */
-import { useQueries, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useQueries, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
-  DEPOSIT_DEADLINE_MS, forgetSession, loadSessions, ownsAccount, chooseAccount as pickAccount, REFUND_STEP, verifiedRecord,
+  DEPOSIT_DEADLINE_MS, forgetSession, loadSessions, ownsAccount, chooseAccount as pickAccount, readDeposit,
   type DepositSubmitted, type FlowContext, type ReviewRequest, type Submitted
 } from './flows';
 import {
   discoverChain, PaymentsApi, type AccountView, type Committed, type DepositRecordView, type Info, type ReceiptView
 } from './lib/api';
-import { depositId } from './lib/lanes';
-import { recoveryText, type Guidance } from './lib/recovery';
+import type { Guidance } from './lib/recovery';
 import { loadConfig, loadScript, type ClientConfig } from './lib/config';
 import { factOf } from './lib/display';
 import { describeCode, errorMessage } from './lib/errors';
@@ -68,39 +67,35 @@ export function receiptQuery(api: PaymentsApi, item: IntentActivity) {
 
 export interface DepositState {
   found: boolean;
-  /** The record decoded from its proof and checked against the deposit tracked. */
+  /** The record decoded from its proof, its inclusion proof verified against the answer's committed root. */
   deposit?: DepositRecordView;
   /** The node's guidance for it, at {@link committed}. */
   recovery?: Guidance;
   committed?: Committed;
-  /** The node answered with a record that does not verify. */
-  unverified?: boolean;
 }
 
 /**
- * A tracked deposit's record, verified (decoded from its proof, bound to the scope, id and output), with the node's
- * guidance. {@code point} is the chain's committed point and freeze the guidance must be at: a new point re-reads it.
+ * A tracked deposit's record through the one deposit validator ({@link readDeposit}): proof-verified, bound to the
+ * scope, id and output, with the node's guidance. {@code point} is the chain's committed point and freeze the guidance
+ * must be at: a new point re-reads it, keeping the last verified record shown meanwhile. A failed read is an error
+ * (shown as unavailable and retried), never "not found".
  */
-export function depositQuery(api: PaymentsApi, item: DepositSubmitted, point = '') {
+export function depositQuery(api: PaymentsApi, info: Info, item: DepositSubmitted, point = '') {
   return {
     queryKey: ['deposit', api.chainId, item.vaultId, item.txId, item.outputIndex, point],
-    // Not committed yet, or the node is briefly unavailable: keep polling.
     queryFn: async (): Promise<DepositState> => {
-      let lookup;
-      try {
-        lookup = await api.deposit(item.vaultId, item.txId, item.outputIndex);
-      } catch {
-        return { found: false };
-      }
-      if (lookup.found !== true) return { found: false };
-      const id = depositId(item.vaultId, item.txId, item.outputIndex);
-      const record = lookup.depositId === id && lookup.scope?.vaultId === item.vaultId && lookup.proof
-        ? verifiedRecord(lookup.deposit, lookup.proof, id, item.vaultId, item) : null;
-      return record ? { found: true, deposit: record, recovery: lookup.recovery, committed: lookup.committed }
-        : { found: false, unverified: true };
+      const read = await readDeposit(api, info, { scope: item.vaultId, txId: item.txId,
+        outputIndex: item.outputIndex, asset: item.asset ?? null });
+      return read.kind === 'record'
+        ? { found: true, deposit: read.held.deposit!, recovery: read.held.recovery, committed: read.held.committed }
+        : { found: false, committed: read.committed };
     },
-    refetchInterval: (query: { state: { data?: DepositState } }) =>
-      query.state.data?.found || Date.now() > item.submittedAtMs + DEPOSIT_DEADLINE_MS ? false : 3_000,
+    placeholderData: keepPreviousData,
+    retry: false,
+    // Not committed yet, or a failed read: keep polling until the deadline.
+    refetchInterval: (query: { state: { data?: DepositState; status: string } }) =>
+      (query.state.data?.found && query.state.status !== 'error')
+        || Date.now() > item.submittedAtMs + DEPOSIT_DEADLINE_MS ? false : 3_000,
     refetchIntervalInBackground: true,
   } as const;
 }
@@ -299,7 +294,8 @@ export function PaymentsProvider({ children }: { children: ReactNode }) {
   const intents = activity.filter((item): item is IntentActivity => item.kind === 'intent');
   const deposits = activity.filter((item): item is DepositActivity => item.kind === 'deposit');
   const receipts = useQueries({ queries: api ? intents.map((item) => receiptQuery(api, item)) : [] });
-  const depositRecords = useQueries({ queries: api ? deposits.map((item) => depositQuery(api, item)) : [] });
+  const depositRecords = useQueries({ queries: api && info ? deposits.map((item) => depositQuery(api, info, item))
+    : [] });
   const handled = useRef(new Set<string>());
   useEffect(() => {
     intents.forEach((item, i) => {
@@ -310,9 +306,9 @@ export function PaymentsProvider({ children }: { children: ReactNode }) {
       if (item.action === 'REVOKE_SESSION' && accepted && item.grantId && api && account) {
         void forgetSession(api.chainId, account.accountId, item.grantId).then(() => invalidateAccount(queries));
       }
+      // Toasts state facts only; what to do next is the node's guidance, shown where it is kept current.
       toast(accepted
-        ? { tone: 'accent', title: `${item.title}: accepted`, detail: `Final at height ${receipt.receipt.height}.`
-          + (item.action === 'RELEASE_DEPOSIT' ? ` Next: ${REFUND_STEP}` : '') }
+        ? { tone: 'accent', title: `${item.title}: accepted`, detail: `Final at height ${receipt.receipt.height}.` }
         : { tone: 'rose', title: `${item.title}: rejected (${receipt.receipt.reason})`,
           detail: describeCode(receipt.receipt.reason) });
       invalidateAccount(queries);
@@ -324,8 +320,7 @@ export function PaymentsProvider({ children }: { children: ReactNode }) {
       toast(record.deposit.status === 'CREDITED'
         ? { tone: 'accent', title: `Deposit credited: ${item.label}` }
         : { tone: 'amber', title: `Deposit ${record.deposit.status.toLowerCase()} (${record.deposit.reason})`,
-          // The node's guidance for the record, at the point it was read.
-          detail: (record.recovery && recoveryText(record.recovery)) ?? describeCode(record.deposit.reason) });
+          detail: `Recorded at height ${record.deposit.height}.` });
       invalidateAccount(queries);
     });
   });
