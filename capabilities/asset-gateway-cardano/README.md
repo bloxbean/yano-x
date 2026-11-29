@@ -180,6 +180,10 @@ Register the exit delegate's reward credential (`Script(open-vault.exit-delegate
 `RefundUncredited`, `BalanceExit`, `Consolidate`) withdraws from it and fails on L1 until it is registered; the
 runtime logs this note at startup.
 
+The chain pins its anchor identity (`anchor-profile.pinned.*`, ADR-065 C2), derived from the anchor wallet's largest
+pure-ADA UTxO. The anchor leader still mints that pinned thread once, with `POST /app-chain/admin/anchor/bootstrap`:
+only while no thread of the pinned policy is live, and only if its seed derives exactly the pinned identity.
+
 The credit gate opens only on finalized observations of the open vault's shard bootstrap and of the anchor bootstrap
 (ADR-065 D6). An observer reports blocks at or after the chain's L1 start point only, so both bootstrap transactions
 must land **after** that start point: configure the chain's L1 start point before the bootstraps, or re-bootstrap
