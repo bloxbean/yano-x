@@ -82,6 +82,7 @@ class OpenVaultPinnedAnchorTest {
         }
         settings.put(E + "exit-mode.policy-id", OpenVaultFixture.EXIT_POLICY);
         settings.put(E + "exit-mode.script-hash", OpenVaultFixture.EXIT_SCRIPT);
+        OpenVaultFixture.ANCHOR_IDENTITY.forEach((key, value) -> settings.put(E + "anchor." + key, value));
         return settings;
     }
 
@@ -115,5 +116,41 @@ class OpenVaultPinnedAnchorTest {
         julc.keySet().removeIf(key -> key.endsWith("open-vault.backend"));
         julc.put(E + "open-vault.backend", "julc");
         invalid(julc, "open-vault.backend");
+    }
+
+    /** Q12: a node that settles an open-vault chain must configure the executor's open-vault block. */
+    @Test
+    void aSettlingNodeMustConfigureTheOpenVault() {
+        Map<String, String> settings = withExecutor(settings());
+        settings.keySet().removeIf(key -> key.startsWith(E + "open-vault."));
+        invalid(settings, "open-vault.* is required");
+        // A node without the executor at all is not settling: no requirement.
+        Map<String, String> none = settings();
+        valid(none);
+    }
+
+    /** Q13: the executor's anchor pins, from which it derives the open vault, are the chain's pinned anchor. */
+    @Test
+    void theExecutorsAnchorIsThePinnedAnchor() {
+        Map<String, String> settings = withExecutor(settings());
+        settings.put(E + "anchor.format-fingerprint", "45".repeat(32));
+        invalid(settings, "anchor.format-fingerprint");
+        Map<String, String> upper = withExecutor(settings());
+        upper.put(E + "anchor.script-hash", "52".repeat(28).toUpperCase());
+        valid(upper);
+    }
+
+    /** Q22 (O12): numbers compare as parsed integers; a blank address names the missing key. */
+    @Test
+    void numericSettingsCompareAsNumbersAndBlanksAreNamed() {
+        Map<String, String> padded = withExecutor(settings());
+        padded.put(E + "open-vault.continuation-floor", "0" + padded.get(E + "open-vault.continuation-floor"));
+        valid(padded);
+        Map<String, String> blank = withExecutor(settings());
+        blank.put(E + "open-vault.address", " ");
+        invalid(blank, "open-vault.address is required");
+        Map<String, String> word = withExecutor(settings());
+        word.put(E + "open-vault.continuation-floor", "two");
+        invalid(word, "must be an integer");
     }
 }

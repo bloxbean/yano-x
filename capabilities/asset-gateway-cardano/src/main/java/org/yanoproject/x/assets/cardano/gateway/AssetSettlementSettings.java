@@ -376,11 +376,11 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
         }
         String o = "open-vault.";
         int network = vaults.domain().addressNetworkId();
-        byte[] scriptHash = hex(required(settings, "script-hash"), 28, o + "script-hash");
-        byte[] delegateHash = hex(required(settings, "exit-delegate-hash"), 28, o + "exit-delegate-hash");
-        byte[] shardPolicy = hex(required(settings, "shard-policy"), 28, o + "shard-policy");
+        byte[] scriptHash = hex(requiredOpen(settings, "script-hash"), 28, o + "script-hash");
+        byte[] delegateHash = hex(requiredOpen(settings, "exit-delegate-hash"), 28, o + "exit-delegate-hash");
+        byte[] shardPolicy = hex(requiredOpen(settings, "shard-policy"), 28, o + "shard-policy");
         OpenVaultBackend backend = OpenVaultBackend.parse(settings.get("backend"));
-        BigInteger floor = BigInteger.valueOf(bounded(required(settings, "continuation-floor"), 1,
+        BigInteger floor = BigInteger.valueOf(bounded(requiredOpen(settings, "continuation-floor"), 1,
                 1_000_000_000_000L, o + "continuation-floor"));
         OpenVaultBackend.Parameters parameters = new OpenVaultBackend.Parameters(vaults.domain().domainId(), network,
                 anchor, shardPolicy, exitPolicy, exitHash, claimPrefix, depositPrefix, exitPrefix, statusKey,
@@ -392,9 +392,9 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
             throw new IllegalArgumentException(mismatch.getMessage() + " (check open-vault.backend,"
                     + " open-vault.continuation-floor and the vault profile settings)", mismatch);
         }
-        String address = VaultAddresses.requireEnterpriseScript(required(settings, "address"), scriptHash, network);
+        String address = VaultAddresses.requireEnterpriseScript(requiredOpen(settings, "address"), scriptHash, network);
         byte[] shardHash = vaults.shardBackend().derive(shardPolicy, scriptHash, network).scriptHash();
-        String shardAddress = VaultAddresses.requireEnterpriseScript(required(settings, "shard-address"), shardHash,
+        String shardAddress = VaultAddresses.requireEnterpriseScript(requiredOpen(settings, "shard-address"), shardHash,
                 network);
         for (VaultPins pins : dedicated) {
             if (Arrays.equals(pins.vaultScriptHash(), scriptHash) || Arrays.equals(pins.shardPolicyId(), shardPolicy)) {
@@ -406,10 +406,17 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
                 shardPolicy, shardHash, new Address(shardAddress).getBytes(), anchor, exitPolicy, exitHash,
                 claimPrefix, depositPrefix, exitPrefix, statusKey, floor, maxSettle, maxExit, maxPause,
                 vaults.shardBackend());
-        OpenRefs refs = new OpenRefs(outpoint(required(settings, "script-ref"), o + "script-ref"),
-                outpoint(required(settings, "shard-script-ref"), o + "shard-script-ref"),
-                outpoint(required(settings, "exit-delegate-script-ref"), o + "exit-delegate-script-ref"));
+        OpenRefs refs = new OpenRefs(outpoint(requiredOpen(settings, "script-ref"), o + "script-ref"),
+                outpoint(requiredOpen(settings, "shard-script-ref"), o + "shard-script-ref"),
+                outpoint(requiredOpen(settings, "exit-delegate-script-ref"), o + "exit-delegate-script-ref"));
         return Optional.of(new OpenVault(pins, refs));
+    }
+
+    /** An {@code open-vault.*} setting, named in full when it is missing or blank (O12). */
+    private static String requiredOpen(Map<String, String> settings, String key) {
+        String value = settings.get(key);
+        if (value == null || value.isBlank()) throw new IllegalArgumentException("open-vault." + key + " is required");
+        return value.trim();
     }
 
     /** The reference scripts of a vault: a dedicated vault's own, or the open vault's for any of its lanes. */

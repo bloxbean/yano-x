@@ -672,23 +672,58 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
      * so the genesis floor is bound to the script parameter.
      */
     private void checkExecutor(Map<String, String> all, OpenVault open) {
+        if (all.keySet().stream().noneMatch(key -> key.startsWith(EXECUTOR))) return; // this node does not settle
         String e = EXECUTOR + "open-vault.";
-        if (all.keySet().stream().noneMatch(key -> key.startsWith(e))) return;
+        // Q12: a node that settles an open-vault chain settles its open vault; an executor without the block would
+        // build nothing for the lanes and sign nothing for them, silently.
+        if (all.keySet().stream().noneMatch(key -> key.startsWith(e))) {
+            throw new IllegalArgumentException(EXECUTOR + "open-vault.* is required on a chain with an open vault"
+                    + " (ADR-065 Q12)");
+        }
+        // Q13: the executor derives the open vault from its anchor pins (C3): they must be the chain's pinned anchor.
+        for (String key : ANCHOR_IDENTITY) {
+            String executor = trimmed(all.get(EXECUTOR + "anchor." + key));
+            String pinned = trimmed(all.get("anchor-profile.pinned." + key));
+            if (key.equals("thread-asset-name")) {
+                executor = executor == null ? "" : executor;
+                pinned = pinned == null ? "" : pinned;
+            }
+            boolean text = key.equals("application-id") || key.equals("commitment-profile");
+            if (executor == null || pinned == null || !(text ? executor.equals(pinned)
+                    : executor.equalsIgnoreCase(pinned))) {
+                throw new IllegalArgumentException(EXECUTOR + "anchor." + key + " must equal the chain's"
+                        + " anchor-profile.pinned." + key + " (ADR-065 Q13: the open vault is derived from it)");
+            }
+        }
         Map<String, String> expected = new LinkedHashMap<>();
         expected.put("script-hash", HexFormat.of().formatHex(open.scriptHash()));
         expected.put("address", open.address());
         expected.put("shard-policy", HexFormat.of().formatHex(open.shardPolicy()));
         expected.put("shard-address", open.shardAddress());
         expected.put("backend", open.backend());
-        expected.put("continuation-floor", Long.toString(open.continuationFloor()));
         expected.forEach((key, value) -> {
             String actual = trimmed(all.get(e + key));
             if (actual == null && key.equals("backend")) actual = DEFAULT_OPEN_VAULT_BACKEND;
-            if (!value.equals(actual)) {
+            if (actual == null) throw new IllegalArgumentException(e + key + " is required (ADR-065 Q12)");
+            boolean hex = key.equals("script-hash") || key.equals("shard-policy");
+            if (!(hex ? value.equalsIgnoreCase(actual) : value.equals(actual))) {
                 throw new IllegalArgumentException(e + key + " differs from " + PREFIX + "open-vault." + key
                         + " (ADR-065 Q3: the executor's open vault is the genesis open vault)");
             }
         });
+        // Q22 (O12): numbers compare as numbers.
+        String floor = trimmed(all.get(e + "continuation-floor"));
+        if (floor == null) throw new IllegalArgumentException(e + "continuation-floor is required (ADR-065 Q3)");
+        long parsed;
+        try {
+            parsed = Long.parseLong(floor);
+        } catch (NumberFormatException invalid) {
+            throw new IllegalArgumentException(e + "continuation-floor must be an integer", invalid);
+        }
+        if (parsed != open.continuationFloor()) {
+            throw new IllegalArgumentException(e + "continuation-floor differs from " + PREFIX
+                    + "open-vault.continuation-floor (ADR-065 Q3: the D6 gate value is the script parameter)");
+        }
     }
 
     /** ADR-065 D15: the open vault's backend when {@code open-vault.backend} is omitted, everywhere (Q4). */

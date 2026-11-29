@@ -131,6 +131,10 @@ class OpenVaultRuntimeTest {
         Map<String, String> unknown = config(OpenVaultBackend.AIKEN);
         unknown.put("open-vault.max-lanes", "64");
         assertThatThrownBy(() -> AssetSettlementSettings.parse(unknown)).hasMessageContaining("open-vault.max-lanes");
+        Map<String, String> blank = config(OpenVaultBackend.AIKEN);
+        blank.put("open-vault.address", "");
+        assertThatThrownBy(() -> AssetSettlementSettings.parse(blank)).hasMessageContaining("open-vault.address is"
+                + " required");
         Map<String, String> shard = config(OpenVaultBackend.AIKEN);
         shard.put("open-vault.shard-address", enterprise(VAULT_HASH));
         assertThatThrownBy(() -> AssetSettlementSettings.parse(shard)).isInstanceOf(IllegalArgumentException.class);
