@@ -1,0 +1,124 @@
+# The open vault on Yaci DevKit (ADR-065 OV5)
+
+`devkit-open-vault-demo.sh` stands up a second, independent payments chain on a running Yaci DevKit, next to the
+one `devkit-demo.sh` runs. Its genesis has the ADA and USDM dedicated vaults and the ADR-065 **open vault** (Aiken
+backend, the default). Its `drill` command then runs the OV5 lifecycle against real L1 transactions. It is for QA
+and demos only. Every key is a fixed, public devnet key.
+
+## What is separate from `devkit-demo.sh`
+
+The two chains share only DevKit (L1 at `localhost:3001`, the indexer at `:8080`, the faucet at `:10000`). This
+chain has its own:
+
+- chain id (`ov-devkit-open-vault-1`), genesis, and vault, shard, anchor and exit-mode scripts and seeds;
+- wallets and keys: `GatewayDevnet` XORs `GW_KEYSET` (default `0x80`) into every drill wallet's seed byte. That covers
+  the hub, the fee wallets, the users, the anchor wallet and the three member keys. So this chain never spends
+  another deployment's UTxOs and never co-signs for it;
+- ports and run directory.
+
+| Node | HTTP | N2N | Role |
+|---|---|---|---|
+| A | 7490 | 13760 | proposer and anchor leader (script anchoring v2, pinned identity) |
+| B | 7491 | 13761 | member and exit relayer |
+| C | 7492 | 13762 | member and settlement owner (`Settle`, `Accept`) |
+
+The threshold is 2 of 3.
+
+## The genesis
+
+- The dedicated vaults: ADA, and USDM (the drill token, julc shards). They are the ones in `DEVKIT_DEMO.md`.
+- The open vault, with its parameters derived by `OpenVaultBackend` (`GW_OPEN_BACKEND`, default `aiken`):
+  - `open-vault.continuation-floor` is 2,500,000 lovelace (`GW_OPEN_FLOOR`). It is at least the 2,314,470-lovelace
+    last-holder minimum at 6,465 lovelace per byte.
+  - Three reference scripts: the vault, the exit delegate `e` and the shard.
+  - The exit delegate's reward credential is registered (a stake registration of `Script(e)`).
+  - 16 shards, bootstrapped after the chain started following L1.
+- The observers `deposits`, `payouts`, `shardboot` (each with the `open-vault.*` block), `anchor` (`asset-anchor-v1`)
+  and `exitmode` (`asset-exit-mode-v1`), with the matching ledger and executor pins.
+- The chain's pinned anchor identity (`anchor-profile.pinned.*`, ADR-065 C2).
+
+## Run it
+
+```bash
+./gradlew :distribution:jvm:yanoXJvmDistZip -PskipSigning=true -x test
+mkdir -p /tmp/ov-dist && unzip -q distribution/jvm/build/distributions/yano-x-jvm-*.zip -d /tmp/ov-dist
+export DIST=$(ls -d /tmp/ov-dist/yano-x-jvm-*) RUN=/tmp/ov-demo
+qa/harness/asset-gateway/devkit-open-vault-demo.sh start   # deploys on the first run, restarts later
+qa/harness/asset-gateway/devkit-open-vault-demo.sh drill   # the OV5 lifecycle; evidence in $RUN/drill.log
+```
+
+The first `start` deploys in two phases. If phase 1 fails, a second `start` resumes from phase 1.
+
+1. **Phase 0.** The nodes run L1-only. It funds the hub from DevKit's faucet, then:
+   - distributes to the drill wallets;
+   - derives the scripts;
+   - publishes the reference scripts;
+   - registers `e`'s credential;
+   - mints USDM.
+2. **Phase 1.** The payments chain starts. Then:
+   - the node bootstraps the anchor (`POST /app-chain/admin/anchor/bootstrap`, minting the pinned thread);
+   - the dedicated and open shards and the exit-mode thread are bootstrapped;
+   - the floors are topped up;
+   - `user1` to `user4` are registered.
+
+The other commands are `stop`, `status`, `urls` and `reset`, as in `DEVKIT_DEMO.md`. `reset` deletes `RUN`.
+
+## The drill
+
+`drill` runs these steps, each with a PASS or FAIL line:
+
+1. It mints `OVNEW` and `OVHOLD` (the `ovissuer` policy) after genesis.
+2. It deposits 50 `OVNEW` to the open vault. The deposit is `UNCREDITED(PENDING_LISTING)` on all three nodes and is in
+   `user1`'s held index.
+3. Members A and B list `OVNEW` with a threshold `ASSET_REGISTER` through the privileged route
+   `POST /api/v1/plugins/org.yanoproject.x.asset-payments/chains/<chain>/payments-governance/commands`.
+4. It funds the lane with one `LaneTopUpV1` of 2.5 ADA.
+5. `user1` claims the held deposit with `CLAIM_DEPOSIT`.
+6. `user1` transfers 10 `OVNEW` to `user2`.
+7. `user1` withdraws 20 `OVNEW`. Node C settles it with a `Settle`, and the claim goes to `PAID`.
+8. A second held deposit (`OVHOLD`, unlisted) is released with `RELEASE_DEPOSIT`. The depositor's `RefundReleased`
+   then lands on L1 (`gw refund-released`, built by `OpenVaultTxBuilder`). A mixed deposit (`OVNEW` and USDM) is
+   recorded `MIXED_ASSETS`.
+9. It restarts node B. All three nodes then show the same state root at one height, the same genesis id and the same
+   capability-manifest digest.
+10. It records the domain API views: `info`, the account view with held deposits, and deposit instructions by asset.
+
+On DevKit, a fresh `start` takes about 4 minutes (most of it the first L1 sync), and `drill` takes about 7 minutes.
+In the drill, the withdrawal's `Settle` landed about 2 minutes after the reservation, because the claimed deposit was
+first accepted into the lane's custody at an anchored height.
+
+## Not run on DevKit
+
+- **A permissionless `Exit`.** The claim must wait out the domain's exit delay. Its on-chain floor is 6 hours
+  (`EXIT_DELAY_FLOOR`, ADR-059 D8e), and the ledger's `exit-delay-ms` is bounded to [6 h, 30 d].
+- **The exit-mode drill.** `EXIT` is terminal. The heartbeat, forced-request and pause timeouts the scripts accept are
+  at least 24 hours. The in-memory exit-mode tests cover the freeze and the `EXIT` actions:
+  - `AssetPaymentsOpenVaultTest` and `AssetPaymentsOpenVaultConformanceTest` (`ledgers/asset-payments/ledger`);
+  - `OpenVaultSettlementRuntimeTest` (`capabilities/asset-gateway-cardano`);
+  - the open-vault conformance suites in `capabilities/asset-gateway-onchain`.
+
+## Inspect
+
+```bash
+qa/harness/asset-gateway/devkit-open-vault-demo.sh status
+curl -s localhost:7490/api/v1/plugins/org.yanoproject.x.asset-payments/chains/ov-devkit-open-vault-1/payments/info | jq
+GW_DIR=$RUN/gw GW_KEYSET=0x80 GW_L1=http://localhost:7490/api/v1/ GW_APP=http://localhost:7490/api/v1/app-chain/ \
+  $RUN/tool/gw claims
+```
+
+Where things live:
+
+| Path | Contents |
+|---|---|
+| `$RUN/gw/deploy.properties` | every derived hash and address, and every transaction id |
+| `$RUN/{a,b,c}/` | each node's `chainstate/`, `appchain/` (app-chain state) and log file |
+| `$RUN/node-{a,b,c}.log` | node logs |
+| `$RUN/node-{a,b,c}.args` | node settings (these contain the fixed devnet keys) |
+| `$RUN/drill.log` | the drill's evidence |
+
+The payments client can point at node A:
+
+```bash
+cd examples/payments-client
+PAYMENTS_NODE_URL=http://localhost:7490 PAYMENTS_CLIENT_PORT=5186 npm run dev -- --strictPort
+```
