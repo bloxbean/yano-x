@@ -45,6 +45,9 @@ import java.util.Set;
  *                                                           next_before, scanned]
  * </pre>
  *
+ * <p>ADR-065 D6: {@code info} and {@code account} list the dedicated vaults and then the listed lanes of the open
+ * vault ({@code ap/lanes}), so a view holds at most {@link #MAX_VIEW_VAULTS} entries.
+ *
  * <p>{@code claims-of} finds an account's withdrawal claims by recomputing each claim's {@code ClaimId} from its
  * leaf, the account and its dense sequence (the leaf names no account). It scans newest first from {@code before}
  * (exclusive; 0 means from the newest claim), at most {@link #MAX_CLAIM_SCAN} claims per call; {@code next_before}
@@ -62,6 +65,8 @@ final class PaymentsViewQueries {
     static final int MAX_CLAIM_SCAN = 2_048;
     static final int MAX_CLAIMS_PER_PAGE = 64;
     static final int MAX_BATCH_SCAN = 64;
+    /** ADR-065 D13: the dedicated vaults' bound plus the lanes' cap. */
+    static final int MAX_VIEW_VAULTS = AssetPaymentsContract.MAX_VAULTS + AssetPaymentsContract.MAX_LANES;
 
     private final AssetPaymentsSettings settings;
 
@@ -100,6 +105,9 @@ final class PaymentsViewQueries {
             vaults.add(AssetCbor.bstr(state.get(AssetPaymentsContract.registryKey(vault.vaultId()))
                     .orElseGet(vault::encode)));
         }
+        for (Hash32 laneId : lanes(state)) {
+            state.get(AssetPaymentsContract.registryKey(laneId)).ifPresent(entry -> vaults.add(AssetCbor.bstr(entry)));
+        }
         out.add(vaults);
         out.add(AssetCbor.bstr(state.get(AssetPaymentsContract.domainStatusKey()).orElse(new byte[0])));
         out.add(AssetCbor.uint(settings.depositDatumBounds().maxBytes()));
@@ -113,10 +121,13 @@ final class PaymentsViewQueries {
         Array out = new Array();
         out.add(AssetCbor.bstr(record.orElse(new byte[0])));
         Array leaves = new Array();
-        for (RegistryEntryV1 vault : settings.vaults()) {
+        List<Hash32> vaultIds = new ArrayList<>();
+        settings.vaults().forEach(vault -> vaultIds.add(vault.vaultId()));
+        vaultIds.addAll(lanes(state));
+        for (Hash32 vaultId : vaultIds) {
             Array entry = new Array();
-            entry.add(AssetCbor.bstr(vault.vaultId().bytes()));
-            entry.add(AssetCbor.bstr(state.get(accounts.exitLeafKey(vault.vaultId(), accountId)).orElse(new byte[0])));
+            entry.add(AssetCbor.bstr(vaultId.bytes()));
+            entry.add(AssetCbor.bstr(state.get(accounts.exitLeafKey(vaultId, accountId)).orElse(new byte[0])));
             leaves.add(entry);
         }
         out.add(leaves);
@@ -193,6 +204,12 @@ final class PaymentsViewQueries {
 
     // ------------------------------------------------------------------ helpers
 
+    /** ADR-065: the listed lanes, in listing order; none without an open vault. */
+    private List<Hash32> lanes(AssetAccounts.Store state) {
+        if (settings.openVault().isEmpty()) return List.of();
+        return state.get(AssetPaymentsContract.lanesKey()).map(PaymentsRecords::decodeLanes).orElse(List.of());
+    }
+
     /** Whether {@code accountId} reserved this claim: its id binds the withdrawal key and the sequence (D7). */
     private boolean claimedBy(ClaimLeafV1 leaf, byte[] accountId, long sequence) {
         try {
@@ -249,7 +266,7 @@ final class PaymentsViewQueries {
         static Info decode(byte[] payload) {
             List<DataItem> items = AssetCbor.decodeArray(payload, 10).getDataItems();
             List<RegistryEntryV1> vaults = new ArrayList<>();
-            for (DataItem item : AssetCbor.array(items.get(6), 0, AssetPaymentsContract.MAX_VAULTS).getDataItems()) {
+            for (DataItem item : AssetCbor.array(items.get(6), 0, MAX_VIEW_VAULTS).getDataItems()) {
                 vaults.add(RegistryEntryV1.decode(AssetCbor.bytes(item, 1, AssetCbor.MAX_WIRE_BYTES)));
             }
             byte[] status = AssetCbor.bytes(items.get(7), 0, AssetCbor.MAX_WIRE_BYTES);
@@ -274,7 +291,7 @@ final class PaymentsViewQueries {
             List<DataItem> items = AssetCbor.decodeArray(payload, 3).getDataItems();
             byte[] record = AssetCbor.bytes(items.get(0), 0, AssetCbor.MAX_WIRE_BYTES);
             List<Leaf> leaves = new ArrayList<>();
-            for (DataItem item : AssetCbor.array(items.get(1), 0, AssetPaymentsContract.MAX_VAULTS).getDataItems()) {
+            for (DataItem item : AssetCbor.array(items.get(1), 0, MAX_VIEW_VAULTS).getDataItems()) {
                 List<DataItem> pair = AssetCbor.array(item, 2, 2).getDataItems();
                 byte[] leaf = AssetCbor.bytes(pair.get(1), 0, AssetCbor.MAX_WIRE_BYTES);
                 leaves.add(new Leaf(Hash32.of(AssetCbor.bytes(pair.get(0), 32, 32)),

@@ -9,6 +9,8 @@ import org.yanoproject.x.assetpayments.contracts.PaymentsRecords;
 import org.yanoproject.x.assetpayments.contracts.PaymentsRecords.AssetStatus;
 import org.yanoproject.x.assetpayments.contracts.PaymentsRecords.RegistryEntryV1;
 import org.yanoproject.x.assets.contracts.AssetAccounts;
+import org.yanoproject.x.assets.contracts.AssetId;
+import org.yanoproject.x.assets.contracts.GatewayIds;
 import org.yanoproject.x.assets.contracts.Cip113Wiring;
 import org.yanoproject.x.assets.contracts.ProgrammableDepositDatumV1;
 import org.yanoproject.x.assets.contracts.DomainStatusV1;
@@ -19,9 +21,12 @@ import org.yanoproject.x.framework.api.appchain.AppChainMembershipView;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Function;
 
 /**
@@ -57,6 +62,14 @@ import java.util.function.Function;
  * {@code ASSET_STATUS} never moves an asset into or out of {@code ISSUER_HOLD}, and keeps a CIP-113 entry's custody
  * pins.
  *
+ * <p><b>Listing</b> (ADR-065 D6). {@code ASSET_REGISTER} lists a native token as a lane of the open vault: one new
+ * registry entry {@code RegistryEntryV1(laneId, asset, openVaultScriptHash, openVaultAddress, ACTIVE, 0, height,
+ * ticker, decimals)} and its id appended to {@code ap/lanes}. It is refused, with the reason in its decision record
+ * and nothing else changed, without an open vault, for ADA, for an asset that already has a registry entry
+ * (dedicated or lane, I29), at {@code max-lanes}, for a CIP-113 policy, for a ticker that is not 1-16 printable
+ * characters or equals an existing ticker ignoring ASCII case, for decimals outside 0-19, and while the domain is
+ * {@code HALTED}. No command rebinds or removes a lane; lanes use {@code ASSET_STATUS} like any vault.
+ *
  * <p><b>Replay safety.</b> A command names the number of governance commands decided so far; deciding one, applied
  * or refused, advances that number, writes its {@link DecisionV1} history record and voids every open proposal.
  * Every input that does not count (malformed, from a non-member, stale, a repeated approval) changes nothing but the
@@ -79,6 +92,8 @@ final class PaymentsGovernance {
     private final long retireAfterWindDownMs;
     /** The wiring state of the domain's CIP-113 deployment, by its params policy; empty for any other policy. */
     private final Function<byte[], Optional<Cip113Wiring>> wiring;
+    /** ADR-065: the genesis settings {@code ASSET_REGISTER} needs; empty for a ledger built without them. */
+    private final Optional<AssetPaymentsSettings> settings;
 
     PaymentsGovernance(AppChainMembershipView membership, byte[] domainStatusKey, long retireAfterWindDownMs) {
         this(membership, domainStatusKey, retireAfterWindDownMs, policy -> Optional.empty());
@@ -86,6 +101,12 @@ final class PaymentsGovernance {
 
     PaymentsGovernance(AppChainMembershipView membership, byte[] domainStatusKey, long retireAfterWindDownMs,
                        Function<byte[], Optional<Cip113Wiring>> wiring) {
+        this(membership, domainStatusKey, retireAfterWindDownMs, wiring, Optional.empty());
+    }
+
+    PaymentsGovernance(AppChainMembershipView membership, byte[] domainStatusKey, long retireAfterWindDownMs,
+                       Function<byte[], Optional<Cip113Wiring>> wiring, Optional<AssetPaymentsSettings> settings) {
+        this.settings = settings;
         this.membership = membership;
         this.domainStatusKey = domainStatusKey.clone();
         this.retireAfterWindDownMs = retireAfterWindDownMs;
@@ -187,7 +208,66 @@ final class PaymentsGovernance {
             case PaymentsGovernanceV1.AssetResume resume -> hold(state, sequence, bytes, resume.vaultId(), approvers,
                     block, false);
             case PaymentsGovernanceV1.AssetRewire rewire -> rewire(state, sequence, bytes, rewire, approvers, block);
+            case PaymentsGovernanceV1.AssetRegister register -> register(state, sequence, bytes, register, approvers,
+                    block);
         };
+    }
+
+    /** ADR-065 D6 {@code ASSET_REGISTER}: the seven conditions, then one registry entry and one {@code ap/lanes} id. */
+    private DecisionV1 register(AssetAccounts.Store state, long sequence, byte[] bytes,
+                                PaymentsGovernanceV1.AssetRegister register, List<byte[]> approvers, AppBlock block) {
+        AssetId asset = register.asset();
+        int active = AssetStatus.ACTIVE.code();
+        Optional<AssetPaymentsSettings.OpenVault> open = settings.flatMap(AssetPaymentsSettings::openVault);
+        if (open.isEmpty()) {
+            return refused(sequence, bytes, block, approvers, Optional.empty(), active, "NO_OPEN_VAULT");
+        }
+        Hash32 domainId = settings.get().domainId();
+        Optional<Hash32> subject = asset.isAda() ? Optional.empty() : Optional.of(GatewayIds.laneId(domainId, asset));
+        // The registry as committed: the dedicated entries (their asset, custody and ticker never change) and the
+        // listed lanes' entries.
+        List<RegistryEntryV1> dedicated = new ArrayList<>();
+        Set<String> tickers = new HashSet<>();
+        for (RegistryEntryV1 vault : settings.get().vaults()) {
+            RegistryEntryV1 entry = state.get(AssetPaymentsContract.registryKey(vault.vaultId()))
+                    .map(RegistryEntryV1::decode).orElse(vault);
+            dedicated.add(entry);
+            if (!entry.ticker().isEmpty()) tickers.add(entry.ticker().toLowerCase(Locale.ROOT));
+        }
+        List<Hash32> lanes = state.get(AssetPaymentsContract.lanesKey()).map(PaymentsRecords::decodeLanes)
+                .orElse(List.of());
+        Set<AssetId> laneAssets = new HashSet<>();
+        for (Hash32 laneId : lanes) {
+            Optional<RegistryEntryV1> entry = state.get(AssetPaymentsContract.registryKey(laneId))
+                    .map(RegistryEntryV1::decode);
+            entry.ifPresent(found -> {
+                laneAssets.add(found.asset());
+                tickers.add(found.ticker().toLowerCase(Locale.ROOT));
+            });
+        }
+        String refusal = AssetPaymentsSettings.laneRefusal(asset, register.ticker(), register.decimals(), dedicated,
+                laneAssets, tickers, lanes.size(), open.get().maxLanes());
+        // I29 against committed state too: an entry under either id refuses the listing whatever the lists say.
+        if (refusal == null && (state.get(AssetPaymentsContract.registryKey(GatewayIds.vaultId(domainId, asset,
+                GatewayIds.DEDICATED_ORDINAL))).isPresent()
+                || state.get(AssetPaymentsContract.registryKey(subject.orElseThrow())).isPresent())) {
+            refusal = "ALREADY_REGISTERED";
+        }
+        if (refusal == null && DomainStatusV1.decode(state.get(domainStatusKey).orElseThrow(() ->
+                new IllegalStateException("the domain status leaf is written at genesis"))).status()
+                == DomainStatusV1.Status.HALTED) {
+            refusal = "DOMAIN_HALTED";
+        }
+        if (refusal != null) return refused(sequence, bytes, block, approvers, subject, active, refusal);
+        Hash32 laneId = subject.orElseThrow();
+        RegistryEntryV1 entry = new RegistryEntryV1(laneId, asset, open.get().scriptHash(), open.get().address(),
+                AssetStatus.ACTIVE, 0, block.height(), register.ticker(), (int) register.decimals());
+        state.put(AssetPaymentsContract.registryKey(laneId), entry.encode());
+        List<Hash32> next = new ArrayList<>(lanes);
+        next.add(laneId);
+        state.put(AssetPaymentsContract.lanesKey(), PaymentsRecords.encodeLanes(next));
+        return new DecisionV1(sequence, bytes, block.height(), block.timestamp(), approvers, subject, active, active,
+                PaymentsGovernanceV1.Outcome.APPLIED, "");
     }
 
     /** {@code ASSET_HOLD} ({@code hold}) or {@code ASSET_RESUME} of one CIP-113 asset (ADR-061 D14). */
