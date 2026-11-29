@@ -1169,6 +1169,62 @@ class AssetPaymentsDomainApiTest {
                 .isEqualTo("EXIT");
     }
 
+    JsonNode recoveryAt(Hash32 scope, Hash32 tx, String unit) throws Exception {
+        return call(AssetPaymentsDomainApi.DEPOSIT, DomainHttpMethod.GET, "vaults/x/deposits/y/z", Map.of("vault_id",
+                scope.hex(), "tx_id", tx.hex(), "output_index", "0"), Map.of("unit", List.of(unit)), null, 200)
+                .path("recovery");
+    }
+
+    @Test
+    void recoveryFollowsTheLedgersClaimVerdictTheKnownTokenAndTheHoldersExitLeaf() throws Exception {
+        OpenVaultFixture.Chain chain = openChain();
+        // W38: a held deposit beyond the 32-entry index: its token is not in the index, so it is unknown unless the
+        // request names a unit whose lane is this scope.
+        List<Message> deposits = new ArrayList<>();
+        for (int i = 0; i < AssetPaymentsContract.MAX_HELD; i++) {
+            deposits.add(chain.deposit(alice, Map.of(OpenVaultFixture.NEWT, BigInteger.ONE)).message());
+        }
+        OpenVaultFixture.Observed beyond = chain.deposit(alice, Map.of(OpenVaultFixture.NEWT, BigInteger.ONE));
+        deposits.add(beyond.message());
+        chain.block(deposits.toArray(Message[]::new));
+        Hash32 tx = beyond.claim().txId();
+        assertThat(recoveryAt(OpenVaultFixture.NEWT_LANE, tx).path("options").findValuesAsText("when"))
+                .containsExactly("IF_LISTABLE", "NOW");
+        String newt = HEX.formatHex(OpenVaultFixture.NEWT.policyId()) + "4e455754";
+        assertThat(recoveryAt(OpenVaultFixture.NEWT_LANE, tx, newt).path("options").findValuesAsText("when"))
+                .containsExactly("ONCE_LISTED", "NOW");
+        assertThat(recoveryAt(OpenVaultFixture.NEWT_LANE, tx, "e3".repeat(28)).path("options")
+                .findValuesAsText("when")).containsExactly("IF_LISTABLE", "NOW");
+
+        // W37: "claim now" only on the ledger's own verdict; a full balance means "after making room".
+        chain.creditable(OpenVaultFixture.NEWT, "NEWT");
+        assertThat(recoveryAt(OpenVaultFixture.NEWT_LANE, tx).path("options").findValuesAsText("when"))
+                .containsExactly("NOW", "NOW");
+        chain.block(chain.deposit(alice, Map.of(OpenVaultFixture.NEWT, Quantities.MAX_U64)).message());
+        assertThat(recoveryAt(OpenVaultFixture.NEWT_LANE, tx).path("options").findValuesAsText("when"))
+                .containsExactly("AFTER_MAKING_ROOM", "NOW");
+    }
+
+    @Test
+    void inExitModeACreditIsBalanceExitOnlyWhileTheHoldersExitLeafHoldsIt() throws Exception {
+        OpenVaultFixture.Chain chain = openChain();
+        Hash32 alices = dedicatedDeposit(chain, alice, BigInteger.TEN);
+        Hash32 bobs = dedicatedDeposit(chain, bob, BigInteger.TEN);
+        // Alice withdraws her whole USDM credit, token and min-ADA: her exit leaf holds nothing any more.
+        IntentEnvelopeV1 withdraw = chain.env(alice, AssetPaymentsContract.REQUEST_WITHDRAWAL,
+                new PaymentsBodies.RequestWithdrawal(USDM_VAULT, alice.address(), BigInteger.TEN,
+                        BigInteger.valueOf(1_500_000)).encode());
+        chain.block(chain.owner(alice, withdraw));
+        assertThat(chain.reason(withdraw)).isEmpty();
+        chain.block(freezeAt(chain, ledger.height));
+        JsonNode gone = recoveryAt(USDM_VAULT, alices);
+        assertThat(gone.path("mode").asText()).isEqualTo("EXIT");
+        assertThat(gone.path("options")).isEmpty();
+        assertThat(gone.path("note").asText()).isEqualTo("CREDIT_NOT_IN_HOLDER_BALANCE");
+        assertThat(recoveryAt(USDM_VAULT, bobs).path("options").findValuesAsText("action"))
+                .containsExactly("BALANCE_EXIT");
+    }
+
     @Test
     void aDedicatedVaultThatWouldOverflowIsNeverPromisedARelease() throws Exception {
         OpenVaultFixture.Chain chain = openChain();

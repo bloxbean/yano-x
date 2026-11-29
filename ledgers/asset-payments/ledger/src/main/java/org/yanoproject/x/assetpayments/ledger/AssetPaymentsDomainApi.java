@@ -336,7 +336,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
             }).orElse(null));
             putActions(chain, result, view, actions);
             view.put("recovery", recovery(chain, open, actions.record().map(DepositRecordV1::decode), entry.laneId(),
-                    Optional.of(entry.asset())));
+                    Optional.of(entry.asset()), Optional.of(actions.claim())));
             views.add(view);
         }
         Map<String, Object> out = new LinkedHashMap<>();
@@ -618,7 +618,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
                     + "now is in no frozen root, so it could only be refunded with RefundAbsent to a payable refund "
                     + "address");
             body.put("recovery", recovery(chain, openState(chain), Optional.empty(), vault.vaultId(),
-                    Optional.of(vault.asset())));
+                    Optional.of(vault.asset()), Optional.empty()));
             return respond(409, body);
         }
         if (!vault.status().depositsEnabled() || outcome.codes().contains("DEPOSITS_PAUSED")) {
@@ -718,7 +718,10 @@ final class AssetPaymentsDomainApi implements DomainApi {
             }
         });
         // ADR-065 D9, D16: what its owner can do now, from the freeze read at this response's committed point.
-        out.put("recovery", recovery(chain, openState(chain), record, vaultId, Optional.empty()));
+        // W38: the token from the beneficiary's held-index entry, else a unit whose lane id is this scope.
+        out.put("recovery", recovery(chain, openState(chain), record, vaultId,
+                resolveAsset(chain, record, vaultId, request.queryParameters()),
+                record.isPresent() ? Optional.of(actions.claim()) : Optional.empty()));
         return ok(out);
     }
 
@@ -743,20 +746,65 @@ final class AssetPaymentsDomainApi implements DomainApi {
 
     /**
      * ADR-065 D7-D9, D16: the recovery guidance ({@link DepositRecovery}) for a record (or an output with no record)
-     * under {@code scope}, from current facts only: the freeze and frozen height read at this response's point, the
-     * vault kind, the lane's current state, and whether the token can ever be listed (a CIP-113 policy, when the
-     * asset is known, or every lane taken).
+     * under {@code scope}, from the facts at this response's committed point: the freeze and frozen height, the vault
+     * kind, the lane's state, the ledger's claim verdict on the record, whether its token can be listed (unknown when
+     * the token is not known), and, for a credited record in exit mode, whether its holder's exit leaf holds a balance.
      */
     private Map<String, Object> recovery(Chain chain, OpenState open, Optional<DepositRecordV1> record, Hash32 scope,
-                                         Optional<AssetId> asset) {
+                                         Optional<AssetId> asset, Optional<String> claimVerdict) {
         boolean dedicated = isDedicated(chain, scope);
         Optional<RegistryEntryV1> lane = chain.vault(scope).filter(entry -> isLane(chain, entry));
         Optional<DepositRecovery.Lane> state = lane.map(entry -> new DepositRecovery.Lane(entry.status().name(),
                 Boolean.TRUE.equals(open.laneView(entry.vaultId()).get("creditable"))));
-        boolean never = lane.isEmpty() && !dedicated && chain.info().openVault().isPresent()
-                && (lanesFull(chain) || asset.filter(value -> cip113Policy(chain, value)).isPresent());
-        return DepositRecovery.of(new DepositRecovery.Input(open.frozen(), open.frozenHeight(),
-                record.map(DepositRecovery.Record::of), dedicated, state, never)).view();
+        DepositRecovery.Listability listability;
+        if (chain.info().openVault().isEmpty() || lanesFull(chain)) {
+            listability = DepositRecovery.Listability.NEVER;
+        } else if (asset.isPresent()) {
+            listability = cip113Policy(chain, asset.get()) ? DepositRecovery.Listability.NEVER
+                    : DepositRecovery.Listability.LISTABLE;
+        } else {
+            listability = DepositRecovery.Listability.UNKNOWN;
+        }
+        Optional<Boolean> exitBalance = Optional.empty();
+        if (open.frozen() && record.filter(value -> value.status() == DepositRecordV1.Status.CREDITED
+                && value.beneficiary().length == 28).isPresent()) {
+            exitBalance = Optional.of(holdsExitBalance(chain, record.get().vaultId(), record.get().beneficiary()));
+        }
+        return DepositRecovery.of(new DepositRecovery.Input(open.frozen(),
+                open.frozen() ? OptionalLong.of(open.frozenHeight()) : OptionalLong.empty(),
+                record.map(DepositRecovery.Record::of), dedicated, state, listability, claimVerdict, exitBalance))
+                .view();
+    }
+
+    /** W42: whether {@code holder}'s exit leaf for {@code vaultId} holds a token or lovelace balance now. */
+    private boolean holdsExitBalance(Chain chain, Hash32 vaultId, byte[] holder) {
+        PaymentsViewQueries.Account account = PaymentsViewQueries.Account.decode(
+                at(chain, PaymentsViewQueries.ACCOUNT, holder).payload());
+        return account.leaves().stream().filter(leaf -> leaf.vaultId().equals(vaultId)).findFirst()
+                .flatMap(PaymentsViewQueries.Leaf::exitLeaf).map(ExitLeafV1::decode)
+                .filter(leaf -> leaf.amount().signum() > 0 || leaf.vaultLovelace().signum() > 0).isPresent();
+    }
+
+    /**
+     * W38: a looked-up record's token, which the record does not name: its beneficiary's held-index entry for it,
+     * else a {@code unit} query parameter whose lane id is {@code scope}; otherwise unknown.
+     */
+    private Optional<AssetId> resolveAsset(Chain chain, Optional<DepositRecordV1> record, Hash32 scope,
+                                           Map<String, List<String>> query) {
+        if (record.isPresent() && record.get().beneficiary().length == 28) {
+            byte[] held = at(chain, OpenVaultQueries.HELD, record.get().beneficiary()).payload();
+            if (held.length > 0) {
+                Optional<AssetId> indexed = PaymentsRecords.decodeHeld(held).stream()
+                        .filter(entry -> entry.depositId().equals(record.get().depositId()))
+                        .map(PaymentsRecords.HeldEntry::asset).findFirst();
+                if (indexed.isPresent()) return indexed;
+            }
+        }
+        Optional<String> unit = single(query, "unit");
+        if (unit.isEmpty()) return Optional.empty();
+        AssetId asset = unit(unit.get());
+        return !asset.isAda() && GatewayIds.laneId(chain.domainId(), asset).equals(scope) ? Optional.of(asset)
+                : Optional.empty();
     }
 
     /** ADR-065: which kind of scope a deposit route's {@code vault_id} names. */
