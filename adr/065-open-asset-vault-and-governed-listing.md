@@ -1,6 +1,6 @@
 # ADR-065 — Open asset vault: one genesis vault for any native token, credited only after a governed listing
 
-- **Status:** Proposed (2026-11-29, r6). r2–r6 answer review rounds 1–5 by Fable and Codex
+- **Status:** Proposed (2026-11-30, r7). r2–r6 answer review rounds 1–5; r7 is an implementation-review clarification by Fable and Codex
   (revision history).
 - **Extends:** ADR-059 r24 (the Cardano asset gateway, custody profile `anchored-claim-vault-v1`, and
   the `asset-payments` ledger, PR #111) and ADR-061 r5 (CIP-113 custody, PR #115).
@@ -368,8 +368,8 @@ ledger state, and listing never changes their settings (I51).
   3. neither `vaultId(asset, 0)` nor `laneId(asset)` has a registry entry (I29);
   4. the lane count is below `open-vault.max-lanes`;
   5. the asset's policy is not the policy of any registry entry with CIP-113 custody (061-D1);
-  6. `ticker` is 1–16 printable ASCII characters and equals no existing entry's ticker, ignoring
-     ASCII case; `decimals` is 0–19;
+  6. `ticker` is 1–16 printable ASCII characters without spaces (0x21–0x7E) and equals no existing
+     entry's ticker, ignoring ASCII case (only `A`–`Z` fold) *(r7)*; `decimals` is 0–19;
   7. the domain status is not `HALTED`.
 
   Otherwise the command is decided as **refused**, with the reason in its `DecisionV1` history
@@ -977,3 +977,6 @@ three observers producing identical claims on two nodes at different ledger heig
     the OV-19 claim lookup applies to `Settle` and `Exit` only.
   - OV-21 → D10's sweep row and D11 agree: a decodable datum that fails the refund-address rule is
     `DATUM_MALFORMED` and sweep-eligible.
+- r7 (2026-11-30, from the OV1 implementation review): D6 tickers exclude spaces, because a space makes
+  look-alikes such as `USDM ` easy, and only `A`–`Z` fold for the clash check, so the result never
+  depends on Unicode tables.
