@@ -68,7 +68,7 @@ public sealed interface PayoutClaimV1 permits PayoutObservationV1, BalanceExitOb
 
     /** Decodes either form from its exact canonical bytes. */
     static PayoutClaimV1 decode(byte[] cbor) {
-        List<DataItem> items = AssetCbor.decodeArray(cbor, 13).getDataItems();
+        List<DataItem> items = AssetCbor.decodeArray(cbor, 13, 14).getDataItems();
         if (AssetCbor.uintLong(items.get(0)) != VERSION) throw AssetCbor.malformed("payout claim version");
         long form = AssetCbor.uintLong(items.get(1));
         try {
@@ -76,6 +76,7 @@ public sealed interface PayoutClaimV1 permits PayoutObservationV1, BalanceExitOb
                 return PayoutObservationV1.decodeItems(items, form == OPEN_PAYOUT);
             }
             if (form == BALANCE_EXIT || form == OPEN_BALANCE_EXIT) {
+                if (items.size() != 13) throw AssetCbor.malformed("balance-exit arity");
                 return BalanceExitObservationV1.decodeItems(items, form == OPEN_BALANCE_EXIT);
             }
         } catch (IllegalArgumentException | ArithmeticException invalid) {

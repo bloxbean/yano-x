@@ -55,6 +55,19 @@ class OpenVaultLedgerCodecsTest {
     }
 
     @Test
+    void committedVectorsMatchTheImplementation() throws java.io.IOException {
+        java.util.Properties committed = new java.util.Properties();
+        try (java.io.InputStream in = getClass().getResourceAsStream(
+                "/META-INF/yano/contracts/asset-payments/v1/open-vault-ledger-vectors.properties")) {
+            assertThat(in).isNotNull();
+            committed.load(in);
+        }
+        java.util.Map<String, String> map = new java.util.LinkedHashMap<>();
+        committed.stringPropertyNames().forEach(name -> map.put(name, committed.getProperty(name)));
+        assertThat(map).isEqualTo(OpenVaultLedgerVectorGenerator.vectors());
+    }
+
+    @Test
     void openVaultRecordsRoundTripWithinTheirBounds() {
         List<Hash32> lanes = new ArrayList<>();
         for (int i = 0; i < AssetPaymentsContract.MAX_LANES; i++) lanes.add(id(i));
@@ -70,21 +83,38 @@ class OpenVaultLedgerCodecsTest {
         held.add(new PaymentsRecords.HeldEntry(id(0x40), id(0x80), NEWT));
         assertThatThrownBy(() -> PaymentsRecords.encodeHeld(held)).isInstanceOf(IllegalArgumentException.class);
 
-        List<PaymentsRecords.ActiveLane> active = new ArrayList<>();
-        for (int i = 0; i < AssetPaymentsContract.MAX_LANES; i++) {
-            active.add(new PaymentsRecords.ActiveLane(id(i), 0xFFFF));
+        List<PaymentsRecords.ActiveQueue> active = new ArrayList<>();
+        for (int i = 0; i < PaymentsRecords.ActiveQueuesV1.MAX_ENTRIES; i++) {
+            byte[] key = new byte[32];
+            key[0] = (byte) (i >>> 8);
+            key[1] = (byte) i;
+            active.add(new PaymentsRecords.ActiveQueue(Hash32.of(key), 0xFFFF));
         }
-        PaymentsRecords.ActiveQueuesV1 queues = new PaymentsRecords.ActiveQueuesV1(255, active);
+        PaymentsRecords.ActiveQueuesV1 queues = new PaymentsRecords.ActiveQueuesV1(Optional.of(id(9)), 15, active);
         assertThat(PaymentsRecords.ActiveQueuesV1.decode(queues.encode())).isEqualTo(queues);
-        assertThatThrownBy(() -> new PaymentsRecords.ActiveLane(id(1), 0)).isInstanceOf(IllegalArgumentException.class);
+        // Entries keep their key order whatever order they become active in.
+        PaymentsRecords.ActiveQueuesV1 grown = PaymentsRecords.ActiveQueuesV1.EMPTY.with(id(3), 1).with(id(1), 2)
+                .with(id(3), 4);
+        assertThat(grown.entries()).containsExactly(new PaymentsRecords.ActiveQueue(id(1), 1 << 2),
+                new PaymentsRecords.ActiveQueue(id(3), (1 << 1) | (1 << 4)));
+        assertThatThrownBy(() -> new PaymentsRecords.ActiveQueuesV1(Optional.empty(), 0, List.of(
+                new PaymentsRecords.ActiveQueue(id(3), 1), new PaymentsRecords.ActiveQueue(id(1), 1))))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new PaymentsRecords.ActiveQueue(id(1), 0))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new PaymentsRecords.ActiveQueuesV1(Optional.empty(), 1, List.of()))
+                .isInstanceOf(IllegalArgumentException.class);
 
-        PaymentsRecords.OpenVaultGateV1 gate = new PaymentsRecords.OpenVaultGateV1(Optional.of(id(1)),
-                Optional.of(id(2)), Optional.empty());
+        PaymentsRecords.OpenVaultGateV1 gate = PaymentsRecords.OpenVaultGateV1.NONE.withShardBootstrap(id(1))
+                .withAnchorBootstrap(id(2), 5);
         assertThat(PaymentsRecords.OpenVaultGateV1.decode(gate.encode())).isEqualTo(gate);
         assertThat(gate.bootstrapped()).isTrue();
         assertThat(gate.anchored()).isFalse();
-        assertThatThrownBy(() -> new PaymentsRecords.OpenVaultGateV1(Optional.empty(), Optional.empty(),
+        assertThat(gate.withAnchorAdvance(id(3)).anchored()).isTrue();
+        assertThatThrownBy(() -> new PaymentsRecords.OpenVaultGateV1(Optional.empty(), Optional.empty(), 0,
                 Optional.of(id(3)))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new PaymentsRecords.OpenVaultGateV1(Optional.empty(), Optional.empty(), 4,
+                Optional.empty())).isInstanceOf(IllegalArgumentException.class);
 
         PaymentsRecords.ExitModeV1 exit = new PaymentsRecords.ExitModeV1(id(4), id(5), 7, 8, 9);
         assertThat(PaymentsRecords.ExitModeV1.decode(exit.encode())).isEqualTo(exit);

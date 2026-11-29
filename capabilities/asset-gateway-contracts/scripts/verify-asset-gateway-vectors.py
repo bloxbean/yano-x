@@ -356,9 +356,48 @@ def compute_open():
     recipient = bytes.fromhex("61") + KEY_HASH
     out["claim.open-payout"] = enc([1, 2, domain, lane, TX, 4_242_424, BLOCK, 3, 1, 0, [TX],
                                     [[recipient, 40, 1_200_000]], [2, 60, 2_000_000, 0, single]]).hex()
+    nullifier = hashlib.blake2b(b"escape\0" + lane + KEY_HASH, digest_size=32).digest()
+    out["claim.open-balance-exit"] = enc([1, 3, domain, lane, TX, 4_242_424, BLOCK, 3, 1, nullifier, KEY_HASH,
+                                          [recipient, 40, 1_200_000], [2, 60, 2_000_000, 0, single]]).hex()
+    # The open sweep's 14th field: blake2b-256 of the canonical asset_value of output 0's native assets.
+    swept = hashlib.blake2b(enc(value([(POLICY, b"USDM", 2), (POLICY, b"\xff", 1)])), digest_size=32).digest()
+    out["value.swept-assets.hash"] = swept.hex()
+    out["claim.open-sweep"] = enc([1, 2, domain, open_id, TX, 4_242_424, BLOCK, 4, 1, 1, [TX],
+                                   [[recipient, 0, 3_000_000]], [], swept]).hex()
     out["claim.exit-mode"] = enc([1, TX, 0, 4_242_424, BLOCK, bytes.fromhex("aa" * 32), 1_234,
                                   1_764_000_000_000]).hex()
     return out
+
+
+def compute_ledger():
+    """ADR-065 OV1 asset-payments ledger vectors: ASSET_REGISTER, the deposit-action body, the open-vault records."""
+    def ident(byte):
+        return bytes([byte]) * 32
+
+    newt = [bytes.fromhex("e1" * 28), b"NEWT"]
+    out = {}
+    out["governance.asset-register"] = enc([1, 4, [6, newt, "NEWT", 6]]).hex()
+    out["body.deposit-ref"] = enc([ident(0x33)]).hex()
+    out["record.lanes"] = enc([ident(0x41), ident(0x42)]).hex()
+    out["record.held"] = enc([[ident(0x51), ident(0x41), newt]]).hex()
+    # [[cursor_id / h'', cursor_shard], entries strictly ascending by id]
+    out["record.active-queues"] = enc([[ident(0x61), 2], [[ident(0x41), 0x8000], [ident(0x61), 0x0005]]]).hex()
+    out["record.active-queues-start"] = enc([[b"", 0], [[ident(0x41), 1 << 15], [ident(0x61), 1]]]).hex()
+    out["record.open-vault-gate"] = enc([1, ident(0x71), ident(0x72), 5, b""]).hex()
+    out["record.open-vault-gate-open"] = enc([1, ident(0x71), ident(0x72), 5, ident(0x73)]).hex()
+    out["record.exit-mode"] = enc([1, ident(0x81), ident(0x82), 7, 8, 9]).hex()
+    return out
+
+
+def check_ledger(path):
+    committed = read_properties(path)
+    expected = compute_ledger()
+    failures = [k for k in sorted(set(expected) | set(committed)) if expected.get(k) != committed.get(k)]
+    for key in failures:
+        print(f"MISMATCH {key}: committed={committed.get(key)} independent={expected.get(key)}")
+    if failures:
+        sys.exit(1)
+    print(f"ADR-065 asset-payments ledger vectors verified independently: {len(expected)} values")
 
 
 def check_open(golden_path):
@@ -480,3 +519,5 @@ def main(path):
 
 if __name__ == "__main__":
     main(sys.argv[1])
+    if len(sys.argv) == 4 and sys.argv[2] == "--ledger":
+        check_ledger(sys.argv[3])

@@ -2,6 +2,7 @@ package org.yanoproject.x.assetpayments.ledger;
 
 import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
 import org.yanoproject.x.assetpayments.contracts.AssetPaymentsContract;
+import org.yanoproject.x.assetpayments.contracts.OpenVaultQueries;
 import org.yanoproject.x.assetpayments.contracts.PaymentsBodies;
 import org.yanoproject.x.assetpayments.contracts.PaymentsGovernanceV1;
 import org.yanoproject.x.assetpayments.contracts.PaymentsMessageV1;
@@ -51,6 +52,7 @@ import org.yanoproject.x.framework.api.appchain.AppStateWriter;
 import org.yanoproject.x.framework.api.appchain.SequencedL1Observation;
 import org.yanoproject.x.framework.api.appchain.effects.AppEffectEmitter;
 import org.yanoproject.x.framework.api.appchain.effects.EffectIntent;
+import org.yanoproject.x.framework.api.appchain.effects.EffectLimitExceededException;
 import org.yanoproject.x.framework.api.appchain.effects.EffectResult;
 import org.yanoproject.x.framework.api.appchain.effects.FinalityGate;
 import org.yanoproject.x.framework.api.appchain.effects.ResultPolicy;
@@ -156,6 +158,11 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
 
     AssetPaymentsStateMachine(AssetPaymentsSettings settings, long maxForwardSkewMs, boolean batching, int batchCap,
                               AppChainMembershipView membership) {
+        if (settings.openVault().isPresent() && membership == null) {
+            // ADR-065 D6: the anchor gate compares the advance with the membership epoch; without a membership view
+            // it could never open, so an open-vault genesis refuses to start rather than never credit.
+            throw new IllegalArgumentException("an open vault needs the chain's membership view (ADR-065 D6)");
+        }
         if (settings.maxIntentTtlMs() <= maxForwardSkewMs) {
             throw new IllegalArgumentException("max-intent-ttl-ms must exceed the chain's maximum forward clock skew");
         }
@@ -344,19 +351,30 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         try {
             AssetAccounts accounts = new AssetAccounts(AssetPaymentsContract.PREFIX, state);
             Map<String, Object> vaults = new LinkedHashMap<>();
-            List<RegistryEntryV1> entries = new ArrayList<>(settings.vaults());
+            // Dedicated vaults as stored now (their status), then the listed lanes, each entry read once. With an open
+            // vault, queue depth is read only for the active (id, shard) pairs, so it scales with the work queued.
+            List<RegistryEntryV1> entries = new ArrayList<>();
+            for (RegistryEntryV1 vault : settings.vaults()) entries.add(registry(state, vault.vaultId()).orElse(null));
             for (Hash32 laneId : lanes(state)) registry(state, laneId).ifPresent(entries::add);
-            for (RegistryEntryV1 vault : entries) {
+            Map<Hash32, Integer> activeShards = new java.util.HashMap<>();
+            if (settings.openVault().isPresent()) {
+                activeQueues(state).entries().forEach(entry -> activeShards.put(entry.id(), entry.shards()));
+            }
+            for (int position = 0; position < entries.size(); position++) {
+                RegistryEntryV1 stored = entries.get(position);
+                RegistryEntryV1 vault = stored != null ? stored : settings.vaults().get(position);
                 AssetAccounts.VaultCounters counters = accounts.counters(vault.vaultId());
+                int shards = settings.openVault().isPresent() ? activeShards.getOrDefault(vault.vaultId(), 0) : 0xFFFF;
                 long queued = 0;
                 for (int shard = 0; shard < SettlementBatchV1.SHARDS; shard++) {
+                    if ((shards & (1 << shard)) == 0) continue;
                     Optional<byte[]> meta = state.get(AssetPaymentsContract.settleQueueMetaKey(vault.vaultId(), shard));
                     if (meta.isPresent()) {
                         long[] headTail = PaymentsRecords.decodeU64s(meta.get(), 2);
                         queued += Math.max(0, headTail[1] - headTail[0]);
                     }
                 }
-                String status = registry(state, vault.vaultId()).map(entry -> entry.status().name()).orElse("UNKNOWN");
+                String status = stored == null ? "UNKNOWN" : stored.status().name();
                 Map<String, Object> backlog = new LinkedHashMap<>(LedgerDiagnostics.backlog(vault.ticker(),
                         counters.reserved(), counters.lovelaceReserved(), counters.available(), queued));
                 backlog.put("status", status);
@@ -726,7 +744,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             } else if (settings.openVault().orElseThrow().shardBootstrapTopic().equals(topic)) {
                 counted = recordShardBootstrap(staged, observation, anchor);
             } else {
-                counted = recordAnchor(staged, observation, anchor, block.height());
+                counted = recordAnchor(staged, observation, anchor);
             }
             staged.commit();
         } catch (RuntimeException unexpected) {
@@ -766,24 +784,26 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             return "bootstrap.ignored";
         }
         // ADR-065 D6 (r4, F21): the open vault's bootstrap carries OpenVaultId and event ordinal 16.
-        if (!envelope(observation, anchor, claim.txId(), ShardBootstrapObservationV1.SHARDS, claim.slot(),
-                claim.blockHash()) || !settings.domainId().equals(claim.domainId())
+        if (!envelope(observation, anchor, claim.txId(), AssetPaymentsContract.OPEN_VAULT_BOOTSTRAP_ORDINAL,
+                claim.slot(), claim.blockHash()) || !settings.domainId().equals(claim.domainId())
                 || !settings.openVault().orElseThrow().openVaultId().equals(claim.vaultId())) {
             return "bootstrap.ignored";
         }
         if (claim.status() != ShardBootstrapObservationV1.Status.VERIFIED) return "bootstrap.rejected";
         PaymentsRecords.OpenVaultGateV1 gate = gate(state);
         if (gate.bootstrapped()) return "bootstrap.duplicate";
-        state.put(AssetPaymentsContract.openVaultGateKey(), new PaymentsRecords.OpenVaultGateV1(
-                Optional.of(claim.txId()), gate.anchorBootstrapTx(), gate.anchorAdvanceTx()).encode());
+        state.put(AssetPaymentsContract.openVaultGateKey(), gate.withShardBootstrap(claim.txId()).encode());
         return "bootstrap.recorded";
     }
 
     /**
-     * The 059-D8b deposit gate: first a stable, accepted anchor output of the bootstrap (mint) transaction, then the
-     * first accepted advance whose member set and threshold are exactly the membership epoch's at this height.
+     * The 059-D8b deposit gate: first a stable, accepted anchor output of the bootstrap (mint) transaction, whose
+     * anchored app height is recorded; then the first accepted, non-minting advance at a strictly greater anchored
+     * height carrying the approved <b>initial</b> members: its member set and threshold are exactly the genesis
+     * membership epoch's ({@code epochAt(0)}), whatever the epoch at the applying height. A heartbeat (the same
+     * anchored height re-published) never opens the gate, nor does an advance carrying a later member set.
      */
-    private String recordAnchor(AssetAccounts.Store state, L1Observation observation, byte[] anchor, long height) {
+    private String recordAnchor(AssetAccounts.Store state, L1Observation observation, byte[] anchor) {
         AnchorObservationV1 claim;
         try {
             claim = AnchorObservationV1.decode(observation.claim());
@@ -797,12 +817,13 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         PaymentsRecords.OpenVaultGateV1 gate = gate(state);
         if (gate.anchorBootstrapTx().isEmpty()) {
             if (!claim.minted()) return "anchor.beforeBootstrap";
-            state.put(AssetPaymentsContract.openVaultGateKey(), new PaymentsRecords.OpenVaultGateV1(
-                    gate.shardBootstrapTx(), Optional.of(claim.txId()), Optional.empty()).encode());
+            state.put(AssetPaymentsContract.openVaultGateKey(), gate.withAnchorBootstrap(claim.txId(),
+                    claim.anchored().get().height()).encode());
             return "anchor.bootstrap";
         }
         if (gate.anchored() || claim.minted()) return "anchor.noop";
-        AppChainMembershipEpoch epoch = membership == null ? null : membership.epochAt(height);
+        if (claim.anchored().get().height() <= gate.anchorBootstrapHeight()) return "anchor.notAnAdvance";
+        AppChainMembershipEpoch epoch = membership == null ? null : membership.epochAt(0);
         if (epoch == null) return "anchor.noMembership";
         Set<String> approved = new HashSet<>();
         epoch.members().forEach(member -> approved.add(member.toLowerCase(Locale.ROOT)));
@@ -810,8 +831,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         if (!anchored.memberKeysHex().equals(approved) || anchored.threshold() != epoch.threshold()) {
             return "anchor.otherMembers";
         }
-        state.put(AssetPaymentsContract.openVaultGateKey(), new PaymentsRecords.OpenVaultGateV1(
-                gate.shardBootstrapTx(), gate.anchorBootstrapTx(), Optional.of(claim.txId())).encode());
+        state.put(AssetPaymentsContract.openVaultGateKey(), gate.withAnchorAdvance(claim.txId()).encode());
         return "anchor.advance";
     }
 
@@ -1349,8 +1369,9 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         long[] meta = state.get(metaKey).map(bytes -> PaymentsRecords.decodeU64s(bytes, 2)).orElse(new long[] {0, 0});
         state.put(AssetPaymentsContract.settleQueueKey(vaultId, shard, meta[1]), queueEntry(claimId, queuedAtMs));
         state.put(metaKey, PaymentsRecords.encodeU64s(meta[0], meta[1] + 1));
-        // ADR-065 D6: a lane's queue with work joins the active set the flush visits.
-        if (!dedicatedIds.contains(vaultId)) markActive(state, vaultId, shard);
+        // ADR-065 D6: on a chain with an open vault every queue with work, a dedicated vault's included, joins the
+        // active set the flush visits; a chain without one keeps its flush unchanged (I55).
+        if (settings.openVault().isPresent()) markActive(state, vaultId, shard);
     }
 
     private static PaymentsRecords.ActiveQueuesV1 activeQueues(AssetAccounts.Store state) {
@@ -1358,19 +1379,12 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 .orElse(PaymentsRecords.ActiveQueuesV1.EMPTY);
     }
 
-    private static void markActive(AssetAccounts.Store state, Hash32 laneId, int shard) {
+    private static void markActive(AssetAccounts.Store state, Hash32 id, int shard) {
         PaymentsRecords.ActiveQueuesV1 active = activeQueues(state);
-        List<PaymentsRecords.ActiveLane> lanes = new ArrayList<>(active.lanes());
-        boolean found = false;
-        for (int i = 0; i < lanes.size(); i++) {
-            if (lanes.get(i).laneId().equals(laneId)) {
-                lanes.set(i, new PaymentsRecords.ActiveLane(laneId, lanes.get(i).shards() | (1 << shard)));
-                found = true;
-            }
+        PaymentsRecords.ActiveQueuesV1 next = active.with(id, shard);
+        if (active.entries().isEmpty() || !Arrays.equals(next.encode(), active.encode())) {
+            state.put(AssetPaymentsContract.activeQueuesKey(), next.encode());
         }
-        if (!found) lanes.add(new PaymentsRecords.ActiveLane(laneId, 1 << shard));
-        state.put(AssetPaymentsContract.activeQueuesKey(),
-                new PaymentsRecords.ActiveQueuesV1(active.cursor(), lanes).encode());
     }
 
     private static boolean queueEmpty(AssetAccounts.Store state, Hash32 vaultId, int shard) {
@@ -1380,66 +1394,102 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
 
     /**
      * Emits at most one batch per shard queue per block, for every queue that holds a full batch or whose oldest claim
-     * has waited {@code settlement.batch-wait-ms}. Queues are visited in registry and shard order, so every member
-     * emits the same effects in the same order. An emission the runtime refuses (a per-block limit) leaves that queue
-     * as it was for a later block, and the other queues still emit.
+     * has waited {@code settlement.batch-wait-ms}. Without an open vault, queues are visited in registry and shard
+     * order, so every member emits the same effects in the same order, and an emission the runtime refuses (a
+     * per-block limit) leaves that queue as it was for a later block while the other queues still emit. With an open
+     * vault, the active {@code (vault or lane, shard)} pairs are visited round-robin ({@link #flushActive}). After the
+     * exit-mode freeze nothing is emitted: no co-signed {@code Settle} can pay in {@code EXIT} (ADR-065 D16).
      */
     private void flushSettlementBatches(AssetAccounts.Store state, AppBlock block, AppEffectEmitter effects) {
-        if (!batching || effects == null) return;
+        if (!batching || effects == null || frozen(state)) return;
         AssetPaymentsSettings.Settlement policy = settings.settlement();
-        flushDedicated(state, block, effects, policy);
-        if (settings.openVault().isPresent()) flushLanes(state, block, effects, policy);
+        if (settings.openVault().isPresent()) {
+            flushActive(state, block, effects, policy);
+        } else {
+            flushDedicated(state, block, effects, policy);
+        }
+    }
+
+    /** One active queue, keyed by its vault or lane id and shard: the stable order of the round-robin. */
+    private record Pair(Hash32 id, int shard) {
+        boolean atOrAfter(Optional<Hash32> cursorId, int cursorShard) {
+            if (cursorId.isEmpty()) return true;
+            int order = id.compareTo(cursorId.get());
+            return order > 0 || (order == 0 && shard >= cursorShard);
+        }
     }
 
     /**
-     * ADR-065 D6: the lanes' queues, visited round-robin from {@code ap/active-queues}'s cursor, so the reads scale
-     * with the queues that hold work and a lane refused by an effect limit goes first in the next block. A queue left
-     * empty leaves the set.
+     * ADR-065 D6: the active {@code (vault or lane, shard)} pairs in their stable key order (id bytes, then shard),
+     * visited round-robin from the stored cursor key. The visit stops at the first effect-limit refusal and the cursor
+     * becomes that pair, so the next block resumes there; a queue that empties and refills keeps its key, so it never
+     * overtakes a waiting pair and every ready queue emits within one pass of the keys. Without a refusal, the cursor
+     * moves one pair on only when a batch was emitted; a block in which nothing emits leaves {@code ap/active-queues}
+     * as it was (no root churn while queues wait out {@code settlement.batch-wait-ms}). Other failures drop that
+     * pair's staged writes and the visit continues. A queue left empty leaves the set.
      */
-    private void flushLanes(AssetAccounts.Store state, AppBlock block, AppEffectEmitter effects,
-                            AssetPaymentsSettings.Settlement policy) {
+    private void flushActive(AssetAccounts.Store state, AppBlock block, AppEffectEmitter effects,
+                             AssetPaymentsSettings.Settlement policy) {
         PaymentsRecords.ActiveQueuesV1 active = activeQueues(state);
-        int count = active.lanes().size();
-        if (count == 0) return;
-        int start = (int) (active.cursor() % count);
-        int[] shards = new int[count];
-        int firstRefused = -1;
-        boolean emitted = false;
-        for (int step = 0; step < count; step++) {
-            int index = (start + step) % count;
-            PaymentsRecords.ActiveLane lane = active.lanes().get(index);
-            int remaining = lane.shards();
+        List<Pair> pairs = new ArrayList<>();
+        for (PaymentsRecords.ActiveQueue entry : active.entries()) {
             for (int shard = 0; shard < SettlementBatchV1.SHARDS; shard++) {
-                if ((lane.shards() & (1 << shard)) == 0) continue;
-                StagedStore staged = new StagedStore(state);
-                try {
-                    if (flushQueue(staged, lane.laneId(), shard, block, effects, policy)) {
-                        staged.commit();
-                        emitted = true;
-                    }
-                } catch (RuntimeException refused) {
-                    diagnostics.count("batches.notEmitted");
-                    if (firstRefused < 0) firstRefused = index;
-                }
-                if (queueEmpty(state, lane.laneId(), shard)) remaining &= ~(1 << shard);
+                if ((entry.shards() & (1 << shard)) != 0) pairs.add(new Pair(entry.id(), shard));
             }
-            shards[index] = remaining;
         }
-        int target = firstRefused >= 0 ? firstRefused : emitted ? (start + 1) % count : start;
-        List<PaymentsRecords.ActiveLane> kept = new ArrayList<>();
-        int cursor = 0;
-        for (int index = 0; index < count; index++) {
-            if (shards[index] == 0) continue;
-            if (index < target) cursor++;
-            kept.add(new PaymentsRecords.ActiveLane(active.lanes().get(index).laneId(), shards[index]));
+        if (pairs.isEmpty()) return;
+        int start = 0;
+        while (start < pairs.size() && !pairs.get(start).atOrAfter(active.cursorId(), active.cursorShard())) start++;
+        if (start == pairs.size()) start = 0;
+        Map<Hash32, Integer> shards = new LinkedHashMap<>();
+        active.entries().forEach(entry -> shards.put(entry.id(), entry.shards()));
+        Pair resume = null;
+        boolean emitted = false;
+        for (int step = 0; step < pairs.size(); step++) {
+            Pair pair = pairs.get((start + step) % pairs.size());
+            StagedStore staged = new StagedStore(state);
+            try {
+                long before = batchSequence(staged);
+                if (flushQueue(staged, pair.id(), pair.shard(), block, effects, policy)) {
+                    emitted |= batchSequence(staged) != before;
+                    staged.commit();
+                }
+            } catch (EffectLimitExceededException limit) {
+                // The block's effect budget is spent: stop here and start the next block at this pair.
+                diagnostics.count("batches.notEmitted");
+                resume = pair;
+                break;
+            } catch (RuntimeException refused) {
+                diagnostics.count("batches.notEmitted");
+            }
+            if (queueEmpty(state, pair.id(), pair.shard())) {
+                shards.merge(pair.id(), ~(1 << pair.shard()), (bits, clear) -> bits & clear);
+            }
         }
-        PaymentsRecords.ActiveQueuesV1 next = new PaymentsRecords.ActiveQueuesV1(
-                kept.isEmpty() ? 0 : cursor % kept.size(), kept);
+        Optional<Hash32> cursorId = active.cursorId();
+        int cursorShard = active.cursorShard();
+        if (emitted) {
+            Pair next = resume != null ? resume : pairs.get((start + 1) % pairs.size());
+            cursorId = Optional.of(next.id());
+            cursorShard = next.shard();
+        }
+        List<PaymentsRecords.ActiveQueue> kept = new ArrayList<>();
+        shards.forEach((id, bits) -> {
+            if (bits != 0) kept.add(new PaymentsRecords.ActiveQueue(id, bits));
+        });
         if (kept.isEmpty()) {
             state.delete(AssetPaymentsContract.activeQueuesKey());
-        } else if (!Arrays.equals(next.encode(), active.encode())) {
+            return;
+        }
+        PaymentsRecords.ActiveQueuesV1 next = new PaymentsRecords.ActiveQueuesV1(cursorId, cursorShard, kept);
+        if (!Arrays.equals(next.encode(), active.encode())) {
             state.put(AssetPaymentsContract.activeQueuesKey(), next.encode());
         }
+    }
+
+    private static long batchSequence(AssetAccounts.Store state) {
+        return state.get(AssetPaymentsContract.settleBatchSequenceKey())
+                .map(bytes -> PaymentsRecords.decodeU64s(bytes, 1)[0]).orElse(0L);
     }
 
     private void flushDedicated(AssetAccounts.Store state, AppBlock block, AppEffectEmitter effects,
@@ -1503,7 +1553,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     }
 
     /**
-     * Closes one batch on any result, {@code CONFIRMED}, {@code FAILED} or {@code EXPIRED}: it drops the batch record
+     * Closes one batch on any result, {@code CONFIRMED}, {@code FAILED} or {@code EXPIRED} (after the exit-mode freeze
+     * without re-queuing anything, ADR-065 D16): it drops the batch record
      * and re-queues every claim of the batch that is still {@code RESERVED} in committed state, so it is batched again
      * (D7 step 4). A confirmed result is one member's attestation and may come from a Settle that rolled back, or
      * have paid only part of the batch; only the payout observer moves a claim to {@code PAID} (D10, I12), and only
@@ -1523,7 +1574,9 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             Optional<byte[]> record = staged.get(key);
             if (record.isEmpty()) return;
             staged.delete(key);
-            if (batching) {
+            // ADR-065 D16: after the exit-mode freeze a closed batch is only closed; its claims are paid by proof
+            // Exit against the frozen root, never re-queued for a co-signed Settle.
+            if (batching && !frozen(staged)) {
                 SettlementBatchV1 batch = SettlementBatchV1.decode(record.get());
                 PayoutConfirmation records = payouts(staged);
                 for (Hash32 claimId : batch.claimIds()) {
@@ -1596,6 +1649,14 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                         .map(SettlementQueries::encodeWiring).orElse(new byte[0]);
                 case SettlementQueries.VAULT_OUTPUT -> settings.cip113ParamsPolicy().flatMap(policy -> store.get(
                         cip113OutputKey(request))).orElse(new byte[0]);
+                // ADR-065: the open-vault state the domain API, the executor and the relayers read.
+                case OpenVaultQueries.LANES -> store.get(AssetPaymentsContract.lanesKey()).orElse(new byte[0]);
+                case OpenVaultQueries.HELD -> store.get(AssetPaymentsContract.heldKey(request)).orElse(new byte[0]);
+                case OpenVaultQueries.LANE_FLOOR -> store.get(AssetPaymentsContract.laneFloorKey(Hash32.of(request)))
+                        .orElse(new byte[0]);
+                case OpenVaultQueries.OPEN_VAULT_GATE -> store.get(AssetPaymentsContract.openVaultGateKey())
+                        .orElse(new byte[0]);
+                case OpenVaultQueries.EXIT_MODE -> store.get(AssetPaymentsContract.exitModeKey()).orElse(new byte[0]);
                 case SettlementQueries.VAULT_COUNTERS -> {
                     Hash32 vaultId = Hash32.of(request);
                     if (registry(store, vaultId).isEmpty()) {

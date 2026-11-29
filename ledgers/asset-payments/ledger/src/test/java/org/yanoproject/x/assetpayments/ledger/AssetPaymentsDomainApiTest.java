@@ -127,6 +127,29 @@ class AssetPaymentsDomainApiTest {
                 LocalReadModelQueryService.unavailable(), PrivilegedSystemMessageService.unavailable(), l1));
     }
 
+    @Test
+    void aHeldDepositUnderAnUnlistedLaneIsReadableByOutpoint() throws Exception {
+        useLedger(OpenVaultFixture.openSettings());
+        OpenVaultFixture.Chain chain = new OpenVaultFixture.Chain(ledger);
+        chain.block(chain.register(alice));
+        OpenVaultFixture.Observed held = chain.deposit(alice, Map.of(OpenVaultFixture.NEWT, BigInteger.TEN));
+        OpenVaultFixture.Observed lovelace = chain.deposit(alice, Map.of());
+        chain.block(held.message(), lovelace.message());
+        for (OpenVaultFixture.Observed observed : List.of(held, lovelace)) {
+            JsonNode record = get(AssetPaymentsDomainApi.DEPOSIT, "vaults/x/deposits/y/z", Map.of(
+                    "vault_id", observed.claim().id().hex(), "tx_id", observed.claim().txId().hex(),
+                    "output_index", "0"));
+            assertThat(record.path("found").asBoolean()).isTrue();
+            assertThat(record.path("depositId").asText()).isEqualTo(observed.depositId().hex());
+            assertThat(record.path("deposit").path("status").asText()).isEqualTo("UNCREDITED");
+            assertThat(record.path("proof").isMissingNode()).isFalse();
+        }
+        // A scope that is neither registered nor holds a record is still refused.
+        call(AssetPaymentsDomainApi.DEPOSIT, DomainHttpMethod.GET, "vaults/x/deposits/y/z", Map.of(
+                "vault_id", OpenVaultFixture.TOKE_LANE.hex(), "tx_id", held.claim().txId().hex(),
+                "output_index", "0"), Map.of(), null, 404);
+    }
+
     // ------------------------------------------------------------------ helpers
 
     JsonNode call(String routeId, DomainHttpMethod method, String relative, Map<String, String> path,
