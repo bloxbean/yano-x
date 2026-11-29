@@ -334,8 +334,19 @@ public final class VaultReconciliation {
                     OptionalLong.empty(), List.of(), List.of(why));
         }
 
+        /**
+         * ADR-065 Q50: an exit-mode address that could not be read whole at the pass's point: status UNAVAILABLE, the
+         * address, the point and the reason, and no totals or accounting fields.
+         */
+        public static Report unavailableAddress(Hash32 id, byte[] address, L1Point point, String why) {
+            return new Report(id, AssetId.ADA, -1, Optional.of(point), Verdict.UNAVAILABLE, List.of(), 0, 0,
+                    OptionalLong.empty(), List.of(), List.of(why),
+                    Optional.of(java.util.HexFormat.of().formatHex(address)));
+        }
+
         public Map<String, Object> toMap() {
             if (verdict == Verdict.EXIT_MODE) return exitModeMap();
+            if (address.isPresent()) return unavailableAddressMap();
             Map<String, Object> map = new LinkedHashMap<>();
             map.put("vaultId", vaultId.hex());
             map.put("asset", asset.isAda() ? "lovelace" : asset.toString());
@@ -349,6 +360,18 @@ public final class VaultReconciliation {
             map.put("claimsPendingOnL1", claimsPendingOnL1.stream().map(Hash32::hex).toList());
             map.put("units", units.stream().map(Unit::toMap).toList());
             map.put("notes", notes);
+            return map;
+        }
+
+        /** ADR-065 Q50: the address-scoped UNAVAILABLE row of exit mode, with no totals or accounting fields. */
+        private Map<String, Object> unavailableAddressMap() {
+            Map<String, Object> map = new LinkedHashMap<>();
+            map.put("vaultId", vaultId.hex());
+            map.put("status", verdict.name());
+            map.put("address", address.orElseThrow());
+            map.put("l1Slot", l1Point.map(L1Point::slot).orElse(-1L));
+            map.put("l1BlockHash", l1Point.map(L1Point::blockHash).orElse(""));
+            map.put("reason", String.join("; ", notes));
             return map;
         }
 

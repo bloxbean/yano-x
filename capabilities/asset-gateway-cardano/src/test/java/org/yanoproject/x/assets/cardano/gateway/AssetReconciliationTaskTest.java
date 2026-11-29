@@ -208,6 +208,12 @@ class AssetReconciliationTaskTest {
         ReconciliationTask task = task(products(Map.of()));
         task.runOnce();
         assertThat(task.lastReports().getFirst().verdict()).isEqualTo(Verdict.DISCREPANCY);
+        // Q47: only a confirmed UNSUPPORTED answer is "not served"; a busy flag query is unknown, so no verdict.
+        node.ledger.exitModeUnserved = false;
+        node.ledger.exitModeBusy = true;
+        task.runOnce();
+        assertThat(task.lastReports().getFirst().verdict()).isEqualTo(Verdict.UNAVAILABLE);
+        assertThat(task.lastReports().getFirst().notes()).anyMatch(note -> note.contains("unconfirmed"));
     }
 
     @Test

@@ -13,7 +13,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -23,6 +25,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.Callable;
 import java.util.function.Consumer;
 
@@ -269,19 +272,24 @@ final class OwnerAssembly {
     }
 
     /**
-     * ADR-065 Q28: the same pending inserts as {@link #inserts}, one list per pending transaction, in submission
-     * order: each transaction inserts all of its ids or none, which the reconciliation's attribution relies on.
+     * ADR-065 Q28, Q49: this node's pending inserts into every shard of one shard set, one immutable list per pending
+     * transaction in submission order (each inserts all of its ids or none), as they stand now. It reads no L1 and
+     * retires nothing: the reconciliation captures them before its L1 snapshot, and retirement runs in
+     * {@link #inserts}, on the executor's and relayer's own passes. A group that committed state already accounts for,
+     * or that can never land, only adds a candidate the attribution cannot use.
      */
-    List<List<Hash32>> insertGroups(Hash32 vaultId, int shard, Collection<Hash32> paid, NodeL1View l1) {
+    Map<Integer, List<List<Hash32>>> pendingGroups(Hash32 vaultId) {
         synchronized (lock) {
-            inserts(vaultId, shard, paid, l1); // retires what committed state accounts for or can never land
-            List<List<Hash32>> groups = new java.util.ArrayList<>();
+            Map<Integer, List<List<Hash32>>> groups = new TreeMap<>();
             for (Pending pending : inserting.values()) {
-                if (vaultId.equals(pending.vaultId()) && pending.shard() == shard && !pending.inserts().isEmpty()) {
-                    groups.add(List.copyOf(pending.inserts()));
+                if (vaultId.equals(pending.vaultId()) && !pending.inserts().isEmpty()) {
+                    groups.computeIfAbsent(pending.shard(), shard -> new ArrayList<>())
+                            .add(List.copyOf(pending.inserts()));
                 }
             }
-            return groups;
+            Map<Integer, List<List<Hash32>>> frozen = new TreeMap<>();
+            groups.forEach((shard, lists) -> frozen.put(shard, List.copyOf(lists)));
+            return Collections.unmodifiableMap(frozen);
         }
     }
 

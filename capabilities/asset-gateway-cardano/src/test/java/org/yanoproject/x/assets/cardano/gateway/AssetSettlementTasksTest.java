@@ -266,6 +266,12 @@ class AssetSettlementTasksTest {
     /** The node's UTxO view: unspent outputs by address, spent-or-unspent point reads, and its applied tip slot. */
     final class View implements UtxoState, org.yanoproject.api.rollback.RollbackCapableStore {
         @Override
+        public org.yanoproject.api.utxo.UtxoReadView openUtxoReadView(String subject, boolean credential,
+                                                                      boolean descending) {
+            return new PagedReadView(this, subject);
+        }
+
+        @Override
         public List<Utxo> getUtxosByAddress(String address, int page, int count) {
             if (brokenAddresses.contains(address)) throw new IllegalStateException("unreadable " + address);
             List<Utxo> all;
@@ -392,8 +398,9 @@ class AssetSettlementTasksTest {
         org.yanoproject.x.assets.contracts.AssetAccounts.VaultCounters counters =
                 org.yanoproject.x.assets.contracts.AssetAccounts.VaultCounters.ZERO;
         long height = 1_000;
-        /** A consumer that does not serve the exit-mode flag (O18). */
+        /** A consumer that does not serve the exit-mode flag (O18), or whose flag query is busy (Q47). */
         boolean exitModeUnserved;
+        boolean exitModeBusy;
 
         byte[] answer(String path, byte[] request) {
             return switch (path) {
@@ -414,10 +421,18 @@ class AssetSettlementTasksTest {
                         .map(DepositRecordV1::encode).orElse(new byte[0]);
                 // The payments ledger answers the exit-mode flag on every chain (empty until the freeze).
                 case CommittedClaims.EXIT_MODE -> {
-                    if (exitModeUnserved) throw new IllegalArgumentException(path);
+                    if (exitModeUnserved) {
+                        throw new org.yanoproject.x.framework.api.appchain.AppQueryException(
+                                org.yanoproject.x.framework.api.appchain.AppQueryException.Code.UNSUPPORTED, path);
+                    }
+                    if (exitModeBusy) {
+                        throw new org.yanoproject.x.framework.api.appchain.AppQueryException(
+                                org.yanoproject.x.framework.api.appchain.AppQueryException.Code.BUSY, path);
+                    }
                     yield new byte[0];
                 }
-                default -> throw new IllegalArgumentException(path);
+                default -> throw new org.yanoproject.x.framework.api.appchain.AppQueryException(
+                        org.yanoproject.x.framework.api.appchain.AppQueryException.Code.UNSUPPORTED, path);
             };
         }
     }

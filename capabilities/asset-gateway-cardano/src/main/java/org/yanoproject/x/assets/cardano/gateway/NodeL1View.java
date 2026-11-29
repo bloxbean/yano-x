@@ -3,6 +3,7 @@ package org.yanoproject.x.assets.cardano.gateway;
 import com.bloxbean.cardano.client.address.Address;
 import com.bloxbean.cardano.client.plutus.spec.PlutusData;
 import org.yanoproject.api.rollback.RollbackCapableStore;
+import org.yanoproject.api.utxo.UtxoReadView;
 import org.yanoproject.api.utxo.UtxoState;
 import org.yanoproject.api.utxo.model.AssetAmount;
 import org.yanoproject.api.utxo.model.Outpoint;
@@ -122,23 +123,33 @@ final class NodeL1View {
 
     /**
      * Every L1 read of one reconciliation pass, taken at one named point (ADR-065 Q25, Q32, Q40-Q42, O16): each
-     * requested address read whole, by hex of its raw bytes.
+     * requested address read whole, by hex of its raw bytes, or, when it could not be, the reason (Q48, Q50).
      */
-    record L1Snapshot(VaultReconciliation.L1Point point, Map<String, List<ResolvedOutput>> byAddress) {
+    record L1Snapshot(VaultReconciliation.L1Point point, Map<String, List<ResolvedOutput>> byAddress,
+                      Map<String, String> failures) {
         L1Snapshot {
             Map<String, List<ResolvedOutput>> copy = new LinkedHashMap<>();
             byAddress.forEach((address, outputs) -> copy.put(address, List.copyOf(outputs)));
             byAddress = Collections.unmodifiableMap(copy);
+            failures = Map.copyOf(failures);
         }
 
-        /** The outputs read at {@code rawAddress}, or empty when the address was not part of the snapshot. */
+        /** The outputs read at {@code rawAddress}, or empty when the address was not read whole. */
         Optional<List<ResolvedOutput>> at(byte[] rawAddress) {
             return Optional.ofNullable(byAddress.get(HexFormat.of().formatHex(rawAddress)));
+        }
+
+        /** Why {@code rawAddress} was not read whole. */
+        String failure(byte[] rawAddress) {
+            return failures.getOrDefault(HexFormat.of().formatHex(rawAddress), "the address was not part of the read");
         }
     }
 
     /** How many times one snapshot is taken again when an output post-dates its named point (Q42). */
     static final int SNAPSHOT_ATTEMPTS = 3;
+
+    /** The default per-address safety cap of a snapshot (Q48, O20): more outputs make the address unreadable. */
+    static final long DEFAULT_MAX_ADDRESS_OUTPUTS = 1_000_000;
 
     /** The outcome of one pinned read. */
     private sealed interface Pinned permits Taken, Moved, Failed {
@@ -153,23 +164,32 @@ final class NodeL1View {
     private record Failed() implements Pinned {
     }
 
+    /** {@link #snapshot(Collection, long)} with the default per-address cap. */
+    Optional<L1Snapshot> snapshot(Collection<byte[]> addresses) {
+        return snapshot(addresses, DEFAULT_MAX_ADDRESS_OUTPUTS);
+    }
+
     /**
      * Every address of {@code addresses} read whole inside ONE call of the store's point-pinned read
      * ({@code readAtLatestAppliedPoint}), so all of them share one named L1 point by construction. Each address is
-     * paged until exhaustion or an actual read failure, with no output cap (Q38). An output created after the named
-     * slot means an apply (or an apply and a rollback) intervened: the whole read is taken again, at most
-     * {@link #SNAPSHOT_ATTEMPTS} times (Q42). An address whose own read fails is left out of the snapshot (its
-     * reports are UNAVAILABLE); empty when the store cannot name its point or the attempts run out. While the
-     * callback runs, the host holds L1 apply (O17), so a pass's reads are bounded by the outputs at those addresses.
+     * read through the store's consistent listing ({@code openUtxoReadView}), which reports a failure instead of
+     * ending early (Q48): an address is read whole only when its listing reached its end without an error. A store
+     * without that listing, a listing error, the host's own listing bounds, or more than {@code maxOutputs} outputs
+     * make that address unreadable (left out of the snapshot with the reason: its reports are UNAVAILABLE), never a
+     * silent truncation. An output created after the named slot, or a listing that is no longer current, means an
+     * apply (or an apply and a rollback) intervened: the whole read is taken again, at most
+     * {@link #SNAPSHOT_ATTEMPTS} times (Q42). Empty when the store cannot name its point or the attempts run out.
+     * While the callback runs, the host holds L1 apply (O17), so a pass's reads are bounded by the outputs at those
+     * addresses and by {@code maxOutputs} per address.
      */
-    Optional<L1Snapshot> snapshot(Collection<byte[]> addresses) {
+    Optional<L1Snapshot> snapshot(Collection<byte[]> addresses, long maxOutputs) {
         UtxoState state = view.get();
         if (!(state instanceof RollbackCapableStore store)) return Optional.empty();
         for (int attempt = 0; attempt < SNAPSHOT_ATTEMPTS; attempt++) {
             Pinned pinned;
             try {
                 if (!state.isEnabled()) return Optional.empty();
-                pinned = store.readAtLatestAppliedPoint(applied -> read(state, applied, addresses));
+                pinned = store.readAtLatestAppliedPoint(applied -> read(state, applied, addresses, maxOutputs));
             } catch (RuntimeException unavailable) {
                 return Optional.empty();
             }
@@ -188,32 +208,51 @@ final class NodeL1View {
         return Optional.empty();
     }
 
+    /** An address whose listing ended in an error or a bound, with the reason. */
+    private static final class Unreadable extends RuntimeException {
+        Unreadable(String reason) {
+            super(reason, null, false, false);
+        }
+    }
+
     private static Pinned read(UtxoState state, RollbackCapableStore.AppliedPoint applied,
-                               Collection<byte[]> addresses) {
+                               Collection<byte[]> addresses, long maxOutputs) {
         if (applied == null || applied.slot() < 0 || applied.blockHash() == null) return new Failed();
         Map<String, List<ResolvedOutput>> byAddress = new LinkedHashMap<>();
+        Map<String, String> failures = new LinkedHashMap<>();
         for (byte[] raw : addresses) {
             String key = HexFormat.of().formatHex(raw);
-            if (byAddress.containsKey(key)) continue;
+            if (byAddress.containsKey(key) || failures.containsKey(key)) continue;
             List<ResolvedOutput> out = new ArrayList<>();
-            try {
-                String bech32 = new Address(raw).toBech32();
-                for (int page = 1; ; page++) {
-                    List<Utxo> utxos = state.getUtxosByAddress(bech32, page, PAGE);
-                    if (utxos == null) throw new IllegalStateException("no page");
-                    for (Utxo utxo : utxos) {
-                        if (utxo.slot() > applied.slot()) return new Moved();
-                        out.add(convert(utxo));
+            try (UtxoReadView listing = state.openUtxoReadView(new Address(raw).toBech32(), false, false)) {
+                for (Optional<Utxo> next = listing.next(); next.isPresent(); next = listing.next()) {
+                    Utxo utxo = next.get();
+                    if (utxo.slot() > applied.slot()) return new Moved();
+                    if (out.size() >= maxOutputs) {
+                        throw new Unreadable("more than " + maxOutputs + " outputs (reconciliation"
+                                + ".max-address-outputs)");
                     }
-                    if (utxos.size() < PAGE) break;
+                    out.add(convert(utxo));
                 }
+                try {
+                    listing.checkCurrent();
+                } catch (RuntimeException moved) {
+                    return new Moved();
+                }
+            } catch (Unreadable bounded) {
+                failures.put(key, bounded.getMessage());
+                continue;
+            } catch (UnsupportedOperationException unsupported) {
+                failures.put(key, "the L1 view offers no consistent address listing");
+                continue;
             } catch (RuntimeException failed) {
-                continue; // this address alone could not be read whole: it is absent from the snapshot
+                failures.put(key, "the address listing failed: " + failed.getMessage());
+                continue;
             }
             byAddress.put(key, out);
         }
         return new Taken(new L1Snapshot(new VaultReconciliation.L1Point(applied.slot(), applied.blockHash()),
-                byAddress));
+                byAddress, failures));
     }
 
     /** The exit-mode thread as one complete read establishes it (ADR-065 Q30). */

@@ -89,6 +89,8 @@ import static org.yanoproject.x.assets.cardano.gateway.SettingsValues.required;
  *   (300000)                        liabilities (D15), read-only; 0 disables it; at least 1000 otherwise
  * reconciliation.report-file        optional: a node-local file (put it under the node's data directory) that each
  *                                   pass replaces with the full report as JSON
+ * reconciliation.max-address-outputs the per-address safety cap of a pass's pinned L1 read: an address holding more
+ *   (1000000)                        outputs is UNAVAILABLE rather than holding L1 apply longer (ADR-065 Q48)
  * exit-key-prefix (ap/x/)           ASCII, the custody scripts' exit key prefix (a CIP-113 vault's and the open
  *                                   vault's parameter)
  * </pre>
@@ -176,7 +178,8 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
      */
     record Tasks(long acceptIntervalMs, int acceptBatch, int acceptProvedBatch, boolean exitRelayer,
                  long exitRelayIntervalMs, Optional<byte[]> relayerSeed, long relayerAcceptDelayMs,
-                 long reconciliationIntervalMs, Optional<Path> reconciliationReport) {
+                 long reconciliationIntervalMs, Optional<Path> reconciliationReport,
+                 long reconciliationMaxAddressOutputs) {
     }
 
     /** The reference-script outputs of one vault. */
@@ -342,7 +345,10 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
                         7 * 86_400_000L, "accept.relayer-delay-ms"),
                 reconciliationInterval(config),
                 Optional.ofNullable(config.get("reconciliation.report-file")).map(String::trim)
-                        .filter(value -> !value.isEmpty()).map(Path::of));
+                        .filter(value -> !value.isEmpty()).map(Path::of),
+                bounded(optional(config, "reconciliation.max-address-outputs",
+                        Long.toString(NodeL1View.DEFAULT_MAX_ADDRESS_OUTPUTS)), 1, 100_000_000L,
+                        "reconciliation.max-address-outputs"));
         Optional<Path> ttlFile = Optional.ofNullable(config.get("pending-ttl-file")).map(String::trim)
                 .filter(value -> !value.isEmpty()).map(Path::of);
         Optional<OpenVault> open = openVault(openSettings, vaults, pinnedAnchor, exitPolicy, exitHash, claimPrefix,

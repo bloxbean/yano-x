@@ -12,6 +12,7 @@ import org.yanoproject.x.assets.contracts.SettlementBatchV1;
 import org.yanoproject.x.assets.contracts.SettlementQueries;
 import org.yanoproject.x.assets.contracts.SettlementRecords.ClaimStatus;
 import org.yanoproject.x.assets.contracts.internal.AssetCbor;
+import org.yanoproject.x.framework.api.appchain.AppQueryException;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -262,6 +263,47 @@ final class CommittedClaims implements SettleBodyCheck.Committed, AcceptBodyChec
      */
     Optional<Boolean> exitModeRecorded() {
         return payload(EXIT_MODE, new byte[0]).map(bytes -> bytes.length > 0);
+    }
+
+    /** The exit-mode flag as one committed query answers it, the failure kept apart (ADR-065 Q47). */
+    enum ExitModeFlag {
+        RECORDED, NOT_RECORDED,
+        /** The consumer confirmed it does not serve the query ({@code UNSUPPORTED}). */
+        UNSERVED,
+        /** Busy, timed out, unavailable, failed or unanswered: unknown. */
+        UNKNOWN
+    }
+
+    /**
+     * ADR-065 Q47: the exit-mode flag with the query's failure code kept: only a confirmed {@code UNSUPPORTED} answer
+     * is {@link ExitModeFlag#UNSERVED}; {@code BUSY}, {@code TIMEOUT} and every other failure are
+     * {@link ExitModeFlag#UNKNOWN}.
+     */
+    ExitModeFlag exitModeFlag() {
+        try {
+            byte[] answer = query.apply(EXIT_MODE, new byte[0]);
+            if (answer == null) return ExitModeFlag.UNKNOWN;
+            return answer.length > 0 ? ExitModeFlag.RECORDED : ExitModeFlag.NOT_RECORDED;
+        } catch (AppQueryException failure) {
+            return failure.code() == AppQueryException.Code.UNSUPPORTED ? ExitModeFlag.UNSERVED
+                    : ExitModeFlag.UNKNOWN;
+        } catch (RuntimeException failure) {
+            return ExitModeFlag.UNKNOWN;
+        }
+    }
+
+    /**
+     * The members' rule on the flag (O18, Q47): recorded or not, or empty when it cannot be confirmed. A consumer that
+     * confirms it does not serve the query is not frozen only on a domain without an open vault ({@code freezeEnabled}
+     * false); on a freeze-enabled domain, and for every other failure, the flag is unknown.
+     */
+    Optional<Boolean> exitModeRule(boolean freezeEnabled) {
+        return switch (exitModeFlag()) {
+            case RECORDED -> Optional.of(true);
+            case NOT_RECORDED -> Optional.of(false);
+            case UNSERVED -> freezeEnabled ? Optional.empty() : Optional.of(false);
+            case UNKNOWN -> Optional.empty();
+        };
     }
 
     /**

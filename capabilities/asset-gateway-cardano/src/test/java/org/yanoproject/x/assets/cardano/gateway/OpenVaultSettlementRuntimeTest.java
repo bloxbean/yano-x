@@ -241,6 +241,10 @@ class OpenVaultSettlementRuntimeTest {
     boolean injectAlways;
     /** The point-pinned reads this node's view served (Q40). */
     int pinnedReads;
+    /** A store without the consistent address listing (Q48). */
+    boolean noListing;
+    /** Runs once right after the next pinned read (O19). */
+    Runnable afterPinnedRead;
     /** An address holding {@code bigPages} full pages of outputs (Q38). */
     String bigAddress;
     int bigPages;
@@ -354,9 +358,20 @@ class OpenVaultSettlementRuntimeTest {
             }
 
             @Override
+            public org.yanoproject.api.utxo.UtxoReadView openUtxoReadView(String subject, boolean credential,
+                                                                          boolean descending) {
+                if (noListing) throw new UnsupportedOperationException("Consistent UTxO listing unavailable");
+                return new PagedReadView(this, subject);
+            }
+
+            @Override
             public <T> T readAtLatestAppliedPoint(java.util.function.Function<AppliedPoint, T> read) {
                 pinnedReads++;
-                return read.apply(getLatestAppliedPoint());
+                T result = read.apply(getLatestAppliedPoint());
+                Runnable after = afterPinnedRead;
+                afterPinnedRead = null;
+                if (after != null) after.run();
+                return result;
             }
 
             @Override
@@ -994,7 +1009,7 @@ class OpenVaultSettlementRuntimeTest {
         member.ledger.exitMode = false;
         member.ledger.exitModeUnreadable = true;
         assertThat(((SettleBodyCheck.Refused) check.apply(new byte[] {0x00})).refusal().detail())
-                .contains("cannot be read");
+                .contains("cannot be confirmed");
 
         // The owner stops building Settles, recorded or unreadable alike.
         ClaimLeafV1 leaf = claim(LANE_A, SHARD, 3);
@@ -1008,7 +1023,13 @@ class OpenVaultSettlementRuntimeTest {
     }
 
     ReconciliationTask reconciliation(Node node) throws Exception {
-        AssetSettlementSettings settings = AssetSettlementSettings.parse(config(false));
+        return reconciliation(node, Map.of());
+    }
+
+    ReconciliationTask reconciliation(Node node, Map<String, String> extra) throws Exception {
+        Map<String, String> config = config(false);
+        config.putAll(extra);
+        AssetSettlementSettings settings = AssetSettlementSettings.parse(config);
         return new ReconciliationTask(new NodeL1View(this::view),
                 new CommittedClaims((path, body) -> node.ledger.answer(path, body)), settings.pins(), Optional.empty(),
                 () -> now, Optional.of(settings));
@@ -1247,6 +1268,13 @@ class OpenVaultSettlementRuntimeTest {
         assertThat(report(task, settingsDedicatedId()).verdict()).isEqualTo(VaultReconciliation.Verdict.UNAVAILABLE);
         assertThat(report(task, GatewayIds.openVaultId(DOMAIN)).verdict())
                 .isEqualTo(VaultReconciliation.Verdict.EXIT_MODE);
+        // Q50: an address-scoped row with the point and the reason, and no totals or accounting fields.
+        Map<String, Object> row = report(task, settingsDedicatedId()).toMap();
+        assertThat(row).containsEntry("status", "UNAVAILABLE")
+                .containsEntry("address", HexFormat.of().formatHex(new Address(enterprise(DEDICATED_HASH)).getBytes()))
+                .containsEntry("l1Slot", now / 1_000).containsKey("reason")
+                .doesNotContainKeys("units", "lovelace", "outputs", "verdict", "asset");
+        assertThat((String) row.get("reason")).contains("page read failed");
     }
 
     /**
@@ -1368,6 +1396,91 @@ class OpenVaultSettlementRuntimeTest {
         assertThat(pinnedReads).isEqualTo(1);
     }
 
+    /**
+     * O19 (Q51): a deposit credited between the L1 snapshot and lane A's committed reads (committed state newer than
+     * the height the snapshot covers) is not a DISCREPANCY: lane A is read again against a fresh snapshot, which holds
+     * the deposit. Without the deposit on L1 at all, the newer shortfall is UNAVAILABLE, never an alert.
+     */
+    @Test
+    void aDepositCreditedAfterTheSnapshotIsNoDiscrepancy() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.counters.put(LANE_A_ID, owes(1_000_000, 60_000_000));
+        node.ledger.counters.put(LANE_B_ID, owes(1_000_000, 60_000_000));
+        String deposit = "6e".repeat(32);
+        byte[] datum = new DepositDatumV1(filled(28, 0xa1), new Address(feeAddress()).getBytes(), filled(28, 0xc1))
+                .encode();
+        Hash32 depositId = GatewayIds.depositId(LANE_A_ID, Hash32.ofHex(deposit), 0);
+        Runnable credit = () -> {
+            put(utxo(deposit, 0, enterprise(vaultHash), 1_400_000, asset(LANE_A, 700), datum, null));
+            node.ledger.deposits.put(depositId, new DepositRecordV1(depositId, LANE_A_ID, Hash32.ofHex(deposit), 0,
+                    SLOT_NOW - 600, 8, VaultOutputShape.DEPOSIT, DepositRecordV1.Status.CREDITED,
+                    DepositAdmission.Reason.NONE, filled(28, 0xa1), BigInteger.valueOf(700),
+                    BigInteger.valueOf(1_400_000), 0, Hash32.of(filled(32, 5)), BigInteger.valueOf(700),
+                    BigInteger.valueOf(1_400_000)));
+            node.ledger.counters.put(LANE_A_ID, owes(1_000_700, 61_400_000));
+            node.ledger.height = 8;
+        };
+        afterPinnedRead = credit;
+        ReconciliationTask task = reconciliation(node);
+        task.runOnce();
+        assertThat(report(task, LANE_A_ID).verdict()).as(report(task, LANE_A_ID).toString())
+                .isEqualTo(VaultReconciliation.Verdict.BALANCED);
+        assertThat(pinnedReads).isGreaterThan(1);
+    }
+
+    /**
+     * O19: a shortfall whose committed state is newer than every snapshot taken (the ledger advances between each
+     * snapshot and the committed reads) is UNAVAILABLE after a bounded retry, never a DISCREPANCY.
+     */
+    @Test
+    void aNewerShortfallTheSnapshotNeverCoversIsUnavailable() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node other = new Node(MEMBER_SEED);
+        other.ledger.counters.put(LANE_A_ID, owes(1_000_000, 60_000_000));
+        other.ledger.counters.put(LANE_B_ID, owes(1_000_000, 60_000_000));
+        Runnable[] advance = new Runnable[1];
+        advance[0] = () -> {
+            other.ledger.counters.put(LANE_A_ID, owes(1_000_700, 61_400_000));
+            other.ledger.height++;
+            afterPinnedRead = advance[0];
+        };
+        afterPinnedRead = advance[0];
+        ReconciliationTask lagging = reconciliation(other);
+        lagging.runOnce();
+        assertThat(report(lagging, LANE_A_ID).verdict()).isEqualTo(VaultReconciliation.Verdict.UNAVAILABLE);
+        assertThat(report(lagging, LANE_A_ID).notes())
+                .anyMatch(note -> note.contains("committed state newer than the L1 snapshot"));
+        assertThat(pinnedReads).isEqualTo(ReconciliationTask.ATTEMPTS);
+    }
+
+    /** Q48, O20: an address over the per-address cap is UNAVAILABLE with the reason, never a silent truncation. */
+    @Test
+    void anAddressOverThePerAddressCapIsUnavailable() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.counters.put(LANE_A_ID, owes(1_000_000, 60_000_000));
+        node.ledger.counters.put(LANE_B_ID, owes(1_000_000, 60_000_000));
+        ReconciliationTask task = reconciliation(node, Map.of("reconciliation.max-address-outputs", "3"));
+        task.runOnce();
+        assertThat(report(task, LANE_A_ID).verdict()).isEqualTo(VaultReconciliation.Verdict.UNAVAILABLE);
+        assertThat(report(task, LANE_A_ID).notes()).anyMatch(note -> note.contains("more than 3 outputs"));
+    }
+
+    /** Q48: a view without the consistent address listing cannot establish completion: no verdict at all. */
+    @Test
+    void aViewWithoutAConsistentListingGivesNoVerdict() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.counters.put(LANE_A_ID, owes(1_000_000, 60_000_000));
+        node.ledger.counters.put(LANE_B_ID, owes(1_000_000, 60_000_000));
+        noListing = true;
+        ReconciliationTask task = reconciliation(node);
+        task.runOnce();
+        assertThat(task.lastReports()).isNotEmpty().extracting(VaultReconciliation.Report::verdict)
+                .containsOnly(VaultReconciliation.Verdict.UNAVAILABLE);
+    }
+
     /** Q42: an apply landing during every attempt of the pinned read leaves no verdict, after a bounded retry. */
     @Test
     void anApplyOnEveryPinnedReadIsRetriedThenUnavailable() throws Exception {
@@ -1430,6 +1543,23 @@ class OpenVaultSettlementRuntimeTest {
      */
     @Test
     void ownPendingInsertsReachTheAttributionOneTransactionAtATime() throws Exception {
+        VaultReconciliation.Report laneA = ownInserts(false);
+        assertThat(laneA.verdict()).as(laneA.toString()).isEqualTo(VaultReconciliation.Verdict.IN_FLIGHT);
+        assertThat(laneA.notes()).noneMatch(note -> note.contains("cannot attribute"));
+    }
+
+    /**
+     * Q49: this node's pending insert groups are captured BEFORE the L1 snapshot; transactions recorded after it are
+     * not candidates of that pass, so the shard falls back to the conservative note.
+     */
+    @Test
+    void pendingInsertsRecordedAfterTheSnapshotAreNotUsedByThatPass() throws Exception {
+        VaultReconciliation.Report laneA = ownInserts(true);
+        assertThat(laneA.notes()).anyMatch(note -> note.contains("cannot attribute"));
+    }
+
+    /** The Q37 scenario; {@code afterSnapshot} records the pending transactions only after the pass's pinned read. */
+    VaultReconciliation.Report ownInserts(boolean afterSnapshot) throws Exception {
         init(OpenVaultBackend.AIKEN).seed(500);
         Node node = new Node(MEMBER_SEED);
         int shard = 11;
@@ -1457,18 +1587,26 @@ class OpenVaultSettlementRuntimeTest {
         OwnerAssembly assembly = new OwnerAssembly(now, new AssetSettlementSettings.SlotClock(0, 0, 1_000),
                 Optional.empty());
         Hash32 open = GatewayIds.openVaultId(DOMAIN);
-        int tx = 0x71;
-        for (ClaimLeafV1 leaf : List.of(s1, s2, s3)) {
-            assembly.hold("settle:" + tx, new OwnerAssembly.Pending(Hash32.of(filled(32, tx++)), Set.of(), 3,
-                    SLOT_NOW + 600, open, shard, List.of(leaf.claimId())));
+        Runnable record = () -> {
+            int tx = 0x71;
+            for (ClaimLeafV1 leaf : List.of(s1, s2, s3)) {
+                assembly.hold("settle:" + tx, new OwnerAssembly.Pending(Hash32.of(filled(32, tx++)), Set.of(), 3,
+                        SLOT_NOW + 600, open, shard, List.of(leaf.claimId())));
+            }
+        };
+        if (afterSnapshot) {
+            afterPinnedRead = record;
+        } else {
+            record.run();
+            assertThat(assembly.pendingGroups(open).get(shard)).hasSize(3);
         }
-        assertThat(assembly.insertGroups(open, shard, List.of(), new NodeL1View(this::view))).hasSize(3);
         ReconciliationTask task = reconciliation(node);
         task.useAssembly(assembly);
         task.runOnce();
         VaultReconciliation.Report laneA = report(task, LANE_A_ID);
-        assertThat(laneA.verdict()).as(laneA.toString()).isEqualTo(VaultReconciliation.Verdict.IN_FLIGHT);
-        assertThat(laneA.claimsPendingOnL1()).containsExactlyInAnyOrder(s1.claimId(), s2.claimId());
-        assertThat(laneA.notes()).noneMatch(note -> note.contains("cannot attribute"));
+        if (!afterSnapshot) {
+            assertThat(laneA.claimsPendingOnL1()).containsExactlyInAnyOrder(s1.claimId(), s2.claimId());
+        }
+        return laneA;
     }
 }

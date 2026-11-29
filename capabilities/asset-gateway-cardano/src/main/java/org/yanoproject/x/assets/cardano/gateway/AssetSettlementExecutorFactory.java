@@ -315,16 +315,17 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
 
     /**
      * Why no Settle or co-signed Accept may be built or signed now, or empty: the ledger has recorded the exit-mode
-     * freeze, or the flag cannot be read on a freeze-enabled domain (one with an open vault, whose genesis requires
-     * the exit-mode observer). A domain without an open vault whose consumer does not serve the flag is not frozen.
+     * freeze, or the flag cannot be confirmed (ADR-065 D16, Q47): on a freeze-enabled domain (one with an open vault,
+     * whose genesis requires the exit-mode observer) any failed read; on a domain without one, any failure but a
+     * confirmed {@code UNSUPPORTED} (a consumer that does not serve the flag is not frozen).
      */
     static Optional<String> frozen(AssetSettlementSettings settings, CommittedClaims committed) {
-        Optional<Boolean> recorded = committed.exitModeRecorded();
-        if (recorded.orElse(false)) {
-            return Optional.of("the ledger has recorded the exit-mode freeze (ADR-065 D16)");
+        Optional<Boolean> recorded = committed.exitModeRule(settings.openVault().isPresent());
+        if (recorded.isEmpty()) {
+            return Optional.of("the exit-mode freeze flag cannot be confirmed (ADR-065 D16, fail closed)");
         }
-        if (recorded.isEmpty() && settings.openVault().isPresent()) {
-            return Optional.of("the exit-mode freeze flag cannot be read (ADR-065 D16, fail closed)");
+        if (recorded.get()) {
+            return Optional.of("the ledger has recorded the exit-mode freeze (ADR-065 D16)");
         }
         return Optional.empty();
     }
