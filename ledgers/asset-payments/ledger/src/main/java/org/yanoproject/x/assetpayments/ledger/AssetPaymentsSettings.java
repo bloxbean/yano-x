@@ -511,7 +511,7 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
         Set<AssetId> assets = new HashSet<>();
         Set<String> tickers = new HashSet<>();
         vaults.forEach(vault -> {
-            if (!vault.ticker().isEmpty()) tickers.add(vault.ticker().toLowerCase(Locale.ROOT));
+            if (!vault.ticker().isEmpty()) tickers.add(foldTicker(vault.ticker()));
         });
         for (int index = 0; settings.containsKey(o + "lanes." + index + ".asset"); index++) {
             String l = o + "lanes." + index + ".";
@@ -530,7 +530,7 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                 throw new IllegalArgumentException(PREFIX + l + "status ISSUER_HOLD is CIP-113 only");
             }
             assets.add(asset);
-            tickers.add(required(settings, l + "ticker").toLowerCase(Locale.ROOT));
+            tickers.add(foldTicker(required(settings, l + "ticker")));
             lanes.add(new PaymentsRecords.RegistryEntryV1(GatewayIds.laneId(domainId, asset), asset, scriptHash,
                     address, status, 0, 0, required(settings, l + "ticker"),
                     (int) bounded(optional(settings, l + "decimals", "0"), 0, 19, l + "decimals")));
@@ -563,9 +563,22 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
             return "CIP113_POLICY";
         }
         if (!validTicker(ticker)) return "BAD_TICKER";
-        if (lowerTickers.contains(ticker.toLowerCase(Locale.ROOT))) return "TICKER_TAKEN";
+        if (lowerTickers.contains(foldTicker(ticker))) return "TICKER_TAKEN";
         if (decimals < 0 || decimals > 19) return "BAD_DECIMALS";
         return null;
+    }
+
+    /**
+     * ADR-065 D6: the ticker key the uniqueness rule compares, ignoring ASCII case only: {@code A-Z} fold to
+     * {@code a-z} and every other character is kept, with no locale or Unicode case mapping.
+     */
+    static String foldTicker(String ticker) {
+        StringBuilder out = new StringBuilder(ticker.length());
+        for (int i = 0; i < ticker.length(); i++) {
+            char c = ticker.charAt(i);
+            out.append(c >= 'A' && c <= 'Z' ? (char) (c + ('a' - 'A')) : c);
+        }
+        return out.toString();
     }
 
     /** ADR-065 D6: 1-16 printable ASCII characters (graphic, no space, so no look-alike by padding). */

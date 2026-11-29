@@ -333,6 +333,22 @@ class OpenVaultContractsTest {
     }
 
     @Test
+    void theV1DepositClaimNeverCarriesALaneShape() {
+        for (VaultOutputShape lane : List.of(VaultOutputShape.LANE_CONTINUATION, VaultOutputShape.LANE_TOP_UP)) {
+            assertThatThrownBy(() -> DepositAdmissionTest.claim(DepositAdmissionTest.USDM_VAULT, 1, 0, lane,
+                    new AssetDepositClaimV1.NotApplicable(), 0, 1, 0)).isInstanceOf(IllegalArgumentException.class);
+        }
+        byte[] bytes = DepositAdmissionTest.claim(DepositAdmissionTest.USDM_VAULT, 1, 0, VaultOutputShape.OTHER,
+                new AssetDepositClaimV1.NotApplicable(), 0, 1, 0).encode();
+        // The same bytes with shape 5 (one byte: the shape is the eighth element, a small uint).
+        int at = bytes.length - (1 + 1 + 1 + 1 + 1 + 34) - 1;
+        assertThat(bytes[at]).isEqualTo((byte) 4);
+        bytes[at] = 5;
+        byte[] shaped = bytes;
+        assertThatThrownBy(() -> AssetDepositClaimV1.decode(shaped)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void exitModeClaimRoundTrips() {
         ExitModeObservationV1 exit = new ExitModeObservationV1(Hash32.of(filled(32, 1)), 0, 5, BLOCK,
                 Hash32.of(filled(32, 2)), 77, 1_000);

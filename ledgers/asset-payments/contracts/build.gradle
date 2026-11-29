@@ -34,8 +34,20 @@ tasks.register('verifyAssetPaymentsContractArtifact') {
     }
 }
 
+tasks.register('verifyAssetPaymentsOpenVaultVectors', Exec) {
+    group = 'verification'
+    description = 'Verifies the ADR-065 ledger vectors with the independent Python implementation'
+    def gateway = project(':capabilities:asset-gateway-contracts').projectDir
+    commandLine 'python3', '-I',
+            new File(gateway, 'scripts/verify-asset-gateway-vectors.py'),
+            new File(gateway, 'src/main/resources/META-INF/yano/contracts/asset-gateway/v1/golden-vectors.properties'),
+            '--ledger',
+            file('src/main/resources/META-INF/yano/contracts/asset-payments/v1/open-vault-ledger-vectors.properties')
+}
+
 tasks.named('check') {
     dependsOn tasks.named('verifyAssetPaymentsContractArtifact')
+    dependsOn tasks.named('verifyAssetPaymentsOpenVaultVectors')
 }
 
 publishing {

@@ -15,6 +15,7 @@ import java.util.Optional;
 import java.util.TreeMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.yanoproject.x.assets.contracts.DepositAdmissionTest.filled;
 import static org.yanoproject.x.assets.contracts.PayoutConfirmationTest.PREFIX;
 import static org.yanoproject.x.assets.contracts.PayoutConfirmationTest.RECIPIENT;
@@ -153,9 +154,7 @@ class OpenVaultPayoutConfirmationTest {
         Hash32 claimId = commitment.claimId(DOMAIN, OPEN, RECIPIENT, 0);
         ClaimLeafV1 leaf = commitment.leaf(claimId, OPEN, RECIPIENT, 5, 1_000);
         confirmation.writeReserved(store, leaf);
-        PayoutObservationV1 sweep = new PayoutObservationV1(DOMAIN, OPEN, Hash32.of(filled(32, 0x71)), 900, BLOCK,
-                4, 1, PayoutObservationV1.Source.SWEEP_PAID, List.of(claimId), List.of(pays(0, 3_000_000)),
-                Optional.empty(), true);
+        PayoutObservationV1 sweep = sweep(OPEN, 0x71, claimId, 0, leaf.value());
         PayoutConfirmation.Result result = apply(sweep);
         assertThat(result.halted()).isFalse();
         assertThat(result.governed()).hasSize(1);
@@ -163,10 +162,35 @@ class OpenVaultPayoutConfirmationTest {
         // The same sweep reported under another scope is a mismatch.
         Hash32 other = commitment.claimId(DOMAIN, OPEN, RECIPIENT, 1);
         confirmation.writeReserved(store, commitment.leaf(other, OPEN, RECIPIENT, 5, 1_000));
-        PayoutConfirmation.Result wrongScope = apply(new PayoutObservationV1(DOMAIN, NEWT_LANE,
-                Hash32.of(filled(32, 0x72)), 900, BLOCK, 4, 1, PayoutObservationV1.Source.SWEEP_PAID, List.of(other),
-                List.of(pays(1, 3_000_000)), Optional.empty(), true));
+        PayoutConfirmation.Result wrongScope = apply(sweep(NEWT_LANE, 0x72, other, 1, leaf.value()));
         assertThat(wrongScope.claims().getFirst().reason()).isEqualTo(Reason.WRONG_VAULT);
+    }
+
+    PayoutObservationV1 sweep(Hash32 scope, int txByte, Hash32 claimId, long laneQuantity, AssetValue swept) {
+        return new PayoutObservationV1(DOMAIN, scope, Hash32.of(filled(32, txByte)), 900, BLOCK, 4, 1,
+                PayoutObservationV1.Source.SWEEP_PAID, List.of(claimId), List.of(pays(laneQuantity, 3_000_000)),
+                Optional.empty(), true, Optional.of(PayoutObservationV1.sweptAssetsDigest(swept)));
+    }
+
+    @Test
+    void aSweepMustPayTheCommittedAssetMapNotOnlyItsScope() {
+        Hash32 tx = Hash32.of(filled(32, 0x74));
+        // Committed to 1 NEWT + 2 JUNK; scope OpenVaultId, as for 1 NEWT + 1 JUNK.
+        SweepCommitment commitment = SweepCommitment.of(NEWT, tx, 0, BigInteger.valueOf(3_000_000),
+                Map.of(NEWT, BigInteger.ONE, JUNK, BigInteger.TWO));
+        Hash32 claimId = commitment.claimId(DOMAIN, OPEN, RECIPIENT, 0);
+        confirmation.writeReserved(store, commitment.leaf(claimId, OPEN, RECIPIENT, 5, 1_000));
+        PayoutConfirmation.Result result = apply(sweep(OPEN, 0x75, claimId, 0,
+                AssetValue.of(Map.of(NEWT, BigInteger.ONE, JUNK, BigInteger.ONE))));
+        assertThat(result.claims().getFirst().outcome()).isEqualTo(Outcome.PAID_MISMATCH);
+        assertThat(result.claims().getFirst().reason()).isEqualTo(Reason.QUANTITY);
+        assertThat(result.halted()).isTrue();
+        // The digest is present exactly in the open-vault sweep form.
+        assertThatThrownBy(() -> new PayoutObservationV1(DOMAIN, OPEN, tx, 900, BLOCK, 4, 1,
+                PayoutObservationV1.Source.SWEEP_PAID, List.of(claimId), List.of(pays(0, 1)), Optional.empty(), true))
+                .isInstanceOf(IllegalArgumentException.class);
+        PayoutObservationV1 roundTrip = sweep(OPEN, 0x76, claimId, 0, AssetValue.of(Map.of(NEWT, BigInteger.ONE)));
+        assertThat(PayoutClaimV1.decode(roundTrip.encode())).isEqualTo(roundTrip);
     }
 
     @Test

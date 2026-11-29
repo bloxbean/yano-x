@@ -237,6 +237,8 @@ final class PaymentsHarness {
     private int ordinal;
     /** Intents the recording emitter refuses, as the runtime refuses one over a per-block limit. */
     java.util.function.Predicate<EffectIntent> refuse = intent -> false;
+    /** The runtime's per-block effect cap, as {@code effects.max-per-block} enforces it. */
+    int maxPerBlock = Integer.MAX_VALUE;
 
     PaymentsHarness() {
         this(settings());
@@ -263,7 +265,10 @@ final class PaymentsHarness {
         this.effects = !effects ? null : new AppEffectEmitter() {
             @Override
             public EffectId emit(EffectIntent intent) {
-                if (refuse.test(intent)) throw new IllegalStateException("effects.max-per-block exceeded");
+                if (refuse.test(intent) || ordinal >= maxPerBlock) {
+                    throw new org.yanoproject.x.framework.api.appchain.effects.EffectLimitExceededException(
+                            "effects.max-per-block exceeded");
+                }
                 EffectId id = new EffectId(CHAIN, height, ordinal++);
                 emitted.add(Map.entry(id, intent));
                 return id;

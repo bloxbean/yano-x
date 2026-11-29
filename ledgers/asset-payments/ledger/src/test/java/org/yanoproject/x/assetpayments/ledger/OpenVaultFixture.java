@@ -169,14 +169,19 @@ final class OpenVaultFixture {
             for (long i = 0; i < 16; i++) outputs.add(i);
             ShardBootstrapObservationV1 claim = new ShardBootstrapObservationV1(DOMAIN, OPEN, tx, 1_000,
                     Hash32.of(L1_BLOCK), ShardBootstrapObservationV1.Reason.NONE, outputs);
-            return l1(BOOTSTRAP, tx, 16, claim.encode());
+            return l1(BOOTSTRAP, tx, AssetPaymentsContract.OPEN_VAULT_BOOTSTRAP_ORDINAL, claim.encode());
         }
 
+        /** The bootstrap anchors app height 5 and an advance height 6. */
         Message anchor(boolean minted, List<byte[]> members, int threshold) {
+            return anchor(minted, minted ? 5 : 6, members, threshold);
+        }
+
+        Message anchor(boolean minted, long anchoredHeight, List<byte[]> members, int threshold) {
             Hash32 tx = nextTx();
             List<Hash32> keys = members.stream().map(Hash32::of).sorted().toList();
             AnchorObservationV1 claim = new AnchorObservationV1(tx, 0, 1_000, Hash32.of(L1_BLOCK), minted,
-                    Optional.of(new AnchorObservationV1.Anchored(5, Hash32.of(filled(32, 0x55)),
+                    Optional.of(new AnchorObservationV1.Anchored(anchoredHeight, Hash32.of(filled(32, 0x55)),
                             Hash32.of(filled(32, 0x56)), T0, threshold, keys)));
             return l1(ANCHOR, tx, 0, claim.encode());
         }
@@ -193,7 +198,7 @@ final class OpenVaultFixture {
             return new Message(observation.topic(), observation.encode());
         }
 
-        /** The open vault's shard bootstrap and the 059-D8b anchor gate, in one block. */
+        /** The open vault's shard bootstrap and the 059-D8b anchor gate (bootstrap at height 5, advance at 6). */
         void openGate() {
             block(shardBootstrap(), anchor(true, MEMBERS, 2), anchor(false, MEMBERS, 2));
         }

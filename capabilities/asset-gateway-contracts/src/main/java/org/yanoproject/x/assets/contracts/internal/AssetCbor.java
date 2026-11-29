@@ -31,11 +31,19 @@ public final class AssetCbor {
     }
 
     public static byte[] encode(DataItem item) {
+        return encodeBounded(item, MAX_WIRE_BYTES);
+    }
+
+    /**
+     * {@link #encode} with a caller-chosen bound, for a read-only aggregate (a committed query payload) that may exceed
+     * the consensus records' {@value #MAX_WIRE_BYTES}. Consensus records always use {@link #encode}.
+     */
+    public static byte[] encodeBounded(DataItem item, int maxBytes) {
         try {
             ByteArrayOutputStream output = new ByteArrayOutputStream();
             new CborEncoder(output).encode(item);
             byte[] encoded = output.toByteArray();
-            if (encoded.length == 0 || encoded.length > MAX_WIRE_BYTES) {
+            if (encoded.length == 0 || encoded.length > maxBytes) {
                 throw malformed("encoded value is empty or too large");
             }
             return encoded;
@@ -48,19 +56,24 @@ public final class AssetCbor {
 
     /** Decodes one canonical array whose arity is one of {@code allowedArities}. */
     public static Array decodeArray(byte[] input, int... allowedArities) {
-        if (input == null || input.length == 0 || input.length > MAX_WIRE_BYTES) {
+        return decodeArrayBounded(input, MAX_WIRE_BYTES, allowedArities);
+    }
+
+    /** {@link #decodeArray} with a caller-chosen byte bound, the decoding side of {@link #encodeBounded}. */
+    public static Array decodeArrayBounded(byte[] input, int maxBytes, int... allowedArities) {
+        if (input == null || input.length == 0 || input.length > maxBytes) {
             throw malformed("input is empty or too large");
         }
         try {
             CborDecoder decoder = new CborDecoder(new ByteArrayInputStream(input));
-            decoder.setMaxPreallocationSize(MAX_WIRE_BYTES);
+            decoder.setMaxPreallocationSize(maxBytes);
             List<DataItem> roots = decoder.decode();
             if (roots.size() != 1 || !(roots.getFirst() instanceof Array array)
                     || array.isChunked() || !allowed(array.getDataItems().size(), allowedArities)) {
                 throw malformed("expected one definite array of an allowed arity");
             }
             requireSafeTree(array);
-            if (!Arrays.equals(input, encode(array))) {
+            if (!Arrays.equals(input, encodeBounded(array, maxBytes))) {
                 throw malformed("input is not in canonical form");
             }
             return array;

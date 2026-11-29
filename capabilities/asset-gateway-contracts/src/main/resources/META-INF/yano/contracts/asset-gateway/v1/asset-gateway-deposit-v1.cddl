@@ -26,8 +26,13 @@ vault_output_shape = 0   ; DEPOSIT
                    / 2   ; FLOOR_TOP_UP
                    / 3   ; MIGRATION_IN
                    / 4   ; OTHER: no inline datum, a datum hash, or any other datum
-                   / 5   ; LANE_CONTINUATION (ADR-065, open vault only; asset-gateway-open-vault-v1.cddl)
-                   / 6   ; LANE_TOP_UP (ADR-065, open vault only)
+; The v1 claim's shape domain stays 0 .. 4: the lane shapes 5 and 6 exist only at the open
+; vault (asset-gateway-open-vault-v1.cddl), and AssetDepositClaimV1 rejects them.
+
+; A deposit record also stores the open vault's lane shapes (ADR-065).
+deposit_record_shape = vault_output_shape
+                     / 5   ; LANE_CONTINUATION (open vault only)
+                     / 6   ; LANE_TOP_UP (open vault only)
 
 ; ---------------------------------------------------------------------------
 ; Canonical Cardano value, hashed into the claim (blake2b-256). Maps are
@@ -104,8 +109,9 @@ deposit_record_v1 = [
   tx_id: hash32,
   output_index: uint,
   slot: uint,
-  height: uint,                   ; app ledger height that processed it
-  shape: vault_output_shape,
+  height: uint,                   ; app ledger height that processed it (ADR-065 D10: an
+                                  ; open-vault record's claim or release height)
+  shape: deposit_record_shape,
   status: deposit_status,
   reason: deposit_reason,
   beneficiary: bytes .size 0 / bytes .size 28,
