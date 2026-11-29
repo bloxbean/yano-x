@@ -44,6 +44,15 @@ final class TxSizes {
 
     /** {@code units} maps each script input to its {cpu, mem}; {@code scriptRefs} is the number of script UTxOs. */
     static int bytes(GatewayTestBase.Tx tx, Map<TxOutRef, long[]> units, int scriptRefs) {
+        return bytes(tx, units, Map.of(), scriptRefs);
+    }
+
+    /**
+     * As {@link #bytes(GatewayTestBase.Tx, Map, int)}, with the transaction's script withdrawals (ADR-065 D14) in the
+     * body and one reward redeemer each, whose units {@code rewardUnits} maps by the credential's hex hash.
+     */
+    static int bytes(GatewayTestBase.Tx tx, Map<TxOutRef, long[]> units, Map<String, long[]> rewardUnits,
+                     int scriptRefs) {
         try {
             List<GatewayTestBase.Spent> sorted = new ArrayList<>(tx.inputs);
             sorted.sort(Comparator.comparing((GatewayTestBase.Spent s) -> HexFormat.of().formatHex(
@@ -94,6 +103,28 @@ final class TxSizes {
             List<VkeyWitness> witnesses = new ArrayList<>();
             for (int i = 0; i < signers.size() + 1; i++) {
                 witnesses.add(new VkeyWitness(GatewayFixtures.filled(0x30 + i, 32), GatewayFixtures.filled(0x31, 64)));
+            }
+            List<GatewayTestBase.ScriptWithdrawal> withdrawn = new ArrayList<>(tx.scriptWithdrawals);
+            withdrawn.sort(Comparator.comparing((GatewayTestBase.ScriptWithdrawal w) ->
+                    HexFormat.of().formatHex(w.hash())));
+            if (!withdrawn.isEmpty()) {
+                List<com.bloxbean.cardano.client.transaction.spec.Withdrawal> withdrawals = new ArrayList<>();
+                for (int i = 0; i < withdrawn.size(); i++) {
+                    GatewayTestBase.ScriptWithdrawal w = withdrawn.get(i);
+                    byte[] reward = new byte[29];
+                    reward[0] = (byte) 0xf0;
+                    System.arraycopy(w.hash(), 0, reward, 1, 28);
+                    withdrawals.add(new com.bloxbean.cardano.client.transaction.spec.Withdrawal(bech32(reward),
+                            BigInteger.valueOf(w.amount())));
+                    if (w.redeemer() != null) {
+                        long[] u = rewardUnits.getOrDefault(HexFormat.of().formatHex(w.hash()),
+                                new long[] {10_000_000_000L, 16_500_000L});
+                        redeemers.add(Redeemer.builder().tag(RedeemerTag.Reward).index(i)
+                                .data(PlutusDataAdapter.toClientLib(w.redeemer()))
+                                .exUnits(new ExUnits(BigInteger.valueOf(u[1]), BigInteger.valueOf(u[0]))).build());
+                    }
+                }
+                body.withdrawals(withdrawals);
             }
             TransactionWitnessSet witnessSet = TransactionWitnessSet.builder().vkeyWitnesses(witnesses)
                     .redeemers(redeemers).build();
