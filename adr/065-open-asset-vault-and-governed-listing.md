@@ -1,6 +1,6 @@
 # ADR-065 — Open asset vault: one genesis vault for any native token, credited only after a governed listing
 
-- **Status:** Proposed (2026-11-30, r11). r2–r6 answer review rounds 1–5; r7–r11 are implementation-review clarifications by Fable and Codex
+- **Status:** Proposed (2026-11-30, r12). r2–r6 answer review rounds 1–5; r7–r12 are implementation-review clarifications by Fable and Codex
   (revision history).
 - **Extends:** ADR-059 r24 (the Cardano asset gateway, custody profile `anchored-claim-vault-v1`, and
   the `asset-payments` ledger, PR #111) and ADR-061 r5 (CIP-113 custody, PR #115).
@@ -693,8 +693,11 @@ write-once.
   continuation and a bootstrapped shard set. So 059-D8g §6's
   argument holds lane by lane. Held, released and unattributed outputs are outside every lane's
   equation.
-- **Reconciliation in exit mode** *(r11)*. Once the ledger has recorded the freeze, reconciliation
-  reports `EXIT_MODE` with the observed custody for every vault and lane, and no shortfall verdict. Exit
+- **Reconciliation in exit mode** *(r11; r12)*. Once exit mode is established (the ledger has recorded
+  the freeze, or the node's own L1 view has verified the exit-mode thread in `EXIT`), reconciliation
+  reports `EXIT_MODE` with the raw custody of each address at one named L1 point (per asset unit and
+  lovelace), without classifying it into lanes or deposits, and no shortfall verdict. An unknown mode
+  suppresses every verdict. Exit
   mode is terminal and every payout proves against `frozenRoot`, so the verdict's only use (recommending
   `PAUSE`, 059-D15) no longer applies. This holds for dedicated vaults too.
 - **Mass exit.** All lanes share 16 shards, so exit throughput across the open vault is one shard
@@ -1001,3 +1004,6 @@ three observers producing identical claims on two nodes at different ledger heig
 - r11 (2026-11-30, from the OV3 implementation review, round 2): the r10 redemption index is withdrawn
   and I55 holds without exception. D16 states instead that reconciliation reports `EXIT_MODE` without a
   shortfall verdict once the freeze is recorded, for every vault.
+- r12 (2026-11-30, from the OV3 implementation review, round 4): the exit-mode report is raw custody per
+  address and asset unit at one L1 point, unclassified; exit mode may also be established by the node's
+  own verified L1 view of the thread, and an unknown mode suppresses every verdict.
