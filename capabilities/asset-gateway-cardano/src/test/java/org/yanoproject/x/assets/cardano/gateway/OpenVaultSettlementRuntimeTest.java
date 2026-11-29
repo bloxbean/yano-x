@@ -519,6 +519,9 @@ class OpenVaultSettlementRuntimeTest {
         boolean exitMode;
         boolean exitModeUnreadable;
         boolean countersUnreadable;
+        /** The vault whose counters name the covered height, which then cannot be read (Q65). */
+        Hash32 coveredFrom;
+        int flagReads;
         /** How often the doctor's gate was read (Q59), and what runs then (Q64). */
         int gateReads;
         Runnable onGate = () -> { };
@@ -553,6 +556,11 @@ class OpenVaultSettlementRuntimeTest {
                 }
                 case SettlementQueries.VAULT_COUNTERS -> {
                     if (countersUnreadable) throw new IllegalStateException("unavailable");
+                    // Q65: the read that names the covered height (the dedicated vault's counters, before any flag
+                    // read of the attempt) fails.
+                    if (Hash32.of(request).equals(coveredFrom) && flagReads % 2 == 0) {
+                        throw new IllegalStateException("unavailable");
+                    }
                     yield SettlementQueries.encodeCounters(height, counters.getOrDefault(Hash32.of(request),
                             org.yanoproject.x.assets.contracts.AssetAccounts.VaultCounters.ZERO));
                 }
@@ -566,6 +574,7 @@ class OpenVaultSettlementRuntimeTest {
                 case SettlementQueries.REGISTRY -> registry(Hash32.of(request));
                 case OpenVaultQueries.LANES -> PaymentsRecords.encodeLanes(lanes);
                 case OpenVaultQueries.EXIT_MODE -> {
+                    flagReads++;
                     if (exitModeUnreadable) throw new IllegalStateException("unavailable");
                     yield exitMode ? new PaymentsRecords.ExitModeV1(Hash32.of(filled(32, 9)), Hash32.of(filled(32, 8)),
                             400, NOW - 1_000, 9).encode() : new byte[0];
@@ -1509,7 +1518,11 @@ class OpenVaultSettlementRuntimeTest {
         assertThat(report(lagging, LANE_A_ID).notes()).anyMatch(note -> note.contains("persistent"));
         assertThat(report(lagging, settingsDedicatedId()).notes()).noneMatch(note -> note.contains("persistent"));
         // Q63: the task summary names the persistence.
-        assertThat(summary).contains("vault " + LANE_A_ID + " UNAVAILABLE (persistent)");
+        // Q66: by unit, naming the lane; its healthy sibling lane is never described as persistent.
+        assertThat(summary).contains("vault " + LANE_A_ID + " UNAVAILABLE (persistent, open vault "
+                + GatewayIds.openVaultId(DOMAIN) + ")");
+        assertThat(summary).doesNotContain("vault " + LANE_B_ID + " UNAVAILABLE (persistent");
+        assertThat(report(lagging, LANE_B_ID).notes()).noneMatch(note -> note.contains("persistent"));
 
         // Q62: a converged pass (traffic pauses; the shortfall is then read at the covered height) resets it, so the
         // next exhausted pass is not persistent, and the one after it is again.
@@ -1522,6 +1535,27 @@ class OpenVaultSettlementRuntimeTest {
         assertThat(report(lagging, LANE_A_ID).notes()).noneMatch(note -> note.contains("persistent"));
         lagging.runOnce();
         assertThat(report(lagging, LANE_A_ID).notes()).anyMatch(note -> note.contains("persistent"));
+    }
+
+    /**
+     * Q65: a covered height that cannot be read keeps the conservative UNAVAILABLE with its own reason, and never
+     * counts toward persistence, however many passes it lasts.
+     */
+    @Test
+    void anUnknownCoveredHeightIsUnavailableButNeverPersistent() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.counters.put(LANE_A_ID, owes(1_000_700, 61_400_000)); // a credit no L1 output backs
+        node.ledger.counters.put(LANE_B_ID, owes(1_000_000, 60_000_000));
+        node.ledger.coveredFrom = settingsDedicatedId();
+        ReconciliationTask task = reconciliation(node);
+        task.runOnce();
+        assertThat(pinnedReads).isEqualTo(ReconciliationTask.ATTEMPTS);
+        assertThat(report(task, LANE_A_ID).verdict()).isEqualTo(VaultReconciliation.Verdict.UNAVAILABLE);
+        assertThat(report(task, LANE_A_ID).notes()).anyMatch(note -> note.contains("covered height unknown"));
+        String summary = task.runOnce();
+        assertThat(report(task, LANE_A_ID).notes()).noneMatch(note -> note.contains("persistent"));
+        assertThat(summary).doesNotContain("persistent");
     }
 
     /**

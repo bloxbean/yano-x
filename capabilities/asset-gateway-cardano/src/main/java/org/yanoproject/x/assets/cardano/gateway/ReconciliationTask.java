@@ -144,15 +144,22 @@ final class ReconciliationTask {
         }
         reports.forEach(this::log);
         // Q63: the transition into persistence is logged once, even while the verdict stays UNAVAILABLE.
-        Set<Hash32> nowPersistent = new LinkedHashSet<>();
+        // Q66: keyed by unit (a dedicated vault, or the open vault), one WARN per unit entering persistence, naming
+        // the vaults or lanes whose shortfall it is.
+        Map<Hash32, List<Hash32>> nowPersistent = new LinkedHashMap<>();
         for (Report report : reports) {
-            if (report.notes().contains(PERSISTENT) && nowPersistent.add(report.vaultId())
-                    && !persistent.contains(report.vaultId())) {
-                LOG.warn("asset reconciliation: vault {} is persistently newer than the L1 snapshot (treat as a"
-                        + " possible alert)", report.vaultId());
+            if (report.notes().contains(PERSISTENT)) {
+                nowPersistent.computeIfAbsent(unitOf(report.vaultId()), unit -> new ArrayList<>())
+                        .add(report.vaultId());
             }
         }
-        persistent = Set.copyOf(nowPersistent);
+        nowPersistent.forEach((unit, ids) -> {
+            if (!persistent.contains(unit)) {
+                LOG.warn("asset reconciliation: unit {} is persistently newer than the L1 snapshot for {} (treat as a"
+                        + " possible alert)", unit, ids);
+            }
+        });
+        persistent = Set.copyOf(nowPersistent.keySet());
         last = List.copyOf(reports);
         boolean conflict = reports.stream().anyMatch(report -> report.verdict() == Verdict.DISCREPANCY);
         boolean unavailable = reports.stream().anyMatch(report -> report.verdict() == Verdict.UNAVAILABLE);
@@ -162,7 +169,14 @@ final class ReconciliationTask {
         // Q64: diagnostics only after the checked reports are published.
         if (openVault.isPresent()) doctor();
         return String.join("; ", reports.stream().map(report -> "vault " + report.vaultId() + " "
-                + report.verdict() + (report.notes().contains(PERSISTENT) ? " (persistent)" : "")).toList());
+                + report.verdict() + persistence(report)).toList());
+    }
+
+    /** Q66: the summary's persistence mark of one row, naming its unit when the row is a lane. */
+    private String persistence(Report report) {
+        if (!report.notes().contains(PERSISTENT)) return "";
+        Hash32 unit = unitOf(report.vaultId());
+        return unit.equals(report.vaultId()) ? " (persistent)" : " (persistent, open vault " + unit + ")";
     }
 
     /**
@@ -216,6 +230,8 @@ final class ReconciliationTask {
         Set<Hash32> previous = exhaustedLastPass;
         exhaustedLastPass = Set.of(); // Q62: only a pass that exhausts its retakes sets it again
         Set<Hash32> stillTriggering = Set.of();
+        Set<Hash32> triggeringIds = Set.of();
+        boolean coveredUnknown = false;
         for (int attempt = 0; attempt < ATTEMPTS; attempt++) {
             passPoint = Optional.empty(); // Q60: a failed attempt never carries a discarded attempt's point
             Optional<Taken> taken = take(addresses);
@@ -240,26 +256,41 @@ final class ReconciliationTask {
             if (after.isEmpty()) return unavailableAll("the exit-mode flag could not be confirmed after the pass");
             if (after.get()) return exitModeReports(snapshot);
             Optional<Long> covered = taken.get().coveredHeight();
+            // Q65: an unknown covered height (or report height) still retakes, conservatively, but only a shortfall
+            // whose two heights are known and ordered counts toward persistence.
             Set<Hash32> newer = new LinkedHashSet<>();
+            Set<Hash32> knownNewer = new LinkedHashSet<>();
+            Set<Hash32> knownIds = new LinkedHashSet<>();
             for (Report report : reports) {
-                if (SHORTFALLS.contains(report.verdict())
-                        && (covered.isEmpty() || report.height() > covered.get())) {
-                    newer.add(unitOf(report.vaultId()));
+                if (!SHORTFALLS.contains(report.verdict())) continue;
+                boolean known = covered.isPresent() && report.height() >= 0;
+                if (known && report.height() <= covered.get()) continue;
+                newer.add(unitOf(report.vaultId()));
+                if (known) {
+                    knownNewer.add(unitOf(report.vaultId()));
+                    knownIds.add(report.vaultId());
                 }
             }
             if (newer.isEmpty()) return reports;
             // O22, O23: the retake reads every unit that triggered so far right after its snapshot, before committed
             // state moves on.
             first.addAll(newer);
-            stillTriggering = Set.copyOf(newer);
+            stillTriggering = Set.copyOf(knownNewer);
+            triggeringIds = Set.copyOf(knownIds);
+            coveredUnknown = covered.isEmpty();
         }
         // O24, Q62: a unit still triggering when this pass exhausted its retakes, as it was when the previous pass
         // exhausted them, is marked persistent: an alert that a snapshot slower than the app block interval keeps
         // turning into UNAVAILABLE.
         Set<Hash32> exhausted = stillTriggering;
+        Set<Hash32> ids = triggeringIds;
         exhaustedLastPass = exhausted;
-        return unavailableAll("committed state newer than the L1 snapshot").stream()
-                .map(report -> exhausted.contains(unitOf(report.vaultId()))
+        String why = coveredUnknown
+                ? "committed state could not be checked against the L1 snapshot: covered height unknown"
+                : "committed state newer than the L1 snapshot";
+        // Q66: only the vaults or lanes whose shortfall it is are marked, never their healthy siblings.
+        return unavailableAll(why).stream()
+                .map(report -> ids.contains(report.vaultId()) && exhausted.contains(unitOf(report.vaultId()))
                         && previous.contains(unitOf(report.vaultId())) ? report.withNote(PERSISTENT) : report)
                 .toList();
     }

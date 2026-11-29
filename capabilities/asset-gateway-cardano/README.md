@@ -216,11 +216,14 @@ pins are derived at runtime from the committed registry (`asset-payments/lanes` 
   shortfall triggered it first, right after its snapshot, so it converges while blocks keep landing. `IN_FLIGHT` is
   not an alert and stands at any height. So every row of a pass has one L1 point and one mode. Known limit: when one
   snapshot takes longer than the app block interval and traffic keeps committing blocks, even the retake's first reads
-  can land above its covered height, and a persistent alert then shows as `UNAVAILABLE`. A unit still triggering when
-  a pass exhausts its retakes, as it was when the previous pass exhausted them, is marked `persistent` in its notes
-  and in the task summary, and the transition is logged once at WARN; any pass that does not exhaust its retakes
-  resets this. Operators should treat a persistent unit like the alert. In exit mode the committed height is
-  informational only and never invalidates the raw L1 totals.
+  can land above its covered height, and a persistent alert then shows as `UNAVAILABLE`. A unit (a dedicated vault, or
+  the open vault) still triggering when a pass exhausts its retakes, as it was when the previous pass exhausted them,
+  is persistent: the vaults or lanes whose shortfall it is are marked `persistent` in their notes and in the task
+  summary (a lane with its open vault), never their healthy siblings, and the unit's transition is logged once at
+  WARN; any pass that does not exhaust its retakes resets this. Operators should treat a persistent unit like the
+  alert. A covered height that cannot be read also retakes and ends `UNAVAILABLE`, with the reason "covered height
+  unknown", but never counts toward persistence: only a shortfall whose two heights are known and ordered does. In
+  exit mode the committed height is informational only and never invalidates the raw L1 totals.
 - **Exit mode.** Exit mode is the ledger's recorded freeze, or the exit-mode thread verified in `EXIT` in the pass's
   snapshot by the exit-mode observer's own strict decoder (a 32-byte frozen root and in-range height and timestamp; a
   malformed datum is neither `EXIT` nor `NORMAL`). Then every pass reports, per address (each dedicated vault's and
