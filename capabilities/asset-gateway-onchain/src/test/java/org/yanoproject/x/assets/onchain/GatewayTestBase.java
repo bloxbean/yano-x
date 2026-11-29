@@ -567,6 +567,28 @@ abstract class GatewayTestBase extends ContractTest {
         Value mint = Value.zero();
         Interval range = range(NOW, NOW + 600_000);
         boolean withdrawal;
+        /** Script withdrawals: credential hash, amount and reward redeemer (ADR-065 D14 exit delegate). */
+        final List<ScriptWithdrawal> scriptWithdrawals = new ArrayList<>();
+        final List<org.julclang.ledger.TxCert> certificates = new ArrayList<>();
+
+        Tx withdrawScript(byte[] hash, long amount, PlutusData redeemer) {
+            scriptWithdrawals.add(new ScriptWithdrawal(hash, amount, redeemer));
+            return this;
+        }
+
+        /** The script context of the reward purpose {@code Script(hash)}. */
+        PlutusData rewarding(byte[] hash) {
+            ScriptWithdrawal own = scriptWithdrawals.stream().filter(w -> Arrays.equals(w.hash(), hash))
+                    .findFirst().orElseThrow();
+            return fill(ScriptContextTestBuilder.rewarding(scriptCredential(hash)).redeemer(own.redeemer()))
+                    .buildPlutusData();
+        }
+
+        /** The script context of certifying certificate {@code index}. */
+        PlutusData certifying(int index, PlutusData redeemer) {
+            return fill(ScriptContextTestBuilder.certifying(BigInteger.valueOf(index), certificates.get(index))
+                    .redeemer(redeemer)).buildPlutusData();
+        }
 
         Tx spend(TxInInfo input, PlutusData redeemer) {
             inputs.add(new Spent(input, redeemer));
@@ -658,9 +680,26 @@ abstract class GatewayTestBase extends ContractTest {
                 builder.withdrawal(new org.julclang.ledger.Credential.ScriptCredential(
                         new org.julclang.ledger.ScriptHash(OTHER_SCRIPT)), BigInteger.ZERO);
             }
+            certificates.forEach(builder::certificate);
+            List<ScriptWithdrawal> sortedWithdrawals = new ArrayList<>(scriptWithdrawals);
+            sortedWithdrawals.sort(Comparator.comparing((ScriptWithdrawal w) -> HexFormat.of().formatHex(w.hash())));
+            for (ScriptWithdrawal w : sortedWithdrawals) {
+                builder.withdrawal(scriptCredential(w.hash()), BigInteger.valueOf(w.amount()));
+                if (w.redeemer() != null) {
+                    builder.redeemerEntry(new ScriptPurpose.Rewarding(scriptCredential(w.hash())), w.redeemer());
+                }
+            }
             return builder;
         }
 
+    }
+
+    /** One withdrawal from the script credential {@code hash}, with its reward redeemer (null for none). */
+    record ScriptWithdrawal(byte[] hash, long amount, PlutusData redeemer) {
+    }
+
+    static org.julclang.ledger.Credential scriptCredential(byte[] hash) {
+        return new org.julclang.ledger.Credential.ScriptCredential(new org.julclang.ledger.ScriptHash(hash));
     }
 
     static TxInInfo vaultInput(TxOutRef ref, Value value, PlutusData datum) {
