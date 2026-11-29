@@ -23,8 +23,10 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Golden vectors for clients that build intents themselves (#109 §3.1: sign exact bytes). The reference web client's
@@ -155,7 +157,63 @@ class PaymentsIntentVectorsTest {
                 new PaymentsBodies.DepositRef(deposit).encode(), release);
         root.put("sessionSeedHex", HEX.formatHex(SESSION_SEED));
         root.put("sessionPublicKeyHex", HEX.formatHex(sessionKey));
+        // ADR-065: forms a client must refuse to encode and the JSON route refuses (appended; nothing above moves).
+        ArrayNode invalid = root.putArray("invalidIntents");
+        String id = deposit.hex();
+        invalid(invalid, "claim-deposit-by-session", AssetPaymentsContract.CLAIM_DEPOSIT, Optional.of(grant),
+                body(id, null), new PaymentsBodies.DepositRef(deposit).encode(), "a session never claims");
+        invalid(invalid, "claim-deposit-extra-field", AssetPaymentsContract.CLAIM_DEPOSIT, Optional.empty(),
+                body(id, "1"), cbor(deposit.bytes(), true), "the body is exactly [deposit_id]");
+        invalid(invalid, "release-deposit-short-id", AssetPaymentsContract.RELEASE_DEPOSIT, Optional.empty(),
+                body(id.substring(2), null), cbor(Arrays.copyOf(deposit.bytes(), 31), false),
+                "a deposit id is 32 bytes");
+        invalid(invalid, "release-deposit-empty-body", AssetPaymentsContract.RELEASE_DEPOSIT, Optional.empty(),
+                json.createObjectNode(), new byte[] {(byte) 0x80}, "the body is exactly [deposit_id]");
         return root;
+    }
+
+    ObjectNode body(String depositId, String extra) {
+        ObjectNode body = json.createObjectNode();
+        body.put("depositId", depositId);
+        if (extra != null) body.put("amount", extra);
+        return body;
+    }
+
+    /** {@code [id]}, or {@code [id, 1]} with a trailing field. */
+    static byte[] cbor(byte[] id, boolean extra) {
+        co.nstant.in.cbor.model.Array array = new co.nstant.in.cbor.model.Array();
+        array.add(new co.nstant.in.cbor.model.ByteString(id));
+        if (extra) array.add(new co.nstant.in.cbor.model.UnsignedInteger(1));
+        try {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            new co.nstant.in.cbor.CborEncoder(out).encode(array);
+            return out.toByteArray();
+        } catch (co.nstant.in.cbor.CborException impossible) {
+            throw new IllegalStateException(impossible);
+        }
+    }
+
+    void invalid(ArrayNode out, String name, String action, Optional<Hash32> session, ObjectNode body,
+                 byte[] bodyBytes, String reason) {
+        ObjectNode entry = out.addObject();
+        entry.put("name", name);
+        entry.put("action", action);
+        entry.put("accountId", HEX.formatHex(alice.accountId()));
+        ObjectNode authorizer = entry.putObject("authorizer");
+        authorizer.put("kind", session.isPresent() ? "SESSION" : "OWNER");
+        session.ifPresent(grant -> authorizer.put("grantId", grant.hex()));
+        entry.put("nonce", HEX.formatHex(nonce(0x0f)));
+        entry.put("notAfterMs", NOT_AFTER);
+        entry.set("body", body);
+        entry.put("bodyHex", HEX.formatHex(bodyBytes));
+        entry.put("reason", reason);
+        // The JSON route refuses it, and the ledger's body codec refuses every malformed body.
+        assertThatThrownBy(() -> PaymentsIntentJson.envelope(entry, DOMAIN)).as(name)
+                .isInstanceOf(IllegalArgumentException.class);
+        if (session.isEmpty() && !name.equals("claim-deposit-by-session")) {
+            assertThatThrownBy(() -> PaymentsBodies.DepositRef.decode(bodyBytes)).as(name)
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
     }
 
     void intent(ArrayNode out, String name, TestWallet signer, String action, IntentEnvelopeV1.Authorizer who,

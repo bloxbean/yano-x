@@ -63,6 +63,11 @@ final class PaymentsIntentJson {
             case "SESSION" -> new IntentEnvelopeV1.Session(Hash32.of(hex(who, "grantId", 32)));
             default -> throw new IllegalArgumentException("authorizer.kind is OWNER or SESSION");
         };
+        // ADR-065 D8, D9: CLAIM_DEPOSIT and RELEASE_DEPOSIT are the owner's alone; the ledger rejects a session's.
+        if (AssetPaymentsContract.OPEN_VAULT_ACTIONS.contains(action)
+                && !(authorizer instanceof IntentEnvelopeV1.Owner)) {
+            throw new IllegalArgumentException(action + " is signed by the account's owner, never by a session");
+        }
         long notAfter = json.path("notAfterMs").asLong(-1);
         if (!json.path("notAfterMs").canConvertToLong() || notAfter < 0) {
             throw new IllegalArgumentException("notAfterMs must be a non-negative integer");
@@ -109,8 +114,13 @@ final class PaymentsIntentJson {
                 }
                 yield WalletAuthorizer.rotationBody(target);
             }
-            case AssetPaymentsContract.CLAIM_DEPOSIT, AssetPaymentsContract.RELEASE_DEPOSIT ->
-                    new PaymentsBodies.DepositRef(Hash32.of(hex(body, "depositId", 32))).encode();
+            case AssetPaymentsContract.CLAIM_DEPOSIT, AssetPaymentsContract.RELEASE_DEPOSIT -> {
+                // Exactly [deposit_id(32)]: no other field may ride along unseen.
+                if (!body.isObject() || body.size() != 1) {
+                    throw new IllegalArgumentException(action + " body is exactly {\"depositId\": hex32}");
+                }
+                yield new PaymentsBodies.DepositRef(Hash32.of(hex(body, "depositId", 32))).encode();
+            }
             default -> throw new IllegalArgumentException("unsupported action");
         };
     }

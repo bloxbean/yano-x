@@ -230,5 +230,62 @@
     "messageBodyHex" : "84010059013784582aa201276761646472657373581d600d6a577e9441ad8ed9663931906e4d43ece8f82c712b1d0235affb06a058c58c6e79616e6f2d696e74656e742d7631182a00717061796d656e74732d6465766e65742d3158206c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6e61737365742d7061796d656e74736f52454c454153455f4445504f534954581c6606b7b53e71d498faa0f1fcff2116f3f10d45b232c7b5d3d821548f810050a00a0a0a0a0a0a0a0a0a0a0a0a0a0a0a1b0000019ab6a10fc05823815820d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d15840d5fff978fbc7e9c01f72dfcc5f5c9a95ed249edfe7db74145b088436fdb295cfab2e083f251152c91cb399fd0940b87b93f089b1e71eee32f132fa0c06d1fc0a582aa40101032720062158208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
   } ],
   "sessionSeedHex" : "7777777777777777777777777777777777777777777777777777777777777777",
-  "sessionPublicKeyHex" : "c853ad0f0cd2b619aea92ceec4fd56a24d6499d584ce79257e45cfd8139b60a7"
+  "sessionPublicKeyHex" : "c853ad0f0cd2b619aea92ceec4fd56a24d6499d584ce79257e45cfd8139b60a7",
+  "invalidIntents" : [ {
+    "name" : "claim-deposit-by-session",
+    "action" : "CLAIM_DEPOSIT",
+    "accountId" : "6606b7b53e71d498faa0f1fcff2116f3f10d45b232c7b5d3d821548f",
+    "authorizer" : {
+      "kind" : "SESSION",
+      "grantId" : "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+    },
+    "nonce" : "a00f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+    "notAfterMs" : 1764000600000,
+    "body" : {
+      "depositId" : "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1"
+    },
+    "bodyHex" : "815820d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+    "reason" : "a session never claims"
+  }, {
+    "name" : "claim-deposit-extra-field",
+    "action" : "CLAIM_DEPOSIT",
+    "accountId" : "6606b7b53e71d498faa0f1fcff2116f3f10d45b232c7b5d3d821548f",
+    "authorizer" : {
+      "kind" : "OWNER"
+    },
+    "nonce" : "a00f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+    "notAfterMs" : 1764000600000,
+    "body" : {
+      "depositId" : "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+      "amount" : "1"
+    },
+    "bodyHex" : "825820d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d101",
+    "reason" : "the body is exactly [deposit_id]"
+  }, {
+    "name" : "release-deposit-short-id",
+    "action" : "RELEASE_DEPOSIT",
+    "accountId" : "6606b7b53e71d498faa0f1fcff2116f3f10d45b232c7b5d3d821548f",
+    "authorizer" : {
+      "kind" : "OWNER"
+    },
+    "nonce" : "a00f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+    "notAfterMs" : 1764000600000,
+    "body" : {
+      "depositId" : "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1"
+    },
+    "bodyHex" : "81581fd1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+    "reason" : "a deposit id is 32 bytes"
+  }, {
+    "name" : "release-deposit-empty-body",
+    "action" : "RELEASE_DEPOSIT",
+    "accountId" : "6606b7b53e71d498faa0f1fcff2116f3f10d45b232c7b5d3d821548f",
+    "authorizer" : {
+      "kind" : "OWNER"
+    },
+    "nonce" : "a00f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+    "notAfterMs" : 1764000600000,
+    "body" : { },
+    "bodyHex" : "80",
+    "reason" : "the body is exactly [deposit_id]"
+  } ]
 }
