@@ -515,8 +515,8 @@ final class ScriptAnchorService {
      * its thread exists on L1. The leader then still mints that thread, once: only when a
      * consistent read of the pinned validator address shows no output carrying any token of the
      * pinned policy, and only from the wallet UTxO whose one-shot policy is the pinned one, with
-     * the pinned validator and thread name. When that read cannot be made, it reports the thread
-     * state as unknown and submits nothing.
+     * the pinned validator and thread name. When that read cannot be made, it fails with
+     * {@value #PINNED_THREAD_UNKNOWN} (recorded as the last error) and submits nothing.
      */
     Map<String, Object> bootstrap() {
         if (!leader)
@@ -537,11 +537,7 @@ final class ScriptAnchorService {
                         return existing;
                     }
                     if (thread == PinnedThread.UNKNOWN) {
-                        lastError = PINNED_THREAD_UNKNOWN;
-                        Map<String, Object> unknown = identityStatus();
-                        unknown.put("pinnedThreadState", "UNKNOWN");
-                        unknown.put("error", PINNED_THREAD_UNKNOWN);
-                        return unknown;
+                        throw new IllegalStateException(PINNED_THREAD_UNKNOWN);
                     }
                 }
                 BuiltBootstrap built = buildBootstrapTx();
@@ -2779,30 +2775,39 @@ final class ScriptAnchorService {
                                         asset.assetName() != null ? asset.assetName() : "")));
     }
 
+    static final String PINNED_SEED_UNREADABLE = "the pinned seed could not be read from the anchor wallet's current view";
+    static final String PINNED_SEED_MISSING = "the pinned seed UTxO is not in the anchor wallet";
+
     /**
-     * The wallet UTxO whose one-shot thread policy is the pinned one (every page of the wallet),
-     * whatever its size; fails when the wallet no longer holds it.
+     * The wallet UTxO whose one-shot thread policy is the pinned one, whatever its size, from one
+     * consistent read of the whole wallet (bounded only by the host's read-view limits). A read that
+     * fails or is no longer current is {@value #PINNED_SEED_UNREADABLE}; only a complete, current
+     * read without a match is {@value #PINNED_SEED_MISSING}.
      */
     private Utxo pinnedSeed() {
         UtxoState utxoState = utxoStateSupplier.get();
-        if (utxoState == null)
-            throw new IllegalStateException("UTXO state unavailable — cannot find the pinned seed UTxO");
+        if (utxoState == null) {
+            throw new IllegalStateException(PINNED_SEED_UNREADABLE);
+        }
         byte[] pinnedPolicy = profile.pinned().threadPolicyId();
-        for (int page = 1; page <= ANCHOR_UTXO_MAX_PAGES; page++) {
-            List<Utxo> candidates = utxoState.getUtxosByAddress(walletAddress.getAddress(), page,
-                    ANCHOR_UTXO_PAGE_SIZE);
-            for (Utxo candidate : candidates) {
+        Utxo match = null;
+        try (UtxoReadView view = utxoState.openUtxoReadView(walletAddress.getAddress(), false, false)) {
+            for (Optional<Utxo> next = view.next(); next.isPresent() && match == null; next = view.next()) {
+                Utxo candidate = next.get();
                 PlutusV3Script policy = artifacts.threadPolicy(
                         HexUtil.decodeHexString(candidate.outpoint().txHash()), candidate.outpoint().index());
                 if (Arrays.equals(AnchorScriptArtifacts.scriptHash(policy), pinnedPolicy)) {
-                    return candidate;
+                    match = candidate;
                 }
             }
-            if (candidates.size() < ANCHOR_UTXO_PAGE_SIZE) {
-                break;
-            }
+            view.checkCurrent();
+        } catch (RuntimeException unreadable) {
+            throw new IllegalStateException(PINNED_SEED_UNREADABLE, unreadable);
         }
-        throw new IllegalStateException("the pinned seed UTxO is not in the anchor wallet");
+        if (match == null) {
+            throw new IllegalStateException(PINNED_SEED_MISSING);
+        }
+        return match;
     }
 
     private List<Utxo> usableWalletUtxos() {

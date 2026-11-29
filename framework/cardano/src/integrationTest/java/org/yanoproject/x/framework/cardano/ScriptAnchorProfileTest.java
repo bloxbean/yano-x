@@ -630,7 +630,7 @@ class ScriptAnchorProfileTest {
 
         assertThatThrownBy(() -> pair.leader().bootstrap())
                 .isInstanceOf(IllegalStateException.class)
-                .hasStackTraceContaining("the pinned seed UTxO is not in the anchor wallet");
+                .hasStackTraceContaining(ScriptAnchorService.PINNED_SEED_MISSING);
         assertThat(submitted).isEmpty();
     }
 
@@ -640,14 +640,28 @@ class ScriptAnchorProfileTest {
         utxoState.put(wallet, List.of(walletUtxo("cc".repeat(32), 0, 100_000_000)));
 
         l1Readable.set(false);
-        assertThat(pair.leader().bootstrap()).containsEntry("pinnedThreadState", "UNKNOWN")
-                .containsEntry("error", ScriptAnchorService.PINNED_THREAD_UNKNOWN)
-                .doesNotContainKey("alreadyBootstrapped");
+        assertThatThrownBy(() -> pair.leader().bootstrap())
+                .isInstanceOf(IllegalStateException.class)
+                .hasStackTraceContaining(ScriptAnchorService.PINNED_THREAD_UNKNOWN);
+        assertThat(pair.leader().status().get("lastError")).isNotNull();
         l1Readable.set(true);
         utxoState.staleReads.set(true);
-        assertThat(pair.leader().bootstrap()).containsEntry("pinnedThreadState", "UNKNOWN");
+        assertThatThrownBy(() -> pair.leader().bootstrap())
+                .hasStackTraceContaining(ScriptAnchorService.PINNED_THREAD_UNKNOWN);
         assertThat(submitted).isEmpty();
-        assertThat(pair.leader().status()).containsEntry("lastError", ScriptAnchorService.PINNED_THREAD_UNKNOWN);
+    }
+
+    @Test
+    void pinnedLeaderSubmitsNothingWhenTheWalletCannotBeReadConsistently() {
+        Pair pair = pinnedPair("cc".repeat(32), 0);
+        utxoState.put(wallet, List.of(walletUtxo("cc".repeat(32), 0, 100_000_000)));
+        utxoState.staleSubjects.add(wallet);
+
+        assertThatThrownBy(() -> pair.leader().bootstrap())
+                .isInstanceOf(IllegalStateException.class)
+                .hasStackTraceContaining(ScriptAnchorService.PINNED_SEED_UNREADABLE);
+        assertThat(pair.leader().status().get("lastError")).isNotNull();
+        assertThat(submitted).isEmpty();
     }
 
     @Test
@@ -1033,6 +1047,7 @@ class ScriptAnchorProfileTest {
     private final class AddressedUtxoState implements UtxoState, RollbackCapableStore {
         private final Map<String, List<Utxo>> byAddress = new HashMap<>();
         private final AtomicBoolean staleReads = new AtomicBoolean();
+        private final Set<String> staleSubjects = new java.util.HashSet<>();
 
         void put(String address, List<Utxo> utxos) {
             byAddress.put(address, new ArrayList<>(utxos));
@@ -1048,7 +1063,10 @@ class ScriptAnchorProfileTest {
             return List.of();
         }
 
-        /** A consistent read of one address; {@link #staleReads} makes its final currency check fail. */
+        /**
+         * A consistent read of one address; {@link #staleReads} (every address) or {@link #staleSubjects} (those
+         * addresses) makes its final currency check fail.
+         */
         @Override
         public UtxoReadView openUtxoReadView(String subject, boolean credential, boolean descending) {
             java.util.Iterator<Utxo> outputs = List.copyOf(byAddress.getOrDefault(subject, List.of())).iterator();
@@ -1060,7 +1078,9 @@ class ScriptAnchorProfileTest {
                     return AddressedUtxoState.this.getUtxo(outpoint);
                 }
                 @Override public void checkCurrent() {
-                    if (staleReads.get()) throw new IllegalStateException("the chain moved");
+                    if (staleReads.get() || staleSubjects.contains(subject)) {
+                        throw new IllegalStateException("the chain moved");
+                    }
                 }
                 @Override public void close() { }
             };
