@@ -177,10 +177,17 @@ pins are derived at runtime from the committed registry (`asset-payments/lanes` 
   pass `UNAVAILABLE`. A lane's in-flight payouts are only its reserved claims whose nullifiers, with the committed
   inserts, the live lane continuations' paid ids and this node's own pending inserts, explain the shard's live root;
   a shard that cannot be explained (for example chained payouts of one lane) falls back, for that shard only, to
-  counting its reserved claims as possibly in flight, with a note.
-- **Exit mode.** Once the ledger records the exit-mode freeze, every pass reports `EXIT_MODE` for each dedicated
-  vault, CIP-113 vault and lane, with its observed accepted custody and the frozen height, and never a shortfall
-  verdict: exit mode is terminal, every payout proves against the frozen root, and the verdict's purpose (a governed
+  counting its reserved claims as possibly in flight, with a note. Only accepted custody of a listed lane is payout
+  evidence, and this node's pending inserts count one transaction at a time.
+- **Relayer delay.** A relaying non-owner proves a lane deposit only `accept.relayer-delay-ms` after its credit: the
+  credit height, mapped to when this node first saw that committed height. The node keeps those observations until
+  the delay has elapsed for them (at most delay / pass interval + 2 of them), so any delay expires.
+- **Exit mode.** Once the ledger records the exit-mode freeze, or this node's own L1 view shows the exit-mode thread
+  in `EXIT`, every pass reports `EXIT_MODE` for each dedicated vault, CIP-113 vault and lane, and for the open-vault
+  bucket, with the observed figures (accepted custody, credited-but-unaccepted deposits, the bucket's categories)
+  and the frozen height, and never a shortfall verdict. The mode is read at the pass's committed height and the pass
+  runs again if it moves; when the mode cannot be established, every report is `UNAVAILABLE`. In exit mode a lane
+  that cannot be read is `UNAVAILABLE` alone: exit mode is terminal, every payout proves against the frozen root, and the verdict's purpose (a governed
   `PAUSE`) no longer applies. There is no redemption index; the ledger's escape records are unchanged.
 - **Reward balances.** As for CIP-113 vaults, the runtime cannot read the exit delegate's reward balance and builds
   with zero; anyone can credit that balance, and a positive one makes the transaction fail on L1 until it is rebuilt
