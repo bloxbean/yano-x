@@ -351,6 +351,10 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
             checkObserverType(all, open.shardBootstrapObserverId(), SHARD_BOOTSTRAP_OBSERVER_TYPE, true);
             checkObserverType(all, open.anchorObserverId(), ANCHOR_OBSERVER_TYPE, true);
             checkPinnedAnchor(all, open.anchorObserverId());
+            // ADR-065 O8: the bootstrap observer watches this domain's vaults and this open vault's shards.
+            parsed.checkObserver(all, open.shardBootstrapObserverId(), SHARD_BOOTSTRAP_OBSERVER_TYPE);
+            checkExitModeObserver(all, exitModeId);
+            parsed.checkExecutor(all, open);
         });
         return parsed;
     }
@@ -489,7 +493,7 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
         if (shardAddress.length() > 128 || !shardAddress.startsWith("addr")) {
             throw new IllegalArgumentException(PREFIX + o + "shard-address must be a bech32 Shelley address");
         }
-        String backend = optional(settings, o + "backend", "aiken");
+        String backend = optional(settings, o + "backend", DEFAULT_OPEN_VAULT_BACKEND);
         if (!backend.equals("aiken") && !backend.equals("julc")) {
             throw new IllegalArgumentException(PREFIX + o + "backend must be aiken or julc");
         }
@@ -617,12 +621,11 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
     /**
      * ADR-065 C2 (node startup): the anchor observer whose facts open the credit gate must watch exactly the chain's
      * pinned anchor identity ({@code anchor-profile.pinned.*}, which the framework enforces against the anchor itself),
-     * whatever the membership-handoff configuration. A configured observer ({@code observers.<id>.anchor.*}) whose
-     * identity differs, or a chain that pins none, fails startup.
+     * whatever the membership-handoff configuration (O5: unconditionally). An observer whose identity
+     * ({@code observers.<id>.anchor.*}) is missing or differs, or a chain that pins none, fails startup.
      */
     private static void checkPinnedAnchor(Map<String, String> all, String observerId) {
         String observer = "observers." + observerId + ".anchor.";
-        if (all.keySet().stream().noneMatch(key -> key.startsWith(observer))) return;
         for (String key : ANCHOR_IDENTITY) {
             String watched = all.get(observer + key);
             String pinned = all.get("anchor-profile.pinned." + key);
@@ -636,6 +639,63 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                         + key + " (ADR-065 C2: the credit gate reads the pinned anchor only)");
             }
         }
+    }
+
+    /** The settlement executor's settings, which a node that settles configures beside this genesis. */
+    static final String EXECUTOR = "effects.executors.asset-settlement.";
+    private static final List<String> EXIT_MODE_PINS = List.of("policy-id", "script-hash");
+
+    /**
+     * ADR-065 Q2: the {@code asset-exit-mode-v1} observer whose observation freezes the ledger must watch the exit-mode
+     * thread the vault scripts take as their parameters: its {@code exit-mode.policy-id} and
+     * {@code exit-mode.script-hash} are required and, when this node settles, equal the settlement executor's (which
+     * derives the vault scripts from them, C3). The observer itself requires the thread at an enterprise address of
+     * that script hash.
+     */
+    private static void checkExitModeObserver(Map<String, String> all, String observerId) {
+        String observer = "observers." + observerId + ".exit-mode.";
+        for (String key : EXIT_MODE_PINS) {
+            String watched = trimmed(all.get(observer + key));
+            if (watched == null) throw new IllegalArgumentException(observer + key + " is required (ADR-065 Q2)");
+            String pinned = trimmed(all.get(EXECUTOR + "exit-mode." + key));
+            if (pinned != null && !pinned.equalsIgnoreCase(watched)) {
+                throw new IllegalArgumentException(observer + key + " must equal " + EXECUTOR + "exit-mode." + key
+                        + ", the vault scripts' exit-mode thread (ADR-065 Q2)");
+            }
+        }
+    }
+
+    /**
+     * ADR-065 Q3 (O1): when this node settles, its executor's open vault is this genesis' open vault: the same script,
+     * address, shard pins and backend (an omitted backend is {@code aiken} on both sides, Q4), and the same
+     * {@code continuation-floor}, the D6 gate value. The executor derives the script from its floor at startup (C3),
+     * so the genesis floor is bound to the script parameter.
+     */
+    private void checkExecutor(Map<String, String> all, OpenVault open) {
+        String e = EXECUTOR + "open-vault.";
+        if (all.keySet().stream().noneMatch(key -> key.startsWith(e))) return;
+        Map<String, String> expected = new LinkedHashMap<>();
+        expected.put("script-hash", HexFormat.of().formatHex(open.scriptHash()));
+        expected.put("address", open.address());
+        expected.put("shard-policy", HexFormat.of().formatHex(open.shardPolicy()));
+        expected.put("shard-address", open.shardAddress());
+        expected.put("backend", open.backend());
+        expected.put("continuation-floor", Long.toString(open.continuationFloor()));
+        expected.forEach((key, value) -> {
+            String actual = trimmed(all.get(e + key));
+            if (actual == null && key.equals("backend")) actual = DEFAULT_OPEN_VAULT_BACKEND;
+            if (!value.equals(actual)) {
+                throw new IllegalArgumentException(e + key + " differs from " + PREFIX + "open-vault." + key
+                        + " (ADR-065 Q3: the executor's open vault is the genesis open vault)");
+            }
+        });
+    }
+
+    /** ADR-065 D15: the open vault's backend when {@code open-vault.backend} is omitted, everywhere (Q4). */
+    static final String DEFAULT_OPEN_VAULT_BACKEND = "aiken";
+
+    private static String trimmed(String value) {
+        return value == null || value.isBlank() ? null : value.trim();
     }
 
     private static void checkObserverType(Map<String, String> all, String observerId, String type, boolean required) {
@@ -791,7 +851,8 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
             });
         }
         // ADR-065 D5: the deposit and payout observers pin the same open vault.
-        boolean openPinned = type.equals(OBSERVER_TYPE) || type.equals(PAYOUT_OBSERVER_TYPE);
+        boolean openPinned = type.equals(OBSERVER_TYPE) || type.equals(PAYOUT_OBSERVER_TYPE)
+                || type.equals(SHARD_BOOTSTRAP_OBSERVER_TYPE);
         openVault.filter(open -> openPinned).ifPresent(open -> {
             expected.put("open-vault.script-hash", HexFormat.of().formatHex(open.scriptHash()));
             expected.put("open-vault.address", open.address());
@@ -801,7 +862,8 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
         });
         Map<String, String> defaults = Map.of("domain.application-id", "asset-payments",
                 "domain.profile-id", "anchored-claim-vault-v1", "domain.profile-version", "1",
-                "min-stability-depth", "1", "programmable-backend", "julc");
+                "min-stability-depth", "1", "programmable-backend", "julc",
+                "open-vault.backend", DEFAULT_OPEN_VAULT_BACKEND);
         expected.forEach((key, value) -> {
             String actual = all.get(observer + key);
             actual = actual == null || actual.isBlank() ? defaults.get(key) : actual.trim();

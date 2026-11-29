@@ -45,6 +45,17 @@ final class OpenVaultFixture {
     /** At least the last-holder continuation's min-UTxO, 2,314,470 lovelace at 6,465 per byte. */
     static final long FLOOR = 2_400_000;
     static final byte[] L1_BLOCK = filled(32, 0xb7);
+    static final String EXIT_POLICY = "d1".repeat(28);
+    static final String EXIT_SCRIPT = "31".repeat(28);
+    /** The chain's pinned anchor identity, which the anchor observer watches (C2). */
+    static final java.util.Map<String, String> ANCHOR_IDENTITY = java.util.Map.of(
+            "thread-policy-id", "51".repeat(28),
+            "thread-asset-name", "7061796d656e7473",
+            "script-hash", "52".repeat(28),
+            "genesis-id", "33".repeat(32),
+            "application-id", "asset-payments",
+            "commitment-profile", "mpf-blake2b256-v1",
+            "format-fingerprint", "44".repeat(32));
     static final IntentEnvelopeV1.Owner OWNER = new IntentEnvelopeV1.Owner();
 
     private OpenVaultFixture() {
@@ -85,8 +96,28 @@ final class OpenVaultFixture {
             settings.put(o + "backend", "aiken");
         }
         settings.put("observers." + EXIT + ".type", "asset-exit-mode-v1");
+        settings.put("observers." + EXIT + ".exit-mode.policy-id", EXIT_POLICY);
+        settings.put("observers." + EXIT + ".exit-mode.script-hash", EXIT_SCRIPT);
+        // The bootstrap observer watches this domain's vaults and the open vault's shards (O8).
+        base.forEach((key, value) -> {
+            String prefix = "observers." + OBSERVER + ".";
+            if (key.startsWith(prefix) && !key.equals(prefix + "type") && !key.startsWith(prefix + "datum.")) {
+                settings.put("observers." + BOOTSTRAP + "." + key.substring(prefix.length()), value);
+            }
+        });
+        String b = "observers." + BOOTSTRAP + ".open-vault.";
+        settings.put(b + "script-hash", HexFormat.of().formatHex(OPEN_HASH));
+        settings.put(b + "address", OPEN_ADDRESS);
+        settings.put(b + "shard-policy", OPEN_SHARD_POLICY);
+        settings.put(b + "shard-address", OPEN_SHARD_ADDRESS);
+        settings.put(b + "backend", "aiken");
         settings.put("observers." + BOOTSTRAP + ".type", "asset-shard-bootstrap-v1");
         settings.put("observers." + ANCHOR + ".type", "asset-anchor-v1");
+        // C2 (O5): the anchor observer watches exactly the chain's pinned anchor.
+        ANCHOR_IDENTITY.forEach((key, value) -> {
+            settings.put("observers." + ANCHOR + ".anchor." + key, value);
+            settings.put("anchor-profile.pinned." + key, value);
+        });
         return settings;
     }
 
