@@ -1,6 +1,6 @@
 # ADR-065 — Open asset vault: one genesis vault for any native token, credited only after a governed listing
 
-- **Status:** Proposed (2026-11-29, r5). r2–r5 answer review rounds 1–4 by Fable and Codex
+- **Status:** Proposed (2026-11-29, r6). r2–r6 answer review rounds 1–5 by Fable and Codex
   (revision history).
 - **Extends:** ADR-059 r24 (the Cardano asset gateway, custody profile `anchored-claim-vault-v1`, and
   the `asset-payments` ledger, PR #111) and ADR-061 r5 (CIP-113 custody, PR #115).
@@ -334,7 +334,12 @@ ledger state, and listing never changes their settings (I51).
   - **Sweep form** (output 0 carries `SweepPaidV1`): it confirms the claim id against the reserved
     governed claim, its value-derived scope (`laneOf(output 0 value)`, which may be `OpenVaultId` or an
     unlisted lane, D11) and its committed sweep value, with no registry lookup.
-  - **Ordinary form** (a `LaneContinuationV1` continuation: `Settle`, `Exit`, `BalanceExit`):
+  - **Balance-exit form** *(r6, OV-20)* (a `BalanceExit`, recognised as today, `GatewayDatums.java:53-58`
+    and `PayoutConfirmation.java:289-294`): the inserted id is an escape nullifier, never a claim id. It
+    takes the existing redemption branch: it checks that the nullifier is
+    `blake2b-256("escape\0" ‖ laneId ‖ holderId)` for the reported `laneId`, records the redemption once,
+    and never looks the id up as a claim.
+  - **Ordinary form** (a `LaneContinuationV1` continuation of `Settle` or `Exit`):
     - *(r4, OV-19)* it resolves the paid ids **before** the lane: if any paid id is a known claim
       whose `vaultId` differs from the reported `laneId`, or the `laneId` has no registry entry while a
       paid id is a known claim, it records `PAID_MISMATCH(WRONG_VAULT)` and applies the existing halt
@@ -530,7 +535,7 @@ write-once.
 | `RefundReleased` | `UNCREDITED(RELEASED)` | an anchor root |
 | `RefundUncredited` (`EXIT`) | `UNCREDITED(_)` | `frozenRoot` |
 | `RefundAbsent` (`EXIT`) | absent | `frozenRoot` |
-| `SweepExit` | a governed sweep claim, never for a deposit with a decoded datum (D11) | an anchor root |
+| `SweepExit` | a governed sweep claim, only for an outpoint D11 makes eligible (its record is `UNCREDITED(DATUM_MALFORMED)` or `UNATTRIBUTED`, which includes a decodable datum that fails D7's refund-address rule) | an anchor root |
 
 - `CREDITED` and `UNCREDITED(RELEASED)` are terminal and exclusive. So for any two roots of the same
   chain, a proof of one excludes a proof of the other: no deposit is both accepted into custody and
@@ -560,7 +565,8 @@ write-once.
   create sweep claims today, so this changes no behaviour in v1.
 - *(r2, OV-12, F9; r3, OV-16)* **What a future governed sweep may target at the open vault:** only an
   outpoint whose record is `UNCREDITED(DATUM_MALFORMED)` or `UNATTRIBUTED`. Never a deposit with a
-  valid datum (every such record is credited, held or releasable), never an output that D4 accepts as
+  valid datum (every such record is credited, held or releasable; a datum that decodes but fails D7's
+  refund-address rule is `DATUM_MALFORMED`, so it is eligible) *(r6, OV-21)*, never an output that D4 accepts as
   custody (judged on datum **and** value, the one predicate 059-V10 and 059-I32 use, so a token-bearing
   lane top-up look-alike stays sweepable), and never an outpoint with no record. Otherwise a sweep could
   race a claim or a refund (I52). A sweep's id is `laneOf(value)` on both sides (V20, D5).
@@ -966,3 +972,8 @@ three observers producing identical claims on two nodes at different ledger heig
   - OV-15 → D5 confirmation dispatches on the payout form; sweeps are confirmed before the OV-19 rule.
   - F23 → refund addresses must be payment-bearing (types 0–7), never reward addresses.
   - F24 → genesis requires the shard-bootstrap, anchor and exit-mode observers with an open vault.
+- r6 (2026-11-29, responds to review round 5 of `8a8f9b98` by Codex; OV-09, OV-15, OV-17 resolved):
+  - OV-20 → D5 gives `BalanceExit` its own redemption branch (escape nullifier, never a claim id);
+    the OV-19 claim lookup applies to `Settle` and `Exit` only.
+  - OV-21 → D10's sweep row and D11 agree: a decodable datum that fails the refund-address rule is
+    `DATUM_MALFORMED` and sweep-eligible.
