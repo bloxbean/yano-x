@@ -184,6 +184,11 @@ public final class OpenVaultValidator {
         PlutusData mode = GatewayTx.exitModeDatum(tx.referenceInputs(), exitModeThreadPolicyId, exitModeScriptHash);
         long modeTag = Builtins.constrTag(mode);
         long tag = Builtins.constrTag(redeemer);
+        // D3: each constructor has exactly its table's field count ("34912118101" lists them for 0 to 10, as ASCII
+        // digits); a constructor above 10 fails.
+        if (lengthOf(Builtins.constrFields(redeemer)) != Builtins.indexByteString("34912118101".getBytes(), tag) - 48) {
+            return false;
+        }
         if (tag >= 5 && tag <= 8) {
             // D14 / V24: the EXIT-only actions run in the exit delegate e, under a redeemer that mirrors this one.
             return modeTag == 1 && delegated(tx, ownHash, redeemer);
@@ -202,13 +207,13 @@ public final class OpenVaultValidator {
             case Settle settle -> normal && laneValid(settle.lane())
                     && settleValid(settle, tx, ownHash, vaults, laneIdOf(settle.lane()));
             case Exit exit -> laneValid(exit.lane())
-                    && exitValid(exit, mode, tx, ownHash, vaults, laneIdOf(exit.lane()));
+                    && exitValid(exit, normal, mode, tx, ownHash, vaults, laneIdOf(exit.lane()));
             case SweepExit sweep -> normal && sweepValid(sweep, tx, ownHash, vaults);
             case AcceptCosigned accept -> normal && laneValid(accept.lane())
                     && acceptShaped(tx, ownHash, vaults, accept.lane()) && cosigned(tx);
             case AcceptProved accept -> laneValid(accept.lane())
                     && acceptShaped(tx, ownHash, vaults, accept.lane())
-                    && depositsProved(accept.proofs(), vaults, laneIdOf(accept.lane()), stateRoot(mode, tx));
+                    && depositsProved(accept.proofs(), vaults, laneIdOf(accept.lane()), stateRoot(normal, mode, tx));
             case RefundAbsent refund -> false;
             case RefundUncredited refund -> false;
             case BalanceExit exit -> false;
@@ -245,9 +250,17 @@ public final class OpenVaultValidator {
                 : rewardRedeemer(Builtins.tailList(pairs), purpose);
     }
 
-    /** V19: a lane is a native asset, under a 28-byte policy (there is no ADA lane). */
+    /**
+     * V19: a lane is an {@code AssetId}, exactly {@code Constr 0 [policy, name]}, of a native asset: a 28-byte policy
+     * (there is no ADA lane) and a name of at most 32 bytes.
+     */
     private static boolean laneValid(Lane lane) {
-        return Builtins.lengthOfByteString(lane.policyId()) == 28;
+        PlutusData data = (PlutusData) (Object) lane;
+        PlutusData name = Builtins.tailList(Builtins.constrFields(data));
+        return Builtins.constrTag(data) == 0
+                && Builtins.nullList(Builtins.tailList(name))
+                && Builtins.lengthOfByteString(lane.policyId()) == 28
+                && Builtins.lengthOfByteString(Builtins.unBData(Builtins.headList(name))) <= 32;
     }
 
     private static byte[] laneIdOf(Lane lane) {
@@ -266,10 +279,8 @@ public final class OpenVaultValidator {
                                        byte[] laneId) {
         JulcList<Claim> claims = settle.claims();
         long count = claims.size();
-        Optional<MpfAnchorLib.AnchorState> anchor = anchorState(tx);
         return count >= 1 && count <= maxSettleBatch.longValue() && count <= 64
-                && anchor.isPresent()
-                && MpfAnchorLib.signedByThreshold(tx, anchor.get())
+                && cosigned(tx)
                 && userWithdrawalsOnly(claims)
                 && payoutsValid(claims, tx, ownHash, vaults, settle.shardIndex(), laneId, settle.lane());
     }
@@ -281,7 +292,7 @@ public final class OpenVaultValidator {
         return claims.head().kind().signum() == 0 && userWithdrawalsOnly(claims.tail());
     }
 
-    private static boolean exitValid(Exit exit, PlutusData mode, TxInfo tx, byte[] ownHash,
+    private static boolean exitValid(Exit exit, boolean normal, PlutusData mode, TxInfo tx, byte[] ownHash,
                                      JulcList<TxInInfo> vaults, byte[] laneId) {
         JulcList<ExitClaim> exits = exit.exits();
         long count = exits.size();
@@ -291,7 +302,7 @@ public final class OpenVaultValidator {
                 || !payoutsValid(claims, tx, ownHash, vaults, exit.shardIndex(), laneId, lane)) {
             return false;
         }
-        if (Builtins.constrTag(mode) == 1) {
+        if (!normal) {
             return claimsProved(exits, laneId, lane, GatewayTx.frozenRoot(mode), BigInteger.valueOf(-1),
                     BigInteger.ZERO, BigInteger.ZERO);
         }
@@ -375,8 +386,8 @@ public final class OpenVaultValidator {
                 && vaultsAccepted(vaults, laneId)
                 && foreignInputs(tx.inputs(), ownHash).equals(BigInteger.ONE)
                 && Builtins.equalsByteString(shardInserts(tx, shardIndex), joinedIds(claims))
-                && continuationValid(outputs, count, ownHash, vaults, lane, sumQuantity(claims), sumLovelace(claims),
-                idsData(claims), false);
+                && continuationValid(outputs, count, ownHash, vaults, lane, laneId, sumQuantity(claims),
+                sumLovelace(claims), idsData(claims), false);
     }
 
     /** V5, positionally: output {@code i} pays {@code claim[i]}. */
@@ -457,11 +468,11 @@ public final class OpenVaultValidator {
      * lane asset exactly and at least the inputs' lovelace, with no floor (V25).
      */
     private static boolean continuationValid(JulcList<TxOut> outputs, long index, byte[] ownHash,
-                                             JulcList<TxInInfo> vaults, Lane lane, BigInteger quantity,
-                                             BigInteger lovelace, PlutusData ids, boolean merge) {
+                                             JulcList<TxInInfo> vaults, Lane lane, byte[] laneId,
+                                             BigInteger quantity, BigInteger lovelace, PlutusData ids,
+                                             boolean merge) {
         TxOut out = outputs.get(index);
         Value value = out.value();
-        byte[] laneId = laneIdOf(lane);
         BigInteger outLovelace = ValuesLib.lovelaceOf(value);
         BigInteger inLovelace = inputLovelace(vaults);
         BigInteger outAsset = ValuesLib.assetOf(value, lane.policyId(), lane.assetName());
@@ -599,21 +610,18 @@ public final class OpenVaultValidator {
     // ------------------------------------------------------------------
     // Accept and refunds (059-D8f, V22, V25)
 
-    /** Every vault input is deposit-shaped of the lane, and they merge into {@code LaneContinuationV1(laneId, [])}. */
-    private static boolean acceptShaped(TxInfo tx, byte[] ownHash, JulcList<TxInInfo> vaults, Lane lane) {
-        return vaultsDepositShaped(vaults, laneIdOf(lane)) && mergeValid(tx, ownHash, vaults, lane);
-    }
-
     /**
-     * The vault inputs merge into one continuation wherever it sits among the outputs; no shard, no other script
-     * input, no other vault output, and no floor.
+     * Every vault input is deposit-shaped of the lane, and they merge into one {@code LaneContinuationV1(laneId, [])}
+     * wherever it sits among the outputs; no shard, no other script input, no other vault output, and no floor.
      */
-    private static boolean mergeValid(TxInfo tx, byte[] ownHash, JulcList<TxInInfo> vaults, Lane lane) {
+    private static boolean acceptShaped(TxInfo tx, byte[] ownHash, JulcList<TxInInfo> vaults, Lane lane) {
+        byte[] laneId = laneIdOf(lane);
         JulcList<TxOut> outputs = tx.outputs();
         long index = vaultOutputIndex(outputs, ownHash, 0);
-        return foreignInputs(tx.inputs(), ownHash).signum() == 0
+        return vaultsDepositShaped(vaults, laneId)
+                && foreignInputs(tx.inputs(), ownHash).signum() == 0
                 && index >= 0
-                && continuationValid(outputs, index, ownHash, vaults, lane, BigInteger.ZERO, BigInteger.ZERO,
+                && continuationValid(outputs, index, ownHash, vaults, lane, laneId, BigInteger.ZERO, BigInteger.ZERO,
                 Builtins.mkNilData(), true);
     }
 
@@ -828,10 +836,22 @@ public final class OpenVaultValidator {
                 && idChunks(encoded, at + 34, end);
     }
 
-    /** Lane-clean for {@code laneId}: lovelace alone, or lovelace and one native asset whose lane is {@code laneId}. */
+    /**
+     * Lane-clean for {@code laneId}: lovelace alone, or lovelace and exactly one native asset whose {@code laneId} is
+     * {@code laneId}. A value with two or more assets is never lane-clean, whatever the datum names.
+     */
     private static boolean laneClean(Value value, byte[] laneId) {
-        return Builtins.nullList(Builtins.tailList(Builtins.unMapData(value)))
-                || Builtins.equalsByteString(OpenVaultCodec.laneOf(gatewayDomainId, value), laneId);
+        PlutusData rest = Builtins.tailList(Builtins.unMapData(value));
+        return Builtins.nullList(rest)
+                || (Builtins.nullList(Builtins.tailList(rest)) && onlyLane(Builtins.headList(rest), laneId));
+    }
+
+    /** The one policy entry holds one token, whose lane is {@code laneId} (never {@code OpenVaultId}). */
+    private static boolean onlyLane(PlutusData policy, byte[] laneId) {
+        PlutusData tokens = Builtins.unMapData(Builtins.sndPair(policy));
+        return Builtins.nullList(Builtins.tailList(tokens))
+                && Builtins.equalsByteString(OpenVaultCodec.laneId(gatewayDomainId, Builtins.unBData(
+                Builtins.fstPair(policy)), Builtins.unBData(Builtins.fstPair(Builtins.headList(tokens)))), laneId);
     }
 
     /** V1: the pinned anchor, read as a v2 datum. */
@@ -843,8 +863,8 @@ public final class OpenVaultValidator {
     }
 
     /** The root proofs are checked against: {@code frozenRoot} in EXIT, else the anchor's (empty when none). */
-    private static byte[] stateRoot(PlutusData mode, TxInfo tx) {
-        if (Builtins.constrTag(mode) == 1) {
+    private static byte[] stateRoot(boolean normal, PlutusData mode, TxInfo tx) {
+        if (!normal) {
             return GatewayTx.frozenRoot(mode);
         }
         Optional<MpfAnchorLib.AnchorState> anchor = anchorState(tx);

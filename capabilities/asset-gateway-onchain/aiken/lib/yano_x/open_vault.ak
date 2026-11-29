@@ -96,13 +96,65 @@ pub fn deposit_reason(record: ByteArray) -> Int {
 // ------------------------------------------------------------------
 // Custody (D4)
 
-/// Lane-clean for `lane`: lovelace alone, or lovelace and one native asset
-/// whose lane is `lane`.
+/// Lane-clean for `lane`: lovelace alone, or lovelace and exactly one native
+/// asset whose lane is `lane`. Two or more assets are never lane-clean.
 pub fn lane_clean(domain_id: ByteArray, value: Data, lane: ByteArray) -> Bool {
-  builtin.null_list(builtin.tail_list(builtin.un_map_data(value))) || builtin.equals_bytearray(
-    lane_of(domain_id, value),
-    lane,
-  )
+  let rest = builtin.tail_list(builtin.un_map_data(value))
+  builtin.null_list(rest) || and {
+    builtin.null_list(builtin.tail_list(rest)),
+    only_lane(domain_id, builtin.head_list(rest), lane),
+  }
+}
+
+/// The one policy entry holds one token, whose lane is `lane` (never
+/// `OpenVaultId`).
+fn only_lane(
+  domain_id: ByteArray,
+  policy: Pair<Data, Data>,
+  lane: ByteArray,
+) -> Bool {
+  let tokens = builtin.un_map_data(builtin.snd_pair(policy))
+  and {
+    builtin.null_list(builtin.tail_list(tokens)),
+    builtin.equals_bytearray(
+      lane_id(
+        domain_id,
+        builtin.un_b_data(builtin.fst_pair(policy)),
+        builtin.un_b_data(builtin.fst_pair(builtin.head_list(tokens))),
+      ),
+      lane,
+    ),
+  }
+}
+
+/// V19: a lane is an `AssetId`, exactly `Constr 0 [policy, name]`, of a
+/// native asset: a 28-byte policy and a name of at most 32 bytes.
+pub fn lane_valid(lane: Data) -> Bool {
+  let name = builtin.tail_list(builtin.unconstr_fields(lane))
+  and {
+    builtin.unconstr_index(lane) == 0,
+    builtin.null_list(builtin.tail_list(name)),
+    builtin.length_of_bytearray(
+      builtin.un_b_data(builtin.head_list(builtin.unconstr_fields(lane))),
+    ) == 28,
+    builtin.length_of_bytearray(builtin.un_b_data(builtin.head_list(name))) <= 32,
+  }
+}
+
+/// D3: the action has exactly its constructor's field count (`"34912118101"`
+/// lists them for 0 to 10 as ASCII digits); a constructor above 10 fails.
+pub fn arity_valid(action: Data, tag: Int) -> Bool {
+  count(builtin.unconstr_fields(action)) == builtin.index_bytearray(
+    "34912118101",
+    tag,
+  ) - 48
+}
+
+fn count(items: List<Data>) -> Int {
+  when items is {
+    [] -> 0
+    [_, ..rest] -> 1 + count(rest)
+  }
 }
 
 /// The lane id of accepted custody, or `#""` when the output is not accepted

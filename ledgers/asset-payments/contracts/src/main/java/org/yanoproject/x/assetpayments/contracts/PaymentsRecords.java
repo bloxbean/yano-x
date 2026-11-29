@@ -507,29 +507,50 @@ public final class PaymentsRecords {
     }
 
     /**
-     * ADR-065 D6: {@code ap/active-queues}, {@code [[cursor_index, cursor_shard], [* [id, shard_bitmap]]]}, written
-     * only on a chain with an open vault. It lists the dedicated vaults and lanes whose settlement queues hold work, in the
-     * order they became active, and the {@code (entry, shard)} pair the next flush starts from. The flush visits the
-     * non-empty {@code (id, shard)} pairs round-robin from the cursor, so its reads scale with the queues that hold
-     * work, never with the lane count, and it stops at the first effect-limit refusal, which the next block resumes at.
+     * ADR-065 D6: {@code ap/active-queues}, {@code [[cursor_id / h'', cursor_shard], [* [id, shard_bitmap]]]}, written
+     * only on a chain with an open vault. It lists the dedicated vaults and lanes whose settlement queues hold work,
+     * strictly ascending by id bytes, and the {@code (id, shard)} key the next flush starts from (empty: the first
+     * pair). The flush visits the non-empty {@code (id, shard)} pairs in that stable key order, round-robin from the
+     * cursor, so a queue that empties and refills keeps its place and can never overtake a waiting pair; its reads
+     * scale with the queues that hold work, never with the lane count; and it stops at the first effect-limit
+     * refusal, which the next block resumes at.
      */
-    public record ActiveQueuesV1(int cursorIndex, int cursorShard, List<ActiveQueue> entries) {
+    public record ActiveQueuesV1(Optional<Hash32> cursorId, int cursorShard, List<ActiveQueue> entries) {
         /** Every dedicated vault and every lane can be active at once. */
         public static final int MAX_ENTRIES = AssetPaymentsContract.MAX_VAULTS + AssetPaymentsContract.MAX_LANES;
-        public static final ActiveQueuesV1 EMPTY = new ActiveQueuesV1(0, 0, List.of());
+        public static final ActiveQueuesV1 EMPTY = new ActiveQueuesV1(Optional.empty(), 0, List.of());
 
         public ActiveQueuesV1 {
+            Objects.requireNonNull(cursorId, "cursor id");
             entries = List.copyOf(entries);
-            if (cursorIndex < 0 || cursorShard < 0 || cursorShard > 15 || entries.size() > MAX_ENTRIES
-                    || (cursorIndex > 0 && cursorIndex >= entries.size())) {
+            if (cursorShard < 0 || cursorShard > 15 || entries.size() > MAX_ENTRIES
+                    || (cursorId.isEmpty() && cursorShard != 0)) {
                 throw new IllegalArgumentException("invalid active queues");
             }
+            for (int i = 1; i < entries.size(); i++) {
+                if (entries.get(i - 1).id().compareTo(entries.get(i).id()) >= 0) {
+                    throw new IllegalArgumentException("active queues are strictly ascending by id");
+                }
+            }
+        }
+
+        /** This set with {@code shard} of {@code id} marked non-empty, in its key position; the cursor is kept. */
+        public ActiveQueuesV1 with(Hash32 id, int shard) {
+            List<ActiveQueue> next = new ArrayList<>(entries);
+            int position = 0;
+            while (position < next.size() && next.get(position).id().compareTo(id) < 0) position++;
+            if (position < next.size() && next.get(position).id().equals(id)) {
+                next.set(position, new ActiveQueue(id, next.get(position).shards() | (1 << shard)));
+            } else {
+                next.add(position, new ActiveQueue(id, 1 << shard));
+            }
+            return new ActiveQueuesV1(cursorId, cursorShard, next);
         }
 
         public byte[] encode() {
             Array array = new Array();
             Array cursor = new Array();
-            cursor.add(AssetCbor.uint(cursorIndex));
+            cursor.add(AssetCbor.bstr(cursorId.map(Hash32::bytes).orElse(new byte[0])));
             cursor.add(AssetCbor.uint(cursorShard));
             array.add(cursor);
             Array list = new Array();
@@ -553,11 +574,10 @@ public final class PaymentsRecords {
                 if (shards > 0xFFFF) throw AssetCbor.malformed("shard bitmap");
                 entries.add(new ActiveQueue(Hash32.of(AssetCbor.bytes(fields.get(0), 32, 32)), (int) shards));
             }
-            long index = AssetCbor.uintLong(cursor.get(0));
             long shard = AssetCbor.uintLong(cursor.get(1));
-            if (index > MAX_ENTRIES || shard > 15) throw AssetCbor.malformed("active queue cursor");
+            if (shard > 15) throw AssetCbor.malformed("active queue cursor");
             try {
-                return new ActiveQueuesV1((int) index, (int) shard, entries);
+                return new ActiveQueuesV1(optionalHash(cursor.get(0)), (int) shard, entries);
             } catch (IllegalArgumentException invalid) {
                 throw AssetCbor.malformed(invalid.getMessage());
             }

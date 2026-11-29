@@ -104,46 +104,35 @@ final class PaymentsViewQueries {
         return new Info(domain, settings.maxIntentTtlMs(), settings.depositObserverId(),
                 settings.payoutObserverId().orElse(""), BigInteger.valueOf(settings.minAdaPayout()),
                 BigInteger.valueOf(settings.payoutLovelaceCap()), vaults,
-                state.get(AssetPaymentsContract.domainStatusKey()), settings.depositDatumBounds()).encode();
+                state.get(AssetPaymentsContract.domainStatusKey()), settings.depositDatumBounds(),
+                BigInteger.valueOf(settings.settlement().minQueuedVaultLovelace())).encode();
     }
 
     private byte[] account(AssetAccounts.Store state, byte[] accountId) {
         Optional<byte[]> record = state.get(AssetPaymentsContract.accountKey(accountId));
         AssetAccounts accounts = new AssetAccounts(AssetPaymentsContract.PREFIX, state);
-        Array out = new Array();
-        out.add(AssetCbor.bstr(record.orElse(new byte[0])));
-        Array leaves = new Array();
         List<Hash32> vaultIds = new ArrayList<>();
         settings.vaults().forEach(vault -> vaultIds.add(vault.vaultId()));
         vaultIds.addAll(lanes(state));
+        List<Leaf> leaves = new ArrayList<>();
         for (Hash32 vaultId : vaultIds) {
-            Array entry = new Array();
-            entry.add(AssetCbor.bstr(vaultId.bytes()));
-            entry.add(AssetCbor.bstr(state.get(accounts.exitLeafKey(vaultId, accountId)).orElse(new byte[0])));
-            leaves.add(entry);
+            leaves.add(new Leaf(vaultId, state.get(accounts.exitLeafKey(vaultId, accountId))));
         }
-        out.add(leaves);
-        Array grants = new Array();
+        List<Grant> grants = new ArrayList<>();
         if (record.isPresent()) {
             for (Hash32 grantId : AccountRecordV1.decode(record.get()).grants()) {
                 Optional<byte[]> grant = state.get(AssetPaymentsContract.grantKey(grantId));
                 if (grant.isEmpty()) continue;
-                Array entry = new Array();
-                entry.add(AssetCbor.bstr(grant.get()));
-                Array usage = new Array();
-                for (SessionGrantV1.Limit limit : SessionGrantV1.decode(grant.get()).limits()) {
-                    Array used = new Array();
-                    used.add(AssetCbor.bstr(limit.vaultId().bytes()));
-                    used.add(AssetCbor.uint(state.get(AssetPaymentsContract.usageKey(grantId, limit.vaultId()))
-                            .map(PaymentsRecords::decodeAmount).orElse(BigInteger.ZERO)));
-                    usage.add(used);
+                SessionGrantV1 decoded = SessionGrantV1.decode(grant.get());
+                List<Usage> usage = new ArrayList<>();
+                for (SessionGrantV1.Limit limit : decoded.limits()) {
+                    usage.add(new Usage(limit.vaultId(), state.get(AssetPaymentsContract.usageKey(grantId,
+                            limit.vaultId())).map(PaymentsRecords::decodeAmount).orElse(BigInteger.ZERO)));
                 }
-                entry.add(usage);
-                grants.add(entry);
+                grants.add(new Grant(decoded, grant.get(), usage));
             }
         }
-        out.add(grants);
-        return AssetCbor.encode(out);
+        return new Account(record, leaves, grants).encode();
     }
 
     private byte[] claim(AssetAccounts.Store state, Hash32 claimId) {
@@ -254,7 +243,8 @@ final class PaymentsViewQueries {
 
     record Info(byte[] domainRecord, long maxIntentTtlMs, String depositObserverId, String payoutObserverId,
                 BigInteger minAdaPayout, BigInteger payoutLovelaceCap, List<RegistryEntryV1> vaults,
-                Optional<byte[]> domainStatus, AssetPaymentsSettings.DatumBounds depositDatumBounds) {
+                Optional<byte[]> domainStatus, AssetPaymentsSettings.DatumBounds depositDatumBounds,
+                BigInteger minQueuedVaultLovelace) {
         /**
          * ADR-065: the INFO payload is a read-only aggregate, not a consensus record, so it has its own bound: 16
          * dedicated vaults with CIP-113 pins and 256 lanes with 32-byte names and 16-character tickers fit with room.
@@ -276,11 +266,12 @@ final class PaymentsViewQueries {
             out.add(AssetCbor.bstr(domainStatus.orElse(new byte[0])));
             out.add(AssetCbor.uint(depositDatumBounds.maxBytes()));
             out.add(AssetCbor.uint(depositDatumBounds.maxDepth()));
+            out.add(AssetCbor.uint(minQueuedVaultLovelace));
             return AssetCbor.encodeBounded(out, MAX_INFO_BYTES);
         }
 
         static Info decode(byte[] payload) {
-            List<DataItem> items = AssetCbor.decodeArrayBounded(payload, MAX_INFO_BYTES, 10).getDataItems();
+            List<DataItem> items = AssetCbor.decodeArrayBounded(payload, MAX_INFO_BYTES, 11).getDataItems();
             List<RegistryEntryV1> vaults = new ArrayList<>();
             for (DataItem item : AssetCbor.array(items.get(6), 0, MAX_VIEW_VAULTS).getDataItems()) {
                 vaults.add(RegistryEntryV1.decode(AssetCbor.bytes(item, 1, AssetCbor.MAX_WIRE_BYTES)));
@@ -292,7 +283,8 @@ final class PaymentsViewQueries {
                     AssetCbor.uint(items.get(5), Quantities.MAX_U64), vaults,
                     status.length == 0 ? Optional.empty() : Optional.of(status),
                     new AssetPaymentsSettings.DatumBounds((int) AssetCbor.uintLong(items.get(8)),
-                            (int) AssetCbor.uintLong(items.get(9))));
+                            (int) AssetCbor.uintLong(items.get(9))),
+                    AssetCbor.uint(items.get(10), Quantities.MAX_U64));
         }
     }
 
@@ -303,8 +295,43 @@ final class PaymentsViewQueries {
     record Usage(Hash32 vaultId, BigInteger used) { }
 
     record Account(Optional<byte[]> record, List<Leaf> leaves, List<Grant> grants) {
+        /**
+         * ADR-065: like INFO, the account view is a read-only aggregate with its own bound: 16 dedicated vaults and 256
+         * lanes of balances and 16 grants of 16 vault limits and 16 permitted accounts fit with room.
+         */
+        static final int MAX_ACCOUNT_BYTES = Info.MAX_INFO_BYTES;
+
+        byte[] encode() {
+            Array out = new Array();
+            out.add(AssetCbor.bstr(record.orElse(new byte[0])));
+            Array leafList = new Array();
+            for (Leaf leaf : leaves) {
+                Array entry = new Array();
+                entry.add(AssetCbor.bstr(leaf.vaultId().bytes()));
+                entry.add(AssetCbor.bstr(leaf.exitLeaf().orElse(new byte[0])));
+                leafList.add(entry);
+            }
+            out.add(leafList);
+            Array grantList = new Array();
+            for (Grant grant : grants) {
+                Array entry = new Array();
+                entry.add(AssetCbor.bstr(grant.encoded()));
+                Array usage = new Array();
+                for (Usage used : grant.usage()) {
+                    Array item = new Array();
+                    item.add(AssetCbor.bstr(used.vaultId().bytes()));
+                    item.add(AssetCbor.uint(used.used()));
+                    usage.add(item);
+                }
+                entry.add(usage);
+                grantList.add(entry);
+            }
+            out.add(grantList);
+            return AssetCbor.encodeBounded(out, MAX_ACCOUNT_BYTES);
+        }
+
         static Account decode(byte[] payload) {
-            List<DataItem> items = AssetCbor.decodeArray(payload, 3).getDataItems();
+            List<DataItem> items = AssetCbor.decodeArrayBounded(payload, MAX_ACCOUNT_BYTES, 3).getDataItems();
             byte[] record = AssetCbor.bytes(items.get(0), 0, AssetCbor.MAX_WIRE_BYTES);
             List<Leaf> leaves = new ArrayList<>();
             for (DataItem item : AssetCbor.array(items.get(1), 0, MAX_VIEW_VAULTS).getDataItems()) {

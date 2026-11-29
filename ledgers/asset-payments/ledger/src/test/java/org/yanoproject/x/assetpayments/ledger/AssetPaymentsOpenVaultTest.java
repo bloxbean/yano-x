@@ -317,23 +317,22 @@ class AssetPaymentsOpenVaultTest {
     }
 
     @Test
-    void theAdvanceMustCarryTheMembershipEpochAtTheApplyingHeight() {
-        List<byte[]> next = List.of(MEMBERS.get(0), MEMBERS.get(1), filled(32, 0x74));
-        // The membership changes at height 4: the genesis members no longer open the gate after it.
-        org.yanoproject.x.framework.api.appchain.AppChainMembershipView changing = height -> height < 4
+    void theAdvanceMustCarryTheApprovedInitialMembersEvenAfterAHandoff() {
+        List<byte[]> handedOff = List.of(MEMBERS.get(0), MEMBERS.get(1), filled(32, 0x74));
+        // The genesis set A hands off to B at height 3, before any advance (ADR-059 D8b, ADR-065 D6).
+        org.yanoproject.x.framework.api.appchain.AppChainMembershipView changing = height -> height < 3
                 ? new org.yanoproject.x.framework.api.appchain.AppChainMembershipEpoch(0,
                         MEMBERS.stream().map(HexFormat.of()::formatHex).toList(), 2)
-                : new org.yanoproject.x.framework.api.appchain.AppChainMembershipEpoch(4,
-                        next.stream().map(HexFormat.of()::formatHex).toList(), 3);
+                : new org.yanoproject.x.framework.api.appchain.AppChainMembershipEpoch(3,
+                        handedOff.stream().map(HexFormat.of()::formatHex).toList(), 3);
         chain = new Chain(new PaymentsHarness(openSettings(), profile(1), changing));
         start();                                                                   // height 1
         chain.block(chain.shardBootstrap(), chain.anchor(true, 5, MEMBERS, 2));    // height 2
-        chain.block();                                                             // height 3
-        chain.block(chain.anchor(false, 6, MEMBERS, 2));                           // height 4: genesis set
+        chain.block(chain.anchor(false, 6, handedOff, 3));                         // height 3: B, the current epoch
         assertThat(anchored()).isFalse();
-        chain.block(chain.anchor(false, 7, next, 2));                              // the new set, wrong threshold
+        chain.block(chain.anchor(false, 7, MEMBERS, 3));                           // A with B's threshold
         assertThat(anchored()).isFalse();
-        chain.block(chain.anchor(false, 8, next, 3));
+        chain.block(chain.anchor(false, 8, MEMBERS, 2));                           // the initial set A, higher
         assertThat(anchored()).isTrue();
     }
 
@@ -409,7 +408,7 @@ class AssetPaymentsOpenVaultTest {
         }
         PaymentsViewQueries.Info info = new PaymentsViewQueries.Info(filled(400, 1), Long.MAX_VALUE,
                 "d".repeat(64), "p".repeat(64), Quantities.MAX_U64, Quantities.MAX_U64, vaults,
-                Optional.of(filled(40, 2)), new AssetPaymentsSettings.DatumBounds(65_536, 64));
+                Optional.of(filled(40, 2)), new AssetPaymentsSettings.DatumBounds(65_536, 64), Quantities.MAX_U64);
         byte[] encoded = info.encode();
         assertThat(encoded.length).isGreaterThan(65_536).isLessThan(PaymentsViewQueries.Info.MAX_INFO_BYTES);
         assertThat(PaymentsViewQueries.Info.decode(encoded).vaults()).isEqualTo(vaults);
@@ -875,10 +874,13 @@ class AssetPaymentsOpenVaultTest {
         Hash32 newt = withdraw(alice, NEWT_LANE, 10, 1_400_000);
         withdraw(alice, TOKE_LANE, 10, 1_400_000);
         PaymentsRecords.ActiveQueuesV1 active = active();
-        assertThat(active.entries()).extracting(PaymentsRecords.ActiveQueue::id).containsExactly(USDM_VAULT,
-                NEWT_LANE, TOKE_LANE);
-        assertThat(active.entries().get(0).shards()).isEqualTo(1 << SettlementBatchV1.shardOf(usdm));
-        assertThat(active.entries().get(1).shards()).isEqualTo(1 << SettlementBatchV1.shardOf(newt));
+        // Entries are kept in their stable key order (id bytes), whatever order they became active in.
+        assertThat(active.entries()).extracting(PaymentsRecords.ActiveQueue::id).containsExactlyElementsOf(
+                java.util.stream.Stream.of(USDM_VAULT, NEWT_LANE, TOKE_LANE).sorted().toList());
+        Map<Hash32, Integer> bits = active.entries().stream().collect(Collectors.toMap(
+                PaymentsRecords.ActiveQueue::id, PaymentsRecords.ActiveQueue::shards));
+        assertThat(bits.get(USDM_VAULT)).isEqualTo(1 << SettlementBatchV1.shardOf(usdm));
+        assertThat(bits.get(NEWT_LANE)).isEqualTo(1 << SettlementBatchV1.shardOf(newt));
         int emitted = chain.ledger.emitted.size();
         chain.ledger.refuse = effect -> false;
         chain.block();
@@ -918,6 +920,138 @@ class AssetPaymentsOpenVaultTest {
         }
         assertThat(flushed).isEqualTo(ready);
         assertThat(chain.ledger.get(AssetPaymentsContract.activeQueuesKey())).isEmpty();
+    }
+
+    /** A REQUEST_WITHDRAWAL to {@code recipient}; returns the claim id. */
+    Hash32 withdrawTo(TestWallet wallet, Hash32 vaultId, byte[] recipient, long amount, long vaultLovelace) {
+        IntentEnvelopeV1 request = chain.env(wallet, AssetPaymentsContract.REQUEST_WITHDRAWAL,
+                new PaymentsBodies.RequestWithdrawal(vaultId, recipient, BigInteger.valueOf(amount),
+                        BigInteger.valueOf(vaultLovelace)).encode());
+        chain.block(chain.owner(wallet, request));
+        assertThat(chain.reason(request)).isEmpty();
+        return Hash32.of(chain.ledger.get(AssetPaymentsContract.intentClaimKey(PaymentsHarness.intentId(request)))
+                .orElseThrow());
+    }
+
+    /** A payable recipient whose claim, reserved next, routes to {@code shard} (claim ids bind the recipient). */
+    byte[] recipientForShard(Hash32 vaultId, AssetId asset, long amount, int shard) {
+        long sequence = chain.ledger.get(AssetPaymentsContract.claimSequenceKey())
+                .map(bytes -> PaymentsRecords.decodeU64s(bytes, 1)[0]).orElse(0L);
+        for (int salt = 0; ; salt++) {
+            byte[] recipient = new byte[29];
+            recipient[0] = 0x60;
+            java.util.Arrays.fill(recipient, 1, 29, (byte) 0x5a);
+            recipient[1] = (byte) salt;
+            recipient[2] = (byte) (salt >>> 8);
+            Hash32 claimId = GatewayIds.claimId(DOMAIN, vaultId,
+                    org.yanoproject.x.assets.contracts.ClaimKind.USER_WITHDRAWAL, alice.accountId(), recipient,
+                    AssetValue.single(asset, BigInteger.valueOf(amount)), BigInteger.ZERO, sequence);
+            if (SettlementBatchV1.shardOf(claimId) == shard) return recipient;
+        }
+    }
+
+    IntentEnvelopeV1 oneTokenWithdrawal(Hash32 laneId) {
+        return chain.env(alice, AssetPaymentsContract.REQUEST_WITHDRAWAL, new PaymentsBodies.RequestWithdrawal(laneId,
+                alice.address(), BigInteger.ONE, BigInteger.ZERO).encode());
+    }
+
+    @Test
+    void aWaitingPairIsNeverOvertakenByQueuesThatEmptyAndRefill() {
+        // Codex's scenario (C12, C14): batch size 1, one effect per block. A holds two ready claims on one shard; B
+        // and C hold one each. Each block, only the B or C queue that just emitted (so drained and left the active
+        // set) is refilled. Refilled queues keep their key, so A's second claim emits within one pass of the keys.
+        Map<String, String> settings = openSettings();
+        settings.put("machines.asset-payments.settlement.batch-size", "1");
+        settings.put("machines.asset-payments.settlement.min-queued-vault-lovelace", "0");
+        chain = new Chain(new PaymentsHarness(settings, effectsProfile(16_384, 100)));
+        start();
+        chain.creditable(NEWT, "NEWT");
+        chain.creditable(TOKE, "TOKE");
+        chain.block(chain.deposit(alice, of(NEWT, 1_000)).message(), chain.deposit(alice, of(TOKE, 1_000)).message());
+        creditUsdm(alice, 1_000);
+        chain.ledger.refuse = effect -> true;
+        Hash32 a1 = withdrawTo(alice, USDM_VAULT, recipientForShard(USDM_VAULT, USDM, 1, 7), 1, 0);
+        Hash32 a2 = withdrawTo(alice, USDM_VAULT, recipientForShard(USDM_VAULT, USDM, 1, 7), 1, 0);
+        assertThat(SettlementBatchV1.shardOf(a1)).isEqualTo(SettlementBatchV1.shardOf(a2)).isEqualTo(7);
+        // B and C are queued once, before emissions are enabled.
+        IntentEnvelopeV1 firstB = oneTokenWithdrawal(NEWT_LANE);
+        IntentEnvelopeV1 firstC = oneTokenWithdrawal(TOKE_LANE);
+        chain.block(chain.owner(alice, firstB), chain.owner(alice, firstC));
+        assertThat(active().entries()).hasSize(3);
+        chain.ledger.refuse = effect -> false;
+        chain.ledger.maxPerBlock = 1;
+        Set<Hash32> pending = new java.util.HashSet<>(List.of(a1, a2));
+        List<Message> refills = new ArrayList<>();
+        int blocks = 0;
+        while (!pending.isEmpty()) {
+            // A pass of the keys visits at most 16 shards of each of the three queues.
+            assertThat(++blocks).as("A's claims are starved").isLessThanOrEqualTo(2 * 16 * 3);
+            int before = chain.ledger.emitted.size();
+            chain.block(refills.toArray(Message[]::new));
+            assertThat(chain.ledger.emitted.size()).isLessThanOrEqualTo(before + 1);
+            refills = new ArrayList<>();
+            for (var entry : chain.ledger.emitted.subList(before, chain.ledger.emitted.size())) {
+                SettlementBatchV1 batch = SettlementBatchV1.decode(entry.getValue().payload());
+                pending.removeAll(batch.claimIds());
+                // Only the queue that just drained is refilled, so it leaves the active set and comes back.
+                if (!batch.vaultId().equals(USDM_VAULT)) {
+                    refills.add(chain.owner(alice, oneTokenWithdrawal(batch.vaultId())));
+                }
+            }
+        }
+        assertThat(blocks).isLessThanOrEqualTo(6);
+    }
+
+    @Test
+    void queuesWaitingOutTheBatchWindowLeaveTheStateUntouched() {
+        Map<String, String> settings = openSettings();
+        settings.put("machines.asset-payments.settlement.batch-wait-ms", "600000");
+        chain = new Chain(new PaymentsHarness(settings, effectsProfile(16_384, 100)));
+        start();
+        chain.creditable(NEWT, "NEWT");
+        chain.block(chain.deposit(alice, of(NEWT, 100)).message());
+        int before = chain.ledger.emitted.size();
+        withdraw(alice, NEWT_LANE, 10, 1_400_000);
+        assertThat(chain.ledger.get(AssetPaymentsContract.activeQueuesKey())).isPresent();
+        Map<String, byte[]> waiting = new TreeMap<>(chain.ledger.state);
+        chain.block();
+        chain.block();
+        assertThat(changed(waiting, chain.ledger.state)).isEmpty();
+        assertThat(chain.ledger.emitted.size()).isEqualTo(before);
+    }
+
+    @Test
+    void theAccountViewHoldsEveryBalanceAndSixteenFullGrants() {
+        List<PaymentsViewQueries.Leaf> leaves = new ArrayList<>();
+        for (int i = 0; i < AssetPaymentsContract.MAX_VAULTS + AssetPaymentsContract.MAX_LANES; i++) {
+            Hash32 vaultId = Hash32.of(filled(32, i));
+            leaves.add(new PaymentsViewQueries.Leaf(vaultId, Optional.of(new org.yanoproject.x.assets.contracts
+                    .ExitLeafV1(filled(28, 0x11), vaultId, Quantities.MAX_U64, Quantities.MAX_U64).encode())));
+        }
+        List<PaymentsViewQueries.Grant> grants = new ArrayList<>();
+        for (int g = 0; g < AssetPaymentsContract.MAX_GRANTS_PER_ACCOUNT; g++) {
+            List<SessionGrantV1.Limit> limits = new ArrayList<>();
+            List<PaymentsViewQueries.Usage> usage = new ArrayList<>();
+            List<byte[]> recipients = new ArrayList<>();
+            for (int i = 0; i < 16; i++) {
+                Hash32 vaultId = Hash32.of(filled(32, 0x80 + i));
+                limits.add(new SessionGrantV1.Limit(vaultId, Quantities.MAX_U64, Quantities.MAX_U64));
+                usage.add(new PaymentsViewQueries.Usage(vaultId, Quantities.MAX_U64));
+                recipients.add(filled(28, i));
+            }
+            SessionGrantV1 grant = new SessionGrantV1(Hash32.of(filled(32, g)), alice.accountId(), filled(32, 0x22),
+                    List.of(AssetPaymentsContract.TRANSFER), limits, recipients, Long.MAX_VALUE);
+            grants.add(new PaymentsViewQueries.Grant(grant, grant.encode(), usage));
+        }
+        PaymentsViewQueries.Account account = new PaymentsViewQueries.Account(Optional.of(filled(600, 3)), leaves,
+                grants);
+        byte[] encoded = account.encode();
+        assertThat(encoded.length).isGreaterThan(65_536)
+                .isLessThan(PaymentsViewQueries.Account.MAX_ACCOUNT_BYTES);
+        PaymentsViewQueries.Account decoded = PaymentsViewQueries.Account.decode(encoded);
+        assertThat(decoded.leaves()).hasSize(leaves.size());
+        assertThat(decoded.grants()).hasSize(16);
+        assertThat(decoded.encode()).isEqualTo(encoded);
     }
 
     @Test

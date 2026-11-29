@@ -86,7 +86,9 @@ validator open_vault(
         )
       let mode_tag = builtin.unconstr_index(mode)
       let tag = builtin.unconstr_index(redeemer)
-      if tag >= 5 && tag <= 8 {
+      if !ov.arity_valid(redeemer, tag) {
+        False
+      } else if tag >= 5 && tag <= 8 {
         // D14 / V24: e runs the EXIT-only actions, under a redeemer that
         // mirrors this one.
         mode_tag == 1 && delegated(self, own_hash, redeemer, exit_delegate_hash)
@@ -223,7 +225,7 @@ validator open_vault(
             let policy = builtin.un_b_data(builtin.head_list(lane))
             and {
               normal,
-              builtin.length_of_bytearray(policy) == 28,
+              ov.lane_valid(field(fields, 2)),
               {
                 let name = builtin.un_b_data(field(lane, 1))
                 let claims = builtin.un_list_data(builtin.head_list(fields))
@@ -252,7 +254,7 @@ validator open_vault(
             // Exit (V1-V3).
             let lane = lane_fields(field(fields, 3))
             let policy = builtin.un_b_data(builtin.head_list(lane))
-            builtin.length_of_bytearray(policy) == 28 && {
+            ov.lane_valid(field(fields, 3)) && {
               let name = builtin.un_b_data(field(lane, 1))
               let lane_id = ov.lane_id(gateway_domain_id, policy, name)
               let exits = builtin.un_list_data(builtin.head_list(fields))
@@ -428,7 +430,7 @@ validator open_vault(
             let policy = builtin.un_b_data(builtin.head_list(lane))
             and {
               normal,
-              builtin.length_of_bytearray(policy) == 28,
+              ov.lane_valid(builtin.head_list(fields)),
               accept_shape(policy, builtin.un_b_data(field(lane, 1))),
               when anchor_state() is {
                 Some(a) -> anchor.signed_by_threshold(self.extra_signatories, a)
@@ -441,7 +443,7 @@ validator open_vault(
             // root.
             let lane = lane_fields(field(fields, 1))
             let policy = builtin.un_b_data(builtin.head_list(lane))
-            builtin.length_of_bytearray(policy) == 28 && {
+            ov.lane_valid(field(fields, 1)) && {
               let name = builtin.un_b_data(field(lane, 1))
               and {
                 accept_shape(policy, name),
