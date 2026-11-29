@@ -84,6 +84,8 @@ class AssetPaymentsDomainApiTest {
     /** Which committed reads (by their running number) answer at a later height. */
     java.util.function.IntPredicate moved = read -> false;
     int reads;
+    /** The query paths read, in order. */
+    final List<String> paths = new ArrayList<>();
     L1TransactionBuilderService.PricingParameters pricing = MAINNET_PRICING;
 
     static final L1TransactionBuilderService.PricingParameters MAINNET_PRICING =
@@ -116,6 +118,7 @@ class AssetPaymentsDomainApiTest {
                     throw new AppQueryException(AppQueryException.Code.UNSUPPORTED, "not this machine");
                 }
                 // A read the test marks as "moved" answers one height later, as if a block committed in between.
+                paths.add(path);
                 long height = ledger.height + (moved.test(reads++) ? 1 : 0);
                 return new AppQueryResult(chainId, AssetPaymentsContract.STATE_MACHINE_ID, height,
                         filled(32, 0x3c), ledger.query(path, params));
@@ -1200,6 +1203,60 @@ class AssetPaymentsDomainApiTest {
                 "src/test/resources/asset-payments/info-dedicated-only-e122cb507.hex"))).strip();
         ledger.block(T0);
         assertThat(HEX.formatHex(ledger.query(PaymentsViewQueries.INFO, new byte[0]))).isEqualTo(baseline);
+    }
+
+    @Test
+    void instructionsWithoutAnAmountPromiseCreditOnlyIfItFitsAndDetectExhaustedHeadroom() throws Exception {
+        OpenVaultFixture.Chain chain = openChain();
+        JsonNode usdm = assetInstructions(USDM.toString().replace(".", ""), 200);
+        assertThat(usdm.path("outcome").asText()).isEqualTo("CREDITED_IF_FITS");
+        assertThat(texts(usdm.path("rules"))).noneMatch(rule -> rule.contains("credited at once"));
+        // A balance at u64 max has no headroom: even the smallest credit would overflow, so it is never credited.
+        chain.block(chain.topUp(OpenVaultFixture.TOKE_LANE, OpenVaultFixture.FLOOR).message());
+        chain.openGate();
+        chain.block(chain.deposit(alice, Map.of(OpenVaultFixture.TOKE, Quantities.MAX_U64)).message());
+        assertThat(ledger.balance(OpenVaultFixture.TOKE_LANE, alice)).isEqualTo(Quantities.MAX_U64);
+        JsonNode full = assetInstructions(HEX.formatHex(OpenVaultFixture.TOKE.policyId()) + "544f4b45", 409);
+        assertThat(full.path("error").asText()).isEqualTo("NEVER_CREDITED");
+        assertThat(texts(full.path("blockedBy"))).containsExactly("BALANCE_OVERFLOW");
+        assertThat(full.path("message").asText()).contains("only be released");
+    }
+
+    @Test
+    void anUnlistedTokenIsNeverClaimableWhenEveryLaneIsTaken() throws Exception {
+        Map<String, String> settings = OpenVaultFixture.openSettings();
+        String l = "machines.asset-payments.open-vault.";
+        settings.put(l + "max-lanes", "1");
+        settings.put(l + "lanes.0.asset", OpenVaultFixture.TOKE.toString());
+        settings.put(l + "lanes.0.ticker", "TOKE");
+        useLedger(settings);
+        OpenVaultFixture.Chain chain = new OpenVaultFixture.Chain(ledger);
+        chain.block(chain.register(alice));
+        JsonNode open = get(AssetPaymentsDomainApi.INFO, "info", Map.of()).path("openVault");
+        assertThat(open.path("lanesFull").asBoolean()).isTrue();
+        JsonNode never = assetInstructions("e3".repeat(28), 409);
+        assertThat(never.path("error").asText()).isEqualTo("NEVER_CREDITED");
+        assertThat(texts(never.path("blockedBy"))).contains("LANE_NOT_LISTED", "LANES_FULL");
+    }
+
+    @Test
+    void aDedicatedOnlyChainReadsNoOpenVaultStateAndTheAccountIsReadAtInfosPoint() throws Exception {
+        ledger.block(T0, register(alice));
+        paths.clear();
+        reads = 0;
+        // The freeze fact is read on its own; a block committing meanwhile does not make the answer BUSY.
+        moved = read -> read == 1;
+        get(AssetPaymentsDomainApi.INFO, "info", Map.of());
+        assertThat(paths).doesNotContain(OpenVaultViews.OPEN_VAULT_STATE).hasSize(2);
+        // ACCOUNT is read at INFO's committed point: a move between the two reads re-reads the route.
+        paths.clear();
+        reads = 0;
+        moved = read -> read == 1;
+        JsonNode account = get(AssetPaymentsDomainApi.ACCOUNT, "accounts/x",
+                Map.of("account_id", HEX.formatHex(alice.accountId())));
+        assertThat(account.path("committed").path("height").asLong()).isEqualTo(ledger.height);
+        assertThat(paths.stream().filter(PaymentsViewQueries.ACCOUNT::equals).count()).isEqualTo(2);
+        moved = read -> false;
     }
 
     @Test

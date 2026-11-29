@@ -29,7 +29,8 @@ import java.util.Set;
  *
  * <pre>
  * asset-payments/open-vault-state  h''                       -> [gate / h'', exit_mode / h'',
- *                                                                [* [lane_id, floor / h'', [* gate_code]]]]
+ *                                                                [* [lane_id, floor / h'', [* gate_code]]],
+ *                                                                lanes / h'']
  * asset-payments/deposit-actions   [deposit_id, signer / h''] -> [deposit_id, record / h'', claim_code / "",
  *                                                                release_code / ""]
  * asset-payments/held-actions      account_id(28)            -> [held / h'', [* deposit_actions]]
@@ -39,7 +40,10 @@ import java.util.Set;
  * <p>The codes mirror {@code AssetPaymentsStateMachine} exactly: {@code claimDeposit}'s order (NOT_HELD,
  * NOT_BENEFICIARY, LANE_NOT_LISTED, DEPOSITS_PAUSED, the D6 credit gate, the deposit credit checks), {@code
  * releaseDeposit}'s (NOT_RELEASABLE, NOT_OPEN_VAULT, NOT_BENEFICIARY), EXIT_MODE first once the freeze is recorded,
- * and {@code refuseCredit}'s UNKNOWN_BENEFICIARY and BALANCE_OVERFLOW. The state machine is consensus code and is
+ * and {@code refuseCredit}'s UNKNOWN_BENEFICIARY and BALANCE_OVERFLOW. One code is not a receipt reason:
+ * ACCOUNT_NOT_REGISTERED, when the signing account has no record, so the ledger's admission would not authorize the
+ * owner's intent at all (an UNKNOWN_BENEFICIARY deposit is released after its owner registers). The state machine
+ * is consensus code and is
  * not changed here; {@code AssetPaymentsDomainApiTest} executes each case and checks the receipt reason equals the
  * view's verdict, so the two cannot drift silently. Nothing here writes state or affects consensus.
  */
@@ -49,6 +53,8 @@ final class OpenVaultViews {
     static final String HELD_ACTIONS = "asset-payments/held-actions";
     static final String CREDIT_PROBE = "asset-payments/credit-probe";
     static final int MAX_BYTES = PaymentsViewQueries.Info.MAX_INFO_BYTES;
+    /** The signing account has no record, so admission would refuse the owner's intent (not a receipt reason). */
+    static final String ACCOUNT_NOT_REGISTERED = "ACCOUNT_NOT_REGISTERED";
 
     private final AssetPaymentsSettings settings;
     private final Set<Hash32> dedicated = new HashSet<>();
@@ -92,7 +98,8 @@ final class OpenVaultViews {
                     lane.map(entry -> laneBlockers(state, entry)).orElse(List.of("LANE_NOT_LISTED"))));
         }
         return new OpenVaultState(state.get(AssetPaymentsContract.openVaultGateKey()),
-                state.get(AssetPaymentsContract.exitModeKey()), lanes);
+                state.get(AssetPaymentsContract.exitModeKey()), lanes,
+                settings.openVault().isEmpty() ? Optional.empty() : state.get(AssetPaymentsContract.lanesKey()));
     }
 
     private DepositActions actions(AssetAccounts.Store state, Hash32 depositId, Optional<byte[]> signer) {
@@ -103,6 +110,10 @@ final class OpenVaultViews {
         }
         DepositRecordV1 record = DepositRecordV1.decode(bytes.get());
         byte[] who = signer.orElse(record.beneficiary());
+        // Admission authorizes an owner intent only for a registered account: nothing executes before that.
+        if (who.length == 28 && state.get(AssetPaymentsContract.accountKey(who)).isEmpty()) {
+            return new DepositActions(depositId, bytes, ACCOUNT_NOT_REGISTERED, ACCOUNT_NOT_REGISTERED);
+        }
         String claim = frozen(state) ? "EXIT_MODE" : claimRefusal(state, record, who);
         String release = frozen(state) ? "EXIT_MODE" : releaseRefusal(record, who);
         return new DepositActions(depositId, bytes, claim == null ? "" : claim, release == null ? "" : release);
@@ -297,7 +308,11 @@ final class OpenVaultViews {
         }
     }
 
-    record OpenVaultState(Optional<byte[]> gate, Optional<byte[]> exitMode, List<LaneState> lanes) {
+    record OpenVaultState(Optional<byte[]> gate, Optional<byte[]> exitMode, List<LaneState> lanes,
+                          Optional<byte[]> lanesBytes) {
+        static final OpenVaultState NONE = new OpenVaultState(Optional.empty(), Optional.empty(), List.of(),
+                Optional.empty());
+
         byte[] encode() {
             Array out = new Array();
             out.add(AssetCbor.bstr(gate.orElse(new byte[0])));
@@ -311,18 +326,19 @@ final class OpenVaultViews {
                 list.add(entry);
             }
             out.add(list);
+            out.add(AssetCbor.bstr(lanesBytes.orElse(new byte[0])));
             return AssetCbor.encodeBounded(out, MAX_BYTES);
         }
 
         static OpenVaultState decode(byte[] payload) {
-            List<DataItem> items = AssetCbor.decodeArrayBounded(payload, MAX_BYTES, 3).getDataItems();
+            List<DataItem> items = AssetCbor.decodeArrayBounded(payload, MAX_BYTES, 4).getDataItems();
             List<LaneState> lanes = new ArrayList<>();
             for (DataItem item : AssetCbor.array(items.get(2), 0, AssetPaymentsContract.MAX_LANES).getDataItems()) {
                 List<DataItem> entry = AssetCbor.array(item, 3, 3).getDataItems();
                 lanes.add(new LaneState(Hash32.of(AssetCbor.bytes(entry.get(0), 32, 32)), optional(entry.get(1)),
                         codes(entry.get(2))));
             }
-            return new OpenVaultState(optional(items.get(0)), optional(items.get(1)), lanes);
+            return new OpenVaultState(optional(items.get(0)), optional(items.get(1)), lanes, optional(items.get(3)));
         }
 
         Optional<LaneState> lane(Hash32 laneId) {
