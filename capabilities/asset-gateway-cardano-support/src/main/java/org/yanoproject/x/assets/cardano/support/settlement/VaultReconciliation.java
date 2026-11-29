@@ -112,31 +112,24 @@ public final class VaultReconciliation {
      */
     public record Consensus(long height, AssetAccounts.VaultCounters counters,
                             Function<Hash32, Optional<DepositRecordV1>> deposits, List<ClaimLeafV1> reserved,
-                            Set<Integer> shardsAhead, BigInteger redeemedQuantity, BigInteger redeemedLovelace,
-                            Optional<Set<Hash32>> pendingIds) {
+                            Set<Integer> shardsAhead, Optional<Set<Hash32>> pendingIds) {
         /**
-         * @param redeemedQuantity the vault unit's quantity of the balance exits already recorded as redeemed (in exit
-         *                         mode, 059-D8g §6): it left on L1, and the counters, frozen, still owe it
-         * @param redeemedLovelace their lovelace (the payouts' lovelace, at least the leaves' {@code vaultLovelace})
-         * @param pendingIds       ADR-065 Q11: when present, exactly the reserved claims authenticated as paid on L1
-         *                         (their nullifiers explain the live shard roots), instead of every reserved claim of
-         *                         a shard ahead of its committed inserts
+         * @param pendingIds ADR-065 Q11: when present, exactly the reserved claims taken to be paid on L1 (their
+         *                   nullifiers explain the live shard roots, or the conservative rule of an unexplained shard),
+         *                   instead of every reserved claim of a shard ahead of its committed inserts
          */
         public Consensus {
             Objects.requireNonNull(counters, "counters");
             Objects.requireNonNull(deposits, "deposits");
             reserved = List.copyOf(reserved);
             shardsAhead = Set.copyOf(shardsAhead);
-            Objects.requireNonNull(redeemedQuantity, "redeemed quantity");
-            Objects.requireNonNull(redeemedLovelace, "redeemed lovelace");
             pendingIds = pendingIds.map(Set::copyOf);
         }
 
         public Consensus(long height, AssetAccounts.VaultCounters counters,
                          Function<Hash32, Optional<DepositRecordV1>> deposits, List<ClaimLeafV1> reserved,
                          Set<Integer> shardsAhead) {
-            this(height, counters, deposits, reserved, shardsAhead, BigInteger.ZERO, BigInteger.ZERO,
-                    Optional.empty());
+            this(height, counters, deposits, reserved, shardsAhead, Optional.empty());
         }
 
         boolean pending(ClaimLeafV1 leaf) {
@@ -145,29 +138,91 @@ public final class VaultReconciliation {
         }
     }
 
+    /** How a shard's inserts were attributed: the reserved claims taken as paid, and whether by the fallback. */
+    public record Attribution(Set<Hash32> pending, boolean conservative) {
+        public Attribution {
+            pending = Set.copyOf(pending);
+        }
+    }
+
+    /** The most candidate groups a shard's attribution search tries (2^8 combinations). */
+    public static final int MAX_GROUPS = 8;
+
     /**
-     * ADR-065 Q11: which candidate nullifiers explain a shard root ahead of its committed inserts. {@code groups} are
-     * the id lists of authenticated-looking outputs (the live lane continuations' paid ids on this shard); each group
-     * is in or out as a whole, since the transaction that created it inserted all of it. Returns the union of the
-     * groups that, with {@code paid}, fold to {@code liveRoot}; empty when no combination does (at most 256 are
-     * tried), so the caller cannot attribute the shard and must not guess.
+     * ADR-065 Q11, Q20 (O9): which reserved claims of a shard are paid on L1. {@code groups} are the id lists of the
+     * live lane continuations and this node's own pending inserts; each group is in or out as a whole, since one
+     * transaction inserted all of it. Ids of other shards and ids already committed as paid are removed from every
+     * group, and empty or duplicate groups dropped, before the search. When a combination of at most
+     * {@link #MAX_GROUPS} groups, with {@code paid}, folds to {@code liveRoot}, the pending claims are the reserved
+     * ones among it. Otherwise (a chained payout whose first continuation is already spent, or too many groups) the
+     * shard falls back, for this shard only, to the conservative rule: every reserved claim on it may be pending.
      */
-    public static Optional<Set<Hash32>> attribute(int shard, Hash32 liveRoot, Collection<Hash32> paid,
-                                                  List<List<Hash32>> groups) {
-        if (ShardMirror.of(shard, paid).matches(liveRoot)) return Optional.of(Set.of());
-        if (groups.size() > 8) return Optional.empty();
-        for (int mask = 1; mask < 1 << groups.size(); mask++) {
-            java.util.LinkedHashSet<Hash32> ids = new java.util.LinkedHashSet<>(paid);
-            Set<Hash32> chosen = new java.util.LinkedHashSet<>();
-            for (int i = 0; i < groups.size(); i++) {
-                if ((mask >>> i & 1) == 1) {
-                    ids.addAll(groups.get(i));
-                    chosen.addAll(groups.get(i));
+    public static Attribution attributeShard(int shard, Hash32 liveRoot, Collection<Hash32> paid,
+                                             List<List<Hash32>> groups, List<ClaimLeafV1> reservedOnShard) {
+        Set<Hash32> reserved = new java.util.LinkedHashSet<>();
+        reservedOnShard.forEach(leaf -> reserved.add(leaf.claimId()));
+        if (ShardMirror.of(shard, paid).matches(liveRoot)) return new Attribution(Set.of(), false);
+        Set<Hash32> committed = new java.util.HashSet<>(paid);
+        java.util.LinkedHashSet<List<Hash32>> distinct = new java.util.LinkedHashSet<>();
+        for (List<Hash32> group : groups) {
+            List<Hash32> open = group.stream().filter(id -> SettlementBatchV1.shardOf(id) == shard)
+                    .filter(id -> !committed.contains(id)).distinct().toList();
+            if (!open.isEmpty()) distinct.add(open);
+        }
+        List<List<Hash32>> candidates = new ArrayList<>(distinct);
+        if (candidates.size() <= MAX_GROUPS) {
+            for (int mask = 1; mask < 1 << candidates.size(); mask++) {
+                java.util.LinkedHashSet<Hash32> ids = new java.util.LinkedHashSet<>(paid);
+                Set<Hash32> chosen = new java.util.LinkedHashSet<>();
+                for (int i = 0; i < candidates.size(); i++) {
+                    if ((mask >>> i & 1) == 1) {
+                        ids.addAll(candidates.get(i));
+                        chosen.addAll(candidates.get(i));
+                    }
+                }
+                if (ShardMirror.of(shard, ids).matches(liveRoot)) {
+                    chosen.retainAll(reserved);
+                    return new Attribution(chosen, false);
                 }
             }
-            if (ShardMirror.of(shard, ids).matches(liveRoot)) return Optional.of(Set.copyOf(chosen));
         }
-        return Optional.empty();
+        return new Attribution(reserved, true);
+    }
+
+    /**
+     * ADR-065 (exit-mode decision): in {@code EXIT}, which is terminal and where every payout proves against the
+     * frozen root, the reconciliation reports the observed accepted custody of the vault or lane and no shortfall
+     * verdict: {@link Verdict#EXIT_MODE}, for dedicated vaults, CIP-113 vaults and lanes alike.
+     */
+    public static Report exitMode(Vault vault, L1Scan scan, long height, OptionalLong frozenHeight) {
+        if (!scan.complete() || scan.point().isEmpty()) {
+            return Report.unavailable(vault.vaultId(), vault.asset(), "the L1 scan is incomplete or names no point");
+        }
+        BigInteger quantity = BigInteger.ZERO;
+        BigInteger coins = BigInteger.ZERO;
+        int counted = 0;
+        TreeSet<ResolvedOutput.Outpoint> seen = new TreeSet<>();
+        for (ResolvedOutput out : scan.outputs()) {
+            if (!out.sameAddress(vault.vaultAddress()) || !seen.add(out.outpoint())) continue;
+            counted++;
+            boolean accepted = vault.lane()
+                    ? PayoutTxBuilder.acceptedLane(out, vault.vaultAddress(), vault.vaultId(), vault.asset())
+                    : PayoutTxBuilder.accepted(out, vault.vaultAddress(), vault.asset());
+            if (!accepted) continue;
+            quantity = quantity.add(vault.asset().isAda() ? BigInteger.ZERO : out.quantityOf(vault.asset()));
+            coins = coins.add(out.lovelace());
+        }
+        String frozen = frozenHeight.isPresent() ? " (frozen at height " + frozenHeight.getAsLong() + ")" : "";
+        String explanation = "exit mode" + frozen + ": observed accepted custody, no shortfall verdict";
+        List<Unit> units = new ArrayList<>();
+        BigInteger z = BigInteger.ZERO;
+        if (!vault.asset().isAda()) {
+            units.add(new Unit(vault.asset().toString(), z, z, quantity, z, z, z, z, z, z, quantity, z,
+                    Verdict.EXIT_MODE, explanation));
+        }
+        units.add(new Unit("lovelace", z, z, coins, z, z, z, z, z, z, coins, z, Verdict.EXIT_MODE, explanation));
+        return new Report(vault.vaultId(), vault.asset(), height, scan.point(), Verdict.EXIT_MODE, units, counted, 0,
+                OptionalLong.empty(), List.of(), List.of(explanation + "; every payout proves against the frozen root"));
     }
 
     /** A named L1 point: the slot and hash of the last block applied to the view that was scanned. */
@@ -192,7 +247,9 @@ public final class VaultReconciliation {
     }
 
     public enum Verdict {
-        BALANCED, SURPLUS, IN_FLIGHT, FLOOR_SHORT, DISCREPANCY, UNAVAILABLE;
+        BALANCED, SURPLUS, IN_FLIGHT, FLOOR_SHORT, DISCREPANCY, UNAVAILABLE,
+        /** ADR-065: the exit-mode report, observed custody and no shortfall verdict. */
+        EXIT_MODE;
 
         Verdict worst(Verdict other) {
             return other.ordinal() > ordinal() ? other : this;
@@ -354,21 +411,12 @@ public final class VaultReconciliation {
                 : "no accepted custody yet (not bootstrapped), so no continuation floor is expected");
 
         AssetAccounts.VaultCounters c = consensus.counters();
-        // 059-D8g §6 (ADR-065 Q8): in exit mode the counters are frozen; a recorded balance exit has left on L1, so
-        // its amounts are no longer owed by custody.
-        if (consensus.redeemedQuantity().signum() > 0 || consensus.redeemedLovelace().signum() > 0) {
-            notes.add("exit mode: recorded balance exits of " + consensus.redeemedQuantity() + " (and "
-                    + consensus.redeemedLovelace() + " lovelace) are netted out of the frozen liabilities");
-        }
         List<Unit> units = new ArrayList<>();
         if (ada) {
-            units.add(unit("lovelace", c.available().add(c.reserved()).subtract(consensus.redeemedQuantity())
-                    .max(BigInteger.ZERO), floor, lovelace));
+            units.add(unit("lovelace", c.available().add(c.reserved()), floor, lovelace));
         } else {
-            units.add(unit(vault.asset().toString(), c.available().add(c.reserved())
-                    .subtract(consensus.redeemedQuantity()).max(BigInteger.ZERO), BigInteger.ZERO, asset));
-            units.add(unit("lovelace", c.lovelaceAvailable().add(c.lovelaceReserved())
-                    .subtract(consensus.redeemedLovelace()).max(BigInteger.ZERO), floor, lovelace));
+            units.add(unit(vault.asset().toString(), c.available().add(c.reserved()), BigInteger.ZERO, asset));
+            units.add(unit("lovelace", c.lovelaceAvailable().add(c.lovelaceReserved()), floor, lovelace));
         }
         Verdict verdict = Verdict.BALANCED;
         for (Unit unit : units) verdict = verdict.worst(unit.verdict());

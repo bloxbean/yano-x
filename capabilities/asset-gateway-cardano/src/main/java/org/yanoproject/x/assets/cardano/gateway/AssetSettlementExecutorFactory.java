@@ -132,6 +132,7 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
                     "exit-relayer.fee-wallet.key-file");
             OwnerAssembly assembly = new OwnerAssembly(clock.getAsLong(), settings.slots(),
                     OwnerAssembly.ttlFileFor(settings.pendingTtlFile(), context.chainId(), wallet.address()));
+            if (reconciliation != null) reconciliation.useAssembly(assembly);
             ExitRelayTask relayer = new ExitRelayTask(node, assembly, wallet);
             DepositAcceptor acceptor = taskSettings.acceptIntervalMs() > 0
                     ? DepositAcceptor.provedOnly(node, assembly, wallet) : null;
@@ -155,6 +156,7 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
                 "fee-wallet.key-file");
         OwnerAssembly assembly = new OwnerAssembly(clock.getAsLong(), settings.slots(),
                 OwnerAssembly.ttlFileFor(settings.pendingTtlFile(), context.chainId(), wallet.address()));
+        if (reconciliation != null) reconciliation.useAssembly(assembly);
         AssetSettlementExecutor executor = new AssetSettlementExecutor(settings, l1, committed, cosign,
                 context.protocolParams(), evaluator, context::submitTx, clock, memberKey, assembly, wallet);
         DepositAcceptor acceptor = taskSettings.acceptIntervalMs() > 0

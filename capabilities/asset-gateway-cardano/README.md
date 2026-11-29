@@ -169,6 +169,19 @@ pins are derived at runtime from the committed registry (`asset-payments/lanes` 
 - **Builders.** `OpenVaultTxBuilder` builds `RefundReleased`, `RefundUncredited`, `RefundAbsent`, `Consolidate` and
   `BalanceExit` (the last four through the exit delegate's withdrawal). Refunds need the deposit's refund key and a
   `BalanceExit` the holder's key, so they are user transactions; the relayer relays lane `Exit`s.
+- **Reconciliation.** Each listed lane is reconciled like a dedicated vault against its own counters: its backing is
+  its datum-bound accepted custody plus its live `CREDITED` deposits; every other output at the open address goes to
+  one open-vault bucket (held, released, malformed, unattributed, operational, in flight) that never alerts. A pass
+  reads one committed height and one L1 point, resolves exactly the lanes it listed, reads every shard address whole,
+  and retries when any of them moved; a listed lane it cannot resolve, or an address it cannot read whole, makes the
+  pass `UNAVAILABLE`. A lane's in-flight payouts are only its reserved claims whose nullifiers, with the committed
+  inserts, the live lane continuations' paid ids and this node's own pending inserts, explain the shard's live root;
+  a shard that cannot be explained (for example chained payouts of one lane) falls back, for that shard only, to
+  counting its reserved claims as possibly in flight, with a note.
+- **Exit mode.** Once the ledger records the exit-mode freeze, every pass reports `EXIT_MODE` for each dedicated
+  vault, CIP-113 vault and lane, with its observed accepted custody and the frozen height, and never a shortfall
+  verdict: exit mode is terminal, every payout proves against the frozen root, and the verdict's purpose (a governed
+  `PAUSE`) no longer applies. There is no redemption index; the ledger's escape records are unchanged.
 - **Reward balances.** As for CIP-113 vaults, the runtime cannot read the exit delegate's reward balance and builds
   with zero; anyone can credit that balance, and a positive one makes the transaction fail on L1 until it is rebuilt
   with the live balance.

@@ -396,7 +396,6 @@ class AssetSettlementTasksTest {
         byte[] answer(String path, byte[] request) {
             return switch (path) {
                 case SettlementQueries.VAULT_COUNTERS -> SettlementQueries.encodeCounters(height, counters);
-                case SettlementQueries.ESCAPE_COUNT -> SettlementQueries.encodeCount(0);
                 case SettlementQueries.CLAIM -> {
                     Hash32 id = Hash32.of(request);
                     yield SettlementQueries.encodeClaim(Optional.ofNullable(leaves.get(id)).map(ClaimLeafV1::encode),

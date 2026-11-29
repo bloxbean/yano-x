@@ -231,6 +231,8 @@ class OpenVaultSettlementRuntimeTest {
     final List<Boolean> evaluations = java.util.Collections.synchronizedList(new ArrayList<>());
     long now = NOW;
     int nextTx = 0x10;
+    /** An address whose page reads fail in this node's view (Q19). */
+    String unreadable;
 
     void put(Utxo utxo) {
         l1.put(utxo.outpoint().txHash() + "#" + utxo.outpoint().index(), utxo);
@@ -342,6 +344,7 @@ class OpenVaultSettlementRuntimeTest {
 
             @Override
             public List<Utxo> getUtxosByAddress(String address, int page, int count) {
+                if (address.equals(unreadable)) throw new IllegalStateException("page read failed");
                 if (page > 1) return List.of();
                 return l1.values().stream().filter(u -> u.address().equals(address)).toList();
             }
@@ -425,6 +428,7 @@ class OpenVaultSettlementRuntimeTest {
         boolean exitMode;
         boolean exitModeUnreadable;
         final Set<Hash32> unresolvable = new HashSet<>();
+        List<Hash32> lanes = List.of(LANE_A_ID, LANE_B_ID);
         final Map<Hash32, org.yanoproject.x.assets.contracts.AssetAccounts.VaultCounters> counters = new HashMap<>();
 
         void reserve(ClaimLeafV1 leaf) {
@@ -451,13 +455,12 @@ class OpenVaultSettlementRuntimeTest {
                 }
                 case SettlementQueries.VAULT_COUNTERS -> SettlementQueries.encodeCounters(height, counters.getOrDefault(
                         Hash32.of(request), org.yanoproject.x.assets.contracts.AssetAccounts.VaultCounters.ZERO));
-                case SettlementQueries.ESCAPE_COUNT -> SettlementQueries.encodeCount(0);
                 case SettlementQueries.CLAIM_BY_SEQUENCE -> new ArrayList<>(leaves.keySet())
                         .get((int) SettlementQueries.decodeSequence(request)).bytes();
                 case SettlementQueries.DEPOSIT -> Optional.ofNullable(deposits.get(Hash32.of(request)))
                         .map(DepositRecordV1::encode).orElse(new byte[0]);
                 case SettlementQueries.REGISTRY -> registry(Hash32.of(request));
-                case OpenVaultQueries.LANES -> PaymentsRecords.encodeLanes(List.of(LANE_A_ID, LANE_B_ID));
+                case OpenVaultQueries.LANES -> PaymentsRecords.encodeLanes(lanes);
                 case OpenVaultQueries.EXIT_MODE -> {
                     if (exitModeUnreadable) throw new IllegalStateException("unavailable");
                     yield exitMode ? new PaymentsRecords.ExitModeV1(Hash32.of(filled(32, 9)), Hash32.of(filled(32, 8)),
@@ -1051,5 +1054,57 @@ class OpenVaultSettlementRuntimeTest {
         now += 600_001;
         // ...then it is taken (and this relayer's unfunded wallet is the next thing it reports).
         assertThat(acceptor.runOnce().split("; ")[1]).isNotEqualTo("nothing to accept");
+    }
+
+    /** The exit-mode decision: in EXIT every vault and lane reports EXIT_MODE, never a shortfall verdict. */
+    @Test
+    void anExitModePassReportsExitModeAndNeverADiscrepancy() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        // Counters that custody could never cover: in NORMAL this would be a DISCREPANCY.
+        node.ledger.counters.put(LANE_A_ID, owes(9_000_000, 600_000_000));
+        node.ledger.counters.put(LANE_B_ID, owes(9_000_000, 600_000_000));
+        node.ledger.exitMode = true;
+        ReconciliationTask task = reconciliation(node);
+        task.runOnce();
+        assertThat(task.lastReports()).isNotEmpty().extracting(VaultReconciliation.Report::verdict)
+                .doesNotContain(VaultReconciliation.Verdict.DISCREPANCY);
+        assertThat(task.lastReports().stream().filter(r -> r.vaultId().equals(LANE_A_ID)).findFirst().orElseThrow()
+                .verdict()).isEqualTo(VaultReconciliation.Verdict.EXIT_MODE);
+        assertThat(task.lastReports().stream().filter(r -> r.vaultId().equals(LANE_A_ID)).findFirst().orElseThrow()
+                .notes().getFirst()).contains("frozen at height 400");
+        node.ledger.exitMode = false;
+        task.runOnce();
+        assertThat(task.lastReports().stream().filter(r -> r.vaultId().equals(LANE_A_ID)).findFirst().orElseThrow()
+                .verdict()).isEqualTo(VaultReconciliation.Verdict.DISCREPANCY);
+    }
+
+    /** Q18: with no lane listed, the open vault's bucket reports the real committed height. */
+    @Test
+    void zeroLanesReportTheRealHeight() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.lanes = List.of();
+        node.ledger.height = 42;
+        ReconciliationTask task = reconciliation(node);
+        task.runOnce();
+        VaultReconciliation.Report bucket = task.lastReports().stream()
+                .filter(r -> r.vaultId().equals(GatewayIds.openVaultId(DOMAIN))).findFirst().orElseThrow();
+        assertThat(bucket.height()).isEqualTo(42);
+        assertThat(bucket.verdict()).isNotEqualTo(VaultReconciliation.Verdict.UNAVAILABLE);
+    }
+
+    /** Q19: a shard address this node cannot read whole makes the pass UNAVAILABLE, never a silent skip. */
+    @Test
+    void anUnreadableShardAddressIsUnavailable() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.counters.put(LANE_A_ID, owes(1_000_000, 60_000_000));
+        node.ledger.counters.put(LANE_B_ID, owes(1_000_000, 60_000_000));
+        unreadable = enterprise(shardHash);
+        ReconciliationTask task = reconciliation(node);
+        task.runOnce();
+        assertThat(task.lastReports().stream().filter(r -> r.vaultId().equals(LANE_A_ID)).findFirst().orElseThrow()
+                .verdict()).isEqualTo(VaultReconciliation.Verdict.UNAVAILABLE);
     }
 }

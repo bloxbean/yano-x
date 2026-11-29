@@ -2,6 +2,7 @@ package org.yanoproject.x.assets.cardano.support.settlement;
 
 import org.junit.jupiter.api.Test;
 import org.yanoproject.x.assets.contracts.AssetAccounts;
+import org.yanoproject.x.assets.contracts.AssetId;
 import org.yanoproject.x.assets.contracts.ClaimLeafV1;
 import org.yanoproject.x.assets.contracts.DepositAdmission;
 import org.yanoproject.x.assets.contracts.DepositRecordV1;
@@ -106,43 +107,6 @@ class OpenVaultReconciliationTest {
     }
 
     /**
-     * Q8: a lane's sole holder of 100 tokens exits by BalanceExit in EXIT. Custody on L1 drops to the floor while the
-     * frozen counters still owe 100; the recorded redemption nets it out, so the lane balances. Without it, a deficit.
-     */
-    @Test
-    void aCompletedBalanceExitIsNettedOutOfTheFrozenLiabilities() {
-        OpenVaultWorld world = new OpenVaultWorld(OpenVaultBackend.AIKEN);
-        ResolvedOutput after = new ResolvedOutput(PayoutWorld.outpoint(0x72, 0), world.pins.address(),
-                n(OpenVaultWorld.FLOOR), new TreeMap<>(), Optional.of(new org.yanoproject.x.assets.contracts
-                .LaneContinuationV1(OpenVaultWorld.LANE_A_ID, List.of(Hash32.of(PayoutWorld.filled(32, 9)))).encode()),
-                Optional.empty());
-        AssetAccounts.VaultCounters frozen = counters(100, 1_500_000);
-        VaultReconciliation.Consensus netted = new VaultReconciliation.Consensus(1_000, frozen, id -> Optional.empty(),
-                List.of(), Set.of(), n(100), n(1_500_000), Optional.of(Set.of()));
-        VaultReconciliation.Report balanced = VaultReconciliation.reconcile(VaultReconciliation.Vault.of(world.laneA),
-                netted, scan(List.of(after)));
-        assertThat(balanced.verdict()).isEqualTo(VaultReconciliation.Verdict.BALANCED);
-        VaultReconciliation.Report deficit = VaultReconciliation.reconcile(VaultReconciliation.Vault.of(world.laneA),
-                new VaultReconciliation.Consensus(1_000, frozen, id -> Optional.empty(), List.of(), Set.of()),
-                scan(List.of(after)));
-        assertThat(deficit.verdict()).isEqualTo(VaultReconciliation.Verdict.DISCREPANCY);
-    }
-
-    /** Q8 for a dedicated vault (059-D8g §6): the same netting. */
-    @Test
-    void aDedicatedVaultsCompletedBalanceExitIsNettedToo() {
-        PayoutWorld world = new PayoutWorld(PayoutWorld.TOKEN);
-        ResolvedOutput floor = new ResolvedOutput(PayoutWorld.outpoint(0x73, 0), world.pins.vaultAddress(),
-                n(PayoutWorld.FLOOR), new TreeMap<>(), Optional.of(new byte[] {(byte) 0xd8, 0x7a, (byte) 0x81,
-                (byte) 0x80}), Optional.empty());
-        AssetAccounts.VaultCounters frozen = counters(100, 1_500_000);
-        assertThat(VaultReconciliation.reconcile(VaultReconciliation.Vault.of(world.pins),
-                new VaultReconciliation.Consensus(1_000, frozen, id -> Optional.empty(), List.of(), Set.of(), n(100),
-                        n(1_500_000), Optional.empty()), scan(List.of(floor))).verdict())
-                .isEqualTo(VaultReconciliation.Verdict.BALANCED);
-    }
-
-    /**
      * Q11 (O3): lane B's payout on a shard does not explain lane A's shortfall. Only claims whose nullifiers explain
      * the live root count as in flight, and they count for their own lane.
      */
@@ -155,12 +119,11 @@ class OpenVaultReconciliationTest {
         ShardMirror live = ShardMirror.of(shard, List.of(paidB.claimId()));
         Hash32 root = Hash32.of(live.root());
         // The live lane continuations name lane B's paid claim; lane A's reserved claim is named by none.
-        assertThat(VaultReconciliation.attribute(shard, root, List.of(),
-                List.of(List.of(reservedA.claimId()), List.of(paidB.claimId()))))
-                .contains(Set.of(paidB.claimId()));
-        assertThat(VaultReconciliation.attribute(shard, root, List.of(), List.of(List.of(reservedA.claimId()))))
-                .isEmpty();
-        Set<Hash32> pending = Set.of(paidB.claimId());
+        VaultReconciliation.Attribution attribution = VaultReconciliation.attributeShard(shard, root, List.of(),
+                List.of(List.of(reservedA.claimId()), List.of(paidB.claimId())), List.of(reservedA, paidB));
+        assertThat(attribution.pending()).containsExactly(paidB.claimId());
+        assertThat(attribution.conservative()).isFalse();
+        Set<Hash32> pending = attribution.pending();
         List<ResolvedOutput> custody = new ArrayList<>(world.custody);
         // Lane A is short by its reserved claim's quantity: custody holds 1,000,000, the counters owe 1,000,000 plus
         // the reserved claim. Lane B's paid claim already left its custody.
@@ -169,11 +132,11 @@ class OpenVaultReconciliationTest {
         VaultReconciliation.Consensus laneA = new VaultReconciliation.Consensus(1_000, new AssetAccounts.VaultCounters(
                 n(1_000_000 + a), BigInteger.ZERO, n(1_000_000), n(a), n(60_000_000), BigInteger.ZERO,
                 n(60_000_000 - 1_500_000), n(1_500_000)), id -> Optional.empty(), List.of(reservedA), Set.of(),
-                BigInteger.ZERO, BigInteger.ZERO, Optional.of(pending));
+                Optional.of(pending));
         VaultReconciliation.Consensus laneB = new VaultReconciliation.Consensus(1_000, new AssetAccounts.VaultCounters(
                 n(1_000_000), BigInteger.ZERO, n(1_000_000 - b), n(b), n(60_000_000), BigInteger.ZERO,
                 n(60_000_000 - 1_500_000), n(1_500_000)), id -> Optional.empty(), List.of(paidB), Set.of(),
-                BigInteger.ZERO, BigInteger.ZERO, Optional.of(pending));
+                Optional.of(pending));
         List<ResolvedOutput> l1 = new ArrayList<>();
         for (ResolvedOutput out : custody) {
             // Lane B's continuation paid b tokens and 1.5 ADA out.
@@ -186,5 +149,76 @@ class OpenVaultReconciliationTest {
                         laneB)), id -> Optional.empty(), scan(l1), 1_000);
         assertThat(report.lanes().getFirst().verdict()).isEqualTo(VaultReconciliation.Verdict.DISCREPANCY);
         assertThat(report.lanes().get(1).verdict()).isEqualTo(VaultReconciliation.Verdict.IN_FLIGHT);
+    }
+
+    /**
+     * Q20 (O9): one lane's chained payouts. Settle 1 landed (not yet confirmed) and Settle 2 spent its continuation,
+     * so only Settle 2's ids are on a live continuation: the root cannot be explained, and that shard alone falls back
+     * to the conservative rule (its reserved claims may be pending), never UNAVAILABLE.
+     */
+    @Test
+    void chainedPayoutsOfOneLaneFallBackConservativelyForTheirShardOnly() {
+        OpenVaultWorld world = new OpenVaultWorld(OpenVaultBackend.AIKEN);
+        int shard = 5;
+        ClaimLeafV1 first = world.claim(LANE_A, shard, 11);
+        ClaimLeafV1 second = world.claim(LANE_A, shard, 12);
+        ClaimLeafV1 waiting = world.claim(LANE_A, shard, 13);
+        Hash32 root = Hash32.of(ShardMirror.of(shard, List.of(first.claimId(), second.claimId())).root());
+        VaultReconciliation.Attribution attribution = VaultReconciliation.attributeShard(shard, root, List.of(),
+                List.of(List.of(second.claimId())), List.of(first, second, waiting));
+        assertThat(attribution.conservative()).isTrue();
+        assertThat(attribution.pending()).containsExactlyInAnyOrder(first.claimId(), second.claimId(),
+                waiting.claimId());
+        // This node's own pending insert of Settle 1 completes the explanation: no fallback.
+        VaultReconciliation.Attribution withOwn = VaultReconciliation.attributeShard(shard, root, List.of(),
+                List.of(List.of(second.claimId()), List.of(first.claimId())), List.of(first, second, waiting));
+        assertThat(withOwn.conservative()).isFalse();
+        assertThat(withOwn.pending()).containsExactlyInAnyOrder(first.claimId(), second.claimId());
+    }
+
+    /**
+     * Q20: nine or more lanes with live continuations on one shard. Ids already committed as paid are removed and
+     * empty groups dropped before the search bound, so the one unconfirmed payout is still attributed exactly.
+     */
+    @Test
+    void nineLanesOfAlreadyPaidContinuationsDoNotExhaustTheSearch() {
+        OpenVaultWorld world = new OpenVaultWorld(OpenVaultBackend.AIKEN);
+        int shard = 7;
+        List<Hash32> paid = new ArrayList<>();
+        List<List<Hash32>> groups = new ArrayList<>();
+        for (int lane = 0; lane < 10; lane++) {
+            AssetId asset = AssetId.of(PayoutWorld.filled(28, 0x30 + lane), "L".getBytes());
+            ClaimLeafV1 claim = world.claim(asset, shard, 20 + lane);
+            paid.add(claim.claimId());
+            groups.add(List.of(claim.claimId()));
+            groups.add(List.of(claim.claimId())); // a duplicate continuation
+        }
+        ClaimLeafV1 open = world.claim(LANE_A, shard, 40);
+        List<Hash32> all = new ArrayList<>(paid);
+        all.add(open.claimId());
+        groups.add(List.of(open.claimId()));
+        Hash32 root = Hash32.of(ShardMirror.of(shard, all).root());
+        VaultReconciliation.Attribution attribution = VaultReconciliation.attributeShard(shard, root, paid, groups,
+                List.of(open));
+        assertThat(attribution.conservative()).isFalse();
+        assertThat(attribution.pending()).containsExactly(open.claimId());
+    }
+
+    /** The exit-mode decision: in EXIT a lane or a dedicated vault reports EXIT_MODE and observed custody only. */
+    @Test
+    void anExitModePassReportsObservedCustodyAndNeverADiscrepancy() {
+        OpenVaultWorld world = new OpenVaultWorld(OpenVaultBackend.AIKEN);
+        VaultReconciliation.Report lane = VaultReconciliation.exitMode(VaultReconciliation.Vault.of(world.laneA),
+                scan(world.custody), 1_000, java.util.OptionalLong.of(900));
+        assertThat(lane.verdict()).isEqualTo(VaultReconciliation.Verdict.EXIT_MODE);
+        assertThat(lane.units()).extracting(VaultReconciliation.Unit::verdict)
+                .containsOnly(VaultReconciliation.Verdict.EXIT_MODE);
+        assertThat(lane.units().getFirst().accepted()).isEqualTo(n(1_000_000));
+        assertThat(lane.units().get(1).accepted()).isEqualTo(n(60_000_000 + OpenVaultWorld.FLOOR));
+        PayoutWorld dedicated = new PayoutWorld(PayoutWorld.TOKEN);
+        VaultReconciliation.Report vault = VaultReconciliation.exitMode(VaultReconciliation.Vault.of(dedicated.pins),
+                scan(dedicated.vaultUtxos), 1_000, java.util.OptionalLong.empty());
+        assertThat(vault.verdict()).isEqualTo(VaultReconciliation.Verdict.EXIT_MODE);
+        assertThat(vault.units().getFirst().accepted()).isEqualTo(n(1_000_000));
     }
 }

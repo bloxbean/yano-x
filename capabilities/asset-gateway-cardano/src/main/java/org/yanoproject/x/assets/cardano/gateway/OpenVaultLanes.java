@@ -32,6 +32,16 @@ final class OpenVaultLanes {
         return List.copyOf(lanes);
     }
 
+    /**
+     * The pins of exactly the lanes {@code ids} (a lane list already read), each resolved once; an id that does not
+     * resolve is left out, so a caller compares the sizes (ADR-065 Q10, Q18).
+     */
+    static List<VaultPins> resolve(AssetSettlementSettings settings, CommittedClaims committed, List<Hash32> ids) {
+        List<VaultPins> lanes = new ArrayList<>();
+        for (Hash32 id : ids) lane(settings, committed, id).ifPresent(lanes::add);
+        return List.copyOf(lanes);
+    }
+
     /** The pins of the listed lane {@code laneId}, from its committed registry entry. */
     static Optional<VaultPins> lane(AssetSettlementSettings settings, CommittedClaims committed, Hash32 laneId) {
         if (settings.openVault().isEmpty()) return Optional.empty();

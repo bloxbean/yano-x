@@ -134,9 +134,7 @@ public final class SettlementRecords {
     /**
      * {@code [1, escape_nullifier, vault_id, holder_id, tx_id, recipient, quantity, lovelace, height]}: an exit leaf
      * redeemed by a thread-authenticated {@code BalanceExit} (D10 r16). Written once; the claim lifecycle never sees
-     * it. {@code quantity} and {@code lovelace} are the redeemed exit leaf's {@code amount} and {@code vaultLovelace}
-     * (ADR-065 Q8), what the vault's custody paid, never a builder's min-UTxO top-up of the payout output; the
-     * payout's own amounts when the leaf is not in state.
+     * it.
      */
     public record EscapeRedemptionV1(Hash32 escapeNullifier, Hash32 vaultId, byte[] holderId, Hash32 txId,
                                      byte[] recipient, BigInteger quantity, BigInteger lovelace, long height) {
