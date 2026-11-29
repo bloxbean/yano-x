@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { AccountView, HeldIndex } from '../lib/api';
+import { ApiError, type AccountView, type HeldIndex } from '../lib/api';
 import { ACCOUNT, HELD_NEWT, HELD_UNLISTED, NEWT, OPEN_INFO } from '../test/fixtures';
 import { AssetCaption, assetOptionLabel } from './common';
 import { heldCaption, HeldDeposits, RefundHint } from './HeldDeposits';
@@ -97,6 +97,42 @@ describe('held deposits', () => {
     wrap(<RefundHint deposit={{ depositId: 'd2'.repeat(32), laneId: HELD_UNLISTED.laneId, txId: 'c1'.repeat(32),
       outputIndex: 0 }} />);
     expect(await screen.findByText(/Released at height 41/)).toBeTruthy();
+    payments.api = undefined;
+  });
+});
+
+describe('finding a deposit by its L1 output (W18)', () => {
+  async function find(deposit: (scope: string) => Promise<unknown>, unit: string) {
+    payments.api = { chainId: 'c', deposit: vi.fn(deposit) };
+    wrap(<HeldDeposits info={OPEN_INFO} view={account(index([]))} />);
+    fireEvent.change(screen.getByTestId('find-tx'), { target: { value: 'c1'.repeat(32) } });
+    fireEvent.change(screen.getByTestId('find-unit'), { target: { value: unit } });
+    fireEvent.click(screen.getByTestId('find-go'));
+    return (await screen.findByTestId('find-result')).textContent!;
+  }
+  const usdm = OPEN_INFO.vaults[1].asset.unit;
+
+  it('tries the next scope only after a definitive miss, and finds the record under the lane', async () => {
+    const tried: string[] = [];
+    const text = await find(async (scope) => {
+      tried.push(scope);
+      if (scope === OPEN_INFO.vaults[1].vaultId) return { found: false };
+      throw new ApiError(404, 'UNKNOWN_VAULT', 'no record');
+    }, usdm);
+    expect(tried).toHaveLength(2);
+    expect(text).toMatch(/^No deposit is recorded/);
+    payments.api = undefined;
+  });
+
+  it('reports a busy or unreachable node as unavailable, never as "no deposit"', async () => {
+    const tried: string[] = [];
+    const text = await find(async (scope) => {
+      tried.push(scope);
+      throw new ApiError(503, 'BUSY', 'the chain committed new blocks');
+    }, usdm);
+    expect(tried).toHaveLength(1);
+    expect(text).toMatch(/^Unavailable/);
+    expect(text).not.toMatch(/No deposit/);
     payments.api = undefined;
   });
 });

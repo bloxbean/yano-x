@@ -81,6 +81,10 @@ const MESSAGES: Record<string, string> = {
   UNKNOWN_DEPOSIT: 'No deposit is recorded under this id.',
   EXIT_MODE: 'The ledger has recorded exit mode: no claim, release, transfer or credit is possible; exits run on L1.',
   UNLISTED_ASSET: 'This token is not listed, and this chain has no open vault to hold it.',
+  LANES_FULL: 'Every lane under the open vault\'s max-lanes is taken: no further token can ever be listed here.',
+  CIP113_POLICY: 'A token under a CIP-113 asset\'s policy can never be listed as a lane.',
+  NEVER_CREDITED: 'The ledger would never credit this deposit; it could only be released for a refund.',
+  CREDITED_IF_FITS: 'Credited once Cardano is stable, if the amount fits the account\'s balance limits.',
   UNPAYABLE_REFUND_ADDRESS: 'The open vault cannot refund to this wallet\'s address.'
 };
 

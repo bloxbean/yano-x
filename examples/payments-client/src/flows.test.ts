@@ -276,20 +276,41 @@ describe('held deposits (ADR-065 D8, D9, D13)', () => {
     expect(scopesOf({ ...OPEN_INFO, openVault: null }, usdm)).toEqual([USDM.vaultId]);
   });
 
-  it('shows a looked-up record only when it is exactly the output entered', () => {
+  it('shows a looked-up record only when it is exactly the output entered, under the scope asked (W11)', () => {
     const lookup = { found: true, depositId: HELD_NEWT.depositId, deposit: HELD_NEWT.deposit!,
       scope: { vaultId: NEWT_LANE_ID, kind: 'LANE' as const }, claim: HELD_NEWT.claim, release: HELD_NEWT.release,
       proof: HELD_NEWT.proof, committed: { height: 9, stateRoot: '3d'.repeat(32) } };
     const outpoint = { txId: 'c1'.repeat(32), outputIndex: 0 };
-    const held = heldFromLookup(OPEN_INFO, lookup, null, outpoint);
+    const newt = { policyId: 'e1'.repeat(28), assetName: '4e455754' };
+    const held = heldFromLookup(OPEN_INFO, lookup, newt, outpoint, NEWT_LANE_ID);
     expect(held?.listed).toBe(true);
     expect(held?.lane?.ticker).toBe('NEWT');
+    expect(held?.asset.unit).toBe('e1'.repeat(28) + '4e455754');
     expect(held?.scopeKind).toBe('LANE');
     expect(held?.committed?.height).toBe(9);
-    expect(() => heldFromLookup(OPEN_INFO, lookup, null, { ...outpoint, outputIndex: 1 })).toThrow(/another deposit/);
-    expect(() => heldFromLookup(OPEN_INFO, { ...lookup, depositId: 'ab'.repeat(32) }, null, outpoint))
-      .toThrow(/another deposit/);
-    expect(heldFromLookup(OPEN_INFO, { found: true, depositId: HELD_NEWT.depositId }, null, outpoint)).toBeNull();
+    const another = /another deposit/;
+    expect(() => heldFromLookup(OPEN_INFO, lookup, newt, { ...outpoint, outputIndex: 1 }, NEWT_LANE_ID))
+      .toThrow(another);
+    expect(() => heldFromLookup(OPEN_INFO, { ...lookup, depositId: 'ab'.repeat(32) }, newt, outpoint, NEWT_LANE_ID))
+      .toThrow(another);
+    // The answer must be under the scope the request named, and its record's vault must be that scope.
+    expect(() => heldFromLookup(OPEN_INFO, lookup, newt, outpoint, OPEN_VAULT_ID)).toThrow(another);
+    expect(() => heldFromLookup(OPEN_INFO, { ...lookup, scope: { vaultId: OPEN_VAULT_ID, kind: 'OPEN_VAULT' } }, newt,
+      outpoint, NEWT_LANE_ID)).toThrow(another);
+    expect(() => heldFromLookup(OPEN_INFO, { ...lookup, deposit: { ...HELD_NEWT.deposit!, vaultId: OPEN_VAULT_ID } },
+      newt, outpoint, NEWT_LANE_ID)).toThrow(another);
+    // The entered asset is kept: a lane of another token under the scope is refused, never adopted.
+    expect(() => heldFromLookup(OPEN_INFO, lookup, { policyId: 'e3'.repeat(28), assetName: '' }, outpoint,
+      NEWT_LANE_ID)).toThrow(/another token/);
+    expect(heldFromLookup(OPEN_INFO, { found: true, depositId: HELD_NEWT.depositId }, newt, outpoint, NEWT_LANE_ID))
+      .toBeNull();
+  });
+
+  it('says an unlisted token can never be claimed when every lane is taken (W16)', () => {
+    const full = { ...OPEN_INFO, openVault: { ...OPEN_INFO.openVault!, laneCount: 64, maxLanes: 64 } };
+    const target = unlistedTarget(full, { policyId: 'e3'.repeat(28), assetName: '' });
+    expect(depositOutcome(full, target)).toEqual({ kind: 'NEVER', reasons: ['LANES_FULL'] });
+    expect(heldNote(target, full)[0][1]).toMatch(/never claimed, on this chain/);
   });
 
   it('classifies a deposit as credited, held and claimable later, or never credited (W7)', () => {

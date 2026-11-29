@@ -231,14 +231,21 @@ a deposit of an unlisted token, or of a lane that is not creditable yet, is
   for no single token) and `depositId(scope, tx id, output index)`
   (`src/lib/lanes.ts`, the Java formula) and refuses if either differs from what
   the node reported. A deposit found by its L1 output is shown only if it is the
-  record of exactly that output; a dedicated asset is looked up under its vault
-  and then, on a chain with an open vault, under its lane id.
+  record of exactly that output, under the scope the request named, for the
+  token the user entered; a dedicated asset is looked up under its vault and
+  then, on a chain with an open vault, under its lane id. The lookup moves on
+  only after a definitive miss; a busy or unreachable node shows
+  "Unavailable", never "No deposit is recorded".
 - **Credited, held or never credited.** A deposit to a dedicated vault or a
-  creditable lane is credited at admission; one of an unlisted token, or of a
-  lane not yet funded, bootstrapped or anchored, is held and claimable later.
-  One the ledger would never credit (deposits paused, exit mode, the deposit
-  credit checks, a token under a CIP-113 policy that can never be listed) is
-  refused by the client and by `deposits/build` (`NEVER_CREDITED`). The client
+  creditable lane is credited at admission if the amount fits the account's
+  balance limits: the instructions say `CREDITED_IF_FITS` (they probe the
+  headroom with the smallest credit) and the builder, which knows the amount,
+  says `CREDITED`. One of an unlisted token, or of a lane not yet funded,
+  bootstrapped or anchored, is held and claimable later. One the ledger would
+  never credit (deposits paused, exit mode, the deposit credit checks, a token
+  under a CIP-113 policy, or any unlisted token once every lane under
+  `max-lanes` is taken, so it could never be listed) is refused by the client,
+  the instructions and `deposits/build` (`NEVER_CREDITED`), with the reason. The client
   also refuses a change address the open vault cannot refund to
   (`payableRefundAddress`). The review shows the node's own `outcome` and
   warnings for the built transaction.
@@ -246,7 +253,9 @@ a deposit of an unlisted token, or of a lane that is not creditable yet, is
   registry, floors, gate, freeze, held records and their verdicts) is read at one
   committed height and root; if the chain commits in between, the node reads
   again, and answers BUSY if it keeps moving. The claim and release verdicts are
-  the ledger's own codes (`asset-payments/deposit-actions`).
+  the ledger's own codes (`asset-payments/deposit-actions`), plus
+  `ACCOUNT_NOT_REGISTERED` when the owner must register first (an
+  `UNKNOWN_BENEFICIARY` deposit is released after registration).
 - **Refund after a release.** Releasing does not move funds. The depositor's
   refund key then signs an L1 `RefundReleased` transaction that pays the refund
   address in the deposit datum, once an anchor at or after the release height is

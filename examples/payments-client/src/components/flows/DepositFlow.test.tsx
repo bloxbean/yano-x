@@ -5,7 +5,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { concat, encode, head } from '../../lib/cbor';
 import { fromHex, toHex } from '../../lib/hex';
 import { ACCOUNT, NEWT, OPEN_INFO } from '../../test/fixtures';
-import { DepositFlow } from './DepositFlow';
+import { inputTicker } from '../../lib/display';
+import { DepositFlow, MIN_ADA_HINTS, SUBTITLES } from './DepositFlow';
 
 /** A wallet UTxO holding 2 ADA and 40 of a token the registry does not list (e3..e3.ONE). */
 const tokenUtxo = toHex(concat(head(4, 2n), encode([fromHex('aa'.repeat(32)), 0]), head(4, 2n),
@@ -51,5 +52,25 @@ describe('the deposit sheet (ADR-065 D13: any token)', () => {
     expect(screen.queryByTestId('deposit-unlisted-option')).toBeNull();
     expect((screen.getByTestId('deposit-go') as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByText(/recorded exit mode/)).toBeTruthy();
+  });
+
+  it('promises credit only for a creditable asset, and never for one the ledger would never credit (W15)', () => {
+    open({ ...OPEN_INFO, vaults: [NEWT] });
+    expect(screen.getByText(SUBTITLES.CREDITED)).toBeTruthy();
+    expect(SUBTITLES.CREDITED).toMatch(/if the amount fits/);
+    cleanup();
+    open({ ...OPEN_INFO, vaults: [{ ...NEWT, creditable: false, creditBlockedBy: ['NOT_ANCHORED'] }] });
+    expect(screen.getByText(SUBTITLES.HELD)).toBeTruthy();
+    expect(screen.getByText(MIN_ADA_HINTS.HELD)).toBeTruthy();
+    cleanup();
+    open({ ...OPEN_INFO, vaults: [{ ...NEWT, creditable: false, creditBlockedBy: ['DEPOSITS_PAUSED'] }] });
+    expect(screen.getByText(SUBTITLES.NEVER)).toBeTruthy();
+    for (const text of [SUBTITLES.NEVER, MIN_ADA_HINTS.NEVER]) expect(text).not.toMatch(/credits it|becomes your/);
+    expect((screen.getByTestId('deposit-go') as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('never shows a bare lane ticker as an amount suffix (W17)', () => {
+    expect(inputTicker(NEWT)).toBe('');
+    expect(inputTicker(OPEN_INFO.vaults[1])).toBe('USDM');
   });
 });

@@ -371,6 +371,7 @@ export function unlistedTarget(info: Info, asset: AssetRef): VaultView {
  * be listed); this client never builds those.
  */
 export interface DepositOutcome {
+  /** CREDITED here means "credited if the amount fits the balance limits": the build checks the exact amount. */
   kind: 'CREDITED' | 'HELD' | 'NEVER';
   reasons: string[];
 }
@@ -385,7 +386,12 @@ export function depositOutcome(info: Info, vault: VaultView): DepositOutcome {
     // ADR-065 D6 condition 5: a CIP-113 asset's policy is never listed as a lane.
     const cip113 = info.vaults.some((entry) => entry.asset.policyId === vault.asset.policyId
       && (entry.trustLabels ?? []).includes('ISSUER_CONTROLLED'));
-    return cip113 ? { kind: 'NEVER', reasons: ['CIP113_POLICY'] } : { kind: 'HELD', reasons: ['LANE_NOT_LISTED'] };
+    if (cip113) return { kind: 'NEVER', reasons: ['CIP113_POLICY'] };
+    // ADR-065 D6 condition 4: with every lane under max-lanes taken, no further token can ever be listed.
+    if (info.openVault && info.openVault.laneCount >= info.openVault.maxLanes) {
+      return { kind: 'NEVER', reasons: ['LANES_FULL'] };
+    }
+    return { kind: 'HELD', reasons: ['LANE_NOT_LISTED'] };
   }
   const blockers = vault.creditBlockedBy ?? [];
   if (blockers.some((code) => NEVER_CREDITED.has(code))) return { kind: 'NEVER', reasons: blockers };
@@ -399,8 +405,8 @@ export function heldNote(vault: VaultView, info?: Info): Field[] {
   const outcome = info ? depositOutcome(info, vault) : { kind: vault.status === 'UNLISTED' ? 'HELD'
     : (vault.creditBlockedBy ?? []).length > 0 ? 'HELD' : 'CREDITED', reasons: vault.creditBlockedBy ?? [] };
   if (outcome.kind === 'NEVER') {
-    return [['Never credited', `The ledger would not credit this deposit (${outcome.reasons.join(', ')}); it could `
-      + 'only be released for a refund. This client does not build it.']];
+    return [['Never credited', `The ledger would never credit this deposit (${outcome.reasons.join(', ')}): at best it `
+      + 'is held and can only be released for a refund, never claimed, on this chain. This client does not build it.']];
   }
   if (outcome.kind === 'CREDITED') return [];
   if (vault.status === 'UNLISTED') {
@@ -579,15 +585,22 @@ export const REFUND_STEP = 'Refund on Cardano: a RefundReleased transaction spen
  * under the scope read.
  */
 export function heldFromLookup(info: Info, lookup: DepositLookup, asset: AssetRef | null,
-                               outpoint: { txId: string; outputIndex: number }): HeldDeposit | null {
+                               outpoint: { txId: string; outputIndex: number }, scope: string): HeldDeposit | null {
   if (!lookup.depositId || !lookup.deposit || !lookup.scope || !lookup.proof) return null;
   const record = lookup.deposit;
-  if (record.txId !== outpoint.txId || record.outputIndex !== outpoint.outputIndex
-    || depositId(lookup.scope.vaultId, outpoint.txId, outpoint.outputIndex) !== lookup.depositId) {
+  // Bound to the scope the request named: the answer's scope, the record's vault and the recomputed id all match it.
+  if (record.txId !== outpoint.txId || record.outputIndex !== outpoint.outputIndex || lookup.scope.vaultId !== scope
+    || (record.vaultId !== undefined && record.vaultId !== scope)
+    || depositId(scope, outpoint.txId, outpoint.outputIndex) !== lookup.depositId) {
     throw new Error('the node answered with another deposit than the output entered; not shown');
   }
-  const lane = info.vaults.find((vault) => vault.vaultId === lookup.scope!.vaultId && vault.kind === 'LANE') ?? null;
-  const view: AssetView = lane?.asset ?? assetView(asset ?? { policyId: '', assetName: '' });
+  // The asset is the one entered, never the node's: a registry lane under this scope must be that asset.
+  const entered = assetView(asset ?? { policyId: '', assetName: '' });
+  const lane = info.vaults.find((vault) => vault.vaultId === scope && vault.kind === 'LANE') ?? null;
+  if (lane && unitOf(lane.asset) !== entered.unit) {
+    throw new Error('the lane under this scope is another token than the one entered; not shown');
+  }
+  const view: AssetView = entered;
   return { depositId: lookup.depositId, laneId: lookup.scope.vaultId, asset: view, listed: !!lane, lane,
     deposit: record, proof: lookup.proof, claim: lookup.claim, release: lookup.release, scopeKind: lookup.scope.kind,
     committed: lookup.committed };

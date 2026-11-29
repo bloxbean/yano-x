@@ -12,6 +12,15 @@ export function tickerOf(vault: Pick<VaultView, 'ticker' | 'asset'>): string {
 }
 
 /**
+ * The suffix of an amount input: the bare ticker for ADA and a dedicated vault's token, and none for a lane, whose
+ * selector and caption next to the input name it with its policy id and listing source (a lane ticker never stands
+ * alone, ADR-065 D13).
+ */
+export function inputTicker(vault: Pick<VaultView, 'ticker' | 'asset'> & { kind?: string }): string {
+  return vault.kind === 'LANE' ? '' : tickerOf(vault);
+}
+
+/**
  * The asset's display name: the registry ticker, ADA, or a shortened unit. A lane's ticker is never shown alone
  * (ADR-065 D13): it carries its policy id and listing source, e.g. "NEWT (policy e1e1e1…e1e1e1, governed @12)".
  * Display metadata only; the ledger acts on the asset id.

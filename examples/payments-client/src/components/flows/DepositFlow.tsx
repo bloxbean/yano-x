@@ -1,16 +1,34 @@
 import { useQuery } from '@tanstack/react-query';
 import { ArrowDownToLine, ExternalLink, Hourglass, Info } from 'lucide-react';
 import { useState } from 'react';
-import { deposit, DEPOSIT_DEADLINE_MS, depositOutcome, heldNote, unlistedTarget, type DepositSubmitted } from '../../flows';
+import {
+  deposit, DEPOSIT_DEADLINE_MS, depositOutcome, heldNote, unlistedTarget, type DepositOutcome, type DepositSubmitted
+} from '../../flows';
 import type { VaultView } from '../../lib/api';
 import { formatUnits } from '../../lib/amounts';
 import { walletAssets } from '../../lib/deposit';
-import { explorerLink, short, tickerOf, vaultLabel } from '../../lib/display';
+import { explorerLink, short, inputTicker, vaultLabel } from '../../lib/display';
 import { describeCode, errorMessage } from '../../lib/errors';
 import { assetNameText, type AssetRef } from '../../lib/lanes';
 import { depositQuery, useAccountView, usePayments } from '../../state';
 import { Button, ErrorBox, Field, inputClass, Modal } from '../../ui';
 import { AmountInput, AssetCaption, assetOptionLabel, Stepper, useAction, type Step } from '../common';
+
+/** ADR-065 D7-D9: the sheet's promise for each outcome; never-credited deposits are never promised a credit. */
+export const SUBTITLES: Record<DepositOutcome['kind'], string> = {
+  CREDITED: 'Your wallet signs an L1 transaction to the asset\'s vault; the ledger credits it once Cardano is stable, '
+    + 'if the amount fits your balance limits (checked when it is built).',
+  HELD: 'Your wallet signs an L1 transaction to the open vault; the ledger holds the deposit until you can claim it, '
+    + 'or you release it for a refund.',
+  NEVER: 'The ledger would never credit a deposit of this asset now; it could only be released for a refund, so this '
+    + 'client does not build it.',
+};
+
+export const MIN_ADA_HINTS: Record<DepositOutcome['kind'], string> = {
+  CREDITED: 'Becomes your min-ADA credit for this asset; withdrawable later.',
+  HELD: 'Held with the token; it becomes your min-ADA credit when you claim, or comes back with a release.',
+  NEVER: 'Nothing is built: a deposit of this asset would only come back through a release.',
+};
 
 /** The select value of a token the registry does not list: "unit:" and its policy id and asset name in hex. */
 const UNLISTED = 'unit:';
@@ -57,9 +75,7 @@ export function DepositFlow({ onClose, initialVault }: { onClose: () => void; in
 
   return (
     <Modal title="Deposit from Cardano" icon={<ArrowDownToLine size={18} />} onClose={onClose} data-testid="deposit-sheet"
-      subtitle={outcome?.kind === 'HELD'
-        ? 'Your wallet signs an L1 transaction to the open vault; the ledger holds the deposit until you can claim it.'
-        : 'Your wallet signs an L1 transaction to the asset\'s vault; the ledger credits it once Cardano is stable.'}
+      subtitle={SUBTITLES[outcome?.kind ?? 'CREDITED']}
       footer={submitted ? <Button variant="ghost" onClick={onClose}>Done</Button> : <>
         <Button variant="ghost" onClick={onClose}>Cancel</Button>
         <Button onClick={() => void go()} busy={action.busy}
@@ -107,13 +123,11 @@ export function DepositFlow({ onClose, initialVault }: { onClose: () => void; in
           ))}
           <Field label="Amount" hint={vault?.asset.ada ? 'Converted at lovelace\'s 6 decimals.'
             : asset ? 'In base units: an unlisted token has no registry decimals.' : undefined}>
-            <AmountInput value={amount} onChange={setAmount} ticker={vault ? tickerOf(vault) : ''} placeholder="10"
+            <AmountInput value={amount} onChange={setAmount} ticker={vault ? inputTicker(vault) : ''} placeholder="10"
               disabled={action.busy} data-testid="deposit-amount" />
           </Field>
           {vault && !vault.asset.ada && (
-            <Field label="Lovelace sent with the token" hint={outcome?.kind === 'HELD'
-              ? 'Held with the token; it becomes your min-ADA credit when you claim, or comes back with a release.'
-              : 'Becomes your min-ADA credit for this asset; withdrawable later.'}>
+            <Field label="Lovelace sent with the token" hint={MIN_ADA_HINTS[outcome?.kind ?? 'CREDITED']}>
               <input className={`${inputClass} font-mono`} inputMode="numeric" value={lovelace} disabled={action.busy}
                 onChange={(event) => setLovelace(event.target.value)} data-testid="deposit-lovelace" />
             </Field>

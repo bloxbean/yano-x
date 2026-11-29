@@ -2,7 +2,7 @@ import { Send } from 'lucide-react';
 import { useState } from 'react';
 import { transfer } from '../../flows';
 import { formatUnits } from '../../lib/amounts';
-import { tickerOf } from '../../lib/display';
+import { inputTicker } from '../../lib/display';
 import { useAccountView, usePayments } from '../../state';
 import { Button, ErrorBox, Field, inputClass, Modal } from '../../ui';
 import { AmountInput, AssetSelect, useAction } from '../common';
@@ -50,7 +50,7 @@ export function SendFlow({ onClose, initialVault }: { onClose: () => void; initi
         </Field>
         <RecipientCheck state={recipient} />
         <Field label="Amount" hint={balance && `${formatUnits(balance.available, balance.decimals)} available`}>
-          <AmountInput value={amount} onChange={setAmount} ticker={vault ? tickerOf(vault) : ''} disabled={action.busy}
+          <AmountInput value={amount} onChange={setAmount} ticker={vault ? inputTicker(vault) : ''} disabled={action.busy}
             onMax={balance ? () => setAmount(formatUnits(balance.available, balance.decimals)) : undefined}
             data-testid="transfer-amount" />
         </Field>

@@ -2,9 +2,9 @@ import { useQuery } from '@tanstack/react-query';
 import { Hourglass, Inbox, PackageCheck, Search, Undo2 } from 'lucide-react';
 import { useState } from 'react';
 import { claimDeposit, heldAmount, heldFromLookup, REFUND_STEP, releaseDeposit, scopesOf, type Submitted } from '../flows';
-import type { AccountView, ActionState, HeldDeposit, Info } from '../lib/api';
+import { ApiError, type AccountView, type ActionState, type DepositLookup, type HeldDeposit, type Info } from '../lib/api';
 import { assetIdText, factOf, laneState, listingBadge, listingText, policyText, short } from '../lib/display';
-import { describeCode } from '../lib/errors';
+import { describeCode, errorMessage } from '../lib/errors';
 import { assetNameText } from '../lib/lanes';
 import { usePayments } from '../state';
 import { Badge, Button, Card, ErrorBox, Field, inputClass, Mono } from '../ui';
@@ -147,20 +147,32 @@ function FindDeposit({ info, view }: { info: Info; view: AccountView }) {
     if (!Number.isSafeInteger(outputIndex) || outputIndex < 0) throw new Error('an output index is a natural number');
     // A dedicated asset's deposit may sit under its vault or, sent to the open address, under its lane id.
     const scopes = scopesOf(info, asset);
-    let lookup = null;
-    for (const scope of scopes) {
-      const answer = await api!.deposit(scope, tx, outputIndex).catch(() => null);
-      if (answer?.found && answer.deposit) {
+    let lookup: DepositLookup | null = null;
+    let scope = '';
+    for (const candidate of scopes) {
+      let answer: DepositLookup;
+      try {
+        answer = await api!.deposit(candidate, tx, outputIndex);
+      } catch (error) {
+        // Only a definitive miss (404: no such scope and no record under it) moves on to the next scope; anything
+        // else (busy, network) is not an answer, so the result is "unavailable", never "no deposit".
+        if (error instanceof ApiError && error.status === 404) continue;
+        setText(`Unavailable: the node did not answer for ${short(candidate, 6)} (${errorMessage(error)}). `
+          + 'Try again.');
+        return;
+      }
+      if (answer.found && answer.deposit) {
         lookup = answer;
+        scope = candidate;
         break;
       }
     }
     if (!lookup?.deposit) {
-      setText(`No deposit is recorded for ${short(tx, 6)}#${index} under ${scopes.map((scope) => short(scope, 6))
+      setText(`No deposit is recorded for ${short(tx, 6)}#${index} under ${scopes.map((entry) => short(entry, 6))
         .join(' or ')}.`);
       return;
     }
-    const held = heldFromLookup(info, lookup, asset, { txId: tx, outputIndex });
+    const held = heldFromLookup(info, lookup, asset, { txId: tx, outputIndex }, scope);
     if (held && lookup.deposit.beneficiary && lookup.deposit.beneficiary !== view.accountId) {
       setText(`${lookup.deposit.status} (${lookup.deposit.reason}); its beneficiary is another account.`);
       return;

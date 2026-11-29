@@ -72,6 +72,8 @@ export interface OpenVaultView {
   /** Lanes listed at genesis; every other lane was listed by governance. */
   genesisLanes: string[];
   laneCount: number;
+  /** Every lane under maxLanes is taken: no further token can be listed. */
+  lanesFull?: boolean;
   lanesProof: ProofRef;
   gate: { bootstrapped: boolean; anchored: boolean; anchorBootstrapHeight: number; proof: ProofRef;
     shardBootstrapTx: string | null; anchorBootstrapTx: string | null; anchorAdvanceTx: string | null };
@@ -153,8 +155,11 @@ export interface AssetInstructions {
   vaultId: string;
   vaultAddress: string;
   resolution: 'DEDICATED' | 'LANE' | 'UNLISTED';
-  /** What the ledger would record now: credited, or held and claimable later (never-credited ones are refused). */
-  outcome: 'CREDITED' | 'HELD';
+  /**
+   * What the ledger would record now: CREDITED_IF_FITS (instructions, no amount yet), CREDITED (the builder, exact
+   * amounts), or HELD and claimable later. A deposit that is never credited is refused (NEVER_CREDITED).
+   */
+  outcome: 'CREDITED' | 'CREDITED_IF_FITS' | 'HELD';
   /** True when the deposit would be held. */
   held: boolean;
   warnings: string[];
