@@ -1,6 +1,6 @@
 # ADR-065 — Open asset vault: one genesis vault for any native token, credited only after a governed listing
 
-- **Status:** Proposed (2026-11-30, r9). r2–r6 answer review rounds 1–5; r7–r9 are implementation-review clarifications by Fable and Codex
+- **Status:** Proposed (2026-11-30, r10). r2–r6 answer review rounds 1–5; r7–r10 are implementation-review clarifications by Fable and Codex
   (revision history).
 - **Extends:** ADR-059 r24 (the Cardano asset gateway, custody profile `anchored-claim-vault-v1`, and
   the `asset-payments` ledger, PR #111) and ADR-061 r5 (CIP-113 custody, PR #115).
@@ -712,7 +712,7 @@ Lanes carry the domain's trust label (`FEDERATED_COSIGNED_WITH_ESCAPE_HATCH`), w
 | I52 | At the frozen root and on L1, an open-vault deposit is credited at most once, refunded at most once, and never both. `CREDITED` and `UNCREDITED(RELEASED)` are terminal; only `UNCREDITED(PENDING_LISTING)` can become `CREDITED`; no governed sweep targets a deposit with a valid datum. | D8, D9, D10, D11 |
 | I53 | The julc and Aiken open-vault backends accept and reject exactly the same transactions. | D15 |
 | I54 | A held deposit is never a liability of any lane, and is refundable in `EXIT` from its own UTxO. | D7, D16 |
-| I55 | A chain without an open vault has byte-identical scripts, observer identities, settings digest, state keys and records to one built before this ADR. | D1, D2, D5 |
+| I55 | A chain without an open vault has byte-identical scripts, observer identities, settings digest, state keys and records to one built before this ADR, with one stated exception *(r10)*: in exit mode every chain records each confirmed `BalanceExit` in a redemption index (`escape-count`, `escape-index/<n>`), so reconciliation can net frozen liabilities against redemptions (059-D8g §6). | D1, D2, D5, D16 |
 | I56 | A record credited by `CLAIM_DEPOSIT` carries the claim's height, so no co-signed `Accept` merges a deposit that the referenced anchor does not show as credited. | D10 |
 | I57 | A lane credits nothing, by deposit or by claim, before finalized lane top-ups of at least `open-vault.continuation-floor` are recorded for it, the open vault's shard bootstrap is committed, and the 059-D8b anchor gate holds. That floor covers a last-holder exit continuation at the genesis byte-cost bound. | D6, D7, D8, D16 |
 
@@ -991,3 +991,6 @@ three observers producing identical claims on two nodes at different ledger heig
 - r9 (2026-11-30, from the OV2 implementation review): D4 states that a lane datum's id is taken as
   written, so a lovelace-only output naming an id that is never listed (including `OpenVaultId`) is
   stranded donor custody, not sweepable.
+- r10 (2026-11-30, from the OV3 implementation review): I55 states its one exception, the exit-mode
+  redemption index that every chain writes for a confirmed `BalanceExit`. Without it reconciliation in
+  exit mode reports a false deficit after a balance exit; this also fixes ADR-059 dedicated vaults.
