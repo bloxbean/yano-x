@@ -7,10 +7,14 @@
 import { useQueries, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
-  DEPOSIT_DEADLINE_MS, forgetSession, loadSessions, ownsAccount, chooseAccount as pickAccount, recoveryFor, REFUND_STEP,
+  DEPOSIT_DEADLINE_MS, forgetSession, loadSessions, ownsAccount, chooseAccount as pickAccount, REFUND_STEP, verifiedRecord,
   type DepositSubmitted, type FlowContext, type ReviewRequest, type Submitted
 } from './flows';
-import { discoverChain, PaymentsApi, type AccountView, type Info, type ReceiptView } from './lib/api';
+import {
+  discoverChain, PaymentsApi, type AccountView, type Committed, type DepositRecordView, type Info, type ReceiptView
+} from './lib/api';
+import { depositId } from './lib/lanes';
+import { recoveryText, type Guidance } from './lib/recovery';
 import { loadConfig, loadScript, type ClientConfig } from './lib/config';
 import { factOf } from './lib/display';
 import { describeCode, errorMessage } from './lib/errors';
@@ -64,15 +68,37 @@ export function receiptQuery(api: PaymentsApi, item: IntentActivity) {
 
 export interface DepositState {
   found: boolean;
-  deposit?: { status: string; reason: string; creditedAmount: string; height?: number };
+  /** The record decoded from its proof and checked against the deposit tracked. */
+  deposit?: DepositRecordView;
+  /** The node's guidance for it, at {@link committed}. */
+  recovery?: Guidance;
+  committed?: Committed;
+  /** The node answered with a record that does not verify. */
+  unverified?: boolean;
 }
 
-export function depositQuery(api: PaymentsApi, item: DepositSubmitted) {
+/**
+ * A tracked deposit's record, verified (decoded from its proof, bound to the scope, id and output), with the node's
+ * guidance. {@code point} is the chain's committed point and freeze the guidance must be at: a new point re-reads it.
+ */
+export function depositQuery(api: PaymentsApi, item: DepositSubmitted, point = '') {
   return {
-    queryKey: ['deposit', api.chainId, item.vaultId, item.txId, item.outputIndex],
+    queryKey: ['deposit', api.chainId, item.vaultId, item.txId, item.outputIndex, point],
     // Not committed yet, or the node is briefly unavailable: keep polling.
-    queryFn: (): Promise<DepositState> => api.deposit(item.vaultId, item.txId, item.outputIndex)
-      .catch(() => ({ found: false })),
+    queryFn: async (): Promise<DepositState> => {
+      let lookup;
+      try {
+        lookup = await api.deposit(item.vaultId, item.txId, item.outputIndex);
+      } catch {
+        return { found: false };
+      }
+      if (lookup.found !== true) return { found: false };
+      const id = depositId(item.vaultId, item.txId, item.outputIndex);
+      const record = lookup.depositId === id && lookup.scope?.vaultId === item.vaultId && lookup.proof
+        ? verifiedRecord(lookup.deposit, lookup.proof, id, item.vaultId, item) : null;
+      return record ? { found: true, deposit: record, recovery: lookup.recovery, committed: lookup.committed }
+        : { found: false, unverified: true };
+    },
     refetchInterval: (query: { state: { data?: DepositState } }) =>
       query.state.data?.found || Date.now() > item.submittedAtMs + DEPOSIT_DEADLINE_MS ? false : 3_000,
     refetchIntervalInBackground: true,
@@ -298,9 +324,8 @@ export function PaymentsProvider({ children }: { children: ReactNode }) {
       toast(record.deposit.status === 'CREDITED'
         ? { tone: 'accent', title: `Deposit credited: ${item.label}` }
         : { tone: 'amber', title: `Deposit ${record.deposit.status.toLowerCase()} (${record.deposit.reason})`,
-          // The recovery depends on the mode and the vault kind (ADR-065 D9, D16).
-          detail: (info && recoveryFor(info, record.deposit, item.vaultId, item.asset))
-            ?? describeCode(record.deposit.reason) });
+          // The node's guidance for the record, at the point it was read.
+          detail: (record.recovery && recoveryText(record.recovery)) ?? describeCode(record.deposit.reason) });
       invalidateAccount(queries);
     });
   });

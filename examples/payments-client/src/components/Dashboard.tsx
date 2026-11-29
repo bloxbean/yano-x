@@ -13,7 +13,7 @@ import { useAccountView, usePayments, useSessions, useWithdrawals } from '../sta
 import { Badge, Button, Card, Copy, ErrorBox, LiveDot, Skeleton } from '../ui';
 import { ActivityFeed } from './Activity';
 import { Balances } from './Balances';
-import { HeldDeposits } from './HeldDeposits';
+import { HeldDeposits, infoPoint } from './HeldDeposits';
 import { useAction } from './common';
 import { OwnerAddress, ownerLabel } from './ids';
 import { DepositFlow } from './flows/DepositFlow';
@@ -36,6 +36,12 @@ export function Dashboard({ info }: { info: Info }) {
   const [link, setLink] = useState<string | null>(null);
   const registered = !!view.data?.registered;
   const owned = ownsAccount(view.data, credential);
+  const queries = useQueryClient();
+  // The held deposits' verdicts and guidance are read again whenever the chain's committed point or freeze changes.
+  const point = infoPoint(info);
+  useEffect(() => {
+    void queries.invalidateQueries({ queryKey: ['account'] });
+  }, [point, queries]);
 
   // Opened with a payment request link: show it once the account can pay.
   useEffect(() => {

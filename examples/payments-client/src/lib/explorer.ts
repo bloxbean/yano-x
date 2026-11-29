@@ -493,8 +493,14 @@ export function decodeReceiptValue(valueHex: string): ReceiptValue {
 
 export interface DepositValue {
   depositId: string;
+  vaultId: string;
+  txId: string;
+  outputIndex: number;
   status: string;
   reason: string;
+  beneficiary: string;
+  registeredQuantity: bigint;
+  lovelace: bigint;
   creditedAmount: bigint;
   creditedLovelace: bigint;
   height: number;
@@ -510,8 +516,14 @@ export function decodeDepositValue(valueHex: string): DepositValue {
   if (status >= DEPOSIT_STATUSES.length || reason >= DEPOSIT_REASONS.length) fail('unknown deposit status');
   return {
     depositId: toHex(bytes(items[1], 'deposit id', 32)),
+    vaultId: toHex(bytes(items[2], 'vault id', 32)),
+    txId: toHex(bytes(items[3], 'tx id', 32)),
+    outputIndex: small(items[4], 'output index'),
     status: DEPOSIT_STATUSES[status],
     reason: DEPOSIT_REASONS[reason],
+    beneficiary: toHex(bytes(items[10], 'beneficiary')),
+    registeredQuantity: uint(items[11], 'registered quantity'),
+    lovelace: uint(items[12], 'lovelace'),
     creditedAmount: uint(items[15], 'credited amount'),
     creditedLovelace: uint(items[16], 'credited lovelace'),
     height: small(items[6], 'deposit height'),

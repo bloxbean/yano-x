@@ -1,21 +1,20 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
-  chooseAccount, claimDeposit, deposit, depositOutcome, heldFromLookup, heldNote, releaseDeposit, runIntent, scopesOf,
-  transfer, unlistedTarget, withdraw, type FlowContext
+  chooseAccount, claimDeposit, definitiveMiss, deposit, heldFromLookup, releaseDeposit, runIntent, scopesOf,
+  transfer, unlistedTarget, verifiedHeld, withdraw, type FlowContext
 } from './flows';
 import type { PaymentsApi } from './lib/api';
 import { bech32Encode } from './lib/bech32';
 import { accountIdBech32 } from './lib/ids';
 import type { ClientConfig } from './lib/config';
 import { fromHex, toHex } from './lib/hex';
-import { depositKeyHex } from './lib/explorer';
 import { laneId } from './lib/lanes';
 import { bodyFromJson, credentialFromAddress, encodeEnvelope, intentId, sessionMessage, type Action } from './lib/intents';
 import { generateSessionKey, type StoredSession } from './lib/session';
 import type { ConnectedWallet } from './lib/wallet';
 import {
   ACCOUNT, ADA, HELD_NEWT, HELD_UNLISTED, INFO, NEWT, NEWT_LANE_ID, OPEN_ADDRESS, OPEN_DOMAIN_ID, OPEN_INFO,
-  OPEN_VAULT_ID, USDM
+  OPEN_VAULT_ID, provenRecord, USDM
 } from './test/fixtures';
 
 const RECIPIENT = 'ab'.repeat(28);
@@ -232,7 +231,7 @@ describe('held deposits (ADR-065 D8, D9, D13)', () => {
       .rejects.toThrow(/NOT_RELEASABLE/);
   });
 
-  it('targets an unlisted wallet token at the open vault under its recomputed lane id, and says it is held', () => {
+  it('targets an unlisted wallet token at the open vault under its recomputed lane id', () => {
     const token = { policyId: 'e1'.repeat(28), assetName: '4e455754' };
     // NEWT is listed in OPEN_INFO; an unlisted token is any other.
     expect(() => unlistedTarget(OPEN_INFO, token)).toThrow(/in the registry/);
@@ -241,11 +240,7 @@ describe('held deposits (ADR-065 D8, D9, D13)', () => {
     expect(target.address).toBe(OPEN_ADDRESS);
     expect(target.kind).toBe('LANE');
     expect(target.status).toBe('UNLISTED');
-    expect(heldNote(target)[0][1]).toMatch(/not listed: the deposit is held until governance lists it/);
     expect(() => unlistedTarget(INFO, other)).toThrow(/no open vault/);
-    expect(heldNote(NEWT)).toEqual([]);
-    expect(heldNote({ ...NEWT, creditBlockedBy: ['LANE_NOT_FUNDED'] })[0][1]).toMatch(/LANE_NOT_FUNDED/);
-    expect(heldNote(USDM)).toEqual([]);
   });
 
   it('builds an unlisted token\'s deposit by asset and refuses one the node built for another lane', async () => {
@@ -277,66 +272,58 @@ describe('held deposits (ADR-065 D8, D9, D13)', () => {
     expect(scopesOf({ ...OPEN_INFO, openVault: null }, usdm)).toEqual([USDM.vaultId]);
   });
 
-  it('shows a looked-up record only when it is exactly the output entered, under the scope asked (W11, W27)', () => {
-    const proofOf = { keyHex: depositKeyHex(HELD_NEWT.depositId), valueHex: 'bb', height: 9, proofPath: '' };
+  it('shows a looked-up record only as decoded from its proof and bound to the request (W11, W27, W35)', () => {
     const lookup = { found: true, depositId: HELD_NEWT.depositId, deposit: HELD_NEWT.deposit!,
       scope: { vaultId: NEWT_LANE_ID, kind: 'LANE' as const }, claim: HELD_NEWT.claim, release: HELD_NEWT.release,
-      proof: proofOf, committed: { height: 9, stateRoot: '3d'.repeat(32) } };
+      proof: HELD_NEWT.proof, recovery: HELD_NEWT.recovery, committed: { height: 9, stateRoot: '3d'.repeat(32) } };
     const outpoint = { txId: 'c1'.repeat(32), outputIndex: 0 };
     const newt = { policyId: 'e1'.repeat(28), assetName: '4e455754' };
     const held = heldFromLookup(OPEN_INFO, lookup, newt, outpoint, NEWT_LANE_ID);
     expect(held?.listed).toBe(true);
-    expect(held?.lane?.ticker).toBe('NEWT');
-    expect(held?.asset.unit).toBe('e1'.repeat(28) + '4e455754');
-    expect(held?.scopeKind).toBe('LANE');
+    expect(held?.deposit?.registeredQuantity).toBe('1250');
+    expect(held?.recovery?.options[0].action).toBe('CLAIM_DEPOSIT');
     expect(held?.committed?.height).toBe(9);
-    // Anything not bound to the request is not shown: no throw, no partial render.
+    // Anything not bound to the request, or a JSON record that is not the proven one, is not shown.
+    const decoded = provenRecord(HELD_NEWT.depositId, NEWT_LANE_ID, 0, 'UNCREDITED', 'RELEASED', '1250');
     for (const [bad, scope, entered] of [
       [lookup, NEWT_LANE_ID, { ...outpoint, outputIndex: 1 }],
       [{ ...lookup, depositId: 'ab'.repeat(32) }, NEWT_LANE_ID, outpoint],
       [lookup, OPEN_VAULT_ID, outpoint],
       [{ ...lookup, scope: { vaultId: OPEN_VAULT_ID, kind: 'OPEN_VAULT' as const } }, NEWT_LANE_ID, outpoint],
-      [{ ...lookup, deposit: { ...HELD_NEWT.deposit!, vaultId: OPEN_VAULT_ID } }, NEWT_LANE_ID, outpoint],
       [{ ...lookup, deposit: { ...HELD_NEWT.deposit!, vaultId: undefined } }, NEWT_LANE_ID, outpoint],
-      [{ ...lookup, proof: { ...proofOf, valueHex: null } }, NEWT_LANE_ID, outpoint],
-      [{ ...lookup, proof: { ...proofOf, keyHex: 'aa' } }, NEWT_LANE_ID, outpoint],
+      [{ ...lookup, deposit: { ...HELD_NEWT.deposit!, reason: 'RELEASED' } }, NEWT_LANE_ID, outpoint],
+      [{ ...lookup, deposit: { ...HELD_NEWT.deposit!, registeredQuantity: '9999' } }, NEWT_LANE_ID, outpoint],
+      [{ ...lookup, proof: decoded.proof }, NEWT_LANE_ID, outpoint],
+      [{ ...lookup, proof: { ...HELD_NEWT.proof, valueHex: null } }, NEWT_LANE_ID, outpoint],
+      [{ ...lookup, proof: { ...HELD_NEWT.proof, valueHex: undefined } }, NEWT_LANE_ID, outpoint],
+      [{ ...lookup, proof: { ...HELD_NEWT.proof, valueHex: 'bb' } }, NEWT_LANE_ID, outpoint],
+      [{ ...lookup, proof: { ...HELD_NEWT.proof, keyHex: 'aa' } }, NEWT_LANE_ID, outpoint],
     ] as const) {
-      expect(heldFromLookup(OPEN_INFO, bad, newt, entered, scope)).toBeNull();
+      expect(heldFromLookup(OPEN_INFO, bad as typeof lookup, newt, entered, scope)).toBeNull();
     }
-    // The entered asset is kept: a lane of another token under the scope is refused, never adopted.
     expect(heldFromLookup(OPEN_INFO, lookup, { policyId: 'e3'.repeat(28), assetName: '' }, outpoint, NEWT_LANE_ID))
       .toBeNull();
-    expect(heldFromLookup(OPEN_INFO, { found: true, depositId: HELD_NEWT.depositId }, newt, outpoint, NEWT_LANE_ID))
-      .toBeNull();
+    // A verified held-index entry, and one whose JSON disagrees with its proof.
+    expect(verifiedHeld(HELD_NEWT)?.deposit?.status).toBe('UNCREDITED');
+    expect(verifiedHeld({ ...HELD_NEWT, deposit: { ...HELD_NEWT.deposit!, status: 'CREDITED' } })).toBeNull();
   });
 
-  it('says an unlisted token can never be claimed when every lane is taken (W16)', () => {
-    const full = { ...OPEN_INFO, openVault: { ...OPEN_INFO.openVault!, laneCount: 64, maxLanes: 64 } };
-    const target = unlistedTarget(full, { policyId: 'e3'.repeat(28), assetName: '' });
-    expect(depositOutcome(full, target)).toEqual({ kind: 'NEVER', reasons: ['LANES_FULL'] });
-    expect(heldNote(target, full)[0][1]).toMatch(/never claimed, on this chain/);
+  it('counts a negative answer as a miss only when it is bound and carries no record or proven value (W36)', () => {
+    const outpoint = { txId: 'c1'.repeat(32), outputIndex: 0 };
+    const miss = { found: false, scope: { vaultId: NEWT_LANE_ID }, depositId: HELD_NEWT.depositId,
+      proof: { valueHex: null } };
+    expect(definitiveMiss(miss, NEWT_LANE_ID, outpoint)).toBe(true);
+    expect(definitiveMiss({ ...miss, deposit: HELD_NEWT.deposit }, NEWT_LANE_ID, outpoint)).toBe(false);
+    expect(definitiveMiss({ ...miss, proof: { valueHex: 'bb' } }, NEWT_LANE_ID, outpoint)).toBe(false);
+    expect(definitiveMiss({ ...miss, proof: {} }, NEWT_LANE_ID, outpoint)).toBe(false);
+    expect(definitiveMiss({ ...miss, depositId: 'ab'.repeat(32) }, NEWT_LANE_ID, outpoint)).toBe(false);
+    expect(definitiveMiss({ ...miss, found: true }, NEWT_LANE_ID, outpoint)).toBe(false);
+    const body = { scope: { vaultId: NEWT_LANE_ID }, depositId: HELD_NEWT.depositId };
+    expect(definitiveMiss(body, NEWT_LANE_ID, outpoint, true)).toBe(true);
+    expect(definitiveMiss(body, NEWT_LANE_ID, outpoint)).toBe(false);
   });
 
-  it('classifies a deposit as credited, held and claimable later, or never credited (W7)', () => {
-    expect(depositOutcome(OPEN_INFO, USDM).kind).toBe('CREDITED');
-    expect(depositOutcome(OPEN_INFO, NEWT).kind).toBe('CREDITED');
-    expect(depositOutcome(OPEN_INFO, { ...NEWT, creditable: false, creditBlockedBy: ['NOT_ANCHORED'] }))
-      .toEqual({ kind: 'HELD', reasons: ['NOT_ANCHORED'] });
-    expect(depositOutcome(OPEN_INFO, { ...NEWT, creditable: false, creditBlockedBy: ['DEPOSITS_PAUSED'] }).kind)
-      .toBe('NEVER');
-    expect(depositOutcome(OPEN_INFO, unlistedTarget(OPEN_INFO, { policyId: 'e3'.repeat(28), assetName: '' })).kind)
-      .toBe('HELD');
-    // A CIP-113 policy can never be listed: an unlisted token under it is never credited.
-    const cip113 = { ...OPEN_INFO, vaults: [...OPEN_INFO.vaults, { ...USDM, vaultId: '09'.repeat(32),
-      asset: { policyId: 'e4'.repeat(28), assetName: '01', unit: 'e4'.repeat(28) + '01', ada: false },
-      trustLabels: ['FEDERATED_COSIGNED_WITH_ESCAPE_HATCH', 'ISSUER_CONTROLLED'] }] };
-    const sibling = unlistedTarget(cip113, { policyId: 'e4'.repeat(28), assetName: '02' });
-    expect(depositOutcome(cip113, sibling)).toEqual({ kind: 'NEVER', reasons: ['CIP113_POLICY'] });
-    expect(heldNote(sibling, cip113)[0][0]).toBe('Never credited');
-    expect(depositOutcome({ ...OPEN_INFO, exitMode: { frozen: true, proof: NEWT.proof } }, USDM).kind).toBe('NEVER');
-  });
-
-  it('refuses to build an open-vault deposit whose refund address the vault cannot pay, or that is never credited',
+  it('refuses to build an open-vault deposit whose refund address the vault cannot pay',
     async () => {
       const build = vi.fn();
       const ctx = open({ buildDeposit: build });
@@ -344,10 +331,6 @@ describe('held deposits (ADR-065 D8, D9, D13)', () => {
       const mainnet = { ...ctx, wallet: { ...ctx.wallet, changeAddress: fromHex('61' + OTHER_KEY) } };
       await expect(deposit(mainnet, { vaultId: '', amount: '1', lovelace: '0', asset: other }))
         .rejects.toThrow(/cannot refund to this wallet/);
-      const paused = { ...ctx, info: { ...OPEN_INFO, vaults: [{ ...NEWT, creditable: false,
-        creditBlockedBy: ['DEPOSITS_PAUSED'] }] } };
-      await expect(deposit(paused, { vaultId: NEWT.vaultId, amount: '1', lovelace: '0' }))
-        .rejects.toThrow(/never credit this deposit/);
       expect(build).not.toHaveBeenCalled();
     });
 });

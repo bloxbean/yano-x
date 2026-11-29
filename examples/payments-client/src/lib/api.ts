@@ -6,6 +6,7 @@
 import { parseBlock, parseBlockPage, parseMessage, parseTip, type Block, type BlockPage, type ChainMessage,
   type Tip } from './chain';
 import { proofPath, type Fact, type NativeProof } from './proof';
+import type { Guidance } from './recovery';
 
 export const BUNDLE = 'org.yanoproject.x.asset-payments';
 
@@ -120,6 +121,8 @@ export interface HeldDeposit {
   proof: ProofRef;
   claim?: ActionState;
   release?: ActionState;
+  /** The node's recovery guidance for this record (DepositRecovery), at the point the verdicts hold at. */
+  recovery?: Guidance;
   /** For a record read by outpoint: the scope it was read under, and the point the verdicts hold at. */
   scopeKind?: DepositScopeKind;
   committed?: Committed;
@@ -147,8 +150,8 @@ export interface DepositLookup {
   scope?: { vaultId: string; kind: DepositScopeKind };
   claim?: ActionState;
   release?: ActionState;
-  /** What the record's owner can do now (DepositRecovery); the client recomputes it from current data. */
-  recovery?: unknown;
+  /** What the record's owner can do now (DepositRecovery), at this answer's committed point. */
+  recovery?: Guidance;
 }
 
 /** Deposit instructions for any asset (ADR-065 D13). */
