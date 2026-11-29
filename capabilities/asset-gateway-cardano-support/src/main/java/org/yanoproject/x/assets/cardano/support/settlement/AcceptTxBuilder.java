@@ -128,7 +128,9 @@ public final class AcceptTxBuilder {
             throw new PayoutTxBuilder.BuildException("a co-signed Accept needs the members as required signers");
         }
         List<ResolvedOutput> ordered = ordered(context.pins(), deposits);
-        return build(context, ordered, GatewayPlutus.acceptCosigned(), requiredSigners, evaluator);
+        PlutusData action = context.pins().openVault() ? OpenVaultPlutus.acceptCosigned(context.pins().asset())
+                : GatewayPlutus.acceptCosigned();
+        return build(context, ordered, action, requiredSigners, evaluator);
     }
 
     /**
@@ -155,7 +157,9 @@ public final class AcceptTxBuilder {
             }
             inclusion.add(proof);
         }
-        return build(context, ordered, GatewayPlutus.acceptProved(inclusion), List.of(), evaluator);
+        PlutusData action = pins.openVault() ? OpenVaultPlutus.acceptProved(inclusion, pins.asset())
+                : GatewayPlutus.acceptProved(inclusion);
+        return build(context, ordered, action, List.of(), evaluator);
     }
 
     /** The vault's {@code DepositId} of {@code outpoint}, as the script computes it from the spent outRef (D8f). */
@@ -178,6 +182,12 @@ public final class AcceptTxBuilder {
      */
     public static boolean depositShaped(ResolvedOutput utxo, VaultPins pins) {
         if (!utxo.sameAddress(pins.vaultAddress()) || utxo.inlineDatum().isEmpty()) return false;
+        if (pins.openVault()) {
+            // ADR-065 V19: a lane's Accept spends deposit-shaped outputs whose laneOf(value) is the lane, so exactly
+            // the lane asset (one native asset) and lovelace.
+            return VaultOutputShape.classifyOpen(utxo.inlineDatum().get()) == VaultOutputShape.DEPOSIT
+                    && utxo.assets().size() == 1 && utxo.assets().containsKey(pins.asset());
+        }
         if (VaultOutputShape.classify(utxo.inlineDatum().get()) != VaultOutputShape.DEPOSIT) return false;
         return utxo.assets().isEmpty()
                 || (!pins.adaVault() && utxo.assets().size() == 1 && utxo.assets().containsKey(pins.asset()));
@@ -224,9 +234,18 @@ public final class AcceptTxBuilder {
         }
         Map<AssetId, BigInteger> assets = asset.signum() == 0 ? Map.of() : Map.of(pins.asset(), asset);
         TransactionOutput continuation = PayoutTxBuilder.output(pins.vaultAddress(), lovelace, assets,
-                GatewayPlutus.continuation(List.of()));
-        if (lovelace.compareTo(new MinAdaCalculator(pp).calculateMinAda(continuation)) < 0) {
-            throw new PayoutTxBuilder.BuildException("the merged deposits do not cover the continuation's min-UTxO");
+                PayoutTxBuilder.continuationDatum(pins, List.of()));
+        BigInteger supplement = BigInteger.ZERO;
+        BigInteger minUtxo = new MinAdaCalculator(pp).calculateMinAda(continuation);
+        if (lovelace.compareTo(minUtxo) < 0) {
+            if (!pins.openVault()) {
+                throw new PayoutTxBuilder.BuildException("the merged deposits do not cover the continuation's"
+                        + " min-UTxO");
+            }
+            // ADR-065 V25: the open vault's continuation may hold more lovelace than its inputs, never less; the
+            // shortfall at today's byte price comes from the fee wallet, so an Accept never fails for it.
+            BigInteger coin = PayoutTxBuilder.coveredMinAda(continuation, pp);
+            supplement = coin.subtract(lovelace);
         }
         List<TransactionOutput> outputs = new ArrayList<>();
         outputs.add(continuation);
@@ -285,7 +304,7 @@ public final class AcceptTxBuilder {
         resolved.put(context.anchor().outpoint(), context.anchor());
         resolved.put(context.exitMode().outpoint(), context.exitMode());
         context.scriptRefs().forEach(ref -> resolved.put(ref.outpoint(), ref));
-        BigInteger fee = PayoutTxBuilder.balance(tx, changeIndex, context.funding(), BigInteger.ZERO, collateral,
+        BigInteger fee = PayoutTxBuilder.balance(tx, changeIndex, context.funding(), supplement, collateral,
                 resolved.values(), pp, evaluator, requiredSigners.size());
         byte[] cbor = PayoutTxBuilder.serialize(tx);
         List<Hash32> ids = deposits.stream().map(deposit -> depositId(pins, deposit.outpoint())).toList();

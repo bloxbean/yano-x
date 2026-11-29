@@ -75,7 +75,13 @@ public final class VaultReconciliation {
      * @param continuationFloor the profile's {@code continuationFloor} (D11, V6), expected in lovelace on top of the
      *                          lovelace liabilities
      */
-    public record Vault(Hash32 vaultId, AssetId asset, byte[] vaultAddress, BigInteger continuationFloor) {
+    public record Vault(Hash32 vaultId, AssetId asset, byte[] vaultAddress, BigInteger continuationFloor,
+                        boolean lane) {
+        /** A dedicated vault. */
+        public Vault(Hash32 vaultId, AssetId asset, byte[] vaultAddress, BigInteger continuationFloor) {
+            this(vaultId, asset, vaultAddress, continuationFloor, false);
+        }
+
         public Vault {
             Objects.requireNonNull(vaultId, "vault id");
             Objects.requireNonNull(asset, "asset");
@@ -91,7 +97,8 @@ public final class VaultReconciliation {
         }
 
         public static Vault of(VaultPins pins) {
-            return new Vault(pins.vaultId(), pins.asset(), pins.vaultAddress(), pins.continuationFloor());
+            return new Vault(pins.vaultId(), pins.asset(), pins.vaultAddress(), pins.continuationFloor(),
+                    pins.openVault());
         }
     }
 
@@ -244,7 +251,10 @@ public final class VaultReconciliation {
             BigInteger quantity = ada ? BigInteger.ZERO : out.quantityOf(vault.asset());
             BigInteger coins = out.lovelace();
             if (out.assets().keySet().stream().anyMatch(id -> !id.equals(vault.asset()))) foreign++;
-            if (PayoutTxBuilder.accepted(out, vault.vaultAddress(), vault.asset())) {
+            boolean accepted = vault.lane()
+                    ? PayoutTxBuilder.acceptedLane(out, vault.vaultAddress(), vault.vaultId(), vault.asset())
+                    : PayoutTxBuilder.accepted(out, vault.vaultAddress(), vault.asset());
+            if (accepted) {
                 asset.accepted = asset.accepted.add(quantity);
                 lovelace.accepted = lovelace.accepted.add(coins);
                 acceptedOutputs++;
@@ -390,6 +400,138 @@ public final class VaultReconciliation {
         OptionalLong oldest = consensus.reserved().stream().mapToLong(ClaimLeafV1::reservedAtMs).min();
         return new Report(vault.vaultId(), vault.asset(), consensus.height(), scan.point(), verdict, units,
                 seen.size(), consensus.reserved().size(), oldest, pending, notes);
+    }
+
+    /** ADR-065: one listed lane of the open vault under reconciliation, with its consensus side. */
+    public record OpenLane(VaultPins pins, Consensus consensus) {
+        public OpenLane {
+            Objects.requireNonNull(pins, "pins");
+            Objects.requireNonNull(consensus, "consensus");
+            if (!pins.openVault()) throw new IllegalArgumentException("not a lane of the open vault");
+        }
+    }
+
+    /** ADR-065: the reports of an open vault, one per listed lane, and the one open-vault bucket. */
+    public record OpenReport(List<Report> lanes, Report bucket) {
+        public OpenReport {
+            lanes = List.copyOf(lanes);
+            Objects.requireNonNull(bucket, "bucket");
+        }
+
+        public List<Report> all() {
+            List<Report> all = new ArrayList<>(lanes);
+            all.add(bucket);
+            return all;
+        }
+    }
+
+    /**
+     * ADR-065 D12, D16: the reconciliation of the open vault, per lane, from one complete scan of the open address.
+     * A lane's backing is its accepted custody (datum-bound, lane-clean: {@link PayoutTxBuilder#acceptedLane}) plus
+     * every live deposit-shaped output with {@code laneOf(value)} equal to the lane whose record is {@code CREDITED}; each
+     * lane is then reconciled exactly as a dedicated vault ({@link #reconcile}) against its own counters. Every other
+     * output at the address, whatever it carries, is no lane's liability and goes to the one <b>open-vault bucket</b>,
+     * classified by its record ({@code deposits}, keyed by the id the observer reports: the datum lane of a clean top-up,
+     * {@code laneOf(value)} otherwise): held ({@code PENDING_LISTING}), released, malformed, other uncredited,
+     * operational (an unlisted lane's top-up), unattributed, or in flight (no record yet). Claiming a held deposit moves
+     * its value from the bucket to its lane. The bucket never alerts: it holds no liability.
+     */
+    public static OpenReport reconcileOpen(OpenVaultPins open, List<OpenLane> lanes,
+                                           Function<Hash32, Optional<DepositRecordV1>> deposits, L1Scan scan,
+                                           long height) {
+        Objects.requireNonNull(open, "open");
+        Objects.requireNonNull(scan, "scan");
+        Hash32 openId = open.openVaultId();
+        if (!scan.complete() || scan.point().isEmpty()) {
+            String why = !scan.complete() ? "the L1 scan is incomplete"
+                    : "the L1 view names no applied point (slot and block hash)";
+            List<Report> unavailable = new ArrayList<>();
+            for (OpenLane lane : lanes) {
+                unavailable.add(Report.unavailable(lane.pins().vaultId(), lane.pins().asset(), why));
+            }
+            return new OpenReport(unavailable, Report.unavailable(openId, AssetId.ADA, why));
+        }
+        Map<Hash32, List<ResolvedOutput>> byLane = new LinkedHashMap<>();
+        Map<Hash32, OpenLane> listed = new LinkedHashMap<>();
+        for (OpenLane lane : lanes) {
+            listed.put(lane.pins().vaultId(), lane);
+            byLane.put(lane.pins().vaultId(), new ArrayList<>());
+        }
+        Map<String, BigInteger[]> bucket = new LinkedHashMap<>();
+        for (String category : List.of("held", "released", "malformed", "uncredited", "operational", "unattributed",
+                "in-flight")) {
+            bucket.put(category, new BigInteger[] {BigInteger.ZERO, BigInteger.ZERO});
+        }
+        TreeSet<ResolvedOutput.Outpoint> seen = new TreeSet<>();
+        List<ResolvedOutput> ordered = new ArrayList<>(scan.outputs());
+        ordered.sort((a, b) -> a.outpoint().compareTo(b.outpoint()));
+        int counted = 0;
+        for (ResolvedOutput out : ordered) {
+            if (!out.sameAddress(open.address()) || !seen.add(out.outpoint())) continue;
+            counted++;
+            Hash32 valueLane = open.laneOf(out.assets());
+            Optional<Hash32> custodyOf = listed.values().stream()
+                    .filter(lane -> PayoutTxBuilder.accepted(out, lane.pins())).map(lane -> lane.pins().vaultId())
+                    .findFirst();
+            if (custodyOf.isPresent()) {
+                byLane.get(custodyOf.get()).add(out);
+                continue;
+            }
+            boolean depositShaped = out.inlineDatum().map(VaultOutputShape::classifyOpen)
+                    .filter(shape -> shape == VaultOutputShape.DEPOSIT).isPresent();
+            Optional<Hash32> topUpLane = out.assets().isEmpty() ? out.inlineDatum()
+                    .flatMap(org.yanoproject.x.assets.contracts.LaneTopUpV1::decode)
+                    .map(org.yanoproject.x.assets.contracts.LaneTopUpV1::laneId) : Optional.empty();
+            Hash32 id = topUpLane.orElse(valueLane);
+            Optional<DepositRecordV1> record = deposits.apply(GatewayIds.depositId(id, out.outpoint().txId(),
+                    out.outpoint().index()));
+            if (depositShaped && listed.containsKey(valueLane) && record.isPresent()
+                    && record.get().status() == DepositRecordV1.Status.CREDITED) {
+                byLane.get(valueLane).add(out);
+                continue;
+            }
+            String category;
+            if (record.isEmpty()) {
+                category = "in-flight";
+            } else if (record.get().status() == DepositRecordV1.Status.UNCREDITED) {
+                category = switch (record.get().reason()) {
+                    case PENDING_LISTING -> "held";
+                    case RELEASED -> "released";
+                    case DATUM_MALFORMED -> "malformed";
+                    default -> "uncredited";
+                };
+            } else if (record.get().status() == DepositRecordV1.Status.OPERATIONAL) {
+                category = "operational";
+            } else {
+                // UNATTRIBUTED, or a CREDITED record of an unlisted id this scan cannot place in a lane.
+                category = "unattributed";
+            }
+            BigInteger[] sums = bucket.get(category);
+            sums[0] = sums[0].add(out.lovelace());
+            sums[1] = sums[1].add(BigInteger.valueOf(out.assets().size()));
+        }
+        List<Report> reports = new ArrayList<>();
+        for (OpenLane lane : lanes) {
+            VaultPins pins = lane.pins();
+            reports.add(reconcile(Vault.of(pins), lane.consensus(),
+                    new L1Scan(scan.point(), byLane.get(pins.vaultId()), true)));
+        }
+        List<Unit> units = new ArrayList<>();
+        List<String> notes = new ArrayList<>();
+        bucket.forEach((category, sums) -> {
+            units.add(new Unit("lovelace:" + category, BigInteger.ZERO, BigInteger.ZERO, BigInteger.ZERO,
+                    BigInteger.ZERO, BigInteger.ZERO, BigInteger.ZERO,
+                    category.equals("unattributed") || category.equals("operational") ? BigInteger.ZERO : sums[0],
+                    category.equals("unattributed") || category.equals("operational") ? sums[0] : BigInteger.ZERO,
+                    category.equals("in-flight") ? sums[0] : BigInteger.ZERO, sums[0], BigInteger.ZERO,
+                    Verdict.BALANCED, category + " outputs at the open address: no lane's liability (ADR-065 D12)"));
+            if (sums[1].signum() > 0) notes.add(category + ": " + sums[1] + " native asset entr(ies)");
+        });
+        notes.add("the open-vault bucket holds held, released, malformed and unattributed outputs; claiming a held "
+                + "deposit moves its value to its lane");
+        Report bucketReport = new Report(openId, AssetId.ADA, height, scan.point(), Verdict.BALANCED, units, counted,
+                0, OptionalLong.empty(), List.of(), notes);
+        return new OpenReport(reports, bucketReport);
     }
 
     private static Unit unit(String name, BigInteger liabilities, BigInteger floor, Sums sums) {
