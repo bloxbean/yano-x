@@ -39,6 +39,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 
 /**
  * This node's periodic L1 reconciliation (ADR-059 D15), read-only and node-local: per vault it scans every output at
@@ -152,9 +153,10 @@ final class ReconciliationTask {
      * informational only (Q43). Normal mode needs the flag confirmed not recorded by the members' rule (O18, Q47) and
      * the thread verified {@code NORMAL}; otherwise every report is UNAVAILABLE. Committed reads stay pinned per vault
      * (one height before and after). The flag is read again after a normal pass by the same rule (Q46): recorded
-     * reports the snapshot in exit mode, unconfirmed leaves no verdict. A shortfall computed from committed state above
-     * H0 may reflect an L1 observation the snapshot predates (O19): the WHOLE pass is taken again, at most
-     * {@link #ATTEMPTS} times, and otherwise every report is UNAVAILABLE.
+     * reports the snapshot in exit mode, unconfirmed leaves no verdict. A {@code DISCREPANCY} or {@code FLOOR_SHORT}
+     * computed from committed state above H0 may reflect an L1 observation the snapshot predates (O19): the WHOLE pass
+     * is taken again, reading the vaults that triggered it first, right after the new snapshot (O22), at most
+     * {@link #ATTEMPTS} times, and otherwise every report is UNAVAILABLE. {@code IN_FLIGHT} is not an alert and stands.
      */
     private List<Report> pass() {
         Optional<NodeL1View.ThreadPins> thread = threadPins();
@@ -169,6 +171,7 @@ final class ReconciliationTask {
             addresses.add(open.address());
             addresses.add(open.shardAddress());
         });
+        Set<Hash32> first = Set.of();
         for (int attempt = 0; attempt < ATTEMPTS; attempt++) {
             Optional<Taken> taken = take(addresses);
             if (taken.isEmpty()) {
@@ -184,22 +187,39 @@ final class ReconciliationTask {
                         + flag.map(String::valueOf).orElse("unconfirmed") + ", thread " + mode + ")");
             }
             if (exit) return exitModeReports(snapshot);
-            List<Report> reports = normalReports(taken.get());
+            List<Report> reports = normalReports(taken.get(), first);
             // Q46: the flag again, by the same rule. A freeze recorded while committed state was read reports the same
             // L1 snapshot in exit mode; a flag that cannot be confirmed now leaves no verdict.
             Optional<Boolean> after = committed.exitModeRule(openVault.isPresent());
             if (after.isEmpty()) return unavailableAll("the exit-mode flag could not be confirmed after the pass");
             if (after.get()) return exitModeReports(snapshot);
             Optional<Long> covered = taken.get().coveredHeight();
-            boolean newer = reports.stream().anyMatch(report -> SHORTFALLS.contains(report.verdict())
-                    && (covered.isEmpty() || report.height() > covered.get()));
-            if (!newer) return reports;
+            Set<Hash32> newer = new LinkedHashSet<>();
+            for (Report report : reports) {
+                if (SHORTFALLS.contains(report.verdict())
+                        && (covered.isEmpty() || report.height() > covered.get())) {
+                    newer.add(unitOf(report.vaultId()));
+                }
+            }
+            if (newer.isEmpty()) return reports;
+            first = newer; // O22: the retake reads these right after its snapshot, before committed state moves on
         }
         return unavailableAll("committed state newer than the L1 snapshot");
     }
 
-    /** The verdicts a newer committed state could explain away (O19). */
-    private static final Set<Verdict> SHORTFALLS = Set.of(Verdict.DISCREPANCY, Verdict.FLOOR_SHORT, Verdict.IN_FLIGHT);
+    /**
+     * The alerting verdicts a newer committed state could explain away (O19). {@code IN_FLIGHT} is not an alert and
+     * stands (O22): retaking on it would not converge under traffic.
+     */
+    private static final Set<Verdict> SHORTFALLS = Set.of(Verdict.DISCREPANCY, Verdict.FLOOR_SHORT);
+
+    /** The unit a report belongs to: a dedicated vault's id, or the open vault's id for a lane or its bucket. */
+    private Hash32 unitOf(Hash32 reportId) {
+        for (VaultPins pins : vaults) {
+            if (pins.vaultId().equals(reportId)) return reportId;
+        }
+        return openVault.map(settings -> settings.openVault().orElseThrow().pins().openVaultId()).orElse(reportId);
+    }
 
     /**
      * Q55: no snapshot could be taken. When the ledger flag establishes exit mode, one address-scoped UNAVAILABLE row
@@ -239,25 +259,42 @@ final class ReconciliationTask {
         });
     }
 
-    private List<Report> normalReports(Taken taken) {
-        List<Report> reports = new ArrayList<>();
+    /**
+     * Every report of a normal pass, in the canonical order (each dedicated vault, then the open vault's lanes and
+     * bucket). The units in {@code first} (O22: those whose shortfall triggered this retake) are read first, right
+     * after the snapshot, then the rest.
+     */
+    private List<Report> normalReports(Taken taken, Set<Hash32> first) {
+        Map<Hash32, Supplier<List<Report>>> units = new LinkedHashMap<>();
         for (VaultPins pins : vaults) {
-            try {
-                reports.add(reconcile(pins, taken.snapshot()));
-            } catch (RuntimeException failure) {
-                reports.add(unavailable(pins, "the pass failed: " + failure));
-            }
+            units.put(pins.vaultId(), () -> {
+                try {
+                    return List.of(reconcile(pins, taken.snapshot()));
+                } catch (RuntimeException failure) {
+                    return List.of(unavailable(pins, "the pass failed: " + failure));
+                }
+            });
         }
-        if (openVault.isPresent()) {
-            doctor();
-            AssetSettlementSettings settings = openVault.get();
-            try {
-                reports.addAll(reconcileOpen(settings, taken));
-            } catch (RuntimeException failure) {
-                reports.addAll(openUnavailable(settings.openVault().orElseThrow().pins(),
-                        committed.lanes().orElse(List.of()), "the pass failed: " + failure));
-            }
-        }
+        openVault.ifPresent(settings -> {
+            OpenVaultPins open = settings.openVault().orElseThrow().pins();
+            units.put(open.openVaultId(), () -> {
+                doctor();
+                try {
+                    return reconcileOpen(settings, taken);
+                } catch (RuntimeException failure) {
+                    return openUnavailable(open, committed.lanes().orElse(List.of()), "the pass failed: " + failure);
+                }
+            });
+        });
+        Map<Hash32, List<Report>> read = new HashMap<>();
+        units.forEach((id, unit) -> {
+            if (first.contains(id)) read.put(id, unit.get());
+        });
+        units.forEach((id, unit) -> {
+            if (!read.containsKey(id)) read.put(id, unit.get());
+        });
+        List<Report> reports = new ArrayList<>();
+        units.keySet().forEach(id -> reports.addAll(read.get(id)));
         return reports;
     }
 

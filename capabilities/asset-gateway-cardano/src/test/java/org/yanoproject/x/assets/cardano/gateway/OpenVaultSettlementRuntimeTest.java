@@ -502,6 +502,9 @@ class OpenVaultSettlementRuntimeTest {
         boolean exitMode;
         boolean exitModeUnreadable;
         boolean countersUnreadable;
+        /** Runs when the record of {@code depositHook} is looked up (O22: a block landing mid-pass). */
+        Hash32 depositHook;
+        Runnable onDeposit = () -> { };
         final Set<Hash32> unresolvable = new HashSet<>();
         List<Hash32> lanes = List.of(LANE_A_ID, LANE_B_ID);
         final Map<Hash32, org.yanoproject.x.assets.contracts.AssetAccounts.VaultCounters> counters = new HashMap<>();
@@ -535,8 +538,11 @@ class OpenVaultSettlementRuntimeTest {
                 }
                 case SettlementQueries.CLAIM_BY_SEQUENCE -> new ArrayList<>(leaves.keySet())
                         .get((int) SettlementQueries.decodeSequence(request)).bytes();
-                case SettlementQueries.DEPOSIT -> Optional.ofNullable(deposits.get(Hash32.of(request)))
-                        .map(DepositRecordV1::encode).orElse(new byte[0]);
+                case SettlementQueries.DEPOSIT -> {
+                    if (Hash32.of(request).equals(depositHook)) onDeposit.run();
+                    yield Optional.ofNullable(deposits.get(Hash32.of(request))).map(DepositRecordV1::encode)
+                            .orElse(new byte[0]);
+                }
                 case SettlementQueries.REGISTRY -> registry(Hash32.of(request));
                 case OpenVaultQueries.LANES -> PaymentsRecords.encodeLanes(lanes);
                 case OpenVaultQueries.EXIT_MODE -> {
@@ -1636,6 +1642,40 @@ class OpenVaultSettlementRuntimeTest {
     }
 
     /**
+     * O22: a block landing between the first vault's committed reads and the open vault's while a lane is IN_FLIGHT:
+     * IN_FLIGHT is not an alert and stands, so the pass is not retaken and does not end UNAVAILABLE.
+     */
+    @Test
+    void inFlightAboveTheCoveredHeightStandsUnderTraffic() throws Exception {
+        VaultReconciliation.Report laneA = ownInserts(false, true);
+        assertThat(laneA.verdict()).as(laneA.toString()).isEqualTo(VaultReconciliation.Verdict.IN_FLIGHT);
+        assertThat(laneA.height()).isEqualTo(8);
+        assertThat(pinnedReads).isEqualTo(1);
+    }
+
+    /**
+     * O22: a lane DISCREPANCY read above the covered height while a block lands after the first vault's reads on
+     * every pass converges on the retake: the retake reads the open vault first, right after its snapshot, at the
+     * covered height, so the (here genuine) DISCREPANCY stands instead of the pass ending UNAVAILABLE.
+     */
+    @Test
+    void aDiscrepancyAboveTheCoveredHeightConvergesOnTheRetake() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.counters.put(LANE_A_ID, owes(1_000_700, 61_400_000)); // a credit no L1 output backs
+        node.ledger.counters.put(LANE_B_ID, owes(1_000_000, 60_000_000));
+        blockAfterTheFirstVaultsReads(node);
+        ReconciliationTask task = reconciliation(node);
+        task.runOnce();
+        assertThat(pinnedReads).isEqualTo(2);
+        VaultReconciliation.Report laneA = report(task, LANE_A_ID);
+        assertThat(laneA.verdict()).as(laneA.toString()).isEqualTo(VaultReconciliation.Verdict.DISCREPANCY);
+        assertThat(laneA.height()).isEqualTo(8);
+        assertThat(task.lastReports()).extracting(VaultReconciliation.Report::verdict)
+                .doesNotContain(VaultReconciliation.Verdict.UNAVAILABLE);
+    }
+
+    /**
      * Q49: this node's pending insert groups are captured BEFORE the L1 snapshot; transactions recorded after it are
      * not candidates of that pass, so the shard falls back to the conservative note.
      */
@@ -1647,6 +1687,34 @@ class OpenVaultSettlementRuntimeTest {
 
     /** The Q37 scenario; {@code afterSnapshot} records the pending transactions only after the pass's pinned read. */
     VaultReconciliation.Report ownInserts(boolean afterSnapshot) throws Exception {
+        return ownInserts(afterSnapshot, false);
+    }
+
+    /**
+     * A junk output at the dedicated vault address whose record lookup (a committed read of the first vault, before
+     * the open vault's) lands one block: the committed height moves past the height the snapshot covers, once after
+     * every pinned read.
+     */
+    void blockAfterTheFirstVaultsReads(Node node) throws Exception {
+        String junk = "6f".repeat(32);
+        put(utxo(junk, 0, enterprise(DEDICATED_HASH), 1_000_000, List.of(), null, null));
+        node.ledger.depositHook = GatewayIds.depositId(settingsDedicatedId(), Hash32.ofHex(junk), 0);
+        boolean[] armed = {false};
+        node.ledger.onDeposit = () -> {
+            if (armed[0]) {
+                armed[0] = false;
+                node.ledger.height++;
+            }
+        };
+        Runnable[] arm = new Runnable[1];
+        arm[0] = () -> {
+            armed[0] = true;
+            afterPinnedRead = arm[0];
+        };
+        afterPinnedRead = arm[0];
+    }
+
+    VaultReconciliation.Report ownInserts(boolean afterSnapshot, boolean blockMidPass) throws Exception {
         init(OpenVaultBackend.AIKEN).seed(500);
         Node node = new Node(MEMBER_SEED);
         int shard = 11;
@@ -1683,6 +1751,9 @@ class OpenVaultSettlementRuntimeTest {
         };
         if (afterSnapshot) {
             afterPinnedRead = record;
+        } else if (blockMidPass) {
+            record.run();
+            blockAfterTheFirstVaultsReads(node);
         } else {
             record.run();
             assertThat(assembly.pendingGroups(open).get(shard)).hasSize(3);

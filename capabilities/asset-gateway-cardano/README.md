@@ -205,12 +205,13 @@ pins are derived at runtime from the committed registry (`asset-payments/lanes` 
 - **Committed state against the snapshot.** The committed height is read immediately before the snapshot; committed
   state at that height reflects only L1 observations that were stable before the snapshot, so the snapshot covers
   it. Committed reads are not part of the pinned read: in normal mode they are pinned per vault to one committed
-  height. When any report is a shortfall (`DISCREPANCY`, `FLOOR_SHORT` or `IN_FLIGHT`) computed from committed
-  state above that height, for example a deposit credited after the snapshot, the WHOLE pass is taken again (a new
-  covered height, a new full snapshot, a new mode decision and every report), at most 3 times, and otherwise every
-  report is `UNAVAILABLE` ("committed state newer than the L1 snapshot"). So every row of a pass has one L1 point and
-  one mode. In exit mode the committed height is informational
-  only and never invalidates the raw L1 totals.
+  height. When any report is an alerting shortfall (`DISCREPANCY` or `FLOOR_SHORT`) computed from committed state
+  above that height, for example a deposit credited after the snapshot, the WHOLE pass is taken again (a new covered
+  height, a new full snapshot, a new mode decision and every report), at most 3 times, and otherwise every report is
+  `UNAVAILABLE` ("committed state newer than the L1 snapshot"). A retake reads the vaults (or the open vault) whose
+  shortfall triggered it first, right after its snapshot, so it converges while blocks keep landing. `IN_FLIGHT` is
+  not an alert and stands at any height. So every row of a pass has one L1 point and one mode. In exit mode the
+  committed height is informational only and never invalidates the raw L1 totals.
 - **Exit mode.** Exit mode is the ledger's recorded freeze, or the exit-mode thread verified in `EXIT` in the pass's
   snapshot by the exit-mode observer's own strict decoder (a 32-byte frozen root and in-range height and timestamp; a
   malformed datum is neither `EXIT` nor `NORMAL`). Then every pass reports, per address (each dedicated vault's and
