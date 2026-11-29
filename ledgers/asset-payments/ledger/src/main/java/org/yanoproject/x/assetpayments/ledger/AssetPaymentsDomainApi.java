@@ -183,6 +183,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
         out.put("withdrawalsEnabled", !chain.info().payoutObserverId().isEmpty());
         out.put("minAdaPayout", chain.info().minAdaPayout().toString());
         out.put("payoutLovelaceCap", chain.info().payoutLovelaceCap().toString());
+        out.put("minQueuedVaultLovelace", chain.info().minQueuedVaultLovelace().toString());
         out.put("depositDatumBounds", Map.of("maxBytes", chain.info().depositDatumBounds().maxBytes(),
                 "maxDepth", chain.info().depositDatumBounds().maxDepth()));
         out.put("domainStatus", chain.info().domainStatus().map(bytes -> {
@@ -599,8 +600,11 @@ final class AssetPaymentsDomainApi implements DomainApi {
         view.put("reservedHeight", leaf.reservedHeight());
         view.put("reservedAtMs", leaf.reservedAtMs());
         view.put("status", status.status().name());
+        // D11: a token claim below settlement.min-queued-vault-lovelace never joins a settlement queue; only Exit pays it.
+        boolean queued = vault.map(entry -> entry.asset().isAda()).orElse(true) || amount.signum() == 0
+                || leaf.vaultLovelace().compareTo(chain.info().minQueuedVaultLovelace()) >= 0;
         view.put("lifecycle", switch (status.status()) {
-            case RESERVED -> claim.inOpenBatch() ? "SETTLING" : "RESERVED";
+            case RESERVED -> claim.inOpenBatch() ? "SETTLING" : queued ? "RESERVED" : "EXIT_ONLY";
             case PAID -> "PAID";
             case PAID_MISMATCH -> "PAID_MISMATCH";
         });

@@ -8,7 +8,7 @@ import { fromHex, toHex } from './lib/hex';
 import { bodyFromJson, credentialFromAddress, encodeEnvelope, intentId, sessionMessage, type Action } from './lib/intents';
 import { generateSessionKey, type StoredSession } from './lib/session';
 import type { ConnectedWallet } from './lib/wallet';
-import { ACCOUNT, ADA, INFO } from './test/fixtures';
+import { ACCOUNT, ADA, INFO, USDM } from './test/fixtures';
 
 const RECIPIENT = 'ab'.repeat(28);
 const OTHER_KEY = '0e'.repeat(28);
@@ -133,6 +133,22 @@ describe('the intent pipeline', () => {
     const mainnet = bech32Encode('addr', fromHex(`61${OTHER_KEY}`));
     await expect(withdraw(context(api), { vaultId: ADA.vaultId, amount: '5', all: false, lovelace: '0', to: mainnet },
       undefined)).rejects.toThrow('This is a mainnet address; this ledger is on testnet.');
+  });
+
+  it('refuses a token withdrawal whose min-ADA would leave it payable only by Exit', async () => {
+    const { api } = fakeApi();
+    const to = bech32Encode('addr_test', fromHex(`60${OTHER_KEY}`));
+    const input = (lovelace: string) => ({ vaultId: USDM.vaultId, amount: '5', all: false, lovelace, to });
+    const review = () => vi.fn(async () => { throw new Error('reviewed'); });
+    const below = context(api, review());
+    await expect(withdraw(below, input('1299999'), undefined))
+      .rejects.toThrow('a USDM withdrawal needs at least 1.3 ADA of min-ADA credit');
+    expect(below.review).not.toHaveBeenCalled();
+    // At the threshold the withdrawal goes on to the review step.
+    await expect(withdraw(context(api, review()), input('1300000'), undefined)).rejects.toThrow('reviewed');
+    // A node that does not report the threshold leaves the check to the ledger.
+    const older = { ...context(api, review()), info: { ...INFO, minQueuedVaultLovelace: undefined } };
+    await expect(withdraw(older, input('0'), undefined)).rejects.toThrow('reviewed');
   });
 
   it('acts for another account given by its bech32 or hex id, on this network only', async () => {

@@ -7,8 +7,27 @@ import { usePayments, useWithdrawals } from '../state';
 import { Badge, Card, EmptyState, ErrorBox, Mono, Skeleton } from '../ui';
 import { Stepper, type Step } from './common';
 
-/** RESERVED → SETTLING → PAID (or PAID_MISMATCH) as a stepper. */
+/** The badge for a claim's lifecycle; EXIT_ONLY is a reserved claim no settlement batch will pay (ADR-059 D11). */
+export function lifecycleBadge(lifecycle: string): { label: string; tone: 'accent' | 'rose' | 'amber' } {
+  if (lifecycle === 'PAID') return { label: 'PAID', tone: 'accent' };
+  if (lifecycle === 'PAID_MISMATCH') return { label: 'PAID_MISMATCH', tone: 'rose' };
+  if (lifecycle === 'EXIT_ONLY') return { label: 'Exit only', tone: 'rose' };
+  return { label: lifecycle, tone: 'amber' };
+}
+
+/** Why a claim without an L1 payout is waiting. */
+export function lifecycleNote(lifecycle: string): string {
+  if (lifecycle === 'SETTLING') return 'Settlement batch open';
+  if (lifecycle === 'EXIT_ONLY') return 'Too little min-ADA for a settlement batch: the operator never pays it, only Exit can';
+  return 'Awaiting settlement';
+}
+
+/** RESERVED → SETTLING → PAID (or PAID_MISMATCH, or EXIT_ONLY) as a stepper. */
 export function lifecycleSteps(lifecycle: string): Step[] {
+  if (lifecycle === 'EXIT_ONLY') {
+    return [{ label: 'Reserved', state: 'done' }, { label: 'Not queued', state: 'failed' },
+      { label: 'Paid by Exit', state: 'todo' }];
+  }
   const order = ['RESERVED', 'SETTLING', 'PAID'];
   const at = lifecycle === 'PAID_MISMATCH' ? 2 : order.indexOf(lifecycle);
   return [
@@ -42,7 +61,7 @@ export function ClaimCard({ claim }: { claim: WithdrawalView }) {
   const vault = info?.vaults.find((entry) => entry.vaultId === claim.vaultId);
   const decimals = info ? decimalsOf(info, claim.vaultId) : 0;
   const link = explorerLink(config?.explorerTxUrl ?? '', claim.l1TxId);
-  const tone = claim.lifecycle === 'PAID' ? 'accent' : claim.lifecycle === 'PAID_MISMATCH' ? 'rose' : 'amber';
+  const badge = lifecycleBadge(claim.lifecycle);
   return (
     <Card className="rise space-y-3 p-4" data-testid={`withdrawal-${claim.claimId}`}>
       <div className="flex flex-wrap items-start justify-between gap-2">
@@ -54,7 +73,7 @@ export function ClaimCard({ claim }: { claim: WithdrawalView }) {
           <div className="text-[11px] text-faint">to <Mono className="text-[11px]" title={claim.recipientAddress ?? claim.recipientHex}>
             {short(claim.recipientAddress ?? claim.recipientHex, 12)}</Mono> · reserved at height {claim.reservedHeight}</div>
         </div>
-        <Badge tone={tone}><span data-testid="lifecycle">{claim.lifecycle}</span></Badge>
+        <Badge tone={badge.tone} title={claim.lifecycle}><span data-testid="lifecycle">{badge.label}</span></Badge>
       </div>
       <Stepper steps={lifecycleSteps(claim.lifecycle)} />
       <div className="text-[11px] text-faint">
@@ -62,7 +81,7 @@ export function ClaimCard({ claim }: { claim: WithdrawalView }) {
           ? link ? <a href={link} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-accent-strong hover:underline">
             L1 payout {short(claim.l1TxId)} <ExternalLink size={11} /></a>
             : <span>L1 payout <Mono className="break-all text-[11px]">{claim.l1TxId}</Mono></span>
-          : claim.lifecycle === 'SETTLING' ? 'Settlement batch open' : 'Awaiting settlement'}
+          : lifecycleNote(claim.lifecycle)}
         <span className="ml-2">claim <Mono className="text-[11px]" title={claim.claimId}>{short(claim.claimId, 6)}</Mono></span>
       </div>
     </Card>

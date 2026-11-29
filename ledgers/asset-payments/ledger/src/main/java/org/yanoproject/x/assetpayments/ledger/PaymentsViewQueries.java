@@ -104,6 +104,7 @@ final class PaymentsViewQueries {
         out.add(AssetCbor.bstr(state.get(AssetPaymentsContract.domainStatusKey()).orElse(new byte[0])));
         out.add(AssetCbor.uint(settings.depositDatumBounds().maxBytes()));
         out.add(AssetCbor.uint(settings.depositDatumBounds().maxDepth()));
+        out.add(AssetCbor.uint(settings.settlement().minQueuedVaultLovelace()));
         return AssetCbor.encode(out);
     }
 
@@ -245,9 +246,10 @@ final class PaymentsViewQueries {
 
     record Info(byte[] domainRecord, long maxIntentTtlMs, String depositObserverId, String payoutObserverId,
                 BigInteger minAdaPayout, BigInteger payoutLovelaceCap, List<RegistryEntryV1> vaults,
-                Optional<byte[]> domainStatus, AssetPaymentsSettings.DatumBounds depositDatumBounds) {
+                Optional<byte[]> domainStatus, AssetPaymentsSettings.DatumBounds depositDatumBounds,
+                BigInteger minQueuedVaultLovelace) {
         static Info decode(byte[] payload) {
-            List<DataItem> items = AssetCbor.decodeArray(payload, 10).getDataItems();
+            List<DataItem> items = AssetCbor.decodeArray(payload, 11).getDataItems();
             List<RegistryEntryV1> vaults = new ArrayList<>();
             for (DataItem item : AssetCbor.array(items.get(6), 0, AssetPaymentsContract.MAX_VAULTS).getDataItems()) {
                 vaults.add(RegistryEntryV1.decode(AssetCbor.bytes(item, 1, AssetCbor.MAX_WIRE_BYTES)));
@@ -259,7 +261,8 @@ final class PaymentsViewQueries {
                     AssetCbor.uint(items.get(5), Quantities.MAX_U64), vaults,
                     status.length == 0 ? Optional.empty() : Optional.of(status),
                     new AssetPaymentsSettings.DatumBounds((int) AssetCbor.uintLong(items.get(8)),
-                            (int) AssetCbor.uintLong(items.get(9))));
+                            (int) AssetCbor.uintLong(items.get(9))),
+                    AssetCbor.uint(items.get(10), Quantities.MAX_U64));
         }
     }
 

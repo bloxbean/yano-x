@@ -266,6 +266,15 @@ export interface WithdrawInput {
   to: string;
 }
 
+/**
+ * The min-ADA (lovelace) a withdrawal of this vault must carry for the operator to settle it, or null when there is
+ * none: an ADA vault, or a node that does not report it. Below it the ledger reserves the claim but never queues it,
+ * so only Exit can pay it (ADR-059 D11).
+ */
+export function settlementMinAda(info: Info, vault: VaultView): bigint | null {
+  return vault.asset.ada || info.minQueuedVaultLovelace === undefined ? null : BigInt(info.minQueuedVaultLovelace);
+}
+
 export async function withdraw(ctx: FlowContext, input: WithdrawInput, balance: Balance | undefined):
   Promise<Submitted> {
   const { info } = ctx;
@@ -275,6 +284,11 @@ export async function withdraw(ctx: FlowContext, input: WithdrawInput, balance: 
   const recipient = parseAddress(input.to, networkOf(info));
   if (vault.asset.ada && amount < BigInt(info.minAdaPayout)) {
     throw new Error(`an ADA withdrawal is at least ${formatUnits(info.minAdaPayout, 6)} ADA`);
+  }
+  const minAda = settlementMinAda(info, vault);
+  if (minAda !== null && amount > 0n && vaultLovelace < minAda) {
+    throw new Error(`a ${vaultLabel(vault)} withdrawal needs at least ${formatUnits(minAda, 6)} ADA of min-ADA `
+      + 'credit; with less, the operator never settles it and only Exit can pay it');
   }
   return runIntent(ctx, 'REQUEST_WITHDRAWAL', { vaultId: vault.vaultId, recipient: toHex(recipient),
     amount: amount.toString(), vaultLovelace: vaultLovelace.toString() },

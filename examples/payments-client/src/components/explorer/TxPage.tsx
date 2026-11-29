@@ -17,7 +17,7 @@ import { usePayments } from '../../state';
 import { Badge, Copy, EmptyState, ErrorBox, Facts, Mono, Skeleton } from '../../ui';
 import { ProofCheck, Stepper } from '../common';
 import { AccountId, OwnerAddress, ownerLabel, useNetworkId } from '../ids';
-import { lifecycleSteps } from '../Withdrawals';
+import { lifecycleBadge, lifecycleNote, lifecycleSteps } from '../Withdrawals';
 import { Panel } from './Explorer';
 import { useDecodeContext, useOutcome } from './hooks';
 import { KIND_ICONS, L1Link, OutcomeBadge } from './TxRow';
@@ -232,12 +232,12 @@ function RecordPanel({ tx, outcome, raw, error }: { tx: DecodedTx; outcome?: Out
               <div key={String(claim.claimId)} className="space-y-2 rounded-xl border border-line/70 bg-surface-2 px-3 py-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-faint">
                   <span>claim <Mono className="text-[11px]" title={String(claim.claimId)}>{short(String(claim.claimId), 6)}</Mono></span>
-                  <Badge tone={claim.lifecycle === 'PAID' ? 'accent' : claim.lifecycle === 'PAID_MISMATCH' ? 'rose' : 'amber'}>
-                    {String(claim.lifecycle)}</Badge>
+                  <Badge tone={lifecycleBadge(String(claim.lifecycle)).tone} title={String(claim.lifecycle)}>
+                    {lifecycleBadge(String(claim.lifecycle)).label}</Badge>
                 </div>
                 <Stepper steps={lifecycleSteps(String(claim.lifecycle))} />
                 {typeof claim.l1TxId === 'string' ? <L1Link txId={claim.l1TxId} template={config?.explorerTxUrl ?? ''} label="L1 payout" />
-                  : <span className="text-[11px] text-faint">Awaiting settlement on L1</span>}
+                  : <span className="text-[11px] text-faint">{lifecycleNote(String(claim.lifecycle))}</span>}
               </div>
             ))}
             {!config?.explorerTxUrl && claims.some((claim) => typeof claim.l1TxId === 'string') && (

@@ -32,5 +32,5 @@ export const USDM: VaultView = {
 export const INFO: Info = {
   chainId: DOMAIN.chainId, committed: { height: 7, stateRoot: '3c'.repeat(32) }, intentTopic: 'asset-payments.intents',
   intentDomain: DOMAIN, maxIntentTtlMs: 600_000, withdrawalsEnabled: true, minAdaPayout: '1000000',
-  payoutLovelaceCap: '5000000', vaults: [ADA, USDM]
+  payoutLovelaceCap: '5000000', minQueuedVaultLovelace: '1300000', vaults: [ADA, USDM]
 };

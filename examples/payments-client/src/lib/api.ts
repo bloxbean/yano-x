@@ -55,6 +55,11 @@ export interface Info {
   withdrawalsEnabled: boolean;
   minAdaPayout: string;
   payoutLovelaceCap: string;
+  /**
+   * The min-ADA a token withdrawal must carry to join a settlement batch (ADR-059 D11). Below it the claim is
+   * EXIT_ONLY: the operator never settles it and only Exit pays it. Absent on an older node.
+   */
+  minQueuedVaultLovelace?: string;
   vaults: VaultView[];
 }
 

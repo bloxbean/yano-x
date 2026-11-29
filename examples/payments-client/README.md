@@ -76,7 +76,7 @@ JetBrains Mono), cards, badges and header.
 | Deposit | Asset and amount, then the review decoded from the transaction, `signTx`, and a status that follows the deposit to `CREDITED`. |
 | Send | Recipient (account id, bech32 or hex, or a Cardano address), resolved to its account with its registration before the review; asset and amount; then the review with the address and the account in both forms. |
 | Session | Limits and expiry, one wallet prompt. The session card shows used and remaining limits, pays without a prompt, and has **Revoke**. |
-| Withdraw | Amount (or everything available), destination address and the `RESERVED` -> `SETTLING` -> `PAID` tracker, with the L1 payout tx link. |
+| Withdraw | Amount (or everything available), the min-ADA credit a token payout carries, destination address and the `RESERVED` -> `SETTLING` -> `PAID` tracker, with the L1 payout tx link. A token withdrawal below the chain's `minQueuedVaultLovelace` is refused before signing (see below). |
 | Pay request | Paste a payment request link (or its QR payload) to preview and pay it, or make a link for your own account. |
 | Review sheet | The last step before every wallet prompt (see below). |
 | Explorer | Public chain data with no wallet: the latest blocks and transactions, block, transaction and account pages, and search (see [Explorer](#explorer)). |
@@ -290,10 +290,10 @@ pinned to the committed height the answer was read at.
 
 | Method and path | Returns |
 |---|---|
-| `GET info` | Intent domain, topic, TTL, vaults (asset id, ticker, decimals, status, address), withdrawal settings, domain status |
+| `GET info` | Intent domain, topic, TTL, vaults (asset id, ticker, decimals, status, address), withdrawal settings (`minAdaPayout`, `payoutLovelaceCap`, `minQueuedVaultLovelace`), domain status |
 | `GET accounts/{accountId}` | Owner credential; per vault: available, reserved, reserved min-ADA, min-ADA credit, each with its proof |
 | `GET accounts/{accountId}/sessions` | Grants with key, actions, limits, used and remaining amounts, expiry |
-| `GET accounts/{accountId}/withdrawals?before=&limit=` | The account's claims, newest first: amount, recipient, `RESERVED` / `SETTLING` / `PAID` / `PAID_MISMATCH`, L1 payout tx id |
+| `GET accounts/{accountId}/withdrawals?before=&limit=` | The account's claims, newest first: amount, recipient, `RESERVED` / `SETTLING` / `EXIT_ONLY` / `PAID` / `PAID_MISMATCH`, L1 payout tx id |
 | `GET addresses/{addressHex}` | Credential kind, key hash and the account id it owns |
 | `GET receipts/{intentId}` | Receipt (outcome, reason, height) or `found: false`; for an accepted withdrawal, its claim |
 | `GET withdrawals/{claimId}` | One claim and its lifecycle |
@@ -306,6 +306,15 @@ pinned to the committed height the answer was read at.
 `SETTLING` means the claim is in a settlement batch whose result isn't recorded
 yet. It is telemetry, not a consensus status. `PAID` is set only by the payout
 observer, and the L1 payout transaction id comes with it.
+
+`EXIT_ONLY` is a reserved token claim whose min-ADA (`vaultLovelace`) is below
+the chain's `minQueuedVaultLovelace` (`settlement.min-queued-vault-lovelace`,
+ADR-059 D11). The ledger never puts it in a settlement batch, because its payout
+would need min-UTxO from the operator's fee wallet, so only `Exit` can pay it.
+The client refuses such a withdrawal before the review and labels an existing
+one **Exit only**. Tokens received by transfer carry no min-ADA credit, so their
+owner has to deposit the asset from Cardano before withdrawing it (ADR-059
+Q19).
 
 The `deposits/build` body is
 `{vaultId, quantity, lovelace?, changeAddress, utxos: [cip30 utxo hex], beneficiaryAccount?}`.

@@ -1,6 +1,6 @@
 import { ArrowUpFromLine } from 'lucide-react';
-import { useState } from 'react';
-import { withdraw } from '../../flows';
+import { useEffect, useState } from 'react';
+import { settlementMinAda, withdraw } from '../../flows';
 import { formatUnits } from '../../lib/amounts';
 import { addressToBech32 } from '../../lib/bech32';
 import { vaultLabel } from '../../lib/display';
@@ -21,6 +21,16 @@ export function WithdrawFlow({ onClose, initialVault }: { onClose: () => void; i
   const action = useAction();
   const vault = vaults.find((entry) => entry.vaultId === vaultId);
   const balance = view?.balances.find((entry) => entry.vaultId === vaultId);
+  const minAda = info && vault ? settlementMinAda(info, vault) : null;
+  const credit = BigInt(balance?.minAdaCredit ?? '0');
+  // A token payout carries min-ADA from the asset's credit: offer as much as one payout may take.
+  useEffect(() => {
+    if (!vault || vault.asset.ada || !info) return;
+    const cap = BigInt(info.payoutLovelaceCap);
+    setLovelace((credit < cap ? credit : cap).toString());
+  }, [vaultId, balance?.minAdaCredit]); // the vault and its credit only: the user may edit the field after
+  const lovelaceValue = /^\d+$/.test(lovelace.trim()) ? BigInt(lovelace.trim()) : 0n;
+  const exitOnly = minAda !== null && lovelaceValue < minAda;
 
   const go = () => action.run(async () => {
     const submitted = await withdraw(flow(), { vaultId, amount, all, lovelace, to }, balance);
@@ -35,7 +45,7 @@ export function WithdrawFlow({ onClose, initialVault }: { onClose: () => void; i
       footer={<>
         <Button variant="ghost" onClick={onClose}>Cancel</Button>
         <Button onClick={() => void go()} busy={action.busy}
-          disabled={!vault || !to.trim() || (!all && !amount.trim()) || !info?.withdrawalsEnabled}
+          disabled={!vault || !to.trim() || (!all && !amount.trim()) || !info?.withdrawalsEnabled || exitOnly}
           data-testid="withdraw-go">Review &amp; sign</Button>
       </>}>
       <form className="space-y-4" onSubmit={(event) => { event.preventDefault(); void go(); }}>
@@ -63,6 +73,16 @@ export function WithdrawFlow({ onClose, initialVault }: { onClose: () => void; i
             <input className={`${inputClass} font-mono`} inputMode="numeric" value={lovelace} disabled={action.busy}
               onChange={(event) => setLovelace(event.target.value)} data-testid="withdraw-lovelace" />
           </Field>
+        )}
+        {exitOnly && minAda !== null && (
+          <ErrorBox data-testid="withdraw-exit-only">
+            A {vault ? vaultLabel(vault) : ''} payout must carry at least {formatUnits(minAda, 6)} ADA of min-ADA credit,
+            or the operator never settles it and only Exit can pay it.{' '}
+            {credit < minAda
+              ? `This account has ${formatUnits(credit, 6)} ADA of credit for this asset. Tokens received by transfer `
+                + 'carry no credit; deposit this asset from Cardano (its lovelace becomes the credit) to withdraw it.'
+              : `Enter at least ${minAda} lovelace.`}
+          </ErrorBox>
         )}
         <Field label="Destination address" hint="Defaults to your wallet's change address.">
           <input className={`${inputClass} font-mono`} value={to} onChange={(event) => setTo(event.target.value)}
