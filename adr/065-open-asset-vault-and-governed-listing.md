@@ -1,6 +1,6 @@
 # ADR-065 — Open asset vault: one genesis vault for any native token, credited only after a governed listing
 
-- **Status:** Proposed (2026-11-30, r8). r2–r6 answer review rounds 1–5; r7 and r8 are implementation-review clarifications by Fable and Codex
+- **Status:** Proposed (2026-11-30, r9). r2–r6 answer review rounds 1–5; r7–r9 are implementation-review clarifications by Fable and Codex
   (revision history).
 - **Extends:** ADR-059 r24 (the Cardano asset gateway, custody profile `anchored-claim-vault-v1`, and
   the `asset-payments` ledger, PR #111) and ADR-061 r5 (CIP-113 custody, PR #115).
@@ -233,7 +233,11 @@ redeemer with index 0–8 or 10. A non-lead vault input carries the identical re
 - **Lane-clean value:** lovelace, plus optionally a positive quantity of the lane asset, and nothing
   else.
 - **Accepted custody of lane L:** a `LaneContinuationV1(L, _)` output with a lane-clean value for L,
-  or a `LaneTopUpV1(L)` output holding lovelace alone. This replaces 059-V10's acceptance rule for
+  or a `LaneTopUpV1(L)` output holding lovelace alone.
+  *(r9)* `L` is whatever 32-byte id the datum names, listed or not, including `OpenVaultId`. A
+  lovelace-only output whose datum names an id that never becomes a listed lane is therefore custody of
+  that id: no payout can spend it and no sweep may take it. It is a stranded donation, the same class
+  059-D8f accepts for donated top-ups, and it is never a liability. This replaces 059-V10's acceptance rule for
   the open vault, including in 059-I32's sweep exclusion ("accepted custody of the lane its own datum
   names").
 - The lane is bound by the **datum**, not inferred from the value. A lane can hold zero tokens and
@@ -984,3 +988,6 @@ three observers producing identical claims on two nodes at different ledger heig
   `DATUM_MALFORMED` only for its beneficiary is refundable by `RefundUncredited` to its own valid refund
   address; the governed-sweep path applies in `NORMAL`. The scripts already behave this way, like the
   dedicated vault's refund.
+- r9 (2026-11-30, from the OV2 implementation review): D4 states that a lane datum's id is taken as
+  written, so a lovelace-only output naming an id that is never listed (including `OpenVaultId`) is
+  stranded donor custody, not sweepable.
