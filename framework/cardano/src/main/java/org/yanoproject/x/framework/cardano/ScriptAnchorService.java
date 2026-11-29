@@ -537,7 +537,7 @@ final class ScriptAnchorService {
                         return existing;
                     }
                     if (thread == PinnedThread.UNKNOWN) {
-                        throw new IllegalStateException(PINNED_THREAD_UNKNOWN);
+                        throw new PinnedBootstrapRefusal("pinned-thread-state-unknown", PINNED_THREAD_UNKNOWN);
                     }
                 }
                 BuiltBootstrap built = buildBootstrapTx();
@@ -555,10 +555,40 @@ final class ScriptAnchorService {
                 result.put("scriptHash", HexUtil.encodeHexString(built.scriptHash()));
                 result.put("scriptAddress", built.scriptAddress());
                 return result;
+            } catch (PinnedBootstrapRefusal refusal) {
+                // A known refusal: the fixed reason code tells a spent seed from a retryable read.
+                lastError = "Script-anchor bootstrap refused (reason=" + refusal.reason() + ")";
+                log.warn("Script-anchor bootstrap refused (reason={})", refusal.reason());
+                throw new IllegalStateException(lastError, refusal);
             } catch (Throwable failure) {
                 recordFailure("bootstrap", failure);
                 throw new IllegalStateException(lastError, failure);
             }
+        }
+    }
+
+    /**
+     * A known pinned-bootstrap refusal, with an application-owned reason code:
+     * {@code pinned-thread-state-unknown} and {@code pinned-seed-unreadable} (retryable reads),
+     * {@code pinned-seed-missing} (the seed is spent), and
+     * {@code pinned-thread-policy-mismatch}, {@code pinned-validator-hash-mismatch} or
+     * {@code pinned-thread-name-mismatch} (configuration).
+     */
+    static final class PinnedBootstrapRefusal extends IllegalStateException {
+        private final String reason;
+
+        PinnedBootstrapRefusal(String reason, String message) {
+            super(message);
+            this.reason = reason;
+        }
+
+        PinnedBootstrapRefusal(String reason, String message, Throwable cause) {
+            super(message, cause);
+            this.reason = reason;
+        }
+
+        String reason() {
+            return reason;
         }
     }
 
@@ -593,6 +623,8 @@ final class ScriptAnchorService {
                 if (output.assets() != null && output.assets().stream().anyMatch(asset ->
                         policyHex.equalsIgnoreCase(asset.policyId()) && asset.quantity() != null
                                 && asset.quantity().signum() > 0)) {
+                    // A positive read counts only from a view that is still current.
+                    view.checkCurrent();
                     return PinnedThread.MINTED;
                 }
             }
@@ -614,7 +646,8 @@ final class ScriptAnchorService {
                 : !Arrays.equals(built.scriptHash(), pinned.scriptHash()) ? "validator hash"
                 : !Arrays.equals(threadTokenName(), pinned.threadAssetName()) ? "thread name" : null;
         if (field != null) {
-            throw new IllegalStateException("the bootstrap's " + field + " is not the pinned " + field);
+            throw new PinnedBootstrapRefusal("pinned-" + field.replace(' ', '-') + "-mismatch",
+                    "the bootstrap's " + field + " is not the pinned " + field);
         }
     }
 
@@ -2787,25 +2820,26 @@ final class ScriptAnchorService {
     private Utxo pinnedSeed() {
         UtxoState utxoState = utxoStateSupplier.get();
         if (utxoState == null) {
-            throw new IllegalStateException(PINNED_SEED_UNREADABLE);
+            throw new PinnedBootstrapRefusal("pinned-seed-unreadable", PINNED_SEED_UNREADABLE);
         }
         byte[] pinnedPolicy = profile.pinned().threadPolicyId();
         Utxo match = null;
         try (UtxoReadView view = utxoState.openUtxoReadView(walletAddress.getAddress(), false, false)) {
-            for (Optional<Utxo> next = view.next(); next.isPresent() && match == null; next = view.next()) {
+            for (Optional<Utxo> next = view.next(); next.isPresent(); next = view.next()) {
                 Utxo candidate = next.get();
                 PlutusV3Script policy = artifacts.threadPolicy(
                         HexUtil.decodeHexString(candidate.outpoint().txHash()), candidate.outpoint().index());
                 if (Arrays.equals(AnchorScriptArtifacts.scriptHash(policy), pinnedPolicy)) {
                     match = candidate;
+                    break;
                 }
             }
             view.checkCurrent();
         } catch (RuntimeException unreadable) {
-            throw new IllegalStateException(PINNED_SEED_UNREADABLE, unreadable);
+            throw new PinnedBootstrapRefusal("pinned-seed-unreadable", PINNED_SEED_UNREADABLE, unreadable);
         }
         if (match == null) {
-            throw new IllegalStateException(PINNED_SEED_MISSING);
+            throw new PinnedBootstrapRefusal("pinned-seed-missing", PINNED_SEED_MISSING);
         }
         return match;
     }

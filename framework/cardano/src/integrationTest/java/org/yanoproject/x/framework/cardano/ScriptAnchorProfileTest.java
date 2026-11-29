@@ -631,6 +631,7 @@ class ScriptAnchorProfileTest {
         assertThatThrownBy(() -> pair.leader().bootstrap())
                 .isInstanceOf(IllegalStateException.class)
                 .hasStackTraceContaining(ScriptAnchorService.PINNED_SEED_MISSING);
+        assertThat(pair.leader().status().get("lastError")).asString().contains("reason=pinned-seed-missing");
         assertThat(submitted).isEmpty();
     }
 
@@ -643,7 +644,8 @@ class ScriptAnchorProfileTest {
         assertThatThrownBy(() -> pair.leader().bootstrap())
                 .isInstanceOf(IllegalStateException.class)
                 .hasStackTraceContaining(ScriptAnchorService.PINNED_THREAD_UNKNOWN);
-        assertThat(pair.leader().status().get("lastError")).isNotNull();
+        assertThat(pair.leader().status().get("lastError")).asString()
+                .contains("reason=pinned-thread-state-unknown");
         l1Readable.set(true);
         utxoState.staleReads.set(true);
         assertThatThrownBy(() -> pair.leader().bootstrap())
@@ -660,7 +662,7 @@ class ScriptAnchorProfileTest {
         assertThatThrownBy(() -> pair.leader().bootstrap())
                 .isInstanceOf(IllegalStateException.class)
                 .hasStackTraceContaining(ScriptAnchorService.PINNED_SEED_UNREADABLE);
-        assertThat(pair.leader().status().get("lastError")).isNotNull();
+        assertThat(pair.leader().status().get("lastError")).asString().contains("reason=pinned-seed-unreadable");
         assertThat(submitted).isEmpty();
     }
 
@@ -681,6 +683,45 @@ class ScriptAnchorProfileTest {
     }
 
     @Test
+    void aStalePositiveReadOfThePinnedValidatorIsUnknownNotMinted() {
+        Pair pair = pinnedPair("cc".repeat(32), 0);
+        utxoState.put(wallet, List.of(walletUtxo("cc".repeat(32), 0, 100_000_000)));
+        String scriptAddress = livePinnedToken("cc".repeat(32), 0);
+        utxoState.staleSubjects.add(scriptAddress);
+
+        assertThatThrownBy(() -> pair.leader().bootstrap())
+                .isInstanceOf(IllegalStateException.class)
+                .hasStackTraceContaining(ScriptAnchorService.PINNED_THREAD_UNKNOWN);
+        assertThat(utxoState.currencyChecks).containsEntry(scriptAddress, 1);
+        assertThat(submitted).isEmpty();
+    }
+
+    @Test
+    void theWalletReadStopsAtThePinnedSeedThenChecksItIsCurrent() throws Exception {
+        Pair pair = pinnedPair("cc".repeat(32), 0);
+        utxoState.put(wallet, List.of(walletUtxo("cc".repeat(32), 0, 100_000_000),
+                walletUtxo("dd".repeat(32), 0, 900_000_000), walletUtxo("ee".repeat(32), 1, 500_000_000)));
+
+        assertThat(pair.leader().bootstrap()).containsKey("txHash");
+
+        assertThat(utxoState.reads).containsEntry(wallet, 1);
+        assertThat(utxoState.currencyChecks).containsEntry(wallet, 1);
+        assertThat(submitted).hasSize(1);
+    }
+
+    /** Puts a token of the pinned policy (another name, no datum) at the pinned validator; returns its address. */
+    private String livePinnedToken(String txHash, int index) {
+        String policy = HexUtil.encodeHexString(pinnedPolicy(txHash, index));
+        String scriptAddress = AddressProvider.getEntAddress(Credential.fromScript(AnchorScriptArtifacts.scriptHash(
+                new AnchorScriptArtifacts(AppChainConfig.AnchorScriptConfig.defaults())
+                        .validator(pinnedPolicy(txHash, index)))), NETWORK).getAddress();
+        utxoState.put(scriptAddress, List.of(new Utxo(new Outpoint("ab".repeat(32), 0), scriptAddress,
+                BigInteger.valueOf(2_000_000), List.of(new AssetAmount(policy, "6f74686572", BigInteger.ONE)),
+                null, null, null, null, false, 90, 0, null)));
+        return scriptAddress;
+    }
+
+    @Test
     void pinnedLeaderNamesTheFieldThatDiffersFromThePin() {
         byte[] policy = pinnedPolicy("cc".repeat(32), 0);
         byte[] scriptHash = AnchorScriptArtifacts.scriptHash(
@@ -692,6 +733,7 @@ class ScriptAnchorProfileTest {
 
         assertThatThrownBy(() -> pair.leader().bootstrap())
                 .hasStackTraceContaining("the bootstrap's thread name is not the pinned thread name");
+        assertThat(pair.leader().status().get("lastError")).asString().contains("reason=pinned-thread-name-mismatch");
         assertThat(submitted).isEmpty();
     }
 
@@ -1048,6 +1090,9 @@ class ScriptAnchorProfileTest {
         private final Map<String, List<Utxo>> byAddress = new HashMap<>();
         private final AtomicBoolean staleReads = new AtomicBoolean();
         private final Set<String> staleSubjects = new java.util.HashSet<>();
+        /** Per address: how many outputs a read view handed out, and how many currency checks it ran. */
+        private final Map<String, Integer> reads = new HashMap<>();
+        private final Map<String, Integer> currencyChecks = new HashMap<>();
 
         void put(String address, List<Utxo> utxos) {
             byAddress.put(address, new ArrayList<>(utxos));
@@ -1072,12 +1117,15 @@ class ScriptAnchorProfileTest {
             java.util.Iterator<Utxo> outputs = List.copyOf(byAddress.getOrDefault(subject, List.of())).iterator();
             return new UtxoReadView() {
                 @Override public Optional<Utxo> next() {
-                    return outputs.hasNext() ? Optional.of(outputs.next()) : Optional.empty();
+                    if (!outputs.hasNext()) return Optional.empty();
+                    reads.merge(subject, 1, Integer::sum);
+                    return Optional.of(outputs.next());
                 }
                 @Override public Optional<Utxo> getUtxo(Outpoint outpoint) {
                     return AddressedUtxoState.this.getUtxo(outpoint);
                 }
                 @Override public void checkCurrent() {
+                    currencyChecks.merge(subject, 1, Integer::sum);
                     if (staleReads.get() || staleSubjects.contains(subject)) {
                         throw new IllegalStateException("the chain moved");
                     }

@@ -189,8 +189,12 @@ wallet. The anchor leader still mints that pinned thread once, with `POST /app-c
   - if a complete read finds no such UTxO, it fails with "the pinned seed UTxO is not in the anchor wallet".
 - It mints only when a consistent read of the pinned validator address shows no token of the pinned policy. If that
   read cannot be made, it fails with "pinned thread state unknown: L1 view unreadable".
-- In each of these failures it submits nothing. The admin route answers HTTP 409, with the node's generic
-  bootstrap-failure message; the specific reason is in the node log.
+- In each of these failures it submits nothing. The admin route answers HTTP 409, and the node log and `lastError`
+  name a fixed reason code:
+  - `pinned-thread-state-unknown` and `pinned-seed-unreadable`: retry once the node's L1 view is readable;
+  - `pinned-seed-missing`: the seed is spent; the pin can no longer be minted;
+  - `pinned-thread-policy-mismatch`, `pinned-validator-hash-mismatch` or `pinned-thread-name-mismatch`: the
+    configuration is wrong.
 
 The credit gate opens only on finalized observations of the open vault's shard bootstrap and of the anchor bootstrap
 (ADR-065 D6). An observer reports blocks at or after the chain's L1 start point only, so both bootstrap transactions
