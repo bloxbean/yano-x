@@ -127,6 +127,10 @@ pins them to golden vectors computed outside the code under test. The ABI is
   lane only (V19). `SweepExit` and the refunds take the id from the spent value (V20). `RefundReleased` (constructor
   10, NORMAL) refunds a deposit whose record is `UNCREDITED(RELEASED)` under the anchor root (V22). The floor applies to
   payout continuations only (V23); merges and refunds keep native assets exactly and may add lovelace (V25).
+- **Strict decoding.** Every redeemer has exactly its D3 field count, the lane is exactly
+  `Constr 0 [policy (28 bytes), name (at most 32 bytes)]` and `DelegatedActionV1` exactly `Constr 0 [hash, action]`;
+  lane-clean means lovelace, or exactly one native asset of the datum's lane, so a multi-asset value is never custody
+  (`OpenVaultStrictnessConformanceTest`).
 - **Layout (D14).** A single julc spend script was 16,012 applied bytes, over the 15,500-byte guard, so the EXIT-only
   actions (`RefundAbsent`, `RefundUncredited`, `BalanceExit`, `Consolidate`) run in the exit delegate `e`, for both
   backends. For those, the open vault's lead input requires the exit-mode thread in `EXIT` and exactly one withdrawal,
@@ -135,7 +139,7 @@ pins them to golden vectors computed outside the code under test. The ABI is
   accepts only `RegisterCredential`. Neither script constrains the withdrawal's amount.
 - **Two backends (D15).** `OpenVaultValidator`/`OpenVaultExitDelegate` (julc) and `open_vault.ak`/`open_vault_exit.ak`
   (Aiken, sharing `aiken/lib/yano_x/open_vault.ak`) take the same parameters in the same order and read Data
-  positionally alike. The Aiken pair is smaller (10,960 against 15,391 applied bytes for the open vault) and is the
+  positionally alike. The Aiken pair is smaller (11,152 against 15,490 applied bytes for the open vault) and is the
   default. The open vault's shard is the ordinary `AssetShardValidator(openShardThreadPolicyId, openVaultScriptHash)`.
 
 `OpenVaultPayoutConformanceTest`, `OpenVaultAcceptRefundConformanceTest` and `OpenVaultDelegationConformanceTest` run
