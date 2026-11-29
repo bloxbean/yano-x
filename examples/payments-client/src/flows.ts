@@ -323,6 +323,8 @@ export interface DepositSubmitted {
   /** The decoded amount, in display units with the ticker. */
   label: string;
   submittedAtMs: number;
+  /** The token deposited (not lovelace), so a held deposit's prospects can be judged against the registry. */
+  asset?: AssetRef;
 }
 
 /** The deposit review: every value decoded from the transaction itself, not from the API's summary. */
@@ -378,20 +380,48 @@ export interface DepositOutcome {
 
 const NEVER_CREDITED = new Set(['EXIT_MODE', 'DEPOSITS_PAUSED']);
 
+/**
+ * Why a token that is not listed can never be listed on this chain (ADR-065 D6 conditions 4 and 5), or null: a
+ * CIP-113 asset's policy, or every lane under max-lanes taken. Its deposit is held but only ever releasable.
+ */
+export function neverListable(info: Info, asset: Pick<AssetView, 'policyId'>): 'CIP113_POLICY' | 'LANES_FULL' | null {
+  if (info.vaults.some((entry) => entry.asset.policyId === asset.policyId
+    && (entry.trustLabels ?? []).includes('ISSUER_CONTROLLED'))) {
+    return 'CIP113_POLICY';
+  }
+  if (info.openVault && (info.openVault.lanesFull || info.openVault.laneCount >= info.openVault.maxLanes)) {
+    return 'LANES_FULL';
+  }
+  return null;
+}
+
+/**
+ * How an uncredited deposit is recovered, by mode and vault kind (ADR-065 D9, D16): in exit mode, the L1 exit-mode
+ * refund from its own output against the frozen root (RELEASE_DEPOSIT is refused then); a dedicated vault's record is
+ * never released; an open-vault record by its reason. Null when there is nothing to recover.
+ */
+export function recoveryText(info: Info, record: { status: string; reason: string } | undefined,
+                             scopeKind: 'DEDICATED' | 'OPEN' | undefined): string | null {
+  if (!record || record.status !== 'UNCREDITED') return null;
+  if (info.exitMode?.frozen) {
+    return 'Exit mode is recorded: refund it on Cardano from its own output with RefundUncredited, signed by its refund '
+      + 'key against the frozen root (an output with no record uses RefundAbsent). Releases are refused now.';
+  }
+  if (scopeKind === 'DEDICATED') {
+    return 'A dedicated vault\'s record never changes and is never released: an uncredited deposit there leaves through '
+      + 'a governed sweep, or in exit mode through RefundUncredited.';
+  }
+  if (record.reason === 'RELEASED') return REFUND_STEP;
+  return describeCode(record.reason) ?? null;
+}
+
 export function depositOutcome(info: Info, vault: VaultView): DepositOutcome {
   if (info.exitMode?.frozen) return { kind: 'NEVER', reasons: ['EXIT_MODE'] };
   if (!vault.depositsEnabled) return { kind: 'NEVER', reasons: ['DEPOSITS_PAUSED'] };
   if (vault.kind !== 'LANE') return { kind: 'CREDITED', reasons: [] };
   if (vault.status === 'UNLISTED') {
-    // ADR-065 D6 condition 5: a CIP-113 asset's policy is never listed as a lane.
-    const cip113 = info.vaults.some((entry) => entry.asset.policyId === vault.asset.policyId
-      && (entry.trustLabels ?? []).includes('ISSUER_CONTROLLED'));
-    if (cip113) return { kind: 'NEVER', reasons: ['CIP113_POLICY'] };
-    // ADR-065 D6 condition 4: with every lane under max-lanes taken, no further token can ever be listed.
-    if (info.openVault && info.openVault.laneCount >= info.openVault.maxLanes) {
-      return { kind: 'NEVER', reasons: ['LANES_FULL'] };
-    }
-    return { kind: 'HELD', reasons: ['LANE_NOT_LISTED'] };
+    const never = neverListable(info, vault.asset);
+    return never ? { kind: 'NEVER', reasons: [never] } : { kind: 'HELD', reasons: ['LANE_NOT_LISTED'] };
   }
   const blockers = vault.creditBlockedBy ?? [];
   if (blockers.some((code) => NEVER_CREDITED.has(code))) return { kind: 'NEVER', reasons: blockers };
@@ -478,7 +508,8 @@ export async function deposit(ctx: FlowContext, input: DepositInput, onStep: (te
     : `${formatUnits(decoded.quantity, vault.decimals)} ${vaultLabel(vault)}${vault.status === 'UNLISTED'
       ? ' (unlisted, held)' : ''}`;
   return { vaultId: vault.vaultId, txId: decoded.transactionId, outputIndex: decoded.outputIndex, label,
-    submittedAtMs: Date.now() };
+    submittedAtMs: Date.now(), ...(vault.asset.ada ? {} : { asset: { policyId: vault.asset.policyId,
+      assetName: vault.asset.assetName } }) };
 }
 
 /** The node's own outcome and warnings for the built deposit, shown in the review next to this client's. */

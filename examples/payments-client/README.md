@@ -234,8 +234,9 @@ a deposit of an unlisted token, or of a lane that is not creditable yet, is
   record of exactly that output, under the scope the request named, for the
   token the user entered; a dedicated asset is looked up under its vault and
   then, on a chain with an open vault, under its lane id. The lookup moves on
-  only after a definitive miss; a busy or unreachable node shows
-  "Unavailable", never "No deposit is recorded".
+  only after a definitive miss (`404 UNKNOWN_VAULT` or `found: false`); any
+  other answer, an incomplete one, or one that does not verify shows
+  "Unavailable" and nothing of its content, never "No deposit is recorded".
 - **Credited, held or never credited.** A deposit to a dedicated vault or a
   creditable lane is credited at admission if the amount fits the account's
   balance limits: the instructions say `CREDITED_IF_FITS` (they probe the
@@ -263,7 +264,13 @@ a deposit of an unlisted token, or of a lane that is not creditable yet, is
   and the deposit lookup); it does not build that transaction yet.
 - **Exit mode.** Once the ledger records exit mode, every claim, release and
   credit is refused. The client shows a banner and disables both actions; held
-  deposits are refunded on L1 from their own outputs (`RefundUncredited`).
+  deposits are refunded on L1 from their own outputs (`RefundUncredited`)
+  against the frozen root, which the deposit route's `refund` (mode `EXIT`) and
+  every recovery hint say instead of a release. A dedicated vault's record is
+  never released, and gets no release advice.
+- **Release-only held deposits.** A held deposit of a token that can never be
+  listed with the current registry (every lane taken, or a CIP-113 policy) is
+  shown as release-only, never "held until listed".
 
 ## Stack and layout
 

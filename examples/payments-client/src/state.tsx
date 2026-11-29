@@ -7,7 +7,7 @@
 import { useQueries, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
-  DEPOSIT_DEADLINE_MS, forgetSession, loadSessions, ownsAccount, chooseAccount as pickAccount, REFUND_STEP,
+  DEPOSIT_DEADLINE_MS, forgetSession, loadSessions, ownsAccount, chooseAccount as pickAccount, recoveryText, REFUND_STEP,
   type DepositSubmitted, type FlowContext, type ReviewRequest, type Submitted
 } from './flows';
 import { discoverChain, PaymentsApi, type AccountView, type Info, type ReceiptView } from './lib/api';
@@ -298,7 +298,9 @@ export function PaymentsProvider({ children }: { children: ReactNode }) {
       toast(record.deposit.status === 'CREDITED'
         ? { tone: 'accent', title: `Deposit credited: ${item.label}` }
         : { tone: 'amber', title: `Deposit ${record.deposit.status.toLowerCase()} (${record.deposit.reason})`,
-          detail: describeCode(record.deposit.reason) });
+          // The recovery depends on the mode and the vault kind (ADR-065 D9, D16).
+          detail: (info && recoveryText(info, record.deposit, info.vaults.some((vault) => vault.vaultId === item.vaultId
+            && vault.kind !== 'LANE') ? 'DEDICATED' : 'OPEN')) ?? describeCode(record.deposit.reason) });
       invalidateAccount(queries);
     });
   });

@@ -1,7 +1,10 @@
 import { useQuery } from '@tanstack/react-query';
 import { Hourglass, Inbox, PackageCheck, Search, Undo2 } from 'lucide-react';
 import { useState } from 'react';
-import { claimDeposit, heldAmount, heldFromLookup, REFUND_STEP, releaseDeposit, scopesOf, type Submitted } from '../flows';
+import {
+  claimDeposit, heldAmount, heldFromLookup, neverListable, recoveryText, REFUND_STEP, releaseDeposit, scopesOf,
+  type Submitted
+} from '../flows';
 import { ApiError, type AccountView, type ActionState, type DepositLookup, type HeldDeposit, type Info } from '../lib/api';
 import { assetIdText, factOf, laneState, listingBadge, listingText, policyText, short } from '../lib/display';
 import { describeCode, errorMessage } from '../lib/errors';
@@ -56,9 +59,14 @@ export function HeldDeposits({ info, view }: { info: Info; view: AccountView }) 
  * What a held or looked-up record is, from its scope and the registry (ADR-065 D7): a listed lane's listing, a held
  * deposit of a token not listed yet, or an open-vault output that can only be released.
  */
-export function heldCaption(held: HeldDeposit): string {
+export function heldCaption(held: HeldDeposit, info?: Info): string {
   if (held.lane) return listingText(held.lane);
   const reason = held.deposit?.reason;
+  // W22: with the current registry, a token that can never be listed is release-only, not "held until listed".
+  const never = info && held.asset.policyId ? neverListable(info, held.asset) : null;
+  if (reason === 'PENDING_LISTING' && never) {
+    return `Not listed, and it can never be listed here (${never}): never claimable; release it for a refund`;
+  }
   if (reason === 'PENDING_LISTING') return 'Not listed: held until governance lists this token';
   if (held.scopeKind === 'OPEN_VAULT' || !held.asset.policyId) {
     return 'Open vault, no single token: never credited; release it for a refund';
@@ -68,10 +76,11 @@ export function heldCaption(held: HeldDeposit): string {
 }
 
 export function HeldCard({ held, view }: { held: HeldDeposit; view: AccountView }) {
-  const { flow, track } = usePayments();
+  const { flow, track, info } = usePayments();
   const action = useAction();
   const [done, setDone] = useState<Submitted | null>(null);
   const lane = held.lane;
+  const recovery = info?.exitMode?.frozen ? recoveryText(info, held.deposit ?? undefined, 'OPEN') : null;
   const state = lane ? laneState(lane) : null;
   const name = assetNameText(held.asset.assetName);
   const run = (act: typeof claimDeposit) => action.run(async () => {
@@ -87,7 +96,7 @@ export function HeldCard({ held, view }: { held: HeldDeposit; view: AccountView 
           <div className="truncate font-mono text-[10px] text-faint" title={assetIdText({ asset: held.asset })}
             data-testid="held-asset">{held.asset.policyId ? `${policyText({ asset: held.asset })} · ${name ?? held.asset.assetName}`
               : 'no single token'}</div>
-          <div className="text-[11px] text-muted" data-testid="held-listing">{heldCaption(held)}</div>
+          <div className="text-[11px] text-muted" data-testid="held-listing">{heldCaption(held, info)}</div>
         </div>
         <div className="flex flex-wrap justify-end gap-1">
           {lane ? <Badge tone="cyan" title={listingText(lane)}>{listingBadge(lane.listing) ?? 'Lane'}</Badge>
@@ -118,6 +127,7 @@ export function HeldCard({ held, view }: { held: HeldDeposit; view: AccountView 
       {!done && blockedText(held.claim) && (
         <p className="text-xs text-muted" data-testid="held-claim-blocked">Claim: {blockedText(held.claim)}</p>
       )}
+      {recovery && <p className="text-xs text-muted" data-testid="held-recovery">{recovery}</p>}
       {action.error && <ErrorBox data-testid="action-error">{action.error}</ErrorBox>}
       <ProofCheck fact={factOf(held.proof, held.committed ?? view.committed)} label="Verify record" />
     </Card>
@@ -154,18 +164,22 @@ function FindDeposit({ info, view }: { info: Info; view: AccountView }) {
       try {
         answer = await api!.deposit(candidate, tx, outputIndex);
       } catch (error) {
-        // Only a definitive miss (404: no such scope and no record under it) moves on to the next scope; anything
-        // else (busy, network) is not an answer, so the result is "unavailable", never "no deposit".
-        if (error instanceof ApiError && error.status === 404) continue;
+        // Only a definitive miss moves on to the next scope: "no such scope and no record under it" (404 UNKNOWN_VAULT) is a miss; any other 404, such as
+        // CHAIN_NOT_FOUND, or any other failure is not an answer.
+        if (error instanceof ApiError && error.status === 404 && error.code === 'UNKNOWN_VAULT') continue;
         setText(`Unavailable: the node did not answer for ${short(candidate, 6)} (${errorMessage(error)}). `
           + 'Try again.');
         return;
       }
-      if (answer.found && answer.deposit) {
-        lookup = answer;
-        scope = candidate;
-        break;
+      // W20: a definitive miss is an explicit found:false; a malformed answer is not an answer.
+      if (answer?.found === false) continue;
+      if (answer?.found !== true || !answer.deposit) {
+        setText(`Unavailable: the node's answer for ${short(candidate, 6)} is incomplete. Try again.`);
+        return;
       }
+      lookup = answer;
+      scope = candidate;
+      break;
     }
     if (!lookup?.deposit) {
       setText(`No deposit is recorded for ${short(tx, 6)}#${index} under ${scopes.map((entry) => short(entry, 6))
@@ -173,12 +187,18 @@ function FindDeposit({ info, view }: { info: Info; view: AccountView }) {
       return;
     }
     const held = heldFromLookup(info, lookup, asset, { txId: tx, outputIndex }, scope);
+    // W19: an answer that is not a complete, verified record of this output shows nothing of its content.
+    if (!held) {
+      setText('Unavailable: the node\'s answer is incomplete or unverified for this output; nothing of it is shown.');
+      return;
+    }
     if (held && lookup.deposit.beneficiary && lookup.deposit.beneficiary !== view.accountId) {
       setText(`${lookup.deposit.status} (${lookup.deposit.reason}); its beneficiary is another account.`);
       return;
     }
     setFound(held);
-    setText(lookup.refund ? lookup.refund.next : `${lookup.deposit.status} (${lookup.deposit.reason}).`);
+    const recovery = recoveryText(info, lookup.deposit, lookup.scope?.kind === 'DEDICATED' ? 'DEDICATED' : 'OPEN');
+    setText(`${lookup.deposit.status} (${lookup.deposit.reason}).${recovery ? ` ${recovery}` : ''}`);
   });
   return (
     <details className="rounded-xl border border-line/70 bg-surface-2/60 px-3 py-2 text-sm" data-testid="find-deposit">
@@ -207,7 +227,7 @@ function FindDeposit({ info, view }: { info: Info; view: AccountView }) {
  * signs once an anchor covers the release (ADR-065 D9, V22). Shows the released record and that next step.
  */
 export function RefundHint({ deposit }: { deposit: NonNullable<Submitted['deposit']> }) {
-  const { api } = usePayments();
+  const { api, info } = usePayments();
   const record = useQuery({
     queryKey: ['deposit', api?.chainId, deposit.laneId, deposit.txId, deposit.outputIndex],
     queryFn: () => api!.deposit(deposit.laneId, deposit.txId!, deposit.outputIndex!),
@@ -217,7 +237,9 @@ export function RefundHint({ deposit }: { deposit: NonNullable<Submitted['deposi
   return (
     <div className="rounded-xl border border-amber/30 bg-amber/5 px-3 py-2 text-xs text-muted" data-testid="refund-hint">
       <div className="font-semibold text-ink">Next: refund on Cardano</div>
-      <p className="mt-1">{refund ? `Released at height ${refund.releasedAtHeight}. ${refund.next}.` : REFUND_STEP}</p>
+      <p className="mt-1">{refund?.mode === 'EXIT' || info?.exitMode?.frozen
+        ? `${refund?.next ?? recoveryText(info!, { status: 'UNCREDITED', reason: 'RELEASED' }, 'OPEN')}.`
+        : refund ? `Released at height ${refund.releasedAtHeight}. ${refund.next}.` : REFUND_STEP}</p>
     </div>
   );
 }

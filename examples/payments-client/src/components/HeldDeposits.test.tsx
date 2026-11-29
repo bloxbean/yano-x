@@ -5,6 +5,7 @@ import type { ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, type AccountView, type HeldIndex } from '../lib/api';
 import { ACCOUNT, HELD_NEWT, HELD_UNLISTED, NEWT, OPEN_INFO } from '../test/fixtures';
+import { recoveryText } from '../flows';
 import { AssetCaption, assetOptionLabel } from './common';
 import { heldCaption, HeldDeposits, RefundHint } from './HeldDeposits';
 import { LedgerPanel } from './Ledger';
@@ -124,6 +125,29 @@ describe('finding a deposit by its L1 output (W18)', () => {
     payments.api = undefined;
   });
 
+  it('treats only 404 UNKNOWN_VAULT or found:false as a miss; any other 404 or a malformed body is unavailable',
+    async () => {
+      for (const failure of [async () => { throw new ApiError(404, 'CHAIN_NOT_FOUND', 'no chain'); },
+        async () => ({}), async () => ({ found: 'yes' })]) {
+        const text = await find(failure, usdm);
+        expect(text).toMatch(/^Unavailable/);
+        cleanup();
+      }
+      payments.api = undefined;
+    });
+
+  it('shows nothing of an answer that is not a complete, verified record of the output (W19)', async () => {
+    const record = { ...HELD_NEWT.deposit!, reason: 'RELEASED' };
+    const text = await find(async () => ({ found: true, depositId: HELD_NEWT.depositId, deposit: record,
+      scope: { vaultId: NEWT.vaultId, kind: 'LANE' },
+      refund: { mode: 'NORMAL', redeemer: 'RefundReleased', signedBy: 'k', paysTo: 'a', next: 'sign it' } }),
+    NEWT.asset.unit);
+    expect(text).toMatch(/^Unavailable: the node's answer is incomplete or unverified/);
+    expect(text).not.toMatch(/RELEASED|sign it|RefundReleased/);
+    expect(screen.queryByTestId(`held-${HELD_NEWT.depositId}`)).toBeNull();
+    payments.api = undefined;
+  });
+
   it('reports a busy or unreachable node as unavailable, never as "no deposit"', async () => {
     const tried: string[] = [];
     const text = await find(async (scope) => {
@@ -134,6 +158,24 @@ describe('finding a deposit by its L1 output (W18)', () => {
     expect(text).toMatch(/^Unavailable/);
     expect(text).not.toMatch(/No deposit/);
     payments.api = undefined;
+  });
+});
+
+describe('recovery by mode and vault kind (W22, W23)', () => {
+  it('calls an unlisted held deposit release-only once every lane is taken', () => {
+    const full = { ...OPEN_INFO, openVault: { ...OPEN_INFO.openVault!, laneCount: 64, maxLanes: 64 } };
+    expect(heldCaption(HELD_UNLISTED, full)).toMatch(/can never be listed here \(LANES_FULL\): never claimable/);
+    expect(heldCaption(HELD_UNLISTED, OPEN_INFO)).toBe('Not listed: held until governance lists this token');
+  });
+
+  it('in exit mode says the L1 exit-mode refund, and never advises releasing a dedicated record', () => {
+    const frozen = { ...OPEN_INFO, exitMode: { frozen: true, proof } };
+    const held = { status: 'UNCREDITED', reason: 'PENDING_LISTING' };
+    expect(recoveryText(frozen, held, 'OPEN')).toMatch(/RefundUncredited.*frozen root.*Releases are refused/);
+    expect(recoveryText(OPEN_INFO, { status: 'UNCREDITED', reason: 'UNKNOWN_BENEFICIARY' }, 'DEDICATED'))
+      .toMatch(/never released/);
+    expect(recoveryText(OPEN_INFO, { status: 'UNCREDITED', reason: 'RELEASED' }, 'OPEN')).toMatch(/RefundReleased/);
+    expect(recoveryText(OPEN_INFO, { status: 'CREDITED', reason: 'NONE' }, 'OPEN')).toBeNull();
   });
 });
 

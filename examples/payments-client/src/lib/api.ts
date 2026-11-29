@@ -147,7 +147,9 @@ export interface DepositLookup {
   scope?: { vaultId: string; kind: DepositScopeKind };
   claim?: ActionState;
   release?: ActionState;
-  refund?: { releasedAtHeight: number; redeemer: string; signedBy: string; paysTo: string; next: string };
+  /** NORMAL: a released record's RefundReleased; EXIT: any uncredited record's RefundUncredited (frozen root). */
+  refund?: { mode?: 'NORMAL' | 'EXIT'; releasedAtHeight?: number; redeemer: string; signedBy: string; paysTo: string;
+    next: string };
 }
 
 /** Deposit instructions for any asset (ADR-065 D13). */

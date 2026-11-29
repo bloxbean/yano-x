@@ -2,7 +2,8 @@ import { useQuery } from '@tanstack/react-query';
 import { ArrowDownToLine, ExternalLink, Hourglass, Info } from 'lucide-react';
 import { useState } from 'react';
 import {
-  deposit, DEPOSIT_DEADLINE_MS, depositOutcome, heldNote, unlistedTarget, type DepositOutcome, type DepositSubmitted
+  deposit, DEPOSIT_DEADLINE_MS, depositOutcome, heldNote, neverListable, recoveryText, unlistedTarget,
+  type DepositOutcome, type DepositSubmitted
 } from '../../flows';
 import type { VaultView } from '../../lib/api';
 import { formatUnits } from '../../lib/amounts';
@@ -156,6 +157,11 @@ export function DepositTracker({ item, testId, compact }: { item: DepositSubmitt
   const vault = info?.vaults.find((entry) => entry.vaultId === item.vaultId);
   const credited = deposit?.status === 'CREDITED';
   const held = deposit?.reason === 'PENDING_LISTING';
+  // W22: with the current registry, an unlisted token that can never be listed is release-only.
+  const tracked = info?.vaults.find((entry) => entry.vaultId === item.vaultId);
+  const never = held && info && !tracked && item.asset ? neverListable(info, item.asset) : null;
+  const recovery = info && deposit && !credited
+    ? recoveryText(info, deposit, tracked && tracked.kind !== 'LANE' ? 'DEDICATED' : 'OPEN') : null;
   const steps: Step[] = [
     { label: 'Signed', state: 'done' },
     { label: 'On Cardano', state: 'done' },
@@ -164,6 +170,8 @@ export function DepositTracker({ item, testId, compact }: { item: DepositSubmitt
   ];
   const link = explorerLink(config?.explorerTxUrl ?? '', item.txId);
   const text = credited ? `CREDITED ${formatUnits(deposit.creditedAmount, decimals)} ${vault ? vaultLabel(vault) : ''}`.trim()
+    : never ? `HELD (PENDING_LISTING), release only: this token can never be listed here (${never})`
+    : held && info?.exitMode?.frozen ? 'HELD (PENDING_LISTING): exit mode is recorded, so it is refunded on L1'
     : held ? 'HELD (PENDING_LISTING): claim it under Held deposits once the token is listed and creditable'
     : deposit ? `${deposit.status} (${deposit.reason})`
       : late ? 'not credited within 10 minutes; check the deposit record later'
@@ -175,7 +183,7 @@ export function DepositTracker({ item, testId, compact }: { item: DepositSubmitt
       <p className={credited ? 'text-sm font-semibold text-accent-strong' : held ? 'text-sm text-amber'
         : deposit ? 'text-sm text-rose' : 'text-sm text-muted'}
         data-testid={testId} aria-live="polite">{text}</p>
-      {deposit && !credited && describeCode(deposit.reason) && <p className="text-xs text-muted">{describeCode(deposit.reason)}</p>}
+      {recovery && <p className="text-xs text-muted" data-testid="deposit-recovery">{recovery}</p>}
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-faint" data-testid="deposit-tx">
         <span>L1 tx <span className="font-mono">{short(item.txId, 10)}</span>#{item.outputIndex}</span>
         {link && <a href={link} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-accent-strong hover:underline">
