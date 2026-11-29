@@ -299,16 +299,42 @@ abstract class OpenVaultTestBase extends GatewayTestBase {
         assertThat(julc.values()).as("some script rejects the transaction: %s", julc).contains(false);
     }
 
-    /** A named transaction of the corpus and its expected verdict. */
-    record Case(String name, Supplier<Tx> tx, boolean valid) {
+    /**
+     * A named transaction of the corpus and its expected verdict; {@code rejectedBy}, when set, names the script run
+     * that must itself reject it (for example {@code withdraw:e}).
+     */
+    record Case(String name, Supplier<Tx> tx, boolean valid, String rejectedBy) {
     }
 
     static Case ok(String name, Supplier<Tx> tx) {
-        return new Case(name, tx, true);
+        return new Case(name, tx, true, null);
     }
 
     static Case bad(String name, Supplier<Tx> tx) {
-        return new Case(name, tx, false);
+        return new Case(name, tx, false, null);
+    }
+
+    static Case badAt(String name, String run, Supplier<Tx> tx) {
+        return new Case(name, tx, false, run);
+    }
+
+    /** {@code base}'s transaction, changed after it is built. */
+    static Supplier<Tx> post(Supplier<Tx> base, Consumer<Tx> change) {
+        return () -> {
+            Tx tx = base.get();
+            change.accept(tx);
+            return tx;
+        };
+    }
+
+    /** {@code invalid}, and the run named {@code run} rejects on both backends. */
+    void invalidAt(Tx tx, String run) {
+        invalid(tx);
+        List<Run> runs = runs(tx);
+        assertThat(runs).extracting(Run::name).contains(run);
+        for (Backend backend : Backend.values()) {
+            assertThat(verdicts(backend, runs).get(run)).as("%s %s rejects", backend, run).isFalse();
+        }
     }
 
     Stream<DynamicTest> dynamic(List<Case> cases) {
@@ -316,6 +342,8 @@ abstract class OpenVaultTestBase extends GatewayTestBase {
                 () -> {
                     if (c.valid()) {
                         valid(c.tx().get());
+                    } else if (c.rejectedBy() != null) {
+                        invalidAt(c.tx().get(), c.rejectedBy());
                     } else {
                         invalid(c.tx().get());
                     }

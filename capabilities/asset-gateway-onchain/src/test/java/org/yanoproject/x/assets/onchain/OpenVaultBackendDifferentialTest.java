@@ -17,11 +17,13 @@ import static org.assertj.core.api.Assertions.assertThat;
  * the same script contexts.
  *
  * <ul>
- *   <li>The corpus: every case of {@link OpenVaultPayoutConformanceTest}, {@link OpenVaultAcceptRefundConformanceTest}
- *       and {@link OpenVaultDelegationConformanceTest}, honest and negative (§10 on-chain cases 1-14). Every script
- *       run of every transaction is compared, not only the transaction's verdict.</li>
+ *   <li>The corpus: every case of {@link OpenVaultPayoutConformanceTest}, {@link OpenVaultAcceptRefundConformanceTest},
+ *       {@link OpenVaultDelegationConformanceTest} and {@link OpenVaultStrictnessConformanceTest}, honest and negative
+ *       (§10 on-chain cases 1-14 and the review round 1 cases). Every script run of every transaction is compared, not
+ *       only the transaction's verdict.</li>
  *   <li>Systematic changes of every node of each honest run's redeemer (bytes, integers, constructor tags, field and
- *       list lengths), which also covers lenient encodings (unchecked constructor tags, extra fields).</li>
+ *       list lengths), including constructor tags and field counts the scripts decode strictly (the redeemer's
+ *       arity, the lane) and nested ones they read positionally.</li>
  *   <li>Seeded random changes of each honest run's transaction: inputs, reference inputs, outputs, values, datums,
  *       withdrawals, signers, redeemers and the validity range.</li>
  * </ul>
@@ -42,6 +44,7 @@ class OpenVaultBackendDifferentialTest extends OpenVaultTestBase {
         corpus.addAll(OpenVaultPayoutConformanceTest.cases());
         corpus.addAll(OpenVaultAcceptRefundConformanceTest.cases());
         corpus.addAll(OpenVaultDelegationConformanceTest.cases());
+        corpus.addAll(OpenVaultStrictnessConformanceTest.cases());
         return corpus;
     }
 

@@ -37,7 +37,8 @@ raw_addr = bytes .size (1 .. 128)
 lane_continuation_v1 = #6.125([lane_id: hash32, ids: [0*64 hash32]])   ; shape code 5
 lane_top_up_v1       = #6.126([lane_id: hash32])                        ; shape code 6, lovelace only
 ; Accepted custody of lane L (payouts, Consolidate, the sweep exclusion): lane_continuation_v1(L, _)
-; holding lovelace and optionally a positive quantity of L's asset and nothing else, or
+; holding lovelace alone, or lovelace and exactly one native asset whose laneId is L (so a value
+; with two or more assets is never custody, even under lane_continuation_v1(OpenVaultId, _)), or
 ; lane_top_up_v1(L) holding lovelace alone. vault_continuation_v1, floor_top_up_v1 and
 ; migration_in_v1 are never accepted at the open vault and never created by it (V21).
 ; Deposits use deposit_datum_v1 unchanged; their lane is laneOf(value).
@@ -46,7 +47,11 @@ lane_top_up_v1       = #6.126([lane_id: hash32])                        ; shape 
 ; Redeemers (D3). One action per transaction (V13): the lead (first) open-vault input
 ; carries the action; every other open-vault input carries the identical redeemer or Follow.
 ; ---------------------------------------------------------------------------
-lane = #6.121([policy_id: hash28, asset_name: bytes])   ; AssetId; a 28-byte policy (no ADA lane)
+lane = #6.121([policy_id: hash28, asset_name: bytes .size (0..32)])   ; AssetId; no ADA lane
+; Decoded strictly by both scripts: the redeemer's constructor has exactly the fields below,
+; the lane is exactly this constructor 0 with two fields, and delegated_action_v1 exactly
+; constructor 0 with two fields. Nested Data (claims, proofs, sweep assets) is read
+; positionally, as in asset-gateway-onchain-v1.cddl.
 
 open_vault_redeemer =
     #6.121([claims: [+ claim], shard_index: 0..15, lane: lane])               ; 0 Settle (NORMAL)
