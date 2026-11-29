@@ -950,10 +950,16 @@ class AssetPaymentsOpenVaultTest {
         }
     }
 
+    IntentEnvelopeV1 oneTokenWithdrawal(Hash32 laneId) {
+        return chain.env(alice, AssetPaymentsContract.REQUEST_WITHDRAWAL, new PaymentsBodies.RequestWithdrawal(laneId,
+                alice.address(), BigInteger.ONE, BigInteger.ZERO).encode());
+    }
+
     @Test
     void aWaitingPairIsNeverOvertakenByQueuesThatEmptyAndRefill() {
-        // Codex's scenario: batch size 1, one effect per block; A holds two ready claims on one shard while B and C
-        // are re-enqueued every block. Every ready pair must still emit within a bounded number of blocks.
+        // Codex's scenario (C12, C14): batch size 1, one effect per block. A holds two ready claims on one shard; B
+        // and C hold one each. Each block, only the B or C queue that just emitted (so drained and left the active
+        // set) is refilled. Refilled queues keep their key, so A's second claim emits within one pass of the keys.
         Map<String, String> settings = openSettings();
         settings.put("machines.asset-payments.settlement.batch-size", "1");
         settings.put("machines.asset-payments.settlement.min-queued-vault-lovelace", "0");
@@ -967,26 +973,33 @@ class AssetPaymentsOpenVaultTest {
         Hash32 a1 = withdrawTo(alice, USDM_VAULT, recipientForShard(USDM_VAULT, USDM, 1, 7), 1, 0);
         Hash32 a2 = withdrawTo(alice, USDM_VAULT, recipientForShard(USDM_VAULT, USDM, 1, 7), 1, 0);
         assertThat(SettlementBatchV1.shardOf(a1)).isEqualTo(SettlementBatchV1.shardOf(a2)).isEqualTo(7);
+        // B and C are queued once, before emissions are enabled.
+        IntentEnvelopeV1 firstB = oneTokenWithdrawal(NEWT_LANE);
+        IntentEnvelopeV1 firstC = oneTokenWithdrawal(TOKE_LANE);
+        chain.block(chain.owner(alice, firstB), chain.owner(alice, firstC));
+        assertThat(active().entries()).hasSize(3);
         chain.ledger.refuse = effect -> false;
         chain.ledger.maxPerBlock = 1;
         Set<Hash32> pending = new java.util.HashSet<>(List.of(a1, a2));
-        int start = chain.ledger.emitted.size();
+        List<Message> refills = new ArrayList<>();
         int blocks = 0;
         while (!pending.isEmpty()) {
+            // A pass of the keys visits at most 16 shards of each of the three queues.
             assertThat(++blocks).as("A's claims are starved").isLessThanOrEqualTo(2 * 16 * 3);
-            // B and C are re-enqueued every block (each withdrawal is one more ready claim).
-            IntentEnvelopeV1 b = chain.env(alice, AssetPaymentsContract.REQUEST_WITHDRAWAL,
-                    new PaymentsBodies.RequestWithdrawal(NEWT_LANE, alice.address(), BigInteger.ONE,
-                            BigInteger.ZERO).encode());
-            IntentEnvelopeV1 c = chain.env(alice, AssetPaymentsContract.REQUEST_WITHDRAWAL,
-                    new PaymentsBodies.RequestWithdrawal(TOKE_LANE, alice.address(), BigInteger.ONE,
-                            BigInteger.ZERO).encode());
-            chain.block(chain.owner(alice, b), chain.owner(alice, c));
-            assertThat(chain.ledger.emitted.size()).isLessThanOrEqualTo(start + blocks);
-            for (var entry : chain.ledger.emitted.subList(start, chain.ledger.emitted.size())) {
-                pending.removeAll(SettlementBatchV1.decode(entry.getValue().payload()).claimIds());
+            int before = chain.ledger.emitted.size();
+            chain.block(refills.toArray(Message[]::new));
+            assertThat(chain.ledger.emitted.size()).isLessThanOrEqualTo(before + 1);
+            refills = new ArrayList<>();
+            for (var entry : chain.ledger.emitted.subList(before, chain.ledger.emitted.size())) {
+                SettlementBatchV1 batch = SettlementBatchV1.decode(entry.getValue().payload());
+                pending.removeAll(batch.claimIds());
+                // Only the queue that just drained is refilled, so it leaves the active set and comes back.
+                if (!batch.vaultId().equals(USDM_VAULT)) {
+                    refills.add(chain.owner(alice, oneTokenWithdrawal(batch.vaultId())));
+                }
             }
         }
+        assertThat(blocks).isLessThanOrEqualTo(6);
     }
 
     @Test
