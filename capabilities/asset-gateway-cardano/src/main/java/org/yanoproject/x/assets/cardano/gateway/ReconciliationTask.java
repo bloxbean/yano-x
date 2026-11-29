@@ -119,9 +119,25 @@ final class ReconciliationTask {
     private Set<Hash32> exhaustedLastPass = Set.of();
     /** The units currently marked persistent, so the transition into persistence is logged once (Q63). */
     private Set<Hash32> persistent = Set.of();
-    /** The note that marks a unit's report persistent (O24). */
-    static final String PERSISTENT = "persistent: this vault's shortfall was newer than the L1 snapshot on"
-            + " consecutive passes";
+    /** The prefix of the note that marks a report persistent (O24, Q68). */
+    static final String PERSISTENT = "persistent: ";
+
+    /**
+     * The persistent note of one row (Q68): a dedicated vault is itself the persistent unit; a lane triggered the
+     * retake on this pass, while the unit that has been short on consecutive passes is its open vault.
+     */
+    private String persistentNote(Hash32 id) {
+        Hash32 unit = unitOf(id);
+        if (unit.equals(id)) {
+            return PERSISTENT + "this vault has been short above the L1 snapshot on consecutive passes";
+        }
+        return PERSISTENT + "the open vault " + unit + " has been short above the L1 snapshot on consecutive passes;"
+                + " this lane triggered the retake on this pass";
+    }
+
+    private static boolean isPersistent(Report report) {
+        return report.notes().stream().anyMatch(note -> note.startsWith(PERSISTENT));
+    }
 
     /**
      * One pass over every vault; returns one line per vault. A pass that fails in any way replaces the previous
@@ -148,7 +164,7 @@ final class ReconciliationTask {
         // the vaults or lanes whose shortfall it is.
         Map<Hash32, List<Hash32>> nowPersistent = new LinkedHashMap<>();
         for (Report report : reports) {
-            if (report.notes().contains(PERSISTENT)) {
+            if (isPersistent(report)) {
                 nowPersistent.computeIfAbsent(unitOf(report.vaultId()), unit -> new ArrayList<>())
                         .add(report.vaultId());
             }
@@ -174,7 +190,7 @@ final class ReconciliationTask {
 
     /** Q66: the summary's persistence mark of one row, naming its unit when the row is a lane. */
     private String persistence(Report report) {
-        if (!report.notes().contains(PERSISTENT)) return "";
+        if (!isPersistent(report)) return "";
         Hash32 unit = unitOf(report.vaultId());
         return unit.equals(report.vaultId()) ? " (persistent)" : " (persistent, open vault " + unit + ")";
     }
@@ -231,6 +247,7 @@ final class ReconciliationTask {
         exhaustedLastPass = Set.of(); // Q62: only a pass that exhausts its retakes sets it again
         Set<Hash32> stillTriggering = Set.of();
         Set<Hash32> triggeringIds = Set.of();
+        List<Report> finalReports = List.of();
         boolean coveredUnknown = false;
         for (int attempt = 0; attempt < ATTEMPTS; attempt++) {
             passPoint = Optional.empty(); // Q60: a failed attempt never carries a discarded attempt's point
@@ -250,6 +267,7 @@ final class ReconciliationTask {
             }
             if (exit) return exitModeReports(snapshot);
             List<Report> reports = normalReports(taken.get(), first);
+            finalReports = reports;
             // Q46: the flag again, by the same rule. A freeze recorded while committed state was read reports the same
             // L1 snapshot in exit mode; a flag that cannot be confirmed now leaves no verdict.
             Optional<Boolean> after = committed.exitModeRule(openVault.isPresent());
@@ -288,11 +306,16 @@ final class ReconciliationTask {
         String why = coveredUnknown
                 ? "committed state could not be checked against the L1 snapshot: covered height unknown"
                 : "committed state newer than the L1 snapshot";
-        // Q66: only the vaults or lanes whose shortfall it is are marked, never their healthy siblings.
-        return unavailableAll(why).stream()
-                .map(report -> ids.contains(report.vaultId()) && exhausted.contains(unitOf(report.vaultId()))
-                        && previous.contains(unitOf(report.vaultId())) ? report.withNote(PERSISTENT) : report)
-                .toList();
+        // Q66, Q67: one UNAVAILABLE row per row of the final attempt (no committed read again, so no lane can drop
+        // out); only the vaults or lanes whose shortfall it is are marked, never their healthy siblings.
+        List<Report> rows = new ArrayList<>();
+        for (Report report : finalReports) {
+            Report row = Report.unavailable(report.vaultId(), report.asset(), why);
+            Hash32 unit = unitOf(report.vaultId());
+            rows.add(ids.contains(report.vaultId()) && exhausted.contains(unit) && previous.contains(unit)
+                    ? row.withNote(persistentNote(report.vaultId())) : row);
+        }
+        return rows;
     }
 
     /**

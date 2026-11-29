@@ -522,6 +522,8 @@ class OpenVaultSettlementRuntimeTest {
         /** The vault whose counters name the covered height, which then cannot be read (Q65). */
         Hash32 coveredFrom;
         int flagReads;
+        /** From this many exit-mode flag reads on, the lane list cannot be read (Q67). */
+        int lanesFailFromFlagRead = Integer.MAX_VALUE;
         /** How often the doctor's gate was read (Q59), and what runs then (Q64). */
         int gateReads;
         Runnable onGate = () -> { };
@@ -572,7 +574,10 @@ class OpenVaultSettlementRuntimeTest {
                             .orElse(new byte[0]);
                 }
                 case SettlementQueries.REGISTRY -> registry(Hash32.of(request));
-                case OpenVaultQueries.LANES -> PaymentsRecords.encodeLanes(lanes);
+                case OpenVaultQueries.LANES -> {
+                    if (flagReads >= lanesFailFromFlagRead) throw new IllegalStateException("unavailable");
+                    yield PaymentsRecords.encodeLanes(lanes);
+                }
                 case OpenVaultQueries.EXIT_MODE -> {
                     flagReads++;
                     if (exitModeUnreadable) throw new IllegalStateException("unavailable");
@@ -1535,6 +1540,39 @@ class OpenVaultSettlementRuntimeTest {
         assertThat(report(lagging, LANE_A_ID).notes()).noneMatch(note -> note.contains("persistent"));
         lagging.runOnce();
         assertThat(report(lagging, LANE_A_ID).notes()).anyMatch(note -> note.contains("persistent"));
+    }
+
+    /**
+     * Q67, Q68: an exhausted pass builds its UNAVAILABLE rows from its final attempt's reports, so a lane list that can
+     * no longer be read afterwards drops no row, persistence WARN or summary marker; the lane's note names its open
+     * vault as the persistent unit and the lane as this pass's trigger.
+     */
+    @Test
+    void anExhaustedPassKeepsEveryRowOfItsFinalAttempt() throws Exception {
+        init(OpenVaultBackend.AIKEN).seed(500);
+        Node node = new Node(MEMBER_SEED);
+        node.ledger.counters.put(LANE_A_ID, owes(1_000_000, 60_000_000));
+        node.ledger.counters.put(LANE_B_ID, owes(1_000_000, 60_000_000));
+        Runnable[] advance = new Runnable[1];
+        advance[0] = () -> {
+            node.ledger.counters.put(LANE_A_ID, owes(1_000_700, 61_400_000));
+            node.ledger.height++;
+            afterPinnedRead = advance[0];
+        };
+        afterPinnedRead = advance[0];
+        ReconciliationTask task = reconciliation(node);
+        task.runOnce();
+        // The second pass exhausts its retakes; the lane list fails right after its final attempt's last flag read.
+        node.ledger.lanesFailFromFlagRead = node.ledger.flagReads + 2 * ReconciliationTask.ATTEMPTS;
+        String summary = task.runOnce();
+        Hash32 open = GatewayIds.openVaultId(DOMAIN);
+        assertThat(task.lastReports()).extracting(VaultReconciliation.Report::vaultId)
+                .contains(LANE_A_ID, LANE_B_ID, open);
+        assertThat(report(task, LANE_A_ID).notes()).contains(ReconciliationTask.PERSISTENT + "the open vault " + open
+                + " has been short above the L1 snapshot on consecutive passes; this lane triggered the retake on"
+                + " this pass");
+        assertThat(report(task, LANE_B_ID).notes()).noneMatch(note -> note.startsWith(ReconciliationTask.PERSISTENT));
+        assertThat(summary).contains("vault " + LANE_A_ID + " UNAVAILABLE (persistent, open vault " + open + ")");
     }
 
     /**
