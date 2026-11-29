@@ -335,6 +335,8 @@ final class AssetPaymentsDomainApi implements DomainApi {
                 return (Object) laneView;
             }).orElse(null));
             putActions(chain, result, view, actions);
+            view.put("recovery", recovery(chain, open, actions.record().map(DepositRecordV1::decode), entry.laneId(),
+                    Optional.of(entry.asset())));
             views.add(view);
         }
         Map<String, Object> out = new LinkedHashMap<>();
@@ -610,7 +612,14 @@ final class AssetPaymentsDomainApi implements DomainApi {
                                              OptionalLong tip) {
         RegistryEntryV1 vault = target.entry();
         if (outcome.codes().contains("EXIT_MODE")) {
-            return error(409, "EXIT_MODE", "the ledger has recorded exit mode: it credits no deposit now");
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("error", "EXIT_MODE");
+            body.put("message", "the ledger has recorded exit mode: it credits no deposit now, and an output sent "
+                    + "now is in no frozen root, so it could only be refunded with RefundAbsent to a payable refund "
+                    + "address");
+            body.put("recovery", recovery(chain, openState(chain), Optional.empty(), vault.vaultId(),
+                    Optional.of(vault.asset())));
+            return respond(409, body);
         }
         if (!vault.status().depositsEnabled() || outcome.codes().contains("DEPOSITS_PAUSED")) {
             return error(409, "DEPOSITS_PAUSED", "this vault does not credit deposits now");
@@ -619,8 +628,11 @@ final class AssetPaymentsDomainApi implements DomainApi {
             Map<String, Object> body = new LinkedHashMap<>();
             body.put("error", "NEVER_CREDITED");
             body.put("message", "the ledger would never credit this deposit (" + String.join(", ", outcome.codes())
-                    + "): at best it is held and can only be released for a refund, never claimed, on this chain; "
-                    + "so this API does not build it");
+                    + "): " + (target.resolution().equals(DEDICATED)
+                    ? "a dedicated vault would record it uncredited, and such a record never changes: it leaves only "
+                    + "through a governed sweep"
+                    : "at best it is held and can only be released for a refund, never claimed, on this chain")
+                    + "; so this API does not build it");
             body.put("blockedBy", outcome.codes());
             return respond(409, body);
         }
@@ -680,8 +692,14 @@ final class AssetPaymentsDomainApi implements DomainApi {
         OpenVaultViews.DepositActions actions = OpenVaultViews.DepositActions.decode(result.payload());
         Optional<DepositRecordV1> record = actions.record().map(DepositRecordV1::decode);
         if (record.isEmpty() && chain.vault(vaultId).isEmpty()) {
-            return error(404, "UNKNOWN_VAULT",
-                    "no vault with this id is registered and no deposit is recorded under it");
+            // The miss names what was looked up, so a client can bind it to its request.
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("error", "UNKNOWN_VAULT");
+            body.put("message", "no vault with this id is registered and no deposit is recorded under it");
+            body.put("scope", Map.of("vaultId", vaultId.hex()));
+            body.put("depositId", depositId.hex());
+            body.put("committed", committed(result));
+            return respond(404, body);
         }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("chainId", chain.id());
@@ -698,15 +716,9 @@ final class AssetPaymentsDomainApi implements DomainApi {
                 out.put("claim", actionView(actions.claim()));
                 out.put("release", actionView(actions.release()));
             }
-            // Recovery depends on the mode: in exit mode every uncredited deposit is refunded from its own output
-            // against the frozen root (RefundUncredited); in normal mode only a released open-vault record is.
-            boolean frozen = actions.release().equals("EXIT_MODE");
-            if (frozen && value.status() == DepositRecordV1.Status.UNCREDITED) {
-                out.put("refund", exitRefundView(value));
-            } else if (value.reason() == DepositAdmission.Reason.RELEASED) {
-                out.put("refund", refundView(value));
-            }
         });
+        // ADR-065 D9, D16: what its owner can do now, from the freeze read at this response's committed point.
+        out.put("recovery", recovery(chain, openState(chain), record, vaultId, Optional.empty()));
         return ok(out);
     }
 
@@ -730,38 +742,21 @@ final class AssetPaymentsDomainApi implements DomainApi {
     }
 
     /**
-     * ADR-065 D9, V22: a released deposit's next step. The refund is an L1 {@code RefundReleased} transaction that the
-     * deposit's refund key signs, proving this record under an anchor at or above the release height; it pays the
-     * refund address fixed in the deposit datum. This API does not build it.
+     * ADR-065 D7-D9, D16: the recovery guidance ({@link DepositRecovery}) for a record (or an output with no record)
+     * under {@code scope}, from current facts only: the freeze and frozen height read at this response's point, the
+     * vault kind, the lane's current state, and whether the token can ever be listed (a CIP-113 policy, when the
+     * asset is known, or every lane taken).
      */
-    private static Map<String, Object> refundView(DepositRecordV1 value) {
-        Map<String, Object> view = new LinkedHashMap<>();
-        view.put("mode", "NORMAL");
-        view.put("releasedAtHeight", value.height());
-        view.put("redeemer", "RefundReleased");
-        view.put("signedBy", "the deposit datum's refundKeyHash");
-        view.put("paysTo", "the deposit datum's refundAddress");
-        view.put("next", "once an anchor at app height " + value.height() + " or later is on L1, sign a RefundReleased "
-                + "spend of outpoint " + value.txId().hex() + "#" + value.outputIndex() + " with the refund key; it "
-                + "proves deposit/" + value.depositId().hex() + " = UNCREDITED(RELEASED) under that anchor's root");
-        return view;
-    }
-
-    /**
-     * ADR-065 D16, 059-D8g: in exit mode an uncredited deposit, of the open vault or a dedicated vault, held, released
-     * or otherwise, is refunded from its own output by {@code RefundUncredited}, proving its record under the frozen
-     * root; {@code RELEASE_DEPOSIT} is refused then.
-     */
-    private static Map<String, Object> exitRefundView(DepositRecordV1 value) {
-        Map<String, Object> view = new LinkedHashMap<>();
-        view.put("mode", "EXIT");
-        view.put("redeemer", "RefundUncredited");
-        view.put("signedBy", "the deposit datum's refundKeyHash");
-        view.put("paysTo", "the deposit datum's refundAddress");
-        view.put("next", "exit mode is recorded: refund outpoint " + value.txId().hex() + "#" + value.outputIndex()
-                + " on L1 with RefundUncredited, signed by the refund key, proving deposit/" + value.depositId().hex()
-                + " = UNCREDITED under the frozen root (an output with no record at all uses RefundAbsent)");
-        return view;
+    private Map<String, Object> recovery(Chain chain, OpenState open, Optional<DepositRecordV1> record, Hash32 scope,
+                                         Optional<AssetId> asset) {
+        boolean dedicated = isDedicated(chain, scope);
+        Optional<RegistryEntryV1> lane = chain.vault(scope).filter(entry -> isLane(chain, entry));
+        Optional<DepositRecovery.Lane> state = lane.map(entry -> new DepositRecovery.Lane(entry.status().name(),
+                Boolean.TRUE.equals(open.laneView(entry.vaultId()).get("creditable"))));
+        boolean never = lane.isEmpty() && !dedicated && chain.info().openVault().isPresent()
+                && (lanesFull(chain) || asset.filter(value -> cip113Policy(chain, value)).isPresent());
+        return DepositRecovery.of(new DepositRecovery.Input(open.frozen(), open.frozenHeight(),
+                record.map(DepositRecovery.Record::of), dedicated, state, never)).view();
     }
 
     /** ADR-065: which kind of scope a deposit route's {@code vault_id} names. */
@@ -1108,6 +1103,12 @@ final class AssetPaymentsDomainApi implements DomainApi {
 
         boolean frozen() {
             return state.exitMode().isPresent();
+        }
+
+        /** The frozen root's app height, once exit mode is recorded; 0 before. */
+        long frozenHeight() {
+            return state.exitMode().map(PaymentsRecords.ExitModeV1::decode)
+                    .map(PaymentsRecords.ExitModeV1::frozenHeight).orElse(0L);
         }
 
         /** A lane's D6 view: its recorded floor against the continuation floor, funded, and every unmet gate. */

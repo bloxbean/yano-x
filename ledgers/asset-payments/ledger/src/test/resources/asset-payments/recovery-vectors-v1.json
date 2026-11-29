@@ -1,0 +1,670 @@
+{
+  "description" : "asset-payments recovery guidance v1 (ADR-065 D7-D9, D16); the reference client mirrors DepositRecovery and must give the same guidance for every input",
+  "cases" : [ {
+    "name" : "normal-credited",
+    "input" : {
+      "frozen" : false,
+      "frozenHeight" : 0,
+      "record" : {
+        "status" : "CREDITED",
+        "reason" : "NONE",
+        "height" : 9
+      },
+      "dedicated" : false,
+      "lane" : {
+        "status" : "ACTIVE",
+        "creditable" : true
+      },
+      "neverListable" : false
+    },
+    "guidance" : {
+      "mode" : "NORMAL",
+      "options" : [ ],
+      "refundNeeds" : null,
+      "anchorHeight" : null
+    }
+  }, {
+    "name" : "normal-no-record",
+    "input" : {
+      "frozen" : false,
+      "frozenHeight" : 0,
+      "record" : null,
+      "dedicated" : false,
+      "lane" : null,
+      "neverListable" : false
+    },
+    "guidance" : {
+      "mode" : "NORMAL",
+      "options" : [ ],
+      "refundNeeds" : null,
+      "anchorHeight" : null
+    }
+  }, {
+    "name" : "normal-held-creditable",
+    "input" : {
+      "frozen" : false,
+      "frozenHeight" : 0,
+      "record" : {
+        "status" : "UNCREDITED",
+        "reason" : "PENDING_LISTING",
+        "height" : 9
+      },
+      "dedicated" : false,
+      "lane" : {
+        "status" : "ACTIVE",
+        "creditable" : true
+      },
+      "neverListable" : false
+    },
+    "guidance" : {
+      "mode" : "NORMAL",
+      "options" : [ {
+        "action" : "CLAIM_DEPOSIT",
+        "when" : "NOW"
+      }, {
+        "action" : "RELEASE_DEPOSIT",
+        "when" : "NOW"
+      } ],
+      "refundNeeds" : "PAYABLE_REFUND_ADDRESS",
+      "anchorHeight" : null
+    }
+  }, {
+    "name" : "normal-held-gated",
+    "input" : {
+      "frozen" : false,
+      "frozenHeight" : 0,
+      "record" : {
+        "status" : "UNCREDITED",
+        "reason" : "PENDING_LISTING",
+        "height" : 9
+      },
+      "dedicated" : false,
+      "lane" : {
+        "status" : "ACTIVE",
+        "creditable" : false
+      },
+      "neverListable" : false
+    },
+    "guidance" : {
+      "mode" : "NORMAL",
+      "options" : [ {
+        "action" : "CLAIM_DEPOSIT",
+        "when" : "WHEN_CREDITABLE"
+      }, {
+        "action" : "RELEASE_DEPOSIT",
+        "when" : "NOW"
+      } ],
+      "refundNeeds" : "PAYABLE_REFUND_ADDRESS",
+      "anchorHeight" : null
+    }
+  }, {
+    "name" : "normal-held-paused",
+    "input" : {
+      "frozen" : false,
+      "frozenHeight" : 0,
+      "record" : {
+        "status" : "UNCREDITED",
+        "reason" : "PENDING_LISTING",
+        "height" : 9
+      },
+      "dedicated" : false,
+      "lane" : {
+        "status" : "DEPOSITS_PAUSED",
+        "creditable" : false
+      },
+      "neverListable" : false
+    },
+    "guidance" : {
+      "mode" : "NORMAL",
+      "options" : [ {
+        "action" : "CLAIM_DEPOSIT",
+        "when" : "WHEN_CREDITABLE"
+      }, {
+        "action" : "RELEASE_DEPOSIT",
+        "when" : "NOW"
+      } ],
+      "refundNeeds" : "PAYABLE_REFUND_ADDRESS",
+      "anchorHeight" : null
+    }
+  }, {
+    "name" : "normal-held-retired",
+    "input" : {
+      "frozen" : false,
+      "frozenHeight" : 0,
+      "record" : {
+        "status" : "UNCREDITED",
+        "reason" : "PENDING_LISTING",
+        "height" : 9
+      },
+      "dedicated" : false,
+      "lane" : {
+        "status" : "RETIRED",
+        "creditable" : false
+      },
+      "neverListable" : false
+    },
+    "guidance" : {
+      "mode" : "NORMAL",
+      "options" : [ {
+        "action" : "RELEASE_DEPOSIT",
+        "when" : "NOW"
+      } ],
+      "refundNeeds" : "PAYABLE_REFUND_ADDRESS",
+      "anchorHeight" : null
+    }
+  }, {
+    "name" : "normal-held-wind-down",
+    "input" : {
+      "frozen" : false,
+      "frozenHeight" : 0,
+      "record" : {
+        "status" : "UNCREDITED",
+        "reason" : "PENDING_LISTING",
+        "height" : 9
+      },
+      "dedicated" : false,
+      "lane" : {
+        "status" : "WIND_DOWN",
+        "creditable" : false
+      },
+      "neverListable" : false
+    },
+    "guidance" : {
+      "mode" : "NORMAL",
+      "options" : [ {
+        "action" : "RELEASE_DEPOSIT",
+        "when" : "NOW"
+      } ],
+      "refundNeeds" : "PAYABLE_REFUND_ADDRESS",
+      "anchorHeight" : null
+    }
+  }, {
+    "name" : "normal-held-unlisted",
+    "input" : {
+      "frozen" : false,
+      "frozenHeight" : 0,
+      "record" : {
+        "status" : "UNCREDITED",
+        "reason" : "PENDING_LISTING",
+        "height" : 9
+      },
+      "dedicated" : false,
+      "lane" : null,
+      "neverListable" : false
+    },
+    "guidance" : {
+      "mode" : "NORMAL",
+      "options" : [ {
+        "action" : "CLAIM_DEPOSIT",
+        "when" : "ONCE_LISTED"
+      }, {
+        "action" : "RELEASE_DEPOSIT",
+        "when" : "NOW"
+      } ],
+      "refundNeeds" : "PAYABLE_REFUND_ADDRESS",
+      "anchorHeight" : null
+    }
+  }, {
+    "name" : "normal-held-never-listable",
+    "input" : {
+      "frozen" : false,
+      "frozenHeight" : 0,
+      "record" : {
+        "status" : "UNCREDITED",
+        "reason" : "PENDING_LISTING",
+        "height" : 9
+      },
+      "dedicated" : false,
+      "lane" : null,
+      "neverListable" : true
+    },
+    "guidance" : {
+      "mode" : "NORMAL",
+      "options" : [ {
+        "action" : "RELEASE_DEPOSIT",
+        "when" : "NOW"
+      } ],
+      "refundNeeds" : "PAYABLE_REFUND_ADDRESS",
+      "anchorHeight" : null
+    }
+  }, {
+    "name" : "normal-unknown-beneficiary",
+    "input" : {
+      "frozen" : false,
+      "frozenHeight" : 0,
+      "record" : {
+        "status" : "UNCREDITED",
+        "reason" : "UNKNOWN_BENEFICIARY",
+        "height" : 9
+      },
+      "dedicated" : false,
+      "lane" : {
+        "status" : "ACTIVE",
+        "creditable" : true
+      },
+      "neverListable" : false
+    },
+    "guidance" : {
+      "mode" : "NORMAL",
+      "options" : [ {
+        "action" : "RELEASE_DEPOSIT",
+        "when" : "AFTER_REGISTERING"
+      } ],
+      "refundNeeds" : "PAYABLE_REFUND_ADDRESS",
+      "anchorHeight" : null
+    }
+  }, {
+    "name" : "normal-balance-overflow",
+    "input" : {
+      "frozen" : false,
+      "frozenHeight" : 0,
+      "record" : {
+        "status" : "UNCREDITED",
+        "reason" : "BALANCE_OVERFLOW",
+        "height" : 9
+      },
+      "dedicated" : false,
+      "lane" : {
+        "status" : "ACTIVE",
+        "creditable" : true
+      },
+      "neverListable" : false
+    },
+    "guidance" : {
+      "mode" : "NORMAL",
+      "options" : [ {
+        "action" : "RELEASE_DEPOSIT",
+        "when" : "NOW"
+      } ],
+      "refundNeeds" : "PAYABLE_REFUND_ADDRESS",
+      "anchorHeight" : null
+    }
+  }, {
+    "name" : "normal-not-a-token",
+    "input" : {
+      "frozen" : false,
+      "frozenHeight" : 0,
+      "record" : {
+        "status" : "UNCREDITED",
+        "reason" : "NOT_A_TOKEN",
+        "height" : 9
+      },
+      "dedicated" : false,
+      "lane" : null,
+      "neverListable" : false
+    },
+    "guidance" : {
+      "mode" : "NORMAL",
+      "options" : [ {
+        "action" : "RELEASE_DEPOSIT",
+        "when" : "NOW"
+      } ],
+      "refundNeeds" : "PAYABLE_REFUND_ADDRESS",
+      "anchorHeight" : null
+    }
+  }, {
+    "name" : "normal-released",
+    "input" : {
+      "frozen" : false,
+      "frozenHeight" : 0,
+      "record" : {
+        "status" : "UNCREDITED",
+        "reason" : "RELEASED",
+        "height" : 12
+      },
+      "dedicated" : false,
+      "lane" : null,
+      "neverListable" : false
+    },
+    "guidance" : {
+      "mode" : "NORMAL",
+      "options" : [ {
+        "action" : "REFUND_RELEASED",
+        "when" : "ONCE_ANCHORED"
+      } ],
+      "refundNeeds" : "PAYABLE_REFUND_ADDRESS",
+      "anchorHeight" : 12
+    }
+  }, {
+    "name" : "normal-datum-malformed",
+    "input" : {
+      "frozen" : false,
+      "frozenHeight" : 0,
+      "record" : {
+        "status" : "UNCREDITED",
+        "reason" : "DATUM_MALFORMED",
+        "height" : 9
+      },
+      "dedicated" : false,
+      "lane" : null,
+      "neverListable" : false
+    },
+    "guidance" : {
+      "mode" : "NORMAL",
+      "options" : [ {
+        "action" : "GOVERNED_SWEEP",
+        "when" : "NOW"
+      } ],
+      "refundNeeds" : null,
+      "anchorHeight" : null
+    }
+  }, {
+    "name" : "normal-unattributed",
+    "input" : {
+      "frozen" : false,
+      "frozenHeight" : 0,
+      "record" : {
+        "status" : "UNATTRIBUTED",
+        "reason" : "NOT_A_DEPOSIT",
+        "height" : 9
+      },
+      "dedicated" : false,
+      "lane" : null,
+      "neverListable" : false
+    },
+    "guidance" : {
+      "mode" : "NORMAL",
+      "options" : [ {
+        "action" : "GOVERNED_SWEEP",
+        "when" : "NOW"
+      } ],
+      "refundNeeds" : null,
+      "anchorHeight" : null
+    }
+  }, {
+    "name" : "normal-dedicated-uncredited",
+    "input" : {
+      "frozen" : false,
+      "frozenHeight" : 0,
+      "record" : {
+        "status" : "UNCREDITED",
+        "reason" : "BALANCE_OVERFLOW",
+        "height" : 9
+      },
+      "dedicated" : true,
+      "lane" : null,
+      "neverListable" : false
+    },
+    "guidance" : {
+      "mode" : "NORMAL",
+      "options" : [ {
+        "action" : "GOVERNED_SWEEP",
+        "when" : "NOW"
+      } ],
+      "refundNeeds" : null,
+      "anchorHeight" : null
+    }
+  }, {
+    "name" : "normal-dedicated-credited",
+    "input" : {
+      "frozen" : false,
+      "frozenHeight" : 0,
+      "record" : {
+        "status" : "CREDITED",
+        "reason" : "NONE",
+        "height" : 9
+      },
+      "dedicated" : true,
+      "lane" : null,
+      "neverListable" : false
+    },
+    "guidance" : {
+      "mode" : "NORMAL",
+      "options" : [ ],
+      "refundNeeds" : null,
+      "anchorHeight" : null
+    }
+  }, {
+    "name" : "exit-no-record",
+    "input" : {
+      "frozen" : true,
+      "frozenHeight" : 50,
+      "record" : null,
+      "dedicated" : false,
+      "lane" : null,
+      "neverListable" : false
+    },
+    "guidance" : {
+      "mode" : "EXIT",
+      "options" : [ {
+        "action" : "REFUND_ABSENT",
+        "when" : "NOW"
+      } ],
+      "refundNeeds" : "PAYABLE_REFUND_ADDRESS",
+      "anchorHeight" : null
+    }
+  }, {
+    "name" : "exit-credited-in-root",
+    "input" : {
+      "frozen" : true,
+      "frozenHeight" : 50,
+      "record" : {
+        "status" : "CREDITED",
+        "reason" : "NONE",
+        "height" : 40
+      },
+      "dedicated" : false,
+      "lane" : null,
+      "neverListable" : false
+    },
+    "guidance" : {
+      "mode" : "EXIT",
+      "options" : [ {
+        "action" : "BALANCE_EXIT",
+        "when" : "NOW"
+      } ],
+      "refundNeeds" : null,
+      "anchorHeight" : null
+    }
+  }, {
+    "name" : "exit-credited-at-frozen-height",
+    "input" : {
+      "frozen" : true,
+      "frozenHeight" : 50,
+      "record" : {
+        "status" : "CREDITED",
+        "reason" : "NONE",
+        "height" : 50
+      },
+      "dedicated" : true,
+      "lane" : null,
+      "neverListable" : false
+    },
+    "guidance" : {
+      "mode" : "EXIT",
+      "options" : [ {
+        "action" : "BALANCE_EXIT",
+        "when" : "NOW"
+      } ],
+      "refundNeeds" : null,
+      "anchorHeight" : null
+    }
+  }, {
+    "name" : "exit-held-in-root",
+    "input" : {
+      "frozen" : true,
+      "frozenHeight" : 50,
+      "record" : {
+        "status" : "UNCREDITED",
+        "reason" : "PENDING_LISTING",
+        "height" : 40
+      },
+      "dedicated" : false,
+      "lane" : null,
+      "neverListable" : false
+    },
+    "guidance" : {
+      "mode" : "EXIT",
+      "options" : [ {
+        "action" : "REFUND_UNCREDITED",
+        "when" : "NOW"
+      } ],
+      "refundNeeds" : "PAYABLE_REFUND_ADDRESS",
+      "anchorHeight" : null
+    }
+  }, {
+    "name" : "exit-released-in-root",
+    "input" : {
+      "frozen" : true,
+      "frozenHeight" : 50,
+      "record" : {
+        "status" : "UNCREDITED",
+        "reason" : "RELEASED",
+        "height" : 40
+      },
+      "dedicated" : false,
+      "lane" : null,
+      "neverListable" : false
+    },
+    "guidance" : {
+      "mode" : "EXIT",
+      "options" : [ {
+        "action" : "REFUND_UNCREDITED",
+        "when" : "NOW"
+      } ],
+      "refundNeeds" : "PAYABLE_REFUND_ADDRESS",
+      "anchorHeight" : null
+    }
+  }, {
+    "name" : "exit-held-after-root",
+    "input" : {
+      "frozen" : true,
+      "frozenHeight" : 50,
+      "record" : {
+        "status" : "UNCREDITED",
+        "reason" : "PENDING_LISTING",
+        "height" : 60
+      },
+      "dedicated" : false,
+      "lane" : null,
+      "neverListable" : false
+    },
+    "guidance" : {
+      "mode" : "EXIT",
+      "options" : [ {
+        "action" : "REFUND_ABSENT",
+        "when" : "NOW"
+      } ],
+      "refundNeeds" : "PAYABLE_REFUND_ADDRESS",
+      "anchorHeight" : null
+    }
+  }, {
+    "name" : "exit-dedicated-credited-after-root",
+    "input" : {
+      "frozen" : true,
+      "frozenHeight" : 50,
+      "record" : {
+        "status" : "CREDITED",
+        "reason" : "NONE",
+        "height" : 60
+      },
+      "dedicated" : true,
+      "lane" : null,
+      "neverListable" : false
+    },
+    "guidance" : {
+      "mode" : "EXIT",
+      "options" : [ {
+        "action" : "REFUND_ABSENT",
+        "when" : "NOW"
+      } ],
+      "refundNeeds" : "PAYABLE_REFUND_ADDRESS",
+      "anchorHeight" : null
+    }
+  }, {
+    "name" : "exit-claimed-after-root",
+    "input" : {
+      "frozen" : true,
+      "frozenHeight" : 50,
+      "record" : {
+        "status" : "CREDITED",
+        "reason" : "NONE",
+        "height" : 60
+      },
+      "dedicated" : false,
+      "lane" : null,
+      "neverListable" : false
+    },
+    "guidance" : {
+      "mode" : "EXIT",
+      "options" : [ {
+        "action" : "REFUND_UNCREDITED",
+        "when" : "IF_UNCREDITED_AT_FROZEN_ROOT"
+      }, {
+        "action" : "REFUND_ABSENT",
+        "when" : "IF_ABSENT_AT_FROZEN_ROOT"
+      } ],
+      "refundNeeds" : "PAYABLE_REFUND_ADDRESS",
+      "anchorHeight" : null
+    }
+  }, {
+    "name" : "exit-released-after-root",
+    "input" : {
+      "frozen" : true,
+      "frozenHeight" : 50,
+      "record" : {
+        "status" : "UNCREDITED",
+        "reason" : "RELEASED",
+        "height" : 60
+      },
+      "dedicated" : false,
+      "lane" : null,
+      "neverListable" : false
+    },
+    "guidance" : {
+      "mode" : "EXIT",
+      "options" : [ {
+        "action" : "REFUND_UNCREDITED",
+        "when" : "IF_UNCREDITED_AT_FROZEN_ROOT"
+      }, {
+        "action" : "REFUND_ABSENT",
+        "when" : "IF_ABSENT_AT_FROZEN_ROOT"
+      } ],
+      "refundNeeds" : "PAYABLE_REFUND_ADDRESS",
+      "anchorHeight" : null
+    }
+  }, {
+    "name" : "exit-datum-malformed-in-root",
+    "input" : {
+      "frozen" : true,
+      "frozenHeight" : 50,
+      "record" : {
+        "status" : "UNCREDITED",
+        "reason" : "DATUM_MALFORMED",
+        "height" : 40
+      },
+      "dedicated" : false,
+      "lane" : null,
+      "neverListable" : false
+    },
+    "guidance" : {
+      "mode" : "EXIT",
+      "options" : [ {
+        "action" : "REFUND_UNCREDITED",
+        "when" : "NOW"
+      } ],
+      "refundNeeds" : "VALID_REFUND_ADDRESS_AND_KEY",
+      "anchorHeight" : null
+    }
+  }, {
+    "name" : "exit-unattributed",
+    "input" : {
+      "frozen" : true,
+      "frozenHeight" : 50,
+      "record" : {
+        "status" : "UNATTRIBUTED",
+        "reason" : "NOT_A_DEPOSIT",
+        "height" : 40
+      },
+      "dedicated" : false,
+      "lane" : null,
+      "neverListable" : false
+    },
+    "guidance" : {
+      "mode" : "EXIT",
+      "options" : [ ],
+      "refundNeeds" : null,
+      "anchorHeight" : null
+    }
+  } ]
+}
