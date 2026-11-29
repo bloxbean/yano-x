@@ -1076,6 +1076,23 @@ class AssetPaymentsDomainApiTest {
         assertThat(texts(entry.path("release").path("blockedBy"))).containsExactly("EXIT_MODE");
     }
 
+    /**
+     * The ids the reference client recomputes to check a lane's identity (D2): this test chain's domain id, NEWT's
+     * lane id and the OpenVaultId (both also computed independently with Python hashlib). The client's lanes
+     * test pins the same hex.
+     */
+    @Test
+    void theLaneIdsTheClientRecomputesArePinned() throws Exception {
+        assertThat(DOMAIN.hex()).isEqualTo("4b07f7930fd48186063f7df7aa946ccd2401a989b522f33bcc6385e89420de2a");
+        assertThat(OpenVaultFixture.NEWT_LANE.hex())
+                .isEqualTo("8cbd52e04bd1efdfc0c1630b7e80a01bbabcc3dee8a9be94dd0ac2652f746e07");
+        assertThat(OpenVaultFixture.OPEN.hex())
+                .isEqualTo("926d0043229bce3fc7c5d8aa6feb1a209311f28d697261202481334bc6800886");
+        openChain();
+        assertThat(get(AssetPaymentsDomainApi.INFO, "info", Map.of()).path("domainId").asText())
+                .isEqualTo(DOMAIN.hex());
+    }
+
     /** CLAIM_DEPOSIT of deposit d1..d1 by the vectors' first account; the client's intents test pins the same hex. */
     static final String CLAIM_DEPOSIT_VECTOR = "8c6e79616e6f2d696e74656e742d7631182a00717061796d656e74732d6465766e"
             + "65742d3158206c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6e61737365742d7061796d"
