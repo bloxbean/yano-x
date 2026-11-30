@@ -128,6 +128,17 @@ carries `floorBlockedReason` (for example `l1.stability-depth` is 0, the node ha
 or no stable L1 point yet, legacy metadata journal entries without an L1 inclusion block, or a
 256-entry confirmation journal holding only anchors newer than the stable point).
 
+A state machine can also name a **proof-retention floor** (`AppStateMachine.proofRetentionFloor`, read
+from committed state before every prune). While it names one, pruning keeps every proof from that
+height onward, on top of the settings above, for the scheduled pass and operator pruning alike: a
+floor at or below 0 keeps everything, a floor below what was already pruned is a no-op, and a floor
+that cannot be read keeps everything for that pass. It is node-local, like the rest of pruning: it
+never enters consensus, the chain identity or the settings digest, and the default names none. The
+status reports it as `retentionFloor`. The asset-payments ledger names the frozen height once it has
+recorded exit mode (ADR-059 D8g §7), so nodes keep serving every proof the user exits prove under the
+frozen root. Everything from the frozen height on is kept, not only that height: after the freeze the
+ledger refuses every intent, reservation and credit, so the state kept above it stays bounded.
+
 ## MPF proof verification in a Cardano validator
 
 The on-chain path is intentionally MPF-specific:

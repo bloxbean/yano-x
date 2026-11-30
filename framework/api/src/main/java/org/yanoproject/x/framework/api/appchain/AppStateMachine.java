@@ -96,6 +96,19 @@ public interface AppStateMachine {
         return java.util.Map.of();
     }
 
+    /**
+     * Node-local proof-retention floor: the lowest committed height whose state proofs this application needs nodes
+     * to keep serving, read from {@code committedState} alone, or empty for none (the default). While it is present,
+     * a node's MPF proof pruning (the scheduled pass and operator pruning alike) keeps every proof from that height
+     * on, whatever its own retention settings say; a floor at or below 0 keeps everything. It is read before every
+     * prune and never enters consensus, chain identity or the settings digest. An application should name a floor
+     * only while the state above it stays bounded (for example once it refuses new intents), and must answer from
+     * committed state, cheaply and without side effects.
+     */
+    default java.util.OptionalLong proofRetentionFloor(AppStateReader committedState) {
+        return java.util.OptionalLong.empty();
+    }
+
     /** Immutable application/composition discovery data; never used as mutable health state. */
     default AppCapabilityManifest capabilityManifest() {
         return AppCapabilityManifest.application(id());
