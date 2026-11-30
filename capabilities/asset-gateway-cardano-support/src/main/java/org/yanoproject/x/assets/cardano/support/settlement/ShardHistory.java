@@ -101,9 +101,6 @@ public final class ShardHistory {
                 base = verified(shard, from.get(), currentRoot);
                 if (base != null) break;
             }
-            if (outputs.size() >= maxSteps) {
-                throw new UserExits.Refused("shard " + shard + "'s L1 history is longer than " + maxSteps + " spends");
-            }
             ResolvedOutput at = current;
             Creation creation;
             try {
@@ -118,6 +115,10 @@ public final class ShardHistory {
             outputs.push(at);
             inserts.push(creation.inserted());
             if (creation.previous().isEmpty()) break;
+            // Every output pushed so far was made by a spend; the bootstrap is not one.
+            if (outputs.size() > maxSteps) {
+                throw new UserExits.Refused("shard " + shard + "'s L1 history is longer than " + maxSteps + " spends");
+            }
             current = creation.previous().get();
         }
         // Replay from the checkpoint, or from the bootstrap (the empty root), then each spend's ids to that spend's
