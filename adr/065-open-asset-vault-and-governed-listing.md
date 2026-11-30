@@ -1,6 +1,6 @@
 # ADR-065 — Open asset vault: one genesis vault for any native token, credited only after a governed listing
 
-- **Status:** Proposed (2026-11-30, r13). r2–r6 answer review rounds 1–5; r7–r13 are implementation-review clarifications by Fable and Codex
+- **Status:** Proposed (2026-11-30, r14). r2–r6 answer review rounds 1–5; r7–r14 are implementation-review clarifications by Fable and Codex
   (revision history).
 - **Extends:** ADR-059 r24 (the Cardano asset gateway, custody profile `anchored-claim-vault-v1`, and
   the `asset-payments` ledger, PR #111) and ADR-061 r5 (CIP-113 custody, PR #115).
@@ -624,12 +624,17 @@ write-once.
   (when the lane is listed, funded and enabled) and **Release** actions.
 - The client shows the policy id and the listing source next to every ticker, and never identifies a
   lane by ticker alone.
-- *(r13)* **Trust model of the reference client.** The client trusts its configured node for what it
+- *(r13; r14)* **Trust model of the reference client.** Nodes are permissioned, and each
+  organization runs its own node and client pair: a client connects only to its own organization's
+  trusted node, never to another organization's. The client therefore trusts its configured node for what it
   displays: it verifies records through that node's proof verifier against that node's committed root,
   and renders the node's recovery guidance. It is not a trustless light client. What the user signs is
   bound locally: the deposit transaction is checked against the request, and the deposit id of a claim
   or release is recomputed from the reviewed outpoint. Stronger display integrity against a dishonest
-  node is follow-up work listed in the client README.
+  node is follow-up work listed in the client README. What never depends on any node or operator is the
+  user's way out: funds can always leave through the trustless paths (permissionless `Exit` after the
+  delay, and in exit mode `BalanceExit`, `RefundUncredited` and `RefundAbsent` against the frozen
+  root, D16), so a user's funds are never locked forever.
 
 ### D14. Script size and budget
 
@@ -1015,3 +1020,6 @@ three observers producing identical claims on two nodes at different ledger heig
   own verified L1 view of the thread, and an unknown mode suppresses every verdict.
 - r13 (2026-11-30, from the OV4 implementation review): D13 states the reference client's trust model:
   display trusts the configured node, signing is bound locally.
+- r14 (2026-11-30, maintainer direction): D13's trust model states that nodes are permissioned and each
+  organization's client connects only to its own trusted node, and that the trustless exit paths keep
+  user funds from ever being locked, whatever a node displays.
