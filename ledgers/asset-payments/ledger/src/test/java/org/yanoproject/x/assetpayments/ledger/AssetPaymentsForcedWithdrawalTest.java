@@ -458,6 +458,27 @@ class AssetPaymentsForcedWithdrawalTest {
         assertThat(chain.ledger.state.keySet()).isEqualTo(before.keySet());
     }
 
+    /**
+     * Codex round 3: a store read that throws IllegalArgumentException is still the store's failure, never the
+     * request's MALFORMED: it propagates, and a healthy replay of the same observation reserves.
+     */
+    @Test
+    void aStoreReadFailingWithIllegalArgumentPropagatesAndAReplayReserves() {
+        Chain chain = chain(dedicated());
+        fund(chain);
+        byte[] account = AssetPaymentsContract.accountKey(alice.accountId());
+        chain.ledger.failRead = key -> java.util.Arrays.equals(key, account);
+        chain.ledger.readFailure = () -> new IllegalArgumentException("store reports a bad key");
+        Hash32 id = nextRequestId();
+        Message request = request(chain, id, alice, USDM_VAULT, 10L, alice.address(), alice);
+        assertThatThrownBy(() -> chain.block(request)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("store reports");
+        assertThat(record(chain, id)).isEmpty();
+        chain.ledger.failRead = key -> false;
+        chain.block(request);
+        assertThat(record(chain, id).orElseThrow().outcome()).isEqualTo(ForcedOutcome.RESERVED);
+    }
+
     /** FW5: a deterministic input error while deciding is MALFORMED, its partial writes dropped. */
     @Test
     void aDeterministicInputErrorIsMalformed() {
