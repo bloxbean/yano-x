@@ -538,7 +538,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
      * outputs carrying that deployment's params token and are recorded for it alone.
      */
     private void recordWiring(AssetAccounts.Store state, L1Observation observation, long height) {
-        StagedStore staged = new StagedStore(state);
+        // A store failure escapes (the block is retried); only the observation's own errors are decided here.
+        StagedStore staged = new StagedStore(StagedStore.guarded(state));
         try {
             byte[] anchor = observation.anchor() instanceof L1Observation.TransactionAnchor tx
                     ? tx.transactionHash() : null;
@@ -547,6 +548,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                     observation.claim());
             settings.cip113ParamsPolicy().ifPresent(policy -> wiring(policy).record(staged, observed));
             staged.commit();
+        } catch (StagedStore.StoreFailure failure) {
+            throw failure.original();
         } catch (RuntimeException unexpected) {
             // Deterministic on every member; the staged writes are dropped and the chain continues (I2).
             dropped("wiring", height, unexpected);
@@ -597,7 +600,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     }
 
     private void creditDeposit(AssetAccounts.Store state, L1Observation observation, long height) {
-        StagedStore staged = new StagedStore(state);
+        // A store failure escapes (the block is retried); only the observation's own errors are decided here.
+        StagedStore staged = new StagedStore(StagedStore.guarded(state));
         DepositAdmission.Outcome outcome;
         try {
             if (creditProgrammableDeposit(staged, observation, height)) {
@@ -626,6 +630,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                     account(staged, credit.beneficiary()).orElseThrow().keyHash(), credit.amount(),
                     credit.minAdaCredit()));
             staged.commit();
+        } catch (StagedStore.StoreFailure failure) {
+            throw failure.original();
         } catch (RuntimeException unexpected) {
             // Deterministic on every member; the staged writes are dropped and the chain continues (I2).
             dropped("deposit", height, unexpected);
@@ -753,7 +759,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
      * Each is checked against its envelope and recorded once; anything else changes nothing.
      */
     private void recordGateFact(AssetAccounts.Store state, String topic, L1Observation observation, AppBlock block) {
-        StagedStore staged = new StagedStore(state);
+        // A store failure escapes (the block is retried); only the observation's own errors are decided here.
+        StagedStore staged = new StagedStore(StagedStore.guarded(state));
         String counted;
         try {
             byte[] anchor = observation.anchor() instanceof L1Observation.TransactionAnchor tx
@@ -766,6 +773,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 counted = recordAnchor(staged, observation, anchor);
             }
             staged.commit();
+        } catch (StagedStore.StoreFailure failure) {
+            throw failure.original();
         } catch (RuntimeException unexpected) {
             dropped("gate", block.height(), unexpected);
             return;
@@ -876,7 +885,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
      * to settle.
      */
     private void confirmPayout(AssetAccounts.Store state, L1Observation observation, AppBlock block) {
-        StagedStore staged = new StagedStore(state);
+        // A store failure escapes (the block is retried); only the observation's own errors are decided here.
+        StagedStore staged = new StagedStore(StagedStore.guarded(state));
         PayoutConfirmation.Result result;
         try {
             byte[] anchor = observation.anchor() instanceof L1Observation.TransactionAnchor tx
@@ -890,6 +900,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                     observation.observerId(), anchor, observation.eventOrdinal(), observation.slot(),
                     observation.blockHash(), observation.claim()), block.height(), block.timestamp());
             staged.commit();
+        } catch (StagedStore.StoreFailure failure) {
+            throw failure.original();
         } catch (RuntimeException unexpected) {
             // Deterministic on every member; the staged writes are dropped and the chain continues (I2).
             dropped("payout", block.height(), unexpected);
