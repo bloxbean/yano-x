@@ -248,6 +248,31 @@ pins are derived at runtime from the committed registry (`asset-payments/lanes` 
   with zero; anyone can credit that balance, and a positive one makes the transaction fail on L1 until it is rebuilt
   with the live balance.
 
+### The user's trustless way out
+
+A user can always take their funds out without an operator or a member signature. `UserExits`
+(`asset-gateway-cardano-support`) builds these transactions from L1 outputs and from state proofs that **any** node can
+serve. The scripts check every proof against the referenced anchor's root (`NORMAL`) or the exit-mode thread's frozen
+root (`EXIT`), so the serving node need not be trusted. The user signs with their own key and pays the fee from their
+own key-locked, pure-ADA outputs. Every builder first checks its preconditions and refuses with a plain reason, then
+evaluates every script before returning, so a refused or failing transaction is never submitted. The QA tool
+`qa/harness/asset-gateway/GatewayDevnet.java` exposes them as `gw` commands.
+
+| Command | Mode | Preconditions | Signed by |
+|---|---|---|---|
+| `refund-released <tx#ix>` | `NORMAL` | The deposit's record is `UNCREDITED(RELEASED)` (after `RELEASE_DEPOSIT`) under the live anchor's root, so an anchor at or above the release height. | the deposit's refund key |
+| `exit-claim <claimId> <feeWallet>` | `NORMAL` | The claim is `RESERVED`; it is anchored (`reservedHeight <=` the live anchor's height); its exit delay has elapsed (`reservedAtMs + exitDelayMs <=` the transaction's validity start, with the anchored status leaf's delay, 6 h to 30 d); the anchored domain status is `ACTIVE`, or the user claim is past `exitDelayMs + maxPauseMs`; its nullifier is not on L1. | anyone (the fee payer) |
+| `exit-claim <claimId> <feeWallet>` | `EXIT` | The claim is a `RESERVED` user withdrawal in the frozen root. There is no delay, and no live anchor is referenced. | anyone |
+| `balance-exit <lane> <user>` | `EXIT` | The account's exit leaf of the lane is in the frozen root, non-empty, its holder key is the signer, and its escape nullifier is not on L1. | the leaf's holder key |
+| `refund-uncredited <tx#ix>` | `EXIT` | The deposit's record is `UNCREDITED` in the frozen root (held, released, mixed, unlisted, malformed beneficiary). | the deposit's refund key |
+| `refund-absent <tx#ix>` | `EXIT` | The deposit has no record in the frozen root (a non-membership proof of its key). | the deposit's refund key |
+
+Further preconditions:
+- The `EXIT`-mode actions also need the exit delegate's registered reward credential (bootstrap order, below).
+- `exit-claim` and `balance-exit` also need the shard's paid set to match its live nullifier root.
+- Each refusal names its reason: wrong mode, delay not elapsed (with the time it matures), not yet anchored, already
+  paid, no proof from this node ("ask another node"), or another holder key.
+
 ### Open vault bootstrap order
 
 Register the exit delegate's reward credential (`Script(open-vault.exit-delegate-hash)`, a stake registration that

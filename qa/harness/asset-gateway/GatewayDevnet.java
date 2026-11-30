@@ -39,6 +39,9 @@ import org.yanoproject.x.assets.cardano.support.settlement.OpenVaultPlutus;
 import org.yanoproject.x.assets.cardano.support.settlement.OpenVaultTxBuilder;
 import org.yanoproject.x.assets.cardano.support.settlement.PayoutTxBuilder;
 import org.yanoproject.x.assets.cardano.support.settlement.ResolvedOutput;
+import org.yanoproject.x.assets.cardano.support.settlement.ShardMirror;
+import org.yanoproject.x.assets.cardano.support.settlement.StateProof;
+import org.yanoproject.x.assets.cardano.support.settlement.UserExits;
 import org.yanoproject.x.assets.cardano.support.settlement.VaultPins;
 import org.yanoproject.x.assets.cardano.support.settlement.ShardBackend;
 import org.yanoproject.x.assets.contracts.AssetAccounts;
@@ -173,7 +176,11 @@ public final class GatewayDevnet {
                               open-deposit <depositId> | lane-balance <user> <name|unit> | account-id <user>
                               withdraw-lane <user> <name|unit> <amount> <vaultLovelace> [recipientWallet]
                               transfer-lane <fromUser> <toUser> <name|unit> <amount>
-                              refund-released <tx#index> [submit]""");
+                              refund-released <tx#index> [submit]
+                    the user's trustless way out (any node's proofs: GW_PROOFS=<node>/api/v1/app-chain/):
+                              exit-mode | exit-claim <claimId> <feeWallet> [submit]
+                              balance-exit <name|unit> <user> [submit]
+                              refund-uncredited <tx#index> [submit] | refund-absent <tx#index> [submit]""");
             return;
         }
         dir = Path.of(Objects.requireNonNull(System.getenv("GW_DIR"), "GW_DIR"));
@@ -259,7 +266,13 @@ public final class GatewayDevnet {
                     new PaymentsBodies.Transfer(unit(tokenUnit(rest[2])), accountId(rest[1]), new BigInteger(rest[3]))
                             .encode()));
             case "account-id" -> System.out.println(HEX.formatHex(accountId(rest[0])));
-            case "refund-released" -> refundReleased(rest[0], rest.length > 1 && rest[1].equals("submit"));
+            case "refund-released" -> refusing(() -> refundReleased(rest[0],
+                    rest.length > 1 && rest[1].equals("submit")));
+            case "exit-claim" -> exitClaim(Hash32.ofHex(rest[0]), rest[1], rest.length > 2 && rest[2].equals("submit"));
+            case "balance-exit" -> balanceExit(rest[0], rest[1], rest.length > 2 && rest[2].equals("submit"));
+            case "refund-uncredited" -> refundExitMode(rest[0], false, rest.length > 1 && rest[1].equals("submit"));
+            case "refund-absent" -> refundExitMode(rest[0], true, rest.length > 1 && rest[1].equals("submit"));
+            case "exit-mode" -> exitModeStatus();
             default -> throw new IllegalArgumentException("unknown command " + command);
         }
     }
@@ -328,6 +341,16 @@ public final class GatewayDevnet {
 
     static String l1() {
         String base = System.getenv().getOrDefault("GW_L1", "http://localhost:7371/api/v1/");
+        return base.endsWith("/") ? base : base + "/";
+    }
+
+    /**
+     * The node that serves state proofs ({@code GW_PROOFS}, an {@code /api/v1/app-chain/} base; default
+     * {@code GW_APP}).
+     * Any node will do for the user's exits: the scripts check every proof against the anchored or frozen root.
+     */
+    static String proofNode() {
+        String base = System.getenv().getOrDefault("GW_PROOFS", app());
         return base.endsWith("/") ? base : base + "/";
     }
 
@@ -1522,6 +1545,258 @@ public final class GatewayDevnet {
                 + ",\"bytes\":" + signed.length + "}");
     }
 
+    // ------------------------------------------------------------------ the user's trustless way out (ADR-065 D16)
+
+    record LiveAnchor(ResolvedOutput output, org.yanoproject.x.assets.contracts.AnchorObservationV1.Anchored anchored) {
+    }
+
+    static LiveAnchor liveAnchor() throws Exception {
+        byte[] genesis = HEX.parseHex(chainGenesis());
+        AssetId thread = AssetId.of(HEX.parseHex(need("anchor.policy-id")), HEX.parseHex(need("anchor.asset-name")));
+        LiveAnchor live = null;
+        for (var out : outputs(scriptAddress(need("anchor.script-hash")))) {
+            if (!out.quantityOf(thread).equals(BigInteger.ONE) || out.inlineDatum().isEmpty()) continue;
+            var datum = org.yanoproject.x.assets.contracts.GatewayDatums.acceptedAnchorV2(out.inlineDatum().get(),
+                    genesis, ascii(APPLICATION), ascii(COMMITMENT_PROFILE), HEX.parseHex(FPRINT));
+            if (datum.isPresent()) live = new LiveAnchor(out, datum.get());
+        }
+        if (live == null) throw new UserExits.Refused("no live anchor of this chain on L1");
+        return live;
+    }
+
+    static ResolvedOutput exitModeThread() throws Exception {
+        return outputs(need("exit.address")).stream()
+                .filter(out -> out.quantityOf(AssetId.of(HEX.parseHex(need("exit.policy-id")), new byte[0]))
+                        .equals(BigInteger.ONE)).findFirst()
+                .orElseThrow(() -> new UserExits.Refused("no exit-mode thread on L1"));
+    }
+
+    static void exitModeStatus() throws Exception {
+        UserExits.Mode mode = UserExits.mode(exitModeThread());
+        System.out.println(mode.exit() ? "{\"mode\":\"EXIT\",\"frozenHeight\":" + mode.frozenHeight()
+                + ",\"frozenRoot\":\"" + HEX.formatHex(mode.frozenRoot()) + "\",\"frozenAtMs\":" + mode.frozenAtMs()
+                + "}"
+                : "{\"mode\":\"NORMAL\"}");
+    }
+
+    /** The user's pure-ADA, key-locked outputs: the fee and collateral of a user's transaction. */
+    static PayoutTxBuilder.Funding userFunding(String wallet) throws Exception {
+        List<ResolvedOutput> funding = outputs(walletAddress(wallet)).stream().filter(out -> out.assets().isEmpty()
+                && out.referenceScript().isEmpty()).sorted((a, b) -> b.lovelace().compareTo(a.lovelace())).limit(2)
+                .toList();
+        if (funding.isEmpty()) {
+            throw new UserExits.Refused("wallet " + wallet + " holds no pure-ADA output for the fee");
+        }
+        return new PayoutTxBuilder.Funding(funding, rawAddress(wallet));
+    }
+
+    /**
+     * The union mirror of one open-vault shard (ADR-065 D12): every committed claim of every lane that is no longer
+     * RESERVED. It must match the live shard root, or the command refuses (a balance exit or a payout the committed
+     * state does not show yet would make the insert proofs wrong).
+     */
+    static ShardMirror openShardMirror(int shard, ResolvedOutput shardInput) throws Exception {
+        Hash32 openId = Hash32.ofHex(need("open.vault-id"));
+        List<Hash32> paid = new ArrayList<>();
+        long total = SettlementQueries.decodeCount(query(SettlementQueries.CLAIM_COUNT, new byte[0]));
+        for (long i = 0; i < total; i++) {
+            Hash32 id = Hash32.of(query(SettlementQueries.CLAIM_BY_SEQUENCE, SettlementQueries.encodeSequence(i)));
+            if ((id.bytes()[31] & 0x0f) != shard) continue;
+            var view = SettlementQueries.decodeClaim(id, query(SettlementQueries.CLAIM, id.bytes())).orElseThrow();
+            boolean open = !view.leaf().vaultId().equals(vaultId(0)) && !view.leaf().vaultId().equals(vaultId(1));
+            if (open && view.status().status() != org.yanoproject.x.assets.contracts.SettlementRecords.ClaimStatus
+                    .RESERVED) {
+                paid.add(id);
+            }
+        }
+        ShardMirror mirror = ShardMirror.of(shard, paid);
+        var live = shardInput.inlineDatum().flatMap(org.yanoproject.x.assets.contracts.GatewayDatums::shardDatum)
+                .orElseThrow(() -> new UserExits.Refused("open shard " + shard + " has no shard datum"));
+        if (!mirror.matches(live.nullifierRoot())) {
+            throw new UserExits.Refused("open shard " + shard + "'s live nullifier root is not the committed paid"
+                    + " set (" + paid.size() + " ids) of " + openId.hex() + "; retry once the node has caught up");
+        }
+        return mirror;
+    }
+
+    static ResolvedOutput openShard(int shard) throws Exception {
+        AssetId token = AssetId.of(HEX.parseHex(need("open.shard-policy-id")), new byte[] {(byte) shard});
+        return outputs(need("open.shard-address")).stream().filter(out -> out.quantityOf(token).equals(BigInteger.ONE))
+                .findFirst().orElseThrow(() -> new UserExits.Refused("open shard " + shard + " is not on L1"));
+    }
+
+    record Window(long validFrom, long ttl, long validFromMs) {
+    }
+
+    static Window window() {
+        long t0 = Long.parseLong(need("genesis-time-ms"));
+        long slot = (System.currentTimeMillis() - t0) / slotLengthMs();
+        long from = slot - 30;
+        return new Window(from, slot + Math.min(600, 120_000 / slotLengthMs()), t0 + from * slotLengthMs());
+    }
+
+    static com.bloxbean.cardano.client.api.TransactionEvaluator evaluator(BFBackendService backend) {
+        return (cbor, utxos) -> backend.getTransactionService().evaluateTx(cbor);
+    }
+
+    /** Signs with {@code wallet}'s key (the fee payer and, where needed, the refund or holder key) and submits. */
+    static void signAndSubmit(String key, byte[] cbor, Hash32 txId, String wallet, boolean submit) throws Exception {
+        Transaction tx = Transaction.deserialize(cbor);
+        byte[] signature = com.bloxbean.cardano.client.crypto.config.CryptoConfiguration.INSTANCE.getSigningProvider()
+                .sign(txId.bytes(), seed(wallet));
+        tx.getWitnessSet().setVkeyWitnesses(List.of(
+                new com.bloxbean.cardano.client.transaction.spec.VkeyWitness(pub(wallet), signature)));
+        byte[] signed = tx.serialize();
+        System.out.println("{\"" + key + "\":\"" + txId.hex() + "\",\"signer\":\"" + wallet + "\",\"bytes\":"
+                + signed.length + ",\"submit\":" + submit + "}");
+        if (!submit) return;
+        String response = post(l1() + "tx/submit", signed, "application/cbor");
+        state.setProperty("tx." + key + "-" + System.currentTimeMillis(), txId.hex());
+        System.out.println("{\"submitted\":" + response + "}");
+        if (!waitTx(txId.hex(), 90)) throw new IllegalStateException(key + " not confirmed: " + txId.hex());
+        System.out.println("{\"confirmed\":\"" + txId.hex() + "\"}");
+    }
+
+    /** Runs a user exit; a refusal prints its reason and exits 3, and nothing is submitted. */
+    static void refusing(UserExitAction action) throws Exception {
+        try {
+            action.run();
+        } catch (PayoutTxBuilder.BuildException refused) {
+            System.out.println("{\"refused\":" + JSON.writeValueAsString(refused.getMessage()) + "}");
+            System.exit(3);
+        }
+    }
+
+    @FunctionalInterface
+    interface UserExitAction {
+        void run() throws Exception;
+    }
+
+    /** {@code exit-claim <claimId> <feeWallet> [submit]}: the permissionless lane Exit of one reserved claim. */
+    static void exitClaim(Hash32 claimId, String feeWallet, boolean submit) throws Exception {
+        refusing(() -> {
+            var view = SettlementQueries.decodeClaim(claimId, query(SettlementQueries.CLAIM, claimId.bytes()))
+                    .orElseThrow(() -> new UserExits.Refused("the node has no committed claim " + claimId.hex()));
+            ClaimLeafV1 leaf = view.leaf();
+            var tokens = leaf.value().entries().keySet().stream().filter(asset -> !asset.isAda()).toList();
+            if (tokens.size() != 1) throw new UserExits.Refused("claim " + claimId.hex() + " is not a lane claim");
+            AssetId lane = tokens.getFirst();
+            org.yanoproject.x.assets.cardano.support.settlement.VaultPins pins = openPins().lane(lane);
+            ResolvedOutput exitMode = exitModeThread();
+            UserExits.Mode mode = UserExits.mode(exitMode);
+            ResolvedOutput reference;
+            long anchorHeight;
+            StateProof.Source proofs;
+            if (mode.exit()) {
+                reference = exitMode;
+                anchorHeight = mode.frozenHeight();
+                proofs = UserExits.frozenProofs(mode, GatewayDevnet::restProof);
+            } else {
+                LiveAnchor live = liveAnchor();
+                reference = live.output();
+                anchorHeight = live.anchored().height();
+                proofs = org.yanoproject.x.assets.cardano.support.settlement.NodeStateProofs.at(anchorHeight,
+                        live.anchored().stateRoot().bytes(), GatewayDevnet::restProof);
+            }
+            int shard = claimId.bytes()[31] & 0x0f;
+            ResolvedOutput shardInput = openShard(shard);
+            var backend = new BFBackendService(l1(), "yano-devnet");
+            var pp = backend.getEpochService().getProtocolParameters().getValue();
+            List<ResolvedOutput> custody = outputs(need("open.address")).stream()
+                    .filter(out -> PayoutTxBuilder.accepted(out, pins)).toList();
+            Window w = window();
+            var context = new PayoutTxBuilder.Context(pins, custody, shardInput, reference, exitMode,
+                    List.of(output(need("ref.open.vault")), output(need("ref.open.shard"))), userFunding(feeWallet),
+                    w.validFrom(), w.ttl(), pp, 8);
+            // The mirror is checked only once the cheap preconditions passed, so a refusal names the real reason.
+            ShardMirror mirror = view.status().status() == org.yanoproject.x.assets.contracts.SettlementRecords
+                    .ClaimStatus.RESERVED ? openShardMirror(shard, shardInput) : ShardMirror.of(shard, List.of());
+            var built = UserExits.exitClaim(context, leaf, view.status().status(), anchorHeight, proofs, mirror,
+                    w.validFromMs(), evaluator(backend));
+            signAndSubmit("exit-claim", built.cbor(), built.txId(), feeWallet, submit);
+        });
+    }
+
+    /** {@code balance-exit <name|unit> <user> [submit]} (EXIT): the user's whole balance of one lane. */
+    static void balanceExit(String token, String user, boolean submit) throws Exception {
+        refusing(() -> {
+            AssetId lane = unit(tokenUnit(token));
+            ResolvedOutput exitMode = exitModeThread();
+            UserExits.Mode mode = UserExits.mode(exitMode);
+            if (!mode.exit()) {
+                throw new UserExits.Refused("balance-exit runs only after the domain entered exit mode, and the"
+                        + " exit-mode thread is NORMAL: withdraw, or exit-claim a matured reserved claim, instead");
+            }
+            OpenVaultPins pins = openPins();
+            byte[] holder = accountId(user);
+            int shard = UserExits.balanceExitShard(pins, lane, holder);
+            ResolvedOutput shardInput = openShard(shard);
+            var backend = new BFBackendService(l1(), "yano-devnet");
+            var pp = backend.getEpochService().getProtocolParameters().getValue();
+            Window w = window();
+            var context = new OpenVaultTxBuilder.Context(pins, exitMode, Optional.empty(),
+                    List.of(output(need("ref.open.vault")), output(need("ref.open.delegate")),
+                            output(need("ref.open.shard"))), userFunding(user), w.validFrom(), w.ttl(), pp,
+                    BigInteger.ZERO);
+            List<ResolvedOutput> custody = outputs(need("open.address"));
+            var built = UserExits.balanceExit(context, lane, holder, keyHash(user), rawAddress(user), custody,
+                    shardInput, openShardMirror(shard, shardInput), UserExits.frozenProofs(mode,
+                            GatewayDevnet::restProof), 8, evaluator(backend));
+            signAndSubmit("balance-exit", built.cbor(), built.txId(), user, submit);
+        });
+    }
+
+    /** {@code refund-uncredited|refund-absent <tx#index> [submit]} (EXIT), signed by the deposit's refund key. */
+    static void refundExitMode(String outpoint, boolean absent, boolean submit) throws Exception {
+        refusing(() -> {
+            ResolvedOutput exitMode = exitModeThread();
+            UserExits.Mode mode = UserExits.mode(exitMode);
+            String action = absent ? "refund-absent" : "refund-uncredited";
+            if (!mode.exit()) {
+                throw new UserExits.Refused(action + " runs only after the domain entered exit mode, and the"
+                        + " exit-mode thread is NORMAL: a released deposit leaves through refund-released instead");
+            }
+            OpenVaultPins pins = openPins();
+            ResolvedOutput deposit = output(outpoint);
+            OpenVaultTxBuilder.RefundPins refund = OpenVaultTxBuilder.refundPins(deposit.inlineDatum().orElseThrow(() ->
+                    new UserExits.Refused("the output has no inline datum")));
+            String wallet = WALLETS.keySet().stream().filter(name -> Arrays.equals(keyHash(name),
+                    refund.refundKeyHash())).findFirst().orElseThrow(() ->
+                    new UserExits.Refused("the deposit's refund key is no drill wallet's key"));
+            var backend = new BFBackendService(l1(), "yano-devnet");
+            var pp = backend.getEpochService().getProtocolParameters().getValue();
+            Window w = window();
+            var context = new OpenVaultTxBuilder.Context(pins, exitMode, Optional.empty(),
+                    List.of(output(need("ref.open.vault")), output(need("ref.open.delegate"))), userFunding(wallet),
+                    w.validFrom(), w.ttl(), pp, BigInteger.ZERO);
+            OpenVaultTxBuilder.Built built = absent
+                    ? UserExits.refundAbsent(context, deposit, frozenAbsence(mode,
+                            OpenVaultTxBuilder.depositKey(pins, deposit)), evaluator(backend))
+                    : UserExits.refundUncredited(context, deposit, UserExits.frozenProofs(mode,
+                            GatewayDevnet::restProof), evaluator(backend));
+            signAndSubmit(action, built.cbor(), built.txId(), wallet, submit);
+        });
+    }
+
+    /** The node's non-membership proof of {@code key} at the frozen height, if it serves one of the frozen root. */
+    static Optional<org.yanoproject.x.proofs.MpfNormalizedNonMembershipProof> frozenAbsence(UserExits.Mode mode,
+                                                                                          byte[] key) {
+        try {
+            HttpResponse<String> response = HTTP.send(HttpRequest.newBuilder(URI.create(proofNode() + "state/proof/"
+                    + HEX.formatHex(key) + "?height=" + mode.frozenHeight())).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() != 200) return Optional.empty();
+            var proof = org.yanoproject.x.client.AppChainClient.decodeProofEnvelope(response.body());
+            if (proof.presence() != org.yanoproject.x.client.AppChainClient.ProofPresence.ABSENT
+                    || !proof.stateRootHex().equals(HEX.formatHex(mode.frozenRoot()))) {
+                return Optional.empty();
+            }
+            return Optional.of(org.yanoproject.x.client.MpfProofConverter.convertAbsence(proof));
+        } catch (Exception unavailable) {
+            return Optional.empty();
+        }
+    }
+
     static org.yanoproject.x.assets.cardano.support.settlement.VaultPins vaultPins(int v) {
         String p = "vault." + v + ".";
         var anchor = new org.yanoproject.x.assets.cardano.support.settlement.VaultPins.Anchor(
@@ -1539,7 +1814,7 @@ public final class GatewayDevnet {
     static Optional<org.yanoproject.x.assets.cardano.support.settlement.NodeStateProofs.NativeProof> restProof(
             long height, byte[] key) {
         try {
-            HttpResponse<String> response = HTTP.send(HttpRequest.newBuilder(URI.create(app() + "state/proof/"
+            HttpResponse<String> response = HTTP.send(HttpRequest.newBuilder(URI.create(proofNode() + "state/proof/"
                     + HEX.formatHex(key) + "?height=" + height)).GET().build(), HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() != 200) return Optional.empty();
             JsonNode node = JSON.readTree(response.body());
