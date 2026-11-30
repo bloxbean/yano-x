@@ -218,7 +218,8 @@ async function forcedOnNodes(requestId: string, outcome: string): Promise<Record
   const records: Record<string, unknown>[] = [];
   for (const node of NODES) {
     records.push(await poll(`forced/${requestId} ${outcome} on ${node}`, 600_000, async () => {
-      const r = await json<{ found: boolean; record?: Record<string, unknown> }>(`${payments(node)}forced/${requestId}`);
+      const r = await json<{ found: boolean; record?: Record<string, unknown> }>(
+        `${payments(node)}forced/${requestId}`);
       return r.found && r.record?.outcome === outcome ? { node, ...r.record } : null;
     }));
   }
@@ -241,6 +242,10 @@ async function withdrawalOnNodes(claimId: string): Promise<Record<string, unknow
     }));
   }
   return out;
+}
+
+function units(value: Map<string, bigint>): Record<string, string> {
+  return Object.fromEntries([...value].map(([unit, quantity]) => [unit, quantity.toString()]));
 }
 
 /** The L1 outputs of a transaction that pay the wallet's address, summed per unit. */
@@ -385,7 +390,7 @@ async function burnAndCheck(page: Page, requestId: string, request: LiveExit, st
   const slot = await confirmedOnL1(burnTx);
   const paid = await paidToWallet(burnTx);
   const requestLovelace = BigInt(request.amount?.lovelace ?? request.amount?.quantity ?? '0');
-  note(`${step}: refund on L1`, { burnTx, slot, toWallet: Object.fromEntries([...paid].map(([u, q]) => [u, q.toString()])),
+  note(`${step}: refund on L1`, { burnTx, slot, toWallet: units(paid),
     requestLovelace: requestLovelace.toString() });
   // The burn's fee is paid from the wallet too, so the refund output alone is checked: at least the request's lovelace
   // minus the fee reaches the requester's key (the builder sends the refund and the change to the same address).
@@ -423,7 +428,8 @@ test('a: connect and discover: the deployment, mode NORMAL and every exit the bu
   const found = await discover();
   expect(found.mode).toBe('NORMAL');
   const shown = found.exits.filter((e) => ['EXIT_CLAIM', 'BALANCE_EXIT', 'REFUND_RELEASED', 'REFUND_UNCREDITED',
-    'REFUND_ABSENT', 'FORCED_BURN', 'ENTER_EXIT_MODE', 'ACCEPT_PROVED', 'CONSOLIDATE'].includes(e.kind));
+    'REFUND_ABSENT', 'FORCED_RELEASE', 'FORCED_BURN', 'ENTER_EXIT_MODE', 'ACCEPT_PROVED', 'CONSOLIDATE']
+    .includes(e.kind));
   for (const exit of shown) await expect(page.getByTestId(`exit-${exit.id}`)).toBeVisible({ timeout: 60_000 });
   note('discover', { height: found.height, exits: found.exits.map((e) => `${e.id} ${e.state}`) });
 });
@@ -460,7 +466,7 @@ test('b: forced withdrawal, recorded and paid, then its request burnt', async ({
   if (paid[0]?.status === 'PAID') {
     const payout = String(paid[0].l1TxId);
     const toWallet = await paidToWallet(payout);
-    note('b: payout on L1', { payout, toWallet: Object.fromEntries([...toWallet].map(([u, q]) => [u, q.toString()])) });
+    note('b: payout on L1', { payout, toWallet: units(toWallet) });
     expect(toWallet.size).toBeGreaterThan(0);
   } else {
     // Only Exit pays it, after the exit delay: the app offers it, not yet ready.
@@ -500,7 +506,7 @@ test('c: forced release of a held deposit, its refund, then its request burnt', 
   const refundTx = await signAndConfirm(page, 'c: REFUND_RELEASED');
   const slot = await confirmedOnL1(refundTx);
   const paid = await paidToWallet(refundTx);
-  note('c: refund on L1', { refundTx, slot, toWallet: Object.fromEntries([...paid].map(([u, q]) => [u, q.toString()])) });
+  note('c: refund on L1', { refundTx, slot, toWallet: units(paid) });
   for (const asset of release!.amount?.assets ?? []) {
     expect(paid.get(asset.unit) ?? 0n).toBeGreaterThanOrEqual(BigInt(asset.quantity));
   }
@@ -512,7 +518,8 @@ test('e: a paid claim is not offered as ready', async ({ page }) => {
   test.skip(!claimId, 'set EXIT_LIVE_PAID_CLAIM=<claimId>');
   test.setTimeout(180_000);
   for (const node of NODES) {
-    const r = await json<{ withdrawal?: { status?: string; l1TxId?: string } }>(`${payments(node)}withdrawals/${claimId}`);
+    const r = await json<{ withdrawal?: { status?: string; l1TxId?: string } }>(
+      `${payments(node)}withdrawals/${claimId}`);
     note('e: claim on node', { node, status: r.withdrawal?.status, l1TxId: r.withdrawal?.l1TxId });
   }
   const exit = (await discover()).exits.find((e) => e.id === `EXIT_CLAIM:${claimId}`);
