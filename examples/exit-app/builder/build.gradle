@@ -1,0 +1,76 @@
+plugins {
+    id 'application'
+    id 'com.gradleup.shadow'
+}
+
+description = 'Exit app builder: a stateless service that builds the unsigned user exits of an asset-payments deployment'
+
+// The support module's test fixtures (compiled validators, worlds, state tries) back the end-to-end build tests.
+evaluationDependsOn(':capabilities:asset-gateway-cardano-support')
+
+dependencies {
+    implementation project(':capabilities:asset-gateway-cardano-support')
+    implementation project(':capabilities:asset-gateway-contracts')
+    implementation project(':capabilities:cardano-wallet-auth')
+    implementation project(':ledgers:asset-payments:contracts')
+    // The support module's Cardano dependencies are compileOnly (host-provided in a node); this service owns them.
+    implementation libs.yaci.core
+    implementation libs.cardano.client.core
+    implementation libs.cardano.client.address
+    implementation libs.cardano.client.common
+    implementation libs.cardano.client.crypto
+    implementation libs.cardano.client.mpf
+    implementation libs.cardano.client.backend.blockfrost
+    implementation libs.cbor
+    implementation project(':sdk:proof-contracts')
+    // MPF absence proofs are normalized with the client SDK's converter, as the QA tool does.
+    implementation project(':sdk:client')
+    // The applied exit-mode, forced-inbox and dedicated-vault validators (derivation checks and witness scripts).
+    implementation libs.julc.cardano.client.lib
+    implementation "org.julclang:julc-core:${libs.versions.julc.get()}"
+    implementation libs.jackson.databind
+    runtimeOnly libs.slf4j.reload4j
+
+    testImplementation files(project(':capabilities:asset-gateway-cardano-support').sourceSets.test.output)
+    testImplementation project(':capabilities:asset-gateway-onchain')
+    testImplementation libs.julc.vm.java
+}
+
+// The templates the service applies, copied from the on-chain module's committed artifacts (never a hard-coded hash).
+tasks.named('processResources', ProcessResources) {
+    from(rootProject.file('capabilities/asset-gateway-onchain/src/main/resources/META-INF/plutus')) {
+        include 'AssetVaultValidator.plutus.json', 'ForcedInboxValidator.plutus.json',
+                'ExitModeThreadValidator.plutus.json'
+        into 'META-INF/yano/exit-app/templates'
+    }
+}
+
+tasks.named('test', Test) {
+    dependsOn ':capabilities:asset-gateway-cardano-support:testClasses'
+    // The CIP-113 fixture reads its pinned blueprint by a path relative to the support module.
+    workingDir = project(':capabilities:asset-gateway-cardano-support').projectDir
+    maxHeapSize = '2g'
+    systemProperty 'exitapp.test.resources', file('src/test/resources').absolutePath
+}
+
+tasks.named('jar', Jar) {
+    manifest { attributes 'Implementation-Version': project.version }
+}
+
+application {
+    mainClass = 'org.yanoproject.x.exitapp.ExitApp'
+    applicationName = 'exit-app-builder'
+    applicationDefaultJvmArgs = ['-Dlog4j.configuration=log4j.properties']
+}
+
+shadowJar {
+    archiveBaseName = 'yano-x-exit-app-builder'
+    archiveClassifier = 'all'
+    mergeServiceFiles()
+    exclude 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA'
+    // A dependency's own log4j.xml would win over this service's log4j.properties (and write a log file).
+    exclude 'log4j.xml'
+}
+
+// Example application: never published as a library artifact.
+tasks.matching { it.name.startsWith('publish') }.configureEach { enabled = false }

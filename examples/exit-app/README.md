@@ -1,0 +1,201 @@
+# Exit app
+
+A hostable exit app for an asset-payments deployment (ADR-059, ADR-061, ADR-065). Anyone can run it — the user,
+a wallet vendor, a community member — with no help from the operators. It takes a user's funds out of the
+deployment on Cardano L1. This is the user-facing form of ADR-059 D8g §7: *customers can withdraw their balance and
+claims as of the last anchored root, using only L1 and saved or published data.* It also covers the user-side
+builders of the support module (`UserExits`, `DedicatedUserExits`, `ProgrammableUserExits`,
+`OpenVaultTxBuilder`, `EnterExitMode`, `ForcedRequests`, `ShardHistory`).
+
+The app has two parts:
+
+| Part | What it is |
+|---|---|
+| [`builder/`](builder) | A small stateless Java service (`:examples:exit-app-builder`). It reads L1 through a Blockfrost-compatible API and state proofs from configured app-chain nodes or from a snapshot file the browser uploads. It returns **unsigned** transactions built by the support module's builders. It holds no key and signs nothing. |
+| `web/` | The browser app. It connects a CIP-30 wallet, asks the builder for an unsigned transaction, **decodes and checks it independently**, has the wallet sign it, and submits it. |
+
+The exit app keeps working when every operator node is gone. The builder then needs only L1 and a snapshot saved
+earlier (`gw frozen-snapshot`, or the SDK's proof saving).
+
+## Trust model
+
+- **The builder holds no key.** It never asks for a private key and never accepts one. It builds unsigned
+  transactions and nothing else.
+- **Proofs are untrusted.** Proofs from a node or from an uploaded snapshot are checked against the root they are
+  used under. That root is taken from L1: the frozen root of the exit-mode thread, or the live anchor's root. A wrong
+  or tampered proof only produces a refusal. The scripts check every proof again on chain.
+- **Nodes find candidates, never values.** Records the builder reads from a node (claims, registry entries) only name
+  what to look at. Every amount comes from a proof checked against an L1 root. Requests cannot name a node: the
+  builder fetches only the URLs its hoster configured (no SSRF).
+- **The browser trusts the builder for nothing of value.** Before the wallet signs, the web app decodes the
+  transaction itself. It refuses unless:
+  - the wallet's value only pays the fee and declared top-ups;
+  - the payout reaches a wallet address;
+  - every output pays a wallet address or a script address pinned in the manifest;
+  - minting and withdrawals are allow-listed;
+  - the required signers are the wallet's own keys.
+- **The trust anchor is the hosted web app and its manifest.** The manifest decides which script addresses count as
+  allowed outputs, and which reward credentials a transaction may withdraw from. A hosted app could serve a false
+  manifest. The browser's value checks still protect the wallet's own funds, but an exit could then pay a
+  look-alike script. To remove this trust, self-host the web app and the builder, with a manifest you verified. The
+  builder re-derives every pinned script from its parameters at startup (below).
+- **Trust labels** (ADR-059 D8g §9): the custody is `FEDERATED_COSIGNED_WITH_ESCAPE_HATCH`. A CIP-113 asset is also
+  `ISSUER_CONTROLLED` (ADR-061): its issuer can freeze or seize the vault, and then no exit of that asset succeeds.
+
+**Publish and save the manifest together with snapshots.** A community hoster needs the manifest once the operators
+are gone. It is not on L1.
+
+## Running the builder
+
+```bash
+./gradlew :examples:exit-app-builder:shadowJar
+java -jar examples/exit-app/builder/build/libs/yano-x-exit-app-builder-*-all.jar \
+  --manifest exit-manifest.json \
+  --l1 http://localhost:7497/api/v1/ \
+  --node http://localhost:7496/api/v1/app-chain/ --node http://localhost:7498/api/v1/app-chain/ \
+  --port 8787
+```
+
+Every flag can also be set through an environment variable:
+
+| Flag | Environment | Meaning |
+|---|---|---|
+| `--manifest <file>` | `EXIT_APP_MANIFEST` | The deployment manifest (required). |
+| `--l1 <url>` | `EXIT_APP_L1` | A Blockfrost-compatible base URL: a Yano node's `/api/v1/`, Blockfrost, or Yaci Store (required). |
+| `--l1-project-id <id>` | `EXIT_APP_L1_PROJECT_ID` | Blockfrost's `project_id` header, if the API needs one. It is never logged. |
+| `--node <url>` | `EXIT_APP_NODES` (comma-separated) | An app-chain node's `/api/v1/app-chain/` base. Repeatable and optional. Without a node, proofs come only from an uploaded snapshot. |
+| `--port <n>` | `EXIT_APP_PORT` | The port, default `8787`. |
+| `--bind <address>` | `EXIT_APP_BIND` | The bind address, default `127.0.0.1`. |
+| `--concurrency <n>` | `EXIT_APP_CONCURRENCY` | How many discoveries and builds can run at once, default 4. |
+| `--shard-max-steps <n>` | `EXIT_APP_SHARD_MAX_STEPS` | The most shard spends one rebuild follows back, default 100000. |
+| `--claim-scan-limit <n>` | `EXIT_APP_CLAIM_SCAN_LIMIT` | How many of a node's newest claims one discovery reads, default 256. |
+
+At startup the builder:
+
+1. Validates the manifest and re-derives every pinned script from its parameters. This covers the forced inbox and
+   the exit-mode thread, each dedicated vault, the open vault and its exit delegate, each CIP-113 vault's `h` and
+   `e`, and every shard. It also checks every id against its formula, every address against its script hash and
+   the network, and the CIP-113 smart wallets. It refuses to start on any mismatch.
+2. Checks the manifest's slot conversion against the L1 tip. It refuses to start if they differ by more than a few
+   slots.
+3. Probes the L1 API for the reads it needs and logs any that is missing: address UTxOs, outpoints, `txs/{h}/utxos`,
+   `txs/{h}/cbor`, `txs/{h}`, `accounts/{reward}` and protocol parameters.
+
+At use, it checks that each pinned reference-script output carries the pinned script.
+
+### Writing a manifest
+
+For a deployment made with the QA tool:
+
+```bash
+GW_DIR=<deployment dir> gw exit-manifest exit-manifest.json
+```
+
+This writes the manifest from `deploy.properties`. It contains no seed, key or credential.
+[`builder/src/test/resources/devnet-exit-manifest.json`](builder/src/test/resources/devnet-exit-manifest.json) is
+the manifest of DevKit chain `ov-devkit-forced-1`.
+
+## Manifest (`yano-x-exit-manifest/v1`)
+
+Byte values are lowercase hex. Addresses are bech32. Amounts are decimal strings. Outpoints are `txId#index`.
+
+| Field | Content |
+|---|---|
+| `format` | `yano-x-exit-manifest/v1` |
+| `networkId`, `networkMagic`, `chainId` | The L1 network and the app chain. |
+| `slotConfig` | `{zeroTimeMs, zeroSlot, slotLengthMs}`: the Shelley-era slot conversion. |
+| `chain` | `{genesisId, applicationId, domainProfile, domainVersion, commitmentProfile, formatFingerprint, domainId}`. The `domainId` must equal `GatewayIds.domainId(...)`. |
+| `anchor` | `{policyId, assetName, scriptHash}`: the pinned anchor thread. |
+| `exitMode` | `{policyId, scriptHash, address, heartbeatTimeoutMs, forcedDeadlineMs, maxPauseMs, referenceScript?}`. |
+| `forcedInbox` | `{policyId, address, maxMintWindowMs, referenceScript?}`. |
+| `keys` | `{claimPrefix, depositPrefix, exitPrefix, domainStatusKey, forcedPrefix}`. |
+| `profile` | `{maxSettleBatch, maxExitBatch, exitDelayFloorMs, exitDelayCeilingMs, shardBackend}`. |
+| `dedicatedVaults[]` | `{index, unit, vaultId, scriptHash, address, continuationFloor, shard {policyId, scriptHash, address}, referenceScripts {vault, shard}}`. |
+| `openVault` | `{vaultId, backend, scriptHash, address, exitDelegateHash, continuationFloor, shard, referenceScripts {vault, shard, delegate}, lanes [{unit, laneId}]}` or absent. |
+| `cip113Vaults[]` | `{index, unit, vaultId, ordinal, backend, scriptHash (h), exitDelegateHash (e), address (the smart wallet), continuationFloor, maxInlineDatumBytes, shard, referenceScripts {vault, shard, delegate?}, deployment {plbHash, paramsPolicy, registryNodePolicy, paramsUtxoAt, registryUtxosAt, substandard, referenceScripts [], hookScriptHashes []}, approvedTuples [{dispatcher, issuanceLogic, transfer, thirdParty, keys, transferDelegate, thirdPartyDelegate, unfrackingDelegate}]}`. |
+
+Naming rule: a script address a user transaction may pay is under a key ending in `address`. L1 locations that the
+builder only reads (the CIP-113 params and registry) are named `...UtxoAt`. The anchor's pins are under `anchor`.
+
+## Builder HTTP API
+
+The API speaks JSON. CORS is open (`*`, for `GET`, `POST` and `OPTIONS`). There are no cookies and no
+authentication. Request bodies are limited to 16 MiB. Discovery and builds run under a concurrency cap.
+
+Errors have the form `{"error": {"code", "message"}}`:
+
+| Status | Code | Meaning |
+|---|---|---|
+| 400 | `BAD_REQUEST` | The request is malformed. |
+| 404 | `NOT_FOUND` | No such route. |
+| 405 | `METHOD_NOT_ALLOWED` | Wrong method for the route. |
+| 413 | `TOO_LARGE` | The body is over 16 MiB. |
+| 422 | `REFUSED` | A builder refused. The message is its plain reason. |
+| 422 | `SUBMIT_REJECTED` | L1 refused the transaction. The message is L1's reason. |
+| 500 | `INTERNAL` | The builder failed. |
+| 502 | `L1_UNAVAILABLE` | L1 could not be read. |
+| 503 | `BUSY` | Too many requests at once. |
+
+| Method, path | Body | Returns |
+|---|---|---|
+| `GET /api/manifest` | – | The manifest's fields, plus `builderVersion`, `trustLabel`, `l1 {networkId, tipSlot, tipTimeMs}`, `nodes`, `vaults [{kind, index?, unit, vaultId}]` (one entry per dedicated vault, open-vault lane and CIP-113 vault), `programmableLogicBaseScriptHash` (null without CIP-113), and `allowLists {scriptOutputAddresses, smartWalletPaymentScriptHashes, forcedInboxPolicyId, forcedInboxAddress, exitModeThreadAddress, withdrawalScriptHashes}`. The addresses are hex. |
+| `GET /api/status` | – | `{mode, frozenHeight?, frozenRoot?, frozenAtMs?, anchor {height, root, postedAtMs, outpoint} \| null, exitModeTriggers, nowMs}`. In `NORMAL`, `exitModeTriggers` is `[{name: stale\|censored\|paused, satisfied, readyAtMs?, reason?}]`. Each pending forced request gets its own `censored` entry, which also carries `request` (the outpoint), `requestId`, `deadlineMs` and `recorded`. In `EXIT`, `exitModeTriggers` is null. |
+| `POST /api/discover` | `{addresses: [hex], accountIds?: [hex], snapshot?: {...}}` | `{mode, height, root, proofSource, accounts, exits}`. Each exit is `{id, kind, vault, amount {unit, quantity, lovelace, assets?}, state: READY\|NOT_YET\|BLOCKED, readyAtMs?, reason?, signer, action}`. |
+| `POST /api/build` | `{action, wallet: {utxos: [CIP-30 UTxO CBOR hex], changeAddress: hex}, snapshot?}` | `{unsignedTxCborHex, txId, fee, validFromSlot, ttlSlot, requiredSigners: [hex], expected: {payTo, value: {lovelace, assets: [{unit, quantity}]}} \| null, summary}` |
+| `POST /api/submit` | `{signedTxCborHex}` | `{txId}`. The builder submits the transaction to L1. |
+| `GET /api/tx/{txId}` | – | `{confirmed, slot?}` |
+
+**Identity.** The builder derives the wallet's identity from its addresses:
+
+- its payment keys and stake keys;
+- the account ids those keys own: `WalletAuthorizer.accountId`, payment-key and stake-key kinds (ADR-059 D14a);
+- the `accountIds` the user entered, for example after an owner rotation.
+
+`accounts` reports each account with its credential kind. A stake-key account cannot fund a forced request from a
+CIP-30 wallet, so its `forcedRequests` is `BLOCKED`.
+
+**Discovery.** An exit is `READY` only when its build would not be refused for a reason knowable at discovery. Such
+reasons are the mode, the proof source, the exit delay, anchoring, payment on L1 (the shard set is rebuilt from L1)
+and the holder key. Deposits and forced requests that the builder finds on L1 are always listed. When no proof covers
+them they are `BLOCKED`, with the reason.
+
+| kind | mode | `action` fields (besides `kind`) | `signer` |
+|---|---|---|---|
+| `EXIT_CLAIM` | both | `vault`, `claimId` | none |
+| `BALANCE_EXIT` | EXIT | `vault`, `holderAccountId`, `signerKeyHash`, `recipient` (the browser sets it; it is used as given) | holder key (payment or stake) |
+| `REFUND_RELEASED` | NORMAL | `outpoint` | refund key |
+| `REFUND_UNCREDITED`, `REFUND_ABSENT` | EXIT | `outpoint` | refund key |
+| `ACCEPT_PROVED` | both | `vault` | none |
+| `CONSOLIDATE` | EXIT | `vault`, `maxInputs` | none |
+| `ENTER_EXIT_MODE` | NORMAL | `trigger` (`stale`, `censored` or `paused`), `request` (for `censored`) | none |
+| `FORCED_WITHDRAW` | NORMAL | `accountId`, `vaultId`, `amount` (decimal or `ALL`), `recipient`, `requesterKeyHash` | requester |
+| `FORCED_RELEASE` | NORMAL | `accountId`, `depositId`, `requesterKeyHash` | requester |
+| `FORCED_BURN` | both | `requestId` | none |
+
+**Funding.** The builder funds each transaction from a few of the wallet's lovelace-only, key-locked outputs, largest
+first. Each one is resolved on L1. The builders take the fee, the collateral and any min-UTxO top-ups from them, and
+send the change to `changeAddress`. A wallet that holds only token-carrying outputs is told to send itself plain ADA
+first. A forced request is funded from outputs of the requester's own key.
+
+## Limits
+
+- **Exact-value refunds.** `RefundUncredited` and `RefundAbsent` (dedicated and CIP-113 vaults) pay back the
+  deposit's exact value, with no lovelace top-up (ADR-059 D8g, ADR-061 D11). If today's min-UTxO for that output is
+  higher than the deposit's lovelace, the refund cannot be built.
+- **CIP-113 assets are issuer-controlled** (ADR-061, ADR-059 D8g §7). Every way out runs the issuer's transfer logic.
+  While the issuer's substandard refuses the vault, through a freeze or a blacklist, no holder of that asset can
+  leave by any path. Only the Yano X test substandard has an adapter in this release.
+- **The open vault's exit delegate must be registered.** Exit-mode actions of the open vault withdraw the
+  delegate's whole reward balance. The builder refuses them while the reward account is not registered.
+- **Proof coverage.**
+  - Without a node, the builder can prove only what the uploaded snapshot holds, and only at that snapshot's height
+    and root.
+  - A snapshot taken at an earlier anchor cannot serve exit mode unless that anchor is the one that was frozen.
+  - The builder reads a node's claims newest first, bounded by `--claim-scan-limit`, plus the wallet's own accounts'
+    withdrawals.
+- **L1 API features.** Without `txs/{h}/cbor`, the shard sets are rebuilt from the vault continuations. Without
+  `txs/{h}/utxos`, they cannot be rebuilt from L1, and an open-vault claim falls back to a node's committed claims.
+
+## Web app
+
+TODO: the web app section (connect, snapshot, exits, review, browser-side checks) is written with `web/`.

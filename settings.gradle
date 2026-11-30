@@ -56,6 +56,7 @@ def yanoXModules = [
         ':products:eutxo:ui': 'products/eutxo/ui',
         ':examples:showcase': 'examples/showcase',
         ':examples:showcase-client': 'examples/showcase-client',
+        ':examples:exit-app-builder': 'examples/exit-app/builder',
         ':connectors:kafka': 'connectors/kafka',
         ':connectors:objectstore-s3': 'connectors/objectstore-s3',
         ':connectors:ipfs': 'connectors/ipfs',

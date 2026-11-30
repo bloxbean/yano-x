@@ -198,7 +198,9 @@ public final class GatewayDevnet {
                               forced-withdraw <holder>[=<accountIdHex>] <0|1|name|unit> <amount|ALL>
                                               [requesterWallet] [payoutWallet] [submit]
                               forced-release <deposit tx#index> [requesterWallet] [submit]
-                              forced-status <requestId> | forced-burn <requestId> [feeWallet] [submit]""");
+                              forced-status <requestId> | forced-burn <requestId> [feeWallet] [submit]
+                    the exit app (examples/exit-app):
+                              exit-manifest <file>   (the deployment's yano-x-exit-manifest/v1; no secrets)""");
             return;
         }
         dir = Path.of(Objects.requireNonNull(System.getenv("GW_DIR"), "GW_DIR"));
@@ -307,6 +309,7 @@ public final class GatewayDevnet {
             case "forced-status" -> System.out.println(get(plugin() + "payments/forced/"
                     + Hash32.ofHex(rest[0]).hex()));
             case "forced-burn" -> refusing(() -> forcedBurn(rest));
+            case "exit-manifest" -> exitManifest(Path.of(rest[0]));
             default -> throw new IllegalArgumentException("unknown command " + command);
         }
     }
@@ -2234,6 +2237,109 @@ public final class GatewayDevnet {
                     + built.frozen().frozenAtMs() + ",\"fee\":" + built.fee() + "}");
             signAndSubmit("enter-exit-mode", built.cbor(), built.txId(), feeWallet, submit);
         });
+    }
+
+    // ------------------------------------------------------------------ the exit app's manifest
+
+    /**
+     * {@code exit-manifest <file>}: writes this deployment's {@code yano-x-exit-manifest/v1} for the exit app's
+     * builder (examples/exit-app): the network, the chain identity, the anchor, exit-mode and inbox pins, the key
+     * prefixes and profile, each dedicated vault, and the open vault with the lanes this tool minted. It holds no
+     * seed, key or credential; the builder re-derives every pinned script from these parameters at startup.
+     */
+    static void exitManifest(Path file) throws Exception {
+        ObjectNode m = JSON.createObjectNode();
+        m.put("format", "yano-x-exit-manifest/v1");
+        m.put("networkId", NETWORK_ID);
+        m.put("networkMagic", NETWORK_MAGIC);
+        m.put("chainId", need("chain-id"));
+        ObjectNode slots = m.putObject("slotConfig");
+        slots.put("zeroTimeMs", Long.parseLong(need("genesis-time-ms")));
+        slots.put("zeroSlot", 0);
+        slots.put("slotLengthMs", slotLengthMs());
+        ObjectNode chain = m.putObject("chain");
+        chain.put("genesisId", chainGenesis());
+        chain.put("applicationId", APPLICATION);
+        chain.put("domainProfile", PROFILE_ID);
+        chain.put("domainVersion", 1);
+        chain.put("commitmentProfile", COMMITMENT_PROFILE);
+        chain.put("formatFingerprint", FPRINT);
+        chain.put("domainId", domain().hex());
+        ObjectNode anchor = m.putObject("anchor");
+        anchor.put("policyId", need("anchor.policy-id"));
+        anchor.put("assetName", need("anchor.asset-name"));
+        anchor.put("scriptHash", need("anchor.script-hash"));
+        ObjectNode exit = m.putObject("exitMode");
+        exit.put("policyId", need("exit.policy-id"));
+        exit.put("scriptHash", need("exit.script-hash"));
+        exit.put("address", need("exit.address"));
+        exit.put("heartbeatTimeoutMs", HEARTBEAT);
+        exit.put("forcedDeadlineMs", FORCED_DEADLINE);
+        exit.put("maxPauseMs", MAX_PAUSE);
+        ObjectNode inbox = m.putObject("forcedInbox");
+        inbox.put("policyId", need("inbox.policy-id"));
+        inbox.put("address", scriptAddress(need("inbox.policy-id")));
+        inbox.put("maxMintWindowMs", MINT_WINDOW);
+        ObjectNode keys = m.putObject("keys");
+        keys.put("claimPrefix", HEX.formatHex(ascii(CLAIM_PREFIX)));
+        keys.put("depositPrefix", HEX.formatHex(ascii(DEPOSIT_PREFIX)));
+        keys.put("exitPrefix", HEX.formatHex(ascii(EXIT_PREFIX)));
+        keys.put("domainStatusKey", HEX.formatHex(ascii(STATUS_KEY)));
+        keys.put("forcedPrefix", HEX.formatHex(ascii(FORCED_PREFIX)));
+        ObjectNode profile = m.putObject("profile");
+        profile.put("maxSettleBatch", 16);
+        profile.put("maxExitBatch", 8);
+        profile.put("exitDelayFloorMs", EXIT_DELAY_FLOOR);
+        profile.put("exitDelayCeilingMs", EXIT_DELAY_CEILING);
+        profile.put("shardBackend", need("shard-backend"));
+        var dedicated = m.putArray("dedicatedVaults");
+        for (int v = 0; v < 2; v++) {
+            if (!state.containsKey("vault." + v + ".script-hash")) continue;
+            String p = "vault." + v + ".";
+            ObjectNode vault = dedicated.addObject();
+            vault.put("index", v);
+            vault.put("unit", v == 0 ? "lovelace" : unitString(asset(v)));
+            vault.put("vaultId", vaultId(v).hex());
+            vault.put("scriptHash", need(p + "script-hash"));
+            vault.put("address", need(p + "address"));
+            vault.put("continuationFloor", Long.toString(FLOOR));
+            ObjectNode shard = vault.putObject("shard");
+            shard.put("policyId", need(p + "shard-policy-id"));
+            shard.put("scriptHash", need(p + "shard-script-hash"));
+            shard.put("address", need(p + "shard-address"));
+            ObjectNode refs = vault.putObject("referenceScripts");
+            refs.put("vault", need("ref.vault." + v));
+            refs.put("shard", need("ref.shard." + v));
+        }
+        if (openVault()) {
+            ObjectNode open = m.putObject("openVault");
+            open.put("vaultId", need("open.vault-id"));
+            open.put("backend", need("open.backend"));
+            open.put("scriptHash", need("open.script-hash"));
+            open.put("address", need("open.address"));
+            open.put("exitDelegateHash", need("open.exit-delegate-hash"));
+            open.put("continuationFloor", need("open.continuation-floor"));
+            ObjectNode shard = open.putObject("shard");
+            shard.put("policyId", need("open.shard-policy-id"));
+            shard.put("scriptHash", need("open.shard-script-hash"));
+            shard.put("address", need("open.shard-address"));
+            ObjectNode refs = open.putObject("referenceScripts");
+            refs.put("vault", need("ref.open.vault"));
+            refs.put("shard", need("ref.open.shard"));
+            refs.put("delegate", need("ref.open.delegate"));
+            var lanes = open.putArray("lanes");
+            for (String key : new TreeMap<>(state).keySet().stream().map(Object::toString)
+                    .filter(k -> k.startsWith("newtoken.")).toList()) {
+                String unit = state.getProperty(key);
+                lanes.addObject().put("unit", unit).put("laneId", laneId(unit(unit)).hex());
+            }
+        }
+        m.putArray("cip113Vaults");
+        Path temporary = file.resolveSibling(file.getFileName() + ".tmp");
+        Files.writeString(temporary, JSON.writerWithDefaultPrettyPrinter().writeValueAsString(m) + "\n");
+        Files.move(temporary, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        System.out.println("{\"file\":" + JSON.writeValueAsString(file.toString()) + "}");
     }
 
     // ------------------------------------------------------------------ frozen-root proof availability (D8g §7)
