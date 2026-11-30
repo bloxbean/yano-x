@@ -1900,13 +1900,30 @@ public final class GatewayDevnet {
 
     /** Runs a user exit; a refusal prints its reason and exits 3, and nothing is submitted. */
     static void refusing(UserExitAction action) throws Exception {
-        try {
-            action.run();
-        } catch (PayoutTxBuilder.BuildException refused) {
-            System.out.println("{\"refused\":" + JSON.writeValueAsString(refused.getMessage()) + "}");
-            System.exit(3);
+        for (int attempt = 1; ; attempt++) {
+            try {
+                action.run();
+                return;
+            } catch (PayoutTxBuilder.BuildException refused) {
+                // A referenced output (above all the live anchor, which its leader may advance every block) can be
+                // spent by a pending transaction between this tool's L1 read and the node's evaluation. Nothing was
+                // submitted, so rebuild from a fresh read, a bounded number of times.
+                String reason = String.valueOf(refused.getMessage());
+                if (attempt < STALE_READ_ATTEMPTS && reason.contains("UTXO not found")) {
+                    System.err.println("an input or reference was spent since it was read (" + reason
+                            + "); rebuilding, attempt " + (attempt + 1) + " of " + STALE_READ_ATTEMPTS);
+                    Thread.sleep(STALE_READ_BACKOFF_MS);
+                    continue;
+                }
+                System.out.println("{\"refused\":" + JSON.writeValueAsString(reason) + "}");
+                System.exit(3);
+            }
         }
     }
+
+    /** How often a user action is rebuilt when an output it read was spent before evaluation, and the pause. */
+    static final int STALE_READ_ATTEMPTS = 4;
+    static final long STALE_READ_BACKOFF_MS = 5_000;
 
     @FunctionalInterface
     interface UserExitAction {
