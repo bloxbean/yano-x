@@ -1,6 +1,6 @@
 # ADR-065 — Open asset vault: one genesis vault for any native token, credited only after a governed listing
 
-- **Status:** Proposed (2026-11-30, r9). r2–r6 answer review rounds 1–5; r7–r9 are implementation-review clarifications by Fable and Codex
+- **Status:** Proposed (2026-11-30, r16). r2–r6 answer review rounds 1–5; r7–r14 are implementation-review clarifications by Fable and Codex
   (revision history).
 - **Extends:** ADR-059 r24 (the Cardano asset gateway, custody profile `anchored-claim-vault-v1`, and
   the `asset-payments` ledger, PR #111) and ADR-061 r5 (CIP-113 custody, PR #115).
@@ -133,7 +133,7 @@ The parties, secrets and trust boundaries of 059-§3 apply unchanged. This ADR a
 | A listing that collides with a dedicated vault | governance | Lane ids use ordinal 1, dedicated vaults ordinal 0, and `ASSET_REGISTER` refuses any asset already in the registry (I29 kept, D2). |
 | A malicious listing (a worthless or hostile token) | colluding threshold | It affects only its own lane: no other lane's custody, balance or counter can change (I49). Listing is visible and governed like every other registry change. |
 | Shard contention across lanes | anyone with a listed lane | All lanes share the open vault's 16 shards. Users can only create claims on listed lanes, and the executor serialises per shard (D12). |
-| Censorship of `CLAIM_DEPOSIT` or `RELEASE_DEPOSIT` | members | *(r2, F8)* These are ordinary intents. The forced inbox (059-D8g R1) carries balance withdrawals only, so members that drop them keep a held deposit locked while the domain stays live. Exit mode refunds it from its own UTxO. If the beneficiary is not the depositor, only the beneficiary can release it in `NORMAL`. A forced-inbox release is Q6. |
+| Censorship of `CLAIM_DEPOSIT` or `RELEASE_DEPOSIT` | members | *(r2, F8; r15)* These are ordinary intents, but a held deposit also has a forced release through the inbox (D18): members must record it, or trigger (b) opens exit mode, where the deposit is refunded. If the beneficiary is not the depositor, only the beneficiary's owner can request the release. |
 
 The custody assumption (a threshold of members) is unchanged.
 
@@ -624,6 +624,17 @@ write-once.
   (when the lane is listed, funded and enabled) and **Release** actions.
 - The client shows the policy id and the listing source next to every ticker, and never identifies a
   lane by ticker alone.
+- *(r13; r14)* **Trust model of the reference client.** Nodes are permissioned, and each
+  organization runs its own node and client pair: a client connects only to its own organization's
+  trusted node, never to another organization's. The client therefore trusts its configured node for what it
+  displays: it verifies records through that node's proof verifier against that node's committed root,
+  and renders the node's recovery guidance. It is not a trustless light client. What the user signs is
+  bound locally: the deposit transaction is checked against the request, and the deposit id of a claim
+  or release is recomputed from the reviewed outpoint. Stronger display integrity against a dishonest
+  node is follow-up work listed in the client README. What never depends on any node or operator is the
+  user's way out: funds can always leave through the trustless paths (permissionless `Exit` after the
+  delay, and in exit mode `BalanceExit`, `RefundUncredited` and `RefundAbsent` against the frozen
+  root, D16), so a user's funds are never locked forever.
 
 ### D14. Script size and budget
 
@@ -693,6 +704,13 @@ write-once.
   continuation and a bootstrapped shard set. So 059-D8g §6's
   argument holds lane by lane. Held, released and unattributed outputs are outside every lane's
   equation.
+- **Reconciliation in exit mode** *(r11; r12)*. Once exit mode is established (the ledger has recorded
+  the freeze, or the node's own L1 view has verified the exit-mode thread in `EXIT`), reconciliation
+  reports `EXIT_MODE` with the raw custody of each address at one named L1 point (per asset unit and
+  lovelace), without classifying it into lanes or deposits, and no shortfall verdict. An unknown mode
+  suppresses every verdict. Exit
+  mode is terminal and every payout proves against `frozenRoot`, so the verdict's only use (recommending
+  `PAUSE`, 059-D15) no longer applies. This holds for dedicated vaults too.
 - **Mass exit.** All lanes share 16 shards, so exit throughput across the open vault is one shard
   spend per shard per block for all lanes together. Dedicated vaults keep their own 16.
 
@@ -701,6 +719,48 @@ write-once.
 Lanes carry the domain's trust label (`FEDERATED_COSIGNED_WITH_ESCAPE_HATCH`), with the §3
 `NORMAL`-mode censorship limit on held deposits stated. The registry entry's listing source
 (`GENESIS`, or `GOVERNED` at a height) is display data. It never enters arithmetic or identity.
+
+### D18. Forced release of a held deposit (r15; answers Q6, decided by the maintainer)
+
+A held deposit leaves in `NORMAL` only through `RELEASE_DEPOSIT` (or a claim), an ordinary intent. Live
+members could keep anchoring and never include it, and none of the exit-mode triggers would fire. The
+maintainer's rule is that a user's funds are never locked, so a held deposit gets the forced path that
+balances already have (059-D8g R1–R5), with **no script change**:
+
+- **The request.** The beneficiary's owner mints an ordinary forced-inbox request (059-D8g R1) whose
+  `ForcedWithdrawalV1.VaultId` field is the **`DepositId`** of the held deposit, `amount = ALL`, and any
+  well-formed `recipient` (it is ignored). The inbox script already accepts this datum: it checks shape,
+  bounds, `postedAtMs` and the requester's signature, not what the 32-byte field names. A `DepositId`
+  never equals a vault or lane id (distinct `blake2b-256` tags, 059-D4), so the ledger can tell them apart.
+- **Processing (059-D8g R3, extended).** For every finalized inbox observation whose `VaultId` field is
+  not a vault or lane id, the ledger looks it up as a deposit and writes exactly one record:
+  - `forced/<requestId> = RELEASED(DepositId)` when the deposit is an open-vault record that
+    `RELEASE_DEPOSIT` would release (D9), and `requesterKeyHash` equals the beneficiary account's current
+    owner credential; the deposit record then becomes `UNCREDITED(RELEASED)` exactly as D9 does;
+  - otherwise `forced/<requestId> = REJECTED(reason)`: `UNKNOWN_VAULT` (no such deposit), `NOT_OWNER`,
+    `NOT_RELEASABLE`, or `DOMAIN_FROZEN`.
+
+  Like every forced request, it is processed even while `PAUSED`.
+- **Escalation is unchanged.** If no record for the request is anchored by `forcedDeadlineMs`, trigger
+  (b) lets anyone enter exit mode, where `RefundUncredited` returns the deposit to its refund address
+  (D16). A released deposit is refunded in `NORMAL` by `RefundReleased` (V22).
+- **Pruning (R4) and the burn (R2)** are unchanged; the requester's min-ADA comes back on the burn.
+- **Who pays.** The request costs its author a fee and min-ADA until the burn, as for balances.
+- *(r16, FR2, FR3)* **Request fields.** The datum's `AccountId` must equal the deposit record's
+  beneficiary, and `requesterKeyHash` must be that account's owner: its current owner credential if the
+  account is registered, or else the payment key whose account id (059-D13, kind 0) equals the beneficiary,
+  so an unregistered beneficiary can still release without a censorable registration. Otherwise
+  `REJECTED(NOT_OWNER)`.
+- *(r16, FR5)* An exact `amount` is `REJECTED(MALFORMED)`; the withdrawal checks (`INFEASIBLE_RECIPIENT`,
+  `BELOW_MINIMUM`, `INSUFFICIENT_BALANCE`) do not apply to a release request.
+- *(r16, FR6)* On a chain without an open vault the outcome stays `REJECTED(UNKNOWN_VAULT)` with no
+  deposit lookup, so I55 holds.
+- *(r16, FR4)* **Out of scope.** A deposit recorded `DATUM_MALFORMED` is not releasable: it leaves through a
+  governed sweep in `NORMAL`, or `RefundUncredited` in exit mode when its refund fields are valid (D7).
+- *(r16, FR1)* **Prerequisite.** D18 reuses 059-D8g R1–R5, whose observer (`asset-forced-withdrawal-v1`)
+  and ledger processing (R3, R4) are ADR-059 M4a work and are not yet built. Until they are, I58 does not
+  hold, and trigger (b) is live on chain with nothing recording requests: anyone can mint a request and,
+  after `forcedDeadlineMs`, enter exit mode. No deployment beyond devnet may run before M4a lands.
 
 ## 6. Invariants
 
@@ -712,9 +772,10 @@ Lanes carry the domain's trust label (`FEDERATED_COSIGNED_WITH_ESCAPE_HATCH`), w
 | I52 | At the frozen root and on L1, an open-vault deposit is credited at most once, refunded at most once, and never both. `CREDITED` and `UNCREDITED(RELEASED)` are terminal; only `UNCREDITED(PENDING_LISTING)` can become `CREDITED`; no governed sweep targets a deposit with a valid datum. | D8, D9, D10, D11 |
 | I53 | The julc and Aiken open-vault backends accept and reject exactly the same transactions. | D15 |
 | I54 | A held deposit is never a liability of any lane, and is refundable in `EXIT` from its own UTxO. | D7, D16 |
-| I55 | A chain without an open vault has byte-identical scripts, observer identities, settings digest, state keys and records to one built before this ADR. | D1, D2, D5 |
+| I55 | A chain without an open vault has byte-identical scripts, observer identities, settings digest, state keys and records to one built before this ADR. *(r11: the r10 exception is withdrawn.)* | D1, D2, D5 |
 | I56 | A record credited by `CLAIM_DEPOSIT` carries the claim's height, so no co-signed `Accept` merges a deposit that the referenced anchor does not show as credited. | D10 |
 | I57 | A lane credits nothing, by deposit or by claim, before finalized lane top-ups of at least `open-vault.continuation-floor` are recorded for it, the open vault's shard bootstrap is committed, and the 059-D8b anchor gate holds. That floor covers a last-holder exit continuation at the genesis byte-cost bound. | D6, D7, D8, D16 |
+| I58 | *(r15; r16: once 059-M4a is built)* A held open-vault deposit (any releasable reason; not `DATUM_MALFORMED`) always has a path out that live members cannot block: a forced release request is either recorded (released, or rejected for a stated reason) or, after `forcedDeadlineMs`, lets anyone enter exit mode, where the deposit is refundable from its own UTxO. | D18, D16 |
 
 ## 7. Compatibility
 
@@ -877,7 +938,7 @@ three observers producing identical claims on two nodes at different ledger heig
 | Q3 | Is ticker uniqueness enough against look-alikes? | (a) yes, plus policy display; (b) also pin an off-chain metadata hash in the listing. | (a) for v1. |
 | Q4 | Can a busy lane move to a dedicated vault? | (a) through `MIGRATE` when 059-M4b lands; (b) never. | (a). |
 | Q5 | Is `ASSET_REGISTER` allowed while `PAUSED`? | (a) yes (it moves no funds); (b) only `ACTIVE`. | (a). |
-| Q6 | Should a held deposit have a censorship-resistant release in `NORMAL`? | (a) no: exit mode refunds it; (b) a forced-inbox release request. | (a) for v1. |
+| Q6 | Should a held deposit have a censorship-resistant release in `NORMAL`? | (a) no: exit mode refunds it; (b) a forced-inbox release request. | **Decided (r15): (b)**, see D18. |
 
 ## 14. Alternatives considered
 
@@ -991,3 +1052,23 @@ three observers producing identical claims on two nodes at different ledger heig
 - r9 (2026-11-30, from the OV2 implementation review): D4 states that a lane datum's id is taken as
   written, so a lovelace-only output naming an id that is never listed (including `OpenVaultId`) is
   stranded donor custody, not sweepable.
+- r10 (2026-11-30, from the OV3 implementation review): I55 states its one exception, the exit-mode
+  redemption index that every chain writes for a confirmed `BalanceExit`. Without it reconciliation in
+  exit mode reports a false deficit after a balance exit; this also fixes ADR-059 dedicated vaults.
+- r11 (2026-11-30, from the OV3 implementation review, round 2): the r10 redemption index is withdrawn
+  and I55 holds without exception. D16 states instead that reconciliation reports `EXIT_MODE` without a
+  shortfall verdict once the freeze is recorded, for every vault.
+- r12 (2026-11-30, from the OV3 implementation review, round 4): the exit-mode report is raw custody per
+  address and asset unit at one L1 point, unclassified; exit mode may also be established by the node's
+  own verified L1 view of the thread, and an unknown mode suppresses every verdict.
+- r13 (2026-11-30, from the OV4 implementation review): D13 states the reference client's trust model:
+  display trusts the configured node, signing is bound locally.
+- r14 (2026-11-30, maintainer direction): D13's trust model states that nodes are permissioned and each
+  organization's client connects only to its own trusted node, and that the trustless exit paths keep
+  user funds from ever being locked, whatever a node displays.
+- r15 (2026-11-30, maintainer decision on Q6): D18 adds a forced release of a held deposit through the
+  existing forced inbox, with no script change (the request's `VaultId` field names the `DepositId`);
+  I58; §3 censorship row and Q6 updated.
+- r16 (2026-11-30, from the D18 design review): D18 names its prerequisite (059-M4a forced-request
+  processing), fixes the account field and the owner check (including an unregistered beneficiary), the
+  exact-amount case, chains without an open vault, and excludes `DATUM_MALFORMED` deposits; I58 scoped.
