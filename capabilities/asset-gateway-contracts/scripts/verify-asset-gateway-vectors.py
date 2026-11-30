@@ -9,7 +9,9 @@ value, deposit claim and record) live in deposit-vectors.properties beside the g
 are recomputed the same way; deposit-datum-negative-vectors.properties must all be rejected by an
 independent Plutus-Data reader. The ADR-065 OV1 open-vault vectors (OpenVaultId, lane ids, the lane
 datums, the open deposit claim, the held/claimed/released records, the open payout form and the
-exit-mode claim) live in open-vault-vectors.properties and are recomputed the same way.
+exit-mode claim) live in open-vault-vectors.properties and are recomputed the same way. The ADR-059 M4a
+forced-withdrawal vectors (request id, ForcedWithdrawalV1 datum, asset-forced-withdrawal-v1 claims) live in
+forced-vectors.properties.
 Usage: verify-asset-gateway-vectors.py <golden-vectors.properties>
 """
 import hashlib
@@ -412,6 +414,49 @@ def check_open(golden_path):
     print(f"ADR-065 open-vault vectors verified independently: {len(expected)} values")
 
 
+def compute_forced():
+    """ADR-059 M4a forced-withdrawal vectors, from the documented formulas only."""
+    out = {}
+    domain = b2b("yano-asset-gateway-domain-v1\0",
+                 [0, 1, "payments-1", GENESIS, "asset-payments", "anchored-claim-vault-v1", 1])
+    vault = b2b("yano-asset-gateway-vault-v1\0", [domain, asset(POLICY, b"USDM"), 0])
+    # requestId = blake2b-256("forced\0" || CBOR [tx_id, index]) of the first spent input (D8g R1).
+    request_id = hashlib.blake2b(b"forced\0" + enc([TX, 3]), digest_size=32).digest()
+    out["id.forced-request"] = request_id.hex()
+    recipient = bytes.fromhex("61") + KEY_HASH
+    posted = 1_764_000_000_000
+
+    def plutus_datum(amount):
+        # Constr 0 (tag 121), indefinite field list; amount Constr 0 [int] or Constr 1 [] (tag 122).
+        amount_data = (bytes([0xd8, 121, 0x9f]) + enc(amount) + b"\xff") if amount else bytes([0xd8, 122, 0x80])
+        return (bytes([0xd8, 121, 0x9f]) + enc(ACCOUNT) + enc(vault) + amount_data + enc(recipient)
+                + enc(KEY_HASH) + enc(posted) + b"\xff")
+
+    out["datum.forced-exact"] = plutus_datum(40).hex()
+    out["datum.forced-all"] = plutus_datum(None).hex()
+
+    def claim(kind, ordinal, request):
+        return enc([1, kind, domain, TX, ordinal, 4_242_424, BLOCK, request_id, request]).hex()
+
+    out["claim.forced-request"] = claim(0, 0, [ACCOUNT, vault, 40, recipient, KEY_HASH, posted])
+    out["claim.forced-request-all"] = claim(0, 0, [ACCOUNT, vault, 0, recipient, KEY_HASH, posted])
+    out["claim.forced-malformed"] = claim(0, 1, [])
+    out["claim.forced-burn"] = claim(1, 2, [])
+    return out
+
+
+def check_forced(golden_path):
+    path = golden_path.replace("golden-vectors.properties", "forced-vectors.properties")
+    committed = read_properties(path)
+    expected = compute_forced()
+    failures = [k for k in sorted(set(expected) | set(committed)) if expected.get(k) != committed.get(k)]
+    for key in failures:
+        print(f"MISMATCH {key}: committed={committed.get(key)} independent={expected.get(key)}")
+    if failures:
+        sys.exit(1)
+    print(f"ADR-059 forced-withdrawal vectors verified independently: {len(expected)} values")
+
+
 def decode(data):
     """Minimal decoder for the contract subset; raises ValueError on anything outside it."""
     pos = 0
@@ -515,6 +560,7 @@ def main(path):
     check_negative(path.replace("golden-vectors.properties", "negative-vectors.properties"))
     check_deposit(path, committed)
     check_open(path)
+    check_forced(path)
 
 
 if __name__ == "__main__":
