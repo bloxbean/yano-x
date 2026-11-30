@@ -1082,7 +1082,8 @@ For the `EXIT`-only actions `h` withdraws with the action and `e` with
 vault, refuses with a plain reason, and evaluates every script before returning. Besides the proofs,
 offline data must include the approved wiring tuple (the user's builder fails closed on a re-pointed
 dispatcher until the user accepts it, D10 rule 6), the live params UTxO, the registry nodes and hook
-data of the spent policies, the reference scripts, and, for `balanceExit`, the domain's exit key
+data of the spent policies, the reference scripts, the live reward balance of each withdrawn
+credential (each withdrawal takes it whole, D10 rule 4), and, for `balanceExit`, the domain's exit key
 prefix. The QA tool's `gw` commands do not drive a CIP-113 vault yet.
 
 *Deferred (r5; r6):* *(r6: the proved `Accept` and `Exit` are built for users, above.)* The node's
@@ -1124,7 +1125,7 @@ issuer. Every user surface says so (D14).
 - **Exact-value refunds.** `RefundUncredited` and `RefundAbsent` pay the deposit's exact value, with
   no lovelace top-up (unlike the open vault's V25 in ADR-065). If the minimum UTxO of the refund
   output rises above the deposit's lovelace, the refund fails until a future script version allows a
-  top-up.
+  top-up. ADR-059's dedicated vaults have the same limit (059-D8g §7).
 - **Beneficiary length.** A deposit whose datum fails only because its beneficiary is not 28 bytes is
   not deposit-shaped here, so it has no exit-mode path; it leaves only by a governed sweep in
   `NORMAL`. The open vault refunds such a deposit in `EXIT` (ADR-065 r8). This is a candidate for a
