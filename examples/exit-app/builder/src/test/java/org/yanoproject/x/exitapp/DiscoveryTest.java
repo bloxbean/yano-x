@@ -5,14 +5,19 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
 import org.yanoproject.x.assets.cardano.support.settlement.ExitAppFixtures;
 import org.yanoproject.x.assets.cardano.support.settlement.ResolvedOutput;
+import org.yanoproject.x.assets.contracts.AssetId;
 import org.yanoproject.x.assets.contracts.ClaimLeafV1;
 import org.yanoproject.x.assets.contracts.ExitLeafV1;
+import org.yanoproject.x.assets.contracts.Hash32;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.TreeMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.yanoproject.x.assets.cardano.support.settlement.ExitAppFixtures.*;
@@ -84,6 +89,31 @@ class DiscoveryTest {
         assertThat(exits(result, "CONSOLIDATE")).singleElement().satisfies(exit ->
                 assertThat(exit.path("state").asText()).isEqualTo("READY"));
         assertThat(exits(result, "ENTER_EXIT_MODE")).isEmpty();
+    }
+
+    @Test
+    void aForcedBurnIsWorthTheRequestsLovelaceAndTokensButNotItsBurntInboxToken() {
+        byte[] inbox = new byte[28];
+        Arrays.fill(inbox, (byte) 0x88);
+        byte[] other = new byte[28];
+        Arrays.fill(other, (byte) 0x6a);
+        TreeMap<AssetId, BigInteger> assets = new TreeMap<>();
+        assets.put(AssetId.of(inbox, new byte[32]), BigInteger.ONE);
+        ResolvedOutput request = new ResolvedOutput(new ResolvedOutput.Outpoint(Hash32.ofHex("11".repeat(32)), 0),
+                new byte[29], BigInteger.valueOf(1_814_510), assets, Optional.empty(), Optional.empty());
+
+        ObjectNode onlyTheToken = Discovery.burnRefund(request, inbox);
+        assertThat(onlyTheToken.path("unit").asText()).isEqualTo("lovelace");
+        assertThat(onlyTheToken.path("quantity").asText()).isEqualTo("1814510");
+        assertThat(onlyTheToken.path("assets")).isEmpty();
+
+        assets.put(AssetId.of(other, "OVNEW".getBytes()), BigInteger.TEN);
+        ObjectNode withAnother = Discovery.burnRefund(new ResolvedOutput(request.outpoint(), request.address(),
+                request.lovelace(), assets, Optional.empty(), Optional.empty()), inbox);
+        assertThat(withAnother.path("unit").asText()).endsWith(HexFormat.of().formatHex("OVNEW".getBytes()));
+        assertThat(withAnother.path("quantity").asText()).isEqualTo("10");
+        assertThat(withAnother.path("lovelace").asText()).isEqualTo("1814510");
+        assertThat(withAnother.path("assets")).hasSize(1);
     }
 
     @Test

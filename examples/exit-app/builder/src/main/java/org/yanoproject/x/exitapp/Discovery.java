@@ -41,6 +41,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.TreeMap;
 
 /**
  * {@code GET /api/status} and {@code POST /api/discover}: the domain's mode and exit-mode triggers, and the wallet's
@@ -816,7 +817,7 @@ public final class Discovery {
             }
             String id = "FORCED_BURN:" + requestId.hex();
             ExitAction action = ExitAction.of(ExitAction.Kind.FORCED_BURN, null).requestId(requestId.hex()).build();
-            ObjectNode amount = amount(request);
+            ObjectNode amount = burnRefund(request, pins.inboxPolicyId());
             if (c.chain.exit()) {
                 c.add(id, ExitAction.Kind.FORCED_BURN, null, amount, "READY", null, null, null, action);
             } else if (!c.covered()) {
@@ -859,6 +860,17 @@ public final class Discovery {
         out.assets().forEach((asset, quantity) -> assets.addObject().put("unit", Codec.unit(asset))
                 .put("quantity", quantity.toString()));
         return amount;
+    }
+
+    /**
+     * What a forced request's burn returns: the request output's lovelace and tokens without its inbox tokens, which
+     * the burn destroys. The browser requires a payout of at least this amount.
+     */
+    static ObjectNode burnRefund(ResolvedOutput request, byte[] inboxPolicyId) {
+        TreeMap<AssetId, BigInteger> kept = new TreeMap<>(request.assets());
+        kept.keySet().removeIf(asset -> Arrays.equals(asset.policyId(), inboxPolicyId));
+        return amount(new ResolvedOutput(request.outpoint(), request.address(), request.lovelace(), kept,
+                request.inlineDatum(), request.referenceScript()));
     }
 
     static long saturatedAdd(long left, long right) {
