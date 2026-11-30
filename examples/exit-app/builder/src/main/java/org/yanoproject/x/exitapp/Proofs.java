@@ -13,10 +13,11 @@ import java.util.Optional;
 
 /**
  * Where state proofs come from for one request: the snapshot the browser uploaded and the configured nodes, asked per
- * key (snapshot first when it was taken at the height in use, then each node). Every proof is checked: an inclusion
- * proof must be of the key at exactly the height and root in use and fold to that root ({@link NodeStateProofs#at});
- * an absence proof must prove the key absent under that root ({@link UserExits#provesAbsent}). The root comes from
- * L1 (the frozen root, or the live anchor's), never from a source.
+ * key (snapshot first when it was taken at the height and root in use and its proof verifies, then the nodes).
+ * Every proof is checked: an inclusion proof must be of the key at exactly the height and root in use and fold to
+ * that root ({@link NodeStateProofs#at}); an absence proof must prove the key absent under that root
+ * ({@link UserExits#provesAbsent}). The root comes from L1 (the frozen root, or the live anchor's), never from a
+ * source.
  */
 public final class Proofs {
     private final Optional<Snapshot> snapshot;
@@ -37,14 +38,20 @@ public final class Proofs {
 
     /** The checked proofs under {@code (height, root)}. */
     public StateProof.Source at(long height, byte[] root) {
-        return NodeStateProofs.at(height, root, this::inclusion);
+        byte[] pinned = root.clone();
+        return NodeStateProofs.at(height, pinned, (h, key) -> inclusion(h, pinned, key));
     }
 
-    /** A native inclusion proof of {@code key} at {@code height}: the snapshot's, else a node's. */
-    public Optional<NodeStateProofs.NativeProof> inclusion(long height, byte[] key) {
-        Optional<NodeStateProofs.NativeProof> saved = snapshot.filter(s -> s.height() == height)
+    /**
+     * A native inclusion proof of {@code key} at {@code height} under {@code root}: the snapshot's when the snapshot
+     * was taken at exactly that height and root and its proof folds to that root, else a node's. A snapshot of
+     * another root, or a saved proof that does not verify, never hides a node's proof.
+     */
+    public Optional<NodeStateProofs.NativeProof> inclusion(long height, byte[] root, byte[] key) {
+        Optional<NodeStateProofs.NativeProof> saved = snapshot.filter(s -> s.at(height, root))
                 .flatMap(s -> Optional.ofNullable(s.proofs().get(Codec.hex(key))))
-                .flatMap(envelope -> nativeProof(envelope, height));
+                .flatMap(envelope -> nativeProof(envelope, height))
+                .filter(proof -> NodeStateProofs.proves(proof, height, root, key));
         if (saved.isPresent()) return saved;
         return nodes.proof(height, key).flatMap(envelope -> nativeProof(envelope, height));
     }

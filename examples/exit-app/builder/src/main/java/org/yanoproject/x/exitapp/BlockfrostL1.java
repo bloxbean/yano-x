@@ -4,6 +4,7 @@ import com.bloxbean.cardano.client.api.TransactionEvaluator;
 import com.bloxbean.cardano.client.api.model.ProtocolParams;
 import com.bloxbean.cardano.client.api.model.Result;
 import com.bloxbean.cardano.client.backend.blockfrost.service.BFBackendService;
+import com.bloxbean.cardano.client.transaction.spec.script.NativeScript;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
@@ -19,16 +20,24 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * {@link L1} over a Blockfrost-compatible API: a Yano node's {@code /api/v1/}, Blockfrost, or Yaci Store. The optional
  * project id is sent as Blockfrost's {@code project_id} header and never logged. Address listings are taken at one
  * L1 point (the latest block hash is read before and after the paged scan), as the QA tool does.
+ *
+ * <p>A reference script's size sets the Conway reference-script fee. A Yano node's API serves the output's
+ * {@code script_ref}; Blockfrost serves only its {@code reference_script_hash}, so the size is read once per script
+ * from {@code scripts/{hash}/cbor} (a native script's from {@code scripts/{hash}/json}) and cached, with the same
+ * meaning: the bytes of the output's script reference {@code [type, script]}. A size that cannot be read fails the
+ * request: a size of zero would build a transaction whose fee L1 rejects.
  */
 public final class BlockfrostL1 implements L1 {
     private static final Logger LOG = LoggerFactory.getLogger(BlockfrostL1.class);
@@ -45,6 +54,9 @@ public final class BlockfrostL1 implements L1 {
     private volatile ProtocolParams params;
     private volatile long paramsAt;
     private volatile boolean cborServed = true;
+    /** The script-reference size of each script resolved by hash (bounded; a full cache just stops adding). */
+    private final Map<String, Integer> scriptSizes = new ConcurrentHashMap<>();
+    static final int MAX_CACHED_SCRIPTS = 4_096;
 
     public BlockfrostL1(String baseUrl, String projectId) {
         this.base = baseUrl.endsWith("/") ? baseUrl : baseUrl + "/";
@@ -83,7 +95,7 @@ public final class BlockfrostL1 implements L1 {
             if (response.statusCode() == 404 && page == 1) return out;
             JsonNode list = json(response, "the listing of " + bech32);
             if (!list.isArray()) throw new Unavailable("the L1 listing of " + bech32 + " is not a list");
-            for (JsonNode node : list) out.add(resolved(node, null));
+            for (JsonNode node : list) out.add(resolve(node, null));
             if (list.size() < PAGE) return out;
         }
     }
@@ -91,7 +103,7 @@ public final class BlockfrostL1 implements L1 {
     @Override
     public Optional<ResolvedOutput> unspent(ResolvedOutput.Outpoint outpoint) {
         HttpResponse<String> response = get("utxos/" + outpoint.txIdHex() + "/" + outpoint.index());
-        if (response.statusCode() == 200) return Optional.of(resolved(json(response, "utxos"), null));
+        if (response.statusCode() == 200) return Optional.of(resolve(json(response, "utxos"), null));
         // Blockfrost has no outpoint route: the transaction's outputs say whether one is consumed.
         HttpResponse<String> tx = get("txs/" + outpoint.txIdHex() + "/utxos");
         if (tx.statusCode() == 404) return Optional.empty();
@@ -99,7 +111,7 @@ public final class BlockfrostL1 implements L1 {
             if (output.path("output_index").asInt(-1) != outpoint.index()) continue;
             boolean known = output.has("consumed_by_tx");
             if (!known || !output.get("consumed_by_tx").isNull()) return Optional.empty();
-            return Optional.of(resolved(output, outpoint.txIdHex()));
+            return Optional.of(resolve(output, outpoint.txIdHex()));
         }
         return Optional.empty();
     }
@@ -145,12 +157,12 @@ public final class BlockfrostL1 implements L1 {
         List<ResolvedOutput> inputs = new ArrayList<>();
         for (JsonNode input : tx.path("inputs")) {
             if (input.path("reference").asBoolean(false) || input.path("collateral").asBoolean(false)) continue;
-            inputs.add(resolved(input, null));
+            inputs.add(resolve(input, null));
         }
         List<ResolvedOutput> outputs = new ArrayList<>();
         for (JsonNode output : tx.path("outputs")) {
             if (output.path("collateral").asBoolean(false)) continue;
-            outputs.add(resolved(output, txId.hex()));
+            outputs.add(resolve(output, txId.hex()));
         }
         return Optional.of(new TxIo(inputs, outputs));
     }
@@ -238,7 +250,94 @@ public final class BlockfrostL1 implements L1 {
 
     // ------------------------------------------------------------------ JSON
 
-    static ResolvedOutput resolved(JsonNode node, String txIdHex) {
+    /** The script-reference size of a reference script known only by its hash. */
+    @FunctionalInterface
+    interface ScriptSizes {
+        int of(String scriptHashHex);
+    }
+
+    /**
+     * The size of script {@code hashHex}'s script reference ({@code [type, script]}, as {@code script_ref} carries
+     * it), read from the L1 API once and cached.
+     *
+     * @throws Unavailable when the L1 API serves neither the script's CBOR nor its native-script JSON
+     */
+    int referenceScriptSize(String hashHex) {
+        Integer cached = scriptSizes.get(hashHex);
+        if (cached != null) return cached;
+        int size = fetchScriptSize(hashHex);
+        if (scriptSizes.size() < MAX_CACHED_SCRIPTS) scriptSizes.put(hashHex, size);
+        return size;
+    }
+
+    private int fetchScriptSize(String hashHex) {
+        if (!hashHex.matches("[0-9a-f]{56}")) {
+            throw new Unavailable("the L1 API reports a malformed reference script hash");
+        }
+        HttpResponse<String> cbor = get("scripts/" + hashHex + "/cbor");
+        if (cbor.statusCode() == 200) {
+            String hex = json(cbor, "scripts/{hash}/cbor").path("cbor").asText("");
+            if (!hex.isEmpty() && hex.length() % 2 == 0 && hex.matches("[0-9a-fA-F]+")) {
+                return plutusScriptRefSize(Codec.HEX.parseHex(hex.toLowerCase(java.util.Locale.ROOT)));
+            }
+        }
+        HttpResponse<String> json = get("scripts/" + hashHex + "/json");
+        if (json.statusCode() == 200) {
+            JsonNode script = json(json, "scripts/{hash}/json").path("json");
+            if (script.isObject()) {
+                try {
+                    return NativeScript.deserializeJson(script.toString()).scriptRefBytes().length;
+                } catch (Exception malformed) {
+                    // Falls through to the refusal below.
+                }
+            }
+        }
+        throw new Unavailable("the L1 API serves no script " + hashHex + " (scripts/{hash}/cbor or /json): its size"
+                + " sets the reference-script fee, so no transaction reading it is built");
+    }
+
+    /**
+     * The script-reference size of a Plutus script from its CBOR as Blockfrost serves it: {@code [3, script]} where
+     * {@code script} is the script's CBOR byte string. Blockfrost's {@code cbor} is that byte string (the flat
+     * program wrapped twice); a single-wrapped answer is wrapped once more, as the script reference would carry it.
+     */
+    static int plutusScriptRefSize(byte[] cbor) {
+        int inner = byteStringPayload(cbor);
+        boolean doubleWrapped = inner >= 0 && byteStringPayload(Arrays.copyOfRange(cbor, cbor.length - inner,
+                cbor.length)) >= 0;
+        int script = doubleWrapped ? cbor.length : headerLength(cbor.length) + cbor.length;
+        return 2 + script;
+    }
+
+    /** The payload length when {@code bytes} is exactly one definite CBOR byte string; -1 otherwise. */
+    private static int byteStringPayload(byte[] bytes) {
+        if (bytes.length == 0 || (bytes[0] & 0xe0) != 0x40) return -1;
+        int info = bytes[0] & 0x1f;
+        long length;
+        int header;
+        if (info < 24) {
+            length = info;
+            header = 1;
+        } else if (info <= 27) {
+            header = 1 + (1 << (info - 24));
+            if (bytes.length < header) return -1;
+            length = 0;
+            for (int i = 1; i < header; i++) length = (length << 8) | (bytes[i] & 0xff);
+        } else {
+            return -1;
+        }
+        return header + length == bytes.length ? (int) length : -1;
+    }
+
+    private static int headerLength(int length) {
+        return length < 24 ? 1 : length < 256 ? 2 : length < 65_536 ? 3 : 5;
+    }
+
+    private ResolvedOutput resolve(JsonNode node, String txIdHex) {
+        return resolved(node, txIdHex, this::referenceScriptSize);
+    }
+
+    static ResolvedOutput resolved(JsonNode node, String txIdHex, ScriptSizes sizes) {
         TreeMap<AssetId, BigInteger> assets = new TreeMap<>();
         BigInteger lovelace = BigInteger.ZERO;
         for (JsonNode amount : node.path("amount")) {
@@ -254,9 +353,11 @@ public final class BlockfrostL1 implements L1 {
                 ? Optional.of(Codec.HEX.parseHex(node.get("inline_datum").asText())) : Optional.empty();
         Optional<ResolvedOutput.ReferenceScript> script = Optional.empty();
         if (node.hasNonNull("reference_script_hash")) {
+            String hash = node.get("reference_script_hash").asText();
             String ref = node.path("script_ref").asText("");
-            script = Optional.of(new ResolvedOutput.ReferenceScript(Codec.HEX.parseHex(
-                    node.get("reference_script_hash").asText()), ref.length() / 2, Optional.empty()));
+            int size = ref.isEmpty() ? sizes.of(hash) : ref.length() / 2;
+            script = Optional.of(new ResolvedOutput.ReferenceScript(Codec.HEX.parseHex(hash), size,
+                    Optional.empty()));
         }
         String tx = node.hasNonNull("tx_hash") ? node.get("tx_hash").asText() : txIdHex;
         return new ResolvedOutput(new ResolvedOutput.Outpoint(Hash32.ofHex(tx), node.path("output_index").asInt()),

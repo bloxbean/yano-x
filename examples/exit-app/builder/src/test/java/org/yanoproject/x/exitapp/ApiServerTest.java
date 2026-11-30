@@ -170,4 +170,56 @@ class ApiServerTest {
         assertThat(new String(status.body().getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8))
                 .contains("unreachable");
     }
+
+    @Test
+    void discoveryTakesUpToSixteenEnteredClaimIds() throws Exception {
+        String address = Codec.hex(FEE_ADDRESS);
+        HttpResponse<String> malformed = send("POST", "/api/discover", "{\"addresses\":[\"" + address
+                + "\"],\"claimIds\":[\"xyz\"]}");
+        assertThat(malformed.statusCode()).isEqualTo(400);
+        String seventeen = String.join(",", java.util.Collections.nCopies(17, "\"" + "00".repeat(32) + "\""));
+        assertThat(send("POST", "/api/discover", "{\"addresses\":[\"" + address + "\"],\"claimIds\":["
+                + seventeen + "]}").statusCode()).isEqualTo(400);
+
+        HttpResponse<String> entered = send("POST", "/api/discover", "{\"addresses\":[\"" + address
+                + "\"],\"claimIds\":[\"" + "0c".repeat(32) + "\"]}");
+        assertThat(entered.statusCode()).as(entered.body()).isEqualTo(200);
+        assertThat(json(entered).path("exits")).anySatisfy(exit -> {
+            assertThat(exit.path("id").asText()).isEqualTo("EXIT_CLAIM:" + "0c".repeat(32));
+            assertThat(exit.path("state").asText()).isEqualTo("BLOCKED");
+        });
+    }
+
+    @Test
+    void statusIsComputedOnceForEveryConcurrentPollAndCachedForTenSeconds() throws Exception {
+        java.util.concurrent.atomic.AtomicLong clock = new java.util.concurrent.atomic.AtomicLong(NOW_MS + 30_000);
+        TestChain.FakeL1 counted = new TestChain.FakeL1(world);
+        ExitPlanner planner = new ExitPlanner(TestChain.deployment(TestChain.dedicatedManifest(world),
+                Deployment.EscapeScripts.NONE), counted, clock::get, ExitPlanner.Settings.DEFAULT);
+        ApiServer cached = new ApiServer(planner, new TestChain.FakeNodes(world), "test", 2);
+        int one = counted.listings.get();
+        cached.handle("GET", "/api/status", new byte[0]);
+        int perStatus = counted.listings.get() - one;
+        assertThat(perStatus).isPositive();
+
+        cached.handle("GET", "/api/status", new byte[0]);
+        clock.addAndGet(ApiServer.STATUS_TTL_MS - 1);
+        assertThat(cached.handle("GET", "/api/status", new byte[0]).status()).isEqualTo(200);
+        assertThat(counted.listings.get() - one).as("served from the cache").isEqualTo(perStatus);
+
+        clock.addAndGet(2);
+        int before = counted.listings.get();
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(8);
+        try {
+            List<java.util.concurrent.Future<ApiServer.Response>> polls = new java.util.ArrayList<>();
+            for (int i = 0; i < 8; i++) {
+                polls.add(pool.submit(() -> cached.handle("GET", "/api/status", new byte[0])));
+            }
+            for (var poll : polls) assertThat(poll.get().status()).isEqualTo(200);
+        } finally {
+            pool.shutdownNow();
+        }
+        assertThat(counted.listings.get() - before).as("one computation for every concurrent poll")
+                .isEqualTo(perStatus);
+    }
 }

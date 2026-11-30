@@ -21,6 +21,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
@@ -31,8 +33,10 @@ import java.util.concurrent.TimeUnit;
  * {@code POST /api/discover}, {@code POST /api/build}, {@code POST /api/submit}, {@code GET /api/tx/{txId}}. CORS is
  * open ({@code *}, no credentials), there is no authentication and no cookie: the service holds no key and returns
  * only unsigned transactions. Bodies are limited ({@link #MAX_BODY_BYTES}); discovery and builds run under a
- * concurrency cap. Errors are {@code {"error": {"code", "message"}}}: 4xx for the request or a refusal (a refusal's
- * message is the support builder's plain reason), 5xx when L1 or the service failed.
+ * concurrency cap; {@code /api/status} is computed by one request at a time and served from a cache for
+ * {@value #STATUS_TTL_MS} ms, so polling it costs no upstream work per poll. Errors are
+ * {@code {"error": {"code", "message"}}}: 4xx for the request or a refusal (a refusal's message is the support
+ * builder's plain reason), 5xx when L1 or the service failed.
  */
 public final class ApiServer {
     private static final Logger LOG = LoggerFactory.getLogger(ApiServer.class);
@@ -42,6 +46,8 @@ public final class ApiServer {
     static final int MAX_WALLET_UTXOS = 500;
     /** The largest signed transaction accepted for submission (twice the protocol's limit). */
     static final int MAX_TX_BYTES = 32 * 1024;
+    /** How long one computed {@code /api/status} answers every status request. */
+    static final long STATUS_TTL_MS = 10_000;
     /** The trust label of this custody (ADR-059 D8g §9), shown by the web app. */
     public static final String TRUST_LABEL = "FEDERATED_COSIGNED_WITH_ESCAPE_HATCH";
 
@@ -68,6 +74,9 @@ public final class ApiServer {
     private final Nodes nodes;
     private final String version;
     private final Semaphore heavy;
+    private final Object statusLock = new Object();
+    private CachedStatus statusCache;
+    private CompletableFuture<JsonNode> statusInFlight;
     private HttpServer server;
     private ExecutorService executor;
 
@@ -140,7 +149,7 @@ public final class ApiServer {
     public Response handle(String method, String path, byte[] body) {
         try {
             if (path.equals("/api/manifest")) return get(method, this::manifest);
-            if (path.equals("/api/status")) return get(method, () -> discovery.status(proofs(Optional.empty())));
+            if (path.equals("/api/status")) return get(method, this::status);
             if (path.equals("/api/discover")) return post(method, () -> heavy(() -> discover(json(body))));
             if (path.equals("/api/build")) return post(method, () -> heavy(() -> build(json(body))));
             if (path.equals("/api/submit")) return post(method, () -> submit(json(body)));
@@ -162,6 +171,51 @@ public final class ApiServer {
         } catch (RuntimeException failure) {
             LOG.error("request {} {} failed", method, path, failure);
             return error(500, "INTERNAL", "the builder failed: " + failure.getClass().getSimpleName());
+        }
+    }
+
+    private record CachedStatus(long atMs, JsonNode body) {
+    }
+
+    /**
+     * The status, computed by at most one request at a time (the others wait for its answer, success or failure) and
+     * served from the cache for {@value #STATUS_TTL_MS} ms after a success.
+     */
+    private JsonNode status() {
+        CompletableFuture<JsonNode> flight;
+        boolean owner = false;
+        synchronized (statusLock) {
+            if (statusCache != null) {
+                long age = planner.now() - statusCache.atMs();
+                if (age >= 0 && age < STATUS_TTL_MS) return statusCache.body();
+            }
+            if (statusInFlight == null) {
+                statusInFlight = new CompletableFuture<>();
+                owner = true;
+            }
+            flight = statusInFlight;
+        }
+        if (owner) {
+            try {
+                long at = planner.now();
+                JsonNode body = discovery.status(proofs(Optional.empty()));
+                synchronized (statusLock) {
+                    statusCache = new CachedStatus(at, body);
+                    statusInFlight = null;
+                }
+                flight.complete(body);
+            } catch (RuntimeException failure) {
+                synchronized (statusLock) {
+                    statusInFlight = null;
+                }
+                flight.completeExceptionally(failure);
+            }
+        }
+        try {
+            return flight.join();
+        } catch (CompletionException failed) {
+            if (failed.getCause() instanceof RuntimeException cause) throw cause;
+            throw failed;
         }
     }
 
@@ -274,8 +328,19 @@ public final class ApiServer {
             if (!entered.isArray() || entered.size() > 16) throw new BadRequest("accountIds is a list of at most 16");
             for (JsonNode account : entered) accounts.add(hex(account, 28, 28, "an account id"));
         }
+        List<Hash32> claimIds = new ArrayList<>();
+        JsonNode claims = body.path("claimIds");
+        if (!claims.isMissingNode() && !claims.isNull()) {
+            if (!claims.isArray() || claims.size() > Discovery.MAX_ENTERED_CLAIMS) {
+                throw new BadRequest("claimIds is a list of at most " + Discovery.MAX_ENTERED_CLAIMS);
+            }
+            for (JsonNode claim : claims) {
+                Hash32 id = Hash32.of(hex(claim, 32, 32, "a claim id"));
+                if (!claimIds.contains(id)) claimIds.add(id);
+            }
+        }
         WalletIdentity wallet = WalletIdentity.of(addresses, planner.deployment().networkId(), accounts);
-        return discovery.discover(wallet, proofs(Optional.ofNullable(body.get("snapshot"))));
+        return discovery.discover(wallet, proofs(Optional.ofNullable(body.get("snapshot"))), claimIds);
     }
 
     private JsonNode build(JsonNode body) {

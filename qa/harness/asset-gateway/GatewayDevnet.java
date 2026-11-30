@@ -23,6 +23,7 @@ import com.bloxbean.cardano.client.transaction.spec.script.ScriptPubkey;
 import com.bloxbean.cardano.client.transaction.util.TransactionUtil;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.julclang.clientlib.JulcScriptAdapter;
 import org.julclang.core.PlutusData;
@@ -77,6 +78,7 @@ import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -85,6 +87,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Properties;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -200,7 +203,8 @@ public final class GatewayDevnet {
                               forced-release <deposit tx#index> [requesterWallet] [submit]
                               forced-status <requestId> | forced-burn <requestId> [feeWallet] [submit]
                     the exit app (examples/exit-app):
-                              exit-manifest <file>   (the deployment's yano-x-exit-manifest/v1; no secrets)""");
+                              exit-manifest <file>   (the deployment's yano-x-exit-manifest/v1; no secrets;
+                                              GW_CIP113_MANIFEST names CIP-113 vault entries to include)""");
             return;
         }
         dir = Path.of(Objects.requireNonNull(System.getenv("GW_DIR"), "GW_DIR"));
@@ -2244,8 +2248,9 @@ public final class GatewayDevnet {
     /**
      * {@code exit-manifest <file>}: writes this deployment's {@code yano-x-exit-manifest/v1} for the exit app's
      * builder (examples/exit-app): the network, the chain identity, the anchor, exit-mode and inbox pins, the key
-     * prefixes and profile, each dedicated vault, and the open vault with the lanes this tool minted. It holds no
-     * seed, key or credential; the builder re-derives every pinned script from these parameters at startup.
+     * prefixes and profile, each dedicated vault, the open vault with the lanes this tool minted, and the CIP-113
+     * vaults of the file {@code GW_CIP113_MANIFEST} names (see {@link #cip113Vaults}). It holds no seed, key or
+     * credential; the builder re-derives every pinned script from these parameters at startup.
      */
     static void exitManifest(Path file) throws Exception {
         ObjectNode m = JSON.createObjectNode();
@@ -2293,8 +2298,10 @@ public final class GatewayDevnet {
         profile.put("exitDelayCeilingMs", EXIT_DELAY_CEILING);
         profile.put("shardBackend", need("shard-backend"));
         var dedicated = m.putArray("dedicatedVaults");
+        Set<Integer> indexes = new HashSet<>();
         for (int v = 0; v < 2; v++) {
             if (!state.containsKey("vault." + v + ".script-hash")) continue;
+            indexes.add(v);
             String p = "vault." + v + ".";
             ObjectNode vault = dedicated.addObject();
             vault.put("index", v);
@@ -2334,12 +2341,47 @@ public final class GatewayDevnet {
                 lanes.addObject().put("unit", unit).put("laneId", laneId(unit(unit)).hex());
             }
         }
-        m.putArray("cip113Vaults");
+        m.set("cip113Vaults", cip113Vaults(indexes));
         Path temporary = file.resolveSibling(file.getFileName() + ".tmp");
         Files.writeString(temporary, JSON.writerWithDefaultPrettyPrinter().writeValueAsString(m) + "\n");
         Files.move(temporary, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
                 java.nio.file.StandardCopyOption.ATOMIC_MOVE);
         System.out.println("{\"file\":" + JSON.writeValueAsString(file.toString()) + "}");
+    }
+
+    /**
+     * The CIP-113 vault entries of the file {@code GW_CIP113_MANIFEST} names, as {@code Cip113Devnet
+     * exit-manifest-vault} writes them: one entry or a list. Without the variable there are none. Each entry must be
+     * a vault of this deployment's domain (its vault id is {@code vaultId(domain, unit, ordinal)}: a vault deployed
+     * for another domain is refused here, as the builder would refuse it) and its index must be unused.
+     */
+    static ArrayNode cip113Vaults(Set<Integer> indexes) throws Exception {
+        ArrayNode out = JSON.createArrayNode();
+        String from = System.getenv("GW_CIP113_MANIFEST");
+        if (from == null || from.isBlank()) return out;
+        JsonNode read = JSON.readTree(Files.readString(Path.of(from)));
+        List<JsonNode> entries = new ArrayList<>();
+        if (read.isArray()) read.forEach(entries::add);
+        else entries.add(read);
+        for (JsonNode entry : entries) {
+            if (!entry.isObject() || !entry.path("index").canConvertToInt()) {
+                throw new IllegalArgumentException(from + ": a CIP-113 vault entry is an object with an index");
+            }
+            int index = entry.path("index").asInt();
+            if (!indexes.add(index)) {
+                throw new IllegalArgumentException(from + ": CIP-113 vault index " + index + " is already used");
+            }
+            Hash32 expected = GatewayIds.vaultId(domain(), unit(entry.path("unit").asText()),
+                    entry.path("ordinal").asLong());
+            if (!expected.hex().equals(entry.path("vaultId").asText())) {
+                throw new IllegalStateException(from + ": CIP-113 vault " + index + " is not a vault of this"
+                        + " deployment's domain " + domain().hex() + " (its vault id is not vaultId(domain, unit,"
+                        + " ordinal) = " + expected.hex() + "): export the entry of a CIP-113 vault deployed for"
+                        + " this domain");
+            }
+            out.add(entry);
+        }
+        return out;
     }
 
     // ------------------------------------------------------------------ frozen-root proof availability (D8g §7)

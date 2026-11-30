@@ -46,6 +46,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
 
@@ -407,15 +408,53 @@ public final class ExitPlanner {
                         + " deployment"));
     }
 
+    /** The most lanes found in the open vault's custody that discovery probes beyond the manifest's. */
+    static final int MAX_CUSTODY_LANES = 64;
+
     /**
-     * The vault whose id is {@code vaultId}: a dedicated or CIP-113 vault, a lane the manifest lists, or (through a
-     * node's committed registry, checked by formula) any other lane of the open vault.
+     * The distinct tokens held at the open vault's address, in unit order: the candidate lanes a lane created after
+     * the manifest was exported is found by, offline too. Empty without an open vault.
+     */
+    public List<AssetId> custodyUnits() {
+        if (deployment.open().isEmpty()) return List.of();
+        TreeSet<AssetId> units = new TreeSet<>();
+        for (ResolvedOutput out : l1.outputsAt(deployment.open().get().pins().address())) {
+            units.addAll(out.assets().keySet());
+        }
+        return List.copyOf(units);
+    }
+
+    /**
+     * Every vault and lane discovery probes: the manifest's, then up to {@value #MAX_CUSTODY_LANES} further lanes of
+     * the tokens the open vault holds on L1 (each lane's id is its formula's, {@code laneId(domain, unit)}).
+     */
+    public List<Deployment.Target> targets() {
+        List<Deployment.Target> out = new ArrayList<>(deployment.targets());
+        int added = 0;
+        for (AssetId unit : custodyUnits()) {
+            if (added >= MAX_CUSTODY_LANES) break;
+            Optional<Deployment.Target> lane = deployment.lane(unit);
+            if (lane.isEmpty() || out.stream().anyMatch(t -> t.vaultId().equals(lane.get().vaultId()))) continue;
+            out.add(lane.get());
+            added++;
+        }
+        return out;
+    }
+
+    /**
+     * The vault whose id is {@code vaultId}: a dedicated or CIP-113 vault, a lane the manifest lists, a lane of a
+     * token the open vault holds on L1 (matched by the lane-id formula), or (through a node's committed registry,
+     * checked by formula) any other lane of the open vault.
      */
     public Deployment.Target target(Hash32 vaultId, Nodes nodes) {
         Optional<Deployment.Target> known = deployment.target(vaultId);
         if (known.isPresent()) return known.get();
         if (deployment.open().isEmpty()) {
             throw new UserExits.Refused("vault " + vaultId.hex() + " is no vault of this deployment");
+        }
+        var openPins = deployment.open().get().pins();
+        for (AssetId unit : custodyUnits()) {
+            if (openPins.laneId(unit).equals(vaultId)) return deployment.lane(unit).orElseThrow();
         }
         byte[] answer = nodes.query(SettlementQueries.REGISTRY, vaultId.bytes()).orElseThrow(() ->
                 new UserExits.Refused("vault " + vaultId.hex() + " is not listed in the manifest and no node can"
@@ -840,9 +879,14 @@ public final class ExitPlanner {
 
     /** Up to {@code limit} unaccepted deposits of {@code target} whose records {@code source} proves CREDITED. */
     List<ResolvedOutput> credited(Deployment.Target target, StateProof.Source source, int limit) {
-        VaultPins pins = target.pins();
+        return credited(target, source, limit, l1.outputsAt(target.pins().vaultAddress()));
+    }
+
+    /** As {@link #credited(Deployment.Target, StateProof.Source, int)}, over the vault's outputs already read. */
+    List<ResolvedOutput> credited(Deployment.Target target, StateProof.Source source, int limit,
+                                  List<ResolvedOutput> outputs) {
         List<ResolvedOutput> credited = new ArrayList<>();
-        for (ResolvedOutput out : l1.outputsAt(pins.vaultAddress())) {
+        for (ResolvedOutput out : outputs) {
             if (credited.size() >= limit) break;
             Optional<byte[]> key = depositRecordKey(target, out);
             if (key.isEmpty()) continue;
