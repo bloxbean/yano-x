@@ -28,6 +28,9 @@ dependencies {
     testImplementation libs.cardano.client.address
     testImplementation libs.cardano.client.common
     testImplementation libs.cardano.client.crypto
+    // The node's phase-2 evaluator (Yano's Scalus bridge), so the budget-exhaustion messages of each evaluator the
+    // builders meet are pinned for PayoutTxBuilder.evaluationFailure.
+    testImplementation rootProject.ext.yanoModule('yano-scalus-bridge')
     testImplementation libs.junit.jupiter.api
     testRuntimeOnly libs.junit.jupiter.engine
     testRuntimeOnly libs.junit.platform.launcher

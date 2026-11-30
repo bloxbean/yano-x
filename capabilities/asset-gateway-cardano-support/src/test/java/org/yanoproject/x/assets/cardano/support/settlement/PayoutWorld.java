@@ -322,6 +322,17 @@ final class PayoutWorld {
 
     /** The julc phase-2 evaluator over this world's UTxOs and scripts. */
     JulcTransactionEvaluator evaluator() {
+        return evaluator(PARAMS);
+    }
+
+    /** The vault and shard scripts by hash, as a reference-script supplier would serve them. */
+    Map<String, PlutusScript> scripts() {
+        return Map.of(HexFormat.of().formatHex(vaultHash), vaultScript, HexFormat.of().formatHex(shardHash),
+                shardScript);
+    }
+
+    /** julc's phase-2 evaluator over this world's outputs and scripts, under {@code pp}. */
+    JulcTransactionEvaluator evaluator(ProtocolParams pp) {
         UtxoSupplier supplier = new UtxoSupplier() {
             @Override
             public List<Utxo> getPage(String address, Integer count, Integer page, OrderEnum order) {
@@ -334,9 +345,8 @@ final class PayoutWorld {
                 return Optional.ofNullable(out).map(PayoutTxBuilder::utxo);
             }
         };
-        ProtocolParamsSupplier params = () -> PARAMS;
-        Map<String, PlutusScript> scripts = Map.of(HexFormat.of().formatHex(vaultHash), vaultScript,
-                HexFormat.of().formatHex(shardHash), shardScript);
+        ProtocolParamsSupplier params = () -> pp;
+        Map<String, PlutusScript> scripts = scripts();
         return new JulcTransactionEvaluator(supplier, params, hash -> Optional.ofNullable(scripts.get(hash)), SLOTS);
     }
 
