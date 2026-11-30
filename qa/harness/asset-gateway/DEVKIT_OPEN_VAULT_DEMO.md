@@ -153,6 +153,21 @@ against the applied scripts on both backends. It covers the exit-mode ones, whic
 its `EXIT` continuation for balance and claim exits on both backends. `ShardHistoryTest` rebuilds a shard set from
 the recorded history of real claim exits and a balance exit, and refuses tampered histories.
 
+### Demonstrating a user-run Exit live
+
+Node B relays every matured reserved claim with a proof `Exit` (`exit-relayer.enabled=true`, every 20 s). So the
+exit-only claim the drill reserves in step 10 is paid by B about a minute after its 6 h delay, not by the user. To
+show the user's own `exit-claim` instead, restart node B with its relayer off before the claim matures:
+
+```bash
+source qa/harness/asset-gateway/m4-lib.sh   # with the same DIST, RUN, ports, CHAIN and GW_KEYSET as start
+stop_node b; GW_B_RELAYS=false start_node b app
+```
+
+Then, after the maturity time the drill prints, run `gw exit-claim <claimId> <feeWallet> submit`. Any wallet with a
+pure-ADA output can pay the fee. The claim still pays its own recipient. A later plain `start` regenerates node B's
+settings with the relayer on again.
+
 ## Not run on DevKit
 
 - **A paid permissionless `Exit`.** The claim must wait out the domain's exit delay. Its on-chain floor is 6 hours
