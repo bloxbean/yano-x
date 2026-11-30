@@ -189,7 +189,8 @@ public final class GatewayDevnet {
                               shard-set <shard> [maxSteps]   (the open shard's paid ids, rebuilt from L1 alone;
                               GW_SHARD_MAX_STEPS bounds the walk of every exit command, default 100000)
                     forced requests (ADR-059 D8g R1-R4, ADR-065 D18; signed and funded by the requester):
-                              forced-withdraw <user> <vaultIndex|name|unit> <amount|ALL> [requesterWallet] [submit]
+                              forced-withdraw <holder>[=<accountIdHex>] <vaultIndex|name|unit> <amount|ALL>
+                                              [requesterWallet] [payoutWallet] [submit]
                               forced-release <deposit tx#index> [requesterWallet] [submit]
                               forced-status <requestId> | forced-burn <requestId> [feeWallet] [submit]""");
             return;
@@ -1990,26 +1991,34 @@ public final class GatewayDevnet {
     }
 
     /**
-     * {@code forced-withdraw <user> <vaultIndex|name|unit> <amount|ALL> [requesterWallet] [submit]}: the R1 request
-     * of a withdrawal from {@code user}'s account to {@code user}'s address, minted and signed by the requester
-     * (default: the user; another wallet's request is recorded {@code REJECTED(NOT_OWNER)}).
+     * {@code forced-withdraw <holder>[=<accountIdHex>] <vaultIndex|name|unit> <amount|ALL> [requesterWallet]
+     * [payoutWallet] [submit]}: the R1 request of a withdrawal from the holder's account, minted and signed by the
+     * requester (default: the holder's wallet; another key's request is recorded {@code REJECTED(NOT_OWNER)}). After
+     * an owner rotation the account keeps its id and the requester is the new key's wallet: name the account with
+     * {@code =<accountIdHex>}. The claim pays the payout wallet's address (default: the requester's), printed before
+     * anything is submitted.
      */
     static void forcedWithdraw(String[] rest) throws Exception {
-        String user = rest[0];
+        String holder = rest[0].contains("=") ? rest[0].substring(0, rest[0].indexOf('=')) : rest[0];
+        byte[] account = rest[0].contains("=") ? holderAccount(rest[0].substring(rest[0].indexOf('=') + 1))
+                : accountId(holder);
         Hash32 vault = rest[1].chars().allMatch(Character::isDigit) ? vaultId(Integer.parseInt(rest[1]))
                 : laneId(unit(tokenUnit(rest[1])));
         Optional<BigInteger> amount = rest[2].equalsIgnoreCase("ALL") ? Optional.empty()
                 : Optional.of(new BigInteger(rest[2]));
-        String requester = rest.length > 3 && !rest[3].equals("submit") ? rest[3] : user;
         boolean submit = rest[rest.length - 1].equals("submit");
+        int named = submit ? rest.length - 1 : rest.length;
+        String requester = named > 3 ? rest[3] : holder;
+        String payout = named > 4 ? rest[4] : requester;
         var backend = new BFBackendService(l1(), "yano-devnet");
         var pp = backend.getEpochService().getProtocolParameters().getValue();
         var minted = ForcedRequests.mint(forcedContext(userFunding(requester), pp),
-                ForcedRequests.Request.withdrawal(accountId(user), vault, amount, rawAddress(user),
-                        keyHash(requester)), evaluator(backend));
+                ForcedRequests.Request.withdrawal(account, vault, amount, rawAddress(payout), keyHash(requester)),
+                evaluator(backend));
         System.out.println("{\"requestId\":\"" + minted.requestId().hex() + "\",\"request\":\""
-                + minted.request().outpoint() + "\",\"vaultId\":\"" + vault.hex() + "\",\"requester\":\""
-                + requester + "\"}");
+                + minted.request().outpoint() + "\",\"accountId\":\"" + HEX.formatHex(account) + "\",\"vaultId\":\""
+                + vault.hex() + "\",\"requester\":\"" + requester + "\",\"payTo\":\"" + walletAddress(payout)
+                + "\",\"payToWallet\":\"" + payout + "\"}");
         signAndSubmit("forced-withdraw", minted.cbor(), minted.txId(), requester, submit);
     }
 
