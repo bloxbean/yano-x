@@ -5,7 +5,7 @@ describe('configuration', () => {
   it('takes the builder from the file, then a saved choice, then ?builder=', () => {
     expect(resolveConfig({ builderUrl: 'https://b.example/' }, '', null)).toMatchObject({ builderUrl: 'https://b.example',
       builderSource: 'file' });
-    expect(resolveConfig({}, '', 'http://localhost:8790').builderSource).toBe('saved');
+    expect(resolveConfig({}, '', 'http://localhost:8787').builderSource).toBe('saved');
     expect(resolveConfig({}, '?builder=https://other.example', 'http://x.example').builderUrl)
       .toBe('https://other.example');
   });

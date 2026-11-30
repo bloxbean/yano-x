@@ -9,7 +9,7 @@ value; any builder for the same deployment works. See `../README.md` for the tru
 
 ```bash
 npm ci
-EXIT_BUILDER_URL=http://localhost:8790 npm run dev   # http://localhost:5189, /api proxied to the builder
+EXIT_BUILDER_URL=http://localhost:8787 npm run dev   # http://localhost:5189, /api proxied to the builder
 npm run build                                        # static files in dist/, host them anywhere
 ```
 
