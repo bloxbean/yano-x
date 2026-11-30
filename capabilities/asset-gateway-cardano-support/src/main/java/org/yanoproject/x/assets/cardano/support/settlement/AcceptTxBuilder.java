@@ -222,8 +222,8 @@ public final class AcceptTxBuilder {
         return ordered;
     }
 
-    private static Built build(Context context, List<ResolvedOutput> deposits, PlutusData action,
-                               List<byte[]> requiredSigners, boolean cosigned, TransactionEvaluator evaluator) {
+    static Built build(Context context, List<ResolvedOutput> deposits, PlutusData action,
+                       List<byte[]> requiredSigners, boolean cosigned, TransactionEvaluator evaluator) {
         VaultPins pins = context.pins();
         ProtocolParams pp = context.protocolParams();
         // A co-signed Accept runs in NORMAL only, under the live anchor's members. A proved Accept also runs in EXIT,

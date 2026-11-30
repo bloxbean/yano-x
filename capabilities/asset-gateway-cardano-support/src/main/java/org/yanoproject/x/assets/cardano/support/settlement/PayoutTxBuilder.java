@@ -224,7 +224,7 @@ public final class PayoutTxBuilder {
 
     // ------------------------------------------------------------------ layout
 
-    private static int requireShard(List<ClaimLeafV1> claims, VaultPins pins, ResolvedOutput shardInput) {
+    static int requireShard(List<ClaimLeafV1> claims, VaultPins pins, ResolvedOutput shardInput) {
         if (claims.isEmpty() || claims.size() > VaultPins.ON_CHAIN_MAX_BATCH) {
             throw new BuildException("a payout pays 1-64 claims");
         }
@@ -249,8 +249,8 @@ public final class PayoutTxBuilder {
         return shard.assets().equals(Map.of(pins.shardToken(index), BigInteger.ONE));
     }
 
-    private static Built payout(Context context, List<ClaimLeafV1> claims, ShardMirror mirror, PlutusData action,
-                                List<byte[]> requiredSigners, TransactionEvaluator evaluator) {
+    static Built payout(Context context, List<ClaimLeafV1> claims, ShardMirror mirror, PlutusData action,
+                        List<byte[]> requiredSigners, TransactionEvaluator evaluator) {
         VaultPins pins = context.pins();
         ProtocolParams pp = context.protocolParams();
         int shard = SettlementBatchV1.shardOf(claims.getFirst().claimId());
