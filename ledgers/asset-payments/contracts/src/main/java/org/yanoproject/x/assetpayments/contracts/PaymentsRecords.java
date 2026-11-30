@@ -682,6 +682,113 @@ public final class PaymentsRecords {
         }
     }
 
+    /**
+     * ADR-059 D8g R3, ADR-065 D18: {@code ap/forced/<requestId>}, the one record of a finalized forced-withdrawal
+     * request, {@code [1, outcome, id, reason, height]}:
+     * <ul>
+     *   <li>{@code RESERVED}: {@code id} is the user withdrawal claim reserved for it, {@code reason} {@code NONE};</li>
+     *   <li>{@code REJECTED}: {@code id} is empty and {@code reason} says why;</li>
+     *   <li>{@code RELEASED}: {@code id} is the held deposit released for it (D18), {@code reason} {@code NONE}.</li>
+     * </ul>
+     * {@code height} is the app height that recorded it. Written once and deleted only when the request token's burn
+     * is observed (R4). Its inclusion proof lets the requester burn the token (R2); its exclusion proof past the
+     * deadline lets anyone enter exit mode (trigger (b)).
+     */
+    public record ForcedRecordV1(ForcedOutcome outcome, Optional<Hash32> id, ForcedReason reason, long height) {
+        public ForcedRecordV1 {
+            Objects.requireNonNull(outcome, "outcome");
+            Objects.requireNonNull(id, "id");
+            Objects.requireNonNull(reason, "reason");
+            if (height < 0) throw new IllegalArgumentException("forced record height");
+            if ((outcome == ForcedOutcome.REJECTED) != id.isEmpty()
+                    || (outcome == ForcedOutcome.REJECTED) == (reason == ForcedReason.NONE)) {
+                throw new IllegalArgumentException("a rejection carries a reason and no id; any other outcome an id");
+            }
+        }
+
+        public static ForcedRecordV1 reserved(Hash32 claimId, long height) {
+            return new ForcedRecordV1(ForcedOutcome.RESERVED, Optional.of(claimId), ForcedReason.NONE, height);
+        }
+
+        public static ForcedRecordV1 released(Hash32 depositId, long height) {
+            return new ForcedRecordV1(ForcedOutcome.RELEASED, Optional.of(depositId), ForcedReason.NONE, height);
+        }
+
+        public static ForcedRecordV1 rejected(ForcedReason reason, long height) {
+            return new ForcedRecordV1(ForcedOutcome.REJECTED, Optional.empty(), reason, height);
+        }
+
+        public byte[] encode() {
+            Array array = new Array();
+            array.add(AssetCbor.uint(1));
+            array.add(AssetCbor.uint(outcome.code()));
+            array.add(AssetCbor.bstr(id.map(Hash32::bytes).orElse(new byte[0])));
+            array.add(AssetCbor.uint(reason.code()));
+            array.add(AssetCbor.uint(height));
+            return AssetCbor.encode(array);
+        }
+
+        public static ForcedRecordV1 decode(byte[] bytes) {
+            List<DataItem> items = AssetCbor.decodeArray(bytes, 5).getDataItems();
+            if (AssetCbor.uintLong(items.get(0)) != 1) throw AssetCbor.malformed("forced record version");
+            try {
+                return new ForcedRecordV1(ForcedOutcome.of(AssetCbor.uintLong(items.get(1))),
+                        optionalHash(items.get(2)), ForcedReason.of(AssetCbor.uintLong(items.get(3))),
+                        AssetCbor.uintLong(items.get(4)));
+            } catch (IllegalArgumentException invalid) {
+                throw AssetCbor.malformed(invalid.getMessage());
+            }
+        }
+    }
+
+    /** The outcome of a forced-withdrawal request (ADR-059 D8g R3, ADR-065 D18). */
+    public enum ForcedOutcome {
+        RESERVED(0), REJECTED(1), RELEASED(2);
+
+        private final int code;
+
+        ForcedOutcome(int code) {
+            this.code = code;
+        }
+
+        public int code() {
+            return code;
+        }
+
+        static ForcedOutcome of(long code) {
+            for (ForcedOutcome outcome : values()) {
+                if (outcome.code == code) return outcome;
+            }
+            throw AssetCbor.malformed("forced outcome");
+        }
+    }
+
+    /**
+     * Why a forced-withdrawal request was rejected: the exhaustive list of ADR-059 D8g R3, plus ADR-065 D18's
+     * {@code NOT_RELEASABLE}. {@code NONE} is the reason of every other outcome.
+     */
+    public enum ForcedReason {
+        NONE(0), MALFORMED(1), WRONG_DOMAIN(2), UNKNOWN_ACCOUNT(3), NOT_OWNER(4), UNKNOWN_VAULT(5),
+        INFEASIBLE_RECIPIENT(6), BELOW_MINIMUM(7), INSUFFICIENT_BALANCE(8), DOMAIN_FROZEN(9), NOT_RELEASABLE(10);
+
+        private final int code;
+
+        ForcedReason(int code) {
+            this.code = code;
+        }
+
+        public int code() {
+            return code;
+        }
+
+        static ForcedReason of(long code) {
+            for (ForcedReason reason : values()) {
+                if (reason.code == code) return reason;
+            }
+            throw AssetCbor.malformed("forced reason");
+        }
+    }
+
     private static Optional<Hash32> optionalHash(DataItem item) {
         byte[] bytes = AssetCbor.bytes(item, 0, 32);
         if (bytes.length != 0 && bytes.length != 32) throw AssetCbor.malformed("a hash or nothing");

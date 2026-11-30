@@ -39,6 +39,10 @@ import java.util.Set;
  *                                                    it is in WIND_DOWN (RETIRED waits out the window from here)
  * ap/exit-mode                   ExitModeV1          ADR-065 D16: the finalized asset-exit-mode-v1 freeze; written
  *                                                    once, on any chain that configures that observer
+ * ap/forced/&lt;RequestId&gt;         ForcedRecordV1      ADR-059 D8g R3: the one record of a finalized forced-withdrawal
+ *                                                    request (RESERVED, REJECTED or, ADR-065 D18, RELEASED), deleted
+ *                                                    when its token's burn is observed (R4); written only on a chain
+ *                                                    that configures an asset-forced-withdrawal-v1 observer
  * </pre>
  *
  * <p><b>Open vault (ADR-065)</b>. Only a chain whose genesis configures an open vault writes these (I55):
@@ -190,6 +194,19 @@ public final class AssetPaymentsContract {
     /** ADR-065 D16: the recorded exit-mode freeze. */
     public static byte[] exitModeKey() {
         return concat(PREFIX, ascii("exit-mode"));
+    }
+
+    /**
+     * ADR-059 D8g R3: the forced-request record's key prefix, {@code ap/forced/}: the inbox and exit-mode scripts'
+     * {@code forcedKeyPrefix} parameter for a standalone ledger.
+     */
+    public static byte[] forcedKeyPrefix() {
+        return concat(PREFIX, ascii("forced/"));
+    }
+
+    /** ADR-059 D8g R3: {@code ap/forced/<RequestId>}. */
+    public static byte[] forcedKey(Hash32 requestId) {
+        return concat(forcedKeyPrefix(), requestId.bytes());
     }
 
     /** ADR-065 D6: the ordered list of listed lane ids. */

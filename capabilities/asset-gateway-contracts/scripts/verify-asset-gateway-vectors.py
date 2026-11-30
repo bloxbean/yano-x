@@ -388,6 +388,11 @@ def compute_ledger():
     out["record.open-vault-gate"] = enc([1, ident(0x71), ident(0x72), 5, b""]).hex()
     out["record.open-vault-gate-open"] = enc([1, ident(0x71), ident(0x72), 5, ident(0x73)]).hex()
     out["record.exit-mode"] = enc([1, ident(0x81), ident(0x82), 7, 8, 9]).hex()
+    # ADR-059 M4a ap/forced/<RequestId>: [1, outcome, id / h'', reason, height]; outcome 0 RESERVED, 1 REJECTED,
+    # 2 RELEASED; reason 4 = NOT_OWNER.
+    out["record.forced-reserved"] = enc([1, 0, ident(0x91), 0, 12]).hex()
+    out["record.forced-rejected"] = enc([1, 1, b"", 4, 13]).hex()
+    out["record.forced-released"] = enc([1, 2, ident(0x92), 0, 14]).hex()
     return out
 
 
