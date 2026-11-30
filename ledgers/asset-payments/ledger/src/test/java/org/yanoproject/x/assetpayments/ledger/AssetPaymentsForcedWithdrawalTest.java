@@ -447,13 +447,30 @@ class AssetPaymentsForcedWithdrawalTest {
     void aStoreFailurePropagatesAndRecordsNothing() {
         Chain chain = chain(dedicated());
         fund(chain);
-        chain.ledger.writer().put(AssetPaymentsContract.accountKey(alice.accountId()), new byte[] {0x01});
+        byte[] account = AssetPaymentsContract.accountKey(alice.accountId());
+        chain.ledger.failRead = key -> java.util.Arrays.equals(key, account);
         Map<String, byte[]> before = new TreeMap<>(chain.ledger.state);
         Hash32 id = nextRequestId();
         Message request = request(chain, id, alice, USDM_VAULT, 10L, alice.address(), alice);
-        assertThatThrownBy(() -> chain.block(request)).isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> chain.block(request)).isInstanceOf(IllegalStateException.class);
+        chain.ledger.failRead = key -> false;
         assertThat(record(chain, id)).isEmpty();
         assertThat(chain.ledger.state.keySet()).isEqualTo(before.keySet());
+    }
+
+    /** FW5: a deterministic input error while deciding is MALFORMED, its partial writes dropped. */
+    @Test
+    void aDeterministicInputErrorIsMalformed() {
+        Chain chain = chain(dedicated());
+        fund(chain);
+        chain.ledger.writer().put(AssetPaymentsContract.accountKey(alice.accountId()), new byte[] {0x01});
+        Map<String, byte[]> before = new TreeMap<>(chain.ledger.state);
+        Hash32 id = nextRequestId();
+        chain.block(request(chain, id, alice, USDM_VAULT, 10L, alice.address(), alice));
+        assertThat(reason(chain, id)).isEqualTo(ForcedReason.MALFORMED);
+        Map<String, byte[]> after = new TreeMap<>(chain.ledger.state);
+        after.remove(HexFormat.of().formatHex(AssetPaymentsContract.forcedKey(id)));
+        assertThat(after.keySet()).isEqualTo(before.keySet());
     }
 
     @Test

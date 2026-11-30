@@ -1446,7 +1446,15 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         }
         if (state.get(key).isPresent()) return "duplicate";
         StagedStore action = new StagedStore(state);
-        PaymentsRecords.ForcedRecordV1 record = decideForced(action, claim, block);
+        PaymentsRecords.ForcedRecordV1 record;
+        try {
+            record = decideForced(action, claim, block);
+        } catch (IllegalArgumentException | ArithmeticException invalid) {
+            // FW5: a deterministic input error (a value out of range, a record that does not decode) decides the
+            // request the same way on every node and in every replay; its partial writes are dropped. Any other
+            // failure (the store's) propagates and fails the block's application.
+            record = rejected(PaymentsRecords.ForcedReason.MALFORMED, block.height());
+        }
         if (record.outcome() != PaymentsRecords.ForcedOutcome.REJECTED) action.commit();
         state.put(key, record.encode());
         return record.outcome() == PaymentsRecords.ForcedOutcome.REJECTED
