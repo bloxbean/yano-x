@@ -20,3 +20,15 @@ export function parseAccountIds(text: string): string[] {
   for (const id of ids) if (!/^[0-9a-f]{56}$/.test(id)) throw new Error(`"${id}" is not a 56-character hex account id`);
   return [...new Set(ids)];
 }
+
+/** The most claim ids discovery looks up directly. */
+export const MAX_CLAIM_IDS = 16;
+
+/** User-typed claim ids: 64 hex characters each, at most {@link MAX_CLAIM_IDS}, separated like account ids. */
+export function parseClaimIds(text: string): string[] {
+  const ids = text.split(/[\s,]+/).map((part) => part.trim().replace(/^0x/i, '').toLowerCase()).filter(Boolean);
+  for (const id of ids) if (!/^[0-9a-f]{64}$/.test(id)) throw new Error(`"${id}" is not a 64-character hex claim id`);
+  const unique = [...new Set(ids)];
+  if (unique.length > MAX_CLAIM_IDS) throw new Error(`at most ${MAX_CLAIM_IDS} claim ids`);
+  return unique;
+}

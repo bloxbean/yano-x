@@ -11,7 +11,7 @@ import type { Deployment } from './deployment';
 import { fromHex, toHex } from './hex';
 import { ownershipOf, type Ownership, type WalletView } from './ownership';
 import type { ForcedRequestSpec } from './plutus';
-import { checkBody, checkRequest } from './txrules';
+import { checkBody, checkInputs, checkOutputs, checkRequest, checkSigners } from './txrules';
 import { decodeTransaction, DecodeError, type DecodedTx } from './txdecode';
 import { emptyValue, fromApiValue, lovelaceOf, LOVELACE, minus, sum, unitOf, unitsOf, type ApiValue,
   type Value } from './value';
@@ -70,21 +70,22 @@ export interface CheckContext {
 }
 
 export type RuleId = 'decode' | 'wallet-value' | 'fee' | 'collateral' | 'payout' | 'mint' | 'signers' | 'network'
-  | 'tx-id' | 'outputs' | 'body' | 'request';
+  | 'tx-id' | 'outputs' | 'body' | 'request' | 'inputs';
 
 export const RULE_TITLES: Record<RuleId, string> = {
   decode: 'The transaction decodes',
   'wallet-value': 'Rule 1 · Your wallet only pays the fee, deposits and capped supplements',
   fee: 'Rule 2 · The fee is bounded',
   collateral: 'Rule 3 · Collateral is yours and bounded',
-  payout: 'Rule 4 · The payout reaches your address',
+  payout: 'Rule 4 · Output 0 pays you the payout',
   mint: 'Rule 5 · No unexpected minting',
-  signers: 'Rule 6 · Only your keys sign',
+  signers: 'Rule 6 · Only the keys this action needs sign',
   network: 'Rule 7 · Right network, still valid',
   'tx-id': 'Rule 8 · The transaction id is the body\'s hash',
   outputs: 'Rule 9 · Every output pays you or a deployment script',
   body: 'Rule 10 · Only allowed transaction fields',
   request: 'Rule 11 · The forced request is what you entered',
+  inputs: 'Rule 12 · Every input is yours or a script\'s',
 };
 
 export interface RuleResult {
@@ -98,7 +99,11 @@ export interface RuleResult {
 export interface CheckedOutput {
   index: number;
   address: Uint8Array;
-  owner: 'you' | 'script' | 'other';
+  /**
+   * 'you': a wallet key address. 'smart-wallet': your CIP-113 smart wallet, accepted only as a payout's output 0.
+   * 'script': a deployment script. 'other': anything else (refused by rule 9).
+   */
+  owner: 'you' | 'smart-wallet' | 'script' | 'other';
   value: Value;
 }
 
@@ -158,75 +163,83 @@ export function checkTransaction(build: BuildResponse, wallet: WalletView, conte
   }
   report('decode', [], 'A Conway transaction: body, witness set, validity flag, auxiliary data.');
   const body = decoded.body;
+  // For a payout kind, output 0 is the payout (every support builder puts it there; the validators pay through it).
+  const payoutKind = PAYOUT_KINDS.has(context.kind);
   const outputs: CheckedOutput[] = body.outputs.map((out, index) => ({
     index, address: out.address, value: out.value,
-    owner: own.isWalletAddress(out.address) ? 'you'
-      : deployment.scriptAddresses.has(toHex(out.address)) ? 'script' : 'other'
+    owner: own.isWalletKeyAddress(out.address) ? 'you'
+      : payoutKind && index === 0 && own.isSmartWallet(out.address) ? 'smart-wallet'
+        : deployment.scriptAddresses.has(toHex(out.address)) ? 'script' : 'other'
   }));
 
-  // The payout the browser requires (A2): the card's amount for a payout kind, raised by the builder's expected.
+  // Rule 4: the payout (A2). Output 0, at least the card's amount (raised, never lowered, by the builder's expected).
   const payoutProblems: string[] = [];
   let expected: Value | null = null;
-  let payTo: string | null = context.recipient ?? null;
+  let declaredPayTo: string | null = null;
   if (build.expected) {
     try {
       expected = fromApiValue(build.expected.value);
-      const declared = toHex(fromHex(build.expected.payTo));
-      if (payTo && declared !== payTo) payoutProblems.push('the builder declares a payout to another address than the '
-        + 'recipient this page chose');
-      payTo = payTo ?? declared;
+      declaredPayTo = toHex(fromHex(build.expected.payTo));
     } catch (error) {
       payoutProblems.push(`the declared payout is malformed (${error instanceof Error ? error.message : error})`);
     }
   }
-  const payoutKind = PAYOUT_KINDS.has(context.kind);
   let required: Value | null = null;
+  const payout = payoutKind ? outputs[0] ?? null : null;
   if (payoutKind) {
     if (!context.cardAmount || context.cardAmount.size === 0) payoutProblems.push('this page has no amount to require');
     required = maxValue(context.cardAmount ?? emptyValue(), expected ?? emptyValue());
-  } else if (expected) {
-    required = expected;
-  }
-  let payoutOutput: CheckedOutput | null = null;
-  if (required) {
-    if (payTo && !own.isWalletAddress(fromHex(payTo))) payoutProblems.push('the payout address is not this wallet\'s');
-    // The smallest covering output: a change output also covers the amount, but then the supplement in rule 1
-    // counts the change as payout, and a transaction that pays nothing new is refused there.
-    payoutOutput = outputs.filter((out) => out.owner === 'you' && (!payTo || toHex(out.address) === payTo)
-      && covers(out.value, required!))
-      .sort((a, b) => (lovelaceOf(a.value) < lovelaceOf(b.value) ? -1 : 1))[0] ?? null;
-    if (!payoutOutput) {
-      payoutProblems.push(`no output pays ${payTo ? 'the payout address' : 'your address'} at least ${fmt(required)}`);
+    if (!payout) {
+      payoutProblems.push('the transaction has no output 0 to pay you');
+    } else {
+      const at = toHex(payout.address);
+      if (context.kind === 'BALANCE_EXIT') {
+        if (!context.recipient) payoutProblems.push('this page chose no recipient for the balance exit');
+        else if (at !== toHex(fromHex(context.recipient))) {
+          payoutProblems.push('output 0 does not pay the recipient this page chose');
+        }
+      }
+      if (payout.owner !== 'you' && payout.owner !== 'smart-wallet') {
+        payoutProblems.push('output 0 does not pay one of your addresses');
+      }
+      if (declaredPayTo !== null && declaredPayTo !== at) {
+        payoutProblems.push('the builder declares its payout to another address than output 0');
+      }
+      if (!covers(payout.value, required)) {
+        payoutProblems.push(`output 0 pays ${fmt(payout.value)}, less than the ${fmt(required)} required`);
+      }
     }
+  } else if (build.expected) {
+    payoutProblems.push(`the builder declares a payout, but a ${context.kind} pays nothing out`);
   }
 
-  // Rule 1: wallet value (A5). Inputs are the wallet's only if the wallet reported them.
+  // Rule 1: wallet value (A5), independent of the card. Only wallet KEY addresses count, and for a payout kind not
+  // output 0: whatever the payout is, the wallet's own inputs may only pay the fee, the request deposit and capped
+  // script supplements, and no wallet token may leave. Inputs are the wallet's when the wallet reported them.
   const walletIn = sum(body.inputs.filter((input) => own.utxos.has(input)).map((input) => own.utxos.get(input)!.value));
-  const walletOut = sum(outputs.filter((out) => out.owner === 'you').map((out) => out.value));
-  const net = minus(walletOut, walletIn);
+  const keyOut = sum(outputs.filter((out) => out.owner === 'you' && !(payoutKind && out.index === 0))
+    .map((out) => out.value));
+  const net = minus(keyOut, walletIn);
   const request = REQUEST_KINDS.has(context.kind) ? checkRequest(body, outputs, context, limits) : null;
   const deposit = request?.deposit ?? 0n;
-  const payoutLovelace = payoutOutput ? lovelaceOf(payoutOutput.value) : 0n;
-  const supplement = payoutLovelace - body.fee - lovelaceOf(net) - deposit;
+  const spent = -lovelaceOf(net);
+  const supplement = spent - body.fee - deposit > 0n ? spent - body.fee - deposit : 0n;
+  const allowance = body.fee + deposit + limits.maxSupplementLovelace;
   const valueProblems: string[] = [];
-  const floor = (required ? lovelaceOf(required) : 0n) - body.fee - deposit - limits.maxSupplementLovelace;
-  if (lovelaceOf(net) < floor) {
-    valueProblems.push(`your wallet's lovelace changes by ${lovelaceOf(net)}, below the ${floor} allowed (payout `
-      + `${required ? lovelaceOf(required) : 0n} − fee ${body.fee} − deposit ${deposit} − supplement cap ${
-        limits.maxSupplementLovelace})`);
+  if (spent > allowance) {
+    valueProblems.push(`your wallet pays ${spent} lovelace, above the ${allowance} allowed (fee ${body.fee} + deposit `
+      + `${deposit} + supplement cap ${limits.maxSupplementLovelace}): ${supplement} lovelace would go to outputs `
+      + 'that are not your key addresses');
   }
-  if (supplement > limits.maxSupplementLovelace) {
-    valueProblems.push(`it adds ${supplement} lovelace of your wallet's to script outputs, above the cap of ${
-      limits.maxSupplementLovelace}`);
-  }
-  for (const unit of unitsOf(walletIn, net, required ?? emptyValue())) {
+  for (const unit of unitsOf(walletIn, net)) {
     if (unit === LOVELACE) continue;
-    const want = required?.get(unit) ?? 0n;
     const got = net.get(unit) ?? 0n;
-    if (got < want) valueProblems.push(`token ${unit} changes by ${got} in your wallet, below the ${want} required`);
+    if (got < 0n) valueProblems.push(`token ${unit} leaves your wallet (${got})`);
   }
-  report('wallet-value', valueProblems, `Your wallet changes by ${fmt(net)}; supplements ${
-    supplement > 0n ? supplement : 0n} lovelace.`);
+  const walletNet = payout && (payout.owner === 'you' || payout.owner === 'smart-wallet')
+    ? sum([net, payout.value]) : net;
+  report('wallet-value', valueProblems, `Your key addresses change by ${fmt(net)}${payoutKind ? ' before the payout'
+    : ''}; supplements ${supplement} lovelace.`);
 
   // Rule 2: fee.
   const feeProblems: string[] = [];
@@ -247,8 +260,8 @@ export function checkTransaction(build: BuildResponse, wallet: WalletView, conte
   const collateralIn = sum(body.collateral.filter((input) => own.utxos.has(input))
     .map((input) => own.utxos.get(input)!.value));
   const returned = body.collateralReturn?.value ?? emptyValue();
-  if (body.collateralReturn && !own.isWalletAddress(body.collateralReturn.address)) {
-    collateralProblems.push('the collateral return pays an address that is not this wallet\'s');
+  if (body.collateralReturn && !own.isWalletKeyAddress(body.collateralReturn.address)) {
+    collateralProblems.push('the collateral return pays an address that is not one of this wallet\'s key addresses');
   }
   const atRisk = lovelaceOf(collateralIn) - lovelaceOf(returned);
   if (body.collateral.length > 0 && atRisk > cap) {
@@ -265,9 +278,9 @@ export function checkTransaction(build: BuildResponse, wallet: WalletView, conte
   report('collateral', collateralProblems, body.collateral.length === 0 ? 'No collateral.'
     : `${atRisk} lovelace at risk only if a script fails, at most ${cap}.`);
 
-  // Rule 4: payout.
-  report('payout', payoutProblems, required ? `Output ${payoutOutput?.index} pays your address ${fmt(required)} or more.`
-    : 'This action pays out nothing.');
+  // Rule 4: payout (computed above).
+  report('payout', payoutProblems, required ? `Output 0 pays your ${payout?.owner === 'smart-wallet'
+    ? 'smart-wallet ' : ''}address ${fmt(required)} or more.` : 'This action pays out nothing.');
 
   // Rule 5: minting.
   const mintProblems: string[] = [];
@@ -288,11 +301,10 @@ export function checkTransaction(build: BuildResponse, wallet: WalletView, conte
   }
   report('mint', mintProblems, body.mint.length ? 'Only the forced inbox token.' : 'Nothing is minted.');
 
-  // Rule 6: required signers (A7).
-  const signerProblems = body.requiredSigners.filter((s) => !own.paymentKeys.has(s) && !own.stakeKeys.has(s))
-    .map((s) => `required signer ${s} is not this wallet's key`);
-  report('signers', signerProblems, body.requiredSigners.length
-    ? `Required signers are all this wallet's keys (${body.requiredSigners.length}).` : 'No extra required signers.');
+  // Rule 6: required signers, bound to the kind (A7).
+  report('signers', checkSigners(body, own, context), body.requiredSigners.length
+    ? `Required signers: ${body.requiredSigners.length}, as a ${context.kind} needs, all this wallet's keys.`
+    : 'No extra required signers.');
 
   // Rule 7: network and validity.
   const networkProblems: string[] = [];
@@ -308,7 +320,9 @@ export function checkTransaction(build: BuildResponse, wallet: WalletView, conte
     }
   };
   for (const out of outputs) {
-    if (out.owner === 'you' && wrongNetwork(out.address)) networkProblems.push(`output ${out.index} is on another network`);
+    if ((out.owner === 'you' || out.owner === 'smart-wallet') && wrongNetwork(out.address)) {
+      networkProblems.push(`output ${out.index} is on another network`);
+    }
   }
   if (body.collateralReturn && wrongNetwork(body.collateralReturn.address)) {
     networkProblems.push('the collateral return is on another network');
@@ -328,9 +342,8 @@ export function checkTransaction(build: BuildResponse, wallet: WalletView, conte
     + `to ${txId}`], txId);
 
   // Rule 9: the output allow-list (A3).
-  report('outputs', outputs.filter((out) => out.owner === 'other')
-    .map((out) => `output ${out.index} pays an address that is neither yours nor a deployment script (${
-      fmt(out.value)})`), `${outputs.length} output(s): yours or the deployment's scripts.`);
+  report('outputs', checkOutputs(outputs, own, context), `${outputs.length} output(s): yours or the deployment's `
+    + 'scripts.');
 
   // Rule 10: the body allow-list (A4, A6).
   report('body', checkBody(decoded, deployment), 'Inputs, outputs, scripts and the fields above only.');
@@ -340,9 +353,12 @@ export function checkTransaction(build: BuildResponse, wallet: WalletView, conte
     report('request', request.problems, 'One inbox output with one request token and the datum you entered.');
   }
 
+  // Rule 12: every input the wallet did not report is a script input with a spend redeemer.
+  report('inputs', checkInputs(decoded, own), `${body.inputs.length} input(s): your UTxOs or script inputs, each `
+    + 'with its redeemer.');
+
   return {
-    ok: rules.every((rule) => rule.ok), rules, decoded, txId, fee: body.fee, walletNet: net, payout: required,
-    supplement: supplement > 0n ? supplement : 0n, requestDeposit: deposit, outputs, ownership: own
+    ok: rules.every((rule) => rule.ok), rules, decoded, txId, fee: body.fee, walletNet, payout: required,
+    supplement, requestDeposit: deposit, outputs, ownership: own
   };
 }
-

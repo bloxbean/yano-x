@@ -113,15 +113,27 @@ export async function allUtxos(api: Cip30Api): Promise<string[]> {
   return [...byOutpoint.values()];
 }
 
+/** 5 ADA as CBOR (an unsigned integer), the form CIP-30 getCollateral takes its amount in. */
+export const COLLATERAL_AMOUNT_CBOR = '1a004c4b40';
+
+/** The wallet's collateral UTxOs: asked with a CBOR amount, then with no parameters if the wallet refuses that. */
 export async function collateralUtxos(api: Cip30Api): Promise<string[]> {
   const get = api.getCollateral ?? api.experimental?.getCollateral;
   if (!get) return [];
+  const self = api.getCollateral ? api : api.experimental;
   try {
-    return (await get.call(api.getCollateral ? api : api.experimental, { amount: '5000000' })) ?? [];
+    return (await get.call(self, { amount: COLLATERAL_AMOUNT_CBOR })) ?? [];
   } catch {
-    return [];
+    try {
+      return (await get.call(self)) ?? [];
+    } catch {
+      return [];
+    }
   }
 }
+
+/** The most addresses sent to discovery. */
+export const MAX_DISCOVERY_ADDRESSES = 1000;
 
 /** What the wallet itself says it owns, read fresh. */
 export async function readWalletView(api: Cip30Api): Promise<WalletView & { changeAddress: string;
@@ -133,9 +145,13 @@ export async function readWalletView(api: Cip30Api): Promise<WalletView & { chan
   ]);
   const addresses = [...used, ...unused, change].map(addressBytes);
   const rewardAddresses = rewards.map(addressBytes);
+  // Discovery gets every address the wallet knows of: used, unused (a claim may pay a fresh receive address),
+  // change, reward, and the address of each of its UTxOs.
+  const utxoAddresses = [...utxos, ...collateral].map((hex) => decodeUtxo(hex).output.address);
   return {
     utxos, collateral, addresses, rewardAddresses,
     changeAddress: toHex(addressBytes(change)),
-    addressHex: [...new Set([...used.map(addressBytes), addressBytes(change), ...rewardAddresses].map(toHex))]
+    addressHex: [...new Set([addressBytes(change), ...addresses, ...rewardAddresses, ...utxoAddresses].map(toHex))]
+      .slice(0, MAX_DISCOVERY_ADDRESSES)
   };
 }

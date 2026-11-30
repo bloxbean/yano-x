@@ -1,6 +1,6 @@
 import { FileJson, X } from 'lucide-react';
 import { useState } from 'react';
-import { parseAccountIds } from '../lib/ids';
+import { parseAccountIds, parseClaimIds } from '../lib/ids';
 import { Button, Card, ErrorBox, Field, inputClass } from '../ui';
 
 export interface LoadedSnapshot {
@@ -40,15 +40,18 @@ export async function readSnapshotFile(file: File): Promise<LoadedSnapshot> {
 }
 
 /**
- * The optional saved snapshot (kept in this page's memory only, sent with discovery and builds) and extra account
- * ids to look up (an account whose owner key changed, for example).
+ * The optional saved snapshot (kept in this page's memory only, sent with discovery and builds), extra account ids
+ * to look up (an account whose owner key changed, for example) and claim ids to look up directly (an older claim
+ * that node discovery no longer lists).
  */
-export function SnapshotPanel({ snapshot, onSnapshot, accountIds, onAccountIds }: {
+export function SnapshotPanel({ snapshot, onSnapshot, accountIds, onAccountIds, claimIds = [], onClaimIds }: {
   snapshot: LoadedSnapshot | null; onSnapshot: (snapshot: LoadedSnapshot | null) => void;
   accountIds: string[]; onAccountIds: (ids: string[]) => void;
+  claimIds?: string[]; onClaimIds?: (ids: string[]) => void;
 }) {
   const [error, setError] = useState<string | null>(null);
   const [text, setText] = useState(accountIds.join('\n'));
+  const [claimText, setClaimText] = useState(claimIds.join('\n'));
   return (
     <Card className="space-y-3 p-4" data-testid="snapshot">
       <div className="flex items-center gap-2">
@@ -89,6 +92,21 @@ export function SnapshotPanel({ snapshot, onSnapshot, accountIds, onAccountIds }
             }
           }} />
       </Field>
+      {onClaimIds && (
+        <Field label="Claim ids" optional hint="64 hex characters each, at most 16: a withdrawal reserved for you that
+          discovery does not list (an older one, for example).">
+          <textarea rows={2} value={claimText} data-testid="claim-ids" className={inputClass}
+            onChange={(event) => setClaimText(event.target.value)}
+            onBlur={() => {
+              try {
+                onClaimIds(parseClaimIds(claimText));
+                setError(null);
+              } catch (failure) {
+                setError(failure instanceof Error ? failure.message : String(failure));
+              }
+            }} />
+        </Field>
+      )}
       {error && <ErrorBox>{error}</ErrorBox>}
     </Card>
   );

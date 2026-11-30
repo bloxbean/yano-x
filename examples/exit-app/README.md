@@ -29,16 +29,22 @@ earlier (`gw frozen-snapshot`, or the SDK's proof saving).
   builder fetches only the URLs its hoster configured (no SSRF).
 - **The browser trusts the builder for nothing of value.** Before the wallet signs, the web app decodes the
   transaction itself. It refuses unless:
-  - the wallet's value only pays the fee and declared top-ups;
-  - the payout reaches a wallet address;
-  - every output pays a wallet address or a script address pinned in the manifest;
+  - the wallet's own inputs only pay the fee, a forced request's deposit and capped top-ups, whatever the payout;
+  - output 0 is the payout, to a wallet address (for a balance exit, exactly the address the page chose);
+  - every output pays a wallet key address or a script address pinned in the manifest;
+  - every input the wallet did not report is a script input with its redeemer;
   - minting and withdrawals are allow-listed;
-  - the required signers are the wallet's own keys.
+  - the required signers are exactly those the chosen kind of action needs, and the wallet's own keys.
 - **The trust anchor is the hosted web app and its manifest.** The manifest decides which script addresses count as
-  allowed outputs, and which reward credentials a transaction may withdraw from. A hosted app could serve a false
-  manifest. The browser's value checks still protect the wallet's own funds, but an exit could then pay a
-  look-alike script. To remove this trust, self-host the web app and the builder, with a manifest you verified. The
-  builder re-derives every pinned script from its parameters at startup (below).
+  allowed outputs, which reward credentials a transaction may withdraw from, and which script makes an address a
+  CIP-113 smart wallet. The builder serves it, so the hoster pins it: `manifestPin` in the web app's
+  `exit-app.json` is the manifest's hash, shown on the page, and the page refuses a builder serving any other
+  manifest. Without a pin, a link cannot switch the builder (`?builder=` is ignored) and a builder chosen in the
+  page is used under a warning. Even with a false manifest, the wallet's own funds stay protected: change and
+  collateral returns must go to wallet key addresses, and a smart-wallet address is accepted only as the payout. A
+  false manifest could still make an exit's payout go to a look-alike script. To remove this trust, self-host the
+  web app and the builder, with a manifest you verified, and pin it. The builder re-derives every pinned script from
+  its parameters at startup (below).
 - **Trust labels** (ADR-059 D8g §9): the custody is `FEDERATED_COSIGNED_WITH_ESCAPE_HATCH`. A CIP-113 asset is also
   `ISSUER_CONTROLLED` (ADR-061): its issuer can freeze or seize the vault, and then no exit of that asset succeeds.
 
@@ -199,18 +205,22 @@ first. A forced request is funded from outputs of the requester's own key.
 ## Web app
 
 [`web/`](web) is a static Vite + React page; host its `dist/` anywhere. It talks to one builder (`builderUrl` in
-`exit-app.json`, `?builder=<url>`, or the field on the page) and to the user's CIP-30 wallet. See
-[`web/README.md`](web/README.md) for configuration and tests.
+`exit-app.json`, or, when the site pins its manifest with `manifestPin`, `?builder=<url>` or the field on the page)
+and to the user's CIP-30 wallet. See [`web/README.md`](web/README.md) for configuration and tests.
 
 - **Connect.** The page lists the injected CIP-30 wallets and refuses one whose network id differs from the
   manifest's. It shows the deployment: chain, mode (`NORMAL`, or `EXIT` with the frozen height and time), the live
   anchor's age and each exit-mode trigger.
 - **Snapshot.** Optionally load a saved snapshot file (`gw frozen-snapshot`). It stays in the browser's memory and is
-  sent with every discovery and build. Account ids can be entered too, for example after an owner rotation.
-- **Exits.** Discovery's cards, grouped by kind: amount, state (`READY`, `NOT_YET` with a countdown, `BLOCKED` with
-  the reason) and an action button. "Help the vault" holds `ENTER_EXIT_MODE`, `ACCEPT_PROVED` and `CONSOLIDATE`. The
-  forced panel posts a forced withdrawal (account, vault or lane, amount or ALL, recipient), offers each held
-  deposit the builder found for a forced release, and lists old requests to burn.
+  sent with every discovery and build. Account ids can be entered too, for example after an owner rotation, and up
+  to 16 claim ids to look up directly.
+- **Exits.** Discovery's cards, grouped by kind: amount (with every carried token), state (`READY`, `NOT_YET` with a
+  countdown, `BLOCKED` with the reason) and an action button. "Help the vault" holds `ENTER_EXIT_MODE`,
+  `ACCEPT_PROVED` and `CONSOLIDATE` (with their deposit or output counts), and takes a censored request's outpoint
+  to enter exit mode for it. The forced panel posts a forced withdrawal (account, vault or lane, amount or ALL,
+  recipient), requested by the key that owns the selected account (for an entered account, the key the user picks;
+  a stake-key account cannot request from a CIP-30 wallet); a CIP-113 vault pays the requester's smart wallet. It
+  offers each held deposit the builder found for a forced release, and lists old requests to burn.
 - **Review.** Every action is built, then decoded and checked by the page before the wallet sees it. The review
   shows what you get, how your wallet changes, the fee, collateral at risk, the validity window, the signers, every
   output marked yours, a deployment script or unknown, and each rule's result. A refused transaction never reaches
@@ -222,17 +232,18 @@ The checks, by rule (`web/src/lib/txcheck.ts`; the builder is trusted for nothin
 
 | Rule | The page refuses |
 |---|---|
-| 1 Wallet value | a wallet net change below payout − fee − request deposit − capped script top-ups, or any wallet token leaving |
+| 1 Wallet value | independent of the card: the wallet's key addresses (outputs, not counting a payout's output 0) minus its inputs below −(fee + request deposit + 5 ADA of script top-ups), or any wallet token leaving |
 | 2 Fee | a fee above the cap (10 ADA by default, never above 25 ADA) |
-| 3 Collateral | collateral the wallet did not report, a collateral return elsewhere, too much collateral at risk |
-| 4 Payout | for a payout kind, no output paying a wallet address at least the card's amount (the build's `expected` only raises it) |
+| 3 Collateral | collateral the wallet did not report, a collateral return to anything but a wallet key address, too much collateral at risk |
+| 4 Payout | for a payout kind, output 0 not paying a wallet address at least the card's amount and tokens (the build's `expected` only raises it); for `BALANCE_EXIT`, output 0 not exactly the recipient the page chose |
 | 5 Minting | any mint but one inbox token for a forced request, or burns of inbox tokens for `FORCED_BURN` |
-| 6 Signers | a required signer that is not a wallet payment or stake key |
+| 6 Signers | signers other than the kind needs: none for `EXIT_CLAIM`, maintenance, `ENTER_EXIT_MODE` and `FORCED_BURN`; at most one wallet key for `BALANCE_EXIT` and `REFUND_*`; exactly the requester for a forced request |
 | 7 Network, validity | another network, or a missing or past TTL |
 | 8 Transaction id | an id other than blake2b-256 of the body |
-| 9 Outputs | an output to anything but a wallet address, a wallet key's enterprise or CIP-113 smart-wallet address, or a manifest script address |
+| 9 Outputs | an output to anything but a wallet key address, a manifest script address, or (a payout's output 0 only) the wallet's CIP-113 smart wallet; a forced request pays only its inbox output and wallet key addresses |
 | 10 Body | certificates, votes, proposals, treasury fields, auxiliary data, withdrawals not allow-listed, a pre-signed witness set |
 | 11 Forced request | an inbox output that is not exactly one request token at the inbox, over 5 ADA, or whose datum differs from what you asked for |
+| 12 Inputs | an input the wallet did not report without its spend redeemer |
 
 After signing, signatures by keys other than those of the spent wallet inputs and the required signers are refused.
 

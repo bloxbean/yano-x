@@ -3,6 +3,8 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
+import type { AppConfig } from './lib/config';
+import { manifestPin } from './lib/deployment';
 import { fromHex, toHex } from './lib/hex';
 import { txIdOf } from './lib/witness';
 import { build, discovery, fakeWalletData, installFakeWallet, manifest, status, VAULT_ID } from './test/scenario';
@@ -29,10 +31,10 @@ function mockBuilder(): void {
   }));
 }
 
-function renderApp() {
+function renderApp(config: Partial<AppConfig> = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(<QueryClientProvider client={client}>
-    <App initialConfig={{ builderUrl: '', builderSource: 'file', maxFeeLovelace: 10_000_000n }} />
+    <App initialConfig={{ builderUrl: '', builderSource: 'file', maxFeeLovelace: 10_000_000n, ...config }} />
   </QueryClientProvider>);
 }
 
@@ -77,7 +79,11 @@ describe('the exit app', () => {
     expect(discover.body!.addresses).toContain(fakeWalletData().changeAddress);
 
     fireEvent.click(within(card).getByTestId('exit-act'));
-    fireEvent.click(await screen.findByTestId('sheet-sign'));
+    const sign = await screen.findByTestId('sheet-sign');
+    // The builder's real summary shape ({kind, mode, height, vault, ...}) is shown as text, never as a React child.
+    expect(screen.getByTestId('builder-summary').textContent).toContain('kind: EXIT_CLAIM · mode: NORMAL · '
+      + `height: 42 · vault: {"kind":"DEDICATED","index":0,"unit":"lovelace","vaultId":"${VAULT_ID}"}`);
+    fireEvent.click(sign);
     const tx = await screen.findByTestId('tx-status');
     await waitFor(() => expect(tx.getAttribute('data-confirmed')).toBe('true'));
     const built = calls.find((c) => c.path === '/api/build')!;
@@ -140,5 +146,39 @@ describe('the exit app', () => {
     const action = calls.find((c) => c.path === '/api/build')!.body!.action as Record<string, unknown>;
     expect(action).toMatchObject({ kind: 'FORCED_WITHDRAW', vaultId: VAULT_ID, amount: '2500000',
       recipient: fakeWalletData().changeAddress });
+  });
+
+  it('shows the served manifest\'s pin and refuses a builder serving another manifest than the site pins', async () => {
+    installFakeWallet(fakeWalletData());
+    renderApp({ manifestPin: manifestPin(manifest()) });
+    expect((await screen.findByTestId('manifest-pin')).getAttribute('data-pinned')).toBe('true');
+    cleanup();
+    renderApp({ manifestPin: 'ab'.repeat(32) });
+    expect((await screen.findByTestId('pin-mismatch')).textContent).toContain(manifestPin(manifest()));
+    expect(screen.queryByTestId('deployment')).toBeNull();
+    expect(screen.getByTestId('connect-wallet').hasAttribute('disabled')).toBe(true);
+  });
+
+  it('warns about a saved builder and an ignored ?builder= link when the site pins no manifest', async () => {
+    installFakeWallet(fakeWalletData());
+    renderApp({ builderSource: 'saved', ignoredBuilderUrl: 'https://evil.example' });
+    expect((await screen.findByTestId('builder-override-warning')).textContent).toMatch(/pins\s+no deployment/);
+    expect(screen.getByTestId('builder-url-ignored').textContent).toContain('https://evil.example');
+    cleanup();
+    renderApp({ builderSource: 'url', manifestPin: manifestPin(manifest()) });
+    await screen.findByTestId('deployment');
+    expect(screen.queryByTestId('builder-override-warning')).toBeNull();
+  });
+
+  it('sends entered claim ids with discovery', async () => {
+    installFakeWallet(fakeWalletData());
+    renderApp();
+    await connect();
+    const id = 'c1'.repeat(32);
+    const field = await screen.findByTestId('claim-ids');
+    fireEvent.change(field, { target: { value: id } });
+    fireEvent.blur(field);
+    await waitFor(() => expect(calls.some((c) => c.path === '/api/discover'
+      && JSON.stringify(c.body?.claimIds) === JSON.stringify([id]))).toBe(true));
   });
 });

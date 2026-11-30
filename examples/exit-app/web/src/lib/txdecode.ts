@@ -61,12 +61,74 @@ export interface TxBody {
   unknownKeys: string[];
 }
 
+/** A redeemer's pointer: its purpose tag (0 spend, 1 mint, 2 cert, 3 reward, 4 vote, 5 propose) and index. */
+export interface RedeemerPointer {
+  tag: number;
+  index: number;
+}
+
 export interface DecodedTx {
   bodyBytes: Uint8Array;
   body: TxBody;
   witnessSetBytes: Uint8Array;
+  /** The builder's redeemers (witness-set key 5), in either Conway form. */
+  redeemers: RedeemerPointer[];
   isValid: boolean;
   auxiliaryData: boolean;
+}
+
+export const SPEND = 0;
+
+function pointer(tag: Item | undefined, index: Item | undefined, what: string): RedeemerPointer {
+  const t = uint(tag, `${what} tag`);
+  const i = uint(index, `${what} index`);
+  if (t > 5n) fail(`${what} has an unknown tag`);
+  if (i > 0xffffffffn) fail(`${what} index is too large`);
+  return { tag: Number(t), index: Number(i) };
+}
+
+/**
+ * The witness set's redeemers: the legacy list [[tag, index, data, ex_units], ...] or the Conway map
+ * {[tag, index] => [data, ex_units]}. A repeated pointer is refused.
+ */
+export function decodeRedeemers(witnessSet: Item): RedeemerPointer[] {
+  const item = entry(witnessSet, 5n);
+  if (item === undefined) return [];
+  const out: RedeemerPointer[] = [];
+  if (item.kind === 'array') {
+    item.items.forEach((r, i) => {
+      if (r.kind !== 'array' || r.items.length !== 4) fail(`redeemer ${i} is not [tag, index, data, ex_units]`);
+      out.push(pointer(r.items[0], r.items[1], `redeemer ${i}`));
+    });
+  } else if (item.kind === 'map') {
+    item.entries.forEach(([key, value], i) => {
+      if (key.kind !== 'array' || key.items.length !== 2) fail(`redeemer ${i} key is not [tag, index]`);
+      if (value.kind !== 'array' || value.items.length !== 2) fail(`redeemer ${i} is not [data, ex_units]`);
+      out.push(pointer(key.items[0], key.items[1], `redeemer ${i}`));
+    });
+  } else {
+    fail('the redeemers are neither a list nor a map');
+  }
+  const seen = new Set<string>();
+  for (const { tag, index } of out) {
+    const id = `${tag}:${index}`;
+    if (seen.has(id)) fail('two redeemers have the same purpose and index');
+    seen.add(id);
+  }
+  return out;
+}
+
+/** The ledger's input order (by transaction id bytes, then index): what a spend redeemer's index refers to. */
+export function sortedInputs(inputs: string[]): string[] {
+  const key = (outpoint: string) => {
+    const [tx, ix] = outpoint.split('#');
+    return { tx, ix: Number(ix) };
+  };
+  return [...inputs].sort((a, b) => {
+    const x = key(a);
+    const y = key(b);
+    return x.tx < y.tx ? -1 : x.tx > y.tx ? 1 : x.ix - y.ix;
+  });
 }
 
 export function uint(item: Item | undefined, what: string): bigint {
@@ -264,7 +326,8 @@ export function decodeTransaction(txHex: string): DecodedTx {
   const valid = part(2);
   if (valid.length !== 1 || (valid[0] !== 0xf5 && valid[0] !== 0xf4)) fail('its validity flag is not a boolean');
   const witnessSetBytes = part(1);
-  asMap(read(witnessSetBytes, 0).item, 'the witness set');
+  const witnessSet = asMap(read(witnessSetBytes, 0).item, 'the witness set');
+  const redeemers = decodeRedeemers(witnessSet);
   const bodyBytes = part(0);
   let body: TxBody;
   try {
@@ -273,7 +336,8 @@ export function decodeTransaction(txHex: string): DecodedTx {
     if (error instanceof DecodeError) throw error;
     fail(`its body is malformed (${error instanceof Error ? error.message : 'malformed'})`);
   }
-  return { bodyBytes, body, witnessSetBytes, isValid: valid[0] === 0xf5, auxiliaryData: toHex(part(3)) !== 'f6' };
+  return { bodyBytes, body, witnessSetBytes, redeemers, isValid: valid[0] === 0xf5,
+    auxiliaryData: toHex(part(3)) !== 'f6' };
 }
 
 /** A CIP-30 UTxO: [transaction_input, transaction_output]. */

@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { cbor, map, tag } from '../test/cborenc';
+import { cbor, map, tag, type Cbor } from '../test/cborenc';
 import { ADA, encodeTx, exitClaim, input, INBOX_ADDR, INBOX_POLICY, output, PAY_KEY, set, TOKEN_POLICY, TX_A, TX_B,
   TX_V, value, VAULT_ADDR, WALLET_ADDR } from '../test/txfixture';
 import { fromHex, toHex } from './hex';
-import { decodeTransaction, decodeUtxo } from './txdecode';
+import { decodeTransaction, decodeUtxo, sortedInputs } from './txdecode';
 import { LOVELACE } from './value';
 
 describe('decoding a Conway transaction', () => {
@@ -11,6 +11,7 @@ describe('decoding a Conway transaction', () => {
     let parts = exitClaim();
     parts = set(parts, 9, map([fromHex(INBOX_POLICY), map([fromHex('01'), 1], [fromHex('02'), -3])]));
     parts = set(parts, 5, map([fromHex('f0' + 'd1'.repeat(28)), 0]));
+    parts = set(parts, 14, tag(258, [fromHex(PAY_KEY)]));
     const { tx, body } = encodeTx(parts);
     const decoded = decodeTransaction(toHex(tx));
     expect(toHex(decoded.bodyBytes)).toBe(toHex(body));
@@ -33,6 +34,22 @@ describe('decoding a Conway transaction', () => {
     expect(b.unknownKeys).toEqual([]);
     expect(decoded.isValid).toBe(true);
     expect(decoded.auxiliaryData).toBe(false);
+    expect(decoded.redeemers).toEqual([{ tag: 0, index: 1 }]);
+  });
+
+  it('reads redeemers in the list and the map form, and refuses a repeated pointer', () => {
+    const asMap = { ...exitClaim(), witnesses: [[5, map([[0, 1], [tag(121, []), [1, 2]]],
+      [[1, 0], [tag(121, []), [1, 2]]])]] as [number, Cbor][] };
+    expect(decodeTransaction(toHex(encodeTx(asMap).tx)).redeemers)
+      .toEqual([{ tag: 0, index: 1 }, { tag: 1, index: 0 }]);
+    const twice = { ...exitClaim(), witnesses: [[5, [[0, 1, 0, [1, 2]], [0, 1, 1, [1, 2]]]]] as [number, Cbor][] };
+    expect(() => decodeTransaction(toHex(encodeTx(twice).tx))).toThrow(/same purpose and index/);
+    const malformed = { ...exitClaim(), witnesses: [[5, 7]] as [number, Cbor][] };
+    expect(() => decodeTransaction(toHex(encodeTx(malformed).tx))).toThrow(/neither a list nor a map/);
+  });
+
+  it('sorts inputs as the ledger does: by transaction id bytes, then index', () => {
+    expect(sortedInputs([`${TX_V}#0`, `${TX_A}#10`, `${TX_A}#2`])).toEqual([`${TX_A}#2`, `${TX_A}#10`, `${TX_V}#0`]);
   });
 
   it('reads post-Alonzo map outputs with an inline datum, a datum hash and a script reference', () => {

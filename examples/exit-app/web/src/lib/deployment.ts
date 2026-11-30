@@ -13,6 +13,7 @@
  *     transaction may withdraw from (open-vault exit delegate, CIP-113 delegates)
  *   "programmableLogicBaseScriptHash": the CIP-113 smart-wallet payment credential
  */
+import { sha256 } from '@noble/hashes/sha2.js';
 import { parseAddress } from './address';
 import { bech32Decode } from './bech32';
 import { fromHex, toHex } from './hex';
@@ -122,4 +123,30 @@ export function slotAt(config: SlotConfig, ms: number): bigint {
 
 export function timeOfSlot(config: SlotConfig, slot: bigint): number {
   return config.zeroTimeMs + Number(slot - BigInt(config.zeroSlot)) * config.slotLengthMs;
+}
+
+/** Top-level fields of the served manifest that change between builders or over time, left out of the pin. */
+export const PIN_EXCLUDED_FIELDS = ['l1', 'builderVersion', 'nodes'];
+
+/** JSON with every object's keys sorted (by UTF-16 code unit) and no whitespace. */
+export function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item ?? null)).join(',')}]`;
+  const object = record(value);
+  if (object) {
+    return `{${Object.keys(object).filter((key) => object[key] !== undefined).sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson(object[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
+/**
+ * The manifest pin (item 1b): sha256, hex, of the UTF-8 canonical JSON of the manifest the builder serves, without
+ * {@link PIN_EXCLUDED_FIELDS}. The hoster copies it from the deployment panel into exit-app.json as `manifestPin`;
+ * the page then refuses a builder that serves any other manifest (other script addresses, smart-wallet credential,
+ * inbox or withdrawal credentials).
+ */
+export function manifestPin(manifest: Manifest): string {
+  const pinned: Manifest = {};
+  for (const [key, value] of Object.entries(manifest)) if (!PIN_EXCLUDED_FIELDS.includes(key)) pinned[key] = value;
+  return toHex(sha256(new TextEncoder().encode(canonicalJson(pinned))));
 }

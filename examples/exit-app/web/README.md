@@ -16,12 +16,18 @@ npm run build                                        # static files in dist/, ho
 The page loads `exit-app.json` from its own origin:
 
 ```json
-{ "builderUrl": "", "maxFeeLovelace": "10000000" }
+{ "builderUrl": "", "maxFeeLovelace": "10000000", "manifestPin": "<64 hex>" }
 ```
 
-- `builderUrl`: the builder's base URL; empty means this origin (`/api/...`). It can be changed with `?builder=<url>`
-  or in the page (saved in this browser). The builder must allow CORS from the page's origin.
+- `builderUrl`: the builder's base URL; empty means this origin (`/api/...`). The builder must allow CORS from the
+  page's origin.
 - `maxFeeLovelace`: the highest fee the page lets a wallet sign. Default 10 ADA; values above 25 ADA are clamped.
+- `manifestPin` (optional, recommended): the deployment manifest this site serves exits for. It is the sha256 (hex)
+  of the manifest the builder serves at `/api/manifest`, as canonical JSON (object keys sorted, no whitespace, UTF-8)
+  without its `l1`, `builderVersion` and `nodes` fields. The page computes it and shows it in the deployment panel:
+  check the manifest, then copy the value here. With a pin, the page refuses any builder that serves another
+  manifest, and the builder may be changed with `?builder=<url>` or in the page. Without a pin, `?builder=` is
+  ignored (a link cannot switch the deployment), and a builder saved or typed in the page is used under a warning.
 
 No analytics, fonts or scripts from other origins; no network name is hard-coded (the wallet must be on the
 manifest's network id).
@@ -30,23 +36,33 @@ manifest's network id).
 
 `src/lib/txcheck.ts` decodes the unsigned Conway transaction (`src/lib/txdecode.ts`) and refuses it unless every rule
 holds. Its inputs are the transaction bytes, the wallet's own answers (every page of `getUtxos()` plus
-`getCollateral()`, refetched just before the check, and its addresses), what the user chose (the exit card's amount,
-the BALANCE_EXIT recipient, a forced request's fields) and the deployment manifest. The builder's `expected` payout
-can only raise the bar.
+`getCollateral()`, refetched just before the check, and its addresses), what the user chose (the kind of action, the
+exit card's amount, the BALANCE_EXIT recipient, a forced request's fields) and the deployment manifest. The builder's
+`expected` payout can only raise the bar. A card whose displayed kind differs from its action's kind is not built.
+
+Two kinds of wallet address are kept apart. A **key address** is one the wallet reported (used, unused, change, or
+of one of its UTxOs) with one of its payment keys as payment credential, or the enterprise address of such a key.
+A **smart-wallet address** is the manifest's CIP-113 programmable logic base staked to a wallet key: its spending
+depends on the manifest's script, so it is accepted only as output 0 of a payout and never counts as wallet value.
 
 | Rule | Refuses |
 |---|---|
-| 1 Wallet value | the wallet's net change (per asset, from inputs it reported) below payout − fee − request deposit − 5 ADA of min-UTxO supplements; any wallet token leaving |
+| 1 Wallet value | independent of the card: outputs to wallet key addresses (for a payout kind, not output 0) minus the wallet inputs the wallet reported, below −(fee + request deposit + 5 ADA of supplements) in lovelace, or below 0 for any token |
 | 2 Fee | a fee above the cap, or a fee that differs from the body's fee field |
-| 3 Collateral | collateral the wallet did not report, a collateral return to another address, collateral at risk above 2 × the fee cap, collateral tokens not returned |
-| 4 Payout | for EXIT_CLAIM, BALANCE_EXIT, REFUND_* and FORCED_BURN: no output paying a wallet address at least the card's amount (or `expected`, if higher); a payout to another address than the page chose |
+| 3 Collateral | collateral the wallet did not report, a collateral return to anything but a wallet key address, collateral at risk above 2 × the fee cap, collateral tokens not returned |
+| 4 Payout | for EXIT_CLAIM, BALANCE_EXIT, REFUND_* and FORCED_BURN: output 0 not paying a wallet key or smart-wallet address at least the card's amount with every carried token (or `expected`, if higher); for BALANCE_EXIT, output 0 not exactly the recipient the page chose; an `expected` to another address than output 0, or for a kind that pays nothing |
 | 5 Minting | any mint, except exactly one inbox token for FORCED_WITHDRAW / FORCED_RELEASE and only burns of inbox tokens for FORCED_BURN |
-| 6 Signers | a required signer that is not one of the wallet's payment or stake keys |
+| 6 Signers | any required signer for EXIT_CLAIM, ACCEPT_PROVED, CONSOLIDATE, ENTER_EXIT_MODE, FORCED_BURN; more than one, or one that is not a wallet payment or stake key, for BALANCE_EXIT and REFUND_*; anything but exactly the requester (a wallet payment key) for FORCED_WITHDRAW / FORCED_RELEASE |
 | 7 Network, validity | a body network id or a wallet output on another network; no TTL or a TTL in the past |
 | 8 Transaction id | an id that is not blake2b-256 of the body bytes |
-| 9 Outputs | an output paying anything but an exact wallet address, the enterprise address of a wallet key, a CIP-113 smart-wallet address (programmable logic base + a wallet key) or a manifest script address |
+| 9 Outputs | an output paying anything but a wallet key address, a manifest script address or (output 0 of a payout only) a smart-wallet address; for a forced request, any script output but its one inbox output |
 | 10 Body | certificates, votes, proposals, treasury fields, an auxiliary data hash or data, unknown fields, an invalid flag, withdrawals other than from manifest script reward credentials, a builder witness set that already has keys 0, 1 or 2 |
 | 11 Forced request | an inbox output that is not exactly one, not at the inbox address, without exactly one token, over 5 ADA, or whose datum differs from what was entered (posting time outside the validity window) |
+| 12 Inputs | an input the wallet did not report without a spend redeemer at its index in the ledger's sorted input order (redeemers read in the list and the map form); a key input the page never saw cannot be spent unaccounted |
+
+The page offers the builder at most 100 funding UTxOs: lovelace-only outputs at wallet key addresses, largest first
+(the requester key's first for a forced request). Discovery gets every address the wallet reports (used, unused,
+change, reward, and those of its UTxOs, up to 1000).
 
 After `signTx(tx, true)`, the page refuses signatures by keys other than those of the spent wallet inputs and the
 required signers, adds only the wallet's vkey witnesses to the builder's witness set (its other entries are kept byte
@@ -56,7 +72,7 @@ for byte), recomputes the id, and submits with the wallet's `submitTx`, falling 
 
 ```bash
 npm run check            # TypeScript
-npm test                 # vitest: decoder, every check rule with negative cases, witness merge, components
+npm test                 # vitest: decoder, every check rule with negative cases, witness merge, flow, components
 npx playwright install chromium
 npx playwright test      # e2e against a mocked builder and an injected fake CIP-30 wallet
 ```
