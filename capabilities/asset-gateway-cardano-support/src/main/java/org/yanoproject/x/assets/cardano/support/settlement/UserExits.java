@@ -223,6 +223,45 @@ public final class UserExits {
                 pins.laneId(lane), holderId));
     }
 
+    // ------------------------------------------------------------------ accept-proved
+
+    /**
+     * The permissionless proved {@code Accept} (ADR-059 D8f) of {@code deposits}, unaccepted deposits of the lane of
+     * {@code context.pins()} whose records are {@code CREDITED}: it turns them into accepted custody, so a
+     * {@code BalanceExit} or {@code Exit} of that lane is not short of custody while the operators are offline. In
+     * {@code EXIT} the records are proved under the frozen root ({@link #frozenProofs}) and no anchor is referenced
+     * ({@code context.anchor()} null); in {@code NORMAL} under the referenced anchor's root. It needs no signature but
+     * the fee payer's and pays nobody: the deposits merge into one lane continuation.
+     */
+    public static AcceptTxBuilder.Built acceptProved(AcceptTxBuilder.Context context, List<ResolvedOutput> deposits,
+                                                     StateProof.Source proofs, TransactionEvaluator evaluator) {
+        Mode mode = mode(context.exitMode());
+        VaultPins pins = context.pins();
+        if (deposits.isEmpty()) throw new Refused("accept-proved needs at least one deposit");
+        if (deposits.size() > AcceptTxBuilder.MAX_PROVED) {
+            throw new Refused("a proved Accept merges at most " + AcceptTxBuilder.MAX_PROVED + " deposits");
+        }
+        if (mode.exit() == (context.anchor() != null)) {
+            throw new Refused(mode.exit() ? "in exit mode a proved Accept proves under the frozen root and references"
+                    + " no anchor" : "before exit mode a proved Accept proves under the referenced live anchor");
+        }
+        for (ResolvedOutput deposit : deposits) {
+            if (!AcceptTxBuilder.depositShaped(deposit, pins)) {
+                throw new Refused("output " + deposit.outpoint() + " is not an unaccepted deposit of vault "
+                        + pins.vaultId().hex());
+            }
+            Hash32 depositId = AcceptTxBuilder.depositId(pins, deposit.outpoint());
+            byte[] key = AcceptTxBuilder.depositKey(pins, depositId);
+            if (proofs.inclusion(key).isEmpty()) {
+                throw new Refused("no proof of deposit " + depositId.hex() + "'s record at the "
+                        + (mode.exit() ? "frozen root (height " + mode.frozenHeight() + ")" : "anchored root")
+                        + ": it was never credited (refund it instead), or this source cannot prove it; ask another"
+                        + " node or use a snapshot");
+            }
+        }
+        return AcceptTxBuilder.proved(context, deposits, proofs, evaluator);
+    }
+
     // ------------------------------------------------------------------ refunds in exit mode
 
     /** {@code RefundUncredited} (EXIT): the deposit's record is {@code UNCREDITED} at the frozen root. */

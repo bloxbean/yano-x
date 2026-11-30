@@ -207,6 +207,65 @@ class UserExitsTest {
                 world.evaluator())).isInstanceOf(UserExits.Refused.class).hasMessageContaining("refund-absent");
     }
 
+    // ------------------------------------------------------------------ accept-proved
+
+    /**
+     * A permissionless proved Accept in exit mode turns a CREDITED but unaccepted deposit into lane custody, from the
+     * frozen root alone, so a balance exit that needs it is not short of custody with the operators offline.
+     */
+    @Test
+    void aProvedAcceptInExitModeBacksABalanceExitOnBothBackends() throws Exception {
+        for (OpenVaultBackend backend : OpenVaultBackend.values()) {
+            OpenVaultWorld world = new OpenVaultWorld(backend);
+            ResolvedOutput deposit = world.deposit(LANE_A, 500, 3_000_000);
+            world.put(world.record(deposit, 900, DepositRecordV1.Status.CREDITED, DepositAdmission.Reason.NONE));
+            ExitLeafV1 leaf = new ExitLeafV1(OpenVaultWorld.HOLDER_KEY, LANE_A_ID, BigInteger.valueOf(400),
+                    BigInteger.valueOf(1_500_000));
+            world.state.put(exitKey(HOLDER), leaf.encode());
+            world.reanchor(1_001);
+            world.enterExitMode();
+            StateProof.Source frozen = key -> Optional.of(world.state.proof(key));
+            // Lane A's only accepted custody is its floor top-up: the 400 must come from the deposit.
+            world.custody.removeIf(out -> out.quantityOf(LANE_A).signum() > 0);
+            AcceptTxBuilder.Context context = new AcceptTxBuilder.Context(world.laneA, null, world.exitMode,
+                    List.of(world.vaultRef), new PayoutTxBuilder.Funding(List.of(world.fee), PayoutWorld.FEE_ADDRESS),
+                    PayoutWorld.NOW_SLOT, PayoutWorld.NOW_SLOT + 600, PP);
+
+            AcceptTxBuilder.Built accept = UserExits.acceptProved(context, List.of(deposit), frozen,
+                    world.evaluator());
+
+            world.evaluate(accept.transaction(), accept.cbor(), accept.resolvedInputs());
+            assertThat(accept.requiredSigners()).isEmpty();
+            world.utxos.remove(deposit.outpoint());
+            world.custody.add(world.add(accept.continuation()));
+            int shard = UserExits.balanceExitShard(world.pins, LANE_A, HOLDER);
+            OpenVaultTxBuilder.Built balance = UserExits.balanceExit(world.openContext(PP), LANE_A, HOLDER,
+                    OpenVaultWorld.HOLDER_KEY, PayoutWorld.cat(new byte[] {0x60}, OpenVaultWorld.HOLDER_KEY),
+                    world.custody, world.shards[shard], world.mirrors[shard], frozen, 8, world.evaluator());
+            world.evaluate(balance.transaction(), balance.cbor(), balance.resolvedInputs());
+        }
+    }
+
+    @Test
+    void acceptProvedRefusesWhatItCannotProve() {
+        OpenVaultWorld world = new OpenVaultWorld(OpenVaultBackend.AIKEN);
+        ResolvedOutput uncredited = world.deposit(LANE_A, 500, 3_000_000);
+        ResolvedOutput otherLane = world.deposit(OpenVaultWorld.LANE_B, 5, 3_000_000);
+        world.reanchor(1_001);
+        world.enterExitMode();
+        StateProof.Source frozen = key -> Optional.empty();
+        AcceptTxBuilder.Context exit = new AcceptTxBuilder.Context(world.laneA, null, world.exitMode,
+                List.of(world.vaultRef), new PayoutTxBuilder.Funding(List.of(world.fee), PayoutWorld.FEE_ADDRESS),
+                PayoutWorld.NOW_SLOT, PayoutWorld.NOW_SLOT + 600, PP);
+        assertThatThrownBy(() -> UserExits.acceptProved(exit, List.of(uncredited), frozen, world.evaluator()))
+                .isInstanceOf(UserExits.Refused.class).hasMessageContaining("refund it instead");
+        assertThatThrownBy(() -> UserExits.acceptProved(exit, List.of(otherLane), frozen, world.evaluator()))
+                .isInstanceOf(UserExits.Refused.class).hasMessageContaining("not an unaccepted deposit");
+        assertThatThrownBy(() -> UserExits.acceptProved(world.acceptContext(world.laneA, PP), List.of(uncredited),
+                frozen, world.evaluator())).isInstanceOf(UserExits.Refused.class)
+                .hasMessageContaining("references no anchor");
+    }
+
     private static StateProof.Source anchored(OpenVaultWorld world) {
         return key -> Optional.of(world.state.proof(key));
     }
