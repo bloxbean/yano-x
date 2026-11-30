@@ -679,15 +679,17 @@ export async function validateRead(api: PaymentsApi, info: Info, request: Deposi
 
 /**
  * A miss counts only as proved (W55, W56): an exclusion proof of exactly this deposit's key, with no value, at the
- * answer's committed height and root, which must be the chain info's point shown, verified against that root.
+ * answer's committed height and root, at or after the chain info's point shown (A30), verified against that root.
  */
 async function provedMiss(api: PaymentsApi, info: Info, key: string, proof: ProofRef | undefined,
                           committed: Committed | undefined): Promise<DepositRead> {
   if (!committed || !proof || proof.keyHex !== key || proof.valueHex !== null || proof.height !== committed.height) {
     throw new Unverified('the node\'s miss carries no exclusion proof of this deposit\'s key at its point');
   }
-  if (committed.height !== info.committed.height || committed.stateRoot !== info.committed.stateRoot) {
-    throw new Unverified('the node\'s miss is not at the chain\'s current point');
+  // A30: at or after the chain info's point (the same root at the same height); an older miss proves nothing now.
+  if (committed.height < info.committed.height
+    || (committed.height === info.committed.height && committed.stateRoot !== info.committed.stateRoot)) {
+    throw new Unverified('the node\'s miss is older than the chain\'s current point');
   }
   if (!await proofHolds(api, proof, committed)) {
     throw new Unverified('the exclusion proof does not verify against the committed root');
@@ -740,8 +742,8 @@ export function checkedHeld(info: Info, held: HeldDeposit): HeldDeposit | null {
  * An intent's receipt, accepted only as its own (W63): the proof is of {@code receiptKeyHex(intentId)} at the view's
  * committed height; a found receipt is decoded from the proven value, names this intent (and this action), agrees with
  * the JSON, and its inclusion proof verifies against the committed root. The returned receipt fields are the decoded
- * ones. No receipt yet is {@code found: false}; anything else throws {@link Unverified}, so another intent's receipt
- * never marks this one accepted.
+ * ones. No receipt yet is {@code found: false} with a verified exclusion proof; anything else throws
+ * {@link Unverified}, so another intent's receipt never marks this one accepted.
  */
 export async function verifiedReceipt(api: PaymentsApi, intentId: string, action?: string): Promise<ReceiptView> {
   const view = await api.receipt(intentId);
@@ -753,6 +755,10 @@ export async function verifiedReceipt(api: PaymentsApi, intentId: string, action
   if (view.found !== true) {
     if (view.found !== false || view.receipt || view.proof.valueHex !== null) {
       throw new Unverified('the node\'s receipt view contradicts itself');
+    }
+    // A29: "no receipt yet" only as a verified absence, since expiry is judged from it.
+    if (!await proofHolds(api, view.proof, view.committed)) {
+      throw new Unverified('the receipt\'s exclusion proof does not verify against the committed root');
     }
     return { ...view, receipt: undefined };
   }

@@ -296,11 +296,11 @@ describe('finding a deposit by its L1 output (W18, W20, W27, W28, W35, W36, W48)
     expect(tried).toEqual([OPEN_INFO.vaults[1].vaultId, usdmLane]);
   });
 
-  it('shows a miss only with a verified exclusion proof at the chain\'s current point (W55, W56)', async () => {
-    const at8 = { height: 8, stateRoot: '3d'.repeat(32) };
+  it('shows a miss only with a verified exclusion proof at or after the chain\'s point (W55, W56, A30)', async () => {
+    const older = { height: 6, stateRoot: '3d'.repeat(32) };
     for (const failure of [
       async (scope: string) => ({ ...miss(scope), proof: undefined }),
-      async (scope: string) => miss(scope, at8),
+      async (scope: string) => miss(scope, older),
       async (scope: string) => {
         throw new ApiError(404, 'UNKNOWN_VAULT', 'no record', { scope: { vaultId: scope },
           depositId: depositId(scope, tx, 0), committed: OPEN_INFO.committed });

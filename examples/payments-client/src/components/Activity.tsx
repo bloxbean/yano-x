@@ -57,7 +57,7 @@ function ActivityCard({ item }: { item: Activity }) {
 function IntentCard({ item }: { item: IntentActivity }) {
   const { api, now } = usePayments();
   const receipt = useQuery({ ...receiptQuery(api!, item), enabled: !!api });
-  const state = intentState(item, receipt.data, now);
+  const state = intentState(item, receipt, now);
   const Icon = ICONS[item.action] ?? Send;
   const session = item.fields.some(([label]) => label === 'Signed by');
   const final = state.state === 'accepted' || state.state === 'rejected';
@@ -65,10 +65,11 @@ function IntentCard({ item }: { item: IntentActivity }) {
     { label: session ? 'Session-signed' : 'Signed', state: 'done' },
     { label: 'Submitted', state: 'done' },
     { label: state.state === 'rejected' ? 'Rejected' : state.state === 'expired' ? 'Expired' : 'Final',
-      state: state.state === 'accepted' ? 'done' : state.state === 'pending' ? 'active' : 'failed' },
+      state: state.state === 'accepted' ? 'done' : state.state === 'pending' || state.state === 'unavailable'
+        ? 'active' : 'failed' },
   ];
   const outcome = state.state === 'accepted' ? 'ACCEPTED' : state.state === 'rejected' ? `REJECTED ${state.reason}`
-    : state.state === 'expired' ? 'EXPIRED' : 'PENDING';
+    : state.state === 'expired' ? 'EXPIRED' : state.state === 'unavailable' ? 'UNAVAILABLE' : 'PENDING';
   const summary = item.fields.find(([label]) => ['Send', 'Withdraw', 'Limit', 'Revoke grant', 'Owner (payment key)',
     'Owner (stake key)', 'Deposit'].includes(label));
   return (
@@ -82,7 +83,8 @@ function IntentCard({ item }: { item: IntentActivity }) {
           <div className="text-[11px] text-faint">{new Date(item.createdAtMs).toLocaleTimeString()} · intent{' '}
             <span className="font-mono" title={item.intentId}>{short(item.intentId, 6)}</span></div>
         </div>
-        <Badge tone={state.state === 'accepted' ? 'accent' : state.state === 'pending' ? 'default' : 'rose'}>
+        <Badge tone={state.state === 'accepted' ? 'accent' : state.state === 'pending' ? 'default'
+          : state.state === 'unavailable' ? 'amber' : 'rose'}>
           {state.state === 'pending' && <LiveDot tone="amber" />}
           <span data-testid="outcome">{outcome}</span>
         </Badge>
@@ -92,6 +94,10 @@ function IntentCard({ item }: { item: IntentActivity }) {
         {state.state === 'accepted' && <p className="text-xs text-muted">Final at height <b className="font-mono text-ink">{state.height}</b>.</p>}
         {state.state === 'rejected' && (
           <p className="text-xs text-rose" data-testid="outcome-detail">{describeCode(state.reason) ?? 'The ledger rejected it.'}</p>
+        )}
+        {state.state === 'unavailable' && (
+          <p className="text-xs text-amber" data-testid="outcome-detail">Unavailable: the receipt could not be verified.
+            Still checking.</p>
         )}
         {state.state === 'expired' && (
           <p className="text-xs text-rose" data-testid="outcome-detail">Not executed before it expired (refused at

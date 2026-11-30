@@ -60,8 +60,11 @@ export function receiptQuery(api: PaymentsApi, item: IntentActivity) {
     queryKey: ['receipt', api.chainId, item.intentId],
     // W63: only this intent's own receipt, decoded from its proven value and verified, counts.
     queryFn: () => verifiedReceipt(api, item.intentId, item.action),
-    refetchInterval: (query: { state: { data?: ReceiptView } }) =>
-      query.state.data?.found || Date.now() > item.notAfterMs + EXPIRY_GRACE_MS ? false : 2_000,
+    // Polls until the receipt is verified, or its verified absence is read after expiry and grace (A29); a read that
+    // fails verification keeps polling.
+    refetchInterval: (query: { state: { data?: ReceiptView; status: string; dataUpdatedAt: number } }) =>
+      query.state.status !== 'error' && (query.state.data?.found
+        || (query.state.data && query.state.dataUpdatedAt > item.notAfterMs + EXPIRY_GRACE_MS)) ? false : 2_000,
     refetchIntervalInBackground: true,
     retry: 2,
   } as const;
@@ -105,14 +108,25 @@ export function depositQuery(api: PaymentsApi, info: Info, item: DepositSubmitte
 export type IntentState =
   | { state: 'pending' }
   | { state: 'expired' }
+  | { state: 'unavailable' }
   | { state: 'accepted' | 'rejected'; reason: string; height: number; fact: Fact };
 
-export function intentState(item: IntentActivity, receipt: ReceiptView | undefined, now: number): IntentState {
+/**
+ * An intent's state from its verified receipt read ({@link receiptQuery}): final from its own receipt; unavailable
+ * while the read fails verification; expired only on a verified absence read after expiry and grace (A29), so an
+ * executed intent is never shown as expired.
+ */
+export function intentState(item: IntentActivity, read: { data?: ReceiptView; isError?: boolean;
+  dataUpdatedAt?: number }, now: number): IntentState {
+  const receipt = read.data;
   if (receipt?.found && receipt.receipt) {
     return { state: receipt.receipt.outcome === 'ACCEPTED' ? 'accepted' : 'rejected', reason: receipt.receipt.reason,
       height: receipt.receipt.height, fact: factOf(receipt.proof, receipt.committed) };
   }
-  return now > item.notAfterMs + EXPIRY_GRACE_MS ? { state: 'expired' } : { state: 'pending' };
+  if (read.isError) return { state: 'unavailable' };
+  const deadline = item.notAfterMs + EXPIRY_GRACE_MS;
+  return receipt && now > deadline && (read.dataUpdatedAt ?? 0) > deadline ? { state: 'expired' }
+    : { state: 'pending' };
 }
 
 // ------------------------------------------------------------------ context

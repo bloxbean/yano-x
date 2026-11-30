@@ -243,9 +243,10 @@ a deposit of an unlisted token, or of a lane that is not creditable yet, is
   rendered; the JSON is a consistency check (slot, shape and every other field),
   and a mismatch shows "Unavailable". A negative answer is a miss only with
   `found: false` (or `404 UNKNOWN_VAULT`) for that scope and id, no record, and
-  a verified exclusion proof of that deposit's key (no value) at exactly the
-  answer's committed height and root, which must be the chain info's point on
-  screen; without one, or with any value, it is "Unavailable". A lane's
+  a verified exclusion proof of that deposit's key (no value) at the answer's
+  committed height and root, at or after the chain info's point on screen (the
+  same root at the same height); without one, older, or with any value, it is
+  "Unavailable". A lane's
   ticker, decimals and listing come from the chain info as it is now, by lane id
   and asset; a held entry whose lane object disagrees shows "Unavailable".
 - **Lookups stay current.** A dedicated asset is looked up under its vault and
@@ -284,7 +285,11 @@ a deposit of an unlisted token, or of a lane that is not creditable yet, is
   from its own receipt: the receipt key is derived from the tracked intent id,
   the record is decoded from the proven value and must name that intent and
   action, and its inclusion proof is verified. Another intent's receipt never
-  marks it accepted or raises a toast.
+  marks it accepted or raises a toast. While the receipt cannot be verified the
+  card says "Unavailable: the receipt could not be verified" and keeps checking;
+  it shows EXPIRED only on a verified absence of the receipt read after the
+  intent's expiry plus a grace period, so an executed intent is never shown as
+  expired.
 - **Reasons are facts.** A reason code's text (badges, tooltips, toasts) says
   what the ledger recorded; what to do next comes only from the node's current
   guidance.

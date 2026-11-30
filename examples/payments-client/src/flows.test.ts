@@ -7,6 +7,7 @@ import {
 import { encode } from './lib/cbor';
 import { describeCode } from './lib/errors';
 import { receiptKeyHex } from './lib/explorer';
+import { EXPIRY_GRACE_MS, intentState } from './state';
 import { ApiError, type AssetInstructions, type DepositLookup, type PaymentsApi } from './lib/api';
 import { bech32Encode } from './lib/bech32';
 import { accountIdBech32 } from './lib/ids';
@@ -294,6 +295,9 @@ describe('held deposits (ADR-065 D8, D9, D13)', () => {
     expect(accepted.receipt?.outcome).toBe('ACCEPTED');
     expect(accepted.receipt?.height).toBe(9);
     expect((await verifiedReceipt(node(view(intent, null)), intent, 'CLAIM_DEPOSIT')).found).toBe(false);
+    // A29: "no receipt" only as a verified absence.
+    await expect(verifiedReceipt(node(view(intent, null), true), intent, 'CLAIM_DEPOSIT'))
+      .rejects.toBeInstanceOf(Unverified);
     for (const [answer, refuse] of [
       [view(other, receiptValue(other, 'CLAIM_DEPOSIT')), false],
       [view(intent, receiptValue(other, 'CLAIM_DEPOSIT')), false],
@@ -417,12 +421,16 @@ describe('held deposits (ADR-065 D8, D9, D13)', () => {
       { ...miss, proof: { ...miss.proof, keyHex: 'aa'.repeat(32) } }, { ...miss, depositId: 'ab'.repeat(32) },
       { ...miss, found: true }, { ...miss, committed: undefined }, { ...miss, proof: undefined },
       { ...miss, proof: { ...miss.proof, height: 6 } },
-      // At another point than the chain info shown: not a miss there.
-      { ...miss, committed: { height: 8, stateRoot: '3d'.repeat(32) }, proof: { ...miss.proof, height: 8 } },
+      // Older than the chain info shown, or another root at its height: not a miss there.
+      { ...miss, committed: { height: 6, stateRoot: '3d'.repeat(32) }, proof: { ...miss.proof, height: 6 } },
       { ...miss, committed: { ...at, stateRoot: '3d'.repeat(32) } }]) {
       await expect(validateRead(api, OPEN_INFO, request, bad as DepositLookup)).rejects.toBeInstanceOf(Unverified);
     }
     await expect(validateRead(proving(true), OPEN_INFO, request, miss)).rejects.toBeInstanceOf(Unverified);
+    // A30: a proved miss after the info's point holds too.
+    const later = { height: 8, stateRoot: '3d'.repeat(32) };
+    expect(await validateRead(api, OPEN_INFO, request, { ...miss, committed: later,
+      proof: { ...miss.proof, height: 8 } })).toEqual({ kind: 'miss', committed: later });
     const body = { scope: { vaultId: NEWT_LANE_ID }, depositId: HELD_NEWT.depositId, committed: at,
       proof: miss.proof };
     expect(await validateRead(api, OPEN_INFO, request, 'not-found', body)).toEqual({ kind: 'miss', committed: at });
@@ -503,4 +511,23 @@ describe('held deposits (ADR-065 D8, D9, D13)', () => {
         .rejects.toThrow(/cannot refund to this wallet/);
       expect(build).not.toHaveBeenCalled();
     });
+});
+
+describe('intent state from its verified receipt read (A29)', () => {
+  const item = { intentId: '5a'.repeat(32), action: 'CLAIM_DEPOSIT' as const, title: 't', fields: [],
+    notAfterMs: 1_000, kind: 'intent' as const, id: 'i', createdAtMs: 0 };
+  const absence = { intentId: item.intentId, committed: { height: 9, stateRoot: '3c'.repeat(32) }, found: false,
+    proof: { keyHex: receiptKeyHex(item.intentId), valueHex: null, height: 9, proofPath: '' } };
+  const late = 1_000 + EXPIRY_GRACE_MS + 1;
+
+  it('is expired only on a verified absence read after expiry and grace; a failed check is unavailable', () => {
+    expect(intentState(item, { data: absence, dataUpdatedAt: late }, late + 1).state).toBe('expired');
+    // An absence read before the deadline proves nothing about after it.
+    expect(intentState(item, { data: absence, dataUpdatedAt: 500 }, late + 1).state).toBe('pending');
+    // Nothing verified yet, or the check failing: never expired.
+    expect(intentState(item, {}, late + 1).state).toBe('pending');
+    expect(intentState(item, { isError: true }, late + 1).state).toBe('unavailable');
+    expect(intentState(item, { data: absence, isError: true, dataUpdatedAt: late }, late + 1).state)
+      .toBe('unavailable');
+  });
 });
