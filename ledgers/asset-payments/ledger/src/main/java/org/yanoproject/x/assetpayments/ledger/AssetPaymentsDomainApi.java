@@ -715,8 +715,6 @@ final class AssetPaymentsDomainApi implements DomainApi {
             body.put("scope", Map.of("vaultId", vaultId.hex()));
             body.put("depositId", depositId.hex());
             body.put("committed", committed(result));
-            // W55: the exclusion proof of the derived deposit key at this point, so the miss can be verified.
-            body.put("proof", proof(result, chain.id(), depositKey(chain, depositId), null));
             return respond(404, body);
         }
         Map<String, Object> out = new LinkedHashMap<>();
