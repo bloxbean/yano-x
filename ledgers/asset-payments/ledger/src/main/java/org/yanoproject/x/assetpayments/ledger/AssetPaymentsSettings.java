@@ -416,6 +416,11 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
             // The requests the ledger records are this domain's, at the depth it enforces.
             checkObserverType(all, inbox.observerId(), FORCED_OBSERVER_TYPE, true);
             parsed.checkObserver(all, inbox.observerId(), FORCED_OBSERVER_TYPE);
+            // R7: a reserved forced claim is confirmed by the payout observer and the freeze decides DOMAIN_FROZEN, so
+            // both must be defined, the exit-mode one watching the thread the vault scripts take (its pins).
+            checkObserverType(all, payoutId, PAYOUT_OBSERVER_TYPE, true);
+            checkObserverType(all, exitModeId, EXIT_MODE_OBSERVER_TYPE, true);
+            checkExitModeObserver(all, exitModeId);
             checkForcedExecutor(all, inbox);
         });
         openVault.ifPresent(open -> {

@@ -633,6 +633,23 @@ class AssetPaymentsForcedWithdrawalTest {
                 });
     }
 
+    /** R7: a forced inbox needs the named payout and exit-mode observers defined, the latter pinned to the thread. */
+    @Test
+    void aForcedInboxNeedsItsPayoutAndExitModeObserverDefinitions() {
+        for (String missing : List.of("observers." + AssetPaymentsPayoutTest.PAYOUTS + ".type",
+                "observers." + EXIT + ".type", "observers." + EXIT + ".exit-mode.policy-id",
+                "observers." + EXIT + ".exit-mode.script-hash")) {
+            Map<String, String> settings = dedicated();
+            settings.remove(missing);
+            assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, settings)).as(missing)
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        // With a settling node, the exit-mode observer watches the executor's thread.
+        Map<String, String> settles = OpenVaultPinnedAnchorTest.withExecutor(new LinkedHashMap<>(open()));
+        settles.put("observers." + EXIT + ".exit-mode.script-hash", "32".repeat(28));
+        assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, settles)).hasMessageContaining("exit-mode");
+    }
+
     /** FW2: a chain that runs the exit-mode thread (an exit-mode observer or an open vault) runs the inbox too. */
     @Test
     void anExitModeThreadOrAnOpenVaultRequiresTheForcedInbox() {
