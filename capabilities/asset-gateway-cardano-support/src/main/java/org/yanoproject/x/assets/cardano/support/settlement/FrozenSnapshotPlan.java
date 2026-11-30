@@ -11,6 +11,7 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -61,21 +62,39 @@ public final class FrozenSnapshotPlan {
     }
 
     /**
-     * A dedicated vault's keys (ADR-059 D8f-D9): each holder's exit leaf
-     * {@code exitKeyPrefix ‖ vaultId ‖ accountId}; each {@code RESERVED} claim of this vault paying a holder's key; and
-     * the record of every deposit-shaped output at the vault address, which serves {@code accept-proved} (a
-     * {@code CREDITED} record) and the refunds (an {@code UNCREDITED} record, or its absence) alike.
+     * A dedicated vault's keys (ADR-059 D8f-D9). Always, whatever the snapshot names: each {@code RESERVED} claim of
+     * this vault paying a holder's key, and the record (or absence) of each deposit at the vault address refundable
+     * to a holder's key. When the vault is {@code named}, also each holder's exit leaf
+     * {@code exitKeyPrefix ‖ vaultId ‖ accountId} and the record of every deposit-shaped output at the vault address,
+     * whose {@code CREDITED} records {@code accept-proved} needs whoever deposited.
      *
      * @param reserved     the committed {@code RESERVED} claims (any vault: only this vault's are kept)
      * @param vaultOutputs the outputs at the vault address
+     * @param named        whether the snapshot names this vault ({@code vault:<index>})
      */
     public static List<Entry> dedicated(VaultPins pins, byte[] exitKeyPrefix, List<Holder> holders,
-                                        List<ClaimLeafV1> reserved, List<ResolvedOutput> vaultOutputs) {
+                                        List<ClaimLeafV1> reserved, List<ResolvedOutput> vaultOutputs,
+                                        boolean named) {
         Map<String, Entry> entries = new LinkedHashMap<>();
+        List<ResolvedOutput> deposits = new ArrayList<>();
+        for (ResolvedOutput out : vaultOutputs) {
+            if (out.sameAddress(pins.vaultAddress()) && out.inlineDatum()
+                    .map(datum -> VaultOutputShape.classify(datum) == VaultOutputShape.DEPOSIT).orElse(false)) {
+                deposits.add(out);
+            }
+        }
         for (Holder holder : holders) {
-            add(entries, UserExits.concat(UserExits.concat(exitKeyPrefix, pins.vaultId().bytes()), holder.accountId()),
-                    "the exit leaf of account " + hex(holder.accountId()) + " in vault " + pins.vaultId().hex(),
-                    Optional.empty());
+            if (named) {
+                add(entries, UserExits.concat(UserExits.concat(exitKeyPrefix, pins.vaultId().bytes()),
+                        holder.accountId()), "the exit leaf of account " + hex(holder.accountId()) + " in vault "
+                        + pins.vaultId().hex(), Optional.empty());
+            }
+            for (ResolvedOutput deposit : deposits) {
+                if (refundableTo(deposit, holder)) {
+                    add(entries, DedicatedUserExits.depositKey(pins, deposit), "deposit " + deposit.outpoint(),
+                            Optional.empty());
+                }
+            }
             for (ClaimLeafV1 leaf : reserved) {
                 if (leaf.vaultId().equals(pins.vaultId())
                         && UserExits.paysKey(leaf.recipient(), holder.keyHash(), pins.addressNetworkId())) {
@@ -84,20 +103,20 @@ public final class FrozenSnapshotPlan {
                 }
             }
         }
-        for (ResolvedOutput out : vaultOutputs) {
-            boolean deposit = out.sameAddress(pins.vaultAddress()) && out.inlineDatum()
-                    .map(datum -> VaultOutputShape.classify(datum) == VaultOutputShape.DEPOSIT).orElse(false);
-            if (deposit) {
-                add(entries, DedicatedUserExits.depositKey(pins, out), "deposit " + out.outpoint(), Optional.empty());
+        if (named) {
+            for (ResolvedOutput deposit : deposits) {
+                add(entries, DedicatedUserExits.depositKey(pins, deposit), "deposit " + deposit.outpoint(),
+                        Optional.empty());
             }
         }
         return List.copyOf(entries.values());
     }
 
     /**
-     * The open vault's keys (ADR-065 D16): each holder's exit leaf in each named lane; each open-vault
-     * {@code RESERVED} claim paying a holder's key; the record of each open-vault deposit refundable to a holder's
-     * key; and the record of every outstanding deposit of a named lane, for {@code accept-proved}.
+     * The open vault's keys (ADR-065 D16). Always, whatever the snapshot names: each open-vault {@code RESERVED} claim
+     * paying a holder's key, and the record of each open-vault deposit refundable to a holder's key. For each named
+     * lane, also each holder's exit leaf and the record of every outstanding deposit of the lane, for
+     * {@code accept-proved}.
      *
      * @param reserved    the committed {@code RESERVED} claims of the open vault's lanes
      * @param openOutputs the outputs at the open vault's address
@@ -125,14 +144,7 @@ public final class FrozenSnapshotPlan {
                 }
             }
             for (ResolvedOutput deposit : deposits) {
-                boolean refundable;
-                try {
-                    refundable = Arrays.equals(OpenVaultTxBuilder.refundPins(deposit.inlineDatum().orElseThrow())
-                            .refundKeyHash(), holder.keyHash());
-                } catch (PayoutTxBuilder.BuildException noRefundPins) {
-                    refundable = false;
-                }
-                if (refundable) {
+                if (refundableTo(deposit, holder)) {
                     add(entries, OpenVaultTxBuilder.depositKey(pins, deposit), "deposit " + deposit.outpoint(),
                             Optional.empty());
                 }
@@ -148,6 +160,15 @@ public final class FrozenSnapshotPlan {
             }
         }
         return List.copyOf(entries.values());
+    }
+
+    private static boolean refundableTo(ResolvedOutput deposit, Holder holder) {
+        try {
+            return Arrays.equals(OpenVaultTxBuilder.refundPins(deposit.inlineDatum().orElseThrow()).refundKeyHash(),
+                    holder.keyHash());
+        } catch (PayoutTxBuilder.BuildException | NoSuchElementException noRefundPins) {
+            return false;
+        }
     }
 
     private static void add(Map<String, Entry> entries, byte[] key, String what, Optional<ClaimLeafV1> claim) {

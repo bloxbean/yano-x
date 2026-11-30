@@ -340,16 +340,13 @@ Notes on these commands:
 - **Proofs from a saved file.** `frozen-snapshot` saves, while some node still serves them, every proof the named users
   need:
   - the domain status leaf;
-  - for each named dedicated vault (`vault:0`, `vault:1`):
-    - each holder's exit leaf;
-    - the vault's claims reserved to the user's key;
-    - the record, or its absence, of every deposit at the vault address. These records serve `accept-proved` (a
-      `CREDITED` record) and the refunds alike.
-  - for the named open-vault lanes:
-    - each holder's exit leaf in each lane;
-    - the open-vault claims reserved to the user's key, with their lanes;
-    - the record, or its absence, of each open-vault deposit refundable to the user's key;
-    - the record of every outstanding deposit of each named lane, for `accept-proved`.
+  - always, in every vault of the deployment (the open vault and each dedicated vault), even with no target named:
+    - the claims reserved to the user's key, with their lanes;
+    - the record, or its absence, of each deposit refundable to the user's key;
+  - for each named dedicated vault (`vault:0`, `vault:1`): each holder's exit leaf, and the record of every deposit
+    at the vault address, for `accept-proved`;
+  - for each named open-vault lane: each holder's exit leaf in the lane, and the record of every outstanding deposit
+    of the lane, for `accept-proved`.
   - The holder is the user's own account, or `=<accountId>` after an owner rotation. Claims are matched by network
     and payment credential. `FrozenSnapshotPlan` (support module) names these keys.
   - for each `request:<tx#ix>`, the record (or its absence) of that pending forced request, whose id is read from its

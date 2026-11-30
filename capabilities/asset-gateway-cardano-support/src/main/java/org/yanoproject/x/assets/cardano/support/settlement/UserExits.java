@@ -130,8 +130,18 @@ public final class UserExits {
         }
         ExitProofs proved = exitClaimProofs(context.pins(), mode(context.exitMode()), leaf, status, anchorHeight,
                 proofs, mirror, l1TimeMs);
-        return PayoutTxBuilder.exit(context, List.of(leaf), List.of(proved.claim()), proved.status(), mirror,
-                evaluator);
+        // The vault inputs are the smallest set covering the claim, largest first, up to the context's bound; the
+        // transaction's evaluated budget and size decide whether they fit.
+        try {
+            return PayoutTxBuilder.exit(context, List.of(leaf), List.of(proved.claim()), proved.status(), mirror,
+                    evaluator);
+        } catch (PayoutTxBuilder.LimitExceeded tooLarge) {
+            throw new Refused("the claim needs more vault custody inputs than one transaction can carry ("
+                    + tooLarge.getMessage() + "); in exit mode, merge the custody first with consolidate");
+        } catch (PayoutTxBuilder.CustodyShort uncovered) {
+            throw new Refused("the vault's accepted custody does not cover this claim: accept its CREDITED deposits"
+                    + " first with accept-proved (permissionless), then retry");
+        }
     }
 
     /** The proofs an {@code Exit} of one claim carries once every precondition passed. */

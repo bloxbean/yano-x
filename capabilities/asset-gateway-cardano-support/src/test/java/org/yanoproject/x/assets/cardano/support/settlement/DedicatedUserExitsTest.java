@@ -210,6 +210,37 @@ class DedicatedUserExitsTest {
     // ------------------------------------------------------------------ fixtures
 
     /** An accepted fragment: 100 of the asset and 3 ADA, or 8 ADA in the ADA vault. */
+    /**
+     * Codex round 4: a matured claim of 1,001 tokens backed only by nine 112-token outputs exits in NORMAL in one
+     * nine-input transaction that passes the scripts; with no fixed cap below the custody size, only the evaluated
+     * limits decide, and too low a bound is refused with a plain reason.
+     */
+    @Test
+    void aMaturedClaimSpendsNineCustodyOutputsInOneExitOnEveryBackend() throws Exception {
+        for (ShardBackend backend : ShardBackend.values()) {
+            PayoutWorld world = new PayoutWorld(PayoutWorld.TOKEN, backend);
+            world.vaultUtxos.clear();
+            for (int i = 0; i < 9; i++) custody(world, i, 112, 2_000_000L);
+            ClaimLeafV1 leaf = world.claim(5, 1);
+            assertThat(leaf.value().quantityOf(PayoutWorld.TOKEN)).isEqualTo(BigInteger.valueOf(1_001));
+            world.anchor(List.of(leaf), 1_001);
+            PayoutTxBuilder.Context base = world.context(5);
+            PayoutTxBuilder.Context uncapped = new PayoutTxBuilder.Context(base.pins(), base.vaultUtxos(),
+                    base.shardInput(), base.anchor(), base.exitMode(), base.scriptRefs(), base.funding(),
+                    base.validFromSlot(), base.ttlSlot(), base.protocolParams(), base.vaultUtxos().size());
+
+            PayoutTxBuilder.Built exit = DedicatedUserExits.exitClaim(uncapped, leaf, ClaimStatus.RESERVED, 1_001,
+                    proofs(world), world.mirrors[5], NOW_MS, world.evaluator());
+
+            world.evaluate(exit);
+            assertThat(exit.resolvedInputs()).filteredOn(in -> in.sameAddress(world.pins.vaultAddress()))
+                    .hasSize(9);
+            assertThatThrownBy(() -> DedicatedUserExits.exitClaim(base, leaf, ClaimStatus.RESERVED, 1_001,
+                    proofs(world), world.mirrors[5], NOW_MS, world.evaluator()))
+                    .isInstanceOf(UserExits.Refused.class).hasMessageContaining("more vault custody inputs");
+        }
+    }
+
     private static ResolvedOutput fragment(PayoutWorld world, int index, boolean ada) {
         return custody(world, index, ada ? 0 : 100, ada ? 8_000_000L : 3_000_000L);
     }
