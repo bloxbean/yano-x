@@ -1,6 +1,6 @@
 # ADR-059 — Cardano asset gateway, with a multi-asset payment ledger as its first consumer
 
-- **Status:** Proposed (2026-11-29, r24). Design approved by reviewer3 (r8), review A, Fable (r11), and review B, Codex (r13). Approved by reviewer3 (r8) and by review A, Fable (r11). The maintainer decided D8 in r3 and the open questions in r4. r15 to r23 record the rules settled while implementing M4 (see the revision history).
+- **Status:** Proposed (2026-11-30, r25). Design approved by reviewer3 (r8), review A, Fable (r11), and review B, Codex (r13). Approved by reviewer3 (r8) and by review A, Fable (r11). The maintainer decided D8 in r3 and the open questions in r4. r15 to r23 record the rules settled while implementing M4, and r25 those settled while implementing M4a's forced requests (see the revision history).
 - **Issues:**
   - [#110](https://github.com/bloxbean/yano-x/issues/110): generic Cardano asset ingress and
     settlement framework.
@@ -1113,6 +1113,28 @@ colluding threshold that fabricates a root. §13a covers that case and the later
 
   **Burns** are the token's only other mint action: −1 per spent inbox input, with no positive
   mint in the same transaction. A burn is valid only together with the R2 spend.
+
+  *(r25)* **The observer claim.** `asset-forced-withdrawal-v1` reports claim schema
+  `asset-forced-withdrawal-claim-v1` (CDDL in `asset-gateway-settlement-v1.cddl`):
+  `[1, kind, domain_id, tx_id, event_ordinal, slot, block_hash, request_id, request]`.
+  - **kind 0, request.** One observation per output at the exact inbox address (the enterprise
+    address of the inbox hash on the domain network) that carries exactly one token of the inbox
+    policy, with a 32-byte name and quantity 1. `event_ordinal` is the output index. `request` is
+    `[account_id, vault_id, amount, recipient, requester_key_hash, posted_at_ms]`, where
+    `amount = 0` means `ALL`. If the inline datum is missing or not a well-formed
+    `ForcedWithdrawalV1`, `request` is `[]` and the ledger records `MALFORMED`. Well-formed means
+    exactly what the inbox script accepts, with one extra limit: `postedAtMs < 2^63`.
+  - **kind 1, burn.** One observation per burned request token (a negative mint entry of the
+    policy with a 32-byte name). `event_ordinal` is the transaction's output count plus the token's
+    position among the burned names in ascending byte order, so it never collides with an output's.
+    `request` is `[]`.
+  - `domain_id` is the observer's pinned domain. The observer's settings are `domain.*`,
+    `forced-inbox.policy-id` (the inbox hash) and `min-stability-depth`. It is a pure function of
+    the block and never throws on L1 content (I2).
+
+  *(r25)* **Funding.** The requester funds and signs its mint alone, from its key's enterprise
+  address. For a `STAKE_KEY` account that is the enterprise address whose payment credential is the
+  stake key hash, as for R2's burn.
 - **R2. `ForcedInboxValidator`, spending purpose.** It never lets the token move. It allows only
   a **burn** of the token, in two cases (listed below). The min-ADA goes back to an address whose
   payment credential is `requesterKeyHash`. **(r15)** The outputs to that key must hold at least
@@ -1139,11 +1161,91 @@ colluding threshold that fabricates a root. §13a covers that case and the later
 
   Processing a request is a separate step from paying it. A `PAUSED` or `HALTED` domain still
   processes requests, and trigger (c) covers the payout.
+
+  *(r25)* **The record.** It is stored at `forcedKeyPrefix ‖ requestId`; for a standalone ledger
+  the prefix is `ap/forced/`. Its shape is `ForcedRecordV1 = [1, outcome, id, reason, height]`,
+  where `height` is the app height that wrote it:
+
+  | outcome | id | reason |
+  |---|---|---|
+  | 0 `RESERVED` | `ClaimId` | 0 `NONE` |
+  | 1 `REJECTED` | empty | the code below |
+  | 2 `RELEASED` (ADR-065 D18) | `DepositId` | 0 `NONE` |
+
+  Reason codes: 1 `MALFORMED`, 2 `WRONG_DOMAIN`, 3 `UNKNOWN_ACCOUNT`, 4 `NOT_OWNER`,
+  5 `UNKNOWN_VAULT`, 6 `INFEASIBLE_RECIPIENT`, 7 `BELOW_MINIMUM`, 8 `INSUFFICIENT_BALANCE`,
+  9 `DOMAIN_FROZEN`, 10 `NOT_RELEASABLE` (ADR-065 D18).
+
+  *(r25)* **Checks, in order.** The first that applies decides:
+  1. `WRONG_DOMAIN`: the observation's domain is not the ledger's. The settings check makes this
+     unreachable; the code keeps the reason list exhaustive.
+  2. `MALFORMED`: the observation carries no request.
+  3. `DOMAIN_FROZEN`: exit mode is recorded.
+  4. If `VaultId` names a registry entry (a dedicated vault or a listed lane), it is a withdrawal:
+     `UNKNOWN_ACCOUNT`; `NOT_OWNER` (`requesterKeyHash` is not the account's current owner key
+     hash); `INFEASIBLE_RECIPIENT` (D7 feasibility, the same function `REQUEST_WITHDRAWAL` uses);
+     `BELOW_MINIMUM`; `INSUFFICIENT_BALANCE`; otherwise `RESERVED`.
+  5. Otherwise it is ADR-065 D18 on a chain with an open vault, or `UNKNOWN_VAULT` without one.
+
+  *(r25)* **Amounts.** The datum carries no `vaultLovelace`, so:
+  - `ALL` resolves to the account's available balance in that vault;
+  - ADA vault: the claim's `vaultLovelace` is 0, and the amount must be at least
+    `min-ada-payout`;
+  - token vault, amount > 0: `vaultLovelace = min(min-ADA credit, payout-lovelace-cap)`;
+  - token vault, amount 0 (only `ALL` with no tokens): a credit-only claim of the whole credit, or
+    `BELOW_MINIMUM` if the credit is under `min-ada-payout`.
+
+  A `RESERVED` request reserves exactly the claim a `REQUEST_WITHDRAWAL` with these values would:
+  the claim id, the leaf, the status, the index entry and the settlement queue entry.
+
+  *(r25)* **One record always.**
+  - Malformed L1 content is decided at the codec boundary. A claim that does not decode, or whose
+    envelope disagrees with the observation, is ignored (the observer never emits one). A request
+    without a well-formed datum is `MALFORMED`.
+  - A deterministic input error while deciding (a value out of range, or a stored record that does
+    not decode: `IllegalArgumentException`, `ArithmeticException`) is `MALFORMED`. Its partial writes
+    are dropped, so every node and every replay decides the same.
+  - Store and commit failures are not decisions. Any other failure propagates, so the block's
+    application fails as a whole and a replay decides the request exactly once.
+  - A re-delivered request whose record exists changes nothing.
 - **R4. Pruning.** `asset-forced-withdrawal-v1` also reports burns of the policy's tokens. A record
   is deleted after the token burn is observed. A burned token can never
-  be referenced again, so pruning cannot re-arm trigger (b), and state stays bounded.
+  be referenced again, so pruning cannot re-arm trigger (b), and state stays bounded. *(r25)* A burn
+  of a token that has no record changes nothing. **Known limit:** in exit mode, a request minted
+  and burned in the same L1 block can leave a stale `DOMAIN_FROZEN` record when its burn
+  observation is applied before its request observation. It has no effect on funds, and the domain
+  is terminal.
 - **R5. Doctor check.** The doctor and genesis validation require that `forcedDeadlineMs` is at
   least 10 × (stability-depth time + anchor interval).
+
+  *(r25)* **Where it is checked.** The genesis settings are `machines.asset-payments.forced.*`:
+  `observer-id`, `deadline-ms` and `heartbeat-timeout-ms`. Each timing defaults to 72 h and must lie
+  in [24 h, 30 d] (§8). R5 reads `deadline-ms ≥ 10 × (d × 20 s + anchor interval)`, where `d` is
+  the larger of `min-stability-depth` and the consensus profile's `l1.stability-depth`:
+  - the depth term is consensus and is checked on every node;
+  - the anchor-interval term (`anchor.max-interval-minutes`) is checked only on a node that
+    anchors. A follower cannot know the leader's cadence and must not refuse a valid chain;
+  - the state-machine context passes both values (framework addition 11), because the plugin
+    settings never carry them.
+
+  The three settings join the settings digest only when present, so a chain without them keeps its
+  digest (ADR-065 I55).
+
+  *(r25)* **When `forced.*` is required.** It is required whenever an exit-mode observer or an open
+  vault is configured, because the exit-mode thread script takes the inbox policy and the deadline.
+  `forced.*` in turn requires the payout and exit-mode observers to be defined (a reserved forced
+  claim is confirmed like any claim; the freeze decides `DOMAIN_FROZEN`). The exit-mode observer's
+  thread pins are required, and on a settling node they must equal the executor's thread. The
+  forced observer must pin this domain and depth.
+
+  *(r25)* **Derivation check.** A settling node's `asset-settlement` executor carries
+  `forced-inbox.policy-id`, `heartbeat-timeout-ms`, `forced-deadline-ms`, `forced-key-prefix` and
+  `max-mint-window-ms`. At startup it derives `ForcedInboxValidator` and `ExitModeThreadValidator`
+  from these values plus the domain, the pinned anchor, the exit-mode policy, `max-pause-ms` and the
+  status key, and refuses to start unless the derived scripts are the pinned inbox policy and
+  exit-mode script hash. The ledger requires the executor's policy id, timings, key prefix and status
+  key to equal its genesis values. So R5 holds for the values the scripts enforce, and no separate
+  doctor command is needed.
 
   Each request costs its author a transaction fee plus min-ADA locked until the burn. The
   journal's back-pressure halts intake rather than dropping requests (ADR-041). The 72 h default
@@ -1248,6 +1350,47 @@ Exit mode is terminal in v1 (Q17).
   is needed.
 - **Mass exit.** Throughput is one shard spend per shard per block for each vault: 16 parallel
   lanes. M4a reports the measured figure.
+- *(r25)* **Node retention of exit proofs (framework addition 10).** Once the ledger has recorded
+  exit mode, `asset-payments` names the frozen height as its proof-retention floor, so a node that
+  prunes MPF proofs keeps every proof from the frozen root on: the status leaf, exit leaves,
+  reserved claims, deposit records and the absences user exits prove. After the freeze the ledger
+  refuses every intent, reservation and credit, so the state kept stays bounded. The floor is
+  node-local: it has no effect on consensus, chain identity or the settings digest. Proofs pruned
+  before exit mode was recorded are gone, so a chain with an exit-mode thread whose nodes prune
+  should set `state.proof-pruning.l1-stable-anchor-floor=true` (D8b). Two warnings cover this: at
+  startup, `asset-payments` warns when proof pruning is on without the anchor floor on a chain with
+  an exit-mode observer; in exit mode, the open vault's doctor warns when this node cannot serve the
+  status leaf's proof at the frozen height.
+- *(r25)* **User-side tools, as built.** In `asset-gateway-cardano-support`, each builder checks its
+  preconditions, refuses with a plain reason, and evaluates every script before returning:
+  - `EnterExitMode`: triggers (a), (b) and (c). The continuation is `EXIT(frozenRoot,
+    frozenHeight, frozenAtMs)` from the referenced live anchor; other tokens on the thread go to
+    the fee payer, and a min-UTxO top-up of the `EXIT` datum stays in the terminal thread.
+  - `ShardHistory`: a shard's paid-id set rebuilt from L1 history alone. It follows the shard
+    thread from the live output back to its bootstrap and reads each spend's ids from its shard
+    redeemer, or from the vault continuation the scripts require to list the same ids, or from a
+    `SweepPaidV1` output. Every step must reproduce that step's shard datum root, so any history
+    that omits, adds or reorders an insert is refused. A saved checkpoint is used only if its
+    outpoint is still on the thread and its ids fold to its root; a step bound limits the walk.
+  - `UserExits` (open-vault lanes, ADR-065) and `ProgrammableUserExits` (CIP-113 vaults,
+    ADR-061): proved `Accept` (D8f) in `NORMAL` under the live anchor or in `EXIT` under the frozen
+    root, and `Consolidate` (§4) in `EXIT`, each signed only by a fee payer. These join the claim
+    `Exit`, `BalanceExit` and the refunds.
+  - `ForcedRequests`: the R1 mint (a withdrawal, or an ADR-065 D18 release) and the R2 burn of one
+    requester's requests, either with each record's inclusion proof under the live anchor or with
+    the thread in `EXIT`. The burn builder returns, with the summed lovelace, every other token the
+    request outputs carry; R1 and R2 constrain only the inbox policy's tokens and the lovelace.
+
+  The QA tool (`qa/harness/asset-gateway/GatewayDevnet.java`) exposes them as `gw` commands. Its
+  `frozen-snapshot` command saves the proofs named users need (at the frozen height, or at the
+  live anchor's height in `NORMAL`), checking each one for its key, height, root and inclusion or
+  absence, and writes nothing if any fails. The exit commands read such a file as their proof
+  source (`GW_PROOFS=file:<file>`). This is proof saving by an explicit command, not the SDK's
+  automatic saving at every L1-stable anchor.
+- *(r25)* **Not built yet.** Snapshot publication to external stores, and the publish-before-
+  anchoring check; user-side `BalanceExit`, `Refund` and `Consolidate` builders for a dedicated
+  vault; the manual leader handover runbook (§1); exit-mode relaying by the node (the D9 relayer
+  still refuses in exit mode); and the measured mass-exit throughput.
 
 **8. Parameters.** All are script parameters with on-chain bounds:
 
@@ -2170,8 +2313,20 @@ bytes and behaviour (I14).
    library applies both directions to `miss()` (a terminal leaf that reads as a branch, a terminal
    fork that reads as the excluded id's own leaf) and bounds fork neighbor prefixes above the leaf
    level, as PR #113 does for the bridge.
+10. *(r25)* A node-local **proof-retention floor** named by the state machine:
+    `AppStateMachine.proofRetentionFloor(committedState)`, empty by default. `AppLedgerRuntime`
+    reads it from committed state before every prune and clamps both prune sites to it (the
+    scheduled pass and operator pruning), then reads it again under the MPF backend's write lock,
+    so a block that records a floor while a prune is under way still stops that prune. A read that
+    fails keeps every proof for that pass. The floor never enters consensus, chain identity or the
+    settings digest. A composite names the lowest floor of its components, each read through its
+    own namespace, and the indexing and role-workflow wrappers forward it. `asset-payments` returns
+    the frozen height once exit mode is recorded (D8g §7).
+11. *(r25)* `AppStateMachineContext.anchorMaxIntervalMs()`: this node's anchoring cadence, empty
+    when it does not anchor. It is node configuration, so a state machine may only validate against
+    it (D8g R5).
 
-Without 1–6, 8 and 9, the profile is not safe to fund. Items 1–4, 6, 8 and 9 are M4 entry gates. Item 5, anchor v2, is an M4 **deliverable**, so the M4 vault pins the final anchor hash. Item 7 gates M4b only.
+Without 1–6, 8 and 9, the profile is not safe to fund. Items 1–4, 6, 8 and 9 are M4 entry gates. Item 5, anchor v2, is an M4 **deliverable**, so the M4 vault pins the final anchor hash. Item 7 gates M4b only. *(r25)* Items 10 and 11 were delivered within M4a.
 
 **Distribution.** The bundles join the JVM ZIP like other optional bundles and stay off until
 selected. The ZIP and Central size budget is checked when they are added.
@@ -2185,7 +2340,7 @@ selected. The ZIP and Central size budget is checked when they are added.
 | M2 | `cardano-wallet-auth` | M1 (codecs) | V3 passes. The cryptographic oracles agree, or every disagreement is recorded. I10 and I11. |
 | M3 | Ingress: deposit observer, `DepositAdmission`, payment ledger without withdrawals, `asset-escrow` deposits | M1, M2 | On devnet, ADA and two native tokens are credited exactly once across restart and rescan. Every V5 fixture meets its stated expected outcome. A9 and A10 credit exactly the genuine deposits; the others never credit or halt. I1, I2, I13, I16, I29. |
 | M4 | Settlement: vault (`Settle`, `Exit`, `Accept`, governed claims), shard and policy validators; payout observer; relayer; brake; anchor v2, pinning, handoff and proof floor | M3; framework additions 1–4, 6, 8 and 9 (§7). Anchor v2 (item 5) is delivered within M4. | Co-signed `Settle` path, with each member running the body check. V6 negative suite for both redeemers. Measured `Settle` and `Exit` batch caps and costs. On devnet, an `Exit` after the owner node is stopped. A `Settle` racing an `Exit` on the same claim: exactly one succeeds. Partial and full devnet withdrawals in each asset while transfers continue. A third-party relayer pays a claim. The last liability is withdrawn from the last UTxO. A sub-minimum ADA request is rejected. A token payout supplemented by the builder succeeds. *(r16)* The claim reservation's feasibility check calls `CardanoAddresses.payableRecipient` (canonical pointer within the Conway limits, key payment credential, domain network), with a test (I19). *(r15)* The absence verifier's malformed-proof and completeness suites pass; measured caps cover units and full transaction size, with several vault inputs (`Follow`). Sustained `Settle` throughput and p95 latency are measured under the configured anchor interval. I5-I9, I12, I15, I17-I23, I26-I29. |
-| M4a | *(r5; r7)* Escape hatch: forced-withdrawal inbox, policy and observer; exit-mode thread and triggers (a)–(c); `Refund` and `BalanceExit`; exit leaves; snapshot publication; SDK proof saving and L1-only shard rebuild; leader handover runbook. *(r19)* Exit-mode relaying: claims proved against the frozen root with no exit delay and no live anchor; until then the M4 relayer refuses in exit mode ("exit-mode relaying is M4a"). | M4 | Devnet drills. (1) Stop all operators: after the heartbeat timeout anyone enters exit mode, and every account exits its frozen balance, every reserved claim is paid, every credited-but-unaccepted deposit is accepted by proof, and every uncredited deposit is refunded. Then the vault holds only the floor and unattributed value. (2) Censor one forced request: exit mode is triggered by trigger (b). (3) An honestly processed forced request cannot trigger exit mode. (4) A second `BalanceExit` fails. (5) `Settle` is rejected in exit mode. (6) Keep the domain paused: trigger (c) fires after `maxPauseMs`. Also the toggle case: `PAUSE`, then `RESUME`/`PAUSE` before `maxPauseMs`. A user `Exit` succeeds once the claim reaches its maximum age, proving the `PAUSED` status leaf, whose status is ignored. (7) Refund an `UNCREDITED` deposit, and fail to refund a credited one. (8) Two holders on the same shard redeem with **every operator API offline**, using only L1 and saved or published data. (9) Measured `BalanceExit` budget and mass-exit throughput. *(r15)* (10) Fragmented custody (hundreds of small accepted UTxOs) is consolidated in exit mode, then exited. (11) Several forced requests of one requester are burned in one transaction with one summed refund. I24, I25, I30, I32, I33. |
+| M4a | *(r5; r7)* Escape hatch: forced-withdrawal inbox, policy and observer; exit-mode thread and triggers (a)–(c); `Refund` and `BalanceExit`; exit leaves; snapshot publication; SDK proof saving and L1-only shard rebuild; leader handover runbook. *(r19)* Exit-mode relaying: claims proved against the frozen root with no exit delay and no live anchor; until then the M4 relayer refuses in exit mode ("exit-mode relaying is M4a"). *(r25)* **Status: in progress.** Built: the forced-withdrawal observer and ledger processing (R1–R5) with the `forced.*` genesis settings and the executor's derivation check; the `EnterExitMode` builder for triggers (a)–(c); the user-side forced-request mint and burn; `BalanceExit`, the refunds, proved `Accept` and `Consolidate` for open-vault lanes and CIP-113 vaults; the L1-only shard rebuild; proof saving to a file (`frozen-snapshot`); and the node's proof-retention floor (framework addition 10). Not built: the items listed in D8g §7. `devkit-open-vault-demo.sh forced` scripts the forced-request steps; no exit criterion's devnet drill is recorded as run yet. | M4 | Devnet drills. (1) Stop all operators: after the heartbeat timeout anyone enters exit mode, and every account exits its frozen balance, every reserved claim is paid, every credited-but-unaccepted deposit is accepted by proof, and every uncredited deposit is refunded. Then the vault holds only the floor and unattributed value. (2) Censor one forced request: exit mode is triggered by trigger (b). (3) An honestly processed forced request cannot trigger exit mode. (4) A second `BalanceExit` fails. (5) `Settle` is rejected in exit mode. (6) Keep the domain paused: trigger (c) fires after `maxPauseMs`. Also the toggle case: `PAUSE`, then `RESUME`/`PAUSE` before `maxPauseMs`. A user `Exit` succeeds once the claim reaches its maximum age, proving the `PAUSED` status leaf, whose status is ignored. (7) Refund an `UNCREDITED` deposit, and fail to refund a credited one. (8) Two holders on the same shard redeem with **every operator API offline**, using only L1 and saved or published data. (9) Measured `BalanceExit` budget and mass-exit throughput. *(r15)* (10) Fragmented custody (hundreds of small accepted UTxOs) is consolidated in exit mode, then exited. (11) Several forced requests of one requester are burned in one transaction with one summed refund. I24, I25, I30, I32, I33. |
 | M4b | *(new in r5)* `MIGRATE` and post-genesis vault addition. Its full spending and confirmation rules are specified in an ADR revision before work starts. | Framework addition 7 | Devnet: migrate a vault, with both its liabilities and its custody, to a new vault while transfers continue. Reconciliation shows no false deficit. |
 | M5 | Second consumer end to end, conformance kit, EUTxO helper adoption | M4a | `asset-escrow` passes the kit. EUTxO golden bytes unchanged (I14). Substitution passes, and an incompatible configuration fails closed. |
 | M6 | Hardening and qualification | M5 | Drills: multi-node failure, deep rollback (both D15b cases), relayer, signer and anchor outages, handoff under an anchor outage, contention. Wallet interoperability report covering Lace, Eternl, Yoroi and hardware wallets, mobile, user rejection, and unsupported `signData`. Metrics (D15a) running. Throughput, p50/p95/p99 finality latency, resource use and L1 costs reported for single-asset and multi-asset workloads. Trust and operations documentation. |
@@ -2231,6 +2386,12 @@ Evidence must be independent of the code under test.
 - Each tagged hash is computed outside the JVM, with Python `hashlib.blake2b` and `cbor2` in
   canonical mode.
 - Non-canonical encodings are rejected.
+- *(r25)* Forced requests: `forced-vectors.properties` holds the request id, the
+  `ForcedWithdrawalV1` datum (an exact amount and `ALL`) and the `asset-forced-withdrawal-claim-v1`
+  forms (request, `ALL` request, malformed request, burn); `open-vault-ledger-vectors.properties`
+  holds `record.forced-*` (`RESERVED`, `REJECTED`, `RELEASED`). Both are recomputed from the
+  documented formulas by `verify-asset-gateway-vectors.py`, and the Java codecs are checked against
+  them.
 
 **V3 — wallet authorization**
 - **Positive vectors** come from real wallets through CIP-30 `signData`: base, enterprise and
@@ -2894,3 +3055,20 @@ names "a direct ZeroJ validity proof" as the selected long-term settlement direc
   by transfer cannot be withdrawn through `Settle` (Q19, open). D7: the domain API reports an
   unqueued token claim as `EXIT_ONLY` and `GET info` reports `minQueuedVaultLovelace`. These are
   read-only views; consensus and wire formats are unchanged.
+- **r25** (2026-11-30): records what the M4a forced-request work built, after its Fable and Codex
+  reviews. The on-chain scripts are unchanged.
+  - D8g R1: the `asset-forced-withdrawal-v1` claim, its two kinds and event ordinals, and the
+    well-formedness limit `postedAtMs < 2^63`; the requester funds its mint from its key's
+    enterprise address.
+  - D8g R3: the `ForcedRecordV1` shape and reason codes, the order of the checks, the amount rules
+    (the datum carries no `vaultLovelace`), and the one-record rule: deterministic input errors are
+    `MALFORMED`, store failures fail the block.
+  - D8g R4: a burn without a record changes nothing; the known limit of a same-block mint and burn
+    in exit mode.
+  - D8g R5: the `forced.*` genesis settings; the depth term checked on every node and the anchor
+    interval only on an anchoring node; `forced.*` required with an exit-mode observer or an open
+    vault; the executor's startup derivation of the inbox and the exit-mode thread replaces a
+    separate doctor command.
+  - D8g §7: the node-local proof-retention floor (§7 framework additions 10 and 11), the anchor-floor
+    recommendation and its two warnings; the user-side tools as built; what is not built yet.
+  - §8: M4a status. §10 V2: the forced-request vectors.
