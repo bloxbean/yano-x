@@ -43,6 +43,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 
 /**
  * Catalog contributions for independently configured role participants inside a declarative composite.
@@ -119,6 +120,9 @@ public final class DeclarativeRoleProviders {
         @Override public Optional<TransitionKernel<?, ?>> transitionKernel() { return Optional.of(kernel); }
         @Override public void init(AppStateReader state, AppChainInfo info) { delegate.init(state, info); }
         @Override public AppCapabilityManifest capabilityManifest() { return delegate.capabilityManifest(); }
+        @Override public OptionalLong proofRetentionFloor(AppStateReader committedState) {
+            return delegate.proofRetentionFloor(committedState);
+        }
         @Override public List<ProofSubjectProvider> proofSubjectProviders() { return delegate.proofSubjectProviders(); }
         @Override public byte[] query(String path, byte[] params, AppQueryContext context) {
             return delegate.query(path, params, context);
