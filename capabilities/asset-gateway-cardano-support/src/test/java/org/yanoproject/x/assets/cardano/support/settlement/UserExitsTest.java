@@ -266,6 +266,59 @@ class UserExitsTest {
                 .hasMessageContaining("references no anchor");
     }
 
+    // ------------------------------------------------------------------ owner rotation, recipients, snapshot checks
+
+    /**
+     * Codex 7: after ROTATE_OWNER the exit leaf stays at the stable account id but names the new holder key; the
+     * holder id and the signing key are separate inputs, and only the proved leaf's holder key may sign.
+     */
+    @Test
+    void aRotatedOwnerExitsTheStableAccountsLeafWithTheNewKey() throws Exception {
+        OpenVaultWorld world = new OpenVaultWorld(OpenVaultBackend.JULC);
+        byte[] rotatedKey = PayoutWorld.filled(28, 0xd7);
+        world.state.put(exitKey(HOLDER), new ExitLeafV1(rotatedKey, LANE_A_ID, BigInteger.valueOf(250),
+                BigInteger.valueOf(1_500_000)).encode());
+        world.reanchor(1_001);
+        world.enterExitMode();
+        StateProof.Source frozen = key -> Optional.of(world.state.proof(key));
+        int shard = UserExits.balanceExitShard(world.pins, LANE_A, HOLDER);
+        byte[] recipient = PayoutWorld.cat(new byte[] {0x60}, rotatedKey);
+
+        OpenVaultTxBuilder.Built built = UserExits.balanceExit(world.openContext(PP), LANE_A, HOLDER, rotatedKey,
+                recipient, world.custody, world.shards[shard], world.mirrors[shard], frozen, 8, world.evaluator());
+        world.evaluate(built.transaction(), built.cbor(), built.resolvedInputs());
+        assertThat(built.requiredSigners()).singleElement().isEqualTo(rotatedKey);
+        assertThatThrownBy(() -> UserExits.balanceExit(world.openContext(PP), LANE_A, HOLDER,
+                OpenVaultWorld.HOLDER_KEY, recipient, world.custody, world.shards[shard], world.mirrors[shard],
+                frozen, 8, world.evaluator())).isInstanceOf(UserExits.Refused.class).hasMessageContaining("holder key");
+    }
+
+    /** Codex 8: a recipient pays a key by network and payment credential, whatever its stake part. */
+    @Test
+    void aRecipientPaysAKeyByNetworkAndPaymentCredential() {
+        byte[] key = PayoutWorld.filled(28, 0x41);
+        assertThat(UserExits.paysKey(PayoutWorld.cat(new byte[] {0x60}, key), key, 0)).isTrue();
+        assertThat(UserExits.paysKey(PayoutWorld.cat(new byte[] {0x00}, key, PayoutWorld.filled(28, 0x99)), key, 0))
+                .isTrue();
+        assertThat(UserExits.paysKey(PayoutWorld.cat(new byte[] {0x61}, key), key, 0)).isFalse();
+        assertThat(UserExits.paysKey(PayoutWorld.cat(new byte[] {0x70}, key), key, 0)).isFalse();
+        assertThat(UserExits.paysKey(PayoutWorld.cat(new byte[] {0x60}, PayoutWorld.filled(28, 0x42)), key, 0))
+                .isFalse();
+        assertThat(UserExits.paysKey(new byte[] {0x60}, key, 0)).isFalse();
+    }
+
+    /** Codex 5, 9: a saved absence proof must be of the exact key under the exact root. */
+    @Test
+    void anAbsenceProofIsCheckedForItsKeyAndRoot() {
+        OpenVaultWorld world = new OpenVaultWorld(OpenVaultBackend.JULC);
+        byte[] key = "ap/forced/missing".getBytes(StandardCharsets.US_ASCII);
+        var absence = world.state.absence(key);
+        assertThat(UserExits.provesAbsent(absence, key, world.state.root())).isTrue();
+        assertThat(UserExits.provesAbsent(absence, "ap/forced/other".getBytes(StandardCharsets.US_ASCII),
+                world.state.root())).isFalse();
+        assertThat(UserExits.provesAbsent(absence, key, PayoutWorld.filled(32, 1))).isFalse();
+    }
+
     private static StateProof.Source anchored(OpenVaultWorld world) {
         return key -> Optional.of(world.state.proof(key));
     }

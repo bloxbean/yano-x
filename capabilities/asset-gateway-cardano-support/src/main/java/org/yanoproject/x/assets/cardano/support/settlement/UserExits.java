@@ -289,11 +289,29 @@ public final class UserExits {
         MpfNormalizedNonMembershipProof proof = absence.orElseThrow(() -> new Refused("no absence proof of the"
                 + " deposit's record at the frozen root (height " + mode.frozenHeight() + "): the record exists (use"
                 + " refund-uncredited) or this node cannot prove it"));
-        if (!Arrays.equals(proof.key(), key) || !Arrays.equals(proof.stateRoot(), mode.frozenRoot())
-                || !proof.verify()) {
+        if (!provesAbsent(proof, key, mode.frozenRoot())) {
             throw new Refused("the absence proof is not of this deposit's record key at the frozen root");
         }
         return OpenVaultTxBuilder.refundAbsent(context, deposit, absenceData(proof), evaluator);
+    }
+
+    /** True when {@code proof} proves {@code key} absent under {@code root}. */
+    public static boolean provesAbsent(MpfNormalizedNonMembershipProof proof, byte[] key, byte[] root) {
+        try {
+            return Arrays.equals(proof.key(), key) && Arrays.equals(proof.stateRoot(), root) && proof.verify();
+        } catch (RuntimeException malformed) {
+            return false;
+        }
+    }
+
+    /**
+     * True when the raw Shelley address {@code recipient} pays the key {@code keyHash} on {@code networkId}: its payment
+     * credential is that key, whatever its stake part. A claim found this way is paid to its exact proved recipient.
+     */
+    public static boolean paysKey(byte[] recipient, byte[] keyHash, int networkId) {
+        return recipient != null && recipient.length >= 29 && (recipient[0] & 0x0f) == networkId
+                && ResolvedOutput.paymentCredential(recipient)
+                .filter(credential -> !credential.script() && Arrays.equals(credential.hash(), keyHash)).isPresent();
     }
 
     /** {@code AbsenceProof} as the scripts read it: the seven-field layout of the on-chain verifier. */
