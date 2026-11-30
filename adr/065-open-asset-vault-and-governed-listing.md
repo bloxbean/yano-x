@@ -1,6 +1,6 @@
 # ADR-065 — Open asset vault: one genesis vault for any native token, credited only after a governed listing
 
-- **Status:** Proposed (2026-11-30, r15). r2–r6 answer review rounds 1–5; r7–r14 are implementation-review clarifications by Fable and Codex
+- **Status:** Proposed (2026-11-30, r16). r2–r6 answer review rounds 1–5; r7–r14 are implementation-review clarifications by Fable and Codex
   (revision history).
 - **Extends:** ADR-059 r24 (the Cardano asset gateway, custody profile `anchored-claim-vault-v1`, and
   the `asset-payments` ledger, PR #111) and ADR-061 r5 (CIP-113 custody, PR #115).
@@ -746,6 +746,21 @@ balances already have (059-D8g R1–R5), with **no script change**:
   (D16). A released deposit is refunded in `NORMAL` by `RefundReleased` (V22).
 - **Pruning (R4) and the burn (R2)** are unchanged; the requester's min-ADA comes back on the burn.
 - **Who pays.** The request costs its author a fee and min-ADA until the burn, as for balances.
+- *(r16, FR2, FR3)* **Request fields.** The datum's `AccountId` must equal the deposit record's
+  beneficiary, and `requesterKeyHash` must be that account's owner: its current owner credential if the
+  account is registered, or else the payment key whose account id (059-D13, kind 0) equals the beneficiary,
+  so an unregistered beneficiary can still release without a censorable registration. Otherwise
+  `REJECTED(NOT_OWNER)`.
+- *(r16, FR5)* An exact `amount` is `REJECTED(MALFORMED)`; the withdrawal checks (`INFEASIBLE_RECIPIENT`,
+  `BELOW_MINIMUM`, `INSUFFICIENT_BALANCE`) do not apply to a release request.
+- *(r16, FR6)* On a chain without an open vault the outcome stays `REJECTED(UNKNOWN_VAULT)` with no
+  deposit lookup, so I55 holds.
+- *(r16, FR4)* **Out of scope.** A deposit recorded `DATUM_MALFORMED` is not releasable: it leaves through a
+  governed sweep in `NORMAL`, or `RefundUncredited` in exit mode when its refund fields are valid (D7).
+- *(r16, FR1)* **Prerequisite.** D18 reuses 059-D8g R1–R5, whose observer (`asset-forced-withdrawal-v1`)
+  and ledger processing (R3, R4) are ADR-059 M4a work and are not yet built. Until they are, I58 does not
+  hold, and trigger (b) is live on chain with nothing recording requests: anyone can mint a request and,
+  after `forcedDeadlineMs`, enter exit mode. No deployment beyond devnet may run before M4a lands.
 
 ## 6. Invariants
 
@@ -760,7 +775,7 @@ balances already have (059-D8g R1–R5), with **no script change**:
 | I55 | A chain without an open vault has byte-identical scripts, observer identities, settings digest, state keys and records to one built before this ADR. *(r11: the r10 exception is withdrawn.)* | D1, D2, D5 |
 | I56 | A record credited by `CLAIM_DEPOSIT` carries the claim's height, so no co-signed `Accept` merges a deposit that the referenced anchor does not show as credited. | D10 |
 | I57 | A lane credits nothing, by deposit or by claim, before finalized lane top-ups of at least `open-vault.continuation-floor` are recorded for it, the open vault's shard bootstrap is committed, and the 059-D8b anchor gate holds. That floor covers a last-holder exit continuation at the genesis byte-cost bound. | D6, D7, D8, D16 |
-| I58 | *(r15)* A held open-vault deposit always has a path out that live members cannot block: a forced release request is either recorded (released, or rejected for a stated reason) or, after `forcedDeadlineMs`, lets anyone enter exit mode, where the deposit is refundable from its own UTxO. | D18, D16 |
+| I58 | *(r15; r16: once 059-M4a is built)* A held open-vault deposit (any releasable reason; not `DATUM_MALFORMED`) always has a path out that live members cannot block: a forced release request is either recorded (released, or rejected for a stated reason) or, after `forcedDeadlineMs`, lets anyone enter exit mode, where the deposit is refundable from its own UTxO. | D18, D16 |
 
 ## 7. Compatibility
 
@@ -1054,3 +1069,6 @@ three observers producing identical claims on two nodes at different ledger heig
 - r15 (2026-11-30, maintainer decision on Q6): D18 adds a forced release of a held deposit through the
   existing forced inbox, with no script change (the request's `VaultId` field names the `DepositId`);
   I58; §3 censorship row and Q6 updated.
+- r16 (2026-11-30, from the D18 design review): D18 names its prerequisite (059-M4a forced-request
+  processing), fixes the account field and the owner check (including an unregistered beneficiary), the
+  exact-amount case, chains without an open vault, and excludes `DATUM_MALFORMED` deposits; I58 scoped.
