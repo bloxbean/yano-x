@@ -866,6 +866,9 @@ class AssetPaymentsOpenVaultTest {
         // FW2: an exit-mode thread comes with the forced inbox, whose reserved claims need a payout observer.
         Map<String, String> settings = new HashMap<>(AssetPaymentsPayoutTest.settings());
         settings.put("machines.asset-payments.exit-mode-observer-id", EXIT);
+        settings.put("observers." + EXIT + ".type", "asset-exit-mode-v1");
+        settings.put("observers." + EXIT + ".exit-mode.policy-id", OpenVaultFixture.EXIT_POLICY);
+        settings.put("observers." + EXIT + ".exit-mode.script-hash", OpenVaultFixture.EXIT_SCRIPT);
         OpenVaultFixture.forcedInbox(settings);
         chain = new Chain(new PaymentsHarness(settings));
         start();

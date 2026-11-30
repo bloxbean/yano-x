@@ -57,11 +57,10 @@ public final class AssetPaymentsStateMachineProvider implements AppStateMachineP
     public AppStateMachine create(AppStateMachineContext context) {
         AppChainConsensusProfile profile = context.consensusProfile().orElseThrow(() ->
                 new IllegalArgumentException("asset-payments requires the chain's consensus profile"));
-        // ADR-059 D8g R5 is checked on the chain's real depth and this node's anchoring cadence, which the plugin
-        // settings never carry.
+        // ADR-059 D8g R5: the depth term on every node, the cadence term only where this node anchors (R8); the plugin
+        // settings carry neither.
         AssetPaymentsSettings settings = AssetPaymentsSettings.parse(context.chainId(), context.settings(),
-                new AssetPaymentsSettings.FrameworkTiming(profile.l1StabilityDepth(), context.anchorMaxIntervalMs()
-                        .orElse(AssetPaymentsSettings.FrameworkTiming.DEFAULT_ANCHOR_INTERVAL_MS)));
+                new AssetPaymentsSettings.FrameworkTiming(profile.l1StabilityDepth(), context.anchorMaxIntervalMs()));
         pruningWarning(settings, context.settings()).ifPresent(warning -> LOG.warn("{}", warning));
         if (profile.l1StabilityDepth() < settings.minStabilityDepth()) {
             throw new IllegalArgumentException("asset-payments requires l1.stability-depth >= "

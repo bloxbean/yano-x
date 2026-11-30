@@ -447,13 +447,30 @@ class AssetPaymentsForcedWithdrawalTest {
     void aStoreFailurePropagatesAndRecordsNothing() {
         Chain chain = chain(dedicated());
         fund(chain);
-        chain.ledger.writer().put(AssetPaymentsContract.accountKey(alice.accountId()), new byte[] {0x01});
+        byte[] account = AssetPaymentsContract.accountKey(alice.accountId());
+        chain.ledger.failRead = key -> java.util.Arrays.equals(key, account);
         Map<String, byte[]> before = new TreeMap<>(chain.ledger.state);
         Hash32 id = nextRequestId();
         Message request = request(chain, id, alice, USDM_VAULT, 10L, alice.address(), alice);
-        assertThatThrownBy(() -> chain.block(request)).isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> chain.block(request)).isInstanceOf(IllegalStateException.class);
+        chain.ledger.failRead = key -> false;
         assertThat(record(chain, id)).isEmpty();
         assertThat(chain.ledger.state.keySet()).isEqualTo(before.keySet());
+    }
+
+    /** FW5: a deterministic input error while deciding is MALFORMED, its partial writes dropped. */
+    @Test
+    void aDeterministicInputErrorIsMalformed() {
+        Chain chain = chain(dedicated());
+        fund(chain);
+        chain.ledger.writer().put(AssetPaymentsContract.accountKey(alice.accountId()), new byte[] {0x01});
+        Map<String, byte[]> before = new TreeMap<>(chain.ledger.state);
+        Hash32 id = nextRequestId();
+        chain.block(request(chain, id, alice, USDM_VAULT, 10L, alice.address(), alice));
+        assertThat(reason(chain, id)).isEqualTo(ForcedReason.MALFORMED);
+        Map<String, byte[]> after = new TreeMap<>(chain.ledger.state);
+        after.remove(HexFormat.of().formatHex(AssetPaymentsContract.forcedKey(id)));
+        assertThat(after.keySet()).isEqualTo(before.keySet());
     }
 
     @Test
@@ -569,17 +586,24 @@ class AssetPaymentsForcedWithdrawalTest {
         Map<String, String> settings = dedicated();
         settings.put(M + "forced.deadline-ms", String.valueOf(24L * 3_600_000));
         settings.put(M + "forced.heartbeat-timeout-ms", String.valueOf(24L * 3_600_000));
-        assertThat(viaConfigParser(settings, Map.of("l1.stability-depth", "252"))).isNotNull();
-        assertThatThrownBy(() -> viaConfigParser(settings, Map.of("l1.stability-depth", "253")))
+        // A follower checks the depth term alone: 433 x 20 s exceeds 8,640 s, 432 x 20 s does not.
+        assertThat(viaConfigParser(settings, Map.of("l1.stability-depth", "432"))).isNotNull();
+        assertThatThrownBy(() -> viaConfigParser(settings, Map.of("l1.stability-depth", "433")))
                 .hasMessageContaining("R5");
+        // An anchoring node adds its own cadence: at 60 minutes the depth is bounded by 252.
+        Map<String, Object> leader = new LinkedHashMap<>(Map.of("l1.stability-depth", "252", "anchor.enabled",
+                "true", "anchor.signing-key", "11".repeat(32), "anchor.max-interval-minutes", "60"));
+        assertThat(viaConfigParser(settings, leader)).isNotNull();
+        leader.put("l1.stability-depth", "253");
+        assertThatThrownBy(() -> viaConfigParser(settings, leader)).hasMessageContaining("R5");
         Map<String, Object> anchoring = new LinkedHashMap<>(Map.of("l1.stability-depth", "1", "anchor.enabled",
                 "true", "anchor.signing-key", "11".repeat(32), "anchor.max-interval-minutes", "143"));
         assertThat(viaConfigParser(settings, anchoring)).isNotNull();
         anchoring.put("anchor.max-interval-minutes", "144");
         assertThatThrownBy(() -> viaConfigParser(settings, anchoring)).hasMessageContaining("R5");
-        // A node that does not anchor checks the framework's default cadence of 60 minutes.
-        assertThatThrownBy(() -> viaConfigParser(settings, Map.of("l1.stability-depth", "253",
-                "anchor.max-interval-minutes", "1"))).hasMessageContaining("R5");
+        // A follower of that same chain (depth 253, a cadence it cannot see) is not refused.
+        assertThat(viaConfigParser(settings, Map.of("l1.stability-depth", "253",
+                "anchor.max-interval-minutes", "144"))).isNotNull();
     }
 
     /** The chain's settings through {@code AppChainConfigParser} into the provider, as the runtime wires them. */
@@ -607,6 +631,23 @@ class AssetPaymentsForcedWithdrawalTest {
                         return Optional.of(MEMBERSHIP);
                     }
                 });
+    }
+
+    /** R7: a forced inbox needs the named payout and exit-mode observers defined, the latter pinned to the thread. */
+    @Test
+    void aForcedInboxNeedsItsPayoutAndExitModeObserverDefinitions() {
+        for (String missing : List.of("observers." + AssetPaymentsPayoutTest.PAYOUTS + ".type",
+                "observers." + EXIT + ".type", "observers." + EXIT + ".exit-mode.policy-id",
+                "observers." + EXIT + ".exit-mode.script-hash")) {
+            Map<String, String> settings = dedicated();
+            settings.remove(missing);
+            assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, settings)).as(missing)
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        // With a settling node, the exit-mode observer watches the executor's thread.
+        Map<String, String> settles = OpenVaultPinnedAnchorTest.withExecutor(new LinkedHashMap<>(open()));
+        settles.put("observers." + EXIT + ".exit-mode.script-hash", "32".repeat(28));
+        assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, settles)).hasMessageContaining("exit-mode");
     }
 
     /** FW2: a chain that runs the exit-mode thread (an exit-mode observer or an open vault) runs the inbox too. */

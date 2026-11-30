@@ -117,10 +117,14 @@ anchor (relayed and user exits, the censored trigger) are never pruned before ex
 | `gw enter-exit-mode paused <feeWallet> [submit]` | `NORMAL`: the anchored status is `PAUSED` or `HALTED` since at least `maxPauseMs` (7 d). |
 | `gw frozen-snapshot <file> <user>[=<accountId>][,...] <name\|unit\|request:tx#ix>...` | A node serves the frozen height (`EXIT`) or the live anchor's height (`NORMAL`; take it again after each anchor). Saves the status leaf, the holders' exit leaves of those lanes, their reserved open-vault claims, their refundable deposits' records or absences, every outstanding deposit record of those lanes, and the records of the named pending forced requests. Any proof that cannot be fetched or checked aborts it, and the file is left unchanged. |
 | `gw shard-set <shard> [maxSteps]` | Always: the open shard's paid ids rebuilt from L1 history, checked against its live root. It replays only from the last verified set in `$GW_DIR/shard-sets/` while that set is still on the thread. |
-| `gw forced-withdraw <user> <vault\|lane> <amount\|ALL> [requester] [submit]` | `NORMAL`: mints an R1 forced request of the user's account, funded and signed by the requester (default the user); the ledger records it `RESERVED` with the claim a withdrawal would reserve, or `REJECTED(reason)`. |
+| `gw forced-withdraw <holder>[=<accountIdHex>] <vault\|lane> <amount\|ALL> [requester] [payout] [submit]` | `NORMAL`: mints an R1 forced request of the holder's account, funded and signed by the requester (default the holder); the claim pays the payout wallet (default the requester), printed before submitting. After an owner rotation, name the account with `=<accountIdHex>` and sign with the new key's wallet. The ledger records it `RESERVED` with the claim a withdrawal would reserve, or `REJECTED(reason)`. |
 | `gw forced-release <tx#ix> [requester] [submit]` | `NORMAL`: the ADR-065 D18 request for a held open-vault deposit (`VaultId` = its `DepositId`, `ALL`); recorded `RELEASED`, then `refund-released`. |
 | `gw forced-status <requestId>` | Always: the request's `forced/<requestId>` record and its proof key, from the payments route `forced/{request_id}`. |
 | `gw forced-burn <requestId> [feeWallet] [submit]` | `NORMAL`: an anchor covers the record (its inclusion proof); `EXIT`: always. Burns the token, refunds its min-ADA to the requester, and the observed burn prunes the record. |
+
+The requester funds and signs its request alone, from outputs of its own key's enterprise address. For a stake-key
+account (credential kind 1) that is the enterprise address whose payment credential is the stake key hash: move a
+little ADA there first; a base address's outputs are locked by its payment key, which is not the account's key.
 
 `devkit-open-vault-demo.sh forced` (after `drill`) runs the forced-request steps: a forced withdrawal `RESERVED` then
 `PAID`, a `REJECTED(NOT_OWNER)` request, a D18 forced release then `RefundReleased`, and every request's burn pruning

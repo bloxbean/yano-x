@@ -92,9 +92,10 @@ import java.util.Set;
  * </pre>
  * Both are within [24 h, 30 d] (D8g §8), and {@code forced.deadline-ms} is at least 10 x (stability-depth time +
  * anchor interval) (R5): the depth is the larger of {@code min-stability-depth} and the chain's
- * {@code l1.stability-depth} (from the consensus profile), at 20 s per L1 block, and the anchor interval is this node's
- * {@code anchor.max-interval-minutes} when it anchors, else the framework default of 60 minutes. A forced inbox needs {@code payout-observer-id} (a reserved forced claim is
- * confirmed like any claim) and {@code exit-mode-observer-id} (the freeze decides {@code DOMAIN_FROZEN}).
+ * {@code l1.stability-depth} (from the consensus profile), at 20 s per L1 block, checked on every node; the anchor
+ * interval term, this node's {@code anchor.max-interval-minutes}, is checked only on a node that anchors. A forced
+ * inbox needs {@code payout-observer-id} (a reserved forced claim is confirmed like any claim) and
+ * {@code exit-mode-observer-id} (the freeze decides {@code DOMAIN_FROZEN}), both observers defined.
  *
  * <p><b>The open vault</b> (ADR-065 D1, D6, D15). Absent, nothing below exists and the settings digest is unchanged
  * (I55). Present:
@@ -243,15 +244,20 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
      * The framework values R5 is checked on (ADR-059 D8g): the chain's {@code l1.stability-depth} (consensus) and this
      * node's anchoring cadence {@code anchor.max-interval-minutes}. Neither reaches a state machine's plugin settings,
      * so the provider passes them from the consensus profile and the context.
+     *
+     * <p>The depth term is consensus and is checked on every node. The cadence is the anchoring node's own setting,
+     * so only a node that anchors ({@code anchorIntervalMs} present) checks it: a follower cannot know the leader's
+     * cadence and must not refuse a valid chain on a guess.
      */
-    record FrameworkTiming(int stabilityDepth, long anchorIntervalMs) {
-        /** The framework's default anchoring cadence, {@code anchor.max-interval-minutes = 60}. */
-        static final long DEFAULT_ANCHOR_INTERVAL_MS = 60 * 60_000L;
-        /** For parsing outside a runtime: no depth beyond {@code min-stability-depth}, the default cadence. */
-        static final FrameworkTiming DEFAULTS = new FrameworkTiming(0, DEFAULT_ANCHOR_INTERVAL_MS);
+    record FrameworkTiming(int stabilityDepth, java.util.OptionalLong anchorIntervalMs) {
+        /** For parsing outside a runtime: no depth beyond {@code min-stability-depth}, no anchoring cadence. */
+        static final FrameworkTiming DEFAULTS = new FrameworkTiming(0, java.util.OptionalLong.empty());
 
         FrameworkTiming {
-            if (stabilityDepth < 0 || anchorIntervalMs < 0) throw new IllegalArgumentException("framework timing");
+            java.util.Objects.requireNonNull(anchorIntervalMs, "anchor interval");
+            if (stabilityDepth < 0 || anchorIntervalMs.orElse(0) < 0) {
+                throw new IllegalArgumentException("framework timing");
+            }
         }
     }
 
@@ -411,6 +417,11 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
             // The requests the ledger records are this domain's, at the depth it enforces.
             checkObserverType(all, inbox.observerId(), FORCED_OBSERVER_TYPE, true);
             parsed.checkObserver(all, inbox.observerId(), FORCED_OBSERVER_TYPE);
+            // R7: a reserved forced claim is confirmed by the payout observer and the freeze decides DOMAIN_FROZEN, so
+            // both must be defined, the exit-mode one watching the thread the vault scripts take (its pins).
+            checkObserverType(all, payoutId, PAYOUT_OBSERVER_TYPE, true);
+            checkObserverType(all, exitModeId, EXIT_MODE_OBSERVER_TYPE, true);
+            checkExitModeObserver(all, exitModeId);
             checkForcedExecutor(all, inbox);
         });
         openVault.ifPresent(open -> {
@@ -449,7 +460,7 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
         long heartbeat = bounded(optional(settings, "forced.heartbeat-timeout-ms", fallback), 0, Long.MAX_VALUE / 4,
                 "forced.heartbeat-timeout-ms");
         String refusal = EscapeHatchParameters.refusal(deadline, heartbeat,
-                Math.max(minDepth, timing.stabilityDepth()), timing.anchorIntervalMs());
+                Math.max(minDepth, timing.stabilityDepth()), timing.anchorIntervalMs().orElse(0));
         if (refusal != null) throw new IllegalArgumentException(PREFIX + "forced.*: " + refusal);
         return Optional.of(new Forced(observerId, deadline, heartbeat));
     }
