@@ -804,6 +804,29 @@ public final class GatewayDevnet {
      * Registers the exit delegate's reward credential {@code Script(e)} (the bootstrap runbook step): every EXIT-only
      * action withdraws from it and fails on L1 until it is registered.
      */
+    /**
+     * The exit delegate's withdrawable reward balance, read from the user's L1 node ({@code accounts/<stake address>},
+     * {@code withdrawable_amount}). Conway withdraws a reward account whole, so every delegated EXIT action
+     * (balance-exit, consolidate, refund-uncredited, refund-absent) withdraws exactly this; a positive balance, such
+     * as a returned governance deposit, would otherwise block them. Refuses when the node cannot tell.
+     */
+    static BigInteger delegateRewardBalance() throws Exception {
+        String reward = AddressProvider.getRewardAddress(Credential.fromScript(
+                HEX.parseHex(need("open.exit-delegate-hash"))), Networks.testnet()).getAddress();
+        HttpResponse<String> response = HTTP.send(HttpRequest.newBuilder(URI.create(l1() + "accounts/" + reward))
+                .GET().build(), HttpResponse.BodyHandlers.ofString());
+        if (response.statusCode() != 200) {
+            throw new UserExits.Refused("the L1 node cannot read the exit delegate's reward account " + reward
+                    + " (HTTP " + response.statusCode() + "); a delegated exit-mode action must withdraw its whole"
+                    + " balance (is it registered? see register-delegate)");
+        }
+        String amount = JSON.readTree(response.body()).path("withdrawable_amount").asText("");
+        if (!amount.matches("\\d+")) {
+            throw new UserExits.Refused("the L1 node reports no withdrawable amount for " + reward);
+        }
+        return new BigInteger(amount);
+    }
+
     static void registerDelegate() throws Exception {
         String reward = AddressProvider.getRewardAddress(Credential.fromScript(HEX.parseHex(need("open.exit-delegate-hash"))),
                 Networks.testnet()).getAddress();
@@ -2401,7 +2424,7 @@ public final class GatewayDevnet {
             var context = new OpenVaultTxBuilder.Context(pins, exitMode, Optional.empty(),
                     List.of(output(need("ref.open.vault")), output(need("ref.open.delegate")),
                             output(need("ref.open.shard"))), userFunding(user), w.validFrom(), w.ttl(), pp,
-                    BigInteger.ZERO);
+                    delegateRewardBalance());
             List<ResolvedOutput> custody = outputs(need("open.address"));
             var built = UserExits.balanceExit(context, lane, holder, keyHash(user), rawAddress(user), custody,
                     shardInput, openShardMirror(shard, shardInput), UserExits.frozenProofs(mode,
@@ -2493,7 +2516,7 @@ public final class GatewayDevnet {
             Window w = window();
             var context = new OpenVaultTxBuilder.Context(openPins(), exitMode, Optional.empty(),
                     List.of(output(need("ref.open.vault")), output(need("ref.open.delegate"))), userFunding(feeWallet),
-                    w.validFrom(), w.ttl(), pp, BigInteger.ZERO);
+                    w.validFrom(), w.ttl(), pp, delegateRewardBalance());
             var built = UserExits.consolidate(context, lane, outputs(need("open.address")), maxInputs,
                     evaluator(backend));
             System.out.println("{\"lane\":\"" + lane + "\",\"merged\":" + built.resolvedInputs().stream()
@@ -2524,7 +2547,7 @@ public final class GatewayDevnet {
             Window w = window();
             var context = new OpenVaultTxBuilder.Context(pins, exitMode, Optional.empty(),
                     List.of(output(need("ref.open.vault")), output(need("ref.open.delegate"))), userFunding(wallet),
-                    w.validFrom(), w.ttl(), pp, BigInteger.ZERO);
+                    w.validFrom(), w.ttl(), pp, delegateRewardBalance());
             OpenVaultTxBuilder.Built built = absent
                     ? UserExits.refundAbsent(context, deposit, frozenAbsence(mode,
                             OpenVaultTxBuilder.depositKey(pins, deposit)), evaluator(backend))

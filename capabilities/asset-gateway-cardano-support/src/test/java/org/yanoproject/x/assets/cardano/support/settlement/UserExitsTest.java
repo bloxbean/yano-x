@@ -314,6 +314,40 @@ class UserExitsTest {
         }
     }
 
+    /**
+     * Codex 4: Conway withdraws a reward account whole, so a delegated EXIT action must withdraw the exit delegate's
+     * full live balance (e.g. a returned governance deposit). With a positive balance each delegated action withdraws
+     * exactly it, balances with it in the change, and passes the scripts on both backends.
+     */
+    @Test
+    void delegatedExitActionsWithdrawTheDelegatesWholePositiveBalanceOnBothBackends() throws Exception {
+        BigInteger reward = BigInteger.valueOf(2_500_000);
+        for (OpenVaultBackend backend : OpenVaultBackend.values()) {
+            OpenVaultWorld world = new OpenVaultWorld(backend);
+            ResolvedOutput held = world.deposit(OpenVaultWorld.UNLISTED, 40, 3_000_000);
+            world.put(world.record(held, 900, DepositRecordV1.Status.UNCREDITED,
+                    DepositAdmission.Reason.PENDING_LISTING));
+            world.state.put(exitKey(HOLDER), new ExitLeafV1(OpenVaultWorld.HOLDER_KEY, LANE_A_ID,
+                    BigInteger.valueOf(250), BigInteger.valueOf(1_500_000)).encode());
+            world.reanchor(1_001);
+            world.enterExitMode();
+            StateProof.Source frozen = key -> Optional.of(world.state.proof(key));
+            int shard = UserExits.balanceExitShard(world.pins, LANE_A, HOLDER);
+            List<OpenVaultTxBuilder.Built> built = List.of(
+                    UserExits.balanceExit(world.openContext(PP, reward), LANE_A, HOLDER, OpenVaultWorld.HOLDER_KEY,
+                            PayoutWorld.cat(new byte[] {0x60}, OpenVaultWorld.HOLDER_KEY), world.custody,
+                            world.shards[shard], world.mirrors[shard], frozen, 8, world.evaluator()),
+                    UserExits.consolidate(world.openContext(PP, reward), LANE_A, world.custody, 8,
+                            world.evaluator()),
+                    UserExits.refundUncredited(world.openContext(PP, reward), held, frozen, world.evaluator()));
+            for (OpenVaultTxBuilder.Built tx : built) {
+                world.evaluate(tx.transaction(), tx.cbor(), tx.resolvedInputs());
+                assertThat(tx.transaction().getBody().getWithdrawals()).singleElement()
+                        .satisfies(withdrawal -> assertThat(withdrawal.getCoin()).isEqualTo(reward));
+            }
+        }
+    }
+
     @Test
     void consolidateRunsInExitModeOnlyAndNeedsTwoOutputs() {
         OpenVaultWorld world = new OpenVaultWorld(OpenVaultBackend.AIKEN);
