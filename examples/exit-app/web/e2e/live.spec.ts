@@ -15,7 +15,10 @@
  *   EXIT_LIVE_WITHDRAW  <vaultId>:<amount>: post a forced withdrawal, follow it to PAID, then burn the request
  *   EXIT_LIVE_REQUEST   resume flow b with this request id (already at the inbox) instead of posting a new one
  *   EXIT_LIVE_RELEASE   1: post a forced release of the wallet's held deposit, then take the refund and burn
+ *   EXIT_LIVE_RELEASE_REQUEST  resume flow c with this release request id (already RELEASED) at the refund step
  *   EXIT_LIVE_PAID_CLAIM  a claim id that was paid: discovery must not offer it as READY
+ *   EXIT_LIVE_CLAIM     a claim id entered in the page: its card is listed (NOT_YET with its delay, or READY)
+ *   EXIT_LIVE_EXIT_CLAIM  1: if that entered claim is READY, exit it and follow it to PAID on every node
  *
  * Run: EXIT_LIVE_BUILDER=... EXIT_E2E_SEED=... npx playwright test e2e/live.spec.ts
  */
@@ -292,14 +295,31 @@ async function openApp(page: Page): Promise<void> {
   await page.addInitScript(([key, url]) => localStorage.setItem(key, url), [SAVED_BUILDER_KEY, BUILDER]);
   await page.goto('/');
   await expect(page.getByTestId('mode-banner')).toHaveAttribute('data-mode', 'NORMAL', { timeout: 30_000 });
+  // The saved builder is the one in use: the field shows it, under the no-pin warning.
+  await expect(page.getByTestId('builder-url')).toHaveValue(BUILDER);
+  await expect(page.getByTestId('builder-override-warning')).toBeVisible();
   await page.getByTestId('connect-wallet').click();
   await page.getByTestId('wallet-livewallet').click();
   await expect(page.getByTestId('wallet-connected')).toContainText('Live Test Wallet');
 }
 
+/** Every rule the page ran on the transaction under review, with its result and detail lines. */
+async function ruleResults(page: Page): Promise<string[]> {
+  const rows = page.getByTestId('checks').locator('[data-ok]');
+  const out: string[] = [];
+  for (let i = 0; i < await rows.count(); i++) {
+    const row = rows.nth(i);
+    const ok = await row.getAttribute('data-ok') === 'true';
+    out.push(`${ok ? 'PASS' : 'FAIL'} ${(await row.innerText()).replace(/\s*\n\s*/g, ' | ')}`);
+  }
+  return out;
+}
+
 /** Reviews, signs and follows the action sheet's transaction to confirmation; returns its id. */
 async function signAndConfirm(page: Page, step: string): Promise<string> {
   await expect(page.getByTestId('review')).toBeVisible({ timeout: 120_000 });
+  const rules = await ruleResults(page);
+  note(`${step}: rules`, { rules });
   const failing = await page.getByTestId('checks').locator('[data-ok="false"]').allInnerTexts();
   expect(failing, `${step}: the page's checks`).toEqual([]);
   const signedBefore = wallet.signed.length;
@@ -486,22 +506,40 @@ test('c: forced release of a held deposit, its refund, then its request burnt', 
   test.skip(process.env.EXIT_LIVE_RELEASE !== '1', 'set EXIT_LIVE_RELEASE=1');
   test.setTimeout(2_400_000);
   const found = await discover();
-  const release = found.exits.find((e) => e.kind === 'FORCED_RELEASE' && e.state === 'READY');
-  test.skip(!release, 'the wallet has no held deposit to release');
-  const depositId = String(release!.action.depositId);
-  const outpoint = release!.id.slice('FORCED_RELEASE:'.length);
-  const before = new Set(found.exits.map((e) => e.id));
-  await openApp(page);
-  await expect(page.getByTestId(`exit-REFUND_RELEASED:${outpoint}`).getByTestId('exit-state')).toContainText('blocked');
-  // The held deposit is offered in the forced panel; its request is checked against the card's deposit id.
-  await page.getByTestId(`exit-${release!.id}`).getByTestId('exit-act').click();
-  await expect(page.getByTestId('rule-request')).toHaveAttribute('data-ok', 'true', { timeout: 120_000 });
-  const mintTx = await signAndConfirm(page, 'c: FORCED_RELEASE');
-  note('c: request on L1', { mintTx, slot: await confirmedOnL1(mintTx), depositId, outpoint });
-  const { requestId, exit } = await newRequestId(before);
-  note('c: request', { requestId });
-  note('c: recorded', { records: await forcedOnNodes(requestId, 'RELEASED') });
-  await reconnect(page);
+  const resume = process.env.EXIT_LIVE_RELEASE_REQUEST ?? '';
+  let requestId: string;
+  let exit: LiveExit;
+  let outpoint: string;
+  let deposit: LiveExit;
+  if (resume) {
+    // Resume a release posted by an earlier run: its refund card and its request at the inbox.
+    requestId = resume;
+    exit = found.exits.find((e) => e.id === `FORCED_BURN:${requestId}`)!;
+    expect(exit, `request ${requestId} at the inbox`).toBeTruthy();
+    deposit = found.exits.find((e) => e.kind === 'REFUND_RELEASED' && e.state === 'READY')!;
+    expect(deposit, 'a released deposit to refund').toBeTruthy();
+    outpoint = deposit.id.slice('REFUND_RELEASED:'.length);
+    await openApp(page);
+  } else {
+    const release = found.exits.find((e) => e.kind === 'FORCED_RELEASE' && e.state === 'READY');
+    test.skip(!release, 'the wallet has no held deposit to release');
+    deposit = release!;
+    const depositId = String(release!.action.depositId);
+    outpoint = release!.id.slice('FORCED_RELEASE:'.length);
+    const before = new Set(found.exits.map((e) => e.id));
+    await openApp(page);
+    await expect(page.getByTestId(`exit-REFUND_RELEASED:${outpoint}`).getByTestId('exit-state'))
+      .toContainText('blocked');
+    // The held deposit is offered in the forced panel; its request is checked against the card's deposit id.
+    await page.getByTestId(`exit-${release!.id}`).getByTestId('exit-act').click();
+    await expect(page.getByTestId('rule-request')).toHaveAttribute('data-ok', 'true', { timeout: 120_000 });
+    const mintTx = await signAndConfirm(page, 'c: FORCED_RELEASE');
+    note('c: request on L1', { mintTx, slot: await confirmedOnL1(mintTx), depositId, outpoint });
+    ({ requestId, exit } = await newRequestId(before));
+    note('c: request', { requestId });
+    note('c: recorded', { records: await forcedOnNodes(requestId, 'RELEASED') });
+    await reconnect(page);
+  }
   const refundCard = `exit-REFUND_RELEASED:${outpoint}`;
   await expect(page.getByTestId(refundCard).getByTestId('exit-state')).toContainText('ready', { timeout: 300_000 });
   await tamperedIsRefused(page, refundCard);
@@ -510,10 +548,38 @@ test('c: forced release of a held deposit, its refund, then its request burnt', 
   const slot = await confirmedOnL1(refundTx);
   const paid = await paidToWallet(refundTx);
   note('c: refund on L1', { refundTx, slot, toWallet: units(paid) });
-  for (const asset of release!.amount?.assets ?? []) {
+  for (const asset of deposit.amount?.assets ?? []) {
     expect(paid.get(asset.unit) ?? 0n).toBeGreaterThanOrEqual(BigInt(asset.quantity));
   }
   await burnAndCheck(page, requestId, exit, 'c: FORCED_BURN');
+});
+
+test('d: an entered claim id is listed, and exited when ready', async ({ page }) => {
+  const claimId = (process.env.EXIT_LIVE_CLAIM ?? '').toLowerCase();
+  test.skip(!/^[0-9a-f]{64}$/.test(claimId), 'set EXIT_LIVE_CLAIM=<claimId>');
+  test.setTimeout(1_800_000);
+  await openApp(page);
+  await page.getByTestId('claim-ids').fill(claimId);
+  await page.getByTestId('claim-ids').blur();
+  const card = page.getByTestId(`exit-EXIT_CLAIM:${claimId}`);
+  await expect(card).toBeVisible({ timeout: 120_000 });
+  const state = (await card.getByTestId('exit-state').innerText()).trim();
+  const reason = await card.getByTestId('exit-reason').count() ? await card.getByTestId('exit-reason').innerText() : '';
+  note('d: entered claim', { claimId, state, reason, amount: await card.getByTestId('exit-amount').count()
+    ? await card.getByTestId('exit-amount').innerText() : null });
+  expect(state.toLowerCase()).toMatch(/ready|not yet/);
+  if (process.env.EXIT_LIVE_EXIT_CLAIM !== '1' || state !== 'ready') return;
+  await card.getByTestId('exit-act').click();
+  const exitTx = await signAndConfirm(page, 'd: EXIT_CLAIM');
+  const slot = await confirmedOnL1(exitTx);
+  note('d: exit on L1', { exitTx, slot, toWallet: units(await paidToWallet(exitTx)) });
+  for (const node of NODES) {
+    note('d: claim on node', await poll(`withdrawal ${claimId} PAID on ${node}`, 900_000, async () => {
+      const r = await json<{ withdrawal?: { status?: string; lifecycle?: string; l1TxId?: string } }>(
+        `${payments(node)}withdrawals/${claimId}`);
+      return r.withdrawal?.status === 'PAID' ? { node, ...r.withdrawal } : null;
+    }));
+  }
 });
 
 test('e: a paid claim is not offered as ready', async ({ page }) => {
