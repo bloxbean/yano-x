@@ -597,6 +597,10 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                                     return Optional.of(observationSettings.profile());
                                 }
                                 @Override
+                                public java.util.OptionalLong anchorMaxIntervalMs() {
+                                    return config.anchorMaxIntervalMs();
+                                }
+                                @Override
                                 public Optional<StateCommitmentIdentity> stateCommitmentIdentity() {
                                     return Optional.of(stateIdentityRef.get());
                                 }

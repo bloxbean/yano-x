@@ -53,6 +53,14 @@ public interface AppStateMachineContext {
         return Optional.empty();
     }
 
+    /**
+     * This node's anchoring cadence ({@link AppChainConfig#anchorMaxIntervalMs()}), empty when it does not anchor or
+     * the context is built outside the runtime. It is node configuration, so a machine may only validate against it.
+     */
+    default java.util.OptionalLong anchorMaxIntervalMs() {
+        return java.util.OptionalLong.empty();
+    }
+
     /** Immutable authenticated-state profile and chain-generation identity. */
     default Optional<StateCommitmentIdentity> stateCommitmentIdentity() {
         return Optional.empty();

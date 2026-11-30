@@ -54,6 +54,11 @@ tasks.named('processResources', ProcessResources) {
                 'OpenVaultExitDelegateAiken.plutus.json', 'OpenVaultValidatorAiken.plutus.json'
         into 'META-INF/yano/asset-gateway/open-vault-templates'
     }
+    // ADR-059 D8g: the forced inbox and the exit-mode thread, for EscapeHatchScripts' startup derivation check.
+    from(rootProject.file('capabilities/asset-gateway-onchain/src/main/resources/META-INF/plutus')) {
+        include 'ForcedInboxValidator.plutus.json', 'ExitModeThreadValidator.plutus.json'
+        into 'META-INF/yano/asset-gateway/escape-hatch-templates'
+    }
 }
 
 java {

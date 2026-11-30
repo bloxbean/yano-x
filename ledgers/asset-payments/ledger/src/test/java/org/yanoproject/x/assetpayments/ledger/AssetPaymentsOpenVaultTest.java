@@ -833,8 +833,10 @@ class AssetPaymentsOpenVaultTest {
 
     @Test
     void theFreezeAlsoServesAChainWithoutAnOpenVault() {
-        Map<String, String> settings = new HashMap<>(PaymentsHarness.settings());
+        // FW2: an exit-mode thread comes with the forced inbox, whose reserved claims need a payout observer.
+        Map<String, String> settings = new HashMap<>(AssetPaymentsPayoutTest.settings());
         settings.put("machines.asset-payments.exit-mode-observer-id", EXIT);
+        OpenVaultFixture.forcedInbox(settings);
         chain = new Chain(new PaymentsHarness(settings));
         start();
         chain.block(chain.exitMode());

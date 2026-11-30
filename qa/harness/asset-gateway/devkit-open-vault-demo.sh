@@ -16,6 +16,9 @@
 #           phase 1: the payments chain, anchor and shard bootstraps); later starts restart the same deployment
 #   drill   the OV5 lifecycle on the running chain (new token, held deposit, governed listing, lane top-up, claim,
 #           transfer, withdrawal to PAID, release and RefundReleased, restart parity); evidence in RUN/drill.log
+#   forced  the ADR-059 M4a forced-request drill, after drill (the OVNEW lane listed and funded): a forced withdrawal
+#           RESERVED then PAID, a REJECTED(NOT_OWNER) request, an ADR-065 D18 forced release then RefundReleased on L1,
+#           and each request's burn pruning its record; evidence in RUN/forced.log
 #   stop | status | urls | reset    as in devkit-demo.sh
 #
 # Environment (defaults in brackets): HTTP_A/B/C [7490/7491/7492], N2N_A/B/C [13760/13761/13762],
@@ -356,6 +359,69 @@ drill() {
   [ ${#FAILS[@]} -eq 0 ] && note "DRILL: PASS" || note "DRILL: FAIL (${FAILS[*]})"
 }
 
+forced_status() { gw forced-status "$1" 2>/dev/null; }
+
+forced_recorded() { # <requestId> <jq predicate on the record>
+  forced_status "$1" | jq -e ".found and (.record | $2)" >/dev/null
+}
+
+forced_pruned() { forced_status "$1" | jq -e '.found == false' >/dev/null; }
+
+claim_paid() { gw claim "$1" 2>/dev/null | jq -e '.status == "PAID"' >/dev/null; }
+
+forced_drill() {
+  FAILS=()
+  EVIDENCE=$RUN/forced.log
+  : > "$EVIDENCE"
+  note "M4a forced-request drill on chain $CHAIN ($(date -u +%FT%TZ)); run after drill (lane OVNEW listed and funded)"
+
+  note "step F1: a forced withdrawal of a credited lane balance is RESERVED, then PAID by Settle"
+  D=$(gw deposit-open user3 2000000 OVNEW 5000000 | tail -1); note "  $D"
+  DF=$(echo "$D" | jq -r .depositId)
+  until_true 120 record_on_all "$DF" '.status == "CREDITED"' || fail "user3 credit: $(gwn a open-deposit "$DF")"
+  OUT=$(gw forced-withdraw user3 OVNEW ALL submit); echo "$OUT" >> "$EVIDENCE"
+  R1=$(echo "$OUT" | head -1 | jq -r .requestId)
+  if until_true 180 forced_recorded "$R1" '.outcome == "RESERVED"'; then
+    pass "forced/$R1 RESERVED: $(forced_status "$R1" | jq -c .record)"
+  else fail "forced withdrawal not RESERVED: $(forced_status "$R1")"; fi
+  C1=$(forced_status "$R1" | jq -r .record.claimId)
+  for n in a b c; do note "    $n: $(gwn $n forced-status "$R1" | jq -c '{found, record}')"; done
+  if until_true 600 claim_paid "$C1"; then pass "forced claim $C1 PAID: $(gw claim "$C1")"
+  else fail "forced claim not PAID: $(gw claim "$C1")"; fi
+
+  note "step F2: a request signed by another wallet than the account's owner is REJECTED(NOT_OWNER)"
+  OUT=$(gw forced-withdraw user3 OVNEW 1000000 user1 submit); echo "$OUT" >> "$EVIDENCE"
+  R2=$(echo "$OUT" | head -1 | jq -r .requestId)
+  if until_true 180 forced_recorded "$R2" '.outcome == "REJECTED" and .reason == "NOT_OWNER"'; then
+    pass "forced/$R2 REJECTED(NOT_OWNER)"
+  else fail "NOT_OWNER: $(forced_status "$R2")"; fi
+
+  note "step F3: an ADR-065 D18 forced release of a held deposit, then RefundReleased on L1"
+  D=$(gw deposit-open user3 2000000 OVHOLD 5000000 | tail -1); note "  $D"
+  D3=$(echo "$D" | jq -r .depositId); D3TX=$(echo "$D" | jq -r .tx)
+  until_true 120 record_on_all "$D3" '.reason == "PENDING_LISTING"' || fail "held: $(gwn a open-deposit "$D3")"
+  OUT=$(gw forced-release "$D3TX#0" submit); echo "$OUT" >> "$EVIDENCE"
+  R3=$(echo "$OUT" | head -1 | jq -r .requestId)
+  if until_true 180 forced_recorded "$R3" '.outcome == "RELEASED"' \
+      && until_true 60 record_on_all "$D3" '.reason == "RELEASED"'; then
+    pass "forced/$R3 RELEASED($D3): $(gwn a open-deposit "$D3")"
+  else fail "forced release: $(forced_status "$R3")"; fi
+  until_true 300 anchored_at_least "$(gwn a open-deposit "$D3" | jq -r .height)" || fail "no anchor covers the release"
+  gw refund-released "$D3TX#0" submit | tee -a "$EVIDENCE"
+  if spent_on_l1 "$D3TX#0"; then pass "RefundReleased confirmed; deposit $D3TX#0 spent"; else fail "refund"; fi
+
+  note "step F4: each request's burn (R2, the record's inclusion proof) refunds its min-ADA and prunes the record"
+  for R in "$R1" "$R2" "$R3"; do
+    H=$(forced_status "$R" | jq -r '.record.height // 0')
+    until_true 300 anchored_at_least "$H" || fail "no anchor covers forced/$R (height $H)"
+    gw forced-burn "$R" submit | tee -a "$EVIDENCE"
+    if until_true 180 forced_pruned "$R"; then pass "forced/$R pruned after its burn"
+    else fail "forced/$R not pruned: $(forced_status "$R")"; fi
+  done
+  note "    a pruned token cannot be burned again: $(gw forced-burn "$R1" 2>/dev/null | jq -c .)"
+  [ ${#FAILS[@]} -eq 0 ] && note "FORCED DRILL: PASS" || note "FORCED DRILL: FAIL (${FAILS[*]})"
+}
+
 case "${1:-}" in
   start)
     if [ -f "$RUN/deployed" ]; then
@@ -369,6 +435,7 @@ case "${1:-}" in
     urls
     ;;
   drill) drill ;;
+  forced) forced_drill ;;
   stop) for n in a b c; do stop_node $n; done ;;
   status)
     echo "DevKit slot $(devkit_slot)"
@@ -381,5 +448,5 @@ case "${1:-}" in
     running a && { gw claims | jq -c '.[] | {sequence, vaultId, value, status, resolvedTx}'; } 2>/dev/null
     ;;
   urls) urls ;;
-  *) sed -n '2,25p' "$0"; exit 2 ;;
+  *) sed -n '2,27p' "$0"; exit 2 ;;
 esac

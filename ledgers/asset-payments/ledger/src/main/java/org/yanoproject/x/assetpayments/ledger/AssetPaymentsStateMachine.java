@@ -1411,17 +1411,16 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
      * exactly one {@code forced/<requestId>} record (R3), a burn deletes it (R4). Processing happens whatever the
      * domain status ({@code PAUSED} and {@code HALTED} included); only the recorded exit-mode freeze turns a request
      * into {@code DOMAIN_FROZEN}.
+     *
+     * <p>Malformed L1 content is decided at the codec boundary: an undecodable claim or one whose envelope disagrees
+     * is ignored (the observer never emits one), and a request without a well-formed datum is {@code MALFORMED}.
+     * Nothing else is caught: a store failure propagates and fails the block's application as a whole, so a replay
+     * decides the request exactly once, never a rejection on one node where another would reserve.
      */
     private void processForced(AssetAccounts.Store state, L1Observation observation, AppBlock block) {
         StagedStore staged = new StagedStore(state);
-        String counted;
-        try {
-            counted = forced(staged, observation, block);
-            staged.commit();
-        } catch (RuntimeException unexpected) {
-            dropped("forced", block.height(), unexpected);
-            return;
-        }
+        String counted = forced(staged, observation, block);
+        staged.commit();
         observe("forced", () -> diagnostics.count("forced." + counted));
     }
 
@@ -1446,14 +1445,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         }
         if (state.get(key).isPresent()) return "duplicate";
         StagedStore action = new StagedStore(state);
-        PaymentsRecords.ForcedRecordV1 record;
-        try {
-            record = decideForced(action, claim, block);
-        } catch (RuntimeException unexpected) {
-            // Every request gets exactly one record (I24): an unexpected failure discards the action, never the record.
-            dropped("forced-decision", block.height(), unexpected);
-            record = PaymentsRecords.ForcedRecordV1.rejected(PaymentsRecords.ForcedReason.MALFORMED, block.height());
-        }
+        PaymentsRecords.ForcedRecordV1 record = decideForced(action, claim, block);
         if (record.outcome() != PaymentsRecords.ForcedOutcome.REJECTED) action.commit();
         state.put(key, record.encode());
         return record.outcome() == PaymentsRecords.ForcedOutcome.REJECTED
@@ -1532,7 +1524,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
      * ADR-065 D18: a forced release of a held deposit, the {@code VaultId} field naming its {@code DepositId}. It is
      * released exactly as {@code RELEASE_DEPOSIT} would release it (the same refusal and the same transition), when
      * the datum's {@code AccountId} is the record's beneficiary and {@code requesterKeyHash} is that account's owner:
-     * its current owner credential when registered, else the payment key whose kind-0 account id is the beneficiary.
+     * its current owner credential when registered, else the key whose account id, as a payment (kind 0) or a stake
+     * (kind 1) credential, is the beneficiary.
      * An exact amount is {@code MALFORMED}; the withdrawal checks do not apply.
      */
     private PaymentsRecords.ForcedRecordV1 forcedRelease(StagedStore state, ForcedWithdrawalDatumV1 request,
@@ -1546,9 +1539,9 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         byte[] beneficiary = record.beneficiary();
         boolean owner = Arrays.equals(request.accountId(), beneficiary) && account(state, beneficiary)
                 .map(registered -> Arrays.equals(registered.keyHash(), request.requesterKeyHash()))
-                .orElseGet(() -> Arrays.equals(WalletAuthorizer.accountId(new CardanoCredential(
-                        CardanoCredential.Kind.PAYMENT_KEY, request.requesterKeyHash(), settings.addressNetworkId())),
-                        beneficiary));
+                .orElseGet(() -> java.util.stream.Stream.of(CardanoCredential.Kind.values()).anyMatch(kind ->
+                        Arrays.equals(WalletAuthorizer.accountId(new CardanoCredential(kind,
+                                request.requesterKeyHash(), settings.addressNetworkId())), beneficiary)));
         if (!owner) return rejected(PaymentsRecords.ForcedReason.NOT_OWNER, height);
         release(state, depositId, record, height);
         return PaymentsRecords.ForcedRecordV1.released(depositId, height);

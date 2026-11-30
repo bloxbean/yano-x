@@ -17,6 +17,14 @@ the datum is not well formed, so the ledger records `MALFORMED` rather than noth
 record. Claim schema `asset-forced-withdrawal-claim-v1` (`asset-gateway-settlement-v1.cddl`). The payments ledger
 reads it through `machines.asset-payments.forced.observer-id`.
 
+A node that settles also sets `effects.executors.asset-settlement.forced-inbox.policy-id`, `heartbeat-timeout-ms`,
+`forced-deadline-ms` (72 h each by default), `forced-key-prefix` (`ap/forced/`) and `max-mint-window-ms` (600000). At
+startup the executor derives the `ForcedInboxValidator` and the `ExitModeThreadValidator` from them (with the domain,
+the pinned anchor, `exit-mode.policy-id`, `max-pause-ms` and `domain-status-key`) and refuses to start unless they are
+the pinned inbox policy and `exit-mode.script-hash`; the payments ledger requires these keys to equal its genesis
+values on a chain with a forced inbox, so the timings it validates (D8g §8, R5) are the ones the scripts enforce.
+The user-side builders are `ForcedRequests` (request mint, recorded and exit-mode burns) in the support library.
+
 ## The `asset-settlement` executor
 
 One executor serves every vault of a chain, configured under `effects.executors.asset-settlement.*`. Every member
