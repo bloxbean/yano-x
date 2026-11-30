@@ -27,6 +27,8 @@ import org.yanoproject.x.assets.contracts.ProgrammableDepositDatumV1;
 import org.yanoproject.x.assets.contracts.DepositAdmission;
 import org.yanoproject.x.assets.contracts.DepositRecordV1;
 import org.yanoproject.x.assets.contracts.ExitModeObservationV1;
+import org.yanoproject.x.assets.contracts.ForcedWithdrawalDatumV1;
+import org.yanoproject.x.assets.contracts.ForcedWithdrawalObservationV1;
 import org.yanoproject.x.assets.contracts.OpenDepositClaimV1;
 import org.yanoproject.x.assets.contracts.ShardBootstrapObservationV1;
 import org.yanoproject.x.assets.contracts.DomainStatusV1;
@@ -83,8 +85,8 @@ import java.util.Set;
  * The #109 multi-asset payment ledger (ADR-059 D14): a genesis asset registry, accounts owned by
  * Cardano wallet credentials, session grants, transfers, owner rotation, deposit credit from
  * finalized L1 observations, withdrawal reservation (D7), payout confirmation (D10), and the threshold-governed
- * asset lifecycle and domain {@code PAUSE} / {@code RESUME} ({@link PaymentsGovernance}). The escape hatch comes in a
- * later stage.
+ * asset lifecycle and domain {@code PAUSE} / {@code RESUME} ({@link PaymentsGovernance}), and the escape hatch's
+ * forced-withdrawal requests (below).
  *
  * <p><b>Inputs.</b> User intents are the bodies of ordinary messages on
  * {@link AssetPaymentsContract#INTENT_TOPIC} ({@link PaymentsMessageV1}). Governed commands are privileged member
@@ -133,6 +135,13 @@ import java.util.Set;
  *
  * <p><b>Exit mode</b> (ADR-065 D16, 059-D8g §3). A finalized {@code asset-exit-mode-v1} observation is recorded once
  * in {@code ap/exit-mode}; from then on every intent is rejected ({@code EXIT_MODE}) and no deposit is credited.
+ *
+ * <p><b>Forced withdrawals</b> (D8g R3, R4; ADR-065 D18). With {@code forced.observer-id}, every finalized
+ * {@code asset-forced-withdrawal-v1} request gets exactly one {@code ap/forced/<requestId>} record, whatever the domain
+ * or registry status: {@code RESERVED(ClaimId)} with the claim a voluntary {@code REQUEST_WITHDRAWAL} would reserve,
+ * {@code RELEASED(DepositId)} through the {@code RELEASE_DEPOSIT} transition when its {@code VaultId} field names a
+ * held open-vault deposit, or {@code REJECTED(reason)}; after the exit-mode freeze every request is
+ * {@code DOMAIN_FROZEN}. The token's observed burn deletes the record.
  *
  * <p><b>Diagnostics</b> (D15a). {@link #operationalStatus()} reports node-local counts of what this node executed
  * (deposits credited, uncredited or unattributed by reason, payouts paid, no-op or mismatched by reason, intents by
@@ -191,9 +200,14 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
 
     /** The ~l1 topics of the observers this ledger reads beside deposits, wiring and payouts (ADR-065). */
     private boolean gateTopic(String topic) {
-        return settings.exitModeTopic().filter(topic::equals).isPresent() || settings.openVault()
+        return settings.exitModeTopic().filter(topic::equals).isPresent() || forcedTopic(topic) || settings.openVault()
                 .filter(open -> open.shardBootstrapTopic().equals(topic) || open.anchorTopic().equals(topic))
                 .isPresent();
+    }
+
+    /** ADR-059 D8g: the forced-withdrawal observer's topic, when this chain configures a forced inbox. */
+    private boolean forcedTopic(String topic) {
+        return settings.forced().filter(forced -> forced.topic().equals(topic)).isPresent();
     }
 
     @Override
@@ -326,6 +340,10 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 context.l1ObservationAt(context.originalMessageIndex(visible))
                         .map(SequencedL1Observation::observation)
                         .ifPresent(observation -> confirmPayout(state, observation, block));
+            } else if (forcedTopic(topic)) {
+                context.l1ObservationAt(context.originalMessageIndex(visible))
+                        .map(SequencedL1Observation::observation)
+                        .ifPresent(observation -> processForced(state, observation, block));
             } else if (gateTopic(topic)) {
                 context.l1ObservationAt(context.originalMessageIndex(visible))
                         .map(SequencedL1Observation::observation)
@@ -1245,16 +1263,35 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         Optional<DepositRecordV1> found = state.get(depositRecordKey(depositId)).map(DepositRecordV1::decode);
         if (found.isEmpty()) return Result.rejected("UNKNOWN_DEPOSIT");
         DepositRecordV1 record = found.get();
-        if (record.status() != DepositRecordV1.Status.UNCREDITED
-                || !DepositRecordV1.RELEASABLE.contains(record.reason())) {
-            return Result.rejected("NOT_RELEASABLE");
-        }
-        if (!openVaultRecord(record)) return Result.rejected("NOT_OPEN_VAULT");
+        Optional<String> refused = releaseRefusal(record);
+        if (refused.isPresent()) return Result.rejected(refused.get());
         byte[] accountId = authorized.envelope().accountId();
         if (!Arrays.equals(record.beneficiary(), accountId)) return Result.rejected("NOT_BENEFICIARY");
-        state.put(depositRecordKey(depositId), record.released(height).encode());
-        removeHeld(state, accountId, depositId);
+        release(state, depositId, record, height);
         return Result.accepted();
+    }
+
+    /**
+     * ADR-065 D9: why {@code record} cannot be released ({@code NOT_RELEASABLE}: not uncredited with a releasable
+     * reason; {@code NOT_OPEN_VAULT}: a dedicated vault's record), or empty when it can. Shared by
+     * {@code RELEASE_DEPOSIT} and the forced release of D18.
+     */
+    private Optional<String> releaseRefusal(DepositRecordV1 record) {
+        if (record.status() != DepositRecordV1.Status.UNCREDITED
+                || !DepositRecordV1.RELEASABLE.contains(record.reason())) {
+            return Optional.of("NOT_RELEASABLE");
+        }
+        if (!openVaultRecord(record)) return Optional.of("NOT_OPEN_VAULT");
+        return Optional.empty();
+    }
+
+    /**
+     * ADR-065 D9, D10: the one release transition, {@code UNCREDITED(r)} to {@code UNCREDITED(RELEASED)} at
+     * {@code height}, and the held-index entry's removal. Shared by {@code RELEASE_DEPOSIT} and D18.
+     */
+    private void release(AssetAccounts.Store state, Hash32 depositId, DepositRecordV1 record, long height) {
+        state.put(depositRecordKey(depositId), record.released(height).encode());
+        removeHeld(state, record.beneficiary(), depositId);
     }
 
     /**
@@ -1295,14 +1332,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         }
         // ADR-061 D14: voluntary withdrawals of a held asset are refused; forced withdrawals are not.
         if (entry.get().status().held()) return Result.rejected("ASSET_HELD").about(asset, amount);
-        // Feasibility (D7 step 1): a Shelley key-payment address on this network; a pointer only in canonical form
-        // within the Conway limits. For a CIP-113 vault (ADR-061 D7): a key-owned smart wallet of the pinned
-        // deployment for a claim that carries the asset; a lovelace-only claim may also pay a key address.
-        boolean feasible = entry.get().custody().isPresent()
-                ? CardanoAddresses.payableProgrammableRecipient(body.recipient(), entry.get().custody().get().plbHash(),
-                settings.addressNetworkId(), amount.signum() > 0)
-                : CardanoAddresses.payableRecipient(body.recipient(), settings.addressNetworkId());
-        if (!feasible) {
+        if (!feasible(entry.get(), body.recipient(), amount)) {
             return Result.rejected("INFEASIBLE_RECIPIENT").about(asset, amount);
         }
         BigInteger minAda = BigInteger.valueOf(settings.minAdaPayout());
@@ -1325,21 +1355,46 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         if (balance.map(ExitLeafV1::vaultLovelace).orElse(BigInteger.ZERO).compareTo(lovelace) < 0) {
             return Result.rejected("INSUFFICIENT_MIN_ADA_CREDIT").about(asset, amount);
         }
+        Hash32 claimId = reserveClaim(state, entry.get(), accountId, body.recipient(), amount, lovelace, block);
+        state.put(AssetPaymentsContract.intentClaimKey(authorized.intentId()), claimId.bytes());
+        return Result.accepted().about(asset, amount);
+    }
 
+    /**
+     * D7 step 1 feasibility: a Shelley key-payment address on this network; a pointer only in canonical form within
+     * the Conway limits. For a CIP-113 vault (ADR-061 D7): a key-owned smart wallet of the pinned deployment for a
+     * claim that carries the asset; a lovelace-only claim may also pay a key address.
+     */
+    private boolean feasible(RegistryEntryV1 entry, byte[] recipient, BigInteger amount) {
+        return entry.custody().isPresent()
+                ? CardanoAddresses.payableProgrammableRecipient(recipient, entry.custody().get().plbHash(),
+                settings.addressNetworkId(), amount.signum() > 0)
+                : CardanoAddresses.payableRecipient(recipient, settings.addressNetworkId());
+    }
+
+    /**
+     * D7: reserves {@code amount} and {@code lovelace} of the account's balance in {@code entry}'s vault and writes the
+     * immutable {@code USER_WITHDRAWAL} claim leaf with a {@code RESERVED} status, its dense index entry, and (on a
+     * chain with effects) its settlement queue entry. The caller has checked feasibility and the balances. Shared by
+     * {@code REQUEST_WITHDRAWAL} and a forced withdrawal (ADR-059 D8g R3), which reserve exactly the same claim.
+     */
+    private Hash32 reserveClaim(StagedStore state, RegistryEntryV1 entry, byte[] accountId, byte[] recipient,
+                                BigInteger amount, BigInteger lovelace, AppBlock block) {
+        Hash32 vaultId = entry.vaultId();
+        AssetId asset = entry.asset();
         long sequence = state.get(AssetPaymentsContract.claimSequenceKey())
                 .map(bytes -> PaymentsRecords.decodeU64s(bytes, 1)[0]).orElse(0L);
         AssetValue value = amount.signum() == 0 ? AssetValue.EMPTY : AssetValue.single(asset, amount);
-        Hash32 claimId = GatewayIds.claimId(settings.domainId(), body.vaultId(), ClaimKind.USER_WITHDRAWAL, accountId,
-                body.recipient(), value, lovelace, sequence);
-        ClaimLeafV1 leaf = new ClaimLeafV1(claimId, body.vaultId(), ClaimKind.USER_WITHDRAWAL, value, lovelace,
-                body.recipient(), block.height(), block.timestamp());
-        accounts.reserve(body.vaultId(), accountId, amount, lovelace);
+        Hash32 claimId = GatewayIds.claimId(settings.domainId(), vaultId, ClaimKind.USER_WITHDRAWAL, accountId,
+                recipient, value, lovelace, sequence);
+        ClaimLeafV1 leaf = new ClaimLeafV1(claimId, vaultId, ClaimKind.USER_WITHDRAWAL, value, lovelace, recipient,
+                block.height(), block.timestamp());
+        new AssetAccounts(AssetPaymentsContract.PREFIX, state).reserve(vaultId, accountId, amount, lovelace);
         payouts(state).writeReserved(state, leaf);
         state.put(AssetPaymentsContract.claimIndexKey(sequence), claimId.bytes());
-        state.put(AssetPaymentsContract.intentClaimKey(authorized.intentId()), claimId.bytes());
         state.put(AssetPaymentsContract.claimSequenceKey(), PaymentsRecords.encodeU64s(sequence + 1));
-        if (batching && queued(asset, amount, lovelace)) enqueue(state, body.vaultId(), claimId, block.timestamp());
-        return Result.accepted().about(asset, amount);
+        if (batching && queued(asset, amount, lovelace)) enqueue(state, vaultId, claimId, block.timestamp());
+        return claimId;
     }
 
     /** The claim records' layout ({@code claim/}, {@code claim-status/}, {@code domain-status}). */
@@ -1347,6 +1402,156 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         return new PayoutConfirmation(AssetPaymentsContract.PREFIX, settings.payoutObserverId().orElse("payouts"),
                 settings.domainId(), settings.exitDelayMs(), vaultId -> registry(state, vaultId).map(entry ->
                 new PayoutConfirmation.VaultBinding(entry.vaultId(), entry.asset())));
+    }
+
+    // ------------------------------------------------------------------ forced withdrawals (059-D8g R3, R4; 065-D18)
+
+    /**
+     * Records one finalized {@code asset-forced-withdrawal-v1} observation in one staged transition: a request gets
+     * exactly one {@code forced/<requestId>} record (R3), a burn deletes it (R4). Processing happens whatever the
+     * domain status ({@code PAUSED} and {@code HALTED} included); only the recorded exit-mode freeze turns a request
+     * into {@code DOMAIN_FROZEN}.
+     */
+    private void processForced(AssetAccounts.Store state, L1Observation observation, AppBlock block) {
+        StagedStore staged = new StagedStore(state);
+        String counted;
+        try {
+            counted = forced(staged, observation, block);
+            staged.commit();
+        } catch (RuntimeException unexpected) {
+            dropped("forced", block.height(), unexpected);
+            return;
+        }
+        observe("forced", () -> diagnostics.count("forced." + counted));
+    }
+
+    private String forced(StagedStore state, L1Observation observation, AppBlock block) {
+        byte[] anchor = observation.anchor() instanceof L1Observation.TransactionAnchor tx
+                ? tx.transactionHash() : null;
+        ForcedWithdrawalObservationV1 claim;
+        try {
+            claim = ForcedWithdrawalObservationV1.decode(observation.claim());
+        } catch (IllegalArgumentException | ArithmeticException undecodable) {
+            return "ignored";
+        }
+        if (!envelope(observation, anchor, claim.txId(), claim.eventOrdinal(), claim.slot(), claim.blockHash())) {
+            return "ignored";
+        }
+        byte[] key = AssetPaymentsContract.forcedKey(claim.requestId());
+        if (claim.kind() == ForcedWithdrawalObservationV1.Kind.BURN) {
+            // R4: a burned token can never be referenced again, so its record is no longer needed.
+            if (state.get(key).isEmpty()) return "burn.unrecorded";
+            state.delete(key);
+            return "burn.pruned";
+        }
+        if (state.get(key).isPresent()) return "duplicate";
+        StagedStore action = new StagedStore(state);
+        PaymentsRecords.ForcedRecordV1 record;
+        try {
+            record = decideForced(action, claim, block);
+        } catch (RuntimeException unexpected) {
+            // Every request gets exactly one record (I24): an unexpected failure discards the action, never the record.
+            dropped("forced-decision", block.height(), unexpected);
+            record = PaymentsRecords.ForcedRecordV1.rejected(PaymentsRecords.ForcedReason.MALFORMED, block.height());
+        }
+        if (record.outcome() != PaymentsRecords.ForcedOutcome.REJECTED) action.commit();
+        state.put(key, record.encode());
+        return record.outcome() == PaymentsRecords.ForcedOutcome.REJECTED
+                ? "rejected." + record.reason().name() : record.outcome().name().toLowerCase(Locale.ROOT);
+    }
+
+    private static PaymentsRecords.ForcedRecordV1 rejected(PaymentsRecords.ForcedReason reason, long height) {
+        return PaymentsRecords.ForcedRecordV1.rejected(reason, height);
+    }
+
+    /**
+     * R3: the request's one outcome. No registry status rejects it: a paused, held, winding-down or retired vault
+     * still reserves (r10, ADR-061 D14). Its {@code VaultId} field names a dedicated vault or a listed lane (a
+     * withdrawal), or, with an open vault, is looked up as a {@code DepositId} (ADR-065 D18, a release); on a chain
+     * without an open vault any other id is {@code UNKNOWN_VAULT} with no deposit lookup (FR6, I55).
+     */
+    private PaymentsRecords.ForcedRecordV1 decideForced(StagedStore state, ForcedWithdrawalObservationV1 claim,
+                                                       AppBlock block) {
+        long height = block.height();
+        if (!settings.domainId().equals(claim.domainId())) {
+            return rejected(PaymentsRecords.ForcedReason.WRONG_DOMAIN, height);
+        }
+        if (claim.request().isEmpty()) return rejected(PaymentsRecords.ForcedReason.MALFORMED, height);
+        if (frozen(state)) return rejected(PaymentsRecords.ForcedReason.DOMAIN_FROZEN, height);
+        ForcedWithdrawalDatumV1 request = claim.request().get();
+        Optional<RegistryEntryV1> entry = registry(state, request.vaultId());
+        if (entry.isPresent()) return forcedWithdrawal(state, entry.get(), request, block);
+        if (settings.openVault().isEmpty()) return rejected(PaymentsRecords.ForcedReason.UNKNOWN_VAULT, height);
+        return forcedRelease(state, request, height);
+    }
+
+    /**
+     * R3 {@code RESERVED}: the same claim a voluntary {@code REQUEST_WITHDRAWAL} reserves (D7), for the account's
+     * <b>current</b> owner credential. {@code ALL} withdraws the whole available balance. An ADA claim carries no
+     * {@code vaultLovelace}; a token claim spends {@code min(min-ADA credit, payout-lovelace-cap)} of the credit as its
+     * {@code vaultLovelace}; a token request that resolves to no tokens ({@code ALL} of an empty token balance) is a
+     * credit-only claim of the whole credit. Then the D7 and D11 checks, in the voluntary order.
+     */
+    private PaymentsRecords.ForcedRecordV1 forcedWithdrawal(StagedStore state, RegistryEntryV1 entry,
+                                                            ForcedWithdrawalDatumV1 request, AppBlock block) {
+        long height = block.height();
+        byte[] accountId = request.accountId();
+        Optional<AccountRecordV1> account = account(state, accountId);
+        if (account.isEmpty()) return rejected(PaymentsRecords.ForcedReason.UNKNOWN_ACCOUNT, height);
+        if (!Arrays.equals(account.get().keyHash(), request.requesterKeyHash())) {
+            return rejected(PaymentsRecords.ForcedReason.NOT_OWNER, height);
+        }
+        Optional<ExitLeafV1> balance = new AssetAccounts(AssetPaymentsContract.PREFIX, state)
+                .balance(entry.vaultId(), accountId);
+        BigInteger available = balance.map(ExitLeafV1::amount).orElse(BigInteger.ZERO);
+        BigInteger credit = balance.map(ExitLeafV1::vaultLovelace).orElse(BigInteger.ZERO);
+        BigInteger amount = request.amount().orElse(available);
+        BigInteger minAda = BigInteger.valueOf(settings.minAdaPayout());
+        BigInteger lovelace;
+        boolean belowMinimum;
+        if (entry.asset().isAda()) {
+            lovelace = BigInteger.ZERO;
+            belowMinimum = amount.compareTo(minAda) < 0;
+        } else if (amount.signum() == 0) {
+            lovelace = credit;
+            belowMinimum = lovelace.compareTo(minAda) < 0;
+        } else {
+            lovelace = credit.min(BigInteger.valueOf(settings.payoutLovelaceCap()));
+            belowMinimum = false;
+        }
+        if (!feasible(entry, request.recipient(), amount)) {
+            return rejected(PaymentsRecords.ForcedReason.INFEASIBLE_RECIPIENT, height);
+        }
+        if (belowMinimum) return rejected(PaymentsRecords.ForcedReason.BELOW_MINIMUM, height);
+        if (available.compareTo(amount) < 0) return rejected(PaymentsRecords.ForcedReason.INSUFFICIENT_BALANCE, height);
+        Hash32 claimId = reserveClaim(state, entry, accountId, request.recipient(), amount, lovelace, block);
+        return PaymentsRecords.ForcedRecordV1.reserved(claimId, height);
+    }
+
+    /**
+     * ADR-065 D18: a forced release of a held deposit, the {@code VaultId} field naming its {@code DepositId}. It is
+     * released exactly as {@code RELEASE_DEPOSIT} would release it (the same refusal and the same transition), when
+     * the datum's {@code AccountId} is the record's beneficiary and {@code requesterKeyHash} is that account's owner:
+     * its current owner credential when registered, else the payment key whose kind-0 account id is the beneficiary.
+     * An exact amount is {@code MALFORMED}; the withdrawal checks do not apply.
+     */
+    private PaymentsRecords.ForcedRecordV1 forcedRelease(StagedStore state, ForcedWithdrawalDatumV1 request,
+                                                         long height) {
+        Hash32 depositId = request.vaultId();
+        Optional<DepositRecordV1> found = state.get(depositRecordKey(depositId)).map(DepositRecordV1::decode);
+        if (found.isEmpty()) return rejected(PaymentsRecords.ForcedReason.UNKNOWN_VAULT, height);
+        if (!request.all()) return rejected(PaymentsRecords.ForcedReason.MALFORMED, height);
+        DepositRecordV1 record = found.get();
+        if (releaseRefusal(record).isPresent()) return rejected(PaymentsRecords.ForcedReason.NOT_RELEASABLE, height);
+        byte[] beneficiary = record.beneficiary();
+        boolean owner = Arrays.equals(request.accountId(), beneficiary) && account(state, beneficiary)
+                .map(registered -> Arrays.equals(registered.keyHash(), request.requesterKeyHash()))
+                .orElseGet(() -> Arrays.equals(WalletAuthorizer.accountId(new CardanoCredential(
+                        CardanoCredential.Kind.PAYMENT_KEY, request.requesterKeyHash(), settings.addressNetworkId())),
+                        beneficiary));
+        if (!owner) return rejected(PaymentsRecords.ForcedReason.NOT_OWNER, height);
+        release(state, depositId, record, height);
+        return PaymentsRecords.ForcedRecordV1.released(depositId, height);
     }
 
     // ------------------------------------------------------------------ settlement batches (D7 step 4)

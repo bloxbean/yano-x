@@ -2,9 +2,20 @@
 
 This module is the runtime bundle `org.yanoproject.x.asset-gateway.cardano` of ADR-059. It contributes the gateway's
 L1 observers (`asset-vault-deposit-v1`, `asset-vault-payout-v1`, `asset-anchor-v1`, `asset-shard-bootstrap-v1`,
-`asset-exit-mode-v1`), the
+`asset-exit-mode-v1`, `asset-forced-withdrawal-v1`), the
 `asset-anchor-handoff-v1` membership-handoff gate, and the `asset-settlement` effect executor. The settlement
 builders and the members' body check live in the pure support library `asset-gateway-cardano-support`.
+
+## The forced-withdrawal observer
+
+`asset-forced-withdrawal-v1` (ADR-059 D8g R1, R4) takes the shared `domain.*` keys, `forced-inbox.policy-id` (the
+`ForcedInboxValidator` hash, which is both the request-token policy and the inbox's enterprise address on the domain
+network) and `min-stability-depth`. For every phase-2-valid transaction it reports each inbox output carrying exactly
+one request token (event ordinal = output index) with its decoded `ForcedWithdrawalV1` datum, or with no request when
+the datum is not well formed, so the ledger records `MALFORMED` rather than nothing; and each burned request token
+(event ordinal = output count + position among the burned names), which prunes the ledger's `forced/<requestId>`
+record. Claim schema `asset-forced-withdrawal-claim-v1` (`asset-gateway-settlement-v1.cddl`). The payments ledger
+reads it through `machines.asset-payments.forced.observer-id`.
 
 ## The `asset-settlement` executor
 

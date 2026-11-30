@@ -265,12 +265,41 @@ class AssetPaymentsDomainApiTest {
 
     @Test
     void routesAreValidatedAndEveryRouteIsRead() {
-        assertThat(DomainApiRouteSet.validateAndOrder(api.routes())).hasSize(13);
+        assertThat(DomainApiRouteSet.validateAndOrder(api.routes())).hasSize(14);
         assertThat(api.routes()).allSatisfy(route -> {
             assertThat(route.access()).isEqualTo(DomainApiAccess.READ);
             assertThat(route.template()).startsWith("chains/{chain_id}/payments/");
         });
         assertThat(new AssetPaymentsDomainApiProvider().id()).isEqualTo("org.yanoproject.x.asset-payments");
+    }
+
+    /** ADR-059 D8g R3: a request's record and its proof key: inclusion once recorded, absence before or after. */
+    @Test
+    void theForcedRouteReadsARequestsRecordWithItsProofKey() throws Exception {
+        Hash32 requestId = Hash32.of(filled(32, 0x6d));
+        byte[] key = AssetPaymentsContract.forcedKey(requestId);
+        JsonNode absent = get(AssetPaymentsDomainApi.FORCED, "forced/x", Map.of("request_id", requestId.hex()));
+        assertThat(absent.path("found").asBoolean()).isFalse();
+        assertThat(absent.path("proof").path("keyHex").asText()).isEqualTo(HEX.formatHex(key));
+        assertThat(absent.path("proof").path("valueHex").isNull()).isTrue();
+        Hash32 claimId = Hash32.of(filled(32, 0x6e));
+        byte[] record = PaymentsRecords.ForcedRecordV1.reserved(claimId, 4).encode();
+        ledger.writer().put(key, record);
+        JsonNode found = get(AssetPaymentsDomainApi.FORCED, "forced/x", Map.of("request_id", requestId.hex()));
+        assertThat(found.path("found").asBoolean()).isTrue();
+        assertThat(found.path("record").path("outcome").asText()).isEqualTo("RESERVED");
+        assertThat(found.path("record").path("claimId").asText()).isEqualTo(claimId.hex());
+        assertThat(found.path("record").path("depositId").isNull()).isTrue();
+        assertThat(found.path("record").path("height").asLong()).isEqualTo(4);
+        assertThat(found.path("proof").path("valueHex").asText()).isEqualTo(HEX.formatHex(record));
+        assertThat(found.path("proof").path("proofPath").asText()).isEqualTo("app-chain/chains/" + CHAIN
+                + "/state/proof/" + HEX.formatHex(key) + "?height=" + ledger.height);
+        ledger.writer().put(key, PaymentsRecords.ForcedRecordV1.rejected(PaymentsRecords.ForcedReason.NOT_OWNER, 5)
+                .encode());
+        JsonNode rejected = get(AssetPaymentsDomainApi.FORCED, "forced/x", Map.of("request_id", requestId.hex()));
+        assertThat(rejected.path("record").path("outcome").asText()).isEqualTo("REJECTED");
+        assertThat(rejected.path("record").path("reason").asText()).isEqualTo("NOT_OWNER");
+        assertThat(rejected.path("record").path("claimId").isNull()).isTrue();
     }
 
     @Test

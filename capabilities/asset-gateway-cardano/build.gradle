@@ -121,7 +121,7 @@ tasks.register('verifyAssetGatewayCardanoArtifactBoundaries') {
         def supportClass = 'org/yanoproject/x/assets/cardano/support/settlement/PayoutTxBuilder.class'
         def providerClasses = ['AssetVaultDepositObserverProvider', 'AssetVaultPayoutObserverProvider',
                                'AssetAnchorObserverProvider', 'AssetShardBootstrapObserverProvider',
-                               'AssetExitModeObserverProvider',
+                               'AssetExitModeObserverProvider', 'AssetForcedWithdrawalObserverProvider',
                                'AnchorHandoffGateProvider', 'AssetSettlementExecutorFactory'].collect {
             "org/yanoproject/x/assets/cardano/gateway/${it}.class".toString()
         }

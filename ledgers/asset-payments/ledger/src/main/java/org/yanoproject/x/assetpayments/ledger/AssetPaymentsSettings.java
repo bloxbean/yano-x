@@ -4,6 +4,7 @@ import com.bloxbean.cardano.client.crypto.Blake2bUtil;
 import org.yanoproject.x.assetpayments.contracts.AssetPaymentsContract;
 import org.yanoproject.x.assetpayments.contracts.PaymentsRecords;
 import org.yanoproject.x.assets.contracts.AssetId;
+import org.yanoproject.x.assets.contracts.EscapeHatchParameters;
 import org.yanoproject.x.assets.contracts.GatewayIds;
 import org.yanoproject.x.assets.contracts.Hash32;
 import org.yanoproject.x.walletauth.IntentEnvelopeV1;
@@ -75,7 +76,25 @@ import java.util.Set;
  *                                                                         asset-exit-mode-v1 observer whose finalized
  *                                                                         observation freezes the ledger (ADR-065 D16)
  * open-vault.*                                                           ADR-065: at most one open vault (below)
+ * forced.*                                                               ADR-059 D8g: the forced-withdrawal inbox
+ *                                                                         (below)
  * </pre>
+ *
+ * <p><b>The forced-withdrawal inbox</b> (ADR-059 D8g R1-R5). Absent, nothing below exists and the settings digest is
+ * unchanged (I55). Present:
+ * <pre>
+ * forced.observer-id                                                     required; the asset-forced-withdrawal-v1
+ *                                                                         observer whose finalized requests the ledger
+ *                                                                         records in ap/forced/ (R3) and whose burns
+ *                                                                         prune them (R4); same domain and depth
+ * forced.deadline-ms (259200000)                                         the exit-mode thread's forcedDeadlineMs
+ * forced.heartbeat-timeout-ms (259200000)                                the exit-mode thread's heartbeatTimeoutMs
+ * </pre>
+ * Both are within [24 h, 30 d] (D8g §8), and {@code forced.deadline-ms} is at least 10 x (stability-depth time +
+ * anchor interval) (R5): the depth is the larger of {@code min-stability-depth} and the chain's
+ * {@code l1.stability-depth}, at 20 s per L1 block, and the anchor interval is the chain's
+ * {@code anchor.max-interval-minutes} (60). A forced inbox needs {@code payout-observer-id} (a reserved forced claim is
+ * confirmed like any claim) and {@code exit-mode-observer-id} (the freeze decides {@code DOMAIN_FROZEN}).
  *
  * <p><b>The open vault</b> (ADR-065 D1, D6, D15). Absent, nothing below exists and the settings digest is unchanged
  * (I55). Present:
@@ -109,7 +128,14 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                              long minAdaPayout, long payoutLovelaceCap, Settlement settlement,
                              long retireAfterWindDownMs, DatumBounds depositDatumBounds,
                              Optional<String> wiringObserverId, Optional<String> exitModeObserverId,
-                             Optional<OpenVault> openVault) {
+                             Optional<OpenVault> openVault, Optional<Forced> forced) {
+    /** ADR-059 D8g: the forced-withdrawal inbox the ledger records requests of, and its exit-mode timings. */
+    record Forced(String observerId, long deadlineMs, long heartbeatTimeoutMs) {
+        String topic() {
+            return "~l1/" + observerId;
+        }
+    }
+
     /**
      * ADR-065: the genesis open vault. {@code lanes} are the genesis lanes' registry entries; lanes listed later live
      * only in ledger state.
@@ -185,6 +211,8 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
     static final String SHARD_BOOTSTRAP_OBSERVER_TYPE = "asset-shard-bootstrap-v1";
     static final String ANCHOR_OBSERVER_TYPE = "asset-anchor-v1";
     static final String EXIT_MODE_OBSERVER_TYPE = "asset-exit-mode-v1";
+    static final String FORCED_OBSERVER_TYPE = "asset-forced-withdrawal-v1";
+    private static final Set<String> FORCED_SETTINGS = Set.of("observer-id", "deadline-ms", "heartbeat-timeout-ms");
     /** ADR-065 D6: the genesis byte-cost bound, 1.5 x today's 4310 lovelace per byte. */
     static final long DEFAULT_COINS_PER_UTXO_BYTE_BOUND = 6_465;
     private static final Set<String> OPEN_VAULT_SETTINGS = Set.of("script-hash", "address", "shard-policy",
@@ -323,10 +351,20 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                 throw new IllegalArgumentException(PREFIX + "an open vault needs exit-mode-observer-id (ADR-065 D5)");
             }
         }
+        Optional<Forced> forced = forced(settings, all, minDepth);
+        if (forced.isPresent()) {
+            if (payoutId.isEmpty()) {
+                throw new IllegalArgumentException(PREFIX + "a forced inbox needs payout-observer-id (ADR-059 D8g R3)");
+            }
+            if (exitModeId.isEmpty()) {
+                throw new IllegalArgumentException(PREFIX + "a forced inbox needs exit-mode-observer-id (ADR-059 D8g)");
+            }
+        }
         List<String> ids = new ArrayList<>(List.of(observerId));
         if (!payoutId.isEmpty()) ids.add(payoutId);
         wiringId.ifPresent(ids::add);
         if (!exitModeId.isEmpty()) ids.add(exitModeId);
+        forced.ifPresent(inbox -> ids.add(inbox.observerId()));
         openVault.ifPresent(open -> {
             ids.add(open.shardBootstrapObserverId());
             ids.add(open.anchorObserverId());
@@ -338,11 +376,16 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                 profileId, profileVersion, domainId, observerId,
                 payoutId.isEmpty() ? Optional.empty() : Optional.of(payoutId), ttl, minDepth, exitDelay, vaults,
                 minAdaPayout, payoutLovelaceCap, settlement, retireAfter, datumBounds(all, observerId), wiringId,
-                exitModeId.isEmpty() ? Optional.empty() : Optional.of(exitModeId), openVault);
+                exitModeId.isEmpty() ? Optional.empty() : Optional.of(exitModeId), openVault, forced);
         parsed.checkObserver(all, observerId, OBSERVER_TYPE);
         wiringId.ifPresent(id -> parsed.checkObserver(all, id, WIRING_OBSERVER_TYPE));
         parsed.payoutObserverId.ifPresent(id -> parsed.checkObserver(all, id, PAYOUT_OBSERVER_TYPE));
         parsed.exitModeObserverId.ifPresent(id -> checkObserverType(all, id, EXIT_MODE_OBSERVER_TYPE, false));
+        forced.ifPresent(inbox -> {
+            // The requests the ledger records are this domain's, at the depth it enforces.
+            checkObserverType(all, inbox.observerId(), FORCED_OBSERVER_TYPE, true);
+            parsed.checkObserver(all, inbox.observerId(), FORCED_OBSERVER_TYPE);
+        });
         openVault.ifPresent(open -> {
             // ADR-065 D5 (r5, F24): the credit gate and the freeze read these observers' facts, so all are required.
             checkObserverType(all, observerId, OBSERVER_TYPE, true);
@@ -357,6 +400,46 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
             parsed.checkExecutor(all, open);
         });
         return parsed;
+    }
+
+    /**
+     * ADR-059 D8g: the {@code forced.*} block, or empty when the genesis has none. The timings must be within the
+     * exit-mode thread's bounds (§8), and the deadline must leave R5's margin over the stability depth and the anchor
+     * interval this chain runs with.
+     */
+    private static Optional<Forced> forced(Map<String, String> settings, Map<String, String> all, int minDepth) {
+        boolean any = settings.keySet().stream().anyMatch(key -> key.startsWith("forced."));
+        if (!any) return Optional.empty();
+        for (String key : settings.keySet()) {
+            if (key.startsWith("forced.") && !FORCED_SETTINGS.contains(key.substring("forced.".length()))) {
+                throw new IllegalArgumentException("unknown forced setting " + PREFIX + key);
+            }
+        }
+        String observerId = required(settings, "forced.observer-id");
+        String fallback = String.valueOf(EscapeHatchParameters.DEFAULT_TIMEOUT_MS);
+        long deadline = bounded(optional(settings, "forced.deadline-ms", fallback), 0, Long.MAX_VALUE / 4,
+                "forced.deadline-ms");
+        long heartbeat = bounded(optional(settings, "forced.heartbeat-timeout-ms", fallback), 0, Long.MAX_VALUE / 4,
+                "forced.heartbeat-timeout-ms");
+        long depth = Math.max(minDepth, chainSetting(all, "l1.stability-depth", 0, 100_000));
+        long anchorMinutes = chainSetting(all, "anchor.max-interval-minutes", 60, 1_000_000);
+        String refusal = EscapeHatchParameters.refusal(deadline, heartbeat, depth,
+                Math.multiplyExact(anchorMinutes <= 0 ? 60 : anchorMinutes, 60_000L));
+        if (refusal != null) throw new IllegalArgumentException(PREFIX + "forced.*: " + refusal);
+        return Optional.of(new Forced(observerId, deadline, heartbeat));
+    }
+
+    /** A numeric chain setting outside {@code machines.*}, or its default when absent or blank. */
+    private static long chainSetting(Map<String, String> all, String key, long fallback, long max) {
+        String value = all.get(key);
+        if (value == null || value.isBlank()) return fallback;
+        try {
+            long parsed = Long.parseLong(value.trim());
+            if (parsed < 0 || parsed > max) throw new IllegalArgumentException(key + " is out of range");
+            return parsed;
+        } catch (NumberFormatException invalid) {
+            throw new IllegalArgumentException(key + " must be an integer", invalid);
+        }
     }
 
     /**
@@ -737,7 +820,7 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
         String key = "observers." + observerId + ".type";
         String actual = all.get(key);
         if (actual == null || actual.isBlank()) {
-            if (required) throw new IllegalArgumentException(key + " is required with an open vault (ADR-065 D5)");
+            if (required) throw new IllegalArgumentException(key + " is required (ADR-065 D5, ADR-059 D8g)");
             return;
         }
         if (!type.equals(actual.trim())) throw new IllegalArgumentException(key + " must be " + type);
@@ -800,6 +883,12 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
         wiringObserverId.ifPresent(id -> fields.add("cip113.wiring-observer-id=" + id));
         // ADR-065 (I55): the freeze observer and the open vault join the digest only when configured.
         exitModeObserverId.ifPresent(id -> fields.add("exit-mode-observer-id=" + id));
+        // ADR-059 D8g (I55): the forced inbox joins the digest only when configured.
+        forced.ifPresent(inbox -> {
+            fields.add("forced.observer-id=" + inbox.observerId());
+            fields.add("forced.deadline-ms=" + inbox.deadlineMs());
+            fields.add("forced.heartbeat-timeout-ms=" + inbox.heartbeatTimeoutMs());
+        });
         openVault.ifPresent(open -> {
             fields.add("open-vault.script-hash=" + HexFormat.of().formatHex(open.scriptHash()));
             fields.add("open-vault.address=" + open.address());
@@ -863,11 +952,13 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
         expected.put("min-stability-depth", String.valueOf(minStabilityDepth));
         // ADR-061 D6: the wiring observer pins only the deployment's params policy, never the vaults or the wiring.
         boolean wiring = type.equals(WIRING_OBSERVER_TYPE);
+        // ADR-059 D8g: the forced-withdrawal observer pins the domain and depth, never the vaults.
+        boolean vaultless = wiring || type.equals(FORCED_OBSERVER_TYPE);
         if (wiring) {
             // r5: the wiring observer reports the outputs of exactly this domain's deployment.
             cip113ParamsPolicy().ifPresent(policy -> expected.put("params-policy", HexFormat.of().formatHex(policy)));
         }
-        for (int index = 0; !wiring && index < vaults.size(); index++) {
+        for (int index = 0; !vaultless && index < vaults.size(); index++) {
             PaymentsRecords.RegistryEntryV1 vault = vaults.get(index);
             expected.put("vaults." + index + ".asset", vault.asset().toString());
             expected.put("vaults." + index + ".script-hash", HexFormat.of().formatHex(vault.scriptHash()));
@@ -906,7 +997,7 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                 throw new IllegalArgumentException(observer + key + " differs from " + PREFIX + key);
             }
         });
-        if (!wiring && all.containsKey(observer + "vaults." + vaults.size() + ".asset")) {
+        if (!vaultless && all.containsKey(observer + "vaults." + vaults.size() + ".asset")) {
             throw new IllegalArgumentException(observer + "vaults lists more vaults than the ledger registry");
         }
     }

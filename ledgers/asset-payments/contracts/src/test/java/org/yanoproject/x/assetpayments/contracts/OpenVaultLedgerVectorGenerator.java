@@ -12,9 +12,9 @@ import java.util.Optional;
 
 /**
  * Generates the ADR-065 OV1 ledger vectors: the {@code ASSET_REGISTER} command, the deposit-action body and the
- * open-vault state records. The committed {@code open-vault-ledger-vectors.properties} is checked by
- * {@link OpenVaultLedgerCodecsTest} against this generator and recomputed by the gateway's independent Python verifier
- * ({@code verifyAssetPaymentsOpenVaultVectors}).
+ * open-vault state records, and the ADR-059 M4a forced-request records. The committed
+ * {@code open-vault-ledger-vectors.properties} is checked by {@link OpenVaultLedgerCodecsTest} against this generator
+ * and recomputed by the gateway's independent Python verifier ({@code verifyAssetPaymentsOpenVaultVectors}).
  */
 public final class OpenVaultLedgerVectorGenerator {
     private OpenVaultLedgerVectorGenerator() {
@@ -46,6 +46,13 @@ public final class OpenVaultLedgerVectorGenerator {
         out.put("record.open-vault-gate-open", hex.formatHex(PaymentsRecords.OpenVaultGateV1.NONE
                 .withShardBootstrap(id(0x71)).withAnchorBootstrap(id(0x72), 5).withAnchorAdvance(id(0x73)).encode()));
         out.put("record.exit-mode", hex.formatHex(new PaymentsRecords.ExitModeV1(id(0x81), id(0x82), 7, 8, 9)
+                .encode()));
+        // ADR-059 D8g R3, ADR-065 D18: the three outcomes of ap/forced/<RequestId>.
+        out.put("record.forced-reserved", hex.formatHex(PaymentsRecords.ForcedRecordV1.reserved(id(0x91), 12)
+                .encode()));
+        out.put("record.forced-rejected", hex.formatHex(PaymentsRecords.ForcedRecordV1.rejected(
+                PaymentsRecords.ForcedReason.NOT_OWNER, 13).encode()));
+        out.put("record.forced-released", hex.formatHex(PaymentsRecords.ForcedRecordV1.released(id(0x92), 14)
                 .encode()));
         return out;
     }

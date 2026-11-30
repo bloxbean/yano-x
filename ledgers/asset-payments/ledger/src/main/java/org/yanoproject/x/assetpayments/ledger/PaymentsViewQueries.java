@@ -65,6 +65,8 @@ final class PaymentsViewQueries {
     static final String CLAIM = "asset-payments/claim";
     static final String CLAIMS_OF = "asset-payments/claims-of";
     static final String INTENT_CLAIM = "asset-payments/intent-claim";
+    /** ADR-059 D8g R3: the {@code forced/<requestId>} record of a forced-withdrawal request, or empty. */
+    static final String FORCED = "asset-payments/forced";
     static final int MAX_CLAIM_SCAN = 2_048;
     static final int MAX_CLAIMS_PER_PAGE = 64;
     static final int MAX_BATCH_SCAN = 64;
@@ -90,6 +92,7 @@ final class PaymentsViewQueries {
             case CLAIMS_OF -> Optional.of(claimsOf(state, request));
             case INTENT_CLAIM ->
                     Optional.of(single(state.get(AssetPaymentsContract.intentClaimKey(Hash32.of(request)))));
+            case FORCED -> Optional.of(single(state.get(AssetPaymentsContract.forcedKey(Hash32.of(request)))));
             // ADR-065 D13: the open-vault views, each from this one snapshot.
             default -> openVault.query(path, request, state);
         };
