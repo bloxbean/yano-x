@@ -766,13 +766,11 @@ public final class PaymentsRecords {
 
     /**
      * Why a forced-withdrawal request was rejected: the exhaustive list of ADR-059 D8g R3, plus ADR-065 D18's
-     * {@code NOT_RELEASABLE}, and {@code INTERNAL_ERROR} when deciding failed unexpectedly (the request still gets its
-     * one record). {@code NONE} is the reason of every other outcome.
+     * {@code NOT_RELEASABLE}. {@code NONE} is the reason of every other outcome.
      */
     public enum ForcedReason {
         NONE(0), MALFORMED(1), WRONG_DOMAIN(2), UNKNOWN_ACCOUNT(3), NOT_OWNER(4), UNKNOWN_VAULT(5),
-        INFEASIBLE_RECIPIENT(6), BELOW_MINIMUM(7), INSUFFICIENT_BALANCE(8), DOMAIN_FROZEN(9), NOT_RELEASABLE(10),
-        INTERNAL_ERROR(11);
+        INFEASIBLE_RECIPIENT(6), BELOW_MINIMUM(7), INSUFFICIENT_BALANCE(8), DOMAIN_FROZEN(9), NOT_RELEASABLE(10);
 
         private final int code;
 

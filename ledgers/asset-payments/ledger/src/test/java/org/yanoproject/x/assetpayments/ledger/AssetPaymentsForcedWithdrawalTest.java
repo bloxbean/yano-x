@@ -439,19 +439,21 @@ class AssetPaymentsForcedWithdrawalTest {
         assertThat(record(chain, owner).orElseThrow().outcome()).isEqualTo(ForcedOutcome.RELEASED);
     }
 
-    /** FW4: a decision that fails unexpectedly still records the request, as INTERNAL_ERROR, and changes nothing. */
+    /**
+     * A store failure is not a decision: it propagates, so the block's application fails as a whole and a replay
+     * decides the request once, instead of one node recording a rejection where another reserves.
+     */
     @Test
-    void anUnexpectedFailureStillRecordsTheRequest() {
+    void aStoreFailurePropagatesAndRecordsNothing() {
         Chain chain = chain(dedicated());
         fund(chain);
         chain.ledger.writer().put(AssetPaymentsContract.accountKey(alice.accountId()), new byte[] {0x01});
         Map<String, byte[]> before = new TreeMap<>(chain.ledger.state);
         Hash32 id = nextRequestId();
-        chain.block(request(chain, id, alice, USDM_VAULT, 10L, alice.address(), alice));
-        assertThat(reason(chain, id)).isEqualTo(ForcedReason.INTERNAL_ERROR);
-        Map<String, byte[]> after = new TreeMap<>(chain.ledger.state);
-        after.remove(HexFormat.of().formatHex(AssetPaymentsContract.forcedKey(id)));
-        assertThat(after.keySet()).isEqualTo(before.keySet());
+        Message request = request(chain, id, alice, USDM_VAULT, 10L, alice.address(), alice);
+        assertThatThrownBy(() -> chain.block(request)).isInstanceOf(RuntimeException.class);
+        assertThat(record(chain, id)).isEmpty();
+        assertThat(chain.ledger.state.keySet()).isEqualTo(before.keySet());
     }
 
     @Test

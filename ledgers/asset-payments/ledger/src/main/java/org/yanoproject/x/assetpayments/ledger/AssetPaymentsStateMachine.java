@@ -1411,17 +1411,16 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
      * exactly one {@code forced/<requestId>} record (R3), a burn deletes it (R4). Processing happens whatever the
      * domain status ({@code PAUSED} and {@code HALTED} included); only the recorded exit-mode freeze turns a request
      * into {@code DOMAIN_FROZEN}.
+     *
+     * <p>Malformed L1 content is decided at the codec boundary: an undecodable claim or one whose envelope disagrees
+     * is ignored (the observer never emits one), and a request without a well-formed datum is {@code MALFORMED}.
+     * Nothing else is caught: a store failure propagates and fails the block's application as a whole, so a replay
+     * decides the request exactly once, never a rejection on one node where another would reserve.
      */
     private void processForced(AssetAccounts.Store state, L1Observation observation, AppBlock block) {
         StagedStore staged = new StagedStore(state);
-        String counted;
-        try {
-            counted = forced(staged, observation, block);
-            staged.commit();
-        } catch (RuntimeException unexpected) {
-            dropped("forced", block.height(), unexpected);
-            return;
-        }
+        String counted = forced(staged, observation, block);
+        staged.commit();
         observe("forced", () -> diagnostics.count("forced." + counted));
     }
 
@@ -1446,15 +1445,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         }
         if (state.get(key).isPresent()) return "duplicate";
         StagedStore action = new StagedStore(state);
-        PaymentsRecords.ForcedRecordV1 record;
-        try {
-            record = decideForced(action, claim, block);
-        } catch (RuntimeException unexpected) {
-            // Every request gets exactly one record (I24): an unexpected failure discards the action, never the record.
-            dropped("forced-decision", block.height(), unexpected);
-            record = PaymentsRecords.ForcedRecordV1.rejected(PaymentsRecords.ForcedReason.INTERNAL_ERROR,
-                    block.height());
-        }
+        PaymentsRecords.ForcedRecordV1 record = decideForced(action, claim, block);
         if (record.outcome() != PaymentsRecords.ForcedOutcome.REJECTED) action.commit();
         state.put(key, record.encode());
         return record.outcome() == PaymentsRecords.ForcedOutcome.REJECTED
