@@ -24,6 +24,7 @@ import org.yanoproject.x.proofs.MpfNormalizedNonMembershipProof;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -37,9 +38,11 @@ import java.util.Optional;
  * <ul>
  *   <li>{@link #exitClaim}: {@code h}'s {@code Exit} of one reserved claim, in either mode, with the preconditions of
  *       {@link UserExits#exitClaim}.</li>
- *   <li>{@link #balanceExit}, {@link #refundUncredited} and {@link #refundAbsent} ({@code EXIT}): the actions the
- *       exit delegate {@code e} runs. {@code h}'s withdrawal carries the action and {@code e}'s carries
- *       {@code DelegatedActionV1(h, action)}.</li>
+ *   <li>{@link #acceptProved}: {@code h}'s proved {@code Accept} of credited deposits, in either mode, so a credit
+ *       the operators never accepted still becomes custody that backs the exits.</li>
+ *   <li>{@link #balanceExit}, {@link #consolidate}, {@link #refundUncredited} and {@link #refundAbsent}
+ *       ({@code EXIT}): the actions the exit delegate {@code e} runs. {@code h}'s withdrawal carries the action and
+ *       {@code e}'s carries {@code DelegatedActionV1(h, action)}.</li>
  * </ul>
  *
  * Each is a CIP-113 transfer ({@code TransferAct}), laid out by {@link ProgrammableVaultTxAssembler}: every vault
@@ -54,6 +57,7 @@ public final class ProgrammableUserExits {
     static final int REFUND_ABSENT = 5;
     static final int REFUND_UNCREDITED = 6;
     static final int BALANCE_EXIT = 7;
+    static final int CONSOLIDATE = 8;
 
     private ProgrammableUserExits() {
     }
@@ -182,6 +186,111 @@ public final class ProgrammableUserExits {
         return SettlementBatchV1.shardOf(GatewayIds.escapeNullifier(pins.vaultId(), holderId));
     }
 
+    // ------------------------------------------------------------------ accept-proved (h, both modes)
+
+    /**
+     * The permissionless proved {@code Accept} (ADR-061 D5, 059-D8f) of {@code deposits}: unaccepted deposits of this
+     * CIP-113 vault, each holding only the vault asset and lovelace, whose records are {@code CREDITED}. Each record is
+     * keyed by the origin-keyed {@code DepositId} of its datum (D6), so a re-created output is accepted too. The
+     * deposits merge into one {@code VaultContinuationV1([])}, so a {@code BalanceExit} or {@code Exit} is not short of
+     * custody while the operators are away. In {@code EXIT} the records are proved under the frozen root and no anchor
+     * is referenced ({@code context.anchor()} null); in {@code NORMAL} under the referenced live anchor's root. It needs
+     * no signature but the fee payer's and pays nobody.
+     */
+    public static AcceptTxBuilder.Built acceptProved(AcceptTxBuilder.Context context,
+                                                     ProgrammableSettlement.Cip113 cip113,
+                                                     List<ResolvedOutput> deposits, StateProof.Source proofs,
+                                                     TransactionEvaluator evaluator) {
+        VaultPins pins = requireProgrammable(context.pins());
+        UserExits.Mode mode = UserExits.mode(context.exitMode());
+        if (deposits.isEmpty()) throw new UserExits.Refused("accept-proved needs at least one deposit");
+        if (deposits.size() > AcceptTxBuilder.MAX_PROVED) {
+            throw new UserExits.Refused("a proved Accept merges at most " + AcceptTxBuilder.MAX_PROVED + " deposits");
+        }
+        if (mode.exit() == (context.anchor() != null)) {
+            throw new UserExits.Refused(mode.exit() ? "in exit mode a proved Accept proves under the frozen root and"
+                    + " references no anchor" : "before exit mode a proved Accept proves under the referenced live"
+                    + " anchor");
+        }
+        // Ledger order: the proofs follow the vault inputs as the assembler sorts them.
+        List<ResolvedOutput> ordered = new ArrayList<>(deposits);
+        ordered.sort(Comparator.comparing(ResolvedOutput::outpoint));
+        List<Hash32> ids = new ArrayList<>();
+        List<PlutusData> inclusion = new ArrayList<>();
+        for (ResolvedOutput deposit : ordered) {
+            Hash32 id = ProgrammableSettlement.depositId(pins, deposit).orElseThrow(() -> new UserExits.Refused(
+                    "output " + deposit.outpoint() + " is not an unaccepted deposit of this vault holding only its"
+                            + " asset"));
+            if (ids.contains(id)) throw new UserExits.Refused("two outputs carry deposit " + id.hex());
+            byte[] key = UserExits.concat(pins.depositKeyPrefix(), id.bytes());
+            StateProof proof = proofs.inclusion(key).filter(p -> Arrays.equals(p.key(), key)).orElseThrow(() ->
+                    new UserExits.Refused("no proof of deposit " + id.hex() + "'s record at the " + (mode.exit()
+                            ? "frozen root (height " + mode.frozenHeight() + ")" : "anchored root") + ": it was never"
+                            + " credited (refund it instead), or this source cannot prove it; ask another node"));
+            DepositRecordV1 record = record(proof, id, pins);
+            if (record.status() != DepositRecordV1.Status.CREDITED) {
+                throw new UserExits.Refused("deposit " + id.hex() + " is " + record.status() + ", not CREDITED: it is"
+                        + " not custody" + (mode.exit() ? "; refund-uncredited returns it" : ""));
+            }
+            ids.add(id);
+            inclusion.add(proof.toPlutusData());
+        }
+        BigInteger lovelace = ordered.stream().map(ResolvedOutput::lovelace).reduce(BigInteger.ZERO, BigInteger::add);
+        BigInteger asset = ordered.stream().map(in -> in.quantityOf(pins.asset())).reduce(BigInteger.ZERO,
+                BigInteger::add);
+        List<TransactionOutput> outputs = List.of(PayoutTxBuilder.output(pins.vaultAddress(), lovelace,
+                nonZero(pins, asset), GatewayPlutus.continuation(List.of())));
+        List<ResolvedOutput> references = new ArrayList<>();
+        if (context.anchor() != null) references.add(context.anchor());
+        references.addAll(references(context.exitMode(), context.scriptRefs()));
+        ProgrammableVaultTxAssembler.Plan plan = new ProgrammableVaultTxAssembler.Plan(ordered, List.of(),
+                context.funding(), outputs, references, List.of(new ProgrammableVaultTxAssembler.CustodyWithdrawal(
+                pins.vaultScriptHash(), ConstrPlutusData.of(GatewayPlutus.ACCEPT_PROVED, GatewayPlutus.list(
+                inclusion)))), List.of(), context.validFromSlot(), context.ttlSlot());
+        ProgrammableVaultTxAssembler.Assembled assembled = assemble(pins, cip113, plan, context.protocolParams(),
+                evaluator);
+        return new AcceptTxBuilder.Built(assembled.transaction(), assembled.cbor(), assembled.txId(), ordered, ids,
+                assembled.resolved(), assembled.fee(), List.of());
+    }
+
+    // ------------------------------------------------------------------ consolidate (e, EXIT)
+
+    /**
+     * {@code Consolidate} (EXIT, D5): two or more accepted custody outputs of this vault (V10) merge into one exact
+     * {@code VaultContinuationV1([])}, so fragmented custody can back a {@code BalanceExit} within its vault-input
+     * bound. Merge in batches the transaction's size and units allow. It needs no signature but the fee payer's and
+     * pays nobody. {@code context.anchor()} is not referenced.
+     */
+    public static AcceptTxBuilder.Built consolidate(AcceptTxBuilder.Context context,
+                                                    ProgrammableSettlement.Cip113 cip113, List<ResolvedOutput> custody,
+                                                    TransactionEvaluator evaluator) {
+        VaultPins pins = requireProgrammable(context.pins());
+        UserExits.requireExit(context.exitMode(), "consolidate");
+        if (custody.size() < 2) throw new UserExits.Refused("Consolidate merges two or more custody outputs");
+        List<ResolvedOutput> ordered = new ArrayList<>(custody);
+        ordered.sort(Comparator.comparing(ResolvedOutput::outpoint));
+        for (int i = 0; i < ordered.size(); i++) {
+            ResolvedOutput out = ordered.get(i);
+            if (!PayoutTxBuilder.accepted(out, pins) || (i > 0 && ordered.get(i - 1).outpoint()
+                    .equals(out.outpoint()))) {
+                throw new UserExits.Refused("output " + out.outpoint() + " is not accepted custody of this vault");
+            }
+        }
+        BigInteger lovelace = ordered.stream().map(ResolvedOutput::lovelace).reduce(BigInteger.ZERO, BigInteger::add);
+        BigInteger asset = ordered.stream().map(in -> in.quantityOf(pins.asset())).reduce(BigInteger.ZERO,
+                BigInteger::add);
+        List<TransactionOutput> outputs = List.of(PayoutTxBuilder.output(pins.vaultAddress(), lovelace,
+                nonZero(pins, asset), GatewayPlutus.continuation(List.of())));
+        ProgrammableVaultTxAssembler.Plan plan = new ProgrammableVaultTxAssembler.Plan(ordered, List.of(),
+                context.funding(), outputs, references(context.exitMode(), context.scriptRefs()),
+                delegated(pins, ConstrPlutusData.of(CONSOLIDATE)), List.of(), context.validFromSlot(),
+                context.ttlSlot());
+        ProgrammableVaultTxAssembler.Assembled assembled = assemble(pins, cip113, plan, context.protocolParams(),
+                evaluator);
+        return new AcceptTxBuilder.Built(assembled.transaction(), assembled.cbor(), assembled.txId(), ordered,
+                List.of(), assembled.resolved(), assembled.fee(), List.of());
+    }
+
     // ------------------------------------------------------------------ refunds (e, EXIT)
 
     /**
@@ -204,15 +313,7 @@ public final class ProgrammableUserExits {
                 new UserExits.Refused("no proof of deposit " + id.hex() + "'s record at the frozen root (height "
                         + mode.frozenHeight() + "): if the deposit was never recorded use refund-absent; otherwise"
                         + " ask another node"));
-        DepositRecordV1 record;
-        try {
-            record = DepositRecordV1.decode(proof.value());
-        } catch (RuntimeException malformed) {
-            throw new UserExits.Refused("the proof of deposit " + id.hex() + " is not a deposit record");
-        }
-        if (!record.depositId().equals(id) || !record.vaultId().equals(pins.vaultId())) {
-            throw new UserExits.Refused("the proved record is not deposit " + id.hex() + "'s");
-        }
+        DepositRecordV1 record = record(proof, id, pins);
         if (record.status() != DepositRecordV1.Status.UNCREDITED) {
             throw new UserExits.Refused("deposit " + id.hex() + " is " + record.status() + " at the frozen root: it"
                     + " is custody, which leaves by balance-exit or exit-claim, not by a refund");
@@ -294,6 +395,20 @@ public final class ProgrammableUserExits {
         } catch (Cip113Requirements.Unassemblable unassemblable) {
             throw new PayoutTxBuilder.BuildException(unassemblable.getMessage(), unassemblable);
         }
+    }
+
+    /** The proved record of deposit {@code id} in this vault; refused unless it decodes as exactly that. */
+    private static DepositRecordV1 record(StateProof proof, Hash32 id, VaultPins pins) {
+        DepositRecordV1 record;
+        try {
+            record = DepositRecordV1.decode(proof.value());
+        } catch (RuntimeException malformed) {
+            throw new UserExits.Refused("the proof of deposit " + id.hex() + " is not a deposit record");
+        }
+        if (!record.depositId().equals(id) || !record.vaultId().equals(pins.vaultId())) {
+            throw new UserExits.Refused("the proved record is not deposit " + id.hex() + "'s");
+        }
+        return record;
     }
 
     /** The deposit-shaped datum (D6's total predicate) of an output at the vault smart wallet; refused otherwise. */

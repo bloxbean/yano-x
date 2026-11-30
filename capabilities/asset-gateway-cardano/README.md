@@ -369,9 +369,14 @@ no `refund-released`: an uncredited CIP-113 deposit leaves in `NORMAL` only by a
 | Method | Mode | Script | Signed by |
 |---|---|---|---|
 | `exitClaim` | `NORMAL`, `EXIT` | `h`'s `Exit` | anyone (the fee payer) |
+| `acceptProved` | `NORMAL` (under the referenced live anchor), `EXIT` (under the frozen root, no anchor) | `h`'s `AcceptProved`: unaccepted deposits holding only the asset, each record `CREDITED` under its origin-keyed `DepositId`, merge into one `VaultContinuationV1([])` | anyone (the fee payer) |
+| `consolidate` | `EXIT` | `e`'s `Consolidate`: two or more accepted custody outputs merge into one `VaultContinuationV1([])` | anyone (the fee payer) |
 | `balanceExit` | `EXIT` | `e`'s `BalanceExit`; `h` withdraws with the action, `e` with `DelegatedActionV1(h, action)` | the leaf's holder key |
 | `refundUncredited` | `EXIT` | `e`'s `RefundUncredited` | the deposit's refund key |
 | `refundAbsent` | `EXIT` | `e`'s `RefundAbsent` | the deposit's refund key |
+
+`acceptProved` turns a credit that the operators never accepted into custody, and `consolidate` merges fragmented
+custody in batches, so a `balanceExit` (bounded in vault inputs) can always be backed without operators.
 
 Each one is a CIP-113 transfer (`TransferAct`) laid out by `ProgrammableVaultTxAssembler`, so beyond the proofs and
 the vault's own outputs it needs the user's own L1 view of:
