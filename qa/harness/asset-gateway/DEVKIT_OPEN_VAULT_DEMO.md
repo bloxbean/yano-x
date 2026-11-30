@@ -91,8 +91,14 @@ first accepted into the lane's custody at an anchored height.
 
 These `gw` commands let a user take their funds out with their own key, from L1 data and proofs served by **any** node
 (set `GW_PROOFS=http://localhost:7491/api/v1/app-chain/` to take proofs from node B, for example). The scripts check
-every proof against the anchored or frozen root, so the node need not be trusted. Without `submit` a command only
-builds and prints. A refusal prints `{"refused": "<reason>"}`, exits 3 and submits nothing.
+every proof against the anchored or frozen root, so the node cannot redirect funds. Wrong data can still make a
+command refuse, or a submitted transaction fail and cost its collateral. Without `submit` a command only builds and
+prints. A refusal prints `{"refused": "<reason>"}`, exits 3 and submits nothing. `exit-claim` prints the claim's
+recipient and amounts before it signs.
+
+The exit-mode ways out still depend on a node that serves the frozen root and the shard sets. The `EnterExitMode`
+builder, frozen-root proof retention and rebuilding shard sets from L1 history are planned for the next PR (module
+README, "The user's trustless way out").
 
 | Command | When it works |
 |---|---|

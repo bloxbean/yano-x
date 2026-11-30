@@ -74,21 +74,27 @@ public final class UserExits {
         }
     }
 
-    /** Decodes the exit-mode thread's datum; refuses a thread whose datum is neither form. */
+    /**
+     * Decodes the exit-mode thread's datum: {@code NORMAL}, or {@code EXIT} by the strict decoder the observer and
+     * the reconciliation share ({@link ExitModeDatums#decodeExit}); refuses anything else. The caller must pass the
+     * authenticated thread output: the one output at the pinned exit-mode address carrying the pinned thread token.
+     * (A forged look-alike would only make the built transaction fail on chain, which checks the referenced thread.)
+     */
     public static Mode mode(ResolvedOutput exitModeThread) {
         byte[] datum = exitModeThread.inlineDatum().orElseThrow(() ->
                 new Refused("the exit-mode thread has no inline datum"));
-        try {
-            PlutusData data = PlutusData.deserialize(datum);
-            if (GatewayPlutus.isNormalMode(data)) return new Mode(false, new byte[0], 0, 0);
-            List<PlutusData> fields = GatewayPlutus.constr(data, 1, 3).getData().getPlutusDataList();
-            return new Mode(true, GatewayPlutus.bytes(fields.get(0)), GatewayPlutus.integer(fields.get(1))
-                    .longValueExact(), GatewayPlutus.integer(fields.get(2)).longValueExact());
-        } catch (Refused refused) {
-            throw refused;
-        } catch (Exception malformed) {
-            throw new Refused("the exit-mode thread's datum is neither NORMAL nor EXIT");
+        Optional<ExitModeDatums.Exit> exit = ExitModeDatums.decodeExit(datum);
+        if (exit.isPresent()) {
+            return new Mode(true, exit.get().frozenRoot().bytes(), exit.get().frozenHeight(), exit.get().frozenAtMs());
         }
+        boolean normal;
+        try {
+            normal = GatewayPlutus.isNormalMode(PlutusData.deserialize(datum));
+        } catch (Exception malformed) {
+            normal = false;
+        }
+        if (!normal) throw new Refused("the exit-mode thread's datum is neither NORMAL nor a well-formed EXIT");
+        return new Mode(false, new byte[0], 0, 0);
     }
 
     /**

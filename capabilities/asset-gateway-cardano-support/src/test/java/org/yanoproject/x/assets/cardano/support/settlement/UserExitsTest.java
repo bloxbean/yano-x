@@ -54,6 +54,25 @@ class UserExitsTest {
     }
 
     @Test
+    void aCreditOnlyLaneWithdrawalExitsToo() throws Exception {
+        // A lane claim may carry lovelace only (its min-ADA credit, 059-D11): its lane is the leaf's vault id, which
+        // the caller resolves through the registry, never from the value.
+        OpenVaultWorld world = new OpenVaultWorld(OpenVaultBackend.AIKEN);
+        ClaimLeafV1 template = world.claim(LANE_A, 7, 9);
+        ClaimLeafV1 creditOnly = new ClaimLeafV1(template.claimId(), LANE_A_ID, ClaimKind.USER_WITHDRAWAL,
+                AssetValue.EMPTY, BigInteger.valueOf(1_500_000), template.recipient(), template.reservedHeight(),
+                template.reservedAtMs());
+        world.anchor(List.of(creditOnly), 1_001);
+
+        PayoutTxBuilder.Built exit = UserExits.exitClaim(world.payoutContext(world.laneA, 7), creditOnly,
+                ClaimStatus.RESERVED, world.anchorHeight, anchored(world), world.mirrors[7], PayoutWorld.NOW_MS,
+                world.evaluator());
+
+        world.evaluate(exit.transaction(), exit.cbor(), exit.resolvedInputs());
+        assertThat(exit.transaction().getBody().getOutputs().getFirst().getValue().getMultiAssets()).isNullOrEmpty();
+    }
+
+    @Test
     void exitClaimRefusesEveryUnmetPreconditionBeforeBuilding() {
         OpenVaultWorld world = new OpenVaultWorld(OpenVaultBackend.AIKEN);
         int shard = 5;
@@ -109,6 +128,7 @@ class UserExitsTest {
         world.enterExitMode();
         UserExits.Mode mode = UserExits.mode(world.exitMode);
         assertThat(mode.exit()).isTrue();
+        assertThat(mode.frozenHeight()).isEqualTo(world.anchorHeight);
         assertThat(mode.frozenRoot()).isEqualTo(world.state.root());
         StateProof.Source frozen = key -> Optional.of(world.state.proof(key));
 
