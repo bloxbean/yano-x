@@ -2443,9 +2443,20 @@ public final class GatewayDevnet {
             var context = new org.yanoproject.x.assets.cardano.support.settlement.AcceptTxBuilder.Context(pins,
                     anchor, exitMode, List.of(output(need("ref.open.vault"))), userFunding(feeWallet), w.validFrom(),
                     w.ttl(), pp);
-            var built = UserExits.acceptProved(context, credited, proofs, evaluator(backend));
-            System.out.println("{\"lane\":\"" + lane + "\",\"deposits\":" + credited.size() + ",\"mode\":\""
-                    + (mode.exit() ? "EXIT" : "NORMAL") + "\"}");
+            // Like the deposit acceptor: halve the batch on a per-transaction limit or short funding.
+            var evaluator = evaluator(backend);
+            org.yanoproject.x.assets.cardano.support.settlement.AcceptTxBuilder.Built built = null;
+            int size = credited.size();
+            while (built == null) {
+                try {
+                    built = UserExits.acceptProved(context, credited.subList(0, size), proofs, evaluator);
+                } catch (PayoutTxBuilder.LimitExceeded | PayoutTxBuilder.FundingShort tooLarge) {
+                    if (size == 1) throw tooLarge;
+                    size = size / 2;
+                }
+            }
+            System.out.println("{\"lane\":\"" + lane + "\",\"deposits\":" + size + ",\"credited\":"
+                    + credited.size() + ",\"mode\":\"" + (mode.exit() ? "EXIT" : "NORMAL") + "\"}");
             signAndSubmit("accept-proved", built.cbor(), built.txId(), feeWallet, submit);
         });
     }
