@@ -184,6 +184,7 @@ public final class GatewayDevnet {
                               exit-claim <claimId> <feeWallet> [submit]
                               balance-exit <name|unit> <user> [holderAccountIdHex] [submit]
                               accept-proved <name|unit> <feeWallet> [submit]   (CREDITED deposits into lane custody)
+                              consolidate <name|unit> <feeWallet> [maxInputs] [submit]   (EXIT: merge custody)
                               refund-uncredited <tx#index> [submit] | refund-absent <tx#index> [submit]
                               frozen-snapshot <file> <user>[=<accountIdHex>][,...] <name|unit|request:tx#ix>...
                               shard-set <shard> [maxSteps]   (the open shard's paid ids, rebuilt from L1 alone;
@@ -284,6 +285,9 @@ public final class GatewayDevnet {
                     .filter(arg -> !arg.equals("submit")).findFirst().map(GatewayDevnet::holderAccount),
                     Arrays.asList(rest).subList(2, rest.length).contains("submit"));
             case "accept-proved" -> acceptProved(rest[0], rest[1], rest.length > 2 && rest[2].equals("submit"));
+            case "consolidate" -> consolidate(rest[0], rest[1], Arrays.stream(rest).skip(2)
+                    .filter(arg -> !arg.equals("submit")).findFirst().map(Integer::parseInt).orElse(8),
+                    Arrays.asList(rest).subList(2, rest.length).contains("submit"));
             case "refund-uncredited" -> refundExitMode(rest[0], false, rest.length > 1 && rest[1].equals("submit"));
             case "refund-absent" -> refundExitMode(rest[0], true, rest.length > 1 && rest[1].equals("submit"));
             case "exit-mode" -> exitModeStatus();
@@ -2443,6 +2447,29 @@ public final class GatewayDevnet {
             System.out.println("{\"lane\":\"" + lane + "\",\"deposits\":" + credited.size() + ",\"mode\":\""
                     + (mode.exit() ? "EXIT" : "NORMAL") + "\"}");
             signAndSubmit("accept-proved", built.cbor(), built.txId(), feeWallet, submit);
+        });
+    }
+
+    /**
+     * {@code consolidate <name|unit> <feeWallet> [maxInputs] [submit]} (EXIT): merges up to {@code maxInputs}
+     * (default 8) of the lane's smallest accepted custody outputs into one, so a balance exit refused for fragmented
+     * custody fits. Permissionless: only the fee wallet signs.
+     */
+    static void consolidate(String token, String feeWallet, int maxInputs, boolean submit) throws Exception {
+        refusing(() -> {
+            AssetId lane = unit(tokenUnit(token));
+            ResolvedOutput exitMode = exitModeThread();
+            var backend = new BFBackendService(l1(), "yano-devnet");
+            var pp = backend.getEpochService().getProtocolParameters().getValue();
+            Window w = window();
+            var context = new OpenVaultTxBuilder.Context(openPins(), exitMode, Optional.empty(),
+                    List.of(output(need("ref.open.vault")), output(need("ref.open.delegate"))), userFunding(feeWallet),
+                    w.validFrom(), w.ttl(), pp, BigInteger.ZERO);
+            var built = UserExits.consolidate(context, lane, outputs(need("open.address")), maxInputs,
+                    evaluator(backend));
+            System.out.println("{\"lane\":\"" + lane + "\",\"merged\":" + built.resolvedInputs().stream()
+                    .filter(in -> in.sameAddress(context.pins().address())).count() + "}");
+            signAndSubmit("consolidate", built.cbor(), built.txId(), feeWallet, submit);
         });
     }
 
