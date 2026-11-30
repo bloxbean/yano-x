@@ -16,6 +16,7 @@ import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Optional;
+import java.util.TreeMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -264,6 +265,68 @@ class UserExitsTest {
         assertThatThrownBy(() -> UserExits.acceptProved(world.acceptContext(world.laneA, PP), List.of(uncredited),
                 frozen, world.evaluator())).isInstanceOf(UserExits.Refused.class)
                 .hasMessageContaining("references no anchor");
+    }
+
+    // ------------------------------------------------------------------ consolidate (R6)
+
+    /**
+     * Fragmented lane custody: a balance exit needing more inputs than its cap is refused with a pointer to
+     * consolidate; the permissionless Consolidate merges the fragments, and the balance exit then fits.
+     */
+    @Test
+    void fragmentedCustodyIsConsolidatedThenExitedOnBothBackends() throws Exception {
+        for (OpenVaultBackend backend : OpenVaultBackend.values()) {
+            OpenVaultWorld world = new OpenVaultWorld(backend);
+            world.state.put(exitKey(HOLDER), new ExitLeafV1(OpenVaultWorld.HOLDER_KEY, LANE_A_ID,
+                    BigInteger.valueOf(250), BigInteger.valueOf(1_500_000)).encode());
+            world.reanchor(1_001);
+            world.enterExitMode();
+            world.custody.removeIf(out -> out.quantityOf(LANE_A).signum() > 0);
+            for (int i = 0; i < 6; i++) {
+                world.custody.add(world.add(new ResolvedOutput(PayoutWorld.outpoint(0x6f, i), world.pins.address(),
+                        BigInteger.valueOf(2_000_000), PayoutWorld.assets(LANE_A, 60),
+                        Optional.of(new LaneContinuationV1(LANE_A_ID, List.of()).encode()), Optional.empty())));
+            }
+            StateProof.Source frozen = key -> Optional.of(world.state.proof(key));
+            int shard = UserExits.balanceExitShard(world.pins, LANE_A, HOLDER);
+            byte[] recipient = PayoutWorld.cat(new byte[] {0x60}, OpenVaultWorld.HOLDER_KEY);
+            assertThatThrownBy(() -> UserExits.balanceExit(world.openContext(PP), LANE_A, HOLDER,
+                    OpenVaultWorld.HOLDER_KEY, recipient, world.custody, world.shards[shard], world.mirrors[shard],
+                    frozen, 2, world.evaluator())).isInstanceOf(UserExits.Refused.class)
+                    .hasMessageContaining("consolidate");
+
+            OpenVaultTxBuilder.Built merged = UserExits.consolidate(world.openContext(PP), LANE_A, world.custody, 6,
+                    world.evaluator());
+            world.evaluate(merged.transaction(), merged.cbor(), merged.resolvedInputs());
+            assertThat(merged.requiredSigners()).isEmpty();
+            var out = merged.transaction().getBody().getOutputs().getFirst();
+            world.custody.removeIf(old -> merged.resolvedInputs().stream()
+                    .anyMatch(in -> in.outpoint().equals(old.outpoint())));
+            world.custody.add(world.add(new ResolvedOutput(new ResolvedOutput.Outpoint(merged.txId(), 0),
+                    SettleBodyCheck.addressBytes(out), out.getValue().getCoin(),
+                    new TreeMap<>(SettleBodyCheck.assets(out)), Optional.of(OpenVaultWorld.datum(out)),
+                    Optional.empty())));
+
+            OpenVaultTxBuilder.Built balance = UserExits.balanceExit(world.openContext(PP), LANE_A, HOLDER,
+                    OpenVaultWorld.HOLDER_KEY, recipient, world.custody, world.shards[shard], world.mirrors[shard],
+                    frozen, 2, world.evaluator());
+            world.evaluate(balance.transaction(), balance.cbor(), balance.resolvedInputs());
+        }
+    }
+
+    @Test
+    void consolidateRunsInExitModeOnlyAndNeedsTwoOutputs() {
+        OpenVaultWorld world = new OpenVaultWorld(OpenVaultBackend.AIKEN);
+        world.reanchor(1_001);
+        assertThatThrownBy(() -> UserExits.consolidate(world.openContext(PP), LANE_A, world.custody, 6,
+                world.evaluator())).isInstanceOf(UserExits.Refused.class).hasMessageContaining("exit mode");
+        world.enterExitMode();
+        assertThatThrownBy(() -> UserExits.consolidate(world.openContext(PP), LANE_A, world.custody, 1,
+                world.evaluator())).isInstanceOf(UserExits.Refused.class).hasMessageContaining("at least two");
+        List<ResolvedOutput> one = world.custody.stream().filter(out -> out.quantityOf(LANE_A).signum() > 0)
+                .toList();
+        assertThatThrownBy(() -> UserExits.consolidate(world.openContext(PP), OpenVaultWorld.LANE_B, one, 6,
+                world.evaluator())).isInstanceOf(UserExits.Refused.class).hasMessageContaining("fewer than two");
     }
 
     // ------------------------------------------------------------------ owner rotation, recipients, snapshot checks

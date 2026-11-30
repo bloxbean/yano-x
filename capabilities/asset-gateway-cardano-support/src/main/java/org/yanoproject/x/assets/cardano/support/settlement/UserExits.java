@@ -21,6 +21,7 @@ import java.math.BigInteger;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
@@ -231,8 +232,44 @@ public final class UserExits {
         if (mirror.contains(org.yanoproject.x.assets.contracts.GatewayIds.escapeNullifier(pins.vaultId(), holderId))) {
             throw new Refused("this balance has already exited: its escape nullifier is on L1");
         }
-        return OpenVaultTxBuilder.balanceExit(context, lane, new OpenVaultTxBuilder.ExitLeaf(holderId, leaf, recipient),
-                custody, shardInput, mirror, frozenProofs, maxVaultInputs, evaluator);
+        try {
+            return OpenVaultTxBuilder.balanceExit(context, lane, new OpenVaultTxBuilder.ExitLeaf(holderId, leaf,
+                    recipient), custody, shardInput, mirror, frozenProofs, maxVaultInputs, evaluator);
+        } catch (PayoutTxBuilder.LimitExceeded fragmented) {
+            throw new Refused("the lane's accepted custody is too fragmented for one balance exit ("
+                    + fragmented.getMessage() + "): merge it first with consolidate (permissionless in exit mode),"
+                    + " then retry");
+        } catch (PayoutTxBuilder.CustodyShort uncovered) {
+            throw new Refused("the lane's accepted custody does not cover this balance: accept its CREDITED deposits"
+                    + " first with accept-proved (permissionless), then retry");
+        }
+    }
+
+    /**
+     * {@code Consolidate} (EXIT, ADR-059 D8g §4, ADR-065 D16): merges up to {@code maxInputs} of the lane's smallest
+     * accepted custody outputs into one continuation, so a balance exit or claim exit is not blocked by fragmented
+     * custody. Permissionless: only the fee payer signs, and the merged value stays in the lane.
+     */
+    public static OpenVaultTxBuilder.Built consolidate(OpenVaultTxBuilder.Context context, AssetId lane,
+                                                       List<ResolvedOutput> custody, int maxInputs,
+                                                       TransactionEvaluator evaluator) {
+        requireExit(context.exitMode(), "consolidate");
+        if (maxInputs < 2) throw new Refused("consolidate merges at least two outputs: maxInputs must be 2 or more");
+        VaultPins pins = context.pins().lane(lane);
+        List<ResolvedOutput> fragments = custody.stream().filter(out -> PayoutTxBuilder.accepted(out, pins))
+                .sorted(Comparator.comparing((ResolvedOutput out) -> out.quantityOf(lane))
+                        .thenComparing(ResolvedOutput::lovelace).thenComparing(ResolvedOutput::outpoint))
+                .limit(maxInputs).toList();
+        if (fragments.size() < 2) {
+            throw new Refused("lane " + pins.vaultId().hex() + " has fewer than two accepted custody outputs: nothing"
+                    + " to consolidate");
+        }
+        try {
+            return OpenVaultTxBuilder.consolidate(context, lane, fragments, evaluator);
+        } catch (PayoutTxBuilder.LimitExceeded tooMany) {
+            throw new Refused("merging " + fragments.size() + " outputs exceeds a transaction limit ("
+                    + tooMany.getMessage() + "): pass a smaller maxInputs");
+        }
     }
 
     /** The shard a {@code BalanceExit} of {@code holderId} in {@code lane} inserts its escape nullifier into. */
