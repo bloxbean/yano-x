@@ -92,8 +92,8 @@ import java.util.Set;
  * </pre>
  * Both are within [24 h, 30 d] (D8g §8), and {@code forced.deadline-ms} is at least 10 x (stability-depth time +
  * anchor interval) (R5): the depth is the larger of {@code min-stability-depth} and the chain's
- * {@code l1.stability-depth}, at 20 s per L1 block, and the anchor interval is the chain's
- * {@code anchor.max-interval-minutes} (60). A forced inbox needs {@code payout-observer-id} (a reserved forced claim is
+ * {@code l1.stability-depth} (from the consensus profile), at 20 s per L1 block, and the anchor interval is this node's
+ * {@code anchor.max-interval-minutes} when it anchors, else the framework default of 60 minutes. A forced inbox needs {@code payout-observer-id} (a reserved forced claim is
  * confirmed like any claim) and {@code exit-mode-observer-id} (the freeze decides {@code DOMAIN_FROZEN}).
  *
  * <p><b>The open vault</b> (ADR-065 D1, D6, D15). Absent, nothing below exists and the settings digest is unchanged
@@ -239,7 +239,27 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
         vaults = List.copyOf(vaults);
     }
 
+    /**
+     * The framework values R5 is checked on (ADR-059 D8g): the chain's {@code l1.stability-depth} (consensus) and this
+     * node's anchoring cadence {@code anchor.max-interval-minutes}. Neither reaches a state machine's plugin settings,
+     * so the provider passes them from the consensus profile and the context.
+     */
+    record FrameworkTiming(int stabilityDepth, long anchorIntervalMs) {
+        /** The framework's default anchoring cadence, {@code anchor.max-interval-minutes = 60}. */
+        static final long DEFAULT_ANCHOR_INTERVAL_MS = 60 * 60_000L;
+        /** For parsing outside a runtime: no depth beyond {@code min-stability-depth}, the default cadence. */
+        static final FrameworkTiming DEFAULTS = new FrameworkTiming(0, DEFAULT_ANCHOR_INTERVAL_MS);
+
+        FrameworkTiming {
+            if (stabilityDepth < 0 || anchorIntervalMs < 0) throw new IllegalArgumentException("framework timing");
+        }
+    }
+
     static AssetPaymentsSettings parse(String chainId, Map<String, String> all) {
+        return parse(chainId, all, FrameworkTiming.DEFAULTS);
+    }
+
+    static AssetPaymentsSettings parse(String chainId, Map<String, String> all, FrameworkTiming timing) {
         Map<String, String> settings = new LinkedHashMap<>();
         all.forEach((key, value) -> {
             if (key.startsWith(PREFIX)) settings.put(key.substring(PREFIX.length()), value);
@@ -351,7 +371,7 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                 throw new IllegalArgumentException(PREFIX + "an open vault needs exit-mode-observer-id (ADR-065 D5)");
             }
         }
-        Optional<Forced> forced = forced(settings, all, minDepth);
+        Optional<Forced> forced = forced(settings, minDepth, timing);
         // FW2: the exit-mode thread script takes an inbox policy and the forced deadline, so a chain that runs the
         // thread (an exit-mode observer, which an open vault requires) runs the inbox and records its requests too.
         if ((!exitModeId.isEmpty() || openVault.isPresent()) && forced.isEmpty()) {
@@ -414,7 +434,7 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
      * exit-mode thread's bounds (§8), and the deadline must leave R5's margin over the stability depth and the anchor
      * interval this chain runs with.
      */
-    private static Optional<Forced> forced(Map<String, String> settings, Map<String, String> all, int minDepth) {
+    private static Optional<Forced> forced(Map<String, String> settings, int minDepth, FrameworkTiming timing) {
         boolean any = settings.keySet().stream().anyMatch(key -> key.startsWith("forced."));
         if (!any) return Optional.empty();
         for (String key : settings.keySet()) {
@@ -428,25 +448,10 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                 "forced.deadline-ms");
         long heartbeat = bounded(optional(settings, "forced.heartbeat-timeout-ms", fallback), 0, Long.MAX_VALUE / 4,
                 "forced.heartbeat-timeout-ms");
-        long depth = Math.max(minDepth, chainSetting(all, "l1.stability-depth", 0, 100_000));
-        long anchorMinutes = chainSetting(all, "anchor.max-interval-minutes", 60, 1_000_000);
-        String refusal = EscapeHatchParameters.refusal(deadline, heartbeat, depth,
-                Math.multiplyExact(anchorMinutes <= 0 ? 60 : anchorMinutes, 60_000L));
+        String refusal = EscapeHatchParameters.refusal(deadline, heartbeat,
+                Math.max(minDepth, timing.stabilityDepth()), timing.anchorIntervalMs());
         if (refusal != null) throw new IllegalArgumentException(PREFIX + "forced.*: " + refusal);
         return Optional.of(new Forced(observerId, deadline, heartbeat));
-    }
-
-    /** A numeric chain setting outside {@code machines.*}, or its default when absent or blank. */
-    private static long chainSetting(Map<String, String> all, String key, long fallback, long max) {
-        String value = all.get(key);
-        if (value == null || value.isBlank()) return fallback;
-        try {
-            long parsed = Long.parseLong(value.trim());
-            if (parsed < 0 || parsed > max) throw new IllegalArgumentException(key + " is out of range");
-            return parsed;
-        } catch (NumberFormatException invalid) {
-            throw new IllegalArgumentException(key + " must be an integer", invalid);
-        }
     }
 
     /**

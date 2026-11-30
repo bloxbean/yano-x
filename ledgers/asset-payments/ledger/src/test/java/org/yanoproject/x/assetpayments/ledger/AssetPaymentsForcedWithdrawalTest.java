@@ -556,17 +556,57 @@ class AssetPaymentsForcedWithdrawalTest {
         assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, settings)).hasMessageContaining("heartbeat");
         settings.put(M + "forced.heartbeat-timeout-ms", String.valueOf(24L * 3_600_000));
         assertThat(AssetPaymentsSettings.parse(CHAIN, settings).forced()).isPresent();
-        // R5: 10 x (depth x 20 s + anchor interval) must fit the deadline. 24 h / 10 = 8,640 s; the depth is at least
-        // min-stability-depth (1).
-        settings.put("anchor.max-interval-minutes", "143");
-        assertThat(AssetPaymentsSettings.parse(CHAIN, settings).forced()).isPresent();
-        settings.put("anchor.max-interval-minutes", "144");
-        assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, settings)).hasMessageContaining("R5");
-        settings.put("anchor.max-interval-minutes", "60");
-        settings.put("l1.stability-depth", "253");
-        assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, settings)).hasMessageContaining("R5");
-        settings.put("l1.stability-depth", "252");
-        assertThat(AssetPaymentsSettings.parse(CHAIN, settings).forced()).isPresent();
+    }
+
+    /**
+     * C2: R5 is checked on the chain's real {@code l1.stability-depth} and this node's
+     * {@code anchor.max-interval-minutes}, which the plugin settings never carry: the chain's settings go through the
+     * framework's config parser, and the provider reads them from the consensus profile and the context, as the
+     * runtime builds them. With a 24 h deadline, 10 x (depth x 20 s + interval) must be at most 86,400 s.
+     */
+    @Test
+    void r5IsCheckedOnTheFrameworkDepthAndAnchorIntervalThroughTheConfigParser() {
+        Map<String, String> settings = dedicated();
+        settings.put(M + "forced.deadline-ms", String.valueOf(24L * 3_600_000));
+        settings.put(M + "forced.heartbeat-timeout-ms", String.valueOf(24L * 3_600_000));
+        assertThat(viaConfigParser(settings, Map.of("l1.stability-depth", "252"))).isNotNull();
+        assertThatThrownBy(() -> viaConfigParser(settings, Map.of("l1.stability-depth", "253")))
+                .hasMessageContaining("R5");
+        Map<String, Object> anchoring = new LinkedHashMap<>(Map.of("l1.stability-depth", "1", "anchor.enabled",
+                "true", "anchor.signing-key", "11".repeat(32), "anchor.max-interval-minutes", "143"));
+        assertThat(viaConfigParser(settings, anchoring)).isNotNull();
+        anchoring.put("anchor.max-interval-minutes", "144");
+        assertThatThrownBy(() -> viaConfigParser(settings, anchoring)).hasMessageContaining("R5");
+        // A node that does not anchor checks the framework's default cadence of 60 minutes.
+        assertThatThrownBy(() -> viaConfigParser(settings, Map.of("l1.stability-depth", "253",
+                "anchor.max-interval-minutes", "1"))).hasMessageContaining("R5");
+    }
+
+    /** The chain's settings through {@code AppChainConfigParser} into the provider, as the runtime wires them. */
+    static org.yanoproject.x.framework.api.appchain.AppStateMachine viaConfigParser(Map<String, String> settings,
+                                                                                   Map<String, ?> framework) {
+        Map<String, Object> raw = new LinkedHashMap<>(settings);
+        raw.putAll(framework);
+        raw.put("chain-id", CHAIN);
+        raw.put("state-machine", "asset-payments");
+        org.yanoproject.x.framework.api.appchain.AppChainConfig config =
+                org.yanoproject.x.framework.config.AppChainConfigParser.parse(raw);
+        return new AssetPaymentsStateMachineProvider().create(
+                new org.yanoproject.x.framework.api.appchain.AppStateMachineContext() {
+                    @Override public String chainId() { return config.chainId(); }
+                    @Override public Map<String, String> settings() { return config.pluginSettings(); }
+                    @Override public Optional<org.yanoproject.x.framework.api.appchain.AppChainConsensusProfile>
+                    consensusProfile() {
+                        return Optional.of(profile(config.l1StabilityDepth()));
+                    }
+                    @Override public java.util.OptionalLong anchorMaxIntervalMs() {
+                        return config.anchorMaxIntervalMs();
+                    }
+                    @Override public Optional<org.yanoproject.x.framework.api.appchain.AppChainMembershipView>
+                    membershipView() {
+                        return Optional.of(MEMBERSHIP);
+                    }
+                });
     }
 
     /** FW2: a chain that runs the exit-mode thread (an exit-mode observer or an open vault) runs the inbox too. */
