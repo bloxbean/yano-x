@@ -586,17 +586,24 @@ class AssetPaymentsForcedWithdrawalTest {
         Map<String, String> settings = dedicated();
         settings.put(M + "forced.deadline-ms", String.valueOf(24L * 3_600_000));
         settings.put(M + "forced.heartbeat-timeout-ms", String.valueOf(24L * 3_600_000));
-        assertThat(viaConfigParser(settings, Map.of("l1.stability-depth", "252"))).isNotNull();
-        assertThatThrownBy(() -> viaConfigParser(settings, Map.of("l1.stability-depth", "253")))
+        // A follower checks the depth term alone: 433 x 20 s exceeds 8,640 s, 432 x 20 s does not.
+        assertThat(viaConfigParser(settings, Map.of("l1.stability-depth", "432"))).isNotNull();
+        assertThatThrownBy(() -> viaConfigParser(settings, Map.of("l1.stability-depth", "433")))
                 .hasMessageContaining("R5");
+        // An anchoring node adds its own cadence: at 60 minutes the depth is bounded by 252.
+        Map<String, Object> leader = new LinkedHashMap<>(Map.of("l1.stability-depth", "252", "anchor.enabled",
+                "true", "anchor.signing-key", "11".repeat(32), "anchor.max-interval-minutes", "60"));
+        assertThat(viaConfigParser(settings, leader)).isNotNull();
+        leader.put("l1.stability-depth", "253");
+        assertThatThrownBy(() -> viaConfigParser(settings, leader)).hasMessageContaining("R5");
         Map<String, Object> anchoring = new LinkedHashMap<>(Map.of("l1.stability-depth", "1", "anchor.enabled",
                 "true", "anchor.signing-key", "11".repeat(32), "anchor.max-interval-minutes", "143"));
         assertThat(viaConfigParser(settings, anchoring)).isNotNull();
         anchoring.put("anchor.max-interval-minutes", "144");
         assertThatThrownBy(() -> viaConfigParser(settings, anchoring)).hasMessageContaining("R5");
-        // A node that does not anchor checks the framework's default cadence of 60 minutes.
-        assertThatThrownBy(() -> viaConfigParser(settings, Map.of("l1.stability-depth", "253",
-                "anchor.max-interval-minutes", "1"))).hasMessageContaining("R5");
+        // A follower of that same chain (depth 253, a cadence it cannot see) is not refused.
+        assertThat(viaConfigParser(settings, Map.of("l1.stability-depth", "253",
+                "anchor.max-interval-minutes", "144"))).isNotNull();
     }
 
     /** The chain's settings through {@code AppChainConfigParser} into the provider, as the runtime wires them. */
