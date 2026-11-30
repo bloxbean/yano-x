@@ -1965,10 +1965,12 @@ public final class GatewayDevnet {
                     + ".address") : need("open.address")).stream()
                     .filter(out -> PayoutTxBuilder.accepted(out, pins)).toList();
             Window w = window();
+            // No fixed input cap: the smallest covering set (largest first) of all the custody, and the evaluated
+            // budget and size decide; a claim that cannot fit is refused with the reason.
             var context = new PayoutTxBuilder.Context(pins, custody, shardInput, reference, exitMode,
                     dedicated.isPresent() ? dedicatedRefs(dedicated.getAsInt()) : List.of(output(need(
                     "ref.open.vault")), output(need("ref.open.shard"))), userFunding(feeWallet), w.validFrom(),
-                    w.ttl(), pp, 8);
+                    w.ttl(), pp, Math.max(1, custody.size()));
             // The mirror is checked only once the cheap preconditions passed, so a refusal names the real reason.
             boolean reserved = view.status() == org.yanoproject.x.assets.contracts.SettlementRecords.ClaimStatus
                     .RESERVED;
@@ -2494,7 +2496,7 @@ public final class GatewayDevnet {
             List<ResolvedOutput> custody = outputs(need("open.address"));
             var built = UserExits.balanceExit(context, lane, holder, keyHash(user), rawAddress(user), custody,
                     shardInput, openShardMirror(shard, shardInput), UserExits.frozenProofs(mode,
-                            GatewayDevnet::restProof), 8, evaluator(backend));
+                            GatewayDevnet::restProof), Math.max(1, custody.size()), evaluator(backend));
             signAndSubmit("balance-exit", built.cbor(), built.txId(), user, submit);
         });
     }
@@ -2744,7 +2746,7 @@ public final class GatewayDevnet {
             List<ResolvedOutput> custody = outputs(need("vault." + v + ".address")).stream()
                     .filter(out -> PayoutTxBuilder.accepted(out, pins)).toList();
             var context = new PayoutTxBuilder.Context(pins, custody, shardInput, exitMode, exitMode, dedicatedRefs(v),
-                    userFunding(user), w.validFrom(), w.ttl(), pp, 8);
+                    userFunding(user), w.validFrom(), w.ttl(), pp, Math.max(1, custody.size()));
             var built = DedicatedUserExits.balanceExit(context, ascii(EXIT_PREFIX), holder, keyHash(user),
                     rawAddress(user), dedicatedShardMirror(v, shard, shardInput), UserExits.frozenProofs(mode,
                             GatewayDevnet::restProof), evaluator(backend));
