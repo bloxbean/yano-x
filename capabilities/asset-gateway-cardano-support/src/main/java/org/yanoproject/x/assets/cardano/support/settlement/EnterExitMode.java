@@ -39,9 +39,11 @@ import java.util.TreeMap;
  * one trigger redeemer and continues it as {@code EXIT(frozenRoot, frozenHeight, frozenAtMs)}, taken from the
  * referenced live anchor ({@code stateRoot}, {@code height}, {@code updatedAtMs}), exactly as
  * {@code ExitModeThreadValidator} requires. Anyone can submit it: the transaction needs no signature but the fee
- * payer's, and pays nothing to anyone. The continuation keeps the thread's own value; when today's min-UTxO of the
- * larger {@code EXIT} datum needs more lovelace than the thread holds, the fee payer tops it up (the script allows
- * any lovelace beside the thread token), and that top-up stays locked in the terminal thread.
+ * payer's, and pays nothing to anyone but the fee payer. The continuation keeps the thread's lovelace and token; any
+ * other token on the thread goes to the fee payer in a separate min-ADA output, since {@code EXIT} holds only the
+ * thread token. When today's min-UTxO of the larger {@code EXIT} datum needs more lovelace than the thread holds, the
+ * fee payer tops it up (the script allows any lovelace beside the thread token), and that top-up stays locked in the
+ * terminal thread.
  *
  * <p>The triggers, with {@code lb} the validity lower bound in L1 time:
  * <ul>
@@ -334,6 +336,20 @@ public final class EnterExitMode {
         }
         List<TransactionOutput> outputs = new ArrayList<>();
         outputs.add(continuation);
+        // The thread's policy lets its NORMAL output carry other tokens; the EXIT continuation may hold only the
+        // thread token, so anything else on the thread goes to the fee payer in an output of its own (min-ADA from
+        // the funding).
+        Map<AssetId, BigInteger> others = new TreeMap<>(thread.assets());
+        others.remove(token);
+        if (!others.isEmpty()) {
+            TransactionOutput carried = PayoutTxBuilder.output(context.funding().changeAddress(), BigInteger.ZERO,
+                    others, null);
+            BigInteger carriedMin = PayoutTxBuilder.coveredMinAda(carried, pp);
+            carried.getValue().setCoin(carriedMin);
+            supplement = supplement.add(carriedMin);
+            outputs.add(carried);
+        }
+        int changeIndex = outputs.size();
         outputs.add(PayoutTxBuilder.output(context.funding().changeAddress(), BigInteger.ZERO, Map.of(), null));
 
         TreeMap<ResolvedOutput.Outpoint, ResolvedOutput> spent = new TreeMap<>();
@@ -387,8 +403,8 @@ public final class EnterExitMode {
                 .referenceInputs(new ArrayList<>(referenced.keySet().stream().map(PayoutTxBuilder::input).toList()))
                 .build();
         Transaction tx = Transaction.builder().body(body).witnessSet(witnesses).isValid(true).build();
-        BigInteger fee = PayoutTxBuilder.balance(tx, 1, context.funding(), supplement, collateral, resolved.values(),
-                pp, evaluator, 0);
+        BigInteger fee = PayoutTxBuilder.balance(tx, changeIndex, context.funding(), supplement, collateral,
+                resolved.values(), pp, evaluator, 0);
         byte[] cbor = PayoutTxBuilder.serialize(tx);
         Hash32 txId = Hash32.ofHex(TransactionUtil.getTxHash(tx));
         byte[] datum;

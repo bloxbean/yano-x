@@ -240,6 +240,31 @@ class EnterExitModeTest {
                 .isInstanceOf(UserExits.Refused.class).hasMessageContaining("pinned anchor");
     }
 
+    /**
+     * A NORMAL thread may carry other tokens (its bootstrap policy allows them): the EXIT continuation stays clean and
+     * the other tokens go to the fee payer in an output of their own, so the transaction balances and passes.
+     */
+    @Test
+    void otherTokensOnTheThreadGoToTheFeePayerAndTheContinuationStaysClean() throws Exception {
+        OpenVaultWorld world = new OpenVaultWorld(OpenVaultBackend.JULC);
+        world.reanchor(1_001, NOW_MS - OpenVaultWorld.HEARTBEAT);
+        AssetId stray = AssetId.of(PayoutWorld.filled(28, 0x5a), new byte[] {9});
+        TreeMap<AssetId, BigInteger> assets = new TreeMap<>(world.exitMode.assets());
+        assets.put(stray, BigInteger.valueOf(42));
+        world.utxos.remove(world.exitMode.outpoint());
+        world.exitMode = world.add(new ResolvedOutput(world.exitMode.outpoint(), world.exitMode.address(),
+                world.exitMode.lovelace(), assets, world.exitMode.inlineDatum(), Optional.empty()));
+
+        EnterExitMode.Built built = EnterExitMode.build(world.enterContext(NOW_MS), new EnterExitMode.StaleAnchor(),
+                world.evaluator());
+
+        world.evaluate(built.transaction(), built.cbor(), built.resolvedInputs());
+        assertThat(built.continuation().assets()).containsOnlyKeys(AssetId.of(PayoutWorld.EXIT_POLICY, new byte[0]));
+        var carried = built.transaction().getBody().getOutputs().get(1);
+        assertThat(SettleBodyCheck.addressBytes(carried)).isEqualTo(PayoutWorld.FEE_ADDRESS);
+        assertThat(SettleBodyCheck.assets(carried)).containsEntry(stray, BigInteger.valueOf(42));
+    }
+
     /** Without a reference script, the applied validator rides in the witness set, at its own real address. */
     @Test
     void theValidatorCanBeCarriedInTheWitnessSetAtItsRealAddress() throws Exception {
