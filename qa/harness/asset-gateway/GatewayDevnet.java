@@ -2632,7 +2632,37 @@ public final class GatewayDevnet {
                 HEX.parseHex(node.path("valueHex").asText()), HEX.parseHex(node.path("proofWireHex").asText())));
     }
 
+    /**
+     * Every output at {@code address}, read at one L1 point: the node's latest block hash is read before and after the
+     * paged scan, and the scan is taken again if a block landed meanwhile (an output could move between pages). A
+     * listing that never stabilizes within {@link #LISTING_ATTEMPTS} fails the command.
+     */
     static List<org.yanoproject.x.assets.cardano.support.settlement.ResolvedOutput> outputs(String address)
+            throws Exception {
+        for (int attempt = 0; attempt < LISTING_ATTEMPTS; attempt++) {
+            String before = l1TipHash();
+            List<org.yanoproject.x.assets.cardano.support.settlement.ResolvedOutput> listed = scan(address);
+            if (before.equals(l1TipHash())) return listed;
+        }
+        throw new IllegalStateException("the L1 listing of " + address + " did not stabilize: a block landed during"
+                + " each of " + LISTING_ATTEMPTS + " scans; retry");
+    }
+
+    static final int LISTING_ATTEMPTS = 5;
+
+    /** The L1 node's latest block hash ({@code blocks/latest}); a read that fails fails the command. */
+    static String l1TipHash() throws Exception {
+        HttpResponse<String> response = HTTP.send(HttpRequest.newBuilder(URI.create(l1() + "blocks/latest")).GET()
+                .build(), HttpResponse.BodyHandlers.ofString());
+        String hash = response.statusCode() == 200 ? JSON.readTree(response.body()).path("hash").asText("") : "";
+        if (hash.isEmpty()) {
+            throw new IllegalStateException("the L1 node does not report its latest block (HTTP "
+                    + response.statusCode() + ")");
+        }
+        return hash;
+    }
+
+    static List<org.yanoproject.x.assets.cardano.support.settlement.ResolvedOutput> scan(String address)
             throws Exception {
         List<org.yanoproject.x.assets.cardano.support.settlement.ResolvedOutput> out = new ArrayList<>();
         // Every page until a short one: a partial listing would hide custody, deposits or the thread, so a page that
