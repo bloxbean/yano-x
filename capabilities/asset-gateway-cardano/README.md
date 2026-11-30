@@ -118,6 +118,7 @@ for the vault's parameters must be the pinned `script-hash` and `exit-delegate-h
 - Members check a CIP-113 request whole with `ProgrammableBodyCheck` (`checkSettle`, `checkAccept`), and refuse a
   `Settle` while the asset is in `ISSUER_HOLD`.
 - The reconciliation counts only spendable custody (`VaultReconciliation.reconcileProgrammable`).
+- The user's ways out of a CIP-113 vault are built by `ProgrammableUserExits` (see "The user's trustless way out").
 - Not yet in this release: the proved CIP-113 `Accept`, the relayer's CIP-113 `Exit`, live reward-balance reads
   (the runtime withdraws zero, and a positive balance makes the transaction fail on L1 until it is rebuilt), and an
   adapter for any substandard other than the Yano X test substandard (`yano-x-test`).
@@ -357,6 +358,40 @@ warnings cover this:
 - at startup, asset-payments warns when proof pruning is on without the anchor floor on a chain with an exit-mode
   observer;
 - in exit mode, the open vault's doctor warns when this node cannot serve the status leaf's proof at the frozen height.
+
+**CIP-113 vaults (ADR-061).** `ProgrammableUserExits` builds the same ways out for a vault whose custody is the
+vault smart wallet `base(Script(PLB), Script(h))`, with the same preconditions and refusals as `UserExits`. There is
+no `refund-released`: an uncredited CIP-113 deposit leaves in `NORMAL` only by a governed sweep.
+
+| Method | Mode | Script | Signed by |
+|---|---|---|---|
+| `exitClaim` | `NORMAL`, `EXIT` | `h`'s `Exit` | anyone (the fee payer) |
+| `balanceExit` | `EXIT` | `e`'s `BalanceExit`; `h` withdraws with the action, `e` with `DelegatedActionV1(h, action)` | the leaf's holder key |
+| `refundUncredited` | `EXIT` | `e`'s `RefundUncredited` | the deposit's refund key |
+| `refundAbsent` | `EXIT` | `e`'s `RefundAbsent` | the deposit's refund key |
+
+Each one is a CIP-113 transfer (`TransferAct`) laid out by `ProgrammableVaultTxAssembler`, so beyond the proofs and
+the vault's own outputs it needs the user's own L1 view of:
+- the live protocol-params UTxO, authenticated by its `ProtocolParams` token, whose dispatcher must be in an approved
+  wiring tuple (saved with the user's proofs; a re-pointed dispatcher fails closed until the user accepts it, D10
+  rule 6);
+- the registry node of every policy in the spent vault outputs (the covering node of an unregistered one), and the
+  substandard adapter's hook redeemer and state of every registered policy;
+- the reference scripts it runs: PLB, the dispatcher, the transfer delegate, the hooks, `h`, `e` (for the
+  `EXIT`-only actions) and the shard;
+- the live reward balance of each withdrawn credential (each withdrawal takes it whole; it goes to the change).
+
+`balanceExit` also takes the domain's exit key prefix (`ap/x/`). A token payout goes to a key-owned smart wallet of
+the deployment (a lovelace-only one may go to a key address); a refund pays the deposit's exact value, every token
+included, to its datum's refund smart wallet. The `gw` commands do not drive a CIP-113 vault yet: the QA tool deploys
+none (`Cip113Devnet.java` runs the deposit, `Accept` and `Settle` drill only).
+
+**The issuer can block these ways out.** Every one runs the asset's transfer logic. While the issuer's substandard
+refuses the vault (a freeze or blacklist of the custody credential, or rewritten transfer logic), the builder's
+evaluation fails and nothing is built, so no holder of that asset can leave, by any path, until the issuer lifts it;
+the protocol upgrade authority can re-wire the deployment likewise. Exits of every other vault are unaffected. This is
+the `ISSUER_CONTROLLED` label (ADR-061 D11, D14): the escape hatch protects against operators, never against the
+issuer.
 
 **Not built yet.** Snapshot publication to external stores (D8g §7) is not part of this tool.
 

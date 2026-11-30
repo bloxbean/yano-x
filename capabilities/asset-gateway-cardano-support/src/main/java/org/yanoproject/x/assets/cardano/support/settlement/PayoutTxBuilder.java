@@ -604,10 +604,13 @@ public final class PayoutTxBuilder {
 
     /**
      * An evaluation failure. A script that ran out of budget ("Budget exhausted for Spend[i]") is a per-transaction
-     * limit, which a smaller batch may meet, so it is {@link LimitExceeded}; any other failure is not.
+     * limit, which a smaller batch may meet, so it is {@link LimitExceeded}; any other failure is not, a script that
+     * failed with its budget reported beside the error ("Error term encountered ... Budget: CPU=...") included.
      */
     static BuildException evaluationFailure(String reason, Throwable cause) {
-        if (reason.toLowerCase(java.util.Locale.ROOT).contains("budget")) {
+        String lower = reason.toLowerCase(java.util.Locale.ROOT);
+        if (lower.contains("budget") && (lower.contains("exhaust") || lower.contains("exceed")
+                || lower.contains("out of") || lower.contains("overspen"))) {
             return new LimitExceeded("script evaluation ran out of budget: " + reason + "; split the batch");
         }
         return cause == null ? new BuildException("script evaluation failed: " + reason)
