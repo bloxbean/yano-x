@@ -93,8 +93,9 @@ import java.util.Set;
  * Both are within [24 h, 30 d] (D8g §8), and {@code forced.deadline-ms} is at least 10 x (stability-depth time +
  * anchor interval) (R5): the depth is the larger of {@code min-stability-depth} and the chain's
  * {@code l1.stability-depth} (from the consensus profile), at 20 s per L1 block, checked on every node; the anchor
- * interval term, this node's {@code anchor.max-interval-minutes}, is checked only on a node that anchors. A forced inbox needs {@code payout-observer-id} (a reserved forced claim is
- * confirmed like any claim) and {@code exit-mode-observer-id} (the freeze decides {@code DOMAIN_FROZEN}).
+ * interval term, this node's {@code anchor.max-interval-minutes}, is checked only on a node that anchors. A forced
+ * inbox needs {@code payout-observer-id} (a reserved forced claim is confirmed like any claim) and
+ * {@code exit-mode-observer-id} (the freeze decides {@code DOMAIN_FROZEN}), both observers defined.
  *
  * <p><b>The open vault</b> (ADR-065 D1, D6, D15). Absent, nothing below exists and the settings digest is unchanged
  * (I55). Present:

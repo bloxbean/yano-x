@@ -47,8 +47,8 @@ import java.util.TreeMap;
  *       own key, so it is the only signer. A withdrawal names a vault or lane id and an exact amount or {@code ALL};
  *       a D18 release names the held deposit's {@code DepositId} and {@code ALL} (the recipient is ignored).</li>
  *   <li>{@link #burn}: the R2 burn of one requester's requests, refunding at least their summed lovelace, and every
- *       other token they carry, to the requester's key, the fee and collateral from key-held inputs and no other script input: either with each
- *       record's inclusion proof under the referenced live anchor ({@link Recorded}), or with the exit-mode thread in
+ *       other token they carry, to the requester's key, the fee and collateral from key-held inputs and no other
+ *       script input: either with each record's inclusion proof under the referenced live anchor ({@link Recorded}), or with the exit-mode thread in
  *       {@code EXIT} ({@link InExitMode}).</li>
  * </ul>
  * Every builder checks its preconditions first and refuses with {@link UserExits.Refused} and a plain reason; then it
