@@ -36,6 +36,7 @@ import org.yanoproject.x.assets.contracts.VaultOutputShape;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -81,7 +82,7 @@ public final class Discovery {
         if (chain.exit()) {
             out.putNull("exitModeTriggers");
         } else {
-            out.set("exitModeTriggers", triggers(chain, proofs));
+            out.set("exitModeTriggers", triggers(chain, proofs, Optional.empty()));
         }
         out.put("nowMs", planner.now());
         return out;
@@ -89,10 +90,13 @@ public final class Discovery {
 
     /**
      * The exit-mode triggers (ADR-059 D8g §3) as {@code [{name, satisfied, readyAtMs?, reason?}]}: {@code stale},
-     * {@code paused}, and one {@code censored} entry per pending forced request (with its {@code request} outpoint,
-     * which {@code ENTER_EXIT_MODE} takes back), or one unsatisfied {@code censored} entry when there is none.
+     * {@code paused}, and one {@code censored} entry per evaluated pending forced request (with its {@code request}
+     * outpoint, which {@code ENTER_EXIT_MODE} takes back), or one unsatisfied {@code censored} entry when there is
+     * none.
+     * When more requests are pending than are evaluated, one more {@code censored} entry without a request carries
+     * their count ({@code unevaluated}): a request's outpoint can be entered to evaluate it directly.
      */
-    private ArrayNode triggers(ExitPlanner.ChainView chain, Proofs proofs) {
+    private ArrayNode triggers(ExitPlanner.ChainView chain, Proofs proofs, Optional<WalletIdentity> wallet) {
         ArrayNode triggers = ExitPlanner.JSON.createArrayNode();
         EnterExitMode.Pins pins = deployment.exitPins();
         long lb = planner.window().validFromMs();
@@ -111,8 +115,8 @@ public final class Discovery {
         ObjectNode stale = triggers.addObject().put("name", "stale").put("satisfied", lb >= staleAt);
         if (lb < staleAt) stale.put("readyAtMs", staleAt + lead);
 
-        List<Censorship> pending = censorship(live.get(), proofs);
-        for (Censorship c : pending) {
+        Censorships pending = censorship(live.get(), proofs, wallet);
+        for (Censorship c : pending.evaluated()) {
             ObjectNode r = triggers.addObject().put("name", "censored").put("satisfied", c.satisfied());
             if (c.readyAtMs() != null) r.put("readyAtMs", c.readyAtMs() + lead);
             if (c.reason() != null) r.put("reason", c.reason());
@@ -122,7 +126,13 @@ public final class Discovery {
             if (c.recorded() == null) r.putNull("recorded");
             else r.put("recorded", c.recorded());
         }
-        if (pending.isEmpty()) {
+        if (pending.unevaluated() > 0) {
+            triggers.addObject().put("name", "censored").put("satisfied", false)
+                    .put("unevaluated", pending.unevaluated())
+                    .put("reason", pending.unevaluated() + " more pending forced requests were not evaluated (the "
+                            + MAX_EVALUATED_REQUESTS + " evaluated are the wallet's own, then the oldest): enter a"
+                            + " request's outpoint to evaluate it");
+        } else if (pending.evaluated().isEmpty()) {
             triggers.addObject().put("name", "censored").put("satisfied", false)
                     .put("reason", "no pending forced request at the inbox");
         }
@@ -150,30 +160,49 @@ public final class Discovery {
         return triggers;
     }
 
+    /** The most pending forced requests whose records one status or discovery looks up proofs for. */
+    static final int MAX_EVALUATED_REQUESTS = 50;
+
     record Censorship(ResolvedOutput request, Hash32 requestId, long deadlineMs, Boolean recorded, boolean satisfied,
                       Long readyAtMs, String reason) {
     }
 
-    /** Every pending request at the inbox, and whether trigger (b) holds for it (bounded to 50 requests). */
-    List<Censorship> censorship(ExitPlanner.LiveAnchor live, Proofs proofs) {
+    /** The evaluated pending requests, and how many more are pending unevaluated. */
+    record Censorships(List<Censorship> evaluated, int unevaluated) {
+    }
+
+    private record Pending(ResolvedOutput request, Hash32 requestId, ForcedWithdrawalDatumV1 datum, boolean own) {
+    }
+
+    /**
+     * Every pending request at the inbox, decoded locally, and whether trigger (b) holds for each of the first
+     * {@value #MAX_EVALUATED_REQUESTS}: the wallet's own requests first, then the oldest posted. Only the proof
+     * lookups are bounded, so no request is hidden by the inbox's order.
+     */
+    Censorships censorship(ExitPlanner.LiveAnchor live, Proofs proofs, Optional<WalletIdentity> wallet) {
         EnterExitMode.Pins pins = deployment.exitPins();
+        List<Pending> all = new ArrayList<>();
+        for (ResolvedOutput request : planner.l1().outputsAt(pins.inboxAddress())) {
+            try {
+                Hash32 id = EnterExitMode.requestId(pins, request);
+                Optional<ForcedWithdrawalDatumV1> datum = request.inlineDatum()
+                        .flatMap(ForcedWithdrawalDatumV1::decode);
+                if (datum.isEmpty()) continue;
+                boolean own = wallet.map(w -> w.paymentKey(datum.get().requesterKeyHash())).orElse(false);
+                all.add(new Pending(request, id, datum.get(), own));
+            } catch (RuntimeException notARequest) {
+                // Not a request of this inbox.
+            }
+        }
+        all.sort(Comparator.comparing((Pending p) -> !p.own()).thenComparingLong(p -> p.datum().postedAtMs())
+                .thenComparing(p -> p.request().outpoint()));
         long lb = planner.window().validFromMs();
         long height = live.anchored().height();
         byte[] root = live.anchored().stateRoot().bytes();
         List<Censorship> out = new ArrayList<>();
-        for (ResolvedOutput request : planner.l1().outputsAt(pins.inboxAddress())) {
-            if (out.size() >= 50) break;
-            Hash32 id;
-            Optional<ForcedWithdrawalDatumV1> datum;
-            try {
-                id = EnterExitMode.requestId(pins, request);
-                datum = request.inlineDatum().flatMap(ForcedWithdrawalDatumV1::decode);
-            } catch (RuntimeException notARequest) {
-                continue;
-            }
-            if (datum.isEmpty()) continue;
-            long deadline = saturatedAdd(datum.get().postedAtMs(), pins.forcedDeadlineMs());
-            byte[] key = pins.forcedKey(id);
+        for (Pending p : all.subList(0, Math.min(all.size(), MAX_EVALUATED_REQUESTS))) {
+            long deadline = saturatedAdd(p.datum().postedAtMs(), pins.forcedDeadlineMs());
+            byte[] key = pins.forcedKey(p.requestId());
             Boolean recorded = null;
             if (proofs.covers(height, root)) {
                 if (proofs.at(height, root).inclusion(key).isPresent()) recorded = true;
@@ -195,14 +224,26 @@ public final class Discovery {
             } else {
                 satisfied = true;
             }
-            out.add(new Censorship(request, id, deadline, recorded, satisfied, ready, reason));
+            out.add(new Censorship(p.request(), p.requestId(), deadline, recorded, satisfied, ready, reason));
         }
-        return out;
+        return new Censorships(out, all.size() - out.size());
     }
 
     // ------------------------------------------------------------------ discovery
 
     public ObjectNode discover(WalletIdentity wallet, Proofs proofs) {
+        return discover(wallet, proofs, List.of());
+    }
+
+    /**
+     * The wallet's exits; {@code claimIds} are claims the user entered (at most {@value #MAX_ENTERED_CLAIMS}), each
+     * looked up directly in the snapshot and the nodes and always listed, {@code BLOCKED} with the reason when it
+     * cannot be exited from this wallet.
+     */
+    public ObjectNode discover(WalletIdentity wallet, Proofs proofs, List<Hash32> claimIds) {
+        if (claimIds.size() > MAX_ENTERED_CLAIMS) {
+            throw new BadRequest("claimIds is a list of at most " + MAX_ENTERED_CLAIMS);
+        }
         ExitPlanner.ChainView chain = planner.chain();
         ObjectNode out = ExitPlanner.JSON.createObjectNode();
         out.put("mode", chain.exit() ? "EXIT" : "NORMAL");
@@ -223,7 +264,7 @@ public final class Discovery {
             if (root != null) proofs.snapshotMismatch(height.get(), root).ifPresent(r -> snap.put("reason", r));
         }
         out.set("accounts", accounts(wallet));
-        Context context = new Context(chain, wallet, proofs, out.putArray("exits"));
+        Context context = new Context(chain, wallet, proofs, claimIds, out.putArray("exits"));
         claims(context);
         if (chain.exit()) balances(context);
         deposits(context);
@@ -233,22 +274,43 @@ public final class Discovery {
         return out;
     }
 
+    /** The most claim ids one discovery looks up directly. */
+    static final int MAX_ENTERED_CLAIMS = 16;
+    /** The most pages of an account's withdrawals a node scan follows. */
+    static final int MAX_WITHDRAWAL_PAGES = 10;
+
     /** One discovery: the chain view, the wallet, the proof sources and the exits found so far. */
     private final class Context {
         final ExitPlanner.ChainView chain;
         final WalletIdentity wallet;
         final Proofs proofs;
+        final List<Hash32> claimIds;
         final ArrayNode exits;
         final Map<String, Optional<ShardMirror>> mirrors = new HashMap<>();
         final Map<String, String> mirrorFailures = new HashMap<>();
+        final Map<String, List<ResolvedOutput>> listings = new HashMap<>();
         final long lb = planner.window().validFromMs();
         final long lead = planner.now() - lb;
+        List<Deployment.Target> targets;
 
-        Context(ExitPlanner.ChainView chain, WalletIdentity wallet, Proofs proofs, ArrayNode exits) {
+        Context(ExitPlanner.ChainView chain, WalletIdentity wallet, Proofs proofs, List<Hash32> claimIds,
+                ArrayNode exits) {
             this.chain = chain;
             this.wallet = wallet;
             this.proofs = proofs;
+            this.claimIds = List.copyOf(claimIds);
             this.exits = exits;
+        }
+
+        /** The manifest's vaults and lanes and the lanes found in the open vault's custody, read once. */
+        List<Deployment.Target> targets() {
+            if (targets == null) targets = planner.targets();
+            return targets;
+        }
+
+        /** The outputs at {@code address}, read once per discovery. */
+        List<ResolvedOutput> outputsAt(byte[] address) {
+            return listings.computeIfAbsent(Codec.hex(address), ignored -> planner.l1().outputsAt(address));
         }
 
         boolean covered() {
@@ -338,34 +400,97 @@ public final class Discovery {
     }
 
     private void claims(Context c) {
-        int network = deployment.networkId();
         Map<Hash32, ClaimCandidate> candidates = new LinkedHashMap<>();
         c.proofs.snapshot().ifPresent(snapshot -> snapshot.claims().keySet().forEach(id -> {
-            JsonNode proof = snapshot.proofs().get(Codec.hex(Codec.concat(deployment.claimPrefix(),
-                    Codec.HEX.parseHex(id))));
-            if (proof == null) return;
-            try {
-                ClaimLeafV1 leaf = ClaimLeafV1.decode(Codec.HEX.parseHex(proof.path("valueHex").asText("")));
-                if (paysWallet(leaf, c.wallet, network)) {
+            if (!id.matches("[0-9a-f]{64}")) return;
+            snapshotLeaf(snapshot, Hash32.ofHex(id)).filter(leaf -> paysWallet(leaf, c.wallet)).ifPresent(leaf ->
                     candidates.put(leaf.claimId(), new ClaimCandidate(leaf, SettlementRecords.ClaimStatus.RESERVED,
-                            true));
-                }
-            } catch (RuntimeException malformed) {
-                // A leaf that does not decode is no claim of this wallet.
-            }
+                            true)));
         }));
         if (c.proofs.nodes().configured()) nodeClaims(c, candidates);
+        for (Hash32 id : c.claimIds) {
+            if (!candidates.containsKey(id)) entered(c, id, candidates);
+        }
         for (ClaimCandidate candidate : candidates.values()) claim(c, candidate);
     }
 
-    private static boolean paysWallet(ClaimLeafV1 leaf, WalletIdentity wallet, int network) {
-        return wallet.paymentKeys().stream().anyMatch(key -> UserExits.paysKey(leaf.recipient(), key, network));
+    /** The claim leaf the snapshot saved for {@code id}, when it holds one that decodes as that claim. */
+    private Optional<ClaimLeafV1> snapshotLeaf(Snapshot snapshot, Hash32 id) {
+        if (!snapshot.claims().containsKey(id.hex())) return Optional.empty();
+        JsonNode proof = snapshot.proofs().get(Codec.hex(Codec.concat(deployment.claimPrefix(), id.bytes())));
+        if (proof == null) return Optional.empty();
+        try {
+            ClaimLeafV1 leaf = ClaimLeafV1.decode(Codec.HEX.parseHex(proof.path("valueHex").asText("")));
+            return leaf.claimId().equals(id) ? Optional.of(leaf) : Optional.empty();
+        } catch (RuntimeException malformed) {
+            // A leaf that does not decode is no claim.
+            return Optional.empty();
+        }
     }
 
-    /** The node's RESERVED claims paying a wallet key: the newest committed claims, then the accounts' own. */
+    /**
+     * A claim id the user entered, looked up directly (snapshot first, then the nodes): a candidate when it is a
+     * reserved claim paying this wallet, otherwise listed {@code BLOCKED} with the reason.
+     */
+    private void entered(Context c, Hash32 id, Map<Hash32, ClaimCandidate> candidates) {
+        String exitId = "EXIT_CLAIM:" + id.hex();
+        ExitAction action = ExitAction.of(ExitAction.Kind.EXIT_CLAIM, null).claimId(id.hex()).build();
+        Optional<ClaimCandidate> found = c.proofs.snapshot().flatMap(snapshot -> snapshotLeaf(snapshot, id))
+                .map(leaf -> new ClaimCandidate(leaf, SettlementRecords.ClaimStatus.RESERVED, true));
+        if (found.isEmpty() && c.proofs.nodes().configured()) {
+            try {
+                found = c.proofs.nodes().query(SettlementQueries.CLAIM, id.bytes()).flatMap(bytes -> SettlementQueries
+                        .decodeClaim(id, bytes)).map(view -> new ClaimCandidate(view.leaf(), view.status().status(),
+                        false));
+            } catch (RuntimeException unavailable) {
+                found = Optional.empty();
+            }
+        }
+        if (found.isEmpty()) {
+            c.add(exitId, ExitAction.Kind.EXIT_CLAIM, null, null, "BLOCKED", null, "no proof source knows claim "
+                    + id.hex() + (c.proofs.nodes().configured() ? "" : ": upload a snapshot that holds it, or ask a"
+                    + " builder configured with a node"), null, action);
+            return;
+        }
+        ClaimCandidate candidate = found.get();
+        String blocked = !paysWallet(candidate.leaf(), c.wallet) ? "the claim pays "
+                + Codec.hex(candidate.leaf().recipient()) + ", an address of no key of this wallet"
+                : candidate.status() != SettlementRecords.ClaimStatus.RESERVED ? "the claim is "
+                + candidate.status() + ", not reserved" : null;
+        if (blocked == null) {
+            candidates.put(id, candidate);
+            return;
+        }
+        ExitPlanner.Expected payout = ExitPlanner.claimPayout(candidate.leaf());
+        AssetId unit = payout.assets().isEmpty() ? AssetId.ADA : payout.assets().keySet().iterator().next();
+        c.add(exitId, ExitAction.Kind.EXIT_CLAIM, null, amount(unit, payout), "BLOCKED", null, blocked, null, action);
+    }
+
+    /**
+     * Whether a claim pays this wallet: a key address of one of its payment keys, or, for a CIP-113 vault's claim, the
+     * smart wallet of that vault's PLB owned by one of its payment or stake keys (ADR-061: a token claim pays a PLB
+     * script payment credential with the owner key as stake credential).
+     */
+    private boolean paysWallet(ClaimLeafV1 leaf, WalletIdentity wallet) {
+        int network = deployment.networkId();
+        if (wallet.paymentKeys().stream().anyMatch(key -> UserExits.paysKey(leaf.recipient(), key, network))) {
+            return true;
+        }
+        Optional<Deployment.Cip113> vault = deployment.cip113(leaf.vaultId());
+        if (vault.isEmpty()) return false;
+        byte[] plb = vault.get().pins().programmable().orElseThrow().deployment().plbHash();
+        List<byte[]> keys = new ArrayList<>(wallet.paymentKeys());
+        keys.addAll(wallet.stakeKeys());
+        return keys.stream().anyMatch(key -> Arrays.equals(leaf.recipient(), ProgrammableBackend.keySmartWallet(plb,
+                key, network)));
+    }
+
+    /**
+     * The node's RESERVED claims paying a wallet key: the newest committed claims, then each account's own (every
+     * page, following {@code nextBefore}, up to {@value #MAX_WITHDRAWAL_PAGES} pages).
+     */
     private void nodeClaims(Context c, Map<Hash32, ClaimCandidate> candidates) {
         Nodes nodes = c.proofs.nodes();
-        int network = deployment.networkId();
         try {
             long total = nodes.query(SettlementQueries.CLAIM_COUNT, new byte[0]).map(SettlementQueries::decodeCount)
                     .orElse(0L);
@@ -374,29 +499,44 @@ public final class Discovery {
                 Optional<byte[]> id = nodes.query(SettlementQueries.CLAIM_BY_SEQUENCE,
                         SettlementQueries.encodeSequence(i));
                 if (id.isEmpty() || id.get().length != 32) continue;
-                considerNodeClaim(c, candidates, Hash32.of(id.get()), network);
-            }
-            for (byte[] account : c.wallet.accountIds()) {
-                Optional<JsonNode> page = nodes.plugin("accounts/" + Codec.hex(account) + "/withdrawals?limit=64");
-                if (page.isEmpty()) continue;
-                for (JsonNode w : page.get().path("withdrawals")) {
-                    String status = w.path("status").asText();
-                    String id = w.path("claimId").asText("");
-                    if (!status.equals("RESERVED") || !id.matches("[0-9a-f]{64}")) continue;
-                    considerNodeClaim(c, candidates, Hash32.ofHex(id), network);
-                }
+                considerNodeClaim(c, candidates, Hash32.of(id.get()));
             }
         } catch (RuntimeException unavailable) {
-            // The node's claims only find candidates; the snapshot's (if any) are still listed.
+            // The node's claims only find candidates; the accounts' own and the snapshot's are still read.
+        }
+        for (byte[] account : c.wallet.accountIds()) {
+            try {
+                accountClaims(c, candidates, account);
+            } catch (RuntimeException unavailable) {
+                // As above: one account's listing failing hides no other source.
+            }
         }
     }
 
-    private void considerNodeClaim(Context c, Map<Hash32, ClaimCandidate> candidates, Hash32 id, int network) {
+    private void accountClaims(Context c, Map<Hash32, ClaimCandidate> candidates, byte[] account) {
+        long before = 0;
+        for (int page = 0; page < MAX_WITHDRAWAL_PAGES; page++) {
+            Optional<JsonNode> answer = c.proofs.nodes().plugin("accounts/" + Codec.hex(account)
+                    + "/withdrawals?limit=64" + (before > 0 ? "&before=" + before : ""));
+            if (answer.isEmpty()) return;
+            for (JsonNode w : answer.get().path("withdrawals")) {
+                String status = w.path("status").asText();
+                String id = w.path("claimId").asText("");
+                if (!status.equals("RESERVED") || !id.matches("[0-9a-f]{64}")) continue;
+                considerNodeClaim(c, candidates, Hash32.ofHex(id));
+            }
+            JsonNode next = answer.get().path("nextBefore");
+            if (!next.isIntegralNumber() || next.asLong() <= 0 || (before > 0 && next.asLong() >= before)) return;
+            before = next.asLong();
+        }
+    }
+
+    private void considerNodeClaim(Context c, Map<Hash32, ClaimCandidate> candidates, Hash32 id) {
         if (candidates.containsKey(id)) return;
         c.proofs.nodes().query(SettlementQueries.CLAIM, id.bytes()).flatMap(bytes -> SettlementQueries
                 .decodeClaim(id, bytes)).ifPresent(view -> {
                     if (view.status().status() == SettlementRecords.ClaimStatus.RESERVED
-                            && paysWallet(view.leaf(), c.wallet, network)) {
+                            && paysWallet(view.leaf(), c.wallet)) {
                         candidates.put(id, new ClaimCandidate(view.leaf(), view.status().status(), false));
                     }
                 });
@@ -501,7 +641,7 @@ public final class Discovery {
         if (c.proofs.nodes().configured()) {
             StateProof.Source source = c.source();
             for (byte[] account : c.wallet.accountIds()) {
-                for (Deployment.Target target : deployment.targets()) {
+                for (Deployment.Target target : c.targets()) {
                     String key = target.vaultId().hex() + "/" + Codec.hex(account);
                     if (leaves.containsKey(key)) continue;
                     source.inclusion(Codec.concat(prefix, target.vaultId().bytes(), account)).ifPresent(proof -> {
@@ -559,7 +699,7 @@ public final class Discovery {
             return;
         }
         BigInteger lovelace = leaf.vaultLovelace();
-        Map<AssetId, BigInteger> assets = new java.util.TreeMap<>();
+        Map<AssetId, BigInteger> assets = new TreeMap<>();
         if (target.asset().isAda()) lovelace = lovelace.add(leaf.amount());
         else if (leaf.amount().signum() > 0) assets.put(target.asset(), leaf.amount());
         ObjectNode amount = amount(target.asset(), new ExitPlanner.Expected(new byte[0], lovelace, assets));
@@ -759,37 +899,42 @@ public final class Discovery {
 
     // ------------------------------------------------------------------ maintenance
 
+    /**
+     * The maintenance anyone may run, per vault and lane (the manifest's and those found in the open vault's
+     * custody). Its card carries no payout: {@code amount} is null and {@code detail} counts what it acts on
+     * ({@code {deposits}} to accept, {@code {outputs}} to consolidate).
+     */
     private void maintenance(Context c) {
-        for (Deployment.Target target : deployment.targets()) {
+        for (Deployment.Target target : c.targets()) {
             VaultPins pins = target.pins();
             if (c.covered()) {
                 try {
-                    List<ResolvedOutput> credited = planner.credited(target, c.source(), AcceptTxBuilder.MAX_PROVED);
+                    List<ResolvedOutput> credited = planner.credited(target, c.source(), AcceptTxBuilder.MAX_PROVED,
+                            c.outputsAt(pins.vaultAddress()));
                     if (!credited.isEmpty()) {
-                        ObjectNode amount = ExitPlanner.JSON.createObjectNode().put("deposits", credited.size());
-                        c.add("ACCEPT_PROVED:" + target.vaultId().hex(), ExitAction.Kind.ACCEPT_PROVED, target,
-                                amount, "READY", null, null, null, ExitAction.of(ExitAction.Kind.ACCEPT_PROVED,
-                                        target).build());
+                        c.add("ACCEPT_PROVED:" + target.vaultId().hex(), ExitAction.Kind.ACCEPT_PROVED, target, null,
+                                "READY", null, null, null, ExitAction.of(ExitAction.Kind.ACCEPT_PROVED, target)
+                                        .build()).putObject("detail").put("deposits", credited.size());
                     }
                 } catch (RuntimeException unavailable) {
                     // Maintenance is offered when it can be shown; a failed read omits it.
                 }
             }
             if (c.chain.exit()) {
-                long accepted = planner.l1().outputsAt(pins.vaultAddress()).stream()
+                long accepted = c.outputsAt(pins.vaultAddress()).stream()
                         .filter(out -> PayoutTxBuilder.accepted(out, pins)).count();
                 if (accepted >= 2) {
-                    ObjectNode amount = ExitPlanner.JSON.createObjectNode().put("outputs", accepted);
-                    c.add("CONSOLIDATE:" + target.vaultId().hex(), ExitAction.Kind.CONSOLIDATE, target, amount,
-                            "READY", null, null, null, ExitAction.of(ExitAction.Kind.CONSOLIDATE, target)
-                                    .maxInputs((int) Math.min(8, accepted)).build());
+                    c.add("CONSOLIDATE:" + target.vaultId().hex(), ExitAction.Kind.CONSOLIDATE, target, null, "READY",
+                            null, null, null, ExitAction.of(ExitAction.Kind.CONSOLIDATE, target)
+                                    .maxInputs((int) Math.min(8, accepted)).build())
+                            .putObject("detail").put("outputs", accepted);
                 }
             }
         }
     }
 
     private void enterExitMode(Context c) {
-        for (JsonNode trigger : triggers(c.chain, c.proofs)) {
+        for (JsonNode trigger : triggers(c.chain, c.proofs, Optional.of(c.wallet))) {
             if (trigger.path("recorded").asBoolean(false)) continue;
             String name = trigger.path("name").asText();
             String request = trigger.path("request").asText(null);
@@ -863,14 +1008,22 @@ public final class Discovery {
     }
 
     /**
-     * What a forced request's burn returns: the request output's lovelace and tokens without its inbox tokens, which
-     * the burn destroys. The browser requires a payout of at least this amount.
+     * What a forced request's burn returns, {@code {unit: "lovelace", quantity, lovelace, assets}}: the request
+     * output's lovelace, and in {@code assets} every token it carries except its inbox tokens, which the burn
+     * destroys. The browser requires a payout of at least this lovelace and every listed token.
      */
     static ObjectNode burnRefund(ResolvedOutput request, byte[] inboxPolicyId) {
-        TreeMap<AssetId, BigInteger> kept = new TreeMap<>(request.assets());
-        kept.keySet().removeIf(asset -> Arrays.equals(asset.policyId(), inboxPolicyId));
-        return amount(new ResolvedOutput(request.outpoint(), request.address(), request.lovelace(), kept,
-                request.inlineDatum(), request.referenceScript()));
+        ObjectNode amount = ExitPlanner.JSON.createObjectNode();
+        amount.put("unit", "lovelace");
+        amount.put("quantity", request.lovelace().toString());
+        amount.put("lovelace", request.lovelace().toString());
+        ArrayNode assets = amount.putArray("assets");
+        request.assets().forEach((asset, quantity) -> {
+            if (!Arrays.equals(asset.policyId(), inboxPolicyId)) {
+                assets.addObject().put("unit", Codec.unit(asset)).put("quantity", quantity.toString());
+            }
+        });
+        return amount;
     }
 
     static long saturatedAdd(long left, long right) {

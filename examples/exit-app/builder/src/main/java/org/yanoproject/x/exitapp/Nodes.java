@@ -47,7 +47,10 @@ public interface Nodes {
 
     boolean configured();
 
-    /** A node's proof envelope of {@code key} at {@code height}, exactly as its {@code state/proof} answers. */
+    /**
+     * A node's proof envelope of {@code key} at {@code height}, exactly as its chain-scoped
+     * {@code chains/{chainId}/state/proof} answers (a node hosting several chains serves no unscoped route).
+     */
     Optional<JsonNode> proof(long height, byte[] key);
 
     /** The payload of an app query of the configured chain; empty when no node answers. */
@@ -78,8 +81,8 @@ public interface Nodes {
         @Override
         public Optional<JsonNode> proof(long height, byte[] key) {
             for (String base : bases) {
-                Optional<JsonNode> answer = get(URI.create(base + "state/proof/" + Codec.hex(key) + "?height="
-                        + height));
+                Optional<JsonNode> answer = get(URI.create(base + "chains/" + chainId + "/state/proof/"
+                        + Codec.hex(key) + "?height=" + height));
                 if (answer.isPresent()) return answer;
             }
             return Optional.empty();

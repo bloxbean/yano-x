@@ -63,7 +63,7 @@ Every flag can also be set through an environment variable:
 | `--manifest <file>` | `EXIT_APP_MANIFEST` | The deployment manifest (required). |
 | `--l1 <url>` | `EXIT_APP_L1` | A Blockfrost-compatible base URL: a Yano node's `/api/v1/`, Blockfrost, or Yaci Store (required). |
 | `--l1-project-id <id>` | `EXIT_APP_L1_PROJECT_ID` | Blockfrost's `project_id` header, if the API needs one. It is never logged. |
-| `--node <url>` | `EXIT_APP_NODES` (comma-separated) | An app-chain node's `/api/v1/app-chain/` base. Repeatable and optional. Without a node, proofs come only from an uploaded snapshot. |
+| `--node <url>` | `EXIT_APP_NODES` (comma-separated) | An app-chain node's `/api/v1/app-chain/` base. Repeatable and optional. Without a node, proofs come only from an uploaded snapshot. The builder reads only the manifest chain's routes (`chains/{chainId}/state/proof/{key}?height=`, `chains/{chainId}/query/...`), so a node may host several chains. |
 | `--port <n>` | `EXIT_APP_PORT` | The port, default `8787`. |
 | `--bind <address>` | `EXIT_APP_BIND` | The bind address, default `127.0.0.1`. |
 | `--concurrency <n>` | `EXIT_APP_CONCURRENCY` | How many discoveries and builds can run at once, default 4. |
@@ -83,6 +83,12 @@ At startup the builder:
 
 At use, it checks that each pinned reference-script output carries the pinned script.
 
+A reference script's size sets the reference-script fee. A Yano node's `/api/v1/` serves each output's `script_ref`.
+Blockfrost serves only `reference_script_hash`, so the builder reads the size once per script from
+`scripts/{hash}/cbor`, or from `scripts/{hash}/json` for a native script, and caches it. The size has the same meaning
+in both cases: the bytes of the output's script reference. If the API serves neither, the request fails with
+`L1_UNAVAILABLE`. The builder never assumes a size of zero, because L1 would reject the fee.
+
 ### Writing a manifest
 
 For a deployment made with the QA tool:
@@ -92,6 +98,22 @@ GW_DIR=<deployment dir> gw exit-manifest exit-manifest.json
 ```
 
 This writes the manifest from `deploy.properties`. It contains no seed, key or credential.
+
+A CIP-113 vault is deployed by its own QA tool, [`Cip113Devnet`](../../qa/harness/asset-gateway/Cip113Devnet.java).
+That tool writes the vault's `cip113Vaults[]` entry from its `state.properties`: the pins, the PLB, the approved
+wiring tuple and the reference-script outpoints. `gw exit-manifest` includes the entries of the file that
+`GW_CIP113_MANIFEST` names:
+
+```bash
+CIP113_WORK=<drill dir> java -cp ... Cip113Devnet exit-manifest-vault cip113-vault.json [index]
+GW_CIP113_MANIFEST=cip113-vault.json GW_DIR=<deployment dir> gw exit-manifest exit-manifest.json
+```
+
+The file holds one entry or a list of entries. `gw exit-manifest` refuses an entry whose vault id does not follow
+`vaultId(domain, unit, ordinal)` for this deployment's domain, and an entry whose index is already used. The builder
+also re-derives `h` and `e` from the manifest's pins. A CIP-113 vault therefore belongs in the manifest only if it
+was derived for that deployment's domain. The drill's fixture vault is derived for the drill's own domain
+(`exit-manifest-vault` prints the domain id), so it does not fit a `gw` deployment's manifest.
 [`builder/src/test/resources/devnet-exit-manifest.json`](builder/src/test/resources/devnet-exit-manifest.json) is
 the manifest of DevKit chain `ov-devkit-forced-1`.
 
@@ -139,8 +161,8 @@ Errors have the form `{"error": {"code", "message"}}`:
 | Method, path | Body | Returns |
 |---|---|---|
 | `GET /api/manifest` | – | The manifest's fields, plus `builderVersion`, `trustLabel`, `l1 {networkId, tipSlot, tipTimeMs}`, `nodes`, `vaults [{kind, index?, unit, vaultId}]` (one entry per dedicated vault, open-vault lane and CIP-113 vault), `programmableLogicBaseScriptHash` (null without CIP-113), and `allowLists {scriptOutputAddresses, smartWalletPaymentScriptHashes, forcedInboxPolicyId, forcedInboxAddress, exitModeThreadAddress, withdrawalScriptHashes}`. The addresses are hex. |
-| `GET /api/status` | – | `{mode, frozenHeight?, frozenRoot?, frozenAtMs?, anchor {height, root, postedAtMs, outpoint} \| null, exitModeTriggers, nowMs}`. In `NORMAL`, `exitModeTriggers` is `[{name: stale\|censored\|paused, satisfied, readyAtMs?, reason?}]`. Each pending forced request gets its own `censored` entry, which also carries `request` (the outpoint), `requestId`, `deadlineMs` and `recorded`. In `EXIT`, `exitModeTriggers` is null. |
-| `POST /api/discover` | `{addresses: [hex], accountIds?: [hex], snapshot?: {...}}` | `{mode, height, root, proofSource, accounts, exits}`. Each exit is `{id, kind, vault, amount {unit, quantity, lovelace, assets?}, state: READY\|NOT_YET\|BLOCKED, readyAtMs?, reason?, signer, action}`. |
+| `GET /api/status` | – | `{mode, frozenHeight?, frozenRoot?, frozenAtMs?, anchor {height, root, postedAtMs, outpoint} \| null, exitModeTriggers, nowMs}`. In `NORMAL`, `exitModeTriggers` is `[{name: stale\|censored\|paused, satisfied, readyAtMs?, reason?}]`. Each evaluated pending forced request gets its own `censored` entry, which also carries `request` (the outpoint), `requestId`, `deadlineMs` and `recorded`. If more requests are pending than are evaluated, one more `censored` entry carries their count in `unevaluated` and has no `request`. In `EXIT`, `exitModeTriggers` is null. One request at a time computes the status, and the builder serves the result for 10 s. |
+| `POST /api/discover` | `{addresses: [hex], accountIds?: [hex], claimIds?: [hex], snapshot?: {...}}` | `{mode, height, root, proofSource, accounts, exits}`. Each exit is `{id, kind, vault, amount, detail?, state: READY\|NOT_YET\|BLOCKED, readyAtMs?, reason?, signer, action}`. See **Amounts** below. `accountIds` and `claimIds` take at most 16 entries each: 28-byte and 32-byte hex. |
 | `POST /api/build` | `{action, wallet: {utxos: [CIP-30 UTxO CBOR hex], changeAddress: hex}, snapshot?}` | `{unsignedTxCborHex, txId, fee, validFromSlot, ttlSlot, requiredSigners: [hex], expected: {payTo, value: {lovelace, assets: [{unit, quantity}]}} \| null, summary}` |
 | `POST /api/submit` | `{signedTxCborHex}` | `{txId}`. The builder submits the transaction to L1. |
 | `GET /api/tx/{txId}` | – | `{confirmed, slot?}` |
@@ -158,6 +180,32 @@ CIP-30 wallet, so its `forcedRequests` is `BLOCKED`.
 reasons are the mode, the proof source, the exit delay, anchoring, payment on L1 (the shard set is rebuilt from L1)
 and the holder key. Deposits and forced requests that the builder finds on L1 are always listed. When no proof covers
 them they are `BLOCKED`, with the reason.
+
+- **Claims.** A claim is the wallet's when it pays one of the wallet's payment keys, or, for a CIP-113 vault's claim,
+  the smart wallet of that vault's PLB owned by one of the wallet's payment or stake keys. The builder looks in the
+  snapshot's claims and in a node's newest claims. It also reads each wallet account's withdrawals, following
+  `nextBefore` for up to 10 pages. Each `claimIds` entry is looked up directly, in the snapshot and then the nodes,
+  and is always listed. It is `BLOCKED`, with the reason, when no source knows it, when it pays someone else, or
+  when it is no longer reserved.
+- **Lanes.** The builder probes the manifest's vaults and lanes, plus up to 64 more lanes: one for each token that the
+  open vault holds on L1. Each lane's id follows the lane-id formula. A lane created after the manifest was exported
+  is therefore found offline too.
+- **Censored requests.** The builder decodes every inbox entry. It looks up proofs for at most 50 of them: the
+  wallet's own requests first, then the oldest. An `ENTER_EXIT_MODE` action with `trigger: "censored"` and any
+  `request` outpoint is checked directly at build time, so the web app can submit a request that discovery did not
+  evaluate.
+
+**Amounts.** All quantities are decimal strings.
+
+| kind | `amount` |
+|---|---|
+| `EXIT_CLAIM`, `BALANCE_EXIT` | `{unit, quantity, lovelace}`: the vault's unit and the proved quantity, and the lovelace paid with it. An entered claim id that no source knows has `null`. |
+| `REFUND_*`, `FORCED_RELEASE` | `{unit, quantity, lovelace, assets: [{unit, quantity}]}`: the whole deposit output. |
+| `FORCED_BURN` | `{unit: "lovelace", quantity, lovelace, assets: [{unit, quantity}]}`. `quantity` and `lovelace` are the request output's lovelace. `assets` lists every token it carries except the inbox token, which the burn destroys. |
+| `ACCEPT_PROVED`, `CONSOLIDATE` | `null`. Maintenance pays nobody. `detail` counts what it acts on: `{deposits}` to accept, or `{outputs}` to consolidate. |
+| `ENTER_EXIT_MODE` | `null` |
+
+Every payout builder puts the payout at output 0. The wallet's change is a separate, later output.
 
 | kind | mode | `action` fields (besides `kind`) | `signer` |
 |---|---|---|---|
@@ -191,8 +239,10 @@ first. A forced request is funded from outputs of the requester's own key.
   - Without a node, the builder can prove only what the uploaded snapshot holds, and only at that snapshot's height
     and root.
   - A snapshot taken at an earlier anchor cannot serve exit mode unless that anchor is the one that was frozen.
-  - The builder reads a node's claims newest first, bounded by `--claim-scan-limit`, plus the wallet's own accounts'
-    withdrawals.
+  - The builder reads a node's claims newest first, bounded by `--claim-scan-limit`. It also reads up to 10 pages of
+    each wallet account's withdrawals and any claim ids the user enters.
+  - A snapshot serves a proof only at its own height and root, and only if the proof verifies. Otherwise a node's
+    proof is used.
 - **L1 API features.** Without `txs/{h}/cbor`, the shard sets are rebuilt from the vault continuations. Without
   `txs/{h}/utxos`, they cannot be rebuilt from L1, and an open-vault claim falls back to a node's committed claims.
 

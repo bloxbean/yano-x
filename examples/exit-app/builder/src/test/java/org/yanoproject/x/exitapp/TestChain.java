@@ -46,6 +46,8 @@ final class TestChain {
         final List<byte[]> submitted = new ArrayList<>();
         /** Successful phase-2 evaluations of built transactions. */
         int evaluated;
+        /** Address listings served. */
+        final java.util.concurrent.atomic.AtomicInteger listings = new java.util.concurrent.atomic.AtomicInteger();
         boolean down;
 
         FakeL1(ExitAppFixtures.World world) {
@@ -65,6 +67,7 @@ final class TestChain {
         @Override
         public List<ResolvedOutput> outputsAt(byte[] address) {
             check();
+            listings.incrementAndGet();
             return world.utxos().values().stream().filter(out -> out.sameAddress(address)).toList();
         }
 
@@ -265,6 +268,49 @@ final class TestChain {
         for (AssetId lane : List.of(LANE_A, LANE_B)) {
             lanes.addObject().put("unit", Codec.unit(lane)).put("laneId", pins.laneId(lane).hex());
         }
+        return m;
+    }
+
+    /** A deployment of one CIP-113 vault (index 1) of the test substandard, with no deployment reference scripts. */
+    static ObjectNode cip113Manifest(ExitAppFixtures.Cip113 c) {
+        ObjectNode m = base(STAND_IN_INBOX, Optional.empty());
+        var pins = c.pins();
+        var programmable = pins.programmable().orElseThrow();
+        ObjectNode vault = ((ArrayNode) m.get("cip113Vaults")).addObject();
+        vault.put("index", 1);
+        vault.put("unit", Codec.unit(pins.asset()));
+        vault.put("vaultId", pins.vaultId().hex());
+        vault.put("ordinal", 0);
+        vault.put("backend", programmable.backend().id());
+        vault.put("scriptHash", Codec.hex(pins.vaultScriptHash()));
+        vault.put("exitDelegateHash", Codec.hex(programmable.exitDelegateHash()));
+        vault.put("address", Codec.bech32(pins.vaultAddress()));
+        vault.put("continuationFloor", Long.toString(FLOOR));
+        vault.put("maxInlineDatumBytes", programmable.deployment().maxInlineDatumBytes());
+        vault.putObject("shard").put("policyId", Codec.hex(pins.shardPolicyId()))
+                .put("scriptHash", Codec.hex(pins.shardScriptHash())).put("address", Codec.bech32(pins.shardAddress()));
+        vault.putObject("referenceScripts").put("vault", Codec.outpoint(c.vaultRef().outpoint()))
+                .put("shard", Codec.outpoint(c.shardRef().outpoint()));
+        ObjectNode d = vault.putObject("deployment");
+        d.put("plbHash", Codec.hex(programmable.deployment().plbHash()));
+        d.put("paramsPolicy", Codec.hex(programmable.deployment().paramsPolicy()));
+        d.put("registryNodePolicy", Codec.hex(programmable.deployment().registryNodePolicy()));
+        d.put("paramsUtxoAt", Codec.bech32(programmable.paramsAddress()));
+        d.put("registryUtxosAt", Codec.bech32(programmable.registryAddress()));
+        d.put("substandard", programmable.substandard());
+        d.putArray("referenceScripts");
+        ArrayNode hooks = d.putArray("hookScriptHashes");
+        c.hooks().forEach(hook -> hooks.add(Codec.hex(hook)));
+        var tuple = c.tuple();
+        vault.putArray("approvedTuples").addObject()
+                .put("dispatcher", Codec.hex(tuple.fields().dispatcher()))
+                .put("issuanceLogic", Codec.hex(tuple.fields().issuanceLogic()))
+                .put("transfer", Codec.hex(tuple.fields().transfer()))
+                .put("thirdParty", Codec.hex(tuple.fields().thirdParty()))
+                .put("keys", tuple.fields().keys())
+                .put("transferDelegate", Codec.hex(tuple.transferDelegate()))
+                .put("thirdPartyDelegate", Codec.hex(tuple.thirdPartyDelegate()))
+                .put("unfrackingDelegate", Codec.hex(tuple.unfrackingDelegate()));
         return m;
     }
 

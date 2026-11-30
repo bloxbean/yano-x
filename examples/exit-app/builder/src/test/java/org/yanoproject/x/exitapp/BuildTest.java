@@ -138,6 +138,58 @@ class BuildTest {
     }
 
     @Test
+    void aCip113TokenClaimExitsUnderTheLiveAnchorToItsSmartWalletAtOutputZero() throws Exception {
+        ExitAppFixtures.Cip113 c = new ExitAppFixtures.Cip113();
+        ClaimLeafV1 leaf = c.claim(5, 1, FEE_KEY);
+        c.anchor(List.of(leaf), 1_001);
+        TestChain.FakeL1 l1 = new TestChain.FakeL1(c);
+        ExitPlanner planner = TestChain.planner(TestChain.deployment(TestChain.cip113Manifest(c),
+                Deployment.EscapeScripts.NONE), l1);
+        byte[] claimKey = Codec.concat(CLAIM_PREFIX, leaf.claimId().bytes());
+        Snapshot snapshot = Snapshot.parse(TestChain.snapshot(c, 1_001, "ANCHORED", List.of(claimKey, STATUS_KEY),
+                Map.of(leaf.claimId().hex(), "vault:1")));
+
+        ExitPlanner.Built built = planner.build(action(ExitAction.Kind.EXIT_CLAIM).claimId(leaf.claimId().hex())
+                .build(), TestChain.wallet(c), new Proofs(Optional.of(snapshot), Nodes.NONE));
+
+        assertBuilt(built);
+        assertThat(l1.evaluated).as("phase-2 evaluations").isPositive();
+        assertThat(built.requiredSigners()).isEmpty();
+        assertThat(built.expected().orElseThrow().payTo()).isEqualTo(c.keyWallet(FEE_KEY));
+        assertThat(built.expected().get().assets()).containsEntry(TOKEN, BigInteger.valueOf(501));
+        Transaction tx = Transaction.deserialize(built.cbor());
+        assertThat(ExitPlanner.pays(tx.getBody().getOutputs().getFirst(), built.expected().get())).isTrue();
+        assertThat(built.summary().path("vault").path("kind").asText()).isEqualTo("CIP113");
+    }
+
+    @Test
+    void aCip113BalanceLeavesInExitModeToTheHoldersSmartWalletAtOutputZero() throws Exception {
+        ExitAppFixtures.Cip113 c = new ExitAppFixtures.Cip113();
+        byte[] account = WalletIdentity.paymentAccount(FEE_KEY, 0);
+        Hash32 vaultId = c.pins().vaultId();
+        c.put(Codec.concat(EXIT_PREFIX, vaultId.bytes(), account), new ExitLeafV1(FEE_KEY, vaultId,
+                BigInteger.valueOf(250), BigInteger.valueOf(1_500_000)).encode());
+        c.anchor(List.of(), 1_001);
+        c.enterExitMode();
+        ExitPlanner planner = TestChain.planner(TestChain.deployment(TestChain.cip113Manifest(c),
+                Deployment.EscapeScripts.NONE), new TestChain.FakeL1(c));
+        Deployment.Target target = planner.deployment().targets().getFirst();
+        byte[] smartWallet = c.keyWallet(FEE_KEY);
+
+        ExitPlanner.Built built = planner.build(ExitAction.of(ExitAction.Kind.BALANCE_EXIT, target)
+                .holder(Codec.hex(account), Codec.hex(FEE_KEY), Codec.hex(smartWallet)).build(), TestChain.wallet(c),
+                new Proofs(Optional.empty(), new TestChain.FakeNodes(c)));
+
+        assertBuilt(built);
+        assertThat(built.requiredSigners()).singleElement().isEqualTo(FEE_KEY);
+        assertThat(built.expected().orElseThrow().payTo()).isEqualTo(smartWallet);
+        assertThat(built.expected().get().assets()).containsEntry(TOKEN, BigInteger.valueOf(250));
+        Transaction tx = Transaction.deserialize(built.cbor());
+        assertThat(ExitPlanner.pays(tx.getBody().getOutputs().getFirst(), built.expected().get())).isTrue();
+        assertThat(built.summary().path("mode").asText()).isEqualTo("EXIT");
+    }
+
+    @Test
     void anUnregisteredExitDelegateRefusesTheOpenVaultsExitModeActions() {
         ExitAppFixtures.Open o = TestChain.open();
         o.anchor(List.of(), 1_001);
