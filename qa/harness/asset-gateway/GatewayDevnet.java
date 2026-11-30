@@ -190,7 +190,7 @@ public final class GatewayDevnet {
                               shard-set <shard> [maxSteps]   (the open shard's paid ids, rebuilt from L1 alone;
                               GW_SHARD_MAX_STEPS bounds the walk of every exit command, default 100000)
                     forced requests (ADR-059 D8g R1-R4, ADR-065 D18; signed and funded by the requester):
-                              forced-withdraw <holder>[=<accountIdHex>] <vaultIndex|name|unit> <amount|ALL>
+                              forced-withdraw <holder>[=<accountIdHex>] <0|1|name|unit> <amount|ALL>
                                               [requesterWallet] [payoutWallet] [submit]
                               forced-release <deposit tx#index> [requesterWallet] [submit]
                               forced-status <requestId> | forced-burn <requestId> [feeWallet] [submit]""");
@@ -2006,7 +2006,9 @@ public final class GatewayDevnet {
         String holder = rest[0].contains("=") ? rest[0].substring(0, rest[0].indexOf('=')) : rest[0];
         byte[] account = rest[0].contains("=") ? holderAccount(rest[0].substring(rest[0].indexOf('=') + 1))
                 : accountId(holder);
-        Hash32 vault = rest[1].chars().allMatch(Character::isDigit) ? vaultId(Integer.parseInt(rest[1]))
+        // Only the deployment's dedicated vault indexes are indexes; anything else (a lane named "42" included) is a
+        // lane token name or unit.
+        Hash32 vault = rest[1].equals("0") || rest[1].equals("1") ? vaultId(Integer.parseInt(rest[1]))
                 : laneId(unit(tokenUnit(rest[1])));
         Optional<BigInteger> amount = rest[2].equalsIgnoreCase("ALL") ? Optional.empty()
                 : Optional.of(new BigInteger(rest[2]));

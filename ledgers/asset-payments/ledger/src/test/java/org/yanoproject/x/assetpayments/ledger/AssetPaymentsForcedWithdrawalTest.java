@@ -458,6 +458,63 @@ class AssetPaymentsForcedWithdrawalTest {
         assertThat(chain.ledger.state.keySet()).isEqualTo(before.keySet());
     }
 
+    /**
+     * Codex round 3: a store read that throws IllegalArgumentException is still the store's failure, never the
+     * request's MALFORMED: it propagates, and a healthy replay of the same observation reserves.
+     */
+    @Test
+    void aStoreReadFailingWithIllegalArgumentPropagatesAndAReplayReserves() {
+        Chain chain = chain(dedicated());
+        fund(chain);
+        byte[] account = AssetPaymentsContract.accountKey(alice.accountId());
+        chain.ledger.failRead = key -> java.util.Arrays.equals(key, account);
+        chain.ledger.readFailure = () -> new IllegalArgumentException("store reports a bad key");
+        Hash32 id = nextRequestId();
+        Message request = request(chain, id, alice, USDM_VAULT, 10L, alice.address(), alice);
+        assertThatThrownBy(() -> chain.block(request)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("store reports");
+        assertThat(record(chain, id)).isEmpty();
+        chain.ledger.failRead = key -> false;
+        chain.block(request);
+        assertThat(record(chain, id).orElseThrow().outcome()).isEqualTo(ForcedOutcome.RESERVED);
+    }
+
+    /** Codex round 3: a store failure while recording the freeze escapes, so a replay records it. */
+    @Test
+    void aStoreFailureWhileRecordingTheFreezeEscapesAndAReplayFreezes() {
+        Chain chain = chain(dedicated());
+        fund(chain);
+        byte[] freeze = AssetPaymentsContract.exitModeKey();
+        chain.ledger.failRead = key -> java.util.Arrays.equals(key, freeze);
+        chain.ledger.readFailure = () -> new IllegalArgumentException("store reports a bad key");
+        Message exit = chain.exitMode();
+        assertThatThrownBy(() -> chain.block(exit)).isInstanceOf(IllegalArgumentException.class);
+        chain.ledger.failRead = key -> false;
+        assertThat(chain.ledger.get(freeze)).isEmpty();
+        chain.block(exit);
+        assertThat(chain.ledger.get(freeze)).isPresent();
+        Hash32 id = nextRequestId();
+        chain.block(request(chain, id, alice, USDM_VAULT, 10L, alice.address(), alice));
+        assertThat(reason(chain, id)).isEqualTo(ForcedReason.DOMAIN_FROZEN);
+    }
+
+    /** The same rule for a deposit: a store failure escapes and the replayed observation credits once. */
+    @Test
+    void aStoreFailureWhileCreditingADepositEscapesAndAReplayCredits() {
+        Chain chain = chain(dedicated());
+        chain.block(chain.register(alice));
+        Message[] deposit = new AssetPaymentsStateMachineTest().l1(output(ADA_ADDRESS, alice, lovelace(5_000_000)));
+        byte[] prefix = "ap/deposit/".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        chain.ledger.failRead = key -> key.length > prefix.length
+                && java.util.Arrays.equals(java.util.Arrays.copyOf(key, prefix.length), prefix);
+        assertThatThrownBy(() -> chain.block(deposit)).isInstanceOf(IllegalStateException.class);
+        chain.ledger.failRead = key -> false;
+        assertThat(chain.ledger.balance(ADA_VAULT, alice)).isZero();
+        chain.block(deposit);
+        chain.block(deposit);
+        assertThat(chain.ledger.balance(ADA_VAULT, alice)).isEqualTo(BigInteger.valueOf(5_000_000));
+    }
+
     /** FW5: a deterministic input error while deciding is MALFORMED, its partial writes dropped. */
     @Test
     void aDeterministicInputErrorIsMalformed() {
