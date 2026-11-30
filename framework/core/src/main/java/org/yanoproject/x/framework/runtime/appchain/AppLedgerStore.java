@@ -481,6 +481,12 @@ public final class AppLedgerStore implements AutoCloseable {
         return stateBackend.pruneBefore(retainFromHeight);
     }
 
+    /** {@link #pruneStateProofsBefore(long)} with a retention recheck under the MPF backend's write lock. */
+    int pruneStateProofsBefore(long retainFromHeight, MpfAuthenticatedStateBackend.LockedRetention recheck) {
+        return stateBackend instanceof MpfAuthenticatedStateBackend mpf
+                ? mpf.pruneBefore(retainFromHeight, recheck) : stateBackend.pruneBefore(retainFromHeight);
+    }
+
     long mpfProofPruneWatermark() {
         return metaLong(KEY_MPF_PROOF_PRUNE_WATERMARK, 1);
     }

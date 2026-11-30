@@ -51,6 +51,7 @@ class ProofRetentionFloorRuntimeTest {
         final AtomicReference<OptionalLong> floor = new AtomicReference<>(OptionalLong.empty());
         final AtomicLong readAtHeight = new AtomicLong(-1);
         volatile boolean failing;
+        volatile java.util.function.Function<AppStateReader, OptionalLong> racing;
 
         @Override
         public String id() {
@@ -81,6 +82,7 @@ class ProofRetentionFloorRuntimeTest {
         public OptionalLong proofRetentionFloor(AppStateReader committedState) {
             readAtHeight.set(committedState.committedHeight());
             if (failing) throw new IllegalStateException("unreadable");
+            if (racing != null) return racing.apply(committedState);
             return floor.get();
         }
     }
@@ -160,6 +162,50 @@ class ProofRetentionFloorRuntimeTest {
             runtime.pruneStateProofsBefore(6);
             assertThat(runtime.oldestProvableHeight()).isEqualTo(6);
         } finally {
+            runtime.close();
+            events.close();
+        }
+    }
+
+    /**
+     * R3: a prune whose floor read predates a block that records a floor (exit mode) must not prune past it. The
+     * interleaving is forced: the first floor read (at the old tip, no floor yet) waits until the next block commits;
+     * the backend then reads the floor again under its write lock, at the new tip, and stops at it.
+     */
+    @Test
+    void aFloorCommittedAfterThePrunesFirstReadStillHoldsUnderTheBackendLock() throws Exception {
+        FlooredLog machine = new FlooredLog();
+        SimpleEventBus events = new SimpleEventBus();
+        AppLedgerRuntime runtime = runtime(machine, events, "race", Map.of());
+        java.util.concurrent.ExecutorService pruner = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            runtime.start();
+            submit(runtime, 7);
+            long trigger = runtime.tipHeight() + 1;
+            java.util.concurrent.CountDownLatch firstRead = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.CountDownLatch committed = new java.util.concurrent.CountDownLatch(1);
+            machine.racing = committedState -> {
+                if (committedState.committedHeight() < trigger) {
+                    firstRead.countDown();
+                    try {
+                        committed.await(20, TimeUnit.SECONDS);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return OptionalLong.empty();
+                }
+                return OptionalLong.of(3); // the block at the trigger height recorded the floor
+            };
+            java.util.concurrent.Future<Integer> prune = pruner.submit(() -> runtime.pruneStateProofsBefore(6));
+            assertThat(firstRead.await(20, TimeUnit.SECONDS)).isTrue();
+            runtime.submit("history", "exit-mode".getBytes(StandardCharsets.UTF_8));
+            await(() -> runtime.tipHeight() >= trigger);
+            committed.countDown();
+            prune.get(20, TimeUnit.SECONDS);
+
+            assertThat(runtime.oldestProvableHeight()).isEqualTo(3);
+        } finally {
+            pruner.shutdownNow();
             runtime.close();
             events.close();
         }
