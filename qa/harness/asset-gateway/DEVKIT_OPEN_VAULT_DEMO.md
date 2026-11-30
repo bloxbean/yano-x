@@ -87,10 +87,44 @@ On DevKit, a fresh `start` takes about 4 minutes (most of it the first L1 sync),
 In the drill, the withdrawal's `Settle` landed about 2 minutes after the reservation, because the claimed deposit was
 first accepted into the lane's custody at an anchored height.
 
+## The user's trustless way out
+
+These `gw` commands let a user take their funds out with their own key, from L1 data and proofs served by **any** node
+(set `GW_PROOFS=http://localhost:7491/api/v1/app-chain/` to take proofs from node B, for example). The scripts check
+every proof against the anchored or frozen root, so the node need not be trusted. Without `submit` a command only
+builds and prints. A refusal prints `{"refused": "<reason>"}`, exits 3 and submits nothing.
+
+| Command | When it works |
+|---|---|
+| `gw exit-mode` | Always: prints `NORMAL`, or `EXIT` with the frozen height and root. |
+| `gw refund-released <tx#ix> [submit]` | `NORMAL`. The deposit was released (`RELEASE_DEPOSIT`) and an anchor covers the release. |
+| `gw exit-claim <claimId> <feeWallet> [submit]` | `NORMAL`: the claim is `RESERVED` and anchored, its exit delay (at least 6 h) has elapsed, and the anchored status is `ACTIVE`. `EXIT`: the claim is a reserved user withdrawal in the frozen root. Anyone may pay the fee; the claim's recipient is paid. |
+| `gw balance-exit <lane> <user> [submit]` | `EXIT`: the user's exit leaf of the lane is in the frozen root, and the user's key is its holder key. |
+| `gw refund-uncredited <tx#ix> [submit]` | `EXIT`: the deposit's record is `UNCREDITED` in the frozen root. |
+| `gw refund-absent <tx#ix> [submit]` | `EXIT`: the deposit has no record in the frozen root. |
+
+The full preconditions are in the module README (`capabilities/asset-gateway-cardano/README.md`, "The user's
+trustless way out").
+
+What was run live on this chain:
+- `exit-mode` answers `NORMAL`.
+- `exit-claim` of the drill's PAID claim is refused: "is PAID: nothing is left to exit".
+- `exit-claim` of a newly reserved claim, with proofs from node B, is refused: "the exit delay … has not elapsed …
+  it can exit from <reservation + 6 h>". The claim is 5 OVNEW with a vaultLovelace of 0.5 ADA. That is below
+  `min-queued-vault-lovelace`, so the owner never batches it, and it stays exit-only: run the same command after that
+  time to pay it.
+- `balance-exit`, `refund-uncredited` and `refund-absent` are refused with "runs only after the domain entered exit
+  mode".
+- `refund-released` of an unreleased deposit is refused.
+
+`UserExitsTest` (`capabilities/asset-gateway-cardano-support`) builds every one of these transactions and evaluates it
+against the applied scripts on both backends. It covers the exit-mode ones, which a devnet cannot reach.
+
 ## Not run on DevKit
 
-- **A permissionless `Exit`.** The claim must wait out the domain's exit delay. Its on-chain floor is 6 hours
-  (`EXIT_DELAY_FLOOR`, ADR-059 D8e), and the ledger's `exit-delay-ms` is bounded to [6 h, 30 d].
+- **A paid permissionless `Exit`.** The claim must wait out the domain's exit delay. Its on-chain floor is 6 hours
+  (`EXIT_DELAY_FLOOR`, ADR-059 D8e), and the ledger's `exit-delay-ms` is bounded to [6 h, 30 d]. The refusal above is
+  the live part.
 - **The exit-mode drill.** `EXIT` is terminal. The heartbeat, forced-request and pause timeouts the scripts accept are
   at least 24 hours. The in-memory exit-mode tests cover the freeze and the `EXIT` actions:
   - `AssetPaymentsOpenVaultTest` and `AssetPaymentsOpenVaultConformanceTest` (`ledgers/asset-payments/ledger`);

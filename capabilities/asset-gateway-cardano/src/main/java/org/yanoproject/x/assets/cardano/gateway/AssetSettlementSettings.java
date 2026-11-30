@@ -45,7 +45,7 @@ import static org.yanoproject.x.assets.cardano.gateway.SettingsValues.required;
  * anchor.*                          as for asset-anchor-v1 (the pinned anchor identity, D8b)
  * exit-mode.policy-id, exit-mode.script-hash
  * continuation-floor                the vault profile's continuationFloor (lovelace)
- * max-settle-batch (16), max-exit-batch (8), max-pause-ms (604800000)
+ * max-settle-batch (16), max-exit-batch (8), max-pause-ms (604800000, within [72 h, 30 d], the scripts' bounds)
  * claim-key-prefix (ap/claim/), deposit-key-prefix (ap/deposit/), domain-status-key (ap/domain-status)
  *                                   ASCII, the vault script's parameters
  * owner (false)                     exactly one node per chain builds and submits (single-owner pinning)
@@ -166,6 +166,9 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
     /** The custody scripts' exit delay bounds (ADR-059 D8e), fixed parameters of a CIP-113 vault's h and e. */
     static final long EXIT_DELAY_FLOOR_MS = 6L * 3_600_000;
     static final long EXIT_DELAY_CEILING_MS = 30L * 24 * 3_600_000;
+    /** The vault scripts' bounds on their {@code maxPauseMs} parameter (V3): [72 h, 30 d]. */
+    static final long MIN_MAX_PAUSE_MS = 72L * 3_600_000;
+    static final long MAX_MAX_PAUSE_MS = 30L * 24 * 3_600_000;
 
     /**
      * The periodic tasks: the owner's {@code Accept} batching (D8f) and the permissionless exit relayer (D9).
@@ -230,7 +233,10 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
                 "continuation-floor"));
         int maxSettle = (int) bounded(optional(config, "max-settle-batch", "16"), 1, 64, "max-settle-batch");
         int maxExit = (int) bounded(optional(config, "max-exit-batch", "8"), 1, 64, "max-exit-batch");
-        long maxPause = bounded(optional(config, "max-pause-ms", "604800000"), 0, Long.MAX_VALUE / 4, "max-pause-ms");
+        // The vault scripts accept a status proof only while maxPauseMs is within [72 h, 30 d] (and their exit delay
+        // bounds within [6 h, 30 d]): a parameter outside disables the NORMAL permissionless Exit, so refuse it here.
+        long maxPause = bounded(optional(config, "max-pause-ms", "604800000"), MIN_MAX_PAUSE_MS, MAX_MAX_PAUSE_MS,
+                "max-pause-ms");
         byte[] claimPrefix = optional(config, "claim-key-prefix", "ap/claim/").getBytes(StandardCharsets.US_ASCII);
         byte[] depositPrefix = optional(config, "deposit-key-prefix", "ap/deposit/")
                 .getBytes(StandardCharsets.US_ASCII);

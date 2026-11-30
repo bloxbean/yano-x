@@ -404,6 +404,20 @@ final class PayoutWorld {
                     trie.getProofWire(key).orElseThrow());
         }
 
+        /** The node's non-membership proof of the absent {@code key} under the current root, normalized. */
+        org.yanoproject.x.proofs.MpfNormalizedNonMembershipProof absence(byte[] key) {
+            ProofVerifier.ProfileMetadata metadata = ProofVerifier.profileMetadata(
+                    ProofVerifier.MPF_BLAKE2B256_V1).orElseThrow();
+            HexFormat hex = HexFormat.of();
+            AppChainClient.Proof wire = new AppChainClient.Proof(hex.formatHex(key), "test", hex.formatHex(root()),
+                    hex.formatHex(trie.getProofWire(key).orElseThrow()), null, 42L, 42L, 1,
+                    ProofVerifier.MPF_BLAKE2B256_V1, metadata.backend(), metadata.commitmentFormatId(),
+                    metadata.formatFingerprintHex(), "11".repeat(32), metadata.proofEncodingId(),
+                    metadata.nativeVersioning(), metadata.physicalDelete(), 42L, AppChainClient.ProofPresence.ABSENT,
+                    null, null);
+            return MpfProofConverter.convertAbsence(wire);
+        }
+
         StateProof proof(byte[] key) {
             ProofVerifier.ProfileMetadata metadata = ProofVerifier.profileMetadata(
                     ProofVerifier.MPF_BLAKE2B256_V1).orElseThrow();

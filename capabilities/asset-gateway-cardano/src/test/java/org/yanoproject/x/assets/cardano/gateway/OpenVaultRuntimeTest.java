@@ -141,6 +141,24 @@ class OpenVaultRuntimeTest {
     }
 
     @Test
+    void aMaxPauseOutsideTheScriptsBoundsIsRefusedAtStartup() {
+        // The scripts accept a status proof only for maxPauseMs in [72 h, 30 d]: outside, the NORMAL permissionless
+        // Exit could never be built, so the node refuses the setting rather than derive such a vault.
+        for (String outside : java.util.List.of("0", Long.toString(72L * 3_600_000 - 1),
+                Long.toString(30L * 24 * 3_600_000 + 1))) {
+            Map<String, String> pause = config(OpenVaultBackend.AIKEN);
+            pause.put("max-pause-ms", outside);
+            assertThatThrownBy(() -> AssetSettlementSettings.parse(pause)).hasMessageContaining("max-pause-ms");
+        }
+        for (String edge : java.util.List.of(Long.toString(72L * 3_600_000), Long.toString(30L * 24 * 3_600_000))) {
+            Map<String, String> pause = config(OpenVaultBackend.AIKEN);
+            pause.put("max-pause-ms", edge);
+            // In bounds: the bound passes, and the pins (derived at the default 7 d) then name another script.
+            assertThatThrownBy(() -> AssetSettlementSettings.parse(pause)).hasMessageContaining("open-vault.script-hash");
+        }
+    }
+
+    @Test
     void anAppliedScriptAtTheSizeGuardIsRefusedWithAPointerToAiken() {
         OpenVaultBackend.Scripts real = OpenVaultBackend.AIKEN.derive(parameters(OpenVaultBackend.AIKEN, OPEN_FLOOR));
         OpenVaultBackend.requireWithinGuard(real);
