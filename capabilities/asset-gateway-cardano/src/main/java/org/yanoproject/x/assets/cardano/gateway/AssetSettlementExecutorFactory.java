@@ -113,7 +113,7 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
         // D15: every node may reconcile; it only reads its own L1 view and committed state.
         ReconciliationTask reconciliation = taskSettings.reconciliationIntervalMs() > 0
                 ? new ReconciliationTask(l1, committed, settings.pins(), taskSettings.reconciliationReport(), clock,
-                Optional.of(settings))
+                Optional.of(settings), Optional.of(NodeServices.proofsOf(context)))
                 : null;
         if (!settings.owner()) {
             if (!taskSettings.exitRelayer()) {

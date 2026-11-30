@@ -79,6 +79,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 
 /**
@@ -1816,6 +1817,23 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     }
 
     // ------------------------------------------------------------------ committed queries (D9)
+
+    /**
+     * The node-local proof-retention floor (ADR-059 D8g §7, ADR-065 D16): once exit mode is recorded, the frozen
+     * height, so a node keeps serving every proof from the frozen root on (the status leaf, exit leaves, reserved
+     * claims, deposit records and absences the user exits prove). After the freeze the ledger refuses every intent,
+     * reservation and credit, so the state kept above the frozen height stays bounded. Empty before exit mode.
+     */
+    @Override
+    public OptionalLong proofRetentionFloor(AppStateReader committedState) {
+        Optional<byte[]> recorded = committedState.get(AssetPaymentsContract.exitModeKey());
+        if (recorded.isEmpty()) return OptionalLong.empty();
+        try {
+            return OptionalLong.of(PaymentsRecords.ExitModeV1.decode(recorded.get()).frozenHeight());
+        } catch (RuntimeException malformed) {
+            return OptionalLong.of(0); // an unreadable record keeps every proof
+        }
+    }
 
     /**
      * The {@link SettlementQueries} the settlement executor, the deposit acceptor, the exit relayer and the

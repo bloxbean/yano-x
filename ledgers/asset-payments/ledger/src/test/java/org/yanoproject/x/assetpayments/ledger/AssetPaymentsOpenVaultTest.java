@@ -831,6 +831,36 @@ class AssetPaymentsOpenVaultTest {
                 .orElseThrow()).height()).isLessThan(chain.ledger.height); // recorded once
     }
 
+    /**
+     * ADR-059 D8g §7: once exit mode is recorded, the machine names the frozen height as the node-local
+     * proof-retention floor, so nodes keep every proof the user exits prove under the frozen root; before, none.
+     */
+    @Test
+    void theRecordedFreezeNamesTheFrozenHeightAsTheProofRetentionFloor() {
+        start();
+        assertThat(chain.ledger.machine.proofRetentionFloor(chain.ledger.writer())).isEmpty();
+        chain.block(chain.exitMode());
+        assertThat(chain.ledger.machine.proofRetentionFloor(chain.ledger.writer())).hasValue(3);
+        // An unreadable record keeps every proof.
+        chain.ledger.writer().put(AssetPaymentsContract.exitModeKey(), new byte[] {1});
+        assertThat(chain.ledger.machine.proofRetentionFloor(chain.ledger.writer())).hasValue(0);
+    }
+
+    /** The doctor check of proof retention: pruning without the L1-stable anchor floor on an escape-hatch chain. */
+    @Test
+    void pruningWithoutTheAnchorFloorIsWarnedOnAnEscapeHatchChain() {
+        Map<String, String> open = new HashMap<>(OpenVaultFixture.openSettings());
+        AssetPaymentsSettings withHatch = AssetPaymentsSettings.parse(PaymentsHarness.CHAIN, open);
+        AssetPaymentsSettings without = AssetPaymentsSettings.parse(PaymentsHarness.CHAIN, PaymentsHarness.settings());
+        assertThat(AssetPaymentsStateMachineProvider.pruningWarning(withHatch, open)).isEmpty();
+        open.put("state.proof-pruning.enabled", "true");
+        assertThat(AssetPaymentsStateMachineProvider.pruningWarning(withHatch, open)).get().asString()
+                .contains("l1-stable-anchor-floor=true");
+        assertThat(AssetPaymentsStateMachineProvider.pruningWarning(without, open)).isEmpty();
+        open.put("state.proof-pruning.l1-stable-anchor-floor", "true");
+        assertThat(AssetPaymentsStateMachineProvider.pruningWarning(withHatch, open)).isEmpty();
+    }
+
     @Test
     void theFreezeAlsoServesAChainWithoutAnOpenVault() {
         Map<String, String> settings = new HashMap<>(PaymentsHarness.settings());

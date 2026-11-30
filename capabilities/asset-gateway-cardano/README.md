@@ -322,9 +322,19 @@ Notes on these commands:
   `exit-claim` needs no node at all: the claim leaf is the proof's value, the lane is checked by formula
   (`laneId(asset) == vaultId`), and a claim already paid is refused by the L1 shard set.
 
-**Not built yet.** A node does not yet keep proofs at the frozen height once its L1-stable anchor floor moves past it
-(with `state.proof-pruning.enabled=true` only; pruning is off by default). Snapshot publication to external stores
-(D8g §7) and a `gw` command that mints a forced request are not part of this tool either.
+**Node retention.** Proof pruning is off by default. A node that prunes keeps:
+- with `state.proof-pruning.l1-stable-anchor-floor=true`, every proof from the latest L1-stable anchor height on;
+- once the ledger has recorded exit mode, every proof from the frozen height on. This is the asset-payments ledger's
+  proof-retention floor, which is node-local and changes no identity. After the freeze the ledger refuses every
+  intent, so what is kept stays bounded.
+
+Proofs pruned before exit mode was recorded are gone; users then need another node or a saved snapshot. Two doctor
+warnings cover this:
+- at startup, asset-payments warns when proof pruning is on without the anchor floor on a chain with an exit-mode
+  observer;
+- in exit mode, the open vault's doctor warns when this node cannot serve the status leaf's proof at the frozen height.
+
+**Not built yet.** Snapshot publication to external stores (D8g §7) is not part of this tool.
 
 ### Open vault bootstrap order
 
