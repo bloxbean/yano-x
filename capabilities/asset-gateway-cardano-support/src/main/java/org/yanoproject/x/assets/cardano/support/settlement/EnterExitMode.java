@@ -39,7 +39,9 @@ import java.util.TreeMap;
  * one trigger redeemer and continues it as {@code EXIT(frozenRoot, frozenHeight, frozenAtMs)}, taken from the
  * referenced live anchor ({@code stateRoot}, {@code height}, {@code updatedAtMs}), exactly as
  * {@code ExitModeThreadValidator} requires. Anyone can submit it: the transaction needs no signature but the fee
- * payer's, and pays nothing to anyone (the continuation keeps the thread's own value).
+ * payer's, and pays nothing to anyone. The continuation keeps the thread's own value; when today's min-UTxO of the
+ * larger {@code EXIT} datum needs more lovelace than the thread holds, the fee payer tops it up (the script allows
+ * any lovelace beside the thread token), and that top-up stays locked in the terminal thread.
  *
  * <p>The triggers, with {@code lb} the validity lower bound in L1 time:
  * <ul>

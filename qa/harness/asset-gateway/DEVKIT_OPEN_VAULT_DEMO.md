@@ -113,7 +113,7 @@ height's proofs once it prunes past them (only with proof pruning enabled; it is
 | `gw enter-exit-mode censored <tx#ix> <feeWallet> [submit]` | `NORMAL`: the forced request at `<tx#ix>` is past `forcedDeadlineMs` (72 h) in L1 time and in the live anchor's time, and its record is proved absent under the live anchor's root. |
 | `gw enter-exit-mode paused <feeWallet> [submit]` | `NORMAL`: the anchored status is `PAUSED` or `HALTED` since at least `maxPauseMs` (7 d). |
 | `gw frozen-snapshot <file> <user>[,<user>...] <name\|unit>...` | A node serves the frozen height (`EXIT`) or the live anchor's height (`NORMAL`; take it again after each anchor). Saves the status leaf, the users' exit leaves of those lanes, their reserved open-vault claims and their refundable deposits' records or absences. |
-| `gw shard-set <shard>` | Always: the open shard's paid ids rebuilt from L1 history, checked against its live root. |
+| `gw shard-set <shard> [maxSteps]` | Always: the open shard's paid ids rebuilt from L1 history, checked against its live root. It replays only from the last verified set in `$GW_DIR/shard-sets/` while that set is still on the thread. |
 
 The full preconditions are in the module README (`capabilities/asset-gateway-cardano/README.md`, "The user's
 trustless way out").

@@ -301,14 +301,19 @@ Notes on these commands:
 - Every proof comes from `GW_PROOFS`: any node that still serves the needed height, or a `frozen-snapshot` file.
 - **Entering exit mode.** `EnterExitMode` (support module) spends the exit-mode thread with the trigger's redeemer and
   continues it as `EXIT(frozenRoot, frozenHeight, frozenAtMs)` from the referenced live v2 anchor's root, height and
-  `updatedAtMs`. It needs no signature but the fee payer's and pays nobody. The `gw` command derives the applied thread
+  `updatedAtMs`. It needs no signature but the fee payer's and pays nobody. If the larger `EXIT` datum needs more
+  min-UTxO than the thread holds, the fee payer tops up the continuation, and that top-up stays in the terminal
+  thread. The `gw` command derives the applied thread
   validator from the deployment, checks its hash against the pinned one and carries it in the witness set. A trigger
   that does not hold yet is refused with the time it would hold from. Exit mode is terminal.
 - **Shard sets come from L1.** `exit-claim` and `balance-exit` rebuild the shard's paid-id set from L1 alone
   (`ShardHistory`, ADR-059 D8g §7). They follow the shard thread from the live output back to its bootstrap through
   the L1 node's `txs/{hash}/utxos`. The ids each spend inserted come from its shard redeemer when the indexer serves
   the transaction CBOR (`GW_INDEXER`, a Blockfrost-compatible base with `txs/{hash}/cbor`; default `GW_L1`), and
-  otherwise from the spend's vault continuation, which the scripts require to list the same ids. Each step must
+  otherwise from the spend's vault continuation, which the scripts require to list the same ids. A `SweepExit` leaves
+  no vault output, so its one id comes from output 0's `SweepPaidV1`. The walk follows at most `GW_SHARD_MAX_STEPS`
+  spends (default 100000, or `shard-set <shard> <maxSteps>`). It stops early at the last set the tool verified for
+  that shard (`$GW_DIR/shard-sets/`), but only if that output is still on the thread and its ids fold to its root. Each step must
   reproduce that step's shard datum root, so any history that leaves out, adds or reorders an insert is refused,
   whoever served it. This covers balance-exit escape nullifiers, which no claim record shows. Only when the L1 source
   cannot show the history do the commands fall back to a node's committed paid claims.

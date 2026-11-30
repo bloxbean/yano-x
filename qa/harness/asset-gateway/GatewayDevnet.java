@@ -184,7 +184,8 @@ public final class GatewayDevnet {
                               balance-exit <name|unit> <user> [submit]
                               refund-uncredited <tx#index> [submit] | refund-absent <tx#index> [submit]
                               frozen-snapshot <file> <user>[,<user>...] <name|unit>...
-                              shard-set <shard>   (the open shard's paid ids, rebuilt from L1 alone)""");
+                              shard-set <shard> [maxSteps]   (the open shard's paid ids, rebuilt from L1 alone;
+                              GW_SHARD_MAX_STEPS bounds the walk of every exit command, default 100000)""");
             return;
         }
         dir = Path.of(Objects.requireNonNull(System.getenv("GW_DIR"), "GW_DIR"));
@@ -280,7 +281,8 @@ public final class GatewayDevnet {
             case "enter-exit-mode" -> enterExitMode(rest);
             case "frozen-snapshot" -> refusing(() -> frozenSnapshot(Path.of(rest[0]), rest[1].split(","),
                     Arrays.copyOfRange(rest, 2, rest.length)));
-            case "shard-set" -> refusing(() -> shardSet(Integer.parseInt(rest[0])));
+            case "shard-set" -> refusing(() -> shardSet(Integer.parseInt(rest[0]),
+                    rest.length > 1 ? Integer.parseInt(rest[1]) : maxShardSteps()));
             default -> throw new IllegalArgumentException("unknown command " + command);
         }
     }
@@ -1620,18 +1622,62 @@ public final class GatewayDevnet {
         }
     }
 
-    /** {@code shard-set <shard>}: the open shard's paid ids, rebuilt from L1 history and checked against its root. */
-    static void shardSet(int shard) throws Exception {
-        ShardMirror mirror = l1ShardMirror(shard, openShard(shard));
+    /**
+     * {@code shard-set <shard> [maxSteps]}: the open shard's paid ids, rebuilt from L1 history and checked against
+     * its root, following at most {@code maxSteps} spends back (from the last verified set, when it is still on the
+     * thread).
+     */
+    static void shardSet(int shard, int maxSteps) throws Exception {
+        ShardMirror mirror = l1ShardMirror(shard, openShard(shard), maxSteps);
         System.out.println("{\"shard\":" + shard + ",\"root\":\"" + HEX.formatHex(mirror.root()) + "\",\"ids\":"
                 + JSON.writeValueAsString(mirror.ids().stream().map(Hash32::hex).sorted().toList()) + "}");
     }
 
+    static int maxShardSteps() {
+        return Integer.parseInt(System.getenv().getOrDefault("GW_SHARD_MAX_STEPS", Integer.toString(
+                org.yanoproject.x.assets.cardano.support.settlement.ShardHistory.DEFAULT_MAX_STEPS)));
+    }
+
     static ShardMirror l1ShardMirror(int shard, ResolvedOutput shardInput) {
-        return org.yanoproject.x.assets.cardano.support.settlement.ShardHistory.rebuild(shard,
+        return l1ShardMirror(shard, shardInput, maxShardSteps());
+    }
+
+    /**
+     * The rebuild, starting from the last set this tool verified for the shard ({@code $GW_DIR/shard-sets/}) when
+     * that output is still on the thread and its ids fold to its root; otherwise from the bootstrap. The verified
+     * result is saved for the next run.
+     */
+    static ShardMirror l1ShardMirror(int shard, ResolvedOutput shardInput, int maxSteps) {
+        Path cache = dir.resolve("shard-sets").resolve(need("open.shard-policy-id") + "-" + shard + ".json");
+        ShardMirror mirror = org.yanoproject.x.assets.cardano.support.settlement.ShardHistory.rebuild(shard,
                 HEX.parseHex(need("open.shard-policy-id")), new Address(need("open.shard-address")).getBytes(),
-                shardInput, l1History(new Address(need("open.address")).getBytes(), shard),
-                org.yanoproject.x.assets.cardano.support.settlement.ShardHistory.DEFAULT_MAX_STEPS);
+                shardInput, l1History(new Address(need("open.address")).getBytes(), shard), maxSteps,
+                readCheckpoint(cache));
+        try {
+            ObjectNode saved = JSON.createObjectNode();
+            saved.put("outpoint", shardInput.outpoint().txIdHex() + "#" + shardInput.outpoint().index());
+            var ids = saved.putArray("ids");
+            mirror.ids().stream().map(Hash32::hex).sorted().forEach(ids::add);
+            Files.createDirectories(cache.getParent());
+            Files.writeString(cache, JSON.writeValueAsString(saved));
+        } catch (IOException unwritable) {
+            // The cache only saves time; the next run walks from the bootstrap.
+        }
+        return mirror;
+    }
+
+    static Optional<org.yanoproject.x.assets.cardano.support.settlement.ShardHistory.Checkpoint> readCheckpoint(
+            Path cache) {
+        try {
+            JsonNode saved = JSON.readTree(Files.readString(cache));
+            String[] outpoint = saved.path("outpoint").asText().split("#");
+            java.util.Set<Hash32> ids = new java.util.HashSet<>();
+            for (JsonNode id : saved.path("ids")) ids.add(Hash32.ofHex(id.asText()));
+            return Optional.of(new org.yanoproject.x.assets.cardano.support.settlement.ShardHistory.Checkpoint(
+                    new ResolvedOutput.Outpoint(Hash32.ofHex(outpoint[0]), Integer.parseInt(outpoint[1])), ids));
+        } catch (Exception absent) {
+            return Optional.empty();
+        }
     }
 
     /**
