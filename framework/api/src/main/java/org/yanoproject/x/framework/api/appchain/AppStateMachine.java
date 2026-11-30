@@ -104,6 +104,11 @@ public interface AppStateMachine {
      * prune and never enters consensus, chain identity or the settings digest. An application should name a floor
      * only while the state above it stays bounded (for example once it refuses new intents), and must answer from
      * committed state, cheaply and without side effects.
+     *
+     * <p>It is called before a prune and again while the node holds its authenticated-state lock, just before
+     * anything is deleted (no block can commit meanwhile). It must therefore read committed state only through the
+     * supplied {@code committedState} reader, and must not call back into the node (queries, submissions, proofs or
+     * other runtime APIs), block, or wait on another thread: any of these can deadlock the node.</p>
      */
     default java.util.OptionalLong proofRetentionFloor(AppStateReader committedState) {
         return java.util.OptionalLong.empty();

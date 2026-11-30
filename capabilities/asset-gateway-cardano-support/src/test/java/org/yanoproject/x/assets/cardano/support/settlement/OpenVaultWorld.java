@@ -313,9 +313,14 @@ final class OpenVaultWorld {
     }
 
     OpenVaultTxBuilder.Context openContext(ProtocolParams pp) {
+        return openContext(pp, BigInteger.ZERO);
+    }
+
+    /** The context with the exit delegate's live reward balance, which a delegated action withdraws whole. */
+    OpenVaultTxBuilder.Context openContext(ProtocolParams pp, BigInteger delegateRewardBalance) {
         return new OpenVaultTxBuilder.Context(pins, exitMode, Optional.of(anchor), List.of(vaultRef, delegateRef,
                 shardRef), new PayoutTxBuilder.Funding(List.of(fee), PayoutWorld.FEE_ADDRESS), PayoutWorld.NOW_SLOT,
-                PayoutWorld.NOW_SLOT + 600, pp, BigInteger.ZERO);
+                PayoutWorld.NOW_SLOT + 600, pp, delegateRewardBalance);
     }
 
     /** Moves the exit-mode thread to {@code EXIT(root, height, ms)}, freezing the state as it now is. */

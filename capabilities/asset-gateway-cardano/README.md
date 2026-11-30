@@ -303,14 +303,21 @@ the pinned exit-mode address that carries the pinned thread token.
 | `consolidate <lane> <feeWallet> [maxInputs]` | `EXIT` | Two or more accepted custody outputs of the lane. It merges up to `maxInputs` (default 8) of the smallest into one continuation, with the open vault's `Consolidate`. `balance-exit` names it when the lane's custody needs more inputs than its cap. | anyone (the fee payer) |
 | `refund-uncredited <tx#ix>` | `EXIT` | The deposit's record is `UNCREDITED` in the frozen root (held, released, mixed, unlisted, malformed beneficiary). | the deposit's refund key |
 | `refund-absent <tx#ix>` | `EXIT` | The deposit has no record in the frozen root (a non-membership proof of its key). | the deposit's refund key |
+| `exit-claim <claimId> <feeWallet>` (dedicated vault) | `NORMAL`, `EXIT` | As for a lane: the claim's vault id names dedicated vault 0 or 1, whose own custody, shard and reference scripts are used (`DedicatedUserExits.exitClaim`). | anyone (the fee payer) |
+| `balance-exit <vaultIndex> <user> [holderAccountId]` | `EXIT` | The account's exit leaf of dedicated vault 0 or 1 (`ap/x/ ‖ vaultId ‖ holder`) is in the frozen root, non-empty, its holder key signs, and its escape id is not on L1; for the ADA vault the leaf's amount is lovelace. Output 0 pays it, output 1 is the continuation listing the escape id, and the vault's shard inserts it. | the leaf's holder key |
+| `accept-proved <vaultIndex> <feeWallet>` | either | As for a lane: the vault's deposits whose records (`DepositId` of the outpoint) are `CREDITED` merge into one `VaultContinuationV1([])`. | anyone (the fee payer) |
+| `consolidate <vaultIndex> <feeWallet> [maxInputs]` | `EXIT` | Two or more accepted custody outputs of the dedicated vault merge into one `VaultContinuationV1([])` (its `Consolidate`). | anyone (the fee payer) |
+| `refund-uncredited <tx#ix>`, `refund-absent <tx#ix>` (dedicated vault) | `EXIT` | The output sits at dedicated vault 0 or 1 with a three-field deposit datum; its record is `UNCREDITED` in, or absent from, the frozen root. It goes back whole, every token included, to the datum's refund address. | the deposit's refund key |
 | `enter-exit-mode stale <feeWallet>` | `NORMAL` | Trigger (a): the live anchor's `updatedAtMs + heartbeatTimeoutMs <=` the transaction's validity start. | anyone (the fee payer) |
 | `enter-exit-mode censored <tx#ix> <feeWallet>` | `NORMAL` | Trigger (b): the output is a forced request at the exact inbox address, with one inbox token (its name is the request id) and a well-formed `ForcedWithdrawalV1` datum. Its deadline `postedAtMs + forcedDeadlineMs` is at or before the validity start and at or before the live anchor's `updatedAtMs`. A node (or a snapshot at the live anchor) proves `forced/<requestId>` absent under the live anchor's root. | anyone |
 | `enter-exit-mode paused <feeWallet>` | `NORMAL` | Trigger (c): the domain status leaf proved under the live anchor's root is `PAUSED` or `HALTED`, and `sinceMs + maxPauseMs <=` the validity start. | anyone |
-| `frozen-snapshot <file> <user>[=<accountId>][,...] <lane\|request:tx#ix>...` | either | A node serves proofs at the frozen height (`EXIT`) or at the live anchor's height (`NORMAL`). | nobody (reads only) |
+| `frozen-snapshot <file> <user>[=<accountId>][,...] <lane\|vault:N\|request:tx#ix>...` | either | A node serves proofs at the frozen height (`EXIT`) or at the live anchor's height (`NORMAL`). | nobody (reads only) |
 | `shard-set <shard>` | either | The L1 node serves `txs/{hash}/utxos` with resolved inputs for every spend of the shard. | nobody (reads only) |
 
 Notes on these commands:
-- The `EXIT`-mode actions need the exit delegate's registered reward credential (bootstrap order, below).
+- The `EXIT`-mode actions of the open vault need the exit delegate's registered reward credential (bootstrap order,
+  below). A dedicated vault (`DedicatedUserExits`) runs every action in its own spend validator, which forbids
+  withdrawals, so it needs no reward account.
 - Every proof comes from `GW_PROOFS`: any node that still serves the needed height, or a `frozen-snapshot` file.
 - **Entering exit mode.** `EnterExitMode` (support module) spends the exit-mode thread with the trigger's redeemer and
   continues it as `EXIT(frozenRoot, frozenHeight, frozenAtMs)` from the referenced live v2 anchor's root, height and
@@ -333,10 +340,18 @@ Notes on these commands:
 - **Proofs from a saved file.** `frozen-snapshot` saves, while some node still serves them, every proof the named users
   need:
   - the domain status leaf;
-  - each holder's exit leaf in each named lane (the user's own account, or `=<accountId>` after an owner rotation);
-  - the open-vault claims reserved to the user's key (matched by network and payment credential), with their lanes;
-  - the record, or its absence, of each open-vault deposit refundable to the user's key;
-  - the record of every outstanding deposit of each named lane, for `accept-proved`;
+  - for each named dedicated vault (`vault:0`, `vault:1`):
+    - each holder's exit leaf;
+    - the vault's claims reserved to the user's key;
+    - the record, or its absence, of every deposit at the vault address. These records serve `accept-proved` (a
+      `CREDITED` record) and the refunds alike.
+  - for the named open-vault lanes:
+    - each holder's exit leaf in each lane;
+    - the open-vault claims reserved to the user's key, with their lanes;
+    - the record, or its absence, of each open-vault deposit refundable to the user's key;
+    - the record of every outstanding deposit of each named lane, for `accept-proved`.
+  - The holder is the user's own account, or `=<accountId>` after an owner rotation. Claims are matched by network
+    and payment credential. `FrozenSnapshotPlan` (support module) names these keys.
   - for each `request:<tx#ix>`, the record (or its absence) of that pending forced request, whose id is read from its
     inbox token. Taken at the live anchor, it lets `enter-exit-mode censored` run from the file.
 
@@ -346,8 +361,9 @@ Notes on these commands:
   `GW_PROOFS=file:<file>`. The file serves only the height it was saved at, and the scripts check every proof again.
   In `EXIT` the file is at the frozen height. Taken in `NORMAL`, it is at the live anchor's height, and serves exit
   mode only if that anchor is the one later frozen, so take it again after each anchor. With a snapshot,
-  `exit-claim` needs no node at all: the claim leaf is the proof's value, the lane is checked by formula
-  (`laneId(asset) == vaultId`), and a claim already paid is refused by the L1 shard set.
+  `exit-claim` needs no node at all, for a lane or a dedicated vault. The claim leaf is the proof's value, and the
+  lane is checked by formula (`laneId(asset) == vaultId`, or the dedicated vault's id). A claim already paid is
+  refused by the L1 shard set.
 
 **Node retention.** Proof pruning is off by default. On every chain with an exit-mode thread, a node that enables
 proof pruning should also set `state.proof-pruning.l1-stable-anchor-floor=true`. A node that prunes keeps:

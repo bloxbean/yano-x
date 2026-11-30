@@ -118,7 +118,7 @@ anchor (relayed and user exits, the censored trigger) are never pruned before ex
 | `gw enter-exit-mode stale <feeWallet> [submit]` | `NORMAL`: the live anchor has not moved for `heartbeatTimeoutMs` (72 h here). Anyone may submit it. |
 | `gw enter-exit-mode censored <tx#ix> <feeWallet> [submit]` | `NORMAL`: the forced request at `<tx#ix>` is past `forcedDeadlineMs` (72 h) in L1 time and in the live anchor's time, and its record is proved absent under the live anchor's root. |
 | `gw enter-exit-mode paused <feeWallet> [submit]` | `NORMAL`: the anchored status is `PAUSED` or `HALTED` since at least `maxPauseMs` (7 d). |
-| `gw frozen-snapshot <file> <user>[=<accountId>][,...] <name\|unit\|request:tx#ix>...` | A node serves the frozen height (`EXIT`) or the live anchor's height (`NORMAL`; take it again after each anchor). Saves the status leaf, the holders' exit leaves of those lanes, their reserved open-vault claims, their refundable deposits' records or absences, every outstanding deposit record of those lanes, and the records of the named pending forced requests. Any proof that cannot be fetched or checked aborts it, and the file is left unchanged. |
+| `gw frozen-snapshot <file> <user>[=<accountId>][,...] <name\|unit\|vault:0\|vault:1\|request:tx#ix>...` | A node serves the frozen height (`EXIT`) or the live anchor's height (`NORMAL`; take it again after each anchor). Saves the status leaf, the holders' exit leaves of those lanes and dedicated vaults, their reserved claims, their refundable deposits' records or absences, every outstanding deposit record of those lanes and vaults, and the records of the named pending forced requests. The dedicated-vault commands (`exit-claim`, `balance-exit 0\|1`, `accept-proved 0\|1`, `refund-*`) then run from the file too. Any proof that cannot be fetched or checked aborts it, and the file is left unchanged. |
 | `gw shard-set <shard> [maxSteps]` | Always: the open shard's paid ids rebuilt from L1 history, checked against its live root. It replays only from the last verified set in `$GW_DIR/shard-sets/` while that set is still on the thread. |
 | `gw forced-withdraw <holder>[=<accountIdHex>] <vault\|lane> <amount\|ALL> [requester] [payout] [submit]` | `NORMAL`: mints an R1 forced request of the holder's account, funded and signed by the requester (default the holder); the claim pays the payout wallet (default the requester), printed before submitting. After an owner rotation, name the account with `=<accountIdHex>` and sign with the new key's wallet. The ledger records it `RESERVED` with the claim a withdrawal would reserve, or `REJECTED(reason)`. |
 | `gw forced-release <tx#ix> [requester] [submit]` | `NORMAL`: the ADR-065 D18 request for a held open-vault deposit (`VaultId` = its `DepositId`, `ALL`); recorded `RELEASED`, then `refund-released`. |
@@ -152,6 +152,21 @@ against the applied scripts on both backends. It covers the exit-mode ones, whic
 `EnterExitModeTest` evaluates each trigger's `EnterExitMode` against the applied exit-mode thread validator, and uses
 its `EXIT` continuation for balance and claim exits on both backends. `ShardHistoryTest` rebuilds a shard set from
 the recorded history of real claim exits and a balance exit, and refuses tampered histories.
+
+### Demonstrating a user-run Exit live
+
+Node B relays every matured reserved claim with a proof `Exit` (`exit-relayer.enabled=true`, every 20 s). So the
+exit-only claim the drill reserves in step 10 is paid by B about a minute after its 6 h delay, not by the user. To
+show the user's own `exit-claim` instead, restart node B with its relayer off before the claim matures:
+
+```bash
+source qa/harness/asset-gateway/m4-lib.sh   # with the same DIST, RUN, ports, CHAIN and GW_KEYSET as start
+stop_node b; GW_B_RELAYS=false start_node b app
+```
+
+Then, after the maturity time the drill prints, run `gw exit-claim <claimId> <feeWallet> submit`. Any wallet with a
+pure-ADA output can pay the fee. The claim still pays its own recipient. A later plain `start` regenerates node B's
+settings with the relayer on again.
 
 ## Not run on DevKit
 
