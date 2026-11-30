@@ -105,6 +105,10 @@ public record AssetDepositClaimV1(Hash32 depositId, Hash32 vaultId, Hash32 txId,
         }
         Quantities.requireU64(registeredQuantity, "registered quantity");
         Quantities.requireU64(lovelace, "lovelace");
+        if (shape == VaultOutputShape.LANE_CONTINUATION || shape == VaultOutputShape.LANE_TOP_UP) {
+            // ADR-065: the lane shapes exist only at the open vault (OpenDepositClaimV1); this claim's domain is 0-4.
+            throw new IllegalArgumentException("a dedicated vault's output is never a lane shape");
+        }
         if ((shape == VaultOutputShape.DEPOSIT) == (beneficiary instanceof NotApplicable)) {
             throw new IllegalArgumentException("only a deposit-shaped output carries a beneficiary");
         }

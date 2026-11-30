@@ -14,6 +14,7 @@ import org.yanoproject.x.assets.contracts.VaultOutputShape;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -75,7 +76,13 @@ public final class VaultReconciliation {
      * @param continuationFloor the profile's {@code continuationFloor} (D11, V6), expected in lovelace on top of the
      *                          lovelace liabilities
      */
-    public record Vault(Hash32 vaultId, AssetId asset, byte[] vaultAddress, BigInteger continuationFloor) {
+    public record Vault(Hash32 vaultId, AssetId asset, byte[] vaultAddress, BigInteger continuationFloor,
+                        boolean lane) {
+        /** A dedicated vault. */
+        public Vault(Hash32 vaultId, AssetId asset, byte[] vaultAddress, BigInteger continuationFloor) {
+            this(vaultId, asset, vaultAddress, continuationFloor, false);
+        }
+
         public Vault {
             Objects.requireNonNull(vaultId, "vault id");
             Objects.requireNonNull(asset, "asset");
@@ -91,7 +98,8 @@ public final class VaultReconciliation {
         }
 
         public static Vault of(VaultPins pins) {
-            return new Vault(pins.vaultId(), pins.asset(), pins.vaultAddress(), pins.continuationFloor());
+            return new Vault(pins.vaultId(), pins.asset(), pins.vaultAddress(), pins.continuationFloor(),
+                    pins.openVault());
         }
     }
 
@@ -104,13 +112,130 @@ public final class VaultReconciliation {
      */
     public record Consensus(long height, AssetAccounts.VaultCounters counters,
                             Function<Hash32, Optional<DepositRecordV1>> deposits, List<ClaimLeafV1> reserved,
-                            Set<Integer> shardsAhead) {
+                            Set<Integer> shardsAhead, Optional<Set<Hash32>> pendingIds) {
+        /**
+         * @param pendingIds ADR-065 Q11: when present, exactly the reserved claims taken to be paid on L1 (their
+         *                   nullifiers explain the live shard roots, or the conservative rule of an unexplained shard),
+         *                   instead of every reserved claim of a shard ahead of its committed inserts
+         */
         public Consensus {
             Objects.requireNonNull(counters, "counters");
             Objects.requireNonNull(deposits, "deposits");
             reserved = List.copyOf(reserved);
             shardsAhead = Set.copyOf(shardsAhead);
+            pendingIds = pendingIds.map(Set::copyOf);
         }
+
+        public Consensus(long height, AssetAccounts.VaultCounters counters,
+                         Function<Hash32, Optional<DepositRecordV1>> deposits, List<ClaimLeafV1> reserved,
+                         Set<Integer> shardsAhead) {
+            this(height, counters, deposits, reserved, shardsAhead, Optional.empty());
+        }
+
+        boolean pending(ClaimLeafV1 leaf) {
+            return pendingIds.map(ids -> ids.contains(leaf.claimId()))
+                    .orElse(shardsAhead.contains(SettlementBatchV1.shardOf(leaf.claimId())));
+        }
+    }
+
+    /** How a shard's inserts were attributed: the reserved claims taken as paid, and whether by the fallback. */
+    public record Attribution(Set<Hash32> pending, boolean conservative) {
+        public Attribution {
+            pending = Set.copyOf(pending);
+        }
+    }
+
+    /** The most candidate groups a shard's attribution search tries (2^8 combinations). */
+    public static final int MAX_GROUPS = 8;
+
+    /**
+     * ADR-065 Q11, Q20 (O9): which reserved claims of a shard are paid on L1. {@code groups} are the id lists of the
+     * live lane continuations and this node's own pending inserts; each group is in or out as a whole, since one
+     * transaction inserted all of it. Ids of other shards and ids already committed as paid are removed from every
+     * group, and empty or duplicate groups dropped, before the search. When a combination of at most
+     * {@link #MAX_GROUPS} groups, with {@code paid}, folds to {@code liveRoot}, the pending claims are the reserved
+     * ones among it. Otherwise (a chained payout whose first continuation is already spent, or too many groups) the
+     * shard falls back, for this shard only, to the conservative rule: every reserved claim on it may be pending.
+     */
+    public static Attribution attributeShard(int shard, Hash32 liveRoot, Collection<Hash32> paid,
+                                             List<List<Hash32>> groups, List<ClaimLeafV1> reservedOnShard) {
+        Set<Hash32> reserved = new java.util.LinkedHashSet<>();
+        reservedOnShard.forEach(leaf -> reserved.add(leaf.claimId()));
+        if (ShardMirror.of(shard, paid).matches(liveRoot)) return new Attribution(Set.of(), false);
+        Set<Hash32> committed = new java.util.HashSet<>(paid);
+        java.util.LinkedHashSet<List<Hash32>> distinct = new java.util.LinkedHashSet<>();
+        for (List<Hash32> group : groups) {
+            List<Hash32> open = group.stream().filter(id -> SettlementBatchV1.shardOf(id) == shard)
+                    .filter(id -> !committed.contains(id)).distinct().toList();
+            if (!open.isEmpty()) distinct.add(open);
+        }
+        List<List<Hash32>> candidates = new ArrayList<>(distinct);
+        if (candidates.size() <= MAX_GROUPS) {
+            for (int mask = 1; mask < 1 << candidates.size(); mask++) {
+                java.util.LinkedHashSet<Hash32> ids = new java.util.LinkedHashSet<>(paid);
+                Set<Hash32> chosen = new java.util.LinkedHashSet<>();
+                for (int i = 0; i < candidates.size(); i++) {
+                    if ((mask >>> i & 1) == 1) {
+                        ids.addAll(candidates.get(i));
+                        chosen.addAll(candidates.get(i));
+                    }
+                }
+                if (ShardMirror.of(shard, ids).matches(liveRoot)) {
+                    chosen.retainAll(reserved);
+                    return new Attribution(chosen, false);
+                }
+            }
+        }
+        return new Attribution(reserved, true);
+    }
+
+    /**
+     * ADR-065 Q29: the attribution groups that live lane continuations offer: the paid ids of each output that is
+     * accepted custody (D4's datum-and-value predicate) of a <b>listed</b> lane. A look-alike (an unlisted lane id, a
+     * value that is not lane-clean, another address) is never payout evidence.
+     */
+    public static List<List<Hash32>> continuationGroups(List<ResolvedOutput> outputs, List<VaultPins> listedLanes) {
+        List<List<Hash32>> groups = new ArrayList<>();
+        for (ResolvedOutput out : outputs) {
+            boolean custody = listedLanes.stream().anyMatch(lane -> PayoutTxBuilder.accepted(out, lane));
+            if (!custody) continue;
+            out.inlineDatum().flatMap(org.yanoproject.x.assets.contracts.LaneContinuationV1::decode)
+                    .filter(continuation -> !continuation.claimIds().isEmpty())
+                    .ifPresent(continuation -> groups.add(continuation.claimIds()));
+        }
+        return groups;
+    }
+
+    /**
+     * ADR-065 D16 (r12, the exit-mode decision): once exit mode is established, the reconciliation reports per address
+     * the raw custody at one named L1 point and no verdict: the output count, the lovelace and every native asset unit
+     * ({@code policy.name}) with its total quantity, unclassified (no lanes, deposits or buckets).
+     *
+     * @param id the id that names the address in the report: a dedicated vault's id, or {@code OpenVaultId}
+     */
+    public static Report exitModeAddress(Hash32 id, byte[] address, L1Point point, List<ResolvedOutput> outputs,
+                                         long height, OptionalLong frozenHeight) {
+        java.util.TreeMap<String, BigInteger> totals = new java.util.TreeMap<>();
+        BigInteger coins = BigInteger.ZERO;
+        int counted = 0;
+        TreeSet<ResolvedOutput.Outpoint> seen = new TreeSet<>();
+        for (ResolvedOutput out : outputs) {
+            if (!out.sameAddress(address) || !seen.add(out.outpoint())) continue;
+            counted++;
+            coins = coins.add(out.lovelace());
+            out.assets().forEach((asset, quantity) -> totals.merge(asset.toString(), quantity, BigInteger::add));
+        }
+        String frozen = frozenHeight.isPresent() ? " (frozen at height " + frozenHeight.getAsLong() + ")" : "";
+        String explanation = "exit mode" + frozen + ": raw custody at this address, unclassified, no verdict";
+        List<Unit> units = new ArrayList<>();
+        BigInteger z = BigInteger.ZERO;
+        units.add(new Unit("lovelace", z, z, z, z, z, z, z, z, z, coins, z, Verdict.EXIT_MODE, explanation));
+        totals.forEach((unit, quantity) -> units.add(new Unit(unit, z, z, z, z, z, z, z, z, z, quantity, z,
+                Verdict.EXIT_MODE, explanation)));
+        String hex = java.util.HexFormat.of().formatHex(address);
+        return new Report(id, AssetId.ADA, height, Optional.of(point), Verdict.EXIT_MODE, units, counted, 0,
+                OptionalLong.empty(), List.of(), List.of(explanation + "; every payout proves against the frozen root",
+                "address " + hex), Optional.of(hex));
     }
 
     /** A named L1 point: the slot and hash of the last block applied to the view that was scanned. */
@@ -135,7 +260,9 @@ public final class VaultReconciliation {
     }
 
     public enum Verdict {
-        BALANCED, SURPLUS, IN_FLIGHT, FLOOR_SHORT, DISCREPANCY, UNAVAILABLE;
+        BALANCED, SURPLUS, IN_FLIGHT, FLOOR_SHORT, DISCREPANCY, UNAVAILABLE,
+        /** ADR-065: the exit-mode report, observed custody and no shortfall verdict. */
+        EXIT_MODE;
 
         Verdict worst(Verdict other) {
             return other.ordinal() > ordinal() ? other : this;
@@ -172,15 +299,40 @@ public final class VaultReconciliation {
         }
     }
 
-    /** The report of one vault. */
+    /**
+     * The report of one vault, or in exit mode of one address ({@code address}, hex of its raw bytes, present only
+     * then).
+     */
     public record Report(Hash32 vaultId, AssetId asset, long height, Optional<L1Point> l1Point, Verdict verdict,
                          List<Unit> units, int outputs, int reservedClaims, OptionalLong oldestReservedAtMs,
-                         List<Hash32> claimsPendingOnL1, List<String> notes) {
+                         List<Hash32> claimsPendingOnL1, List<String> notes, Optional<String> address) {
         public Report {
             Objects.requireNonNull(l1Point, "L1 point");
+            Objects.requireNonNull(address, "address");
             units = List.copyOf(units);
             claimsPendingOnL1 = List.copyOf(claimsPendingOnL1);
             notes = List.copyOf(notes);
+        }
+
+        public Report(Hash32 vaultId, AssetId asset, long height, Optional<L1Point> l1Point, Verdict verdict,
+                      List<Unit> units, int outputs, int reservedClaims, OptionalLong oldestReservedAtMs,
+                      List<Hash32> claimsPendingOnL1, List<String> notes) {
+            this(vaultId, asset, height, l1Point, verdict, units, outputs, reservedClaims, oldestReservedAtMs,
+                    claimsPendingOnL1, notes, Optional.empty());
+        }
+
+        /** The same report naming {@code point}, the L1 point of the pass that produced it (Q57). */
+        public Report withPoint(L1Point point) {
+            return new Report(vaultId, asset, height, Optional.of(point), verdict, units, outputs, reservedClaims,
+                    oldestReservedAtMs, claimsPendingOnL1, notes, address);
+        }
+
+        /** The same report with one more note. */
+        public Report withNote(String note) {
+            List<String> more = new ArrayList<>(notes);
+            more.add(note);
+            return new Report(vaultId, asset, height, l1Point, verdict, units, outputs, reservedClaims,
+                    oldestReservedAtMs, claimsPendingOnL1, more, address);
         }
 
         public static Report unavailable(Hash32 vaultId, AssetId asset, String why) {
@@ -188,7 +340,19 @@ public final class VaultReconciliation {
                     OptionalLong.empty(), List.of(), List.of(why));
         }
 
+        /**
+         * ADR-065 Q50, Q55: an exit-mode address that could not be read whole: status UNAVAILABLE, the address, the
+         * pass's point (absent when none was established) and the reason, and no totals or accounting fields.
+         */
+        public static Report unavailableAddress(Hash32 id, byte[] address, Optional<L1Point> point, String why) {
+            return new Report(id, AssetId.ADA, -1, point, Verdict.UNAVAILABLE, List.of(), 0, 0,
+                    OptionalLong.empty(), List.of(), List.of(why),
+                    Optional.of(java.util.HexFormat.of().formatHex(address)));
+        }
+
         public Map<String, Object> toMap() {
+            if (verdict == Verdict.EXIT_MODE) return exitModeMap();
+            if (address.isPresent()) return unavailableAddressMap();
             Map<String, Object> map = new LinkedHashMap<>();
             map.put("vaultId", vaultId.hex());
             map.put("asset", asset.isAda() ? "lovelace" : asset.toString());
@@ -201,6 +365,49 @@ public final class VaultReconciliation {
             map.put("oldestReservedAtMs", oldestReservedAtMs.isPresent() ? oldestReservedAtMs.getAsLong() : -1);
             map.put("claimsPendingOnL1", claimsPendingOnL1.stream().map(Hash32::hex).toList());
             map.put("units", units.stream().map(Unit::toMap).toList());
+            map.put("notes", notes);
+            return map;
+        }
+
+        /** ADR-065 Q50: the address-scoped UNAVAILABLE row of exit mode, with no totals or accounting fields. */
+        private Map<String, Object> unavailableAddressMap() {
+            Map<String, Object> map = new LinkedHashMap<>();
+            map.put("vaultId", vaultId.hex());
+            map.put("status", verdict.name());
+            map.put("address", address.orElseThrow());
+            l1Point.ifPresent(point -> {
+                map.put("l1Slot", point.slot());
+                map.put("l1BlockHash", point.blockHash());
+            });
+            map.put("reason", String.join("; ", notes));
+            return map;
+        }
+
+        /**
+         * ADR-065 Q44: an exit-mode row is the address, the L1 point, the output count, the lovelace and the per-unit
+         * totals with status {@code EXIT_MODE}; the normal-mode accounting fields (asset, liabilities, accepted
+         * custody, difference, verdict) do not apply and are left out. The committed height is informational (Q43).
+         */
+        private Map<String, Object> exitModeMap() {
+            Map<String, Object> map = new LinkedHashMap<>();
+            map.put("vaultId", vaultId.hex());
+            map.put("status", Verdict.EXIT_MODE.name());
+            map.put("address", address.orElse(""));
+            map.put("l1Slot", l1Point.map(L1Point::slot).orElse(-1L));
+            map.put("l1BlockHash", l1Point.map(L1Point::blockHash).orElse(""));
+            map.put("outputs", outputs);
+            map.put("lovelace", units.stream().filter(unit -> unit.unit().equals("lovelace")).findFirst()
+                    .map(unit -> unit.l1Total().toString()).orElse("0"));
+            List<Map<String, Object>> totals = new ArrayList<>();
+            for (Unit unit : units) {
+                if (unit.unit().equals("lovelace")) continue;
+                Map<String, Object> total = new LinkedHashMap<>();
+                total.put("unit", unit.unit());
+                total.put("total", unit.l1Total().toString());
+                totals.add(total);
+            }
+            map.put("units", totals);
+            map.put("committedHeight", height); // informational only (Q43)
             map.put("notes", notes);
             return map;
         }
@@ -244,7 +451,10 @@ public final class VaultReconciliation {
             BigInteger quantity = ada ? BigInteger.ZERO : out.quantityOf(vault.asset());
             BigInteger coins = out.lovelace();
             if (out.assets().keySet().stream().anyMatch(id -> !id.equals(vault.asset()))) foreign++;
-            if (PayoutTxBuilder.accepted(out, vault.vaultAddress(), vault.asset())) {
+            boolean accepted = vault.lane()
+                    ? PayoutTxBuilder.acceptedLane(out, vault.vaultAddress(), vault.vaultId(), vault.asset())
+                    : PayoutTxBuilder.accepted(out, vault.vaultAddress(), vault.asset());
+            if (accepted) {
                 asset.accepted = asset.accepted.add(quantity);
                 lovelace.accepted = lovelace.accepted.add(coins);
                 acceptedOutputs++;
@@ -272,7 +482,7 @@ public final class VaultReconciliation {
         // Thread-authenticated evidence only (D10): a claim may have been paid on L1 only if its shard moved.
         List<Hash32> pending = new ArrayList<>();
         for (ClaimLeafV1 leaf : reserved.values()) {
-            if (!consensus.shardsAhead().contains(SettlementBatchV1.shardOf(leaf.claimId()))) continue;
+            if (!consensus.pending(leaf)) continue;
             pending.add(leaf.claimId());
             if (ada) {
                 lovelace.pending = lovelace.pending.add(leaf.value().quantityOf(AssetId.ADA));
@@ -390,6 +600,138 @@ public final class VaultReconciliation {
         OptionalLong oldest = consensus.reserved().stream().mapToLong(ClaimLeafV1::reservedAtMs).min();
         return new Report(vault.vaultId(), vault.asset(), consensus.height(), scan.point(), verdict, units,
                 seen.size(), consensus.reserved().size(), oldest, pending, notes);
+    }
+
+    /** ADR-065: one listed lane of the open vault under reconciliation, with its consensus side. */
+    public record OpenLane(VaultPins pins, Consensus consensus) {
+        public OpenLane {
+            Objects.requireNonNull(pins, "pins");
+            Objects.requireNonNull(consensus, "consensus");
+            if (!pins.openVault()) throw new IllegalArgumentException("not a lane of the open vault");
+        }
+    }
+
+    /** ADR-065: the reports of an open vault, one per listed lane, and the one open-vault bucket. */
+    public record OpenReport(List<Report> lanes, Report bucket) {
+        public OpenReport {
+            lanes = List.copyOf(lanes);
+            Objects.requireNonNull(bucket, "bucket");
+        }
+
+        public List<Report> all() {
+            List<Report> all = new ArrayList<>(lanes);
+            all.add(bucket);
+            return all;
+        }
+    }
+
+    /**
+     * ADR-065 D12, D16: the reconciliation of the open vault, per lane, from one complete scan of the open address.
+     * A lane's backing is its accepted custody (datum-bound, lane-clean: {@link PayoutTxBuilder#acceptedLane}) plus
+     * every live deposit-shaped output with {@code laneOf(value)} equal to the lane whose record is {@code CREDITED}; each
+     * lane is then reconciled exactly as a dedicated vault ({@link #reconcile}) against its own counters. Every other
+     * output at the address, whatever it carries, is no lane's liability and goes to the one <b>open-vault bucket</b>,
+     * classified by its record ({@code deposits}, keyed by the id the observer reports: the datum lane of a clean top-up,
+     * {@code laneOf(value)} otherwise): held ({@code PENDING_LISTING}), released, malformed, other uncredited,
+     * operational (an unlisted lane's top-up), unattributed, or in flight (no record yet). Claiming a held deposit moves
+     * its value from the bucket to its lane. The bucket never alerts: it holds no liability.
+     */
+    public static OpenReport reconcileOpen(OpenVaultPins open, List<OpenLane> lanes,
+                                           Function<Hash32, Optional<DepositRecordV1>> deposits, L1Scan scan,
+                                           long height) {
+        Objects.requireNonNull(open, "open");
+        Objects.requireNonNull(scan, "scan");
+        Hash32 openId = open.openVaultId();
+        if (!scan.complete() || scan.point().isEmpty()) {
+            String why = !scan.complete() ? "the L1 scan is incomplete"
+                    : "the L1 view names no applied point (slot and block hash)";
+            List<Report> unavailable = new ArrayList<>();
+            for (OpenLane lane : lanes) {
+                unavailable.add(Report.unavailable(lane.pins().vaultId(), lane.pins().asset(), why));
+            }
+            return new OpenReport(unavailable, Report.unavailable(openId, AssetId.ADA, why));
+        }
+        Map<Hash32, List<ResolvedOutput>> byLane = new LinkedHashMap<>();
+        Map<Hash32, OpenLane> listed = new LinkedHashMap<>();
+        for (OpenLane lane : lanes) {
+            listed.put(lane.pins().vaultId(), lane);
+            byLane.put(lane.pins().vaultId(), new ArrayList<>());
+        }
+        Map<String, BigInteger[]> bucket = new LinkedHashMap<>();
+        for (String category : List.of("held", "released", "malformed", "uncredited", "operational", "unattributed",
+                "in-flight")) {
+            bucket.put(category, new BigInteger[] {BigInteger.ZERO, BigInteger.ZERO});
+        }
+        TreeSet<ResolvedOutput.Outpoint> seen = new TreeSet<>();
+        List<ResolvedOutput> ordered = new ArrayList<>(scan.outputs());
+        ordered.sort((a, b) -> a.outpoint().compareTo(b.outpoint()));
+        int counted = 0;
+        for (ResolvedOutput out : ordered) {
+            if (!out.sameAddress(open.address()) || !seen.add(out.outpoint())) continue;
+            counted++;
+            Hash32 valueLane = open.laneOf(out.assets());
+            Optional<Hash32> custodyOf = listed.values().stream()
+                    .filter(lane -> PayoutTxBuilder.accepted(out, lane.pins())).map(lane -> lane.pins().vaultId())
+                    .findFirst();
+            if (custodyOf.isPresent()) {
+                byLane.get(custodyOf.get()).add(out);
+                continue;
+            }
+            boolean depositShaped = out.inlineDatum().map(VaultOutputShape::classifyOpen)
+                    .filter(shape -> shape == VaultOutputShape.DEPOSIT).isPresent();
+            Optional<Hash32> topUpLane = out.assets().isEmpty() ? out.inlineDatum()
+                    .flatMap(org.yanoproject.x.assets.contracts.LaneTopUpV1::decode)
+                    .map(org.yanoproject.x.assets.contracts.LaneTopUpV1::laneId) : Optional.empty();
+            Hash32 id = topUpLane.orElse(valueLane);
+            Optional<DepositRecordV1> record = deposits.apply(GatewayIds.depositId(id, out.outpoint().txId(),
+                    out.outpoint().index()));
+            if (depositShaped && listed.containsKey(valueLane) && record.isPresent()
+                    && record.get().status() == DepositRecordV1.Status.CREDITED) {
+                byLane.get(valueLane).add(out);
+                continue;
+            }
+            String category;
+            if (record.isEmpty()) {
+                category = "in-flight";
+            } else if (record.get().status() == DepositRecordV1.Status.UNCREDITED) {
+                category = switch (record.get().reason()) {
+                    case PENDING_LISTING -> "held";
+                    case RELEASED -> "released";
+                    case DATUM_MALFORMED -> "malformed";
+                    default -> "uncredited";
+                };
+            } else if (record.get().status() == DepositRecordV1.Status.OPERATIONAL) {
+                category = "operational";
+            } else {
+                // UNATTRIBUTED, or a CREDITED record of an unlisted id this scan cannot place in a lane.
+                category = "unattributed";
+            }
+            BigInteger[] sums = bucket.get(category);
+            sums[0] = sums[0].add(out.lovelace());
+            sums[1] = sums[1].add(BigInteger.valueOf(out.assets().size()));
+        }
+        List<Report> reports = new ArrayList<>();
+        for (OpenLane lane : lanes) {
+            VaultPins pins = lane.pins();
+            reports.add(reconcile(Vault.of(pins), lane.consensus(),
+                    new L1Scan(scan.point(), byLane.get(pins.vaultId()), true)));
+        }
+        List<Unit> units = new ArrayList<>();
+        List<String> notes = new ArrayList<>();
+        bucket.forEach((category, sums) -> {
+            units.add(new Unit("lovelace:" + category, BigInteger.ZERO, BigInteger.ZERO, BigInteger.ZERO,
+                    BigInteger.ZERO, BigInteger.ZERO, BigInteger.ZERO,
+                    category.equals("unattributed") || category.equals("operational") ? BigInteger.ZERO : sums[0],
+                    category.equals("unattributed") || category.equals("operational") ? sums[0] : BigInteger.ZERO,
+                    category.equals("in-flight") ? sums[0] : BigInteger.ZERO, sums[0], BigInteger.ZERO,
+                    Verdict.BALANCED, category + " outputs at the open address: no lane's liability (ADR-065 D12)"));
+            if (sums[1].signum() > 0) notes.add(category + ": " + sums[1] + " native asset entr(ies)");
+        });
+        notes.add("the open-vault bucket holds held, released, malformed and unattributed outputs; claiming a held "
+                + "deposit moves its value to its lane");
+        Report bucketReport = new Report(openId, AssetId.ADA, height, scan.point(), Verdict.BALANCED, units, counted,
+                0, OptionalLong.empty(), List.of(), notes);
+        return new OpenReport(reports, bucketReport);
     }
 
     private static Unit unit(String name, BigInteger liabilities, BigInteger floor, Sums sums) {

@@ -42,6 +42,23 @@ import java.util.Optional;
  * <p><b>Balance exits.</b> A {@link BalanceExitObservationV1} records its escape nullifier as redeemed
  * ({@code escape/<nullifier>}, write-once) and never touches a claim.
  *
+ * <p><b>The open vault</b> (ADR-065 D5). An open-vault form ({@link PayoutClaimV1#openVault()}) is dispatched on its
+ * authenticated payout form before any registry lookup:
+ * <ul>
+ *   <li><b>sweep</b> ({@code SweepPaidV1}): the one claim id is confirmed against the reserved governed sweep claim,
+ *       its value-derived scope (the reported id, which may be {@code OpenVaultId} or an unlisted lane), its
+ *       committed native-asset map (the observation's swept-assets digest) and at least its lovelace, with no
+ *       registry lookup;</li>
+ *   <li><b>balance exit</b>: the escape nullifier is checked against the reported lane id and recorded once, as
+ *       above;</li>
+ *   <li><b>ordinary</b> ({@code Settle}, {@code Exit}): if the lane is listed, the claims are confirmed by id as for a
+ *       vault, each claim's quantity against the reported lane quantity, so a known claim of another vault or lane is
+ *       {@code PAID_MISMATCH(WRONG_VAULT)} and halts; if the lane is not listed, a known claim among the paid ids is
+ *       {@code WRONG_VAULT} and halts (OV-19), and only when no paid id is known is the observation
+ *       {@link Disposition#IGNORED}.</li>
+ * </ul>
+ * A consumer without an open vault ignores every open-vault form.
+ *
  * <p><b>Rollback</b> (D10, A-F11). A rolled-back confirmed payout leaves the ledger {@code PAID}: the leaf is
  * immutable and still anchored, so anyone can pay it again, and that second confirmation is a recorded no-op, leaving
  * exactly one payout on L1. Until then reconciliation shows a surplus equal to the claim (D15). Nothing here
@@ -193,6 +210,7 @@ public final class PayoutConfirmation {
     private final Hash32 domainId;
     private final long defaultExitDelayMs;
     private final Registry registry;
+    private final boolean openVault;
 
     /**
      * @param defaultExitDelayMs the exit delay to write into a status leaf the consumer has not created yet, when a
@@ -200,6 +218,15 @@ public final class PayoutConfirmation {
      */
     public PayoutConfirmation(byte[] prefix, String observerId, Hash32 domainId, long defaultExitDelayMs,
                               Registry registry) {
+        this(prefix, observerId, domainId, defaultExitDelayMs, registry, false);
+    }
+
+    /**
+     * @param openVault whether the consumer's genesis configures an open vault (ADR-065); without one every
+     *                  open-vault form is ignored
+     */
+    public PayoutConfirmation(byte[] prefix, String observerId, Hash32 domainId, long defaultExitDelayMs,
+                              Registry registry, boolean openVault) {
         if (prefix == null || prefix.length == 0 || prefix.length > MAX_PREFIX_BYTES) {
             throw new IllegalArgumentException("prefix must be 1-64 bytes");
         }
@@ -210,6 +237,7 @@ public final class PayoutConfirmation {
         this.domainId = Objects.requireNonNull(domainId, "domain id");
         this.defaultExitDelayMs = defaultExitDelayMs;
         this.registry = Objects.requireNonNull(registry, "registry");
+        this.openVault = openVault;
     }
 
     // ------------------------------------------------------------------ layout
@@ -286,10 +314,24 @@ public final class PayoutConfirmation {
             return Result.of(Disposition.IGNORED, "slot or block hash differs from the claim");
         }
         if (!domainId.equals(claim.domainId())) return Result.of(Disposition.IGNORED, "another domain");
-        Optional<VaultBinding> vault = registry.vault(claim.vaultId());
+        if (claim.openVault()) {
+            if (!openVault) return Result.of(Disposition.IGNORED, "no open vault is configured");
+            return switch (claim) {
+                case BalanceExitObservationV1 exit -> redeem(store, exit, height);
+                case PayoutObservationV1 payout when payout.source() == PayoutObservationV1.Source.SWEEP_PAID ->
+                        confirm(store, payout, new VaultBinding(payout.vaultId(), AssetId.ADA), height, blockTimeMs,
+                                (id, out) -> planSweep(store, id, out, payout.vaultId(),
+                                        payout.sweptAssets().orElseThrow()));
+                case PayoutObservationV1 payout -> confirmLane(store, payout, height, blockTimeMs);
+            };
+        }
+        // A dedicated vault's form never names a lane of the open vault (ADR-065 D2: lanes use ordinal 1).
+        Optional<VaultBinding> vault = registry.vault(claim.vaultId()).filter(binding -> binding.asset().isAda()
+                || !GatewayIds.laneId(domainId, binding.asset()).equals(claim.vaultId()));
         if (vault.isEmpty()) return Result.of(Disposition.IGNORED, "vault is not in the registry");
         return switch (claim) {
-            case PayoutObservationV1 payout -> confirm(store, payout, vault.get(), height, blockTimeMs);
+            case PayoutObservationV1 payout -> confirm(store, payout, vault.get(), height, blockTimeMs,
+                    (id, out) -> plan(store, id, out, vault.get()));
             case BalanceExitObservationV1 exit -> redeem(store, exit, height);
         };
     }
@@ -298,14 +340,116 @@ public final class PayoutConfirmation {
                            Optional<ClaimStatusV1> status) {
     }
 
+    /** Plans one paid claim id against its payout output. */
+    @FunctionalInterface
+    private interface Planner {
+        Planned plan(Hash32 claimId, PayoutClaimV1.Payout payout);
+    }
+
+    /**
+     * ADR-065 D5 ordinary form: a listed lane confirms as a vault; an unlisted lane is ignored only when no paid id is
+     * a known claim, and otherwise every paid id is a mismatch that halts.
+     */
+    private Result confirmLane(AssetAccounts.Store store, PayoutObservationV1 payout, long height, long blockTimeMs) {
+        Hash32 laneId = payout.vaultId();
+        // Only a registry entry that is a lane (its id is laneId(asset)) is a listed lane; a dedicated vault never is.
+        Optional<VaultBinding> lane = registry.vault(laneId).filter(binding -> !binding.asset().isAda()
+                && GatewayIds.laneId(domainId, binding.asset()).equals(laneId));
+        if (lane.isPresent()) {
+            return confirm(store, payout, lane.get(), height, blockTimeMs,
+                    (id, out) -> plan(store, id, out, lane.get()));
+        }
+        boolean known = false;
+        for (Hash32 claimId : payout.claimIds()) {
+            try {
+                known |= store.get(claimLeafKey(claimId)).isPresent() || store.get(claimStatusKey(claimId)).isPresent();
+            } catch (IllegalArgumentException unreadable) {
+                known = true;
+            }
+        }
+        if (!known) return Result.of(Disposition.IGNORED, "lane is not listed and no paid id is a known claim");
+        return confirm(store, payout, new VaultBinding(laneId, AssetId.ADA), height, blockTimeMs,
+                (id, out) -> planUnlisted(store, id));
+    }
+
+    /** A paid id under an unlisted lane: a known claim was paid from the wrong custody (OV-19). */
+    private Planned planUnlisted(AssetAccounts.Store store, Hash32 claimId) {
+        Optional<ClaimStatusV1> status;
+        Optional<ClaimLeafV1> leaf;
+        try {
+            status = store.get(claimStatusKey(claimId)).map(ClaimStatusV1::decode);
+            leaf = store.get(claimLeafKey(claimId)).map(ClaimLeafV1::decode);
+        } catch (IllegalArgumentException undecodable) {
+            return new Planned(claimId, Outcome.PAID_MISMATCH, Reason.LEDGER_INCONSISTENT, Optional.empty(),
+                    Optional.empty());
+        }
+        Reason reason = status.isEmpty() && leaf.isEmpty() ? Reason.UNKNOWN_CLAIM : Reason.WRONG_VAULT;
+        return new Planned(claimId, Outcome.PAID_MISMATCH, reason, leaf, status);
+    }
+
+    /**
+     * ADR-065 D5 sweep form: the claim must be a reserved governed sweep whose leaf names the value-derived scope,
+     * pays the same recipient, and commits the lane quantity and at most the lovelace the payout carries.
+     */
+    private Planned planSweep(AssetAccounts.Store store, Hash32 claimId, PayoutClaimV1.Payout payout, Hash32 scope,
+                              Hash32 sweptAssets) {
+        Optional<ClaimStatusV1> status;
+        Optional<ClaimLeafV1> leaf;
+        try {
+            status = store.get(claimStatusKey(claimId)).map(ClaimStatusV1::decode);
+            leaf = store.get(claimLeafKey(claimId)).map(ClaimLeafV1::decode);
+        } catch (IllegalArgumentException undecodable) {
+            return new Planned(claimId, Outcome.PAID_MISMATCH, Reason.LEDGER_INCONSISTENT, Optional.empty(),
+                    Optional.empty());
+        }
+        if (status.isEmpty() && leaf.isEmpty()) {
+            return new Planned(claimId, Outcome.PAID_MISMATCH, Reason.UNKNOWN_CLAIM, leaf, status);
+        }
+        if (status.isEmpty() || leaf.isEmpty() || !leaf.get().claimId().equals(claimId)
+                || !status.get().claimId().equals(claimId) || leaf.get().kind() != ClaimKind.SWEEP_UNATTRIBUTED) {
+            return new Planned(claimId, Outcome.PAID_MISMATCH, Reason.LEDGER_INCONSISTENT, leaf, status);
+        }
+        Reason mismatch;
+        if (!leaf.get().vaultId().equals(scope)) {
+            mismatch = Reason.WRONG_VAULT;
+        } else if (!Arrays.equals(leaf.get().recipient(), payout.recipient())) {
+            mismatch = Reason.RECIPIENT;
+        } else if (!laneQuantity(leaf.get().value(), scope).equals(payout.quantity())
+                || leaf.get().value().quantityOf(AssetId.ADA).signum() != 0
+                || !PayoutObservationV1.sweptAssetsDigest(leaf.get().value()).equals(sweptAssets)) {
+            // The committed asset map, not just the lane quantity: 1A+2B never confirms a 1A+1B sweep.
+            mismatch = Reason.QUANTITY;
+        } else if (payout.lovelace().compareTo(leaf.get().vaultLovelace()) < 0) {
+            mismatch = Reason.LOVELACE;
+        } else {
+            mismatch = Reason.NONE;
+        }
+        if (mismatch != Reason.NONE) return new Planned(claimId, Outcome.PAID_MISMATCH, mismatch, leaf, status);
+        return switch (status.get().status()) {
+            case RESERVED -> new Planned(claimId, Outcome.PAID, Reason.NONE, leaf, status);
+            case PAID -> new Planned(claimId, Outcome.NO_OP, Reason.ALREADY_PAID, leaf, status);
+            case PAID_MISMATCH -> new Planned(claimId, Outcome.NO_OP, Reason.ALREADY_MISMATCHED, leaf, status);
+        };
+    }
+
+    /** The quantity in {@code value} of the one native asset whose lane id is {@code laneId}, or 0. */
+    private BigInteger laneQuantity(AssetValue value, Hash32 laneId) {
+        for (java.util.Map.Entry<AssetId, BigInteger> entry : value.entries().entrySet()) {
+            if (!entry.getKey().isAda() && GatewayIds.laneId(domainId, entry.getKey()).equals(laneId)) {
+                return entry.getValue();
+            }
+        }
+        return BigInteger.ZERO;
+    }
+
     private Result confirm(AssetAccounts.Store store, PayoutObservationV1 payout, VaultBinding vault, long height,
-                           long blockTimeMs) {
+                           long blockTimeMs, Planner planner) {
         // Plan every claim from the current state before writing anything.
         List<Planned> plan = new ArrayList<>();
         for (int i = 0; i < payout.claimIds().size(); i++) {
             Hash32 claimId = payout.claimIds().get(i);
             if (store.get(payoutRecordKey(payout.txId(), claimId)).isPresent()) continue; // redelivered
-            plan.add(plan(store, claimId, payout.payouts().get(i), vault));
+            plan.add(planner.plan(claimId, payout.payouts().get(i)));
         }
         if (plan.isEmpty()) return Result.of(Disposition.DUPLICATE, "already confirmed");
 

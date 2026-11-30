@@ -21,7 +21,16 @@ import java.util.Objects;
  */
 public record BalanceExitObservationV1(Hash32 domainId, Hash32 vaultId, Hash32 txId, long slot, Hash32 blockHash,
                                        int shardIndex, long shardOutputIndex, Hash32 escapeNullifier, byte[] holderId,
-                                       Payout payout, Continuation continuation) implements PayoutClaimV1 {
+                                       Payout payout, Continuation continuation, boolean openVault)
+        implements PayoutClaimV1 {
+
+    /** A dedicated vault's balance exit (form {@value PayoutClaimV1#BALANCE_EXIT}). */
+    public BalanceExitObservationV1(Hash32 domainId, Hash32 vaultId, Hash32 txId, long slot, Hash32 blockHash,
+                                    int shardIndex, long shardOutputIndex, Hash32 escapeNullifier, byte[] holderId,
+                                    Payout payout, Continuation continuation) {
+        this(domainId, vaultId, txId, slot, blockHash, shardIndex, shardOutputIndex, escapeNullifier, holderId, payout,
+                continuation, false);
+    }
 
     public BalanceExitObservationV1 {
         PayoutClaims.requireHeader(domainId, vaultId, txId, slot, blockHash, shardIndex, shardOutputIndex);
@@ -47,7 +56,7 @@ public record BalanceExitObservationV1(Hash32 domainId, Hash32 vaultId, Hash32 t
     @Override
     public byte[] encode() {
         Array array = new Array();
-        PayoutClaims.header(array, BALANCE_EXIT, this);
+        PayoutClaims.header(array, openVault ? OPEN_BALANCE_EXIT : BALANCE_EXIT, this);
         array.add(AssetCbor.bstr(escapeNullifier.bytes()));
         array.add(AssetCbor.bstr(holderId));
         array.add(payout.toItem());
@@ -55,12 +64,12 @@ public record BalanceExitObservationV1(Hash32 domainId, Hash32 vaultId, Hash32 t
         return AssetCbor.encode(array);
     }
 
-    static BalanceExitObservationV1 decodeItems(List<DataItem> items) {
+    static BalanceExitObservationV1 decodeItems(List<DataItem> items, boolean openVault) {
         return new BalanceExitObservationV1(PayoutClaims.hash(items.get(2)), PayoutClaims.hash(items.get(3)),
                 PayoutClaims.hash(items.get(4)), AssetCbor.uintLong(items.get(5)), PayoutClaims.hash(items.get(6)),
                 PayoutClaims.shard(items.get(7)), AssetCbor.uintLong(items.get(8)), PayoutClaims.hash(items.get(9)),
                 AssetCbor.bytes(items.get(10), 1, GatewayIds.MAX_HOLDER_ID_BYTES), Payout.fromItem(items.get(11)),
-                Continuation.fromFields(AssetCbor.array(items.get(12), 5, 5).getDataItems()));
+                Continuation.fromFields(AssetCbor.array(items.get(12), 5, 5).getDataItems()), openVault);
     }
 
     public static BalanceExitObservationV1 decode(byte[] cbor) {

@@ -37,7 +37,8 @@ export interface RowView {
 
 const TONES: Record<TxKind, RowTone> = {
   register: 'accent', transfer: 'accent', 'session-pay': 'cyan', 'session-authorize': 'violet', revoke: 'amber',
-  withdraw: 'amber', rotate: 'violet', deposit: 'lime', payout: 'lime', observation: 'default', governance: 'violet',
+  withdraw: 'amber', rotate: 'violet', 'claim-deposit': 'lime', 'release-deposit': 'amber', deposit: 'lime',
+  payout: 'lime', observation: 'default', governance: 'violet',
   unknown: 'default',
 };
 
@@ -113,6 +114,11 @@ export function rowView(tx: DecodedTx, vaults: VaultView[], networkId = 0): RowV
     case 'rotate':
       return { ...base, from: account(tx.from),
         to: tx.newOwner ? { text: `new owner ${short(tx.newOwner.keyHash, 4)}`, title: tx.newOwner.keyHash } : undefined,
+        ...(tx.error ? { note: tx.error } : {}) };
+    case 'claim-deposit':
+    case 'release-deposit':
+      return { ...base, from: account(tx.from),
+        to: tx.depositId ? { text: `held deposit ${short(tx.depositId, 4)}`, title: tx.depositId } : undefined,
         ...(tx.error ? { note: tx.error } : {}) };
     case 'deposit': {
       const vault = vaultById(vaults, tx.vaultId);

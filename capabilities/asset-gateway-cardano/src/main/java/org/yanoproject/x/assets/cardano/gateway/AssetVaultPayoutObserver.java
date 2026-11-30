@@ -6,7 +6,10 @@ import com.bloxbean.cardano.yaci.core.model.TransactionOutput;
 import org.yanoproject.x.assets.cardano.support.ObserverIdentity;
 import org.yanoproject.x.assets.cardano.support.OutputValues;
 import org.yanoproject.x.assets.cardano.support.ValidTransactions;
+import org.yanoproject.x.assets.contracts.AssetId;
+import org.yanoproject.x.assets.contracts.AssetValue;
 import org.yanoproject.x.assets.contracts.BalanceExitObservationV1;
+import org.yanoproject.x.assets.contracts.LaneContinuationV1;
 import org.yanoproject.x.assets.contracts.CardanoAddresses;
 import org.yanoproject.x.assets.contracts.GatewayDatums;
 import org.yanoproject.x.assets.contracts.GatewayIds;
@@ -116,8 +119,149 @@ final class AssetVaultPayoutObserver implements L1Observer {
                 observations.add(L1Observation.transaction(observerId, txId.bytes(), claim.shardOutputIndex(), slot,
                         blockHash, claim.encode()));
             }
+            if (settings.openVault().isPresent()) {
+                PayoutClaimV1 claim;
+                try {
+                    claim = openClaim(settings.openVault().get(), block, indexed.blockIndex(), transaction, txId, slot,
+                            blockId);
+                } catch (RuntimeException unreadable) {
+                    counters.count("unreadable");
+                    continue; // deterministic on every member; never a halt (I2)
+                }
+                if (claim == null) continue;
+                counters.count("open." + (claim instanceof BalanceExitObservationV1 ? "balanceExit"
+                        : ((PayoutObservationV1) claim).source().name()));
+                observations.add(L1Observation.transaction(observerId, txId.bytes(), claim.shardOutputIndex(), slot,
+                        blockHash, claim.encode()));
+            }
         }
         return List.copyOf(observations);
+    }
+
+    /**
+     * ADR-065 D5: the payout claim of a transaction that spends one of the open vault's 16 shards, or null when none
+     * is thread-authenticated. Authentication is the dedicated vaults' (one shard output at the pinned open shard
+     * address holding one token of the open shard policy, none minted, none elsewhere). Then:
+     * <ul>
+     *   <li>no output at the open address: a {@code SweepExit}, whose one paid id is output 0's {@code SweepPaidV1}
+     *       claim id, whose id is {@code laneOf(output 0 value)} (output 0 carries exactly the outpoint's native
+     *       assets), and which reports the swept-assets digest;</li>
+     *   <li>one output at the open address carrying {@code LaneContinuationV1(laneId, ids)}: the lane is the datum's;
+     *       a spend redeemer naming a {@code BalanceExit} holder whose escape nullifier for that lane is the one id
+     *       makes it the balance-exit form; otherwise the {@code k} paid ids are paid by outputs {@code 0..k-1};</li>
+     *   <li>anything else is skipped. It never guesses which spend redeemer is the shard's.</li>
+     * </ul>
+     * Each payout output reports its lovelace and its <b>lane quantity</b>: the quantity of the one native asset
+     * {@code a} with {@code laneId(a)} equal to the reported lane, found by hashing each asset of the output, or 0, so an
+     * extra token next to it never hides it.
+     */
+    private PayoutClaimV1 openClaim(OpenVaultObserverSettings open, Block block, int blockIndex,
+                                    TransactionBody transaction, Hash32 txId, long slot, Hash32 blockId) {
+        String policy = open.shardPolicyHex();
+        List<L1Tx.Token> minted = L1Tx.tokensOf(transaction.getMint(), policy);
+        if (minted == null || !minted.isEmpty()) return null;
+        List<TransactionOutput> outputs = transaction.getOutputs();
+        int shardOutput = -1;
+        int shardIndex = -1;
+        int vaultOutputs = 0;
+        int continuationIndex = -1;
+        for (int index = 0; index < outputs.size(); index++) {
+            TransactionOutput output = outputs.get(index);
+            if (output == null) return null;
+            List<L1Tx.Token> tokens = L1Tx.tokensOf(output.getAmounts(), policy);
+            if (tokens == null) return null;
+            if (open.shardAddress().equals(output.getAddress())) {
+                if (shardOutput >= 0 || tokens.size() != 1) return null;
+                L1Tx.Token token = tokens.getFirst();
+                if (!BigInteger.ONE.equals(token.quantity()) || token.name().length != 1
+                        || (token.name()[0] & 0xff) > 15) {
+                    return null;
+                }
+                shardOutput = index;
+                shardIndex = token.name()[0] & 0xff;
+            } else if (!tokens.isEmpty()) {
+                return null;
+            }
+            if (open.address().equals(output.getAddress())) {
+                vaultOutputs++;
+                continuationIndex = index;
+            }
+        }
+        if (shardOutput < 0 || vaultOutputs > 1) return null;
+        Hash32 domainId = settings.domain().domainId();
+
+        if (vaultOutputs == 0) {
+            Optional<SweepPaidV1> paid = SweepPaidV1.decode(L1Tx.inlineDatum(outputs.getFirst().getInlineDatum()));
+            if (paid.isEmpty()) return null;
+            OutputValues.ObservedValue value = OutputValues.of(outputs.getFirst().getAmounts());
+            if (value.unrepresentable() > 0) return null;
+            Hash32 scope = GatewayIds.laneOf(domainId, value.assets());
+            PayoutClaimV1.Payout payout = openPayout(domainId, scope, outputs.getFirst());
+            if (payout == null) return null;
+            AssetValue swept = AssetValue.of(value.assets());
+            return new PayoutObservationV1(domainId, scope, txId, slot, blockId, shardIndex, shardOutput,
+                    PayoutObservationV1.Source.SWEEP_PAID, List.of(paid.get().claimId()), List.of(payout),
+                    Optional.empty(), true, Optional.of(PayoutObservationV1.sweptAssetsDigest(swept)));
+        }
+
+        TransactionOutput continuationOutput = outputs.get(continuationIndex);
+        Optional<LaneContinuationV1> datum = LaneContinuationV1.decode(L1Tx.inlineDatum(
+                continuationOutput.getInlineDatum()));
+        if (datum.isEmpty() || datum.get().claimIds().isEmpty()) return null;
+        Hash32 laneId = datum.get().laneId();
+        List<Hash32> ids = datum.get().claimIds();
+        PayoutClaimV1.Continuation continuation = openContinuation(domainId, laneId, continuationIndex,
+                continuationOutput);
+        if (continuation == null) return null;
+        List<byte[]> redeemers = L1Tx.spendRedeemers(block, blockIndex);
+        if (redeemers == null || redeemers.isEmpty()) return null;
+        Optional<byte[]> holder = Optional.empty();
+        for (byte[] redeemer : redeemers) {
+            holder = GatewayDatums.balanceExitHolderId(redeemer)
+                    .filter(candidate -> GatewayIds.escapeNullifier(laneId, candidate).equals(ids.getFirst()));
+            if (holder.isPresent()) break;
+        }
+        if (holder.isPresent()) {
+            if (continuationIndex != 1 || ids.size() != 1) return null;
+            PayoutClaimV1.Payout payout = openPayout(domainId, laneId, outputs.getFirst());
+            if (payout == null) return null;
+            return new BalanceExitObservationV1(domainId, laneId, txId, slot, blockId, shardIndex, shardOutput,
+                    ids.getFirst(), holder.get(), payout, continuation, true);
+        }
+        if (continuationIndex != ids.size()) return null;
+        List<PayoutClaimV1.Payout> payouts = new ArrayList<>();
+        for (int index = 0; index < continuationIndex; index++) {
+            PayoutClaimV1.Payout payout = openPayout(domainId, laneId, outputs.get(index));
+            if (payout == null) return null;
+            payouts.add(payout);
+        }
+        return new PayoutObservationV1(domainId, laneId, txId, slot, blockId, shardIndex, shardOutput,
+                PayoutObservationV1.Source.CONTINUATION, ids, payouts, Optional.of(continuation), true);
+    }
+
+    /** The quantity in {@code assets} of the one asset whose lane id is {@code laneId}, or 0 (D5). */
+    static BigInteger laneQuantity(Hash32 domainId, Hash32 laneId, Map<AssetId, BigInteger> assets) {
+        for (Map.Entry<AssetId, BigInteger> entry : assets.entrySet()) {
+            if (GatewayIds.laneId(domainId, entry.getKey()).equals(laneId)) return entry.getValue();
+        }
+        return BigInteger.ZERO;
+    }
+
+    private static PayoutClaimV1.Payout openPayout(Hash32 domainId, Hash32 laneId, TransactionOutput output) {
+        byte[] raw = L1Tx.addressBytes(output.getAddress());
+        if (raw == null) return null;
+        byte[] recipient = CardanoAddresses.scriptRebuiltForm(raw);
+        if (recipient == null || recipient.length == 0 || recipient.length > GatewayIds.MAX_ADDRESS_BYTES) return null;
+        OutputValues.ObservedValue value = OutputValues.of(output.getAmounts());
+        return new PayoutClaimV1.Payout(recipient, laneQuantity(domainId, laneId, value.assets()), value.lovelace());
+    }
+
+    private static PayoutClaimV1.Continuation openContinuation(Hash32 domainId, Hash32 laneId, int index,
+                                                               TransactionOutput output) {
+        OutputValues.ObservedValue value = OutputValues.of(output.getAmounts());
+        BigInteger quantity = laneQuantity(domainId, laneId, value.assets());
+        long others = value.unrepresentable() + value.assets().size() - (quantity.signum() > 0 ? 1 : 0);
+        return new PayoutClaimV1.Continuation(index, quantity, value.lovelace(), others, value.valueHash());
     }
 
     /** The payout claim of {@code vault} in this transaction, or null when it is not a thread-authenticated one. */
@@ -258,6 +402,7 @@ final class AssetVaultPayoutObserver implements L1Observer {
                 "type", AssetVaultPayoutObserverProvider.TYPE,
                 "domainId", settings.domain().domainId().hex(),
                 "vaults", settings.vaults().size(),
+                "openVault", settings.openVault().map(open -> open.openVaultId().hex()).orElse(""),
                 "claimSchema", PayoutClaimV1.CLAIM_SCHEMA,
                 "observed", counters.snapshot());
     }

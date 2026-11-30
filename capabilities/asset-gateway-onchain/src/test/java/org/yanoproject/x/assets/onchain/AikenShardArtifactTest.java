@@ -71,6 +71,17 @@ class AikenShardArtifactTest {
                 "ProgrammableShardValidator");
     }
 
+    /**
+     * ADR-065 D15: the Aiken open vault and its exit delegate are their blueprint validators, with their julc twins'
+     * parameters in the same order and Data types.
+     */
+    @Test
+    void theOpenVaultEnvelopesAreTheBlueprintsValidators() throws Exception {
+        envelope("OpenVaultValidatorAiken", "open_vault.open_vault.spend", "spending", "OpenVaultValidator");
+        envelope("OpenVaultExitDelegateAiken", "open_vault_exit.open_vault_exit.withdraw", "rewarding,certifying",
+                "OpenVaultExitDelegate");
+    }
+
     private static void envelope(String artifact, String title, String purpose, String julc) throws Exception {
         String blueprint = Files.readString(AIKEN.resolve("plutus.json"));
         int start = blueprint.indexOf("\"title\": \"" + title + "\"");

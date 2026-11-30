@@ -20,6 +20,9 @@ with `-Dyano.regenerate.plutus=true`). The on-chain ABI (datums and redeemers) i
 | `ProgrammableVaultValidator` | `h`, the custody script of a CIP-113 vault (ADR-061 D2, D5) | the same as `e`, then `e`'s hash |
 | `ProgrammableShardValidator` | the shard binding variant of a CIP-113 vault (ADR-061 D5) | shard thread policy id, `h` |
 | `ProgrammableVaultExitDelegateAiken`, `ProgrammableVaultValidatorAiken`, `ProgrammableShardValidatorAiken` | the same three scripts, Aiken backend (`aiken/validators/programmable_vault_exit.ak`, `programmable_vault.ak`, `programmable_shard.ak`, ADR-061 D3) | as their julc twins |
+| `OpenVaultExitDelegate` | `e`, the EXIT-only actions of the open vault (ADR-065 D14) | `AssetVaultValidator`'s without `assetPolicyId`, `assetName` and `vaultOrdinal` |
+| `OpenVaultValidator` | the open vault: one spend script for any native token, in lanes (ADR-065 D3) | the same as `e`, then `e`'s hash |
+| `OpenVaultExitDelegateAiken`, `OpenVaultValidatorAiken` | the same two scripts, Aiken backend (`aiken/validators/open_vault_exit.ak`, `open_vault.ak`; the default, ADR-065 D15) | as their julc twins |
 
 The vault's redeemers are `Settle` (co-signed by a threshold of the referenced v2 anchor's members), `Exit` (per-claim
 proof against the anchor root, or the frozen root in exit mode), `SweepExit` (`SWEEP_UNATTRIBUTED`: one unaccepted
@@ -105,6 +108,46 @@ The artifacts follow the Aiken shard's pattern (below): `aiken/plutus.json` hold
 `compiledCode` in one more CBOR byte string. `AikenShardArtifactTest` checks each envelope against its blueprint
 validator and its parameters against the julc `@Param` order on every build.
 
+## The open vault (ADR-065)
+
+One optional vault per domain holds any native token at one enterprise address, in **lanes**: a lane is
+`(open vault, AssetId)` and its id is `laneId(asset) = VaultId(GatewayDomain, asset, 1)` (dedicated vaults use
+ordinal 0). Outputs that do not carry exactly one native asset are named by
+`OpenVaultId = blake2b-256("yano-asset-gateway-open-vault-v1\0" ‖ [GatewayDomain])`, and
+`laneOf(value)` is the lane of a value's one native asset or `OpenVaultId`. The on-chain identifiers live in
+`OpenVaultCodec` (apart from `GatewayCodec`, so the shipped dedicated scripts keep their bytes); `OpenVaultIdentifierTest`
+pins them to golden vectors computed outside the code under test. The ABI is
+`META-INF/yano/contracts/asset-gateway/v1/asset-gateway-onchain-open-vault-v1.cddl`.
+
+- **Custody is bound by datum** (D4): `LaneContinuationV1(laneId, ids) = Constr 4` holding a lane-clean value
+  (lovelace, plus optionally the lane asset alone), or `LaneTopUpV1(laneId) = Constr 5` holding lovelace alone.
+  `VaultContinuationV1`, `FloorTopUpV1` and `MigrationInV1` are never accepted or created (V21).
+- **Redeemers** keep `AssetVaultValidator`'s constructors and leading fields; `lane = Constr 0 [policy, name]` is
+  appended to `Settle`, `Exit`, `AcceptCosigned`, `AcceptProved`, `BalanceExit` and `Consolidate`, which act on that
+  lane only (V19). `SweepExit` and the refunds take the id from the spent value (V20). `RefundReleased` (constructor
+  10, NORMAL) refunds a deposit whose record is `UNCREDITED(RELEASED)` under the anchor root (V22). The floor applies to
+  payout continuations only (V23); merges and refunds keep native assets exactly and may add lovelace (V25).
+- **Strict decoding.** Every redeemer has exactly its D3 field count, the lane is exactly
+  `Constr 0 [policy (28 bytes), name (at most 32 bytes)]` and `DelegatedActionV1` exactly `Constr 0 [hash, action]`;
+  lane-clean means lovelace, or exactly one native asset of the datum's lane, so a multi-asset value is never custody
+  (`OpenVaultStrictnessConformanceTest`).
+- **Layout (D14).** A single julc spend script was 16,012 applied bytes, over the 15,500-byte guard, so the EXIT-only
+  actions (`RefundAbsent`, `RefundUncredited`, `BalanceExit`, `Consolidate`) run in the exit delegate `e`, for both
+  backends. For those, the open vault's lead input requires the exit-mode thread in `EXIT` and exactly one withdrawal,
+  of `Script(e)`, with the reward redeemer `DelegatedActionV1(openVaultScriptHash, action)`; `e` requires the lead's
+  spend redeemer to equal `action`, checks V11 itself and runs the action's full rules. `e`'s `publish` handler
+  accepts only `RegisterCredential`. Neither script constrains the withdrawal's amount.
+- **Two backends (D15).** `OpenVaultValidator`/`OpenVaultExitDelegate` (julc) and `open_vault.ak`/`open_vault_exit.ak`
+  (Aiken, sharing `aiken/lib/yano_x/open_vault.ak`) take the same parameters in the same order and read Data
+  positionally alike. The Aiken pair is smaller (11,152 against 15,490 applied bytes for the open vault) and is the
+  default. The open vault's shard is the ordinary `AssetShardValidator(openShardThreadPolicyId, openVaultScriptHash)`.
+
+`OpenVaultPayoutConformanceTest`, `OpenVaultAcceptRefundConformanceTest` and `OpenVaultDelegationConformanceTest` run
+each case of ADR-065 §10's on-chain list (1-14) on both backends and require the same verdict from each script;
+`OpenVaultBackendDifferentialTest` runs that corpus plus systematic changes of every redeemer node and seeded random
+changes of every transaction and fails on any differing verdict (I53). Sizes and costs are in
+[`BUDGETS.md`](BUDGETS.md#the-open-vault-adr-065).
+
 ## Shard backends (ADR-059 D8c, r23)
 
 The nullifier shard has two interchangeable backends. Both take the same parameters, datum and redeemer and
@@ -137,8 +180,9 @@ reproducible:
 ```
 
 After changing the Aiken sources, run `aiken build` there, rewrite each envelope from its blueprint validator's
-`compiledCode` (wrapped in one more CBOR byte string: `asset_shard.asset_shard.spend` for the shard, and the three
-custody validators above), and rerun the differential and budget tests.
+`compiledCode` (wrapped in one more CBOR byte string: `asset_shard.asset_shard.spend` for the shard, the three
+custody validators above, and `open_vault.open_vault.spend` and `open_vault_exit.open_vault_exit.withdraw` for the
+open vault), and rerun the differential and budget tests.
 
 Implementation notes:
 

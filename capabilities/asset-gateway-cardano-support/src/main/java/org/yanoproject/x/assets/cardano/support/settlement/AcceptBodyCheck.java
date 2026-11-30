@@ -83,7 +83,8 @@ public final class AcceptBodyCheck {
         try {
             Transaction tx = Transaction.deserialize(fullUnsignedTx);
             var redeemers = tx.getWitnessSet() == null ? null : tx.getWitnessSet().getRedeemers();
-            return redeemers != null && redeemers.stream().anyMatch(r -> GatewayPlutus.isAcceptCosigned(r.getData()));
+            return redeemers != null && redeemers.stream().anyMatch(r -> GatewayPlutus.isAcceptCosigned(r.getData())
+                    || OpenVaultPlutus.acceptCosignedLane(r.getData()).isPresent());
         } catch (Exception malformed) {
             return false;
         }
@@ -133,8 +134,12 @@ public final class AcceptBodyCheck {
         if (!redeemers.keySet().equals(scripted)) throw BodyChecks.hazard("redeemers do not match the vault inputs");
         ResolvedOutput.Outpoint lead = order.stream().filter(scripted::contains).findFirst().orElseThrow();
         PlutusData leadRedeemer = redeemers.get(lead);
-        if (!GatewayPlutus.isAcceptCosigned(leadRedeemer)) {
-            throw BodyChecks.hazard("the lead vault input does not carry AcceptCosigned");
+        boolean accept = pins.openVault()
+                ? OpenVaultPlutus.acceptCosignedLane(leadRedeemer).filter(pins.asset()::equals).isPresent()
+                : GatewayPlutus.isAcceptCosigned(leadRedeemer);
+        if (!accept) {
+            throw BodyChecks.hazard(pins.openVault() ? "the lead vault input does not carry AcceptCosigned of this lane"
+                    : "the lead vault input does not carry AcceptCosigned");
         }
         for (ResolvedOutput vault : vaultInputs) {
             PlutusData data = redeemers.get(vault.outpoint());
@@ -186,20 +191,28 @@ public final class AcceptBodyCheck {
         }
         if (continuation == null) throw BodyChecks.hazard("no vault continuation");
         Map<AssetId, BigInteger> expectedAssets = asset.signum() == 0 ? Map.of() : Map.of(pins.asset(), asset);
+        // ADR-065 V25 (D12): the open vault's continuation keeps the native assets exactly and at least the inputs'
+        // lovelace (the builder adds a min-UTxO shortfall from its fee wallet); a dedicated vault's is exact.
+        BigInteger coin = continuation.getValue().getCoin();
+        boolean lovelaceValid = pins.openVault() ? coin.compareTo(lovelace) >= 0 : coin.equals(lovelace);
         boolean exact = Arrays.equals(SettleBodyCheck.addressBytes(continuation), pins.vaultAddress())
                 && continuation.getScriptRef() == null
-                && continuation.getValue().getCoin().equals(lovelace)
+                && lovelaceValid
                 && SettleBodyCheck.assets(continuation).equals(expectedAssets)
                 && continuation.getInlineDatum() != null
-                && isEmptyContinuation(continuation.getInlineDatum());
+                && isEmptyContinuation(pins, continuation.getInlineDatum());
         if (!exact) throw BodyChecks.hazard("the vault output is not the exact empty continuation of the deposits");
         BodyChecks.quorumOfRequiredSigners(body, anchor);
         byte[] bodyHash = HexFormat.of().parseHex(TransactionUtil.getTxHash(tx));
         return new SettleBodyCheck.Signable(new SettleBodyCheck.Verified(bodyHash, List.of(), -1, anchor));
     }
 
-    private static boolean isEmptyContinuation(PlutusData datum) {
+    private static boolean isEmptyContinuation(VaultPins pins, PlutusData datum) {
         try {
+            if (pins.openVault()) {
+                OpenVaultPlutus.ContinuationDatum lane = OpenVaultPlutus.decodeLaneContinuation(datum);
+                return lane.laneId().equals(pins.vaultId()) && lane.ids().isEmpty();
+            }
             return GatewayPlutus.decodeContinuation(datum).isEmpty();
         } catch (RuntimeException malformed) {
             return false;

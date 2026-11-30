@@ -1,11 +1,11 @@
 import { useMutation } from '@tanstack/react-query';
 import clsx from 'clsx';
 import { CheckCircle2, CircleDashed, ShieldCheck, ShieldX, XCircle } from 'lucide-react';
-import { useCallback, useState, type ReactNode } from 'react';
+import { useCallback, useRef, useState, type ReactNode } from 'react';
 import { verifyFact, type Verdict } from '../flows';
 import type { Balance, VaultView } from '../lib/api';
 import { formatUnits } from '../lib/amounts';
-import { vaultLabel } from '../lib/display';
+import { assetIdText, laneState, listingText, policyText, vaultLabel } from '../lib/display';
 import { errorMessage } from '../lib/errors';
 import type { Fact } from '../lib/proof';
 import { usePayments } from '../state';
@@ -34,19 +34,43 @@ export function AssetSelect({ vaults, value, onChange, balances, disabled, ...re
   vaults: VaultView[]; value: string; onChange: (vaultId: string) => void; balances?: Balance[]; disabled?: boolean;
   'data-testid'?: string; id?: string;
 }) {
-  return (
+  return (<>
     <select className={inputClass} value={value} disabled={disabled} onChange={(event) => onChange(event.target.value)}
       {...rest}>
       {vaults.map((vault) => {
         const balance = balances?.find((entry) => entry.vaultId === vault.vaultId);
         return (
           <option key={vault.vaultId} value={vault.vaultId}>
-            {vaultLabel(vault)}{balance ? ` · ${formatUnits(balance.available, balance.decimals)} available` : ''}
+            {assetOptionLabel(vault)}{balance ? ` · ${formatUnits(balance.available, balance.decimals)} available` : ''}
             {vault.status !== 'ACTIVE' ? ` (${vault.status.toLowerCase().replace('_', ' ')})` : ''}
           </option>
         );
       })}
     </select>
+    <AssetCaption vault={vaults.find((vault) => vault.vaultId === value)} />
+  </>);
+}
+
+/**
+ * An asset's option text: the ticker with its policy id, and for a lane its listing source, so a lane is never chosen
+ * by its ticker alone (ADR-065 D13).
+ */
+export function assetOptionLabel(vault: VaultView): string {
+  if (vault.asset.ada) return vaultLabel(vault);
+  // A lane's label already carries its policy id and listing source.
+  return vault.kind === 'LANE' ? `${vaultLabel(vault)} · lane` : `${vaultLabel(vault)} · ${policyText(vault)}`;
+}
+
+/** The full asset id and listing source of the selected asset, under a select. */
+export function AssetCaption({ vault }: { vault: VaultView | undefined }) {
+  if (!vault) return null;
+  const state = laneState(vault);
+  return (
+    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-faint" data-testid="asset-caption">
+      <span className="break-all font-mono">{assetIdText(vault)}</span>
+      <span>· {listingText(vault)}</span>
+      {state && <Badge tone={state.tone} title={state.title}>{state.label}</Badge>}
+    </div>
   );
 }
 
@@ -126,4 +150,11 @@ export function SectionTitle({ icon, children, aside }: { icon?: ReactNode; chil
       {aside}
     </div>
   );
+}
+
+/** The last value seen (kept across re-reads that are pending or failed). */
+export function useLast<T>(value: T | undefined): T | undefined {
+  const last = useRef<T | undefined>(undefined);
+  if (value !== undefined) last.current = value;
+  return last.current;
 }

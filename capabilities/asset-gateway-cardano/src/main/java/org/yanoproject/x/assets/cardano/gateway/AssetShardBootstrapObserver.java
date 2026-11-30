@@ -31,7 +31,9 @@ import java.util.Optional;
  * bootstrap is one that sent a token elsewhere; it is reported, never silent. The policy is one-shot, so the only
  * authentic mint is the seed-spending one, and the minting transaction itself is the thread authentication.
  *
- * <p>{@code eventOrdinal} is the vault's index in the settings. Pure, deterministic, and it never throws on L1
+ * <p>{@code eventOrdinal} is the vault's index in the settings. ADR-065: with an {@code open-vault} block it also
+ * verifies the open vault's 16 shards, reported under {@code OpenVaultId} with {@code eventOrdinal}
+ * {@link ShardBootstrapObservationV1#OPEN_VAULT_EVENT_ORDINAL} (16), which the payments ledger's credit gate reads. Pure, deterministic, and it never throws on L1
  * content.
  */
 final class AssetShardBootstrapObserver implements L1Observer {
@@ -72,26 +74,42 @@ final class AssetShardBootstrapObserver implements L1Observer {
                 try {
                     List<L1Tx.Token> minted = L1Tx.tokensOf(transaction.getMint(), vault.shardPolicyHex());
                     if (minted == null || minted.isEmpty()) continue;
-                    claim = verify(vault, minted, transaction.getOutputs(), txId, slot, blockId);
+                    claim = verify(vault.vaultId(), vault.shardPolicyHex(), vault.shardAddress(), minted,
+                            transaction.getOutputs(), txId, slot, blockId);
                 } catch (RuntimeException unreadable) {
                     continue; // deterministic on every member; never a halt (I2)
                 }
                 observations.add(L1Observation.transaction(observerId, txId.bytes(), vault.index(), slot, blockHash,
                         claim.encode()));
             }
+            if (settings.openVault().isPresent()) {
+                // ADR-065 D6 (r4, F21): the open vault's 16 shards, under OpenVaultId and event ordinal 16.
+                OpenVaultObserverSettings open = settings.openVault().get();
+                ShardBootstrapObservationV1 claim;
+                try {
+                    List<L1Tx.Token> minted = L1Tx.tokensOf(transaction.getMint(), open.shardPolicyHex());
+                    if (minted == null || minted.isEmpty()) continue;
+                    claim = verify(open.openVaultId(), open.shardPolicyHex(), open.shardAddress(), minted,
+                            transaction.getOutputs(), txId, slot, blockId);
+                } catch (RuntimeException unreadable) {
+                    continue;
+                }
+                observations.add(L1Observation.transaction(observerId, txId.bytes(),
+                        ShardBootstrapObservationV1.OPEN_VAULT_EVENT_ORDINAL, slot, blockHash, claim.encode()));
+            }
         }
         return List.copyOf(observations);
     }
 
-    private ShardBootstrapObservationV1 verify(AssetVaultShardSettings.Vault vault, List<L1Tx.Token> minted,
-                                               List<TransactionOutput> outputs, Hash32 txId, long slot,
-                                               Hash32 blockId) {
+    private ShardBootstrapObservationV1 verify(Hash32 vaultId, String shardPolicyHex, String shardAddress,
+                                               List<L1Tx.Token> minted, List<TransactionOutput> outputs, Hash32 txId,
+                                               long slot, Hash32 blockId) {
         Reason reason = exactMint(minted) ? Reason.NONE : Reason.MINT_NOT_EXACT;
         Long[] shards = new Long[ShardBootstrapObservationV1.SHARDS];
         for (int index = 0; index < outputs.size() && reason == Reason.NONE; index++) {
             TransactionOutput output = outputs.get(index);
             List<L1Tx.Token> tokens = output == null ? null
-                    : L1Tx.tokensOf(output.getAmounts(), vault.shardPolicyHex());
+                    : L1Tx.tokensOf(output.getAmounts(), shardPolicyHex);
             if (tokens == null) {
                 reason = Reason.NOT_ONE_TOKEN;
             } else if (!tokens.isEmpty()) {
@@ -105,7 +123,7 @@ final class AssetShardBootstrapObserver implements L1Observer {
                 if (tokens.size() != 1 || all == null || all.size() != 1 || !BigInteger.ONE.equals(token.quantity())
                         || name < 0 || name > 15 || shards[name] != null) {
                     reason = Reason.NOT_ONE_TOKEN;
-                } else if (!vault.shardAddress().equals(output.getAddress())) {
+                } else if (!shardAddress.equals(output.getAddress())) {
                     reason = Reason.WRONG_ADDRESS;
                 } else if (datum.isEmpty() || datum.get().shardIndex() != name || !datum.get().emptyRoot()) {
                     reason = Reason.BAD_DATUM;
@@ -115,7 +133,7 @@ final class AssetShardBootstrapObserver implements L1Observer {
             }
         }
         if (reason == Reason.NONE && Arrays.stream(shards).anyMatch(Objects::isNull)) reason = Reason.MISSING_SHARD;
-        return new ShardBootstrapObservationV1(settings.domain().domainId(), vault.vaultId(), txId, slot, blockId,
+        return new ShardBootstrapObservationV1(settings.domain().domainId(), vaultId, txId, slot, blockId,
                 reason, reason == Reason.NONE ? List.of(shards) : List.of());
     }
 

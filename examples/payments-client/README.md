@@ -15,6 +15,8 @@ wallet.
 | Authorize or revoke a session | `signData` | message |
 | Pay with a session | nothing: the browser's session key signs | message |
 | Withdraw | `signData` | message; settlement pays it on L1 |
+| Claim a held deposit | `signData` | `CLAIM_DEPOSIT` message (ADR-065 D8) |
+| Release a held deposit | `signData` | `RELEASE_DEPOSIT` message (ADR-065 D9); the refund is a later L1 `RefundReleased` |
 
 An **Explorer** tab shows every block and transaction on the chain to anyone,
 without a wallet (see [Explorer](#explorer)).
@@ -71,9 +73,10 @@ JetBrains Mono), cards, badges and header.
 | Welcome | The chain, its network badge (from the intent domain) and the assets in the vault registry, with a Connect button. |
 | Wallet picker | Every CIP-30 wallet injected into the page (`yano`, `yacidevkit`, Eternl, Lace, ...), the stake-key option, and the "Unsupported wallet" message for a wallet without `signData` or on another network. |
 | Onboarding | Registration as one step: sign a message, no L1 transaction and no fee. |
-| Dashboard | The account id (bech32, with its hex and the owner's address under **hex and owner**), **Your wallet address**, per-asset balance cards (available, reserved with a "partial" badge, min-ADA credit, registry status, the full asset id and a **Verify proof** button), action buttons, and tabs for sessions, withdrawals and the ledger (intent domain and vault registry, each vault with its proof). |
+| Dashboard | The account id (bech32, with its hex and the owner's address under **hex and owner**), **Your wallet address**, per-asset balance cards (available, reserved with a "partial" badge, min-ADA credit, registry status, the full asset id, a lane's listing badge and a **Verify proof** button), the held deposits, action buttons, and tabs for sessions, withdrawals and the ledger (intent domain and vault registry, each vault with its kind, listing source, lane state and proof, and the open vault's id, address, lane count and credit gate). |
+| Held deposits | ADR-065: deposits of a token that the ledger does not credit yet (`UNCREDITED(PENDING_LISTING)`), from the account's held index. Each card shows the amount, the policy id and asset name, the listing source (or **Unlisted**), the lane's state (**Creditable**, **Not funded**, **Deposits held**), the record's reason, and **Claim** and **Release** buttons, each enabled only when the ledger would accept it now. A disabled button says why in the ledger's own words. **Find a deposit by its L1 output** reads a deposit beyond the 32-entry index, or a lovelace-only one, by transaction id, output index and token. An exit-mode banner disables both actions. |
 | Activity | Every action this tab submitted, followed to its receipt (`ACCEPTED`, `REJECTED <reason>` with a readable explanation, or `EXPIRED`) or deposit record, with a **Verify receipt** button. |
-| Deposit | Asset and amount, then the review decoded from the transaction, `signTx`, and a status that follows the deposit to `CREDITED`. |
+| Deposit | Asset and amount, then the review decoded from the transaction, `signTx`, and a status that follows the deposit to `CREDITED` (or **HELD** for a held deposit). The asset list has the registry's dedicated vaults and lanes, each with its policy id and, for a lane, its listing source, and then **Other tokens in your wallet**: any token the wallet holds that the registry does not list. Choosing one, or a lane that is not creditable yet, shows the held warning before anything is built. |
 | Send | Recipient (account id, bech32 or hex, or a Cardano address), resolved to its account with its registration before the review; asset and amount; then the review with the address and the account in both forms. |
 | Session | Limits and expiry, one wallet prompt. The session card shows used and remaining limits, pays without a prompt, and has **Revoke**. |
 | Withdraw | Amount (or everything available), the min-ADA credit a token payout carries, destination address and the `RESERVED` -> `SETTLING` -> `PAID` tracker, with the L1 payout tx link. A token withdrawal below the chain's `minQueuedVaultLovelace` is refused before signing (see below). |
@@ -197,6 +200,120 @@ the newest 50 blocks and offers **Scan 50 older blocks**, up to 500. The latest
 blocks list pages up to 100 blocks; further back, open a block and use
 previous/next, or search a height.
 
+## The open vault (ADR-065)
+
+A chain may have one open vault next to its dedicated vaults. It holds any native
+token at one address. Governance lists a token as a **lane** with `ASSET_REGISTER`;
+a deposit of an unlisted token, or of a lane that is not creditable yet, is
+**held**: recorded `UNCREDITED(PENDING_LISTING)`, never a balance.
+
+- **Lanes next to vaults.** `info` lists dedicated vaults and lanes. Each entry
+  has `kind` (`DEDICATED` or `LANE`) and `listing` (`GENESIS`, or `GOVERNED` with
+  its height). The client shows the policy id and the listing source next to
+  every lane ticker (selects, balance cards, the registry table and held cards),
+  and never identifies a lane by its ticker alone. It also recomputes each lane's
+  id as `laneId(domainId, asset)` (`src/lib/lanes.ts`) and marks a mismatch.
+- **Funded and the gate.** A lane credits only when its recorded top-ups reach
+  the open vault's continuation floor, its shards are bootstrapped, the anchor
+  gate is open and its status admits deposits (D6). `funded` is exactly gate 1;
+  `creditBlockedBy` lists every unmet gate by the ledger's codes. `openVault`
+  carries the genesis settings (address, script hash, backend, `maxLanes`,
+  `continuationFloor`, `genesisLanes`), so an unlisted token can be deposited
+  before any lane is listed, and a lane not among the genesis lanes is
+  `GOVERNED`.
+- **Held deposits.** The account view lists the held index (at most 32). **Claim**
+  sends `CLAIM_DEPOSIT` and **Release** sends `RELEASE_DEPOSIT`, each one owner
+  signature through the review sheet. The review names the amount, asset id,
+  listing, lane id, deposit id and L1 output. Both are refused before the review
+  when the ledger would reject them, and `intents/message` pre-checks them again.
+- **What is signed is what was reviewed.** Before a claim or release the client
+  recomputes the deposit's scope (`laneId(domain, asset)`, or the `OpenVaultId`
+  for no single token) and `depositId(scope, tx id, output index)`
+  (`src/lib/lanes.ts`, the Java formula) and refuses if either differs from what
+  the node reported.
+- **What its node reports.** The client displays the deposit records, held
+  entries, verdicts, guidance and receipts its node reports. **Verify** runs
+  the node's proof verifier on demand.
+- **Lookups stay current.** A dedicated asset is looked up under its vault and
+  then, on a chain with an open vault, under its lane id, with the entered token
+  sent as `unit` on every read. The lookup (scopes and token) is kept and run
+  again at every new committed point, a miss included (`found: false` or
+  `404 UNKNOWN_VAULT`). While a record is re-read the last one stays shown with
+  its guidance marked as re-reading; a failed read shows "Unavailable" with
+  Retry and is retried, never "No deposit is recorded".
+- **Credited, held or never credited.** A deposit to a dedicated vault or a
+  creditable lane is credited at admission if the amount fits the account's
+  balance limits: the instructions say `CREDITED_IF_FITS` (they probe the
+  headroom with the smallest credit) and the builder, which knows the amount,
+  says `CREDITED`. One of an unlisted token, or of a lane not yet funded,
+  bootstrapped or anchored, is held and claimable later. One the ledger would
+  never credit (deposits paused, exit mode, the deposit credit checks, a token
+  under a CIP-113 policy, or any unlisted token once every lane under
+  `max-lanes` is taken, so it could never be listed) is refused by the
+  instructions and `deposits/build` (`NEVER_CREDITED`), with the reason. The
+  deposit sheet shows the node's instructions verdict (re-read whenever the
+  chain's committed point or freeze changes) and builds nothing while it is
+  being read or when it refuses. The verdict counts only if it is a known
+  outcome for the target asked (`vaultId`); any coded 4xx is a definitive
+  refusal, shown with its message and not retried; a failed read shows Retry
+  and is retried. The client also refuses a change address the open vault
+  cannot refund to (`payableRefundAddress`). Before the review, the builder's answer must be for
+  this target (`vaultId`, `resolution`) with an outcome it can give: exactly
+  `CREDITED` for a dedicated vault or listed lane (credited at admission,
+  judged with the exact amounts) or `HELD` (a lane or unlisted token,
+  `held: true`). `NEVER_CREDITED`, the instructions' `CREDITED_IF_FITS`,
+  `CREDITED` for an unlisted token, an unknown value or a contradiction stops
+  the flow: no review, no signature.
+- **Own receipts only.** A claim or release (or any intent) is shown accepted
+  only from a receipt that names its own intent id and action. While the
+  receipt cannot be read the card says "Unavailable" and keeps checking; it
+  shows EXPIRED only when the node reports no receipt after the intent's expiry
+  plus a grace period.
+- **Reasons are facts.** A reason code's text (badges, tooltips, toasts) says
+  what the ledger recorded; what to do next comes only from the node's current
+  guidance.
+- **One committed point.** Every API answer that combines several reads (the
+  registry, floors, gate, freeze, held records and their verdicts) is read at one
+  committed height and root; if the chain commits in between, the node reads
+  again, and answers BUSY if it keeps moving. The claim and release verdicts are
+  the ledger's own codes (`asset-payments/deposit-actions`), plus
+  `ACCOUNT_NOT_REGISTERED` when the owner must register first (an
+  `UNKNOWN_BENEFICIARY` deposit is released after registration).
+- **Refund after a release.** Releasing does not move funds. The depositor's
+  refund key then signs an L1 `RefundReleased` transaction that pays the refund
+  address in the deposit datum, once an anchor at or after the release height is
+  on L1. The client shows the node's guidance for it under the accepted release
+  in the activity list, and in the deposit lookup; toasts state only what
+  happened. It does not build that transaction yet.
+- **Recovery guidance.** What the owner of a deposit can do is computed by the
+  node, which has every fact (`DepositRecovery`: the deposit route's and held
+  entries' `recovery`; shape and cases in `recovery-vectors-v1.json`). The
+  client only renders it (`src/lib/recovery.ts`), for the record it reports, and
+  re-reads it whenever the chain's committed point or freeze changes; while it
+  is behind or being read it shows "Unavailable" and the Claim and Release
+  buttons are disabled. Normal mode: claim as the ledger's own claim verdict
+  allows (now; when the lane is creditable; after making room; after
+  registering), once listed, or only if governance can list an unknown token;
+  release now, or after registering, as the ledger's release verdict allows;
+  release only; `RefundReleased` once an anchor covers the release; a
+  dedicated record only through a governed sweep. Exit mode: never a release;
+  `RefundUncredited` for an uncredited record in the frozen root,
+  `RefundAbsent` for one written after it, every alternative with its condition
+  when the frozen root cannot be established, and `BalanceExit` for a credited
+  one if the holder's exit leaf in the frozen root holds it. That leaf is read
+  only when the freeze was recorded at its frozen height (the live leaf is then
+  the frozen one; otherwise the frozen root's leaf is named as the condition).
+  The tracker shows this guidance for credited deposits too. Every refund needs a payable refund address (a malformed
+  datum: a valid refund address and refund key).
+- **Exit mode.** Once the ledger records exit mode, every claim, release and
+  credit is refused. The client shows a banner and disables both actions; held
+  deposits are refunded on L1 from their own outputs against the frozen root,
+  as the node's exit-mode guidance says, never a release. A dedicated vault's record is
+  never released, and gets no release advice.
+- **Release-only held deposits.** A held deposit of a token that can never be
+  listed with the current registry (every lane taken, or a CIP-113 policy) is
+  shown as release-only, never "held until listed".
+
 ## Stack and layout
 
 React 19, Vite, Tailwind CSS 4 (`@tailwindcss/vite`), TanStack Query,
@@ -206,10 +323,10 @@ TypeScript.
 
 | Path | Role |
 |---|---|
-| `src/lib/` | The tested logic: the intent encoder, CBOR, COSE, deposit verification, CIP-30 wallet access, session keys, proof binding, configuration and the API client. Also readable error codes (`errors.ts`), payment request links (`payrequest.ts`), the bech32 codec (`bech32.ts`), network-aware account ids, owner addresses and recipients (`ids.ts`), and recipient resolution with the node (`recipient.ts`). |
+| `src/lib/` | The tested logic: the intent encoder, CBOR, COSE, deposit verification, CIP-30 wallet access, session keys, proof binding, configuration and the API client. Also readable error codes (`errors.ts`), payment request links (`payrequest.ts`), the bech32 codec (`bech32.ts`), network-aware account ids, owner addresses and recipients (`ids.ts`), and recipient resolution with the node (`recipient.ts`), and the ADR-065 lane and open-vault ids (`lanes.ts`). |
 | `src/flows.ts` | Every action, independent of the UI: the intent pipeline (encode, cross-check, review, sign, pre-check, submit), deposit build and verification, sessions, proofs. |
 | `src/state.tsx` | Configuration, chain, wallet and account state, the polled views, the activity this tab submitted, toasts and the pending review. |
-| `src/components/` | Screens, flow sheets and the review sheet. |
+| `src/components/` | Screens, flow sheets and the review sheet; `HeldDeposits.tsx` is the held-deposit section, its lookup and the refund hint. |
 | `src/components/explorer/` | The Explorer: overview, block, transaction and account pages, transaction rows, search, and its queries and SSE stream (`hooks.ts`). Its decoder, chain-response checks, row mapping and search live in `src/lib/` (`explorer.ts`, `chain.ts`, `txrow.ts`, `search.ts`). |
 | `src/route.ts` | The hash routes: the wallet (`#/`, `#/pay?…`) and the explorer (`#/explorer…`). |
 | `src/ui.tsx`, `src/index.css` | UI primitives and design tokens, adapted from the client showcase. |
@@ -222,7 +339,8 @@ state (a receipt, a deposit record, `PAID`), so a status never stops half way.
 
 1. The client encodes the `IntentEnvelopeV1` itself (`src/lib/intents.ts`). The
    encoder is tested byte for byte against the Java vectors in
-   `ledgers/asset-payments/ledger/src/test/resources/asset-payments/intent-vectors-v1.json`.
+   `ledgers/asset-payments/ledger/src/test/resources/asset-payments/intent-vectors-v1.json`,
+   which cover every action including `CLAIM_DEPOSIT` and `RELEASE_DEPOSIT`.
 2. It asks the node's `intents/encode` route to encode the same intent, and
    refuses to sign if the two encodings differ.
 3. It shows the review sheet with the fields that matter: action, the amount in
@@ -290,16 +408,17 @@ pinned to the committed height the answer was read at.
 
 | Method and path | Returns |
 |---|---|
-| `GET info` | Intent domain, topic, TTL, vaults (asset id, ticker, decimals, status, address), withdrawal settings (`minAdaPayout`, `payoutLovelaceCap`, `minQueuedVaultLovelace`), domain status |
-| `GET accounts/{accountId}` | Owner credential; per vault: available, reserved, reserved min-ADA, min-ADA credit, each with its proof |
+| `GET info` | Intent domain, topic, TTL, vaults (asset id, ticker, decimals, status, address, `kind`, `listing`; a lane's `floor`, `funded`, `creditable`, `creditBlockedBy`), withdrawal settings (`minAdaPayout`, `payoutLovelaceCap`, `minQueuedVaultLovelace`), domain status, `openVault`, `exitMode` |
+| `GET accounts/{accountId}` | Owner credential; per vault and lane: available, reserved, reserved min-ADA, min-ADA credit, each with its proof; `held`: the held index with each record and its `claim` and `release` state |
 | `GET accounts/{accountId}/sessions` | Grants with key, actions, limits, used and remaining amounts, expiry |
 | `GET accounts/{accountId}/withdrawals?before=&limit=` | The account's claims, newest first: amount, recipient, `RESERVED` / `SETTLING` / `EXIT_ONLY` / `PAID` / `PAID_MISMATCH`, L1 payout tx id |
 | `GET addresses/{addressHex}` | Credential kind, key hash and the account id it owns |
 | `GET receipts/{intentId}` | Receipt (outcome, reason, height) or `found: false`; for an accepted withdrawal, its claim |
 | `GET withdrawals/{claimId}` | One claim and its lifecycle |
 | `GET vaults/{vaultId}/deposit-instructions?address=&account=` | Vault address and exact inline datum. Refused while the beneficiary is unregistered. |
-| `GET vaults/{vaultId}/deposits/{txId}/{index}` | Deposit record: `CREDITED`, `UNCREDITED` with a reason, and so on |
-| `POST deposits/build` | Unsigned deposit transaction CBOR built from the wallet's `getUtxos()` |
+| `GET assets/{unit}/deposit-instructions?address=&account=` | The same for any asset (`lovelace`, or policy id and asset name in hex): its dedicated vault, its lane, or the open vault for an unlisted token, with `resolution`, `held` and `warnings` |
+| `GET vaults/{vaultId}/deposits/{txId}/{index}` | Deposit record: `CREDITED`, `UNCREDITED` with a reason, and so on. Under a lane id or the `OpenVaultId` also `scope`, `claim`, `release` and, for a released record, `refund` |
+| `POST deposits/build` | Unsigned deposit transaction CBOR built from the wallet's `getUtxos()`, for a `vaultId` or any `asset`, with `outcome` (`CREDITED` or `HELD`); a deposit the ledger would never credit is refused (`NEVER_CREDITED`) |
 | `POST intents/encode` | Canonical envelope bytes and intent id for a JSON-described intent |
 | `POST intents/message` | `PaymentsMessageV1` body for a `signData` result or a session signature, after an advisory authorization pre-check |
 
@@ -317,7 +436,7 @@ owner has to deposit the asset from Cardano before withdrawing it (ADR-059
 Q19).
 
 The `deposits/build` body is
-`{vaultId, quantity, lovelace?, changeAddress, utxos: [cip30 utxo hex], beneficiaryAccount?}`.
+`{vaultId | asset: {policyId, assetName}, quantity, lovelace?, changeAddress, utxos: [cip30 utxo hex], beneficiaryAccount?}`.
 Fees use the linear fee rule, priced with the node's current L1 protocol
 parameters, and count one witness per payment key of the inputs actually spent.
 The transaction is valid until two hours of slots past the node's L1 tip. The
@@ -498,6 +617,15 @@ wallet signs with, so they can't own an account.
 
 ## Limits of this client
 
+- **Trust model.** This reference client trusts its configured node for what it
+  displays. It verifies proofs through that node's verifier (`proof/verify`)
+  against that node's state root, so a check shows the node is consistent with
+  itself, not that the root is the chain's. Signing is checked locally: the
+  intent envelope and its id are encoded and cross-checked here, a deposit
+  transaction is decoded and checked here before the wallet signs, and the
+  deposit scope and `depositId` are recomputed here. It is not a trustless light
+  client; for that, verify proofs with `sdk/proof-verifier` against a root you
+  trust (for example the L1 anchor).
 - Proofs: **Verify** fetches the native proof of the shown key at the view's
   committed height, from a route the client builds itself. It requires the
   proof's key, value, height and state root to be the view's, and asks the

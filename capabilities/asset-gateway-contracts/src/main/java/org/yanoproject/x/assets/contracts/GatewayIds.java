@@ -7,6 +7,7 @@ import org.yanoproject.x.assets.contracts.internal.AssetCbor;
 
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.util.Map;
 
 /**
  * Domain-separated identifiers (ADR-059 D4). Every identifier is
@@ -24,6 +25,11 @@ public final class GatewayIds {
     public static final String INTENT_TAG = "yano-asset-gateway-intent-v1\0";
     public static final String ESCAPE_TAG = "escape\0";
     public static final String FORCED_TAG = "forced\0";
+    /** ADR-065 D2: the tag of {@code OpenVaultId}, the id of open-vault outputs that name no lane. */
+    public static final String OPEN_VAULT_TAG = "yano-asset-gateway-open-vault-v1\0";
+    /** ADR-065 D2: dedicated vaults use ordinal 0 and lanes of the open vault ordinal 1, so their ids never meet. */
+    public static final long DEDICATED_ORDINAL = 0;
+    public static final long LANE_ORDINAL = 1;
 
     public static final int MAX_TEXT_BYTES = 64;
     public static final int MAX_WITHDRAWAL_KEY_BYTES = 64;
@@ -61,6 +67,51 @@ public final class GatewayIds {
         fields.add(asset.toItem());
         fields.add(AssetCbor.uint(vaultOrdinal));
         return digest(VAULT_TAG, fields);
+    }
+
+    /**
+     * ADR-065 D2: the id of the open vault's lane for a native asset, {@code VaultId(GatewayDomain, asset, 1)}. It
+     * never equals a dedicated vault's id ({@code VaultId(…, 0)}), even for the same asset. There is no ADA lane.
+     */
+    public static Hash32 laneId(Hash32 domainId, AssetId asset) {
+        if (asset == null || asset.isAda()) throw new IllegalArgumentException("a lane holds a native asset");
+        return vaultId(domainId, asset, LANE_ORDINAL);
+    }
+
+    /**
+     * ADR-065 D2: {@code OpenVaultId = blake2b-256("yano-asset-gateway-open-vault-v1\0" ‖ canonical CBOR
+     * [GatewayDomain])}. It names outputs at the open address that do not carry exactly one native asset; it is never a
+     * registry entry and never holds a balance.
+     */
+    public static Hash32 openVaultId(Hash32 domainId) {
+        Array fields = new Array();
+        fields.add(AssetCbor.bstr(domainId.bytes()));
+        return digest(OPEN_VAULT_TAG, fields);
+    }
+
+    /**
+     * ADR-065 D2 {@code laneOf(value)}: {@link #laneId} of the value's one native asset when it holds exactly one
+     * (any positive quantity), and {@link #openVaultId} otherwise (lovelace only, or two or more native assets).
+     * {@code nativeAssets} lists the value's native assets; ADA and zero quantities are not assets of a value.
+     */
+    public static Hash32 laneOf(Hash32 domainId, Map<AssetId, BigInteger> nativeAssets) {
+        AssetId sole = null;
+        int count = 0;
+        for (Map.Entry<AssetId, BigInteger> entry : nativeAssets.entrySet()) {
+            if (entry.getKey() == null || entry.getKey().isAda() || entry.getValue() == null
+                    || entry.getValue().signum() <= 0) {
+                throw new IllegalArgumentException("a value's native assets have positive quantities");
+            }
+            sole = entry.getKey();
+            count++;
+        }
+        return count == 1 ? laneId(domainId, sole) : openVaultId(domainId);
+    }
+
+    /** {@link #laneOf(Hash32, Map)} from a value summary: the sole native asset, if the count is exactly one. */
+    public static Hash32 laneOf(Hash32 domainId, long nativeAssetCount, AssetId soleAsset) {
+        if (nativeAssetCount == 1) return laneId(domainId, soleAsset);
+        return openVaultId(domainId);
     }
 
     /** The permanent exactly-once key of a deposit: its vault and accepted outpoint. */

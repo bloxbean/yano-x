@@ -31,6 +31,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * vault (ADR-061 D2) replaces the vault and shard steps with {@code ProgrammableVaultExitDelegate(vault parameters,
  * plbHash, maxInlineDatumBytes)}, then {@code ProgrammableVaultValidator(the same, exitDelegateHash)}, the vault smart
  * wallet {@code base(Script(PLB), Script(h))}, and last {@code ProgrammableShardValidator(shardThreadPolicyId, h)}.
+ * The ADR-065 open vault (D1, D14): {@code OpenVaultExitDelegate(open vault parameters)}, then
+ * {@code OpenVaultValidator(the same, exitDelegateHash)}, its enterprise address, and last
+ * {@code AssetShardValidator(openShardThreadPolicyId, openVaultScriptHash)}.
  */
 class GatewayArtifactBundleTest extends ContractTest {
     private static final Path RESOURCES = Path.of("src/main/resources/META-INF/plutus");
@@ -49,7 +52,10 @@ class GatewayArtifactBundleTest extends ContractTest {
             // ADR-061: a CIP-113 vault's exit delegate e, custody script h and shard binding variant, in that order.
             new Artifact(ProgrammableVaultExitDelegate.class, "rewarding,certifying"),
             new Artifact(ProgrammableVaultValidator.class, "rewarding,certifying"),
-            new Artifact(ProgrammableShardValidator.class, "spending"));
+            new Artifact(ProgrammableShardValidator.class, "spending"),
+            // ADR-065: the open vault's exit delegate e, then the open vault (its shard is AssetShardValidator).
+            new Artifact(OpenVaultExitDelegate.class, "rewarding,certifying"),
+            new Artifact(OpenVaultValidator.class, "spending"));
 
     @BeforeAll
     static void crypto() {

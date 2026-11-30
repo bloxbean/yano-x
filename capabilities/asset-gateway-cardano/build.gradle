@@ -26,6 +26,8 @@ dependencies {
 
     testImplementation project(':framework:api')
     testImplementation project(':framework:cardano-api')
+    // ADR-065: the payments ledger's open-vault records and constants, cross-checked against this runtime's reads.
+    testImplementation project(':ledgers:asset-payments:contracts')
     testImplementation libs.cardano.client.mpf
     testImplementation libs.yaci.core
     testImplementation libs.cardano.client.address
@@ -119,6 +121,7 @@ tasks.register('verifyAssetGatewayCardanoArtifactBoundaries') {
         def supportClass = 'org/yanoproject/x/assets/cardano/support/settlement/PayoutTxBuilder.class'
         def providerClasses = ['AssetVaultDepositObserverProvider', 'AssetVaultPayoutObserverProvider',
                                'AssetAnchorObserverProvider', 'AssetShardBootstrapObserverProvider',
+                               'AssetExitModeObserverProvider',
                                'AnchorHandoffGateProvider', 'AssetSettlementExecutorFactory'].collect {
             "org/yanoproject/x/assets/cardano/gateway/${it}.class".toString()
         }
@@ -168,7 +171,7 @@ publishing {
         mavenJava(MavenPublication) {
             pom {
                 name = 'Yano X Asset Gateway Cardano'
-                description = 'Optional Cardano asset-gateway runtime bundle: vault deposit, payout, anchor and shard-bootstrap observers, the anchor handoff gate, and the asset-settlement executor with its Accept batcher and exit relayer (ADR-059 D5, D8b, D8c, D8f, D9, D10)'
+                description = 'Optional Cardano asset-gateway runtime bundle: vault deposit, payout, anchor, shard-bootstrap and exit-mode observers, the anchor handoff gate, and the asset-settlement executor with its Accept batcher and exit relayer (ADR-059 D5, D8b, D8c, D8f, D9, D10)'
             }
         }
     }

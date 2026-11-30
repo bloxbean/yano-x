@@ -37,6 +37,7 @@ import org.julclang.clientlib.eval.JulcTransactionEvaluator;
 import org.rocksdb.WriteBatch;
 import org.slf4j.Logger;
 import org.yanoproject.api.rollback.RollbackCapableStore;
+import org.yanoproject.api.utxo.UtxoReadView;
 import org.yanoproject.api.utxo.UtxoState;
 import org.yanoproject.api.utxo.model.Utxo;
 import org.yanoproject.runtime.util.LifecycleFailures;
@@ -509,24 +510,38 @@ final class ScriptAnchorService {
      * (ADR 008.4 §2.5). Identity — thread policy id + validator hash — derives
      * from the seed UTxO consumed here; it is persisted on L1 confirmation.
      * Needs no member signatures: identity starts at the minted token.
+     *
+     * <p>With a pinned identity (ADR-059 D8b) the identity is installed from configuration before
+     * its thread exists on L1. The leader then still mints that thread, once: only when a
+     * consistent read of the pinned validator address shows no output carrying any token of the
+     * pinned policy, and only from the wallet UTxO whose one-shot policy is the pinned one, with
+     * the pinned validator and thread name. When that read cannot be made, it fails with
+     * {@value #PINNED_THREAD_UNKNOWN} (recorded as the last error) and submits nothing.
      */
     Map<String, Object> bootstrap() {
         if (!leader)
             throw new IllegalStateException("Script-anchor bootstrap must run on the anchor node "
                     + "(anchor.enabled: true)");
         synchronized (anchorLock) {
-            if (bootstrapped()) {
-                Map<String, Object> existing = identityStatus();
-                existing.put("alreadyBootstrapped", true);
-                return existing;
-            }
             if (pendingBootstrap != null) {
                 Map<String, Object> pending = new LinkedHashMap<>();
                 pending.put("pendingTx", pendingBootstrap.txHash());
                 return pending;
             }
             try {
+                if (bootstrapped()) {
+                    PinnedThread thread = profile.pinned() == null ? PinnedThread.MINTED : pinnedThreadState();
+                    if (thread == PinnedThread.MINTED) {
+                        Map<String, Object> existing = identityStatus();
+                        existing.put("alreadyBootstrapped", true);
+                        return existing;
+                    }
+                    if (thread == PinnedThread.UNKNOWN) {
+                        throw new PinnedBootstrapRefusal("pinned-thread-state-unknown", PINNED_THREAD_UNKNOWN);
+                    }
+                }
                 BuiltBootstrap built = buildBootstrapTx();
+                requirePinned(built);
                 String txHash = txSubmitter.apply(built.txCbor());
                 pendingBootstrap = new PendingBootstrap(txHash, built.policyId(), built.scriptHash(),
                         built.datumHeight(), System.currentTimeMillis());
@@ -540,10 +555,100 @@ final class ScriptAnchorService {
                 result.put("scriptHash", HexUtil.encodeHexString(built.scriptHash()));
                 result.put("scriptAddress", built.scriptAddress());
                 return result;
+            } catch (PinnedBootstrapRefusal refusal) {
+                // A known refusal: the fixed reason code tells a spent seed from a retryable read.
+                String reason = "Script-anchor bootstrap refused (reason=" + refusal.reason() + ")";
+                lastError = reason;
+                log.warn("Script-anchor bootstrap refused (reason={})", refusal.reason());
+                throw new IllegalStateException(reason, refusal);
             } catch (Throwable failure) {
-                recordFailure("bootstrap", failure);
-                throw new IllegalStateException(lastError, failure);
+                throw new IllegalStateException(recordFailure("bootstrap", failure), failure);
             }
+        }
+    }
+
+    /**
+     * A known pinned-bootstrap refusal, with an application-owned reason code:
+     * {@code pinned-thread-state-unknown} and {@code pinned-seed-unreadable} (retryable reads),
+     * {@code pinned-seed-missing} (absent from the configured wallet's current view: a wrong wallet
+     * or seed, or a spent seed), and
+     * {@code pinned-thread-policy-mismatch}, {@code pinned-validator-hash-mismatch} or
+     * {@code pinned-thread-name-mismatch} (configuration).
+     */
+    static final class PinnedBootstrapRefusal extends IllegalStateException {
+        private final String reason;
+
+        PinnedBootstrapRefusal(String reason, String message) {
+            super(message);
+            this.reason = reason;
+        }
+
+        PinnedBootstrapRefusal(String reason, String message, Throwable cause) {
+            super(message, cause);
+            this.reason = reason;
+        }
+
+        String reason() {
+            return reason;
+        }
+    }
+
+    static final String PINNED_THREAD_UNKNOWN = "pinned thread state unknown: L1 view unreadable";
+
+    /** What a consistent L1 read says about a pinned identity's thread. */
+    enum PinnedThread { MINTED, UNMINTED, UNKNOWN }
+
+    /**
+     * The pinned thread's state from one consistent read of the pinned validator address: MINTED
+     * when anything was ever anchored or observed, or when any output there carries a positive
+     * quantity under the pinned policy (whatever its token name or datum); UNMINTED only when the
+     * whole address was read and the view was still current; UNKNOWN otherwise.
+     */
+    PinnedThread pinnedThreadState() {
+        AnchorProfileSettings.PinnedIdentity pinned = profile.pinned();
+        if (pinned == null || lastAnchoredHeight() != 0L
+                || ledger.metaLong(META_SCRIPT_BOOTSTRAP_SLOT, 0L) != 0L
+                || loadObservedBootstrap() != null) {
+            return PinnedThread.MINTED;
+        }
+        UtxoState utxoState = utxoStateSupplier.get();
+        if (utxoState == null) {
+            return PinnedThread.UNKNOWN;
+        }
+        String scriptAddress = AddressProvider.getEntAddress(
+                Credential.fromScript(pinned.scriptHash()), network).getAddress();
+        String policyHex = pinned.threadPolicyHex();
+        try (UtxoReadView view = utxoState.openUtxoReadView(scriptAddress, false, false)) {
+            for (Optional<Utxo> next = view.next(); next.isPresent(); next = view.next()) {
+                Utxo output = next.get();
+                if (output.assets() != null && output.assets().stream().anyMatch(asset ->
+                        policyHex.equalsIgnoreCase(asset.policyId()) && asset.quantity() != null
+                                && asset.quantity().signum() > 0)) {
+                    // A positive read counts only from a view that is still current.
+                    view.checkCurrent();
+                    return PinnedThread.MINTED;
+                }
+            }
+            view.checkCurrent();
+            return PinnedThread.UNMINTED;
+        } catch (RuntimeException unreadable) {
+            logFailure("pinned thread read", unreadable);
+            return PinnedThread.UNKNOWN;
+        }
+    }
+
+    /** A pinned bootstrap must mint exactly the pinned identity; names the first field that differs. */
+    private void requirePinned(BuiltBootstrap built) {
+        AnchorProfileSettings.PinnedIdentity pinned = profile.pinned();
+        if (pinned == null) {
+            return;
+        }
+        String field = !Arrays.equals(built.policyId(), pinned.threadPolicyId()) ? "thread policy"
+                : !Arrays.equals(built.scriptHash(), pinned.scriptHash()) ? "validator hash"
+                : !Arrays.equals(threadTokenName(), pinned.threadAssetName()) ? "thread name" : null;
+        if (field != null) {
+            throw new PinnedBootstrapRefusal("pinned-" + field.replace(' ', '-') + "-mismatch",
+                    "the bootstrap's " + field + " is not the pinned " + field);
         }
     }
 
@@ -562,12 +667,14 @@ final class ScriptAnchorService {
     }
 
     private BuiltBootstrap buildBootstrapTx() throws Exception {
-        List<Utxo> candidates = usableWalletUtxos();
-        if (candidates.isEmpty())
-            throw new IllegalStateException("No usable UTxO (pure ADA, >= " + MIN_INPUT_LOVELACE
-                    + " lovelace) at anchor wallet " + walletAddress.getAddress() + " — fund the wallet");
-
-        Utxo seed = candidates.get(0);
+        Utxo seed = profile.pinned() != null ? pinnedSeed() : null;
+        if (seed == null) {
+            List<Utxo> candidates = usableWalletUtxos();
+            if (candidates.isEmpty())
+                throw new IllegalStateException("No usable UTxO (pure ADA, >= " + MIN_INPUT_LOVELACE
+                        + " lovelace) at anchor wallet " + walletAddress.getAddress() + " — fund the wallet");
+            seed = candidates.get(0);
+        }
         byte[] seedTxId = HexUtil.decodeHexString(seed.outpoint().txHash());
         PlutusV3Script policy = artifacts.threadPolicy(seedTxId, seed.outpoint().index());
         byte[] policyId = AnchorScriptArtifacts.scriptHash(policy);
@@ -2702,6 +2809,43 @@ final class ScriptAnchorService {
                                         asset.assetName() != null ? asset.assetName() : "")));
     }
 
+    static final String PINNED_SEED_UNREADABLE = "the pinned seed could not be read from the anchor wallet's current view";
+    static final String PINNED_SEED_MISSING = "the pinned seed is absent from the configured anchor wallet's current"
+            + " view: verify the wallet address (anchor signing key) and the seed outpoint before concluding it was spent";
+
+    /**
+     * The wallet UTxO whose one-shot thread policy is the pinned one, whatever its size, from one
+     * consistent read of the whole wallet (bounded only by the host's read-view limits). A read that
+     * fails or is no longer current is {@value #PINNED_SEED_UNREADABLE}; only a complete, current
+     * read without a match is {@value #PINNED_SEED_MISSING}.
+     */
+    private Utxo pinnedSeed() {
+        UtxoState utxoState = utxoStateSupplier.get();
+        if (utxoState == null) {
+            throw new PinnedBootstrapRefusal("pinned-seed-unreadable", PINNED_SEED_UNREADABLE);
+        }
+        byte[] pinnedPolicy = profile.pinned().threadPolicyId();
+        Utxo match = null;
+        try (UtxoReadView view = utxoState.openUtxoReadView(walletAddress.getAddress(), false, false)) {
+            for (Optional<Utxo> next = view.next(); next.isPresent(); next = view.next()) {
+                Utxo candidate = next.get();
+                PlutusV3Script policy = artifacts.threadPolicy(
+                        HexUtil.decodeHexString(candidate.outpoint().txHash()), candidate.outpoint().index());
+                if (Arrays.equals(AnchorScriptArtifacts.scriptHash(policy), pinnedPolicy)) {
+                    match = candidate;
+                    break;
+                }
+            }
+            view.checkCurrent();
+        } catch (RuntimeException unreadable) {
+            throw new PinnedBootstrapRefusal("pinned-seed-unreadable", PINNED_SEED_UNREADABLE, unreadable);
+        }
+        if (match == null) {
+            throw new PinnedBootstrapRefusal("pinned-seed-missing", PINNED_SEED_MISSING);
+        }
+        return match;
+    }
+
     private List<Utxo> usableWalletUtxos() {
         UtxoState utxoState = utxoStateSupplier.get();
         if (utxoState == null)
@@ -2839,10 +2983,12 @@ final class ScriptAnchorService {
      * causes remain attached to synchronous exceptions where applicable, but
      * their text is never copied into status or routine logs.
      */
-    private void recordFailure(String phase, Throwable failure) {
+    /** Records a sanitized failure as {@code lastError}; returns that message (never re-read the shared field). */
+    private String recordFailure(String phase, Throwable failure) {
         preserveInterruptAndRethrowProcessFatal(failure);
         String errorType = failure.getClass().getName();
-        lastError = "Script-anchor " + phase + " failed (errorType=" + errorType + ")";
+        String message = "Script-anchor " + phase + " failed (errorType=" + errorType + ")";
+        lastError = message;
         Throwable outcome = failure;
         try {
             log.warn("Script-anchor {} failed (errorType={})", phase, errorType);
@@ -2851,6 +2997,7 @@ final class ScriptAnchorService {
             outcome = LifecycleFailures.merge(outcome, diagnosticFailure);
         }
         LifecycleFailures.rethrowIfProcessFatal(outcome);
+        return message;
     }
 
     private void logFailure(String phase, Throwable failure) {

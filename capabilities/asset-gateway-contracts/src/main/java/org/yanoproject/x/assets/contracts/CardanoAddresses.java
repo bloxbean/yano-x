@@ -54,6 +54,28 @@ public final class CardanoAddresses {
     }
 
     /**
+     * ADR-065 D7: true when the open vault can pay a refund to {@code raw}: a payment-bearing Shelley address (header
+     * types 0-7: base addresses of 57 bytes, canonical pointer addresses, enterprise addresses of 29 bytes; never a
+     * reward or Byron address) on {@code networkId}, whose payment credential is not the script credential
+     * {@code openVaultScriptHash}. A refund to the vault's own credential would land back in custody.
+     */
+    public static boolean payableRefundAddress(byte[] raw, int networkId, byte[] openVaultScriptHash) {
+        if (raw == null || raw.length == 0 || (raw[0] & 0x0f) != networkId) return false;
+        if (openVaultScriptHash == null || openVaultScriptHash.length != HASH_BYTES) return false;
+        int type = (raw[0] & 0xff) >> 4;
+        boolean shaped = switch (type) {
+            case 0, 1, 2, 3 -> raw.length == 1 + 2 * HASH_BYTES;
+            case 4, 5 -> raw.length > 1 + HASH_BYTES && canonicalPointer(raw);
+            case 6, 7 -> raw.length == 1 + HASH_BYTES;
+            default -> false;
+        };
+        if (!shaped) return false;
+        // Odd header types carry a script payment credential.
+        boolean scriptPayment = (type & 1) == 1;
+        return !scriptPayment || !Arrays.equals(Arrays.copyOfRange(raw, 1, 1 + HASH_BYTES), openVaultScriptHash);
+    }
+
+    /**
      * ADR-061 D7: true when {@code raw} is a key-owned smart wallet of the CIP-113 deployment whose base script hash is
      * {@code plbHash}, on {@code networkId}: a 57-byte base address with a script payment part and a key stake part
      * (header {@code 0x10 | network}), and {@code plbHash} as the payment credential. Pointer, enterprise and reward

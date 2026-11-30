@@ -370,3 +370,120 @@ transaction are the same):
   variant's memory and 14% more CPU at 16 inserts), as the native Aiken shard does.
 - No whole transaction uses more of the memory limit under the Aiken backend; the largest CPU difference is `Settle`
   k = 16, 30.4% of the limit against 28.9%. The provisional caps of ADR-061 D9 fit under either backend by units.
+
+## The open vault (ADR-065)
+
+`GatewayBudgetTest` measures the open vault under both backends on the same transactions
+(`openVaultScriptSizes`, `openVaultSettleAndExitCaps`, `openVaultDelegatedAndDepositActions`; `OPEN-…` rows). Rerun
+with:
+
+```bash
+./gradlew :capabilities:asset-gateway-onchain:test --tests '*GatewayBudgetTest' -i | grep -E 'OPEN-|SIZE\|Open|DEFAULT'
+```
+
+The method is the one above: the same 20,000-leaf state trie, shards of 4,000 paid ids (the julc shard under both
+vault backends, so only the vault and `e` differ), 2-of-3 members, a token lane (USDM), whole-transaction units and
+full serialized sizes. A delegated transaction (D14: `BalanceExit`, `Consolidate`, `RefundUncredited`,
+`RefundAbsent`) also carries `e`'s withdrawal with its reward redeemer `DelegatedActionV1(openVaultScriptHash, action)`
+and a third reference script; its units include `e`'s run. The profile's batch caps are at the on-chain maximum (64)
+to find the physical caps.
+
+### Script sizes and the D14 layout decision (D14, D15)
+
+| Script | Template bytes | Applied bytes | Headroom under 15,500 |
+|---|---:|---:|---:|
+| `OpenVaultValidator` (julc) | 14,988 | 15,490 | 10 |
+| `OpenVaultExitDelegate` (julc, `e`) | 9,468 | 9,934 | 5,566 |
+| `OpenVaultValidatorAiken` | 10,650 | 11,152 | 4,348 |
+| `OpenVaultExitDelegateAiken` (`e`) | 7,646 | 8,112 | 7,388 |
+
+- **The layout.** The open vault written as one spend script with every redeemer (the `AssetVaultValidator` layout)
+  compiled with julc to 15,546 template bytes and **16,012 applied bytes**, over the 15,500-byte guard. So the D14
+  exit-delegate layout is used, for both backends as D14 requires: `RefundAbsent`, `RefundUncredited`, `BalanceExit`
+  and `Consolidate` run in `e`; the spend script keeps `Settle`, `Exit`, `SweepExit`, `AcceptCosigned`,
+  `AcceptProved` and `RefundReleased` and, for the four delegated actions, checks only V11 and the native delegation
+  rule. Moving the four actions out saved about 800 bytes of julc; julc keeps a library class's unused methods, so the
+  absence verifier, which only `e` calls, still sits in the julc spend script.
+- **The default backend (D15): Aiken.** Its applied open vault is 4,338 bytes smaller (11,152 against 15,490) and
+  its `e` 1,822 bytes smaller. Both stay selectable with `open-vault-backend`.
+- **Strict decoding (review round 1, K3-K5).** Both backends now check, on the spend side for every action and again
+  in `e` for the delegated ones, that the redeemer has exactly its D3 field count, that the lane is exactly
+  `Constr 0 [policy (28 bytes), name (at most 32 bytes)]`, and (in `e`) that `DelegatedActionV1` is exactly
+  `Constr 0 [hash, action]`; and lane-clean is "lovelace, or exactly one native asset of the datum's lane" (S1, K2).
+  This cost the julc spend script 148 bytes before three rule-preserving rewrites (`Settle` reuses the co-sign check,
+  `Accept` passes the lane id it already computed into the continuation check, the mode flag is passed instead of
+  re-read) won 49 back; **no leniency remains** on either side. Nested Data (claims, proofs, sweep assets) is still
+  read positionally, as in the dedicated vault.
+- Applied sizes grow with the parameters, as for the dedicated vault (the test pins a 10-byte anchor asset name and
+  short key prefixes). **The julc spend script has only 10 bytes of headroom**: a deployment with a longer anchor
+  asset name or key prefixes must measure its applied julc script, or use the default Aiken backend (4,348 bytes of
+  headroom).
+
+### Execution units and transaction sizes
+
+| Transaction | k | Vault inputs | Tx bytes | julc CPU % | julc memory % | Aiken CPU % | Aiken memory % | julc vault (+ `e`) memory | Aiken vault (+ `e`) memory |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `Settle` | 1 | 1 | 1,947 | 6.2 | 12.7 | 5.5 | 10.2 | 1,416,283 | 1,017,425 |
+| `Settle` | 8 | 1 | 6,839 | 16.4 | 35.4 | 16.3 | 33.4 | 2,668,898 | 2,352,276 |
+| `Settle` | 16 | 1 | 12,527 | 28.3 | 61.6 | 28.8 | 60.3 | 4,100,938 | 3,878,300 |
+| `Settle` | 21 | 1 | 16,030 | 35.6 | 77.7 | 36.5 | 76.7 | 4,996,223 | 4,832,325 |
+| `Settle` | 16 | 8 | 12,912 | 36.1 | 75.9 | 34.2 | 68.1 | 6,416,986 | 5,137,306 |
+| `Settle` | 20 | 8 | 15,756 | 42.0 | 89.0 | 40.5 | 81.5 | 7,133,198 | 5,900,510 |
+| `Exit` | 1 | 1 | 3,096 | 8.9 | 18.2 | 7.9 | 14.9 | 2,301,003 | 1,761,101 |
+| `Exit` | 4 | 1 | 7,560 | 17.4 | 36.0 | 16.0 | 31.2 | 4,300,783 | 3,520,044 |
+| `Exit` | 8 | 1 | 14,013 | 29.7 | 61.8 | 27.6 | 54.9 | 7,121,163 | 5,978,594 |
+| `Exit` | 9 | 1 | 15,645 | 32.8 | 68.3 | 30.4 | 60.7 | 7,882,541 | 6,624,784 |
+| `Exit` | 8 | 4 | 14,178 | 32.7 | 67.6 | 29.7 | 58.1 | 8,061,807 | 6,499,196 |
+| `Exit` | 9 | 4 | 15,810 | 35.8 | 74.1 | 32.6 | 63.9 | 8,823,185 | 7,145,386 |
+| `BalanceExit` | 1 | 1 | 3,405 | 7.1 | 13.9 | 6.1 | 10.8 | 300,845 (+ 1,420,333) | 169,847 (+ 1,034,955) |
+| `BalanceExit` | 1 | 4 | 3,570 | 11.0 | 21.2 | 8.9 | 14.9 | 874,124 (+ 2,033,773) | 434,384 (+ 1,428,075) |
+| `BalanceExit` | 1 | 8 | 3,790 | 17.0 | 31.6 | 13.0 | 20.6 | 1,759,708 (+ 2,851,693) | 831,368 (+ 1,952,235) |
+| `BalanceExit` | 1 | 16 | 4,230 | 31.1 | 55.0 | 22.3 | 32.9 | 3,946,460 (+ 4,487,533) | 1,777,112 (+ 3,000,555) |
+| `AcceptCosigned` | 1 | 1 | 931 | 3.0 | 6.2 | 2.3 | 4.0 | 1,014,920 | 658,931 |
+| `AcceptCosigned` | 4 | 4 | 1,096 | 6.1 | 12.4 | 4.5 | 7.4 | 2,053,583 | 1,216,079 |
+| `AcceptCosigned` | 8 | 8 | 1,316 | 11.0 | 21.6 | 7.7 | 12.1 | 3,559,679 | 2,003,211 |
+| `AcceptCosigned` | 16 | 16 | 1,756 | 23.0 | 42.3 | 15.2 | 22.6 | 6,987,455 | 3,729,251 |
+| `AcceptProved` | 1 | 1 | 1,529 | 4.3 | 8.8 | 3.5 | 6.2 | 1,451,946 | 1,017,029 |
+| `AcceptProved` | 4 | 4 | 4,427 | 12.1 | 24.7 | 9.1 | 16.4 | 4,073,310 | 2,698,283 |
+| `AcceptProved` | 8 | 8 | 8,099 | 22.9 | 46.0 | 16.8 | 29.8 | 7,595,959 | 4,911,751 |
+| `AcceptProved` | 12 | 12 | 11,915 | 34.7 | 68.7 | 25.0 | 43.8 | 11,332,080 | 7,228,361 |
+| `AcceptProved` | 16 | 16 | 16,019 | 47.8 | 93.2 | 33.9 | 58.8 | 15,372,844 | 9,707,875 |
+| `Consolidate` | 2 | 2 | 808 | 3.8 | 7.4 | 3.0 | 4.8 | 453,331 (+ 775,897) | 239,072 (+ 548,212) |
+| `Consolidate` | 8 | 8 | 1,139 | 10.7 | 20.0 | 7.7 | 11.6 | 1,703,785 (+ 1,603,528) | 815,576 (+ 1,096,045) |
+| `Consolidate` | 16 | 16 | 1,579 | 22.5 | 39.8 | 15.4 | 21.7 | 3,855,905 (+ 2,707,036) | 1,761,320 (+ 1,826,489) |
+| `Consolidate` | 32 | 32 | 2,479 | 55.3 | 89.3 | 35.2 | 45.7 | 9,822,481 (+ 4,914,052) | 4,259,912 (+ 3,287,377) |
+| `Consolidate` | 40 | 40 | 2,935 | 76.2 | **119.1** | 47.4 | 59.6 | 13,636,937 (+ 6,017,560) | 5,812,760 (+ 4,017,821) |
+| `RefundReleased` | 1 | 1 | 1,539 | 3.7 | 7.8 | 3.1 | 5.6 | 1,278,855 | 927,751 |
+| `RefundUncredited` | 1 | 1 | 2,450 | 3.8 | 7.5 | 3.1 | 5.2 | 275,225 (+ 964,046) | 154,055 (+ 710,529) |
+| `RefundAbsent` | 1 | 1 | 2,064 | 3.3 | 6.5 | 2.8 | 4.7 | 275,225 (+ 792,464) | 154,055 (+ 627,281) |
+| `SweepExit` | 1 | 1 | 3,108 | 8.4 | 17.2 | 7.0 | 13.2 | 2,179,474 | 1,519,342 |
+
+The memory columns are the open vault's own share (the lead plus `Follow` inputs) and, for a delegated action,
+`e`'s run; the rest of a payout is the shard's.
+
+### Batch caps
+
+| Redeemer | julc | Aiken | Binding limit | Profile cap |
+|---|---:|---:|---|---:|
+| `Settle` (`maxSettleBatch`) | 21 (1 input), 20 (8 inputs) | 21, 20 | size (22 claims, or 21 with 8 inputs, exceed 16,384 bytes) | 16 |
+| `Exit` (`maxExitBatch`) | 9 (1 or 4 inputs) | 9 | size (10 claims need 17.3 KB) | 8 |
+| `AcceptProved` | 16 | 16 | size at 18 (julc also memory: 105.0%) | 12 |
+| `Consolidate` (EXIT, delegated) | 32 | 40 (largest measured; 59.6% memory) | julc: memory at 36 (103.8%) | 32 |
+| `BalanceExit` (delegated) | 16 inputs measured (55.0% memory) | 16 (32.9%) | memory | n/a |
+
+- **The ADR-059 profile caps hold under both backends** (D14 gate): `Settle` 16 uses 61.6% (julc) and 60.3% (Aiken)
+  of the memory limit and 12.5 KB; `Exit` 8 uses 61.8% and 54.9% and 14.0 KB, on the same 20,000-leaf trie as the
+  dedicated vault (59.8% and 61.1% there).
+- Each open-vault transaction carries the lane twice: in the redeemer (`Constr 0 [policy, name]`, about 40 bytes) and
+  in the continuation's `LaneContinuationV1` (the 32-byte lane id). That is why `Settle` with 8 vault inputs fits 20
+  claims where the dedicated vault fits 21; the physical caps are otherwise those of the dedicated vault.
+- The D14 delegation costs the spend script's lead about 275,000 memory (julc) or 154,000 (Aiken) for the mirror
+  check, plus `e`'s full rules; `e`'s withdrawal and reward redeemer add about 900 bytes to a refund (the
+  redeemer repeats the proof).
+- The Aiken open vault uses less memory than the julc one in every measured transaction (about 45% less for
+  `Accept` and `Consolidate`), and at most about 2.5% more CPU (`Settle` k = 21: 36.5% of the CPU limit against
+  35.6%).
+- §10 case 14's builder half (a deposit made at 4,310 lovelace per byte, accepted and refunded at the genesis bound
+  by the open-vault builders and the members' body check) is off-chain work (OV3); on chain, V25 is covered by the
+  conformance suites (an `Accept`, `Consolidate` or refund that adds lovelace from a non-script input passes, one that
+  takes lovelace fails).

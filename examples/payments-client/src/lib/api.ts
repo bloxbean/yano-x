@@ -6,6 +6,7 @@
 import { parseBlock, parseBlockPage, parseMessage, parseTip, type Block, type BlockPage, type ChainMessage,
   type Tip } from './chain';
 import { proofPath, type Fact, type NativeProof } from './proof';
+import type { Guidance } from './recovery';
 
 export const BUNDLE = 'org.yanoproject.x.asset-payments';
 
@@ -28,6 +29,12 @@ export interface AssetView {
   ada: boolean;
 }
 
+/** ADR-065 D13: where a registry entry came from. Display data; never identity or arithmetic. */
+export interface Listing {
+  source: 'GENESIS' | 'GOVERNED';
+  height: number;
+}
+
 export interface VaultView {
   vaultId: string;
   asset: AssetView;
@@ -39,7 +46,131 @@ export interface VaultView {
   transfersEnabled: boolean;
   /** A display-only trust label (e.g. an issuer attestation), when a registry carries one. */
   trustLabel?: string;
+  /** The registry's trust labels; ISSUER_CONTROLLED marks a CIP-113 asset (ADR-061 D14). */
+  trustLabels?: string[];
   proof: ProofRef;
+  /** ADR-065: a dedicated vault, or a lane of the open vault. Absent on an older node (a dedicated vault). */
+  kind?: 'DEDICATED' | 'LANE';
+  listing?: Listing;
+  /** A lane: whether its recorded top-ups reach the open vault's continuation floor (D6 gate 1). */
+  funded?: boolean;
+  floor?: { recordedLovelace: string; requiredLovelace: string; proof: ProofRef };
+  /** A lane: whether it credits deposits now (every D6 gate holds). */
+  creditable?: boolean;
+  /** A lane: the ledger's codes for each unmet credit gate (DEPOSITS_PAUSED, LANE_NOT_FUNDED, ...). */
+  creditBlockedBy?: string[];
+}
+
+/** ADR-065 D13: the open vault, which holds every listed lane's token and any unlisted token. */
+export interface OpenVaultView {
+  openVaultId: string;
+  address: string;
+  scriptHash: string;
+  backend: string;
+  maxLanes: number;
+  /** Lovelace: a lane is funded once its recorded top-ups reach it. */
+  continuationFloor: string;
+  /** Lanes listed at genesis; every other lane was listed by governance. */
+  genesisLanes: string[];
+  laneCount: number;
+  /** Every lane under maxLanes is taken: no further token can be listed. */
+  lanesFull?: boolean;
+  lanesProof: ProofRef;
+  gate: { bootstrapped: boolean; anchored: boolean; anchorBootstrapHeight: number; proof: ProofRef;
+    shardBootstrapTx: string | null; anchorBootstrapTx: string | null; anchorAdvanceTx: string | null };
+}
+
+/** ADR-065 D16: the ledger's recorded exit-mode freeze. */
+export interface ExitModeView {
+  frozen: boolean;
+  txId?: string;
+  frozenHeight?: number;
+  height?: number;
+  proof: ProofRef;
+}
+
+/** Whether the owner's CLAIM_DEPOSIT or RELEASE_DEPOSIT would apply now, with the ledger's refusal codes. */
+export interface ActionState {
+  possible: boolean;
+  blockedBy: string[];
+}
+
+export interface DepositRecordView {
+  status: string;
+  slot?: number;
+  reason: string;
+  shape?: string;
+  beneficiary?: string;
+  height?: number;
+  registeredQuantity?: string;
+  lovelace?: string;
+  creditedAmount: string;
+  creditedLovelace?: string;
+  vaultId?: string;
+  txId?: string;
+  outputIndex?: number;
+}
+
+/** One entry of the account's held index (ap/held/<AccountId>, ADR-065 D7). */
+export interface HeldDeposit {
+  depositId: string;
+  laneId: string;
+  asset: AssetView;
+  listed: boolean;
+  lane: (Omit<VaultView, 'address' | 'depositsEnabled' | 'transfersEnabled' | 'proof'>) | null;
+  deposit: DepositRecordView | null;
+  proof: ProofRef;
+  claim?: ActionState;
+  release?: ActionState;
+  /** The node's recovery guidance for this record (DepositRecovery), at the point the verdicts hold at. */
+  recovery?: Guidance;
+  /** For a record read by outpoint: the scope it was read under, and the point the verdicts hold at. */
+  scopeKind?: DepositScopeKind;
+  committed?: Committed;
+}
+
+export type DepositScopeKind = 'DEDICATED' | 'LANE' | 'OPEN_VAULT' | 'UNLISTED_LANE';
+
+export interface HeldIndex {
+  /** The committed point the index, its records and verdicts were read at (one snapshot). */
+  committed?: Committed;
+  entries: HeldDeposit[];
+  count: number;
+  max: number;
+  full: boolean;
+  proof: ProofRef;
+}
+
+/** The deposit route: one record by outpoint, with what its owner could do now (ADR-065). */
+export interface DepositLookup {
+  found: boolean;
+  depositId?: string;
+  deposit?: DepositRecordView;
+  committed?: Committed;
+  proof?: ProofRef;
+  scope?: { vaultId: string; kind: DepositScopeKind };
+  claim?: ActionState;
+  release?: ActionState;
+  /** What the record's owner can do now (DepositRecovery), at this answer's committed point. */
+  recovery?: Guidance;
+}
+
+/** Deposit instructions for any asset (ADR-065 D13). */
+export interface AssetInstructions {
+  vaultId: string;
+  vaultAddress: string;
+  resolution: 'DEDICATED' | 'LANE' | 'UNLISTED';
+  /**
+   * What the ledger would record now: CREDITED_IF_FITS (instructions, no amount yet), CREDITED (the builder, exact
+   * amounts), or HELD and claimable later. A deposit that is never credited is refused (NEVER_CREDITED).
+   */
+  outcome: 'CREDITED' | 'CREDITED_IF_FITS' | 'HELD';
+  /** True when the deposit would be held. */
+  held: boolean;
+  /** The committed point the verdict was read at. */
+  committed?: Committed;
+  warnings: string[];
+  datumHex: string;
 }
 
 export interface Info {
@@ -61,6 +192,11 @@ export interface Info {
    */
   minQueuedVaultLovelace?: string;
   vaults: VaultView[];
+  /** The gateway domain id, the first input of every lane and vault id (absent on an older node). */
+  domainId?: string;
+  /** ADR-065: the open vault, or null/absent when the chain shows none. */
+  openVault?: OpenVaultView | null;
+  exitMode?: ExitModeView;
 }
 
 export interface Balance extends Omit<VaultView, 'address' | 'depositsEnabled' | 'transfersEnabled'> {
@@ -79,6 +215,8 @@ export interface AccountView {
   proof: ProofRef;
   /** Whether the reserved totals covered every claim (the API scans a bounded number of pages). */
   reservedFrom?: { committedHeight: number; complete: boolean; claimsScanned: number };
+  /** ADR-065: the held index; absent on an older node. */
+  held?: HeldIndex;
 }
 
 export interface GrantView {
@@ -126,7 +264,9 @@ export interface AddressView {
 }
 
 export class ApiError extends Error {
-  constructor(readonly status: number, readonly code: string, message: string) {
+  /** The error's JSON body, when it had one (e.g. a deposit miss names its scope and deposit id). */
+  constructor(readonly status: number, readonly code: string, message: string,
+              readonly body: Record<string, unknown> = {}) {
     super(message);
   }
 }
@@ -170,9 +310,12 @@ export class PaymentsApi {
   depositInstructions = (vaultId: string, addressHex: string, accountId: string) =>
     this.get<Record<string, unknown>>(`vaults/${vaultId}/deposit-instructions?address=${addressHex}`
       + `&account=${accountId}`);
-  deposit = (vaultId: string, txId: string, index: number) =>
-    this.get<{ found: boolean; deposit?: { status: string; reason: string; creditedAmount: string };
-      committed?: Committed; proof?: ProofRef }>(`vaults/${vaultId}/deposits/${txId}/${index}`);
+  /** One deposit record by outpoint, under its vault id, lane id or OpenVaultId. */
+  deposit = (vaultId: string, txId: string, index: number, unit?: string) =>
+    this.get<DepositLookup>(`vaults/${vaultId}/deposits/${txId}/${index}${unit ? `?unit=${unit}` : ''}`);
+  /** ADR-065 D13: where a deposit of this asset goes, and whether it would be held. */
+  assetDepositInstructions = (unit: string, addressHex: string, accountId: string) =>
+    this.get<AssetInstructions>(`assets/${unit}/deposit-instructions?address=${addressHex}&account=${accountId}`);
   /** The account of a raw address (hex), as the ledger derives it. */
   address = (addressHex: string) => this.get<AddressView>(`addresses/${addressHex}`);
 
@@ -194,7 +337,9 @@ export class PaymentsApi {
   streamUrl = (): string => `${this.chainBase}stream`;
   buildDeposit = (request: Record<string, unknown>) => this.post<{
     unsignedTxCborHex: string; transactionId: string; fee: string; outputIndex: number; depositId: string;
-    quantity: string; outputLovelace: string;
+    quantity: string; outputLovelace: string; vaultId?: string; vaultAddress?: string;
+    resolution?: AssetInstructions['resolution']; outcome?: AssetInstructions['outcome']; held?: boolean;
+    warnings?: string[];
   }>('deposits/build', request);
   encodeIntent = (request: Record<string, unknown>) =>
     this.post<{ envelopeHex: string; intentId: string }>('intents/encode', request);
@@ -271,7 +416,7 @@ export class PaymentsApi {
     if (!response.ok) {
       const code = String(body.error ?? body.code ?? response.status);
       const message = String(body.message ?? body.error ?? body.details ?? text ?? response.statusText);
-      throw new ApiError(response.status, code, message);
+      throw new ApiError(response.status, code, message, body);
     }
     return body as T;
   }

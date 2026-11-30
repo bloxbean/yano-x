@@ -1,7 +1,7 @@
 import { KeyRound, ShieldCheck } from 'lucide-react';
 import { useState } from 'react';
 import { authorizeSession } from '../../flows';
-import { vaultLabel } from '../../lib/display';
+import { inputTicker } from '../../lib/display';
 import { MAX_SESSION_VALIDITY_MS } from '../../lib/session';
 import { usePayments } from '../../state';
 import { Button, ErrorBox, Field, inputClass, Modal } from '../../ui';
@@ -18,7 +18,6 @@ export function SessionFlow({ onClose }: { onClose: () => void }) {
   const [recipient, setRecipient] = useState('');
   const action = useAction();
   const vault = vaults.find((entry) => entry.vaultId === vaultId);
-  const ticker = vault ? vaultLabel(vault) : '';
   const prefix = useNetworkId() === 1 ? '' : '_test';
 
   const go = () => action.run(async () => {
@@ -50,11 +49,11 @@ export function SessionFlow({ onClose }: { onClose: () => void }) {
         </Field>
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label="Per payment">
-            <AmountInput value={perPayment} onChange={setPerPayment} ticker={ticker} disabled={action.busy}
+            <AmountInput value={perPayment} onChange={setPerPayment} ticker={vault ? inputTicker(vault) : ''} disabled={action.busy}
               data-testid="session-per" />
           </Field>
           <Field label="Total">
-            <AmountInput value={total} onChange={setTotal} ticker={ticker} disabled={action.busy}
+            <AmountInput value={total} onChange={setTotal} ticker={vault ? inputTicker(vault) : ''} disabled={action.busy}
               data-testid="session-total" />
           </Field>
         </div>

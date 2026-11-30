@@ -54,10 +54,11 @@ tasks.withType(Test).configureEach {
     }
 }
 
-// The Aiken backends: the shard (ADR-059 D8c, r23) and the CIP-113 custody scripts h, e and the shard binding variant
-// (ADR-061 D3), one Aiken project. aiken/plutus.json and the META-INF/plutus/*Aiken.plutus.json envelopes
-// (AssetShardValidatorAiken, ProgrammableVaultValidatorAiken, ProgrammableVaultExitDelegateAiken,
-// ProgrammableShardValidatorAiken) are what ships: the ordinary build never runs the Aiken compiler, and
+// The Aiken backends: the shard (ADR-059 D8c, r23), the CIP-113 custody scripts h, e and the shard binding variant
+// (ADR-061 D3) and the open vault and its exit delegate (ADR-065 D15), one Aiken project. aiken/plutus.json and the
+// META-INF/plutus/*Aiken.plutus.json envelopes (AssetShardValidatorAiken, ProgrammableVaultValidatorAiken,
+// ProgrammableVaultExitDelegateAiken, ProgrammableShardValidatorAiken, OpenVaultValidatorAiken,
+// OpenVaultExitDelegateAiken) are what ships: the ordinary build never runs the Aiken compiler, and
 // AikenShardArtifactTest checks on every build that each envelope is its blueprint validator. With the pinned
 // toolchain installed, this task runs the project's Aiken tests and rebuilds the blueprint of every validator, failing
 // if it differs from the committed one:
@@ -66,8 +67,8 @@ def aikenProject = layout.projectDirectory.dir('aiken').asFile
 def aikenBinary = providers.gradleProperty('aiken').orElse(providers.environmentVariable('AIKEN')).orElse('aiken')
 tasks.register('verifyAikenShard') {
     group = 'verification'
-    description = 'Runs aiken check on the Aiken backends (shard, CIP-113 custody) and fails if aiken build drifts ' +
-            'from aiken/plutus.json'
+    description = 'Runs aiken check on the Aiken backends (shard, CIP-113 custody, open vault) and fails if ' +
+            'aiken build drifts from aiken/plutus.json'
     def binary = aikenBinary
     def directory = aikenProject
     doLast {

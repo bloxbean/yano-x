@@ -1,7 +1,7 @@
 import { ArrowDownToLine, Coins, Info as InfoIcon } from 'lucide-react';
 import type { AccountView, Balance, VaultView } from '../lib/api';
 import { formatUnits } from '../lib/amounts';
-import { assetIdText, factOf, vaultLabel, vaultStatus } from '../lib/display';
+import { assetIdText, factOf, listingBadge, listingText, inputTicker, vaultLabel, vaultStatus } from '../lib/display';
 import { Badge, Button, Card, EmptyState, Skeleton } from '../ui';
 import { ProofCheck } from './common';
 
@@ -15,17 +15,21 @@ export function BalanceCard({ balance, view, vault }: { balance: Balance; view: 
       <div className="pointer-events-none absolute -right-16 -top-16 h-40 w-40 rounded-full bg-gradient-to-br from-accent/15 to-transparent blur-2xl" />
       <div className="relative flex items-start justify-between gap-3">
         <div className="flex min-w-0 items-center gap-3">
-          <span className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-accent/10 font-display text-sm font-bold text-accent-strong">
-            {vaultLabel(balance).slice(0, 4)}
+          <span aria-hidden="true" className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-accent/10 font-display text-sm font-bold text-accent-strong">
+            {(inputTicker(balance) || 'Lane').slice(0, 4)}
           </span>
           <div className="min-w-0">
             <div className="font-display text-lg font-semibold leading-tight">{vaultLabel(balance)}</div>
             <div className="truncate font-mono text-[10px] text-faint" title={assetIdText(balance)}>{assetIdText(balance)}</div>
+            {balance.kind === 'LANE' && <div className="text-[10px] text-faint" data-testid="balance-listing">
+              {listingText(balance)}</div>}
           </div>
         </div>
         <div className="flex flex-wrap justify-end gap-1">
           <Badge tone={status.tone} title={`Registry status ${balance.status}`}>{status.label}</Badge>
           {trust && <Badge tone="cyan">{trust}</Badge>}
+          {balance.kind === 'LANE' && <Badge tone="cyan" title={listingText(balance)}>
+            {listingBadge(balance.listing) ?? 'Lane'}</Badge>}
         </div>
       </div>
       <div className="relative mt-4">

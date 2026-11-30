@@ -96,7 +96,8 @@ final class ExitRelayTask {
                 if (index.get() == null) index.set(node.committed().index());
                 return index.get();
             };
-            for (VaultPins pins : node.settings().pins()) {
+            // ADR-065 D12: the dedicated vaults, then each listed lane of the open vault.
+            for (VaultPins pins : OpenVaultLanes.all(node.settings(), node.committed())) {
                 try {
                     outcomes.add(relay(pins, claims));
                 } catch (InterruptedException interrupted) {
@@ -160,7 +161,7 @@ final class ExitRelayTask {
         if (batches.isEmpty()) return "no claim is EXIT_ELIGIBLE";
         ProtocolParams pp = node.protocolParams().get();
         if (pp == null) return "no protocol parameters";
-        AssetSettlementSettings.ScriptRefs refs = node.settings().scriptRefs().get(pins.vaultId());
+        AssetSettlementSettings.ScriptRefs refs = node.settings().scriptRefs(pins);
         Optional<ResolvedOutput> vaultRef = node.l1().resolve(refs.vault());
         Optional<ResolvedOutput> shardRef = node.l1().resolve(refs.shard());
         if (vaultRef.isEmpty() || shardRef.isEmpty()) return "no reference scripts";
@@ -199,7 +200,7 @@ final class ExitRelayTask {
             }
             // Held until the L1 view shows it landed or past its TTL; its inserts until committed state has them.
             OwnerAssembly.Pending hold = OwnerAssembly.Pending.payout(built.get().transaction(), built.get().txId(),
-                    pins.vaultId(), batch.shardIndex(), built.get().claimIds());
+                    pins.shardSetId(), batch.shardIndex(), built.get().claimIds());
             assembly.hold("exit:" + built.get().txId().hex(), hold);
             held.addAll(hold.spends());
             used.add(batch.shardIndex());
@@ -249,9 +250,12 @@ final class ExitRelayTask {
         Optional<Hash32> liveRoot = shardInput.inlineDatum().flatMap(GatewayDatums::shardDatum)
                 .filter(datum -> datum.shardIndex() == shard).map(GatewayDatums.ShardDatum::nullifierRoot);
         if (liveRoot.isEmpty()) return Optional.empty();
-        List<Hash32> paid = index.paid(pins.vaultId(), shard);
+        // ADR-065 D12: an open-vault shard's mirror is the union of every lane's paid ids.
+        Optional<Set<Hash32>> set = OpenVaultLanes.shardSet(pins, node.committed());
+        if (set.isEmpty()) return Optional.empty();
+        List<Hash32> paid = index.paid(set.get(), shard);
         LinkedHashSet<Hash32> withOwn = new LinkedHashSet<>(paid);
-        withOwn.addAll(assembly.inserts(pins.vaultId(), shard, paid, node.l1()));
+        withOwn.addAll(assembly.inserts(pins.shardSetId(), shard, paid, node.l1()));
         ShardMirror optimistic = ShardMirror.of(shard, withOwn);
         if (optimistic.matches(liveRoot.get())) return Optional.of(optimistic);
         ShardMirror confirmed = ShardMirror.of(shard, paid);

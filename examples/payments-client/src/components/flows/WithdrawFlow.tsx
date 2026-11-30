@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react';
 import { settlementMinAda, withdraw } from '../../flows';
 import { formatUnits } from '../../lib/amounts';
 import { addressToBech32 } from '../../lib/bech32';
-import { vaultLabel } from '../../lib/display';
+import { inputTicker, vaultLabel } from '../../lib/display';
 import { describeCode } from '../../lib/errors';
 import { useAccountView, usePayments } from '../../state';
 import { Button, ErrorBox, Field, inputClass, Modal } from '../../ui';
@@ -59,7 +59,7 @@ export function WithdrawFlow({ onClose, initialVault }: { onClose: () => void; i
           {vault?.asset.ada && info && `At least ${formatUnits(info.minAdaPayout, 6)} ADA.`}
         </>}>
           <AmountInput value={all && balance ? formatUnits(balance.available, balance.decimals) : amount}
-            onChange={setAmount} ticker={vault ? vaultLabel(vault) : ''} disabled={action.busy || all}
+            onChange={setAmount} ticker={vault ? inputTicker(vault) : ''} disabled={action.busy || all}
             data-testid="withdraw-amount" />
         </Field>
         <label className="flex items-center gap-2 text-sm text-muted">
