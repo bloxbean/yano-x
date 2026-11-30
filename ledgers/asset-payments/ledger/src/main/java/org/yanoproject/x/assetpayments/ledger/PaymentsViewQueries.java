@@ -73,8 +73,11 @@ final class PaymentsViewQueries {
 
     private final AssetPaymentsSettings settings;
 
+    private final OpenVaultViews openVault;
+
     PaymentsViewQueries(AssetPaymentsSettings settings) {
         this.settings = settings;
+        this.openVault = new OpenVaultViews(settings);
     }
 
     /** The view for {@code path}, or empty when the path is not one of these views. */
@@ -87,7 +90,8 @@ final class PaymentsViewQueries {
             case CLAIMS_OF -> Optional.of(claimsOf(state, request));
             case INTENT_CLAIM ->
                     Optional.of(single(state.get(AssetPaymentsContract.intentClaimKey(Hash32.of(request)))));
-            default -> Optional.empty();
+            // ADR-065 D13: the open-vault views, each from this one snapshot.
+            default -> openVault.query(path, request, state);
         };
     }
 

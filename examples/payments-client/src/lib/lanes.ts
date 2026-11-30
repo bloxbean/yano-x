@@ -56,3 +56,51 @@ export function assetNameText(assetNameHex: string): string | null {
   const bytes = fromHex(assetNameHex);
   return bytes.every((byte) => byte >= 0x20 && byte < 0x7f) ? String.fromCharCode(...bytes) : null;
 }
+
+const DEPOSIT_TAG = ascii.encode('yano-asset-gateway-deposit-v1\0');
+
+/**
+ * GatewayIds.depositId: blake2b-256("yano-asset-gateway-deposit-v1\0" || CBOR [scope_id, tx_id, output_index]), where
+ * the scope is a dedicated vault id, a lane id, or the OpenVaultId (ADR-059 D4, ADR-065 D2).
+ */
+export function depositId(scopeId: string, txId: string, outputIndex: number): string {
+  if (!Number.isSafeInteger(outputIndex) || outputIndex < 0) throw new Error('an output index is a natural number');
+  return toHex(blake2b(concat(DEPOSIT_TAG, encode([fromHex(scopeId, 32), fromHex(txId, 32), outputIndex])),
+    { dkLen: 32 }));
+}
+
+const HASH_BYTES = 28;
+
+/** CardanoAddresses.canonicalPointer: three shortest-form naturals within the Conway limits, nothing after them. */
+function canonicalPointer(raw: Uint8Array): boolean {
+  let position = 1 + HASH_BYTES;
+  for (let natural = 0; natural < 3; natural++) {
+    const start = position;
+    if (position >= raw.length || raw[position] === 0x80) return false;
+    let value = 0n;
+    while (position < raw.length && (raw[position] & 0x80) !== 0) {
+      value = value * 128n + BigInt(raw[position] & 0x7f);
+      position++;
+    }
+    if (position >= raw.length || position - start + 1 > 9) return false;
+    value = value * 128n + BigInt(raw[position] & 0x7f);
+    position++;
+    if (value >= (natural === 0 ? 1n << 32n : 1n << 16n)) return false;
+  }
+  return position === raw.length;
+}
+
+/**
+ * CardanoAddresses.payableRefundAddress (ADR-065 D7): the open vault can refund only to a payment-bearing Shelley
+ * address (header types 0-7, a canonical pointer) of the domain's network whose payment credential is not the open
+ * vault's script. A deposit with any other refund address is recorded DATUM_MALFORMED.
+ */
+export function payableRefundAddress(raw: Uint8Array, networkId: number, openVaultScriptHash: string): boolean {
+  if (raw.length === 0 || (raw[0] & 0x0f) !== networkId || openVaultScriptHash.length !== 2 * HASH_BYTES) return false;
+  const type = raw[0] >> 4;
+  const shaped = type <= 3 ? raw.length === 1 + 2 * HASH_BYTES
+    : type <= 5 ? raw.length > 1 + HASH_BYTES && canonicalPointer(raw)
+      : type <= 7 ? raw.length === 1 + HASH_BYTES : false;
+  if (!shaped) return false;
+  return (type & 1) === 0 || toHex(raw.slice(1, 1 + HASH_BYTES)) !== openVaultScriptHash;
+}

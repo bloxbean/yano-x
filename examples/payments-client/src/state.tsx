@@ -4,13 +4,17 @@
  * until their state is terminal (a receipt, a deposit record, a paid claim) and keep polling in a background tab, so
  * a status never freezes half way.
  */
-import { useQueries, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useQueries, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
-  DEPOSIT_DEADLINE_MS, forgetSession, loadSessions, ownsAccount, chooseAccount as pickAccount, REFUND_STEP,
+  DEPOSIT_DEADLINE_MS, forgetSession, loadSessions, ownsAccount, chooseAccount as pickAccount, readDeposit,
+  readReceipt,
   type DepositSubmitted, type FlowContext, type ReviewRequest, type Submitted
 } from './flows';
-import { discoverChain, PaymentsApi, type AccountView, type Info, type ReceiptView } from './lib/api';
+import {
+  discoverChain, PaymentsApi, type AccountView, type Committed, type DepositRecordView, type Info, type ReceiptView
+} from './lib/api';
+import type { Guidance } from './lib/recovery';
 import { loadConfig, loadScript, type ClientConfig } from './lib/config';
 import { factOf } from './lib/display';
 import { describeCode, errorMessage } from './lib/errors';
@@ -54,9 +58,13 @@ export const EXPIRY_GRACE_MS = 30_000;
 export function receiptQuery(api: PaymentsApi, item: IntentActivity) {
   return {
     queryKey: ['receipt', api.chainId, item.intentId],
-    queryFn: () => api.receipt(item.intentId),
-    refetchInterval: (query: { state: { data?: ReceiptView } }) =>
-      query.state.data?.found || Date.now() > item.notAfterMs + EXPIRY_GRACE_MS ? false : 2_000,
+    // W63: only this intent's own receipt (its intent id, and action when found) counts.
+    queryFn: () => readReceipt(api, item.intentId, item.action),
+    // Polls until the receipt is found, or its absence is read after expiry and grace (A29); a failed read keeps
+    // polling.
+    refetchInterval: (query: { state: { data?: ReceiptView; status: string; dataUpdatedAt: number } }) =>
+      query.state.status !== 'error' && (query.state.data?.found
+        || (query.state.data && query.state.dataUpdatedAt > item.notAfterMs + EXPIRY_GRACE_MS)) ? false : 2_000,
     refetchIntervalInBackground: true,
     retry: 2,
   } as const;
@@ -64,17 +72,35 @@ export function receiptQuery(api: PaymentsApi, item: IntentActivity) {
 
 export interface DepositState {
   found: boolean;
-  deposit?: { status: string; reason: string; creditedAmount: string };
+  /** The node's record of the tracked output. */
+  deposit?: DepositRecordView;
+  /** The node's guidance for it, at {@link committed}. */
+  recovery?: Guidance;
+  committed?: Committed;
 }
 
-export function depositQuery(api: PaymentsApi, item: DepositSubmitted) {
+/**
+ * A tracked deposit's record as its node reports it ({@link readDeposit}): bound to the
+ * scope, id and output, with the node's guidance. {@code point} is the chain's committed point and freeze the guidance
+ * must be at: a new point re-reads it, keeping the last record shown meanwhile. A failed read is an error
+ * (shown as unavailable and retried), never "not found".
+ */
+export function depositQuery(api: PaymentsApi, info: Info, item: DepositSubmitted, point = '') {
   return {
-    queryKey: ['deposit', api.chainId, item.vaultId, item.txId, item.outputIndex],
-    // Not committed yet, or the node is briefly unavailable: keep polling.
-    queryFn: (): Promise<DepositState> => api.deposit(item.vaultId, item.txId, item.outputIndex)
-      .catch(() => ({ found: false })),
-    refetchInterval: (query: { state: { data?: DepositState } }) =>
-      query.state.data?.found || Date.now() > item.submittedAtMs + DEPOSIT_DEADLINE_MS ? false : 3_000,
+    queryKey: ['deposit', api.chainId, item.vaultId, item.txId, item.outputIndex, point],
+    queryFn: async (): Promise<DepositState> => {
+      const read = await readDeposit(api, info, { scope: item.vaultId, txId: item.txId,
+        outputIndex: item.outputIndex, asset: item.asset ?? null });
+      return read.kind === 'record'
+        ? { found: true, deposit: read.held.deposit!, recovery: read.held.recovery, committed: read.held.committed }
+        : { found: false, committed: read.committed };
+    },
+    placeholderData: keepPreviousData,
+    retry: false,
+    // Not committed yet, or a failed read: keep polling until the deadline.
+    refetchInterval: (query: { state: { data?: DepositState; status: string } }) =>
+      (query.state.data?.found && query.state.status !== 'error')
+        || Date.now() > item.submittedAtMs + DEPOSIT_DEADLINE_MS ? false : 3_000,
     refetchIntervalInBackground: true,
   } as const;
 }
@@ -82,14 +108,25 @@ export function depositQuery(api: PaymentsApi, item: DepositSubmitted) {
 export type IntentState =
   | { state: 'pending' }
   | { state: 'expired' }
+  | { state: 'unavailable' }
   | { state: 'accepted' | 'rejected'; reason: string; height: number; fact: Fact };
 
-export function intentState(item: IntentActivity, receipt: ReceiptView | undefined, now: number): IntentState {
+/**
+ * An intent's state from its receipt read ({@link receiptQuery}): final from its own receipt; unavailable while the
+ * read fails; expired only on an absence read after expiry and grace (A29), so an
+ * executed intent is never shown as expired.
+ */
+export function intentState(item: IntentActivity, read: { data?: ReceiptView; isError?: boolean;
+  dataUpdatedAt?: number }, now: number): IntentState {
+  const receipt = read.data;
   if (receipt?.found && receipt.receipt) {
     return { state: receipt.receipt.outcome === 'ACCEPTED' ? 'accepted' : 'rejected', reason: receipt.receipt.reason,
       height: receipt.receipt.height, fact: factOf(receipt.proof, receipt.committed) };
   }
-  return now > item.notAfterMs + EXPIRY_GRACE_MS ? { state: 'expired' } : { state: 'pending' };
+  if (read.isError) return { state: 'unavailable' };
+  const deadline = item.notAfterMs + EXPIRY_GRACE_MS;
+  return receipt && now > deadline && (read.dataUpdatedAt ?? 0) > deadline ? { state: 'expired' }
+    : { state: 'pending' };
 }
 
 // ------------------------------------------------------------------ context
@@ -273,7 +310,8 @@ export function PaymentsProvider({ children }: { children: ReactNode }) {
   const intents = activity.filter((item): item is IntentActivity => item.kind === 'intent');
   const deposits = activity.filter((item): item is DepositActivity => item.kind === 'deposit');
   const receipts = useQueries({ queries: api ? intents.map((item) => receiptQuery(api, item)) : [] });
-  const depositRecords = useQueries({ queries: api ? deposits.map((item) => depositQuery(api, item)) : [] });
+  const depositRecords = useQueries({ queries: api && info ? deposits.map((item) => depositQuery(api, info, item))
+    : [] });
   const handled = useRef(new Set<string>());
   useEffect(() => {
     intents.forEach((item, i) => {
@@ -284,9 +322,9 @@ export function PaymentsProvider({ children }: { children: ReactNode }) {
       if (item.action === 'REVOKE_SESSION' && accepted && item.grantId && api && account) {
         void forgetSession(api.chainId, account.accountId, item.grantId).then(() => invalidateAccount(queries));
       }
+      // Toasts state facts only; what to do next is the node's guidance, shown where it is kept current.
       toast(accepted
-        ? { tone: 'accent', title: `${item.title}: accepted`, detail: `Final at height ${receipt.receipt.height}.`
-          + (item.action === 'RELEASE_DEPOSIT' ? ` Next: ${REFUND_STEP}` : '') }
+        ? { tone: 'accent', title: `${item.title}: accepted`, detail: `Final at height ${receipt.receipt.height}.` }
         : { tone: 'rose', title: `${item.title}: rejected (${receipt.receipt.reason})`,
           detail: describeCode(receipt.receipt.reason) });
       invalidateAccount(queries);
@@ -298,7 +336,7 @@ export function PaymentsProvider({ children }: { children: ReactNode }) {
       toast(record.deposit.status === 'CREDITED'
         ? { tone: 'accent', title: `Deposit credited: ${item.label}` }
         : { tone: 'amber', title: `Deposit ${record.deposit.status.toLowerCase()} (${record.deposit.reason})`,
-          detail: describeCode(record.deposit.reason) });
+          detail: `Recorded at height ${record.deposit.height}.` });
       invalidateAccount(queries);
     });
   });

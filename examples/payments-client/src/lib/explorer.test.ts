@@ -12,7 +12,7 @@ import {
   receiptOutcome, type DecodedTx
 } from './explorer';
 import { fromHex, toHex } from './hex';
-import { depositRefBody, encodeEnvelope, transferBody, type IntentDomain } from './intents';
+import { encodeEnvelope, transferBody, type IntentDomain } from './intents';
 import { rowView } from './txrow';
 
 const VECTORS = fileURLToPath(new URL(
@@ -96,19 +96,12 @@ describe('decoding intents', () => {
   });
 
   it('decodes CLAIM_DEPOSIT and RELEASE_DEPOSIT with their deposit id (ADR-065)', () => {
-    for (const [action, kind, label] of [['CLAIM_DEPOSIT', 'claim-deposit', 'Claim deposit'],
-      ['RELEASE_DEPOSIT', 'release-deposit', 'Release deposit']] as const) {
-      // The session form, which the decoder reads without a COSE signature; the ledger refuses a session's claim.
-      const envelope = encodeEnvelope({ domain: vectors.domain, action, accountId: 'cd'.repeat(28),
-        authorizer: { kind: 'SESSION', grantId: 'a1'.repeat(32) }, nonce: '00'.repeat(16), notAfterMs: 1n,
-        body: depositRefBody('d1'.repeat(32)) });
-      const tx = decode(msg('asset-payments.intents', encode([1, 1, envelope, new Uint8Array(64)])));
-      expect(tx.error).toBeUndefined();
-      expect(tx.kind).toBe(kind);
-      expect(tx.depositId).toBe('d1'.repeat(32));
+    for (const [name, label] of [['claim-deposit', 'Claim deposit'], ['release-deposit', 'Release deposit']]) {
+      const tx = decode(msg('asset-payments.intents', vector(name).messageBodyHex));
+      expect(tx.depositId).toBe(vector(name).body.depositId);
       const row = rowView(tx, []);
       expect(row.title).toBe(label);
-      expect(row.to?.title).toBe('d1'.repeat(32));
+      expect(row.to?.title).toBe(vector(name).body.depositId);
     }
   });
 

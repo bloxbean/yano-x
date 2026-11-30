@@ -10,6 +10,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.yanoproject.x.assetpayments.contracts.AssetPaymentsContract;
+import org.yanoproject.x.assetpayments.contracts.OpenVaultQueries;
 import org.yanoproject.x.assetpayments.contracts.PaymentsBodies;
 import org.yanoproject.x.assetpayments.contracts.PaymentsGovernanceV1;
 import org.yanoproject.x.assetpayments.contracts.PaymentsRecords;
@@ -21,6 +22,7 @@ import org.yanoproject.x.assets.contracts.GatewayIds;
 import org.yanoproject.x.assets.contracts.Hash32;
 import org.yanoproject.x.assets.contracts.OpenDepositClaimV1;
 import org.yanoproject.x.assets.contracts.PayoutConfirmation;
+import org.yanoproject.x.assets.contracts.Quantities;
 import org.yanoproject.x.assets.contracts.SettlementRecords;
 import org.yanoproject.x.assets.contracts.VaultOutputShape;
 import org.yanoproject.x.assets.contracts.internal.AssetCbor;
@@ -30,6 +32,7 @@ import org.yanoproject.x.framework.api.appchain.l1view.L1Observation;
 import org.yanoproject.x.framework.api.appchain.l1view.L1Observer;
 import org.yanoproject.x.framework.api.plugin.domain.DomainApiAccess;
 import org.yanoproject.x.framework.api.plugin.domain.DomainApiContext;
+import org.yanoproject.x.framework.api.plugin.domain.DomainApiException;
 import org.yanoproject.x.framework.api.plugin.domain.DomainApiRequest;
 import org.yanoproject.x.framework.api.plugin.domain.DomainApiResponse;
 import org.yanoproject.x.framework.api.plugin.domain.DomainApiRouteSet;
@@ -53,6 +56,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.InstanceOfAssertFactories.STRING;
 import static org.yanoproject.x.assetpayments.ledger.PaymentsHarness.*;
 
@@ -78,6 +82,13 @@ class AssetPaymentsDomainApiTest {
     long blockNumber = 600;
     /** The node's L1 tip; null when it does not know one. */
     Long tip = 5_000L;
+    /** Which committed reads (by their running number) answer at a later height. */
+    java.util.function.IntPredicate moved = read -> false;
+    int reads;
+    /** A test's change to a view's payload, to stand in for an inconsistent node. */
+    java.util.function.BiFunction<String, byte[], byte[]> rewrite = (path, payload) -> payload;
+    /** The query paths read, in order. */
+    final List<String> paths = new ArrayList<>();
     L1TransactionBuilderService.PricingParameters pricing = MAINNET_PRICING;
 
     static final L1TransactionBuilderService.PricingParameters MAINNET_PRICING =
@@ -109,8 +120,11 @@ class AssetPaymentsDomainApiTest {
                 if (chainId.equals(OTHER)) {
                     throw new AppQueryException(AppQueryException.Code.UNSUPPORTED, "not this machine");
                 }
-                return new AppQueryResult(chainId, AssetPaymentsContract.STATE_MACHINE_ID, ledger.height,
-                        filled(32, 0x3c), ledger.query(path, params));
+                // A read the test marks as "moved" answers one height later, as if a block committed in between.
+                paths.add(path);
+                long height = ledger.height + (moved.test(reads++) ? 1 : 0);
+                return new AppQueryResult(chainId, AssetPaymentsContract.STATE_MACHINE_ID, height,
+                        filled(32, 0x3c), rewrite.apply(path, ledger.query(path, params)));
             }
         };
         L1TransactionBuilderService l1 = new L1TransactionBuilderService() {
@@ -151,9 +165,13 @@ class AssetPaymentsDomainApiTest {
             assertThat(record.path("proof").isMissingNode()).isFalse();
         }
         // A scope that is neither registered nor holds a record is still refused.
-        call(AssetPaymentsDomainApi.DEPOSIT, DomainHttpMethod.GET, "vaults/x/deposits/y/z", Map.of(
+        JsonNode miss = call(AssetPaymentsDomainApi.DEPOSIT, DomainHttpMethod.GET, "vaults/x/deposits/y/z", Map.of(
                 "vault_id", OpenVaultFixture.TOKE_LANE.hex(), "tx_id", held.claim().txId().hex(),
                 "output_index", "0"), Map.of(), null, 404);
+        // The miss names what was looked up, so a client binds it to its request.
+        assertThat(miss.path("scope").path("vaultId").asText()).isEqualTo(OpenVaultFixture.TOKE_LANE.hex());
+        assertThat(miss.path("depositId").asText()).isEqualTo(GatewayIds.depositId(OpenVaultFixture.TOKE_LANE,
+                held.claim().txId(), 0).hex());
     }
 
     // ------------------------------------------------------------------ helpers
@@ -944,8 +962,12 @@ class AssetPaymentsDomainApiTest {
         assertThat(entry.path("listed").asBoolean()).isTrue();
         assertThat(entry.path("lane").path("ticker").asText()).isEqualTo("NEWT");
         assertThat(entry.path("lane").path("listing").path("source").asText()).isEqualTo("GOVERNED");
-        assertThat(texts(entry.path("claim").path("blockedBy")))
+        // ADR-065 A3: the lane's own credit state rides along; the claim names the ledger's first refusal.
+        assertThat(entry.path("lane").path("creditable").asBoolean(true)).isFalse();
+        assertThat(texts(entry.path("lane").path("creditBlockedBy")))
                 .containsExactly("LANE_NOT_FUNDED", "NOT_BOOTSTRAPPED", "NOT_ANCHORED");
+        assertThat(texts(entry.path("claim").path("blockedBy"))).containsExactly("LANE_NOT_FUNDED");
+        assertThat(account(alice).path("held").path("committed").path("height").asLong()).isEqualTo(ledger.height);
 
         // Creditable: one click claims it, and the ledger agrees.
         chain.block(chain.topUp(OpenVaultFixture.NEWT_LANE, OpenVaultFixture.FLOOR).message());
@@ -1018,9 +1040,12 @@ class AssetPaymentsDomainApiTest {
         assertThat(record.path("deposit").path("reason").asText()).isEqualTo("RELEASED");
         assertThat(record.path("deposit").path("height").asLong()).isEqualTo(ledger.height);
         assertThat(texts(record.path("release").path("blockedBy"))).containsExactly("NOT_RELEASABLE");
-        assertThat(record.path("refund").path("redeemer").asText()).isEqualTo("RefundReleased");
-        assertThat(record.path("refund").path("releasedAtHeight").asLong()).isEqualTo(ledger.height);
-        assertThat(record.path("refund").path("next").asText()).contains(beyond.claim().txId().hex() + "#0");
+        JsonNode recovery = record.path("recovery");
+        assertThat(recovery.path("mode").asText()).isEqualTo("NORMAL");
+        assertThat(recovery.path("options").get(0).path("action").asText()).isEqualTo("REFUND_RELEASED");
+        assertThat(recovery.path("options").get(0).path("when").asText()).isEqualTo("ONCE_ANCHORED");
+        assertThat(recovery.path("anchorHeight").asLong()).isEqualTo(ledger.height);
+        assertThat(recovery.path("refundNeeds").asText()).isEqualTo("PAYABLE_REFUND_ADDRESS");
         assertThat(depositAt(OpenVaultFixture.OPEN, lovelace).path("deposit").path("reason").asText())
                 .isEqualTo("RELEASED");
         // A dedicated vault's record never offers either action.
@@ -1078,6 +1103,362 @@ class AssetPaymentsDomainApiTest {
         JsonNode entry = account(alice).path("held").path("entries").get(0);
         assertThat(texts(entry.path("claim").path("blockedBy"))).startsWith("EXIT_MODE");
         assertThat(texts(entry.path("release").path("blockedBy"))).containsExactly("EXIT_MODE");
+        // In exit mode the recovery is an L1 exit-mode refund, never a release. The fixture's frozen root is at
+        // height 3, which already holds this held record.
+        JsonNode recovery = depositAt(held.claim().id(), held).path("recovery");
+        assertThat(recovery.path("mode").asText()).isEqualTo("EXIT");
+        assertThat(chain.record(held.depositId()).height()).isLessThanOrEqualTo(3);
+        assertThat(recovery.path("options").findValuesAsText("action")).containsExactly("REFUND_UNCREDITED");
+    }
+
+    /** A freeze whose frozen root is at {@code frozenHeight}. */
+    Message freezeAt(OpenVaultFixture.Chain chain, long frozenHeight) {
+        Hash32 tx = chain.nextTx();
+        return OpenVaultFixture.Chain.l1(OpenVaultFixture.EXIT, tx, 0,
+                new org.yanoproject.x.assets.contracts.ExitModeObservationV1(tx, 0, 1_000,
+                        Hash32.of(OpenVaultFixture.L1_BLOCK), Hash32.of(filled(32, 0x5f)), frozenHeight, T0).encode());
+    }
+
+    /** A USDM deposit to its dedicated vault as the observer reports it; returns its outpoint's transaction. */
+    Hash32 dedicatedDeposit(OpenVaultFixture.Chain chain, TestWallet beneficiary, BigInteger quantity) {
+        Hash32 tx = chain.nextTx();
+        org.yanoproject.x.assets.contracts.AssetDepositClaimV1 claim =
+                new org.yanoproject.x.assets.contracts.AssetDepositClaimV1(GatewayIds.depositId(USDM_VAULT, tx, 0),
+                        USDM_VAULT, tx, 0, 1_000, Hash32.of(OpenVaultFixture.L1_BLOCK), VaultOutputShape.DEPOSIT,
+                        new org.yanoproject.x.assets.contracts.AssetDepositClaimV1.Account(beneficiary.accountId()),
+                        quantity, BigInteger.valueOf(1_500_000), 0, Hash32.of(filled(32, 0xee)));
+        chain.block(deposit(new L1Observation(OBSERVER, new L1Observation.TransactionAnchor(tx.bytes()), 0, 1_000,
+                OpenVaultFixture.L1_BLOCK, claim.encode())));
+        return tx;
+    }
+
+    JsonNode recoveryAt(Hash32 scope, Hash32 tx) throws Exception {
+        return get(AssetPaymentsDomainApi.DEPOSIT, "vaults/x/deposits/y/z", Map.of("vault_id", scope.hex(),
+                "tx_id", tx.hex(), "output_index", "0")).path("recovery");
+    }
+
+    @Test
+    void recoveryComesFromTheFreezeAtTheResponsesPointAndTheRecordsHeight() throws Exception {
+        OpenVaultFixture.Chain chain = openChain();
+        Hash32 usdm = dedicatedDeposit(chain, alice, BigInteger.TEN);
+        OpenVaultFixture.Observed held = chain.deposit(alice, Map.of(OpenVaultFixture.NEWT, BigInteger.TEN));
+        chain.block(held.message());
+        // Normal mode: a credited dedicated record needs nothing; a held unlisted token is claimed once listed.
+        assertThat(recoveryAt(USDM_VAULT, usdm).path("options")).isEmpty();
+        assertThat(recoveryAt(OpenVaultFixture.NEWT_LANE, held.claim().txId()).path("options")
+                .findValuesAsText("when")).containsExactly("ONCE_LISTED", "NOW");
+        // Registry refresh: listed now, so it is claimed when the lane is creditable.
+        chain.list(OpenVaultFixture.NEWT, "NEWT");
+        assertThat(recoveryAt(OpenVaultFixture.NEWT_LANE, held.claim().txId()).path("options")
+                .findValuesAsText("when")).containsExactly("WHEN_CREDITABLE", "NOW");
+        // Frozen at the current height: both records are in the frozen root.
+        chain.block(freezeAt(chain, ledger.height));
+        assertThat(recoveryAt(USDM_VAULT, usdm).path("options").findValuesAsText("action"))
+                .containsExactly("BALANCE_EXIT");
+        JsonNode recovery = recoveryAt(OpenVaultFixture.NEWT_LANE, held.claim().txId());
+        assertThat(recovery.path("mode").asText()).isEqualTo("EXIT");
+        assertThat(recovery.path("options").findValuesAsText("action")).containsExactly("REFUND_UNCREDITED");
+        assertThat(recovery.path("refundNeeds").asText()).isEqualTo("PAYABLE_REFUND_ADDRESS");
+        // A deposit recorded after the freeze is absent from the frozen root.
+        OpenVaultFixture.Observed late = chain.deposit(alice, Map.of(OpenVaultFixture.NEWT, BigInteger.ONE));
+        chain.block(late.message());
+        assertThat(recoveryAt(OpenVaultFixture.NEWT_LANE, late.claim().txId()).path("options")
+                .findValuesAsText("action")).containsExactly("REFUND_ABSENT");
+        // The account's held entries carry the same guidance.
+        assertThat(account(alice).path("held").path("entries").get(0).path("recovery").path("mode").asText())
+                .isEqualTo("EXIT");
+    }
+
+    JsonNode recoveryAt(Hash32 scope, Hash32 tx, String unit) throws Exception {
+        return call(AssetPaymentsDomainApi.DEPOSIT, DomainHttpMethod.GET, "vaults/x/deposits/y/z", Map.of("vault_id",
+                scope.hex(), "tx_id", tx.hex(), "output_index", "0"), Map.of("unit", List.of(unit)), null, 200)
+                .path("recovery");
+    }
+
+    @Test
+    void recoveryFollowsTheLedgersClaimVerdictTheKnownTokenAndTheHoldersExitLeaf() throws Exception {
+        OpenVaultFixture.Chain chain = openChain();
+        // W38: a held deposit beyond the 32-entry index: its token is not in the index, so it is unknown unless the
+        // request names a unit whose lane is this scope.
+        List<Message> deposits = new ArrayList<>();
+        for (int i = 0; i < AssetPaymentsContract.MAX_HELD; i++) {
+            deposits.add(chain.deposit(alice, Map.of(OpenVaultFixture.NEWT, BigInteger.ONE)).message());
+        }
+        OpenVaultFixture.Observed beyond = chain.deposit(alice, Map.of(OpenVaultFixture.NEWT, BigInteger.ONE));
+        deposits.add(beyond.message());
+        chain.block(deposits.toArray(Message[]::new));
+        Hash32 tx = beyond.claim().txId();
+        assertThat(recoveryAt(OpenVaultFixture.NEWT_LANE, tx).path("options").findValuesAsText("when"))
+                .containsExactly("IF_LISTABLE", "NOW");
+        String newt = HEX.formatHex(OpenVaultFixture.NEWT.policyId()) + "4e455754";
+        assertThat(recoveryAt(OpenVaultFixture.NEWT_LANE, tx, newt).path("options").findValuesAsText("when"))
+                .containsExactly("ONCE_LISTED", "NOW");
+        assertThat(recoveryAt(OpenVaultFixture.NEWT_LANE, tx, "e3".repeat(28)).path("options")
+                .findValuesAsText("when")).containsExactly("IF_LISTABLE", "NOW");
+
+        // W37: "claim now" only on the ledger's own verdict; a full balance means "after making room".
+        chain.creditable(OpenVaultFixture.NEWT, "NEWT");
+        assertThat(recoveryAt(OpenVaultFixture.NEWT_LANE, tx).path("options").findValuesAsText("when"))
+                .containsExactly("NOW", "NOW");
+        chain.block(chain.deposit(alice, Map.of(OpenVaultFixture.NEWT, Quantities.MAX_U64)).message());
+        assertThat(recoveryAt(OpenVaultFixture.NEWT_LANE, tx).path("options").findValuesAsText("when"))
+                .containsExactly("AFTER_MAKING_ROOM", "NOW");
+    }
+
+    @Test
+    void inExitModeACreditIsBalanceExitByTheFrozenRootsExitLeaf() throws Exception {
+        OpenVaultFixture.Chain chain = openChain();
+        Hash32 alices = dedicatedDeposit(chain, alice, BigInteger.TEN);
+        Hash32 bobs = dedicatedDeposit(chain, bob, BigInteger.TEN);
+        // Alice withdraws her whole USDM credit, token and min-ADA: her exit leaf holds nothing any more.
+        IntentEnvelopeV1 withdraw = chain.env(alice, AssetPaymentsContract.REQUEST_WITHDRAWAL,
+                new PaymentsBodies.RequestWithdrawal(USDM_VAULT, alice.address(), BigInteger.TEN,
+                        BigInteger.valueOf(1_500_000)).encode());
+        chain.block(chain.owner(alice, withdraw));
+        assertThat(chain.reason(withdraw)).isEmpty();
+        // The freeze is recorded at its frozen height: the live leaf is the frozen root's, so it is established.
+        chain.block(freezeAt(chain, ledger.height + 1));
+        JsonNode gone = recoveryAt(USDM_VAULT, alices);
+        assertThat(gone.path("mode").asText()).isEqualTo("EXIT");
+        assertThat(gone.path("options")).isEmpty();
+        assertThat(gone.path("note").asText()).isEqualTo("CREDIT_NOT_IN_HOLDER_BALANCE");
+        assertThat(recoveryAt(USDM_VAULT, bobs).path("options").findValuesAsText("when")).containsExactly("NOW");
+    }
+
+    @Test
+    void aFreezeRecordedAboveItsFrozenHeightNamesTheFrozenRootsExitLeafAsTheCondition() throws Exception {
+        OpenVaultFixture.Chain chain = openChain();
+        Hash32 alices = dedicatedDeposit(chain, alice, BigInteger.TEN);
+        IntentEnvelopeV1 withdraw = chain.env(alice, AssetPaymentsContract.REQUEST_WITHDRAWAL,
+                new PaymentsBodies.RequestWithdrawal(USDM_VAULT, alice.address(), BigInteger.TEN,
+                        BigInteger.valueOf(1_500_000)).encode());
+        long frozenHeight = ledger.height;
+        chain.block(chain.owner(alice, withdraw));
+        // Recorded later than the frozen root: the live leaf (emptied after it) is not the frozen one, so no definite
+        // note; the frozen root's exit leaf is the condition (W44).
+        chain.block(freezeAt(chain, frozenHeight));
+        JsonNode recovery = recoveryAt(USDM_VAULT, alices);
+        assertThat(recovery.path("options").findValuesAsText("when")).containsExactly("IF_IN_FROZEN_EXIT_LEAF");
+        assertThat(recovery.path("note").isNull()).isTrue();
+    }
+
+    @Test
+    void releaseGuidanceFollowsTheLedgersReleaseVerdict() throws Exception {
+        OpenVaultFixture.Chain chain = openChain();
+        chain.creditable(OpenVaultFixture.NEWT, "NEWT");
+        TestWallet dave = TestWallet.of(5);
+        OpenVaultFixture.Observed orphan = chain.deposit(dave, Map.of(OpenVaultFixture.NEWT, BigInteger.TEN));
+        chain.block(orphan.message());
+        assertThat(recoveryAt(OpenVaultFixture.NEWT_LANE, orphan.claim().txId()).path("options")
+                .findValuesAsText("when")).containsExactly("AFTER_REGISTERING");
+        chain.block(chain.register(dave));
+        assertThat(recoveryAt(OpenVaultFixture.NEWT_LANE, orphan.claim().txId()).path("options")
+                .findValuesAsText("when")).containsExactly("NOW");
+    }
+
+    @Test
+    void aDedicatedVaultThatWouldOverflowIsNeverPromisedARelease() throws Exception {
+        OpenVaultFixture.Chain chain = openChain();
+        dedicatedDeposit(chain, alice, Quantities.MAX_U64);
+        JsonNode never = assetInstructions(USDM.toString().replace(".", ""), 409);
+        assertThat(never.path("error").asText()).isEqualTo("NEVER_CREDITED");
+        assertThat(never.path("message").asText()).contains("governed sweep").doesNotContain("released");
+        // W54: a refusal names its target and the committed point it was judged at.
+        assertThat(never.path("vaultId").asText()).isEqualTo(USDM_VAULT.hex());
+        assertThat(never.path("committed").path("height").asLong()).isEqualTo(ledger.height);
+        assertThat(never.path("committed").path("stateRoot").asText()).hasSize(64);
+        assertThat(never.has("status")).isFalse();
+    }
+
+    @Test
+    void anAccountViewNamingAVaultInfoDoesNotListIsAnInternalErrorNotBusy() throws Exception {
+        ledger.block(T0, register(alice));
+        rewrite = (path, payload) -> {
+            if (!path.equals(PaymentsViewQueries.ACCOUNT)) return payload;
+            PaymentsViewQueries.Account account = PaymentsViewQueries.Account.decode(payload);
+            List<PaymentsViewQueries.Leaf> leaves = new ArrayList<>(account.leaves());
+            leaves.add(new PaymentsViewQueries.Leaf(Hash32.ofHex("ab".repeat(32)), Optional.empty()));
+            return new PaymentsViewQueries.Account(account.record(), leaves, account.grants()).encode();
+        };
+        assertThatThrownBy(() -> account(alice)).isInstanceOfSatisfying(DomainApiException.class,
+                failed -> assertThat(failed.code()).isEqualTo(DomainApiException.Code.FAILED));
+        rewrite = (path, payload) -> payload;
+    }
+
+    /** The view's verdict on a claim, then the receipt the ledger writes for that claim: they must agree (W2). */
+    void claimAgrees(OpenVaultFixture.Chain chain, TestWallet wallet, OpenVaultFixture.Observed held,
+                     String expected) throws Exception {
+        JsonNode record = depositAt(held.claim().id(), held);
+        assertThat(texts(record.path("claim").path("blockedBy"))).as("view").isEqualTo(expected.isEmpty()
+                ? List.of() : List.of(expected));
+        IntentEnvelopeV1 claim = chain.claim(wallet, held.depositId());
+        chain.block(chain.owner(wallet, claim));
+        assertThat(ledger.receipt(claim).orElseThrow().reason()).as("ledger").isEqualTo(expected);
+    }
+
+    @Test
+    void theViewsPredictTheLedgersOwnVerdictIncludingTheCreditChecks() throws Exception {
+        OpenVaultFixture.Chain chain = openChain();
+        OpenVaultFixture.Observed first = chain.deposit(alice, Map.of(OpenVaultFixture.NEWT, Quantities.MAX_U64));
+        OpenVaultFixture.Observed second = chain.deposit(alice, Map.of(OpenVaultFixture.NEWT, BigInteger.ONE));
+        OpenVaultFixture.Observed bobs = chain.deposit(bob, Map.of(OpenVaultFixture.NEWT, BigInteger.TEN));
+        chain.block(first.message(), second.message(), bobs.message());
+        claimAgrees(chain, alice, first, "LANE_NOT_LISTED");
+        chain.list(OpenVaultFixture.NEWT, "NEWT");
+        claimAgrees(chain, alice, first, "LANE_NOT_FUNDED");
+        chain.block(chain.topUp(OpenVaultFixture.NEWT_LANE, OpenVaultFixture.FLOOR).message());
+        claimAgrees(chain, alice, first, "NOT_BOOTSTRAPPED");
+        chain.openGate();
+        chain.govern(new PaymentsGovernanceV1.AssetStatusChange(OpenVaultFixture.NEWT_LANE,
+                PaymentsRecords.AssetStatus.DEPOSITS_PAUSED));
+        claimAgrees(chain, alice, first, "DEPOSITS_PAUSED");
+        chain.govern(new PaymentsGovernanceV1.AssetStatusChange(OpenVaultFixture.NEWT_LANE,
+                PaymentsRecords.AssetStatus.ACTIVE));
+        claimAgrees(chain, alice, first, "");
+        // The ledger's credit checks (refuseCredit): the balance is at u64 max, so one more is an overflow.
+        claimAgrees(chain, alice, second, "BALANCE_OVERFLOW");
+        assertThat(texts(account(alice).path("held").path("entries").get(0).path("claim").path("blockedBy")))
+                .containsExactly("BALANCE_OVERFLOW");
+        // A deposit the ledger would refuse to credit is never built (it could only be released).
+        Map<String, Object> request = new LinkedHashMap<>();
+        request.put("asset", Map.of("policyId", "e1".repeat(28), "assetName", "4e455754"));
+        request.put("quantity", "1");
+        request.put("lovelace", "1500000");
+        request.put("changeAddress", HEX.formatHex(alice.address()));
+        request.put("utxos", List.of(cip30Utxo(filled(32, 0x11), 0, alice.address(), 50_000_000, null, 0),
+                cip30Utxo(filled(32, 0x12), 1, alice.address(), 3_000_000, OpenVaultFixture.NEWT, 100)));
+        JsonNode never = build(request, 409);
+        assertThat(never.path("error").asText()).isEqualTo("NEVER_CREDITED");
+        assertThat(texts(never.path("blockedBy"))).containsExactly("BALANCE_OVERFLOW");
+        // Release: the view and the ledger agree on another account's deposit and on a credited one.
+        IntentEnvelopeV1 wrong = chain.release(alice, bobs.depositId());
+        IntentEnvelopeV1 credited = chain.release(alice, first.depositId());
+        JsonNode prediction = prepare(alice, nowEnvelope(alice, AssetPaymentsContract.RELEASE_DEPOSIT,
+                bobs.depositId(), 0xc1), 409);
+        chain.block(chain.owner(alice, wrong), chain.owner(alice, credited));
+        assertThat(ledger.receipt(wrong).orElseThrow().reason()).isEqualTo(prediction.path("error").asText())
+                .isEqualTo("NOT_BENEFICIARY");
+        assertThat(ledger.receipt(credited).orElseThrow().reason()).isEqualTo("NOT_RELEASABLE");
+    }
+
+    @Test
+    void aResponseIsReadAgainWhenTheChainCommitsBetweenItsReads() throws Exception {
+        OpenVaultFixture.Chain chain = openChain();
+        chain.block(chain.deposit(alice, Map.of(OpenVaultFixture.NEWT, BigInteger.TEN)).message());
+        // The second read of the first attempt (the open-vault state) answers at a later height: read again.
+        reads = 0;
+        moved = read -> read == 1;
+        JsonNode info = get(AssetPaymentsDomainApi.INFO, "info", Map.of());
+        assertThat(reads).isGreaterThan(2);
+        assertThat(info.path("committed").path("height").asLong()).isEqualTo(ledger.height);
+        assertThat(info.path("openVault").path("gate").path("proof").path("height").asLong()).isEqualTo(ledger.height);
+        reads = 0;
+        moved = read -> read == 3;
+        assertThat(account(alice).path("held").path("committed").path("height").asLong()).isEqualTo(ledger.height);
+        // Moving under every attempt: BUSY (the host's 503), never a mixed answer.
+        // INFO reads two committed views per attempt; the second one of every attempt moves.
+        reads = 0;
+        moved = read -> read % 2 == 1;
+        assertThatThrownBy(() -> get(AssetPaymentsDomainApi.INFO, "info", Map.of()))
+                .isInstanceOfSatisfying(DomainApiException.class,
+                        busy -> assertThat(busy.code()).isEqualTo(DomainApiException.Code.BUSY));
+        moved = read -> false;
+    }
+
+    @Test
+    void claimAndReleaseAreAdvertisedAndAcceptedOnlyOnAnOpenVaultChain() throws Exception {
+        ledger.block(T0, register(alice));
+        assertThat(texts(get(AssetPaymentsDomainApi.INFO, "info", Map.of()).path("actions")))
+                .doesNotContain(AssetPaymentsContract.CLAIM_DEPOSIT, AssetPaymentsContract.RELEASE_DEPOSIT);
+        Map<String, Object> request = new LinkedHashMap<>();
+        request.put("action", AssetPaymentsContract.CLAIM_DEPOSIT);
+        request.put("accountId", HEX.formatHex(alice.accountId()));
+        request.put("authorizer", Map.of("kind", "OWNER"));
+        request.put("nonce", "a0".repeat(16));
+        request.put("notAfterMs", System.currentTimeMillis() + 120_000);
+        request.put("body", Map.of("depositId", "d1".repeat(32)));
+        assertThat(call(AssetPaymentsDomainApi.INTENT_ENCODE, DomainHttpMethod.POST, "intents/encode", Map.of(),
+                Map.of(), request, 422).path("error").asText()).isEqualTo("UNSUPPORTED_ACTION");
+        assertThat(prepare(alice, nowEnvelope(alice, AssetPaymentsContract.CLAIM_DEPOSIT, Hash32.ofHex("d1"
+                .repeat(32)), 0xd1), 422).path("error").asText()).isEqualTo("UNSUPPORTED_ACTION");
+        openChain();
+        assertThat(texts(get(AssetPaymentsDomainApi.INFO, "info", Map.of()).path("actions")))
+                .contains(AssetPaymentsContract.CLAIM_DEPOSIT, AssetPaymentsContract.RELEASE_DEPOSIT);
+    }
+
+    @Test
+    void aDedicatedOnlyInfoPayloadIsByteForByteWhatItWasBeforeTheOpenVault() throws Exception {
+        // The INFO view bytes of this chain at e122cb507 (before ADR-065 OV4), after its first block.
+        String baseline = new String(java.nio.file.Files.readAllBytes(java.nio.file.Path.of(
+                "src/test/resources/asset-payments/info-dedicated-only-e122cb507.hex"))).strip();
+        ledger.block(T0);
+        assertThat(HEX.formatHex(ledger.query(PaymentsViewQueries.INFO, new byte[0]))).isEqualTo(baseline);
+    }
+
+    @Test
+    void instructionsWithoutAnAmountPromiseCreditOnlyIfItFitsAndDetectExhaustedHeadroom() throws Exception {
+        OpenVaultFixture.Chain chain = openChain();
+        JsonNode usdm = assetInstructions(USDM.toString().replace(".", ""), 200);
+        assertThat(usdm.path("outcome").asText()).isEqualTo("CREDITED_IF_FITS");
+        assertThat(texts(usdm.path("rules"))).noneMatch(rule -> rule.contains("credited at once"))
+                .anyMatch(rule -> rule.contains("credited if the amount fits"));
+        // W21: a dedicated ADA deposit's credit is conditional too.
+        assertThat(texts(assetInstructions("lovelace", 200).path("rules")))
+                .anyMatch(rule -> rule.contains("credited if it fits"))
+                .noneMatch(rule -> rule.endsWith("the whole output is credited"));
+        // A balance at u64 max has no headroom: even the smallest credit would overflow, so it is never credited.
+        chain.block(chain.topUp(OpenVaultFixture.TOKE_LANE, OpenVaultFixture.FLOOR).message());
+        chain.openGate();
+        chain.block(chain.deposit(alice, Map.of(OpenVaultFixture.TOKE, Quantities.MAX_U64)).message());
+        assertThat(ledger.balance(OpenVaultFixture.TOKE_LANE, alice)).isEqualTo(Quantities.MAX_U64);
+        JsonNode full = assetInstructions(HEX.formatHex(OpenVaultFixture.TOKE.policyId()) + "544f4b45", 409);
+        assertThat(full.path("error").asText()).isEqualTo("NEVER_CREDITED");
+        assertThat(texts(full.path("blockedBy"))).containsExactly("BALANCE_OVERFLOW");
+        assertThat(full.path("message").asText()).contains("only be released");
+    }
+
+    @Test
+    void anUnlistedTokenIsNeverClaimableWhenEveryLaneIsTaken() throws Exception {
+        Map<String, String> settings = OpenVaultFixture.openSettings();
+        String l = "machines.asset-payments.open-vault.";
+        settings.put(l + "max-lanes", "1");
+        settings.put(l + "lanes.0.asset", OpenVaultFixture.TOKE.toString());
+        settings.put(l + "lanes.0.ticker", "TOKE");
+        useLedger(settings);
+        OpenVaultFixture.Chain chain = new OpenVaultFixture.Chain(ledger);
+        chain.block(chain.register(alice));
+        JsonNode open = get(AssetPaymentsDomainApi.INFO, "info", Map.of()).path("openVault");
+        assertThat(open.path("lanesFull").asBoolean()).isTrue();
+        JsonNode never = assetInstructions("e3".repeat(28), 409);
+        assertThat(never.path("error").asText()).isEqualTo("NEVER_CREDITED");
+        assertThat(texts(never.path("blockedBy"))).contains("LANE_NOT_LISTED", "LANES_FULL");
+        // A held deposit of an unlisted token is release-only while every lane is taken.
+        OpenVaultFixture.Observed held = chain.deposit(alice, Map.of(OpenVaultFixture.NEWT, BigInteger.TEN));
+        chain.block(held.message());
+        assertThat(recoveryAt(OpenVaultFixture.NEWT_LANE, held.claim().txId()).path("options")
+                .findValuesAsText("action")).containsExactly("RELEASE_DEPOSIT");
+    }
+
+    @Test
+    void aDedicatedOnlyChainReadsNoOpenVaultStateAndTheAccountIsReadAtInfosPoint() throws Exception {
+        ledger.block(T0, register(alice));
+        paths.clear();
+        reads = 0;
+        // No open-vault state; the freeze fact is read at INFO's point, so a block committing in between re-reads.
+        moved = read -> read == 1;
+        JsonNode info = get(AssetPaymentsDomainApi.INFO, "info", Map.of());
+        assertThat(paths).doesNotContain(OpenVaultViews.OPEN_VAULT_STATE);
+        assertThat(paths.stream().filter(OpenVaultQueries.EXIT_MODE::equals).count()).isEqualTo(2);
+        assertThat(info.path("exitMode").path("proof").path("height").asLong()).isEqualTo(ledger.height);
+        // ACCOUNT is read at INFO's committed point: a move between the two reads re-reads the route.
+        paths.clear();
+        reads = 0;
+        moved = read -> read == 1;
+        JsonNode account = get(AssetPaymentsDomainApi.ACCOUNT, "accounts/x",
+                Map.of("account_id", HEX.formatHex(alice.accountId())));
+        assertThat(account.path("committed").path("height").asLong()).isEqualTo(ledger.height);
+        assertThat(paths.stream().filter(PaymentsViewQueries.ACCOUNT::equals).count()).isEqualTo(2);
+        moved = read -> false;
     }
 
     @Test
@@ -1145,6 +1526,9 @@ class AssetPaymentsDomainApiTest {
                 .isEqualTo("8cbd52e04bd1efdfc0c1630b7e80a01bbabcc3dee8a9be94dd0ac2652f746e07");
         assertThat(OpenVaultFixture.OPEN.hex())
                 .isEqualTo("926d0043229bce3fc7c5d8aa6feb1a209311f28d697261202481334bc6800886");
+        // DepositId = blake2b-256("yano-asset-gateway-deposit-v1\0" || [scope, tx_id, index]), also from Python.
+        assertThat(GatewayIds.depositId(OpenVaultFixture.NEWT_LANE, Hash32.ofHex("c1".repeat(32)), 0).hex())
+                .isEqualTo("28dead2decba739cde9236004855df5f7672bec71d82f2e998985d65dc53e851");
         openChain();
         assertThat(get(AssetPaymentsDomainApi.INFO, "info", Map.of()).path("domainId").asText())
                 .isEqualTo(DOMAIN.hex());

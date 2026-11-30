@@ -64,14 +64,14 @@ const MESSAGES: Record<string, string> = {
   UNKNOWN_BENEFICIARY: 'The beneficiary account was not registered when the deposit was observed.',
   INCONSISTENT_VALUE: 'The output\'s value is inconsistent.',
   // ADR-065: the open vault, held deposits, claims and releases.
-  PENDING_LISTING: 'Held: the token is not listed yet, or its lane is not creditable yet. Claim it once it is, or '
-    + 'release it for a refund.',
-  RELEASED: 'Released by its owner: refund it on Cardano with RefundReleased, signed by the deposit\'s refund key, '
-    + 'once an anchor covers the release.',
-  NOT_A_TOKEN: 'A lovelace-only output at the open vault is never credited; release it for a refund.',
-  DEDICATED_ASSET: 'This asset has its own vault; sent to the open vault it is never credited. Release it for a refund.',
-  LANE_NOT_LISTED: 'The token is not listed yet: governance must list it before the deposit can be claimed.',
-  LANE_NOT_FUNDED: 'The lane\'s floor is not funded yet: the operator must top it up before deposits are credited.',
+  // Reason texts state what the ledger recorded; what to do next is only ever the node's current guidance.
+  PENDING_LISTING: 'Held: recorded uncredited because the token was not listed, or its lane not creditable, when '
+    + 'the deposit was observed.',
+  RELEASED: 'Released by its owner: it can never be credited.',
+  NOT_A_TOKEN: 'A lovelace-only output at the open vault; it is never credited.',
+  DEDICATED_ASSET: 'This asset has its own vault; sent to the open vault it is never credited.',
+  LANE_NOT_LISTED: 'The token is not listed as a lane.',
+  LANE_NOT_FUNDED: 'The lane\'s floor is not funded.',
   NOT_BOOTSTRAPPED: 'The open vault\'s settlement shards are not bootstrapped yet.',
   NOT_ANCHORED: 'The chain\'s L1 anchor gate has not opened yet.',
   NOT_HELD: 'The deposit is not held: it was already credited, released, or never claimable.',
@@ -81,6 +81,11 @@ const MESSAGES: Record<string, string> = {
   UNKNOWN_DEPOSIT: 'No deposit is recorded under this id.',
   EXIT_MODE: 'The ledger has recorded exit mode: no claim, release, transfer or credit is possible; exits run on L1.',
   UNLISTED_ASSET: 'This token is not listed, and this chain has no open vault to hold it.',
+  LANES_FULL: 'Every lane under the open vault\'s max-lanes is taken: no further token can ever be listed here.',
+  CIP113_POLICY: 'A token under a CIP-113 asset\'s policy can never be listed as a lane.',
+  NEVER_CREDITED: 'The ledger would never credit this deposit.',
+  PROGRAMMABLE_VAULT: 'This vault holds a programmable (CIP-113) asset; this client does not build its deposits.',
+  CREDITED_IF_FITS: 'Credited once Cardano is stable, if the amount fits the account\'s balance limits.',
   UNPAYABLE_REFUND_ADDRESS: 'The open vault cannot refund to this wallet\'s address.'
 };
 

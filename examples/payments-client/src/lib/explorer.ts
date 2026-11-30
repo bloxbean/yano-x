@@ -24,6 +24,9 @@ import type { Fact } from './proof';
 export const MAX_DEPTH = 8;
 export const GOVERNANCE_TOPIC = '~governance/asset-payments';
 export const ASSET_STATUSES = ['ACTIVE', 'DEPOSITS_PAUSED', 'TRANSFERS_PAUSED', 'WIND_DOWN', 'RETIRED'] as const;
+/** VaultOutputShape codes 0-6. */
+export const VAULT_OUTPUT_SHAPES = ['DEPOSIT', 'CONTINUATION', 'FLOOR_TOP_UP', 'MIGRATION_IN', 'OTHER',
+  'LANE_CONTINUATION', 'LANE_TOP_UP'] as const;
 export const DEPOSIT_STATUSES = ['CREDITED', 'UNCREDITED', 'UNATTRIBUTED', 'OPERATIONAL'] as const;
 export const DEPOSIT_REASONS = ['NONE', 'NOT_A_DEPOSIT', 'FLOOR_TOP_UP', 'DATUM_MALFORMED', 'UNKNOWN_VAULT',
   'DEPOSITS_PAUSED', 'UNREGISTERED_ASSET', 'MIXED_ASSETS', 'ZERO_AMOUNT', 'UNKNOWN_BENEFICIARY', 'BALANCE_OVERFLOW',
@@ -493,8 +496,16 @@ export function decodeReceiptValue(valueHex: string): ReceiptValue {
 
 export interface DepositValue {
   depositId: string;
+  vaultId: string;
+  txId: string;
+  outputIndex: number;
+  slot: number;
+  shape: string;
   status: string;
   reason: string;
+  beneficiary: string;
+  registeredQuantity: bigint;
+  lovelace: bigint;
   creditedAmount: bigint;
   creditedLovelace: bigint;
   height: number;
@@ -510,8 +521,16 @@ export function decodeDepositValue(valueHex: string): DepositValue {
   if (status >= DEPOSIT_STATUSES.length || reason >= DEPOSIT_REASONS.length) fail('unknown deposit status');
   return {
     depositId: toHex(bytes(items[1], 'deposit id', 32)),
+    vaultId: toHex(bytes(items[2], 'vault id', 32)),
+    txId: toHex(bytes(items[3], 'tx id', 32)),
+    outputIndex: small(items[4], 'output index'),
+    slot: small(items[5], 'slot'),
+    shape: VAULT_OUTPUT_SHAPES[small(items[7], 'shape')] ?? fail('unknown output shape'),
     status: DEPOSIT_STATUSES[status],
     reason: DEPOSIT_REASONS[reason],
+    beneficiary: toHex(bytes(items[10], 'beneficiary')),
+    registeredQuantity: uint(items[11], 'registered quantity'),
+    lovelace: uint(items[12], 'lovelace'),
     creditedAmount: uint(items[15], 'credited amount'),
     creditedLovelace: uint(items[16], 'credited lovelace'),
     height: small(items[6], 'deposit height'),

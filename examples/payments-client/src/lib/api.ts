@@ -6,6 +6,7 @@
 import { parseBlock, parseBlockPage, parseMessage, parseTip, type Block, type BlockPage, type ChainMessage,
   type Tip } from './chain';
 import { proofPath, type Fact, type NativeProof } from './proof';
+import type { Guidance } from './recovery';
 
 export const BUNDLE = 'org.yanoproject.x.asset-payments';
 
@@ -45,6 +46,8 @@ export interface VaultView {
   transfersEnabled: boolean;
   /** A display-only trust label (e.g. an issuer attestation), when a registry carries one. */
   trustLabel?: string;
+  /** The registry's trust labels; ISSUER_CONTROLLED marks a CIP-113 asset (ADR-061 D14). */
+  trustLabels?: string[];
   proof: ProofRef;
   /** ADR-065: a dedicated vault, or a lane of the open vault. Absent on an older node (a dedicated vault). */
   kind?: 'DEDICATED' | 'LANE';
@@ -70,6 +73,8 @@ export interface OpenVaultView {
   /** Lanes listed at genesis; every other lane was listed by governance. */
   genesisLanes: string[];
   laneCount: number;
+  /** Every lane under maxLanes is taken: no further token can be listed. */
+  lanesFull?: boolean;
   lanesProof: ProofRef;
   gate: { bootstrapped: boolean; anchored: boolean; anchorBootstrapHeight: number; proof: ProofRef;
     shardBootstrapTx: string | null; anchorBootstrapTx: string | null; anchorAdvanceTx: string | null };
@@ -92,6 +97,7 @@ export interface ActionState {
 
 export interface DepositRecordView {
   status: string;
+  slot?: number;
   reason: string;
   shape?: string;
   beneficiary?: string;
@@ -116,9 +122,18 @@ export interface HeldDeposit {
   proof: ProofRef;
   claim?: ActionState;
   release?: ActionState;
+  /** The node's recovery guidance for this record (DepositRecovery), at the point the verdicts hold at. */
+  recovery?: Guidance;
+  /** For a record read by outpoint: the scope it was read under, and the point the verdicts hold at. */
+  scopeKind?: DepositScopeKind;
+  committed?: Committed;
 }
 
+export type DepositScopeKind = 'DEDICATED' | 'LANE' | 'OPEN_VAULT' | 'UNLISTED_LANE';
+
 export interface HeldIndex {
+  /** The committed point the index, its records and verdicts were read at (one snapshot). */
+  committed?: Committed;
   entries: HeldDeposit[];
   count: number;
   max: number;
@@ -133,10 +148,11 @@ export interface DepositLookup {
   deposit?: DepositRecordView;
   committed?: Committed;
   proof?: ProofRef;
-  scope?: { vaultId: string; kind: 'DEDICATED' | 'LANE' | 'OPEN_VAULT' | 'UNLISTED_LANE' };
+  scope?: { vaultId: string; kind: DepositScopeKind };
   claim?: ActionState;
   release?: ActionState;
-  refund?: { releasedAtHeight: number; redeemer: string; signedBy: string; paysTo: string; next: string };
+  /** What the record's owner can do now (DepositRecovery), at this answer's committed point. */
+  recovery?: Guidance;
 }
 
 /** Deposit instructions for any asset (ADR-065 D13). */
@@ -144,8 +160,15 @@ export interface AssetInstructions {
   vaultId: string;
   vaultAddress: string;
   resolution: 'DEDICATED' | 'LANE' | 'UNLISTED';
+  /**
+   * What the ledger would record now: CREDITED_IF_FITS (instructions, no amount yet), CREDITED (the builder, exact
+   * amounts), or HELD and claimable later. A deposit that is never credited is refused (NEVER_CREDITED).
+   */
+  outcome: 'CREDITED' | 'CREDITED_IF_FITS' | 'HELD';
   /** True when the deposit would be held. */
   held: boolean;
+  /** The committed point the verdict was read at. */
+  committed?: Committed;
   warnings: string[];
   datumHex: string;
 }
@@ -241,7 +264,9 @@ export interface AddressView {
 }
 
 export class ApiError extends Error {
-  constructor(readonly status: number, readonly code: string, message: string) {
+  /** The error's JSON body, when it had one (e.g. a deposit miss names its scope and deposit id). */
+  constructor(readonly status: number, readonly code: string, message: string,
+              readonly body: Record<string, unknown> = {}) {
     super(message);
   }
 }
@@ -286,8 +311,8 @@ export class PaymentsApi {
     this.get<Record<string, unknown>>(`vaults/${vaultId}/deposit-instructions?address=${addressHex}`
       + `&account=${accountId}`);
   /** One deposit record by outpoint, under its vault id, lane id or OpenVaultId. */
-  deposit = (vaultId: string, txId: string, index: number) =>
-    this.get<DepositLookup>(`vaults/${vaultId}/deposits/${txId}/${index}`);
+  deposit = (vaultId: string, txId: string, index: number, unit?: string) =>
+    this.get<DepositLookup>(`vaults/${vaultId}/deposits/${txId}/${index}${unit ? `?unit=${unit}` : ''}`);
   /** ADR-065 D13: where a deposit of this asset goes, and whether it would be held. */
   assetDepositInstructions = (unit: string, addressHex: string, accountId: string) =>
     this.get<AssetInstructions>(`assets/${unit}/deposit-instructions?address=${addressHex}&account=${accountId}`);
@@ -313,7 +338,8 @@ export class PaymentsApi {
   buildDeposit = (request: Record<string, unknown>) => this.post<{
     unsignedTxCborHex: string; transactionId: string; fee: string; outputIndex: number; depositId: string;
     quantity: string; outputLovelace: string; vaultId?: string; vaultAddress?: string;
-    resolution?: AssetInstructions['resolution']; held?: boolean; warnings?: string[];
+    resolution?: AssetInstructions['resolution']; outcome?: AssetInstructions['outcome']; held?: boolean;
+    warnings?: string[];
   }>('deposits/build', request);
   encodeIntent = (request: Record<string, unknown>) =>
     this.post<{ envelopeHex: string; intentId: string }>('intents/encode', request);
@@ -390,7 +416,7 @@ export class PaymentsApi {
     if (!response.ok) {
       const code = String(body.error ?? body.code ?? response.status);
       const message = String(body.message ?? body.error ?? body.details ?? text ?? response.statusText);
-      throw new ApiError(response.status, code, message);
+      throw new ApiError(response.status, code, message, body);
     }
     return body as T;
   }

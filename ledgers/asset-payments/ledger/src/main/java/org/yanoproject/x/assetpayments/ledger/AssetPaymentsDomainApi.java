@@ -59,6 +59,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.OptionalLong;
 
 /**
@@ -123,6 +124,8 @@ final class AssetPaymentsDomainApi implements DomainApi {
             route(INTENT_MESSAGE, DomainHttpMethod.POST, "intents/message")));
     /** Pages of {@code claims-of} an account view reads to total its reserved claims. */
     static final int RESERVED_PAGES = 8;
+    /** How often a route that combines committed reads is read again when the chain commits in between. */
+    static final int CONSISTENT_ATTEMPTS = 3;
     /** The validity a built deposit gets past the node's L1 tip: two hours of one-second slots. */
     static final long TTL_SLOTS = 7_200;
     /**
@@ -153,8 +156,29 @@ final class AssetPaymentsDomainApi implements DomainApi {
         if (chain == null || !context.queryService().chainIds().contains(chain)) {
             return error(404, "CHAIN_NOT_FOUND", "no app chain with this id is hosted here");
         }
-        Optional<Chain> info = chain(chain);
-        if (info.isEmpty()) return error(404, "NOT_A_PAYMENTS_CHAIN", "this chain does not run asset-payments");
+        // ADR-065 D13: a response that combines several committed reads is built from one committed point; when the
+        // chain commits in between (a read's height or root differs from the INFO read's), the whole route is read
+        // again.
+        Moved last = null;
+        for (int attempt = 0; attempt < CONSISTENT_ATTEMPTS; attempt++) {
+            Optional<Chain> info = chain(chain);
+            if (info.isEmpty()) return error(404, "NOT_A_PAYMENTS_CHAIN", "this chain does not run asset-payments");
+            try {
+                return route(info, request);
+            } catch (Moved moved) {
+                // Read again at the new committed point.
+                last = moved;
+            }
+        }
+        if (last != null && last.inconsistency != null) {
+            throw new DomainApiException(DomainApiException.Code.FAILED, last.inconsistency);
+        }
+        throw new DomainApiException(DomainApiException.Code.BUSY,
+                "the chain committed new blocks during every read of this response; try again");
+    }
+
+    /** One route against one chain read. */
+    private DomainApiResponse route(Optional<Chain> info, DomainApiRequest request) {
         try {
             return switch (request.routeId()) {
                 case INFO -> info(info.get());
@@ -201,7 +225,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
         out.put("profileId", chain.profileId());
         out.put("profileVersion", chain.profileVersion());
         out.put("maxIntentTtlMs", chain.info().maxIntentTtlMs());
-        out.put("actions", AssetPaymentsContract.ACTIONS.stream().sorted().toList());
+        out.put("actions", actions(chain).stream().sorted().toList());
         out.put("sessionActions", AssetPaymentsContract.SESSION_ACTIONS.stream().sorted().toList());
         out.put("depositObserverId", chain.info().depositObserverId());
         out.put("withdrawalsEnabled", !chain.info().payoutObserverId().isEmpty());
@@ -231,15 +255,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
             view.put("depositsEnabled", vault.status().depositsEnabled());
             view.put("transfersEnabled", vault.status().transfersEnabled());
             view.put("proof", proof(chain, AssetPaymentsContract.registryKey(vault.vaultId()), vault.encode()));
-            if (isLane(chain, vault)) {
-                LaneFloor floor = open.floor(vault.vaultId());
-                view.put("funded", floor.funded());
-                view.put("floor", floor.view());
-                // D6: creditable exactly when no gate blocks.
-                List<String> blockers = open.creditBlockers(vault, floor);
-                view.put("creditable", blockers.isEmpty());
-                view.put("creditBlockedBy", blockers);
-            }
+            if (isLane(chain, vault)) view.putAll(open.laneView(vault.vaultId()));
             vaults.add(view);
         }
         out.put("vaults", vaults);
@@ -249,7 +265,8 @@ final class AssetPaymentsDomainApi implements DomainApi {
     }
 
     private DomainApiResponse account(Chain chain, byte[] accountId) {
-        AppQueryResult result = query(chain.id(), PaymentsViewQueries.ACCOUNT, accountId);
+        // Read at INFO's committed point, so every balance's vault or lane is one INFO lists.
+        AppQueryResult result = at(chain, PaymentsViewQueries.ACCOUNT, accountId);
         PaymentsViewQueries.Account view = PaymentsViewQueries.Account.decode(result.payload());
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("chainId", chain.id());
@@ -270,7 +287,9 @@ final class AssetPaymentsDomainApi implements DomainApi {
         AssetAccounts keys = keys();
         List<Object> balances = new ArrayList<>();
         for (PaymentsViewQueries.Leaf leaf : view.leaves()) {
-            RegistryEntryV1 vault = chain.vault(leaf.vaultId()).orElseThrow();
+            // Read at INFO's point, an unknown vault means the views disagree: after the last attempt, an error.
+            RegistryEntryV1 vault = chain.vault(leaf.vaultId()).orElseThrow(() -> new Moved(
+                    "the account view names vault " + leaf.vaultId().hex() + ", which INFO does not list"));
             Optional<ExitLeafV1> exit = leaf.exitLeaf().map(ExitLeafV1::decode);
             Map<String, Object> balance = entryView(chain, vault);
             balance.put("available", exit.map(ExitLeafV1::amount).orElse(BigInteger.ZERO).toString());
@@ -290,17 +309,20 @@ final class AssetPaymentsDomainApi implements DomainApi {
 
     /**
      * ADR-065 D7, D13: the account's held index, {@code ap/held/<AccountId>}, each entry with its deposit record and
-     * whether the owner's {@code CLAIM_DEPOSIT} and {@code RELEASE_DEPOSIT} would apply at this height. The index keeps
-     * at most {@link AssetPaymentsContract#MAX_HELD} entries; a held deposit beyond it is found by outpoint through
-     * the deposit route.
+     * the ledger's verdict on the owner's {@code CLAIM_DEPOSIT} and {@code RELEASE_DEPOSIT} now, all read from one
+     * committed snapshot (its point is {@code committed}). The index keeps at most
+     * {@link AssetPaymentsContract#MAX_HELD} entries; a later held deposit is found by outpoint through the deposit
+     * route.
      */
     private Map<String, Object> held(Chain chain, byte[] accountId) {
-        AppQueryResult result = query(chain.id(), OpenVaultQueries.HELD, accountId);
-        Optional<byte[]> bytes = present(result.payload());
-        List<PaymentsRecords.HeldEntry> entries = bytes.map(PaymentsRecords::decodeHeld).orElse(List.of());
-        OpenState open = entries.isEmpty() ? null : openState(chain);
+        AppQueryResult result = at(chain, OpenVaultViews.HELD_ACTIONS, accountId);
+        OpenVaultViews.HeldActions held = OpenVaultViews.HeldActions.decode(result.payload());
+        List<PaymentsRecords.HeldEntry> index = held.held().map(PaymentsRecords::decodeHeld).orElse(List.of());
+        OpenState open = index.isEmpty() ? null : openState(chain);
         List<Object> views = new ArrayList<>();
-        for (PaymentsRecords.HeldEntry entry : entries) {
+        for (int i = 0; i < index.size(); i++) {
+            PaymentsRecords.HeldEntry entry = index.get(i);
+            OpenVaultViews.DepositActions actions = held.entries().get(i);
             Map<String, Object> view = new LinkedHashMap<>();
             view.put("depositId", entry.depositId().hex());
             view.put("laneId", entry.laneId().hex());
@@ -309,27 +331,42 @@ final class AssetPaymentsDomainApi implements DomainApi {
             view.put("listed", lane.isPresent());
             view.put("lane", lane.map(found -> {
                 Map<String, Object> laneView = entryView(chain, found);
-                laneView.put("funded", open.floor(found.vaultId()).funded());
+                laneView.putAll(open.laneView(found.vaultId()));
                 return (Object) laneView;
             }).orElse(null));
-            AppQueryResult recordResult = query(chain.id(), SettlementQueries.DEPOSIT, entry.depositId().bytes());
-            Optional<DepositRecordV1> record = SettlementQueries.decodeDeposit(entry.depositId(),
-                    recordResult.payload());
-            view.put("deposit", record.map(AssetPaymentsDomainApi::recordView).orElse(null));
-            view.put("proof", proof(recordResult, chain.id(), depositKey(chain, entry.depositId()),
-                    record.map(DepositRecordV1::encode).orElse(null)));
-            record.ifPresent(value -> view.putAll(actionsView(open.eligibility(value, Optional.of(accountId)))));
+            putActions(chain, result, view, actions);
+            view.put("recovery", recovery(chain, open, actions.record().map(DepositRecordV1::decode), entry.laneId(),
+                    Optional.of(entry.asset()), Optional.of(actions.claim()), Optional.of(actions.release())));
             views.add(view);
         }
         Map<String, Object> out = new LinkedHashMap<>();
+        out.put("committed", committed(result));
         out.put("entries", views);
-        out.put("count", entries.size());
+        out.put("count", index.size());
         out.put("max", AssetPaymentsContract.MAX_HELD);
-        out.put("full", entries.size() >= AssetPaymentsContract.MAX_HELD);
+        out.put("full", index.size() >= AssetPaymentsContract.MAX_HELD);
         out.put("note", "the index lists at most " + AssetPaymentsContract.MAX_HELD + " held deposits; a later one is "
                 + "still recorded and claimable, and is read by outpoint at vaults/{laneId}/deposits/{tx}/{index}");
-        out.put("proof", proof(result, chain.id(), AssetPaymentsContract.heldKey(accountId), bytes.orElse(null)));
+        out.put("proof", proof(result, chain.id(), AssetPaymentsContract.heldKey(accountId), held.held().orElse(null)));
         return out;
+    }
+
+    /** A record, its proof and the ledger's claim and release verdicts, from one deposit-actions read. */
+    private void putActions(Chain chain, AppQueryResult result, Map<String, Object> view,
+                            OpenVaultViews.DepositActions actions) {
+        Optional<DepositRecordV1> record = actions.record().map(DepositRecordV1::decode);
+        view.put("deposit", record.map(AssetPaymentsDomainApi::recordView).orElse(null));
+        view.put("proof", proof(result, chain.id(), depositKey(chain, actions.depositId()),
+                actions.record().orElse(null)));
+        view.put("claim", actionView(actions.claim()));
+        view.put("release", actionView(actions.release()));
+    }
+
+    private static Map<String, Object> actionView(String refusal) {
+        Map<String, Object> view = new LinkedHashMap<>();
+        view.put("possible", refusal.isEmpty());
+        view.put("blockedBy", refusal.isEmpty() ? List.of() : List.of(refusal));
+        return view;
     }
 
     private DomainApiResponse sessions(Chain chain, byte[] accountId) {
@@ -479,8 +516,10 @@ final class AssetPaymentsDomainApi implements DomainApi {
                 .orElseThrow(() -> new BadRequest("ADDRESS_REQUIRED", "address (the depositing wallet) is required")));
         Beneficiary beneficiary = beneficiary(chain, depositor, single(query, "account"));
         if (beneficiary.failure() != null) return beneficiary.failure();
-        OpenState open = openState(chain);
-        DomainApiResponse refused = depositRefusal(chain, target, open, depositor, tipSlot());
+        // No amount yet: probe the headroom with the smallest credit, and promise credit only "if the amount fits".
+        Outcome outcome = outcome(chain, target, beneficiary.datum().beneficiaryAccount(), BigInteger.ONE,
+                target.entry().asset().isAda() ? BigInteger.ZERO : BigInteger.ONE, false);
+        DomainApiResponse refused = depositRefusal(chain, target, outcome, depositor, tipSlot());
         if (refused != null) return refused;
         Map<String, Object> out = targetView(chain, target);
         out.put("chainId", chain.id());
@@ -494,79 +533,164 @@ final class AssetPaymentsDomainApi implements DomainApi {
         List<String> rules = new ArrayList<>();
         rules.add("one output at vaultAddress with this exact inline datum");
         if (target.resolution().equals(DEDICATED)) {
-            rules.add(vault.asset().isAda() ? "lovelace only; the whole output is credited"
-                    : "the vault's token and lovelace only; the lovelace becomes your min-ADA credit (D11)");
+            rules.add(vault.asset().isAda() ? "lovelace only; the whole output is credited if it fits the account's "
+                    + "balance limits (the builder checks the exact amount)"
+                    : "the vault's token and lovelace only; credited if the amount fits the account's balance limits "
+                    + "(the builder checks the exact amount): the lovelace becomes your min-ADA credit (D11)");
         } else {
-            rules.add("this one token and lovelace only; the lovelace becomes your min-ADA credit (ADR-059 D11). "
-                    + "A second token makes the output MIXED_ASSETS and lovelace alone NOT_A_TOKEN: never credited");
+            rules.add("this one token and lovelace only. A second token makes the output MIXED_ASSETS and lovelace "
+                    + "alone NOT_A_TOKEN: both are never credited, only released");
+            rules.add(outcome.held() ? "held: once you claim it, the token and the output's lovelace (as min-ADA "
+                    + "credit) are credited; or release it for a refund"
+                    : "credited if the amount fits the account's balance limits (the builder checks the exact amount): "
+                    + "the lovelace becomes your min-ADA credit (D11)");
         }
-        rules.add("credited after the chain's L1 stability depth and the next app-chain block");
+        rules.add("recorded after the chain's L1 stability depth and the next app-chain block");
         out.put("rules", rules);
-        out.putAll(heldView(chain, target, open));
+        out.putAll(outcomeView(chain, target, outcome));
         return ok(out);
     }
 
-    /** The open-vault, freeze, pause and activation refusals shared by the instructions and the builder. */
-    private DomainApiResponse depositRefusal(Chain chain, Target target, OpenState open, byte[] depositor,
+    /**
+     * ADR-065 D7: what the ledger would record for this deposit now, from one committed read of its own checks:
+     * credited, held ({@code PENDING_LISTING}: an unlisted token, or a listed lane not yet funded, bootstrapped or
+     * anchored, so claimable later), or never credited (only releasable or sweepable: deposits paused, the credit
+     * checks refuse, or a token of a CIP-113 policy that can never be listed).
+     */
+    private record Outcome(String kind, List<String> codes) {
+        /** Credited at admission: judged with the exact amounts (the builder). */
+        static final String CREDITED = "CREDITED";
+        /** Credited at admission if the amount fits the balance limits: judged without amounts (the instructions). */
+        static final String CREDITED_IF_FITS = "CREDITED_IF_FITS";
+        static final String HELD = "HELD";
+        static final String NEVER_CREDITED = "NEVER_CREDITED";
+
+        boolean held() {
+            return kind.equals(HELD);
+        }
+    }
+
+    /** D6 gates whose deposit is held as PENDING_LISTING (D7) and can still become creditable. */
+    private static final Set<String> HOLDING_GATES = Set.of("LANE_NOT_LISTED", "LANE_NOT_FUNDED", "NOT_BOOTSTRAPPED",
+            "NOT_ANCHORED");
+
+    /**
+     * What the ledger would record for a deposit of {@code amount} and {@code lovelace} now ({@code exact}: those
+     * are the deposit's own amounts; otherwise the smallest credit, probing the headroom). An unlisted token that can
+     * never be listed (a CIP-113 policy, or no lane left under {@code max-lanes}) is held at admission but could only
+     * ever be released, so it counts as never credited; so does a deposit whose credit the credit checks refuse.
+     */
+    private Outcome outcome(Chain chain, Target target, byte[] beneficiary, BigInteger amount, BigInteger lovelace,
+                            boolean exact) {
+        AppQueryResult result = at(chain, OpenVaultViews.CREDIT_PROBE, OpenVaultViews.probeRequest(
+                target.entry().vaultId(), beneficiary, amount, lovelace));
+        List<String> codes = new ArrayList<>(OpenVaultViews.decodeCodes(result.payload()));
+        if (target.resolution().equals(UNLISTED)) {
+            if (cip113Policy(chain, target.entry().asset())) codes.add("CIP113_POLICY");
+            if (lanesFull(chain)) codes.add("LANES_FULL");
+        }
+        if (codes.isEmpty()) return new Outcome(exact ? Outcome.CREDITED : Outcome.CREDITED_IF_FITS, codes);
+        boolean never = codes.stream().anyMatch(code -> !HOLDING_GATES.contains(code))
+                || target.resolution().equals(DEDICATED);
+        return never ? new Outcome(Outcome.NEVER_CREDITED, List.copyOf(codes)) : new Outcome(Outcome.HELD, codes);
+    }
+
+    /** ADR-065 D6 condition 4: every lane under {@code max-lanes} is taken, so no further token can be listed. */
+    private static boolean lanesFull(Chain chain) {
+        return chain.info().openVault().map(open -> chain.info().vaults().stream()
+                .filter(entry -> isLane(chain, entry)).count() >= open.maxLanes()).orElse(false);
+    }
+
+    /** ADR-065 D6 condition 5: a token under a CIP-113 asset's policy can never be listed as a lane. */
+    private static boolean cip113Policy(Chain chain, AssetId asset) {
+        return chain.info().vaults().stream().anyMatch(vault -> vault.custody().isPresent()
+                && Arrays.equals(vault.asset().policyId(), asset.policyId()));
+    }
+
+    /**
+     * The freeze, pause, never-credited and activation refusals shared by the instructions and the builder, each
+     * naming its target ({@code vaultId}) and the committed point it was judged at, so a client can tell that the
+     * refusal answers its request at the point it shows.
+     */
+    private DomainApiResponse depositRefusal(Chain chain, Target target, Outcome outcome, byte[] depositor,
                                              OptionalLong tip) {
+        Map<String, Object> body = refusalBody(chain, target, outcome, depositor, tip);
+        if (body == null) return null;
+        int status = (int) body.remove("status");
+        body.put("vaultId", target.entry().vaultId().hex());
+        body.put("committed", committed(chain.result()));
+        return respond(status, body);
+    }
+
+    private Map<String, Object> refusalBody(Chain chain, Target target, Outcome outcome, byte[] depositor,
+                                            OptionalLong tip) {
         RegistryEntryV1 vault = target.entry();
-        if (open.frozen()) {
-            return error(409, "EXIT_MODE", "the ledger has recorded exit mode: it credits no deposit now");
+        if (outcome.codes().contains("EXIT_MODE")) {
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("error", "EXIT_MODE");
+            body.put("message", "the ledger has recorded exit mode: it credits no deposit now, and an output sent "
+                    + "now is in no frozen root, so it could only be refunded with RefundAbsent to a payable refund "
+                    + "address");
+            body.put("recovery", recovery(chain, openState(chain), Optional.empty(), vault.vaultId(),
+                    Optional.of(vault.asset()), Optional.empty(), Optional.empty()));
+            body.put("status", 409);
+            return body;
         }
-        if (!vault.status().depositsEnabled()) {
-            return error(409, "DEPOSITS_PAUSED", "this vault does not credit deposits now");
+        if (!vault.status().depositsEnabled() || outcome.codes().contains("DEPOSITS_PAUSED")) {
+            return errorBody(409, "DEPOSITS_PAUSED", "this vault does not credit deposits now");
         }
-        DomainApiResponse inactive = notActive(vault, tip);
+        if (outcome.kind().equals(Outcome.NEVER_CREDITED)) {
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("error", "NEVER_CREDITED");
+            body.put("message", "the ledger would never credit this deposit (" + String.join(", ", outcome.codes())
+                    + "): " + (target.resolution().equals(DEDICATED)
+                    ? "a dedicated vault would record it uncredited, and such a record never changes: it leaves only "
+                    + "through a governed sweep"
+                    : "at best it is held and can only be released for a refund, never claimed, on this chain")
+                    + "; so this API does not build it");
+            body.put("blockedBy", outcome.codes());
+            body.put("status", 409);
+            return body;
+        }
+        Map<String, Object> inactive = notActive(vault, tip);
         if (inactive != null) return inactive;
         // ADR-065 D7: an open-vault deposit whose refund address the vault cannot pay is DATUM_MALFORMED.
         if (!target.resolution().equals(DEDICATED) && !CardanoAddresses.payableRefundAddress(depositor,
                 chain.domain().addressNetworkId(), vault.scriptHash())) {
-            return error(422, "UNPAYABLE_REFUND_ADDRESS", "the open vault cannot refund to this address; deposit from "
-                    + "a payment address of this network (a deposit with it would be recorded DATUM_MALFORMED)");
+            return errorBody(422, "UNPAYABLE_REFUND_ADDRESS", "the open vault cannot refund to this address; deposit "
+                    + "from a payment address of this network (a deposit with it would be recorded DATUM_MALFORMED)");
         }
         return null;
     }
 
     /**
-     * ADR-065 D7: whether a deposit to this target is held, and what the depositor must know: an unlisted token is
-     * held until governance lists it and its lane is creditable, a listed lane that is not creditable holds it until it
-     * is, and an asset with a dedicated vault must never be sent to the open vault.
+     * ADR-065 D7: the outcome, whether the deposit is held, and what the depositor must know: a held deposit is claimed
+     * later or released, and an asset with a dedicated vault must never be sent to the open vault.
      */
-    private Map<String, Object> heldView(Chain chain, Target target, OpenState open) {
+    private Map<String, Object> outcomeView(Chain chain, Target target, Outcome outcome) {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("resolution", target.resolution());
+        out.put("outcome", outcome.kind());
+        out.put("held", outcome.held());
+        out.put("heldBy", outcome.held() ? outcome.codes() : List.of());
         List<String> warnings = new ArrayList<>();
-        boolean held;
         String release = "You can instead release it with RELEASE_DEPOSIT (one signed message) and then refund it on "
                 + "Cardano: a RefundReleased transaction signed by your refund key, once an anchor covers the release.";
-        switch (target.resolution()) {
-            case UNLISTED -> {
-                held = true;
-                warnings.add("HELD_UNTIL_LISTED: this token is not listed on this ledger. A deposit to the open vault "
-                        + "is recorded UNCREDITED(PENDING_LISTING) and held: it is credited only after governance "
-                        + "lists the token and its lane is funded, when you claim it with CLAIM_DEPOSIT. " + release);
-            }
-            case LANE -> {
-                LaneFloor floor = open.floor(target.entry().vaultId());
-                List<String> blockers = open.creditBlockers(target.entry(), floor);
-                out.put("funded", floor.funded());
-                out.put("creditBlockedBy", blockers);
-                held = !blockers.isEmpty();
-                if (!blockers.isEmpty()) {
-                    warnings.add("HELD_UNTIL_CREDITABLE: this lane is listed but not creditable yet (" + String.join(
-                            ", ", blockers) + "). A deposit now is held as UNCREDITED(PENDING_LISTING); claim it with "
-                            + "CLAIM_DEPOSIT once the lane is creditable. " + release);
-                }
-            }
-            default -> {
-                held = false;
-                if (open.configured() && !target.entry().asset().isAda()) {
-                    warnings.add("DEDICATED_VAULT: send this asset to its dedicated vault's address only. Sent to "
-                            + "the open vault it is recorded UNCREDITED(DEDICATED_ASSET) and can only be released.");
-                }
-            }
+        if (target.resolution().equals(UNLISTED)) {
+            warnings.add("HELD_UNTIL_LISTED: this token is not listed on this ledger. A deposit to the open vault "
+                    + "is recorded UNCREDITED(PENDING_LISTING) and held: it is credited only after governance "
+                    + "lists the token and its lane is funded, when you claim it with CLAIM_DEPOSIT. " + release);
+        } else if (outcome.held()) {
+            warnings.add("HELD_UNTIL_CREDITABLE: this lane is listed but not creditable yet (" + String.join(", ",
+                    outcome.codes()) + "). A deposit now is held as UNCREDITED(PENDING_LISTING); claim it with "
+                    + "CLAIM_DEPOSIT once the lane is creditable. " + release);
         }
-        out.put("held", held);
+        if (target.resolution().equals(LANE)) out.putAll(openState(chain).laneView(target.entry().vaultId()));
+        if (target.resolution().equals(DEDICATED) && chain.info().openVault().isPresent()
+                && !target.entry().asset().isAda()) {
+            warnings.add("DEDICATED_VAULT: send this asset to its dedicated vault's address only. Sent to the open "
+                    + "vault it is recorded UNCREDITED(DEDICATED_ASSET): never credited, only released.");
+        }
         out.put("warnings", warnings);
         return out;
     }
@@ -576,13 +700,22 @@ final class AssetPaymentsDomainApi implements DomainApi {
         Hash32 txId = hash(request, "tx_id");
         long index = parseLong(request.pathParameters().get("output_index"), "output_index", 0, 65_535);
         // ADR-065 D7: a held deposit of an unlisted lane, or an open-vault output under OpenVaultId, has a record under
-        // an id that is no registry entry; derive the DepositId and read the record before refusing the scope.
+        // an id that is no registry entry; derive the DepositId and read the record before refusing the scope. The
+        // record and the ledger's verdicts come from one snapshot at the chain's INFO point.
         Hash32 depositId = GatewayIds.depositId(vaultId, txId, index);
-        AppQueryResult result = query(chain.id(), SettlementQueries.DEPOSIT, depositId.bytes());
-        Optional<DepositRecordV1> record = SettlementQueries.decodeDeposit(depositId, result.payload());
+        AppQueryResult result = at(chain, OpenVaultViews.DEPOSIT_ACTIONS,
+                OpenVaultViews.depositActionsRequest(depositId, Optional.empty()));
+        OpenVaultViews.DepositActions actions = OpenVaultViews.DepositActions.decode(result.payload());
+        Optional<DepositRecordV1> record = actions.record().map(DepositRecordV1::decode);
         if (record.isEmpty() && chain.vault(vaultId).isEmpty()) {
-            return error(404, "UNKNOWN_VAULT",
-                    "no vault with this id is registered and no deposit is recorded under it");
+            // The miss names what was looked up, so a client can bind it to its request.
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("error", "UNKNOWN_VAULT");
+            body.put("message", "no vault with this id is registered and no deposit is recorded under it");
+            body.put("scope", Map.of("vaultId", vaultId.hex()));
+            body.put("depositId", depositId.hex());
+            body.put("committed", committed(result));
+            return respond(404, body);
         }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("chainId", chain.id());
@@ -594,11 +727,18 @@ final class AssetPaymentsDomainApi implements DomainApi {
         out.put("scope", scopeView(chain, vaultId));
         record.ifPresent(value -> {
             out.put("deposit", recordView(value));
-            // ADR-065 D8, D9: what the beneficiary's owner could do with this record now (signer not known here).
-            if (!isDedicated(chain, value.vaultId())) out.putAll(actionsView(openState(chain).eligibility(value,
-                    Optional.empty())));
-            if (value.reason() == DepositAdmission.Reason.RELEASED) out.put("refund", refundView(value));
+            // ADR-065 D8, D9: what the beneficiary's owner could do with this record now (the ledger's verdict).
+            if (!isDedicated(chain, value.vaultId())) {
+                out.put("claim", actionView(actions.claim()));
+                out.put("release", actionView(actions.release()));
+            }
         });
+        // ADR-065 D9, D16: what its owner can do now, from the freeze read at this response's committed point.
+        // W38: the token from the beneficiary's held-index entry, else a unit whose lane id is this scope.
+        out.put("recovery", recovery(chain, openState(chain), record, vaultId,
+                resolveAsset(chain, record, vaultId, request.queryParameters()),
+                record.isPresent() ? Optional.of(actions.claim()) : Optional.empty(),
+                record.isPresent() ? Optional.of(actions.release()) : Optional.empty()));
         return ok(out);
     }
 
@@ -622,20 +762,71 @@ final class AssetPaymentsDomainApi implements DomainApi {
     }
 
     /**
-     * ADR-065 D9, V22: a released deposit's next step. The refund is an L1 {@code RefundReleased} transaction that the
-     * deposit's refund key signs, proving this record under an anchor at or above the release height; it pays the
-     * refund address fixed in the deposit datum. This API does not build it.
+     * ADR-065 D7-D9, D16: the recovery guidance ({@link DepositRecovery}) for a record (or an output with no record)
+     * under {@code scope}, from the facts at this response's committed point: the freeze and frozen height, the vault
+     * kind, the lane's state, the ledger's claim verdict on the record, whether its token can be listed (unknown when
+     * the token is not known), and, for a credited record in exit mode, whether its holder's exit leaf holds a balance.
      */
-    private static Map<String, Object> refundView(DepositRecordV1 value) {
-        Map<String, Object> view = new LinkedHashMap<>();
-        view.put("releasedAtHeight", value.height());
-        view.put("redeemer", "RefundReleased");
-        view.put("signedBy", "the deposit datum's refundKeyHash");
-        view.put("paysTo", "the deposit datum's refundAddress");
-        view.put("next", "once an anchor at app height " + value.height() + " or later is on L1, sign a RefundReleased "
-                + "spend of outpoint " + value.txId().hex() + "#" + value.outputIndex() + " with the refund key; it "
-                + "proves deposit/" + value.depositId().hex() + " = UNCREDITED(RELEASED) under that anchor's root");
-        return view;
+    private Map<String, Object> recovery(Chain chain, OpenState open, Optional<DepositRecordV1> record, Hash32 scope,
+                                         Optional<AssetId> asset, Optional<String> claimVerdict,
+                                         Optional<String> releaseVerdict) {
+        boolean dedicated = isDedicated(chain, scope);
+        Optional<RegistryEntryV1> lane = chain.vault(scope).filter(entry -> isLane(chain, entry));
+        Optional<DepositRecovery.Lane> state = lane.map(entry -> new DepositRecovery.Lane(entry.status().name(),
+                Boolean.TRUE.equals(open.laneView(entry.vaultId()).get("creditable"))));
+        DepositRecovery.Listability listability;
+        if (chain.info().openVault().isEmpty() || lanesFull(chain)) {
+            listability = DepositRecovery.Listability.NEVER;
+        } else if (asset.isPresent()) {
+            listability = cip113Policy(chain, asset.get()) ? DepositRecovery.Listability.NEVER
+                    : DepositRecovery.Listability.LISTABLE;
+        } else {
+            listability = DepositRecovery.Listability.UNKNOWN;
+        }
+        // W44: the frozen root's exit leaf is what BalanceExit proves. The live leaf equals it only when the freeze was
+        // recorded at the frozen height; otherwise nothing is established and the frozen root is named as condition.
+        Optional<Boolean> exitBalance = Optional.empty();
+        if (open.frozen() && open.exitRecordedHeight() <= open.frozenHeight()
+                && record.filter(value -> value.status() == DepositRecordV1.Status.CREDITED
+                && value.beneficiary().length == 28).isPresent()) {
+            exitBalance = Optional.of(holdsExitBalance(chain, record.get().vaultId(), record.get().beneficiary()));
+        }
+        return DepositRecovery.of(new DepositRecovery.Input(open.frozen(),
+                open.frozen() ? OptionalLong.of(open.frozenHeight()) : OptionalLong.empty(),
+                record.map(DepositRecovery.Record::of), dedicated, state, listability, claimVerdict, releaseVerdict,
+                exitBalance))
+                .view();
+    }
+
+    /** W42: whether {@code holder}'s exit leaf for {@code vaultId} holds a token or lovelace balance now. */
+    private boolean holdsExitBalance(Chain chain, Hash32 vaultId, byte[] holder) {
+        PaymentsViewQueries.Account account = PaymentsViewQueries.Account.decode(
+                at(chain, PaymentsViewQueries.ACCOUNT, holder).payload());
+        return account.leaves().stream().filter(leaf -> leaf.vaultId().equals(vaultId)).findFirst()
+                .flatMap(PaymentsViewQueries.Leaf::exitLeaf).map(ExitLeafV1::decode)
+                .filter(leaf -> leaf.amount().signum() > 0 || leaf.vaultLovelace().signum() > 0).isPresent();
+    }
+
+    /**
+     * W38: a looked-up record's token, which the record does not name: its beneficiary's held-index entry for it,
+     * else a {@code unit} query parameter whose lane id is {@code scope}; otherwise unknown.
+     */
+    private Optional<AssetId> resolveAsset(Chain chain, Optional<DepositRecordV1> record, Hash32 scope,
+                                           Map<String, List<String>> query) {
+        if (record.isPresent() && record.get().beneficiary().length == 28) {
+            byte[] held = at(chain, OpenVaultQueries.HELD, record.get().beneficiary()).payload();
+            if (held.length > 0) {
+                Optional<AssetId> indexed = PaymentsRecords.decodeHeld(held).stream()
+                        .filter(entry -> entry.depositId().equals(record.get().depositId()))
+                        .map(PaymentsRecords.HeldEntry::asset).findFirst();
+                if (indexed.isPresent()) return indexed;
+            }
+        }
+        Optional<String> unit = single(query, "unit");
+        if (unit.isEmpty()) return Optional.empty();
+        AssetId asset = unit(unit.get());
+        return !asset.isAda() && GatewayIds.laneId(chain.domainId(), asset).equals(scope) ? Optional.of(asset)
+                : Optional.empty();
     }
 
     /** ADR-065: which kind of scope a deposit route's {@code vault_id} names. */
@@ -692,8 +883,10 @@ final class AssetPaymentsDomainApi implements DomainApi {
             return error(409, "L1_TIP_UNKNOWN", "this node does not know its L1 tip, so it cannot bound the deposit's "
                     + "validity; try again when it follows L1");
         }
-        OpenState open = openState(chain);
-        DomainApiResponse refused = depositRefusal(chain, target, open, change, tip);
+        // The outcome is judged with the lovelace asked for; the built output may carry more (its min-UTxO), and is
+        // judged again below with the exact values.
+        Outcome outcome = outcome(chain, target, beneficiary.datum().beneficiaryAccount(), quantity, lovelace, true);
+        DomainApiResponse refused = depositRefusal(chain, target, outcome, change, tip);
         if (refused != null) return refused;
         DepositTransactionBuilder.FeeParameters fees;
         try {
@@ -710,6 +903,10 @@ final class AssetPaymentsDomainApi implements DomainApi {
         } catch (IllegalStateException cannotPay) {
             return error(409, "CANNOT_BUILD", cannotPay.getMessage());
         }
+        outcome = outcome(chain, target, beneficiary.datum().beneficiaryAccount(), built.outputQuantity(),
+                target.entry().asset().isAda() ? BigInteger.ZERO : built.outputLovelace(), true);
+        refused = depositRefusal(chain, target, outcome, change, tip);
+        if (refused != null) return refused;
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("chainId", chain.id());
         out.put("unsignedTxCborHex", HEX.formatHex(built.cbor()));
@@ -729,12 +926,16 @@ final class AssetPaymentsDomainApi implements DomainApi {
         out.put("inputs", built.inputs());
         out.put("validToSlot", built.validToSlot());
         out.put("next", "sign with CIP-30 signTx(unsignedTxCborHex, false), add the witness set, and submit");
-        out.putAll(heldView(chain, target, open));
+        out.putAll(outcomeView(chain, target, outcome));
         return ok(out);
     }
 
     private DomainApiResponse intentEncode(Chain chain, JsonNode body) {
         String requested = body.path("action").asText();
+        if (AssetPaymentsContract.OPEN_VAULT_ACTIONS.contains(requested) && !actions(chain).contains(requested)) {
+            return error(422, "UNSUPPORTED_ACTION", "this chain has no open vault, so it does not execute "
+                    + requested);
+        }
         if (AssetPaymentsContract.OPEN_VAULT_ACTIONS.contains(requested)
                 && !body.path("authorizer").path("kind").asText("OWNER").equals("OWNER")) {
             throw new BadRequest("OWNER_ONLY", requested + " is signed by the account's owner, never by a session");
@@ -801,7 +1002,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
         }
         String action = authorized.envelope().action();
         boolean depositAction = AssetPaymentsContract.OPEN_VAULT_ACTIONS.contains(action);
-        if (!AssetPaymentsContract.ACTIONS.contains(action) && !depositAction) {
+        if (!actions(chain).contains(action)) {
             return error(422, "UNSUPPORTED_ACTION", "this ledger does not execute " + action);
         }
         AppQueryResult receipt = query(chain.id(), PaymentsViewQueries.RECEIPT, authorized.intentId().bytes());
@@ -835,10 +1036,18 @@ final class AssetPaymentsDomainApi implements DomainApi {
     static final String LANE = "LANE";
     static final String UNLISTED = "UNLISTED";
 
+    /** ADR-065: the user actions this chain executes; the two open-vault ones only with an open vault (I55). */
+    private static Set<String> actions(Chain chain) {
+        if (chain.info().openVault().isEmpty()) return AssetPaymentsContract.ACTIONS;
+        Set<String> all = new java.util.TreeSet<>(AssetPaymentsContract.ACTIONS);
+        all.addAll(AssetPaymentsContract.OPEN_VAULT_ACTIONS);
+        return all;
+    }
+
     /**
-     * The advisory pre-check of a signed {@code CLAIM_DEPOSIT} or {@code RELEASE_DEPOSIT}: the ledger's own refusal
-     * codes against the record, the lane and the gate as committed now (D8, D9), and the exit-mode freeze (D16), so a
-     * client never submits one the ledger would reject at this height. The ledger decides again at block time.
+     * The advisory pre-check of a signed {@code CLAIM_DEPOSIT} or {@code RELEASE_DEPOSIT}: the ledger's own verdict on
+     * the record for this signer at one committed snapshot (D8, D9, D16), so a client never submits one the ledger
+     * would reject at this height. The ledger decides again at block time.
      */
     private DomainApiResponse depositActionRefusal(Chain chain, WalletAuthorizer.Authorized authorized) {
         if (authorized.grant().isPresent()) {
@@ -850,22 +1059,16 @@ final class AssetPaymentsDomainApi implements DomainApi {
         } catch (IllegalArgumentException invalid) {
             return error(422, "BAD_BODY", "the body is not [deposit_id]");
         }
-        OpenState open = openState(chain);
-        AppQueryResult result = query(chain.id(), SettlementQueries.DEPOSIT, depositId.bytes());
-        Optional<DepositRecordV1> record = SettlementQueries.decodeDeposit(depositId, result.payload());
-        if (record.isEmpty()) {
-            return error(409, open.frozen() ? "EXIT_MODE" : "UNKNOWN_DEPOSIT", "no deposit is recorded under "
-                    + depositId.hex());
-        }
-        Eligibility eligibility = open.eligibility(record.get(), Optional.of(authorized.envelope().accountId()));
-        List<String> blockers = authorized.envelope().action().equals(AssetPaymentsContract.CLAIM_DEPOSIT)
-                ? eligibility.claim() : eligibility.release();
-        if (blockers.isEmpty()) return null;
+        OpenVaultViews.DepositActions actions = OpenVaultViews.DepositActions.decode(at(chain,
+                OpenVaultViews.DEPOSIT_ACTIONS, OpenVaultViews.depositActionsRequest(depositId,
+                        Optional.of(authorized.envelope().accountId()))).payload());
+        String refusal = authorized.envelope().action().equals(AssetPaymentsContract.CLAIM_DEPOSIT)
+                ? actions.claim() : actions.release();
+        if (refusal.isEmpty()) return null;
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("error", blockers.getFirst());
-        out.put("message", "the ledger would reject this " + authorized.envelope().action() + " now: "
-                + String.join(", ", blockers));
-        out.put("blockedBy", blockers);
+        out.put("error", refusal);
+        out.put("message", "the ledger would reject this " + authorized.envelope().action() + " now: " + refusal);
+        out.put("blockedBy", List.of(refusal));
         return respond(409, out);
     }
 
@@ -938,142 +1141,75 @@ final class AssetPaymentsDomainApi implements DomainApi {
                 ignored -> Optional.empty()).recordKey(depositId);
     }
 
-    private static Optional<byte[]> present(byte[] payload) {
-        return payload == null || payload.length == 0 ? Optional.empty() : Optional.of(payload);
-    }
-
-    /** A lane's recorded top-ups against the open vault's continuation floor (D6 gate 1). */
-    private record LaneFloor(BigInteger recorded, BigInteger required, Map<String, Object> proof) {
-        boolean funded() {
-            return recorded.compareTo(required) >= 0;
-        }
-
-        Map<String, Object> view() {
-            Map<String, Object> view = new LinkedHashMap<>();
-            view.put("recordedLovelace", recorded.toString());
-            view.put("requiredLovelace", required.toString());
-            view.put("proof", proof);
-            return view;
-        }
-    }
-
-    /** The ledger's refusal codes for the owner's claim and release of one record, in the ledger's order. */
-    private record Eligibility(List<String> claim, List<String> release) { }
-
-    private static Map<String, Object> actionsView(Eligibility eligibility) {
-        Map<String, Object> claim = new LinkedHashMap<>();
-        claim.put("possible", eligibility.claim().isEmpty());
-        claim.put("blockedBy", eligibility.claim());
-        Map<String, Object> release = new LinkedHashMap<>();
-        release.put("possible", eligibility.release().isEmpty());
-        release.put("blockedBy", eligibility.release());
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("claim", claim);
-        out.put("release", release);
-        return out;
-    }
-
     private OpenState openState(Chain chain) {
         return new OpenState(chain);
     }
 
     /**
-     * ADR-065: the open-vault state one request reads, each fact from the committed queries with its proof: the
-     * listed lanes, the credit gate (D6 gates 2, 3), the exit-mode freeze (D16) and each lane's recorded floor.
+     * ADR-065: the open vault's committed state for one response, read in one snapshot at the chain's INFO point:
+     * the credit gate, the exit-mode freeze, and each lane's recorded floor with the ledger's D6 verdict.
      */
     private final class OpenState {
         private final Chain chain;
-        private final AppQueryResult gateResult;
-        private final Optional<byte[]> gateBytes;
+        private final AppQueryResult result;
+        private final OpenVaultViews.OpenVaultState state;
         private final PaymentsRecords.OpenVaultGateV1 gate;
-        private final AppQueryResult exitResult;
-        private final Optional<byte[]> exitBytes;
-        private final AppQueryResult lanesResult;
-        private final Optional<byte[]> lanesBytes;
-        private final Map<Hash32, LaneFloor> floors = new LinkedHashMap<>();
 
         OpenState(Chain chain) {
             this.chain = chain;
-            gateResult = query(chain.id(), OpenVaultQueries.OPEN_VAULT_GATE, new byte[0]);
-            gateBytes = present(gateResult.payload());
-            gate = gateBytes.map(PaymentsRecords.OpenVaultGateV1::decode)
+            if (chain.info().openVault().isPresent()) {
+                this.result = at(chain, OpenVaultViews.OPEN_VAULT_STATE, new byte[0]);
+                this.state = OpenVaultViews.OpenVaultState.decode(result.payload());
+            } else {
+                // A dedicated-only chain has no open-vault state; its freeze is one fact, read at INFO's point.
+                this.result = at(chain, OpenVaultQueries.EXIT_MODE, new byte[0]);
+                byte[] exit = result.payload();
+                this.state = new OpenVaultViews.OpenVaultState(Optional.empty(),
+                        exit.length == 0 ? Optional.empty() : Optional.of(exit), List.of(), Optional.empty());
+            }
+            this.gate = state.gate().map(PaymentsRecords.OpenVaultGateV1::decode)
                     .orElse(PaymentsRecords.OpenVaultGateV1.NONE);
-            exitResult = query(chain.id(), OpenVaultQueries.EXIT_MODE, new byte[0]);
-            exitBytes = present(exitResult.payload());
-            lanesResult = query(chain.id(), OpenVaultQueries.LANES, new byte[0]);
-            lanesBytes = present(lanesResult.payload());
         }
 
         boolean frozen() {
-            return exitBytes.isPresent();
+            return state.exitMode().isPresent();
         }
 
-        /** The genesis configured an open vault (its settings come with the INFO view). */
-        boolean configured() {
-            return chain.info().openVault().isPresent();
+        /** The app height that recorded exit mode; 0 before. */
+        long exitRecordedHeight() {
+            return state.exitMode().map(PaymentsRecords.ExitModeV1::decode).map(PaymentsRecords.ExitModeV1::height)
+                    .orElse(0L);
         }
 
-        LaneFloor floor(Hash32 laneId) {
-            return floors.computeIfAbsent(laneId, id -> {
-                AppQueryResult result = query(chain.id(), OpenVaultQueries.LANE_FLOOR, id.bytes());
-                Optional<byte[]> bytes = present(result.payload());
-                // A lane exists only with an open vault, whose continuation floor the INFO view carries.
-                return new LaneFloor(bytes.map(PaymentsRecords::decodeAmount).orElse(BigInteger.ZERO),
-                        chain.info().openVault().orElseThrow().continuationFloor(), proof(result, chain.id(),
-                        AssetPaymentsContract.laneFloorKey(id), bytes.orElse(null)));
-            });
+        /** The frozen root's app height, once exit mode is recorded; 0 before. */
+        long frozenHeight() {
+            return state.exitMode().map(PaymentsRecords.ExitModeV1::decode)
+                    .map(PaymentsRecords.ExitModeV1::frozenHeight).orElse(0L);
         }
 
-        /** D6 gates for a listed lane, by the ledger's codes: deposits enabled, funded, bootstrapped, anchored. */
-        List<String> creditBlockers(RegistryEntryV1 lane, LaneFloor floor) {
-            List<String> blockers = new ArrayList<>();
-            if (frozen()) blockers.add("EXIT_MODE");
-            if (!lane.status().depositsEnabled()) blockers.add("DEPOSITS_PAUSED");
-            if (!floor.funded()) blockers.add("LANE_NOT_FUNDED");
-            if (!gate.bootstrapped()) blockers.add("NOT_BOOTSTRAPPED");
-            if (!gate.anchored()) blockers.add("NOT_ANCHORED");
-            return blockers;
-        }
-
-        /**
-         * Whether the owner's {@code CLAIM_DEPOSIT} (D8) and {@code RELEASE_DEPOSIT} (D9) would apply to this record
-         * now; {@code signer} is the signing account when known. Codes are the ledger's receipt reasons.
-         */
-        Eligibility eligibility(DepositRecordV1 record, Optional<byte[]> signer) {
-            boolean beneficiary = signer.map(account -> Arrays.equals(account, record.beneficiary()))
-                    .orElse(true);
-            boolean uncredited = record.status() == DepositRecordV1.Status.UNCREDITED;
-            List<String> claim = new ArrayList<>();
-            if (frozen()) claim.add("EXIT_MODE");
-            if (!uncredited || record.reason() != DepositAdmission.Reason.PENDING_LISTING) {
-                claim.add("NOT_HELD");
-            } else if (!beneficiary) {
-                claim.add("NOT_BENEFICIARY");
-            } else {
-                Optional<RegistryEntryV1> lane = chain.vault(record.vaultId()).filter(entry -> isLane(chain, entry));
-                if (lane.isEmpty()) {
-                    claim.add("LANE_NOT_LISTED");
-                } else {
-                    LaneFloor floor = floor(lane.get().vaultId());
-                    creditBlockers(lane.get(), floor).stream().filter(code -> !code.equals("EXIT_MODE"))
-                            .forEach(claim::add);
-                }
-            }
-            List<String> release = new ArrayList<>();
-            if (frozen()) release.add("EXIT_MODE");
-            if (!uncredited || !DepositRecordV1.RELEASABLE.contains(record.reason())) {
-                release.add("NOT_RELEASABLE");
-            } else if (record.shape() != VaultOutputShape.DEPOSIT || isDedicated(chain, record.vaultId())) {
-                release.add("NOT_OPEN_VAULT");
-            } else if (!beneficiary) {
-                release.add("NOT_BENEFICIARY");
-            }
-            return new Eligibility(List.copyOf(claim), List.copyOf(release));
+        /** A lane's D6 view: its recorded floor against the continuation floor, funded, and every unmet gate. */
+        Map<String, Object> laneView(Hash32 laneId) {
+            Optional<OpenVaultViews.LaneState> lane = state.lane(laneId);
+            BigInteger recorded = lane.map(OpenVaultViews.LaneState::floor).orElse(BigInteger.ZERO);
+            BigInteger required = chain.info().openVault().map(PaymentsViewQueries.OpenVaultView::continuationFloor)
+                    .orElse(BigInteger.ZERO);
+            List<String> blockers = lane.map(OpenVaultViews.LaneState::blockers).orElse(List.of("LANE_NOT_LISTED"));
+            Map<String, Object> floor = new LinkedHashMap<>();
+            floor.put("recordedLovelace", recorded.toString());
+            floor.put("requiredLovelace", required.toString());
+            floor.put("proof", proof(result, chain.id(), AssetPaymentsContract.laneFloorKey(laneId),
+                    lane.flatMap(OpenVaultViews.LaneState::floorBytes).orElse(null)));
+            Map<String, Object> view = new LinkedHashMap<>();
+            view.put("funded", recorded.compareTo(required) >= 0);
+            view.put("floor", floor);
+            view.put("creditable", blockers.isEmpty());
+            view.put("creditBlockedBy", blockers);
+            return view;
         }
 
         /** D13: the {@code openVault} block, or null when the genesis has no open vault. */
         Map<String, Object> view() {
-            if (!configured()) return null;
+            if (chain.info().openVault().isEmpty()) return null;
             PaymentsViewQueries.OpenVaultView open = chain.info().openVault().get();
             Map<String, Object> view = new LinkedHashMap<>();
             view.put("openVaultId", open.openVaultId().hex());
@@ -1083,9 +1219,11 @@ final class AssetPaymentsDomainApi implements DomainApi {
             view.put("maxLanes", open.maxLanes());
             view.put("continuationFloor", open.continuationFloor().toString());
             view.put("genesisLanes", open.genesisLanes().stream().map(Hash32::hex).toList());
-            view.put("laneCount", lanesBytes.map(PaymentsRecords::decodeLanes).map(List::size).orElse(0));
-            view.put("lanesProof", proof(lanesResult, chain.id(), AssetPaymentsContract.lanesKey(),
-                    lanesBytes.orElse(null)));
+            int laneCount = state.lanesBytes().map(PaymentsRecords::decodeLanes).map(List::size).orElse(0);
+            view.put("laneCount", laneCount);
+            view.put("lanesFull", laneCount >= open.maxLanes());
+            view.put("lanesProof", proof(result, chain.id(), AssetPaymentsContract.lanesKey(),
+                    state.lanesBytes().orElse(null)));
             Map<String, Object> gateView = new LinkedHashMap<>();
             gateView.put("bootstrapped", gate.bootstrapped());
             gateView.put("anchored", gate.anchored());
@@ -1093,8 +1231,8 @@ final class AssetPaymentsDomainApi implements DomainApi {
             gateView.put("anchorBootstrapTx", gate.anchorBootstrapTx().map(Hash32::hex).orElse(null));
             gateView.put("anchorBootstrapHeight", gate.anchorBootstrapHeight());
             gateView.put("anchorAdvanceTx", gate.anchorAdvanceTx().map(Hash32::hex).orElse(null));
-            gateView.put("proof", proof(gateResult, chain.id(), AssetPaymentsContract.openVaultGateKey(),
-                    gateBytes.orElse(null)));
+            gateView.put("proof", proof(result, chain.id(), AssetPaymentsContract.openVaultGateKey(),
+                    state.gate().orElse(null)));
             view.put("gate", gateView);
             return view;
         }
@@ -1103,15 +1241,15 @@ final class AssetPaymentsDomainApi implements DomainApi {
         Map<String, Object> exitModeView() {
             Map<String, Object> view = new LinkedHashMap<>();
             view.put("frozen", frozen());
-            exitBytes.map(PaymentsRecords.ExitModeV1::decode).ifPresent(exit -> {
+            state.exitMode().map(PaymentsRecords.ExitModeV1::decode).ifPresent(exit -> {
                 view.put("txId", exit.txId().hex());
                 view.put("frozenRoot", exit.frozenRoot().hex());
                 view.put("frozenHeight", exit.frozenHeight());
                 view.put("frozenAtMs", exit.frozenAtMs());
                 view.put("height", exit.height());
             });
-            view.put("proof", proof(exitResult, chain.id(), AssetPaymentsContract.exitModeKey(),
-                    exitBytes.orElse(null)));
+            view.put("proof", proof(result, chain.id(), AssetPaymentsContract.exitModeKey(),
+                    state.exitMode().orElse(null)));
             return view;
         }
     }
@@ -1317,7 +1455,15 @@ final class AssetPaymentsDomainApi implements DomainApi {
      * D5: the observer credits a vault's deposit only from its {@code activeFromSlot}. A vault active from slot 0 is
      * always active; any later activation needs a known tip at or past it.
      */
-    private DomainApiResponse notActive(RegistryEntryV1 vault, OptionalLong tip) {
+    private static Map<String, Object> errorBody(int status, String code, String message) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("error", code);
+        body.put("message", message);
+        body.put("status", status);
+        return body;
+    }
+
+    private static Map<String, Object> notActive(RegistryEntryV1 vault, OptionalLong tip) {
         if (vault.activeFromSlot() == 0) return null;
         if (tip.isPresent() && tip.getAsLong() >= vault.activeFromSlot()) return null;
         Map<String, Object> body = new LinkedHashMap<>();
@@ -1327,7 +1473,8 @@ final class AssetPaymentsDomainApi implements DomainApi {
                 : "the vault credits deposits from L1 slot " + vault.activeFromSlot() + "; the tip is "
                 + tip.getAsLong());
         body.put("activeFromSlot", vault.activeFromSlot());
-        return respond(409, body);
+        body.put("status", 409);
+        return body;
     }
 
     private OptionalLong tipSlot() {
@@ -1343,6 +1490,34 @@ final class AssetPaymentsDomainApi implements DomainApi {
             return context.queryService().query(chainId, path, params);
         } catch (AppQueryException failure) {
             throw translate(failure);
+        }
+    }
+
+    /**
+     * A committed read at the chain's INFO point: the same height and state root, or {@link Moved}, so the route is
+     * read again (ADR-065 D13: registry, floors, gate, freeze and records of one response share one committed point).
+     */
+    private AppQueryResult at(Chain chain, String path, byte[] params) {
+        AppQueryResult result = query(chain.id(), path, params);
+        if (result.committedHeight() != chain.result().committedHeight()
+                || !Arrays.equals(result.stateRoot(), chain.result().stateRoot())) {
+            throw new Moved();
+        }
+        return result;
+    }
+
+    /** The chain committed between two reads of one response. */
+    private static final class Moved extends RuntimeException {
+        /** Set when the reads were at one point and still disagree: not movement, an internal error. */
+        final String inconsistency;
+
+        Moved() {
+            this(null);
+        }
+
+        Moved(String inconsistency) {
+            super(inconsistency == null ? "the committed point moved" : inconsistency, null, false, false);
+            this.inconsistency = inconsistency;
         }
     }
 
@@ -1368,6 +1543,8 @@ final class AssetPaymentsDomainApi implements DomainApi {
         view.put("ticker", vault.ticker());
         view.put("decimals", vault.decimals());
         view.put("status", vault.status().name());
+        // ADR-061 D14: ISSUER_CONTROLLED marks a CIP-113 asset, whose policy can never be listed as a lane (065-D6).
+        view.put("trustLabels", vault.trustLabels().stream().map(Enum::name).toList());
         return view;
     }
 

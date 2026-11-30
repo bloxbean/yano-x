@@ -5,15 +5,19 @@
  * message route. L1 deposits are built by the domain API, decoded and checked here, signed with signTx and submitted by
  * the wallet. The UI passes a {@link Reviewer} that shows the review sheet and resolves only when the user approves.
  */
-import type { AccountView, ActionState, AssetView, Balance, DepositRecordView, GrantView, HeldDeposit, Info, PaymentsApi,
-  VaultView } from './lib/api';
+import {
+  ApiError, type AccountView, type ActionState, type AssetInstructions, type Balance, type Committed,
+  type DepositLookup, type DepositRecordView, type GrantView, type HeldDeposit, type Info, type PaymentsApi,
+  type ReceiptView, type VaultView
+} from './lib/api';
 import { formatUnits, toBaseUnits } from './lib/amounts';
 import { addressToBech32 } from './lib/bech32';
 import type { ClientConfig } from './lib/config';
 import { depositDatum, verifyDeposit, type DecodedDeposit } from './lib/deposit';
 import { assetIdText, listingText, short, vaultLabel } from './lib/display';
 import { describeCode } from './lib/errors';
-import { assetView, laneId, unitOf, type AssetRef } from './lib/lanes';
+import { assetView, depositId, laneId, openVaultId, payableRefundAddress, unitOf, type AssetRef } from './lib/lanes';
+import type { Guidance } from './lib/recovery';
 import { fromHex, randomBytes, toHex } from './lib/hex';
 import { accountIdBech32, ownerAddress, parseAccountId, parseAddress, parseRecipient, recipientAccountId,
   shortId } from './lib/ids';
@@ -63,7 +67,7 @@ export interface Submitted {
   /** A revoke names its grant, so an accepted receipt can delete the local key. */
   grantId?: string;
   /** A claim or release names its deposit, so the activity can show the refund step (ADR-065 D9). */
-  deposit?: { depositId: string; laneId: string; txId?: string; outputIndex?: number };
+  deposit?: { depositId: string; laneId: string; txId?: string; outputIndex?: number; asset?: AssetRef | null };
 }
 
 // ------------------------------------------------------------------ helpers
@@ -323,6 +327,8 @@ export interface DepositSubmitted {
   /** The decoded amount, in display units with the ticker. */
   label: string;
   submittedAtMs: number;
+  /** The token deposited (not lovelace), so a held deposit's prospects can be judged against the registry. */
+  asset?: AssetRef;
 }
 
 /** The deposit review: every value decoded from the transaction itself, not from the API's summary. */
@@ -364,26 +370,19 @@ export function unlistedTarget(info: Info, asset: AssetRef): VaultView {
     proof: { keyHex: '', valueHex: null, height: info.committed.height, proofPath: '' } };
 }
 
-/** Why a deposit to this target would be held (ADR-065 D7), as a review row; none when it is credited. */
-export function heldNote(vault: VaultView): Field[] {
-  if (vault.kind !== 'LANE') return [];
-  if (vault.status === 'UNLISTED') {
-    return [['Held', 'This token is not listed: the deposit is held until governance lists it and its lane is '
-      + 'funded, then you claim it. Or release it and refund it on Cardano.']];
-  }
-  const blockers = vault.creditBlockedBy ?? [];
-  if (blockers.length > 0) {
-    return [['Held', `The lane is not creditable yet (${blockers.join(', ')}): the deposit is held; claim it once it `
-      + 'is, or release it for a refund.']];
-  }
-  return [];
-}
-
 export async function deposit(ctx: FlowContext, input: DepositInput, onStep: (text: string) => void = () => {}):
   Promise<DepositSubmitted> {
   const { api, info, wallet, account, config } = ctx;
   if (info.exitMode?.frozen) throw new Error(describeCode('EXIT_MODE'));
   const vault = input.asset ? unlistedTarget(info, input.asset) : vaultById(info, input.vaultId);
+  // Whether the ledger would credit it is the node's verdict (the instructions and the builder refuse a deposit it
+  // would never credit); this client checks only what it signs.
+  // ADR-065 D7: the open vault refunds only to a payable address of this network; anything else is DATUM_MALFORMED.
+  if (vault.kind === 'LANE' && !payableRefundAddress(wallet.changeAddress, networkOf(info),
+    info.openVault?.scriptHash ?? '')) {
+    throw new Error('the open vault cannot refund to this wallet\'s change address (another network, a reward or '
+      + 'script address, or a non-canonical pointer): a deposit with it would never be credited');
+  }
   // An ADA amount is converted at lovelace's 6 decimals, whatever the registry's display metadata says.
   const quantity = toBaseUnits(input.amount, vault.asset.ada ? 6 : vault.decimals);
   const lovelace = vault.asset.ada ? 0n : BigInt(input.lovelace.trim() || '0');
@@ -397,10 +396,12 @@ export async function deposit(ctx: FlowContext, input: DepositInput, onStep: (te
     lovelace: lovelace.toString(), changeAddress: toHex(wallet.changeAddress), utxos,
     beneficiaryAccount: account.accountId });
   // ADR-065 D2: the deposit is recorded under the lane id this client computed, or it is not this deposit.
-  if (built.vaultId !== undefined && built.vaultId !== vault.vaultId) {
-    throw new Error(`the node built a deposit for ${short(built.vaultId)} rather than ${short(vault.vaultId)}; `
-      + 'refusing to sign');
+  if (built.vaultId !== vault.vaultId) {
+    throw new Error(`the node built a deposit for ${built.vaultId ? short(built.vaultId) : 'no vault'} rather than `
+      + `${short(vault.vaultId)}; refusing to sign`);
   }
+  // W61: what the ledger would record, from the amount-aware builder, before anything is reviewed or signed.
+  builtOutcome(built, vault);
   // The node built the transaction; this client decides what it does. The vault address is the registry's, read from
   // the configured node, and the datum is recomputed here.
   onStep('Checking the transaction…');
@@ -417,7 +418,7 @@ export async function deposit(ctx: FlowContext, input: DepositInput, onStep: (te
   onStep('Review the decoded transaction…');
   await ctx.review({ kind: 'deposit', title: 'L1 deposit (decoded from the transaction)',
     fields: depositReviewFields(vault, decoded, account.accountId, wallet.changeAddress, networkOf(info),
-      heldNote(vault)), bytesHex: built.unsignedTxCborHex });
+      builtNotes(built)), bytesHex: built.unsignedTxCborHex });
   onStep('Waiting for the wallet to sign (signTx)…');
   const witnessSet = await wallet.api.signTx(built.unsignedTxCborHex, false);
   const signed = toHex(assembleSignedTx(fromHex(built.unsignedTxCborHex), fromHex(witnessSet)));
@@ -428,7 +429,45 @@ export async function deposit(ctx: FlowContext, input: DepositInput, onStep: (te
     : `${formatUnits(decoded.quantity, vault.decimals)} ${vaultLabel(vault)}${vault.status === 'UNLISTED'
       ? ' (unlisted, held)' : ''}`;
   return { vaultId: vault.vaultId, txId: decoded.transactionId, outputIndex: decoded.outputIndex, label,
-    submittedAtMs: Date.now() };
+    submittedAtMs: Date.now(), ...(vault.asset.ada ? {} : { asset: { policyId: vault.asset.policyId,
+      assetName: vault.asset.assetName } }) };
+}
+
+/** The resolution a deposit to this target must have: a dedicated vault, a listed lane, or an unlisted token's lane. */
+function resolutionOf(vault: VaultView): AssetInstructions['resolution'] {
+  if (vault.kind !== 'LANE') return 'DEDICATED';
+  return vault.status === 'UNLISTED' ? 'UNLISTED' : 'LANE';
+}
+
+/**
+ * The amount-aware builder's outcome for this target (W61): exactly CREDITED (credited at admission: the builder
+ * judged the exact amounts; a dedicated vault or listed lane only, W66) or HELD (a lane or unlisted token, never a
+ * dedicated vault), with {@code held} and the resolution agreeing. NEVER_CREDITED, CREDITED_IF_FITS (the instructions' outcome, not the builder's), an unknown or
+ * missing value, or a contradiction stops the flow before any review or signature.
+ */
+export function builtOutcome(built: { outcome?: string; held?: boolean; resolution?: string }, vault: VaultView):
+  'CREDITED' | 'HELD' {
+  const resolution = resolutionOf(vault);
+  if (built.resolution !== resolution) {
+    throw new Error(`the node built a ${String(built.resolution)} deposit for a ${resolution} target; `
+      + 'refusing to sign');
+  }
+  // W66: an unlisted token is never credited at admission; only a dedicated vault or a listed lane is.
+  if (built.outcome === 'CREDITED' && built.held === false && resolution !== 'UNLISTED') return 'CREDITED';
+  if (built.outcome === 'HELD' && built.held === true && resolution !== 'DEDICATED') return 'HELD';
+  throw new Error(`the node's outcome for this deposit is ${String(built.outcome)} (held: ${String(built.held)}), `
+    + 'not one this client can sign for');
+}
+
+/** The node's own outcome and warnings for the built deposit, shown in the review next to this client's. */
+export function builtNotes(built: { outcome?: string; held?: boolean; warnings?: string[] }): Field[] {
+  const rows: Field[] = [];
+  if (built.outcome) {
+    rows.push(['Ledger outcome (node)', built.outcome === 'HELD' ? 'HELD: recorded uncredited (PENDING_LISTING)'
+      : 'CREDITED at admission (judged with the exact amounts)']);
+  }
+  for (const warning of built.warnings ?? []) rows.push(['Warning (node)', warning]);
+  return rows;
 }
 
 /** How long the client follows a deposit before telling the user to check later. */
@@ -465,13 +504,27 @@ function refuseUnless(state: ActionState | undefined, action: string): void {
 
 function heldRef(held: HeldDeposit): NonNullable<Submitted['deposit']> {
   return { depositId: held.depositId, laneId: held.laneId, txId: held.deposit?.txId,
-    outputIndex: held.deposit?.outputIndex };
+    outputIndex: held.deposit?.outputIndex,
+    asset: held.asset.policyId ? { policyId: held.asset.policyId, assetName: held.asset.assetName } : null };
 }
 
-/** The lane a held deposit names must be laneId(domain, asset), recomputed here (ADR-065 D2). */
-function checkLane(info: Info, held: HeldDeposit): void {
-  if (info.domainId && held.asset.policyId && held.laneId !== laneId(info.domainId, held.asset)) {
+/**
+ * The deposit a claim or release names must be the one reviewed (ADR-065 D2): its scope is laneId(domain, asset)
+ * (or the OpenVaultId for no single token), recomputed here, and its id is depositId(scope, tx id, output index) of
+ * the output shown. A node cannot swap in another deposit under the same display.
+ */
+export function checkHeld(info: Info, held: HeldDeposit): void {
+  const record = held.deposit;
+  if (!record || record.txId === undefined || record.outputIndex === undefined) {
+    throw new Error('the deposit record is not known; refusing to sign');
+  }
+  if (!info.domainId) throw new Error('the node does not report its domain id, so the deposit cannot be checked');
+  const scope = held.asset.policyId ? laneId(info.domainId, held.asset) : openVaultId(info.domainId);
+  if (held.laneId !== scope || (record.vaultId !== undefined && record.vaultId !== scope)) {
     throw new Error('the node reports a lane id that is not this token\'s; refusing to sign');
+  }
+  if (depositId(scope, record.txId, record.outputIndex) !== held.depositId) {
+    throw new Error('the deposit id is not the id of the output shown; refusing to sign');
   }
 }
 
@@ -482,7 +535,7 @@ function checkLane(info: Info, held: HeldDeposit): void {
 export async function claimDeposit(ctx: FlowContext, held: HeldDeposit): Promise<Submitted> {
   if (ctx.info.exitMode?.frozen) throw new Error(describeCode('EXIT_MODE'));
   refuseUnless(held.claim, 'claim');
-  checkLane(ctx.info, held);
+  checkHeld(ctx.info, held);
   const submitted = await runIntent(ctx, 'CLAIM_DEPOSIT', { depositId: held.depositId }, [...heldFields(held),
     ['Effect', `credits ${heldAmount(held)} and the output's lovelace (as min-ADA credit) to this account`]]);
   return { ...submitted, deposit: heldRef(held) };
@@ -495,7 +548,7 @@ export async function claimDeposit(ctx: FlowContext, held: HeldDeposit): Promise
 export async function releaseDeposit(ctx: FlowContext, held: HeldDeposit): Promise<Submitted> {
   if (ctx.info.exitMode?.frozen) throw new Error(describeCode('EXIT_MODE'));
   refuseUnless(held.release, 'release');
-  checkLane(ctx.info, held);
+  checkHeld(ctx.info, held);
   const submitted = await runIntent(ctx, 'RELEASE_DEPOSIT', { depositId: held.depositId }, [...heldFields(held),
     ['Effect', 'the deposit can never be credited; it becomes refundable to the refund address in its datum'],
     ['Next step', REFUND_STEP]]);
@@ -507,23 +560,124 @@ export const REFUND_STEP = 'Refund on Cardano: a RefundReleased transaction spen
   + 'the refund address in its datum. Your refund key (the depositing wallet) signs it once an anchor at or after the '
   + 'release height is on L1. This client does not build that transaction yet.';
 
-/** A deposit read by outpoint (beyond the held index) as a held entry the actions take. */
-export function heldFromLookup(info: Info, lookup: { depositId?: string; deposit?: DepositRecordView;
-  scope?: { vaultId: string }; claim?: ActionState; release?: ActionState; proof?: HeldDeposit['proof'] },
-                               asset: AssetRef | null): HeldDeposit | null {
-  if (!lookup.depositId || !lookup.deposit || !lookup.scope || !lookup.proof) return null;
-  const lane = info.vaults.find((vault) => vault.vaultId === lookup.scope!.vaultId && vault.kind === 'LANE') ?? null;
-  const view: AssetView = lane?.asset ?? assetView(asset ?? { policyId: '', assetName: '' });
-  return { depositId: lookup.depositId, laneId: lookup.scope.vaultId, asset: view, listed: !!lane, lane,
-    deposit: lookup.deposit, proof: lookup.proof, claim: lookup.claim, release: lookup.release };
+/** What one deposit read says: no record under this scope, or the node's record. */
+export type DepositRead =
+  | { kind: 'miss'; committed?: Committed }
+  | { kind: 'record'; held: HeldDeposit };
+
+export interface DepositRequest {
+  scope: string;
+  txId: string;
+  outputIndex: number;
+  /** The token entered (for an open-vault scope); forwarded as the unit, never replaced by the node's. */
+  asset: AssetRef | null;
 }
 
-/** The scope id a deposit of this token is recorded under: its lane, or OpenVaultId for no single token. */
-export function scopeOf(info: Info, asset: AssetRef | null): string {
+/**
+ * Reads one deposit by outpoint under one scope, forwarding the entered unit. The client displays what its node
+ * reports: a record when {@code found} is true and the answer's id is depositId(scope, tx, index) recomputed here; a
+ * miss when {@code found} is false or the scope is unknown (404 UNKNOWN_VAULT); any other failure stays an error.
+ */
+export async function readDeposit(api: PaymentsApi, info: Info, request: DepositRequest): Promise<DepositRead> {
+  let answer: DepositLookup;
+  try {
+    answer = await api.deposit(request.scope, request.txId, request.outputIndex,
+      request.asset?.policyId ? unitOf(request.asset) : undefined);
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404 && error.code === 'UNKNOWN_VAULT') {
+      return { kind: 'miss', committed: error.body.committed as Committed | undefined };
+    }
+    throw error;
+  }
+  const id = depositId(request.scope, request.txId, request.outputIndex);
+  if (answer.found === false) return { kind: 'miss', committed: answer.committed };
+  if (answer.found !== true || answer.depositId !== id || !answer.deposit || !answer.proof) {
+    throw new Error('the node\'s answer is not the record of this output');
+  }
+  const asset = assetView(request.asset ?? { policyId: '', assetName: '' });
+  const lane = laneOf(info, request.scope);
+  return { kind: 'record', held: { depositId: id, laneId: request.scope, asset, listed: !!lane, lane,
+    deposit: answer.deposit, proof: answer.proof, claim: answer.claim, release: answer.release,
+    recovery: answer.recovery as Guidance | undefined, scopeKind: answer.scope?.kind, committed: answer.committed } };
+}
+
+/** The listed lane under {@code scope}, from the chain info (for display). */
+export function laneOf(info: Info, scope: string): VaultView | null {
+  return info.vaults.find((vault) => vault.vaultId === scope && vault.kind === 'LANE') ?? null;
+}
+
+/** Tries each scope in order: a miss moves on to the next; the first record, or any error, ends the scan. */
+export async function findDeposit(api: PaymentsApi, info: Info, scopes: string[], txId: string, outputIndex: number,
+                                  asset: AssetRef | null): Promise<DepositRead> {
+  let committed: Committed | undefined;
+  for (const scope of scopes) {
+    const read = await readDeposit(api, info, { scope, txId, outputIndex, asset });
+    if (read.kind === 'record') return read;
+    committed = read.committed;
+  }
+  return { kind: 'miss', committed };
+}
+
+/**
+ * An intent's receipt as its node reports it, accepted as this intent's own: the view and (when found) its receipt
+ * name this intent id and action. Proofs are checked on demand ({@link verifyFact}).
+ */
+export async function readReceipt(api: PaymentsApi, intentId: string, action?: string): Promise<ReceiptView> {
+  const view = await api.receipt(intentId);
+  if (view.intentId !== intentId) throw new Error('the node answered with another intent\'s receipt');
+  if (view.found && action !== undefined && view.receipt?.action !== action) {
+    throw new Error('the node\'s receipt is for another action');
+  }
+  return view;
+}
+
+/** The node's deposit verdict for one target: its instructions, or a refusal naming why. */
+export type DepositVerdict = { instructions: AssetInstructions } | { refused: ApiError };
+
+const OUTCOMES = new Set(['CREDITED', 'CREDITED_IF_FITS', 'HELD']);
+
+/**
+ * The node's verdict for a deposit to {@code vaultId}: instructions with a known outcome for that target, or a
+ * refusal (any 4xx with a code: definitive, shown with its message, not retried). Anything else is an error.
+ */
+export function checkVerdict(verdict: DepositVerdict, vaultId: string): DepositVerdict {
+  if ('refused' in verdict) return verdict;
+  if (!OUTCOMES.has(verdict.instructions.outcome)) {
+    throw new Error(`the node's verdict ${String(verdict.instructions.outcome)} is not one this client knows`);
+  }
+  if (verdict.instructions.vaultId !== vaultId) throw new Error('the node\'s verdict is for another target');
+  return verdict;
+}
+
+/** Reads and checks the verdict for a deposit of {@code unit} to {@code vaultId}. */
+export async function readVerdict(api: PaymentsApi, unit: string, vaultId: string, address: string,
+                                  accountId: string): Promise<DepositVerdict> {
+  let verdict: DepositVerdict;
+  try {
+    verdict = { instructions: await api.assetDepositInstructions(unit, address, accountId) };
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.status < 400 || error.status >= 500 || !error.code) throw error;
+    verdict = { refused: error };
+  }
+  return checkVerdict(verdict, vaultId);
+}
+
+/**
+ * The scopes a deposit of this token may be recorded under, in the order to try (ADR-065 D7): its dedicated vault,
+ * then, on a chain with an open vault, its lane (the same token sent to the open address is recorded under its lane
+ * id as DEDICATED_ASSET); the OpenVaultId for an output with no single token.
+ */
+export function scopesOf(info: Info, asset: AssetRef | null): string[] {
   if (!info.domainId) throw new Error('the node does not report its domain id');
-  if (!asset) return info.openVault?.openVaultId ?? (() => { throw new Error('this chain shows no open vault'); })();
+  if (!asset) {
+    if (!info.openVault) throw new Error('this chain shows no open vault');
+    return [openVaultId(info.domainId)];
+  }
+  const scopes: string[] = [];
   const dedicated = info.vaults.find((vault) => vault.kind !== 'LANE' && unitOf(vault.asset) === unitOf(asset));
-  return dedicated ? dedicated.vaultId : laneId(info.domainId, asset);
+  if (dedicated) scopes.push(dedicated.vaultId);
+  if (info.openVault && asset.policyId) scopes.push(laneId(info.domainId, asset));
+  return scopes;
 }
 
 // ------------------------------------------------------------------ proofs and sessions

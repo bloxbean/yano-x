@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { decimalsOf, revokeSession, sessionPay } from '../flows';
 import type { GrantView } from '../lib/api';
 import { formatUnits } from '../lib/amounts';
-import { short, vaultLabel } from '../lib/display';
+import { short, inputTicker, vaultLabel } from '../lib/display';
 import { accountIdBech32, shortId } from '../lib/ids';
 import type { StoredSession } from '../lib/session';
 import { usePayments, useSessions } from '../state';
@@ -123,7 +123,7 @@ function GrantCard({ grant, local }: { grant: GrantView; local: StoredSession | 
           <input className={`${inputClass} font-mono`} placeholder={`to: acct${networkId === 1 ? '' : '_test'}1… or an address`} value={to}
             onChange={(event) => setTo(event.target.value)} disabled={pay.busy || !local} aria-label="Pay to"
             spellCheck={false} data-testid="session-pay-to" />
-          <AmountInput value={amount} onChange={setAmount} ticker={ticker} placeholder="amount" disabled={pay.busy || !local}
+          <AmountInput value={amount} onChange={setAmount} ticker={vault ? inputTicker(vault) : ''} placeholder="amount" disabled={pay.busy || !local}
             data-testid="session-pay-amount" />
           <Button type="submit" busy={pay.busy} disabled={!local || !limit || !to.trim() || !amount.trim()}
             data-testid="session-pay">

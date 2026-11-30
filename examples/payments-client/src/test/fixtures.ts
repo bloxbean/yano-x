@@ -1,5 +1,8 @@
 /** Shared test fixtures: a chain info in the shape of payments/info, on the Java vectors' intent domain. */
 import type { HeldDeposit, Info, VaultView } from '../lib/api';
+import { encode } from '../lib/cbor';
+import { DEPOSIT_REASONS, depositKeyHex } from '../lib/explorer';
+import { fromHex, toHex } from '../lib/hex';
 import type { IntentDomain } from '../lib/intents';
 
 export const DOMAIN: IntentDomain = {
@@ -63,22 +66,52 @@ export const OPEN_INFO: Info = {
   exitMode: { frozen: false, proof }
 };
 
-const record = (reason: string, quantity: string) => ({ status: 'UNCREDITED', reason, shape: 'DEPOSIT',
-  beneficiary: ACCOUNT.accountId, height: 9, registeredQuantity: quantity, lovelace: '1500000', creditedAmount: '0',
-  creditedLovelace: '0', txId: 'c1'.repeat(32), outputIndex: 0 });
+const STATUS_CODES: Record<string, number> = { CREDITED: 0, UNCREDITED: 1, UNATTRIBUTED: 2, OPERATIONAL: 3 };
 
-/** A held NEWT deposit that is claimable now, and an unlisted token's held deposit that is only releasable. */
+/**
+ * A deposit record as the domain API returns it, with its proof whose value is the record's own CBOR
+ * (DepositRecordV1), so the client's verification (decode the proven value, bind it to the request) passes.
+ */
+export function provenRecord(id: string, vaultId: string, outputIndex: number, status: string, reason: string,
+                             quantity: string, height = 9) {
+  const json = { status, reason, shape: 'DEPOSIT', slot: 1000, beneficiary: ACCOUNT.accountId, height,
+    registeredQuantity: quantity, lovelace: '1500000', creditedAmount: status === 'CREDITED' ? quantity : '0',
+    creditedLovelace: status === 'CREDITED' ? '1500000' : '0', vaultId, txId: 'c1'.repeat(32), outputIndex };
+  const value = encode([1, fromHex(id), fromHex(vaultId), fromHex(json.txId), outputIndex, 1000, height, 0,
+    STATUS_CODES[status], DEPOSIT_REASONS.indexOf(reason as typeof DEPOSIT_REASONS[number]),
+    fromHex(ACCOUNT.accountId), BigInt(quantity), 1_500_000n, 0, fromHex('00'.repeat(32)),
+    BigInt(json.creditedAmount), BigInt(json.creditedLovelace)]);
+  return { json, proof: { keyHex: depositKeyHex(id), valueHex: toHex(value), height: 7, proofPath: '' } };
+}
+
+const UNLISTED_LANE_ID = '4a1c122b558a90e06aa3d27425021c945f3f59cb5f643c6f9ed7528d709e9ed1';
+const NEWT_HELD_ID = '28dead2decba739cde9236004855df5f7672bec71d82f2e998985d65dc53e851';
+const UNLISTED_HELD_ID = '111dfa6f87dad3265dfb12efb900bd635db5178f7f448594d3680e42a4d11e8f';
+const newtRecord = provenRecord(NEWT_HELD_ID, NEWT_LANE_ID, 0, 'UNCREDITED', 'PENDING_LISTING', '1250');
+const unlistedRecord = provenRecord(UNLISTED_HELD_ID, UNLISTED_LANE_ID, 1, 'UNCREDITED', 'PENDING_LISTING', '25');
+
+/**
+ * A held NEWT deposit that is claimable now, and an unlisted token's held deposit that is only releasable, each with
+ * the node's guidance at the info's committed point. Their ids are depositId(lane, c1..c1, 0) and
+ * depositId(lane, c1..c1, 1), computed with Python hashlib (the first also pinned by AssetPaymentsDomainApiTest).
+ */
 export const HELD_NEWT: HeldDeposit = {
-  depositId: 'd1'.repeat(32), laneId: NEWT_LANE_ID, asset: NEWT.asset, listed: true,
+  depositId: NEWT_HELD_ID, laneId: NEWT_LANE_ID, asset: NEWT.asset, listed: true,
   lane: { vaultId: NEWT.vaultId, asset: NEWT.asset, ticker: 'NEWT', decimals: 2, status: 'ACTIVE', kind: 'LANE',
-    listing: { source: 'GOVERNED', height: 12 }, funded: true },
-  deposit: record('PENDING_LISTING', '1250'), proof,
-  claim: { possible: true, blockedBy: [] }, release: { possible: true, blockedBy: [] }
+    listing: { source: 'GOVERNED', height: 12 }, funded: true, creditable: true, creditBlockedBy: [] },
+  deposit: newtRecord.json, proof: newtRecord.proof,
+  claim: { possible: true, blockedBy: [] }, release: { possible: true, blockedBy: [] },
+  recovery: { mode: 'NORMAL', options: [{ action: 'CLAIM_DEPOSIT', when: 'NOW' }, { action: 'RELEASE_DEPOSIT',
+    when: 'NOW' }], refundNeeds: 'PAYABLE_REFUND_ADDRESS', anchorHeight: null, note: null },
+  committed: { height: 7, stateRoot: '3c'.repeat(32) }
 };
 
 export const HELD_UNLISTED: HeldDeposit = {
-  depositId: 'd2'.repeat(32), laneId: '4a1c122b558a90e06aa3d27425021c945f3f59cb5f643c6f9ed7528d709e9ed1',
+  depositId: UNLISTED_HELD_ID, laneId: UNLISTED_LANE_ID,
   asset: { policyId: 'e3'.repeat(28), assetName: '4f4e45', unit: 'e3'.repeat(28) + '4f4e45', ada: false },
-  listed: false, lane: null, deposit: record('PENDING_LISTING', '25'), proof,
-  claim: { possible: false, blockedBy: ['LANE_NOT_LISTED'] }, release: { possible: true, blockedBy: [] }
+  listed: false, lane: null, deposit: unlistedRecord.json, proof: unlistedRecord.proof,
+  claim: { possible: false, blockedBy: ['LANE_NOT_LISTED'] }, release: { possible: true, blockedBy: [] },
+  recovery: { mode: 'NORMAL', options: [{ action: 'CLAIM_DEPOSIT', when: 'ONCE_LISTED' }, { action: 'RELEASE_DEPOSIT',
+    when: 'NOW' }], refundNeeds: 'PAYABLE_REFUND_ADDRESS', anchorHeight: null, note: null },
+  committed: { height: 7, stateRoot: '3c'.repeat(32) }
 };

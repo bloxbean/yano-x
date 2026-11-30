@@ -35,6 +35,7 @@ const vectors = JSON.parse(readFileSync(VECTORS, 'utf8')) as {
   domain: IntentDomain;
   accounts: { addressHex: string; credentialKind: number; keyHash: string; accountId: string }[];
   intents: Vector[];
+  invalidIntents: (Omit<Vector, 'envelopeHex' | 'intentId' | 'messageBodyHex'> & { reason: string })[];
   sessionSeedHex: string;
   sessionPublicKeyHex: string;
 };
@@ -69,6 +70,16 @@ describe('intent encoding matches the Java vectors', () => {
     expect(toHex(depositRefBody('d1'.repeat(32)))).toBe(toHex(bodyFromJson('RELEASE_DEPOSIT',
       { depositId: 'd1'.repeat(32) })));
     expect(() => depositRefBody('d1')).toThrow();
+  });
+
+  it('refuses every invalid CLAIM_DEPOSIT and RELEASE_DEPOSIT form the Java vectors list (W5)', () => {
+    expect(vectors.invalidIntents.length).toBeGreaterThanOrEqual(4);
+    for (const vector of vectors.invalidIntents) {
+      expect(() => encodeEnvelope({ domain: vectors.domain, action: vector.action, accountId: vector.accountId,
+        authorizer: vector.authorizer, nonce: vector.nonce, notAfterMs: vector.notAfterMs,
+        body: fromHex(vector.bodyHex) }), vector.name).toThrow();
+      if (vector.authorizer.kind === 'OWNER') expect(() => bodyFromJson(vector.action, vector.body), vector.name).toThrow();
+    }
   });
 
   it('derives account ids from payment, base and reward addresses', () => {
