@@ -83,7 +83,7 @@ describe('held deposits', () => {
       expect(within(unlisted).getByTestId('held-asset').textContent).toContain('policy e3e3e3');
       expect(within(unlisted).getByText('Unlisted')).toBeTruthy();
       expect((within(unlisted).getByTestId('held-claim') as HTMLButtonElement).disabled).toBe(true);
-      expect(within(unlisted).getByTestId('held-claim-blocked').textContent).toMatch(/governance must list it/);
+      expect(within(unlisted).getByTestId('held-claim-blocked').textContent).toMatch(/not listed as a lane/);
       expect((within(unlisted).getByTestId('held-release') as HTMLButtonElement).disabled).toBe(false);
     });
 
@@ -288,11 +288,27 @@ describe('finding a deposit by its L1 output (W18, W20, W27, W28, W35, W36, W48)
     const { text } = await find(async (scope) => {
       tried.push(scope);
       if (scope === OPEN_INFO.vaults[1].vaultId) return miss(scope);
-      throw new ApiError(404, 'UNKNOWN_VAULT', 'no record', { scope: { vaultId: scope },
-        depositId: depositId(scope, tx, 0) });
+      const { scope: named, depositId: id, committed, proof: exclusion } = miss(scope);
+      throw new ApiError(404, 'UNKNOWN_VAULT', 'no record', { scope: named, depositId: id, committed,
+        proof: exclusion });
     }, usdm);
     expect(await text()).toMatch(/^No deposit is recorded/);
     expect(tried).toEqual([OPEN_INFO.vaults[1].vaultId, usdmLane]);
+  });
+
+  it('shows a miss only with a verified exclusion proof at the chain\'s current point (W55, W56)', async () => {
+    const at8 = { height: 8, stateRoot: '3d'.repeat(32) };
+    for (const failure of [
+      async (scope: string) => ({ ...miss(scope), proof: undefined }),
+      async (scope: string) => miss(scope, at8),
+      async (scope: string) => {
+        throw new ApiError(404, 'UNKNOWN_VAULT', 'no record', { scope: { vaultId: scope },
+          depositId: depositId(scope, tx, 0), committed: OPEN_INFO.committed });
+      }]) {
+      const { text } = await find(failure, usdm);
+      expect(await text()).toMatch(/^Unavailable/);
+      cleanup();
+    }
   });
 
   it('treats any unbound or other negative answer, or one carrying a record, as unavailable', async () => {

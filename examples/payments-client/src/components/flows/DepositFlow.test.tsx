@@ -92,6 +92,21 @@ describe('the deposit sheet (ADR-065 D13): the node\'s verdict, never a local gu
     }
   });
 
+  it('shows a pre-target refusal as definitive, with its message and no retry (A25)', async () => {
+    for (const code of ['ACCOUNT_NOT_REGISTERED', 'UNSUPPORTED_ADDRESS', 'WRONG_NETWORK', 'PROGRAMMABLE_VAULT',
+      'DATUM_TOO_LARGE', 'UNLISTED_ASSET', 'UNKNOWN_VAULT']) {
+      const verdict = vi.fn(async () => {
+        throw new ApiError(code === 'UNLISTED_ASSET' ? 404 : 409, code, `no: ${code}`);
+      });
+      open(verdict, { ...OPEN_INFO, vaults: [NEWT] });
+      expect(await screen.findByText(SUBTITLES.REFUSED)).toBeTruthy();
+      expect(screen.getByTestId('deposit-held-warning').textContent).toContain(`${code}: no: ${code}`);
+      expect(screen.queryByTestId('deposit-verdict-error')).toBeNull();
+      expect((screen.getByTestId('deposit-go') as HTMLButtonElement).disabled).toBe(true);
+      cleanup();
+    }
+  });
+
   it('shows a failed verdict read with Retry, and reads again (A23)', async () => {
     let fail = true;
     open(async (unit) => {
@@ -118,6 +133,7 @@ describe('the deposit sheet (ADR-065 D13): the node\'s verdict, never a local gu
     expect(sheetOutcome({ instructions: { outcome: 'HELD' } as never }, false)).toBe('HELD');
     expect(sheetOutcome({ instructions: { outcome: 'CREDITED_IF_FITS' } as never }, false)).toBe('CREDITED');
     expect(sheetOutcome({ refused: new ApiError(409, 'EXIT_MODE', 'x') }, false)).toBe('NEVER');
+    expect(sheetOutcome({ refused: new ApiError(409, 'ACCOUNT_NOT_REGISTERED', 'x') }, false)).toBe('REFUSED');
   });
 
   it('never shows a bare lane ticker as an amount suffix (W17)', () => {

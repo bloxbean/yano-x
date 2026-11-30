@@ -8,6 +8,7 @@ import { keepPreviousData, useQueries, useQuery, useQueryClient, type QueryClien
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   DEPOSIT_DEADLINE_MS, forgetSession, loadSessions, ownsAccount, chooseAccount as pickAccount, readDeposit,
+  verifiedReceipt,
   type DepositSubmitted, type FlowContext, type ReviewRequest, type Submitted
 } from './flows';
 import {
@@ -57,7 +58,8 @@ export const EXPIRY_GRACE_MS = 30_000;
 export function receiptQuery(api: PaymentsApi, item: IntentActivity) {
   return {
     queryKey: ['receipt', api.chainId, item.intentId],
-    queryFn: () => api.receipt(item.intentId),
+    // W63: only this intent's own receipt, decoded from its proven value and verified, counts.
+    queryFn: () => verifiedReceipt(api, item.intentId, item.action),
     refetchInterval: (query: { state: { data?: ReceiptView } }) =>
       query.state.data?.found || Date.now() > item.notAfterMs + EXPIRY_GRACE_MS ? false : 2_000,
     refetchIntervalInBackground: true,

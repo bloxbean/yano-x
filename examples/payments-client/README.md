@@ -242,8 +242,10 @@ a deposit of an unlisted token, or of a lane that is not creditable yet, is
   node's proof routes before anything is shown. Only the decoded fields are
   rendered; the JSON is a consistency check (slot, shape and every other field),
   and a mismatch shows "Unavailable". A negative answer is a miss only with
-  `found: false` (or `404 UNKNOWN_VAULT`) for that scope and id, no record, and,
-  if it carries an absence proof, one of this key that verifies. A lane's
+  `found: false` (or `404 UNKNOWN_VAULT`) for that scope and id, no record, and
+  a verified exclusion proof of that deposit's key (no value) at exactly the
+  answer's committed height and root, which must be the chain info's point on
+  screen; without one, or with any value, it is "Unavailable". A lane's
   ticker, decimals and listing come from the chain info as it is now, by lane id
   and asset; a held entry whose lane object disagrees shows "Unavailable".
 - **Lookups stay current.** A dedicated asset is looked up under its vault and
@@ -269,8 +271,23 @@ a deposit of an unlisted token, or of a lane that is not creditable yet, is
   outcome (or refusal) for exactly the target asked (`vaultId`) at the chain
   info's committed point (refusals carry `vaultId` and `committed` too); a
   failed read shows Retry and is retried. The client also refuses a change address the open vault cannot refund to
-  (`payableRefundAddress`). The review shows the node's own `outcome` and
-  warnings for the built transaction.
+  (`payableRefundAddress`). Before the review, the builder's answer must be for
+  this target (`vaultId`, `resolution`) with an outcome it can give: exactly
+  `CREDITED` (credited at admission, judged with the exact amounts) or `HELD`
+  (a lane or unlisted token, `held: true`). `NEVER_CREDITED`, the instructions'
+  `CREDITED_IF_FITS`, an unknown value or a contradiction stops the flow: no
+  review, no signature. Route refusals made before any target is resolved
+  (`PROGRAMMABLE_VAULT`, `ACCOUNT_NOT_REGISTERED`, `UNSUPPORTED_ADDRESS`,
+  `WRONG_NETWORK`, `DATUM_TOO_LARGE`, `UNLISTED_ASSET`, `UNKNOWN_VAULT`) are
+  shown as definitive refusals with their message, not retried.
+- **Own receipts only.** A claim, release (or any intent) is shown accepted only
+  from its own receipt: the receipt key is derived from the tracked intent id,
+  the record is decoded from the proven value and must name that intent and
+  action, and its inclusion proof is verified. Another intent's receipt never
+  marks it accepted or raises a toast.
+- **Reasons are facts.** A reason code's text (badges, tooltips, toasts) says
+  what the ledger recorded; what to do next comes only from the node's current
+  guidance.
 - **One committed point.** Every API answer that combines several reads (the
   registry, floors, gate, freeze, held records and their verdicts) is read at one
   committed height and root; if the chain commits in between, the node reads
@@ -615,6 +632,25 @@ no weaker fallback. Script addresses and Byron addresses have no key a CIP-30
 wallet signs with, so they can't own an account.
 
 ## Limits of this client
+
+- **Trust model.** This reference client trusts its configured node for what it
+  displays. It verifies proofs through that node's verifier (`proof/verify`)
+  against that node's state root, so a check shows the node is consistent with
+  itself, not that the root is the chain's. Signing is checked locally: the
+  intent envelope and its id are encoded and cross-checked here, a deposit
+  transaction is decoded and checked here before the wallet signs, and the
+  deposit scope and `depositId` are recomputed here. It is not a trustless light
+  client; for that, verify proofs with `sdk/proof-verifier` against a root you
+  trust (for example the L1 anchor).
+- **Known display-integrity follow-ups** (the node is trusted for these today):
+  binding a held entry to its `ap/held` index leaf and deriving its token's
+  policy from it (W49, W57); requiring a record's point and the chain info's
+  mode and point to agree in both directions (W58); refusing a verdict that
+  contradicts the guidance shown with it (W59); checking that the instructions
+  echo the requested beneficiary (W60); verifying explorer outcomes
+  automatically instead of on **Verify** (W62); showing non-deposit record
+  shapes found by the lookup as such rather than as unavailable (W65); and the
+  review items A26 and A27.
 
 - Proofs: **Verify** fetches the native proof of the shown key at the view's
   committed height, from a route the client builds itself. It requires the

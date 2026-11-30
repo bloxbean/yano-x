@@ -24,7 +24,7 @@ import { infoPoint, stale } from '../HeldDeposits';
  * applies the activation gate, the credit gate, the freeze and the balance headroom). Never-credited deposits are
  * never promised a credit, and nothing is promised while the verdict is being read.
  */
-export type SheetOutcome = 'CREDITED' | 'HELD' | 'NEVER' | 'UNAVAILABLE';
+export type SheetOutcome = 'CREDITED' | 'HELD' | 'NEVER' | 'REFUSED' | 'UNAVAILABLE';
 
 export const SUBTITLES: Record<SheetOutcome, string> = {
   CREDITED: 'Your wallet signs an L1 transaction to the asset\'s vault; the ledger credits it once Cardano is stable, '
@@ -32,6 +32,7 @@ export const SUBTITLES: Record<SheetOutcome, string> = {
   HELD: 'Your wallet signs an L1 transaction to the open vault; the ledger holds the deposit until you can claim it, '
     + 'or you release it for a refund.',
   NEVER: 'The ledger would never credit a deposit of this asset now, so this client does not build it.',
+  REFUSED: 'The node refuses this deposit (the reason is below), so this client does not build it.',
   UNAVAILABLE: 'Reading the node\'s verdict for a deposit of this asset at the chain\'s current height…',
 };
 
@@ -39,12 +40,15 @@ export const MIN_ADA_HINTS: Record<SheetOutcome, string> = {
   CREDITED: 'Becomes your min-ADA credit for this asset; withdrawable later.',
   HELD: 'Held with the token; it becomes your min-ADA credit when you claim, or comes back with a release.',
   NEVER: 'Nothing is built.',
+  REFUSED: 'Nothing is built.',
   UNAVAILABLE: 'Unavailable until the node\'s verdict is read.',
 };
 
 export function sheetOutcome(verdict: Verdict | undefined, pending: boolean): SheetOutcome {
   if (!verdict || pending) return 'UNAVAILABLE';
-  if ('refused' in verdict) return 'NEVER';
+  if ('refused' in verdict) {
+    return ['NEVER_CREDITED', 'EXIT_MODE'].includes(verdict.refused.code) ? 'NEVER' : 'REFUSED';
+  }
   return verdict.instructions.outcome === 'HELD' ? 'HELD' : 'CREDITED';
 }
 
@@ -95,7 +99,8 @@ export function DepositFlow({ onClose, initialVault }: { onClose: () => void; in
   });
   const outcome = sheetOutcome(verdict.data, verdict.isPending || verdict.isFetching || verdict.isError);
   const notes: [string, string][] = verdict.data && 'refused' in verdict.data
-    ? [['Never credited', `${verdict.data.refused.code}: ${verdict.data.refused.message}`]]
+    ? [[outcome === 'NEVER' ? 'Never credited' : 'Refused',
+      `${verdict.data.refused.code}: ${verdict.data.refused.message}`]]
     : (verdict.data?.instructions.warnings ?? []).map((warning) => [outcome === 'HELD' ? 'Held' : 'Note', warning]);
 
   const go = () => action.run(async () => {

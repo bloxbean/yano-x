@@ -5,9 +5,11 @@
  * message route. L1 deposits are built by the domain API, decoded and checked here, signed with signTx and submitted by
  * the wallet. The UI passes a {@link Reviewer} that shows the review sheet and resolves only when the user approves.
  */
-import { ApiError, type AccountView, type ActionState, type AssetView, type Balance, type Committed,
-  type AssetInstructions, type DepositLookup, type DepositRecordView, type GrantView, HeldDeposit, Info, PaymentsApi,
-  VaultView } from './lib/api';
+import {
+  ApiError, type AccountView, type ActionState, type AssetInstructions, type AssetView, type Balance, type Committed,
+  type DepositLookup, type DepositRecordView, type GrantView, type HeldDeposit, type Info, type PaymentsApi,
+  type ProofRef, type ReceiptView, type VaultView
+} from './lib/api';
 import { formatUnits, toBaseUnits } from './lib/amounts';
 import { addressToBech32 } from './lib/bech32';
 import type { ClientConfig } from './lib/config';
@@ -16,7 +18,7 @@ import { assetIdText, listingText, short, vaultLabel } from './lib/display';
 import { describeCode } from './lib/errors';
 import { assetView, depositId, laneId, openVaultId, payableRefundAddress, unitOf, type AssetRef } from './lib/lanes';
 import type { Guidance } from './lib/recovery';
-import { decodeDepositValue, depositKeyHex } from './lib/explorer';
+import { decodeDepositValue, decodeReceiptValue, depositKeyHex, receiptKeyHex } from './lib/explorer';
 import { fromHex, randomBytes, toHex } from './lib/hex';
 import { accountIdBech32, ownerAddress, parseAccountId, parseAddress, parseRecipient, recipientAccountId,
   shortId } from './lib/ids';
@@ -395,10 +397,12 @@ export async function deposit(ctx: FlowContext, input: DepositInput, onStep: (te
     lovelace: lovelace.toString(), changeAddress: toHex(wallet.changeAddress), utxos,
     beneficiaryAccount: account.accountId });
   // ADR-065 D2: the deposit is recorded under the lane id this client computed, or it is not this deposit.
-  if (built.vaultId !== undefined && built.vaultId !== vault.vaultId) {
-    throw new Error(`the node built a deposit for ${short(built.vaultId)} rather than ${short(vault.vaultId)}; `
-      + 'refusing to sign');
+  if (built.vaultId !== vault.vaultId) {
+    throw new Error(`the node built a deposit for ${built.vaultId ? short(built.vaultId) : 'no vault'} rather than `
+      + `${short(vault.vaultId)}; refusing to sign`);
   }
+  // W61: what the ledger would record, from the amount-aware builder, before anything is reviewed or signed.
+  builtOutcome(built, vault);
   // The node built the transaction; this client decides what it does. The vault address is the registry's, read from
   // the configured node, and the datum is recomputed here.
   onStep('Checking the transaction…');
@@ -430,11 +434,38 @@ export async function deposit(ctx: FlowContext, input: DepositInput, onStep: (te
       assetName: vault.asset.assetName } }) };
 }
 
+/** The resolution a deposit to this target must have: a dedicated vault, a listed lane, or an unlisted token's lane. */
+function resolutionOf(vault: VaultView): AssetInstructions['resolution'] {
+  if (vault.kind !== 'LANE') return 'DEDICATED';
+  return vault.status === 'UNLISTED' ? 'UNLISTED' : 'LANE';
+}
+
+/**
+ * The amount-aware builder's outcome for this target (W61): exactly CREDITED (credited at admission: the builder
+ * judged the exact amounts) or HELD (a lane or unlisted token, never a dedicated vault), with {@code held} and the
+ * resolution agreeing. NEVER_CREDITED, CREDITED_IF_FITS (the instructions' outcome, not the builder's), an unknown or
+ * missing value, or a contradiction stops the flow before any review or signature.
+ */
+export function builtOutcome(built: { outcome?: string; held?: boolean; resolution?: string }, vault: VaultView):
+  'CREDITED' | 'HELD' {
+  const resolution = resolutionOf(vault);
+  if (built.resolution !== resolution) {
+    throw new Error(`the node built a ${String(built.resolution)} deposit for a ${resolution} target; `
+      + 'refusing to sign');
+  }
+  if (built.outcome === 'CREDITED' && built.held === false) return 'CREDITED';
+  if (built.outcome === 'HELD' && built.held === true && resolution !== 'DEDICATED') return 'HELD';
+  throw new Error(`the node's outcome for this deposit is ${String(built.outcome)} (held: ${String(built.held)}), `
+    + 'not one this client can sign for');
+}
+
 /** The node's own outcome and warnings for the built deposit, shown in the review next to this client's. */
 export function builtNotes(built: { outcome?: string; held?: boolean; warnings?: string[] }): Field[] {
   const rows: Field[] = [];
-  if (built.outcome) rows.push(['Ledger outcome (node)', built.outcome === 'HELD' ? 'HELD: claim it later, or release it'
-    : 'CREDITED at admission']);
+  if (built.outcome) {
+    rows.push(['Ledger outcome (node)', built.outcome === 'HELD' ? 'HELD: recorded uncredited (PENDING_LISTING)'
+      : 'CREDITED at admission (judged with the exact amounts)']);
+  }
   for (const warning of built.warnings ?? []) rows.push(['Warning (node)', warning]);
   return rows;
 }
@@ -620,21 +651,14 @@ export async function validateRead(api: PaymentsApi, info: Info, request: Deposi
     if (scope !== request.scope || body.depositId !== id || body.deposit !== undefined || body.found === true) {
       throw new Unverified('the node\'s miss is not for this deposit');
     }
-    return { kind: 'miss' };
+    return provedMiss(api, info, key, body.proof as ProofRef | undefined, body.committed as Committed | undefined);
   }
   if (answer.scope?.vaultId !== request.scope || answer.depositId !== id || !answer.committed) {
     throw new Unverified('the node answered for another deposit');
   }
   if (answer.found === false) {
-    const proof = answer.proof as { keyHex?: unknown; valueHex?: unknown } | undefined;
-    if (answer.deposit !== undefined || (proof && (proof.keyHex !== key || proof.valueHex !== null))) {
-      throw new Unverified('the node\'s miss contradicts itself');
-    }
-    // An absence proof it carries must verify too: a miss is shown only as proved.
-    if (answer.proof && !await proofHolds(api, answer.proof, answer.committed)) {
-      throw new Unverified('the absence proof does not verify against the committed root');
-    }
-    return { kind: 'miss', committed: answer.committed };
+    if (answer.deposit !== undefined) throw new Unverified('the node\'s miss carries a record');
+    return provedMiss(api, info, key, answer.proof, answer.committed);
   }
   if (answer.found !== true || !answer.proof || answer.proof.keyHex !== key
     || answer.proof.height !== answer.committed.height) {
@@ -651,6 +675,24 @@ export async function validateRead(api: PaymentsApi, info: Info, request: Deposi
   return { kind: 'record', held: { depositId: id, laneId: request.scope, asset, listed: !!lane, lane,
     deposit: record, proof: answer.proof, claim: answer.claim, release: answer.release,
     recovery: answer.recovery as Guidance | undefined, scopeKind: answer.scope.kind, committed: answer.committed } };
+}
+
+/**
+ * A miss counts only as proved (W55, W56): an exclusion proof of exactly this deposit's key, with no value, at the
+ * answer's committed height and root, which must be the chain info's point shown, verified against that root.
+ */
+async function provedMiss(api: PaymentsApi, info: Info, key: string, proof: ProofRef | undefined,
+                          committed: Committed | undefined): Promise<DepositRead> {
+  if (!committed || !proof || proof.keyHex !== key || proof.valueHex !== null || proof.height !== committed.height) {
+    throw new Unverified('the node\'s miss carries no exclusion proof of this deposit\'s key at its point');
+  }
+  if (committed.height !== info.committed.height || committed.stateRoot !== info.committed.stateRoot) {
+    throw new Unverified('the node\'s miss is not at the chain\'s current point');
+  }
+  if (!await proofHolds(api, proof, committed)) {
+    throw new Unverified('the exclusion proof does not verify against the committed root');
+  }
+  return { kind: 'miss', committed };
 }
 
 /** Reads one deposit by outpoint under one scope (forwarding the entered unit) and validates the answer. */
@@ -671,11 +713,14 @@ export async function readDeposit(api: PaymentsApi, info: Info, request: Deposit
 /** Tries each scope in order; a definitive miss moves on, anything unverified stops the scan. */
 export async function findDeposit(api: PaymentsApi, info: Info, scopes: string[], txId: string, outputIndex: number,
                                   asset: AssetRef | null): Promise<DepositRead> {
+  let committed: Committed | undefined;
   for (const scope of scopes) {
     const read = await readDeposit(api, info, { scope, txId, outputIndex, asset });
     if (read.kind === 'record') return read;
+    committed = read.committed;
   }
-  return { kind: 'miss' };
+  // Every scope's miss was proved at the chain info's point; the aggregate keeps it.
+  return { kind: 'miss', committed };
 }
 
 /**
@@ -691,6 +736,47 @@ export function checkedHeld(info: Info, held: HeldDeposit): HeldDeposit | null {
   return { ...held, deposit: record, lane, listed: !!lane };
 }
 
+/**
+ * An intent's receipt, accepted only as its own (W63): the proof is of {@code receiptKeyHex(intentId)} at the view's
+ * committed height; a found receipt is decoded from the proven value, names this intent (and this action), agrees with
+ * the JSON, and its inclusion proof verifies against the committed root. The returned receipt fields are the decoded
+ * ones. No receipt yet is {@code found: false}; anything else throws {@link Unverified}, so another intent's receipt
+ * never marks this one accepted.
+ */
+export async function verifiedReceipt(api: PaymentsApi, intentId: string, action?: string): Promise<ReceiptView> {
+  const view = await api.receipt(intentId);
+  const key = receiptKeyHex(intentId);
+  if (!view || !view.committed || !view.proof || view.proof.keyHex !== key
+    || view.proof.height !== view.committed.height || (view.intentId !== undefined && view.intentId !== intentId)) {
+    throw new Unverified('the node answered with another intent\'s receipt');
+  }
+  if (view.found !== true) {
+    if (view.found !== false || view.receipt || view.proof.valueHex !== null) {
+      throw new Unverified('the node\'s receipt view contradicts itself');
+    }
+    return { ...view, receipt: undefined };
+  }
+  if (typeof view.proof.valueHex !== 'string') throw new Unverified('the receipt has no proven value');
+  let value;
+  try {
+    value = decodeReceiptValue(view.proof.valueHex);
+  } catch {
+    throw new Unverified('the receipt record does not decode');
+  }
+  if (value.intentId !== intentId || (action !== undefined && value.action !== action)) {
+    throw new Unverified('the receipt record is another intent\'s');
+  }
+  if (view.receipt && (view.receipt.outcome !== value.outcome || (view.receipt.reason ?? '') !== value.reason
+    || view.receipt.height !== value.height)) {
+    throw new Unverified('the receipt view disagrees with its proven record');
+  }
+  if (!await proofHolds(api, view.proof, view.committed)) {
+    throw new Unverified('the receipt\'s inclusion proof does not verify against the committed root');
+  }
+  return { ...view, receipt: { accountId: value.accountId, action: value.action, amount: value.amount.toString(),
+    outcome: value.outcome, reason: value.reason, height: value.height } };
+}
+
 /** The node's deposit verdict for one target: its instructions, or a refusal naming why. */
 export type DepositVerdict = { instructions: AssetInstructions } | { refused: ApiError };
 
@@ -698,6 +784,12 @@ const OUTCOMES = new Set(['CREDITED', 'CREDITED_IF_FITS', 'HELD']);
 const RESOLUTIONS = new Set(['DEDICATED', 'LANE', 'UNLISTED']);
 const REFUSALS = new Set(['EXIT_MODE', 'DEPOSITS_PAUSED', 'NEVER_CREDITED', 'VAULT_NOT_ACTIVE',
   'UNPAYABLE_REFUND_ADDRESS']);
+/**
+ * Refusals the route gives before it resolves a target (the request itself cannot be served): definitive, shown with
+ * their message, and not retried; they name no target or point to bind.
+ */
+export const PRE_TARGET_REFUSALS = new Set(['PROGRAMMABLE_VAULT', 'ACCOUNT_NOT_REGISTERED', 'UNSUPPORTED_ADDRESS',
+  'WRONG_NETWORK', 'DATUM_TOO_LARGE', 'UNLISTED_ASSET', 'UNKNOWN_VAULT']);
 
 /**
  * Accepts the node's deposit verdict only when it is a recognized outcome (or refusal) for exactly the target asked
@@ -705,6 +797,7 @@ const REFUSALS = new Set(['EXIT_MODE', 'DEPOSITS_PAUSED', 'NEVER_CREDITED', 'VAU
  * throws {@link Unverified} and nothing of it is promised.
  */
 export function checkVerdict(verdict: DepositVerdict, vaultId: string, info: Info): DepositVerdict {
+  if ('refused' in verdict && PRE_TARGET_REFUSALS.has(verdict.refused.code)) return verdict;
   const answer: { vaultId?: unknown; committed?: Committed } = 'refused' in verdict
     ? (verdict.refused.body ?? {}) as { vaultId?: unknown; committed?: Committed } : verdict.instructions;
   if ('refused' in verdict && !REFUSALS.has(verdict.refused.code)) {
@@ -729,7 +822,7 @@ export async function readVerdict(api: PaymentsApi, info: Info, unit: string, va
   try {
     verdict = { instructions: await api.assetDepositInstructions(unit, address, accountId) };
   } catch (error) {
-    if (!(error instanceof ApiError) || ![404, 409, 422].includes(error.status)) throw error;
+    if (!(error instanceof ApiError) || error.status < 400 || error.status >= 500) throw error;
     verdict = { refused: error };
   }
   return checkVerdict(verdict, vaultId, info);
