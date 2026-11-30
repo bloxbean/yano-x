@@ -32,6 +32,7 @@ import org.yanoproject.x.assetpayments.contracts.PaymentsBodies;
 import org.yanoproject.x.assetpayments.contracts.PaymentsGovernanceV1;
 import org.yanoproject.x.assetpayments.contracts.PaymentsMessageV1;
 import org.yanoproject.x.assetpayments.contracts.PaymentsRecords;
+import org.yanoproject.x.assets.cardano.support.settlement.ForcedRequests;
 import org.yanoproject.x.assets.cardano.support.settlement.GatewayPlutus;
 import org.yanoproject.x.assets.cardano.support.settlement.OpenVaultBackend;
 import org.yanoproject.x.assets.cardano.support.settlement.OpenVaultPins;
@@ -184,7 +185,11 @@ public final class GatewayDevnet {
                               balance-exit <name|unit> <user> [submit]
                               refund-uncredited <tx#index> [submit] | refund-absent <tx#index> [submit]
                               frozen-snapshot <file> <user>[,<user>...] <name|unit>...
-                              shard-set <shard>   (the open shard's paid ids, rebuilt from L1 alone)""");
+                              shard-set <shard>   (the open shard's paid ids, rebuilt from L1 alone)
+                    forced requests (ADR-059 D8g R1-R4, ADR-065 D18; signed and funded by the requester):
+                              forced-withdraw <user> <vaultIndex|name|unit> <amount|ALL> [requesterWallet] [submit]
+                              forced-release <deposit tx#index> [requesterWallet] [submit]
+                              forced-status <requestId> | forced-burn <requestId> [feeWallet] [submit]""");
             return;
         }
         dir = Path.of(Objects.requireNonNull(System.getenv("GW_DIR"), "GW_DIR"));
@@ -281,6 +286,10 @@ public final class GatewayDevnet {
             case "frozen-snapshot" -> refusing(() -> frozenSnapshot(Path.of(rest[0]), rest[1].split(","),
                     Arrays.copyOfRange(rest, 2, rest.length)));
             case "shard-set" -> refusing(() -> shardSet(Integer.parseInt(rest[0])));
+            case "forced-withdraw" -> refusing(() -> forcedWithdraw(rest));
+            case "forced-release" -> refusing(() -> forcedRelease(rest));
+            case "forced-status" -> System.out.println(get(plugin() + "payments/forced/" + Hash32.ofHex(rest[0]).hex()));
+            case "forced-burn" -> refusing(() -> forcedBurn(rest));
             default -> throw new IllegalArgumentException("unknown command " + command);
         }
     }
@@ -1137,6 +1146,13 @@ public final class GatewayDevnet {
         args.add(x + "inclusion-timeout-ms=180000");
         args.add(x + "round-timeout-ms=20000");
         args.add(x + "pending-ttl-file=" + dir.resolve("node-" + node + "-pending-ttl"));
+        // ADR-059 D8g (FW1): the executor derives the inbox and the exit-mode thread from these at startup.
+        args.add(x + "forced-inbox.policy-id=" + need("inbox.policy-id"));
+        args.add(x + "heartbeat-timeout-ms=" + HEARTBEAT);
+        args.add(x + "forced-deadline-ms=" + FORCED_DEADLINE);
+        args.add(x + "forced-key-prefix=" + FORCED_PREFIX);
+        args.add(x + "max-mint-window-ms=" + MINT_WINDOW);
+        args.add(x + "max-pause-ms=" + MAX_PAUSE);
         if (openVault()) openVaultArgs(args, m, x);
         switch (node) {
             case "c" -> {
@@ -1198,6 +1214,18 @@ public final class GatewayDevnet {
         args.add(e + "exit-mode.policy-id=" + need("exit.policy-id"));
         args.add(e + "exit-mode.script-hash=" + need("exit.script-hash"));
         args.add(e + "min-stability-depth=" + depth);
+        // ADR-059 D8g (FW2): a chain with the exit-mode thread records the forced inbox's requests.
+        args.add(m + "forced.observer-id=forced");
+        args.add(m + "forced.deadline-ms=" + FORCED_DEADLINE);
+        args.add(m + "forced.heartbeat-timeout-ms=" + HEARTBEAT);
+        String f = "-Dyano.app-chain.observers.forced.";
+        args.add(f + "type=asset-forced-withdrawal-v1");
+        args.add(f + "domain.address-network-id=" + NETWORK_ID);
+        args.add(f + "domain.network-magic=" + NETWORK_MAGIC);
+        args.add(f + "domain.chain-id=" + need("chain-id"));
+        args.add(f + "domain.genesis-id=" + chainGenesis());
+        args.add(f + "forced-inbox.policy-id=" + need("inbox.policy-id"));
+        args.add(f + "min-stability-depth=" + depth);
         open.forEach((key, value) -> args.add(x + "open-vault." + key + "=" + value));
         args.add(x + "open-vault.exit-delegate-hash=" + need("open.exit-delegate-hash"));
         args.add(x + "open-vault.continuation-floor=" + need("open.continuation-floor"));
@@ -1866,6 +1894,125 @@ public final class GatewayDevnet {
         var view = SettlementQueries.decodeClaim(claimId, query(SettlementQueries.CLAIM, claimId.bytes()))
                 .orElseThrow(() -> new UserExits.Refused("the node has no committed claim " + claimId.hex()));
         return new ClaimView(view.leaf(), laneOfVault(view.leaf().vaultId()), view.status().status());
+    }
+
+    // ------------------------------------------------------------------ forced requests (ADR-059 D8g, ADR-065 D18)
+
+    static ForcedRequests.Pins forcedPins() {
+        return new ForcedRequests.Pins(HEX.parseHex(need("inbox.policy-id")), NETWORK_ID, MINT_WINDOW,
+                ascii(FORCED_PREFIX), anchorPins(), HEX.parseHex(need("exit.policy-id")));
+    }
+
+    /** The applied forced inbox, derived as {@code derive} does and checked against the pinned policy. */
+    static PlutusV3Script forcedInboxScript() throws IOException {
+        List<PlutusData> params = new ArrayList<>(List.of(PlutusData.bytes(domain().bytes())));
+        params.addAll(List.of(anchorParams()));
+        params.addAll(List.of(PlutusData.bytes(HEX.parseHex(need("exit.policy-id"))),
+                PlutusData.bytes(ascii(FORCED_PREFIX)), PlutusData.integer(MINT_WINDOW)));
+        Program program = gateway("ForcedInboxValidator", params.toArray(PlutusData[]::new));
+        if (!hash(program).equals(need("inbox.policy-id"))) throw new IllegalStateException("forced inbox drift");
+        return JulcScriptAdapter.fromProgram(program);
+    }
+
+    static ForcedRequests.Context forcedContext(PayoutTxBuilder.Funding funding,
+                                                com.bloxbean.cardano.client.api.model.ProtocolParams pp)
+            throws IOException {
+        Window w = window();
+        return new ForcedRequests.Context(forcedPins(), Optional.of(forcedInboxScript()), List.of(), funding,
+                w.validFrom(), w.ttl(), w.validFromMs(), Long.parseLong(need("genesis-time-ms"))
+                + w.ttl() * slotLengthMs(), pp);
+    }
+
+    /** The drill wallet whose key is {@code keyHash}. */
+    static String walletOf(byte[] keyHash) {
+        return WALLETS.keySet().stream().filter(name -> Arrays.equals(keyHash(name), keyHash)).findFirst()
+                .orElseThrow(() -> new UserExits.Refused("key " + HEX.formatHex(keyHash) + " is no drill wallet's"));
+    }
+
+    /**
+     * {@code forced-withdraw <user> <vaultIndex|name|unit> <amount|ALL> [requesterWallet] [submit]}: the R1 request
+     * of a withdrawal from {@code user}'s account to {@code user}'s address, minted and signed by the requester
+     * (default: the user; another wallet's request is recorded {@code REJECTED(NOT_OWNER)}).
+     */
+    static void forcedWithdraw(String[] rest) throws Exception {
+        String user = rest[0];
+        Hash32 vault = rest[1].chars().allMatch(Character::isDigit) ? vaultId(Integer.parseInt(rest[1]))
+                : laneId(unit(tokenUnit(rest[1])));
+        Optional<BigInteger> amount = rest[2].equalsIgnoreCase("ALL") ? Optional.empty()
+                : Optional.of(new BigInteger(rest[2]));
+        String requester = rest.length > 3 && !rest[3].equals("submit") ? rest[3] : user;
+        boolean submit = rest[rest.length - 1].equals("submit");
+        var backend = new BFBackendService(l1(), "yano-devnet");
+        var pp = backend.getEpochService().getProtocolParameters().getValue();
+        var minted = ForcedRequests.mint(forcedContext(userFunding(requester), pp),
+                ForcedRequests.Request.withdrawal(accountId(user), vault, amount, rawAddress(user),
+                        keyHash(requester)), evaluator(backend));
+        System.out.println("{\"requestId\":\"" + minted.requestId().hex() + "\",\"request\":\""
+                + minted.request().outpoint() + "\",\"vaultId\":\"" + vault.hex() + "\",\"requester\":\""
+                + requester + "\"}");
+        signAndSubmit("forced-withdraw", minted.cbor(), minted.txId(), requester, submit);
+    }
+
+    /**
+     * {@code forced-release <deposit tx#index> [requesterWallet] [submit]} (ADR-065 D18): the R1 request whose
+     * {@code VaultId} field is the held open-vault deposit's {@code DepositId}, {@code ALL}, from its beneficiary's
+     * account, minted and signed by the requester (default: the beneficiary's own wallet).
+     */
+    static void forcedRelease(String[] rest) throws Exception {
+        ResolvedOutput deposit = output(rest[0]);
+        Hash32 depositId = OpenVaultTxBuilder.depositId(openPins(), deposit);
+        byte[] beneficiary = DepositDatumV1.decode(deposit.inlineDatum().orElseThrow(() ->
+                new UserExits.Refused("the deposit has no inline datum"))).beneficiaryAccount();
+        String requester = rest.length > 1 && !rest[1].equals("submit") ? rest[1]
+                : WALLETS.keySet().stream().filter(name -> Arrays.equals(accountId(name), beneficiary)).findFirst()
+                .orElseThrow(() -> new UserExits.Refused("the beneficiary is no drill wallet's account"));
+        boolean submit = rest[rest.length - 1].equals("submit");
+        var backend = new BFBackendService(l1(), "yano-devnet");
+        var pp = backend.getEpochService().getProtocolParameters().getValue();
+        var minted = ForcedRequests.mint(forcedContext(userFunding(requester), pp),
+                ForcedRequests.Request.release(forcedPins(), beneficiary, depositId, keyHash(requester)),
+                evaluator(backend));
+        System.out.println("{\"requestId\":\"" + minted.requestId().hex() + "\",\"request\":\""
+                + minted.request().outpoint() + "\",\"depositId\":\"" + depositId.hex() + "\",\"requester\":\""
+                + requester + "\"}");
+        signAndSubmit("forced-release", minted.cbor(), minted.txId(), requester, submit);
+    }
+
+    /**
+     * {@code forced-burn <requestId> [feeWallet] [submit]} (R2): burns the request's token and refunds its lovelace to
+     * the requester's key: with the record's inclusion proof under the live anchor's root (any node's, or a saved
+     * snapshot), or, in exit mode, with the thread in {@code EXIT}. The fee payer defaults to the requester.
+     */
+    static void forcedBurn(String[] rest) throws Exception {
+        Hash32 requestId = Hash32.ofHex(rest[0]);
+        ForcedRequests.Pins pins = forcedPins();
+        AssetId token = AssetId.of(pins.inboxPolicyId(), requestId.bytes());
+        ResolvedOutput request = outputs(scriptAddress(need("inbox.policy-id"))).stream()
+                .filter(out -> out.quantityOf(token).equals(BigInteger.ONE)).findFirst()
+                .orElseThrow(() -> new UserExits.Refused("request " + requestId.hex() + " is not at the inbox: it"
+                        + " was burned, or never minted"));
+        byte[] requester = org.yanoproject.x.assets.contracts.ForcedWithdrawalDatumV1.decode(request.inlineDatum()
+                .orElseThrow()).orElseThrow(() -> new UserExits.Refused("the request's datum is malformed"))
+                .requesterKeyHash();
+        String feeWallet = rest.length > 1 && !rest[1].equals("submit") ? rest[1] : walletOf(requester);
+        boolean submit = rest[rest.length - 1].equals("submit");
+        ResolvedOutput thread = exitModeThread();
+        ForcedRequests.BurnPath path;
+        if (UserExits.mode(thread).exit()) {
+            path = new ForcedRequests.InExitMode(thread);
+        } else {
+            LiveAnchor live = liveAnchor();
+            path = new ForcedRequests.Recorded(live.output(),
+                    org.yanoproject.x.assets.cardano.support.settlement.NodeStateProofs.at(live.anchored().height(),
+                            live.anchored().stateRoot().bytes(), GatewayDevnet::restProof));
+        }
+        var backend = new BFBackendService(l1(), "yano-devnet");
+        var pp = backend.getEpochService().getProtocolParameters().getValue();
+        var burned = ForcedRequests.burn(forcedContext(userFunding(feeWallet), pp), List.of(request), path,
+                evaluator(backend));
+        System.out.println("{\"burned\":\"" + requestId.hex() + "\",\"refund\":" + burned.refund() + ",\"path\":\""
+                + (path instanceof ForcedRequests.InExitMode ? "exit-mode" : "recorded") + "\"}");
+        signAndSubmit("forced-burn", burned.cbor(), burned.txId(), feeWallet, submit);
     }
 
     // ------------------------------------------------------------------ EnterExitMode (ADR-059 D8g §3)

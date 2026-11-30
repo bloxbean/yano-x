@@ -114,6 +114,14 @@ height's proofs once it prunes past them (only with proof pruning enabled; it is
 | `gw enter-exit-mode paused <feeWallet> [submit]` | `NORMAL`: the anchored status is `PAUSED` or `HALTED` since at least `maxPauseMs` (7 d). |
 | `gw frozen-snapshot <file> <user>[,<user>...] <name\|unit>...` | A node serves the frozen height (`EXIT`) or the live anchor's height (`NORMAL`; take it again after each anchor). Saves the status leaf, the users' exit leaves of those lanes, their reserved open-vault claims and their refundable deposits' records or absences. |
 | `gw shard-set <shard>` | Always: the open shard's paid ids rebuilt from L1 history, checked against its live root. |
+| `gw forced-withdraw <user> <vault\|lane> <amount\|ALL> [requester] [submit]` | `NORMAL`: mints an R1 forced request of the user's account, funded and signed by the requester (default the user); the ledger records it `RESERVED` with the claim a withdrawal would reserve, or `REJECTED(reason)`. |
+| `gw forced-release <tx#ix> [requester] [submit]` | `NORMAL`: the ADR-065 D18 request for a held open-vault deposit (`VaultId` = its `DepositId`, `ALL`); recorded `RELEASED`, then `refund-released`. |
+| `gw forced-status <requestId>` | Always: the request's `forced/<requestId>` record and its proof key, from the payments route `forced/{request_id}`. |
+| `gw forced-burn <requestId> [feeWallet] [submit]` | `NORMAL`: an anchor covers the record (its inclusion proof); `EXIT`: always. Burns the token, refunds its min-ADA to the requester, and the observed burn prunes the record. |
+
+`devkit-open-vault-demo.sh forced` (after `drill`) runs the forced-request steps: a forced withdrawal `RESERVED` then
+`PAID`, a `REJECTED(NOT_OWNER)` request, a D18 forced release then `RefundReleased`, and every request's burn pruning
+its record; evidence in `RUN/forced.log`.
 
 The full preconditions are in the module README (`capabilities/asset-gateway-cardano/README.md`, "The user's
 trustless way out").
