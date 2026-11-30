@@ -280,7 +280,8 @@ public final class ForcedRequests {
 
     /** The inline datum {@code ForcedWithdrawalV1(account, vault, amount | ALL, recipient, requester, postedAtMs)}. */
     public static PlutusData datum(Request request, long postedAtMs) {
-        PlutusData amount = request.amount().<PlutusData>map(value -> ConstrPlutusData.of(0, BigIntPlutusData.of(value)))
+        PlutusData amount = request.amount()
+                .<PlutusData>map(value -> ConstrPlutusData.of(0, BigIntPlutusData.of(value)))
                 .orElse(ConstrPlutusData.of(1));
         return ConstrPlutusData.of(0, BytesPlutusData.of(request.accountId()),
                 BytesPlutusData.of(request.vaultId().bytes()), amount, BytesPlutusData.of(request.recipient()),
@@ -294,7 +295,8 @@ public final class ForcedRequests {
         if (request.requesterKeyHash().length != ForcedWithdrawalDatumV1.KEY_HASH_BYTES) {
             throw new UserExits.Refused("the requester key hash is 28 bytes");
         }
-        if (request.recipient().length < 1 || request.recipient().length > ForcedWithdrawalDatumV1.MAX_RECIPIENT_BYTES) {
+        int recipient = request.recipient().length;
+        if (recipient < 1 || recipient > ForcedWithdrawalDatumV1.MAX_RECIPIENT_BYTES) {
             throw new UserExits.Refused("the recipient is 1 to 128 address bytes");
         }
         if (request.amount().filter(a -> a.signum() <= 0 || a.compareTo(Quantities.MAX_U64) > 0).isPresent()) {
