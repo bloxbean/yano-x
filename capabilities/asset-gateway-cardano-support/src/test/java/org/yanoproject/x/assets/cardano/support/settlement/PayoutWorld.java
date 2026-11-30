@@ -376,6 +376,11 @@ final class PayoutWorld {
             spent.assets().forEach((asset, quantity) -> balance.merge(asset.toString(), quantity, BigInteger::add));
         }
         balance.merge("lovelace", body.getFee().negate(), BigInteger::add);
+        if (body.getWithdrawals() != null) {
+            for (var withdrawal : body.getWithdrawals()) {
+                balance.merge("lovelace", withdrawal.getCoin(), BigInteger::add);
+            }
+        }
         for (var out : body.getOutputs()) {
             balance.merge("lovelace", out.getValue().getCoin().negate(), BigInteger::add);
             if (out.getValue().getMultiAssets() == null) continue;
