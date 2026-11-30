@@ -43,7 +43,8 @@ export function ExitCard({ exit, now, canAct, onAct }: {
         {exit.state !== 'BLOCKED' && (
           <Button onClick={() => onAct(exit)} disabled={!ready || !canAct} data-testid="exit-act"
             title={canAct ? undefined : 'Connect a wallet first'}>
-            {VAULT_KINDS.includes(exit.kind) ? 'Run' : exit.kind === 'FORCED_BURN' ? 'Burn' : 'Exit'}
+            {VAULT_KINDS.includes(exit.kind) ? 'Run' : exit.kind === 'FORCED_BURN' ? 'Burn'
+              : exit.kind === 'FORCED_RELEASE' ? 'Request' : 'Exit'}
           </Button>
         )}
       </div>

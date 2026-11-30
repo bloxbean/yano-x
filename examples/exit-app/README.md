@@ -198,4 +198,67 @@ first. A forced request is funded from outputs of the requester's own key.
 
 ## Web app
 
-TODO: the web app section (connect, snapshot, exits, review, browser-side checks) is written with `web/`.
+[`web/`](web) is a static Vite + React page; host its `dist/` anywhere. It talks to one builder (`builderUrl` in
+`exit-app.json`, `?builder=<url>`, or the field on the page) and to the user's CIP-30 wallet. See
+[`web/README.md`](web/README.md) for configuration and tests.
+
+- **Connect.** The page lists the injected CIP-30 wallets and refuses one whose network id differs from the
+  manifest's. It shows the deployment: chain, mode (`NORMAL`, or `EXIT` with the frozen height and time), the live
+  anchor's age and each exit-mode trigger.
+- **Snapshot.** Optionally load a saved snapshot file (`gw frozen-snapshot`). It stays in the browser's memory and is
+  sent with every discovery and build. Account ids can be entered too, for example after an owner rotation.
+- **Exits.** Discovery's cards, grouped by kind: amount, state (`READY`, `NOT_YET` with a countdown, `BLOCKED` with
+  the reason) and an action button. "Help the vault" holds `ENTER_EXIT_MODE`, `ACCEPT_PROVED` and `CONSOLIDATE`. The
+  forced panel posts a forced withdrawal (account, vault or lane, amount or ALL, recipient), offers each held
+  deposit the builder found for a forced release, and lists old requests to burn.
+- **Review.** Every action is built, then decoded and checked by the page before the wallet sees it. The review
+  shows what you get, how your wallet changes, the fee, collateral at risk, the validity window, the signers, every
+  output marked yours, a deployment script or unknown, and each rule's result. A refused transaction never reaches
+  the wallet. After `signTx(tx, true)` the page adds only the wallet's key signatures, checks the id again and
+  submits through the wallet, or through the builder if the wallet cannot. It then follows the transaction to
+  confirmation.
+
+The checks, by rule (`web/src/lib/txcheck.ts`; the builder is trusted for nothing of value):
+
+| Rule | The page refuses |
+|---|---|
+| 1 Wallet value | a wallet net change below payout − fee − request deposit − capped script top-ups, or any wallet token leaving |
+| 2 Fee | a fee above the cap (10 ADA by default, never above 25 ADA) |
+| 3 Collateral | collateral the wallet did not report, a collateral return elsewhere, too much collateral at risk |
+| 4 Payout | for a payout kind, no output paying a wallet address at least the card's amount (the build's `expected` only raises it) |
+| 5 Minting | any mint but one inbox token for a forced request, or burns of inbox tokens for `FORCED_BURN` |
+| 6 Signers | a required signer that is not a wallet payment or stake key |
+| 7 Network, validity | another network, or a missing or past TTL |
+| 8 Transaction id | an id other than blake2b-256 of the body |
+| 9 Outputs | an output to anything but a wallet address, a wallet key's enterprise or CIP-113 smart-wallet address, or a manifest script address |
+| 10 Body | certificates, votes, proposals, treasury fields, auxiliary data, withdrawals not allow-listed, a pre-signed witness set |
+| 11 Forced request | an inbox output that is not exactly one request token at the inbox, over 5 ADA, or whose datum differs from what you asked for |
+
+After signing, signatures by keys other than those of the spent wallet inputs and the required signers are refused.
+
+### Against DevKit
+
+With the builder running as above (port 8787):
+
+```bash
+cd examples/exit-app/web
+npm ci
+EXIT_BUILDER_URL=http://localhost:8787 npm run dev     # http://localhost:5189
+```
+
+Connect a CIP-30 wallet on the DevKit network. `e2e/live.spec.ts` drives the same page end to end against the live
+builder, L1 and nodes, with a test-only wallet shim whose key stays in the test process. It is skipped unless its
+environment is set:
+
+```bash
+EXIT_LIVE_BUILDER=http://localhost:8787 EXIT_E2E_SEED=$(GW_DIR=... GW_KEYSET=... gw seed user1) \
+EXIT_LIVE_L1=http://localhost:7497/api/v1/ \
+EXIT_LIVE_NODES=http://localhost:7496,http://localhost:7497,http://localhost:7498 \
+EXIT_LIVE_WITHDRAW=<vaultId>:<amount> EXIT_LIVE_RELEASE=1 \
+  npx playwright test e2e/live.spec.ts
+```
+
+It covers discovery, a forced withdrawal followed to `RESERVED` and `PAID` (or `EXIT_ONLY`) on every node and then
+its burn, a forced release of a held deposit with its refund and burn, a build tampered in transit that the page
+refuses before signing, and (`EXIT_LIVE_PAID_CLAIM=<claimId>`) a paid claim that is not offered as ready. It spends
+the wallet's test ADA, so run it only on a devnet, with a drill wallet.

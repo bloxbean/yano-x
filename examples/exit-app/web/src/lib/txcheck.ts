@@ -51,7 +51,8 @@ export interface BuildResponse {
   ttlSlot?: number | string | null;
   requiredSigners?: string[];
   expected: { payTo: string; value: ApiValue } | null;
-  summary?: string;
+  /** The builder's description of the transaction (an object of plain fields); shown as text, never trusted. */
+  summary?: unknown;
 }
 
 export interface CheckContext {

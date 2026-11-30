@@ -27,12 +27,12 @@ export function manifestVaults(manifest: ManifestResponse): { vaultId: string; l
 
 /**
  * The forced request form (NORMAL mode, censorship path): a forced withdrawal or a D18 release posted on L1. The
- * page keeps exactly what was entered and checks the inbox datum against it (rule 11). Old requests to burn are
- * listed below the form.
+ * page keeps exactly what was entered and checks the inbox datum against it (rule 11). The held deposits the
+ * builder found are offered for a forced release; old requests to burn are listed below the form.
  */
-export function ForcedPanel({ manifest, networkId, keys, extraAccountIds, burns, now, onAct }: {
+export function ForcedPanel({ manifest, networkId, keys, extraAccountIds, releases = [], burns, now, onAct }: {
   manifest: ManifestResponse; networkId: number; keys: WalletKeys | null; extraAccountIds: string[];
-  burns: Exit[]; now: number; onAct: (input: FlowInput) => void;
+  releases?: Exit[]; burns: Exit[]; now: number; onAct: (input: FlowInput) => void;
 }) {
   const [kind, setKind] = useState<'FORCED_WITHDRAW' | 'FORCED_RELEASE'>('FORCED_WITHDRAW');
   const [account, setAccount] = useState('');
@@ -48,6 +48,34 @@ export function ForcedPanel({ manifest, networkId, keys, extraAccountIds, burns,
       ...keys.stakeKeys.map((k) => ({ id: accountId(STAKE_KEY, k), label: `stake key ${k.slice(0, 8)}…` })),
       ...extraAccountIds.map((id) => ({ id, label: 'entered' }))];
   }, [keys, extraAccountIds]);
+
+  /**
+   * A held deposit's forced release, from a discovered card. The card is the builder's, so its account and requester
+   * must be this wallet's before the page takes them as what the user asks for (rule 11 then checks the datum).
+   */
+  const release = (exit: Exit) => {
+    setError(null);
+    const { accountId: account0, depositId, requesterKeyHash } = exit.action as Record<string, unknown>;
+    const requester = String(requesterKeyHash ?? '').toLowerCase();
+    const accountIdHex = String(account0 ?? '').toLowerCase();
+    const deposit = String(depositId ?? '').toLowerCase();
+    if (!keys || !keys.paymentKeys.includes(requester)) {
+      setError('This release would be signed by a key that is not this wallet\'s; it is not offered.');
+      return;
+    }
+    if (!accounts.some((a) => a.id === accountIdHex)) {
+      setError('This release names an account that is not this wallet\'s; it is not offered.');
+      return;
+    }
+    if (!/^[0-9a-f]{64}$/.test(deposit)) {
+      setError('This release names no deposit id.');
+      return;
+    }
+    const spec: ForcedRequestSpec = { accountId: accountIdHex, vaultId: deposit, amount: null,
+      requesterKeyHash: requester, recipient: toHex(enterpriseAddress(requester, networkId)) };
+    onAct({ action: { kind: 'FORCED_RELEASE', accountId: accountIdHex, depositId: deposit,
+      requesterKeyHash: requester }, request: spec, title: 'Forced deposit release' });
+  };
 
   const submit = () => {
     setError(null);
@@ -133,6 +161,14 @@ export function ForcedPanel({ manifest, networkId, keys, extraAccountIds, burns,
       </div>
       {error && <ErrorBox>{error}</ErrorBox>}
       <Button onClick={submit} disabled={!keys} data-testid="forced-submit">Review the request</Button>
+      {releases.length > 0 && (
+        <div className="space-y-2 pt-2" data-testid="group-FORCED_RELEASE">
+          <h3 className="text-sm font-semibold">Your held deposits</h3>
+          <p className="text-xs text-muted">The ledger holds these deposits. Ask on Cardano for their release; once
+            released, take the refund above.</p>
+          {releases.map((exit) => <ExitCard key={exit.id} exit={exit} now={now} canAct={!!keys} onAct={release} />)}
+        </div>
+      )}
       {burns.length > 0 && (
         <div className="space-y-2 pt-2" data-testid="group-FORCED_BURN">
           <h3 className="text-sm font-semibold">Your old requests</h3>
