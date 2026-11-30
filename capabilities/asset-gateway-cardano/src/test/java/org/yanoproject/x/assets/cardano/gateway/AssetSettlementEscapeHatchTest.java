@@ -31,8 +31,8 @@ class AssetSettlementEscapeHatchTest {
         VaultPins.Anchor pins = AssetSettlementSettings.pinnedAnchor(AssetAnchorSettings.parse(anchor));
         return new EscapeHatchScripts.Parameters(AssetSettlementTasksTest.DOMAIN, pins,
                 HexFormat.of().parseHex(AssetSettlementTasksTest.EXIT_POLICY), inbox, H72, deadline, 604_800_000L,
-                "ap/forced/".getBytes(StandardCharsets.US_ASCII), "ap/domain-status".getBytes(StandardCharsets.US_ASCII),
-                600_000);
+                "ap/forced/".getBytes(StandardCharsets.US_ASCII),
+                "ap/domain-status".getBytes(StandardCharsets.US_ASCII), 600_000);
     }
 
     /** A config whose inbox and exit-mode pins are the scripts derived from its own parameters. */

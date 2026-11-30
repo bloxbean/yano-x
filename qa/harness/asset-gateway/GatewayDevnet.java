@@ -288,7 +288,8 @@ public final class GatewayDevnet {
             case "shard-set" -> refusing(() -> shardSet(Integer.parseInt(rest[0])));
             case "forced-withdraw" -> refusing(() -> forcedWithdraw(rest));
             case "forced-release" -> refusing(() -> forcedRelease(rest));
-            case "forced-status" -> System.out.println(get(plugin() + "payments/forced/" + Hash32.ofHex(rest[0]).hex()));
+            case "forced-status" -> System.out.println(get(plugin() + "payments/forced/"
+                    + Hash32.ofHex(rest[0]).hex()));
             case "forced-burn" -> refusing(() -> forcedBurn(rest));
             default -> throw new IllegalArgumentException("unknown command " + command);
         }

@@ -99,7 +99,8 @@ public record ForcedWithdrawalDatumV1(byte[] accountId, Hash32 vaultId, Optional
     public boolean equals(Object other) {
         return other instanceof ForcedWithdrawalDatumV1 that && Arrays.equals(accountId, that.accountId)
                 && vaultId.equals(that.vaultId) && amount.equals(that.amount)
-                && Arrays.equals(recipient, that.recipient) && Arrays.equals(requesterKeyHash, that.requesterKeyHash) && postedAtMs == that.postedAtMs;
+                && Arrays.equals(recipient, that.recipient) && Arrays.equals(requesterKeyHash, that.requesterKeyHash)
+                && postedAtMs == that.postedAtMs;
     }
 
     @Override
