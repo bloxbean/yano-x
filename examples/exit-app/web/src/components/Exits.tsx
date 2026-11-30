@@ -1,17 +1,25 @@
 import { Clock, DoorOpen, LifeBuoy, Lock } from 'lucide-react';
 import { triggersOf, type Exit, type StatusResponse } from '../lib/api';
+import { cardAmount } from '../lib/flow';
 import { formatDuration, formatQuantity, shortHex } from '../lib/format';
 import { KIND_HELP, KIND_LABELS, USER_KINDS, VAULT_KINDS } from '../lib/kinds';
 import type { ActionKind } from '../lib/txcheck';
-import { LOVELACE } from '../lib/value';
-import { Badge, Button, Card, EmptyState, ErrorBox, Skeleton } from '../ui';
+import { unitsOf } from '../lib/value';
+import { useState } from 'react';
+import { Badge, Button, Card, EmptyState, ErrorBox, Field, inputClass, Skeleton } from '../ui';
 
+/** The card's amount (main unit first, then ADA and every carried token), or a maintenance card's counts. */
 export function amountText(exit: Exit): string {
-  if (!exit.amount) return '';
-  const main = formatQuantity(exit.amount.unit, BigInt(exit.amount.quantity));
-  const ada = exit.amount.unit !== LOVELACE && exit.amount.lovelace && BigInt(exit.amount.lovelace) > 0n
-    ? ` + ${formatQuantity(LOVELACE, BigInt(exit.amount.lovelace))}` : '';
-  return main + ada;
+  const value = cardAmount(exit);
+  if (value && exit.amount) {
+    const main = exit.amount.unit;
+    const units = [main, ...unitsOf(value).filter((unit) => unit !== main)].filter((unit) => value.has(unit));
+    return units.map((unit) => formatQuantity(unit, value.get(unit)!)).join(' + ');
+  }
+  const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+  if (exit.detail?.deposits !== undefined) return plural(exit.detail.deposits, 'deposit');
+  if (exit.detail?.outputs !== undefined) return plural(exit.detail.outputs, 'output');
+  return '';
 }
 
 export function ExitCard({ exit, now, canAct, onAct }: {
@@ -28,7 +36,7 @@ export function ExitCard({ exit, now, canAct, onAct }: {
           {exit.vault && <div className="text-[11px] text-faint">{exit.vault.kind.toLowerCase().replace('_', ' ')}
             {exit.vault.index !== undefined ? ` #${exit.vault.index}` : ''} · {shortHex(exit.vault.vaultId)}</div>}
         </div>
-        {exit.amount && <div className="text-right text-base font-semibold" data-testid="exit-amount">
+        {amountText(exit) && <div className="text-right text-base font-semibold" data-testid="exit-amount">
           {amountText(exit)}</div>}
       </div>
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -114,6 +122,45 @@ export function HelpVaultPanel({ exits, status, connected, now, onAct }: {
         or custody needs maintenance.</p>
         : VAULT_KINDS.map((kind) => <Group key={kind} kind={kind} now={now} canAct={connected} onAct={onAct}
           exits={all.filter((exit) => exit.kind === kind)} />)}
+      {status?.mode === 'NORMAL' && <CensoredRequest connected={connected} onAct={onAct} />}
     </Card>
+  );
+}
+
+/** A forced request outpoint, "transaction id#index". */
+export function parseOutpoint(text: string): string {
+  const value = text.trim().toLowerCase();
+  if (!/^[0-9a-f]{64}#\d{1,5}$/.test(value)) throw new Error('Enter the request as <64 hex transaction id>#<index>.');
+  return value;
+}
+
+/**
+ * Enter exit mode for one censored forced request the user names: the builder evaluates that request's trigger
+ * directly, wherever it sits in the inbox.
+ */
+function CensoredRequest({ connected, onAct }: { connected: boolean; onAct: (exit: Exit) => void }) {
+  const [text, setText] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <form className="space-y-2 border-t border-line pt-3" data-testid="censored-request" onSubmit={(event) => {
+      event.preventDefault();
+      try {
+        const request = parseOutpoint(text);
+        setError(null);
+        onAct({ id: `ENTER_EXIT_MODE:censored:${request}`, kind: 'ENTER_EXIT_MODE', state: 'READY',
+          action: { kind: 'ENTER_EXIT_MODE', trigger: 'censored', request } });
+      } catch (failure) {
+        setError(failure instanceof Error ? failure.message : String(failure));
+      }
+    }}>
+      <Field label="Censored forced request" optional hint="The inbox output of a request the operators did not
+        process in time (transaction id#index). The builder checks its trigger.">
+        <input className={inputClass} value={text} placeholder="txid#0" data-testid="censored-request-outpoint"
+          onChange={(event) => setText(event.target.value)} />
+      </Field>
+      {error && <ErrorBox>{error}</ErrorBox>}
+      <Button type="submit" variant="ghost" disabled={!connected} data-testid="censored-request-act">
+        Enter exit mode for this request</Button>
+    </form>
   );
 }

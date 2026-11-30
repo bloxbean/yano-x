@@ -145,8 +145,10 @@ function Review({ prepared, options }: { prepared: Prepared; options: FlowOption
               <span className="min-w-0 break-all font-mono">{shortHex(displayAddress(out.address), 14)}</span>
               <span className="flex items-center gap-2">
                 <span>{formatValue(out.value)}</span>
-                <Badge tone={out.owner === 'you' ? 'accent' : out.owner === 'script' ? 'default' : 'rose'}>
-                  {out.owner === 'you' ? 'yours' : out.owner === 'script' ? 'deployment script' : 'unknown'}</Badge>
+                <Badge tone={out.owner === 'you' || out.owner === 'smart-wallet' ? 'accent'
+                  : out.owner === 'script' ? 'default' : 'rose'}>
+                  {out.owner === 'you' ? 'yours' : out.owner === 'smart-wallet' ? 'your smart wallet (payout)'
+                    : out.owner === 'script' ? 'deployment script' : 'unknown'}</Badge>
               </span>
             </div>
           ))}

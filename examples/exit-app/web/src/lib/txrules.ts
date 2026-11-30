@@ -1,15 +1,93 @@
 /**
- * Two rules of the transaction check kept apart for size: the body allow-list (A4, A6) and the forced request
- * (A1). See txcheck.ts.
+ * Rules of the transaction check kept apart for size: required signers bound to the kind (6), the output allow-list
+ * (9), the body allow-list (10, A4, A6), the forced request (11, A1) and the input rule (12). See txcheck.ts.
  */
 import { parseAddress } from './address';
 import { mapEntrySpans } from './cbor';
 import { timeOfSlot, type Deployment } from './deployment';
 import { toHex } from './hex';
+import type { Ownership } from './ownership';
 import { matchForcedDatum } from './plutus';
-import type { CheckContext, CheckedOutput, Limits } from './txcheck';
-import type { DecodedTx, TxBody } from './txdecode';
+import type { ActionKind, CheckContext, CheckedOutput, Limits } from './txcheck';
+import { sortedInputs, SPEND, type DecodedTx, type TxBody } from './txdecode';
 import { LOVELACE, lovelaceOf } from './value';
+
+/** Kinds whose support builder sets no required signer: anyone may run them, the wallet only funds the fee. */
+const NO_SIGNER: ReadonlySet<ActionKind> = new Set<ActionKind>(['EXIT_CLAIM', 'ACCEPT_PROVED', 'CONSOLIDATE',
+  'ENTER_EXIT_MODE', 'FORCED_BURN']);
+/** Kinds the holder (BALANCE_EXIT) or the deposit's refund key (REFUND_*) authorises: at most one wallet key. */
+const ONE_SIGNER: ReadonlySet<ActionKind> = new Set<ActionKind>(['BALANCE_EXIT', 'REFUND_RELEASED',
+  'REFUND_UNCREDITED', 'REFUND_ABSENT']);
+
+/**
+ * Rule 6 (A7): the required signers a kind needs, and only those. A signature is an authorisation the scripts act on
+ * (a holder-signed balance exit, a refund, a forced request), so a card of one kind must never return a transaction
+ * that asks the wallet for another kind's signature.
+ */
+export function checkSigners(body: TxBody, own: Ownership, context: CheckContext): string[] {
+  const signers = body.requiredSigners;
+  const problems: string[] = [];
+  const unique = new Set(signers);
+  if (unique.size !== signers.length) problems.push('a required signer is listed twice');
+  if (NO_SIGNER.has(context.kind)) {
+    if (signers.length) problems.push(`a ${context.kind} needs no signature, but it asks for ${signers.length}`);
+  } else if (ONE_SIGNER.has(context.kind)) {
+    if (signers.length > 1) problems.push(`a ${context.kind} needs at most one key, but it asks for ${signers.length}`);
+    for (const s of signers) {
+      if (!own.paymentKeys.has(s) && !own.stakeKeys.has(s)) {
+        problems.push(`required signer ${s} is not this wallet's key`);
+      }
+    }
+  } else {
+    const requester = context.request?.requesterKeyHash?.toLowerCase() ?? null;
+    if (!requester) problems.push('this page has no requester to compare the signer with');
+    else if (!own.paymentKeys.has(requester)) {
+      problems.push(`the requester ${requester} is not this wallet's payment key`);
+    }
+    if (signers.length !== 1 || signers[0] !== requester) {
+      problems.push(`a forced request is signed by exactly its requester, but it asks for ${signers.length
+        ? signers.join(', ') : 'no signer'}`);
+    }
+  }
+  return problems;
+}
+
+/**
+ * Rule 9 (A3): every output pays a wallet key address, a manifest script address, or (only output 0 of a payout
+ * kind) the wallet's CIP-113 smart wallet. A forced request pays only its one inbox output and wallet key addresses.
+ */
+export function checkOutputs(outputs: CheckedOutput[], own: Ownership, context: CheckContext): string[] {
+  const problems: string[] = [];
+  for (const out of outputs) {
+    if (out.owner !== 'other') continue;
+    problems.push(own.isSmartWallet(out.address)
+      ? `output ${out.index} pays a smart-wallet address; only a payout's output 0 may`
+      : `output ${out.index} pays an address that is neither yours nor a deployment script`);
+  }
+  if (context.kind === 'FORCED_WITHDRAW' || context.kind === 'FORCED_RELEASE') {
+    const inbox = context.deployment.inboxAddress;
+    const scripts = outputs.filter((out) => out.owner === 'script');
+    for (const out of scripts) {
+      if (toHex(out.address) !== inbox) problems.push(`output ${out.index} pays a script other than the inbox`);
+    }
+    if (scripts.filter((out) => toHex(out.address) === inbox).length > 1) {
+      problems.push('a forced request pays the inbox once');
+    }
+  }
+  return problems;
+}
+
+/**
+ * Rule 12: an input the wallet did not report must be a script input, so it carries a spend redeemer at its index in
+ * the ledger's sorted input order. A key-locked input the page cannot see (a missed page of UTxOs) would otherwise be
+ * spent by the same signature with its value outside the wallet-value rule; with a redeemer the ledger refuses a
+ * key input, so every value the wallet's keys unlock is one this page counted.
+ */
+export function checkInputs(decoded: DecodedTx, own: Ownership): string[] {
+  const spends = new Set(decoded.redeemers.filter((r) => r.tag === SPEND).map((r) => r.index));
+  return sortedInputs(decoded.body.inputs).flatMap((input, index) => own.utxos.has(input) || spends.has(index) ? []
+    : [`input ${input} is neither one of your wallet's UTxOs nor a script input with a redeemer`]);
+}
 
 const FIELD_NAMES: Record<string, string> = {
   4: 'certificates', 6: 'protocol updates', 7: 'an auxiliary data hash', 19: 'votes', 20: 'proposals',

@@ -51,10 +51,10 @@ describe('a well-formed exit passes every rule', () => {
     expect(failing(report)).toEqual([]);
   });
 
-  it('allows a stake-key required signer and a withdrawal from the deployment\'s delegate script', () => {
-    let parts = set(exitClaim(), 14, tag(258, [fromHex(PAY_KEY), fromHex(STAKE_KEY)]));
-    parts = set(parts, 5, map([rewardAddr(DELEGATE_SCRIPT, true), 0]));
-    expect(failing(check(parts))).toEqual([]);
+  it('allows a stake-key holder signing a balance exit, and a withdrawal from the delegate script', () => {
+    const parts = set(exitClaim(), 14, tag(258, [fromHex(STAKE_KEY)]));
+    expect(failing(check(parts, { kind: 'BALANCE_EXIT', recipient: toHex(WALLET_ADDR) }))).toEqual([]);
+    expect(failing(check(set(exitClaim(), 5, map([rewardAddr(DELEGATE_SCRIPT, true), 0]))))).toEqual([]);
   });
 });
 
@@ -87,6 +87,134 @@ describe('rule 1: wallet value', () => {
     const report = check(withChange);
     expect(failing(report)).toContain('wallet-value');
     expect(report.rules.find((r) => r.id === 'wallet-value')!.detail.join()).toMatch(new RegExp(TOKEN_UNIT));
+  });
+});
+
+describe('rule 1 is independent of the card', () => {
+  it('refuses an understated card whose payout output 0 also takes a wallet input (diverted)', () => {
+    // The vault pays 10 ADA, but the card claims 1 ADA. The builder also spends the wallet's 60 ADA input and routes it
+    // into output 0, the wallet's smart wallet (controlled by the manifest's script, not the wallet's key).
+    const parts = set(set(exitClaim(), 0, tag(258, [input(TX_V, 0), input(TX_A, 0), input(TX_A, 2)])), 1, [
+      output(SMART_WALLET_ADDR, value(70 * ADA)), output(VAULT_ADDR, value(90 * ADA)),
+      [WALLET_ADDR, value(50 * ADA - 300_000)]]);
+    const witnessed = { ...parts, witnesses: [[5, [[0, 2, tag(121, []), [1, 2]]]]] as [number, Cbor][] };
+    const report = check(witnessed, { kind: 'BALANCE_EXIT', cardAmount: ada(1), recipient: toHex(SMART_WALLET_ADDR) });
+    expect(failing(report)).toEqual(['wallet-value']);
+    expect(report.rules.find((r) => r.id === 'wallet-value')!.detail.join()).toMatch(/60300000 lovelace/);
+  });
+
+  it('refuses change to a smart-wallet address: it never counts toward the wallet and only output 0 may use it', () => {
+    const parts = set(exitClaim(), 1, [...outputs(exitClaim()).slice(0, 2),
+      output(SMART_WALLET_ADDR, value(50 * ADA - 300_000))]);
+    const report = check(parts);
+    expect(failing(report)).toEqual(['wallet-value', 'outputs']);
+    expect(report.rules.find((r) => r.id === 'outputs')!.detail.join()).toMatch(/only a payout's output 0/);
+    expect(report.outputs[2].owner).toBe('other');
+  });
+
+  it('refuses a collateral return to the smart wallet', () => {
+    expect(failing(check(set(exitClaim(), 16, output(SMART_WALLET_ADDR, value(5 * ADA - 450_000))))))
+      .toEqual(['collateral']);
+  });
+
+  it('refuses a smart-wallet output 0 for a kind that pays nothing', () => {
+    const parts = set(exitClaim(), 1, [output(SMART_WALLET_ADDR, value(2 * ADA)), ...outputs(exitClaim()).slice(1)]);
+    expect(failing(check(parts, { kind: 'CONSOLIDATE', cardAmount: null }))).toContain('outputs');
+  });
+
+  it('counts a key-address payout in what the wallet gains, but not in the rule', () => {
+    const report = check(exitClaim());
+    expect(report.walletNet.get(LOVELACE)).toBe(9_700_000n);
+    expect(report.rules.find((r) => r.id === 'wallet-value')!.detail.join()).toMatch(/-300000 lovelace/);
+  });
+});
+
+describe('rule 4: output 0 is the payout', () => {
+  it('refuses a payout at another index than 0', () => {
+    const [payout, vault, change] = outputs(exitClaim());
+    const report = check(set(exitClaim(), 1, [vault, payout, change]));
+    expect(failing(report)).toContain('payout');
+    expect(report.rules.find((r) => r.id === 'payout')!.detail.join()).toMatch(/output 0 does not pay one of your/);
+  });
+
+  it('refuses a balance exit whose output 0 is not exactly the recipient the page chose, even another wallet address',
+    () => {
+      const report = check(exitClaim(), { kind: 'BALANCE_EXIT', recipient: toHex(SMART_WALLET_ADDR) });
+      expect(failing(report)).toEqual(['payout']);
+      expect(report.rules.find((r) => r.id === 'payout')!.detail.join()).toMatch(/recipient this page chose/);
+      expect(failing(check(exitClaim(), { kind: 'BALANCE_EXIT', recipient: null }))).toEqual(['payout']);
+    });
+
+  it('requires every carried token of the card at output 0', () => {
+    const card = new Map([[LOVELACE, 2_000_000n], [TOKEN_UNIT, 5n]]);
+    const refund = enterprise(PAY_KEY);
+    const parts = set(exitClaim(), 1, [output(refund, value(10 * ADA)), ...outputs(exitClaim()).slice(1)]);
+    const report = check(parts, { kind: 'REFUND_RELEASED', cardAmount: card });
+    expect(failing(report)).toEqual(['payout']);
+  });
+
+  it('refuses a declared payout for a kind that pays nothing', () => {
+    const expected = { payTo: toHex(WALLET_ADDR), value: { lovelace: String(10 * ADA) } };
+    expect(failing(check(exitClaim(), { kind: 'ACCEPT_PROVED', cardAmount: null }, { expected }))).toEqual(['payout']);
+  });
+});
+
+describe('rule 6: required signers bound to the kind', () => {
+  const signed = (...keys: string[]) => set(exitClaim(), 14, tag(258, keys.map((k) => fromHex(k))));
+
+  it('refuses any required signer for a permissionless kind', () => {
+    for (const kind of ['EXIT_CLAIM', 'ACCEPT_PROVED', 'CONSOLIDATE', 'ENTER_EXIT_MODE'] as const) {
+      const ctx = kind === 'EXIT_CLAIM' ? {} : { kind, cardAmount: null };
+      expect(failing(check(signed(PAY_KEY), ctx)), kind).toContain('signers');
+    }
+  });
+
+  it('refuses a consolidate, accept or enter card that returns a holder-signed balance exit', () => {
+    const balanceExit = signed(PAY_KEY);
+    const expected = { payTo: toHex(WALLET_ADDR), value: { lovelace: String(10 * ADA) } };
+    for (const kind of ['ACCEPT_PROVED', 'CONSOLIDATE', 'ENTER_EXIT_MODE'] as const) {
+      const report = check(balanceExit, { kind, cardAmount: null }, { expected });
+      expect(failing(report), kind).toEqual(['payout', 'signers']);
+    }
+  });
+
+  it('allows at most one wallet key for a balance exit or a refund', () => {
+    const balance = { kind: 'BALANCE_EXIT' as const, recipient: toHex(WALLET_ADDR) };
+    expect(failing(check(signed(PAY_KEY), balance))).toEqual([]);
+    expect(failing(check(signed(PAY_KEY, STAKE_KEY), balance))).toEqual(['signers']);
+    expect(failing(check(signed(STRANGER_KEY), balance))).toEqual(['signers']);
+    for (const kind of ['REFUND_RELEASED', 'REFUND_UNCREDITED', 'REFUND_ABSENT'] as const) {
+      expect(failing(check(signed(PAY_KEY), { kind })), kind).toEqual([]);
+      expect(failing(check(signed(PAY_KEY, STAKE_KEY), { kind })), kind).toEqual(['signers']);
+      expect(failing(check(signed(STRANGER_KEY), { kind })), kind).toEqual(['signers']);
+    }
+  });
+
+  it('refuses a burn that asks for a signature', () => {
+    expect(failing(check(signed(PAY_KEY), { kind: 'FORCED_BURN' }))).toContain('signers');
+  });
+});
+
+describe('rule 12: inputs', () => {
+  it('refuses an input the wallet did not report that carries no spend redeemer', () => {
+    // A key-locked UTxO the page never saw (it sorts last, so the vault's redeemer index is unchanged).
+    const unseen = 'f1'.repeat(32);
+    const parts = set(exitClaim(), 0, tag(258, [input(TX_V, 0), input(TX_A, 0), input(unseen, 7)]));
+    const report = check(parts);
+    expect(failing(report)).toEqual(['inputs']);
+    expect(report.rules.find((r) => r.id === 'inputs')!.detail.join()).toMatch(new RegExp(`${unseen}#7`));
+  });
+
+  it('refuses a script input whose redeemer points at another index in the sorted input set', () => {
+    const misplaced = { ...exitClaim(), witnesses: [[5, [[0, 0, tag(121, []), [1, 2]]]]] as [number, Cbor][] };
+    expect(failing(check(misplaced))).toEqual(['inputs']);
+    const mintOnly = { ...exitClaim(), witnesses: [[5, [[1, 1, tag(121, []), [1, 2]]]]] as [number, Cbor][] };
+    expect(failing(check(mintOnly))).toEqual(['inputs']);
+  });
+
+  it('accepts the redeemer in the Conway map form', () => {
+    const asMap = { ...exitClaim(), witnesses: [[5, map([[0, 1], [tag(121, []), [1, 2]]])]] as [number, Cbor][] };
+    expect(failing(check(asMap))).toEqual([]);
   });
 });
 
@@ -131,16 +259,17 @@ describe('rule 4: payout', () => {
   });
 
   it('refuses a payout below the card\'s amount even when change could cover it', () => {
+    // Before: found by rule 1 (the change counted as the payout). Now output 0 is the payout, so rule 4 refuses it.
     const parts = set(exitClaim(), 1, [output(WALLET_ADDR, value(5 * ADA)), output(VAULT_ADDR, value(95 * ADA)),
       [WALLET_ADDR, value(50 * ADA - 300_000)]]);
     const report = check(parts);
     expect(report.ok).toBe(false);
-    expect(failing(report)).toContain('wallet-value');
+    expect(failing(report)).toEqual(['payout']);
   });
 
   it('lets the builder\'s expected raise the bar but not lower it', () => {
     const raised = { payTo: toHex(WALLET_ADDR), value: { lovelace: String(12 * ADA) } };
-    expect(failing(check(exitClaim(), {}, { expected: raised }))).toContain('wallet-value');
+    expect(failing(check(exitClaim(), {}, { expected: raised }))).toEqual(['payout']);
     const lowered = { payTo: toHex(WALLET_ADDR), value: { lovelace: '1' } };
     const parts = set(exitClaim(), 1, [output(WALLET_ADDR, value(ADA)), output(VAULT_ADDR, value(99 * ADA)),
       [WALLET_ADDR, value(50 * ADA - 300_000)]]);
@@ -264,7 +393,8 @@ function forcedRequest(datum = forcedDatum(SPEC, 1_000_000), inboxLovelace = 2 *
       [2, 400_000], [3, 1000], [8, 900],
       [9, map([fromHex(INBOX_POLICY), map([fromHex(REQUEST_ID), 1])])],
       [11, fromHex('5d'.repeat(32))],
-      [13, [input(TX_B, 0)]]
+      [13, [input(TX_B, 0)]],
+      [14, tag(258, [fromHex(PAY_KEY)])]
     ],
     witnesses: [[5, [[1, 0, tag(121, []), [1, 2]]]]],
     valid: true,
@@ -323,6 +453,21 @@ describe('forced requests', () => {
     expect(failing(check(foreign, request()))).toContain('mint');
   });
 
+  it('signs a request with exactly its requester, a key of this wallet', () => {
+    expect(failing(check(set(forcedRequest(), 14, undefined), request()))).toEqual(['signers']);
+    expect(failing(check(set(forcedRequest(), 14, tag(258, [fromHex(STAKE_KEY)])), request()))).toEqual(['signers']);
+    expect(failing(check(set(forcedRequest(), 14, tag(258, [fromHex(PAY_KEY), fromHex(STAKE_KEY)])), request())))
+      .toEqual(['signers']);
+    const stranger = { ...SPEC, requesterKeyHash: STRANGER_KEY };
+    const strangerTx = set(forcedRequest(forcedDatum(stranger, 1_000_000)), 14, tag(258, [fromHex(STRANGER_KEY)]));
+    expect(failing(check(strangerTx, request({ request: stranger })))).toEqual(['signers']);
+  });
+
+  it('pays only the inbox and wallet key addresses', () => {
+    const extra = set(forcedRequest(), 1, [...outputs(forcedRequest()), output(VAULT_ADDR, value(2 * ADA))]);
+    expect(failing(check(extra, request()))).toContain('outputs');
+  });
+
   it('accepts a burn refunding the requester\'s key address, and refuses a burn that mints', () => {
     const refund = enterprise(PAY_KEY);
     const burn: TxParts = {
@@ -333,7 +478,9 @@ describe('forced requests', () => {
         [2, 400_000], [3, 1000],
         [9, map([fromHex(INBOX_POLICY), map([fromHex(REQUEST_ID), -1])])],
         [13, [input(TX_B, 0)]]
-      ]
+      ],
+      // The inbox input TX_V#2 sorts after the wallet's TX_A#0: its spend redeemer has index 1.
+      witnesses: [[5, [[0, 1, tag(121, []), [1, 2]], [1, 0, tag(122, []), [1, 2]]]]]
     };
     expect(failing(check(burn, { kind: 'FORCED_BURN', cardAmount: ada(2) }))).toEqual([]);
     const minting = set(burn, 9, map([fromHex(INBOX_POLICY), map([fromHex(REQUEST_ID), 1])]));

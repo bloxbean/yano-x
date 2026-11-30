@@ -75,7 +75,8 @@ function forced(action: Record<string, unknown>, now: number) {
       [2, 400_000], [3, ttl], [8, slot - 60],
       [9, map([fromHex(INBOX_POLICY), map([requestId, 1])])],
       [11, fromHex('5d'.repeat(32))],
-      [13, [input(TX_B, 0)]]
+      [13, [input(TX_B, 0)]],
+      [14, tag(258, [fromHex(String(action.requesterKeyHash))])]
     ],
     witnesses: [[5, [[1, 0, tag(121, []), [1, 2]]]]],
     valid: true,
@@ -90,7 +91,11 @@ function forced(action: Record<string, unknown>, now: number) {
 export function build(action: { claimId?: unknown; kind?: unknown }, now: number) {
   if (action.kind === 'FORCED_WITHDRAW') return forced(action as Record<string, unknown>, now);
   const parts = honest(now);
-  if (action.claimId !== 'claim-evil') return response(parts, { summary: 'Exit claim 1 for 10 ADA' });
+  // The summary as ExitPlanner.summary writes it: {kind, mode, height, vault} plus the claim id.
+  if (action.claimId !== 'claim-evil') {
+    return response(parts, { summary: { kind: 'EXIT_CLAIM', mode: 'NORMAL', height: 42, vault: { kind: 'DEDICATED',
+      index: 0, unit: 'lovelace', vaultId: VAULT_ID }, claimId: String(action.claimId) } });
+  }
   const outputs = parts.body.find(([k]) => k === 1)![1] as unknown[];
   const tampered = set(parts, 1, [outputs[0], outputs[1], [WALLET_ADDR, value(47 * ADA - 300_000)],
     output(STRANGER_ADDR, value(3 * ADA))] as never);

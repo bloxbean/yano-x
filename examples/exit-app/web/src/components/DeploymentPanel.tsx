@@ -26,9 +26,10 @@ export function TrustPanel() {
   );
 }
 
-export function DeploymentPanel({ manifest, status, statusError, deployment, builderUrl, now }: {
+export function DeploymentPanel({ manifest, status, statusError, deployment, builderUrl, now, pin = null,
+  pinned = false }: {
   manifest: ManifestResponse; status: StatusResponse | undefined; statusError: string | null;
-  deployment: Deployment; builderUrl: string; now: number;
+  deployment: Deployment; builderUrl: string; now: number; pin?: string | null; pinned?: boolean;
 }) {
   const exit = status?.mode === 'EXIT';
   const anchorAge = typeof status?.anchor?.postedAtMs === 'number' ? now - status.anchor.postedAtMs : null;
@@ -59,6 +60,15 @@ export function DeploymentPanel({ manifest, status, statusError, deployment, bui
           ? `, ${formatDuration(anchorAge)} ago` : ''}` : '—'],
         ['Builder', `${builderUrl || 'this origin'}${manifest.builderVersion ? ` (v${manifest.builderVersion})` : ''}`]
       ]} />
+      {pin && (
+        <div className="space-y-1 text-xs" data-testid="manifest-pin" data-pinned={pinned}>
+          <div className="font-medium text-faint">Manifest pin {pinned ? '(matches this site\'s pin)'
+            : '(this site pins none)'}</div>
+          <div className="break-all font-mono text-[11px]">{pin}</div>
+          {!pinned && <p className="text-muted">Hosting this page? Check this manifest, then put this value in
+            exit-app.json as <code>manifestPin</code>: the page then refuses any builder serving another manifest.</p>}
+        </div>
+      )}
       {status && !exit && <Triggers status={status} now={now} />}
     </Card>
   );

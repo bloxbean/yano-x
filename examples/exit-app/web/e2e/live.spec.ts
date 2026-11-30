@@ -24,6 +24,7 @@ import { blake2b } from '@noble/hashes/blake2.js';
 import { expect, test, type Page } from '@playwright/test';
 import { addressToBech32 } from '../src/lib/bech32';
 import { arrayElementSpans, concat, mapEntrySpans, read } from '../src/lib/cbor';
+import { SAVED_BUILDER_KEY } from '../src/lib/config';
 import { fromHex, toHex } from '../src/lib/hex';
 import { decodeTransaction } from '../src/lib/txdecode';
 import { txIdOf } from '../src/lib/witness';
@@ -287,7 +288,9 @@ async function openApp(page: Page): Promise<void> {
     }
   });
   await page.addInitScript(installLiveWallet);
-  await page.goto(`/?builder=${encodeURIComponent(BUILDER)}`);
+  // The dev site pins no manifest, so ?builder= is ignored; a builder saved in the page is used (under a warning).
+  await page.addInitScript(([key, url]) => localStorage.setItem(key, url), [SAVED_BUILDER_KEY, BUILDER]);
+  await page.goto('/');
   await expect(page.getByTestId('mode-banner')).toHaveAttribute('data-mode', 'NORMAL', { timeout: 30_000 });
   await page.getByTestId('connect-wallet').click();
   await page.getByTestId('wallet-livewallet').click();

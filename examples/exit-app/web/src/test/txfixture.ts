@@ -90,7 +90,11 @@ export interface TxParts {
 
 export const input = (tx: string, index: number) => [fromHex(tx), index] as Cbor;
 
-/** An EXIT_CLAIM paying the wallet 10 ADA from the vault, with the wallet's 50 ADA input paying the 0.3 ADA fee. */
+/**
+ * An EXIT_CLAIM paying the wallet 10 ADA from the vault (output 0), with the wallet's 50 ADA input paying the 0.3 ADA
+ * fee. It is permissionless, so it has no required signer; the vault input (TX_V#0, index 1 in the ledger's sorted
+ * input order) carries the spend redeemer.
+ */
 export function exitClaim(): TxParts {
   return {
     body: [
@@ -105,14 +109,13 @@ export function exitClaim(): TxParts {
       [8, 500],
       [11, fromHex(h('5d', 32))],
       [13, tag(258, [input(TX_B, 0)])],
-      [14, tag(258, [fromHex(PAY_KEY)])],
       [15, 0],
       [16, output(WALLET_ADDR, value(5 * ADA - 450_000))],
       [17, 450_000],
       [18, tag(258, [input(TX_V, 1)])]
     ],
     // Redeemers, as a builder writes them: the merge must keep these bytes.
-    witnesses: [[5, [[0, 0, tag(121, []), [1000, 2000]]]]],
+    witnesses: [[5, [[0, 1, tag(121, []), [1000, 2000]]]]],
     valid: true,
     aux: null
   };

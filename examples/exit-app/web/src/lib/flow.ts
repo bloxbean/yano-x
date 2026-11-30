@@ -3,15 +3,17 @@
  * transaction here (txcheck.ts), and only then sign (partial), merge the signatures into the unchanged body,
  * recheck the id, and submit through the wallet (or the builder if the wallet cannot).
  */
-import { parseAddress } from './address';
+import { parseAddress, paymentKeyHash } from './address';
 import type { Action, Builder, Exit, ManifestResponse } from './api';
 import { slotAt, type Deployment } from './deployment';
 import { fromHex, toHex } from './hex';
 import type { ForcedRequestSpec } from './plutus';
 import { checkTransaction, type BuildResponse, type CheckReport } from './txcheck';
+import { ownershipOf, smartWalletAddress, type Ownership } from './ownership';
+import { decodeUtxo } from './txdecode';
 import { readWalletView, type ConnectedWallet } from './wallet';
 import { mergeWitnesses, txIdOf, unexpectedSigners } from './witness';
-import { emptyValue, LOVELACE, type Value } from './value';
+import { emptyValue, LOVELACE, lovelaceOf, type Value } from './value';
 
 export interface FlowInput {
   action: Action;
@@ -48,15 +50,56 @@ export function currentSlot(deployment: Deployment, manifest: ManifestResponse, 
   return 0n;
 }
 
+const UNIT = /^(lovelace|[0-9a-f]{56}([0-9a-f]{2}){0,32})$/;
+const QUANTITY = /^\d{1,30}$/;
+
+/**
+ * The card's amount as a value: its main unit and quantity, its lovelace, and every carried asset ({@code assets},
+ * a refund's or a forced request's tokens). A unit counted twice (the main unit also listed in assets) is taken once,
+ * at the larger quantity. Null when the card has no well-formed amount, so the payout rule refuses.
+ */
 export function cardAmount(exit: Exit | null | undefined): Value | null {
-  if (!exit?.amount) return null;
+  const amount = exit?.amount;
+  if (!amount || !UNIT.test(amount.unit) || !QUANTITY.test(amount.quantity)) return null;
   const value = emptyValue();
-  const quantity = BigInt(exit.amount.quantity);
-  if (quantity > 0n) value.set(exit.amount.unit, quantity);
-  if (exit.amount.unit !== LOVELACE && exit.amount.lovelace && BigInt(exit.amount.lovelace) > 0n) {
-    value.set(LOVELACE, BigInt(exit.amount.lovelace));
+  const raise = (unit: string, quantity: bigint) => {
+    if (quantity > (value.get(unit) ?? 0n)) value.set(unit, quantity);
+  };
+  raise(amount.unit, BigInt(amount.quantity));
+  if (amount.lovelace !== undefined && amount.lovelace !== null) {
+    if (!QUANTITY.test(amount.lovelace)) return null;
+    raise(LOVELACE, BigInt(amount.lovelace));
+  }
+  for (const asset of amount.assets ?? []) {
+    if (!UNIT.test(asset.unit) || !QUANTITY.test(asset.quantity)) return null;
+    raise(asset.unit, BigInt(asset.quantity));
   }
   return value;
+}
+
+/** The most funding candidates the page sends the builder (it refuses more than 500; the builders spend few). */
+export const MAX_FUNDING_UTXOS = 100;
+
+/**
+ * B1 / item 17: the wallet UTxOs offered to the builder as funding: lovelace-only outputs at the wallet's own key
+ * addresses, largest first, at most {@link MAX_FUNDING_UTXOS}; for a forced request, the requester key's first (the
+ * request must be funded from it). The full view stays in the page for the check.
+ */
+export function fundingCandidates(utxos: string[], ownership: Ownership, requesterKeyHash: string | null): string[] {
+  const candidates = utxos.flatMap((hex) => {
+    const { output } = decodeUtxo(hex);
+    const key = paymentKeyHash(output.address);
+    if (!key || !ownership.isWalletKeyAddress(output.address)) return [];
+    if ([...output.value.keys()].some((unit) => unit !== LOVELACE)) return [];
+    return [{ hex, key, lovelace: lovelaceOf(output.value) }];
+  });
+  candidates.sort((a, b) => {
+    const ra = a.key === requesterKeyHash ? 0 : 1;
+    const rb = b.key === requesterKeyHash ? 0 : 1;
+    if (ra !== rb) return ra - rb;
+    return a.lovelace > b.lovelace ? -1 : a.lovelace < b.lovelace ? 1 : 0;
+  });
+  return candidates.slice(0, MAX_FUNDING_UTXOS).map((c) => c.hex);
 }
 
 /**
@@ -68,14 +111,22 @@ export function balanceRecipient(exit: Exit, changeAddress: string, deployment: 
     const change = parseAddress(fromHex(changeAddress));
     const stakeKey = exit.signer ?? (change.payment?.kind === 'key' ? change.payment.hash : null);
     if (!stakeKey) throw new Error('no key to own the smart-wallet address');
-    return toHex(Uint8Array.of(0x10 | deployment.networkId, ...fromHex(deployment.plbScriptHash, 28),
-      ...fromHex(stakeKey, 28)));
+    return toHex(smartWalletAddress(deployment.plbScriptHash, stakeKey, deployment.networkId));
   }
   return changeAddress;
 }
 
 export async function prepare(input: FlowInput, options: FlowOptions): Promise<Prepared> {
   const { builder, wallet, deployment } = options;
+  // The rules are chosen by the kind this page asks for; a card whose displayed kind differs from its action's is
+  // the builder's and is not taken.
+  if (input.exit && input.exit.kind !== input.action.kind) {
+    throw new Error(`This card is shown as ${input.exit.kind} but its action is ${String(input.action.kind)}; it is `
+      + 'not built.');
+  }
+  if (input.request && input.action.kind !== 'FORCED_WITHDRAW' && input.action.kind !== 'FORCED_RELEASE') {
+    throw new Error('A forced request is built only as FORCED_WITHDRAW or FORCED_RELEASE.');
+  }
   const before = await readWalletView(wallet.api);
   const action: Action = { ...input.action };
   let recipient: string | null = null;
@@ -83,7 +134,10 @@ export async function prepare(input: FlowInput, options: FlowOptions): Promise<P
     recipient = balanceRecipient(input.exit, before.changeAddress, deployment);
     action.recipient = recipient;
   }
-  const build = await builder.build({ action, wallet: { utxos: before.utxos, changeAddress: before.changeAddress },
+  const ownership = ownershipOf(before, deployment.networkId, deployment.plbScriptHash);
+  const requester = input.request?.requesterKeyHash.toLowerCase() ?? null;
+  const utxos = fundingCandidates(before.utxos, ownership, requester);
+  const build = await builder.build({ action, wallet: { utxos, changeAddress: before.changeAddress },
     ...(options.snapshot ? { snapshot: options.snapshot } : {}) });
   // A8: the wallet's own view, fetched again just before the check.
   const view = await readWalletView(wallet.api);

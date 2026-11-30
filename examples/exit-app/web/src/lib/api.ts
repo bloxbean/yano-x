@@ -40,11 +40,22 @@ export interface Action {
   [field: string]: unknown;
 }
 
+export interface ExitAmount {
+  unit: string;
+  quantity: string;
+  lovelace?: string | null;
+  /** Every token the payout carries (a refund's or a forced request's), decimal quantities. */
+  assets?: { unit: string; quantity: string }[];
+}
+
 export interface Exit {
   id: string;
   kind: ActionKind;
   vault?: { kind: 'DEDICATED' | 'OPEN_LANE' | 'CIP113'; index?: number; unit: string; vaultId: string } | null;
-  amount?: { unit: string; quantity: string; lovelace?: string } | null;
+  /** A payout's amount; null for maintenance and for a card whose amount is malformed. */
+  amount?: ExitAmount | null;
+  /** Maintenance counts (ACCEPT_PROVED: deposits, CONSOLIDATE: outputs). */
+  detail?: { deposits?: number; outputs?: number } | null;
   state: ExitState;
   readyAtMs?: number | null;
   reason?: string | null;
@@ -52,15 +63,102 @@ export interface Exit {
   action: Action;
 }
 
+/** One account discovery looked at, and whether this wallet can post a forced request for it. */
+export interface DiscoveredAccount {
+  accountId: string;
+  credentialKind: 'PAYMENT_KEY' | 'STAKE_KEY' | 'ENTERED' | string;
+  keyHash?: string | null;
+  forcedRequests?: 'READY' | 'BLOCKED' | string;
+  reason?: string | null;
+}
+
 export interface DiscoverResponse {
   mode: 'NORMAL' | 'EXIT';
   exits: Exit[];
+  accounts?: DiscoveredAccount[];
 }
 
 export interface DiscoverRequest {
   addresses: string[];
   accountIds?: string[];
+  /** Claim ids to look up directly (at most 16, 64 hex characters each). */
+  claimIds?: string[];
   snapshot?: unknown;
+}
+
+const KINDS = new Set<string>(['EXIT_CLAIM', 'BALANCE_EXIT', 'REFUND_RELEASED', 'REFUND_UNCREDITED', 'REFUND_ABSENT',
+  'ACCEPT_PROVED', 'CONSOLIDATE', 'ENTER_EXIT_MODE', 'FORCED_WITHDRAW', 'FORCED_RELEASE', 'FORCED_BURN']);
+const STATES = new Set<string>(['READY', 'NOT_YET', 'BLOCKED']);
+const DECIMAL = /^\d{1,30}$/;
+
+function plain(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+function amountOf(value: unknown): ExitAmount | null {
+  const a = plain(value);
+  if (!a || typeof a.unit !== 'string' || typeof a.quantity !== 'string' || !DECIMAL.test(a.quantity)) return null;
+  const lovelace = a.lovelace;
+  if (lovelace !== undefined && lovelace !== null && (typeof lovelace !== 'string' || !DECIMAL.test(lovelace))) {
+    return null;
+  }
+  let assets: ExitAmount['assets'];
+  if (a.assets !== undefined && a.assets !== null) {
+    if (!Array.isArray(a.assets)) return null;
+    assets = [];
+    for (const item of a.assets) {
+      const asset = plain(item);
+      if (!asset || typeof asset.unit !== 'string' || typeof asset.quantity !== 'string'
+        || !DECIMAL.test(asset.quantity)) return null;
+      assets.push({ unit: asset.unit, quantity: asset.quantity });
+    }
+  }
+  return { unit: a.unit, quantity: a.quantity, ...(typeof a.lovelace === 'string' ? { lovelace: a.lovelace } : {}),
+    ...(assets ? { assets } : {}) };
+}
+
+function count(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined;
+}
+
+/**
+ * Discovery as this page can show it: a card that is not an object with an id, a known kind and state and an action
+ * object is dropped; an amount without a string unit and decimal quantities becomes null (the card is shown without
+ * one, and a payout built from it is refused for lacking an amount), so builder JSON cannot crash the page.
+ */
+export function sanitizeDiscovery(raw: unknown): DiscoverResponse {
+  const response = plain(raw) ?? {};
+  const exits: Exit[] = [];
+  for (const item of Array.isArray(response.exits) ? response.exits : []) {
+    const e = plain(item);
+    const action = plain(e?.action);
+    if (!e || !action || typeof e.id !== 'string' || typeof e.kind !== 'string' || !KINDS.has(e.kind)
+      || typeof e.state !== 'string' || !STATES.has(e.state) || typeof action.kind !== 'string') continue;
+    const vault = plain(e.vault);
+    const detail = plain(e.detail);
+    exits.push({
+      id: e.id, kind: e.kind as ActionKind, state: e.state as ExitState, action: action as Action,
+      vault: vault && typeof vault.kind === 'string' && typeof vault.vaultId === 'string'
+        ? { kind: vault.kind as 'DEDICATED', vaultId: vault.vaultId, unit: typeof vault.unit === 'string' ? vault.unit
+          : '', ...(count(vault.index) !== undefined ? { index: count(vault.index) } : {}) } : null,
+      amount: amountOf(e.amount),
+      detail: detail && (count(detail.deposits) !== undefined || count(detail.outputs) !== undefined)
+        ? { deposits: count(detail.deposits), outputs: count(detail.outputs) } : null,
+      readyAtMs: typeof e.readyAtMs === 'number' ? e.readyAtMs : null,
+      reason: typeof e.reason === 'string' ? e.reason : null,
+      signer: typeof e.signer === 'string' ? e.signer : null
+    });
+  }
+  const accounts: DiscoveredAccount[] = [];
+  for (const item of Array.isArray(response.accounts) ? response.accounts : []) {
+    const a = plain(item);
+    if (!a || typeof a.accountId !== 'string' || typeof a.credentialKind !== 'string') continue;
+    accounts.push({ accountId: a.accountId.toLowerCase(), credentialKind: a.credentialKind,
+      keyHash: typeof a.keyHash === 'string' ? a.keyHash.toLowerCase() : null,
+      forcedRequests: typeof a.forcedRequests === 'string' ? a.forcedRequests : undefined,
+      reason: typeof a.reason === 'string' ? a.reason : null });
+  }
+  return { mode: response.mode === 'EXIT' ? 'EXIT' : 'NORMAL', exits, accounts };
 }
 
 export interface BuildRequest {
@@ -118,7 +216,7 @@ export function createBuilder(baseUrl: string, fetcher: typeof fetch = (...args)
     baseUrl,
     manifest: () => call<ManifestResponse>('/api/manifest'),
     status: () => call<StatusResponse>('/api/status'),
-    discover: (request: DiscoverRequest) => call<DiscoverResponse>('/api/discover', request),
+    discover: async (request: DiscoverRequest) => sanitizeDiscovery(await call<unknown>('/api/discover', request)),
     build: (request: BuildRequest) => call<BuildResponse>('/api/build', request),
     submit: (signedTxCborHex: string) => call<{ txId: string }>('/api/submit', { signedTxCborHex }),
     tx: (txId: string) => call<{ confirmed: boolean; slot?: number | null }>(`/api/tx/${encodeURIComponent(txId)}`)

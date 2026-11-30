@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { addressToBech32 } from './bech32';
-import { deploymentOf, slotAt, timeOfSlot } from './deployment';
+import { canonicalJson, deploymentOf, manifestPin, slotAt, timeOfSlot } from './deployment';
 import { toHex } from './hex';
 import { enterprise, rewardAddr } from '../test/txfixture';
 
@@ -40,5 +40,24 @@ describe('reading the deployment manifest', () => {
 
   it('refuses a manifest without a network id', () => {
     expect(() => deploymentOf({ chainId: 'x' })).toThrow(/network id/);
+  });
+});
+
+describe('the manifest pin', () => {
+  const served = { format: 'yano-x-exit-manifest/v1', networkId: 0, chainId: 'gw-1',
+    vaults: [{ kind: 'DEDICATED', vaultId: '11'.repeat(32) }], programmableLogicBaseScriptHash: 'f0'.repeat(28) };
+
+  it('is the sha256 of canonical JSON, independent of key order and of l1, builderVersion and nodes', () => {
+    const reordered = { programmableLogicBaseScriptHash: 'f0'.repeat(28), vaults: [{ vaultId: '11'.repeat(32),
+      kind: 'DEDICATED' }], chainId: 'gw-1', networkId: 0, format: 'yano-x-exit-manifest/v1',
+    l1: { tipSlot: 9 }, builderVersion: '2', nodes: ['http://n'] };
+    expect(manifestPin(served)).toMatch(/^[0-9a-f]{64}$/);
+    expect(manifestPin(reordered)).toBe(manifestPin(served));
+    expect(canonicalJson({ b: [1, { d: null, c: 'x' }], a: true })).toBe('{"a":true,"b":[1,{"c":"x","d":null}]}');
+  });
+
+  it('changes with anything else the manifest decides', () => {
+    expect(manifestPin({ ...served, programmableLogicBaseScriptHash: 'f1'.repeat(28) })).not.toBe(manifestPin(served));
+    expect(manifestPin({ ...served, vaults: [] })).not.toBe(manifestPin(served));
   });
 });
