@@ -98,6 +98,7 @@ final class OpenVaultFixture {
         settings.put("observers." + EXIT + ".type", "asset-exit-mode-v1");
         settings.put("observers." + EXIT + ".exit-mode.policy-id", EXIT_POLICY);
         settings.put("observers." + EXIT + ".exit-mode.script-hash", EXIT_SCRIPT);
+        forcedInbox(settings);
         // The bootstrap observer watches this domain's vaults and the open vault's shards (O8).
         base.forEach((key, value) -> {
             String prefix = "observers." + OBSERVER + ".";
@@ -118,6 +119,23 @@ final class OpenVaultFixture {
             settings.put("observers." + ANCHOR + ".anchor." + key, value);
             settings.put("anchor-profile.pinned." + key, value);
         });
+        return settings;
+    }
+
+    static final String FORCED = "forced";
+    static final String INBOX_POLICY = "f1".repeat(28);
+
+    /** ADR-059 D8g (FW2): the forced inbox every chain with an exit-mode thread configures. */
+    static Map<String, String> forcedInbox(Map<String, String> settings) {
+        settings.put("machines.asset-payments.forced.observer-id", FORCED);
+        String o = "observers." + FORCED + ".";
+        settings.put(o + "type", "asset-forced-withdrawal-v1");
+        settings.put(o + "domain.address-network-id", "0");
+        settings.put(o + "domain.network-magic", String.valueOf(NETWORK_MAGIC));
+        settings.put(o + "domain.chain-id", CHAIN);
+        settings.put(o + "domain.genesis-id", GENESIS);
+        settings.put(o + "min-stability-depth", "1");
+        settings.put(o + "forced-inbox.policy-id", INBOX_POLICY);
         return settings;
     }
 

@@ -352,6 +352,12 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
             }
         }
         Optional<Forced> forced = forced(settings, all, minDepth);
+        // FW2: the exit-mode thread script takes an inbox policy and the forced deadline, so a chain that runs the
+        // thread (an exit-mode observer, which an open vault requires) runs the inbox and records its requests too.
+        if ((!exitModeId.isEmpty() || openVault.isPresent()) && forced.isEmpty()) {
+            throw new IllegalArgumentException(PREFIX + "forced.* is required with an exit-mode observer or an open"
+                    + " vault: the exit-mode thread enforces the forced inbox's deadline (ADR-059 D8g)");
+        }
         if (forced.isPresent()) {
             if (payoutId.isEmpty()) {
                 throw new IllegalArgumentException(PREFIX + "a forced inbox needs payout-observer-id (ADR-059 D8g R3)");
@@ -385,6 +391,7 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
             // The requests the ledger records are this domain's, at the depth it enforces.
             checkObserverType(all, inbox.observerId(), FORCED_OBSERVER_TYPE, true);
             parsed.checkObserver(all, inbox.observerId(), FORCED_OBSERVER_TYPE);
+            checkForcedExecutor(all, inbox);
         });
         openVault.ifPresent(open -> {
             // ADR-065 D5 (r5, F24): the credit gate and the freeze read these observers' facts, so all are required.
@@ -807,6 +814,40 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
             throw new IllegalArgumentException(e + "continuation-floor differs from " + PREFIX
                     + "open-vault.continuation-floor (ADR-065 Q3: the D6 gate value is the script parameter)");
         }
+    }
+
+    /**
+     * ADR-059 D8g (FW1): on a node that settles, the executor derives the inbox and the exit-mode thread validator
+     * from its own escape-hatch keys and refuses to start unless they are the pinned scripts; these must be this
+     * genesis' values (the inbox policy the forced observer watches, the deadline and heartbeat timeout R5 was checked
+     * on, the ledger's own forced key prefix and status key), so R5 and the key prefix hold for what the scripts
+     * enforce.
+     */
+    private static void checkForcedExecutor(Map<String, String> all, Forced forced) {
+        if (all.keySet().stream().noneMatch(key -> key.startsWith(EXECUTOR))) return; // this node does not settle
+        Map<String, String> expected = new LinkedHashMap<>();
+        String watched = trimmed(all.get("observers." + forced.observerId() + ".forced-inbox.policy-id"));
+        expected.put("forced-inbox.policy-id", watched == null ? "" : watched.toLowerCase(Locale.ROOT));
+        expected.put("forced-deadline-ms", String.valueOf(forced.deadlineMs()));
+        expected.put("heartbeat-timeout-ms", String.valueOf(forced.heartbeatTimeoutMs()));
+        expected.put("forced-key-prefix", new String(AssetPaymentsContract.forcedKeyPrefix(),
+                StandardCharsets.US_ASCII));
+        expected.put("domain-status-key", new String(AssetPaymentsContract.domainStatusKey(),
+                StandardCharsets.US_ASCII));
+        Map<String, String> defaults = Map.of("forced-deadline-ms",
+                String.valueOf(EscapeHatchParameters.DEFAULT_TIMEOUT_MS), "heartbeat-timeout-ms",
+                String.valueOf(EscapeHatchParameters.DEFAULT_TIMEOUT_MS), "forced-key-prefix", "ap/forced/",
+                "domain-status-key", "ap/domain-status");
+        expected.forEach((key, value) -> {
+            String actual = trimmed(all.get(EXECUTOR + key));
+            if (actual == null) actual = defaults.get(key);
+            if (actual == null) throw new IllegalArgumentException(EXECUTOR + key + " is required with a forced inbox"
+                    + " (ADR-059 D8g: the node derives the escape-hatch scripts from it)");
+            if (!value.equals(key.endsWith("policy-id") ? actual.toLowerCase(Locale.ROOT) : actual)) {
+                throw new IllegalArgumentException(EXECUTOR + key + " (" + actual + ") differs from this genesis' "
+                        + value + " (ADR-059 D8g)");
+            }
+        });
     }
 
     /** ADR-065 D15: the open vault's backend when {@code open-vault.backend} is omitted, everywhere (Q4). */

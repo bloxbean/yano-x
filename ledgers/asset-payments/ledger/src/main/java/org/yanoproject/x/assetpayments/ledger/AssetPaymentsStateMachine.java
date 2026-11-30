@@ -1452,7 +1452,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         } catch (RuntimeException unexpected) {
             // Every request gets exactly one record (I24): an unexpected failure discards the action, never the record.
             dropped("forced-decision", block.height(), unexpected);
-            record = PaymentsRecords.ForcedRecordV1.rejected(PaymentsRecords.ForcedReason.MALFORMED, block.height());
+            record = PaymentsRecords.ForcedRecordV1.rejected(PaymentsRecords.ForcedReason.INTERNAL_ERROR,
+                    block.height());
         }
         if (record.outcome() != PaymentsRecords.ForcedOutcome.REJECTED) action.commit();
         state.put(key, record.encode());
@@ -1532,7 +1533,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
      * ADR-065 D18: a forced release of a held deposit, the {@code VaultId} field naming its {@code DepositId}. It is
      * released exactly as {@code RELEASE_DEPOSIT} would release it (the same refusal and the same transition), when
      * the datum's {@code AccountId} is the record's beneficiary and {@code requesterKeyHash} is that account's owner:
-     * its current owner credential when registered, else the payment key whose kind-0 account id is the beneficiary.
+     * its current owner credential when registered, else the key whose account id, as a payment (kind 0) or a stake
+     * (kind 1) credential, is the beneficiary.
      * An exact amount is {@code MALFORMED}; the withdrawal checks do not apply.
      */
     private PaymentsRecords.ForcedRecordV1 forcedRelease(StagedStore state, ForcedWithdrawalDatumV1 request,
@@ -1546,9 +1548,9 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         byte[] beneficiary = record.beneficiary();
         boolean owner = Arrays.equals(request.accountId(), beneficiary) && account(state, beneficiary)
                 .map(registered -> Arrays.equals(registered.keyHash(), request.requesterKeyHash()))
-                .orElseGet(() -> Arrays.equals(WalletAuthorizer.accountId(new CardanoCredential(
-                        CardanoCredential.Kind.PAYMENT_KEY, request.requesterKeyHash(), settings.addressNetworkId())),
-                        beneficiary));
+                .orElseGet(() -> java.util.stream.Stream.of(CardanoCredential.Kind.values()).anyMatch(kind ->
+                        Arrays.equals(WalletAuthorizer.accountId(new CardanoCredential(kind,
+                                request.requesterKeyHash(), settings.addressNetworkId())), beneficiary)));
         if (!owner) return rejected(PaymentsRecords.ForcedReason.NOT_OWNER, height);
         release(state, depositId, record, height);
         return PaymentsRecords.ForcedRecordV1.released(depositId, height);

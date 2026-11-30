@@ -417,6 +417,43 @@ class AssetPaymentsForcedWithdrawalTest {
         assertThat(chain.record(held.depositId()).reason()).isEqualTo(Reason.RELEASED);
     }
 
+    /** FW3: an unregistered beneficiary's own key releases whether its account id is a payment or a stake one. */
+    @Test
+    void anUnregisteredStakeKeyBeneficiaryReleasesWithItsStakeKey() {
+        Chain chain = chain(open());
+        byte[] stakeKey = filled(28, 0x5c);
+        byte[] stakeAccount = WalletAuthorizer.accountId(new org.yanoproject.x.walletauth.CardanoCredential(
+                org.yanoproject.x.walletauth.CardanoCredential.Kind.STAKE_KEY, stakeKey, 0));
+        Observed held = chain.output(org.yanoproject.x.assets.contracts.VaultOutputShape.DEPOSIT, Optional.empty(),
+                new org.yanoproject.x.assets.contracts.OpenDepositClaimV1.Datum(
+                        new org.yanoproject.x.assets.contracts.DepositDatumV1(stakeAccount, carol.address(),
+                                carol.keyHash())), 1_500_000, Map.of(NEWT, BigInteger.ONE));
+        chain.block(held.message());
+        Hash32 wrongKind = nextRequestId();
+        Hash32 owner = nextRequestId();
+        chain.block(request(chain, wrongKind, Optional.of(new ForcedWithdrawalDatumV1(stakeAccount, held.depositId(),
+                        Optional.empty(), carol.address(), carol.keyHash(), T0)), DOMAIN),
+                request(chain, owner, Optional.of(new ForcedWithdrawalDatumV1(stakeAccount, held.depositId(),
+                        Optional.empty(), carol.address(), stakeKey, T0)), DOMAIN));
+        assertThat(reason(chain, wrongKind)).isEqualTo(ForcedReason.NOT_OWNER);
+        assertThat(record(chain, owner).orElseThrow().outcome()).isEqualTo(ForcedOutcome.RELEASED);
+    }
+
+    /** FW4: a decision that fails unexpectedly still records the request, as INTERNAL_ERROR, and changes nothing. */
+    @Test
+    void anUnexpectedFailureStillRecordsTheRequest() {
+        Chain chain = chain(dedicated());
+        fund(chain);
+        chain.ledger.writer().put(AssetPaymentsContract.accountKey(alice.accountId()), new byte[] {0x01});
+        Map<String, byte[]> before = new TreeMap<>(chain.ledger.state);
+        Hash32 id = nextRequestId();
+        chain.block(request(chain, id, alice, USDM_VAULT, 10L, alice.address(), alice));
+        assertThat(reason(chain, id)).isEqualTo(ForcedReason.INTERNAL_ERROR);
+        Map<String, byte[]> after = new TreeMap<>(chain.ledger.state);
+        after.remove(HexFormat.of().formatHex(AssetPaymentsContract.forcedKey(id)));
+        assertThat(after.keySet()).isEqualTo(before.keySet());
+    }
+
     @Test
     void forcedReleaseRefusals() {
         Chain chain = chain(open());
@@ -528,6 +565,44 @@ class AssetPaymentsForcedWithdrawalTest {
         assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, settings)).hasMessageContaining("R5");
         settings.put("l1.stability-depth", "252");
         assertThat(AssetPaymentsSettings.parse(CHAIN, settings).forced()).isPresent();
+    }
+
+    /** FW2: a chain that runs the exit-mode thread (an exit-mode observer or an open vault) runs the inbox too. */
+    @Test
+    void anExitModeThreadOrAnOpenVaultRequiresTheForcedInbox() {
+        Map<String, String> exitOnly = dedicated();
+        exitOnly.keySet().removeIf(key -> key.startsWith(M + "forced."));
+        assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, exitOnly)).hasMessageContaining("forced.* is"
+                + " required");
+        Map<String, String> openWithout = new LinkedHashMap<>(OpenVaultFixture.openSettings());
+        openWithout.keySet().removeIf(key -> key.startsWith(M + "forced."));
+        assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, openWithout)).hasMessageContaining("forced.* is"
+                + " required");
+        // I55: a chain with neither needs nothing, and its digest has no forced field.
+        assertThat(AssetPaymentsSettings.parse(CHAIN, AssetPaymentsPayoutTest.settings()).forced()).isEmpty();
+    }
+
+    /** FW1: a settling node's executor derives the scripts from exactly this genesis' escape-hatch values. */
+    @Test
+    void aSettlingNodesExecutorCarriesThisGenesisEscapeHatchValues() {
+        String e = "effects.executors.asset-settlement.";
+        Map<String, String> settles = OpenVaultPinnedAnchorTest.withExecutor(new LinkedHashMap<>(open()));
+        assertThat(AssetPaymentsSettings.parse(CHAIN, settles).forced()).isPresent();
+        Map<String, String> noInbox = new LinkedHashMap<>(settles);
+        noInbox.remove(e + "forced-inbox.policy-id");
+        assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, noInbox)).hasMessageContaining("is required");
+        Map<String, String> otherInbox = new LinkedHashMap<>(settles);
+        otherInbox.put(e + "forced-inbox.policy-id", "ab".repeat(28));
+        assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, otherInbox)).hasMessageContaining("differs");
+        Map<String, String> deadline = new LinkedHashMap<>(settles);
+        deadline.put(e + "forced-deadline-ms", String.valueOf(96L * 3_600_000));
+        assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, deadline)).hasMessageContaining("differs");
+        Map<String, String> prefix = new LinkedHashMap<>(settles);
+        prefix.put(e + "forced-key-prefix", "ap/other/");
+        assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, prefix)).hasMessageContaining("differs");
+        Map<String, String> heartbeat = new LinkedHashMap<>(settles);
+        heartbeat.put(e + "heartbeat-timeout-ms", String.valueOf(48L * 3_600_000));
+        assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, heartbeat)).hasMessageContaining("differs");
     }
 
     @Test
