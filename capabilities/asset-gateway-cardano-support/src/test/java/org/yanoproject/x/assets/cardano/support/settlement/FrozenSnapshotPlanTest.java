@@ -46,7 +46,7 @@ class FrozenSnapshotPlanTest {
 
             List<FrozenSnapshotPlan.Entry> plan = FrozenSnapshotPlan.dedicated(world.pins, EXIT_PREFIX,
                     List.of(new FrozenSnapshotPlan.Holder(holderKey, HOLDER)), List.of(mine, theirs, elsewhere),
-                    vaultOutputs);
+                    vaultOutputs, true);
 
             assertThat(keys(plan)).containsExactlyInAnyOrder(
                     hex(OpenVaultTxBuilder.concat(OpenVaultTxBuilder.concat(EXIT_PREFIX, world.pins.vaultId().bytes()),
@@ -112,6 +112,47 @@ class FrozenSnapshotPlanTest {
         assertThat(keys(stranger)).contains(hex(OpenVaultTxBuilder.depositKey(world.pins, laneDeposit)))
                 .doesNotContain(hex(OpenVaultTxBuilder.depositKey(world.pins, otherLane)),
                         hex(OpenVaultTxBuilder.concat(PayoutWorld.CLAIM_PREFIX, paying.claimId().bytes())));
+    }
+
+    /**
+     * Codex round 4, 3: with no lane or vault named, a snapshot still holds each holder's reserved claims and the
+     * deposits refundable to the holder's key, in the open vault and in every dedicated vault; only the exit leaves
+     * and the backing deposits of other depositors need a target.
+     */
+    @Test
+    void withNoTargetTheHoldersClaimsAndRefundableDepositsAreStillPlanned() {
+        PayoutWorld dedicated = new PayoutWorld(PayoutWorld.TOKEN);
+        ResolvedOutput deposit = dedicated.deposit(3);     // refundable to PayoutWorld.REFUND_KEY
+        ClaimLeafV1 template = dedicated.claim(5, 1);
+        ClaimLeafV1 refundKeysClaim = new ClaimLeafV1(template.claimId(), template.vaultId(), template.kind(),
+                template.value(), template.vaultLovelace(), PayoutWorld.cat(new byte[] {0x60},
+                PayoutWorld.REFUND_KEY), template.reservedHeight(), template.reservedAtMs());
+        List<ResolvedOutput> vaultOutputs = new ArrayList<>(dedicated.vaultUtxos);
+        vaultOutputs.add(deposit);
+        FrozenSnapshotPlan.Holder holder = new FrozenSnapshotPlan.Holder(PayoutWorld.REFUND_KEY, HOLDER);
+        FrozenSnapshotPlan.Holder stranger = new FrozenSnapshotPlan.Holder(filled(28, 0x12), HOLDER);
+
+        assertThat(keys(FrozenSnapshotPlan.dedicated(dedicated.pins, EXIT_PREFIX, List.of(holder),
+                List.of(refundKeysClaim), vaultOutputs, false))).containsExactlyInAnyOrder(
+                hex(OpenVaultTxBuilder.concat(dedicated.pins.claimKeyPrefix(), refundKeysClaim.claimId().bytes())),
+                hex(DedicatedUserExits.depositKey(dedicated.pins, deposit)));
+        assertThat(FrozenSnapshotPlan.dedicated(dedicated.pins, EXIT_PREFIX, List.of(stranger),
+                List.of(refundKeysClaim), vaultOutputs, false)).isEmpty();
+
+        OpenVaultWorld open = new OpenVaultWorld(OpenVaultBackend.JULC);
+        ResolvedOutput mine = open.deposit(OpenVaultWorld.LANE_A, 40, 3_000_000);   // refundable to REFUND_KEY
+        ClaimLeafV1 lane = open.claim(OpenVaultWorld.LANE_A, 5, 1);
+        ClaimLeafV1 paying = new ClaimLeafV1(lane.claimId(), lane.vaultId(), lane.kind(), lane.value(),
+                lane.vaultLovelace(), OpenVaultWorld.REFUND_ADDRESS, lane.reservedHeight(), lane.reservedAtMs());
+        List<ResolvedOutput> outputs = new ArrayList<>(open.custody);
+        outputs.add(mine);
+        assertThat(keys(FrozenSnapshotPlan.openVault(open.pins, List.of(new FrozenSnapshotPlan.Holder(
+                OpenVaultWorld.REFUND_KEY, HOLDER)), List.of(), List.of(paying), outputs)))
+                .containsExactlyInAnyOrder(
+                        hex(OpenVaultTxBuilder.concat(PayoutWorld.CLAIM_PREFIX, paying.claimId().bytes())),
+                        hex(OpenVaultTxBuilder.depositKey(open.pins, mine)));
+        assertThat(FrozenSnapshotPlan.openVault(open.pins, List.of(stranger), List.of(), List.of(paying), outputs))
+                .isEmpty();
     }
 
     private static boolean provable(PayoutWorld.StateTrie state, byte[] key) {

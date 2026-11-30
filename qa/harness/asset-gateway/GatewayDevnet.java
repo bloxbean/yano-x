@@ -2270,13 +2270,13 @@ public final class GatewayDevnet {
      * anchor):
      * <ul>
      *   <li>the domain status leaf;</li>
-     *   <li>for each named dedicated vault ({@code vault:0}, {@code vault:1}): each holder's exit leaf, the vault's
-     *       claims reserved to a user's key, and the record (or its absence) of every deposit at the vault address,
-     *       for {@code accept-proved} and the refunds ({@link
-     *       org.yanoproject.x.assets.cardano.support.settlement.FrozenSnapshotPlan#dedicated});</li>
-     *   <li>for the named open-vault lanes: each holder's exit leaf, the open-vault claims reserved to a user's key
-     *       (network and payment credential), the record of each deposit refundable to a user's key, and of every
-     *       outstanding deposit of a named lane ({@code FrozenSnapshotPlan#openVault});</li>
+     *   <li>always, in every vault of the deployment (the open vault and each dedicated vault): the claims reserved
+     *       to a user's key (network and payment credential) and the record, or its absence, of each deposit
+     *       refundable to a user's key;</li>
+     *   <li>for each named dedicated vault ({@code vault:0}, {@code vault:1}): each holder's exit leaf and the record
+     *       of every deposit at the vault address, for {@code accept-proved};</li>
+     *   <li>for each named open-vault lane: each holder's exit leaf and the record of every outstanding deposit of
+     *       the lane ({@code FrozenSnapshotPlan} names every key);</li>
      *   <li>the holder is the user's own account unless {@code =<accountIdHex>} names it (an owner rotation keeps
      *       the account id and changes the key);</li>
      *   <li>for each {@code request:tx#ix}, the record of that pending forced request ({@code ap/forced/<id>}, the id
@@ -2368,8 +2368,12 @@ public final class GatewayDevnet {
             holders.add(new org.yanoproject.x.assets.cardano.support.settlement.FrozenSnapshotPlan.Holder(
                     keyHash(user), holder));
         }
+        // Holder claims and refundable deposits are found in every vault of the deployment, named or not; only the
+        // exit leaves and the other depositors' backing deposits need a lane or vault target.
+        List<Integer> deployed = new ArrayList<>();
+        for (int v = 0; v < 2; v++) if (state.containsKey("vault." + v + ".script-hash")) deployed.add(v);
         List<ClaimLeafV1> reserved = new ArrayList<>();
-        if (!vaults.isEmpty() || !lanes.isEmpty()) {
+        if (!holders.isEmpty() || !vaults.isEmpty() || !lanes.isEmpty()) {
             long total = SettlementQueries.decodeCount(query(SettlementQueries.CLAIM_COUNT, new byte[0]));
             for (long i = 0; i < total; i++) {
                 Hash32 id = Hash32.of(query(SettlementQueries.CLAIM_BY_SEQUENCE, SettlementQueries.encodeSequence(i)));
@@ -2380,19 +2384,20 @@ public final class GatewayDevnet {
                 }
             }
         }
-        // ADR-059 D8f-D9: each named dedicated vault's exit leaves, the holders' reserved claims (remembered as
-        // vault:<v>) and the record of every deposit at the vault address.
-        for (int v : vaults) {
+        // ADR-059 D8f-D9: every dedicated vault's holder claims (remembered as vault:<v>) and refundable deposits;
+        // a named vault's exit leaves and the record of every deposit at its address.
+        for (int v : deployed) {
             for (var planned : org.yanoproject.x.assets.cardano.support.settlement.FrozenSnapshotPlan.dedicated(
-                    vaultPins(v), ascii(EXIT_PREFIX), holders, reserved, outputs(need("vault." + v + ".address")))) {
+                    vaultPins(v), ascii(EXIT_PREFIX), holders, reserved, outputs(need("vault." + v + ".address")),
+                    vaults.contains(v))) {
                 if (save.save(planned.key(), planned.what()) && planned.claim().isPresent()) {
                     claims.put(planned.claim().get().claimId().hex(), "vault:" + v);
                 }
             }
         }
-        // ADR-065 D16: the named lanes' exit leaves, the holders' open-vault claims (with their lanes), refundable
-        // deposits and every outstanding deposit of a named lane.
-        if (!lanes.isEmpty()) {
+        // ADR-065 D16: the holders' open-vault claims (with their lanes) and refundable deposits whenever there is an
+        // open vault; the named lanes' exit leaves and every outstanding deposit of a named lane.
+        if (openVault()) {
             List<ClaimLeafV1> openClaims = reserved.stream().filter(leaf -> dedicatedVault(leaf.vaultId()).isEmpty())
                     .toList();
             for (var planned : org.yanoproject.x.assets.cardano.support.settlement.FrozenSnapshotPlan.openVault(
