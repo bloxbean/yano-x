@@ -177,10 +177,14 @@ public final class GatewayDevnet {
                               withdraw-lane <user> <name|unit> <amount> <vaultLovelace> [recipientWallet]
                               transfer-lane <fromUser> <toUser> <name|unit> <amount>
                               refund-released <tx#index> [submit]
-                    the user's trustless way out (any node's proofs: GW_PROOFS=<node>/api/v1/app-chain/):
-                              exit-mode | exit-claim <claimId> <feeWallet> [submit]
+                    the user's trustless way out (any node's proofs: GW_PROOFS=<node>/api/v1/app-chain/, or a saved
+                    snapshot: GW_PROOFS=file:<path>; shard sets are rebuilt from L1 history):
+                              exit-mode | enter-exit-mode stale|paused|censored <tx#index> <feeWallet> [submit]
+                              exit-claim <claimId> <feeWallet> [submit]
                               balance-exit <name|unit> <user> [submit]
-                              refund-uncredited <tx#index> [submit] | refund-absent <tx#index> [submit]""");
+                              refund-uncredited <tx#index> [submit] | refund-absent <tx#index> [submit]
+                              frozen-snapshot <file> <user>[,<user>...] <name|unit>...
+                              shard-set <shard>   (the open shard's paid ids, rebuilt from L1 alone)""");
             return;
         }
         dir = Path.of(Objects.requireNonNull(System.getenv("GW_DIR"), "GW_DIR"));
@@ -273,6 +277,10 @@ public final class GatewayDevnet {
             case "refund-uncredited" -> refundExitMode(rest[0], false, rest.length > 1 && rest[1].equals("submit"));
             case "refund-absent" -> refundExitMode(rest[0], true, rest.length > 1 && rest[1].equals("submit"));
             case "exit-mode" -> exitModeStatus();
+            case "enter-exit-mode" -> enterExitMode(rest);
+            case "frozen-snapshot" -> refusing(() -> frozenSnapshot(Path.of(rest[0]), rest[1].split(","),
+                    Arrays.copyOfRange(rest, 2, rest.length)));
+            case "shard-set" -> refusing(() -> shardSet(Integer.parseInt(rest[0])));
             default -> throw new IllegalArgumentException("unknown command " + command);
         }
     }
@@ -346,7 +354,7 @@ public final class GatewayDevnet {
 
     /**
      * The node that serves state proofs ({@code GW_PROOFS}, an {@code /api/v1/app-chain/} base; default
-     * {@code GW_APP}).
+     * {@code GW_APP}), or {@code GW_PROOFS=file:<path>}, a {@code frozen-snapshot} file ({@link #proofEnvelope}).
      * Any node will do for the user's exits: the scripts check every proof against the anchored or frozen root.
      */
     static String proofNode() {
@@ -993,7 +1001,8 @@ public final class GatewayDevnet {
     static Program vaultProgram(int v) throws IOException {
         byte[] anchorName = HEX.parseHex(need("anchor.asset-name"));
         PlutusData[] anchor = {PlutusData.bytes(HEX.parseHex(need("anchor.policy-id"))), PlutusData.bytes(anchorName),
-                PlutusData.bytes(HEX.parseHex(need("anchor.script-hash"))), PlutusData.bytes(HEX.parseHex(chainGenesis())),
+                PlutusData.bytes(HEX.parseHex(need("anchor.script-hash"))),
+                PlutusData.bytes(HEX.parseHex(chainGenesis())),
                 PlutusData.bytes(ascii(APPLICATION)), PlutusData.bytes(ascii(COMMITMENT_PROFILE)),
                 PlutusData.bytes(HEX.parseHex(FPRINT))};
         Program vault = gateway("AssetVaultValidator", vaultParams(domain(), asset(v), anchor,
@@ -1591,11 +1600,98 @@ public final class GatewayDevnet {
     }
 
     /**
-     * The union mirror of one open-vault shard (ADR-065 D12): every committed claim of every lane that is no longer
-     * RESERVED. It must match the live shard root, or the command refuses (a balance exit or a payout the committed
-     * state does not show yet would make the insert proofs wrong).
+     * The union mirror of one open-vault shard (ADR-065 D12), rebuilt from L1 history alone (ADR-059 D8g §7): every
+     * id inserted since the shard's bootstrap, balance-exit escape nullifiers included, replayed to the live root.
+     * When this L1 source cannot show the history, the committed claims of a node are the fallback (they do not show
+     * escape nullifiers); either way the set must match the live shard root, or the command refuses.
      */
     static ShardMirror openShardMirror(int shard, ResolvedOutput shardInput) throws Exception {
+        try {
+            return l1ShardMirror(shard, shardInput);
+        } catch (UserExits.Refused fromL1) {
+            try {
+                return nodeShardMirror(shard, shardInput);
+            } catch (UserExits.Refused fromNode) {
+                throw new UserExits.Refused(fromL1.getMessage() + "; and from the node's committed claims: "
+                        + fromNode.getMessage());
+            } catch (Exception nodeUnavailable) {
+                throw fromL1;
+            }
+        }
+    }
+
+    /** {@code shard-set <shard>}: the open shard's paid ids, rebuilt from L1 history and checked against its root. */
+    static void shardSet(int shard) throws Exception {
+        ShardMirror mirror = l1ShardMirror(shard, openShard(shard));
+        System.out.println("{\"shard\":" + shard + ",\"root\":\"" + HEX.formatHex(mirror.root()) + "\",\"ids\":"
+                + JSON.writeValueAsString(mirror.ids().stream().map(Hash32::hex).sorted().toList()) + "}");
+    }
+
+    static ShardMirror l1ShardMirror(int shard, ResolvedOutput shardInput) {
+        return org.yanoproject.x.assets.cardano.support.settlement.ShardHistory.rebuild(shard,
+                HEX.parseHex(need("open.shard-policy-id")), new Address(need("open.shard-address")).getBytes(),
+                shardInput, l1History(new Address(need("open.address")).getBytes(), shard),
+                org.yanoproject.x.assets.cardano.support.settlement.ShardHistory.DEFAULT_MAX_STEPS);
+    }
+
+    /**
+     * L1 history through the L1 node's {@code txs/{hash}/utxos} (inputs resolved, with their inline datums): the
+     * shard thread input a transaction spent, and the ids it inserted, from its shard redeemer when the indexer
+     * serves the transaction's CBOR ({@code GW_INDEXER}, a Blockfrost-compatible base with {@code txs/{hash}/cbor};
+     * default {@code GW_L1}), otherwise from its vault continuations, which list the same ids.
+     */
+    static org.yanoproject.x.assets.cardano.support.settlement.ShardHistory.L1 l1History(byte[] vaultAddress,
+                                                                                      int shard) {
+        AssetId token = AssetId.of(HEX.parseHex(need("open.shard-policy-id")), new byte[] {(byte) shard});
+        return out -> {
+            try {
+                JsonNode tx = JSON.readTree(get(l1() + "txs/" + out.outpoint().txIdHex() + "/utxos"));
+                List<ResolvedOutput> inputs = new ArrayList<>();
+                for (JsonNode input : tx.path("inputs")) inputs.add(resolved(input));
+                if (inputs.isEmpty()) return Optional.empty();
+                Optional<ResolvedOutput> previous = inputs.stream()
+                        .filter(in -> in.quantityOf(token).equals(BigInteger.ONE)).findFirst();
+                if (previous.isEmpty()) {
+                    return Optional.of(new org.yanoproject.x.assets.cardano.support.settlement.ShardHistory.Creation(
+                            Optional.empty(), List.of()));
+                }
+                List<ResolvedOutput> outputs = new ArrayList<>();
+                for (JsonNode output : tx.path("outputs")) outputs.add(resolved(output));
+                List<Hash32> ids = txCbor(out.outpoint().txIdHex()).flatMap(cbor ->
+                        org.yanoproject.x.assets.cardano.support.settlement.ShardHistory.fromRedeemer(cbor,
+                                previous.get().outpoint())).orElseGet(() ->
+                        org.yanoproject.x.assets.cardano.support.settlement.ShardHistory.fromContinuations(outputs,
+                                vaultAddress, shard));
+                return Optional.of(new org.yanoproject.x.assets.cardano.support.settlement.ShardHistory.Creation(
+                        previous, ids));
+            } catch (Exception unavailable) {
+                return Optional.empty();
+            }
+        };
+    }
+
+    /** Whether the indexer answered {@code txs/{hash}/cbor} at all; a 404 route is not asked again. */
+    static boolean txCborServed = true;
+
+    static Optional<byte[]> txCbor(String txHash) {
+        if (!txCborServed) return Optional.empty();
+        String base = System.getenv().getOrDefault("GW_INDEXER", l1());
+        try {
+            HttpResponse<String> response = HTTP.send(HttpRequest.newBuilder(URI.create((base.endsWith("/") ? base
+                    : base + "/") + "txs/" + txHash + "/cbor")).GET().build(), HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() != 200) {
+                txCborServed = false;
+                return Optional.empty();
+            }
+            return Optional.of(HEX.parseHex(JSON.readTree(response.body()).path("cbor").asText()));
+        } catch (Exception unavailable) {
+            txCborServed = false;
+            return Optional.empty();
+        }
+    }
+
+    /** The fallback: the committed claims of every lane that are no longer RESERVED (no escape nullifiers). */
+    static ShardMirror nodeShardMirror(int shard, ResolvedOutput shardInput) throws Exception {
         Hash32 openId = Hash32.ofHex(need("open.vault-id"));
         List<Hash32> paid = new ArrayList<>();
         long total = SettlementQueries.decodeCount(query(SettlementQueries.CLAIM_COUNT, new byte[0]));
@@ -1613,9 +1709,9 @@ public final class GatewayDevnet {
         var live = shardInput.inlineDatum().flatMap(org.yanoproject.x.assets.contracts.GatewayDatums::shardDatum)
                 .orElseThrow(() -> new UserExits.Refused("open shard " + shard + " has no shard datum"));
         if (!mirror.matches(live.nullifierRoot())) {
-            throw new UserExits.Refused("open shard " + shard + "'s nullifier set cannot be reconstructed yet: its"
-                    + " live root is not explained by the " + paid.size() + " committed paid ids of " + openId.hex()
-                    + " (rebuilding a shard set from L1 history is planned, not available)");
+            throw new UserExits.Refused("open shard " + shard + "'s live root is not explained by the "
+                    + paid.size() + " committed paid ids of " + openId.hex() + " (a balance exit's escape nullifier"
+                    + " is in no claim record)");
         }
         return mirror;
     }
@@ -1693,12 +1789,9 @@ public final class GatewayDevnet {
     /** {@code exit-claim <claimId> <feeWallet> [submit]}: the permissionless lane Exit of one reserved claim. */
     static void exitClaim(Hash32 claimId, String feeWallet, boolean submit) throws Exception {
         refusing(() -> {
-            var view = SettlementQueries.decodeClaim(claimId, query(SettlementQueries.CLAIM, claimId.bytes()))
-                    .orElseThrow(() -> new UserExits.Refused("the node has no committed claim " + claimId.hex()));
+            ClaimView view = claimView(claimId);
             ClaimLeafV1 leaf = view.leaf();
-            // The lane comes from the claim's vault id through the committed registry, never from its value, so a
-            // credit-only (lovelace) lane withdrawal exits too.
-            AssetId lane = laneOfVault(leaf.vaultId());
+            AssetId lane = view.lane();
             org.yanoproject.x.assets.cardano.support.settlement.VaultPins pins = openPins().lane(lane);
             ResolvedOutput exitMode = exitModeThread();
             UserExits.Mode mode = UserExits.mode(exitMode);
@@ -1727,15 +1820,256 @@ public final class GatewayDevnet {
                     List.of(output(need("ref.open.vault")), output(need("ref.open.shard"))), userFunding(feeWallet),
                     w.validFrom(), w.ttl(), pp, 8);
             // The mirror is checked only once the cheap preconditions passed, so a refusal names the real reason.
-            ShardMirror mirror = view.status().status() == org.yanoproject.x.assets.contracts.SettlementRecords
+            ShardMirror mirror = view.status() == org.yanoproject.x.assets.contracts.SettlementRecords
                     .ClaimStatus.RESERVED ? openShardMirror(shard, shardInput) : ShardMirror.of(shard, List.of());
             System.out.println("{\"claim\":\"" + claimId.hex() + "\",\"lane\":\"" + lane + "\",\"recipient\":\""
                     + HEX.formatHex(leaf.recipient()) + "\",\"value\":\"" + leaf.value() + "\",\"vaultLovelace\":"
                     + leaf.vaultLovelace() + ",\"mode\":\"" + (mode.exit() ? "EXIT" : "NORMAL") + "\"}");
-            var built = UserExits.exitClaim(context, leaf, view.status().status(), anchorHeight, proofs, mirror,
+            var built = UserExits.exitClaim(context, leaf, view.status(), anchorHeight, proofs, mirror,
                     w.validFromMs(), evaluator(backend));
             signAndSubmit("exit-claim", built.cbor(), built.txId(), feeWallet, submit);
         });
+    }
+
+    /** A claim to exit: its leaf, its lane and its committed status. */
+    record ClaimView(ClaimLeafV1 leaf, AssetId lane,
+                     org.yanoproject.x.assets.contracts.SettlementRecords.ClaimStatus status) {
+    }
+
+    /**
+     * The claim from the saved snapshot ({@code GW_PROOFS=file:}), with no node: its leaf is the value of its saved
+     * proof, its lane the saved unit checked by formula ({@code laneId(asset) == vaultId}), and it reads as RESERVED;
+     * a claim already paid on L1 is refused by the shard set rebuilt from L1 history, and the scripts check the
+     * proof. Otherwise the node's committed claim, its lane through the committed registry (never from its value, so
+     * a credit-only lane withdrawal exits too).
+     */
+    static ClaimView claimView(Hash32 claimId) throws Exception {
+        Optional<Snapshot> snapshot = snapshotSource();
+        if (snapshot.isPresent()) {
+            String unit = snapshot.get().claims().get(claimId.hex());
+            JsonNode proof = snapshot.get().proofs().get(HEX.formatHex(concat(ascii(CLAIM_PREFIX), claimId.bytes())));
+            if (unit == null || proof == null) {
+                throw new UserExits.Refused("the snapshot holds no reserved claim " + claimId.hex());
+            }
+            ClaimLeafV1 leaf;
+            try {
+                leaf = ClaimLeafV1.decode(HEX.parseHex(proof.path("valueHex").asText()));
+            } catch (RuntimeException malformed) {
+                throw new UserExits.Refused("the snapshot's claim leaf of " + claimId.hex() + " does not decode");
+            }
+            AssetId lane = unit(unit);
+            if (!leaf.claimId().equals(claimId) || !laneId(lane).equals(leaf.vaultId())) {
+                throw new UserExits.Refused("the snapshot's lane of claim " + claimId.hex() + " is not its lane");
+            }
+            return new ClaimView(leaf, lane, org.yanoproject.x.assets.contracts.SettlementRecords.ClaimStatus.RESERVED);
+        }
+        var view = SettlementQueries.decodeClaim(claimId, query(SettlementQueries.CLAIM, claimId.bytes()))
+                .orElseThrow(() -> new UserExits.Refused("the node has no committed claim " + claimId.hex()));
+        return new ClaimView(view.leaf(), laneOfVault(view.leaf().vaultId()), view.status().status());
+    }
+
+    // ------------------------------------------------------------------ EnterExitMode (ADR-059 D8g §3)
+
+    static PlutusData[] anchorParams() {
+        return new PlutusData[] {PlutusData.bytes(HEX.parseHex(need("anchor.policy-id"))),
+                PlutusData.bytes(HEX.parseHex(need("anchor.asset-name"))),
+                PlutusData.bytes(HEX.parseHex(need("anchor.script-hash"))),
+                PlutusData.bytes(HEX.parseHex(chainGenesis())),
+                PlutusData.bytes(ascii(APPLICATION)), PlutusData.bytes(ascii(COMMITMENT_PROFILE)),
+                PlutusData.bytes(HEX.parseHex(FPRINT))};
+    }
+
+    static org.yanoproject.x.assets.cardano.support.settlement.EnterExitMode.Pins exitPins() {
+        return new org.yanoproject.x.assets.cardano.support.settlement.EnterExitMode.Pins(
+                HEX.parseHex(need("exit.policy-id")), HEX.parseHex(need("exit.script-hash")), anchorPins(),
+                HEX.parseHex(need("inbox.policy-id")), HEARTBEAT, FORCED_DEADLINE, MAX_PAUSE, ascii(FORCED_PREFIX),
+                ascii(STATUS_KEY), NETWORK_ID);
+    }
+
+    /** The applied exit-mode thread validator, derived as {@code derive} does and checked against the pinned hash. */
+    static PlutusV3Script exitModeScript() throws IOException {
+        List<PlutusData> params = new ArrayList<>(List.of(PlutusData.bytes(HEX.parseHex(need("exit.policy-id")))));
+        params.addAll(List.of(anchorParams()));
+        params.addAll(List.of(PlutusData.bytes(HEX.parseHex(need("inbox.policy-id"))), PlutusData.integer(HEARTBEAT),
+                PlutusData.integer(FORCED_DEADLINE), PlutusData.integer(MAX_PAUSE),
+                PlutusData.bytes(ascii(FORCED_PREFIX)), PlutusData.bytes(ascii(STATUS_KEY))));
+        Program program = gateway("ExitModeThreadValidator", params.toArray(PlutusData[]::new));
+        if (!hash(program).equals(need("exit.script-hash"))) throw new IllegalStateException("exit-mode script drift");
+        return JulcScriptAdapter.fromProgram(program);
+    }
+
+    /**
+     * {@code enter-exit-mode stale|paused|censored <tx#index> <feeWallet> [submit]} (ADR-059 D8g §3): the
+     * permissionless EnterExitMode, signed by the fee wallet only. {@code paused} proves the anchored status leaf and
+     * {@code censored} the absence of the request's record under the live anchor's root, from any node or a
+     * snapshot saved at that anchor; a trigger that does not hold is refused with the time it would.
+     */
+    static void enterExitMode(String[] rest) throws Exception {
+        refusing(() -> {
+            String trigger = rest[0];
+            int next = trigger.equals("censored") ? 2 : 1;
+            String feeWallet = rest[next];
+            boolean submit = rest.length > next + 1 && rest[next + 1].equals("submit");
+            var pins = exitPins();
+            ResolvedOutput thread = exitModeThread();
+            LiveAnchor live = liveAnchor();
+            long height = live.anchored().height();
+            byte[] root = live.anchored().stateRoot().bytes();
+            org.yanoproject.x.assets.cardano.support.settlement.EnterExitMode.Trigger chosen = switch (trigger) {
+                case "stale" -> new org.yanoproject.x.assets.cardano.support.settlement.EnterExitMode.StaleAnchor();
+                case "paused" -> new org.yanoproject.x.assets.cardano.support.settlement.EnterExitMode.ProlongedPause(
+                        org.yanoproject.x.assets.cardano.support.settlement.NodeStateProofs.at(height, root,
+                                GatewayDevnet::restProof).inclusion(ascii(STATUS_KEY)));
+                case "censored" -> {
+                    ResolvedOutput request = output(rest[1]);
+                    Hash32 requestId = org.yanoproject.x.assets.cardano.support.settlement.EnterExitMode.requestId(
+                            pins, request);
+                    yield new org.yanoproject.x.assets.cardano.support.settlement.EnterExitMode.CensoredRequest(
+                            request, absence(height, root, pins.forcedKey(requestId)));
+                }
+                default -> throw new IllegalArgumentException("the trigger is stale, paused or censored <tx#index>");
+            };
+            var backend = new BFBackendService(l1(), "yano-devnet");
+            var pp = backend.getEpochService().getProtocolParameters().getValue();
+            Window w = window();
+            var context = new org.yanoproject.x.assets.cardano.support.settlement.EnterExitMode.Context(pins, thread,
+                    live.output(), Optional.of(exitModeScript()), List.of(), userFunding(feeWallet), w.validFrom(),
+                    w.ttl(), w.validFromMs(), pp);
+            var built = org.yanoproject.x.assets.cardano.support.settlement.EnterExitMode.build(context, chosen,
+                    evaluator(backend));
+            System.out.println("{\"trigger\":\"" + trigger + "\",\"frozenHeight\":" + built.frozen().frozenHeight()
+                    + ",\"frozenRoot\":\"" + built.frozen().frozenRoot().hex() + "\",\"frozenAtMs\":"
+                    + built.frozen().frozenAtMs() + ",\"fee\":" + built.fee() + "}");
+            signAndSubmit("enter-exit-mode", built.cbor(), built.txId(), feeWallet, submit);
+        });
+    }
+
+    // ------------------------------------------------------------------ frozen-root proof availability (D8g §7)
+
+    /** A saved proof snapshot: the node's proof envelopes at one {@code (height, root)}, by key hex. */
+    record Snapshot(long height, String stateRoot, Map<String, JsonNode> proofs, Map<String, String> claims) {
+    }
+
+    static Optional<Snapshot> snapshot;
+
+    /** The snapshot named by {@code GW_PROOFS=file:<path>}, read once; empty when the proofs come from a node. */
+    static Optional<Snapshot> snapshotSource() throws IOException {
+        String source = System.getenv().getOrDefault("GW_PROOFS", "");
+        if (!source.startsWith("file:")) return Optional.empty();
+        if (snapshot == null) {
+            JsonNode file = JSON.readTree(Files.readString(Path.of(source.substring("file:".length()))));
+            if (file.path("version").asInt() != 1) throw new IllegalStateException("not a frozen-snapshot file");
+            Map<String, JsonNode> proofs = new TreeMap<>();
+            file.path("proofs").fields().forEachRemaining(entry -> proofs.put(entry.getKey(), entry.getValue()));
+            Map<String, String> claims = new TreeMap<>();
+            file.path("claims").fields().forEachRemaining(entry -> claims.put(entry.getKey(),
+                    entry.getValue().asText()));
+            snapshot = Optional.of(new Snapshot(file.path("height").asLong(), file.path("stateRoot").asText(), proofs,
+                    claims));
+        }
+        return snapshot;
+    }
+
+    /**
+     * {@code frozen-snapshot <file> <user>[,<user>...] <name|unit>...} (ADR-059 D8g §7): saves, while a node still
+     * serves them, every proof the users' exits need at the frozen root (in exit mode) or at the live anchor (before;
+     * it serves exit mode only if that anchor is the one frozen, so take it again after each anchor): the domain
+     * status leaf, each user's exit leaf of each named lane, the open-vault claims reserved to their addresses, and
+     * the record (or its absence) of each open-vault deposit they can refund. Each proof is verified against the root
+     * before it is saved; the exit commands read the file with {@code GW_PROOFS=file:<file>}.
+     */
+    static void frozenSnapshot(Path file, String[] users, String[] lanes) throws Exception {
+        if (snapshotSource().isPresent()) {
+            throw new UserExits.Refused("frozen-snapshot reads a node's proofs: unset GW_PROOFS=file:");
+        }
+        UserExits.Mode mode = UserExits.mode(exitModeThread());
+        long height;
+        byte[] root;
+        if (mode.exit()) {
+            height = mode.frozenHeight();
+            root = mode.frozenRoot();
+        } else {
+            LiveAnchor live = liveAnchor();
+            height = live.anchored().height();
+            root = live.anchored().stateRoot().bytes();
+        }
+        ObjectNode proofs = JSON.createObjectNode();
+        ObjectNode claims = JSON.createObjectNode();
+        int[] counts = new int[2];
+        SnapshotSaver save = key -> {
+            Optional<JsonNode> envelope = proofEnvelope(height, key);
+            if (envelope.isEmpty()) return false;
+            boolean present = org.yanoproject.x.assets.cardano.support.settlement.NodeStateProofs.at(height, root,
+                    GatewayDevnet::restProof).inclusion(key).isPresent();
+            boolean absent = !present && absence(height, root, key).filter(
+                    org.yanoproject.x.proofs.MpfNormalizedNonMembershipProof::verify).isPresent();
+            if (!present && !absent) return false;
+            proofs.set(HEX.formatHex(key), envelope.get());
+            counts[present ? 0 : 1]++;
+            return present;
+        };
+        if (!save.save(ascii(STATUS_KEY))) {
+            throw new UserExits.Refused("the proof node serves no domain status proof at height " + height + " under"
+                    + " root " + HEX.formatHex(root) + " (pruned, or not this chain); ask another node");
+        }
+        OpenVaultPins pins = openPins();
+        List<ResolvedOutput> deposits = outputs(need("open.address")).stream().filter(out -> out.inlineDatum()
+                .map(datum -> org.yanoproject.x.assets.contracts.VaultOutputShape.classifyOpen(datum)
+                        == org.yanoproject.x.assets.contracts.VaultOutputShape.DEPOSIT).orElse(false)).toList();
+        List<ClaimLeafV1> reserved = new ArrayList<>();
+        long total = SettlementQueries.decodeCount(query(SettlementQueries.CLAIM_COUNT, new byte[0]));
+        for (long i = 0; i < total; i++) {
+            Hash32 id = Hash32.of(query(SettlementQueries.CLAIM_BY_SEQUENCE, SettlementQueries.encodeSequence(i)));
+            var view = SettlementQueries.decodeClaim(id, query(SettlementQueries.CLAIM, id.bytes())).orElseThrow();
+            boolean open = !view.leaf().vaultId().equals(vaultId(0)) && !view.leaf().vaultId().equals(vaultId(1));
+            if (open && view.status().status() == org.yanoproject.x.assets.contracts.SettlementRecords.ClaimStatus
+                    .RESERVED) {
+                reserved.add(view.leaf());
+            }
+        }
+        for (String user : users) {
+            byte[] holder = accountId(user);
+            for (String lane : lanes) {
+                save.save(concat(concat(ascii(EXIT_PREFIX), laneId(unit(tokenUnit(lane))).bytes()), holder));
+            }
+            for (ClaimLeafV1 leaf : reserved) {
+                boolean mine = Arrays.equals(leaf.recipient(), rawAddress(user))
+                        || Arrays.equals(leaf.recipient(), new Address(baseAddress(user)).getBytes());
+                if (mine && save.save(concat(ascii(CLAIM_PREFIX), leaf.claimId().bytes()))) {
+                    claims.put(leaf.claimId().hex(), unitString(laneOfVault(leaf.vaultId())));
+                }
+            }
+            for (ResolvedOutput deposit : deposits) {
+                boolean refundable;
+                try {
+                    refundable = Arrays.equals(OpenVaultTxBuilder.refundPins(deposit.inlineDatum().orElseThrow())
+                            .refundKeyHash(), keyHash(user));
+                } catch (PayoutTxBuilder.BuildException noRefundPins) {
+                    refundable = false;
+                }
+                if (refundable) save.save(OpenVaultTxBuilder.depositKey(pins, deposit));
+            }
+        }
+        ObjectNode out = JSON.createObjectNode();
+        out.put("version", 1);
+        out.put("mode", mode.exit() ? "EXIT" : "ANCHORED");
+        out.put("height", height);
+        out.put("stateRoot", HEX.formatHex(root));
+        out.set("proofs", proofs);
+        out.set("claims", claims);
+        Path temporary = file.resolveSibling(file.getFileName() + ".tmp");
+        Files.writeString(temporary, JSON.writerWithDefaultPrettyPrinter().writeValueAsString(out));
+        Files.move(temporary, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        System.out.println("{\"file\":" + JSON.writeValueAsString(file.toString()) + ",\"mode\":\""
+                + (mode.exit() ? "EXIT" : "ANCHORED") + "\",\"height\":" + height + ",\"present\":" + counts[0]
+                + ",\"absent\":" + counts[1] + ",\"claims\":" + claims.size() + "}");
+    }
+
+    @FunctionalInterface
+    interface SnapshotSaver {
+        /** Saves the verified proof of {@code key}; true when it proves the key present. */
+        boolean save(byte[] key) throws Exception;
     }
 
     /** {@code balance-exit <name|unit> <user> [submit]} (EXIT): the user's whole balance of one lane. */
@@ -1802,20 +2136,41 @@ public final class GatewayDevnet {
     /** The node's non-membership proof of {@code key} at the frozen height, if it serves one of the frozen root. */
     static Optional<org.yanoproject.x.proofs.MpfNormalizedNonMembershipProof> frozenAbsence(UserExits.Mode mode,
                                                                                           byte[] key) {
+        return absence(mode.frozenHeight(), mode.frozenRoot(), key);
+    }
+
+    /** The source's non-membership proof of {@code key} at {@code height}, if it is one of {@code root}. */
+    static Optional<org.yanoproject.x.proofs.MpfNormalizedNonMembershipProof> absence(long height, byte[] root,
+                                                                                    byte[] key) {
         try {
-            HttpResponse<String> response = HTTP.send(HttpRequest.newBuilder(URI.create(proofNode() + "state/proof/"
-                    + HEX.formatHex(key) + "?height=" + mode.frozenHeight())).GET().build(),
-                    HttpResponse.BodyHandlers.ofString());
-            if (response.statusCode() != 200) return Optional.empty();
-            var proof = org.yanoproject.x.client.AppChainClient.decodeProofEnvelope(response.body());
+            Optional<JsonNode> envelope = proofEnvelope(height, key);
+            if (envelope.isEmpty()) return Optional.empty();
+            var proof = org.yanoproject.x.client.AppChainClient.decodeProofEnvelope(JSON.writeValueAsString(
+                    envelope.get()));
             if (proof.presence() != org.yanoproject.x.client.AppChainClient.ProofPresence.ABSENT
-                    || !proof.stateRootHex().equals(HEX.formatHex(mode.frozenRoot()))) {
+                    || !proof.stateRootHex().equals(HEX.formatHex(root))) {
                 return Optional.empty();
             }
             return Optional.of(org.yanoproject.x.client.MpfProofConverter.convertAbsence(proof));
         } catch (Exception unavailable) {
             return Optional.empty();
         }
+    }
+
+    /**
+     * The proof envelope of {@code key} at {@code height}, exactly as a node's {@code state/proof} answers it: from
+     * the proof node, or from the {@code frozen-snapshot} file named by {@code GW_PROOFS=file:<path>} (only for the
+     * height it was saved at). Nothing here is trusted: every caller checks the root, and the scripts check again.
+     */
+    static Optional<JsonNode> proofEnvelope(long height, byte[] key) throws Exception {
+        Optional<Snapshot> snapshot = snapshotSource();
+        if (snapshot.isPresent()) {
+            if (snapshot.get().height() != height) return Optional.empty();
+            return Optional.ofNullable(snapshot.get().proofs().get(HEX.formatHex(key)));
+        }
+        HttpResponse<String> response = HTTP.send(HttpRequest.newBuilder(URI.create(proofNode() + "state/proof/"
+                + HEX.formatHex(key) + "?height=" + height)).GET().build(), HttpResponse.BodyHandlers.ofString());
+        return response.statusCode() == 200 ? Optional.of(JSON.readTree(response.body())) : Optional.empty();
     }
 
     static org.yanoproject.x.assets.cardano.support.settlement.VaultPins vaultPins(int v) {
@@ -1835,10 +2190,9 @@ public final class GatewayDevnet {
     static Optional<org.yanoproject.x.assets.cardano.support.settlement.NodeStateProofs.NativeProof> restProof(
             long height, byte[] key) {
         try {
-            HttpResponse<String> response = HTTP.send(HttpRequest.newBuilder(URI.create(proofNode() + "state/proof/"
-                    + HEX.formatHex(key) + "?height=" + height)).GET().build(), HttpResponse.BodyHandlers.ofString());
-            if (response.statusCode() != 200) return Optional.empty();
-            JsonNode node = JSON.readTree(response.body());
+            Optional<JsonNode> envelope = proofEnvelope(height, key);
+            if (envelope.isEmpty()) return Optional.empty();
+            JsonNode node = envelope.get();
             if (!"PRESENT".equals(node.path("presence").asText()) || node.path("committedHeight").asLong() != height) {
                 return Optional.empty();
             }
@@ -2010,6 +2364,12 @@ public final class GatewayDevnet {
     }
 
     // ------------------------------------------------------------------ helpers
+
+    static byte[] concat(byte[] left, byte[] right) {
+        byte[] out = Arrays.copyOf(left, left.length + right.length);
+        System.arraycopy(right, 0, out, left.length, right.length);
+        return out;
+    }
 
     static String get(String url) throws Exception {
         return HTTP.send(HttpRequest.newBuilder(URI.create(url)).GET().build(), HttpResponse.BodyHandlers.ofString())

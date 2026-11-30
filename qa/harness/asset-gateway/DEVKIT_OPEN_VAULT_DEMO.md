@@ -96,9 +96,10 @@ command refuse, or a submitted transaction fail and cost its collateral. Without
 prints. A refusal prints `{"refused": "<reason>"}`, exits 3 and submits nothing. `exit-claim` prints the claim's
 recipient and amounts before it signs.
 
-The exit-mode ways out still depend on a node that serves the frozen root and the shard sets. The `EnterExitMode`
-builder, frozen-root proof retention and rebuilding shard sets from L1 history are planned for the next PR (module
-README, "The user's trustless way out").
+Shard sets are rebuilt from L1 history alone (the L1 node's `txs/{hash}/utxos`), so balance exits and claim exits
+need no node index. Proofs can come from a file saved earlier with `frozen-snapshot` (`GW_PROOFS=file:<file>`), so
+the exit-mode ways out need no operator node at all once that file exists. A node does not yet keep the frozen
+height's proofs once it prunes past them (only with proof pruning enabled; it is off by default).
 
 | Command | When it works |
 |---|---|
@@ -108,6 +109,11 @@ README, "The user's trustless way out").
 | `gw balance-exit <lane> <user> [submit]` | `EXIT`: the user's exit leaf of the lane is in the frozen root, and the user's key is its holder key. |
 | `gw refund-uncredited <tx#ix> [submit]` | `EXIT`: the deposit's record is `UNCREDITED` in the frozen root. |
 | `gw refund-absent <tx#ix> [submit]` | `EXIT`: the deposit has no record in the frozen root. |
+| `gw enter-exit-mode stale <feeWallet> [submit]` | `NORMAL`: the live anchor has not moved for `heartbeatTimeoutMs` (72 h here). Anyone may submit it. |
+| `gw enter-exit-mode censored <tx#ix> <feeWallet> [submit]` | `NORMAL`: the forced request at `<tx#ix>` is past `forcedDeadlineMs` (72 h) in L1 time and in the live anchor's time, and its record is proved absent under the live anchor's root. |
+| `gw enter-exit-mode paused <feeWallet> [submit]` | `NORMAL`: the anchored status is `PAUSED` or `HALTED` since at least `maxPauseMs` (7 d). |
+| `gw frozen-snapshot <file> <user>[,<user>...] <name\|unit>...` | A node serves the frozen height (`EXIT`) or the live anchor's height (`NORMAL`; take it again after each anchor). Saves the status leaf, the users' exit leaves of those lanes, their reserved open-vault claims and their refundable deposits' records or absences. |
+| `gw shard-set <shard>` | Always: the open shard's paid ids rebuilt from L1 history, checked against its live root. |
 
 The full preconditions are in the module README (`capabilities/asset-gateway-cardano/README.md`, "The user's
 trustless way out").
@@ -125,6 +131,9 @@ What was run live on this chain:
 
 `UserExitsTest` (`capabilities/asset-gateway-cardano-support`) builds every one of these transactions and evaluates it
 against the applied scripts on both backends. It covers the exit-mode ones, which a devnet cannot reach.
+`EnterExitModeTest` evaluates each trigger's `EnterExitMode` against the applied exit-mode thread validator, and uses
+its `EXIT` continuation for balance and claim exits on both backends. `ShardHistoryTest` rebuilds a shard set from
+the recorded history of real claim exits and a balance exit, and refuses tampered histories.
 
 ## Not run on DevKit
 

@@ -71,6 +71,11 @@ final class OpenVaultWorld {
     static final byte[] REFUND_KEY = filled(28, 0xc1);
     static final byte[] REFUND_ADDRESS = cat(new byte[] {0x60}, REFUND_KEY);
     static final byte[] HOLDER_KEY = filled(28, 0xd1);
+    /** The forced inbox's policy id (and script hash): a fixed stand-in, as the inbox script never runs here. */
+    static final byte[] INBOX_POLICY = filled(28, 0x74);
+    static final byte[] FORCED_PREFIX = "ap/forced/".getBytes(StandardCharsets.US_ASCII);
+    static final long HEARTBEAT = 72 * PayoutWorld.HOUR;
+    static final long FORCED_DEADLINE = 72 * PayoutWorld.HOUR;
     private static final Map<String, Program> TEMPLATES = new HashMap<>();
 
     final OpenVaultBackend backend;
@@ -95,8 +100,16 @@ final class OpenVaultWorld {
     final ResolvedOutput vaultRef;
     final ResolvedOutput delegateRef;
     final ResolvedOutput shardRef;
+    /**
+     * The applied {@code ExitModeThreadValidator} of this world's parameters, the script behind the world's exit-mode
+     * thread address (evaluated under the world's pinned {@code EXIT_HASH}, so every vault script keeps its pins), and
+     * the reference-script output that carries it.
+     */
+    final PlutusV3Script exitModeScript;
+    final ResolvedOutput exitModeRef;
     final ResolvedOutput fee;
     long anchorHeight = 1_000;
+    long anchorUpdatedAtMs = PayoutWorld.NOW_MS - PayoutWorld.HOUR;
     private int nextSeed = 0x90;
 
     OpenVaultWorld(OpenVaultBackend backend) {
@@ -152,6 +165,8 @@ final class OpenVaultWorld {
         vaultRef = add(reference(0, vaultHash, vaultScript));
         delegateRef = add(reference(1, delegateHash, delegateScript));
         shardRef = add(reference(2, shardHash, shardScript));
+        exitModeScript = JulcScriptAdapter.fromProgram(exitModeProgram());
+        exitModeRef = add(reference(3, PayoutWorld.EXIT_HASH, exitModeScript));
         fee = add(new ResolvedOutput(PayoutWorld.outpoint(0x60, 0), PayoutWorld.FEE_ADDRESS,
                 BigInteger.valueOf(80_000_000), new TreeMap<>(), Optional.empty(), Optional.empty()));
     }
@@ -203,9 +218,47 @@ final class OpenVaultWorld {
     }
 
     void reanchor(long height) {
+        reanchor(height, PayoutWorld.NOW_MS - PayoutWorld.HOUR);
+    }
+
+    /** Re-anchors the current state at {@code height}, the anchor last updated at {@code updatedAtMs}. */
+    void reanchor(long height, long updatedAtMs) {
         anchorHeight = height;
+        anchorUpdatedAtMs = updatedAtMs;
         utxos.remove(anchor.outpoint());
         anchor = add(anchorOutput(PayoutWorld.outpoint(0x63, (int) (height % 1000)), state.root(), height));
+    }
+
+    /** The exit-mode thread validator applied with this world's parameters (D4 step 3.3), as a deployment does. */
+    static Program exitModeProgram() {
+        return template("ExitModeThreadValidator").applyParams(PlutusData.bytes(PayoutWorld.EXIT_POLICY),
+                PlutusData.bytes(PayoutWorld.ANCHOR_POLICY), PlutusData.bytes(PayoutWorld.ANCHOR_NAME),
+                PlutusData.bytes(PayoutWorld.ANCHOR_HASH), PlutusData.bytes(PayoutWorld.GENESIS.bytes()),
+                PlutusData.bytes(PayoutWorld.APPLICATION), PlutusData.bytes(PayoutWorld.PROFILE),
+                PlutusData.bytes(PayoutWorld.FINGERPRINT), PlutusData.bytes(INBOX_POLICY),
+                PlutusData.integer(HEARTBEAT), PlutusData.integer(FORCED_DEADLINE),
+                PlutusData.integer(PayoutWorld.MAX_PAUSE), PlutusData.bytes(FORCED_PREFIX),
+                PlutusData.bytes(PayoutWorld.STATUS_KEY));
+    }
+
+    /** The exit-mode pins of this world, with the thread at {@code exitHash}. */
+    EnterExitMode.Pins exitPins(byte[] exitHash) {
+        return new EnterExitMode.Pins(PayoutWorld.EXIT_POLICY, exitHash, pins.anchor(), INBOX_POLICY, HEARTBEAT,
+                FORCED_DEADLINE, PayoutWorld.MAX_PAUSE, FORCED_PREFIX, PayoutWorld.STATUS_KEY, 0);
+    }
+
+    /** An {@code EnterExitMode} context of the world's thread, referencing the thread validator. */
+    EnterExitMode.Context enterContext(long validFromMs) {
+        return new EnterExitMode.Context(exitPins(PayoutWorld.EXIT_HASH), exitMode, anchor, Optional.empty(),
+                List.of(exitModeRef), new PayoutTxBuilder.Funding(List.of(fee), PayoutWorld.FEE_ADDRESS),
+                validFromMs / 1_000, validFromMs / 1_000 + 600,
+                validFromMs, PayoutWorld.PARAMS);
+    }
+
+    /** Applies an included {@code EnterExitMode}: the thread continues as its {@code EXIT} output. */
+    void include(EnterExitMode.Built built) {
+        utxos.remove(exitMode.outpoint());
+        exitMode = add(built.continuation());
     }
 
     /** A deposit-shaped output at the open address holding {@code lovelace} and {@code assets}. */
@@ -318,7 +371,7 @@ final class OpenVaultWorld {
         ProtocolParamsSupplier params = () -> PayoutWorld.PARAMS;
         Map<String, PlutusScript> scripts = Map.of(HexFormat.of().formatHex(vaultHash), vaultScript,
                 HexFormat.of().formatHex(delegateHash), delegateScript, HexFormat.of().formatHex(shardHash),
-                shardScript);
+                shardScript, HexFormat.of().formatHex(PayoutWorld.EXIT_HASH), exitModeScript);
         return new JulcTransactionEvaluator(supplier, params, hash -> Optional.ofNullable(scripts.get(hash)),
                 PayoutWorld.SLOTS);
     }
@@ -359,7 +412,7 @@ final class OpenVaultWorld {
                 BytesPlutusData.of(PayoutWorld.APPLICATION), BytesPlutusData.of(PayoutWorld.PROFILE),
                 BytesPlutusData.of(PayoutWorld.FINGERPRINT), BigIntPlutusData.of(height),
                 BytesPlutusData.of(filled(32, 0x66)), BytesPlutusData.of(root), GatewayPlutus.list(members),
-                BigIntPlutusData.of(PayoutWorld.THRESHOLD), BigIntPlutusData.of(PayoutWorld.NOW_MS - PayoutWorld.HOUR));
+                BigIntPlutusData.of(PayoutWorld.THRESHOLD), BigIntPlutusData.of(anchorUpdatedAtMs));
         try {
             return new ResolvedOutput(outpoint, cat(new byte[] {0x70}, PayoutWorld.ANCHOR_HASH),
                     BigInteger.valueOf(2_000_000), PayoutWorld.assets(AssetId.of(PayoutWorld.ANCHOR_POLICY,
