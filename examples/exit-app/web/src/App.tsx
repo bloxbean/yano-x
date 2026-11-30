@@ -132,6 +132,7 @@ function Main({ config, onBuilderUrl }: { config: AppConfig; onBuilderUrl: (url:
                   {mode !== 'EXIT' || (exits ?? []).some((e) => e.kind === 'FORCED_BURN') ? (
                     <ForcedPanel manifest={manifest.data} networkId={deployment.networkId} keys={state?.keys ?? null}
                       extraAccountIds={accountIds} now={now} onAct={setFlow}
+                      releases={mode === 'EXIT' ? [] : (exits ?? []).filter((e) => e.kind === 'FORCED_RELEASE')}
                       burns={(exits ?? []).filter((e) => e.kind === 'FORCED_BURN')} />
                   ) : null}
                 </div>
