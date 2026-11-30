@@ -1202,12 +1202,19 @@ colluding threshold that fabricates a root. §13a covers that case and the later
   - Malformed L1 content is decided at the codec boundary. A claim that does not decode, or whose
     envelope disagrees with the observation, is ignored (the observer never emits one). A request
     without a well-formed datum is `MALFORMED`.
-  - A deterministic input error while deciding (a value out of range, or a stored record that does
-    not decode: `IllegalArgumentException`, `ArithmeticException`) is `MALFORMED`. Its partial writes
-    are dropped, so every node and every replay decides the same.
-  - Store and commit failures are not decisions. Any other failure propagates, so the block's
-    application fails as a whole and a replay decides the request exactly once.
+  - Deciding catches every runtime exception except a store failure and records `MALFORMED`: a
+    value out of range, a stored record that does not decode, or any other deterministic fault of
+    the input. Its partial writes are dropped, so every node and every replay decides the same.
+  - Store and commit failures are not decisions. The transition runs over a guarded store, so any
+    exception the store raises, whatever its type, is a store failure, which the catch above never
+    takes for bad request data. It propagates, so the block's application fails as a whole and a
+    replay decides the request exactly once.
   - A re-delivered request whose record exists changes nothing.
+  - The same split holds for every `asset-payments` observation handler: deposit credit, CIP-113
+    wiring, payout confirmation, the gate facts (the exit-mode freeze, the open vault's shard
+    bootstrap and anchor gate) and forced requests. Malformed input is decided by the decoders and
+    dropped or recorded deterministically; a store or commit failure fails the block, so a transient
+    failure can never drop a fact such as the freeze.
 - **R4. Pruning.** `asset-forced-withdrawal-v1` also reports burns of the policy's tokens. A record
   is deleted after the token burn is observed. A burned token can never
   be referenced again, so pruning cannot re-arm trigger (b), and state stays bounded. *(r25)* A burn
@@ -1372,10 +1379,24 @@ Exit mode is terminal in v1 (Q17).
     `SweepPaidV1` output. Every step must reproduce that step's shard datum root, so any history
     that omits, adds or reorders an insert is refused. A saved checkpoint is used only if its
     outpoint is still on the thread and its ids fold to its root; a step bound limits the walk.
-  - `UserExits` (open-vault lanes, ADR-065) and `ProgrammableUserExits` (CIP-113 vaults,
-    ADR-061): proved `Accept` (D8f) in `NORMAL` under the live anchor or in `EXIT` under the frozen
-    root, and `Consolidate` (§4) in `EXIT`, each signed only by a fee payer. These join the claim
-    `Exit`, `BalanceExit` and the refunds.
+  - Every exit path for every vault kind: `DedicatedUserExits` (dedicated native vaults, the ADA
+    vault included), `UserExits` (open-vault lanes, ADR-065) and `ProgrammableUserExits` (CIP-113
+    vaults, ADR-061). Each builds the claim `Exit` and the proved `Accept` (D8f) in `NORMAL` under
+    the live anchor or in `EXIT` under the frozen root, and `BalanceExit`, `Consolidate` (§4) and the
+    refunds (D8f) in `EXIT`. Only the fee payer signs, plus the holder key for `BalanceExit` and the
+    refund key for a refund. A dedicated vault is a spend validator that forbids withdrawals, so no
+    reward account is involved. An exit-mode action delegated to an exit delegate (the open vault,
+    CIP-113) withdraws the delegate's live reward balance in full, as Conway requires of a
+    withdrawal; the QA tool reads it from the user's L1 node and refuses when the node cannot tell.
+  - **Script limits of the dedicated vault**, found while building these:
+    - an output at a dedicated vault whose datum is not a `Constr 0` of exactly three fields with
+      a 28-byte refund key has no `EXIT`-mode path: neither refund accepts it;
+    - the ADA vault's `BalanceExit` rejects an exit leaf carrying vault lovelace (V5). The
+      `asset-payments` ADA leaf always carries 0, so this does not bind that ledger;
+    - `RefundUncredited` and `RefundAbsent` pay the deposit's exact value, with no lovelace top-up
+      (unlike the open vault's V25, ADR-065). If the L1 minimum UTxO of the refund output rises
+      above the deposit's lovelace, that refund cannot be built until a future script version. The
+      same limit holds for CIP-113 vaults (ADR-061 D11).
   - `ForcedRequests`: the R1 mint (a withdrawal, or an ADR-065 D18 release) and the R2 burn of one
     requester's requests, either with each record's inclusion proof under the live anchor or with
     the thread in `EXIT`. The burn builder returns, with the summed lovelace, every other token the
@@ -1383,13 +1404,15 @@ Exit mode is terminal in v1 (Q17).
 
   The QA tool (`qa/harness/asset-gateway/GatewayDevnet.java`) exposes them as `gw` commands. Its
   `frozen-snapshot` command saves the proofs named users need (at the frozen height, or at the
-  live anchor's height in `NORMAL`), checking each one for its key, height, root and inclusion or
-  absence, and writes nothing if any fails. The exit commands read such a file as their proof
+  live anchor's height in `NORMAL`), for open-vault lanes, dedicated vaults (`vault:N` targets) and
+  pending forced requests. `FrozenSnapshotPlan` (support module) names the keys per vault: each
+  holder's exit leaf, the reserved claims paying the holder's key, and the record or verified
+  absence of each deposit at the vault address. Each proof is checked for its key, height, root
+  and inclusion or absence, and nothing is written if any fails. The exit commands read such a file as their proof
   source (`GW_PROOFS=file:<file>`). This is proof saving by an explicit command, not the SDK's
   automatic saving at every L1-stable anchor.
 - *(r25)* **Not built yet.** Snapshot publication to external stores, and the publish-before-
-  anchoring check; user-side `BalanceExit`, `Refund` and `Consolidate` builders for a dedicated
-  vault; the manual leader handover runbook (§1); exit-mode relaying by the node (the D9 relayer
+  anchoring check; the manual leader handover runbook (§1); exit-mode relaying by the node (the D9 relayer
   still refuses in exit mode); and the measured mass-exit throughput.
 
 **8. Parameters.** All are script parameters with on-chain bounds:
@@ -2340,7 +2363,7 @@ selected. The ZIP and Central size budget is checked when they are added.
 | M2 | `cardano-wallet-auth` | M1 (codecs) | V3 passes. The cryptographic oracles agree, or every disagreement is recorded. I10 and I11. |
 | M3 | Ingress: deposit observer, `DepositAdmission`, payment ledger without withdrawals, `asset-escrow` deposits | M1, M2 | On devnet, ADA and two native tokens are credited exactly once across restart and rescan. Every V5 fixture meets its stated expected outcome. A9 and A10 credit exactly the genuine deposits; the others never credit or halt. I1, I2, I13, I16, I29. |
 | M4 | Settlement: vault (`Settle`, `Exit`, `Accept`, governed claims), shard and policy validators; payout observer; relayer; brake; anchor v2, pinning, handoff and proof floor | M3; framework additions 1–4, 6, 8 and 9 (§7). Anchor v2 (item 5) is delivered within M4. | Co-signed `Settle` path, with each member running the body check. V6 negative suite for both redeemers. Measured `Settle` and `Exit` batch caps and costs. On devnet, an `Exit` after the owner node is stopped. A `Settle` racing an `Exit` on the same claim: exactly one succeeds. Partial and full devnet withdrawals in each asset while transfers continue. A third-party relayer pays a claim. The last liability is withdrawn from the last UTxO. A sub-minimum ADA request is rejected. A token payout supplemented by the builder succeeds. *(r16)* The claim reservation's feasibility check calls `CardanoAddresses.payableRecipient` (canonical pointer within the Conway limits, key payment credential, domain network), with a test (I19). *(r15)* The absence verifier's malformed-proof and completeness suites pass; measured caps cover units and full transaction size, with several vault inputs (`Follow`). Sustained `Settle` throughput and p95 latency are measured under the configured anchor interval. I5-I9, I12, I15, I17-I23, I26-I29. |
-| M4a | *(r5; r7)* Escape hatch: forced-withdrawal inbox, policy and observer; exit-mode thread and triggers (a)–(c); `Refund` and `BalanceExit`; exit leaves; snapshot publication; SDK proof saving and L1-only shard rebuild; leader handover runbook. *(r19)* Exit-mode relaying: claims proved against the frozen root with no exit delay and no live anchor; until then the M4 relayer refuses in exit mode ("exit-mode relaying is M4a"). *(r25)* **Status: in progress.** Built: the forced-withdrawal observer and ledger processing (R1–R5) with the `forced.*` genesis settings and the executor's derivation check; the `EnterExitMode` builder for triggers (a)–(c); the user-side forced-request mint and burn; `BalanceExit`, the refunds, proved `Accept` and `Consolidate` for open-vault lanes and CIP-113 vaults; the L1-only shard rebuild; proof saving to a file (`frozen-snapshot`); and the node's proof-retention floor (framework addition 10). Not built: the items listed in D8g §7. `devkit-open-vault-demo.sh forced` scripts the forced-request steps; no exit criterion's devnet drill is recorded as run yet. | M4 | Devnet drills. (1) Stop all operators: after the heartbeat timeout anyone enters exit mode, and every account exits its frozen balance, every reserved claim is paid, every credited-but-unaccepted deposit is accepted by proof, and every uncredited deposit is refunded. Then the vault holds only the floor and unattributed value. (2) Censor one forced request: exit mode is triggered by trigger (b). (3) An honestly processed forced request cannot trigger exit mode. (4) A second `BalanceExit` fails. (5) `Settle` is rejected in exit mode. (6) Keep the domain paused: trigger (c) fires after `maxPauseMs`. Also the toggle case: `PAUSE`, then `RESUME`/`PAUSE` before `maxPauseMs`. A user `Exit` succeeds once the claim reaches its maximum age, proving the `PAUSED` status leaf, whose status is ignored. (7) Refund an `UNCREDITED` deposit, and fail to refund a credited one. (8) Two holders on the same shard redeem with **every operator API offline**, using only L1 and saved or published data. (9) Measured `BalanceExit` budget and mass-exit throughput. *(r15)* (10) Fragmented custody (hundreds of small accepted UTxOs) is consolidated in exit mode, then exited. (11) Several forced requests of one requester are burned in one transaction with one summed refund. I24, I25, I30, I32, I33. |
+| M4a | *(r5; r7)* Escape hatch: forced-withdrawal inbox, policy and observer; exit-mode thread and triggers (a)–(c); `Refund` and `BalanceExit`; exit leaves; snapshot publication; SDK proof saving and L1-only shard rebuild; leader handover runbook. *(r19)* Exit-mode relaying: claims proved against the frozen root with no exit delay and no live anchor; until then the M4 relayer refuses in exit mode ("exit-mode relaying is M4a"). *(r25)* **Status: in progress.** Built: the forced-withdrawal observer and ledger processing (R1–R5) with the `forced.*` genesis settings and the executor's derivation check; the `EnterExitMode` builder for triggers (a)–(c); the user-side forced-request mint and burn; every user-side exit path (claim `Exit`, proved `Accept`, `BalanceExit`, `Consolidate`, the refunds) for dedicated vaults, open-vault lanes and CIP-113 vaults; the L1-only shard rebuild; proof saving to a file (`frozen-snapshot`, dedicated vaults included); and the node's proof-retention floor (framework addition 10). Not built: the items listed in D8g §7. The devnet forced-request drill (`devkit-open-vault-demo.sh forced`, steps F1–F4: a forced withdrawal `RESERVED` then `PAID`, a `REJECTED(NOT_OWNER)` request, a D18 release then `RefundReleased`, each burn pruning its record) passed on DevKit chain `ov-devkit-forced-1` together with the open-vault drill. The exit-mode drills (1)–(11) are not yet recorded as run. | M4 | Devnet drills. (1) Stop all operators: after the heartbeat timeout anyone enters exit mode, and every account exits its frozen balance, every reserved claim is paid, every credited-but-unaccepted deposit is accepted by proof, and every uncredited deposit is refunded. Then the vault holds only the floor and unattributed value. (2) Censor one forced request: exit mode is triggered by trigger (b). (3) An honestly processed forced request cannot trigger exit mode. (4) A second `BalanceExit` fails. (5) `Settle` is rejected in exit mode. (6) Keep the domain paused: trigger (c) fires after `maxPauseMs`. Also the toggle case: `PAUSE`, then `RESUME`/`PAUSE` before `maxPauseMs`. A user `Exit` succeeds once the claim reaches its maximum age, proving the `PAUSED` status leaf, whose status is ignored. (7) Refund an `UNCREDITED` deposit, and fail to refund a credited one. (8) Two holders on the same shard redeem with **every operator API offline**, using only L1 and saved or published data. (9) Measured `BalanceExit` budget and mass-exit throughput. *(r15)* (10) Fragmented custody (hundreds of small accepted UTxOs) is consolidated in exit mode, then exited. (11) Several forced requests of one requester are burned in one transaction with one summed refund. I24, I25, I30, I32, I33. |
 | M4b | *(new in r5)* `MIGRATE` and post-genesis vault addition. Its full spending and confirmation rules are specified in an ADR revision before work starts. | Framework addition 7 | Devnet: migrate a vault, with both its liabilities and its custody, to a new vault while transfers continue. Reconciliation shows no false deficit. |
 | M5 | Second consumer end to end, conformance kit, EUTxO helper adoption | M4a | `asset-escrow` passes the kit. EUTxO golden bytes unchanged (I14). Substitution passes, and an incompatible configuration fails closed. |
 | M6 | Hardening and qualification | M5 | Drills: multi-node failure, deep rollback (both D15b cases), relayer, signer and anchor outages, handoff under an anchor outage, contention. Wallet interoperability report covering Lace, Eternl, Yoroi and hardware wallets, mobile, user rejection, and unsupported `signData`. Metrics (D15a) running. Throughput, p50/p95/p99 finality latency, resource use and L1 costs reported for single-asset and multi-asset workloads. Trust and operations documentation. |
@@ -3061,8 +3084,9 @@ names "a direct ZeroJ validity proof" as the selected long-term settlement direc
     well-formedness limit `postedAtMs < 2^63`; the requester funds its mint from its key's
     enterprise address.
   - D8g R3: the `ForcedRecordV1` shape and reason codes, the order of the checks, the amount rules
-    (the datum carries no `vaultLovelace`), and the one-record rule: deterministic input errors are
-    `MALFORMED`, store failures fail the block.
+    (the datum carries no `vaultLovelace`), and the one-record rule: every runtime exception while
+    deciding except a store failure is `MALFORMED`; store failures (over a guarded store) fail the
+    block, as in every observation handler.
   - D8g R4: a burn without a record changes nothing; the known limit of a same-block mint and burn
     in exit mode.
   - D8g R5: the `forced.*` genesis settings; the depth term checked on every node and the anchor
@@ -3070,5 +3094,9 @@ names "a direct ZeroJ validity proof" as the selected long-term settlement direc
     vault; the executor's startup derivation of the inbox and the exit-mode thread replaces a
     separate doctor command.
   - D8g §7: the node-local proof-retention floor (§7 framework additions 10 and 11), the anchor-floor
-    recommendation and its two warnings; the user-side tools as built; what is not built yet.
-  - §8: M4a status. §10 V2: the forced-request vectors.
+    recommendation and its two warnings; the user-side tools as built, for every vault kind
+    (`DedicatedUserExits`, `FrozenSnapshotPlan`), with the delegate's live reward balance withdrawn
+    in full; the dedicated vault's script limits, including exact-value refunds with no top-up;
+    what is not built yet.
+  - §8: M4a status, with the forced-request drill passed on DevKit. §10 V2: the forced-request
+    vectors.
