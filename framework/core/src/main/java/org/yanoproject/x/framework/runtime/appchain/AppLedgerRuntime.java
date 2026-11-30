@@ -288,6 +288,8 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     private volatile long proofPruningLastCompletedAt;
     private volatile long proofPruningLastRetainFrom;
     private volatile long proofPruningLastStableAnchorHeight;
+    /** The state machine's proof-retention floor at the last prune; empty when it named none. */
+    private volatile OptionalLong proofPruningLastRetentionFloor = OptionalLong.empty();
     /** Governed-membership handler of the running generation; null in static mode. */
     private volatile GovernedMembership governedMembership;
     private volatile long proofPruningLastDeleted;
@@ -962,6 +964,11 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             @Override
             public Map<String, Object> operationalStatus() {
                 return delegate.operationalStatus();
+            }
+
+            @Override
+            public OptionalLong proofRetentionFloor(AppStateReader committedState) {
+                return delegate.proofRetentionFloor(committedState);
             }
 
             @Override
@@ -2732,16 +2739,27 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             if (currentLedger == null) {
                 throw new IllegalStateException("App-chain ledger is unavailable");
             }
+            long requested = StateProofPruningSettings.clampToRetentionFloor(retainFromHeight,
+                    applicationRetentionFloor(currentLedger));
+            if (requested < retainFromHeight) {
+                log.info("App-chain '{}' proof pruning request below height {} clamped to the "
+                                + "state machine's retention floor {}", config.chainId(), retainFromHeight,
+                        requested);
+                if (requested == 0
+                        || requested <= currentLedger.stateBackend().oldestProvableHeight()) {
+                    return 0;
+                }
+            }
             if (!proofPruningSettings.l1StableAnchorFloor()) {
-                return currentLedger.pruneStateProofsBefore(retainFromHeight);
+                return currentLedger.pruneStateProofsBefore(requested);
             }
             long stableAnchorHeight = stableAnchoredHeight();
             proofPruningLastStableAnchorHeight = stableAnchorHeight;
             long floored = StateProofPruningSettings.clampToStableAnchor(
-                    retainFromHeight, stableAnchorHeight);
-            if (floored < retainFromHeight) {
+                    requested, stableAnchorHeight);
+            if (floored < requested) {
                 log.info("App-chain '{}' proof pruning request below height {} clamped to the "
-                                + "L1-stable anchor floor {}", config.chainId(), retainFromHeight,
+                                + "L1-stable anchor floor {}", config.chainId(), requested,
                         floored);
                 if (floored == 0
                         || floored <= currentLedger.stateBackend().oldestProvableHeight()) {
@@ -4131,6 +4149,11 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                         : "no L1-stable anchor confirmation has been observed yet");
             }
         }
+        OptionalLong retentionFloor = proofPruningLastRetentionFloor;
+        if (retentionFloor.isPresent()) {
+            // The state machine's retention floor at the last prune: proofs from it on are kept.
+            pruning.put("retentionFloor", retentionFloor.getAsLong());
+        }
         pruning.put("degraded", proofPruningDegraded.get());
         if (proofPruningFailure != null) {
             pruning.put("failure", proofPruningFailure);
@@ -4157,15 +4180,18 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 long stableAnchorHeight = proofPruningSettings.l1StableAnchorFloor()
                         ? stableAnchoredHeight() : 0L;
                 proofPruningLastStableAnchorHeight = stableAnchorHeight;
-                long retainFrom = proofPruningSettings.retainFrom(
+                long settingsRetainFrom = proofPruningSettings.retainFrom(
                         currentLedger.tipHeight(), stableAnchorHeight);
+                long retainFrom = StateProofPruningSettings.clampToRetentionFloor(
+                        settingsRetainFrom, applicationRetentionFloor(currentLedger));
                 if (retainFrom == 0) {
                     return new long[]{retainFrom, 0};
                 }
-                // The anchor floor can sit below an earlier tip-derived watermark (it was
-                // enabled later, or this node's stable view restarted behind it). The
-                // watermark never moves back, so that pass is a no-op, never a failure.
-                if (proofPruningSettings.l1StableAnchorFloor()
+                // A floor (the L1-stable anchor's, or the state machine's retention floor) can
+                // sit below an earlier watermark (it was enabled later, it appeared later, or
+                // this node's stable view restarted behind it). The watermark never moves back,
+                // so that pass is a no-op, never a failure.
+                if ((proofPruningSettings.l1StableAnchorFloor() || retainFrom < settingsRetainFrom)
                         && retainFrom <= currentLedger.mpfProofPruneWatermark()) {
                     return new long[]{retainFrom, 0};
                 }
@@ -4184,6 +4210,29 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                             + "runtime generation (errorType={})",
                     config.chainId(), failure.getClass().getName(), failure);
         }
+    }
+
+    /**
+     * The state machine's proof-retention floor, read from the committed state before every prune (node-local, never
+     * consensus). A read that fails keeps every proof this pass (floor 0). The caller holds a generation lease.
+     */
+    private OptionalLong applicationRetentionFloor(AppLedgerStore currentLedger) {
+        AppLedgerStore.CommittedStateSnapshot snapshot = currentLedger.captureCommittedState();
+        ExpiringQueryContext context = new ExpiringQueryContext(
+                currentLedger, snapshot.height(), snapshot.stateRoot(), null);
+        OptionalLong floor;
+        try {
+            floor = Objects.requireNonNull(stateMachine.proofRetentionFloor(context),
+                    "AppStateMachine.proofRetentionFloor returned null");
+        } catch (RuntimeException failure) {
+            log.warn("App-chain '{}' proof-retention floor unreadable; this prune keeps every proof "
+                    + "(errorType={})", config.chainId(), failure.getClass().getName(), failure);
+            floor = OptionalLong.of(0);
+        } finally {
+            context.expire();
+        }
+        proofPruningLastRetentionFloor = floor;
+        return floor;
     }
 
     private AppCapabilityManifest capabilityManifest() {

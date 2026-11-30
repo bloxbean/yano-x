@@ -3,7 +3,9 @@ package org.yanoproject.x.assets.cardano.gateway;
 import org.junit.jupiter.api.Test;
 import org.yanoproject.x.assetpayments.contracts.OpenVaultQueries;
 import org.yanoproject.x.assetpayments.contracts.PaymentsRecords;
+import org.yanoproject.x.assets.cardano.support.settlement.NodeStateProofs;
 import org.yanoproject.x.assets.cardano.support.settlement.OpenVaultBackend;
+import org.yanoproject.x.assets.cardano.support.settlement.OpenVaultPins;
 import org.yanoproject.x.assets.cardano.support.settlement.ShardBackend;
 import org.yanoproject.x.assets.cardano.support.settlement.VaultPins;
 import org.yanoproject.x.assets.contracts.AssetId;
@@ -228,5 +230,33 @@ class OpenVaultRuntimeTest {
         assertThat(failing.exitModeRecorded()).isEmpty();
         assertThat(failing.lanes()).isEmpty();
         assertThat(OpenVaultLanes.lanes(settings, failing)).isEmpty();
+    }
+
+    /**
+     * ADR-059 D8g §7: in exit mode the doctor warns when this node cannot serve the domain status leaf's proof at the
+     * frozen height; before exit mode, or with the proof served, it says nothing.
+     */
+    @Test
+    void theDoctorWarnsWhenTheFrozenHeightsStatusProofIsNotServed() {
+        OpenVaultPins pins = AssetSettlementSettings.parse(config(OpenVaultBackend.AIKEN)).openVault().orElseThrow()
+                .pins();
+        Map<String, byte[]> answers = new HashMap<>();
+        CommittedClaims committed = new CommittedClaims((path, request) -> answers.get(path));
+        NodeL1View l1 = new NodeL1View(() -> null);
+        Map<Long, byte[]> served = new HashMap<>();
+        NodeStateProofs.AtHeight proofs = (height, key) -> Optional.ofNullable(served.get(height)).filter(value ->
+                java.util.Arrays.equals(key, pins.domainStatusKey())).map(value -> new NodeStateProofs.NativeProof(
+                height, new byte[32], key, value, new byte[0]));
+
+        assertThat(OpenVaultDoctor.check(pins, l1, committed, Optional.of(proofs))).isEmpty();
+        answers.put(OpenVaultQueries.EXIT_MODE, new PaymentsRecords.ExitModeV1(Hash32.of(filled(32, 2)),
+                Hash32.of(filled(32, 3)), 9, 10, 11).encode());
+        assertThat(OpenVaultDoctor.check(pins, l1, committed, Optional.of(proofs))).singleElement().asString()
+                .contains("frozen height 9");
+        served.put(9L, new byte[] {1});
+        assertThat(OpenVaultDoctor.check(pins, l1, committed, Optional.of(proofs))).isEmpty();
+        // Without a proof service there is nothing to tell.
+        served.clear();
+        assertThat(OpenVaultDoctor.check(pins, l1, committed)).isEmpty();
     }
 }

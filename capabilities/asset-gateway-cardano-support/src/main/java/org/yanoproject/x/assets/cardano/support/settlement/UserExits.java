@@ -223,6 +223,45 @@ public final class UserExits {
                 pins.laneId(lane), holderId));
     }
 
+    // ------------------------------------------------------------------ accept-proved
+
+    /**
+     * The permissionless proved {@code Accept} (ADR-059 D8f) of {@code deposits}, unaccepted deposits of the lane of
+     * {@code context.pins()} whose records are {@code CREDITED}: it turns them into accepted custody, so a
+     * {@code BalanceExit} or {@code Exit} of that lane is not short of custody while the operators are offline. In
+     * {@code EXIT} the records are proved under the frozen root ({@link #frozenProofs}) and no anchor is referenced
+     * ({@code context.anchor()} null); in {@code NORMAL} under the referenced anchor's root. It needs no signature but
+     * the fee payer's and pays nobody: the deposits merge into one lane continuation.
+     */
+    public static AcceptTxBuilder.Built acceptProved(AcceptTxBuilder.Context context, List<ResolvedOutput> deposits,
+                                                     StateProof.Source proofs, TransactionEvaluator evaluator) {
+        Mode mode = mode(context.exitMode());
+        VaultPins pins = context.pins();
+        if (deposits.isEmpty()) throw new Refused("accept-proved needs at least one deposit");
+        if (deposits.size() > AcceptTxBuilder.MAX_PROVED) {
+            throw new Refused("a proved Accept merges at most " + AcceptTxBuilder.MAX_PROVED + " deposits");
+        }
+        if (mode.exit() == (context.anchor() != null)) {
+            throw new Refused(mode.exit() ? "in exit mode a proved Accept proves under the frozen root and references"
+                    + " no anchor" : "before exit mode a proved Accept proves under the referenced live anchor");
+        }
+        for (ResolvedOutput deposit : deposits) {
+            if (!AcceptTxBuilder.depositShaped(deposit, pins)) {
+                throw new Refused("output " + deposit.outpoint() + " is not an unaccepted deposit of vault "
+                        + pins.vaultId().hex());
+            }
+            Hash32 depositId = AcceptTxBuilder.depositId(pins, deposit.outpoint());
+            byte[] key = AcceptTxBuilder.depositKey(pins, depositId);
+            if (proofs.inclusion(key).isEmpty()) {
+                throw new Refused("no proof of deposit " + depositId.hex() + "'s record at the "
+                        + (mode.exit() ? "frozen root (height " + mode.frozenHeight() + ")" : "anchored root")
+                        + ": it was never credited (refund it instead), or this source cannot prove it; ask another"
+                        + " node or use a snapshot");
+            }
+        }
+        return AcceptTxBuilder.proved(context, deposits, proofs, evaluator);
+    }
+
     // ------------------------------------------------------------------ refunds in exit mode
 
     /** {@code RefundUncredited} (EXIT): the deposit's record is {@code UNCREDITED} at the frozen root. */
@@ -250,11 +289,29 @@ public final class UserExits {
         MpfNormalizedNonMembershipProof proof = absence.orElseThrow(() -> new Refused("no absence proof of the"
                 + " deposit's record at the frozen root (height " + mode.frozenHeight() + "): the record exists (use"
                 + " refund-uncredited) or this node cannot prove it"));
-        if (!Arrays.equals(proof.key(), key) || !Arrays.equals(proof.stateRoot(), mode.frozenRoot())
-                || !proof.verify()) {
+        if (!provesAbsent(proof, key, mode.frozenRoot())) {
             throw new Refused("the absence proof is not of this deposit's record key at the frozen root");
         }
         return OpenVaultTxBuilder.refundAbsent(context, deposit, absenceData(proof), evaluator);
+    }
+
+    /** True when {@code proof} proves {@code key} absent under {@code root}. */
+    public static boolean provesAbsent(MpfNormalizedNonMembershipProof proof, byte[] key, byte[] root) {
+        try {
+            return Arrays.equals(proof.key(), key) && Arrays.equals(proof.stateRoot(), root) && proof.verify();
+        } catch (RuntimeException malformed) {
+            return false;
+        }
+    }
+
+    /**
+     * True when the raw Shelley address {@code recipient} pays the key {@code keyHash} on {@code networkId}: its payment
+     * credential is that key, whatever its stake part. A claim found this way is paid to its exact proved recipient.
+     */
+    public static boolean paysKey(byte[] recipient, byte[] keyHash, int networkId) {
+        return recipient != null && recipient.length >= 29 && (recipient[0] & 0x0f) == networkId
+                && ResolvedOutput.paymentCredential(recipient)
+                .filter(credential -> !credential.script() && Arrays.equals(credential.hash(), keyHash)).isPresent();
     }
 
     /** {@code AbsenceProof} as the scripts read it: the seven-field layout of the on-chain verifier. */

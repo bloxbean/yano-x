@@ -169,6 +169,66 @@ class ShardHistoryTest {
                 .hasMessageContaining("longer than 2");
     }
 
+    /** EX2: a verified checkpoint on the thread replays only the spends after it; a wrong one costs the full walk. */
+    @Test
+    void aVerifiedCheckpointReplaysOnlyFromThereAndAWrongOneIsIgnored() throws Exception {
+        Run run = run(OpenVaultBackend.AIKEN);
+        OpenVaultWorld world = run.world();
+        ResolvedOutput afterClaims = run.shardOutputs().get(2);
+        int[] reads = new int[1];
+        ShardHistory.L1 counting = out -> {
+            reads[0]++;
+            return run.history().creation(out);
+        };
+        ShardHistory.Checkpoint good = new ShardHistory.Checkpoint(afterClaims.outpoint(),
+                java.util.Set.copyOf(run.inserted().subList(0, 2)));
+
+        ShardMirror fromCheckpoint = ShardHistory.rebuild(SHARD, OpenVaultWorld.OPEN_SHARD_POLICY,
+                world.pins.shardAddress(), world.shards[SHARD], counting, 1, Optional.of(good));
+        assertThat(reads[0]).isEqualTo(1);
+        assertThat(fromCheckpoint.ids()).containsExactlyInAnyOrderElementsOf(run.inserted());
+
+        reads[0] = 0;
+        ShardHistory.Checkpoint current = new ShardHistory.Checkpoint(world.shards[SHARD].outpoint(),
+                fromCheckpoint.ids());
+        assertThat(ShardHistory.rebuild(SHARD, OpenVaultWorld.OPEN_SHARD_POLICY, world.pins.shardAddress(),
+                world.shards[SHARD], counting, 1, Optional.of(current)).root()).isEqualTo(fromCheckpoint.root());
+        assertThat(reads[0]).isZero();
+
+        // A checkpoint whose ids do not fold to its output's root is ignored: the walk goes to the bootstrap.
+        reads[0] = 0;
+        ShardHistory.Checkpoint wrong = new ShardHistory.Checkpoint(afterClaims.outpoint(),
+                java.util.Set.of(run.inserted().getFirst()));
+        assertThat(ShardHistory.rebuild(SHARD, OpenVaultWorld.OPEN_SHARD_POLICY, world.pins.shardAddress(),
+                world.shards[SHARD], counting, 100, Optional.of(wrong)).ids())
+                .containsExactlyInAnyOrderElementsOf(run.inserted());
+        assertThat(reads[0]).isEqualTo(4);
+    }
+
+    /** EX1: a SweepExit leaves no vault output; its one id is output 0's SweepPaidV1. */
+    @Test
+    void aSweepsIdIsReadFromItsSweepPaidDatum() {
+        OpenVaultWorld world = new OpenVaultWorld(OpenVaultBackend.JULC);
+        Hash32 swept = world.claim(LANE_A, SHARD, 31).claimId();
+        ResolvedOutput payout = new ResolvedOutput(PayoutWorld.outpoint(0x7f, 0), PayoutWorld.FEE_ADDRESS,
+                BigInteger.valueOf(2_000_000), new TreeMap<>(), Optional.of(
+                new org.yanoproject.x.assets.contracts.SweepPaidV1(swept).encode()), Optional.empty());
+        ResolvedOutput change = new ResolvedOutput(PayoutWorld.outpoint(0x7f, 1), PayoutWorld.FEE_ADDRESS,
+                BigInteger.valueOf(5_000_000), new TreeMap<>(), Optional.empty(), Optional.empty());
+
+        assertThat(ShardHistory.fromContinuations(List.of(payout, change), world.pins.address(), SHARD))
+                .containsExactly(swept);
+        assertThat(ShardHistory.fromContinuations(List.of(payout, change), world.pins.address(), SHARD + 1))
+                .isEmpty();
+        // Only output 0, and only when the transaction left nothing at the vault address.
+        ResolvedOutput moved = new ResolvedOutput(PayoutWorld.outpoint(0x7f, 1), PayoutWorld.FEE_ADDRESS,
+                BigInteger.valueOf(2_000_000), new TreeMap<>(), payout.inlineDatum(), Optional.empty());
+        assertThat(ShardHistory.fromContinuations(List.of(change, moved), world.pins.address(), SHARD)).isEmpty();
+        ResolvedOutput vault = new ResolvedOutput(PayoutWorld.outpoint(0x7f, 2), world.pins.address(),
+                BigInteger.valueOf(2_000_000), new TreeMap<>(), Optional.empty(), Optional.empty());
+        assertThat(ShardHistory.fromContinuations(List.of(payout, vault), world.pins.address(), SHARD)).isEmpty();
+    }
+
     // ------------------------------------------------------------------ helpers
 
     private static ShardMirror rebuild(OpenVaultWorld world, ShardHistory.L1 history) {

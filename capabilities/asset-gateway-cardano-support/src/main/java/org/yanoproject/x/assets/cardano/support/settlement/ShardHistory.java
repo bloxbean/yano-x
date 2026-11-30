@@ -10,6 +10,7 @@ import org.yanoproject.x.assets.contracts.GatewayDatums;
 import org.yanoproject.x.assets.contracts.Hash32;
 import org.yanoproject.x.assets.contracts.LaneContinuationV1;
 import org.yanoproject.x.assets.contracts.SettlementBatchV1;
+import org.yanoproject.x.assets.contracts.SweepPaidV1;
 
 import java.math.BigInteger;
 import java.util.ArrayDeque;
@@ -61,20 +62,45 @@ public final class ShardHistory {
     }
 
     /**
+     * A shard set verified earlier: the ids of shard thread output {@code outpoint}. A rebuild that meets this output
+     * on its way back replays only from there, once the ids fold to that output's datum root; otherwise it is
+     * ignored, so a stale or wrong checkpoint only costs the full walk.
+     */
+    public record Checkpoint(ResolvedOutput.Outpoint outpoint, Set<Hash32> ids) {
+        public Checkpoint {
+            Objects.requireNonNull(outpoint, "outpoint");
+            ids = Set.copyOf(ids);
+        }
+    }
+
+    /** {@link #rebuild(int, byte[], byte[], ResolvedOutput, L1, int, Optional)} from the bootstrap. */
+    public static ShardMirror rebuild(int shard, byte[] shardPolicyId, byte[] shardAddress, ResolvedOutput live,
+                                      L1 l1, int maxSteps) {
+        return rebuild(shard, shardPolicyId, shardAddress, live, l1, maxSteps, Optional.empty());
+    }
+
+    /**
      * The paid-id set of shard {@code shard} whose thread output is now {@code live}, rebuilt from {@code l1}, or a
      * refusal naming the first step that does not fold.
      *
      * @param shardPolicyId the shard thread policy; each output of the thread carries its token named by the index
      * @param shardAddress  the shard script address every output of the thread sits at
+     * @param maxSteps      the most spends this rebuild follows back
+     * @param from          a set verified earlier; the walk stops at its output when its ids fold to that root
      */
     public static ShardMirror rebuild(int shard, byte[] shardPolicyId, byte[] shardAddress, ResolvedOutput live,
-                                      L1 l1, int maxSteps) {
+                                      L1 l1, int maxSteps, Optional<Checkpoint> from) {
         AssetId token = AssetId.of(shardPolicyId, new byte[] {(byte) shard});
         Deque<ResolvedOutput> outputs = new ArrayDeque<>();
         Deque<List<Hash32>> inserts = new ArrayDeque<>();
         ResolvedOutput current = live;
+        ShardMirror base = null;
         while (true) {
-            root(current, shard, token, shardAddress);
+            byte[] currentRoot = root(current, shard, token, shardAddress);
+            if (from.isPresent() && current.outpoint().equals(from.get().outpoint())) {
+                base = verified(shard, from.get(), currentRoot);
+                if (base != null) break;
+            }
             if (outputs.size() >= maxSteps) {
                 throw new UserExits.Refused("shard " + shard + "'s L1 history is longer than " + maxSteps + " spends");
             }
@@ -94,13 +120,16 @@ public final class ShardHistory {
             if (creation.previous().isEmpty()) break;
             current = creation.previous().get();
         }
-        // Replay from the bootstrap: the empty root, then each spend's ids to that spend's datum root.
-        ShardMirror mirror = new ShardMirror(shard);
-        ResolvedOutput bootstrap = outputs.pop();
-        if (!inserts.pop().isEmpty() || !Arrays.equals(root(bootstrap, shard, token, shardAddress),
-                mirror.root())) {
-            throw new UserExits.Refused("the L1 history of shard " + shard + " does not start at an empty bootstrap ("
-                    + bootstrap.outpoint() + ")");
+        // Replay from the checkpoint, or from the bootstrap (the empty root), then each spend's ids to that spend's
+        // datum root.
+        ShardMirror mirror = base != null ? base : new ShardMirror(shard);
+        if (base == null) {
+            ResolvedOutput bootstrap = outputs.pop();
+            if (!inserts.pop().isEmpty() || !Arrays.equals(root(bootstrap, shard, token, shardAddress),
+                    mirror.root())) {
+                throw new UserExits.Refused("the L1 history of shard " + shard + " does not start at an empty"
+                        + " bootstrap (" + bootstrap.outpoint() + ")");
+            }
         }
         while (!outputs.isEmpty()) {
             ResolvedOutput step = outputs.pop();
@@ -118,6 +147,16 @@ public final class ShardHistory {
             }
         }
         return mirror;
+    }
+
+    /** The checkpoint's set when it folds to {@code root}, else null. */
+    private static ShardMirror verified(int shard, Checkpoint checkpoint, byte[] root) {
+        try {
+            ShardMirror mirror = ShardMirror.of(shard, checkpoint.ids());
+            return Arrays.equals(mirror.root(), root) ? mirror : null;
+        } catch (IllegalArgumentException wrongShard) {
+            return null;
+        }
     }
 
     /** The nullifier root of a shard thread output, or a refusal when it is not one. */
@@ -167,9 +206,16 @@ public final class ShardHistory {
      * The ids a transaction inserted into shard {@code shard}, read from its vault continuations at
      * {@code vaultAddress}: every payout and {@code BalanceExit} continuation lists exactly the ids its shard spend
      * inserts ({@code LaneContinuationV1} of an open-vault lane, or {@code VaultContinuationV1} of a dedicated vault).
-     * Use it where the indexer serves outputs but not redeemers; {@link #rebuild} checks the result either way.
+     * A {@code SweepExit} leaves no output at the vault address; its one id is output 0's {@code SweepPaidV1}, which
+     * the script binds to the id it inserts (ADR-059 D10). Use it where the indexer serves outputs but not redeemers;
+     * {@link #rebuild} checks the result either way.
      */
     public static List<Hash32> fromContinuations(List<ResolvedOutput> outputs, byte[] vaultAddress, int shard) {
+        if (outputs.stream().noneMatch(out -> out.sameAddress(vaultAddress))) {
+            return outputs.stream().filter(out -> out.outpoint().index() == 0).findFirst()
+                    .flatMap(ResolvedOutput::inlineDatum).flatMap(SweepPaidV1::decode).map(SweepPaidV1::claimId)
+                    .filter(id -> SettlementBatchV1.shardOf(id) == shard).map(List::of).orElse(List.of());
+        }
         Set<Hash32> ids = new LinkedHashSet<>();
         for (ResolvedOutput out : outputs) {
             if (!out.sameAddress(vaultAddress) || out.inlineDatum().isEmpty()) continue;

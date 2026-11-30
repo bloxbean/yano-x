@@ -98,22 +98,25 @@ recipient and amounts before it signs.
 
 Shard sets are rebuilt from L1 history alone (the L1 node's `txs/{hash}/utxos`), so balance exits and claim exits
 need no node index. Proofs can come from a file saved earlier with `frozen-snapshot` (`GW_PROOFS=file:<file>`), so
-the exit-mode ways out need no operator node at all once that file exists. A node does not yet keep the frozen
-height's proofs once it prunes past them (only with proof pruning enabled; it is off by default).
+the exit-mode ways out need no operator node at all once that file exists. A pruning node keeps every proof from the
+frozen height on once the ledger has recorded exit mode. Proof pruning is off by default. If you enable it on a chain
+with an exit-mode thread, also set `state.proof-pruning.l1-stable-anchor-floor=true`, so the proofs under the live
+anchor (relayed and user exits, the censored trigger) are never pruned before exit mode.
 
 | Command | When it works |
 |---|---|
 | `gw exit-mode` | Always: prints `NORMAL`, or `EXIT` with the frozen height and root. |
 | `gw refund-released <tx#ix> [submit]` | `NORMAL`. The deposit was released (`RELEASE_DEPOSIT`) and an anchor covers the release. |
 | `gw exit-claim <claimId> <feeWallet> [submit]` | `NORMAL`: the claim is `RESERVED` and anchored, its exit delay (at least 6 h) has elapsed, and the anchored status is `ACTIVE`. `EXIT`: the claim is a reserved user withdrawal in the frozen root. Anyone may pay the fee; the claim's recipient is paid. |
-| `gw balance-exit <lane> <user> [submit]` | `EXIT`: the user's exit leaf of the lane is in the frozen root, and the user's key is its holder key. |
+| `gw balance-exit <lane> <user> [holderAccountId] [submit]` | `EXIT`: the account's exit leaf of the lane is in the frozen root, and the user's key is its holder key. The account defaults to the user's own; after an owner rotation name the stable account id. |
+| `gw accept-proved <lane> <feeWallet> [submit]` | Either mode: up to 12 outstanding deposits of the lane with `CREDITED` records (frozen root in `EXIT`) become lane custody. Anyone may submit it. |
 | `gw refund-uncredited <tx#ix> [submit]` | `EXIT`: the deposit's record is `UNCREDITED` in the frozen root. |
 | `gw refund-absent <tx#ix> [submit]` | `EXIT`: the deposit has no record in the frozen root. |
 | `gw enter-exit-mode stale <feeWallet> [submit]` | `NORMAL`: the live anchor has not moved for `heartbeatTimeoutMs` (72 h here). Anyone may submit it. |
 | `gw enter-exit-mode censored <tx#ix> <feeWallet> [submit]` | `NORMAL`: the forced request at `<tx#ix>` is past `forcedDeadlineMs` (72 h) in L1 time and in the live anchor's time, and its record is proved absent under the live anchor's root. |
 | `gw enter-exit-mode paused <feeWallet> [submit]` | `NORMAL`: the anchored status is `PAUSED` or `HALTED` since at least `maxPauseMs` (7 d). |
-| `gw frozen-snapshot <file> <user>[,<user>...] <name\|unit>...` | A node serves the frozen height (`EXIT`) or the live anchor's height (`NORMAL`; take it again after each anchor). Saves the status leaf, the users' exit leaves of those lanes, their reserved open-vault claims and their refundable deposits' records or absences. |
-| `gw shard-set <shard>` | Always: the open shard's paid ids rebuilt from L1 history, checked against its live root. |
+| `gw frozen-snapshot <file> <user>[=<accountId>][,...] <name\|unit\|request:tx#ix>...` | A node serves the frozen height (`EXIT`) or the live anchor's height (`NORMAL`; take it again after each anchor). Saves the status leaf, the holders' exit leaves of those lanes, their reserved open-vault claims, their refundable deposits' records or absences, every outstanding deposit record of those lanes, and the records of the named pending forced requests. Any proof that cannot be fetched or checked aborts it, and the file is left unchanged. |
+| `gw shard-set <shard> [maxSteps]` | Always: the open shard's paid ids rebuilt from L1 history, checked against its live root. It replays only from the last verified set in `$GW_DIR/shard-sets/` while that set is still on the thread. |
 | `gw forced-withdraw <user> <vault\|lane> <amount\|ALL> [requester] [submit]` | `NORMAL`: mints an R1 forced request of the user's account, funded and signed by the requester (default the user); the ledger records it `RESERVED` with the claim a withdrawal would reserve, or `REJECTED(reason)`. |
 | `gw forced-release <tx#ix> [requester] [submit]` | `NORMAL`: the ADR-065 D18 request for a held open-vault deposit (`VaultId` = its `DepositId`, `ALL`); recorded `RELEASED`, then `refund-released`. |
 | `gw forced-status <requestId>` | Always: the request's `forced/<requestId>` record and its proof key, from the payments route `forced/{request_id}`. |
