@@ -1160,6 +1160,7 @@ public final class GatewayDevnet {
         args.add(x + "forced-key-prefix=" + FORCED_PREFIX);
         args.add(x + "max-mint-window-ms=" + MINT_WINDOW);
         args.add(x + "max-pause-ms=" + MAX_PAUSE);
+        escapeHatchArgs(args, m);
         if (openVault()) openVaultArgs(args, m, x);
         switch (node) {
             case "c" -> {
@@ -1179,6 +1180,32 @@ public final class GatewayDevnet {
             default -> args.add(x + "owner=false");
         }
         args.forEach(System.out::println);
+    }
+
+    /**
+     * ADR-059 D8g (R1): every deployment boots the exit-mode thread and the forced inbox (boot-exit), so every chain
+     * reads them: the exit-mode observer that freezes the ledger, and the forced-withdrawal observer whose requests the
+     * ledger records (FW2 requires forced.* with an exit-mode observer).
+     */
+    static void escapeHatchArgs(List<String> args, String m) {
+        String depth = need("stability-depth");
+        args.add(m + "exit-mode-observer-id=exitmode");
+        String e = "-Dyano.app-chain.observers.exitmode.";
+        args.add(e + "type=asset-exit-mode-v1");
+        args.add(e + "exit-mode.policy-id=" + need("exit.policy-id"));
+        args.add(e + "exit-mode.script-hash=" + need("exit.script-hash"));
+        args.add(e + "min-stability-depth=" + depth);
+        args.add(m + "forced.observer-id=forced");
+        args.add(m + "forced.deadline-ms=" + FORCED_DEADLINE);
+        args.add(m + "forced.heartbeat-timeout-ms=" + HEARTBEAT);
+        String f = "-Dyano.app-chain.observers.forced.";
+        args.add(f + "type=asset-forced-withdrawal-v1");
+        args.add(f + "domain.address-network-id=" + NETWORK_ID);
+        args.add(f + "domain.network-magic=" + NETWORK_MAGIC);
+        args.add(f + "domain.chain-id=" + need("chain-id"));
+        args.add(f + "domain.genesis-id=" + chainGenesis());
+        args.add(f + "forced-inbox.policy-id=" + need("inbox.policy-id"));
+        args.add(f + "min-stability-depth=" + depth);
     }
 
     /**
@@ -1202,7 +1229,6 @@ public final class GatewayDevnet {
         args.add(m + "open-vault.continuation-floor=" + need("open.continuation-floor"));
         args.add(m + "open-vault.shard-bootstrap-observer-id=shardboot");
         args.add(m + "open-vault.anchor-observer-id=anchor");
-        args.add(m + "exit-mode-observer-id=exitmode");
         Map<String, String> anchor = new LinkedHashMap<>();
         anchor.put("thread-policy-id", need("anchor.policy-id"));
         anchor.put("thread-asset-name", need("anchor.asset-name"));
@@ -1216,23 +1242,6 @@ public final class GatewayDevnet {
         anchor.forEach((key, value) -> args.add(a + "anchor." + key + "=" + value));
         args.add(a + "min-stability-depth=" + depth);
         anchor.forEach((key, value) -> args.add("-Dyano.app-chain.anchor-profile.pinned." + key + "=" + value));
-        String e = "-Dyano.app-chain.observers.exitmode.";
-        args.add(e + "type=asset-exit-mode-v1");
-        args.add(e + "exit-mode.policy-id=" + need("exit.policy-id"));
-        args.add(e + "exit-mode.script-hash=" + need("exit.script-hash"));
-        args.add(e + "min-stability-depth=" + depth);
-        // ADR-059 D8g (FW2): a chain with the exit-mode thread records the forced inbox's requests.
-        args.add(m + "forced.observer-id=forced");
-        args.add(m + "forced.deadline-ms=" + FORCED_DEADLINE);
-        args.add(m + "forced.heartbeat-timeout-ms=" + HEARTBEAT);
-        String f = "-Dyano.app-chain.observers.forced.";
-        args.add(f + "type=asset-forced-withdrawal-v1");
-        args.add(f + "domain.address-network-id=" + NETWORK_ID);
-        args.add(f + "domain.network-magic=" + NETWORK_MAGIC);
-        args.add(f + "domain.chain-id=" + need("chain-id"));
-        args.add(f + "domain.genesis-id=" + chainGenesis());
-        args.add(f + "forced-inbox.policy-id=" + need("inbox.policy-id"));
-        args.add(f + "min-stability-depth=" + depth);
         open.forEach((key, value) -> args.add(x + "open-vault." + key + "=" + value));
         args.add(x + "open-vault.exit-delegate-hash=" + need("open.exit-delegate-hash"));
         args.add(x + "open-vault.continuation-floor=" + need("open.continuation-floor"));
