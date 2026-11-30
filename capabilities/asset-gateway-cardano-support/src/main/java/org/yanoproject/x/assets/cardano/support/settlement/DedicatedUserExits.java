@@ -91,7 +91,9 @@ public final class DedicatedUserExits {
      * under the frozen root), paying {@code recipient}: output 0 pays the leaf (for the ADA vault its amount in
      * lovelace), output 1 is the continuation {@code VaultContinuationV1([escapeId])} at or above the floor, and the
      * shard inserts the escape id. Signed by the leaf's holder key, {@code signerKeyHash}. {@code context.shardInput()}
-     * is the shard of the escape id ({@link #balanceExitShard}); {@code context.anchor()} is not referenced.
+     * is the shard of the escape id ({@link #balanceExitShard}). The shared payout layout always adds
+     * {@code context.anchor()} as a reference input and requires it, so pass the exit-mode thread there, as for an
+     * {@code EXIT}-mode {@code exitClaim}; no live anchor is referenced.
      */
     public static PayoutTxBuilder.Built balanceExit(PayoutTxBuilder.Context context, byte[] exitKeyPrefix,
                                                     byte[] holderId, byte[] signerKeyHash, byte[] recipient,

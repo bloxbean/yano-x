@@ -1427,8 +1427,9 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
      *
      * <p>Malformed L1 content is decided at the codec boundary: an undecodable claim or one whose envelope disagrees
      * is ignored (the observer never emits one), and a request without a well-formed datum is {@code MALFORMED}.
-     * Nothing else is caught: a store failure propagates and fails the block's application as a whole, so a replay
-     * decides the request exactly once, never a rejection on one node where another would reserve.
+     * A store failure propagates and fails the block's application as a whole, so a replay decides the request
+     * exactly once, never a rejection on one node where another would reserve; any other exception while deciding is
+     * the request's own and records {@code MALFORMED}.
      */
     private void processForced(AssetAccounts.Store state, L1Observation observation, AppBlock block) {
         // A store failure escapes (the block is retried); only the observation's own errors are decided here.
@@ -1449,7 +1450,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         ForcedWithdrawalObservationV1 claim;
         try {
             claim = ForcedWithdrawalObservationV1.decode(observation.claim());
-        } catch (IllegalArgumentException | ArithmeticException undecodable) {
+        } catch (RuntimeException undecodable) {
             return "ignored";
         }
         if (!envelope(observation, anchor, claim.txId(), claim.eventOrdinal(), claim.slot(), claim.blockHash())) {
@@ -1467,11 +1468,15 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         PaymentsRecords.ForcedRecordV1 record;
         try {
             record = decideForced(action, claim, block);
-        } catch (IllegalArgumentException | ArithmeticException invalid) {
-            // FW5: a deterministic input error (a value out of range, a record that does not decode) decides the
-            // request the same way on every node and in every replay; its partial writes are dropped. A failure of
-            // the store itself is a StoreFailure (the store is guarded), never caught here: it propagates and fails
-            // the block's application.
+        } catch (StagedStore.StoreFailure failure) {
+            // A failure of the store itself (the store is guarded) is never a decision: it propagates and fails the
+            // block's application, so a replay decides the request exactly once.
+            throw failure;
+        } catch (RuntimeException invalid) {
+            // FW5, FW7: any other exception comes from the request's own content and is deterministic on every node
+            // and in every replay, so the request is decided MALFORMED and its partial writes are dropped. One such
+            // request can never halt block application (which would stop anchoring and open exit mode).
+            dropped("forced", block.height(), invalid);
             record = rejected(PaymentsRecords.ForcedReason.MALFORMED, block.height());
         }
         if (record.outcome() != PaymentsRecords.ForcedOutcome.REJECTED) action.commit();
