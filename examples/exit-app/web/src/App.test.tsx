@@ -134,6 +134,7 @@ describe('the exit app', () => {
     fireEvent.change(screen.getByTestId('forced-amount'), { target: { value: '2500000' } });
     fireEvent.click(screen.getByTestId('forced-submit'));
     await screen.findByTestId('sheet-sign');
+    expect(screen.getByTestId('builder-summary').textContent).toContain('kind: FORCED_WITHDRAW · mode: NORMAL');
     expect(screen.getByTestId('rule-request').getAttribute('data-ok')).toBe('true');
     expect(screen.getByTestId('rule-mint').getAttribute('data-ok')).toBe('true');
     const action = calls.find((c) => c.path === '/api/build')!.body!.action as Record<string, unknown>;

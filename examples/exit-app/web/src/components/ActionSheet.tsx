@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { displayAddress } from '../lib/address';
 import { timeOfSlot } from '../lib/deployment';
 import { prepare, signAndSubmit, type FlowInput, type FlowOptions, type Prepared, type Submitted } from '../lib/flow';
-import { formatAda, formatTime, formatValue, shortHex } from '../lib/format';
+import { formatAda, formatTime, formatValue, shortHex, summaryText } from '../lib/format';
 import { collateralCap, LIMITS } from '../lib/txcheck';
 import { Badge, Button, ErrorBox, Facts, Modal, Spinner } from '../ui';
 import { TRUST_LABEL } from './DeploymentPanel';
@@ -106,6 +106,7 @@ function Following({ options, submitted }: { options: FlowOptions; submitted: Su
 function Review({ prepared, options }: { prepared: Prepared; options: FlowOptions }) {
   const { report, build } = prepared;
   const body = report.decoded?.body;
+  const summary = summaryText(build.summary);
   const slotTime = (slot: bigint | null) => slot === null ? 'none'
     : options.deployment.slotConfig ? `slot ${slot} (${formatTime(timeOfSlot(options.deployment.slotConfig, slot))})`
       : `slot ${slot}`;
@@ -134,7 +135,8 @@ function Review({ prepared, options }: { prepared: Prepared; options: FlowOption
           ['Trust', TRUST_LABEL]
         ]} />
       )}
-      {build.summary && <p className="text-xs text-muted">Builder's summary (not checked): {build.summary}</p>}
+      {summary && <p className="break-words text-xs text-muted" data-testid="builder-summary">Builder's summary (not
+        checked): {summary}</p>}
       {report.outputs.length > 0 && (
         <div className="space-y-1" data-testid="review-outputs">
           <div className="text-xs font-medium text-faint">Outputs</div>

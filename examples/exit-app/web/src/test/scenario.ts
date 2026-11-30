@@ -81,7 +81,9 @@ function forced(action: Record<string, unknown>, now: number) {
     valid: true,
     aux: null
   };
-  return response(parts, { summary: 'Forced withdrawal request' });
+  // The builder's summary is an object of plain fields (ExitPlanner.summary).
+  return response(parts, { summary: { kind: 'FORCED_WITHDRAW', mode: 'NORMAL', height: 42, requestId: null,
+    lockedLovelace: '2000000' } });
 }
 
 /** The build answer: honest for every claim but "claim-evil", which sends 3 ADA of the wallet's to a stranger. */

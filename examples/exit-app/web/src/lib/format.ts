@@ -51,3 +51,18 @@ export function formatDuration(ms: number): string {
 export function formatTime(ms: number): string {
   return new Date(ms).toISOString().replace('T', ' ').replace(/\.\d+Z$/, ' UTC');
 }
+
+/**
+ * The builder's summary as one line of text: a string as it is, an object as "key: value" pairs (nested values as
+ * JSON). It is untrusted, so anything else, or anything that cannot be shown, is dropped rather than rendered.
+ */
+export function summaryText(summary: unknown): string {
+  if (typeof summary === 'string') return summary;
+  if (!summary || typeof summary !== 'object' || Array.isArray(summary)) return '';
+  try {
+    return Object.entries(summary as Record<string, unknown>).filter(([, v]) => v !== null && v !== undefined)
+      .map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : String(v)}`).join(' · ');
+  } catch {
+    return '';
+  }
+}
