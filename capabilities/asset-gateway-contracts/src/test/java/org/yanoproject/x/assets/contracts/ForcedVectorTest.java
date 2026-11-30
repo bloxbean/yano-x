@@ -99,8 +99,8 @@ class ForcedVectorTest {
         assertThat(ForcedWithdrawalObservationV1.decode(burn.encode())).isEqualTo(burn);
         String hex = HEX.formatHex(burn.encode());
         // A third kind, another version, a request on a burn.
-        assertThatThrownBy(() -> ForcedWithdrawalObservationV1.decode(HEX.parseHex(hex.replaceFirst("890101", "890102"))))
-                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> ForcedWithdrawalObservationV1.decode(HEX.parseHex(
+                hex.replaceFirst("890101", "890102")))).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> ForcedWithdrawalObservationV1.decode(HEX.parseHex(hex.replaceFirst("8901", "8902"))))
                 .isInstanceOf(IllegalArgumentException.class);
         ForcedWithdrawalDatumV1 datum = new ForcedWithdrawalDatumV1(new byte[28], id, Optional.empty(), new byte[1],

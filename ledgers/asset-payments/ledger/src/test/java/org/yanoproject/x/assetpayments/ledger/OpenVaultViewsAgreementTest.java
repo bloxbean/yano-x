@@ -232,9 +232,10 @@ class OpenVaultViewsAgreementTest {
         String source = Files.readString(MACHINE);
         Set<String> codes = new TreeSet<>();
         // Every rejection site is either a literal code or one of the known computed ones: claimDeposit's two (the
-        // credit gate's code and refuseCredit's reason), releaseDeposit's none.
+        // credit gate's code and refuseCredit's reason), releaseDeposit's one (releaseRefusal's code, shared with the
+        // forced release of ADR-065 D18).
         for (Map.Entry<String, Integer> method : Map.of("private Result claimDeposit(", 2,
-                "private Result releaseDeposit(", 0).entrySet()) {
+                "private Result releaseDeposit(", 1).entrySet()) {
             String body = body(source, method.getKey());
             int sites = count(Pattern.compile("Result\\.rejected\\(\\s*").matcher(body));
             Matcher literal = Pattern.compile("Result\\.rejected\\(\\s*\"([A-Z_]+)\"\\s*\\)").matcher(body);
@@ -246,7 +247,11 @@ class OpenVaultViewsAgreementTest {
             assertThat(sites).as(method.getKey()).isEqualTo(literals + method.getValue());
         }
         assertThat(body(source, "private Result claimDeposit(")).contains("creditGate(", "refuseCredit(", "lane(");
-        assertThat(body(source, "private Result releaseDeposit(")).contains("openVaultRecord(");
+        assertThat(body(source, "private Result releaseDeposit(")).contains("releaseRefusal(");
+        String refusal = body(source, "private Optional<String> releaseRefusal(");
+        assertThat(refusal).contains("openVaultRecord(");
+        Matcher released = Pattern.compile("Optional\\.of\\(\"([A-Z_]+)\"\\)").matcher(refusal);
+        while (released.find()) codes.add(released.group(1));
         Matcher gate = Pattern.compile("return \"([A-Z_]+)\";").matcher(body(source, "private String creditGate("));
         while (gate.find()) codes.add(gate.group(1));
         Matcher credit = Pattern.compile("DepositAdmission\\.Reason\\.([A-Z_]+)")

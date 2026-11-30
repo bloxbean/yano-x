@@ -12,9 +12,9 @@ import java.util.Optional;
 
 /**
  * Generates the ADR-065 OV1 ledger vectors: the {@code ASSET_REGISTER} command, the deposit-action body and the
- * open-vault state records, and the ADR-059 M4a forced-request records. The committed {@code open-vault-ledger-vectors.properties} is checked by
- * {@link OpenVaultLedgerCodecsTest} against this generator and recomputed by the gateway's independent Python verifier
- * ({@code verifyAssetPaymentsOpenVaultVectors}).
+ * open-vault state records, and the ADR-059 M4a forced-request records. The committed
+ * {@code open-vault-ledger-vectors.properties} is checked by {@link OpenVaultLedgerCodecsTest} against this generator
+ * and recomputed by the gateway's independent Python verifier ({@code verifyAssetPaymentsOpenVaultVectors}).
  */
 public final class OpenVaultLedgerVectorGenerator {
     private OpenVaultLedgerVectorGenerator() {

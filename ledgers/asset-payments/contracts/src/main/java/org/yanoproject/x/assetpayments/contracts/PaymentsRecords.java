@@ -686,7 +686,8 @@ public final class PaymentsRecords {
      * ADR-059 D8g R3, ADR-065 D18: {@code ap/forced/<requestId>}, the one record of a finalized forced-withdrawal
      * request, {@code [1, outcome, id, reason, height]}:
      * <ul>
-     *   <li>{@code RESERVED}: {@code id} is the user withdrawal claim reserved for it, {@code reason} {@code NONE};</li>
+     *   <li>{@code RESERVED}: {@code id} is the user withdrawal claim reserved for it, {@code reason}
+     *       {@code NONE};</li>
      *   <li>{@code REJECTED}: {@code id} is empty and {@code reason} says why;</li>
      *   <li>{@code RELEASED}: {@code id} is the held deposit released for it (D18), {@code reason} {@code NONE}.</li>
      * </ul>

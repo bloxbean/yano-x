@@ -39,8 +39,8 @@ import java.util.Set;
  *                                                    it is in WIND_DOWN (RETIRED waits out the window from here)
  * ap/exit-mode                   ExitModeV1          ADR-065 D16: the finalized asset-exit-mode-v1 freeze; written
  *                                                    once, on any chain that configures that observer
- * ap/forced/&lt;RequestId&gt;         ForcedRecordV1      ADR-059 D8g R3: the one record of a finalized forced-withdrawal
- *                                                    request (RESERVED, REJECTED or, ADR-065 D18, RELEASED), deleted
+ * ap/forced/&lt;RequestId&gt;         ForcedRecordV1      ADR-059 D8g R3: the one record of a finalized forced
+ *                                                    withdrawal (RESERVED, REJECTED or, ADR-065 D18, RELEASED), deleted
  *                                                    when its token's burn is observed (R4); written only on a chain
  *                                                    that configures an asset-forced-withdrawal-v1 observer
  * </pre>
