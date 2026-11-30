@@ -2751,7 +2751,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 }
             }
             if (!proofPruningSettings.l1StableAnchorFloor()) {
-                return currentLedger.pruneStateProofsBefore(requested);
+                return currentLedger.pruneStateProofsBefore(requested, retentionRecheck());
             }
             long stableAnchorHeight = stableAnchoredHeight();
             proofPruningLastStableAnchorHeight = stableAnchorHeight;
@@ -2766,7 +2766,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                     return 0;
                 }
             }
-            return currentLedger.pruneStateProofsBefore(floored);
+            return currentLedger.pruneStateProofsBefore(floored, retentionRecheck());
         });
     }
 
@@ -4196,7 +4196,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                     return new long[]{retainFrom, 0};
                 }
                 return new long[]{retainFrom,
-                        currentLedger.pruneStateProofsBefore(retainFrom)};
+                        currentLedger.pruneStateProofsBefore(retainFrom, retentionRecheck())};
             });
             proofPruningLastRetainFrom = outcome[0];
             proofPruningLastDeleted = outcome[1];
@@ -4220,19 +4220,34 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         AppLedgerStore.CommittedStateSnapshot snapshot = currentLedger.captureCommittedState();
         ExpiringQueryContext context = new ExpiringQueryContext(
                 currentLedger, snapshot.height(), snapshot.stateRoot(), null);
+        try {
+            return machineRetentionFloor(context);
+        } finally {
+            context.expire();
+        }
+    }
+
+    private OptionalLong machineRetentionFloor(AppStateReader committed) {
         OptionalLong floor;
         try {
-            floor = Objects.requireNonNull(stateMachine.proofRetentionFloor(context),
+            floor = Objects.requireNonNull(stateMachine.proofRetentionFloor(committed),
                     "AppStateMachine.proofRetentionFloor returned null");
         } catch (RuntimeException failure) {
             log.warn("App-chain '{}' proof-retention floor unreadable; this prune keeps every proof "
                     + "(errorType={})", config.chainId(), failure.getClass().getName(), failure);
             floor = OptionalLong.of(0);
-        } finally {
-            context.expire();
         }
         proofPruningLastRetentionFloor = floor;
         return floor;
+    }
+
+    /**
+     * The floor read again under the MPF backend's write lock, at the tip no block can move meanwhile: a prune whose
+     * first read predates a block that recorded a floor (for example exit mode) still stops at it.
+     */
+    private MpfAuthenticatedStateBackend.LockedRetention retentionRecheck() {
+        return (tip, committed) -> StateProofPruningSettings.clampToRetentionFloor(Long.MAX_VALUE,
+                machineRetentionFloor(committed));
     }
 
     private AppCapabilityManifest capabilityManifest() {

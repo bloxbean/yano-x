@@ -184,6 +184,7 @@ public final class GatewayDevnet {
                               exit-claim <claimId> <feeWallet> [submit]
                               balance-exit <name|unit> <user> [holderAccountIdHex] [submit]
                               accept-proved <name|unit> <feeWallet> [submit]   (CREDITED deposits into lane custody)
+                              consolidate <name|unit> <feeWallet> [maxInputs] [submit]   (EXIT: merge custody)
                               refund-uncredited <tx#index> [submit] | refund-absent <tx#index> [submit]
                               frozen-snapshot <file> <user>[=<accountIdHex>][,...] <name|unit|request:tx#ix>...
                               shard-set <shard> [maxSteps]   (the open shard's paid ids, rebuilt from L1 alone;
@@ -285,6 +286,9 @@ public final class GatewayDevnet {
                     .filter(arg -> !arg.equals("submit")).findFirst().map(GatewayDevnet::holderAccount),
                     Arrays.asList(rest).subList(2, rest.length).contains("submit"));
             case "accept-proved" -> acceptProved(rest[0], rest[1], rest.length > 2 && rest[2].equals("submit"));
+            case "consolidate" -> consolidate(rest[0], rest[1], Arrays.stream(rest).skip(2)
+                    .filter(arg -> !arg.equals("submit")).findFirst().map(Integer::parseInt).orElse(8),
+                    Arrays.asList(rest).subList(2, rest.length).contains("submit"));
             case "refund-uncredited" -> refundExitMode(rest[0], false, rest.length > 1 && rest[1].equals("submit"));
             case "refund-absent" -> refundExitMode(rest[0], true, rest.length > 1 && rest[1].equals("submit"));
             case "exit-mode" -> exitModeStatus();
@@ -2457,10 +2461,44 @@ public final class GatewayDevnet {
             var context = new org.yanoproject.x.assets.cardano.support.settlement.AcceptTxBuilder.Context(pins,
                     anchor, exitMode, List.of(output(need("ref.open.vault"))), userFunding(feeWallet), w.validFrom(),
                     w.ttl(), pp);
-            var built = UserExits.acceptProved(context, credited, proofs, evaluator(backend));
-            System.out.println("{\"lane\":\"" + lane + "\",\"deposits\":" + credited.size() + ",\"mode\":\""
-                    + (mode.exit() ? "EXIT" : "NORMAL") + "\"}");
+            // Like the deposit acceptor: halve the batch on a per-transaction limit or short funding.
+            var evaluator = evaluator(backend);
+            org.yanoproject.x.assets.cardano.support.settlement.AcceptTxBuilder.Built built = null;
+            int size = credited.size();
+            while (built == null) {
+                try {
+                    built = UserExits.acceptProved(context, credited.subList(0, size), proofs, evaluator);
+                } catch (PayoutTxBuilder.LimitExceeded | PayoutTxBuilder.FundingShort tooLarge) {
+                    if (size == 1) throw tooLarge;
+                    size = size / 2;
+                }
+            }
+            System.out.println("{\"lane\":\"" + lane + "\",\"deposits\":" + size + ",\"credited\":"
+                    + credited.size() + ",\"mode\":\"" + (mode.exit() ? "EXIT" : "NORMAL") + "\"}");
             signAndSubmit("accept-proved", built.cbor(), built.txId(), feeWallet, submit);
+        });
+    }
+
+    /**
+     * {@code consolidate <name|unit> <feeWallet> [maxInputs] [submit]} (EXIT): merges up to {@code maxInputs}
+     * (default 8) of the lane's smallest accepted custody outputs into one, so a balance exit refused for fragmented
+     * custody fits. Permissionless: only the fee wallet signs.
+     */
+    static void consolidate(String token, String feeWallet, int maxInputs, boolean submit) throws Exception {
+        refusing(() -> {
+            AssetId lane = unit(tokenUnit(token));
+            ResolvedOutput exitMode = exitModeThread();
+            var backend = new BFBackendService(l1(), "yano-devnet");
+            var pp = backend.getEpochService().getProtocolParameters().getValue();
+            Window w = window();
+            var context = new OpenVaultTxBuilder.Context(openPins(), exitMode, Optional.empty(),
+                    List.of(output(need("ref.open.vault")), output(need("ref.open.delegate"))), userFunding(feeWallet),
+                    w.validFrom(), w.ttl(), pp, BigInteger.ZERO);
+            var built = UserExits.consolidate(context, lane, outputs(need("open.address")), maxInputs,
+                    evaluator(backend));
+            System.out.println("{\"lane\":\"" + lane + "\",\"merged\":" + built.resolvedInputs().stream()
+                    .filter(in -> in.sameAddress(context.pins().address())).count() + "}");
+            signAndSubmit("consolidate", built.cbor(), built.txId(), feeWallet, submit);
         });
     }
 
@@ -2574,13 +2612,31 @@ public final class GatewayDevnet {
     static List<org.yanoproject.x.assets.cardano.support.settlement.ResolvedOutput> outputs(String address)
             throws Exception {
         List<org.yanoproject.x.assets.cardano.support.settlement.ResolvedOutput> out = new ArrayList<>();
-        for (int page = 1; page <= 20; page++) {
-            JsonNode list = JSON.readTree(get(l1() + "addresses/" + address + "/utxos?count=100&page=" + page));
+        // Every page until a short one: a partial listing would hide custody, deposits or the thread, so a page that
+        // cannot be read, or an address past the bound, fails the command instead.
+        for (int page = 1; ; page++) {
+            if (page > MAX_OUTPUT_PAGES) {
+                throw new IllegalStateException("address " + address + " holds more than " + MAX_OUTPUT_PAGES * 100
+                        + " outputs; this tool does not list it");
+            }
+            HttpResponse<String> response = HTTP.send(HttpRequest.newBuilder(URI.create(l1() + "addresses/" + address
+                    + "/utxos?count=100&page=" + page)).GET().build(), HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() == 404 && page == 1) return out; // an address with no outputs
+            if (response.statusCode() != 200) {
+                throw new IllegalStateException("the L1 listing of " + address + " failed at page " + page + ": HTTP "
+                        + response.statusCode());
+            }
+            JsonNode list = JSON.readTree(response.body());
+            if (!list.isArray()) {
+                throw new IllegalStateException("the L1 listing of " + address + " at page " + page + " is not a list");
+            }
             for (JsonNode node : list) out.add(resolved(node));
-            if (list.size() < 100) break;
+            if (list.size() < 100) return out;
         }
-        return out;
     }
+
+    /** The bound on one address listing: 1,000 pages of 100 outputs. */
+    static final int MAX_OUTPUT_PAGES = 1_000;
 
     static org.yanoproject.x.assets.cardano.support.settlement.ResolvedOutput output(String outpoint) throws Exception {
         String[] parts = outpoint.split("#");

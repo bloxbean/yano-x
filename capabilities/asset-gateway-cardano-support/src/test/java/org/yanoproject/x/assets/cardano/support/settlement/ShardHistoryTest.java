@@ -163,7 +163,9 @@ class ShardHistoryTest {
         assertThatThrownBy(() -> rebuild(world, run.history().with(last, new ShardHistory.Creation(
                 Optional.of(world.fee), balanceStep.inserted())))).isInstanceOf(UserExits.Refused.class)
                 .hasMessageContaining("is not shard 9's thread output");
-        // A bound on the walk.
+        // A bound on the walk counts spends, not the bootstrap: three spends fit in three steps, not in two.
+        assertThat(ShardHistory.rebuild(SHARD, OpenVaultWorld.OPEN_SHARD_POLICY, world.pins.shardAddress(), live,
+                run.history(), 3).ids()).hasSize(3);
         assertThatThrownBy(() -> ShardHistory.rebuild(SHARD, OpenVaultWorld.OPEN_SHARD_POLICY,
                 world.pins.shardAddress(), live, run.history(), 2)).isInstanceOf(UserExits.Refused.class)
                 .hasMessageContaining("longer than 2");
