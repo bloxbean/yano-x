@@ -287,13 +287,14 @@ the pinned exit-mode address that carries the pinned thread token.
 | `refund-released <tx#ix>` | `NORMAL` | The deposit's record is `UNCREDITED(RELEASED)` (after `RELEASE_DEPOSIT`) under the live anchor's root, so an anchor at or above the release height. | the deposit's refund key |
 | `exit-claim <claimId> <feeWallet>` | `NORMAL` | The claim is `RESERVED` and anchored (`reservedHeight <=` the live anchor's height). Its exit delay has elapsed (`reservedAtMs + exitDelayMs <=` the transaction's validity start, with the anchored status leaf's delay of 6 h to 30 d). The anchored domain status is `ACTIVE`, or the user claim is past `exitDelayMs + maxPauseMs`. Its nullifier is not on L1. The lane is resolved from the claim's vault id through the committed registry, so a credit-only (lovelace) lane withdrawal exits too. | anyone (the fee payer) |
 | `exit-claim <claimId> <feeWallet>` | `EXIT` | The claim is a `RESERVED` user withdrawal in the frozen root; no delay, no live anchor referenced. | anyone |
-| `balance-exit <lane> <user>` | `EXIT` | The account's exit leaf of the lane is in the frozen root, non-empty, its holder key is the signer, and its escape nullifier is not on L1. | the leaf's holder key |
+| `balance-exit <lane> <user> [holderAccountId]` | `EXIT` | The account's exit leaf of the lane is in the frozen root, non-empty, its holder key is the signer, and its escape nullifier is not on L1. The account defaults to the user's own; after an owner rotation, name the stable account id and sign with the new key. | the leaf's holder key |
+| `accept-proved <lane> <feeWallet>` | either | Up to 12 outstanding deposits of the lane whose records are `CREDITED` under the frozen root (`EXIT`, no anchor referenced) or the live anchor's root (`NORMAL`). They become lane custody, so a balance exit is not short of custody with the operators offline (ADR-059 D8f). | anyone (the fee payer) |
 | `refund-uncredited <tx#ix>` | `EXIT` | The deposit's record is `UNCREDITED` in the frozen root (held, released, mixed, unlisted, malformed beneficiary). | the deposit's refund key |
 | `refund-absent <tx#ix>` | `EXIT` | The deposit has no record in the frozen root (a non-membership proof of its key). | the deposit's refund key |
 | `enter-exit-mode stale <feeWallet>` | `NORMAL` | Trigger (a): the live anchor's `updatedAtMs + heartbeatTimeoutMs <=` the transaction's validity start. | anyone (the fee payer) |
 | `enter-exit-mode censored <tx#ix> <feeWallet>` | `NORMAL` | Trigger (b): the output is a forced request at the exact inbox address, with one inbox token (its name is the request id) and a well-formed `ForcedWithdrawalV1` datum. Its deadline `postedAtMs + forcedDeadlineMs` is at or before the validity start and at or before the live anchor's `updatedAtMs`. A node (or a snapshot at the live anchor) proves `forced/<requestId>` absent under the live anchor's root. | anyone |
 | `enter-exit-mode paused <feeWallet>` | `NORMAL` | Trigger (c): the domain status leaf proved under the live anchor's root is `PAUSED` or `HALTED`, and `sinceMs + maxPauseMs <=` the validity start. | anyone |
-| `frozen-snapshot <file> <user>[,...] <lane>...` | either | A node serves proofs at the frozen height (`EXIT`) or at the live anchor's height (`NORMAL`). | nobody (reads only) |
+| `frozen-snapshot <file> <user>[=<accountId>][,...] <lane\|request:tx#ix>...` | either | A node serves proofs at the frozen height (`EXIT`) or at the live anchor's height (`NORMAL`). | nobody (reads only) |
 | `shard-set <shard>` | either | The L1 node serves `txs/{hash}/utxos` with resolved inputs for every spend of the shard. | nobody (reads only) |
 
 Notes on these commands:
@@ -318,16 +319,26 @@ Notes on these commands:
   whoever served it. This covers balance-exit escape nullifiers, which no claim record shows. Only when the L1 source
   cannot show the history do the commands fall back to a node's committed paid claims.
 - **Proofs from a saved file.** `frozen-snapshot` saves, while some node still serves them, every proof the named users
-  need: the domain status leaf, each user's exit leaf in each named lane, the open-vault claims reserved to the users'
-  addresses (with their lane units), and the record, or its absence, of each open-vault deposit refundable to the
-  user's key. Each proof is checked against the root before it is saved. The exit commands read the file with
+  need:
+  - the domain status leaf;
+  - each holder's exit leaf in each named lane (the user's own account, or `=<accountId>` after an owner rotation);
+  - the open-vault claims reserved to the user's key (matched by network and payment credential), with their lanes;
+  - the record, or its absence, of each open-vault deposit refundable to the user's key;
+  - the record of every outstanding deposit of each named lane, for `accept-proved`;
+  - for each `request:<tx#ix>`, the record (or its absence) of that pending forced request, whose id is read from its
+    inbox token. Taken at the live anchor, it lets `enter-exit-mode censored` run from the file.
+
+  Each proof is fetched once, and that exact envelope is checked for its key, height and root and its inclusion or
+  absence. If any requested proof cannot be fetched or checked, nothing is written and an existing file is left
+  unchanged. The exit commands read the file with
   `GW_PROOFS=file:<file>`. The file serves only the height it was saved at, and the scripts check every proof again.
   In `EXIT` the file is at the frozen height. Taken in `NORMAL`, it is at the live anchor's height, and serves exit
   mode only if that anchor is the one later frozen, so take it again after each anchor. With a snapshot,
   `exit-claim` needs no node at all: the claim leaf is the proof's value, the lane is checked by formula
   (`laneId(asset) == vaultId`), and a claim already paid is refused by the L1 shard set.
 
-**Node retention.** Proof pruning is off by default. A node that prunes keeps:
+**Node retention.** Proof pruning is off by default. On every chain with an exit-mode thread, a node that enables
+proof pruning should also set `state.proof-pruning.l1-stable-anchor-floor=true`. A node that prunes keeps:
 - with `state.proof-pruning.l1-stable-anchor-floor=true`, every proof from the latest L1-stable anchor height on;
 - once the ledger has recorded exit mode, every proof from the frozen height on. This is the asset-payments ledger's
   proof-retention floor, which is node-local and changes no identity. After the freeze the ledger refuses every
