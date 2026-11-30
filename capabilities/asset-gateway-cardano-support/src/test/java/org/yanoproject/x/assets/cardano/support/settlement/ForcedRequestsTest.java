@@ -161,7 +161,8 @@ class ForcedRequestsTest {
         assertThatThrownBy(() -> ForcedRequests.mint(new ForcedRequests.Context(pins, Optional.of(SCRIPT), List.of(),
                 new PayoutTxBuilder.Funding(List.of(world.fee), PayoutWorld.FEE_ADDRESS), NOW_SLOT, NOW_SLOT + 300,
                 NOW_MS, NOW_MS + 300_000, PayoutWorld.PARAMS), withdrawal(Optional.empty()), world.evaluator()))
-                .isInstanceOf(UserExits.Refused.class).hasMessageContaining("requester's own key");
+                .isInstanceOf(UserExits.Refused.class).hasMessageContaining("requester's own key")
+                .hasMessageContaining("stake-key account");
         assertThatThrownBy(() -> ForcedRequests.mint(context(List.of(own(10_000_000)), 300_000),
                 withdrawal(Optional.of(BigInteger.ZERO)), world.evaluator())).isInstanceOf(UserExits.Refused.class)
                 .hasMessageContaining("use ALL");

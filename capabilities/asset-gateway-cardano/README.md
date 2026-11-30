@@ -23,7 +23,9 @@ startup the executor derives the `ForcedInboxValidator` and the `ExitModeThreadV
 the pinned anchor, `exit-mode.policy-id`, `max-pause-ms` and `domain-status-key`) and refuses to start unless they are
 the pinned inbox policy and `exit-mode.script-hash`; the payments ledger requires these keys to equal its genesis
 values on a chain with a forced inbox, so the timings it validates (D8g §8, R5) are the ones the scripts enforce.
-The user-side builders are `ForcedRequests` (request mint, recorded and exit-mode burns) in the support library.
+The user-side builders are `ForcedRequests` (request mint, recorded and exit-mode burns) in the support library. The
+requester alone funds and signs a request, from its key's enterprise address; a stake-key account funds it from the
+enterprise address whose payment credential is the stake key hash.
 
 ## The `asset-settlement` executor
 

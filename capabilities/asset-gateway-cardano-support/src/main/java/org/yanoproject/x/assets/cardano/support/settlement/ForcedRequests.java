@@ -250,7 +250,9 @@ public final class ForcedRequests {
                     && Arrays.equals(c.hash(), request.requesterKeyHash())).isPresent();
             if (!own || !input.assets().isEmpty()) {
                 throw new UserExits.Refused("fund the request from lovelace-only outputs of the requester's own key "
-                        + HEX.formatHex(request.requesterKeyHash()) + ", the only key that signs it");
+                        + HEX.formatHex(request.requesterKeyHash()) + ", the only key that signs it: its enterprise"
+                        + " address (for a stake-key account, the enterprise address whose payment credential is the"
+                        + " stake key hash, not a base address)");
             }
         }
         TreeMap<ResolvedOutput.Outpoint, ResolvedOutput> spent = new TreeMap<>();
