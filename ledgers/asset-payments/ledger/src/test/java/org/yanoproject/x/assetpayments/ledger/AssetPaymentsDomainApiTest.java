@@ -172,6 +172,12 @@ class AssetPaymentsDomainApiTest {
         assertThat(miss.path("scope").path("vaultId").asText()).isEqualTo(OpenVaultFixture.TOKE_LANE.hex());
         assertThat(miss.path("depositId").asText()).isEqualTo(GatewayIds.depositId(OpenVaultFixture.TOKE_LANE,
                 held.claim().txId(), 0).hex());
+        // W55: with the exclusion proof of the derived deposit key at the miss's committed height.
+        assertThat(miss.path("proof").path("keyHex").asText()).endsWith(GatewayIds.depositId(
+                OpenVaultFixture.TOKE_LANE, held.claim().txId(), 0).hex());
+        assertThat(miss.path("proof").path("valueHex").isNull()).isTrue();
+        assertThat(miss.path("proof").path("height").asLong()).isEqualTo(miss.path("committed").path("height")
+                .asLong());
     }
 
     // ------------------------------------------------------------------ helpers
