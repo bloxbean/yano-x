@@ -789,7 +789,8 @@ balances already have (059-D8g R1–R5), with **no script change**:
   publish-before-anchoring check are not built. Until they are, the proofs that trigger (b) and the
   exit-mode refund need come from a node that still serves those heights (a pruning node keeps the
   frozen height, 059-D8g §7) or from the user's own saved file. The r16 rule stands: no deployment
-  beyond devnet runs before M4a lands.
+  beyond devnet runs before M4a lands. The devnet forced-request drill, whose step F3 is a D18 release
+  of a held deposit followed by `RefundReleased` on L1, passed on DevKit chain `ov-devkit-forced-1`.
 
 ## 6. Invariants
 
@@ -1107,4 +1108,4 @@ three observers producing identical claims on two nodes at different ledger heig
   `RELEASE_DEPOSIT` transition, the burn builder returning other tokens, and funding from the key's
   enterprise address. The prerequisite paragraph and I58 now state that 059-M4a R1–R5 are built and
   `forced.*` is required with an open vault, and that the remaining deployment caveat is 059-D8g §7's
-  data availability. No script changes.
+  data availability; the devnet D18 drill step passed. No script changes.
