@@ -190,7 +190,8 @@ public final class GatewayDevnet {
                               consolidate <name|unit|vaultIndex> <feeWallet> [maxInputs] [submit]   (EXIT: merge)
                               (a vaultIndex, 0 or 1, names a dedicated vault; a claim or deposit finds its own)
                               refund-uncredited <tx#index> [submit] | refund-absent <tx#index> [submit]
-                              frozen-snapshot <file> <user>[=<accountIdHex>][,...] <name|unit|request:tx#ix>...
+                              frozen-snapshot <file> <user>[=<accountIdHex>][,...]
+                                  <name|unit|vault:0|vault:1|request:tx#ix>...
                               shard-set <shard> [maxSteps]   (the open shard's paid ids, rebuilt from L1 alone;
                               GW_SHARD_MAX_STEPS bounds the walk of every exit command, default 100000)
                     forced requests (ADR-059 D8g R1-R4, ADR-065 D18; signed and funded by the requester):
@@ -2011,9 +2012,11 @@ public final class GatewayDevnet {
             } catch (RuntimeException malformed) {
                 throw new UserExits.Refused("the snapshot's claim leaf of " + claimId.hex() + " does not decode");
             }
-            AssetId lane = unit(unit);
-            boolean ownVault = laneId(lane).equals(leaf.vaultId()) || dedicatedVault(leaf.vaultId())
-                    .stream().anyMatch(v -> asset(v).equals(lane));
+            OptionalInt saved = unit.startsWith("vault:") ? dedicatedIndex(unit.substring("vault:".length()))
+                    : OptionalInt.empty();
+            AssetId lane = saved.isPresent() ? asset(saved.getAsInt()) : unit(unit);
+            boolean ownVault = saved.isPresent() ? vaultId(saved.getAsInt()).equals(leaf.vaultId())
+                    : laneId(lane).equals(leaf.vaultId());
             if (!leaf.claimId().equals(claimId) || !ownVault) {
                 throw new UserExits.Refused("the snapshot's lane of claim " + claimId.hex() + " is not its lane");
             }
@@ -2258,17 +2261,22 @@ public final class GatewayDevnet {
     }
 
     /**
-     * {@code frozen-snapshot <file> <user>[=<accountIdHex>][,...] <name|unit|request:tx#ix>...} (ADR-059 D8g §7):
+     * {@code frozen-snapshot <file> <user>[=<accountIdHex>][,...] <name|unit|vault:N|request:tx#ix>...} (ADR-059 D8g
+     * §7):
      * saves, while a node still serves them, every proof the users' exits need at the frozen root (in exit mode) or at
      * the live anchor (before; it serves exit mode only if that anchor is the one frozen, so take it again after each
      * anchor):
      * <ul>
      *   <li>the domain status leaf;</li>
-     *   <li>each holder's exit leaf of each named lane; the holder is the user's own account unless
-     *       {@code =<accountIdHex>} names it (an owner rotation keeps the account id and changes the key);</li>
-     *   <li>the open-vault claims reserved to a user's key (network and payment credential), with their lanes;</li>
-     *   <li>the record, or its absence, of each open-vault deposit refundable to a user's key, and of every
-     *       outstanding deposit of each named lane, whose {@code CREDITED} records {@code accept-proved} needs;</li>
+     *   <li>for each named dedicated vault ({@code vault:0}, {@code vault:1}): each holder's exit leaf, the vault's
+     *       claims reserved to a user's key, and the record (or its absence) of every deposit at the vault address,
+     *       for {@code accept-proved} and the refunds ({@link
+     *       org.yanoproject.x.assets.cardano.support.settlement.FrozenSnapshotPlan#dedicated});</li>
+     *   <li>for the named open-vault lanes: each holder's exit leaf, the open-vault claims reserved to a user's key
+     *       (network and payment credential), the record of each deposit refundable to a user's key, and of every
+     *       outstanding deposit of a named lane ({@code FrozenSnapshotPlan#openVault});</li>
+     *   <li>the holder is the user's own account unless {@code =<accountIdHex>} names it (an owner rotation keeps
+     *       the account id and changes the key);</li>
      *   <li>for each {@code request:tx#ix}, the record of that pending forced request ({@code ap/forced/<id>}, the id
      *       read from its inbox token), whose absence {@code enter-exit-mode censored} proves.</li>
      * </ul>
@@ -2321,10 +2329,25 @@ public final class GatewayDevnet {
             throw new UserExits.Refused("the domain status leaf is absent at height " + height + ": not this chain");
         }
         List<String> lanes = new ArrayList<>();
+        List<Integer> vaults = new ArrayList<>();
         List<String> pending = new ArrayList<>();
         for (String target : targets) {
-            if (target.startsWith("request:")) pending.add(target.substring("request:".length()));
-            else lanes.add(target);
+            if (target.startsWith("request:")) {
+                pending.add(target.substring("request:".length()));
+            } else if (target.startsWith("vault:")) {
+                OptionalInt index = dedicatedIndex(target.substring("vault:".length()));
+                if (index.isEmpty() || !state.containsKey("vault." + index.getAsInt() + ".script-hash")) {
+                    throw new UserExits.Refused(target + " names no dedicated vault of this deployment; nothing was"
+                            + " written");
+                }
+                vaults.add(index.getAsInt());
+            } else {
+                lanes.add(target);
+            }
+        }
+        if (!lanes.isEmpty() && !openVault()) {
+            throw new UserExits.Refused("lanes " + lanes + " are open-vault lanes, and this deployment has no open"
+                    + " vault; nothing was written");
         }
         // Pending forced requests: the domain's exit pins, with or without an open vault.
         var exitPins = exitPins();
@@ -2334,62 +2357,48 @@ public final class GatewayDevnet {
             boolean recorded = save.save(exitPins.forcedKey(requestId), "forced request " + requestId);
             requests.put(requestId.hex(), recorded ? "RECORDED" : "ABSENT");
         }
-        if (!openVault()) {
-            if (!lanes.isEmpty()) {
-                throw new UserExits.Refused("lanes " + lanes + " are open-vault lanes, and this deployment has no open"
-                        + " vault; nothing was written");
-            }
-        } else {
-            OpenVaultPins pins = openPins();
-            List<ResolvedOutput> deposits = outputs(need("open.address")).stream().filter(out -> out.inlineDatum()
-                    .map(datum -> org.yanoproject.x.assets.contracts.VaultOutputShape.classifyOpen(datum)
-                            == org.yanoproject.x.assets.contracts.VaultOutputShape.DEPOSIT).orElse(false)).toList();
-            List<ClaimLeafV1> reserved = new ArrayList<>();
+        List<org.yanoproject.x.assets.cardano.support.settlement.FrozenSnapshotPlan.Holder> holders =
+                new ArrayList<>();
+        for (String entry : users) {
+            String user = entry.contains("=") ? entry.substring(0, entry.indexOf('=')) : entry;
+            byte[] holder = entry.contains("=") ? holderAccount(entry.substring(entry.indexOf('=') + 1))
+                    : accountId(user);
+            holders.add(new org.yanoproject.x.assets.cardano.support.settlement.FrozenSnapshotPlan.Holder(
+                    keyHash(user), holder));
+        }
+        List<ClaimLeafV1> reserved = new ArrayList<>();
+        if (!vaults.isEmpty() || !lanes.isEmpty()) {
             long total = SettlementQueries.decodeCount(query(SettlementQueries.CLAIM_COUNT, new byte[0]));
             for (long i = 0; i < total; i++) {
                 Hash32 id = Hash32.of(query(SettlementQueries.CLAIM_BY_SEQUENCE, SettlementQueries.encodeSequence(i)));
                 var view = SettlementQueries.decodeClaim(id, query(SettlementQueries.CLAIM, id.bytes())).orElseThrow();
-                boolean open = !view.leaf().vaultId().equals(vaultId(0)) && !view.leaf().vaultId().equals(vaultId(1));
-                if (open && view.status().status() == org.yanoproject.x.assets.contracts.SettlementRecords.ClaimStatus
+                if (view.status().status() == org.yanoproject.x.assets.contracts.SettlementRecords.ClaimStatus
                         .RESERVED) {
                     reserved.add(view.leaf());
                 }
             }
-            for (String entry : users) {
-                String user = entry.contains("=") ? entry.substring(0, entry.indexOf('=')) : entry;
-                byte[] holder = entry.contains("=") ? holderAccount(entry.substring(entry.indexOf('=') + 1))
-                        : accountId(user);
-                for (String lane : lanes) {
-                    save.save(concat(concat(ascii(EXIT_PREFIX), laneId(unit(tokenUnit(lane))).bytes()), holder),
-                            "the exit leaf of account " + HEX.formatHex(holder) + " in lane " + lane);
-                }
-                for (ClaimLeafV1 leaf : reserved) {
-                    if (UserExits.paysKey(leaf.recipient(), keyHash(user), NETWORK_ID)
-                            && save.save(concat(ascii(CLAIM_PREFIX), leaf.claimId().bytes()),
-                            "claim " + leaf.claimId())) {
-                        claims.put(leaf.claimId().hex(), unitString(laneOfVault(leaf.vaultId())));
-                    }
-                }
-                for (ResolvedOutput deposit : deposits) {
-                    boolean refundable;
-                    try {
-                        refundable = Arrays.equals(OpenVaultTxBuilder.refundPins(deposit.inlineDatum().orElseThrow())
-                                .refundKeyHash(), keyHash(user));
-                    } catch (PayoutTxBuilder.BuildException noRefundPins) {
-                        refundable = false;
-                    }
-                    if (refundable) {
-                        save.save(OpenVaultTxBuilder.depositKey(pins, deposit), "deposit " + deposit.outpoint());
-                    }
+        }
+        // ADR-059 D8f-D9: each named dedicated vault's exit leaves, the holders' reserved claims (remembered as
+        // vault:<v>) and the record of every deposit at the vault address.
+        for (int v : vaults) {
+            for (var planned : org.yanoproject.x.assets.cardano.support.settlement.FrozenSnapshotPlan.dedicated(
+                    vaultPins(v), ascii(EXIT_PREFIX), holders, reserved, outputs(need("vault." + v + ".address")))) {
+                if (save.save(planned.key(), planned.what()) && planned.claim().isPresent()) {
+                    claims.put(planned.claim().get().claimId().hex(), "vault:" + v);
                 }
             }
-            // ADR-059 D8f: every outstanding deposit of a named lane, so accept-proved can turn the CREDITED ones into
-            // lane custody with the operators offline, whoever deposited them.
-            for (String lane : lanes) {
-                Hash32 id = laneId(unit(tokenUnit(lane)));
-                for (ResolvedOutput deposit : deposits) {
-                    if (deposit.assets().isEmpty() || !pins.laneOf(deposit.assets()).equals(id)) continue;
-                    save.save(OpenVaultTxBuilder.depositKey(pins, deposit), "deposit " + deposit.outpoint());
+        }
+        // ADR-065 D16: the named lanes' exit leaves, the holders' open-vault claims (with their lanes), refundable
+        // deposits and every outstanding deposit of a named lane.
+        if (!lanes.isEmpty()) {
+            List<ClaimLeafV1> openClaims = reserved.stream().filter(leaf -> dedicatedVault(leaf.vaultId()).isEmpty())
+                    .toList();
+            for (var planned : org.yanoproject.x.assets.cardano.support.settlement.FrozenSnapshotPlan.openVault(
+                    openPins(), holders, lanes.stream().map(lane -> unit(tokenUnit(lane))).toList(), openClaims,
+                    outputs(need("open.address")))) {
+                if (save.save(planned.key(), planned.what()) && planned.claim().isPresent()) {
+                    ClaimLeafV1 leaf = planned.claim().get();
+                    claims.put(leaf.claimId().hex(), unitString(laneOfVault(leaf.vaultId())));
                 }
             }
         }
