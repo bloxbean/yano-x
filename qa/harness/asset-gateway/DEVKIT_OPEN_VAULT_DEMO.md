@@ -94,7 +94,9 @@ These `gw` commands let a user take their funds out with their own key, from L1 
 every proof against the anchored or frozen root, so the node cannot redirect funds. Wrong data can still make a
 command refuse, or a submitted transaction fail and cost its collateral. Without `submit` a command only builds and
 prints. A refusal prints `{"refused": "<reason>"}`, exits 3 and submits nothing. `exit-claim` prints the claim's
-recipient and amounts before it signs.
+recipient and amounts before it signs. Point `GW_APP` and `GW_PROOFS` at the same node (your own). Commands such as
+`frozen-snapshot` read committed records from `GW_APP` and proofs from `GW_PROOFS`, and a lagging second node only
+makes them refuse.
 
 Shard sets are rebuilt from L1 history alone (the L1 node's `txs/{hash}/utxos`), so balance exits and claim exits
 need no node index. Proofs can come from a file saved earlier with `frozen-snapshot` (`GW_PROOFS=file:<file>`), so
@@ -109,7 +111,8 @@ anchor (relayed and user exits, the censored trigger) are never pruned before ex
 | `gw refund-released <tx#ix> [submit]` | `NORMAL`. The deposit was released (`RELEASE_DEPOSIT`) and an anchor covers the release. |
 | `gw exit-claim <claimId> <feeWallet> [submit]` | `NORMAL`: the claim is `RESERVED` and anchored, its exit delay (at least 6 h) has elapsed, and the anchored status is `ACTIVE`. `EXIT`: the claim is a reserved user withdrawal in the frozen root. Anyone may pay the fee; the claim's recipient is paid. |
 | `gw balance-exit <lane> <user> [holderAccountId] [submit]` | `EXIT`: the account's exit leaf of the lane is in the frozen root, and the user's key is its holder key. The account defaults to the user's own; after an owner rotation name the stable account id. |
-| `gw accept-proved <lane> <feeWallet> [submit]` | Either mode: up to 12 outstanding deposits of the lane with `CREDITED` records (frozen root in `EXIT`) become lane custody. Anyone may submit it. |
+| `gw accept-proved <lane> <feeWallet> [submit]` | Either mode: up to 12 outstanding deposits of the lane with `CREDITED` records (frozen root in `EXIT`) become lane custody. The batch is halved on a transaction limit or short funding. Anyone may submit it. |
+| `gw consolidate <lane> <feeWallet> [maxInputs] [submit]` | `EXIT`: merges up to `maxInputs` (default 8) of the lane's smallest accepted custody outputs into one. Run it when `balance-exit` refuses for fragmented custody. Anyone may submit it. |
 | `gw refund-uncredited <tx#ix> [submit]` | `EXIT`: the deposit's record is `UNCREDITED` in the frozen root. |
 | `gw refund-absent <tx#ix> [submit]` | `EXIT`: the deposit has no record in the frozen root. |
 | `gw enter-exit-mode stale <feeWallet> [submit]` | `NORMAL`: the live anchor has not moved for `heartbeatTimeoutMs` (72 h here). Anyone may submit it. |
