@@ -229,7 +229,7 @@ final class OpenVaultWorld {
         anchor = add(anchorOutput(PayoutWorld.outpoint(0x63, (int) (height % 1000)), state.root(), height));
     }
 
-    /** The exit-mode thread validator applied with this world's parameters (D4 step 3.3), as a deployment applies it. */
+    /** The exit-mode thread validator applied with this world's parameters (D4 step 3.3), as a deployment does. */
     static Program exitModeProgram() {
         return template("ExitModeThreadValidator").applyParams(PlutusData.bytes(PayoutWorld.EXIT_POLICY),
                 PlutusData.bytes(PayoutWorld.ANCHOR_POLICY), PlutusData.bytes(PayoutWorld.ANCHOR_NAME),
