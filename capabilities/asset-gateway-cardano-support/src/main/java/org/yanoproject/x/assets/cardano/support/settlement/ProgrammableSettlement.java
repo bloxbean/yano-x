@@ -25,11 +25,13 @@ import java.util.Optional;
 import java.util.Set;
 
 /**
- * The owner's CIP-113 vault transactions (ADR-061 D5, D10): the co-signed {@code Settle} and {@code Accept} of a vault
- * whose custody is a smart wallet, laid out by {@link ProgrammableVaultTxAssembler}. They select and pay exactly as
- * the native builders do ({@link PayoutTxBuilder}, {@link AcceptTxBuilder}): the same accepted custody (V10), the same
- * payouts and continuation (V5 to V7), the same shard fold. What differs is the authorization: every vault input is a
- * PLB input with {@code BaseSpendRedeemer}, and the action is the custody script {@code h}'s withdrawal redeemer.
+ * The CIP-113 vault transactions of {@code h}'s own actions (ADR-061 D5, D10): the owner's co-signed {@code Settle}
+ * and {@code Accept}, and the permissionless {@code Exit}, of a vault whose custody is a smart wallet, laid out by
+ * {@link ProgrammableVaultTxAssembler}. They select and pay exactly as the native builders do ({@link PayoutTxBuilder},
+ * {@link AcceptTxBuilder}): the same accepted custody (V10), the same payouts and continuation (V5 to V7), the same
+ * shard fold. What differs is the authorization: every vault input is a PLB input with {@code BaseSpendRedeemer}, and
+ * the action is the custody script {@code h}'s withdrawal redeemer. The EXIT-only actions of the exit delegate
+ * {@code e} are the user's, in {@link ProgrammableUserExits}.
  */
 public final class ProgrammableSettlement {
     private ProgrammableSettlement() {
@@ -64,12 +66,42 @@ public final class ProgrammableSettlement {
         if (requiredSigners.isEmpty()) {
             throw new PayoutTxBuilder.BuildException("a Settle needs the members as required signers");
         }
-        int shard = SettlementBatchV1.shardOf(claims.getFirst().claimId());
-        Set<Hash32> seen = new HashSet<>();
         for (ClaimLeafV1 leaf : claims) {
             if (leaf.kind() != ClaimKind.USER_WITHDRAWAL) {
                 throw new PayoutTxBuilder.BuildException("Settle pays user claims only");
             }
+        }
+        int shard = SettlementBatchV1.shardOf(claims.getFirst().claimId());
+        return payout(context, cip113, claims, mirror, GatewayPlutus.settle(claims, pins.asset(), shard),
+                requiredSigners, evaluator);
+    }
+
+    /**
+     * The permissionless {@code Exit} of {@code claims}, each with its proof (same order) and the status-leaf proof,
+     * under the referenced anchor's root ({@code NORMAL}) or the exit-mode thread's frozen root ({@code EXIT}): the
+     * CIP-113 form of {@link PayoutTxBuilder#exit}. It needs no signature; the caller checks eligibility
+     * ({@link UserExits#exitClaim} does for one claim) and the script checks it again.
+     */
+    public static PayoutTxBuilder.Built exit(PayoutTxBuilder.Context context, Cip113 cip113, List<ClaimLeafV1> claims,
+                                             List<StateProof> proofs, StateProof status, ShardMirror mirror,
+                                             TransactionEvaluator evaluator) {
+        VaultPins pins = requireProgrammable(context.pins());
+        if (claims.isEmpty() || claims.size() > pins.maxExitBatch()) {
+            throw new PayoutTxBuilder.BuildException("an Exit pays 1-" + pins.maxExitBatch() + " claims");
+        }
+        int shard = SettlementBatchV1.shardOf(claims.getFirst().claimId());
+        return payout(context, cip113, claims, mirror, GatewayPlutus.exit(claims, proofs, status, pins.asset(),
+                shard), List.of(), evaluator);
+    }
+
+    /** The layout {@code Settle} and {@code Exit} share: payouts, the continuation, then the shard. */
+    private static PayoutTxBuilder.Built payout(PayoutTxBuilder.Context context, Cip113 cip113,
+                                                List<ClaimLeafV1> claims, ShardMirror mirror, PlutusData action,
+                                                List<byte[]> requiredSigners, TransactionEvaluator evaluator) {
+        VaultPins pins = context.pins();
+        int shard = SettlementBatchV1.shardOf(claims.getFirst().claimId());
+        Set<Hash32> seen = new HashSet<>();
+        for (ClaimLeafV1 leaf : claims) {
             if (!leaf.vaultId().equals(pins.vaultId())) throw new PayoutTxBuilder.BuildException("claim of another vault");
             if (SettlementBatchV1.shardOf(leaf.claimId()) != shard) {
                 throw new PayoutTxBuilder.BuildException("claims of two shards");
@@ -126,7 +158,6 @@ public final class ProgrammableSettlement {
 
         List<ResolvedOutput> references = new ArrayList<>(List.of(context.anchor(), context.exitMode()));
         references.addAll(context.scriptRefs());
-        PlutusData action = GatewayPlutus.settle(claims, pins.asset(), shard);
         ProgrammableVaultTxAssembler.Plan txPlan = new ProgrammableVaultTxAssembler.Plan(vaultInputs,
                 List.of(new ProgrammableVaultTxAssembler.ScriptSpend(shardIn, GatewayPlutus.shardRedeemer(
                         plan.inserts()))), context.funding(), outputs, references,

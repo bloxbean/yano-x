@@ -124,8 +124,26 @@ public final class UserExits {
     public static PayoutTxBuilder.Built exitClaim(PayoutTxBuilder.Context context, ClaimLeafV1 leaf,
                                                   ClaimStatus status, long anchorHeight, StateProof.Source proofs,
                                                   ShardMirror mirror, long l1TimeMs, TransactionEvaluator evaluator) {
-        VaultPins pins = context.pins();
-        Mode mode = mode(context.exitMode());
+        if (context.pins().programmable().isPresent()) {
+            throw new IllegalArgumentException("a CIP-113 vault exits through ProgrammableUserExits");
+        }
+        ExitProofs proved = exitClaimProofs(context.pins(), mode(context.exitMode()), leaf, status, anchorHeight,
+                proofs, mirror, l1TimeMs);
+        return PayoutTxBuilder.exit(context, List.of(leaf), List.of(proved.claim()), proved.status(), mirror,
+                evaluator);
+    }
+
+    /** The proofs an {@code Exit} of one claim carries once every precondition passed. */
+    record ExitProofs(StateProof claim, StateProof status) {
+    }
+
+    /**
+     * The preconditions of the {@code Exit} of one claim, the same for every custody kind (see {@link #exitClaim}),
+     * and the proofs its redeemer carries: the claim's leaf and the domain status leaf under the proved root.
+     */
+    static ExitProofs exitClaimProofs(VaultPins pins, Mode mode, ClaimLeafV1 leaf, ClaimStatus status,
+                                      long anchorHeight, StateProof.Source proofs, ShardMirror mirror,
+                                      long l1TimeMs) {
         String claim = "claim " + leaf.claimId().hex();
         if (!leaf.vaultId().equals(pins.vaultId())) {
             throw new Refused(claim + " belongs to vault " + leaf.vaultId().hex() + ", not " + pins.vaultId().hex());
@@ -176,7 +194,7 @@ public final class UserExits {
                         + Instant.ofEpochMilli(saturatedAdd(matured, pins.maxPauseMs())) : ""));
             }
         }
-        return PayoutTxBuilder.exit(context, List.of(leaf), List.of(proof), statusProof, mirror, evaluator);
+        return new ExitProofs(proof, statusProof);
     }
 
     // ------------------------------------------------------------------ balance-exit
@@ -272,7 +290,7 @@ public final class UserExits {
 
     // ------------------------------------------------------------------ helpers
 
-    private static Mode requireExit(ResolvedOutput exitModeThread, String action) {
+    static Mode requireExit(ResolvedOutput exitModeThread, String action) {
         Mode mode = mode(exitModeThread);
         if (!mode.exit()) {
             throw new Refused(action + " runs only after the domain entered exit mode, and the exit-mode thread is"
@@ -286,12 +304,12 @@ public final class UserExits {
         return OpenVaultTxBuilder.depositId(pins, deposit);
     }
 
-    private static long saturatedAdd(long left, long right) {
+    static long saturatedAdd(long left, long right) {
         long sum = left + right;
         return ((left ^ sum) & (right ^ sum)) < 0 ? Long.MAX_VALUE : sum;
     }
 
-    private static byte[] concat(byte[] left, byte[] right) {
+    static byte[] concat(byte[] left, byte[] right) {
         byte[] out = Arrays.copyOf(left, left.length + right.length);
         System.arraycopy(right, 0, out, left.length, right.length);
         return out;
