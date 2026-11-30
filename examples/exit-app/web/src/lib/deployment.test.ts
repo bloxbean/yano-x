@@ -1,0 +1,44 @@
+import { describe, expect, it } from 'vitest';
+import { addressToBech32 } from './bech32';
+import { deploymentOf, slotAt, timeOfSlot } from './deployment';
+import { toHex } from './hex';
+import { enterprise, rewardAddr } from '../test/txfixture';
+
+describe('reading the deployment manifest', () => {
+  const vault = enterprise('dd'.repeat(28), 0, true);
+  const anchor = enterprise('a0'.repeat(28), 0, true);
+  const manifest = {
+    format: 'yano-x-exit-manifest/v1', networkId: 0, chainId: 'gw-1',
+    slotConfig: { zeroTimeMs: 1_000, zeroSlot: 10, slotLengthMs: 1_000 },
+    forcedInbox: { policyId: 'EE'.repeat(28), address: toHex(enterprise('ef'.repeat(28), 0, true)) },
+    anchor: { address: toHex(anchor) },
+    vaults: [{ kind: 'DEDICATED', address: addressToBech32(vault), shardAddress: toHex(enterprise('de'.repeat(28), 0,
+      true)), changeAddress: toHex(enterprise('cc'.repeat(28))) },
+    { kind: 'OPEN', address: toHex(enterprise('d0'.repeat(28), 1, true)), exitDelegateHash: 'd1'.repeat(28) }],
+    cip113: { programmableLogicBaseScriptHash: 'f0'.repeat(28), withdrawalScriptHashes: ['d2'.repeat(28)],
+      scriptAddresses: [toHex(enterprise('d3'.repeat(28), 0, true))] }
+  };
+
+  it('collects script addresses, withdrawal credentials, the inbox and the smart-wallet credential', () => {
+    const d = deploymentOf(manifest);
+    expect(d.networkId).toBe(0);
+    expect(d.inboxPolicyId).toBe('ee'.repeat(28));
+    expect([...d.scriptAddresses].sort()).toEqual([toHex(vault), toHex(enterprise('de'.repeat(28), 0, true)),
+      toHex(enterprise('ef'.repeat(28), 0, true)), toHex(enterprise('d3'.repeat(28), 0, true))].sort());
+    expect([...d.withdrawalScriptHashes].sort()).toEqual(['d1'.repeat(28), 'd2'.repeat(28)]);
+    expect(d.plbScriptHash).toBe('f0'.repeat(28));
+    // A key address, the anchor and an address on another network are never allow-listed outputs.
+    expect(d.scriptAddresses.has(toHex(anchor))).toBe(false);
+    expect(d.scriptAddresses.has(toHex(rewardAddr('d1'.repeat(28), true)))).toBe(false);
+  });
+
+  it('converts slots and times with the Shelley-era linear rule', () => {
+    const config = deploymentOf(manifest).slotConfig!;
+    expect(slotAt(config, 11_000)).toBe(20n);
+    expect(timeOfSlot(config, 20n)).toBe(11_000);
+  });
+
+  it('refuses a manifest without a network id', () => {
+    expect(() => deploymentOf({ chainId: 'x' })).toThrow(/network id/);
+  });
+});
