@@ -1,9 +1,5 @@
 package org.yanoproject.x.assets.cardano.gateway;
 
-import com.bloxbean.cardano.client.plutus.spec.BigIntPlutusData;
-import com.bloxbean.cardano.client.plutus.spec.BytesPlutusData;
-import com.bloxbean.cardano.client.plutus.spec.ConstrPlutusData;
-import com.bloxbean.cardano.client.plutus.spec.PlutusData;
 import com.bloxbean.cardano.yaci.core.model.Block;
 import com.bloxbean.cardano.yaci.core.model.TransactionBody;
 import com.bloxbean.cardano.yaci.core.model.TransactionOutput;
@@ -119,31 +115,13 @@ final class AssetExitModeObserver implements L1Observer {
     }
 
     /**
-     * The one strict decoder of the exit-mode thread's {@code EXIT} datum, shared by this observer and the
-     * reconciliation's thread check (ADR-065 Q39): {@code Constr 1} of exactly a 32-byte root and two unsigned
-     * integers below 2^63. Anything else, {@code NORMAL} included, is empty.
+     * The one strict decoder of the exit-mode thread's {@code EXIT} datum ({@code ExitModeDatums.decodeExit}, shared
+     * with the reconciliation's thread check and the user's exits, ADR-065 Q39): {@code Constr 1} of exactly a 32-byte
+     * root and two unsigned integers below 2^63. Anything else, {@code NORMAL} included, is empty.
      */
     static Optional<ExitDatum> decodeExit(byte[] datum) {
-        if (datum == null) return Optional.empty();
-        PlutusData data;
-        try {
-            data = PlutusData.deserialize(datum);
-        } catch (Exception undecodable) {
-            return Optional.empty();
-        }
-        if (!(data instanceof ConstrPlutusData constr) || constr.getAlternative() != 1 || constr.getData() == null
-                || constr.getData().getPlutusDataList().size() != 3) {
-            return Optional.empty();
-        }
-        List<PlutusData> fields = constr.getData().getPlutusDataList();
-        if (!(fields.get(0) instanceof BytesPlutusData root) || root.getValue().length != Hash32.BYTES
-                || !(fields.get(1) instanceof BigIntPlutusData height) || !(fields.get(2) instanceof BigIntPlutusData at)
-                || height.getValue().signum() < 0 || at.getValue().signum() < 0
-                || height.getValue().bitLength() > 63 || at.getValue().bitLength() > 63) {
-            return Optional.empty();
-        }
-        return Optional.of(new ExitDatum(Hash32.of(root.getValue()), height.getValue().longValueExact(),
-                at.getValue().longValueExact()));
+        return org.yanoproject.x.assets.cardano.support.settlement.ExitModeDatums.decodeExit(datum)
+                .map(exit -> new ExitDatum(exit.frozenRoot(), exit.frozenHeight(), exit.frozenAtMs()));
     }
 
     @Override

@@ -1613,10 +1613,28 @@ public final class GatewayDevnet {
         var live = shardInput.inlineDatum().flatMap(org.yanoproject.x.assets.contracts.GatewayDatums::shardDatum)
                 .orElseThrow(() -> new UserExits.Refused("open shard " + shard + " has no shard datum"));
         if (!mirror.matches(live.nullifierRoot())) {
-            throw new UserExits.Refused("open shard " + shard + "'s live nullifier root is not the committed paid"
-                    + " set (" + paid.size() + " ids) of " + openId.hex() + "; retry once the node has caught up");
+            throw new UserExits.Refused("open shard " + shard + "'s nullifier set cannot be reconstructed yet: its"
+                    + " live root is not explained by the " + paid.size() + " committed paid ids of " + openId.hex()
+                    + " (rebuilding a shard set from L1 history is planned, not available)");
         }
         return mirror;
+    }
+
+    /** The lane asset of an open-vault lane id, from its committed registry entry (ADR-065 D2, D12). */
+    static AssetId laneOfVault(Hash32 vaultId) throws Exception {
+        byte[] answer = query(SettlementQueries.REGISTRY, vaultId.bytes());
+        if (answer.length == 0) throw new UserExits.Refused("vault " + vaultId.hex() + " has no registry entry");
+        org.yanoproject.x.assetpayments.contracts.PaymentsRecords.RegistryEntryV1 entry;
+        try {
+            entry = org.yanoproject.x.assetpayments.contracts.PaymentsRecords.RegistryEntryV1.decode(answer);
+        } catch (RuntimeException malformed) {
+            throw new UserExits.Refused("the registry entry of " + vaultId.hex() + " does not decode");
+        }
+        if (!entry.vaultId().equals(vaultId) || entry.asset().isAda() || !laneId(entry.asset()).equals(vaultId)
+                || !HEX.formatHex(entry.scriptHash()).equals(need("open.script-hash"))) {
+            throw new UserExits.Refused("vault " + vaultId.hex() + " is not a lane of this open vault");
+        }
+        return entry.asset();
     }
 
     static ResolvedOutput openShard(int shard) throws Exception {
@@ -1678,9 +1696,9 @@ public final class GatewayDevnet {
             var view = SettlementQueries.decodeClaim(claimId, query(SettlementQueries.CLAIM, claimId.bytes()))
                     .orElseThrow(() -> new UserExits.Refused("the node has no committed claim " + claimId.hex()));
             ClaimLeafV1 leaf = view.leaf();
-            var tokens = leaf.value().entries().keySet().stream().filter(asset -> !asset.isAda()).toList();
-            if (tokens.size() != 1) throw new UserExits.Refused("claim " + claimId.hex() + " is not a lane claim");
-            AssetId lane = tokens.getFirst();
+            // The lane comes from the claim's vault id through the committed registry, never from its value, so a
+            // credit-only (lovelace) lane withdrawal exits too.
+            AssetId lane = laneOfVault(leaf.vaultId());
             org.yanoproject.x.assets.cardano.support.settlement.VaultPins pins = openPins().lane(lane);
             ResolvedOutput exitMode = exitModeThread();
             UserExits.Mode mode = UserExits.mode(exitMode);
@@ -1711,6 +1729,9 @@ public final class GatewayDevnet {
             // The mirror is checked only once the cheap preconditions passed, so a refusal names the real reason.
             ShardMirror mirror = view.status().status() == org.yanoproject.x.assets.contracts.SettlementRecords
                     .ClaimStatus.RESERVED ? openShardMirror(shard, shardInput) : ShardMirror.of(shard, List.of());
+            System.out.println("{\"claim\":\"" + claimId.hex() + "\",\"lane\":\"" + lane + "\",\"recipient\":\""
+                    + HEX.formatHex(leaf.recipient()) + "\",\"value\":\"" + leaf.value() + "\",\"vaultLovelace\":"
+                    + leaf.vaultLovelace() + ",\"mode\":\"" + (mode.exit() ? "EXIT" : "NORMAL") + "\"}");
             var built = UserExits.exitClaim(context, leaf, view.status().status(), anchorHeight, proofs, mirror,
                     w.validFromMs(), evaluator(backend));
             signAndSubmit("exit-claim", built.cbor(), built.txId(), feeWallet, submit);

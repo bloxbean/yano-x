@@ -316,7 +316,28 @@ drill() {
   gw refund-released "$D2TX#0" submit | tee -a "$EVIDENCE"
   if spent_on_l1 "$D2TX#0"; then pass "RefundReleased confirmed; deposit $D2TX#0 spent"; else fail "refund"; fi
 
-  note "step 10: permissionless Exit: not run (ADR-059 D8e exit delay floor 6 h on chain; the ledger's exit-delay-ms is in [6 h, 30 d])"
+  note "step 10: the user's trustless way out (gw user-exit commands; proofs from node B)"
+  refused() { # <expected text> <gw args...>: the command must refuse with that reason, submitting nothing
+    local want=$1 out; shift
+    out=$(GW_PROOFS=http://localhost:$HTTP_B/api/v1/app-chain/ gw "$@" 2>/dev/null)
+    local reason; reason=$(echo "$out" | jq -r 'select(.refused) | .refused' 2>/dev/null)
+    if [ -n "$reason" ] && [[ "$reason" == *"$want"* ]]; then
+      pass "gw $1 refused: $(echo "$reason" | cut -c1-220)"
+    else fail "gw $* did not refuse with '$want': $out"; fi
+  }
+  note "    mode: $(gw exit-mode)"
+  refused "nothing is left to exit" exit-claim "$(claim_of "$LANE" | jq -r .claimId)" user1 submit
+  I=$(gw withdraw-lane user1 OVNEW 5000000 500000 | jq -r .intentId)
+  until_true 60 receipt_applied "$I" || fail "exit-only withdrawal: $(gwn a receipt "$I")"
+  XC=$(claim_of "$LANE" | jq -r .claimId)
+  note "    exit-only claim (0.5 ADA, below min-queued-vault-lovelace): $(claim_of "$LANE")"
+  until_true 120 anchored_at_least "$(claim_of "$LANE" | jq -r .reservedHeight)"
+  refused "exit delay" exit-claim "$XC" user1 submit
+  refused "exit mode" balance-exit OVNEW user1 submit
+  refused "exit mode" refund-uncredited "$(echo "$D" | jq -r .tx)#0" submit
+  refused "exit mode" refund-absent "$(echo "$D" | jq -r .tx)#0" submit
+  note "    a paid permissionless Exit needs the 6 h on-chain delay floor (ADR-059 D8e): after it, run"
+  note "    gw exit-claim $XC user1 submit"
 
   note "step 11: restart node B; identical root, genesis id and capability-manifest digest"
   stop_node b; sleep 3; start_node b app; wait_ready $HTTP_B 120 && wait_synced b 300
