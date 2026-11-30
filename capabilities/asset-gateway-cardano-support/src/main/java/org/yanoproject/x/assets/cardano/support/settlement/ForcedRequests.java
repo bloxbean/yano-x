@@ -46,8 +46,8 @@ import java.util.TreeMap;
  *       to the validity upper bound and a window of at most {@code maxMintWindowMs}. The requester funds it from its
  *       own key, so it is the only signer. A withdrawal names a vault or lane id and an exact amount or {@code ALL};
  *       a D18 release names the held deposit's {@code DepositId} and {@code ALL} (the recipient is ignored).</li>
- *   <li>{@link #burn}: the R2 burn of one requester's requests, refunding at least their summed lovelace to the
- *       requester's key, the fee and collateral from key-held inputs and no other script input: either with each
+ *   <li>{@link #burn}: the R2 burn of one requester's requests, refunding at least their summed lovelace, and every
+ *       other token they carry, to the requester's key, the fee and collateral from key-held inputs and no other script input: either with each
  *       record's inclusion proof under the referenced live anchor ({@link Recorded}), or with the exit-mode thread in
  *       {@code EXIT} ({@link InExitMode}).</li>
  * </ul>
@@ -316,6 +316,9 @@ public final class ForcedRequests {
         if (requests.isEmpty()) throw new UserExits.Refused("there is no request to burn");
         byte[] requester = null;
         BigInteger requested = BigInteger.ZERO;
+        // R9: an inbox output may also carry other policies' tokens (R1 constrains only its own policy); they go back
+        // to the requester with the lovelace, never to the fee payer's change.
+        TreeMap<AssetId, BigInteger> carried = new TreeMap<>();
         TreeMap<ResolvedOutput.Outpoint, ResolvedOutput> spent = new TreeMap<>();
         Map<ResolvedOutput.Outpoint, Hash32> ids = new LinkedHashMap<>();
         for (ResolvedOutput request : requests) {
@@ -329,6 +332,11 @@ public final class ForcedRequests {
             }
             requester = datum.requesterKeyHash();
             requested = requested.add(request.lovelace());
+            request.assets().forEach((asset, quantity) -> {
+                if (!Arrays.equals(asset.policyId(), pins.inboxPolicyId())) {
+                    carried.merge(asset, quantity, BigInteger::add);
+                }
+            });
             if (spent.put(request.outpoint(), request) != null) {
                 throw new UserExits.Refused("request " + request.outpoint() + " is listed twice");
             }
@@ -378,7 +386,7 @@ public final class ForcedRequests {
             }
         }
         ProtocolParams pp = context.protocolParams();
-        TransactionOutput refund = PayoutTxBuilder.output(pins.keyAddress(requester), requested, Map.of(), null);
+        TransactionOutput refund = PayoutTxBuilder.output(pins.keyAddress(requester), requested, carried, null);
         BigInteger supplement = PayoutTxBuilder.coveredMinAda(refund, pp).subtract(requested).max(BigInteger.ZERO);
         refund.getValue().setCoin(requested.add(supplement));
         List<TransactionOutput> outputs = new ArrayList<>(List.of(refund,

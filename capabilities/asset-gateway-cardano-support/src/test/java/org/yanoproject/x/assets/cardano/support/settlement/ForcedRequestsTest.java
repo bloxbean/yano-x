@@ -203,6 +203,27 @@ class ForcedRequestsTest {
         assertThat(burned.transaction().getBody().getRequiredSigners()).isNullOrEmpty();
     }
 
+    /** R9: another policy's token on a request output goes back to the requester with the refund. */
+    @Test
+    void otherTokensOnARequestGoBackToTheRequester() {
+        ForcedRequests.Minted minted = mint(withdrawal(Optional.empty()));
+        AssetId extra = AssetId.of(PayoutWorld.filled(28, 0x3e), new byte[] {0x01});
+        TreeMap<AssetId, BigInteger> assets = new TreeMap<>(minted.request().assets());
+        assets.put(extra, BigInteger.valueOf(7));
+        ResolvedOutput carrying = world.add(new ResolvedOutput(PayoutWorld.outpoint(0x7d, 0), pins.inboxAddress(),
+                minted.request().lovelace(), assets, minted.request().inlineDatum(), Optional.empty()));
+        world.state.put(pins.forcedKey(minted.requestId()), new byte[] {1});
+        world.reanchor(1_001);
+        ForcedRequests.Burned burned = ForcedRequests.burn(feeContext(), List.of(carrying),
+                new ForcedRequests.Recorded(world.anchor, key -> Optional.of(world.state.proof(key))),
+                world.evaluator());
+        evaluate(burned.transaction(), burned.cbor(), burned.resolvedInputs());
+        var refund = burned.transaction().getBody().getOutputs().getFirst();
+        assertThat(SettleBodyCheck.addressBytes(refund)).isEqualTo(REQUESTER_ADDRESS);
+        assertThat(SettleBodyCheck.assets(refund)).containsEntry(extra, BigInteger.valueOf(7)).hasSize(1);
+        assertThat(refund.getValue().getCoin()).isGreaterThanOrEqualTo(carrying.lovelace());
+    }
+
     @Test
     void anUnrecordedRequestOrAProofOfAnotherKeyIsRefused() {
         ForcedRequests.Minted minted = mint(withdrawal(Optional.empty()));
