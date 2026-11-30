@@ -4,7 +4,6 @@ import { encode } from '../lib/cbor';
 import { DEPOSIT_REASONS, depositKeyHex } from '../lib/explorer';
 import { fromHex, toHex } from '../lib/hex';
 import type { IntentDomain } from '../lib/intents';
-import type { Fact } from '../lib/proof';
 
 export const DOMAIN: IntentDomain = {
   networkMagic: 42, addressNetworkId: 0, chainId: 'payments-devnet-1',
@@ -116,15 +115,3 @@ export const HELD_UNLISTED: HeldDeposit = {
     when: 'NOW' }], refundNeeds: 'PAYABLE_REFUND_ADDRESS', anchorHeight: null, note: null },
   committed: { height: 7, stateRoot: '3c'.repeat(32) }
 };
-
-/**
- * A node proof endpoint that proves every fact as stated (the verifier and proofMismatch are tested on their own);
- * {@code refuse} makes the verifier refuse, so a client must not accept what it was asked to verify.
- */
-export function proofEndpoint(refuse = false) {
-  return async (fact: Fact) => ({
-    proof: { committedHeight: fact.height, stateRoot: fact.stateRoot, key: fact.keyHex,
-      presence: fact.valueHex === null ? 'ABSENT' : 'PRESENT', valueHex: fact.valueHex },
-    verification: { valid: !refuse },
-  });
-}

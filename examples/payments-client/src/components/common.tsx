@@ -153,7 +153,7 @@ export function SectionTitle({ icon, children, aside }: { icon?: ReactNode; chil
 }
 
 /** The last value seen (kept across re-reads that are pending or failed). */
-export function useLastVerified<T>(value: T | undefined): T | undefined {
+export function useLast<T>(value: T | undefined): T | undefined {
   const last = useRef<T | undefined>(undefined);
   if (value !== undefined) last.current = value;
   return last.current;

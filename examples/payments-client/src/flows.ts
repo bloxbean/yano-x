@@ -6,9 +6,9 @@
  * the wallet. The UI passes a {@link Reviewer} that shows the review sheet and resolves only when the user approves.
  */
 import {
-  ApiError, type AccountView, type ActionState, type AssetInstructions, type AssetView, type Balance, type Committed,
+  ApiError, type AccountView, type ActionState, type AssetInstructions, type Balance, type Committed,
   type DepositLookup, type DepositRecordView, type GrantView, type HeldDeposit, type Info, type PaymentsApi,
-  type ProofRef, type ReceiptView, type VaultView
+  type ReceiptView, type VaultView
 } from './lib/api';
 import { formatUnits, toBaseUnits } from './lib/amounts';
 import { addressToBech32 } from './lib/bech32';
@@ -18,7 +18,6 @@ import { assetIdText, listingText, short, vaultLabel } from './lib/display';
 import { describeCode } from './lib/errors';
 import { assetView, depositId, laneId, openVaultId, payableRefundAddress, unitOf, type AssetRef } from './lib/lanes';
 import type { Guidance } from './lib/recovery';
-import { decodeDepositValue, decodeReceiptValue, depositKeyHex, receiptKeyHex } from './lib/explorer';
 import { fromHex, randomBytes, toHex } from './lib/hex';
 import { accountIdBech32, ownerAddress, parseAccountId, parseAddress, parseRecipient, recipientAccountId,
   shortId } from './lib/ids';
@@ -442,8 +441,8 @@ function resolutionOf(vault: VaultView): AssetInstructions['resolution'] {
 
 /**
  * The amount-aware builder's outcome for this target (W61): exactly CREDITED (credited at admission: the builder
- * judged the exact amounts) or HELD (a lane or unlisted token, never a dedicated vault), with {@code held} and the
- * resolution agreeing. NEVER_CREDITED, CREDITED_IF_FITS (the instructions' outcome, not the builder's), an unknown or
+ * judged the exact amounts; a dedicated vault or listed lane only, W66) or HELD (a lane or unlisted token, never a
+ * dedicated vault), with {@code held} and the resolution agreeing. NEVER_CREDITED, CREDITED_IF_FITS (the instructions' outcome, not the builder's), an unknown or
  * missing value, or a contradiction stops the flow before any review or signature.
  */
 export function builtOutcome(built: { outcome?: string; held?: boolean; resolution?: string }, vault: VaultView):
@@ -453,7 +452,8 @@ export function builtOutcome(built: { outcome?: string; held?: boolean; resoluti
     throw new Error(`the node built a ${String(built.resolution)} deposit for a ${resolution} target; `
       + 'refusing to sign');
   }
-  if (built.outcome === 'CREDITED' && built.held === false) return 'CREDITED';
+  // W66: an unlisted token is never credited at admission; only a dedicated vault or a listed lane is.
+  if (built.outcome === 'CREDITED' && built.held === false && resolution !== 'UNLISTED') return 'CREDITED';
   if (built.outcome === 'HELD' && built.held === true && resolution !== 'DEDICATED') return 'HELD';
   throw new Error(`the node's outcome for this deposit is ${String(built.outcome)} (held: ${String(built.held)}), `
     + 'not one this client can sign for');
@@ -560,13 +560,10 @@ export const REFUND_STEP = 'Refund on Cardano: a RefundReleased transaction spen
   + 'the refund address in its datum. Your refund key (the depositing wallet) signs it once an anchor at or after the '
   + 'release height is on L1. This client does not build that transaction yet.';
 
-/** What one deposit read established, once validated: a definitive miss, or a decoded, proof-verified record. */
+/** What one deposit read says: no record under this scope, or the node's record. */
 export type DepositRead =
   | { kind: 'miss'; committed?: Committed }
   | { kind: 'record'; held: HeldDeposit };
-
-/** A read that is not a verified answer for the request: shown as "Unavailable", never as a miss. */
-export class Unverified extends Error {}
 
 export interface DepositRequest {
   scope: string;
@@ -577,127 +574,10 @@ export interface DepositRequest {
 }
 
 /**
- * The record decoded from its proof's value when it is exactly the record asked for: the key is this deposit's, the
- * id, vault and output are the request's, the shape is a deposit, and the node's JSON (a consistency check only)
- * agrees field by field; otherwise null. Only the decoded fields are returned.
+ * Reads one deposit by outpoint under one scope, forwarding the entered unit. The client displays what its node
+ * reports: a record when {@code found} is true and the answer's id is depositId(scope, tx, index) recomputed here; a
+ * miss when {@code found} is false or the scope is unknown (404 UNKNOWN_VAULT); any other failure stays an error.
  */
-export function decodedRecord(json: DepositRecordView | undefined, proof: { keyHex?: string; valueHex?: unknown },
-                              id: string, scope: string,
-                              outpoint?: { txId: string; outputIndex: number }): DepositRecordView | null {
-  if (!json || typeof proof.valueHex !== 'string' || !proof.valueHex || proof.keyHex !== depositKeyHex(id)) {
-    return null;
-  }
-  let decoded;
-  try {
-    decoded = decodeDepositValue(proof.valueHex);
-  } catch {
-    return null;
-  }
-  const record: DepositRecordView = { status: decoded.status, reason: decoded.reason, shape: decoded.shape,
-    slot: decoded.slot, beneficiary: decoded.beneficiary, height: decoded.height,
-    registeredQuantity: decoded.registeredQuantity.toString(), lovelace: decoded.lovelace.toString(),
-    creditedAmount: decoded.creditedAmount.toString(), creditedLovelace: decoded.creditedLovelace.toString(),
-    vaultId: decoded.vaultId, txId: decoded.txId, outputIndex: decoded.outputIndex };
-  if (decoded.depositId !== id || decoded.vaultId !== scope || decoded.shape !== 'DEPOSIT'
-    || depositId(decoded.vaultId, decoded.txId, decoded.outputIndex) !== id
-    || (outpoint && (decoded.txId !== outpoint.txId || decoded.outputIndex !== outpoint.outputIndex))) {
-    return null;
-  }
-  for (const key of Object.keys(record) as (keyof DepositRecordView)[]) {
-    if (json[key] === undefined || String(json[key]) !== String(record[key])) return null;
-  }
-  return record;
-}
-
-/**
- * The lane a record is under, from the chain info as it is now, by lane id and asset: the listed lane whose id is
- * {@code scope} and whose asset is {@code asset}; null when no lane is listed under it; 'conflict' when the info's
- * lane is another asset, or the node's own lane object disagrees with the info's.
- */
-export function resolveLane(info: Info, scope: string, asset: AssetView,
-                            claimed: HeldDeposit['lane'] | undefined): VaultView | null | 'conflict' {
-  const lane = info.vaults.find((vault) => vault.vaultId === scope && vault.kind === 'LANE') ?? null;
-  if (lane && unitOf(lane.asset) !== asset.unit) return 'conflict';
-  if (claimed && (!lane || claimed.vaultId !== lane.vaultId || unitOf(claimed.asset) !== unitOf(lane.asset)
-    || claimed.ticker !== lane.ticker || claimed.decimals !== lane.decimals)) {
-    return 'conflict';
-  }
-  return lane;
-}
-
-/** Whether a proof fact's inclusion proof verifies against the root it names (the node's verifier and its key). */
-export async function proofHolds(api: PaymentsApi, proof: { keyHex: string; valueHex: string | null; height: number },
-                                 committed: Committed): Promise<boolean> {
-  if (proof.height !== committed.height) return false;
-  return (await verifyFact(api, { keyHex: proof.keyHex, valueHex: proof.valueHex, height: committed.height,
-    stateRoot: committed.stateRoot })).ok;
-}
-
-/**
- * The one validator of a deposit read, for the first read and every re-read: the answer must name the scope and
- * DepositId asked, and its proof must be of that deposit's key at the answer's committed point. A negative answer is
- * a miss only with found=false, no record and, if it carries a proof, one of this key with no value. A positive one
- * is accepted only once its inclusion proof verifies against the committed root and the decoded record is exactly the
- * output asked; only the decoded fields are kept. Anything else throws {@link Unverified}.
- */
-export async function validateRead(api: PaymentsApi, info: Info, request: DepositRequest,
-                                   answer: DepositLookup | 'not-found', notFoundBody?: Record<string, unknown>):
-  Promise<DepositRead> {
-  const id = depositId(request.scope, request.txId, request.outputIndex);
-  const key = depositKeyHex(id);
-  if (answer === 'not-found') {
-    const body = notFoundBody ?? {};
-    const scope = (body.scope as { vaultId?: unknown } | undefined)?.vaultId;
-    if (scope !== request.scope || body.depositId !== id || body.deposit !== undefined || body.found === true) {
-      throw new Unverified('the node\'s miss is not for this deposit');
-    }
-    return provedMiss(api, info, key, body.proof as ProofRef | undefined, body.committed as Committed | undefined);
-  }
-  if (answer.scope?.vaultId !== request.scope || answer.depositId !== id || !answer.committed) {
-    throw new Unverified('the node answered for another deposit');
-  }
-  if (answer.found === false) {
-    if (answer.deposit !== undefined) throw new Unverified('the node\'s miss carries a record');
-    return provedMiss(api, info, key, answer.proof, answer.committed);
-  }
-  if (answer.found !== true || !answer.proof || answer.proof.keyHex !== key
-    || answer.proof.height !== answer.committed.height) {
-    throw new Unverified('the node\'s record is not proved at its committed point');
-  }
-  const record = decodedRecord(answer.deposit, answer.proof, id, request.scope, request);
-  if (!record) throw new Unverified('the node\'s record is not the record of this output');
-  const asset = assetView(request.asset ?? { policyId: '', assetName: '' });
-  const lane = resolveLane(info, request.scope, asset, undefined);
-  if (lane === 'conflict') throw new Unverified('the lane under this scope is another token than the one entered');
-  if (!await proofHolds(api, answer.proof, answer.committed)) {
-    throw new Unverified('the record\'s inclusion proof does not verify against the committed root');
-  }
-  return { kind: 'record', held: { depositId: id, laneId: request.scope, asset, listed: !!lane, lane,
-    deposit: record, proof: answer.proof, claim: answer.claim, release: answer.release,
-    recovery: answer.recovery as Guidance | undefined, scopeKind: answer.scope.kind, committed: answer.committed } };
-}
-
-/**
- * A miss counts only as proved (W55, W56): an exclusion proof of exactly this deposit's key, with no value, at the
- * answer's committed height and root, at or after the chain info's point shown (A30), verified against that root.
- */
-async function provedMiss(api: PaymentsApi, info: Info, key: string, proof: ProofRef | undefined,
-                          committed: Committed | undefined): Promise<DepositRead> {
-  if (!committed || !proof || proof.keyHex !== key || proof.valueHex !== null || proof.height !== committed.height) {
-    throw new Unverified('the node\'s miss carries no exclusion proof of this deposit\'s key at its point');
-  }
-  // A30: at or after the chain info's point (the same root at the same height); an older miss proves nothing now.
-  if (committed.height < info.committed.height
-    || (committed.height === info.committed.height && committed.stateRoot !== info.committed.stateRoot)) {
-    throw new Unverified('the node\'s miss is older than the chain\'s current point');
-  }
-  if (!await proofHolds(api, proof, committed)) {
-    throw new Unverified('the exclusion proof does not verify against the committed root');
-  }
-  return { kind: 'miss', committed };
-}
-
-/** Reads one deposit by outpoint under one scope (forwarding the entered unit) and validates the answer. */
 export async function readDeposit(api: PaymentsApi, info: Info, request: DepositRequest): Promise<DepositRead> {
   let answer: DepositLookup;
   try {
@@ -705,14 +585,28 @@ export async function readDeposit(api: PaymentsApi, info: Info, request: Deposit
       request.asset?.policyId ? unitOf(request.asset) : undefined);
   } catch (error) {
     if (error instanceof ApiError && error.status === 404 && error.code === 'UNKNOWN_VAULT') {
-      return validateRead(api, info, request, 'not-found', error.body);
+      return { kind: 'miss', committed: error.body.committed as Committed | undefined };
     }
     throw error;
   }
-  return validateRead(api, info, request, answer);
+  const id = depositId(request.scope, request.txId, request.outputIndex);
+  if (answer.found === false) return { kind: 'miss', committed: answer.committed };
+  if (answer.found !== true || answer.depositId !== id || !answer.deposit || !answer.proof) {
+    throw new Error('the node\'s answer is not the record of this output');
+  }
+  const asset = assetView(request.asset ?? { policyId: '', assetName: '' });
+  const lane = laneOf(info, request.scope);
+  return { kind: 'record', held: { depositId: id, laneId: request.scope, asset, listed: !!lane, lane,
+    deposit: answer.deposit, proof: answer.proof, claim: answer.claim, release: answer.release,
+    recovery: answer.recovery as Guidance | undefined, scopeKind: answer.scope?.kind, committed: answer.committed } };
 }
 
-/** Tries each scope in order; a definitive miss moves on, anything unverified stops the scan. */
+/** The listed lane under {@code scope}, from the chain info (for display). */
+export function laneOf(info: Info, scope: string): VaultView | null {
+  return info.vaults.find((vault) => vault.vaultId === scope && vault.kind === 'LANE') ?? null;
+}
+
+/** Tries each scope in order: a miss moves on to the next; the first record, or any error, ends the scan. */
 export async function findDeposit(api: PaymentsApi, info: Info, scopes: string[], txId: string, outputIndex: number,
                                   asset: AssetRef | null): Promise<DepositRead> {
   let committed: Committed | undefined;
@@ -721,117 +615,51 @@ export async function findDeposit(api: PaymentsApi, info: Info, scopes: string[]
     if (read.kind === 'record') return read;
     committed = read.committed;
   }
-  // Every scope's miss was proved at the chain info's point; the aggregate keeps it.
   return { kind: 'miss', committed };
 }
 
 /**
- * A held-index entry, checked: its record decoded from its proof and bound to its id and lane, its lane resolved
- * from the chain info now (a conflicting lane object is refused). The inclusion proof is verified separately
- * ({@link proofHolds}) before the entry is shown.
+ * An intent's receipt as its node reports it, accepted as this intent's own: the view and (when found) its receipt
+ * name this intent id and action. Proofs are checked on demand ({@link verifyFact}).
  */
-export function checkedHeld(info: Info, held: HeldDeposit): HeldDeposit | null {
-  const record = decodedRecord(held.deposit ?? undefined, held.proof, held.depositId, held.laneId);
-  if (!record) return null;
-  const lane = resolveLane(info, held.laneId, held.asset, held.lane);
-  if (lane === 'conflict') return null;
-  return { ...held, deposit: record, lane, listed: !!lane };
-}
-
-/**
- * An intent's receipt, accepted only as its own (W63): the proof is of {@code receiptKeyHex(intentId)} at the view's
- * committed height; a found receipt is decoded from the proven value, names this intent (and this action), agrees with
- * the JSON, and its inclusion proof verifies against the committed root. The returned receipt fields are the decoded
- * ones. No receipt yet is {@code found: false} with a verified exclusion proof; anything else throws
- * {@link Unverified}, so another intent's receipt never marks this one accepted.
- */
-export async function verifiedReceipt(api: PaymentsApi, intentId: string, action?: string): Promise<ReceiptView> {
+export async function readReceipt(api: PaymentsApi, intentId: string, action?: string): Promise<ReceiptView> {
   const view = await api.receipt(intentId);
-  const key = receiptKeyHex(intentId);
-  if (!view || !view.committed || !view.proof || view.proof.keyHex !== key
-    || view.proof.height !== view.committed.height || (view.intentId !== undefined && view.intentId !== intentId)) {
-    throw new Unverified('the node answered with another intent\'s receipt');
+  if (view.intentId !== intentId) throw new Error('the node answered with another intent\'s receipt');
+  if (view.found && action !== undefined && view.receipt?.action !== action) {
+    throw new Error('the node\'s receipt is for another action');
   }
-  if (view.found !== true) {
-    if (view.found !== false || view.receipt || view.proof.valueHex !== null) {
-      throw new Unverified('the node\'s receipt view contradicts itself');
-    }
-    // A29: "no receipt yet" only as a verified absence, since expiry is judged from it.
-    if (!await proofHolds(api, view.proof, view.committed)) {
-      throw new Unverified('the receipt\'s exclusion proof does not verify against the committed root');
-    }
-    return { ...view, receipt: undefined };
-  }
-  if (typeof view.proof.valueHex !== 'string') throw new Unverified('the receipt has no proven value');
-  let value;
-  try {
-    value = decodeReceiptValue(view.proof.valueHex);
-  } catch {
-    throw new Unverified('the receipt record does not decode');
-  }
-  if (value.intentId !== intentId || (action !== undefined && value.action !== action)) {
-    throw new Unverified('the receipt record is another intent\'s');
-  }
-  if (view.receipt && (view.receipt.outcome !== value.outcome || (view.receipt.reason ?? '') !== value.reason
-    || view.receipt.height !== value.height)) {
-    throw new Unverified('the receipt view disagrees with its proven record');
-  }
-  if (!await proofHolds(api, view.proof, view.committed)) {
-    throw new Unverified('the receipt\'s inclusion proof does not verify against the committed root');
-  }
-  return { ...view, receipt: { accountId: value.accountId, action: value.action, amount: value.amount.toString(),
-    outcome: value.outcome, reason: value.reason, height: value.height } };
+  return view;
 }
 
 /** The node's deposit verdict for one target: its instructions, or a refusal naming why. */
 export type DepositVerdict = { instructions: AssetInstructions } | { refused: ApiError };
 
 const OUTCOMES = new Set(['CREDITED', 'CREDITED_IF_FITS', 'HELD']);
-const RESOLUTIONS = new Set(['DEDICATED', 'LANE', 'UNLISTED']);
-const REFUSALS = new Set(['EXIT_MODE', 'DEPOSITS_PAUSED', 'NEVER_CREDITED', 'VAULT_NOT_ACTIVE',
-  'UNPAYABLE_REFUND_ADDRESS']);
-/**
- * Refusals the route gives before it resolves a target (the request itself cannot be served): definitive, shown with
- * their message, and not retried; they name no target or point to bind.
- */
-export const PRE_TARGET_REFUSALS = new Set(['PROGRAMMABLE_VAULT', 'ACCOUNT_NOT_REGISTERED', 'UNSUPPORTED_ADDRESS',
-  'WRONG_NETWORK', 'DATUM_TOO_LARGE', 'UNLISTED_ASSET', 'UNKNOWN_VAULT']);
 
 /**
- * Accepts the node's deposit verdict only when it is a recognized outcome (or refusal) for exactly the target asked
- * ({@code vaultId}: the dedicated vault or the lane id), judged at the chain info's committed point; anything else
- * throws {@link Unverified} and nothing of it is promised.
+ * The node's verdict for a deposit to {@code vaultId}: instructions with a known outcome for that target, or a
+ * refusal (any 4xx with a code: definitive, shown with its message, not retried). Anything else is an error.
  */
-export function checkVerdict(verdict: DepositVerdict, vaultId: string, info: Info): DepositVerdict {
-  if ('refused' in verdict && PRE_TARGET_REFUSALS.has(verdict.refused.code)) return verdict;
-  const answer: { vaultId?: unknown; committed?: Committed } = 'refused' in verdict
-    ? (verdict.refused.body ?? {}) as { vaultId?: unknown; committed?: Committed } : verdict.instructions;
-  if ('refused' in verdict && !REFUSALS.has(verdict.refused.code)) {
-    throw new Unverified(`the node refused with ${verdict.refused.code}`);
+export function checkVerdict(verdict: DepositVerdict, vaultId: string): DepositVerdict {
+  if ('refused' in verdict) return verdict;
+  if (!OUTCOMES.has(verdict.instructions.outcome)) {
+    throw new Error(`the node's verdict ${String(verdict.instructions.outcome)} is not one this client knows`);
   }
-  if ('instructions' in verdict && (!OUTCOMES.has(verdict.instructions.outcome)
-    || !RESOLUTIONS.has(verdict.instructions.resolution)
-    || verdict.instructions.held !== (verdict.instructions.outcome === 'HELD'))) {
-    throw new Unverified('the node\'s verdict is not one this client knows');
-  }
-  if (answer.vaultId !== vaultId) throw new Unverified('the node\'s verdict is for another target');
-  if (answer.committed?.height !== info.committed.height || answer.committed.stateRoot !== info.committed.stateRoot) {
-    throw new Unverified('the node\'s verdict is not at the chain\'s current point');
-  }
+  if (verdict.instructions.vaultId !== vaultId) throw new Error('the node\'s verdict is for another target');
   return verdict;
 }
 
 /** Reads and checks the verdict for a deposit of {@code unit} to {@code vaultId}. */
-export async function readVerdict(api: PaymentsApi, info: Info, unit: string, vaultId: string, address: string,
+export async function readVerdict(api: PaymentsApi, unit: string, vaultId: string, address: string,
                                   accountId: string): Promise<DepositVerdict> {
   let verdict: DepositVerdict;
   try {
     verdict = { instructions: await api.assetDepositInstructions(unit, address, accountId) };
   } catch (error) {
-    if (!(error instanceof ApiError) || error.status < 400 || error.status >= 500) throw error;
+    if (!(error instanceof ApiError) || error.status < 400 || error.status >= 500 || !error.code) throw error;
     verdict = { refused: error };
   }
-  return checkVerdict(verdict, vaultId, info);
+  return checkVerdict(verdict, vaultId);
 }
 
 /**

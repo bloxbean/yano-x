@@ -231,31 +231,16 @@ a deposit of an unlisted token, or of a lane that is not creditable yet, is
   for no single token) and `depositId(scope, tx id, output index)`
   (`src/lib/lanes.ts`, the Java formula) and refuses if either differs from what
   the node reported.
-- **Proof-verified records.** Every deposit record the client renders (lookup
-  results, held entries, the deposit tracker, the refund hint) passes one
-  validator (`validateRead` in `src/flows.ts`) on its first read and on every
-  re-read: the answer names the scope asked and `depositId(scope, tx, index)`;
-  its proof is of that deposit's key at the answer's committed height; the
-  record is decoded from the proof's value (`DepositRecordV1`), and its id,
-  vault, output and shape (`DEPOSIT`) are the request's; and the inclusion
-  proof is verified automatically against the committed state root through the
-  node's proof routes before anything is shown. Only the decoded fields are
-  rendered; the JSON is a consistency check (slot, shape and every other field),
-  and a mismatch shows "Unavailable". A negative answer is a miss only with
-  `found: false` (or `404 UNKNOWN_VAULT`) for that scope and id, no record, and
-  a verified exclusion proof of that deposit's key (no value) at the answer's
-  committed height and root, at or after the chain info's point on screen (the
-  same root at the same height); without one, older, or with any value, it is
-  "Unavailable". A lane's
-  ticker, decimals and listing come from the chain info as it is now, by lane id
-  and asset; a held entry whose lane object disagrees shows "Unavailable".
+- **What its node reports.** The client displays the deposit records, held
+  entries, verdicts, guidance and receipts its node reports. **Verify** runs
+  the node's proof verifier on demand.
 - **Lookups stay current.** A dedicated asset is looked up under its vault and
   then, on a chain with an open vault, under its lane id, with the entered token
   sent as `unit` on every read. The lookup (scopes and token) is kept and run
-  again at every new committed point, a miss included. While a record is re-read
-  the last verified one stays shown with its guidance marked as re-reading; a
-  failed read shows "Unavailable" with Retry and is retried, never "No deposit
-  is recorded".
+  again at every new committed point, a miss included (`found: false` or
+  `404 UNKNOWN_VAULT`). While a record is re-read the last one stays shown with
+  its guidance marked as re-reading; a failed read shows "Unavailable" with
+  Retry and is retried, never "No deposit is recorded".
 - **Credited, held or never credited.** A deposit to a dedicated vault or a
   creditable lane is credited at admission if the amount fits the account's
   balance limits: the instructions say `CREDITED_IF_FITS` (they probe the
@@ -269,27 +254,21 @@ a deposit of an unlisted token, or of a lane that is not creditable yet, is
   deposit sheet shows the node's instructions verdict (re-read whenever the
   chain's committed point or freeze changes) and builds nothing while it is
   being read or when it refuses. The verdict counts only if it is a known
-  outcome (or refusal) for exactly the target asked (`vaultId`) at the chain
-  info's committed point (refusals carry `vaultId` and `committed` too); a
-  failed read shows Retry and is retried. The client also refuses a change address the open vault cannot refund to
-  (`payableRefundAddress`). Before the review, the builder's answer must be for
+  outcome for the target asked (`vaultId`); any coded 4xx is a definitive
+  refusal, shown with its message and not retried; a failed read shows Retry
+  and is retried. The client also refuses a change address the open vault
+  cannot refund to (`payableRefundAddress`). Before the review, the builder's answer must be for
   this target (`vaultId`, `resolution`) with an outcome it can give: exactly
-  `CREDITED` (credited at admission, judged with the exact amounts) or `HELD`
-  (a lane or unlisted token, `held: true`). `NEVER_CREDITED`, the instructions'
-  `CREDITED_IF_FITS`, an unknown value or a contradiction stops the flow: no
-  review, no signature. Route refusals made before any target is resolved
-  (`PROGRAMMABLE_VAULT`, `ACCOUNT_NOT_REGISTERED`, `UNSUPPORTED_ADDRESS`,
-  `WRONG_NETWORK`, `DATUM_TOO_LARGE`, `UNLISTED_ASSET`, `UNKNOWN_VAULT`) are
-  shown as definitive refusals with their message, not retried.
-- **Own receipts only.** A claim, release (or any intent) is shown accepted only
-  from its own receipt: the receipt key is derived from the tracked intent id,
-  the record is decoded from the proven value and must name that intent and
-  action, and its inclusion proof is verified. Another intent's receipt never
-  marks it accepted or raises a toast. While the receipt cannot be verified the
-  card says "Unavailable: the receipt could not be verified" and keeps checking;
-  it shows EXPIRED only on a verified absence of the receipt read after the
-  intent's expiry plus a grace period, so an executed intent is never shown as
-  expired.
+  `CREDITED` for a dedicated vault or listed lane (credited at admission,
+  judged with the exact amounts) or `HELD` (a lane or unlisted token,
+  `held: true`). `NEVER_CREDITED`, the instructions' `CREDITED_IF_FITS`,
+  `CREDITED` for an unlisted token, an unknown value or a contradiction stops
+  the flow: no review, no signature.
+- **Own receipts only.** A claim or release (or any intent) is shown accepted
+  only from a receipt that names its own intent id and action. While the
+  receipt cannot be read the card says "Unavailable" and keeps checking; it
+  shows EXPIRED only when the node reports no receipt after the intent's expiry
+  plus a grace period.
 - **Reasons are facts.** A reason code's text (badges, tooltips, toasts) says
   what the ledger recorded; what to do next comes only from the node's current
   guidance.
@@ -309,7 +288,7 @@ a deposit of an unlisted token, or of a lane that is not creditable yet, is
 - **Recovery guidance.** What the owner of a deposit can do is computed by the
   node, which has every fact (`DepositRecovery`: the deposit route's and held
   entries' `recovery`; shape and cases in `recovery-vectors-v1.json`). The
-  client only renders it (`src/lib/recovery.ts`), for a verified record, and
+  client only renders it (`src/lib/recovery.ts`), for the record it reports, and
   re-reads it whenever the chain's committed point or freeze changes; while it
   is behind or being read it shows "Unavailable" and the Claim and Release
   buttons are disabled. Normal mode: claim as the ledger's own claim verdict
@@ -647,16 +626,6 @@ wallet signs with, so they can't own an account.
   deposit scope and `depositId` are recomputed here. It is not a trustless light
   client; for that, verify proofs with `sdk/proof-verifier` against a root you
   trust (for example the L1 anchor).
-- **Known display-integrity follow-ups** (the node is trusted for these today):
-  binding a held entry to its `ap/held` index leaf and deriving its token's
-  policy from it (W49, W57); requiring a record's point and the chain info's
-  mode and point to agree in both directions (W58); refusing a verdict that
-  contradicts the guidance shown with it (W59); checking that the instructions
-  echo the requested beneficiary (W60); verifying explorer outcomes
-  automatically instead of on **Verify** (W62); showing non-deposit record
-  shapes found by the lookup as such rather than as unavailable (W65); and the
-  review items A26 and A27.
-
 - Proofs: **Verify** fetches the native proof of the shown key at the view's
   committed height, from a route the client builds itself. It requires the
   proof's key, value, height and state root to be the view's, and asks the

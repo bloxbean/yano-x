@@ -8,7 +8,7 @@ import { keepPreviousData, useQueries, useQuery, useQueryClient, type QueryClien
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   DEPOSIT_DEADLINE_MS, forgetSession, loadSessions, ownsAccount, chooseAccount as pickAccount, readDeposit,
-  verifiedReceipt,
+  readReceipt,
   type DepositSubmitted, type FlowContext, type ReviewRequest, type Submitted
 } from './flows';
 import {
@@ -58,10 +58,10 @@ export const EXPIRY_GRACE_MS = 30_000;
 export function receiptQuery(api: PaymentsApi, item: IntentActivity) {
   return {
     queryKey: ['receipt', api.chainId, item.intentId],
-    // W63: only this intent's own receipt, decoded from its proven value and verified, counts.
-    queryFn: () => verifiedReceipt(api, item.intentId, item.action),
-    // Polls until the receipt is verified, or its verified absence is read after expiry and grace (A29); a read that
-    // fails verification keeps polling.
+    // W63: only this intent's own receipt (its intent id, and action when found) counts.
+    queryFn: () => readReceipt(api, item.intentId, item.action),
+    // Polls until the receipt is found, or its absence is read after expiry and grace (A29); a failed read keeps
+    // polling.
     refetchInterval: (query: { state: { data?: ReceiptView; status: string; dataUpdatedAt: number } }) =>
       query.state.status !== 'error' && (query.state.data?.found
         || (query.state.data && query.state.dataUpdatedAt > item.notAfterMs + EXPIRY_GRACE_MS)) ? false : 2_000,
@@ -72,7 +72,7 @@ export function receiptQuery(api: PaymentsApi, item: IntentActivity) {
 
 export interface DepositState {
   found: boolean;
-  /** The record decoded from its proof, its inclusion proof verified against the answer's committed root. */
+  /** The node's record of the tracked output. */
   deposit?: DepositRecordView;
   /** The node's guidance for it, at {@link committed}. */
   recovery?: Guidance;
@@ -80,9 +80,9 @@ export interface DepositState {
 }
 
 /**
- * A tracked deposit's record through the one deposit validator ({@link readDeposit}): proof-verified, bound to the
+ * A tracked deposit's record as its node reports it ({@link readDeposit}): bound to the
  * scope, id and output, with the node's guidance. {@code point} is the chain's committed point and freeze the guidance
- * must be at: a new point re-reads it, keeping the last verified record shown meanwhile. A failed read is an error
+ * must be at: a new point re-reads it, keeping the last record shown meanwhile. A failed read is an error
  * (shown as unavailable and retried), never "not found".
  */
 export function depositQuery(api: PaymentsApi, info: Info, item: DepositSubmitted, point = '') {
@@ -112,8 +112,8 @@ export type IntentState =
   | { state: 'accepted' | 'rejected'; reason: string; height: number; fact: Fact };
 
 /**
- * An intent's state from its verified receipt read ({@link receiptQuery}): final from its own receipt; unavailable
- * while the read fails verification; expired only on a verified absence read after expiry and grace (A29), so an
+ * An intent's state from its receipt read ({@link receiptQuery}): final from its own receipt; unavailable while the
+ * read fails; expired only on an absence read after expiry and grace (A29), so an
  * executed intent is never shown as expired.
  */
 export function intentState(item: IntentActivity, read: { data?: ReceiptView; isError?: boolean;

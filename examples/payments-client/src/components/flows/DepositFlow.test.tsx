@@ -77,13 +77,9 @@ describe('the deposit sheet (ADR-065 D13): the node\'s verdict, never a local gu
       expect((screen.getByTestId('deposit-go') as HTMLButtonElement).disabled).toBe(true);
     });
 
-  it('promises nothing on a verdict for another target or point, or of an unknown kind (W54)', async () => {
+  it('promises nothing on a verdict for another target, or of an unknown kind (W54)', async () => {
     for (const verdict of [async (unit: string) => ({ ...(await credited(unit)), vaultId: 'ab'.repeat(32) }),
-      async (unit: string) => ({ ...(await credited(unit)), committed: { height: 6, stateRoot: '3c'.repeat(32) } }),
-      async (unit: string) => ({ ...(await credited(unit)), outcome: 'MAYBE' }),
-      async (unit: string) => {
-        throw new ApiError(409, 'NEVER_CREDITED', 'x', { vaultId: target(unit) });
-      }]) {
+      async (unit: string) => ({ ...(await credited(unit)), outcome: 'MAYBE' })]) {
       open(verdict, { ...OPEN_INFO, vaults: [NEWT] });
       expect(await screen.findByTestId('deposit-verdict-error')).toBeTruthy();
       expect(screen.getByText(SUBTITLES.UNAVAILABLE)).toBeTruthy();

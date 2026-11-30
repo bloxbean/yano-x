@@ -1,9 +1,8 @@
-import { useQuery } from '@tanstack/react-query';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { Hourglass, Inbox, PackageCheck, Search, Undo2 } from 'lucide-react';
 import { useState } from 'react';
 import {
-  checkedHeld, claimDeposit, findDeposit, heldAmount, proofHolds, readDeposit, releaseDeposit, resolveLane, scopesOf,
-  Unverified, type DepositRead, type Submitted
+  claimDeposit, findDeposit, heldAmount, laneOf, readDeposit, releaseDeposit, scopesOf, type DepositRead, type Submitted
 } from '../flows';
 import type { AccountView, ActionState, Committed, HeldDeposit, Info } from '../lib/api';
 import { assetIdText, factOf, laneState, listingBadge, listingText, policyText, short } from '../lib/display';
@@ -12,7 +11,7 @@ import { assetNameText, type AssetRef } from '../lib/lanes';
 import { recoveryText, type Guidance } from '../lib/recovery';
 import { usePayments } from '../state';
 import { Badge, Button, Card, ErrorBox, Field, inputClass, Mono } from '../ui';
-import { ProofCheck, SectionTitle, useAction, useLastVerified } from './common';
+import { ProofCheck, SectionTitle, useAction } from './common';
 
 /** The ledger's refusal codes as one readable line. */
 export function blockedText(state: ActionState | undefined): string | null {
@@ -38,19 +37,9 @@ export function stale(committed: Committed | undefined, guidance: Guidance | und
 }
 
 /**
- * A verified record with its lane resolved from the chain info as it is now (by lane id and asset), or null when
- * that lane conflicts with the record's asset or with the lane object the node sent ({@code claimed}).
- */
-export function withCurrentLane(info: Info, held: HeldDeposit, claimed?: HeldDeposit['lane']): HeldDeposit | null {
-  const lane = resolveLane(info, held.laneId, held.asset, claimed);
-  return lane === 'conflict' ? null : { ...held, lane, listed: !!lane };
-}
-
-/**
  * ADR-065 D13: the account's held deposits (tokens not yet creditable), each with Claim and Release, one signature
- * each through the review sheet. Each record is decoded from its proof, its inclusion proof verified against the
- * index's committed root, and only then shown; what it means is the node's guidance. The index lists at most 32; a
- * later one is found by its L1 output below.
+ * each through the review sheet. Each record is the node's, its lane label from the chain info; what it means is the
+ * node's guidance. The index lists at most 32; a later one is found by its L1 output below.
  */
 export function HeldDeposits({ info, view }: { info: Info; view: AccountView }) {
   const held = view.held;
@@ -73,7 +62,7 @@ export function HeldDeposits({ info, view }: { info: Info; view: AccountView }) 
       )}
       <div className="grid gap-3">
         {held.entries.map((entry) => (
-          <HeldEntry key={entry.depositId} info={info} view={view} entry={entry} committed={held.committed} />
+          <HeldCard key={entry.depositId} held={onDisplay(info, entry, held.committed)} view={view} />
         ))}
       </div>
       {held.full && (
@@ -85,52 +74,10 @@ export function HeldDeposits({ info, view }: { info: Info; view: AccountView }) 
   );
 }
 
-function Unavailable({ id, text }: { id: string; text: string }) {
-  return <Card className="p-4 text-xs text-muted" data-testid={`held-${id}`}>{text}</Card>;
-}
-
-/**
- * One held-index entry: checked (decoded record bound to its id and lane, lane object agreeing with the chain info)
- * and its inclusion proof verified at the index's committed point before it is shown. While a new point's entry is
- * verified, or if that re-read fails, the last verified record stays shown with its guidance marked as re-reading.
- */
-function HeldEntry({ info, view, entry, committed }: { info: Info; view: AccountView; entry: HeldDeposit;
-  committed: Committed | undefined }) {
-  const { api } = usePayments();
-  const verified = useQuery({
-    // The whole entry (record, lane object, verdicts, guidance) at its point: any change is verified again.
-    queryKey: ['held-verified', api?.chainId, entry.depositId, JSON.stringify(entry), committed?.height,
-      committed?.stateRoot],
-    queryFn: async (): Promise<HeldDeposit> => {
-      const checked = checkedHeld(info, { ...entry, committed });
-      if (!checked) throw new Unverified('the record or its lane does not match the deposit');
-      if (!committed || !await proofHolds(api!, entry.proof, committed)) {
-        throw new Unverified('the record\'s inclusion proof does not verify against the committed root');
-      }
-      return checked;
-    },
-    enabled: !!api,
-    retry: false,
-    refetchInterval: (query) => query.state.status === 'error' && !(query.state.error instanceof Unverified)
-      ? 5_000 : false,
-  });
-  const last = useLastVerified(verified.data);
-  if (verified.error instanceof Unverified) {
-    return <Unavailable id={entry.depositId}
-      text={`Unavailable: the node's record for deposit ${short(entry.depositId, 6)} does not verify.`} />;
-  }
-  const shown = verified.data ?? last;
-  if (!shown) {
-    return <Unavailable id={entry.depositId} text={verified.isError
-      ? `Unavailable: deposit ${short(entry.depositId, 6)} could not be verified (${errorMessage(verified.error)}).`
-      : `Verifying deposit ${short(entry.depositId, 6)}…`} />;
-  }
-  const current = withCurrentLane(info, shown, entry.lane);
-  if (!current) {
-    return <Unavailable id={entry.depositId}
-      text={`Unavailable: the lane the node shows for deposit ${short(entry.depositId, 6)} is not the chain's.`} />;
-  }
-  return <HeldCard held={current} view={view} rereading={verified.data === undefined || verified.isFetching} />;
+/** A held entry as displayed: at the index's committed point, its lane label from the chain info by lane id. */
+export function onDisplay(info: Info, entry: HeldDeposit, committed: Committed | undefined): HeldDeposit {
+  const lane = laneOf(info, entry.laneId);
+  return { ...entry, committed: committed ?? entry.committed, lane, listed: !!lane };
 }
 
 /**
@@ -239,13 +186,6 @@ export interface Lookup {
   serial: number;
 }
 
-function sameLookup(a: unknown, b: Lookup | null): boolean {
-  if (!a || !b) return false;
-  const { serial: _a, ...left } = a as Lookup;
-  const { serial: _b, ...right } = b;
-  return JSON.stringify(left) === JSON.stringify(right);
-}
-
 /** A deposit read by its L1 output: one beyond the held index, a released one, or any open-vault output. */
 function FindDeposit({ info, view }: { info: Info; view: AccountView }) {
   const { api } = usePayments();
@@ -254,18 +194,16 @@ function FindDeposit({ info, view }: { info: Info; view: AccountView }) {
   const [unit, setUnit] = useState('');
   const [inputError, setInputError] = useState<string | null>(null);
   const [lookup, setLookup] = useState<Lookup | null>(null);
-  // The lookup, misses included, is re-run through the one validator whenever the chain's committed point or freeze
-  // changes; the previous answer for the same lookup stays shown meanwhile, marked as re-reading.
+  // The lookup, misses included, is re-run whenever the chain's committed point or freeze changes; the previous
+  // answer stays shown meanwhile, its guidance marked as re-reading.
   const found = useQuery({
     queryKey: ['lookup', api?.chainId, lookup, infoPoint(info)],
     queryFn: (): Promise<DepositRead> => findDeposit(api!, info, lookup!.scopes, lookup!.txId, lookup!.outputIndex,
       lookup!.asset),
     enabled: !!api && !!lookup,
     retry: false,
-    placeholderData: (previous, previousQuery) =>
-      sameLookup(previousQuery?.queryKey[2], lookup) ? previous : undefined,
-    refetchInterval: (query) => query.state.status === 'error' && !(query.state.error instanceof Unverified)
-      ? 5_000 : false,
+    placeholderData: keepPreviousData,
+    refetchInterval: (query) => query.state.status === 'error' ? 5_000 : false,
   });
   const go = () => {
     setInputError(null);
@@ -290,26 +228,20 @@ function FindDeposit({ info, view }: { info: Info; view: AccountView }) {
   const rereading = found.isPlaceholderData || found.isFetching;
   let result: { text: string; held?: HeldDeposit } | null = null;
   if (lookup) {
-    if (found.error instanceof Unverified) {
-      result = { text: `Unavailable: ${found.error.message}; nothing of the node's answer is shown.` };
+    if (found.isError) {
+      result = { text: `Unavailable: the node did not answer (${errorMessage(found.error)}). Retrying.` };
     } else if (!read) {
-      result = { text: found.isError ? `Unavailable: the node did not answer (${errorMessage(found.error)}). Retrying.`
-        : 'Reading the deposit at the chain\'s current height…' };
+      result = { text: 'Reading the deposit at the chain\'s current height…' };
     } else if (read.kind === 'miss') {
       result = { text: `No deposit is recorded for ${short(lookup.txId, 6)}#${lookup.outputIndex} under `
         + `${lookup.scopes.map((entry) => short(entry, 6)).join(' or ')}.`
         + (rereading ? ' Re-reading at the chain\'s current height.' : '') };
     } else {
-      const held = withCurrentLane(info, read.held);
-      const record = read.held.deposit!;
-      if (!held) {
-        result = { text: 'Unavailable: the lane under this scope is another token than the one entered.' };
-      } else if (record.beneficiary && record.beneficiary !== view.accountId) {
-        result = { text: `${record.status} (${record.reason}); its beneficiary is another account.` };
-      } else {
-        result = { text: `${record.status} (${record.reason}). ${heldCaption(held, fresh(held, info, rereading))}.`,
-          held };
-      }
+      const held = onDisplay(info, read.held, read.held.committed);
+      const record = held.deposit!;
+      result = record.beneficiary && record.beneficiary !== view.accountId
+        ? { text: `${record.status} (${record.reason}); its beneficiary is another account.` }
+        : { text: `${record.status} (${record.reason}). ${heldCaption(held, fresh(held, info, rereading))}.`, held };
     }
   }
   return (
@@ -331,7 +263,7 @@ function FindDeposit({ info, view }: { info: Info; view: AccountView }) {
       {result && (
         <div className="mt-2 space-y-2">
           <p className="text-xs text-muted" data-testid="find-result">{result.text}</p>
-          {found.isError && !(found.error instanceof Unverified) && (
+          {found.isError && (
             <Button variant="ghost" onClick={() => void found.refetch()} data-testid="find-retry">Retry</Button>
           )}
           {result.held && <HeldCard held={result.held} view={view} rereading={rereading} />}
@@ -342,9 +274,9 @@ function FindDeposit({ info, view }: { info: Info; view: AccountView }) {
 }
 
 /**
- * After an accepted RELEASE_DEPOSIT: the node's guidance for the released record, read through the one deposit
- * validator and re-read whenever the chain's committed point or freeze changes (a freeze replaces RefundReleased with
- * the exit-mode refund at once). Only guidance at the current point is shown.
+ * After an accepted RELEASE_DEPOSIT: the node's guidance for the released record, re-read whenever the chain's
+ * committed point or freeze changes (a freeze replaces RefundReleased with the exit-mode refund at once). Only
+ * guidance at the current point is shown.
  */
 export function RefundHint({ deposit }: { deposit: NonNullable<Submitted['deposit']> }) {
   const { api, info } = usePayments();
@@ -355,17 +287,15 @@ export function RefundHint({ deposit }: { deposit: NonNullable<Submitted['deposi
       outputIndex: deposit.outputIndex!, asset: deposit.asset ?? null }),
     enabled: !!api && !!info && known,
     retry: false,
-    refetchInterval: (query) => query.state.status === 'error' && !(query.state.error instanceof Unverified)
-      ? 5_000 : false,
+    refetchInterval: (query) => query.state.status === 'error' ? 5_000 : false,
   });
   const read = record.data;
   const held = read?.kind === 'record' ? read.held : null;
-  const text = record.error instanceof Unverified ? `Unavailable: ${record.error.message}.`
-    : record.isError ? `Unavailable: the re-read failed (${errorMessage(record.error)}); retrying.`
-      : read?.kind === 'miss' ? 'Unavailable: the node shows no record for the released deposit.'
-        : !held || !fresh(held, info, record.isFetching)
-          ? 'Unavailable: re-reading the released deposit at the chain\'s current height.'
-          : recoveryText(held.recovery!) ?? 'Nothing to do.';
+  const text = record.isError ? `Unavailable: the re-read failed (${errorMessage(record.error)}); retrying.`
+    : read?.kind === 'miss' ? 'Unavailable: the node shows no record for the released deposit.'
+      : !held || !fresh(held, info, record.isFetching)
+        ? 'Unavailable: re-reading the released deposit at the chain\'s current height.'
+        : recoveryText(held.recovery!) ?? 'Nothing to do.';
   return (
     <div className="rounded-xl border border-amber/30 bg-amber/5 px-3 py-2 text-xs text-muted" data-testid="refund-hint">
       <div className="font-semibold text-ink">Next: refund on Cardano</div>

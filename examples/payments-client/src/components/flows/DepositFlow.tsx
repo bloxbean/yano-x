@@ -15,7 +15,7 @@ import { assetNameText, unitOf, type AssetRef } from '../../lib/lanes';
 import { depositQuery, useAccountView, usePayments } from '../../state';
 import { Button, ErrorBox, Field, inputClass, Modal } from '../../ui';
 import {
-  AmountInput, AssetCaption, assetOptionLabel, Stepper, useAction, useLastVerified, type Step
+  AmountInput, AssetCaption, assetOptionLabel, Stepper, useAction, useLast, type Step
 } from '../common';
 import { infoPoint, stale } from '../HeldDeposits';
 
@@ -91,7 +91,7 @@ export function DepositFlow({ onClose, initialVault }: { onClose: () => void; in
   // changes; a failed read is shown with Retry and retried on an interval while it fails.
   const verdict = useQuery({
     queryKey: ['instructions', api?.chainId, unit, vault?.vaultId, account?.accountId, infoPoint(info)],
-    queryFn: (): Promise<Verdict> => readVerdict(api!, info!, unit!, vault!.vaultId, toHex(wallet!.changeAddress),
+    queryFn: (): Promise<Verdict> => readVerdict(api!, unit!, vault!.vaultId, toHex(wallet!.changeAddress),
       account!.accountId),
     enabled: !!api && !!info && !!unit && !!vault && !!wallet && !!account,
     retry: false,
@@ -199,8 +199,8 @@ export function DepositFlow({ onClose, initialVault }: { onClose: () => void; in
 export function DepositTracker({ item, testId, compact }: { item: DepositSubmitted; testId: string; compact?: boolean }) {
   const { api, config, info, now } = usePayments();
   const record = useQuery({ ...depositQuery(api!, info!, item, infoPoint(info)), enabled: !!api && !!info });
-  // The last verified record stays shown while the chain's new point is re-read; a failed read never unshows it.
-  const shown = useLastVerified(record.data?.found ? record.data : undefined);
+  // The last record stays shown while the chain's new point is re-read; a failed read never unshows it.
+  const shown = useLast(record.data?.found ? record.data : undefined);
   const deposit = shown?.deposit;
   const late = !deposit && now > item.submittedAtMs + DEPOSIT_DEADLINE_MS;
   const vault = info?.vaults.find((entry) => entry.vaultId === item.vaultId);

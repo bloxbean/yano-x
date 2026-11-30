@@ -96,7 +96,7 @@ function IntentCard({ item }: { item: IntentActivity }) {
           <p className="text-xs text-rose" data-testid="outcome-detail">{describeCode(state.reason) ?? 'The ledger rejected it.'}</p>
         )}
         {state.state === 'unavailable' && (
-          <p className="text-xs text-amber" data-testid="outcome-detail">Unavailable: the receipt could not be verified.
+          <p className="text-xs text-amber" data-testid="outcome-detail">Unavailable: the receipt could not be read.
             Still checking.</p>
         )}
         {state.state === 'expired' && (

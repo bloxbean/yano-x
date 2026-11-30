@@ -3,13 +3,12 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, type AccountView, type HeldDeposit, type HeldIndex, type Info } from '../lib/api';
+import { ApiError, type AccountView, type HeldIndex, type Info } from '../lib/api';
 import { depositKeyHex } from '../lib/explorer';
 import {
-  ACCOUNT, HELD_NEWT, HELD_UNLISTED, NEWT, OPEN_DOMAIN_ID, OPEN_INFO, OPEN_VAULT_ID, proofEndpoint, provenRecord
+  ACCOUNT, HELD_NEWT, HELD_UNLISTED, NEWT, OPEN_DOMAIN_ID, OPEN_INFO, provenRecord
 } from '../test/fixtures';
 import { depositId, laneId } from '../lib/lanes';
-import type { Fact } from '../lib/proof';
 import type { Guidance } from '../lib/recovery';
 import { AssetCaption, assetOptionLabel } from './common';
 import { heldCaption, HeldDeposits, RefundHint } from './HeldDeposits';
@@ -20,9 +19,12 @@ const payments = vi.hoisted(() => ({
 }));
 vi.mock('../state', () => ({ usePayments: () => payments }));
 
-/** A node whose proof endpoint proves every fact as stated; tests replace {@code deposit}. */
+/**
+ * An honest node whose proof route is down: the client displays what it reports without asking for a proof (only
+ * the Verify button does); tests replace {@code deposit}.
+ */
 function node(deposit: (...args: never[]) => Promise<unknown> = async () => ({})) {
-  return { chainId: 'c', proof: vi.fn(proofEndpoint()), deposit: vi.fn(deposit) };
+  return { chainId: 'c', proof: vi.fn(async () => { throw new Error('proof route down'); }), deposit: vi.fn(deposit) };
 }
 
 beforeEach(() => {
@@ -55,9 +57,6 @@ function wrap(node: ReactNode) {
 const index = (entries = [HELD_NEWT, HELD_UNLISTED], full = false, committed = OPEN_INFO.committed): HeldIndex =>
   ({ entries, count: entries.length, max: 32, full, proof, committed });
 
-/** A held entry as read at another committed point: its proof at that height. */
-const at = (held: HeldDeposit, height: number): HeldDeposit => ({ ...held, proof: { ...held.proof, height } });
-
 const frozenInfo = { ...OPEN_INFO, exitMode: { frozen: true, frozenHeight: 50, height: 60, proof } };
 
 /** A held card once its record has verified. */
@@ -86,24 +85,6 @@ describe('held deposits', () => {
       expect(within(unlisted).getByTestId('held-claim-blocked').textContent).toMatch(/not listed as a lane/);
       expect((within(unlisted).getByTestId('held-release') as HTMLButtonElement).disabled).toBe(false);
     });
-
-  it('verifies each record\'s inclusion proof at the index\'s committed point before showing it (W46)', async () => {
-    const api = node();
-    payments.api = api;
-    wrap(<HeldDeposits info={OPEN_INFO} view={account(index([HELD_NEWT]))} />);
-    // Nothing of the record is shown before its proof verifies.
-    expect(screen.getByTestId(`held-${HELD_NEWT.depositId}`).textContent).toMatch(/^Verifying/);
-    await card(HELD_NEWT.depositId);
-    const fact: Fact = { keyHex: HELD_NEWT.proof.keyHex, valueHex: HELD_NEWT.proof.valueHex, height: 7,
-      stateRoot: OPEN_INFO.committed.stateRoot };
-    expect(api.proof).toHaveBeenCalledWith(fact);
-    cleanup();
-    payments.api = { ...node(), proof: vi.fn(proofEndpoint(true)) };
-    wrap(<HeldDeposits info={OPEN_INFO} view={account(index([HELD_NEWT]))} />);
-    await waitFor(() => expect(screen.getByTestId(`held-${HELD_NEWT.depositId}`).textContent)
-      .toMatch(/^Unavailable: the node's record/));
-    expect(screen.queryByTestId('held-amount')).toBeNull();
-  });
 
   it('claims and releases with one click each through the flow, and says only what was submitted (W52)', async () => {
     const review = vi.fn();
@@ -146,22 +127,7 @@ describe('held deposits', () => {
     expect(container.textContent).toBe('');
   });
 
-  it('renders a record that does not verify against its proof as unavailable, never its JSON', async () => {
-    const forged = { ...HELD_NEWT, deposit: { ...HELD_NEWT.deposit!, registeredQuantity: '999999' } };
-    wrap(<HeldDeposits info={OPEN_INFO} view={account(index([forged]))} />);
-    await waitFor(() => expect(screen.getByTestId(`held-${HELD_NEWT.depositId}`).textContent)
-      .toMatch(/^Unavailable: the node's record/));
-    expect(screen.getByTestId(`held-${HELD_NEWT.depositId}`).textContent).not.toMatch(/9999/);
-  });
-
-  it('renders an entry whose lane object is not the chain info\'s lane as unavailable (W49)', async () => {
-    for (const lane of [{ ...HELD_NEWT.lane!, ticker: 'USDM' }, { ...HELD_NEWT.lane!, decimals: 6 }]) {
-      wrap(<HeldDeposits info={OPEN_INFO} view={account(index([{ ...HELD_NEWT, lane }]))} />);
-      await waitFor(() => expect(screen.getByTestId(`held-${HELD_NEWT.depositId}`).textContent)
-        .toMatch(/^Unavailable/));
-      expect(screen.queryByText(/USDM/)).toBeNull();
-      cleanup();
-    }
+  it('labels a held entry\'s lane from the chain info as it is now, by lane id', async () => {
     // The ticker, decimals and listing badge come from the chain info as it is now.
     const relisted = { ...OPEN_INFO, vaults: OPEN_INFO.vaults.map((vault) => vault.vaultId === NEWT.vaultId
       ? { ...vault, listing: { source: 'GOVERNED' as const, height: 13 } } : vault) };
@@ -184,26 +150,6 @@ describe('held deposits', () => {
     expect((within(newt).getByTestId('held-release') as HTMLButtonElement).disabled).toBe(true);
     const unlisted = screen.getByTestId(`held-${HELD_UNLISTED.depositId}`);
     expect(within(unlisted).getByTestId('held-listing').textContent).toBe('Not listed');
-  });
-
-  it('keeps the last verified record while a new point is verified, marking only its guidance (A22)', async () => {
-    const view = wrap(<HeldDeposits info={OPEN_INFO} view={account(index([HELD_NEWT]))} />);
-    const newt = await card(HELD_NEWT.depositId);
-    // The account's re-read at the next point: its proof is verified again, slowly.
-    let release: () => void = () => {};
-    const api = payments.api as ReturnType<typeof node>;
-    api.proof.mockImplementation((fact: Fact) => new Promise((resolve) => {
-      release = () => resolve(proofEndpoint()(fact));
-    }));
-    const next = { ...OPEN_INFO, committed: { height: 8, stateRoot: '3d'.repeat(32) } };
-    payments.info = next;
-    view.update(<HeldDeposits info={next} view={account(index([at({ ...HELD_NEWT,
-      committed: next.committed }, 8)], false, next.committed))} />);
-    expect(within(newt).getByTestId('held-amount').textContent).toMatch(/12.5 NEWT/);
-    expect(within(newt).getByTestId('held-recovery').textContent).toMatch(/^Unavailable: re-reading/);
-    release();
-    await waitFor(() => expect(within(screen.getByTestId(`held-${HELD_NEWT.depositId}`))
-      .getByTestId('held-recovery').textContent).toMatch(/^Claim it/));
   });
 
   it('discards normal-mode guidance as soon as the freeze arrives, until the node\'s exit guidance is read',
@@ -252,7 +198,7 @@ describe('held deposits', () => {
   });
 });
 
-describe('finding a deposit by its L1 output (W18, W20, W27, W28, W35, W36, W48)', () => {
+describe('finding a deposit by its L1 output (W18, W20, W36, W48)', () => {
   const tx = 'c1'.repeat(32);
   async function find(deposit: (scope: string) => Promise<unknown>, unit: string) {
     payments.api = node(deposit as never);
@@ -294,35 +240,7 @@ describe('finding a deposit by its L1 output (W18, W20, W27, W28, W35, W36, W48)
     }, usdm);
     expect(await text()).toMatch(/^No deposit is recorded/);
     expect(tried).toEqual([OPEN_INFO.vaults[1].vaultId, usdmLane]);
-  });
-
-  it('shows a miss only with a verified exclusion proof at or after the chain\'s point (W55, W56, A30)', async () => {
-    const older = { height: 6, stateRoot: '3d'.repeat(32) };
-    for (const failure of [
-      async (scope: string) => ({ ...miss(scope), proof: undefined }),
-      async (scope: string) => miss(scope, older),
-      async (scope: string) => {
-        throw new ApiError(404, 'UNKNOWN_VAULT', 'no record', { scope: { vaultId: scope },
-          depositId: depositId(scope, tx, 0), committed: OPEN_INFO.committed });
-      }]) {
-      const { text } = await find(failure, usdm);
-      expect(await text()).toMatch(/^Unavailable/);
-      cleanup();
-    }
-  });
-
-  it('treats any unbound or other negative answer, or one carrying a record, as unavailable', async () => {
-    for (const failure of [async () => { throw new ApiError(404, 'CHAIN_NOT_FOUND', 'no chain'); },
-      async () => { throw new ApiError(404, 'UNKNOWN_VAULT', 'no record'); },
-      async () => ({ found: false }),
-      async (scope: string) => ({ ...miss(scope), deposit: HELD_NEWT.deposit }),
-      async (scope: string) => ({ ...miss(scope), proof: { ...miss(scope).proof, valueHex: 'bb' } }),
-      async (scope: string) => ({ ...miss(scope), proof: { ...miss(scope).proof, keyHex: 'aa'.repeat(32) } }),
-      async () => ({}), async () => ({ found: 'yes' })]) {
-      const { text } = await find(failure, usdm);
-      expect(await text()).toMatch(/^Unavailable/);
-      cleanup();
-    }
+    expect((payments.api as ReturnType<typeof node>).proof).not.toHaveBeenCalled();
   });
 
   it('shows the decoded record and the node\'s guidance, re-read when the chain\'s point changes', async () => {
@@ -336,6 +254,8 @@ describe('finding a deposit by its L1 output (W18, W20, W27, W28, W35, W36, W48)
     // W50: the token entered goes with every read.
     const api = payments.api as ReturnType<typeof node>;
     expect(api.deposit.mock.calls[0]).toEqual([scope, tx, 0, unlisted.policyId + unlisted.assetName]);
+    // Displayed as its honest node reports it, while the node's proof route is down.
+    expect(api.proof).not.toHaveBeenCalled();
     // Another token takes the last lane: at the next point the node says release only.
     guidance = { ...onceListed, options: [{ action: 'RELEASE_DEPOSIT', when: 'NOW' }] };
     const next = { ...OPEN_INFO, committed: { height: 8, stateRoot: '3d'.repeat(32) } };
@@ -375,22 +295,6 @@ describe('finding a deposit by its L1 output (W18, W20, W27, W28, W35, W36, W48)
     await waitFor(() => expect(screen.getAllByTestId('find-result').at(-1)!.textContent).toMatch(/^Unavailable/));
     expect(screen.getAllByTestId('find-result').at(-1)!.textContent).not.toMatch(/No deposit/);
     expect(screen.getByTestId('find-retry')).toBeTruthy();
-  });
-
-  it('shows nothing of an answer whose proof, scope, id or record is not the request\'s', async () => {
-    const unlisted = { policyId: 'e3'.repeat(28), assetName: '4f4e45' };
-    const scope = laneId(OPEN_DOMAIN_ID, unlisted);
-    const good = answer(scope, 'PENDING_LISTING', onceListed);
-    for (const bad of [{ ...good, proof: { ...good.proof, valueHex: null } },
-      { ...good, deposit: { ...good.deposit, reason: 'RELEASED' } },
-      { ...good, scope: { vaultId: OPEN_VAULT_ID, kind: 'OPEN_VAULT' } },
-      { ...good, depositId: 'ab'.repeat(32) },
-      { ...good, committed: { height: 8, stateRoot: '3d'.repeat(32) } }]) {
-      const { text } = await find(async () => bad, unlisted.policyId + unlisted.assetName);
-      expect(await text()).toMatch(/^Unavailable/);
-      expect(screen.queryByText(/PENDING_LISTING|RELEASED/)).toBeNull();
-      cleanup();
-    }
   });
 
   it('reports a busy or unreachable node as unavailable, never as "no deposit", with Retry (A23)', async () => {
