@@ -50,6 +50,20 @@ export function currentSlot(deployment: Deployment, manifest: ManifestResponse, 
   return 0n;
 }
 
+/** How long past its TTL a submitted transaction is still awaited, for an L1 index that lags the chain. */
+export const TTL_GRACE_MS = 60_000;
+
+/**
+ * True when a submitted, still unconfirmed transaction can no longer be included: its TTL slot passed more than
+ * {@link TTL_GRACE_MS} ago. Such a transaction never spent anything (for instance, another transaction spent an input
+ * or reference input it relied on first), so the user can build it again.
+ */
+export function submissionExpired(ttl: bigint | null | undefined, deployment: Deployment, manifest: ManifestResponse,
+                                  nowMs: number): boolean {
+  if (ttl === null || ttl === undefined) return false;
+  return currentSlot(deployment, manifest, nowMs - TTL_GRACE_MS) > ttl;
+}
+
 const UNIT = /^(lovelace|[0-9a-f]{56}([0-9a-f]{2}){0,32})$/;
 const QUANTITY = /^\d{1,30}$/;
 

@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { deployment, enterprise, INBOX_POLICY, output, PAY_KEY, STRANGER_KEY, TOKEN_POLICY, TOKEN_UNIT, TX_A, utxo,
   value, wallet, WALLET_ADDR } from '../test/txfixture';
 import type { Builder, Exit, ManifestResponse } from './api';
-import { cardAmount, fundingCandidates, MAX_FUNDING_UTXOS, prepare, type FlowOptions } from './flow';
+import { cardAmount, fundingCandidates, MAX_FUNDING_UTXOS, prepare, submissionExpired, TTL_GRACE_MS,
+  type FlowOptions } from './flow';
 import { toHex } from './hex';
 import { ownershipOf } from './ownership';
 import type { Cip30Api } from './wallet';
@@ -91,5 +92,19 @@ describe('prepare', () => {
     // The fixture wallet: 50 and 60 ADA plain, and 2 ADA with a token (left out).
     expect(sent).toEqual([wallet().utxos[2], wallet().utxos[0]]);
     expect(sent.every((hex) => !hex.includes(TOKEN_POLICY))).toBe(true);
+  });
+});
+
+describe('a submitted transaction that never lands', () => {
+  const manifest = {} as ManifestResponse;
+  const dep = deployment();
+  const slotMs = (slot: number) => slot * 1000;
+  it('is awaited until its TTL slot has passed by the grace period', () => {
+    expect(submissionExpired(100n, dep, manifest, slotMs(100))).toBe(false);
+    expect(submissionExpired(100n, dep, manifest, slotMs(100) + TTL_GRACE_MS)).toBe(false);
+    expect(submissionExpired(100n, dep, manifest, slotMs(101) + TTL_GRACE_MS)).toBe(true);
+  });
+  it('is never declared expired without a TTL', () => {
+    expect(submissionExpired(null, dep, manifest, slotMs(10_000_000))).toBe(false);
   });
 });

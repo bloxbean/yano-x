@@ -3,7 +3,7 @@ import { CheckCircle2, FileSignature, ShieldAlert, ShieldCheck, XCircle } from '
 import { useEffect, useRef, useState } from 'react';
 import { displayAddress } from '../lib/address';
 import { timeOfSlot } from '../lib/deployment';
-import { prepare, signAndSubmit, type FlowInput, type FlowOptions, type Prepared, type Submitted } from '../lib/flow';
+import { prepare, signAndSubmit, submissionExpired, type FlowInput, type FlowOptions, type Prepared, type Submitted } from '../lib/flow';
 import { formatAda, formatTime, formatValue, shortHex, summaryText } from '../lib/format';
 import { collateralCap, LIMITS } from '../lib/txcheck';
 import { Badge, Button, ErrorBox, Facts, Modal, Spinner } from '../ui';
@@ -27,13 +27,18 @@ export function ActionSheet({ input, options, onClose, onDone }: {
   input: FlowInput; options: FlowOptions; onClose: () => void; onDone: () => void;
 }) {
   const [phase, setPhase] = useState<Phase>({ step: 'building' });
-  const started = useRef(false);
+  const [attempt, setAttempt] = useState(0);
+  const started = useRef(-1);
   useEffect(() => {
-    if (started.current) return;
-    started.current = true;
+    if (started.current === attempt) return;
+    started.current = attempt;
     prepare(input, options).then((prepared) => setPhase({ step: 'review', prepared }),
       (error: unknown) => setPhase({ step: 'failed', message: message(error) }));
-  }, [input, options]);
+  }, [input, options, attempt]);
+  const rebuild = () => {
+    setPhase({ step: 'building' });
+    setAttempt((n) => n + 1);
+  };
 
   const sign = (prepared: Prepared) => {
     setPhase({ step: 'signing', prepared });
@@ -62,7 +67,8 @@ export function ActionSheet({ input, options, onClose, onDone }: {
         {phase.step === 'signing' && <div className="flex items-center gap-2 text-sm text-muted">
           <Spinner /> Waiting for your wallet…</div>}
         {phase.step === 'failed' && <ErrorBox data-testid="sheet-error">{phase.message}</ErrorBox>}
-        {phase.step === 'submitted' && <Following options={options} submitted={phase.submitted} />}
+        {phase.step === 'submitted' && <Following options={options} submitted={phase.submitted}
+          ttl={phase.prepared.report.decoded?.body.ttl ?? null} onRebuild={rebuild} />}
         {refused && (
           <div role="alert" data-testid="refused"
             className="rounded-xl border border-rose/30 bg-rose/10 px-3 py-2 text-sm text-rose">
@@ -81,14 +87,34 @@ export function ActionSheet({ input, options, onClose, onDone }: {
   );
 }
 
-function Following({ options, submitted }: { options: FlowOptions; submitted: Submitted }) {
+function Following({ options, submitted, ttl, onRebuild }: {
+  options: FlowOptions; submitted: Submitted; ttl: bigint | null; onRebuild: () => void;
+}) {
+  const now = options.now ?? Date.now;
+  const [expired, setExpired] = useState(false);
   const query = useQuery({
     queryKey: ['tx', options.builder.baseUrl, submitted.txId],
     queryFn: () => options.builder.tx(submitted.txId),
-    refetchInterval: (q) => (q.state.data?.confirmed ? false : 3_000),
+    refetchInterval: (q) => (q.state.data?.confirmed || expired ? false : 3_000),
     retry: true
   });
   const confirmed = query.data?.confirmed === true;
+  useEffect(() => {
+    if (confirmed || expired) return;
+    if (submissionExpired(ttl, options.deployment, options.manifest, now())) setExpired(true);
+  }, [confirmed, expired, ttl, options, now, query.dataUpdatedAt, query.errorUpdatedAt]);
+  if (expired && !confirmed) {
+    return (
+      <div data-testid="tx-expired" role="alert"
+        className="space-y-2 rounded-xl border border-rose/30 bg-rose/10 px-3 py-2 text-sm text-rose">
+        <div><b>Not confirmed before its validity ended.</b> This transaction can no longer be included, so nothing
+          was spent. Another transaction probably used an output it relied on first (the live anchor moves often).
+          Build it again.</div>
+        <div className="break-all font-mono text-[12px]">{submitted.txId}</div>
+        <Button onClick={onRebuild} data-testid="sheet-rebuild">Build again</Button>
+      </div>
+    );
+  }
   return (
     <div data-testid="tx-status" data-confirmed={confirmed}
       className="space-y-1 rounded-xl border border-accent/30 bg-accent/10 px-3 py-2 text-sm text-accent-strong">
