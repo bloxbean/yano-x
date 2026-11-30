@@ -286,8 +286,37 @@ class ProgrammableUserExitsTest {
         }
     }
 
+    /**
+     * Codex: fragmented custody is merged by {@code Consolidate} (EXIT, delegated to {@code e}) with only a fee
+     * payer, after which a {@code BalanceExit} bounded to one vault input succeeds where it could not before.
+     */
     @Test
-    void acceptProvedRefusesEveryUnmetPrecondition() throws Exception {
+    void fragmentedCustodyIsConsolidatedThenBacksABalanceExitOnBothBackends() throws Exception {
+        for (ProgrammableBackend backend : ProgrammableBackend.values()) {
+            Scene scene = new Scene(world(backend, false), false);
+            ProgrammableWorld world = scene.world;
+            List<ResolvedOutput> fragments = List.of(scene.continuation(0, 100, 3_000_000),
+                    scene.continuation(1, 100, 3_000_000), scene.continuation(2, 100, 3_000_000));
+            world.anchor(Map.of(exitKey(world, HOLDER), new ExitLeafV1(HOLDER_KEY, world.vaultId(),
+                    BigInteger.valueOf(250), BigInteger.valueOf(1_500_000)).encode()), 1_001);
+            world.enterExitMode();
+            assertThatThrownBy(() -> scene.balanceExit(1)).isInstanceOf(PayoutTxBuilder.LimitExceeded.class);
+
+            AcceptTxBuilder.Built merged = ProgrammableUserExits.consolidate(scene.acceptContext(), scene.cip113(),
+                    fragments, world.evaluator());
+            scene.evaluate(merged.transaction(), merged.cbor(), merged.resolvedInputs());
+            assertThat(merged.requiredSigners()).isEmpty();
+            ResolvedOutput one = scene.include(merged);
+            assertThat(one.quantityOf(TOKEN)).isEqualTo(BigInteger.valueOf(300));
+            assertThat(one.lovelace()).isEqualTo(BigInteger.valueOf(9_000_000));
+
+            PayoutTxBuilder.Built balance = scene.balanceExit(1);
+            scene.evaluate(balance.transaction(), balance.cbor(), balance.resolvedInputs());
+        }
+    }
+
+    @Test
+    void acceptProvedAndConsolidateRefuseEveryUnmetPrecondition() throws Exception {
         Scene scene = new Scene(world(ProgrammableBackend.JULC, false));
         ProgrammableWorld world = scene.world;
         ResolvedOutput credited = scene.deposit(0, ProgrammableWorld.assets(TOKEN, 40));
@@ -320,11 +349,22 @@ class ProgrammableUserExitsTest {
         assertThatThrownBy(() -> ProgrammableUserExits.acceptProved(scene.acceptContext(world.base.anchor),
                 scene.cip113(), List.of(foreign), scene.proofs(), world.evaluator()))
                 .isInstanceOf(UserExits.Refused.class).hasMessageContaining("holding only its asset");
+        // Consolidate runs only in exit mode.
+        assertThatThrownBy(() -> ProgrammableUserExits.consolidate(scene.acceptContext(), scene.cip113(),
+                scene.custody, world.evaluator())).isInstanceOf(UserExits.Refused.class)
+                .hasMessageContaining("exit mode");
+
         world.enterExitMode();
-        // EXIT references no anchor.
+        // EXIT references no anchor; Consolidate merges two or more accepted custody outputs, never a deposit.
         assertThatThrownBy(() -> ProgrammableUserExits.acceptProved(scene.acceptContext(world.base.anchor),
                 scene.cip113(), List.of(credited), scene.proofs(), world.evaluator()))
                 .isInstanceOf(UserExits.Refused.class).hasMessageContaining("no anchor");
+        assertThatThrownBy(() -> ProgrammableUserExits.consolidate(scene.acceptContext(), scene.cip113(),
+                List.of(scene.custody.getFirst()), world.evaluator())).isInstanceOf(UserExits.Refused.class)
+                .hasMessageContaining("two or more");
+        assertThatThrownBy(() -> ProgrammableUserExits.consolidate(scene.acceptContext(), scene.cip113(),
+                List.of(scene.custody.getFirst(), credited), world.evaluator())).isInstanceOf(UserExits.Refused.class)
+                .hasMessageContaining("not accepted custody");
     }
 
     // ------------------------------------------------------------------ fixtures

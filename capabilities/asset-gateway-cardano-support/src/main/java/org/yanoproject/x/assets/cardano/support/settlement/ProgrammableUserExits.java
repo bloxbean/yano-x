@@ -40,9 +40,9 @@ import java.util.Optional;
  *       {@link UserExits#exitClaim}.</li>
  *   <li>{@link #acceptProved}: {@code h}'s proved {@code Accept} of credited deposits, in either mode, so a credit
  *       the operators never accepted still becomes custody that backs the exits.</li>
- *   <li>{@link #balanceExit}, {@link #refundUncredited} and {@link #refundAbsent} ({@code EXIT}): the actions the
- *       exit delegate {@code e} runs. {@code h}'s withdrawal carries the action and {@code e}'s carries
- *       {@code DelegatedActionV1(h, action)}.</li>
+ *   <li>{@link #balanceExit}, {@link #consolidate}, {@link #refundUncredited} and {@link #refundAbsent}
+ *       ({@code EXIT}): the actions the exit delegate {@code e} runs. {@code h}'s withdrawal carries the action and
+ *       {@code e}'s carries {@code DelegatedActionV1(h, action)}.</li>
  * </ul>
  *
  * Each is a CIP-113 transfer ({@code TransferAct}), laid out by {@link ProgrammableVaultTxAssembler}: every vault
@@ -57,6 +57,7 @@ public final class ProgrammableUserExits {
     static final int REFUND_ABSENT = 5;
     static final int REFUND_UNCREDITED = 6;
     static final int BALANCE_EXIT = 7;
+    static final int CONSOLIDATE = 8;
 
     private ProgrammableUserExits() {
     }
@@ -250,6 +251,44 @@ public final class ProgrammableUserExits {
                 evaluator);
         return new AcceptTxBuilder.Built(assembled.transaction(), assembled.cbor(), assembled.txId(), ordered, ids,
                 assembled.resolved(), assembled.fee(), List.of());
+    }
+
+    // ------------------------------------------------------------------ consolidate (e, EXIT)
+
+    /**
+     * {@code Consolidate} (EXIT, D5): two or more accepted custody outputs of this vault (V10) merge into one exact
+     * {@code VaultContinuationV1([])}, so fragmented custody can back a {@code BalanceExit} within its vault-input
+     * bound. Merge in batches the transaction's size and units allow. It needs no signature but the fee payer's and
+     * pays nobody. {@code context.anchor()} is not referenced.
+     */
+    public static AcceptTxBuilder.Built consolidate(AcceptTxBuilder.Context context,
+                                                    ProgrammableSettlement.Cip113 cip113, List<ResolvedOutput> custody,
+                                                    TransactionEvaluator evaluator) {
+        VaultPins pins = requireProgrammable(context.pins());
+        UserExits.requireExit(context.exitMode(), "consolidate");
+        if (custody.size() < 2) throw new UserExits.Refused("Consolidate merges two or more custody outputs");
+        List<ResolvedOutput> ordered = new ArrayList<>(custody);
+        ordered.sort(Comparator.comparing(ResolvedOutput::outpoint));
+        for (int i = 0; i < ordered.size(); i++) {
+            ResolvedOutput out = ordered.get(i);
+            if (!PayoutTxBuilder.accepted(out, pins) || (i > 0 && ordered.get(i - 1).outpoint()
+                    .equals(out.outpoint()))) {
+                throw new UserExits.Refused("output " + out.outpoint() + " is not accepted custody of this vault");
+            }
+        }
+        BigInteger lovelace = ordered.stream().map(ResolvedOutput::lovelace).reduce(BigInteger.ZERO, BigInteger::add);
+        BigInteger asset = ordered.stream().map(in -> in.quantityOf(pins.asset())).reduce(BigInteger.ZERO,
+                BigInteger::add);
+        List<TransactionOutput> outputs = List.of(PayoutTxBuilder.output(pins.vaultAddress(), lovelace,
+                nonZero(pins, asset), GatewayPlutus.continuation(List.of())));
+        ProgrammableVaultTxAssembler.Plan plan = new ProgrammableVaultTxAssembler.Plan(ordered, List.of(),
+                context.funding(), outputs, references(context.exitMode(), context.scriptRefs()),
+                delegated(pins, ConstrPlutusData.of(CONSOLIDATE)), List.of(), context.validFromSlot(),
+                context.ttlSlot());
+        ProgrammableVaultTxAssembler.Assembled assembled = assemble(pins, cip113, plan, context.protocolParams(),
+                evaluator);
+        return new AcceptTxBuilder.Built(assembled.transaction(), assembled.cbor(), assembled.txId(), ordered,
+                List.of(), assembled.resolved(), assembled.fee(), List.of());
     }
 
     // ------------------------------------------------------------------ refunds (e, EXIT)
