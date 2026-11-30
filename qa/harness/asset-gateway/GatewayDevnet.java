@@ -2276,69 +2276,78 @@ public final class GatewayDevnet {
         if (!save.save(ascii(STATUS_KEY), "the domain status leaf")) {
             throw new UserExits.Refused("the domain status leaf is absent at height " + height + ": not this chain");
         }
-        OpenVaultPins pins = openPins();
         List<String> lanes = new ArrayList<>();
         List<String> pending = new ArrayList<>();
         for (String target : targets) {
             if (target.startsWith("request:")) pending.add(target.substring("request:".length()));
             else lanes.add(target);
         }
-        List<ResolvedOutput> deposits = outputs(need("open.address")).stream().filter(out -> out.inlineDatum()
-                .map(datum -> org.yanoproject.x.assets.contracts.VaultOutputShape.classifyOpen(datum)
-                        == org.yanoproject.x.assets.contracts.VaultOutputShape.DEPOSIT).orElse(false)).toList();
-        List<ClaimLeafV1> reserved = new ArrayList<>();
-        long total = SettlementQueries.decodeCount(query(SettlementQueries.CLAIM_COUNT, new byte[0]));
-        for (long i = 0; i < total; i++) {
-            Hash32 id = Hash32.of(query(SettlementQueries.CLAIM_BY_SEQUENCE, SettlementQueries.encodeSequence(i)));
-            var view = SettlementQueries.decodeClaim(id, query(SettlementQueries.CLAIM, id.bytes())).orElseThrow();
-            boolean open = !view.leaf().vaultId().equals(vaultId(0)) && !view.leaf().vaultId().equals(vaultId(1));
-            if (open && view.status().status() == org.yanoproject.x.assets.contracts.SettlementRecords.ClaimStatus
-                    .RESERVED) {
-                reserved.add(view.leaf());
-            }
-        }
-        for (String entry : users) {
-            String user = entry.contains("=") ? entry.substring(0, entry.indexOf('=')) : entry;
-            byte[] holder = entry.contains("=") ? holderAccount(entry.substring(entry.indexOf('=') + 1))
-                    : accountId(user);
-            for (String lane : lanes) {
-                save.save(concat(concat(ascii(EXIT_PREFIX), laneId(unit(tokenUnit(lane))).bytes()), holder),
-                        "the exit leaf of account " + HEX.formatHex(holder) + " in lane " + lane);
-            }
-            for (ClaimLeafV1 leaf : reserved) {
-                if (UserExits.paysKey(leaf.recipient(), keyHash(user), NETWORK_ID)
-                        && save.save(concat(ascii(CLAIM_PREFIX), leaf.claimId().bytes()), "claim " + leaf.claimId())) {
-                    claims.put(leaf.claimId().hex(), unitString(laneOfVault(leaf.vaultId())));
-                }
-            }
-            for (ResolvedOutput deposit : deposits) {
-                boolean refundable;
-                try {
-                    refundable = Arrays.equals(OpenVaultTxBuilder.refundPins(deposit.inlineDatum().orElseThrow())
-                            .refundKeyHash(), keyHash(user));
-                } catch (PayoutTxBuilder.BuildException noRefundPins) {
-                    refundable = false;
-                }
-                if (refundable) {
-                    save.save(OpenVaultTxBuilder.depositKey(pins, deposit), "deposit " + deposit.outpoint());
-                }
-            }
-        }
-        // ADR-059 D8f: every outstanding deposit of a named lane, so accept-proved can turn the CREDITED ones into
-        // lane custody with the operators offline, whoever deposited them.
-        for (String lane : lanes) {
-            Hash32 id = laneId(unit(tokenUnit(lane)));
-            for (ResolvedOutput deposit : deposits) {
-                if (deposit.assets().isEmpty() || !pins.laneOf(deposit.assets()).equals(id)) continue;
-                save.save(OpenVaultTxBuilder.depositKey(pins, deposit), "deposit " + deposit.outpoint());
-            }
-        }
+        // Pending forced requests: the domain's exit pins, with or without an open vault.
         var exitPins = exitPins();
         for (String outpoint : pending) {
             Hash32 requestId = org.yanoproject.x.assets.cardano.support.settlement.EnterExitMode.requestId(exitPins,
                     output(outpoint));
             boolean recorded = save.save(exitPins.forcedKey(requestId), "forced request " + requestId);
             requests.put(requestId.hex(), recorded ? "RECORDED" : "ABSENT");
+        }
+        if (!openVault()) {
+            if (!lanes.isEmpty()) {
+                throw new UserExits.Refused("lanes " + lanes + " are open-vault lanes, and this deployment has no open"
+                        + " vault; nothing was written");
+            }
+        } else {
+            OpenVaultPins pins = openPins();
+            List<ResolvedOutput> deposits = outputs(need("open.address")).stream().filter(out -> out.inlineDatum()
+                    .map(datum -> org.yanoproject.x.assets.contracts.VaultOutputShape.classifyOpen(datum)
+                            == org.yanoproject.x.assets.contracts.VaultOutputShape.DEPOSIT).orElse(false)).toList();
+            List<ClaimLeafV1> reserved = new ArrayList<>();
+            long total = SettlementQueries.decodeCount(query(SettlementQueries.CLAIM_COUNT, new byte[0]));
+            for (long i = 0; i < total; i++) {
+                Hash32 id = Hash32.of(query(SettlementQueries.CLAIM_BY_SEQUENCE, SettlementQueries.encodeSequence(i)));
+                var view = SettlementQueries.decodeClaim(id, query(SettlementQueries.CLAIM, id.bytes())).orElseThrow();
+                boolean open = !view.leaf().vaultId().equals(vaultId(0)) && !view.leaf().vaultId().equals(vaultId(1));
+                if (open && view.status().status() == org.yanoproject.x.assets.contracts.SettlementRecords.ClaimStatus
+                        .RESERVED) {
+                    reserved.add(view.leaf());
+                }
+            }
+            for (String entry : users) {
+                String user = entry.contains("=") ? entry.substring(0, entry.indexOf('=')) : entry;
+                byte[] holder = entry.contains("=") ? holderAccount(entry.substring(entry.indexOf('=') + 1))
+                        : accountId(user);
+                for (String lane : lanes) {
+                    save.save(concat(concat(ascii(EXIT_PREFIX), laneId(unit(tokenUnit(lane))).bytes()), holder),
+                            "the exit leaf of account " + HEX.formatHex(holder) + " in lane " + lane);
+                }
+                for (ClaimLeafV1 leaf : reserved) {
+                    if (UserExits.paysKey(leaf.recipient(), keyHash(user), NETWORK_ID)
+                            && save.save(concat(ascii(CLAIM_PREFIX), leaf.claimId().bytes()),
+                            "claim " + leaf.claimId())) {
+                        claims.put(leaf.claimId().hex(), unitString(laneOfVault(leaf.vaultId())));
+                    }
+                }
+                for (ResolvedOutput deposit : deposits) {
+                    boolean refundable;
+                    try {
+                        refundable = Arrays.equals(OpenVaultTxBuilder.refundPins(deposit.inlineDatum().orElseThrow())
+                                .refundKeyHash(), keyHash(user));
+                    } catch (PayoutTxBuilder.BuildException noRefundPins) {
+                        refundable = false;
+                    }
+                    if (refundable) {
+                        save.save(OpenVaultTxBuilder.depositKey(pins, deposit), "deposit " + deposit.outpoint());
+                    }
+                }
+            }
+            // ADR-059 D8f: every outstanding deposit of a named lane, so accept-proved can turn the CREDITED ones into
+            // lane custody with the operators offline, whoever deposited them.
+            for (String lane : lanes) {
+                Hash32 id = laneId(unit(tokenUnit(lane)));
+                for (ResolvedOutput deposit : deposits) {
+                    if (deposit.assets().isEmpty() || !pins.laneOf(deposit.assets()).equals(id)) continue;
+                    save.save(OpenVaultTxBuilder.depositKey(pins, deposit), "deposit " + deposit.outpoint());
+                }
+            }
         }
         ObjectNode out = JSON.createObjectNode();
         out.put("version", 1);
