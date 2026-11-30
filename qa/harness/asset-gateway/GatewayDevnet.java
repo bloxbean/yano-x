@@ -2583,13 +2583,31 @@ public final class GatewayDevnet {
     static List<org.yanoproject.x.assets.cardano.support.settlement.ResolvedOutput> outputs(String address)
             throws Exception {
         List<org.yanoproject.x.assets.cardano.support.settlement.ResolvedOutput> out = new ArrayList<>();
-        for (int page = 1; page <= 20; page++) {
-            JsonNode list = JSON.readTree(get(l1() + "addresses/" + address + "/utxos?count=100&page=" + page));
+        // Every page until a short one: a partial listing would hide custody, deposits or the thread, so a page that
+        // cannot be read, or an address past the bound, fails the command instead.
+        for (int page = 1; ; page++) {
+            if (page > MAX_OUTPUT_PAGES) {
+                throw new IllegalStateException("address " + address + " holds more than " + MAX_OUTPUT_PAGES * 100
+                        + " outputs; this tool does not list it");
+            }
+            HttpResponse<String> response = HTTP.send(HttpRequest.newBuilder(URI.create(l1() + "addresses/" + address
+                    + "/utxos?count=100&page=" + page)).GET().build(), HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() == 404 && page == 1) return out; // an address with no outputs
+            if (response.statusCode() != 200) {
+                throw new IllegalStateException("the L1 listing of " + address + " failed at page " + page + ": HTTP "
+                        + response.statusCode());
+            }
+            JsonNode list = JSON.readTree(response.body());
+            if (!list.isArray()) {
+                throw new IllegalStateException("the L1 listing of " + address + " at page " + page + " is not a list");
+            }
             for (JsonNode node : list) out.add(resolved(node));
-            if (list.size() < 100) break;
+            if (list.size() < 100) return out;
         }
-        return out;
     }
+
+    /** The bound on one address listing: 1,000 pages of 100 outputs. */
+    static final int MAX_OUTPUT_PAGES = 1_000;
 
     static org.yanoproject.x.assets.cardano.support.settlement.ResolvedOutput output(String outpoint) throws Exception {
         String[] parts = outpoint.split("#");
