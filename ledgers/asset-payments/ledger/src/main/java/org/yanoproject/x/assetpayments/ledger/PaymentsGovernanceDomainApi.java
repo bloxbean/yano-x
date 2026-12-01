@@ -1,6 +1,7 @@
 package org.yanoproject.x.assetpayments.ledger;
 
 import org.yanoproject.x.assetpayments.contracts.PaymentsGovernanceV1;
+import org.yanoproject.x.assets.contracts.ProofKeyLayout;
 import org.yanoproject.x.framework.api.appchain.AppQueryException;
 import org.yanoproject.x.framework.api.plugin.domain.DomainApi;
 import org.yanoproject.x.framework.api.plugin.domain.DomainApiAccess;
@@ -78,8 +79,7 @@ final class PaymentsGovernanceDomainApi implements DomainApi {
         if (request.method() != DomainHttpMethod.GET || !request.queryParameters().isEmpty()) throw invalid();
         PaymentsGovernanceV1.Status status;
         try {
-            status = PaymentsGovernanceV1.Status.decode(context.queryService()
-                    .query(chainId, PaymentsGovernanceV1.STATUS_QUERY, new byte[0]).payload());
+            status = PaymentsGovernanceV1.Status.decode(statusQuery(chainId));
         } catch (AppQueryException unavailable) {
             if (unavailable.code() == AppQueryException.Code.UNSUPPORTED) {
                 return json(404, "{\"error\":\"capability-unavailable\"}");
@@ -114,6 +114,22 @@ final class PaymentsGovernanceDomainApi implements DomainApi {
                         new PaymentsGovernanceV1.Resume()).encode()))
                 .append("\"}");
         return json(200, out.toString());
+    }
+
+    /**
+     * The ledger's governance status: the chain's own query when {@code asset-payments} is its state machine, else its
+     * payments component's scoped query (ADR-066 D8 item 4).
+     */
+    private byte[] statusQuery(String chainId) {
+        try {
+            return context.queryService().query(chainId, PaymentsGovernanceV1.STATUS_QUERY, new byte[0]).payload();
+        } catch (AppQueryException unsupported) {
+            if (unsupported.code() != AppQueryException.Code.UNSUPPORTED) throw unsupported;
+            ProofKeyLayout layout = PaymentsComponent.layout(context.queryService(), chainId)
+                    .orElseThrow(() -> unsupported);
+            return context.queryService().query(chainId, layout.queryPath(PaymentsGovernanceV1.STATUS_QUERY),
+                    new byte[0]).payload();
+        }
     }
 
     private DomainApiResponse command(DomainApiRequest request, String chainId) {
