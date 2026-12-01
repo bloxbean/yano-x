@@ -183,6 +183,16 @@ public final class BlockfrostL1 implements L1 {
     }
 
     @Override
+    public Optional<BlockPoint> transactionBlock(Hash32 txId) {
+        HttpResponse<String> response = get("txs/" + txId.hex());
+        if (response.statusCode() == 404) return Optional.empty();
+        JsonNode tx = json(response, "txs");
+        String block = tx.path("block").asText("");
+        if (!tx.hasNonNull("slot") || !block.matches("[0-9a-f]{64}")) return Optional.empty();
+        return Optional.of(new BlockPoint(tx.get("slot").asLong(), block));
+    }
+
+    @Override
     public Hash32 submit(byte[] signedCbor) {
         HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(base + "tx/submit"))
                 .timeout(Duration.ofSeconds(30)).header("Content-Type", "application/cbor")

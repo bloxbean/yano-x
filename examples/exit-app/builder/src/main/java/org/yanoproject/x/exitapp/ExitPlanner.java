@@ -145,13 +145,21 @@ public final class ExitPlanner {
     private final L1 l1;
     private final LongSupplier clock;
     private final Settings settings;
+    private final SourceTxs sources;
     private final Map<String, ShardHistory.Checkpoint> checkpoints = new ConcurrentHashMap<>();
 
     public ExitPlanner(Deployment deployment, L1 l1, LongSupplier clock, Settings settings) {
+        this(deployment, l1, clock, settings, Optional.empty());
+    }
+
+    /** {@code blocks}: a node-to-node peer that serves source transactions the L1 API does not ({@code inputTxs}). */
+    ExitPlanner(Deployment deployment, L1 l1, LongSupplier clock, Settings settings,
+                Optional<SourceTxs.Blocks> blocks) {
         this.deployment = deployment;
         this.l1 = l1;
         this.clock = clock;
         this.settings = settings;
+        this.sources = new SourceTxs(l1, blocks);
     }
 
     public Deployment deployment() {
@@ -164,6 +172,10 @@ public final class ExitPlanner {
 
     public Settings settings() {
         return settings;
+    }
+
+    SourceTxs sources() {
+        return sources;
     }
 
     public long now() {
@@ -618,8 +630,8 @@ public final class ExitPlanner {
 
     /**
      * The CBOR of each distinct transaction that created a body input of {@code cbor} not among the wallet's UTxOs,
-     * ordered by tx id. The page refuses to sign an input it cannot authenticate, so a source this L1 API does not
-     * serve ({@code txs/{h}/cbor}) refuses the build.
+     * ordered by tx id ({@link SourceTxs}: the L1 API's {@code txs/{h}/cbor}, else the N2N peer). The page refuses to
+     * sign an input it cannot authenticate, so a source transaction that neither serves refuses the build.
      */
     List<byte[]> inputTxs(byte[] cbor, Wallet wallet) {
         Set<ResolvedOutput.Outpoint> own = new HashSet<>();
@@ -637,11 +649,12 @@ public final class ExitPlanner {
             if (!own.contains(outpoint)) sources.putIfAbsent(outpoint.txId(), outpoint);
         }
         List<byte[]> served = new ArrayList<>();
-        sources.forEach((txId, outpoint) -> served.add(l1.transactionCbor(txId).orElseThrow(() ->
-                new UserExits.Refused("the L1 API did not serve the CBOR of transaction " + txId.hex()
-                        + " (txs/{h}/cbor), which created input " + Codec.outpoint(outpoint) + ": the page checks"
-                        + " every input the wallet did not report against the transaction that created it, so it"
-                        + " cannot review this build; configure an L1 API that serves txs/{h}/cbor"))));
+        sources.forEach((txId, outpoint) -> served.add(this.sources.of(txId).orElseThrow(() ->
+                new UserExits.Refused("no source served the CBOR of transaction " + txId.hex() + ", which created"
+                        + " input " + Codec.outpoint(outpoint) + " (" + this.sources.sourcesTried() + "): the page"
+                        + " checks every input the wallet did not report against the transaction that created it,"
+                        + " so it cannot review this build; configure an L1 API that serves txs/{h}/cbor or an N2N"
+                        + " peer (--n2n host:port)"))));
         return served;
     }
 
