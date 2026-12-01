@@ -5,7 +5,10 @@ import com.bloxbean.cardano.client.address.Address;
 import com.bloxbean.cardano.client.api.model.Utxo;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.yanoproject.x.assetpayments.contracts.AssetControlsV1;
 import org.yanoproject.x.assetpayments.contracts.AssetPaymentsContract;
+import org.yanoproject.x.assetpayments.contracts.ControlRecords;
+import org.yanoproject.x.assetpayments.contracts.IssuerCommandV1;
 import org.yanoproject.x.assetpayments.contracts.OpenVaultQueries;
 import org.yanoproject.x.assetpayments.contracts.PaymentsBodies;
 import org.yanoproject.x.assetpayments.contracts.PaymentsMessageV1;
@@ -88,6 +91,14 @@ import java.util.OptionalLong;
  * open-vault record by outpoint, so a held deposit beyond the 32-entry index is still found. Both commands are
  * encoded and pre-checked like every other owner intent.
  *
+ * <p><b>Asset controls</b> (ADR-066 D9). A controlled asset's entry carries the trust labels of its declared powers
+ * and, in {@code info}, its current controls; {@code vaults/{vault_id}/controls} serves the admin's and each role's
+ * M-of-N, the powers still set and the issuer pause; {@code accounts/{account_id}/controls} the account's hold and,
+ * per controlled asset, whether it is frozen or paused now; {@code forced-transfers} and {@code issuer-receipts} the
+ * records; {@code refusal-codes} the codes in plain words. {@code issuer-commands/encode} and
+ * {@code issuer-commands/message} build an issuer command (D3) as {@code intents/encode} and {@code intents/message}
+ * build an intent: canonical body bytes to sign, then signature assembly and a pre-check; nothing is submitted.
+ *
  * <p>The genesis open-vault settings (address, script hash, {@code max-lanes}, {@code continuation-floor}, the genesis
  * lanes) come with the INFO view ({@link PaymentsViewQueries.OpenVaultView}), so {@code funded} is exactly the
  * ledger's gate 1 (recorded top-ups at least the continuation floor) and a lane not listed at genesis is
@@ -109,6 +120,14 @@ final class AssetPaymentsDomainApi implements DomainApi {
     static final String DEPOSIT_BUILD = "payments.deposit-build";
     static final String INTENT_ENCODE = "payments.intent-encode";
     static final String INTENT_MESSAGE = "payments.intent-message";
+    /** ADR-066 D9: the asset controls, the account's restrictions, forced transfers and issuer commands. */
+    static final String CONTROLS = "payments.controls";
+    static final String ACCOUNT_CONTROLS = "payments.account-controls";
+    static final String FORCED_TRANSFERS = "payments.forced-transfers";
+    static final String ISSUER_RECEIPT = "payments.issuer-receipt";
+    static final String REFUSAL_CODES = "payments.refusal-codes";
+    static final String ISSUER_ENCODE = "payments.issuer-encode";
+    static final String ISSUER_MESSAGE = "payments.issuer-message";
     static final List<DomainApiRoute> ROUTES = DomainApiRouteSet.validateAndOrder(List.of(
             route(INFO, DomainHttpMethod.GET, "info"),
             route(ACCOUNT, DomainHttpMethod.GET, "accounts/{account_id}"),
@@ -123,7 +142,14 @@ final class AssetPaymentsDomainApi implements DomainApi {
             route(DEPOSIT, DomainHttpMethod.GET, "vaults/{vault_id}/deposits/{tx_id}/{output_index}"),
             route(DEPOSIT_BUILD, DomainHttpMethod.POST, "deposits/build"),
             route(INTENT_ENCODE, DomainHttpMethod.POST, "intents/encode"),
-            route(INTENT_MESSAGE, DomainHttpMethod.POST, "intents/message")));
+            route(INTENT_MESSAGE, DomainHttpMethod.POST, "intents/message"),
+            route(CONTROLS, DomainHttpMethod.GET, "vaults/{vault_id}/controls"),
+            route(ACCOUNT_CONTROLS, DomainHttpMethod.GET, "accounts/{account_id}/controls"),
+            route(FORCED_TRANSFERS, DomainHttpMethod.GET, "forced-transfers"),
+            route(ISSUER_RECEIPT, DomainHttpMethod.GET, "issuer-receipts/{vault_id}/{command_id}"),
+            route(REFUSAL_CODES, DomainHttpMethod.GET, "refusal-codes"),
+            route(ISSUER_ENCODE, DomainHttpMethod.POST, "issuer-commands/encode"),
+            route(ISSUER_MESSAGE, DomainHttpMethod.POST, "issuer-commands/message")));
     /** Pages of {@code claims-of} an account view reads to total its reserved claims. */
     static final int RESERVED_PAGES = 8;
     /** How often a route that combines committed reads is read again when the chain commits in between. */
@@ -199,6 +225,14 @@ final class AssetPaymentsDomainApi implements DomainApi {
                 case DEPOSIT_BUILD -> depositBuild(info.get(), body(request));
                 case INTENT_ENCODE -> intentEncode(info.get(), body(request));
                 case INTENT_MESSAGE -> intentMessage(info.get(), body(request));
+                case CONTROLS -> controls(info.get(), hash(request, "vault_id"));
+                case ACCOUNT_CONTROLS -> accountControls(info.get(), accountId(request));
+                case FORCED_TRANSFERS -> forcedTransfers(info.get(), request.queryParameters());
+                case ISSUER_RECEIPT -> issuerReceipt(info.get(), hash(request, "vault_id"),
+                        hash(request, "command_id"));
+                case REFUSAL_CODES -> ok(Map.of("refusals", ControlsJson.REFUSALS));
+                case ISSUER_ENCODE -> issuerEncode(info.get(), body(request));
+                case ISSUER_MESSAGE -> issuerMessage(info.get(), body(request));
                 default -> error(404, "UNKNOWN_ROUTE", "unknown payments route");
             };
         } catch (BadRequest invalid) {
@@ -259,6 +293,8 @@ final class AssetPaymentsDomainApi implements DomainApi {
             view.put("transfersEnabled", vault.status().transfersEnabled());
             view.put("proof", proof(chain, AssetPaymentsContract.registryKey(vault.vaultId()), vault.encode()));
             if (isLane(chain, vault)) view.putAll(open.laneView(vault.vaultId()));
+            // ADR-066 D9: a controlled asset's current controls, next to its ISSUER_CONTROLLED label.
+            if (vault.controls().isPresent()) view.put("controls", currentControls(chain, vault.vaultId()));
             vaults.add(view);
         }
         out.put("vaults", vaults);
@@ -1061,6 +1097,252 @@ final class AssetPaymentsDomainApi implements DomainApi {
         return ok(out);
     }
 
+    // ------------------------------------------------------------------ asset controls (ADR-066 D9)
+
+    /** A vault's current controls at INFO's point, with the issuer pause and the proofs of both keys. */
+    private Map<String, Object> currentControls(Chain chain, Hash32 vaultId) {
+        AppQueryResult result = at(chain, ControlViews.CONTROLS, vaultId.bytes());
+        ControlViews.Pair pair = ControlViews.Pair.decode(result.payload());
+        Map<String, Object> view = new LinkedHashMap<>();
+        Optional<AssetControlsV1> controls = pair.first().map(AssetControlsV1::decode);
+        view.putAll(controls.map(ControlsJson::controls).orElse(Map.of()));
+        view.put("issuerPaused", pair.second().isPresent()
+                && controls.filter(value -> value.has(AssetControlsV1.PAUSE)).isPresent());
+        view.put("issuerPause", pair.second().map(bytes -> flagView(ControlRecords.IssuerFlagV1.decode(bytes)))
+                .orElse(null));
+        view.put("issuerTopic", IssuerCommandV1.TOPIC);
+        view.put("proof", proof(result, chain.id(), AssetPaymentsContract.controlsKey(vaultId),
+                pair.first().orElse(null)));
+        view.put("pauseProof", proof(result, chain.id(), AssetPaymentsContract.issuerPauseKey(vaultId),
+                pair.second().orElse(null)));
+        return view;
+    }
+
+    private static Map<String, Object> flagView(ControlRecords.IssuerFlagV1 flag) {
+        Map<String, Object> view = new LinkedHashMap<>();
+        view.put("reasonHash", flag.reasonHash().hex());
+        view.put("commandId", flag.commandId().hex());
+        view.put("height", flag.height());
+        return view;
+    }
+
+    private DomainApiResponse controls(Chain chain, Hash32 vaultId) {
+        RegistryEntryV1 vault = chain.vault(vaultId).orElse(null);
+        if (vault == null) return error(404, "UNKNOWN_VAULT", "no vault with this id is registered");
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("chainId", chain.id());
+        out.put("committed", committed(chain.result()));
+        out.put("vault", entryView(chain, vault));
+        out.put("declared", vault.controls().map(ControlsJson::controls).orElse(null));
+        out.put("controls", vault.controls().isPresent() ? currentControls(chain, vaultId) : null);
+        return ok(out);
+    }
+
+    /** ADR-066 D4, D6: the account's hold and, for each controlled asset, whether it is frozen or paused now. */
+    private DomainApiResponse accountControls(Chain chain, byte[] accountId) {
+        AppQueryResult result = at(chain, ControlViews.ACCOUNT_CONTROLS, accountId);
+        ControlViews.AccountControls view = ControlViews.AccountControls.decode(result.payload());
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("chainId", chain.id());
+        out.put("accountId", HEX.formatHex(accountId));
+        out.put("committed", committed(result));
+        out.put("held", view.hold().isPresent());
+        out.put("hold", view.hold().map(bytes -> {
+            ControlRecords.AccountHoldV1 hold = ControlRecords.AccountHoldV1.decode(bytes);
+            Map<String, Object> entry = new LinkedHashMap<>();
+            entry.put("reasonHash", hold.reasonHash().hex());
+            entry.put("decisionSequence", hold.decisionSequence());
+            entry.put("height", hold.height());
+            return entry;
+        }).orElse(null));
+        out.put("holdProof", proof(result, chain.id(), AssetPaymentsContract.accountHoldKey(accountId),
+                view.hold().orElse(null)));
+        List<Object> assets = new ArrayList<>();
+        for (ControlViews.VaultFlag flag : view.vaults()) {
+            RegistryEntryV1 vault = chain.vault(flag.vaultId()).orElseThrow(() -> new Moved(
+                    "the account controls name vault " + flag.vaultId().hex() + ", which INFO does not list"));
+            ControlViews.Pair pair = ControlViews.Pair.decode(at(chain, ControlViews.CONTROLS,
+                    flag.vaultId().bytes()).payload());
+            Optional<AssetControlsV1> controls = pair.first().map(AssetControlsV1::decode);
+            boolean frozen = flag.frozen().isPresent()
+                    && controls.filter(value -> value.has(AssetControlsV1.FREEZE)).isPresent();
+            boolean paused = pair.second().isPresent()
+                    && controls.filter(value -> value.has(AssetControlsV1.PAUSE)).isPresent();
+            Map<String, Object> entry = entryView(chain, vault);
+            entry.put("frozen", frozen);
+            entry.put("freeze", flag.frozen().map(bytes -> flagView(ControlRecords.IssuerFlagV1.decode(bytes)))
+                    .orElse(null));
+            entry.put("issuerPaused", paused);
+            entry.put("canSend", !frozen && !paused && view.hold().isEmpty());
+            entry.put("canReceive", !frozen && !paused && view.hold().isEmpty());
+            entry.put("freezeProof", proof(result, chain.id(), AssetPaymentsContract.frozenKey(flag.vaultId(),
+                    accountId), flag.frozen().orElse(null)));
+            assets.add(entry);
+        }
+        out.put("assets", assets);
+        return ok(out);
+    }
+
+    private DomainApiResponse forcedTransfers(Chain chain, Map<String, List<String>> query) {
+        Optional<byte[]> account = single(query, "account").map(value -> {
+            try {
+                return PaymentsIntentJson.parseHex(value, 28);
+            } catch (IllegalArgumentException invalid) {
+                throw new BadRequest("INVALID_ACCOUNT", "account must be 28 bytes of hex");
+            }
+        });
+        long before = longParameter(query, "before", 0, Long.MAX_VALUE);
+        int limit = (int) longParameter(query, "limit", 20, ControlViews.MAX_PAGE);
+        if (limit < 1) throw new BadRequest("INVALID_LIMIT", "limit is 1..64");
+        AppQueryResult result = query(chain.id(), ControlViews.FORCED_TRANSFERS,
+                ControlViews.forcedTransfersRequest(account, before, limit));
+        ControlViews.ForcedTransfers page = ControlViews.ForcedTransfers.decode(result.payload());
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("chainId", chain.id());
+        out.put("committed", committed(result));
+        List<Object> records = new ArrayList<>();
+        for (ControlViews.ForcedTransfer entry : page.records()) {
+            ControlRecords.ForcedTransferRecordV1 record = ControlRecords.ForcedTransferRecordV1.decode(entry.record());
+            Map<String, Object> view = new LinkedHashMap<>();
+            view.put("sequence", entry.sequence());
+            view.put("vaultId", record.vaultId().hex());
+            chain.vault(record.vaultId()).ifPresent(vault -> view.put("asset", assetView(vault.asset())));
+            view.put("commandId", record.commandId().hex());
+            view.put("from", HEX.formatHex(record.from()));
+            view.put("to", HEX.formatHex(record.to()));
+            view.put("amount", record.amount().toString());
+            view.put("reasonHash", record.reasonHash().hex());
+            view.put("height", record.height());
+            view.put("proof", proof(result, chain.id(), AssetPaymentsContract.forcedTransferKey(entry.sequence()),
+                    entry.record()));
+            records.add(view);
+        }
+        out.put("forcedTransfers", records);
+        out.put("nextBefore", page.nextBefore());
+        out.put("scanned", page.scanned());
+        return ok(out);
+    }
+
+    private DomainApiResponse issuerReceipt(Chain chain, Hash32 vaultId, Hash32 commandId) {
+        AppQueryResult result = query(chain.id(), ControlViews.ISSUER_RECEIPT,
+                ControlViews.receiptRequest(vaultId, commandId));
+        Optional<byte[]> bytes = PaymentsViewQueries.decodeSingle(result.payload());
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("chainId", chain.id());
+        out.put("vaultId", vaultId.hex());
+        out.put("commandId", commandId.hex());
+        out.put("committed", committed(result));
+        out.put("found", bytes.isPresent());
+        out.put("proof", proof(result, chain.id(), AssetPaymentsContract.issuerReceiptKey(vaultId, commandId),
+                bytes.orElse(null)));
+        bytes.map(ControlRecords.IssuerReceiptV1::decode).ifPresent(receipt -> {
+            Map<String, Object> view = new LinkedHashMap<>();
+            view.put("action", receipt.action());
+            view.put("outcome", receipt.outcome().name());
+            view.put("reason", receipt.reason());
+            view.put("reasonText", ControlsJson.REFUSALS.get(receipt.reason()));
+            view.put("height", receipt.height());
+            out.put("receipt", view);
+        });
+        return ok(out);
+    }
+
+    /**
+     * ADR-066 D3: the canonical {@code IssuerBodyV1} bytes each signer signs with CIP-30 {@code signData}. A missing
+     * {@code commandId} is drawn at random here (node-local, never consensus).
+     */
+    private DomainApiResponse issuerEncode(Chain chain, JsonNode body) {
+        Hash32 vaultId = Hash32.of(PaymentsIntentJson.hex(body, "vaultId", 32));
+        RegistryEntryV1 vault = chain.vault(vaultId).orElse(null);
+        if (vault == null || vault.controls().isEmpty()) {
+            return error(422, "NO_CONTROLS", "this vault declares no issuer controls");
+        }
+        Hash32 commandId;
+        if (body.path("commandId").isMissingNode()) {
+            byte[] random = new byte[32];
+            new java.security.SecureRandom().nextBytes(random);
+            commandId = Hash32.of(random);
+        } else {
+            commandId = Hash32.of(PaymentsIntentJson.hex(body, "commandId", 32));
+        }
+        if (!body.path("notAfterMs").canConvertToLong()) throw new BadRequest("INVALID_NOT_AFTER", "notAfterMs");
+        IssuerCommandV1.Body command = new IssuerCommandV1.Body(chain.domainId(), vaultId,
+                ControlsJson.parseAction(body.path("action")), commandId, body.path("notAfterMs").asLong());
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("chainId", chain.id());
+        out.put("vaultId", vaultId.hex());
+        out.put("commandId", commandId.hex());
+        out.put("action", ControlsJson.action(command.action()));
+        out.put("bodyHex", HEX.formatHex(command.encode()));
+        out.put("signWith", "CIP-30 signData(address, bodyHex) by each signer of the action's authority");
+        return ok(out);
+    }
+
+    /**
+     * Assembles an issuer command from its body and each signer's CIP-30 {@code signData} result and pre-checks it
+     * as the ledger will, against the controls committed now and this node's clock. It never submits; the client
+     * posts the message through the host's ordinary messages route, and the ledger decides again at block time.
+     */
+    private DomainApiResponse issuerMessage(Chain chain, JsonNode body) {
+        IssuerCommandV1.Body command = IssuerCommandV1.Body.decode(PaymentsIntentJson.parseHex(text(body, "bodyHex"),
+                PaymentsIntentJson.ANY));
+        List<IssuerCommandV1.Signature> signatures = new ArrayList<>();
+        List<byte[]> signers = new ArrayList<>();
+        for (JsonNode entry : PaymentsIntentJson.array(body, "signatures")) {
+            IssuerCommandV1.Signature signature;
+            try {
+                signature = IssuerCommandV1.signature(
+                        PaymentsIntentJson.parseHex(text(entry, "coseSign1Hex"), PaymentsIntentJson.ANY),
+                        PaymentsIntentJson.parseHex(text(entry, "coseKeyHex"), PaymentsIntentJson.ANY));
+                if (!Arrays.equals(org.yanoproject.x.walletauth.CoseSign1Verifier.verify(signature.coseSign1(),
+                        signature.coseKey()).payload(), command.encode())) {
+                    return error(422, "NOT_AUTHORIZED", "a signature does not sign bodyHex");
+                }
+            } catch (WalletAuthException invalid) {
+                return error(422, "NOT_AUTHORIZED", invalid.getMessage());
+            }
+            signatures.add(signature);
+            signers.add(signature.keyHash());
+        }
+        IssuerCommandV1 message = IssuerCommandV1.assemble(command, signatures);
+        if (!command.domainId().equals(chain.domainId())) {
+            return error(422, "WRONG_DOMAIN", "the body names another domain");
+        }
+        if (chain.vault(command.vaultId()).filter(vault -> vault.controls().isPresent()).isEmpty()) {
+            return error(422, "NO_CONTROLS", "this vault declares no issuer controls");
+        }
+        long now = System.currentTimeMillis();
+        if (now > command.notAfterMs() || command.notAfterMs() - now > chain.info().maxIntentTtlMs()) {
+            return error(422, "EXPIRED", "notAfterMs is past, or further out than " + chain.info().maxIntentTtlMs()
+                    + " ms");
+        }
+        AssetControlsV1 controls = ControlViews.Pair.decode(at(chain, ControlViews.CONTROLS,
+                command.vaultId().bytes()).payload()).first().map(AssetControlsV1::decode).orElseThrow();
+        if (!AssetControls.authorized(command.action(), controls, signers)) {
+            return error(422, "NOT_AUTHORIZED", "the signatures do not meet the threshold of the action's current"
+                    + " authority (its role holder or the admin; both admins for ROTATE_ADMIN)");
+        }
+        AppQueryResult receipt = query(chain.id(), ControlViews.ISSUER_RECEIPT,
+                ControlViews.receiptRequest(command.vaultId(), command.commandId()));
+        if (PaymentsViewQueries.decodeSingle(receipt.payload()).isPresent()) {
+            return error(409, "ALREADY_USED", "this command id already has a receipt on this vault");
+        }
+        byte[] encoded = message.encode();
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("chainId", chain.id());
+        out.put("topic", IssuerCommandV1.TOPIC);
+        out.put("bodyHex", HEX.formatHex(encoded));
+        out.put("vaultId", command.vaultId().hex());
+        out.put("commandId", command.commandId().hex());
+        out.put("action", ControlsJson.action(command.action()));
+        out.put("signers", signers.stream().map(HEX::formatHex).toList());
+        out.put("notAfterMs", command.notAfterMs());
+        out.put("checkedAtMs", now);
+        out.put("submitPath", "app-chain/chains/" + encode(chain.id()) + "/messages");
+        out.put("submitBody", Map.of("topic", IssuerCommandV1.TOPIC, "bodyHex", HEX.formatHex(encoded)));
+        return ok(out);
+    }
+
     // ------------------------------------------------------------------ open vault (ADR-065)
 
     static final String DEDICATED = "DEDICATED";
@@ -1575,7 +1857,11 @@ final class AssetPaymentsDomainApi implements DomainApi {
         view.put("decimals", vault.decimals());
         view.put("status", vault.status().name());
         // ADR-061 D14: ISSUER_CONTROLLED marks a CIP-113 asset, whose policy can never be listed as a lane (065-D6).
-        view.put("trustLabels", vault.trustLabels().stream().map(Enum::name).toList());
+        List<String> labels = new ArrayList<>(vault.trustLabels().stream().map(Enum::name).toList());
+        // ADR-066 D9: the powers the asset declared at genesis; the controls route shows what is still set.
+        vault.controls().ifPresent(declared -> PaymentsRecords.TrustLabel.controls(declared.powers())
+                .forEach(label -> labels.add(label.name())));
+        view.put("trustLabels", labels);
         return view;
     }
 

@@ -1,0 +1,227 @@
+package org.yanoproject.x.assetpayments.ledger;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.Test;
+import org.yanoproject.x.assetpayments.contracts.AssetPaymentsContract;
+import org.yanoproject.x.assetpayments.contracts.ControlRecords;
+import org.yanoproject.x.assetpayments.contracts.IssuerCommandV1;
+import org.yanoproject.x.assetpayments.contracts.PaymentsGovernanceV1;
+import org.yanoproject.x.framework.api.appchain.AppQueryResult;
+import org.yanoproject.x.framework.api.plugin.domain.DomainApiContext;
+import org.yanoproject.x.framework.api.plugin.domain.DomainApiRequest;
+import org.yanoproject.x.framework.api.plugin.domain.DomainApiResponse;
+import org.yanoproject.x.framework.api.plugin.domain.DomainHttpMethod;
+import org.yanoproject.x.framework.api.plugin.domain.DomainQueryService;
+import org.yanoproject.x.framework.api.plugin.domain.L1TransactionBuilderService;
+import org.yanoproject.x.framework.api.plugin.domain.LocalReadModelQueryService;
+import org.yanoproject.x.framework.api.plugin.domain.PrivilegedSystemMessageService;
+
+import java.math.BigInteger;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.yanoproject.x.assetpayments.ledger.ControlsFixture.ADMIN1;
+import static org.yanoproject.x.assetpayments.ledger.ControlsFixture.ADMIN2;
+import static org.yanoproject.x.assetpayments.ledger.ControlsFixture.ENFORCER1;
+import static org.yanoproject.x.assetpayments.ledger.ControlsFixture.ENFORCER2;
+import static org.yanoproject.x.assetpayments.ledger.ControlsFixture.FREEZER;
+import static org.yanoproject.x.assetpayments.ledger.ControlsFixture.PAUSER;
+import static org.yanoproject.x.assetpayments.ledger.ControlsFixture.REASON;
+import static org.yanoproject.x.assetpayments.ledger.PaymentsHarness.CHAIN;
+import static org.yanoproject.x.assetpayments.ledger.PaymentsHarness.EURC_VAULT;
+import static org.yanoproject.x.assetpayments.ledger.PaymentsHarness.USDM_VAULT;
+import static org.yanoproject.x.assetpayments.ledger.PaymentsHarness.filled;
+
+/**
+ * ADR-066 D9 through the payments domain API over the real ledger: the controls per asset (admin and roles M-of-N,
+ * powers, trust labels), frozen, held and paused status per account and asset, forced-transfer records, issuer
+ * receipts, the refusal codes, and the issuer-command encoder and message assembly a client uses.
+ */
+class AssetControlsDomainApiTest {
+    static final HexFormat HEX = HexFormat.of();
+    final ObjectMapper json = new ObjectMapper();
+    final TestWallet alice = TestWallet.of(1);
+    final TestWallet bob = TestWallet.of(2);
+    final ControlsFixture.Ledger ledger = new ControlsFixture.Ledger();
+    final AssetPaymentsDomainApi api = api(ledger.ledger);
+
+    static AssetPaymentsDomainApi api(PaymentsHarness ledger) {
+        DomainQueryService queries = new DomainQueryService() {
+            @Override
+            public List<String> chainIds() {
+                return List.of(CHAIN);
+            }
+
+            @Override
+            public AppQueryResult query(String chainId, String path, byte[] params) {
+                return new AppQueryResult(chainId, AssetPaymentsContract.STATE_MACHINE_ID, ledger.height,
+                        filled(32, 0x3c), ledger.query(path, params));
+            }
+        };
+        return new AssetPaymentsDomainApi(new DomainApiContext(Map.of(), queries,
+                LocalReadModelQueryService.unavailable(), PrivilegedSystemMessageService.unavailable(),
+                L1TransactionBuilderService.unavailable()));
+    }
+
+    JsonNode call(String routeId, DomainHttpMethod method, String relative, Map<String, String> path,
+                  Map<String, List<String>> query, Object body, int status) throws Exception {
+        Map<String, String> parameters = new LinkedHashMap<>(path);
+        parameters.put("chain_id", CHAIN);
+        DomainApiResponse response = api.handle(new DomainApiRequest(routeId, method, "chains/" + CHAIN
+                + "/payments/" + relative, parameters, query, body == null ? new byte[0]
+                : json.writeValueAsBytes(body)));
+        JsonNode node = json.readTree(response.body());
+        assertThat(response.status()).as(node.toString()).isEqualTo(status);
+        return node;
+    }
+
+    JsonNode get(String routeId, Map<String, String> path, Map<String, List<String>> query) throws Exception {
+        return call(routeId, DomainHttpMethod.GET, "x", path, query, null, 200);
+    }
+
+    @Test
+    void theControlsOfAnAssetShowTheAdminRolesPowersAndLabels() throws Exception {
+        ledger.register(alice, bob);
+        JsonNode view = get(AssetPaymentsDomainApi.CONTROLS, Map.of("vault_id", USDM_VAULT.hex()), Map.of());
+        JsonNode controls = view.path("controls");
+        assertThat(controls.path("powers")).extracting(JsonNode::asText)
+                .containsExactly("FREEZE", "FORCED_TRANSFER", "PAUSE");
+        assertThat(controls.path("admin").path("mOfN").asText()).isEqualTo("2-of-3");
+        assertThat(controls.path("roles").path("forcedTransfer").path("holder").path("mOfN").asText())
+                .isEqualTo("2-of-2");
+        assertThat(controls.path("roles").path("kycManager").path("heldByAdmin").asBoolean()).isTrue();
+        assertThat(controls.path("roles").path("kycManager").path("enabled").asBoolean()).isFalse();
+        assertThat(controls.path("trustLabels")).extracting(JsonNode::asText).containsExactly(
+                "ISSUER_CAN_FREEZE_ACCOUNTS", "ISSUER_CAN_FORCE_TRANSFERS", "ISSUER_CAN_PAUSE_TRANSFERS");
+        assertThat(controls.path("issuerPaused").asBoolean()).isFalse();
+        assertThat(controls.path("proof").path("keyHex").asText())
+                .isEqualTo(HEX.formatHex(AssetPaymentsContract.controlsKey(USDM_VAULT)));
+        assertThat(view.path("vault").path("trustLabels")).extracting(JsonNode::asText)
+                .contains("ISSUER_CONTROLLED", "ISSUER_CAN_FORCE_TRANSFERS");
+        // A vault without controls answers with none; INFO carries the current controls of a controlled vault.
+        assertThat(get(AssetPaymentsDomainApi.CONTROLS, Map.of("vault_id", EURC_VAULT.hex()), Map.of())
+                .path("controls").isNull()).isTrue();
+        JsonNode info = get(AssetPaymentsDomainApi.INFO, Map.of(), Map.of());
+        assertThat(info.path("vaults").get(1).path("controls").path("admin").path("mOfN").asText())
+                .isEqualTo("2-of-3");
+        assertThat(info.path("vaults").get(0).has("controls")).isFalse();
+        // After the members relax FORCED_TRANSFER, the current labels drop it.
+        ledger.govern(new PaymentsGovernanceV1.AssetControlsRelax(USDM_VAULT,
+                org.yanoproject.x.assetpayments.contracts.AssetControlsV1.FORCED_TRANSFER));
+        assertThat(get(AssetPaymentsDomainApi.CONTROLS, Map.of("vault_id", USDM_VAULT.hex()), Map.of())
+                .path("controls").path("trustLabels")).extracting(JsonNode::asText)
+                .containsExactly("ISSUER_CAN_FREEZE_ACCOUNTS", "ISSUER_CAN_PAUSE_TRANSFERS");
+    }
+
+    @Test
+    void anAccountSeesItsHoldFreezeAndPausePerAsset() throws Exception {
+        ledger.register(alice, bob);
+        JsonNode free = get(AssetPaymentsDomainApi.ACCOUNT_CONTROLS, Map.of("account_id",
+                HEX.formatHex(alice.accountId())), Map.of());
+        assertThat(free.path("held").asBoolean()).isFalse();
+        assertThat(free.path("assets").get(0).path("canSend").asBoolean()).isTrue();
+        assertThat(ledger.run(new IssuerCommandV1.FreezeAccount(alice.accountId(), REASON), FREEZER)).contains("");
+        assertThat(ledger.run(new IssuerCommandV1.PauseTransfers(true, REASON), PAUSER)).contains("");
+        ledger.govern(new PaymentsGovernanceV1.AccountHold(alice.accountId(), REASON));
+        JsonNode view = get(AssetPaymentsDomainApi.ACCOUNT_CONTROLS, Map.of("account_id",
+                HEX.formatHex(alice.accountId())), Map.of());
+        assertThat(view.path("held").asBoolean()).isTrue();
+        assertThat(view.path("hold").path("reasonHash").asText()).isEqualTo(REASON.hex());
+        JsonNode usdm = view.path("assets").get(0);
+        assertThat(usdm.path("vaultId").asText()).isEqualTo(USDM_VAULT.hex());
+        assertThat(usdm.path("frozen").asBoolean()).isTrue();
+        assertThat(usdm.path("issuerPaused").asBoolean()).isTrue();
+        assertThat(usdm.path("canSend").asBoolean()).isFalse();
+        assertThat(usdm.path("freezeProof").path("keyHex").asText())
+                .isEqualTo(HEX.formatHex(AssetPaymentsContract.frozenKey(USDM_VAULT, alice.accountId())));
+        JsonNode codes = get(AssetPaymentsDomainApi.REFUSAL_CODES, Map.of(), Map.of()).path("refusals");
+        for (String code : ControlRecords.REFUSALS) assertThat(codes.path(code).asText()).isNotBlank();
+    }
+
+    @Test
+    void forcedTransfersAndIssuerReceiptsAreListed() throws Exception {
+        ledger.register(alice, bob);
+        ledger.block(ledger.usdm(alice, 100));
+        Hash32Ids ids = new Hash32Ids(ledger.nextCommand(), ledger.nextCommand());
+        ledger.block(ledger.issuer(new IssuerCommandV1.ForcedTransfer(alice.accountId(), bob.accountId(),
+                BigInteger.valueOf(25), REASON), ids.first(), ENFORCER1, ENFORCER2));
+        ledger.block(ledger.issuer(new IssuerCommandV1.ForcedTransfer(alice.accountId(), alice.accountId(),
+                BigInteger.ONE, REASON), ids.second(), ENFORCER1, ENFORCER2));
+        JsonNode page = get(AssetPaymentsDomainApi.FORCED_TRANSFERS, Map.of(), Map.of("account",
+                List.of(HEX.formatHex(bob.accountId()))));
+        assertThat(page.path("forcedTransfers")).hasSize(1);
+        JsonNode record = page.path("forcedTransfers").get(0);
+        assertThat(record.path("amount").asText()).isEqualTo("25");
+        assertThat(record.path("commandId").asText()).isEqualTo(ids.first().hex());
+        assertThat(record.path("asset").path("unit").asText()).endsWith("5553444d");
+        assertThat(get(AssetPaymentsDomainApi.FORCED_TRANSFERS, Map.of(), Map.of("account",
+                List.of(HEX.formatHex(TestWallet.of(9).accountId())))).path("forcedTransfers")).isEmpty();
+        JsonNode receipt = get(AssetPaymentsDomainApi.ISSUER_RECEIPT, Map.of("vault_id", USDM_VAULT.hex(),
+                "command_id", ids.second().hex()), Map.of());
+        assertThat(receipt.path("receipt").path("outcome").asText()).isEqualTo("REJECTED");
+        assertThat(receipt.path("receipt").path("reason").asText()).isEqualTo("SELF_TRANSFER");
+    }
+
+    record Hash32Ids(org.yanoproject.x.assets.contracts.Hash32 first, org.yanoproject.x.assets.contracts.Hash32 second) {
+    }
+
+    @Test
+    void aClientEncodesSignsAndAssemblesAnIssuerCommand() throws Exception {
+        ledger.register(alice);
+        long notAfter = System.currentTimeMillis() + 300_000;
+        Map<String, Object> encode = Map.of("vaultId", USDM_VAULT.hex(), "commandId", "ab".repeat(32),
+                "notAfterMs", notAfter, "action", Map.of("type", "SET_ROLE", "role", "PAUSER",
+                        "holder", Map.of("threshold", 1, "keys", List.of(HEX.formatHex(bob.keyHash())))));
+        JsonNode encoded = call(AssetPaymentsDomainApi.ISSUER_ENCODE, DomainHttpMethod.POST, "x", Map.of(),
+                Map.of(), encode, 200);
+        byte[] body = HEX.parseHex(encoded.path("bodyHex").asText());
+        IssuerCommandV1.Body decoded = IssuerCommandV1.Body.decode(body);
+        assertThat(decoded.domainId()).isEqualTo(PaymentsHarness.DOMAIN);
+        assertThat(decoded.action()).isInstanceOf(IssuerCommandV1.SetRole.class);
+        // Each admin signs the body; the API assembles and pre-checks the message.
+        List<Map<String, String>> signatures = List.of(ADMIN1, ADMIN2).stream().map(wallet -> {
+            byte[][] cose = wallet.signData(body);
+            return Map.of("coseSign1Hex", HEX.formatHex(cose[0]), "coseKeyHex", HEX.formatHex(cose[1]));
+        }).toList();
+        JsonNode message = call(AssetPaymentsDomainApi.ISSUER_MESSAGE, DomainHttpMethod.POST, "x", Map.of(),
+                Map.of(), Map.of("bodyHex", HEX.formatHex(body), "signatures", signatures), 200);
+        assertThat(message.path("topic").asText()).isEqualTo(IssuerCommandV1.TOPIC);
+        IssuerCommandV1 command = IssuerCommandV1.decode(HEX.parseHex(message.path("bodyHex").asText()));
+        assertThat(command.body().encode()).isEqualTo(body);
+        assertThat(command.signatures()).hasSize(2);
+        // One admin key is below the threshold; a role holder cannot assign roles.
+        call(AssetPaymentsDomainApi.ISSUER_MESSAGE, DomainHttpMethod.POST, "x", Map.of(), Map.of(),
+                Map.of("bodyHex", HEX.formatHex(body), "signatures", signatures.subList(0, 1)), 422);
+        byte[][] pauser = PAUSER.signData(body);
+        call(AssetPaymentsDomainApi.ISSUER_MESSAGE, DomainHttpMethod.POST, "x", Map.of(), Map.of(),
+                Map.of("bodyHex", HEX.formatHex(body), "signatures", List.of(Map.of("coseSign1Hex",
+                        HEX.formatHex(pauser[0]), "coseKeyHex", HEX.formatHex(pauser[1])))), 422);
+        // An encoder refusal: a vault without controls.
+        Map<String, Object> uncontrolled = new LinkedHashMap<>(encode);
+        uncontrolled.put("vaultId", EURC_VAULT.hex());
+        call(AssetPaymentsDomainApi.ISSUER_ENCODE, DomainHttpMethod.POST, "x", Map.of(), Map.of(), uncontrolled,
+                422);
+        // Every action type encodes.
+        for (Map<String, Object> action : List.<Map<String, Object>>of(
+                Map.of("type", "FREEZE_ACCOUNT", "account", HEX.formatHex(alice.accountId()), "reasonHash",
+                        REASON.hex()),
+                Map.of("type", "UNFREEZE_ACCOUNT", "account", HEX.formatHex(alice.accountId())),
+                Map.of("type", "FORCED_TRANSFER", "from", HEX.formatHex(alice.accountId()), "to",
+                        HEX.formatHex(bob.accountId()), "amount", "5", "reasonHash", REASON.hex()),
+                Map.of("type", "ROTATE_ADMIN", "newAdmin", Map.of("threshold", 2, "keys", List.of(
+                        HEX.formatHex(alice.keyHash()), HEX.formatHex(bob.keyHash())))),
+                Map.of("type", "PAUSE_TRANSFERS", "paused", true, "reasonHash", REASON.hex()),
+                Map.of("type", "SET_KYC_POLICY", "policy", Map.of("requireSender", true, "requireReceiver", false,
+                        "verifiers", List.of())))) {
+            Map<String, Object> request = new LinkedHashMap<>(encode);
+            request.put("action", action);
+            JsonNode out = call(AssetPaymentsDomainApi.ISSUER_ENCODE, DomainHttpMethod.POST, "x", Map.of(),
+                    Map.of(), request, 200);
+            assertThat(out.path("action").path("type").asText()).isEqualTo(action.get("type"));
+        }
+    }
+}
