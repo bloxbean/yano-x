@@ -68,6 +68,11 @@ import java.util.Set;
  * ap/issuer-receipt/&lt;VaultId&gt;&lt;CommandId&gt;  IssuerReceiptV1   D3: write-once, kept
  * ap/forced-transfer-seq                     [next]            D5: the next forced-transfer sequence
  * ap/forced-transfer/&lt;u64 be&gt;              ForcedTransferRecordV1
+ * ap/frozen-seq/&lt;VaultId&gt;                  [next]            the vault's next frozen-account index
+ * ap/frozen-index/&lt;VaultId&gt;/&lt;u64 be&gt;      account(28)       every account the vault ever froze, once each
+ * ap/frozen-indexed/&lt;VaultId&gt;/&lt;AccountId&gt; [sequence]        the account's index position; never deleted
+ * ap/issuer-receipt-seq/&lt;VaultId&gt;          [next]            the vault's next issuer-receipt index
+ * ap/issuer-receipt-index/&lt;VaultId&gt;/&lt;u64 be&gt; command_id(32) the vault's issuer receipts in decision order
  * </pre>
  *
  * <p>The used-intent queue is FIFO by insertion. Because every accepted intent expires within
@@ -288,6 +293,26 @@ public final class AssetPaymentsContract {
 
     public static byte[] issuerReceiptKey(Hash32 vaultId, Hash32 commandId) {
         return concat(PREFIX, ascii("issuer-receipt/"), vaultId.bytes(), commandId.bytes());
+    }
+
+    public static byte[] frozenSequenceKey(Hash32 vaultId) {
+        return concat(PREFIX, ascii("frozen-seq/"), vaultId.bytes());
+    }
+
+    public static byte[] frozenIndexKey(Hash32 vaultId, long sequence) {
+        return concat(PREFIX, ascii("frozen-index/"), vaultId.bytes(), ascii("/"), u64(sequence));
+    }
+
+    public static byte[] frozenIndexedKey(Hash32 vaultId, byte[] accountId) {
+        return concat(PREFIX, ascii("frozen-indexed/"), vaultId.bytes(), ascii("/"), requireAccount(accountId));
+    }
+
+    public static byte[] issuerReceiptSequenceKey(Hash32 vaultId) {
+        return concat(PREFIX, ascii("issuer-receipt-seq/"), vaultId.bytes());
+    }
+
+    public static byte[] issuerReceiptIndexKey(Hash32 vaultId, long sequence) {
+        return concat(PREFIX, ascii("issuer-receipt-index/"), vaultId.bytes(), ascii("/"), u64(sequence));
     }
 
     public static byte[] forcedTransferSequenceKey() {

@@ -114,7 +114,7 @@ final class AssetControls {
         Optional<AssetControlsV1> controls = controls(state, body.vaultId());
         if (controls.isEmpty()) return Optional.empty();
         if (checkClock && (blockTimeMs > body.notAfterMs()
-                || body.notAfterMs() - blockTimeMs > settings.maxIntentTtlMs())) {
+                || body.notAfterMs() - blockTimeMs > settings.issuerMaxTtlMs())) {
             return Optional.empty();
         }
         List<byte[]> signers = signers(command);
@@ -172,6 +172,7 @@ final class AssetControls {
             case IssuerCommandV1.FreezeAccount freeze -> {
                 state.put(AssetPaymentsContract.frozenKey(vaultId, freeze.account()),
                         new IssuerFlagV1(freeze.reasonHash(), body.commandId(), height).encode());
+                indexFrozen(state, vaultId, freeze.account());
                 yield "";
             }
             case IssuerCommandV1.UnfreezeAccount unfreeze -> {
@@ -213,6 +214,21 @@ final class AssetControls {
                 yield "";
             }
         };
+    }
+
+    /**
+     * The vault's dense index of the accounts it ever froze ({@code ap/frozen-index/}), each listed once
+     * ({@code ap/frozen-indexed/} marks it), so the frozen accounts can be listed without a scan of the store. It
+     * grows only with distinct accounts an authenticated issuer froze; the list reads each one's current flag.
+     */
+    private static void indexFrozen(AssetAccounts.Store state, Hash32 vaultId, byte[] account) {
+        byte[] marker = AssetPaymentsContract.frozenIndexedKey(vaultId, account);
+        if (state.get(marker).isPresent()) return;
+        long sequence = state.get(AssetPaymentsContract.frozenSequenceKey(vaultId))
+                .map(bytes -> PaymentsRecords.decodeU64s(bytes, 1)[0]).orElse(0L);
+        state.put(AssetPaymentsContract.frozenIndexKey(vaultId, sequence), account);
+        state.put(marker, PaymentsRecords.encodeU64s(sequence));
+        state.put(AssetPaymentsContract.frozenSequenceKey(vaultId), PaymentsRecords.encodeU64s(sequence + 1));
     }
 
     private static void write(AssetAccounts.Store state, Hash32 vaultId, AssetControlsV1 controls) {

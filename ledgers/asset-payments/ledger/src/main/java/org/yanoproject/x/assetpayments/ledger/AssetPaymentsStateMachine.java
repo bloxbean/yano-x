@@ -189,6 +189,11 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         if (settings.maxIntentTtlMs() <= maxForwardSkewMs) {
             throw new IllegalArgumentException("max-intent-ttl-ms must exceed the chain's maximum forward clock skew");
         }
+        if (settings.vaults().stream().anyMatch(vault -> vault.controls().isPresent())
+                && settings.issuerMaxTtlMs() <= maxForwardSkewMs) {
+            throw new IllegalArgumentException("controls.issuer-max-ttl-ms must exceed the chain's maximum forward"
+                    + " clock skew");
+        }
         this.settings = settings;
         this.maxForwardSkewMs = maxForwardSkewMs;
         this.authorizer = new WalletAuthorizer(settings.intentDomain(), settings.maxIntentTtlMs());
@@ -615,6 +620,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             String refusal = controls.execute(action, authenticated.get(), block.height(), frozen(staged));
             if (refusal.isEmpty()) action.commit();
             markIssuerUsed(staged, vaultId, commandId, command.notAfterMs());
+            indexReceipt(staged, vaultId, commandId);
             staged.put(AssetPaymentsContract.issuerReceiptKey(vaultId, commandId), new ControlRecords.IssuerReceiptV1(
                     vaultId, commandId, command.action().code(), command.action().reason(),
                     refusal.isEmpty() ? PaymentsRecords.Outcome.ACCEPTED : PaymentsRecords.Outcome.REJECTED, refusal,
@@ -628,6 +634,14 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             return;
         }
         observe("issuer", () -> diagnostics.count(counted));
+    }
+
+    /** The vault's dense index of its issuer receipts, in decision order ({@code ap/issuer-receipt-index/}). */
+    private static void indexReceipt(AssetAccounts.Store state, Hash32 vaultId, Hash32 commandId) {
+        long sequence = state.get(AssetPaymentsContract.issuerReceiptSequenceKey(vaultId))
+                .map(bytes -> PaymentsRecords.decodeU64s(bytes, 1)[0]).orElse(0L);
+        state.put(AssetPaymentsContract.issuerReceiptIndexKey(vaultId, sequence), commandId.bytes());
+        state.put(AssetPaymentsContract.issuerReceiptSequenceKey(vaultId), PaymentsRecords.encodeU64s(sequence + 1));
     }
 
     private void markIssuerUsed(AssetAccounts.Store state, Hash32 vaultId, Hash32 commandId, long notAfterMs) {
