@@ -3,7 +3,8 @@
  * serves the manifest, so it is pinned by the hoster, not by the user; it decides which script addresses an output
  * may pay and which script reward accounts may be withdrawn from, never how much of the wallet's value may leave.
  *
- * Fields read (names agreed with the builder):
+ * Fields read (names agreed with the builder), only from the pinned view (pinnedView: never under l1, nodes or
+ * builderVersion):
  *   networkId, chainId                      numbers / strings
  *   slotConfig { zeroTimeMs, zeroSlot, slotLengthMs }
  *   forcedInbox { policyId, address }       the inbox minting policy and address
@@ -57,7 +58,13 @@ function hash28(value: unknown): string | null {
   return typeof value === 'string' && HASH28.test(value.toLowerCase()) ? value.toLowerCase() : null;
 }
 
-export function deploymentOf(manifest: Manifest): Deployment {
+/**
+ * Item 24: the deployment is read from exactly the object the pin hashes, the served manifest without
+ * {@link PIN_EXCLUDED_FIELDS}. Those fields (the builder's L1 tip, its node list, its version) are telemetry: shown,
+ * and used for the clock when the manifest has no slot configuration, but never searched for addresses or credentials.
+ */
+export function deploymentOf(served: Manifest): Deployment {
+  const manifest = pinnedView(served);
   const networkId = Number(manifest.networkId);
   if (!Number.isInteger(networkId) || networkId < 0 || networkId > 15) throw new Error('the manifest has no network id');
   const deployment: Deployment = {
@@ -146,7 +153,12 @@ export function canonicalJson(value: unknown): string {
  * inbox or withdrawal credentials).
  */
 export function manifestPin(manifest: Manifest): string {
+  return toHex(sha256(new TextEncoder().encode(canonicalJson(pinnedView(manifest)))));
+}
+
+/** The served manifest without {@link PIN_EXCLUDED_FIELDS}: what the pin hashes and all that deploymentOf reads. */
+export function pinnedView(manifest: Manifest): Manifest {
   const pinned: Manifest = {};
   for (const [key, value] of Object.entries(manifest)) if (!PIN_EXCLUDED_FIELDS.includes(key)) pinned[key] = value;
-  return toHex(sha256(new TextEncoder().encode(canonicalJson(pinned))));
+  return pinned;
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { addressToBech32 } from './bech32';
-import { canonicalJson, deploymentOf, manifestPin, slotAt, timeOfSlot } from './deployment';
+import { canonicalJson, deploymentOf, manifestPin, pinnedView, slotAt, timeOfSlot } from './deployment';
 import { toHex } from './hex';
 import { enterprise, rewardAddr } from '../test/txfixture';
 
@@ -54,6 +54,21 @@ describe('the manifest pin', () => {
     expect(manifestPin(served)).toMatch(/^[0-9a-f]{64}$/);
     expect(manifestPin(reordered)).toBe(manifestPin(served));
     expect(canonicalJson({ b: [1, { d: null, c: 'x' }], a: true })).toBe('{"a":true,"b":[1,{"c":"x","d":null}]}');
+  });
+
+  it('ignores l1, nodes and builderVersion for both the pin and the deployment (they are never searched)', () => {
+    const full = { ...served, forcedInbox: { policyId: 'ee'.repeat(28), address: toHex(enterprise('ef'.repeat(28), 0,
+      true)) } };
+    const extraAddress = toHex(enterprise('99'.repeat(28), 0, true));
+    const smuggled = { ...full, builderVersion: '9',
+      l1: { networkId: 0, tipSlot: 9, extraAddress, programmableLogicBaseScriptHash: 'f9'.repeat(28),
+        withdrawalScriptHashes: ['98'.repeat(28)] },
+      nodes: [{ address: extraAddress, programmableLogicBaseScriptHash: 'f8'.repeat(28), exitDelegateHash:
+        '97'.repeat(28) }] };
+    expect(manifestPin(smuggled)).toBe(manifestPin(full));
+    expect(deploymentOf(smuggled)).toEqual(deploymentOf(full));
+    expect(deploymentOf(smuggled).scriptAddresses.has(extraAddress)).toBe(false);
+    expect(pinnedView(smuggled)).toEqual(full);
   });
 
   it('changes with anything else the manifest decides', () => {
