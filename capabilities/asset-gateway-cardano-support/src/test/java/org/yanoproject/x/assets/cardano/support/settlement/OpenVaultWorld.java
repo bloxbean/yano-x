@@ -28,6 +28,7 @@ import org.yanoproject.x.assets.contracts.DepositRecordV1;
 import org.yanoproject.x.assets.contracts.DomainStatusV1;
 import org.yanoproject.x.assets.contracts.GatewayIds;
 import org.yanoproject.x.assets.contracts.Hash32;
+import org.yanoproject.x.assets.contracts.ProofKeyLayout;
 import org.yanoproject.x.assets.contracts.LaneContinuationV1;
 import org.yanoproject.x.assets.contracts.LaneTopUpV1;
 import org.yanoproject.x.assets.contracts.VaultOutputShape;
@@ -63,7 +64,7 @@ final class OpenVaultWorld {
     static final AssetId UNLISTED = AssetId.of(filled(28, 0x7d), "NEWT".getBytes(StandardCharsets.US_ASCII));
     static final AssetId STRAY = AssetId.of(filled(28, 0x7c), "JUNK".getBytes(StandardCharsets.US_ASCII));
     static final byte[] OPEN_SHARD_POLICY = filled(28, 0x75);
-    static final byte[] EXIT_PREFIX = "ap/x/".getBytes(StandardCharsets.US_ASCII);
+    static final byte[] EXIT_PREFIX = ProofKeyLayout.standalone().exitKeyPrefix();
     static final long FLOOR = PayoutWorld.FLOOR;
     static final Hash32 LANE_A_ID = GatewayIds.laneId(PayoutWorld.DOMAIN, LANE_A);
     static final Hash32 LANE_B_ID = GatewayIds.laneId(PayoutWorld.DOMAIN, LANE_B);
@@ -73,7 +74,7 @@ final class OpenVaultWorld {
     static final byte[] HOLDER_KEY = filled(28, 0xd1);
     /** The forced inbox's policy id (and script hash): a fixed stand-in, as the inbox script never runs here. */
     static final byte[] INBOX_POLICY = filled(28, 0x74);
-    static final byte[] FORCED_PREFIX = "ap/forced/".getBytes(StandardCharsets.US_ASCII);
+    static final byte[] FORCED_PREFIX = ProofKeyLayout.standalone().forcedKeyPrefix();
     static final long HEARTBEAT = 72 * PayoutWorld.HOUR;
     static final long FORCED_DEADLINE = 72 * PayoutWorld.HOUR;
     private static final Map<String, Program> TEMPLATES = new HashMap<>();
