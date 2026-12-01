@@ -145,8 +145,8 @@ function Review({ prepared, options }: { prepared: Prepared; options: FlowOption
           ['You get', report.payout ? formatValue(report.payout) + ' or more' : 'nothing (a maintenance action)'],
           ['Your wallet changes by', formatValue(report.walletNet)],
           ['Fee', formatAda(report.fee)],
-          ...(report.supplement > 0n ? [['Added to other outputs from your wallet', formatAda(report.supplement)] as [string, string]]
-            : []),
+          ...(report.supplement > 0n ? [['Added to script outputs from your wallet (not returned)',
+            formatAda(report.supplement)] as [string, string]] : []),
           ...(report.requestDeposit > 0n ? [['Locked in the inbox', `${formatAda(report.requestDeposit)} (back when burnt)`] as
             [string, string]] : []),
           ['Collateral at risk', body.collateral.length

@@ -44,6 +44,11 @@ holds. Its inputs are the transaction bytes, the wallet's own answers (every pag
 exit card's amount, the BALANCE_EXIT recipient, a forced request's fields) and the deployment manifest. The builder's
 `expected` payout can only raise the bar. A card whose displayed kind differs from its action's kind is not built.
 
+For each transaction signed, a dishonest builder can make the wallet lose at most the fee cap plus the 5 ADA of
+supplements (and the collateral at risk, at most 2 × the fee cap, if a script fails); the review shows each amount,
+the supplements as "Added to script outputs from your wallet (not returned)" and the collateral as the collateral
+inputs minus the collateral return.
+
 Two kinds of wallet address are kept apart. A **key address** is one the wallet reported (used, unused, change, or
 of one of its UTxOs) with one of its payment keys as payment credential, or the enterprise address of such a key.
 A **smart-wallet address** is a CIP-113 programmable logic base of the pinned manifest (each `cip113Vaults[]` entry
@@ -53,7 +58,7 @@ CIP-113 vault pays the smart wallet under that vault's own PLB.
 
 | Rule | Refuses |
 |---|---|
-| 1 Wallet value | independent of the card: outputs to wallet key addresses (for a payout kind, not output 0) minus the wallet inputs the wallet reported, below −(fee + request deposit + 5 ADA of supplements) in lovelace, or below 0 for any token |
+| 1 Wallet value | independent of the card: outputs to wallet key addresses (for a payout kind, not output 0) minus the wallet inputs the wallet reported, below −(fee + request deposit + 5 ADA of supplements) in lovelace, or below 0 for any token. The supplements may go to any manifest script output and are not returned |
 | 2 Fee | a fee above the cap, or a fee that differs from the body's fee field |
 | 3 Collateral | collateral the wallet did not report, a collateral return to anything but a wallet key address, collateral at risk above 2 × the fee cap, collateral tokens not returned |
 | 4 Payout | for EXIT_CLAIM, BALANCE_EXIT, REFUND_* and FORCED_BURN: output 0 not paying a wallet key address, an address of a wallet payment key on the deployment's network (any stake credential) or a smart-wallet address at least the card's amount with every carried token (or `expected`, if higher); for BALANCE_EXIT, output 0 not exactly the recipient the page chose; an `expected` to another address than output 0, or for a kind that pays nothing |
@@ -64,10 +69,10 @@ CIP-113 vault pays the smart wallet under that vault's own PLB.
 | 9 Outputs | an output paying anything but a wallet key address, a manifest script address or (output 0 of a payout only) a smart-wallet address; for a forced request, any script output but its one inbox output |
 | 10 Body | certificates, votes, proposals, treasury fields, an auxiliary data hash or data, unknown fields, an invalid flag, withdrawals other than from manifest script reward credentials, a builder witness set that already has keys 0, 1 or 2 |
 | 11 Forced request | an inbox output that is not exactly one, not at the inbox address, without exactly one token, over 5 ADA, or whose datum differs from what was entered (posting time outside the validity window) |
-| 12 Inputs | an input the wallet did not report unless the build's `inputTxs` holds the transaction that created it (blake2b-256 of its body bytes is the input's tx id) and that transaction's output at the input's index pays a manifest script address; such an input without a spend redeemer at its index in the ledger's sorted input order (list or map form); for FORCED_WITHDRAW / FORCED_RELEASE, any input the wallet did not report. A UTxO at a wallet key the wallet did not list, or at the wallet's own smart wallet, cannot be spent outside rule 1 |
+| 12 Inputs | an input the wallet did not report unless the build's `inputTxs` holds the transaction that created it (blake2b-256 of its body bytes is the input's tx id) and that transaction's output at the input's index decodes and pays a manifest script address; such an input at an address whose stake credential is a wallet payment or stake key (a smart wallet under any PLB), even when the manifest lists it; such an input without a spend redeemer at its index in the ledger's sorted input order (list or map form); for FORCED_WITHDRAW / FORCED_RELEASE, any input the wallet did not report. A UTxO at a wallet key the wallet did not list, or at the wallet's own smart wallet, cannot be spent outside rule 1, with or without a pin. Only the creating transaction's body is read (not its witnesses or metadata), and only the spent output must decode |
 
-The page offers the builder at most 100 funding UTxOs: lovelace-only outputs at wallet key addresses, largest first
-(the requester key's first for a forced request). Discovery gets every address the wallet reports (used, unused,
+The page offers the builder at most 100 funding UTxOs: lovelace-only outputs at wallet key addresses with no datum
+and no reference script, largest first (the requester key's first for a forced request). Discovery gets every address the wallet reports (used, unused,
 change, reward, and those of its UTxOs, up to 1000).
 
 After `signTx(tx, true)`, the page refuses signatures by keys other than those of the spent wallet inputs and the
