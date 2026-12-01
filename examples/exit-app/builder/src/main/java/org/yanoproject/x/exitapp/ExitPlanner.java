@@ -647,7 +647,7 @@ public final class ExitPlanner {
         wallet.utxos().forEach(utxo -> own.add(utxo.outpoint()));
         Transaction tx;
         try {
-            CborBounds.requireWithin(cbor);
+            CborBounds.requireWithinInputSize(cbor);
             tx = Transaction.deserialize(cbor);
         } catch (Exception undecodable) {
             throw new IllegalStateException("the built transaction does not decode", undecodable);

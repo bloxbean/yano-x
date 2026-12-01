@@ -275,7 +275,7 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
         byte[] openAddress = settings.openVault().orElseThrow().pins().address();
         Transaction decoded;
         try {
-            CborBounds.requireWithin(tx);
+            CborBounds.requireWithinInputSize(tx);
             decoded = Transaction.deserialize(tx);
         } catch (Exception malformed) {
             return Optional.empty();

@@ -176,13 +176,22 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
         return new Facts(decideIntent(context, authorized, state), ruleFacts(authorized, state));
     }
 
+    /**
+     * The facts of one execution. An unexpected decision failure is logged and counted here, once per execution, as
+     * node-local diagnostics (as the standalone driver drops it); {@link #decide} only returns the stored decision.
+     */
     @Override
     public Facts facts(PaymentsMessageV1 command, TransitionContext context, AppStateReader state) {
+        Facts facts;
         try {
-            return evaluate(command, context, StagedStore.guarded(StagedStore.readOnly(state)));
+            facts = evaluate(command, context, StagedStore.guarded(StagedStore.readOnly(state)));
         } catch (StagedStore.StoreFailure failure) {
             throw failure.original();
         }
+        if (facts.decided.disposition() == Disposition.FAILED) {
+            dropped.dropped(context.height(), facts.decided.failure().orElseThrow());
+        }
+        return facts;
     }
 
     // ------------------------------------------------------------------ decision
@@ -219,16 +228,12 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
     }
 
     /**
-     * The decision the facts hold. An unexpected failure is logged and counted as node-local diagnostics, as the
-     * standalone driver drops it, and rejected {@code INTENT_FAILED}: nothing of the intent is written.
+     * The decision the facts hold, without side effects: calling it again returns the same decision. An unexpected
+     * failure is rejected {@code INTENT_FAILED}, and nothing of the intent is written.
      */
     @Override
     public TransitionDecision decide(PaymentsMessageV1 command, TransitionContext context, Facts facts) {
-        Decided decided = facts.decided;
-        if (decided.disposition() == Disposition.FAILED) {
-            dropped.dropped(context.height(), decided.failure().orElseThrow());
-        }
-        return decided.decision();
+        return facts.decided.decision();
     }
 
     /**

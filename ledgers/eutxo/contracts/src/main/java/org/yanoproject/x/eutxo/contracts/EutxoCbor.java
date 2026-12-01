@@ -495,7 +495,7 @@ final class EutxoCbor {
     private static DataItem item(byte[] bytes) {
         Objects.requireNonNull(bytes, "bytes");
         try {
-            CborBounds.requireWithin(bytes);
+            CborBounds.requireWithinInputSize(bytes);
             List<DataItem> items = new CborDecoder(new ByteArrayInputStream(bytes)).decode();
             if (items.size() != 1) {
                 throw new IllegalArgumentException("expected one canonical CBOR item");

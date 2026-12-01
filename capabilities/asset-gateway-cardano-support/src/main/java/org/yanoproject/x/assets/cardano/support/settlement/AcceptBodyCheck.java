@@ -82,7 +82,7 @@ public final class AcceptBodyCheck {
      */
     public static boolean isAcceptRequest(byte[] fullUnsignedTx) {
         try {
-            CborBounds.requireWithin(fullUnsignedTx);
+            CborBounds.requireWithinInputSize(fullUnsignedTx);
             Transaction tx = Transaction.deserialize(fullUnsignedTx);
             var redeemers = tx.getWitnessSet() == null ? null : tx.getWitnessSet().getRedeemers();
             return redeemers != null && redeemers.stream().anyMatch(r -> GatewayPlutus.isAcceptCosigned(r.getData())
