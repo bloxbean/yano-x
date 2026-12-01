@@ -109,6 +109,9 @@ import java.util.regex.Pattern;
  * javac -d $OUT/classes -cp "$(cat $OUT/cp.txt)" qa/harness/asset-gateway/Cip113Devnet.java
  * CIP113_WORK=$OUT/work java -cp "$OUT/classes:$(cat $OUT/cp.txt)" Cip113Devnet all
  * </pre>
+ * {@code CIP113_CONTROLLED=true} registers the token's node with a key-gated third-party logic credential (the
+ * issuer's key) instead of an empty one: the controlled variant of the test substandard, which passes the ADR-066
+ * listing check for issuer controls ({@code Cip113L1.controlsListingRefusal}); the adapter is unchanged.
  * {@code CIP113_L1} (default {@code http://localhost:8080/api/v1/}) is Yaci DevKit's store API and
  * {@code CIP113_ADMIN} its admin API. The validity window is kept short (120 slots) to stay inside the devnet's
  * time-translation horizon.
@@ -123,6 +126,9 @@ public final class Cip113Devnet {
     static final Path BLUEPRINT = Path.of("capabilities/asset-gateway-onchain/src/test/resources/cip113/plutus.json");
     static final Properties STATE = new Properties();
     static final int BOUND = 1024;
+    /** ADR-066 D1: register the controlled variant (a key-gated token-specific third-party credential). */
+    static final boolean CONTROLLED = Boolean.parseBoolean(System.getenv().getOrDefault("CIP113_CONTROLLED",
+            "false"));
     static final String[] WALLETS = {"issuer", "alice", "bob", "m1", "m2", "m3", "fee", "payer"};
 
     public static void main(String[] args) throws Exception {
@@ -302,8 +308,11 @@ public final class Cip113Devnet {
                     credential(filled(28, 0xc9)), ConstrPlutusData.of(1));
             ConstrPlutusData origin = ConstrPlutusData.of(0, BytesPlutusData.of(new byte[0]), BytesPlutusData.of(tokenPolicy),
                     none, none, none, none, BytesPlutusData.of(new byte[0]));
+            // ADR-066 D1: the controlled variant permissions the token's third-party logic to the issuer's key.
+            ConstrPlutusData thirdPartyLogic = CONTROLLED
+                    ? ConstrPlutusData.of(0, BytesPlutusData.of(keyHash("issuer"))) : none;
             ConstrPlutusData node = ConstrPlutusData.of(0, BytesPlutusData.of(tokenPolicy),
-                    BytesPlutusData.of(filled(30, 0xff)), none, credential(w.hook()), none, none,
+                    BytesPlutusData.of(filled(30, 0xff)), none, credential(w.hook()), thirdPartyLogic, none,
                     BytesPlutusData.of(new byte[0]));
             List<com.bloxbean.cardano.client.plutus.spec.PlutusData> members = new ArrayList<>();
             List<byte[]> keys = new ArrayList<>();
@@ -391,6 +400,7 @@ public final class Cip113Devnet {
         deployment.put("paramsUtxoAt", wallet("issuer"));
         deployment.put("registryUtxosAt", wallet("issuer"));
         deployment.put("substandard", Cip113L1.TEST_SUBSTANDARD);
+        deployment.put("controlledThirdPartyLogic", CONTROLLED);
         ArrayNode deploymentRefs = deployment.putArray("referenceScripts");
         for (String ref : List.of("plb", "dispatcher", "transfer", "hook")) {
             deploymentRefs.add(STATE.getProperty("ref." + ref));
