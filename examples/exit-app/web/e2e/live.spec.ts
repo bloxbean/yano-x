@@ -24,12 +24,12 @@
  */
 import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { blake2b } from '@noble/hashes/blake2.js';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type Response } from '@playwright/test';
 import { addressToBech32 } from '../src/lib/bech32';
 import { arrayElementSpans, concat, mapEntrySpans, read } from '../src/lib/cbor';
 import { SAVED_BUILDER_KEY } from '../src/lib/config';
 import { fromHex, toHex } from '../src/lib/hex';
-import { decodeTransaction } from '../src/lib/txdecode';
+import { decodeTransaction, decodeUtxo, sourceOutput } from '../src/lib/txdecode';
 import { txIdOf } from '../src/lib/witness';
 import { cbor, map, tag, type Cbor } from '../src/test/cborenc';
 
@@ -193,9 +193,42 @@ async function json<T>(url: string, init?: RequestInit): Promise<T> {
   return JSON.parse(text) as T;
 }
 
-async function discover(): Promise<{ mode: string; height: number; exits: LiveExit[] }> {
+async function discover(claimIds: string[] = []): Promise<{ mode: string; height: number; exits: LiveExit[] }> {
   return json(`${BUILDER}/api/discover`, { method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ addresses: [wallet.addressHex] }) });
+    body: JSON.stringify(claimIds.length ? { addresses: [wallet.addressHex], claimIds }
+      : { addresses: [wallet.addressHex] }) });
+}
+
+/**
+ * Records what each build the page asked for carried: the body inputs the wallet did not report, the source
+ * transactions (inputTxs) by the id their body hashes to, and the address each unreported input's source output pays.
+ */
+async function recordBuild(response: Response): Promise<void> {
+  if (response.request().method() !== 'POST' || !new URL(response.url()).pathname.endsWith('/api/build')) return;
+  const request = response.request().postDataJSON() as { action?: { kind?: string }; wallet?: { utxos?: string[] } };
+  let body: { unsignedTxCborHex?: string; txId?: string; inputTxs?: string[]; error?: unknown };
+  try {
+    body = await response.json();
+  } catch {
+    return;
+  }
+  const kind = request.action?.kind;
+  if (!body.unsignedTxCborHex) {
+    note('build', { kind, status: response.status(), error: body.error });
+    return;
+  }
+  const reported = new Set((request.wallet?.utxos ?? []).map((u) => decodeUtxo(u).outpoint));
+  const inputs = decodeTransaction(body.unsignedTxCborHex).body.inputs;
+  const sources = new Map((body.inputTxs ?? []).map((hex) => {
+    const source = sourceOutput(hex);
+    return [source.txId, source] as const;
+  }));
+  const unreported = inputs.filter((input) => !reported.has(input)).map((input) => {
+    const [txId, ix] = input.split('#');
+    const out = sources.get(txId)?.outputs[Number(ix)];
+    return { input, address: out ? addressToBech32(out.address) : null };
+  });
+  note('build', { kind, txId: body.txId, inputs: inputs.length, unreported, inputTxs: [...sources.keys()] });
 }
 
 async function poll<T>(what: string, timeoutMs: number, probe: () => Promise<T | null | undefined>): Promise<T> {
@@ -273,6 +306,7 @@ async function confirmedOnL1(txId: string): Promise<number> {
 }
 
 async function openApp(page: Page): Promise<void> {
+  page.on('response', (response) => recordBuild(response).catch((error) => note('build', { error: String(error) })));
   await page.exposeFunction('__liveWallet', async (method: string, args: unknown[]) => {
     switch (method) {
       case 'getNetworkId': return wallet.networkId;
@@ -580,6 +614,14 @@ test('d: an entered claim id is listed, and exited when ready', async ({ page })
       return r.withdrawal?.status === 'PAID' ? { node, ...r.withdrawal } : null;
     }));
   }
+  // The paid claim drops out of discovery: absent by address, and not READY when its id is entered.
+  const after = await poll('the exited claim out of discovery', 300_000, async () => {
+    const byAddress = (await discover()).exits.find((e) => e.id === `EXIT_CLAIM:${claimId}`);
+    const entered = (await discover([claimId])).exits.find((e) => e.id === `EXIT_CLAIM:${claimId}`);
+    return !byAddress && entered?.state !== 'READY'
+      ? { byAddress: 'absent', entered: entered ? `${entered.state} ${entered.reason ?? ''}` : 'absent' } : null;
+  });
+  note('d: discovery after exit', after);
 });
 
 test('e: a paid claim is not offered as ready', async ({ page }) => {
