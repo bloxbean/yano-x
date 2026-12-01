@@ -3,6 +3,7 @@ package org.yanoproject.x.assetpayments.ledger;
 import org.junit.jupiter.api.Test;
 import org.yanoproject.x.assetpayments.contracts.AssetPaymentsContract;
 import org.yanoproject.x.assets.contracts.ProofKeyLayout;
+import org.yanoproject.x.composite.bindings.DeclarativeCompositeProvider;
 import org.yanoproject.x.framework.api.appchain.AppCapabilityManifest;
 import org.yanoproject.x.framework.api.appchain.AppQueryContext;
 import org.yanoproject.x.framework.api.appchain.AppQueryException;
@@ -24,6 +25,12 @@ import static org.yanoproject.x.assetpayments.ledger.PaymentsHarness.filled;
  * the capability manifest declares every query path a composite may scope.
  */
 class AssetPaymentsComponentLayoutTest {
+
+    @Test
+    void theCompositeAnchorApplicationIsTheDeclarativeProvidersId() {
+        assertThat(AssetPaymentsSettings.COMPOSITE_APPLICATION_ID).isEqualTo(DeclarativeCompositeProvider.ID);
+    }
+
     private static final String M = "machines.asset-payments.";
 
     @Test
