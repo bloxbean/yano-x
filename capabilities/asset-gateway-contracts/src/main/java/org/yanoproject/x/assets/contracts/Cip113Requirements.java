@@ -32,6 +32,15 @@ import java.util.TreeMap;
 public record Cip113Requirements(byte[] dispatcher, byte[] transferDelegate, List<Proof> proofs, List<Hook> hooks,
                                  List<ProgrammableDepositDatumV1.Outpoint> references) {
 
+    /**
+     * ADR-066 D6a: the KYC checks a CIP-113 substandard's own L1 transfer logic runs, which the trust label shows
+     * apart from the ledger's KYC policy: {@code NONE} for the Yano X test substandard ({@code yano-x-test}), whose
+     * hook checks nothing; {@code UNKNOWN} for any substandard without a Yano X adapter.
+     */
+    public static String l1KycChecks(String substandard) {
+        return "yano-x-test".equals(substandard) ? "NONE" : "UNKNOWN";
+    }
+
     /** A credential: a script or key hash. */
     public record Credential(boolean script, byte[] hash) {
         public Credential {
