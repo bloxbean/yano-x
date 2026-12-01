@@ -68,7 +68,7 @@ public record EutxoSettlementBatch(
 
     public static EutxoSettlementBatch decode(byte[] bytes) {
         try {
-            CborBounds.requireWithin(bytes);
+            CborBounds.requireLengthsWithin(bytes, CborBounds.DEFAULT_MAX_DEPTH, CborBounds.DEFAULT_MAX_ITEMS);
             List<DataItem> items = new CborDecoder(
                     new ByteArrayInputStream(bytes)).decode();
             if (items.size() != 1 || !(items.getFirst() instanceof Array array)

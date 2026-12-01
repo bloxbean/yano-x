@@ -152,7 +152,7 @@ public final class SettlementCosignService
             throw new IllegalStateException(
                     "settlement co-sign rounds start only on the owner node");
         }
-        CborBounds.requireWithin(fullUnsignedTxCbor);
+        CborBounds.requireWithinInputSize(fullUnsignedTxCbor);
         Transaction transaction = Transaction.deserialize(fullUnsignedTxCbor);
         byte[] unsignedBodyCbor = CborSerializationUtil.serialize(
                 transaction.getBody().serialize());

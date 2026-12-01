@@ -142,7 +142,7 @@ final class DepositTransactionBuilder {
             }
             try {
                 byte[] utxo = HEX.parseHex(hex.toLowerCase(java.util.Locale.ROOT));
-                CborBounds.requireWithin(utxo);
+                CborBounds.requireWithinInputSize(utxo);
                 DataItem item = CborSerializationUtil.deserialize(utxo);
                 if (!(item instanceof Array pair) || pair.getDataItems().size() != 2
                         || !(pair.getDataItems().get(0) instanceof Array input)) {

@@ -166,7 +166,7 @@ public final class SettlementCosigner implements BatchSettlementExecutor.Thresho
     }
 
     private static Transaction wrap(byte[] unsignedBodyCbor) throws Exception {
-        CborBounds.requireWithin(unsignedBodyCbor);
+        CborBounds.requireWithinInputSize(unsignedBodyCbor);
         TransactionBody body = TransactionBody.deserialize(
                 (co.nstant.in.cbor.model.Map) CborSerializationUtil.deserialize(unsignedBodyCbor));
         return Transaction.builder()
