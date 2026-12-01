@@ -1,6 +1,6 @@
 # ADR-066 — Asset controls in the payment ledger, and `asset-payments` as a composable machine
 
-- **Status:** Proposed (2026-12-02, r12). r2–r4 answer review rounds 1–3 (Fable approved r2 and
+- **Status:** Proposed (2026-12-02, r13). r2–r4 answer review rounds 1–3 (Fable approved r2 and
   r3); r5 records the maintainer's decisions on Q1–Q7; r6 aligns Part A with the BaFin CIP-113
   substandard and CMTAT; r7 answers review round 4; r8 records Fable's approval of r7; r9 folds in Codex round 5; Fable approved r9, and r10 adds its last two notes (revision history).
 - **Extends:** ADR-059 r26 (the asset gateway and the `asset-payments` ledger), ADR-061 r7 (CIP-113
@@ -428,7 +428,7 @@ identities off-chain and maps them by hash.
 KycPolicyV1      = [requireSender : bool, requireReceiver : bool,
                     verifiers : [* bytes .size 28]]            ; trusted verifier keys, 0..8
 KycAttestationV1 = [domain : bytes, account : bytes .size 28, verifier : bytes .size 28,
-                    seq : uint,                                ; per (account, verifier)
+                    seq : uint,                   ; per (account, verifier), 0..2^63-1
                     issuedAtMs : uint, expiresAtMs : uint / 0, ; 0 = revocation
                     claimsHash : bytes .size 32,               ; hash of the verifier's own record
                     coseSign1 : bytes, coseKey : bytes]        ; the verifier's CIP-8 signature
@@ -1068,3 +1068,4 @@ BaFin substandard and CMTAT:
   for a boolean, the 32-byte `GatewayDomain` id), matching the codec.
 - r12 (2026-12-02, M1b code review R6): D3 and D6a state the CIP-8 signing-address network rule
   the implementation applies to issuer commands and attestations.
+- r13 (2026-12-02, M1b code review J1): `seq` is bounded to 0..2^63−1, the range the codec carries.
