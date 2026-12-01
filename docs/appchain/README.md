@@ -159,6 +159,7 @@ need full detail:
 - [Consensus and state-machine internals](../APP_CHAIN_CONSENSUS_GUIDE.md)
 - [Message submission and HTTP outcomes](submission.md)
 - [Certified observations (preview)](observations.md)
+- [Asset controls in the payments ledger (ADR-066)](ASSET_CONTROLS.md)
 - [Standalone application ledgers (`yano.mode=app-ledger`)](STANDALONE.md)
 - [Yano core host boundary](../core-host.md)
 - [Migrating to Yano-X-owned app chains (ADR-064)](MIGRATION-ADR-064.md)
