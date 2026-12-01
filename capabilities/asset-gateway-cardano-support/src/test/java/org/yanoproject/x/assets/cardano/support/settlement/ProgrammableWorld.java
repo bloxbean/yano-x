@@ -22,6 +22,7 @@ import org.yanoproject.x.assets.contracts.Cip113Wiring;
 import org.yanoproject.x.assets.contracts.Cip113WiringClaimV1;
 import org.yanoproject.x.assets.contracts.GatewayIds;
 import org.yanoproject.x.assets.contracts.Hash32;
+import org.yanoproject.x.assets.contracts.ProofKeyLayout;
 import org.yanoproject.x.assets.contracts.ProgrammableDepositDatumV1;
 
 import java.math.BigInteger;
@@ -53,7 +54,7 @@ final class ProgrammableWorld {
     static final Path BLUEPRINT = Path.of("../asset-gateway-onchain/src/test/resources/cip113/plutus.json");
     static final String BLUEPRINT_SHA256 = "b6c8cb096a15e02f1b9c719fb8c617b624c1aa7719f2258d45faa3e8f144e7b9";
     static final int BOUND = 1024;
-    static final byte[] EXIT_PREFIX = "ap/x/".getBytes(StandardCharsets.US_ASCII);
+    static final byte[] EXIT_PREFIX = ProofKeyLayout.standalone().exitKeyPrefix();
     static final AssetId ASSET_B = AssetId.of(filled(28, 0x7b), "EURM".getBytes(StandardCharsets.US_ASCII));
     static final AssetId UNREGISTERED = AssetId.of(filled(28, 0x7c), "JUNK".getBytes(StandardCharsets.US_ASCII));
 

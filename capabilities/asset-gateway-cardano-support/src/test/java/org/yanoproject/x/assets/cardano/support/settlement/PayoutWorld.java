@@ -33,6 +33,7 @@ import org.yanoproject.x.assets.contracts.DepositRecordV1;
 import org.yanoproject.x.assets.contracts.DomainStatusV1;
 import org.yanoproject.x.assets.contracts.GatewayIds;
 import org.yanoproject.x.assets.contracts.Hash32;
+import org.yanoproject.x.assets.contracts.ProofKeyLayout;
 import org.yanoproject.x.assets.contracts.VaultOutputShape;
 import org.yanoproject.x.client.AppChainClient;
 import org.yanoproject.x.client.MpfProofConverter;
@@ -87,9 +88,10 @@ final class PayoutWorld {
     static final byte[] PROFILE = ProofVerifier.MPF_BLAKE2B256_V1.getBytes(StandardCharsets.US_ASCII);
     static final byte[] FINGERPRINT = HexFormat.of().parseHex(
             ProofVerifier.profileMetadata(ProofVerifier.MPF_BLAKE2B256_V1).orElseThrow().formatFingerprintHex());
-    static final byte[] CLAIM_PREFIX = "ap/claim/".getBytes(StandardCharsets.US_ASCII);
-    static final byte[] DEPOSIT_PREFIX = "ap/deposit/".getBytes(StandardCharsets.US_ASCII);
-    static final byte[] STATUS_KEY = "ap/domain-status".getBytes(StandardCharsets.US_ASCII);
+    /** The standalone ledger's key parameters ({@link ProofKeyLayout#standalone()}). */
+    static final byte[] CLAIM_PREFIX = ProofKeyLayout.standalone().claimKeyPrefix();
+    static final byte[] DEPOSIT_PREFIX = ProofKeyLayout.standalone().depositKeyPrefix();
+    static final byte[] STATUS_KEY = ProofKeyLayout.standalone().domainStatusKey();
     static final byte[] FEE_KEY = filled(28, 0xee);
     static final byte[] FEE_ADDRESS = cat(new byte[] {0x60}, FEE_KEY);
     static final ProtocolParams PARAMS = protocolParams();
@@ -112,6 +114,11 @@ final class PayoutWorld {
     private static final Map<String, Program> TEMPLATES = new HashMap<>();
 
     final AssetId asset;
+    /** ADR-066 D8: where the ledger's proved records are, standalone or a composite component's. */
+    final ProofKeyLayout layout;
+    final byte[] claimPrefix;
+    final byte[] exitPrefix;
+    final byte[] statusKey;
     final Hash32 vaultId;
     final Program vaultProgram;
     final PlutusV3Script vaultScript;
@@ -137,16 +144,27 @@ final class PayoutWorld {
 
     /** The world with the {@code backend}'s committed shard template (ADR-059 r23). */
     PayoutWorld(AssetId asset, ShardBackend backend) {
+        this(asset, backend, ProofKeyLayout.standalone());
+    }
+
+    /**
+     * The world of a ledger laid out as {@code layout}: the vault applied with its key parameters, and every record
+     * written at its physical key (a composite component's, ADR-066 D8).
+     */
+    PayoutWorld(AssetId asset, ShardBackend backend, ProofKeyLayout layout) {
         this.asset = asset;
+        this.layout = layout;
+        this.claimPrefix = layout.claimKeyPrefix();
+        this.exitPrefix = layout.exitKeyPrefix();
+        this.statusKey = layout.domainStatusKey();
         this.vaultId = GatewayIds.vaultId(DOMAIN, asset, 0);
         vaultProgram = template("AssetVaultValidator").applyParams(PlutusData.bytes(DOMAIN.bytes()),
                 PlutusData.bytes(asset.policyId()), PlutusData.bytes(asset.assetName()), PlutusData.integer(0),
                 PlutusData.integer(0), PlutusData.bytes(ANCHOR_POLICY), PlutusData.bytes(ANCHOR_NAME),
                 PlutusData.bytes(ANCHOR_HASH), PlutusData.bytes(GENESIS.bytes()), PlutusData.bytes(APPLICATION),
                 PlutusData.bytes(PROFILE), PlutusData.bytes(FINGERPRINT), PlutusData.bytes(SHARD_POLICY),
-                PlutusData.bytes(EXIT_POLICY), PlutusData.bytes(EXIT_HASH), PlutusData.bytes(CLAIM_PREFIX),
-                PlutusData.bytes(DEPOSIT_PREFIX),
-                PlutusData.bytes("ap/x/".getBytes(StandardCharsets.US_ASCII)), PlutusData.bytes(STATUS_KEY),
+                PlutusData.bytes(EXIT_POLICY), PlutusData.bytes(EXIT_HASH), PlutusData.bytes(claimPrefix),
+                PlutusData.bytes(layout.depositKeyPrefix()), PlutusData.bytes(exitPrefix), PlutusData.bytes(statusKey),
                 PlutusData.integer(16), PlutusData.integer(8), PlutusData.integer(FLOOR),
                 PlutusData.integer(6 * HOUR), PlutusData.integer(30 * DAY), PlutusData.integer(MAX_PAUSE));
         vaultScript = JulcScriptAdapter.fromProgram(vaultProgram);
@@ -158,8 +176,8 @@ final class PayoutWorld {
         shardHash = HexFormat.of().parseHex(JulcScriptAdapter.scriptHash(shardProgram));
         pins = new VaultPins(vaultId, asset, 0, vaultHash, cat(new byte[] {0x70}, vaultHash), SHARD_POLICY, shardHash,
                 cat(new byte[] {0x70}, shardHash), new VaultPins.Anchor(ANCHOR_POLICY, ANCHOR_NAME, ANCHOR_HASH,
-                GENESIS.bytes(), APPLICATION, PROFILE, FINGERPRINT), EXIT_POLICY, EXIT_HASH, CLAIM_PREFIX,
-                DEPOSIT_PREFIX, STATUS_KEY, BigInteger.valueOf(FLOOR), 16, 8, MAX_PAUSE, backend);
+                GENESIS.bytes(), APPLICATION, PROFILE, FINGERPRINT), EXIT_POLICY, EXIT_HASH, claimPrefix,
+                layout.depositKeyPrefix(), statusKey, BigInteger.valueOf(FLOOR), 16, 8, MAX_PAUSE, backend);
 
         // Accepted custody: one continuation with plenty of the asset and lovelace, and a floor top-up.
         long custodyAsset = asset.isAda() ? 0 : 1_000_000;
@@ -172,7 +190,7 @@ final class PayoutWorld {
             mirrors[shard] = new ShardMirror(shard);
             setShard(shard, outpoint(0x62, shard), mirrors[shard].root());
         }
-        state.put(STATUS_KEY, new DomainStatusV1(DomainStatusV1.Status.ACTIVE, 50, 0, EXIT_DELAY).encode());
+        state.put(statusKey, new DomainStatusV1(DomainStatusV1.Status.ACTIVE, 50, 0, EXIT_DELAY).encode());
         anchor = add(anchorOutput(outpoint(0x63, 0), state.root(), anchorHeight));
         exitMode = add(new ResolvedOutput(outpoint(0x64, 0), cat(new byte[] {0x70}, EXIT_HASH),
                 BigInteger.valueOf(2_000_000), assets(AssetId.of(EXIT_POLICY, new byte[0]), 1),
@@ -208,7 +226,7 @@ final class PayoutWorld {
 
     /** Writes the claims' leaves into the anchored state and re-anchors at {@code height}. */
     void anchor(List<ClaimLeafV1> claims, long height) {
-        for (ClaimLeafV1 leaf : claims) state.put(cat(CLAIM_PREFIX, leaf.claimId().bytes()), leaf.encode());
+        for (ClaimLeafV1 leaf : claims) state.put(cat(claimPrefix, leaf.claimId().bytes()), leaf.encode());
         anchorHeight = height;
         utxos.remove(anchor.outpoint());
         anchor = add(anchorOutput(outpoint(0x63, (int) (height % 1000)), state.root(), height));

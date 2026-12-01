@@ -15,6 +15,7 @@ import org.yanoproject.x.assets.contracts.AssetId;
 import org.yanoproject.x.assets.contracts.ForcedWithdrawalDatumV1;
 import org.yanoproject.x.assets.contracts.GatewayIds;
 import org.yanoproject.x.assets.contracts.Hash32;
+import org.yanoproject.x.assets.contracts.ProofKeyLayout;
 
 import java.math.BigInteger;
 import java.util.HexFormat;
@@ -39,15 +40,20 @@ class ForcedRequestsTest {
     static final byte[] REQUESTER = PayoutWorld.filled(28, 0xa7);
     static final byte[] REQUESTER_ADDRESS = PayoutWorld.cat(new byte[] {0x60}, REQUESTER);
     static final byte[] ACCOUNT = PayoutWorld.filled(28, 0xac);
-    static final Program INBOX = OpenVaultWorld.template("ForcedInboxValidator").applyParams(
-            PlutusData.bytes(PayoutWorld.DOMAIN.bytes()), PlutusData.bytes(PayoutWorld.ANCHOR_POLICY),
-            PlutusData.bytes(PayoutWorld.ANCHOR_NAME), PlutusData.bytes(PayoutWorld.ANCHOR_HASH),
-            PlutusData.bytes(PayoutWorld.GENESIS.bytes()), PlutusData.bytes(PayoutWorld.APPLICATION),
-            PlutusData.bytes(PayoutWorld.PROFILE), PlutusData.bytes(PayoutWorld.FINGERPRINT),
-            PlutusData.bytes(PayoutWorld.EXIT_POLICY), PlutusData.bytes(OpenVaultWorld.FORCED_PREFIX),
-            PlutusData.integer(WINDOW));
+    static final Program INBOX = inbox(ProofKeyLayout.standalone());
     static final PlutusV3Script SCRIPT = JulcScriptAdapter.fromProgram(INBOX);
     static final byte[] INBOX_HASH = HexFormat.of().parseHex(JulcScriptAdapter.scriptHash(INBOX));
+
+    /** The forced inbox of these worlds' parameters, applied with {@code layout}'s forced key prefix. */
+    static Program inbox(ProofKeyLayout layout) {
+        return OpenVaultWorld.template("ForcedInboxValidator").applyParams(
+                PlutusData.bytes(PayoutWorld.DOMAIN.bytes()), PlutusData.bytes(PayoutWorld.ANCHOR_POLICY),
+                PlutusData.bytes(PayoutWorld.ANCHOR_NAME), PlutusData.bytes(PayoutWorld.ANCHOR_HASH),
+                PlutusData.bytes(PayoutWorld.GENESIS.bytes()), PlutusData.bytes(PayoutWorld.APPLICATION),
+                PlutusData.bytes(PayoutWorld.PROFILE), PlutusData.bytes(PayoutWorld.FINGERPRINT),
+                PlutusData.bytes(PayoutWorld.EXIT_POLICY), PlutusData.bytes(layout.forcedKeyPrefix()),
+                PlutusData.integer(WINDOW));
+    }
 
     final OpenVaultWorld world = new OpenVaultWorld(OpenVaultBackend.JULC);
     final ForcedRequests.Pins pins = new ForcedRequests.Pins(INBOX_HASH, 0, WINDOW, OpenVaultWorld.FORCED_PREFIX,
@@ -223,6 +229,62 @@ class ForcedRequestsTest {
         assertThat(SettleBodyCheck.addressBytes(refund)).isEqualTo(REQUESTER_ADDRESS);
         assertThat(SettleBodyCheck.assets(refund)).containsEntry(extra, BigInteger.valueOf(7)).hasSize(1);
         assertThat(refund.getValue().getCoin()).isGreaterThanOrEqualTo(carrying.lovelace());
+    }
+
+    /**
+     * ADR-066 D8 item 3: the ledger of the composite component {@code payments} records a request at the component's
+     * physical {@code forced/} key; its inbox is the same validator applied with that prefix (another policy). A
+     * request is minted at it, and recorded requests burn with their inclusion proofs under the anchor.
+     */
+    @Test
+    void aCompositeComponentsInboxMintsARequestAndBurnsItsRecord() {
+        ProofKeyLayout layout = ProofKeyLayout.composite("payments");
+        Program composite = inbox(layout);
+        byte[] hash = HexFormat.of().parseHex(JulcScriptAdapter.scriptHash(composite));
+        assertThat(hash).isNotEqualTo(INBOX_HASH);
+        PlutusV3Script script = JulcScriptAdapter.fromProgram(composite);
+        ForcedRequests.Pins componentPins = new ForcedRequests.Pins(hash, 0, WINDOW, layout.forcedKeyPrefix(),
+                world.pins.anchor(), PayoutWorld.EXIT_POLICY);
+        ForcedRequests.Context minting = new ForcedRequests.Context(componentPins, Optional.of(script), List.of(),
+                new PayoutTxBuilder.Funding(List.of(own(10_000_000)), REQUESTER_ADDRESS), NOW_SLOT, NOW_SLOT + 300,
+                NOW_MS, NOW_MS + 300_000, PayoutWorld.PARAMS);
+        ForcedRequests.Minted minted = ForcedRequests.mint(minting, withdrawal(Optional.of(BigInteger.valueOf(40))),
+                world.evaluator());
+        evaluate(minted.transaction(), minted.cbor(), minted.resolvedInputs());
+        world.add(minted.request());
+        assertThat(minted.request().sameAddress(componentPins.inboxAddress())).isTrue();
+
+        byte[] record = new byte[] {(byte) 0x85, 1, 0, 0x40, 0, 7};
+        byte[] local = localForcedKey(minted.requestId());
+        assertThat(componentPins.forcedKey(minted.requestId())).isEqualTo(layout.physicalKey(local));
+        world.state.put(componentPins.forcedKey(minted.requestId()), record);
+        world.reanchor(1_001);
+        ForcedRequests.Context burning = new ForcedRequests.Context(componentPins, Optional.of(script), List.of(),
+                new PayoutTxBuilder.Funding(List.of(world.fee), PayoutWorld.FEE_ADDRESS), NOW_SLOT, NOW_SLOT + 300,
+                NOW_MS, NOW_MS + 300_000, PayoutWorld.PARAMS);
+        ForcedRequests.Burned burned = ForcedRequests.burn(burning, List.of(minted.request()),
+                new ForcedRequests.Recorded(world.anchor, key -> Optional.of(world.state.proof(key))),
+                world.evaluator());
+        evaluate(burned.transaction(), burned.cbor(), burned.resolvedInputs());
+        assertThat(burned.requestIds()).containsExactly(minted.requestId());
+
+        // A record at the ledger's local key, which a composite never writes, does not burn it.
+        ForcedRequests.Minted other = ForcedRequests.mint(new ForcedRequests.Context(componentPins,
+                Optional.of(script), List.of(), new PayoutTxBuilder.Funding(List.of(own(10_000_000)),
+                REQUESTER_ADDRESS), NOW_SLOT, NOW_SLOT + 300, NOW_MS, NOW_MS + 300_000, PayoutWorld.PARAMS),
+                withdrawal(Optional.empty()), world.evaluator());
+        world.add(other.request());
+        byte[] otherLocal = localForcedKey(other.requestId());
+        world.state.put(otherLocal, record);
+        world.reanchor(1_002);
+        assertThatThrownBy(() -> ForcedRequests.burn(burning, List.of(other.request()),
+                new ForcedRequests.Recorded(world.anchor, key -> Optional.of(world.state.proof(otherLocal))),
+                world.evaluator())).isInstanceOf(UserExits.Refused.class).hasMessageContaining("the proof is not of");
+    }
+
+    /** The ledger's local {@code ap/forced/<RequestId>} key, which a composite component's state never holds. */
+    private static byte[] localForcedKey(Hash32 requestId) {
+        return PayoutWorld.cat(ProofKeyLayout.standalone().forcedKeyPrefix(), requestId.bytes());
     }
 
     @Test

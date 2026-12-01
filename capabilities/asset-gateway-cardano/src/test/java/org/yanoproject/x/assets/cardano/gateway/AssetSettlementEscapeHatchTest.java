@@ -54,9 +54,18 @@ class AssetSettlementEscapeHatchTest {
         Map<String, String> pause = derived();
         pause.put("max-pause-ms", String.valueOf(604_800_000L + 1));
         assertThatThrownBy(() -> AssetSettlementSettings.parse(pause)).hasMessageContaining("exit-mode script hash");
+        // ADR-066 D8: the scripts' key prefixes follow from component-id; another layout derives another inbox.
+        Map<String, String> component = derived();
+        component.put("component-id", "payments");
+        assertThatThrownBy(() -> AssetSettlementSettings.parse(component)).hasMessageContaining("inbox policy");
         Map<String, String> prefix = derived();
-        prefix.put("forced-key-prefix", "ap/forced2/");
-        assertThatThrownBy(() -> AssetSettlementSettings.parse(prefix)).hasMessageContaining("inbox policy");
+        prefix.put("forced-key-prefix", "ap/forced/");
+        assertThatThrownBy(() -> AssetSettlementSettings.parse(prefix)).hasMessageContaining("is not a setting")
+                .hasMessageContaining("component-id");
+        Map<String, String> tooLong = derived();
+        tooLong.put("component-id", "p" + "a".repeat(21));
+        assertThatThrownBy(() -> AssetSettlementSettings.parse(tooLong)).hasMessageContaining("component-id")
+                .hasMessageContaining("65 bytes");
         Map<String, String> window = derived();
         window.put("max-mint-window-ms", "300000");
         assertThatThrownBy(() -> AssetSettlementSettings.parse(window)).hasMessageContaining("inbox policy");

@@ -172,7 +172,7 @@ Byte values are lowercase hex. Addresses are bech32. Amounts are decimal strings
 | `anchor` | `{policyId, assetName, scriptHash}`: the pinned anchor thread. |
 | `exitMode` | `{policyId, scriptHash, address, heartbeatTimeoutMs, forcedDeadlineMs, maxPauseMs, referenceScript?}`. |
 | `forcedInbox` | `{policyId, address, maxMintWindowMs, referenceScript?}`. |
-| `keys` | `{claimPrefix, depositPrefix, exitPrefix, domainStatusKey, forcedPrefix}`. |
+| `keys` | `{claimPrefix, depositPrefix, exitPrefix, domainStatusKey, forcedPrefix, componentId?}`. `componentId` names the `asset-payments` component of a composite chain and is absent for a standalone ledger; every prefix must be the one derived for it (`ProofKeyLayout`, ADR-066 D8): the ledger's local `ap/...` keys standalone, the component's physical keys otherwise. The builder then reads the ledger through the component's scoped queries (`components/<id>/...`). |
 | `profile` | `{maxSettleBatch, maxExitBatch, exitDelayFloorMs, exitDelayCeilingMs, shardBackend}`. |
 | `dedicatedVaults[]` | `{index, unit, vaultId, scriptHash, address, continuationFloor, shard {policyId, scriptHash, address}, referenceScripts {vault, shard}}`. |
 | `openVault` | `{vaultId, backend, scriptHash, address, exitDelegateHash, continuationFloor, shard, referenceScripts {vault, shard, delegate}, lanes [{unit, laneId}]}` or absent. |

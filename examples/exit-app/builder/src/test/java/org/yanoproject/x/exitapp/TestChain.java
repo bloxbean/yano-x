@@ -18,6 +18,7 @@ import org.yanoproject.x.assets.cardano.support.settlement.OpenVaultBackend;
 import org.yanoproject.x.assets.cardano.support.settlement.ResolvedOutput;
 import org.yanoproject.x.assets.contracts.AssetId;
 import org.yanoproject.x.assets.contracts.Hash32;
+import org.yanoproject.x.assets.contracts.ProofKeyLayout;
 
 import java.io.ByteArrayOutputStream;
 import java.math.BigInteger;
@@ -212,6 +213,11 @@ final class TestChain {
 
     /** The fields every test deployment shares: the worlds' chain, anchor, exit-mode thread and keys. */
     static ObjectNode base(byte[] inboxHash, Optional<ResolvedOutput> exitModeRef) {
+        return base(inboxHash, exitModeRef, ProofKeyLayout.standalone());
+    }
+
+    /** {@link #base} of a ledger laid out as {@code layout}: its key prefixes and component id (ADR-066 D8). */
+    static ObjectNode base(byte[] inboxHash, Optional<ResolvedOutput> exitModeRef, ProofKeyLayout layout) {
         ObjectNode m = JSON.createObjectNode();
         m.put("format", ExitManifest.FORMAT);
         m.put("networkId", 0);
@@ -240,9 +246,11 @@ final class TestChain {
         inbox.put("policyId", Codec.hex(inboxHash));
         inbox.put("address", Codec.bech32(Codec.enterpriseScript(inboxHash, 0)));
         inbox.put("maxMintWindowMs", INBOX_WINDOW);
-        m.putObject("keys").put("claimPrefix", Codec.hex(CLAIM_PREFIX)).put("depositPrefix", Codec.hex(DEPOSIT_PREFIX))
-                .put("exitPrefix", Codec.hex(EXIT_PREFIX)).put("domainStatusKey", Codec.hex(STATUS_KEY))
-                .put("forcedPrefix", Codec.hex(FORCED_PREFIX));
+        ObjectNode keys = m.putObject("keys").put("claimPrefix", Codec.hex(layout.claimKeyPrefix()))
+                .put("depositPrefix", Codec.hex(layout.depositKeyPrefix()))
+                .put("exitPrefix", Codec.hex(layout.exitKeyPrefix())).put("domainStatusKey",
+                        Codec.hex(layout.domainStatusKey())).put("forcedPrefix", Codec.hex(layout.forcedKeyPrefix()));
+        layout.componentId().ifPresent(id -> keys.put("componentId", id));
         m.putObject("profile").put("maxSettleBatch", 16).put("maxExitBatch", 8).put("exitDelayFloorMs", 6 * HOUR)
                 .put("exitDelayCeilingMs", 30 * DAY).put("shardBackend", "julc");
         m.putArray("dedicatedVaults");
@@ -251,7 +259,12 @@ final class TestChain {
     }
 
     static ObjectNode dedicatedManifest(ExitAppFixtures.Dedicated d) {
-        ObjectNode m = base(STAND_IN_INBOX, Optional.empty());
+        return dedicatedManifest(d, STAND_IN_INBOX);
+    }
+
+    /** A dedicated vault's deployment with the forced inbox {@code inboxHash}, in the world's key layout. */
+    static ObjectNode dedicatedManifest(ExitAppFixtures.Dedicated d, byte[] inboxHash) {
+        ObjectNode m = base(inboxHash, Optional.empty(), d.layout());
         var pins = d.pins();
         ObjectNode vault = ((ArrayNode) m.get("dedicatedVaults")).addObject();
         vault.put("index", 0);

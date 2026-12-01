@@ -18,9 +18,10 @@ record. Claim schema `asset-forced-withdrawal-claim-v1` (`asset-gateway-settleme
 reads it through `machines.asset-payments.forced.observer-id`.
 
 A node that settles also sets `effects.executors.asset-settlement.forced-inbox.policy-id`, `heartbeat-timeout-ms`,
-`forced-deadline-ms` (72 h each by default), `forced-key-prefix` (`ap/forced/`) and `max-mint-window-ms` (600000). At
-startup the executor derives the `ForcedInboxValidator` and the `ExitModeThreadValidator` from them (with the domain,
-the pinned anchor, `exit-mode.policy-id`, `max-pause-ms` and `domain-status-key`) and refuses to start unless they are
+`forced-deadline-ms` (72 h each by default) and `max-mint-window-ms` (600000). At startup the executor derives the
+`ForcedInboxValidator` and the `ExitModeThreadValidator` from them (with the domain, the pinned anchor,
+`exit-mode.policy-id`, `max-pause-ms` and the forced key prefix and status key of its key layout, below) and refuses
+to start unless they are
 the pinned inbox policy and `exit-mode.script-hash`; the payments ledger requires these keys to equal its genesis
 values on a chain with a forced inbox, so the timings it validates (D8g §8, R5) are the ones the scripts enforce.
 The user-side builders are `ForcedRequests` (request mint, recorded and exit-mode burns) in the support library. The
@@ -45,7 +46,7 @@ node, `owner=true`, builds, collects signatures and submits. The settings are no
 | `stability-window-ms` (600000), `inclusion-timeout-ms` (900000) | owner (window: also relayer) | How long a payout or a deposit takes to be observed after inclusion, and how long a submitted `Settle` may take to be confirmed; the timeout must exceed the window. |
 | `fee-wallet.key-file` | owner | The fee wallet's 32-byte Ed25519 seed (hex). |
 | `round-timeout-ms` (30000) | every node | The fail-closed co-sign round timeout. |
-| `deposit-key-prefix` (`ap/deposit/`) | every node | The vault script's deposit-record key prefix (`Accept`). |
+| `component-id` | every node | Absent when `asset-payments` is the chain's state machine. On a composite chain, the payments component's id: the scripts' key prefixes (claim, deposit, exit, forced, status) are then that component's physical keys (`ProofKeyLayout`, ADR-066 D8), and the executor reads the ledger through the component's scoped queries (`components/<id>/...`). It must equal the genesis' `machines.asset-payments.component-id`. No prefix is configured on its own. |
 | `accept.interval-ms` (60000) | owner, relayer | How often the owner batches credited deposits into an `Accept`, and a relaying non-owner into a proved `Accept`; 0 disables it. |
 | `accept.max-batch` (16), `accept.max-proved-batch` (12) | owner, relayer | Deposits per co-signed and per proved `Accept`. |
 | `accept.relayer-delay-ms` (3 × `accept.interval-ms`) | relaying non-owner | How long ago a deposit must have become creditable (its L1 output's time plus `stability-window-ms`) before the relayer proves it, so it does not race a healthy owner. |
@@ -110,7 +111,7 @@ The `asset-settlement` executor runs CIP-113 vaults too. Beside the payout obser
 `vaults.N.cip113.params-policy`, `cip113.registry-node-policy`, `cip113.max-inline-datum-bytes` (1024),
 `cip113.params-address` and `cip113.registry-address` (where the live protocol-params UTxO and the registry nodes
 sit), `cip113.reference-scripts` (the PLB, dispatcher, transfer-delegate and hook reference-script UTxOs) and
-`cip113.substandard`, and the domain's `exit-key-prefix` (`ap/x/`). At startup the selected backend's `h` and `e`
+`cip113.substandard`, and the exit key prefix of the key layout. At startup the selected backend's `h` and `e`
 for the vault's parameters must be the pinned `script-hash` and `exit-delegate-hash`, and `max-settle-batch` and
 `max-exit-batch` must fit the continuation's 29-id cap, or startup fails.
 

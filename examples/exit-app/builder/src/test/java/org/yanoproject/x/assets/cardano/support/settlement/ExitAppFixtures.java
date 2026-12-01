@@ -4,6 +4,7 @@ import com.bloxbean.cardano.client.api.TransactionEvaluator;
 import com.bloxbean.cardano.client.api.model.ProtocolParams;
 import com.bloxbean.cardano.client.plutus.spec.PlutusV3Script;
 import com.bloxbean.cardano.vds.mpf.MpfTrie;
+import org.julclang.clientlib.JulcScriptAdapter;
 import org.yanoproject.x.assets.contracts.AssetId;
 import org.yanoproject.x.assets.contracts.AssetValue;
 import org.yanoproject.x.assets.contracts.Cip113Wiring;
@@ -12,6 +13,7 @@ import org.yanoproject.x.assets.contracts.ClaimLeafV1;
 import org.yanoproject.x.assets.contracts.DepositAdmission;
 import org.yanoproject.x.assets.contracts.DepositRecordV1;
 import org.yanoproject.x.assets.contracts.Hash32;
+import org.yanoproject.x.assets.contracts.ProofKeyLayout;
 
 import java.lang.reflect.Field;
 import java.math.BigInteger;
@@ -62,6 +64,17 @@ public final class ExitAppFixtures {
     public static final PlutusV3Script INBOX_SCRIPT = ForcedRequestsTest.SCRIPT;
     public static final long INBOX_WINDOW = ForcedRequestsTest.WINDOW;
 
+    /** The forced inbox of these worlds' parameters applied with {@code layout}'s forced key prefix. */
+    public static PlutusV3Script inboxScript(ProofKeyLayout layout) {
+        return JulcScriptAdapter.fromProgram(ForcedRequestsTest.inbox(layout));
+    }
+
+    /** The policy id of {@link #inboxScript}. */
+    public static byte[] inboxHash(ProofKeyLayout layout) {
+        return HexFormat.of().parseHex(JulcScriptAdapter.scriptHash(
+                ForcedRequestsTest.inbox(layout)));
+    }
+
     private ExitAppFixtures() {
     }
 
@@ -99,6 +112,15 @@ public final class ExitAppFixtures {
 
         public Dedicated(AssetId asset) {
             w = new PayoutWorld(asset);
+        }
+
+        /** The world of a ledger laid out as {@code layout} (a composite component's, ADR-066 D8). */
+        public Dedicated(AssetId asset, ProofKeyLayout layout) {
+            w = new PayoutWorld(asset, ShardBackend.JULC, layout);
+        }
+
+        public ProofKeyLayout layout() {
+            return w.layout;
         }
 
         public VaultPins pins() {

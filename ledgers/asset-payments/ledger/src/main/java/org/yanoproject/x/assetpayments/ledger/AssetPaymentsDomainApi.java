@@ -30,6 +30,7 @@ import org.yanoproject.x.assets.contracts.ExitLeafV1;
 import org.yanoproject.x.assets.contracts.GatewayIds;
 import org.yanoproject.x.assets.contracts.Hash32;
 import org.yanoproject.x.assets.contracts.PayoutConfirmation;
+import org.yanoproject.x.assets.contracts.ProofKeyLayout;
 import org.yanoproject.x.assets.contracts.SettlementQueries;
 import org.yanoproject.x.assets.contracts.SettlementRecords;
 import org.yanoproject.x.assets.contracts.VaultOutputShape;
@@ -273,7 +274,9 @@ final class AssetPaymentsDomainApi implements DomainApi {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("chainId", chain.id());
         out.put("committed", committed(chain.result()));
-        out.put("intentTopic", AssetPaymentsContract.INTENT_TOPIC);
+        out.put("intentTopic", chain.ingressTopic());
+        // ADR-066 D8 item 4: on a composite chain, the payments component this API reads.
+        chain.layout().componentId().ifPresent(id -> out.put("componentId", id));
         out.put("submitPath", "app-chain/chains/" + encode(chain.id()) + "/messages");
         Map<String, Object> domain = new LinkedHashMap<>();
         domain.put("tag", IntentEnvelopeV1.TAG);
@@ -352,7 +355,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
             out.put("rotations", record.rotations());
             out.put("grantCount", record.grants().size());
         });
-        out.put("proof", proof(result, chain.id(), accountKey, view.record().orElse(null)));
+        out.put("proof", proof(result, chain, accountKey, view.record().orElse(null)));
         Reserved reserved = reserved(chain, accountId);
         AssetAccounts keys = keys();
         List<Object> balances = new ArrayList<>();
@@ -366,7 +369,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
             balance.put("minAdaCredit", exit.map(ExitLeafV1::vaultLovelace).orElse(BigInteger.ZERO).toString());
             balance.put("reserved", reserved.amount(leaf.vaultId()).toString());
             balance.put("reservedMinAda", reserved.lovelace(leaf.vaultId()).toString());
-            balance.put("proof", proof(result, chain.id(), keys.exitLeafKey(leaf.vaultId(), accountId),
+            balance.put("proof", proof(result, chain, keys.exitLeafKey(leaf.vaultId(), accountId),
                     leaf.exitLeaf().orElse(null)));
             balances.add(balance);
         }
@@ -417,7 +420,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
         out.put("full", index.size() >= AssetPaymentsContract.MAX_HELD);
         out.put("note", "the index lists at most " + AssetPaymentsContract.MAX_HELD + " held deposits; a later one is "
                 + "still recorded and claimable, and is read by outpoint at vaults/{laneId}/deposits/{tx}/{index}");
-        out.put("proof", proof(result, chain.id(), AssetPaymentsContract.heldKey(accountId), held.held().orElse(null)));
+        out.put("proof", proof(result, chain, AssetPaymentsContract.heldKey(accountId), held.held().orElse(null)));
         return out;
     }
 
@@ -426,7 +429,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
                             OpenVaultViews.DepositActions actions) {
         Optional<DepositRecordV1> record = actions.record().map(DepositRecordV1::decode);
         view.put("deposit", record.map(AssetPaymentsDomainApi::recordView).orElse(null));
-        view.put("proof", proof(result, chain.id(), depositKey(chain, actions.depositId()),
+        view.put("proof", proof(result, chain, depositKey(chain, actions.depositId()),
                 actions.record().orElse(null)));
         view.put("claim", actionView(actions.claim()));
         view.put("release", actionView(actions.release()));
@@ -440,7 +443,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
     }
 
     private DomainApiResponse sessions(Chain chain, byte[] accountId) {
-        AppQueryResult result = query(chain.id(), PaymentsViewQueries.ACCOUNT, accountId);
+        AppQueryResult result = query(chain, PaymentsViewQueries.ACCOUNT, accountId);
         PaymentsViewQueries.Account view = PaymentsViewQueries.Account.decode(result.payload());
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("chainId", chain.id());
@@ -470,7 +473,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
             }
             grantView.put("limits", limits);
             grantView.put("recipients", grant.recipients().stream().map(HEX::formatHex).toList());
-            grantView.put("proof", proof(result, chain.id(), AssetPaymentsContract.grantKey(grant.grantId()),
+            grantView.put("proof", proof(result, chain, AssetPaymentsContract.grantKey(grant.grantId()),
                     entry.encoded()));
             grants.add(grantView);
         }
@@ -482,7 +485,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
         long before = longParameter(query, "before", 0, Long.MAX_VALUE);
         int limit = (int) longParameter(query, "limit", 20, PaymentsViewQueries.MAX_CLAIMS_PER_PAGE);
         if (limit < 1) throw new BadRequest("INVALID_LIMIT", "limit is 1..64");
-        AppQueryResult result = query(chain.id(), PaymentsViewQueries.CLAIMS_OF,
+        AppQueryResult result = query(chain, PaymentsViewQueries.CLAIMS_OF,
                 PaymentsViewQueries.claimsOfRequest(accountId, before, limit));
         PaymentsViewQueries.ClaimsPage page = PaymentsViewQueries.ClaimsPage.decode(result.payload());
         Map<String, Object> out = new LinkedHashMap<>();
@@ -522,14 +525,14 @@ final class AssetPaymentsDomainApi implements DomainApi {
     }
 
     private DomainApiResponse receipt(Chain chain, Hash32 intentId) {
-        AppQueryResult result = query(chain.id(), PaymentsViewQueries.RECEIPT, intentId.bytes());
+        AppQueryResult result = query(chain, PaymentsViewQueries.RECEIPT, intentId.bytes());
         Optional<byte[]> bytes = PaymentsViewQueries.decodeSingle(result.payload());
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("chainId", chain.id());
         out.put("intentId", intentId.hex());
         out.put("committed", committed(result));
         out.put("found", bytes.isPresent());
-        out.put("proof", proof(result, chain.id(), AssetPaymentsContract.receiptKey(intentId), bytes.orElse(null)));
+        out.put("proof", proof(result, chain, AssetPaymentsContract.receiptKey(intentId), bytes.orElse(null)));
         if (bytes.isEmpty()) return ok(out);
         ReceiptV1 receipt = ReceiptV1.decode(bytes.get());
         Map<String, Object> view = new LinkedHashMap<>();
@@ -549,7 +552,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
     }
 
     private DomainApiResponse withdrawal(Chain chain, Hash32 claimId) {
-        AppQueryResult result = query(chain.id(), PaymentsViewQueries.CLAIM, claimId.bytes());
+        AppQueryResult result = query(chain, PaymentsViewQueries.CLAIM, claimId.bytes());
         Optional<PaymentsViewQueries.Claim> claim = PaymentsViewQueries.Claim.decodeSingle(result.payload());
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("chainId", chain.id());
@@ -566,14 +569,14 @@ final class AssetPaymentsDomainApi implements DomainApi {
      * is recorded or after its burn pruned it (what trigger (b) needs past the deadline).
      */
     private DomainApiResponse forced(Chain chain, Hash32 requestId) {
-        AppQueryResult result = query(chain.id(), PaymentsViewQueries.FORCED, requestId.bytes());
+        AppQueryResult result = query(chain, PaymentsViewQueries.FORCED, requestId.bytes());
         Optional<byte[]> bytes = PaymentsViewQueries.decodeSingle(result.payload());
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("chainId", chain.id());
         out.put("requestId", requestId.hex());
         out.put("committed", committed(result));
         out.put("found", bytes.isPresent());
-        out.put("proof", proof(result, chain.id(), AssetPaymentsContract.forcedKey(requestId), bytes.orElse(null)));
+        out.put("proof", proof(result, chain, AssetPaymentsContract.forcedKey(requestId), bytes.orElse(null)));
         if (bytes.isEmpty()) return ok(out);
         PaymentsRecords.ForcedRecordV1 record = PaymentsRecords.ForcedRecordV1.decode(bytes.get());
         Map<String, Object> view = new LinkedHashMap<>();
@@ -820,7 +823,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
         out.put("depositId", depositId.hex());
         out.put("committed", committed(result));
         out.put("found", record.isPresent());
-        out.put("proof", proof(result, chain.id(), depositKey(chain, depositId),
+        out.put("proof", proof(result, chain, depositKey(chain, depositId),
                 record.map(DepositRecordV1::encode).orElse(null)));
         out.put("scope", scopeView(chain, vaultId));
         record.ifPresent(value -> {
@@ -1103,7 +1106,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
         if (!actions(chain).contains(action)) {
             return error(422, "UNSUPPORTED_ACTION", "this ledger does not execute " + action);
         }
-        AppQueryResult receipt = query(chain.id(), PaymentsViewQueries.RECEIPT, authorized.intentId().bytes());
+        AppQueryResult receipt = query(chain, PaymentsViewQueries.RECEIPT, authorized.intentId().bytes());
         if (PaymentsViewQueries.decodeSingle(receipt.payload()).isPresent()) {
             return error(409, "ALREADY_USED", "this intent already has a receipt");
         }
@@ -1114,7 +1117,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
         }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("chainId", chain.id());
-        out.put("topic", AssetPaymentsContract.INTENT_TOPIC);
+        out.put("topic", chain.ingressTopic());
         out.put("bodyHex", HEX.formatHex(encoded));
         out.put("intentId", authorized.intentId().hex());
         out.put("action", envelope.action());
@@ -1124,7 +1127,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
         out.put("notAfterMs", envelope.notAfterMs());
         out.put("checkedAtMs", now);
         out.put("submitPath", "app-chain/chains/" + encode(chain.id()) + "/messages");
-        out.put("submitBody", Map.of("topic", AssetPaymentsContract.INTENT_TOPIC, "bodyHex", HEX.formatHex(encoded)));
+        out.put("submitBody", Map.of("topic", chain.ingressTopic(), "bodyHex", HEX.formatHex(encoded)));
         return ok(out);
     }
 
@@ -1151,9 +1154,9 @@ final class AssetPaymentsDomainApi implements DomainApi {
         kyc.put("l1Kyc", chain.vault(vaultId).flatMap(RegistryEntryV1::custody)
                 .map(custody -> Cip113Requirements.l1KycChecks(custody.substandard())).orElse("NONE"));
         view.put("kyc", kyc);
-        view.put("proof", proof(result, chain.id(), AssetPaymentsContract.controlsKey(vaultId),
+        view.put("proof", proof(result, chain, AssetPaymentsContract.controlsKey(vaultId),
                 pair.first().orElse(null)));
-        view.put("pauseProof", proof(result, chain.id(), AssetPaymentsContract.issuerPauseKey(vaultId),
+        view.put("pauseProof", proof(result, chain, AssetPaymentsContract.issuerPauseKey(vaultId),
                 pair.second().orElse(null)));
         return view;
     }
@@ -1348,7 +1351,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
         out.put("verifierKnown", known);
         out.put("verifierTrusted", !trustedBy.isEmpty());
         out.put("trustedBy", trustedBy);
-        out.put("proof", proof(result, chain.id(), AssetPaymentsContract.kycKey(accountId, verifier), stored.get()));
+        out.put("proof", proof(result, chain, AssetPaymentsContract.kycKey(accountId, verifier), stored.get()));
         return ok(out);
     }
 
@@ -1484,7 +1487,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
             entry.put("height", hold.height());
             return entry;
         }).orElse(null));
-        out.put("holdProof", proof(result, chain.id(), AssetPaymentsContract.accountHoldKey(accountId),
+        out.put("holdProof", proof(result, chain, AssetPaymentsContract.accountHoldKey(accountId),
                 view.hold().orElse(null)));
         List<Object> assets = new ArrayList<>();
         java.util.OptionalLong time = blockTime(chain);
@@ -1514,7 +1517,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
             entry.put("transfersEnabled", availability.transfersEnabled());
             entry.put("canSend", availability.canSend());
             entry.put("canReceive", availability.canReceive());
-            entry.put("freezeProof", proof(result, chain.id(), AssetPaymentsContract.frozenKey(flag.vaultId(),
+            entry.put("freezeProof", proof(result, chain, AssetPaymentsContract.frozenKey(flag.vaultId(),
                     accountId), flag.frozen().orElse(null)));
             assets.add(entry);
         }
@@ -1540,7 +1543,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
         long before = longParameter(query, "before", 0, Long.MAX_VALUE);
         int limit = (int) longParameter(query, "limit", 20, ControlViews.MAX_PAGE);
         if (limit < 1) throw new BadRequest("INVALID_LIMIT", "limit is 1..64");
-        AppQueryResult result = query(chain.id(), ControlViews.FORCED_TRANSFERS,
+        AppQueryResult result = query(chain, ControlViews.FORCED_TRANSFERS,
                 ControlViews.forcedTransfersRequest(account, vault, before, limit));
         ControlViews.ForcedTransfers page = ControlViews.ForcedTransfers.decode(result.payload());
         Map<String, Object> out = new LinkedHashMap<>();
@@ -1559,7 +1562,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
             view.put("amount", record.amount().toString());
             view.put("reasonHash", record.reasonHash().hex());
             view.put("height", record.height());
-            view.put("proof", proof(result, chain.id(), AssetPaymentsContract.forcedTransferKey(entry.sequence()),
+            view.put("proof", proof(result, chain, AssetPaymentsContract.forcedTransferKey(entry.sequence()),
                     entry.record()));
             records.add(view);
         }
@@ -1570,7 +1573,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
     }
 
     private DomainApiResponse issuerReceipt(Chain chain, Hash32 vaultId, Hash32 commandId) {
-        AppQueryResult result = query(chain.id(), ControlViews.ISSUER_RECEIPT,
+        AppQueryResult result = query(chain, ControlViews.ISSUER_RECEIPT,
                 ControlViews.receiptRequest(vaultId, commandId));
         Optional<byte[]> bytes = PaymentsViewQueries.decodeSingle(result.payload());
         Map<String, Object> out = new LinkedHashMap<>();
@@ -1579,7 +1582,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
         out.put("commandId", commandId.hex());
         out.put("committed", committed(result));
         out.put("found", bytes.isPresent());
-        out.put("proof", proof(result, chain.id(), AssetPaymentsContract.issuerReceiptKey(vaultId, commandId),
+        out.put("proof", proof(result, chain, AssetPaymentsContract.issuerReceiptKey(vaultId, commandId),
                 bytes.orElse(null)));
         bytes.map(ControlRecords.IssuerReceiptV1::decode).ifPresent(receipt -> out.put("receipt",
                 receiptView(receipt)));
@@ -1619,7 +1622,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
             view.put("sequence", frozen.sequence());
             view.put("accountId", HEX.formatHex(frozen.account()));
             view.putAll(flagView(ControlRecords.IssuerFlagV1.decode(frozen.flag())));
-            view.put("proof", proof(result, chain.id(), AssetPaymentsContract.frozenKey(vaultId, frozen.account()),
+            view.put("proof", proof(result, chain, AssetPaymentsContract.frozenKey(vaultId, frozen.account()),
                     frozen.flag()));
             accounts.add(view);
         }
@@ -1638,14 +1641,14 @@ final class AssetPaymentsDomainApi implements DomainApi {
     /** The vault's issuer receipts, newest first, each with its proof. */
     private DomainApiResponse vaultIssuerReceipts(Chain chain, Hash32 vaultId, Map<String, List<String>> query) {
         if (chain.vault(vaultId).isEmpty()) return error(404, "UNKNOWN_VAULT", "no vault with this id is registered");
-        AppQueryResult result = query(chain.id(), ControlViews.ISSUER_RECEIPTS_OF, page(vaultId, query).encode());
+        AppQueryResult result = query(chain, ControlViews.ISSUER_RECEIPTS_OF, page(vaultId, query).encode());
         ControlViews.ReceiptPage page = ControlViews.ReceiptPage.decode(result.payload());
         List<Object> receipts = new ArrayList<>();
         for (ControlViews.ForcedTransfer entry : page.receipts()) {
             ControlRecords.IssuerReceiptV1 receipt = ControlRecords.IssuerReceiptV1.decode(entry.record());
             Map<String, Object> view = receiptView(receipt);
             view.put("sequence", entry.sequence());
-            view.put("proof", proof(result, chain.id(), AssetPaymentsContract.issuerReceiptKey(vaultId,
+            view.put("proof", proof(result, chain, AssetPaymentsContract.issuerReceiptKey(vaultId,
                     receipt.commandId()), entry.record()));
             receipts.add(view);
         }
@@ -1748,7 +1751,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
             return error(422, "NOT_AUTHORIZED", "the signatures do not meet the threshold of the action's current"
                     + " authority (its role holder or the admin; both admins for ROTATE_ADMIN)");
         }
-        AppQueryResult receipt = query(chain.id(), ControlViews.ISSUER_RECEIPT,
+        AppQueryResult receipt = query(chain, ControlViews.ISSUER_RECEIPT,
                 ControlViews.receiptRequest(command.vaultId(), command.commandId()));
         if (PaymentsViewQueries.decodeSingle(receipt.payload()).isPresent()) {
             return error(409, "ALREADY_USED", "this command id already has a receipt on this vault");
@@ -1936,7 +1939,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
             Map<String, Object> floor = new LinkedHashMap<>();
             floor.put("recordedLovelace", recorded.toString());
             floor.put("requiredLovelace", required.toString());
-            floor.put("proof", proof(result, chain.id(), AssetPaymentsContract.laneFloorKey(laneId),
+            floor.put("proof", proof(result, chain, AssetPaymentsContract.laneFloorKey(laneId),
                     lane.flatMap(OpenVaultViews.LaneState::floorBytes).orElse(null)));
             Map<String, Object> view = new LinkedHashMap<>();
             view.put("funded", recorded.compareTo(required) >= 0);
@@ -1961,7 +1964,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
             int laneCount = state.lanesBytes().map(PaymentsRecords::decodeLanes).map(List::size).orElse(0);
             view.put("laneCount", laneCount);
             view.put("lanesFull", laneCount >= open.maxLanes());
-            view.put("lanesProof", proof(result, chain.id(), AssetPaymentsContract.lanesKey(),
+            view.put("lanesProof", proof(result, chain, AssetPaymentsContract.lanesKey(),
                     state.lanesBytes().orElse(null)));
             Map<String, Object> gateView = new LinkedHashMap<>();
             gateView.put("bootstrapped", gate.bootstrapped());
@@ -1970,7 +1973,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
             gateView.put("anchorBootstrapTx", gate.anchorBootstrapTx().map(Hash32::hex).orElse(null));
             gateView.put("anchorBootstrapHeight", gate.anchorBootstrapHeight());
             gateView.put("anchorAdvanceTx", gate.anchorAdvanceTx().map(Hash32::hex).orElse(null));
-            gateView.put("proof", proof(result, chain.id(), AssetPaymentsContract.openVaultGateKey(),
+            gateView.put("proof", proof(result, chain, AssetPaymentsContract.openVaultGateKey(),
                     state.gate().orElse(null)));
             view.put("gate", gateView);
             return view;
@@ -1987,7 +1990,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
                 view.put("frozenAtMs", exit.frozenAtMs());
                 view.put("height", exit.height());
             });
-            view.put("proof", proof(result, chain.id(), AssetPaymentsContract.exitModeKey(),
+            view.put("proof", proof(result, chain, AssetPaymentsContract.exitModeKey(),
                     state.exitMode().orElse(null)));
             return view;
         }
@@ -2026,8 +2029,8 @@ final class AssetPaymentsDomainApi implements DomainApi {
         view.put("resolvedHeight", status.status() == SettlementRecords.ClaimStatus.RESERVED ? null
                 : status.resolvedHeight());
         PayoutConfirmation layout = layout(chain);
-        view.put("proofs", List.of(proof(result, chain.id(), layout.claimLeafKey(leaf.claimId()), claim.leaf()),
-                proof(result, chain.id(), layout.claimStatusKey(leaf.claimId()), claim.status())));
+        view.put("proofs", List.of(proof(result, chain, layout.claimLeafKey(leaf.claimId()), claim.leaf()),
+                proof(result, chain, layout.claimStatusKey(leaf.claimId()), claim.status())));
         return view;
     }
 
@@ -2036,14 +2039,14 @@ final class AssetPaymentsDomainApi implements DomainApi {
      * with the link's own proof next to the claim's leaf and status proofs.
      */
     private List<Object> claimOf(Chain chain, Hash32 intentId) {
-        AppQueryResult link = query(chain.id(), PaymentsViewQueries.INTENT_CLAIM, intentId.bytes());
+        AppQueryResult link = query(chain, PaymentsViewQueries.INTENT_CLAIM, intentId.bytes());
         Optional<byte[]> claimId = PaymentsViewQueries.decodeSingle(link.payload());
         if (claimId.isEmpty()) return List.of();
-        AppQueryResult result = query(chain.id(), PaymentsViewQueries.CLAIM, claimId.get());
+        AppQueryResult result = query(chain, PaymentsViewQueries.CLAIM, claimId.get());
         Optional<PaymentsViewQueries.Claim> claim = PaymentsViewQueries.Claim.decodeSingle(result.payload());
         if (claim.isEmpty()) return List.of();
         Map<String, Object> view = claimView(chain, result, claim.get());
-        view.put("intentLinkProof", proof(link, chain.id(), AssetPaymentsContract.intentClaimKey(intentId),
+        view.put("intentLinkProof", proof(link, chain, AssetPaymentsContract.intentClaimKey(intentId),
                 claimId.get()));
         return List.of(view);
     }
@@ -2056,7 +2059,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
         long height = -1;
         boolean complete = false;
         for (int page = 0; page < RESERVED_PAGES; page++) {
-            AppQueryResult result = query(chain.id(), PaymentsViewQueries.CLAIMS_OF, PaymentsViewQueries
+            AppQueryResult result = query(chain, PaymentsViewQueries.CLAIMS_OF, PaymentsViewQueries
                     .claimsOfRequest(accountId, before, PaymentsViewQueries.MAX_CLAIMS_PER_PAGE));
             if (height < 0) height = result.committedHeight();
             PaymentsViewQueries.ClaimsPage claims = PaymentsViewQueries.ClaimsPage.decode(result.payload());
@@ -2093,25 +2096,58 @@ final class AssetPaymentsDomainApi implements DomainApi {
 
     // ------------------------------------------------------------------ chain facts
 
-    /** The chain's committed payments info, decoded once per request. */
+    /**
+     * The chain's committed payments info, decoded once per request, with where the ledger lives on it (ADR-066 D8 item
+     * 4): its key layout, standalone or a composite component's, and the topic its intents are submitted on.
+     */
     private record Chain(String id, AppQueryResult result, PaymentsViewQueries.Info info, IntentEnvelopeV1.Domain domain,
-                         Hash32 domainId, String profileId, long profileVersion) {
+                         Hash32 domainId, String profileId, long profileVersion, ProofKeyLayout layout,
+                         String ingressTopic) {
         Optional<RegistryEntryV1> vault(Hash32 vaultId) {
             return info.vaults().stream().filter(vault -> vault.vaultId().equals(vaultId)).findFirst();
         }
     }
 
+    /**
+     * The chain's payments ledger: the chain's state machine when it is {@code asset-payments}, else the one active
+     * {@code asset-payments} component of its committed composite profile, read through its scoped query paths
+     * (ADR-066 D8 item 4). Empty when the chain runs neither, or more than one payments component.
+     */
     private Optional<Chain> chain(String chainId) {
-        AppQueryResult result;
+        Optional<AppQueryResult> standalone = infoAt(chainId, PaymentsViewQueries.INFO);
+        if (standalone.isPresent() && AssetPaymentsContract.STATE_MACHINE_ID.equals(
+                standalone.get().stateMachineId())) {
+            return Optional.of(chain(chainId, standalone.get(), ProofKeyLayout.standalone(),
+                    AssetPaymentsContract.INTENT_TOPIC));
+        }
+        Optional<AppQueryResult> profile = infoAt(chainId, PaymentsComponent.ACTIVE_PROFILE);
+        if (profile.isEmpty()) return Optional.empty();
+        List<PaymentsComponent> components;
         try {
-            result = context.queryService().query(chainId, PaymentsViewQueries.INFO, new byte[0]);
+            components = PaymentsComponent.active(profile.get().payload(), profile.get().committedHeight());
+        } catch (IllegalArgumentException malformed) {
+            throw new DomainApiException(DomainApiException.Code.FAILED, malformed.getMessage(), malformed);
+        }
+        if (components.size() != 1) return Optional.empty();
+        PaymentsComponent component = components.getFirst();
+        ProofKeyLayout layout = ProofKeyLayout.composite(component.componentId());
+        return infoAt(chainId, layout.queryPath(PaymentsViewQueries.INFO))
+                .map(result -> chain(chainId, result, layout, component.ingressTopic()));
+    }
+
+    /** A committed read that is empty when the chain does not answer {@code path}. */
+    private Optional<AppQueryResult> infoAt(String chainId, String path) {
+        try {
+            return Optional.of(context.queryService().query(chainId, path, new byte[0]));
         } catch (AppQueryException failure) {
             if (failure.code() == AppQueryException.Code.UNSUPPORTED) return Optional.empty();
             throw translate(failure);
         } catch (IllegalArgumentException | IllegalStateException unavailable) {
             return Optional.empty();
         }
-        if (!AssetPaymentsContract.STATE_MACHINE_ID.equals(result.stateMachineId())) return Optional.empty();
+    }
+
+    private static Chain chain(String chainId, AppQueryResult result, ProofKeyLayout layout, String ingressTopic) {
         PaymentsViewQueries.Info info = PaymentsViewQueries.Info.decode(result.payload());
         // [1, domain_id, address_network_id, network_magic, chain_id, genesis_id, application_id, profile_id,
         //  profile_version, settings_digest] (PaymentsRecords.DomainRecordV1)
@@ -2119,15 +2155,15 @@ final class AssetPaymentsDomainApi implements DomainApi {
         IntentEnvelopeV1.Domain domain = new IntentEnvelopeV1.Domain(AssetCbor.uintLong(items.get(3)),
                 (int) AssetCbor.uintLong(items.get(2)), AssetCbor.text(items.get(4), 64),
                 Hash32.of(AssetCbor.bytes(items.get(5), 32, 32)), AssetCbor.text(items.get(6), 64));
-        return Optional.of(new Chain(chainId, result, info, domain, Hash32.of(AssetCbor.bytes(items.get(1), 32, 32)),
-                AssetCbor.text(items.get(7), 64), AssetCbor.uintLong(items.get(8))));
+        return new Chain(chainId, result, info, domain, Hash32.of(AssetCbor.bytes(items.get(1), 32, 32)),
+                AssetCbor.text(items.get(7), 64), AssetCbor.uintLong(items.get(8)), layout, ingressTopic);
     }
 
     private Optional<PaymentsViewQueries.Account> committedAccount(Chain chain, byte[] accountId,
                                                                    Map<String, Optional<PaymentsViewQueries.Account>>
                                                                            cache) {
         return cache.computeIfAbsent(HEX.formatHex(accountId), ignored -> Optional.of(PaymentsViewQueries.Account
-                .decode(query(chain.id(), PaymentsViewQueries.ACCOUNT, accountId.clone()).payload())));
+                .decode(query(chain, PaymentsViewQueries.ACCOUNT, accountId.clone()).payload())));
     }
 
     private record Beneficiary(DepositDatumV1 datum, DomainApiResponse failure) { }
@@ -2155,7 +2191,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
         byte[] beneficiary = account.map(value -> PaymentsIntentJson.parseHex(value, 28))
                 .orElseGet(() -> WalletAuthorizer.accountId(credential));
         PaymentsViewQueries.Account view = PaymentsViewQueries.Account.decode(
-                query(chain.id(), PaymentsViewQueries.ACCOUNT, beneficiary).payload());
+                query(chain, PaymentsViewQueries.ACCOUNT, beneficiary).payload());
         if (view.record().isEmpty()) {
             return new Beneficiary(null, error(409, "ACCOUNT_NOT_REGISTERED",
                     "register the beneficiary account first: a deposit to an unregistered account is not credited"));
@@ -2225,9 +2261,10 @@ final class AssetPaymentsDomainApi implements DomainApi {
         }
     }
 
-    private AppQueryResult query(String chainId, String path, byte[] params) {
+    /** A committed read of the ledger's query {@code path}, scoped to its component on a composite chain. */
+    private AppQueryResult query(Chain chain, String path, byte[] params) {
         try {
-            return context.queryService().query(chainId, path, params);
+            return context.queryService().query(chain.id(), chain.layout().queryPath(path), params);
         } catch (AppQueryException failure) {
             throw translate(failure);
         }
@@ -2238,7 +2275,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
      * read again (ADR-065 D13: registry, floors, gate, freeze and records of one response share one committed point).
      */
     private AppQueryResult at(Chain chain, String path, byte[] params) {
-        AppQueryResult result = query(chain.id(), path, params);
+        AppQueryResult result = query(chain, path, params);
         if (result.committedHeight() != chain.result().committedHeight()
                 || !Arrays.equals(result.stateRoot(), chain.result().stateRoot())) {
             throw new Moved();
@@ -2306,11 +2343,16 @@ final class AssetPaymentsDomainApi implements DomainApi {
     }
 
     private static Map<String, Object> proof(Chain chain, byte[] key, byte[] value) {
-        return proof(chain.result(), chain.id(), key, value);
+        return proof(chain.result(), chain, key, value);
     }
 
-    /** One state fact: its key, its value (null when absent) and the host route that proves it at this height. */
-    private static Map<String, Object> proof(AppQueryResult result, String chainId, byte[] key, byte[] value) {
+    /**
+     * One state fact: its physical key (a composite component's key of the ledger's {@code localKey}, ADR-066 D8 item
+     * 4), its value (null when absent) and the host route that proves it at this height.
+     */
+    private static Map<String, Object> proof(AppQueryResult result, Chain chain, byte[] localKey, byte[] value) {
+        String chainId = chain.id();
+        byte[] key = chain.layout().physicalKey(localKey);
         Map<String, Object> view = new LinkedHashMap<>();
         view.put("keyHex", HEX.formatHex(key));
         view.put("valueHex", value == null ? null : HEX.formatHex(value));
