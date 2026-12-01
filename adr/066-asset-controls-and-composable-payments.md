@@ -1,8 +1,8 @@
 # ADR-066 — Asset controls in the payment ledger, and `asset-payments` as a composable machine
 
-- **Status:** Proposed (2026-12-01, r6). r2–r4 answer review rounds 1–3 (Fable approved r2 and
+- **Status:** Proposed (2026-12-01, r7). r2–r4 answer review rounds 1–3 (Fable approved r2 and
   r3); r5 records the maintainer's decisions on Q1–Q7; r6 aligns Part A with the BaFin CIP-113
-  substandard and CMTAT (revision history).
+  substandard and CMTAT; r7 answers review round 4 (revision history).
 - **Extends:** ADR-059 r26 (the asset gateway and the `asset-payments` ledger), ADR-061 r7 (CIP-113
   custody) and ADR-065 r18 (the open vault). All three are Accepted in PR #120.
 - **Builds on (Yano X app layer):** app-layer/031.1 (declarative event bindings), app-layer/031.3
@@ -22,7 +22,8 @@ are this ADR's. Invariant numbers continue the shared series (059: I1–I33, 061
 I49–I58). No validator **code** changes; a composite chain instantiates the existing validators with
 different parameters (D8).
 
-**Structure.** Part A (D1–D6a, milestones M1 and M1b) adds the controls to the standalone machine and stands
+**Structure.** Part A (D1–D6a, milestones M1 and M1b) adds the controls to the standalone machine
+and stands
 alone. Part B (D7–D8, milestones M2–M3) makes the machine composable.
 
 ## 1. Context
@@ -170,7 +171,7 @@ likely to know (§4): the BaFin CIP-113 substandard and CMTAT. In both, one **is
 
 | Kind | Examples | Effect on funds |
 |---|---|---|
-| **Refusal** | Account freeze, transfer pause, missing KYC, account hold, asset `TRANSFERS_PAUSED` | Refuses ledger transfers (and, for freeze, hold and pause, voluntary withdrawals). The holder can always leave through the escape hatch (059-D8g), so the ledger locks nothing; for a CIP-113 asset that exit remains subject to the issuer's L1 rules (§1.5). |
+| **Refusal** | Account freeze, issuer pause, missing KYC, account hold, asset `TRANSFERS_PAUSED` | Refuses ledger transfers; freeze, hold and the issuer pause also refuse voluntary withdrawals (the members' `TRANSFERS_PAUSED` refuses transfers only, as today). The holder can always leave through the escape hatch (059-D8g), so the ledger locks nothing; for a CIP-113 asset that exit remains subject to the issuer's L1 rules (§1.5), including an L1 pause such as BaFin's `transfers_paused`, which the trust label lists among the issuer's powers. |
 | **Balance change** | Forced transfer | Moves a balance between accounts. Total liabilities of the asset are unchanged. |
 
 **Principle: the ledger mirrors an issuer's L1 powers and does not exceed them.** A balance change
@@ -185,7 +186,12 @@ Refusals are allowed for any controlled asset, by the issuer's roles, and for ev
 (D6), because they never lock funds.
 
 Consequence: issuer controls (D2–D6a) are offered only for **CIP-113 vaults** whose substandard has
-permissioned third-party logic (061-D12 requirement 1). Open-vault lanes cannot be CIP-113
+permissioned third-party logic (061-D12 requirement 1) **and has a working Yano X adapter**. Today
+the adapter that builds deposits, settlement payouts and holder `Exit`s exists only for the Yano X
+test substandard (`Cip113L1.java:113-122`, `Cip113Requirements.java:192-201`); genesis validation
+refuses controls, and listing refuses the asset, for any other substandard. A BaFin adapter, which
+supplies the denylist non-membership and KYC proofs its transfer logic requires, is a prerequisite
+for listing a BaFin token; it is outside this ADR (§15). Open-vault lanes cannot be CIP-113
 (065-D6 item 5), so lanes never carry issuer controls.
 
 **Escape hatch required.** A chain may enable issuer controls or `ACCOUNT_HOLD` only when it
@@ -219,13 +225,16 @@ Authority = [threshold : uint, keys : [+ bytes .size 28]]       ; M-of-N, 1 <= M
 - **The issuer admin** is the asset's top authority, as BaFin's global-state admin and CMTAT's
   `DEFAULT_ADMIN_ROLE` are. It holds every role itself, assigns and removes role holders
   (`SetRole`), and changes itself only by `RotateAdmin`, signed by **both** the current admin and
-  the new one, as BaFin's `RotateAdmin` requires. Governance can never set the admin or any role.
+  the new one, as BaFin's `RotateAdmin` requires (CMTAT hands over by grant and renounce; the
+  ledger takes BaFin's stricter form). Governance can never set the admin or any role.
 - **Every authority is multi-signature.** An `Authority` is M-of-N key hashes; a command carries one
-  CIP-8 signature per signer (D3). An issuer can hold each key in an HSM or an MPC wallet; an MPC
-  key appears here as one key. A lost key is covered by the threshold, not by an operator override:
-  as in BaFin and CMTAT, the ledger has no recovery path for a lost admin, so listing requires an
-  admin of at least 2 keys whenever `FORCED_TRANSFER` is set, and the client shows each authority's
-  M-of-N.
+  CIP-8 signature per signer (D3). M-of-N is this ADR's addition: BaFin's admin is one credential
+  (`admin_credential_hash`, which may itself be a script). An issuer can hold each key in an HSM or
+  an MPC wallet; an MPC key appears here as one key. A lost key is covered by the threshold, not by
+  an operator override: as in BaFin and CMTAT, the ledger has no recovery path for a lost admin, so
+  whenever `FORCED_TRANSFER` is set, listing requires a threshold of at least 2 signatures for the
+  admin and for every `forcedTransfer` holder `SetRole` installs, so no single key can move a
+  balance; the client shows each authority's M-of-N.
 - **Roles**, each held by the admin or by an assigned M-of-N authority:
 
   | Role | Power bit | What it does | BaFin | CMTAT |
@@ -236,10 +245,11 @@ Authority = [threshold : uint, keys : [+ bytes .size 28]]       ; M-of-N, 1 <= M
   | `kycManager` | `KYC` | Set the trusted verifiers and the KYC policy (D6a) | admin (trusted entities, KYC flags) | allowlist / rule engine |
 
   Minting and burning are not mirrored: the ledger never mints.
-- At genesis, members check that the admin and roles match the substandard's admin keys at
-  registration, and that each declared power is one the substandard can perform (`FORCED_TRANSFER`
-  only where its third-party logic can move a holder's balance). Consensus cannot read L1 logic, so
-  this is a listing check, like 061-D12's registry-node baseline.
+- The ledger admin and roles are the issuer's **declared** key sets (D1); they are not derived
+  from L1. At genesis, members check only that each declared power is one the substandard can
+  perform (`FORCED_TRANSFER` only where its third-party logic can move a holder's balance).
+  Consensus cannot read L1 logic, so this is a listing check, like 061-D12's registry-node
+  baseline.
 - **A power is effective only while its bit is set.** Members can clear bits (D6). Clearing `FREEZE`
   lifts every existing freeze of that vault at once (the `ap/frozen/` entries become inert) and
   clears `FORCED_TRANSFER`; clearing `PAUSE` ends a pause; clearing `KYC` ends KYC checks.
@@ -291,8 +301,8 @@ SetKycPolicy    = [6, policy : KycPolicyV1]                                     
 - Asset status (`ISSUER_HOLD`, `TRANSFERS_PAUSED`, `WIND_DOWN`, `RETIRED`) does not affect issuer
   commands: they act on ledger balances, not on custody.
 - `reasonHash` commits to the issuer's off-ledger reason (an order, a case number). The ledger does
-  not interpret it; it is kept in the record for audit, as both standards require reasons in their
-  enforcement events.
+  not interpret it; it is kept in the record for audit. It is mandatory here, a Yano X choice: both
+  standards treat reason data as optional.
 
 ### D4. What a freeze refuses
 
@@ -317,8 +327,10 @@ receiving"):
 **A small balance still gets out.** Today a forced `ALL` whose ADA amount, or whose min-ADA credit
 alone, is below the payout minimum is refused `BELOW_MINIMUM` (l.1529-1552). An unrestricted
 holder can consolidate first; a frozen or held one cannot, and a top-up may be impossible while the
-vault is `DEPOSITS_PAUSED`. So for a frozen or held account, a forced `ALL` with a positive amount
-is reserved even below the minimum, and the payout transaction adds the missing lovelace from
+vault is `DEPOSITS_PAUSED`; a forced transfer can also leave a zero token balance with a small
+min-ADA credit. So for a frozen or held account, or an asset under issuer pause, a forced `ALL` is
+reserved even below the minimum whenever the asset amount **or** the credit is positive, and the
+payout transaction adds the missing lovelace from
 non-vault inputs, which 059-V5 already allows ("the builder may add more lovelace from non-vault
 inputs"). No validator changes.
 
@@ -326,7 +338,8 @@ Such a claim is **reserved but never queued** for co-signed settlement: the `Set
 out claims that need a supplement (`PayoutTxBuilder.java:70-72`), so a queued one would only cycle
 settlement effects. It is paid by `Exit`, where the relayer or the holder supplements, exactly like
 059-Q19's `EXIT_ONLY` token claims. This amends 059-D7 (an ADA claim is at least `minAdaPayout`,
-l.562) and 059-D8g R3's `BELOW_MINIMUM` step, for frozen and held accounts only.
+l.562) and 059-D8g R3's `BELOW_MINIMUM` step, for frozen and held accounts and issuer-paused
+assets only.
 
 **What a ledger freeze does and does not do.** It stops ledger activity only. A frozen holder can
 still post a forced withdrawal; the ledger reserves it (I62), and the tokens go to an L1 smart
@@ -345,7 +358,10 @@ design.
    for claims and forced withdrawals (059-D7, 059-D8g) are never moved. No prior freeze is
    required;
 4. `to` is neither frozen for `v` nor held (D6), and, when `v` has `KYC` set, holds a valid
-   attestation (D6a), as BaFin moves tokens only "to any verified and non-blacklisted address";
+   attestation (D6a), as the BaFin README describes ("to any verified and non-blacklisted
+   address"; its code checks the destination's KYC when `requires_receiver_kyc` is set). With KYC
+   sourced from a composite registry instead (D6a), the ledger cannot check this, and the issuer
+   chooses a verified destination itself;
 5. `to`'s balance can take `amount`: the checked transfer operation refuses a `u64` overflow with
    `BALANCE_OVERFLOW` before writing (l.1182-1192).
 
@@ -361,7 +377,8 @@ total liabilities unchanged (I61). The same statement is amended where 061 repea
 issuer row), D14 label item 2 ("Balances in the ledger stay"), and §13a.
 
 Why this helps holders: a forced transfer in the ledger takes exactly the named holder's available
-balance and leaves L1 custody whole. The issuer no longer needs to seize the pooled vault, whose loss
+balance and leaves L1 custody whole. The issuer no longer needs to seize the pooled vault, whose
+loss
 would fall on the last holders to exit (061-D14 item 7). The issuer still can act on the vault on
 L1; nothing in the ledger can stop that, and 061-D14's detection and `ISSUER_HOLD` still apply.
 
@@ -370,8 +387,10 @@ L1; nothing in the ledger can stop that, and 061-D14's detection and `ISSUER_HOL
 `PauseTransfers(true)` writes `ap/issuer-pause/<vaultId>`; `PauseTransfers(false)` removes it.
 While paused, every transfer and voluntary withdrawal of the asset is refused with
 `ASSET_PAUSED_BY_ISSUER`, as BaFin's global `transfers_paused` and CMTAT's `pause()` stop every
-transfer. Deposits credit; forced transfers, forced withdrawals and exits are unchanged. It is the
-issuer's counterpart of the members' `ASSET_STATUS TRANSFERS_PAUSED`; either one refuses.
+transfer. Deposits credit; forced withdrawals and exits are unchanged. Forced transfers stay
+possible while paused, as CMTAT's `forcedTransfer` is not gated by its pause (BaFin's is), so an
+issuer can act on an order during a pause. It is the issuer's counterpart of the members'
+`ASSET_STATUS TRANSFERS_PAUSED`; either one refuses.
 
 ### D6. Member governance: account hold and relax
 
@@ -415,28 +434,47 @@ KycAttestationV1 = [domain : bytes, account : bytes .size 28, verifier : bytes .
   `requires_sender_kyc` / `requires_receiver_kyc`. Removing a verifier ends the effect of all its
   attestations for that asset at once.
 - **How an attestation arrives.** Anyone (the holder's client, the verifier's service) submits a
-  `KycAttestationV1` on the topic `asset-payments.kyc`. It is accepted when its signature verifies,
-  its `verifier` is trusted by at least one controlled asset of the domain, and its `issuedAtMs` is
-  later than the stored one for that `(account, verifier)`; otherwise it writes nothing. It is
-  stored once per `(account, verifier)` at `ap/kyc/<account>/<verifier>` and serves every asset that
+  `KycAttestationV1` on the topic `asset-payments.kyc`. The CIP-8 signature covers the canonical
+  `[domain, account, verifier, issuedAtMs, expiresAtMs, claimsHash]`, and `coseKey` must hash to
+  `verifier`. The ledger decodes the attestation from the verified payload and requires its
+  `domain` to equal this chain's intent domain and its `verifier` to equal the verified credential.
+  It is accepted when the signature verifies, `issuedAtMs` is at most the block time
+  plus `maxForwardSkewMs` (so a future-dated attestation cannot block later ones), `issuedAtMs` is
+  later than the stored one for that `(account, verifier)`, and either the verifier is trusted by at
+  least one controlled asset of the domain or, for a revocation, an entry for that pair is already
+  stored (so a revocation is never lost while its verifier is untrusted). Otherwise it writes
+  nothing. It is stored once per `(account, verifier)` at `ap/kyc/<account>/<verifier>` and serves
+  every asset that
   trusts that verifier, so one KYC is reused across assets. A later attestation with
   `expiresAtMs = 0` is a revocation and keeps its `issuedAtMs`, so an older attestation cannot be
   replayed after it.
+- **One key per verifier; maker-checker stays with the verifier** (maintainer decision). Each
+  trusted verifier is a single key, as BaFin's trusted entities each sign KYC proofs with one
+  verification key (`trusted_entity_vkeys`). The KYC review itself, including any maker-checker
+  step, happens in the verifier's own process before it signs; the ledger sees only the signed
+  result. Who may act as a verifier is still M-of-N controlled, through `kycManager`.
 - **What it gates.** An account is verified for asset `v` when it holds an attestation from one of
   `v`'s verifiers whose `expiresAtMs` is after the block time. With `requireSender`, a transfer out
   of an unverified account is refused (`KYC_REQUIRED`); with `requireReceiver`, a transfer in to one
   is refused (`RECIPIENT_KYC_REQUIRED`); a forced transfer's destination must always be verified
-  (D5). Deposits, voluntary withdrawals (whose L1 payout runs the issuer's own transfer logic,
+  (D5). These flags are Yano X policy: they need not equal the L1 substandard's own checks (BaFin's
+  pinned code consults `requires_receiver_kyc` for both ordinary checks), and the trust label shows
+  the ledger policy and the L1 checks separately. Deposits, voluntary withdrawals (whose L1 payout
+  runs the issuer's own transfer logic,
   including its receiver check), forced withdrawals and exits are never gated (I62).
 
 **Why in the payments machine, and when a separate registry.** In the standalone form the check
 must live in `asset-payments`: a standalone chain runs one machine and has no policy plane
 (031.3 §5.13), and the sender and receiver checks belong to the same transfer decision. In the
-composite form (Part B), KYC can instead be one shared registry for every app on the chain: an
-`authenticated-map` collection whose writers are the verifiers (a role-gated collection, 031.3 §6.3),
+composite form (Part B), a chain can add a **shared allowlist** for every app: an
+`authenticated-map` collection whose writers are the verifiers (a role-gated collection, 031.3
+§6.3),
 read by an admission rule on `facts.account` and `facts.toAccount` (031.4 §1.1). That needs no new
-machine, only configuration, and lets other components (an order book, a fund register) use the
-same KYC. A composite asset uses one source or the other: native `KYC` set, or the rule.
+machine, only configuration, and other components (an order book, a fund register) read the same
+list. It is weaker than native KYC, so it adds to native KYC rather than replacing it: a rule cannot
+read the block time, so the list has no expiry (verifiers delete stale entries), and rules see user
+transfers only, never issuer commands, so it cannot check a forced transfer's destination. Native
+`KYC` is what D5, D6a and I65 promise.
 
 # Part B — Composability (milestones M2, M3)
 
@@ -470,7 +508,8 @@ directly owned topics, and only then the workflows (`CompositeStateMachine.java:
 payments component uses both:
 
 - **Directly owned topics**, handled by its own `apply`: the configured `~l1/<observer-id>` topics,
-  `~governance/asset-payments`, `asset-payments.issuer` and `asset-payments.kyc`. These steps never enter the cascade
+  `~governance/asset-payments`, `asset-payments.issuer` and `asset-payments.kyc`. These steps never
+  enter the cascade
   engine, so no engine limit (`CAPACITY_EXCEEDED`, `COMMAND_WORK_EXCEEDED`,
   `EFFECT_CAPACITY_EXCEEDED`, `EventBindingWorkflow.java:221-247, 559-577`), no rule and no binding
   can refuse or drop them (I59). Genesis, marker pruning and the settlement flush run there too.
@@ -530,9 +569,10 @@ claimed.
    the proof-retention floor (l.1846-1859), and a composite asks only active components for floors
    (`CompositeStateMachine.java:474-484`). An ADR-015 profile change that retires a payments
    component is refused, so its floor and its liabilities never leave the profile.
-7. **After-commit events.** The per-component queue, the workflow draining it before message
-   sources, the budget-stop retry and the overflow record (above). Components without after-commit
-   events are unchanged.
+7. **After-commit events.** The dense per-component queue with stored origins, the capped drain in
+   component order before message sources, the deferred outcome and position-based retry, the
+   overflow counter, and the ban on `crossesTopicPolicy` for these bindings (above). Components
+   without subscribed after-commit events are unchanged.
 
 **Commands and rules.** Payments messages start with a version and the authentication kind
 (`[1, kind, …]`); the action, asset and amount are inside the signed payload (`PaymentsMessageV1`,
@@ -586,25 +626,46 @@ composite:
 
 **After-commit events from L1-driven steps** (maintainer decision, Q6: bindings fire on deposits and
 payouts). The component's own `apply` declares three events: `asset-payments.deposit.recorded.v1
-{depositId, account, asset, amount, status}`, `asset-payments.payout.confirmed.v1 {claimId,
-account, asset, amount, l1TxId}` and `asset-payments.forced.recorded.v1 {requestId, account,
-outcome}`. They fire **after** the step commits and can never undo it:
+{depositId, account?, asset, amount, status}`, `asset-payments.payout.confirmed.v1 {claimId,
+recipient, asset, amount, l1TxId}`, emitted once per claim that newly becomes `PAID` (never for a
+duplicate or mismatched observation; a claim leaf names the payout recipient, not a ledger
+account), and `asset-payments.forced.recorded.v1 {requestId, account?, outcome}` (no account for a
+`MALFORMED` request). Quantities are `u64`, so each is carried like the balance view: a signed
+64-bit integer saturated at 2^63−1 with a `…Saturated` flag; building an event never fails the
+step. They fire **after** the step commits and can never undo it:
 
-1. The step writes its event to a bounded per-component queue, `~after/<seq>` in the component's
-   namespace, in the same write set as the step. The step's commit does not depend on the queue: if
-   the queue is full (bound 4,096), the step still commits and writes an authenticated
-   `AfterEventDroppedV1(seq)` record instead, and the doctor alerts.
-2. The event-binding workflow, which runs after the components in the same block, takes queued
-   events in order as cascade sources before the block's message sources. Each event's source id is
-   `blake2b-256("after" ‖ componentId ‖ seq)`, which feeds 031.1 §5.5's derived command identity.
-3. A cascade that completes or is rejected by a step is final: the event leaves the queue, and its
-   `BindingReceiptV1` is the record. A cascade stopped only by a block budget
-   (`CAPACITY_EXCEEDED`, `COMMAND_WORK_EXCEEDED`, `EFFECT_CAPACITY_EXCEEDED`) leaves the event at
-   the head of the queue for the next block. So every event fires exactly once, unless the queue
-   overflows.
+1. **When it enqueues.** Only in component mode, and only for an event that at least one binding of
+   the active profile subscribes to. The standalone machine never writes the queue, and neither
+   does a composite with no such binding. The step writes its event to a bounded per-component
+   queue in the component's namespace, in the same write set as the step. The queue is dense: a
+   header `~after/head` holds `head`, `tail` and `count`, slots are `~after/slot/<i mod 4096>`, and
+   each entry carries a monotonic event id (separate from the slot) and its **authenticated
+   origin**: the observation message's sender, height and index. The step's commit does not
+   depend on the queue: if the queue is full, the step still commits, the header's overflow counter
+   and last dropped id advance, and the doctor alerts.
+2. **When it drains.** The event-binding workflow, which runs after the components in the same
+   block, takes queued events as cascade sources before the block's message sources, in committed
+   component order and then queue order, at most `afterEventsPerBlock` of them per block (a limit
+   committed in the profile, default 32), so user messages keep the rest of the block's budgets.
+   Each event's source id is `blake2b-256("after" ‖ componentId ‖ eventId)`, which feeds 031.1
+   §5.5's derived command identity. The cascade uses the stored origin's sender, and the draining
+   block's height and timestamp for every execution-time check.
+3. **When it is final.** A cascade that completes or is rejected by a step is final: the event
+   leaves the queue, and its `BindingReceiptV1` is the record; the receipt and the dequeue commit
+   together. A cascade stopped by any budget (derived-command, expression, crypto work or effect
+   capacity) is decided **by position**: if an earlier cascade already ran in this block, the
+   engine returns a distinct **deferred** outcome before writing any receipt or claim, and the
+   event stays at the head for the next block (a receipt would make the replay check skip it for
+   good, EBW l.215-218); if it was the block's first cascade, on fresh budgets, it can never fit, so
+   it is final, rejected with a receipt, and leaves the queue. So one oversized event cannot block
+   the ones behind it, and every event fires
+   exactly once unless the queue overflows.
 4. **Authority.** 031.1 §1.7 gives a derived command its originator's sender; here that is the
    sender of the L1 observation message, a sequencing node, not a user. Targets that authorize by
-   sender therefore see that node, and a binding can do only what it could do directly. A governed
+   sender therefore see that node, and a binding can do only what it could do directly. The
+   committed `crossesTopicPolicy` permission (app-layer/038), which lets a derived step cross a
+   topic's writer policy, is forbidden on bindings whose source is an after-commit event, so this
+   equivalence holds. A governed
    delegation policy that names what such bindings may write is the Q7 ADR (031.1 §13.5). M3
    confirms the principal an observation message carries and drills one target it can write.
 
@@ -645,9 +706,9 @@ release is the separate ADR of Q7.
 | I60 | Issuer controls exist only for a CIP-113 vault whose genesis registry entry declares them, are exercised only with at least the threshold of distinct signatures of the action's role holder or of the admin (both admins for `RotateAdmin`), apply only to that vault's asset, and are refused once exit mode is recorded. Powers are never added after genesis. Governance never sets the admin, a role, the KYC policy or a power. | D1, D2, D3, D6 |
 | I61 | A forced transfer moves available balance of one asset between two registered accounts. It never changes the asset's total liabilities and never touches amounts reserved for claims or forced withdrawals. | D5 |
 | I62 | A freeze, hold, pause or missing KYC never stops a deposit from crediting, nor the ledger from reserving and processing a forced withdrawal or a forced release (065-I58), nor any exit path of 059-D8g. Controls are enabled only on chains with that path configured. | D1, D4, D5a, D6, D6a |
-| I65 | The ledger stores no personal data for KYC: an attestation holds only the account, the verifier, its times and a hash of the verifier's own record. An attestation counts only for assets whose current policy trusts its verifier, and only until its expiry or a later revocation. | D6a |
 | I63 | The standalone machine after D7 produces byte-identical state roots, receipts and effects to the machine before D7 for every existing fixture. | D7 |
 | I64 | A command derived into `asset-payments` carries the user's signed envelope unchanged, and is verified as a direct submission would be. A derived payment that is refused rejects the whole cascade and consumes nothing. No binding creates payment authority. | D7, D8 |
+| I65 | The ledger stores no personal data for KYC: an attestation holds only the account, the verifier, its times and a hash of the verifier's own record. An attestation counts only for assets whose current policy trusts its verifier, and only until its expiry or a later revocation. | D6a |
 
 ## 7. Compatibility
 
@@ -662,7 +723,8 @@ misread (the 031.3 §1.12 convention). Specifically:
 - New: `IssuerCommandV1` and topic `asset-payments.issuer`;
   `KycAttestationV1`, `KycPolicyV1` and topic `asset-payments.kyc`; `ForcedTransferRecordV1`;
   `ap/controls/`, `ap/frozen/`, `ap/account-hold/`, `ap/issuer-pause/`, `ap/kyc/`, the `~after/`
-  queue and `AfterEventDroppedV1`; governance actions 7–9; after-commit event descriptors; refusal codes
+  queue and `AfterEventDroppedV1`; governance actions 7–9; after-commit event descriptors; refusal
+  codes
   `ACCOUNT_FROZEN`, `RECIPIENT_FROZEN`, `ACCOUNT_HELD`, `RECIPIENT_HELD`, `ISSUER_POWER_ABSENT`,
   `ASSET_PAUSED_BY_ISSUER`, `KYC_REQUIRED`, `RECIPIENT_KYC_REQUIRED`,
   `NO_ESCAPE_HATCH`,
@@ -679,10 +741,10 @@ misread (the 031.3 §1.12 convention). Specifically:
 
 | Milestone | Scope | Entry gate | Exit criteria |
 |---|---|---|---|
-| **M1** controls | D1–D6, D9 on the standalone machine | This ADR accepted | I59–I62 tested; DevKit drill with a controlled CIP-113 token and a 2-of-3 admin: role assignment, freeze, refused transfer in and out, credited deposit, forced withdrawal of a frozen account reserved and paid, forced transfer, pause and resume, `RotateAdmin` with both signatures, account hold, relax. |
+| **M1** controls | D1–D6, D9 on the standalone machine | This ADR accepted | I59–I62 tested; DevKit drill with a controlled token of the Yano X test substandard and a 2-of-3 admin: role assignment, freeze, refused transfer in and out, credited deposit, forced withdrawal of a frozen account reserved and paid, forced transfer, pause and resume, `RotateAdmin` with both signatures, account hold, relax. |
 | **M1b** KYC | D6a | M1 merged | I65 tested; DevKit drill: an attestation reused by two assets, sender and receiver flags, expiry, revocation and replay of the older attestation, a verifier removed from the policy, a forced transfer to an unverified account refused, exits of an unverified account. |
 | **M2** kernel | D7 | M1 merged | I63: byte parity on every existing fixture plus a differential run of random message sequences; standalone DevKit drill unchanged. |
-| **M3** composite | D8: framework items 1–4, facts, views, events | M2 merged | On a composite chain on DevKit: the relayer discovers and pays a reserved claim; a forced withdrawal, a proof `Exit`, a `BalanceExit` and a `RefundUncredited` succeed; L1 observations are processed with every block budget exhausted; one rule (KYC tier from a governed map), one source binding, one pass-through target binding, one binding on a credited deposit that fires once after the deposit commits (also with the block budget exhausted, firing in the next block); static rejection of rules and bindings that name non-intent commands; I64 tested. |
+| **M3** composite | D8: framework items 1–7, facts, views, events | M2 merged | On a composite chain on DevKit: the relayer discovers and pays a reserved claim; a forced withdrawal, a proof `Exit`, a `BalanceExit` and a `RefundUncredited` succeed; L1 observations are processed with every block budget exhausted; one rule (KYC tier from a governed map), one source binding, one pass-through target binding, one binding on a credited deposit that fires once after the deposit commits (also with the block budget exhausted, firing in the next block); static rejection of rules and bindings that name non-intent commands; I64 tested. |
 
 M1 and M1b do not depend on M2 or M3.
 
@@ -721,12 +783,18 @@ M1 and M1b do not depend on M2 or M3.
   below the forced minimum tops up by deposit and then withdraws everything.
 - **I59:** deposits, payouts, forced requests, forced releases and exit mode for frozen and held
   accounts, compared against the unfrozen case.
-- **I61:** total liabilities per asset before and after every forced transfer, in a property test over
+- **I61:** total liabilities per asset before and after every forced transfer, in a property test
+over
   random sequences of intents and issuer commands.
 - **I63:** byte parity on the existing fixtures, including two ready settlement queues with one
   effect slot, the 16-grant expiry fixture (`AssetPaymentsStateMachineTest.java:352-366`), and
   business-refused intents that consume their markers, one with a receipt asset and amount and one
   without.
+- **After-commit events:** an event fires once after its step commits; a rejected cascade is final;
+  a budget-stopped event is retried next block without a receipt; a first-of-block cascade that
+  cannot fit is final and does not block the queue (the poison head); the per-block drain cap
+  leaves user messages their budget; the overflow record; no queue writes on a standalone chain or
+  without a subscribing binding.
 - **M3:** the exit drill on a composite chain; a 22-character component id refused; a stored
   balance of 2^63 read through the saturated view; two ready settlement queues with one component
   effect slot; L1 observations under exhausted budgets; a
@@ -735,7 +803,8 @@ M1 and M1b do not depend on M2 or M3.
 
 ## 11. Risks
 
-- **Issuer key compromise** (below the threshold of a role or the admin) lets an attacker freeze,
+- **Issuer key compromise** (of at least a threshold of a role's or the admin's keys) lets an
+  attacker freeze,
   pause and force-transfer that asset's balances in the ledger until the issuer rotates the role or
   admin or members relax the powers, bounded by I61 (balances move to a registered, verified account
   and can be traced). Mitigation: M-of-N authorities with at least 2 admin keys for
@@ -806,7 +875,8 @@ BaFin substandard and CMTAT:
 - **KYC proofs attached to every transfer** (BaFin's on-chain form). Rejected for the ledger: the
   sender cannot attach the receiver's proof without fetching it, and stored attestations need no
   per-transfer data.
-- **Forced transfer through a binding.** Rejected: a binding acts with the originator's authority (031.1
+- **Forced transfer through a binding.** Rejected: a binding acts with the originator's authority
+(031.1
   §5.11); it cannot debit an account the originator does not own.
 - **Leave everything to L1.** Rejected: §1.1's two problems remain.
 - **Every payments message as a kernel step, with a block-boundary hook** (r1). Rejected in r2:
@@ -820,6 +890,9 @@ BaFin substandard and CMTAT:
   the asset itself does not have.
 
 ## 15. Related findings (out of scope)
+
+- A BaFin substandard adapter (deposits, settlement payouts and holder `Exit`s with the denylist
+  and KYC proofs its transfer logic requires) is needed before a BaFin token can be listed (D1).
 
 - 061-D14 item 7 (a vault seizure's loss falls on the last to exit) remains for seizures made on
   L1. D5 removes the reason to make them but cannot prevent them.
@@ -910,3 +983,32 @@ BaFin substandard and CMTAT:
   - D5a new: issuer transfer pause. D6a new: optional per-asset KYC by verifier attestations (Q8).
   - §3, §4 (BaFin substandard and CMTAT pinned), D8 views and topics, D9, I60, I62, new I65, §7,
     M1, new M1b, §10, §11, §12, §13, §14 updated.
+- r7 (2026-12-01, responds to review round 4 of `58e68e03b` by Fable, F19–F24, and Codex, C25–C39
+  plus C1, C3, C8, C15 reopened):
+  - F19, C30, C31 → D8 step 3: retry decided by position; a deferred outcome writes no receipt;
+    receipt and dequeue commit together; covers every budget.
+  - F20 → D8 step 2: `afterEventsPerBlock` cap. F21 → step 1: enqueue only in component mode and
+    only for subscribed events.
+  - C32, C34 → D8 steps 1–2: dense queue with header, event ids separate from slots, stored
+    authenticated origin, drain in committed component order, execution checks at the draining
+    block.
+  - C33, C15 → D8 events: payout events per newly `PAID` claim with the recipient, optional
+    account, saturated `u64` quantities; building an event never fails the step.
+  - C35 → D8 step 4: `crossesTopicPolicy` forbidden on after-commit bindings.
+  - F22, C27, C29 → D6a: signed canonical body, domain and verifier bound to the verified payload,
+    forward-skew bound, revocations accepted for stored pairs.
+  - C28 → D6a: the composite registry is an additional allowlist without expiry or forced-transfer
+    checks; native KYC is what D5, D6a and I65 promise.
+  - C36 → D6a: flags are Yano X policy; the label shows L1 checks separately.
+  - F23, C38 → D2: declared key sets, M-of-N as this ADR's addition, threshold of at least 2 for
+    the admin and every forced-transfer holder.
+  - F24, C39 → D2, D3, D5, D5a: attributions corrected; forced transfer allowed during a pause, as
+    in CMTAT; verified destination cited to the BaFin README.
+  - C3 → D4: the supplemented forced `ALL` covers a positive credit and issuer-paused assets.
+  - C37, C1 → D1: members' `TRANSFERS_PAUSED` refuses transfers only; an L1 pause is listed among
+    the issuer's powers on the label.
+  - C25 → D1, M1, §15: controls only for substandards with a working Yano X adapter; a BaFin
+    adapter is a prerequisite for a BaFin token; the M1 drill uses the test substandard.
+  - §10 after-commit cases; M3 framework items 1–7; I65 moved; §11 threshold wording.
+  - Disputed, for the final reviewer: C8 (the admin may sign any role's action, as CMTAT's admin
+    holds every role) and C26 (forced transfer during an issuer pause, as in CMTAT).
