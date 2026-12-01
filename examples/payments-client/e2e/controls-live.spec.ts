@@ -11,6 +11,7 @@
  *     PAYMENTS_LIVE_CODE=ACCOUNT_FROZEN npx playwright test e2e/controls-live.spec.ts
  */
 import { expect, test, type Page } from '@playwright/test';
+import { describeCode } from '../src/lib/errors';
 
 const ADDRESS = process.env.PAYMENTS_LIVE_ADDRESS ?? '';
 const ACCOUNT = process.env.PAYMENTS_LIVE_ACCOUNT ?? '';
@@ -53,14 +54,21 @@ test(`live: the holder sees ${EXPECT} and a send is blocked with ${CODE}`, async
   if (EXPECT === 'frozen') await expect(card.getByTestId('badge-frozen')).toBeVisible();
   if (EXPECT === 'paused') await expect(card.getByTestId('restriction-notice')).toBeVisible();
   if (EXPECT === 'kyc') await expect(card.getByTestId('kyc-line')).toHaveAttribute('data-verified', 'false');
-  if (EXPECT !== 'kyc') await expect(card.getByTestId('escape-note')).toContainText('Deposits still credit');
+  if (EXPECT !== 'kyc') {
+    await expect(card.getByTestId('escape-note')).toContainText('Ledger controls never block deposits, forced '
+      + 'withdrawals or exits');
+    await expect(card.getByTestId('deposits-credit')).toHaveText('The vault\'s status permits deposits.');
+  }
   if (EXPECT === 'kyc') await expect(card.getByTestId('kyc-text')).toContainText('Not KYC-verified');
   await shot(page, `payments-${NAME}-dashboard.png`);
   await page.getByTestId('action-send').click();
   await page.getByTestId('transfer-vault').selectOption(VAULT);
   await page.getByTestId('transfer-to').fill(OTHER);
   await page.getByTestId('transfer-amount').fill('1');
-  await expect(page.getByTestId('controls-refusal')).toContainText(CODE);
+  const refusal = page.getByTestId('controls-refusal');
+  await expect(refusal).toContainText(`(${CODE})`);
+  await expect(refusal).toContainText(describeCode(CODE) ?? CODE);
+  await expect(refusal.getByTestId('escape-note')).toBeVisible();
   await expect(page.getByTestId('transfer-go')).toBeDisabled();
   await shot(page, `payments-${NAME}-send-blocked.png`);
 });

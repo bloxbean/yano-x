@@ -31,7 +31,6 @@ import { WalletPicker } from './WalletPicker';
 
 const DAY_MS = 86_400_000;
 const MAX_LONG = (1n << 63n) - 1n;
-const MAX_VERIFIER_PAGES = 64;
 
 function dateInput(ms: number): string {
   return new Date(ms).toISOString().slice(0, 10);
@@ -39,17 +38,20 @@ function dateInput(ms: number): string {
 
 type Known = KnownVerifiersPage['verifiers'][number];
 
-/** W4: the selected verifier among the known ones, following nextBefore; null once every page was read. */
+/**
+ * W4: the selected verifier among the known ones, following the cursor until it is exhausted (null: absent). A
+ * cursor that does not move toward the first record is an error, never an endless scan.
+ */
 export async function findVerifier(api: Pick<IssuerApi, 'kycVerifiers'>, verifier: string): Promise<Known | null> {
   let before = 0;
-  for (let i = 0; i < MAX_VERIFIER_PAGES; i++) {
+  for (;;) {
     const page = await api.kycVerifiers(before);
     const found = page.verifiers.find((entry) => entry.verifier === verifier);
     if (found) return found;
     if (!page.nextBefore) return null;
+    if (before !== 0 && page.nextBefore >= before) throw new Error('the known verifiers\' cursor does not advance');
     before = page.nextBefore;
   }
-  throw new Error('too many known verifiers to scan');
 }
 
 /**
@@ -82,11 +84,15 @@ export function VerifierPage() {
   const [record, setRecord] = useState<{ name: string; hash: string } | null>(null);
   const [notes, setNotes] = useState('');
   const [review, setReview] = useState<Review | null>(null);
-  const [signature, setSignature] = useState<{ coseSign1Hex: string; coseKeyHex: string } | null>(null);
+  /** X1: a wallet signature, bound to the body bytes it was requested for. */
+  const [signature, setSignature] = useState<{ bodyHex: string; coseSign1Hex: string; coseKeyHex: string } | null>(
+    null);
   const [submitted, setSubmitted] = useState<Attestation | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const file = useRef<HTMLInputElement>(null);
+  // The reviewed body now, read when a wallet prompt returns: a signature for an older body is discarded (X1).
+  const reviewedHex = useRef<string | null>(null);
   const networkId = info?.intentDomain.addressNetworkId ?? 0;
   const resolved = useResolved(accountText, networkId);
   const accountId = resolved.account?.accountId ?? null;
@@ -117,6 +123,7 @@ export function VerifierPage() {
   const claims = record?.hash ?? (notes.trim() ? claimsHash(notes) : null);
   const draftKey = JSON.stringify([signer?.keyHash, accountId, seq.toString(), expiresAtMs.toString(), claims]);
 
+  reviewedHex.current = review ? toHex(review.body) : null;
   // W2: a change to any signed field or the key drops the reviewed body and its signature.
   useEffect(() => {
     if (review && review.key !== draftKey) {
@@ -178,12 +185,17 @@ export function VerifierPage() {
     setReview({ key, body });
   });
   const sign = () => run('sign', async () => {
-    const reviewed = review!;
-    const result = await signBody(wallet!, signer!, reviewed.body);
-    setSignature({ coseSign1Hex: result.signature, coseKeyHex: result.key });
+    const requested = toHex(review!.body);
+    const result = await signBody(wallet!, signer!, review!.body);
+    if (reviewedHex.current !== requested) {
+      throw new Error('The attestation changed while the wallet was signing; that signature was discarded. Sign again.');
+    }
+    setSignature({ bodyHex: requested, coseSign1Hex: result.signature, coseKeyHex: result.key });
   });
   const submit = () => run('submit', async () => {
-    await submitAttestation(api, review!.body, signature!, networkId);
+    if (!signature || signature.bodyHex !== toHex(review!.body)) throw new Error('sign the reviewed attestation first');
+    await submitAttestation(api, review!.body, { coseSign1Hex: signature.coseSign1Hex,
+      coseKeyHex: signature.coseKeyHex }, networkId);
     setSubmitted(decodeAttestationBody(review!.body));
   });
   const decoded = review ? decodeAttestationBody(review.body) : null;
@@ -265,7 +277,8 @@ export function VerifierPage() {
           No personal data goes on the ledger: only the account id, your key hash, seq, the dates and this hash.
         </div>
         {problem && <p className="text-xs text-faint" data-testid="verifier-problem">{problem}</p>}
-        <Button onClick={() => void encode()} disabled={!!problem} busy={busy === 'encode'} data-testid="verifier-encode">
+        <Button onClick={() => void encode()} disabled={!!problem || busy === 'sign'} busy={busy === 'encode'}
+          title={busy === 'sign' ? 'A wallet prompt is open' : undefined} data-testid="verifier-encode">
           {revoke ? <ShieldOff size={14} /> : <BadgeCheck size={14} />} Encode and review</Button>
       </Card>
       <div className="space-y-6">
@@ -286,7 +299,7 @@ export function VerifierPage() {
             ]} data-testid="attestation-facts" />
             <details className="text-xs"><summary className="cursor-pointer">Body bytes</summary>
               <pre className="whitespace-pre-wrap break-all font-mono text-[11px] text-muted">{toHex(review.body)}</pre></details>
-            {!signature ? <Button onClick={() => void sign()} busy={busy === 'sign'} data-testid="verifier-sign">
+            {!signature || signature.bodyHex !== toHex(review.body) ? <Button onClick={() => void sign()} busy={busy === 'sign'} data-testid="verifier-sign">
               <PenLine size={14} /> Sign with key {short(signer?.keyHash ?? '', 6)}</Button>
               : !submitted ? <Button onClick={() => void submit()} busy={busy === 'submit'} data-testid="verifier-submit">
                 <Send size={14} /> Check and submit</Button> : null}

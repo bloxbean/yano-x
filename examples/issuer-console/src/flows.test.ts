@@ -238,6 +238,16 @@ describe('the verifier page\'s reads (U9, W1, W3, W4)', () => {
     expect(await findVerifier(api, 'bb'.repeat(28))).toBeNull();
     await expect(findVerifier({ kycVerifiers: async () => { throw new Error('down'); } }, W3.keyHash))
       .rejects.toThrow('down');
+    // W4: the cursor is followed to its end, however many pages (here 100).
+    const many = { kycVerifiers: vi.fn(async (before = 0): Promise<KnownVerifiersPage> => {
+      const page = before === 0 ? 100 : before;
+      return page === 1 ? { verifiers: [{ verifier: W3.keyHash, knownSinceHeight: 9, trustedBy: [] }], nextBefore: null }
+        : { verifiers: [{ verifier: 'aa'.repeat(28), knownSinceHeight: 1, trustedBy: [] }], nextBefore: page - 1 };
+    }) };
+    expect((await findVerifier(many, W3.keyHash))?.knownSinceHeight).toBe(9);
+    expect(many.kycVerifiers).toHaveBeenCalledTimes(100);
+    const stuck = { kycVerifiers: async (): Promise<KnownVerifiersPage> => ({ verifiers: [], nextBefore: 5 }) };
+    await expect(findVerifier(stuck, W3.keyHash)).rejects.toThrow(/does not advance/);
   });
 
   it('reads the stored pair from its proven value, seq as bigint past 2^53, and knows when it is not visible', () => {

@@ -342,7 +342,9 @@ export async function withdraw(ctx: FlowContext, input: WithdrawInput, balance: 
   const amount = input.all ? BigInt(balance?.available ?? '0') : toBaseUnits(input.amount, vault.decimals);
   const vaultLovelace = vault.asset.ada ? 0n : BigInt(input.lovelace.trim() || '0');
   const recipient = parseAddress(input.to, networkOf(info));
+  // W7: as AssetPaymentsStateMachine.withdraw: the asset status, then the controls, then the amount checks.
   refuseStatus(vault, 'withdraw');
+  await checkControls(ctx, vault.vaultId);
   if (vault.asset.ada && amount < BigInt(info.minAdaPayout)) {
     throw new Error(`an ADA withdrawal is at least ${formatUnits(info.minAdaPayout, 6)} ADA`);
   }
@@ -351,7 +353,6 @@ export async function withdraw(ctx: FlowContext, input: WithdrawInput, balance: 
     throw new Error(`a ${vaultLabel(vault)} withdrawal needs at least ${formatUnits(minAda, 6)} ADA of min-ADA `
       + 'credit; with less, the operator never settles it and only Exit can pay it');
   }
-  await checkControls(ctx, vault.vaultId);
   return runIntent(ctx, 'REQUEST_WITHDRAWAL', { vaultId: vault.vaultId, recipient: toHex(recipient),
     amount: amount.toString(), vaultLovelace: vaultLovelace.toString() },
   [['Withdraw', `${formatUnits(amount, vault.decimals)} ${vaultLabel(vault)}` + (vaultLovelace > 0n

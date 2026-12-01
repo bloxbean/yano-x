@@ -499,8 +499,9 @@ where a holder decides:
   pause gates it. The ledger decides again at block time.
 - **Next to every restriction**: ledger controls never block deposits, forced
   withdrawals or exits; the asset's own L1 rules and the vault's status still
-  apply (ADR-066 I59, I62). Whether deposits of the asset credit now is read
-  from its status (not while it is held or its deposits are paused). The note links to
+  apply (ADR-066 I59, I62). The note says whether the vault's status permits
+  deposits (not while the asset is held or its deposits are paused), and that
+  exit mode credits none; it never promises that a deposit credits now. The note links to
   the exit app (`exitAppUrl` in `payments-client.json`, by default the exit
   app's README). For an issuer-controlled (CIP-113) token it adds that the exit
   still follows the issuer's own L1 rules.

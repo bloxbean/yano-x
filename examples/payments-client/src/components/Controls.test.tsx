@@ -85,6 +85,15 @@ describe('forced-transfer records', () => {
     expect(onStart).toHaveBeenCalledWith(40);
   });
 
+  it('keeps an empty section and its continuation while older records remain (W9)', () => {
+    const onStart = vi.fn();
+    render(<ForcedTransfers accountId={ACCOUNT.accountId} info={INFO} page={{ forcedTransfers: [],
+      committed: INFO.committed, nextBefore: 12, complete: false }} loading={false} hideEmpty onStart={onStart} />);
+    expect(screen.getByTestId('forced-partial')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('forced-older'));
+    expect(onStart).toHaveBeenCalledWith(12);
+  });
+
   it('renders nothing in the activity feed until there is a record', () => {
     const { container } = render(<ForcedTransfers accountId={ACCOUNT.accountId} info={INFO}
       page={{ forcedTransfers: [], committed: INFO.committed }} loading={false} hideEmpty />);
@@ -143,6 +152,15 @@ describe('KYC status per asset (ADR-066 D6a), from the domain API\'s real answer
     expect(screen.getByTestId('escape-note').textContent).not.toMatch(/always works/);
   });
 
+  it('lists the trusted verifiers whenever a KYC policy exists, even with both flags off (W13)', () => {
+    const controls = { ...r.vaultControls.controls!, kyc: { ledgerRequireSender: false, ledgerRequireReceiver: false,
+      l1Kyc: 'NONE' }, kycPolicy: { requireSender: false, requireReceiver: false, verifiers: ['ab'.repeat(28)] } };
+    render(<IssuerControls controls={controls} />);
+    expect(screen.getByTestId('kyc-ledger').textContent).toBe('not required');
+    expect(screen.getByTestId('kyc-verifiers').textContent).toBe('ab'.repeat(28));
+    cleanup();
+  });
+
   it('lists the trusted verifiers in the trust label (W13)', () => {
     render(<IssuerControls controls={r.vaultControls.controls!} />);
     expect(screen.getAllByTestId('kyc-verifiers')[0].textContent).toContain(
@@ -152,10 +170,16 @@ describe('KYC status per asset (ADR-066 D6a), from the domain API\'s real answer
   it('says deposits credit only when the asset\'s status lets them (W10)', () => {
     render(<BalanceCard balance={{ ...balance, status: 'ISSUER_HOLD' }} view={view} vault={CONTROLLED_USDM}
       controls={accountControls({ frozen: true })} />);
-    expect(screen.getByTestId('deposits-credit').textContent).toBe('Deposits of this asset are not credited now: its '
-      + 'status is ISSUER_HOLD.');
+    expect(screen.getByTestId('deposits-credit').textContent).toBe('The vault\'s status (ISSUER_HOLD) does not permit '
+      + 'deposits now.');
     cleanup();
     render(<BalanceCard balance={balance} view={view} vault={CONTROLLED_USDM} controls={accountControls({ frozen: true })} />);
-    expect(screen.getByTestId('deposits-credit').textContent).toBe('Deposits of this asset credit now.');
+    expect(screen.getByTestId('deposits-credit').textContent).toBe('The vault\'s status permits deposits.');
+    cleanup();
+    // Exit mode credits nothing, whatever the status.
+    payments.info = { ...INFO, vaults: [CONTROLLED_USDM], exitMode: { frozen: true, height: 9, proof } };
+    render(<BalanceCard balance={balance} view={view} vault={CONTROLLED_USDM} controls={accountControls({ frozen: true })} />);
+    expect(screen.getByTestId('deposits-credit').textContent).toBe('The ledger is in exit mode: it credits no deposit.');
+    payments.info = { ...INFO, vaults: [CONTROLLED_USDM] };
   });
 });

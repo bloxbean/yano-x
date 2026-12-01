@@ -38,7 +38,7 @@ export function ActivityFeed() {
         {activity.map((item) => <ActivityCard key={item.id} item={item} />)}
       </div>
       {account && info && <ForcedTransfers accountId={account.accountId} info={info} page={forced.data}
-        loading={false} error={forced.error} title="Forced transfers on your account" hideEmpty={forcedStart === 0}
+        loading={false} error={forced.error} title="Forced transfers on your account" hideEmpty
         start={forcedStart} onStart={setForcedStart} />}
     </section>
   );

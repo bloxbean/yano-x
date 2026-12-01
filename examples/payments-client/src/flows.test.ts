@@ -581,6 +581,13 @@ describe('the pre-check against the domain API\'s real answers (IssuerVectorsTes
     const review = vi.fn(async () => { throw new Error('reviewed'); });
     expect(await code(withdraw({ ...at('TRANSFERS_PAUSED'), review }, input, undefined))).toBe('reviewed');
     expect(statusRefusal({ status: 'WIND_DOWN' }, 'withdraw')).toBeNull();
+    // The controls come before the amount checks, as in Java: a frozen account's too-small ADA withdrawal reads
+    // ACCOUNT_FROZEN, not the minimum.
+    const frozenApi = { ...api(), accountControls: vi.fn(async (id: string) => ({ ...r.aliceControls, accountId: id,
+      assets: [{ ...r.aliceControls.assets[0], vaultId: ADA.vaultId, frozen: true, issuerPaused: false }] })) };
+    const ada = { ...realContext(frozenApi), info: { ...INFO, vaults: [...r.info.vaults, ADA] } };
+    expect(await code(withdraw(ada, { vaultId: ADA.vaultId, amount: '0.5', all: false, lovelace: '0', to }, undefined)))
+      .toBe('ACCOUNT_FROZEN');
     expect(statusRefusal({ status: 'DEPOSITS_PAUSED' }, 'transfer')).toBeNull();
   });
 

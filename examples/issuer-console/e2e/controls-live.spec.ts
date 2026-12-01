@@ -10,8 +10,8 @@
  *     ISSUER_LIVE_SIGNER="$(devkit-controls-demo.sh gw test-key admin1)" \
  *     ISSUER_LIVE_COSIGNER="$(devkit-controls-demo.sh gw test-key admin2)" npx playwright test e2e/controls-live.spec.ts
  *
- * ISSUER_LIVE_ACTION is the compose tab (default pause: it toggles the issuer pause); ISSUER_LIVE_SHOTS is where the
- * screenshots go (default test-results/live).
+ * The command is the issuer pause, which toggles (pause, then resume on the next run): the only action whose form
+ * needs no further inputs. ISSUER_LIVE_SHOTS is where the screenshots go (default test-results/live).
  */
 import { expect, test, type Page } from '@playwright/test';
 import { fromHex } from '../src/lib/hex';
@@ -20,7 +20,7 @@ import { signDataWith, type TestKey } from '../src/test/testWallet';
 
 const CHAIN = process.env.ISSUER_LIVE_CHAIN ?? '';
 const SHOTS = process.env.ISSUER_LIVE_SHOTS ?? 'test-results/live';
-const ACTION = process.env.ISSUER_LIVE_ACTION ?? 'pause';
+const ACTION = 'pause';
 const W1 = process.env.ISSUER_LIVE_SIGNER ? JSON.parse(process.env.ISSUER_LIVE_SIGNER) as TestKey : undefined;
 const W2 = process.env.ISSUER_LIVE_COSIGNER ? JSON.parse(process.env.ISSUER_LIVE_COSIGNER) as TestKey : undefined;
 

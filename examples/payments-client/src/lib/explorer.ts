@@ -571,15 +571,26 @@ export function decodeIssuerBody(item: Item): Omit<IssuerCommand, 'signers'> {
  */
 function decodeKyc(body: Uint8Array): Partial<DecodedTx> {
   const items = array(readBounded(body), 9, 9, 'not a KYC attestation');
+  // X2: KycAttestationV1's own bounds: seq and the times are Java longs; each COSE part is 1 to 4,096 bytes.
+  const long = (item: Item | undefined, what: string) => {
+    const value = uint(item, what);
+    if (value > (1n << 63n) - 1n) fail(`${what} is above 2^63-1`);
+    return value;
+  };
+  const part = (item: Item | undefined, what: string) => {
+    const value = bytes(item, what);
+    if (value.length < 1 || value.length > 4_096) fail(`${what} is 1 to 4,096 bytes`);
+    return value;
+  };
   const statement: KycStatement = {
     domainId: toHex(bytes(items[0], 'domain id', 32)), account: toHex(bytes(items[1], 'account', 28)),
-    verifier: toHex(bytes(items[2], 'verifier', 28)), seq: uint(items[3], 'seq'),
-    issuedAtMs: uint(items[4], 'issuedAtMs'), expiresAtMs: uint(items[5], 'expiresAtMs'),
+    verifier: toHex(bytes(items[2], 'verifier', 28)), seq: long(items[3], 'seq'),
+    issuedAtMs: long(items[4], 'issuedAtMs'), expiresAtMs: long(items[5], 'expiresAtMs'),
     claimsHash: toHex(bytes(items[6], 'claims hash', 32)), revocation: false,
   };
   statement.revocation = statement.expiresAtMs === 0n;
-  bytes(items[8], 'COSE_Key');
-  const { payload, address } = signedParts(bytes(items[7], 'COSE_Sign1'));
+  part(items[8], 'COSE_Key');
+  const { payload, address } = signedParts(part(items[7], 'COSE_Sign1'));
   if (address && address.length > 0 && address.length <= 128) statement.signerAddress = toHex(address);
   const signed = encode([fromHex(statement.domainId), fromHex(statement.account), fromHex(statement.verifier),
     statement.seq, statement.issuedAtMs, statement.expiresAtMs, fromHex(statement.claimsHash)]);

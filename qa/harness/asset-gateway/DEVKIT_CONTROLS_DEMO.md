@@ -111,17 +111,18 @@ An issuer command takes four calls:
 The receipt is `GET $P/issuer-receipts/$VAULT/<commandId>`.
 
 ```bash
-issue() { # <actionJson> <signer>...: prints the commandId; the pre-check's refusal goes to stderr
+issue() { # <actionJson> <signer>...: prints the commandId once submitted; fails on any refusal, printed to stderr
   local action=$1; shift; local enc body sigs='[]' msg
   enc=$(curl -s -X POST $P/issuer-commands/encode -H 'Content-Type: application/json' -d "$(jq -nc --arg v $VAULT \
     --argjson a "$action" --argjson n $(( $(date +%s) * 1000 + 3600000 )) '{vaultId: $v, notAfterMs: $n, action: $a}')")
-  body=$(echo "$enc" | jq -r .bodyHex)
+  body=$(echo "$enc" | jq -er .bodyHex) || { echo "encode: $enc" >&2; return 1; }
   for w in "$@"; do sigs=$(echo "$sigs" | jq -c --argjson s "$(gw cose $w $body)" '. + [$s | {coseSign1Hex, coseKeyHex}]'); done
   msg=$(curl -s -X POST $P/issuer-commands/message -H 'Content-Type: application/json' \
     -d "$(jq -nc --arg b $body --argjson s "$sigs" '{bodyHex: $b, signatures: $s}')")
-  echo "$msg" | jq -e .submitBody >/dev/null || echo "pre-check: $msg" >&2
-  echo "$msg" | jq -c .submitBody | curl -s -X POST http://localhost:7500/api/v1/app-chain/messages \
-    -H 'Content-Type: application/json' -H 'X-API-Key: regression-admin-key' -d @- >/dev/null
+  echo "$msg" | jq -e .submitBody >/dev/null || { echo "pre-check: $msg" >&2; return 1; }
+  echo "$msg" | jq -c .submitBody | curl -sf -X POST http://localhost:7500/api/v1/app-chain/messages \
+    -H 'Content-Type: application/json' -H 'X-API-Key: regression-admin-key' -d @- >/dev/null \
+    || { echo "submit failed" >&2; return 1; }
   echo "$enc" | jq -r .commandId
 }
 receipt() { curl -s $P/issuer-receipts/$VAULT/$1 | jq -c '{found, outcome: .receipt.outcome, reason: .receipt.reason}'; }

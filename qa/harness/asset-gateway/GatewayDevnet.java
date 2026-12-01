@@ -134,6 +134,8 @@ public final class GatewayDevnet {
 
     /** Fixed public devnet wallets: name -> seed byte (32 x that byte). */
     static final Map<String, Integer> WALLETS = new LinkedHashMap<>();
+    /** The ADR-066 controls drill's wallets, added to {@link #WALLETS} only for a CIP-113 deployment. */
+    static final Map<String, Integer> CONTROL_WALLETS = new LinkedHashMap<>();
 
     static {
         WALLETS.put("hub", 0x31);
@@ -155,20 +157,22 @@ public final class GatewayDevnet {
         WALLETS.put("memberC", 0x05);
         for (int i = 1; i <= 12; i++) WALLETS.put("user" + i, 0x40 + i);
         // ADR-066 controls drill: the CIP-113 deployment's keys, the issuer admin and role holders, a KYC verifier.
-        WALLETS.put("cissuer", 0x50);
-        WALLETS.put("cparams", 0x51);
-        WALLETS.put("creg", 0x52);
-        WALLETS.put("shardseed3", 0x53);
-        WALLETS.put("admin1", 0x54);
-        WALLETS.put("admin2", 0x55);
-        WALLETS.put("admin3", 0x56);
-        WALLETS.put("admin4", 0x57);
-        WALLETS.put("admin5", 0x58);
-        WALLETS.put("enforcer1", 0x59);
-        WALLETS.put("enforcer2", 0x5a);
-        WALLETS.put("freezer", 0x5b);
-        WALLETS.put("verifier", 0x5c);
-        WALLETS.put("verifier2", 0x5d);
+        // Registered only for a CIP-113 deployment (GW_CIP113_VAULT=1, or one already derived), so the other demos'
+        // `wallets` listings are unchanged.
+        CONTROL_WALLETS.put("cissuer", 0x50);
+        CONTROL_WALLETS.put("cparams", 0x51);
+        CONTROL_WALLETS.put("creg", 0x52);
+        CONTROL_WALLETS.put("shardseed3", 0x53);
+        CONTROL_WALLETS.put("admin1", 0x54);
+        CONTROL_WALLETS.put("admin2", 0x55);
+        CONTROL_WALLETS.put("admin3", 0x56);
+        CONTROL_WALLETS.put("admin4", 0x57);
+        CONTROL_WALLETS.put("admin5", 0x58);
+        CONTROL_WALLETS.put("enforcer1", 0x59);
+        CONTROL_WALLETS.put("enforcer2", 0x5a);
+        CONTROL_WALLETS.put("freezer", 0x5b);
+        CONTROL_WALLETS.put("verifier", 0x5c);
+        CONTROL_WALLETS.put("verifier2", 0x5d);
     }
 
     static Path dir;
@@ -241,6 +245,7 @@ public final class GatewayDevnet {
                 state.load(reader);
             }
         }
+        if (cip113Requested()) WALLETS.putAll(CONTROL_WALLETS);
         String[] rest = Arrays.copyOfRange(args, 1, args.length);
         Properties before = (Properties) state.clone();
         try {
@@ -545,6 +550,12 @@ public final class GatewayDevnet {
 
     /** One real L1 transaction from the faucet-funded hub UTxO to every drill wallet, so every node sees them. */
     static void distribute(String hubOutpoint) throws Exception {
+        String recorded = state.getProperty("tx.distribute");
+        if (recorded != null) {
+            // A recorded distribution is never resubmitted (it spent the hub UTxO): reconcile it and its seeds.
+            reconcileDistribution(recorded);
+            return;
+        }
         String[] parts = hubOutpoint.split("#");
         Utxo hub = utxo(parts[0], Integer.parseInt(parts[1]));
         List<String[]> plan = new ArrayList<>();
@@ -581,6 +592,31 @@ public final class GatewayDevnet {
         for (String[] entry : plan) tx.payToAddress(walletAddress(entry[0]), Amount.ada(Long.parseLong(entry[1])));
         String hash = submit("distribute", builder().compose(tx).mergeOutputs(false)
                 .withSigner(SignerProviders.signerFrom(secret("hub"))));
+        recordSeeds(hash);
+    }
+
+    /**
+     * Resumes a distribution whose transaction is recorded but whose seed outpoints may not be (a command that failed
+     * after submitting): waits for the transaction on L1, recovers its outputs from L1 when they were not recorded,
+     * and records the seeds.
+     */
+    static void reconcileDistribution(String hash) throws Exception {
+        if (!waitTx(hash, 90)) {
+            throw new IllegalStateException("the recorded distribute transaction " + hash + " is not on L1 yet; it"
+                    + " may still be in a mempool: retry later, or reset the deployment");
+        }
+        if (state.getProperty("txout.distribute.0") == null) {
+            JsonNode tx = JSON.readTree(get(l1() + "txs/" + hash + "/utxos"));
+            for (JsonNode output : tx.path("outputs")) {
+                state.setProperty("txout.distribute." + output.path("output_index").asInt(),
+                        output.path("address").asText());
+            }
+        }
+        recordSeeds(hash);
+        System.out.println("distribute reconciled tx=" + hash);
+    }
+
+    static void recordSeeds(String hash) {
         // The one-shot seeds: the first output of each seed wallet.
         List<String> seeds = new ArrayList<>(List.of("exitseed", "shardseed0", "shardseed1", "anchor"));
         if (cip113Requested()) seeds.add("shardseed3");
@@ -861,10 +897,15 @@ public final class GatewayDevnet {
         byte[] dispatcher = cregister(applied(text,
                 "programmable_logic_global.programmable_logic_global.withdraw", PlutusData.bytes(transfer),
                 PlutusData.bytes(thirdParty), PlutusData.bytes(new byte[28])));
-        // The token's transfer hook: always succeeds; salted so its credential is this drill's own.
+        // The token's transfer hook: always succeeds; salted with this deployment's own value (the params policy, which
+        // the salted cparams key makes unique), so a second demo on the same DevKit registers a different credential.
+        // A deployment derived before the salt existed keeps its recorded (legacy) salt.
+        String salt = state.getProperty("cvault.hook-salt", state.getProperty("cvault.hook") != null
+                ? "ctl-drill-hook" : "ctl-drill-hook-" + HEX.formatHex(params));
+        state.setProperty("cvault.hook-salt", salt);
         byte[] hook = cregister(Program.plutusV3(org.julclang.core.Term.lam("salt", org.julclang.core.Term.lam("ctx",
                 org.julclang.core.Term.const_(org.julclang.core.Constant.unit()))))
-                .applyParams(PlutusData.bytes(ascii("ctl-drill-hook"))));
+                .applyParams(PlutusData.bytes(ascii(salt))));
         AssetId token = ctoken();
         byte[] shardPolicy = HEX.parseHex(need("cvault.shard-policy-id"));
         var parameters = new org.yanoproject.x.assets.cardano.support.settlement.ProgrammableBackend.Parameters(

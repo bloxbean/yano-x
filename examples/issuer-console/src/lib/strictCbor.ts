@@ -17,7 +17,8 @@ import type { Item } from './cbor';
 export const MAX_STRICT_BYTES = 16 * 1_024;
 const MAX_DEPTH = 8;
 const MAX_ITEMS = 512;
-const utf8 = new TextDecoder('utf-8', { fatal: true });
+// ignoreBOM keeps a leading U+FEFF in the text, as Java's decoder does: "\uFEFFaddress" is not the label "address".
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 export class StrictCborError extends Error {}
 

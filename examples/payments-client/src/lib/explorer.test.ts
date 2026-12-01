@@ -6,7 +6,7 @@ import {
   WITHDRAW_MESSAGE, WITHDRAW_RECEIPT
 } from '../test/explorer-fixtures';
 import { ISSUER_VECTORS } from '../test/issuerVectors';
-import { encode, type CborValue } from './cbor';
+import { encode, readAll, type CborValue } from './cbor';
 import { MAX_BODY_BYTES, parseMessage, type ChainMessage } from './chain';
 import {
   contextOf, decodeDepositValue, decodeForcedTransferValue, decodeIssuerReceiptValue, decodeMessage, depositKeyHex,
@@ -365,6 +365,20 @@ describe('decoding KYC attestations (ADR-066 D6a), from the Java vector', () => 
     const row = rowView(tx, []);
     expect(row.title).toBe('KYC attestation');
     expect(row.extra).toBe('seq 7, until 2027-01-15');
+  });
+
+  it('applies KycAttestationV1\'s bounds: longs for seq and times, 1-4,096-byte COSE parts (X2)', () => {
+    const message = readAll(fromHex(v.kyc.message));
+    if (message.kind !== 'array') throw new Error('vector');
+    const value = (item: (typeof message.items)[number]) => (item.kind === 'uint' ? item.value
+      : (item as { value: Uint8Array }).value);
+    const with_ = (index: number, replacement: CborValue) => toHex(encode(message.items.map((item, i) =>
+      (i === index ? replacement : value(item)))));
+    expect(decode(msg(KYC_TOPIC, with_(3, (1n << 63n) - 1n))).kind).toBe('kyc');
+    expect(decode(msg(KYC_TOPIC, with_(3, 1n << 63n))).error).toMatch(/seq is above 2\^63-1/);
+    expect(decode(msg(KYC_TOPIC, with_(5, 1n << 63n))).error).toMatch(/expiresAtMs is above/);
+    expect(decode(msg(KYC_TOPIC, with_(8, new Uint8Array(0)))).error).toMatch(/COSE_Key is 1 to 4,096 bytes/);
+    expect(decode(msg(KYC_TOPIC, with_(8, new Uint8Array(4_097)))).error).toMatch(/COSE_Key is 1 to 4,096 bytes/);
   });
 
   it('flags a revocation, and a signature over other bytes than the attestation', () => {

@@ -52,3 +52,17 @@ describe('the strict COSE reader (StrictCbor rules)', () => {
     expect(strictDecode(fromHex(key)).kind).toBe('map');
   });
 });
+
+describe('text as Java decodes it (W5)', () => {
+  it('keeps a leading U+FEFF, so a BOM-prefixed "address" label is not the address and is refused', async () => {
+    expect(strictDecode(fromHex('64efbbbf61'))).toEqual({ kind: 'text', value: '﻿a' });
+    const { signature, key } = await signDataWith(W1, body);
+    // The protected header {1: -8, "address": …} with the label written as U+FEFF "address" (3 more bytes).
+    const header = 'a201276761646472657373';
+    const at = signature.indexOf(header);
+    const length = parseInt(signature.slice(at - 2, at), 16);
+    const bom = `${signature.slice(0, at - 2)}${(length + 3).toString(16).padStart(2, '0')}a201276aefbbbf`
+      + `61646472657373${signature.slice(at + header.length)}`;
+    await expect(checkSignature(bom, key, body, 0)).rejects.toThrow(/unexpected protected header label/);
+  });
+});

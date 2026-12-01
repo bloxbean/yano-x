@@ -143,8 +143,9 @@ phase0() {
   fi
   log "hub UTxO $O ($L lovelace)"
   for i in $(seq 1 30); do curl -sf "$A/utxos/${O%#*}/${O#*#}" >/dev/null && break; sleep 2; done
-  # Each step is skipped when the deployment record shows it done, so a failed phase 0 resumes.
-  grep -q '^tx.distribute=' "$GW_DIR/deploy.properties" 2>/dev/null || { gw distribute "$O" || exit 1; }
+  # Each step is skipped when the deployment record shows it done, so a failed phase 0 resumes. The distribution is
+  # done only once its seed outpoints are recorded: a recorded transaction without them is reconciled by distribute.
+  grep -q '^seed.anchor=' "$GW_DIR/deploy.properties" 2>/dev/null || { gw distribute "$O" || exit 1; }
   grep -q '^cvault.script-hash=' "$GW_DIR/deploy.properties" 2>/dev/null || {
     GW_CHAIN_GENESIS=$CHAIN_GENESIS GW_SLOT_MS=$SLOT_MS GW_VALIDITY_SLOTS=120 \
       gw derive "$CHAIN" "$(cat "$RUN/genesis-time-ms")" julc || exit 1; }
@@ -160,6 +161,19 @@ phase0() {
   touch "$RUN/phase0-done"
 }
 
+step() { # <tx key regex> <gw command>: confirm a recorded transaction, or run the command once
+  local tx
+  tx=$(grep -E "^tx\.$1=" "$GW_DIR/deploy.properties" 2>/dev/null | tail -1 | cut -d= -f2)
+  if [ -n "$tx" ]; then
+    if [ "$(gw wait-tx "$tx" 120)" = true ]; then log "$2: already done ($tx)"; return 0; fi
+    echo "$2: the recorded transaction $tx is not on L1 yet; it may still be in a mempool. Rerun start later;" \
+      "do not resubmit it (its one-shot inputs may be spent), or reset" >&2
+    exit 1
+  fi
+  # shellcheck disable=SC2086
+  gw $2 || exit 1
+}
+
 phase1() {
   log "phase 1: the payments chain on A, B and C"
   start_node a app; wait_ready $HTTP_A 180 || exit 1
@@ -171,17 +185,32 @@ phase1() {
     echo "the effective state genesis id is $GEN, not the pinned $CHAIN_GENESIS: reset and rerun with CHAIN_GENESIS=$GEN" >&2
     exit 1
   fi
-  BS=$(curl -s -H "X-API-Key: $APIKEY" -X POST "$A/app-chain/admin/anchor/bootstrap"); log "anchor bootstrap: $BS"
-  echo "$BS" | jq -e '.txHash' >/dev/null || { echo "the anchor bootstrap submitted no transaction" >&2; exit 1; }
-  for i in $(seq 1 60); do grep -q 'Script-anchor bootstrap CONFIRMED on L1' "$RUN/node-a.log" && break; sleep 2; done
-  grep -q 'Script-anchor bootstrap CONFIRMED on L1' "$RUN/node-a.log" || { echo "anchor bootstrap not confirmed" >&2; exit 1; }
-  echo "$BS" | jq -r .txHash > "$RUN/anchor-bootstrap-tx"
-  for c in "boot-shards 0" "boot-shards 1" "cip-boot-shards" "boot-exit" "floor-topup 0 2000000" "floor-topup 1 2000000" \
-      "cip-floor-topup 5000000"; do
-    # shellcheck disable=SC2086
-    gw $c || exit 1
+  # Each step resumes from its confirmed state, so a failed phase 1 can be rerun: a step whose transaction is recorded
+  # is only confirmed (never resubmitted: its one-shot inputs may be spent), and a done step is skipped.
+  if [ ! -f "$RUN/anchor-bootstrap-tx" ]; then
+    BS=$(curl -s -H "X-API-Key: $APIKEY" -X POST "$A/app-chain/admin/anchor/bootstrap"); log "anchor bootstrap: $BS"
+    if echo "$BS" | jq -e '.alreadyBootstrapped == true' >/dev/null; then
+      log "the anchor is already bootstrapped"
+      echo "${BS}" | jq -r '.txHash // "already-bootstrapped"' > "$RUN/anchor-bootstrap-tx"
+    else
+      echo "$BS" | jq -e '.txHash' >/dev/null || { echo "the anchor bootstrap submitted no transaction" >&2; exit 1; }
+      for i in $(seq 1 60); do grep -q 'Script-anchor bootstrap CONFIRMED on L1' "$RUN/node-a.log" && break; sleep 2; done
+      grep -q 'Script-anchor bootstrap CONFIRMED on L1' "$RUN/node-a.log" || { echo "anchor bootstrap not confirmed" >&2; exit 1; }
+      echo "$BS" | jq -r .txHash > "$RUN/anchor-bootstrap-tx"
+    fi
+  fi
+  step "boot-shards-0" "boot-shards 0"
+  step "boot-shards-1" "boot-shards 1"
+  step "cip-boot-shards" "cip-boot-shards"
+  step "boot-exit" "boot-exit"
+  step "floor-0-[0-9]+" "floor-topup 0 2000000"
+  step "floor-1-[0-9]+" "floor-topup 1 2000000"
+  step "cip-floor-[0-9]+" "cip-floor-topup 5000000"
+  for u in user1 user2 user3 user4 user5 user6; do
+    [ -f "$RUN/registered.$u" ] && continue
+    gw register $u >> "$RUN/intents.jsonl" || exit 1
+    touch "$RUN/registered.$u"
   done
-  for u in user1 user2 user3 user4 user5 user6; do gw register $u >> "$RUN/intents.jsonl" || exit 1; done
   touch "$RUN/deployed"
   log "deployed; deployment record $GW_DIR/deploy.properties"
 }

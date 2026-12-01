@@ -49,14 +49,16 @@ export function RestrictionBadges({ restriction }: { restriction: Restriction })
  */
 export function EscapeNote({ className, cip113, vault }: { className?: string; cip113?: boolean;
   vault?: { status?: string; depositsEnabled?: boolean } }) {
-  const { config } = usePayments();
+  const { config, info } = usePayments();
   const href = config?.exitAppUrl;
   const credit = depositsCredit(vault);
+  // W10: the status permits deposits, which is not a promise that one credits now; exit mode credits nothing.
+  const deposits = info?.exitMode?.frozen ? 'The ledger is in exit mode: it credits no deposit.'
+    : credit === null ? null : credit ? 'The vault\'s status permits deposits.'
+      : `The vault's status (${vault?.status}) does not permit deposits now.`;
   return (
     <p className={clsx('text-[11px] text-muted', className)} data-testid="escape-note">
-      {ESCAPE_NOTE}{credit !== null && <> <span data-testid="deposits-credit">{credit
-        ? 'Deposits of this asset credit now.'
-        : `Deposits of this asset are not credited now: its status is ${vault?.status}.`}</span></>}{cip113 && <> <span data-testid="cip113-exit-note">{CIP113_EXIT_NOTE}</span></>}{href && <>{' '}
+      {ESCAPE_NOTE}{deposits && <> <span data-testid="deposits-credit">{deposits}</span></>}{cip113 && <> <span data-testid="cip113-exit-note">{CIP113_EXIT_NOTE}</span></>}{href && <>{' '}
         <a href={href} target="_blank" rel="noopener noreferrer" data-testid="exit-app-link"
           className="inline-flex items-center gap-0.5 font-medium text-accent-strong hover:underline">
           How to force a withdrawal or exit <ExternalLink size={11} /></a></>}
@@ -116,21 +118,24 @@ export function IssuerControls({ controls, compact }: { controls: ControlsView; 
             </li>
           ))}
         </ul>
-        {controls.kyc && (controls.kyc.ledgerRequireSender || controls.kyc.ledgerRequireReceiver
-          || controls.kyc.l1Kyc !== 'NONE') && (
+        {/* W13: shown whenever a KYC policy exists, even with both ledger flags off. */}
+        {(controls.kycPolicy || (controls.kyc && (controls.kyc.ledgerRequireSender || controls.kyc.ledgerRequireReceiver
+          || controls.kyc.l1Kyc !== 'NONE'))) && (
           <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 rounded-xl border border-line/70 bg-surface-2 px-3 py-2"
             data-testid="kyc-policy">
             <dt className="text-faint">KYC in the ledger</dt>
-            <dd data-testid="kyc-ledger">{[controls.kyc.ledgerRequireSender && 'to send',
-              controls.kyc.ledgerRequireReceiver && 'to receive'].filter(Boolean).join(' and ') || 'not required'}</dd>
+            <dd data-testid="kyc-ledger">{[(controls.kyc?.ledgerRequireSender ?? controls.kycPolicy?.requireSender)
+              && 'to send', (controls.kyc?.ledgerRequireReceiver ?? controls.kycPolicy?.requireReceiver)
+              && 'to receive'].filter(Boolean).join(' and ') || 'not required'}</dd>
             <dt className="text-faint">Trusted verifiers</dt>
             <dd data-testid="kyc-verifiers">{controls.kycPolicy?.verifiers.length
               ? <span className="flex flex-col gap-0.5">{controls.kycPolicy.verifiers.map((key) =>
                 <Mono key={key} className="break-all text-[10px]" title={key}>{key}</Mono>)}</span>
               : 'none: no attestation counts'}</dd>
             <dt className="text-faint">KYC on Cardano (L1)</dt>
-            <dd data-testid="kyc-l1">{controls.kyc.l1Kyc === 'NONE' ? 'none: the token\'s own L1 rules check no KYC'
-              : 'unknown: the token\'s own L1 rules may check KYC on exit'}</dd>
+            <dd data-testid="kyc-l1">{!controls.kyc ? 'not reported by this node'
+              : controls.kyc.l1Kyc === 'NONE' ? 'none: the token\'s own L1 rules check no KYC'
+                : 'unknown: the token\'s own L1 rules may check KYC on exit'}</dd>
           </dl>
         )}
         {controls.issuerPause && (
@@ -158,8 +163,12 @@ export function ForcedTransfers({ accountId, info, page, loading, error, title =
 }) {
   const networkId = useNetworkId();
   const records = page?.forcedTransfers ?? [];
-  if (hideEmpty && records.length === 0) return null;
-  if (!loading && !error && records.length === 0 && !info.vaults.some((vault) => vault.controls)) return null;
+  // W9: an empty section hides only once the cursor is exhausted; while older records remain, it stays with its
+  // continuation.
+  const exhausted = !page?.nextBefore && page?.complete !== false;
+  if (hideEmpty && records.length === 0 && exhausted && start === 0) return null;
+  if (!loading && !error && records.length === 0 && exhausted && start === 0
+    && !info.vaults.some((vault) => vault.controls)) return null;
   return (
     <section className="space-y-2" aria-labelledby="forced-title" data-testid="forced-transfers">
       <h3 id="forced-title" className="flex items-center gap-2 text-sm font-semibold"><Gavel size={15}
