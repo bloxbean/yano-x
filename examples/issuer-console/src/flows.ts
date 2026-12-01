@@ -6,20 +6,33 @@
  */
 import type { AccountControlsView, AccountView, Info, IssuerApi, VaultView } from './lib/api';
 import { fromHex, toHex } from './lib/hex';
+import { decodeAttestationBody, encodeAttestation, encodeAttestationBody, KYC_TOPIC, type Attestation }
+  from './lib/kyc';
+import { checkSignature } from './lib/cose';
 import { parseRecipient, recipientAccountId } from './lib/ids';
 import {
   ACTION_POWER, actionJson, encodeBody, encodeCommand, ISSUER_TOPIC, newCommandId, ROLE_POWER, type IssuerAction
 } from './lib/issuer';
 import { newRequest, signaturesToSubmit, type Progress, type SigningRequest } from './lib/signing';
 
-/** Room left for the clock skew between this browser, the node and the block time. */
-export const EXPIRY_MARGIN_MS = 30_000;
-export const MIN_VALIDITY_MS = 60_000;
 const MIN_FORCED_TRANSFER_THRESHOLD = 2;
+const MAX_U64 = (1n << 64n) - 1n;
 
-/** The longest validity a command may ask for on this chain (its intent TTL bound, less the margin). */
-export function maxValidityMs(info: Pick<Info, 'maxIntentTtlMs'>): number {
-  return Math.max(MIN_VALIDITY_MS, info.maxIntentTtlMs - EXPIRY_MARGIN_MS);
+/** The chain's TTL bound for issuer commands: its own (ADR-066 r14) when the node reports it, else the intents'. */
+export function issuerTtlMs(info: Pick<Info, 'maxIntentTtlMs' | 'issuerMaxTtlMs'>): number {
+  return info.issuerMaxTtlMs ?? info.maxIntentTtlMs;
+}
+
+/**
+ * The validity a command may ask for, from the configured TTL: the longest is the TTL less a margin for clock skew
+ * between this browser, the node and the block time (a tenth, at most 30 s); the shortest a minute, or the longest
+ * when the TTL is shorter; the default an hour, or the longest.
+ */
+export function validityBounds(info: Pick<Info, 'maxIntentTtlMs' | 'issuerMaxTtlMs'>):
+  { minMs: number; maxMs: number; defaultMs: number } {
+  const ttl = issuerTtlMs(info);
+  const maxMs = Math.max(1, ttl - Math.min(30_000, Math.floor(ttl / 10)));
+  return { minMs: Math.min(60_000, maxMs), maxMs, defaultMs: Math.min(maxMs, 3_600_000) };
 }
 
 /**
@@ -37,7 +50,6 @@ export function composeProblem(info: Info, vault: VaultView, action: IssuerActio
     return `The asset's ${needed ?? 'issuer'} power is not set (declared at genesis, or removed by the members): the `
       + 'ledger would refuse this command (ISSUER_POWER_ABSENT).';
   }
-  if (action.type === 'SET_KYC_POLICY') return 'KYC policies arrive with milestone M1b.';
   if (powers.includes('FORCED_TRANSFER')) {
     if (action.type === 'ROTATE_ADMIN' && action.newAdmin.threshold < MIN_FORCED_TRANSFER_THRESHOLD) {
       return 'With forced transfers enabled, the new admin needs a threshold of at least 2 (THRESHOLD_TOO_LOW).';
@@ -49,6 +61,10 @@ export function composeProblem(info: Info, vault: VaultView, action: IssuerActio
   }
   if (action.type === 'FORCED_TRANSFER' && action.from === action.to) {
     return 'The source and destination are the same account (SELF_TRANSFER).';
+  }
+  if (action.type === 'FORCED_TRANSFER' && action.amount === 0n) return 'The amount must be positive (BAD_AMOUNT).';
+  if (action.type === 'SET_KYC_POLICY' && new Set(action.policy.verifiers).size !== action.policy.verifiers.length) {
+    return 'A verifier appears once in a KYC policy.';
   }
   return null;
 }
@@ -71,10 +87,10 @@ export async function compose(api: Pick<IssuerApi, 'encode'>, info: Info, input:
   if (!info.domainId) throw new Error('the node does not report the chain\'s domain id, so no command can be bound to it');
   const problem = composeProblem(info, input.vault, input.action);
   if (problem) throw new Error(problem);
-  if (!Number.isFinite(input.validityMs) || input.validityMs < MIN_VALIDITY_MS
-    || input.validityMs > maxValidityMs(info)) {
-    throw new Error(`the validity is ${MIN_VALIDITY_MS / 60_000} to ${Math.floor(maxValidityMs(info) / 60_000)} `
-      + 'minutes (the chain\'s TTL bound)');
+  const bounds = validityBounds(info);
+  if (!Number.isFinite(input.validityMs) || input.validityMs < bounds.minMs || input.validityMs > bounds.maxMs) {
+    throw new Error(`the validity is ${formatDuration(bounds.minMs)} to ${formatDuration(bounds.maxMs)} (the chain's `
+      + 'TTL bound for issuer commands)');
   }
   const commandId = newCommandId();
   const notAfterMs = now + Math.floor(input.validityMs);
@@ -129,28 +145,79 @@ export function resolveAccount(text: string, networkId: number): ResolvedAccount
   return { accountId: recipientAccountId(parsed), ...(parsed.kind === 'address' ? { address: parsed.address } : {}) };
 }
 
+export function formatDuration(ms: number): string {
+  if (ms >= 3_600_000 && ms % 3_600_000 === 0) return `${ms / 3_600_000} h`;
+  if (ms >= 60_000) return `${Math.floor(ms / 60_000)} min${ms % 60_000 ? ` ${Math.floor((ms % 60_000) / 1_000)} s` : ''}`;
+  return `${Math.floor(ms / 1_000)} s`;
+}
+
+/** An account's state for one asset, known only once both its account and controls reads succeeded. */
 export interface AccountStatus {
   registered: boolean;
-  available: string | null;
+  available: string;
   held: boolean;
   frozen: boolean;
+  /** With KYC set: whether the account holds a valid attestation (null: no KYC policy on the asset). */
+  kycVerified: boolean | null;
 }
 
-/** An account's state for one asset: registered, its available balance, and its hold and freeze. */
+/** Null until both reads are in (the console then never derives a refusal from a missing read). */
 export function accountStatus(vaultId: string, account: AccountView | undefined,
-                              controls: AccountControlsView | undefined): AccountStatus {
-  const asset = controls?.assets.find((entry) => entry.vaultId === vaultId);
-  return { registered: !!account?.registered,
-    available: account?.balances.find((entry) => entry.vaultId === vaultId)?.available ?? (account ? '0' : null),
-    held: !!controls?.held, frozen: !!asset?.frozen };
+                              controls: AccountControlsView | undefined): AccountStatus | null {
+  if (!account || !controls) return null;
+  const asset = controls.assets.find((entry) => entry.vaultId === vaultId);
+  return { registered: account.registered,
+    available: account.balances.find((entry) => entry.vaultId === vaultId)?.available ?? '0',
+    held: controls.held, frozen: !!asset?.frozen, kycVerified: asset?.kycVerified ?? null };
 }
 
-/** What the ledger would refuse a forced transfer with, from what the node reports now (D5 conditions 2-4). */
+/**
+ * What the ledger would refuse a forced transfer with, from what the node reports now, in its order
+ * (AssetControls.forcedTransfer): accounts registered, the source's available balance, the destination's hold,
+ * freeze and KYC (D5 condition 4), then the destination's balance overflow.
+ */
 export function forcedTransferProblem(amount: bigint, from: AccountStatus, to: AccountStatus): string | null {
   if (!from.registered) return 'UNKNOWN_ACCOUNT';
   if (!to.registered) return 'UNKNOWN_RECIPIENT';
-  if (from.available !== null && BigInt(from.available) < amount) return 'INSUFFICIENT_BALANCE';
+  if (amount <= 0n) return 'BAD_AMOUNT';
+  if (BigInt(from.available) < amount) return 'INSUFFICIENT_BALANCE';
   if (to.held) return 'RECIPIENT_HELD';
   if (to.frozen) return 'RECIPIENT_FROZEN';
+  if (to.kycVerified === false) return 'RECIPIENT_KYC_REQUIRED';
+  if (BigInt(to.available) + amount > MAX_U64) return 'BALANCE_OVERFLOW';
   return null;
+}
+
+// ------------------------------------------------------------------ KYC attestations (ADR-066 D6a)
+
+/** Encodes an attestation here, has the node encode the same JSON, and refuses to go on if the bytes differ. */
+export async function composeAttestation(api: Pick<IssuerApi, 'encodeAttestation'>, body: Attestation):
+  Promise<Uint8Array> {
+  const bytes = encodeAttestationBody(body);
+  const remote = await api.encodeAttestation({ account: body.account, verifier: body.verifier, seq: Number(body.seq),
+    issuedAtMs: Number(body.issuedAtMs), expiresAtMs: Number(body.expiresAtMs), claimsHash: body.claimsHash });
+  if (remote.bodyHex !== toHex(bytes)) {
+    throw new Error('the node encodes this attestation differently from this console; refusing to sign');
+  }
+  return bytes;
+}
+
+/**
+ * Checks the verifier's signature here (the payload is the body, the key is the body's verifier, the address is on
+ * the chain's network), assembles the message here, has the node assemble and pre-check it (known verifier,
+ * registered account, a greater seq), refuses if the two differ, and submits it on asset-payments.kyc.
+ */
+export async function submitAttestation(api: Pick<IssuerApi, 'assembleAttestation' | 'submit'>, bodyBytes: Uint8Array,
+                                        signature: { coseSign1Hex: string; coseKeyHex: string },
+                                        addressNetworkId: number): Promise<Submitted> {
+  const body = decodeAttestationBody(bodyBytes);
+  const check = await checkSignature(signature.coseSign1Hex, signature.coseKeyHex, bodyBytes, addressNetworkId);
+  if (check.keyHash !== body.verifier) throw new Error('the attestation is not signed by its verifier\'s key');
+  const local = encodeAttestation(bodyBytes, fromHex(signature.coseSign1Hex), fromHex(signature.coseKeyHex));
+  const assembled = await api.assembleAttestation({ bodyHex: toHex(bodyBytes), ...signature });
+  if (assembled.topic !== KYC_TOPIC || assembled.bodyHex !== toHex(local)) {
+    throw new Error('the node assembled a different message than the signed attestation; refusing to submit');
+  }
+  const submitted = await api.submit(KYC_TOPIC, assembled.bodyHex);
+  return { messageId: submitted.messageId, messageHex: assembled.bodyHex };
 }

@@ -23,6 +23,9 @@ describe('IssuerBodyV1, byte for byte as the Java contracts encode it', () => {
     ['SET_ROLE_CLEAR', { type: 'SET_ROLE', role: 'PAUSER', holder: null }],
     ['PAUSE_TRANSFERS', { type: 'PAUSE_TRANSFERS', paused: true, reasonHash: V.reasonHash }],
     ['RESUME_TRANSFERS', { type: 'PAUSE_TRANSFERS', paused: false, reasonHash: V.reasonHash }],
+    // Verifiers given out of order are put in canonical order.
+    ['SET_KYC_POLICY', { type: 'SET_KYC_POLICY', policy: { requireSender: true, requireReceiver: false,
+      verifiers: [V.wallets[1].keyHash, V.wallets[0].keyHash] } }],
   ];
   for (const [name, action] of cases) {
     it(`encodes and decodes ${name}`, () => {
@@ -49,8 +52,10 @@ describe('IssuerBodyV1, byte for byte as the Java contracts encode it', () => {
     expect(() => authority(1, [A, A])).toThrow(/once/);
     expect(() => authority(1, Array.from({ length: 9 }, (_, i) => i.toString(16).padStart(2, '0').repeat(28))))
       .toThrow(/1 to 8 keys/);
-    expect(() => body({ type: 'FORCED_TRANSFER', from: A, to: B, amount: 0n, reasonHash: V.reasonHash }))
-      .toThrow(/amount/);
+    expect(() => body({ type: 'SET_KYC_POLICY', policy: { requireSender: true, requireReceiver: true,
+      verifiers: [A, A] } })).toThrow(/once/);
+    expect(() => encodeBody({ domainId: V.domainId, vaultId: V.vaultId, commandId: V.commandId, notAfterMs: 1n << 63n,
+      action: { type: 'UNFREEZE_ACCOUNT', account: A } })).toThrow(/notAfterMs/);
     expect(() => body({ type: 'FREEZE_ACCOUNT', account: 'ab', reasonHash: V.reasonHash })).toThrow(/28 bytes/);
     // A body with keys out of canonical order, or trailing bytes, does not decode.
     const unsorted = V.bodies.ROTATE_ADMIN.replace(keys[0], 'ff'.repeat(28));
@@ -60,6 +65,19 @@ describe('IssuerBodyV1, byte for byte as the Java contracts encode it', () => {
     const twoSignaturesOneKey = V.signed.signatures.map((entry) => ({ keyHash: V.wallets[0].keyHash,
       coseSign1Hex: entry.coseSign1, coseKeyHex: entry.coseKey }));
     expect(() => encodeCommand(fromHex(V.signed.body), twoSignaturesOneKey)).toThrow(/at most once/);
+  });
+
+  it('matches the contracts\' wire limits on the boundary vectors', () => {
+    for (const [name, vector] of Object.entries(V.boundaries)) {
+      if (vector.decodes) {
+        expect(toHex(encodeBody(decodeBody(fromHex(vector.bodyHex)))), name).toBe(vector.bodyHex);
+      } else {
+        expect(() => decodeBody(fromHex(vector.bodyHex)), name).toThrow();
+      }
+    }
+    // A zero amount decodes, as in Java; the console refuses to compose one (BAD_AMOUNT, flows.ts).
+    expect(decodeBody(fromHex(V.boundaries.forcedTransferZeroAmount.bodyHex)).action).toMatchObject({ amount: 0n });
+    expect(decodeBody(fromHex(V.boundaries.notAfterLongMax.bodyHex)).notAfterMs).toBe((1n << 63n) - 1n);
   });
 
   it('gives the node encoder the JSON ControlsJson.parseAction reads', () => {

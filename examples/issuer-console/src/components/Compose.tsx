@@ -6,7 +6,7 @@
 import clsx from 'clsx';
 import { AlertTriangle, Ban, Gavel, KeyRound, PauseCircle, PlayCircle, ShieldCheck, Unlock, Users } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { compose, composeProblem, forcedTransferProblem, maxValidityMs } from '../flows';
+import { compose, composeProblem, formatDuration, forcedTransferProblem, validityBounds } from '../flows';
 import type { VaultView } from '../lib/api';
 import { toBaseUnits } from '../lib/amounts';
 import { vaultLabel } from '../lib/display';
@@ -25,8 +25,7 @@ const TABS: { id: ComposeTab; label: string; icon: typeof Ban; power?: string; l
   { id: 'pause', label: 'Pause', icon: PauseCircle, power: 'PAUSE' },
   { id: 'role', label: 'Set role', icon: Users },
   { id: 'rotate', label: 'Rotate admin', icon: KeyRound },
-  // ADR-066 D6a: SetKycPolicy arrives with milestone M1b; the tab is here so the form can be added in place.
-  { id: 'kyc', label: 'KYC policy', icon: ShieldCheck, power: 'KYC', later: true },
+  { id: 'kyc', label: 'KYC policy', icon: ShieldCheck, power: 'KYC' },
 ];
 
 interface Draft {
@@ -45,8 +44,8 @@ export function Compose({ vault }: { vault: VaultView }) {
     && (!entry.power || powers.includes(entry.power)))?.id ?? 'role');
   const [draft, setDraft] = useState<Draft>({ action: null, incomplete: 'Fill in the command.', refusal: null });
   const [share, setShare] = useState(false);
-  const ttl = info ? maxValidityMs(info) : 60_000;
-  const [minutes, setMinutes] = useState(() => String(Math.min(10, Math.floor(ttl / 60_000))));
+  const bounds = info ? validityBounds(info) : { minMs: 60_000, maxMs: 60_000, defaultMs: 60_000 };
+  const [minutes, setMinutes] = useState(() => String(Math.floor(bounds.defaultMs / 60_000 * 100) / 100));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   if (!info || !api) return null;
@@ -95,9 +94,11 @@ export function Compose({ vault }: { vault: VaultView }) {
         {tab === 'pause' && <PauseForm {...formProps} />}
         {tab === 'role' && <RoleForm {...formProps} />}
         {tab === 'rotate' && <RotateForm {...formProps} />}
+        {tab === 'kyc' && <KycPolicyForm {...formProps} />}
         <Field label="Valid for (minutes)" hint={`The command expires then, signed or not: collect every signature and submit
-          before. This chain allows at most ${Math.floor(ttl / 60_000)} minutes (its intent TTL).`}>
-          <input className={clsx(inputClass, 'max-w-[140px] font-mono')} inputMode="numeric" value={minutes}
+          before. This chain allows ${formatDuration(bounds.minMs)} to ${formatDuration(bounds.maxMs)} (its TTL for
+          issuer commands).`}>
+          <input className={clsx(inputClass, 'max-w-[140px] font-mono')} inputMode="decimal" value={minutes}
             onChange={(event) => setMinutes(event.target.value)} data-testid="validity" />
         </Field>
         {draft.refusal && <ErrorBox data-testid="compose-refusal">{draft.refusal}</ErrorBox>}
@@ -140,8 +141,10 @@ function FreezeForm({ vault, onDraft, share, onShare, freeze }: FormProps & { fr
   const id = resolved.account?.accountId;
   const action: IssuerAction | null = id ? (freeze ? { type: 'FREEZE_ACCOUNT', account: id, reasonHash: reasonHash(reason) }
     : { type: 'UNFREEZE_ACCOUNT', account: id }) : null;
-  const { status } = useAccountStatus(id ?? null, vault.vaultId);
-  useDraft(onDraft, { action, incomplete: id ? null : 'Enter the account.',
+  const { status, error } = useAccountStatus(id ?? null, vault.vaultId);
+  useDraft(onDraft, { action, incomplete: !id ? 'Enter the account.' : !status ? (error
+    ? `Cannot read the account: ${error}` : 'Reading the account…') : null,
+    // Derived only from a completed controls read (status is null until both reads are in).
     refusal: !freeze && status && !status.frozen ? `${describeCode('NOT_FROZEN')} (NOT_FROZEN)` : null,
     reasonText: freeze ? reason : undefined });
   return (<>
@@ -164,8 +167,10 @@ function ForcedForm({ vault, onDraft, share, onShare }: FormProps) {
   const [reason, setReason] = useState('');
   const source = useResolved(from, networkId).account;
   const target = useResolved(to, networkId).account;
-  const fromStatus = useAccountStatus(source?.accountId ?? null, vault.vaultId).status;
-  const toStatus = useAccountStatus(target?.accountId ?? null, vault.vaultId).status;
+  const fromRead = useAccountStatus(source?.accountId ?? null, vault.vaultId);
+  const toRead = useAccountStatus(target?.accountId ?? null, vault.vaultId);
+  const fromStatus = fromRead.status;
+  const toStatus = toRead.status;
   let units: bigint | null = null;
   let amountProblem: string | null = null;
   try {
@@ -177,8 +182,10 @@ function ForcedForm({ vault, onDraft, share, onShare }: FormProps) {
   const code = units && fromStatus && toStatus ? forcedTransferProblem(units, fromStatus, toStatus) : null;
   const action: IssuerAction | null = source && target && units && units > 0n ? { type: 'FORCED_TRANSFER',
     from: source.accountId, to: target.accountId, amount: units, reasonHash: reasonHash(reason) } : null;
+  const reading = fromRead.error || toRead.error ? `Cannot read an account: ${fromRead.error ?? toRead.error}`
+    : !fromStatus || !toStatus ? 'Reading the accounts…' : null;
   useDraft(onDraft, { action, incomplete: !source || !target ? 'Enter both accounts.' : amountProblem
-    ?? (units ? null : 'Enter the amount.'), refusal: code ? `${describeCode(code)} (${code})` : null, reasonText: reason });
+    ?? (units ? reading : 'Enter the amount.'), refusal: code ? `${describeCode(code)} (${code})` : null, reasonText: reason });
   return (<>
     <div role="alert" className="flex gap-2 rounded-xl border border-rose/30 bg-rose/10 px-3 py-2 text-sm text-rose"
       data-testid="forced-warning">
@@ -293,5 +300,38 @@ function RotateForm({ vault, onDraft }: FormProps) {
     <AuthorityInputs threshold={threshold} onThreshold={setThreshold} keys={keys} onKeys={setKeys} testId="admin"
       label="New admin's key hashes" />
     {built.value && <p className="text-xs text-muted">New admin: {mOfN(built.value)}</p>}
+  </>);
+}
+
+function KycPolicyForm({ vault, onDraft }: FormProps) {
+  const current = vault.controls?.kycPolicy;
+  const [requireSender, setRequireSender] = useState(current?.requireSender ?? false);
+  const [requireReceiver, setRequireReceiver] = useState(current?.requireReceiver ?? false);
+  const [keys, setKeys] = useState(() => (current?.verifiers ?? []).join('\n'));
+  const parsed = parseKeys(keys);
+  const duplicate = keys.split(/[\s,]+/).filter(Boolean).length > parsed.keys.length + parsed.problems.length;
+  useDraft(onDraft, { action: parsed.problems.length === 0 && parsed.keys.length <= 8 && !duplicate
+    ? { type: 'SET_KYC_POLICY', policy: { requireSender, requireReceiver, verifiers: parsed.keys } } : null,
+  incomplete: parsed.problems[0] ?? (parsed.keys.length > 8 ? 'A policy trusts at most 8 verifiers.'
+    : duplicate ? 'A verifier appears once in a policy.' : null), refusal: null });
+  return (<>
+    <Explain>The KYC manager (or the admin) sets which verifiers this asset trusts and what they gate. The ledger stores
+      attestations, never personal data: the account, the verifier, the dates and a hash of the verifier's own record.
+      Removing a verifier ends the effect of all its attestations for this asset at once. Deposits, withdrawals,
+      forced withdrawals and exits are never gated by KYC.</Explain>
+    <p className="text-xs text-faint" data-testid="kyc-current">Now: {current ? `sender ${current.requireSender
+      ? 'required' : 'not required'}, receiver ${current.requireReceiver ? 'required' : 'not required'}, `
+      + `${current.verifiers.length} verifier(s)` : 'no policy'}.</p>
+    <label className="flex items-center gap-2 text-sm text-muted">
+      <input type="checkbox" checked={requireSender} onChange={(event) => setRequireSender(event.target.checked)}
+        data-testid="kyc-require-sender" className="h-4 w-4 accent-[var(--color-accent)]" />
+      Require KYC to send (KYC_REQUIRED)
+    </label>
+    <label className="flex items-center gap-2 text-sm text-muted">
+      <input type="checkbox" checked={requireReceiver} onChange={(event) => setRequireReceiver(event.target.checked)}
+        data-testid="kyc-require-receiver" className="h-4 w-4 accent-[var(--color-accent)]" />
+      Require KYC to receive (RECIPIENT_KYC_REQUIRED); a forced transfer's destination always needs it
+    </label>
+    <KeysField label="Trusted verifier key hashes (0 to 8)" value={keys} onChange={setKeys} testId="kyc-verifiers" />
   </>);
 }

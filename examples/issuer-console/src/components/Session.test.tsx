@@ -31,7 +31,7 @@ async function request(...keys: typeof V.wallets): Promise<SigningRequest> {
     const result = await signDataWith(key, fromHex(V.signed.body));
     return { keyHash: key.keyHash, coseSign1Hex: result.signature, coseKeyHex: result.key };
   }));
-  return (await addSignatures(base, entries)).request;
+  return (await addSignatures(base, entries, 0)).request;
 }
 
 beforeEach(() => {
@@ -85,8 +85,27 @@ describe('the signing session', () => {
     fireEvent.change(within(panel).getByTestId('import-text'), { target: { value: exportRequest(theirs) } });
     fireEvent.click(within(panel).getByTestId('import-go'));
     await waitFor(() => expect(setSession).toHaveBeenCalled());
-    const merged = setSession.mock.calls[0][0] as SigningRequest;
-    expect(merged.signatures.map((entry) => entry.keyHash)).toEqual([W1.keyHash, W2.keyHash]);
+    // The merge is an update of the latest session (V5).
+    const update = setSession.mock.calls[0][0] as (latest: SigningRequest | null) => SigningRequest | null;
+    expect(update(mine)!.signatures.map((entry) => entry.keyHash)).toEqual([W1.keyHash, W2.keyHash]);
     expect(screen.getByTestId('import-result').textContent).toBe('Added 1 signature(s).');
+  });
+
+  it('refuses to open or merge a request bound to another chain\'s domain or network', async () => {
+    const mine = await request(W1);
+    const setSession = vi.fn();
+    state.session = mine;
+    state.setSession = setSession;
+    renderUi(<SigningSession request={mine} />);
+    const panel = screen.getByTestId('import-merge');
+    const otherNetwork = { ...JSON.parse(exportRequest(mine)), addressNetworkId: 1 };
+    fireEvent.change(within(panel).getByTestId('import-text'), { target: { value: JSON.stringify(otherNetwork) } });
+    fireEvent.click(within(panel).getByTestId('import-go'));
+    await waitFor(() => expect(screen.getByTestId('import-result').textContent).toMatch(/address network 1/));
+    state.info = { ...INFO, domainId: '00'.repeat(32) };
+    fireEvent.change(within(panel).getByTestId('import-text'), { target: { value: exportRequest(mine) } });
+    fireEvent.click(within(panel).getByTestId('import-go'));
+    await waitFor(() => expect(screen.getByTestId('import-result').textContent).toMatch(/another chain's domain/));
+    expect(setSession).not.toHaveBeenCalled();
   });
 });

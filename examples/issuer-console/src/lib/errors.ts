@@ -15,13 +15,18 @@ const MESSAGES: Record<string, string> = {
   SELF_TRANSFER: 'A forced transfer\'s source and destination are the same account.',
   UNKNOWN_ACCOUNT: 'The source account is not registered on this ledger.',
   UNKNOWN_RECIPIENT: 'The destination account is not registered on this ledger.',
-  BAD_AMOUNT: 'The amount must be positive.',
   INSUFFICIENT_BALANCE: 'The source account\'s available balance is smaller than the amount (reserved amounts never '
     + 'move).',
   BALANCE_OVERFLOW: 'The destination\'s balance would exceed the largest amount the ledger holds.',
   RECIPIENT_FROZEN: 'The destination account is frozen for this asset; a forced transfer never pays a frozen account.',
   RECIPIENT_HELD: 'The ledger\'s members hold the destination account; a forced transfer never pays a held account.',
   RECIPIENT_KYC_REQUIRED: 'The destination needs a valid KYC attestation for this asset.',
+  BAD_AMOUNT: 'The amount must be positive.',
+  // ADR-066 D6a: KYC.
+  KYC_REQUIRED: 'The asset requires the sender to hold a valid KYC attestation.',
+  UNKNOWN_VERIFIER: 'No asset\'s policy has ever listed this verifier key, so the ledger writes nothing from it.',
+  UNTRUSTED_VERIFIER: 'No asset trusts this verifier now, and it has no entry for this account to update.',
+  STALE_SEQ: 'seq must be greater than the one stored for this account and verifier.',
   // Holder-side codes, shown when checking an account.
   ACCOUNT_FROZEN: 'The issuer has frozen this account for this asset.',
   ACCOUNT_HELD: 'The ledger\'s members hold this account for every asset.',

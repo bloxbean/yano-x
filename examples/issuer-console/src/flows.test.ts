@@ -1,11 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
-  accountStatus, assembleAndSubmit, compose, composeProblem, forcedTransferProblem, maxValidityMs, resolveAccount
+  accountStatus, assembleAndSubmit, compose, composeAttestation, composeProblem, forcedTransferProblem, resolveAccount,
+  submitAttestation, validityBounds
 } from './flows';
 import { fromHex, toHex } from './lib/hex';
 import { accountIdBech32 } from './lib/ids';
 import { decodeBody, encodeBody, encodeCommand, ISSUER_TOPIC, type IssuerAction } from './lib/issuer';
 import { issuerReceiptKeyHex, receiptState } from './lib/receipt';
+import { claimsHash, decodeAttestationBody, encodeAttestation, KYC_TOPIC } from './lib/kyc';
 import { addSignatures, thresholdProgress } from './lib/signing';
 import { CONTROLS, INFO, USDM, W1, W2 } from './test/fixtures';
 import { signDataWith } from './test/testWallet';
@@ -49,12 +51,20 @@ describe('composing a command', () => {
     expect(again.commandId).not.toBe(request.commandId);
   });
 
+  it('derives the validity bounds from the issuer TTL when the node reports it, else the intents\' TTL', () => {
+    expect(validityBounds(INFO)).toEqual({ minMs: 60_000, maxMs: 570_000, defaultMs: 570_000 });
+    expect(validityBounds({ ...INFO, issuerMaxTtlMs: 86_400_000 })).toEqual({ minMs: 60_000, maxMs: 86_370_000,
+      defaultMs: 3_600_000 });
+    expect(validityBounds({ ...INFO, maxIntentTtlMs: 40_000 })).toEqual({ minMs: 36_000, maxMs: 36_000,
+      defaultMs: 36_000 });
+  });
+
   it('refuses to sign what the node encodes differently, or a validity beyond the TTL', async () => {
     await expect(compose(node('encode'), INFO, { vault: USDM, action: freeze, validityMs: 300_000 }))
       .rejects.toThrow(/encodes this command differently/);
     await expect(compose(node(), INFO, { vault: USDM, action: freeze, validityMs: 600_000 }))
       .rejects.toThrow(/validity/);
-    expect(maxValidityMs(INFO)).toBe(570_000);
+
   });
 
   it('refuses, before signing, what the ledger would refuse for certain', () => {
@@ -72,6 +82,13 @@ describe('composing a command', () => {
     expect(composeProblem(INFO, { ...USDM, controls: undefined }, freeze)).toMatch(/NO_CONTROLS/);
     expect(composeProblem(INFO, USDM, { type: 'FORCED_TRANSFER', from: A, to: A, amount: 1n,
       reasonHash: V.reasonHash })).toMatch(/SELF_TRANSFER/);
+    expect(composeProblem(INFO, USDM, { type: 'FORCED_TRANSFER', from: A, to: '22'.repeat(28), amount: 0n,
+      reasonHash: V.reasonHash })).toMatch(/BAD_AMOUNT/);
+    const kyc = { ...USDM, controls: { ...CONTROLS, powers: [...CONTROLS.powers, 'KYC'] } };
+    expect(composeProblem(INFO, kyc, { type: 'SET_KYC_POLICY', policy: { requireSender: true, requireReceiver: false,
+      verifiers: [A] } })).toBeNull();
+    expect(composeProblem(INFO, USDM, { type: 'SET_KYC_POLICY', policy: { requireSender: true,
+      requireReceiver: false, verifiers: [] } })).toMatch(/ISSUER_POWER_ABSENT/);
   });
 });
 
@@ -84,7 +101,7 @@ describe('assembling and submitting', () => {
       const result = await signDataWith(key, body);
       return { keyHash: key.keyHash, coseSign1Hex: result.signature, coseKeyHex: result.key };
     }));
-    request = (await addSignatures(request, entries)).request;
+    request = (await addSignatures(request, entries, 0)).request;
     return { api, request, progress: thresholdProgress(freeze, CONTROLS, [W1.keyHash, W2.keyHash]) };
   }
 
@@ -125,16 +142,66 @@ describe('the receipt and the accounts', () => {
     expect(resolveAccount(accountIdBech32(A, 0), 0)).toEqual({ accountId: A });
     expect(resolveAccount(A, 0)).toEqual({ accountId: A });
     expect(() => resolveAccount(accountIdBech32(A, 1), 0)).toThrow(/mainnet/);
-    const from = accountStatus(V.vaultId, { accountId: A, committed: INFO.committed, registered: true,
-      balances: [{ vaultId: V.vaultId, available: '100', decimals: 6, ticker: 'USDM' }] }, undefined);
-    const to = (flags: { held?: boolean; frozen?: boolean }, registered = true) => accountStatus(V.vaultId,
-      { accountId: A, committed: INFO.committed, registered, balances: [] },
-      { accountId: A, committed: INFO.committed, held: !!flags.held, hold: null, assets: [{ vaultId: V.vaultId,
-        ticker: 'USDM', frozen: !!flags.frozen, freeze: null, issuerPaused: false, canSend: true, canReceive: true }] });
-    expect(forcedTransferProblem(50n, from, to({}))).toBeNull();
-    expect(forcedTransferProblem(101n, from, to({}))).toBe('INSUFFICIENT_BALANCE');
+    const controls = (flags: { held?: boolean; frozen?: boolean; kyc?: boolean | null } = {}) => ({ accountId: A,
+      committed: INFO.committed, held: !!flags.held, hold: null, assets: [{ vaultId: V.vaultId, ticker: 'USDM',
+        frozen: !!flags.frozen, freeze: null, issuerPaused: false, kycVerified: flags.kyc ?? null, canSend: true,
+        canReceive: true }] });
+    const account = (available: string, registered = true) => ({ accountId: A, committed: INFO.committed, registered,
+      balances: available ? [{ vaultId: V.vaultId, available, decimals: 6, ticker: 'USDM' }] : [] });
+    // V6: nothing is derived until both reads are in.
+    expect(accountStatus(V.vaultId, account('100'), undefined)).toBeNull();
+    expect(accountStatus(V.vaultId, undefined, controls())).toBeNull();
+    const from = accountStatus(V.vaultId, account('100'), controls())!;
+    const to = (flags: { held?: boolean; frozen?: boolean; kyc?: boolean | null } = {}, registered = true,
+                available = '') => accountStatus(V.vaultId, account(available, registered), controls(flags))!;
+    expect(forcedTransferProblem(50n, from, to())).toBeNull();
+    expect(forcedTransferProblem(0n, from, to())).toBe('BAD_AMOUNT');
+    expect(forcedTransferProblem(101n, from, to())).toBe('INSUFFICIENT_BALANCE');
     expect(forcedTransferProblem(1n, from, to({ frozen: true }))).toBe('RECIPIENT_FROZEN');
     expect(forcedTransferProblem(1n, from, to({ held: true }))).toBe('RECIPIENT_HELD');
+    expect(forcedTransferProblem(1n, from, to({ kyc: false }))).toBe('RECIPIENT_KYC_REQUIRED');
+    expect(forcedTransferProblem(1n, from, to({ kyc: true }))).toBeNull();
     expect(forcedTransferProblem(1n, from, to({}, false))).toBe('UNKNOWN_RECIPIENT');
+    expect(forcedTransferProblem(1n, from, to({}, true, ((1n << 64n) - 1n).toString()))).toBe('BALANCE_OVERFLOW');
+  });
+});
+
+describe('KYC attestations (ADR-066 D6a), byte for byte as KycAttestationV1', () => {
+  const W3 = V.wallets[2];
+  const body = decodeAttestationBody(fromHex(V.kyc.body));
+
+  it('encodes the body and assembles the message the Java vectors pin, signed by the verifier', async () => {
+    expect(body).toMatchObject({ domainId: V.domainId, account: '11'.repeat(28), verifier: W3.keyHash, seq: 7n });
+    const api = { encodeAttestation: vi.fn(async () => ({ bodyHex: V.kyc.body, revocation: false })) };
+    expect(toHex(await composeAttestation(api, body))).toBe(V.kyc.body);
+    const signed = await signDataWith(W3, fromHex(V.kyc.body));
+    expect(signed.signature).toBe(V.kyc.signature.coseSign1);
+    expect(toHex(encodeAttestation(fromHex(V.kyc.body), fromHex(signed.signature), fromHex(signed.key))))
+      .toBe(V.kyc.message);
+    expect(decodeAttestationBody(fromHex(V.kyc.revocationBody)).expiresAtMs).toBe(0n);
+  });
+
+  it('refuses another encoding, another signer and a differing assembly; submits on asset-payments.kyc', async () => {
+    await expect(composeAttestation({ encodeAttestation: async () => ({ bodyHex: V.kyc.revocationBody,
+      revocation: true }) }, body)).rejects.toThrow(/differently/);
+    const wrongSigner = await signDataWith(V.wallets[0], fromHex(V.kyc.body));
+    const api = { assembleAttestation: vi.fn(async () => ({ topic: KYC_TOPIC, bodyHex: V.kyc.message,
+      revocation: false })), submit: vi.fn(async () => ({ messageId: 'cd'.repeat(32) })) };
+    await expect(submitAttestation(api, fromHex(V.kyc.body), { coseSign1Hex: wrongSigner.signature,
+      coseKeyHex: wrongSigner.key }, 0)).rejects.toThrow(/not signed by its verifier/);
+    const mine = await signDataWith(W3, fromHex(V.kyc.body));
+    const submitted = await submitAttestation(api, fromHex(V.kyc.body), { coseSign1Hex: mine.signature,
+      coseKeyHex: mine.key }, 0);
+    expect(api.submit).toHaveBeenCalledWith(KYC_TOPIC, V.kyc.message);
+    expect(submitted.messageHex).toBe(V.kyc.message);
+    const differing = { ...api, assembleAttestation: async () => ({ topic: KYC_TOPIC, bodyHex: V.kyc.message + '00',
+      revocation: false }) };
+    await expect(submitAttestation(differing, fromHex(V.kyc.body), { coseSign1Hex: mine.signature,
+      coseKeyHex: mine.key }, 0)).rejects.toThrow(/different message/);
+  });
+
+  it('hashes the verifier\'s record locally: only the hash is in the body', () => {
+    expect(claimsHash('')).toBe('0e5751c026e543b2e8ab2eb06099daa1d1e5df47778f7787faab45cdf12fe3a8');
+    expect(claimsHash(new TextEncoder().encode('passport checked'))).toBe(claimsHash('passport checked'));
   });
 });

@@ -26,7 +26,7 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-const renderCompose = (vault = USDM) => render(<QueryClientProvider client={new QueryClient()}>
+const renderCompose = (vault = USDM) => render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
   <Compose vault={vault} /></QueryClientProvider>);
 
 describe('composing', () => {
@@ -54,10 +54,33 @@ describe('composing', () => {
     await waitFor(() => expect(screen.getByTestId('compose-refusal').textContent).toMatch(/INSUFFICIENT_BALANCE/));
   });
 
-  it('leaves the KYC tab for M1b and marks an action whose power is not set', () => {
+  it('marks an action whose power is not set', () => {
     renderCompose({ ...USDM, controls: { ...CONTROLS, powers: ['FREEZE'] } });
-    expect((screen.getByTestId('tab-kyc') as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(screen.getByTestId('tab-pause'));
     expect(screen.getByTestId('compose-problem').textContent).toMatch(/ISSUER_POWER_ABSENT/);
+  });
+
+  it('composes a KYC policy: two flags and the trusted verifiers, each once (U4)', async () => {
+    const kycVault = { ...USDM, controls: { ...CONTROLS, powers: [...CONTROLS.powers, 'KYC'],
+      kycPolicy: { requireSender: false, requireReceiver: true, verifiers: ['aa'.repeat(28)] } } };
+    renderCompose(kycVault);
+    fireEvent.click(screen.getByTestId('tab-kyc'));
+    expect(screen.getByTestId('kyc-current').textContent).toBe('Now: sender not required, receiver required, '
+      + '1 verifier(s).');
+    fireEvent.click(screen.getByTestId('kyc-require-sender'));
+    fireEvent.change(screen.getByTestId('kyc-verifiers'), { target: { value: `${'bb'.repeat(28)}\n${'bb'.repeat(28)}` } });
+    await waitFor(() => expect(screen.getByTestId('compose-incomplete').textContent).toMatch(/appears once/));
+    expect((screen.getByTestId('compose-go') as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(screen.getByTestId('kyc-verifiers'), { target: { value: `${'bb'.repeat(28)}\n${'aa'.repeat(28)}` } });
+    await waitFor(() => expect((screen.getByTestId('compose-go') as HTMLButtonElement).disabled).toBe(false));
+  });
+
+  it('enables encoding only after both account reads succeed (V6)', async () => {
+    api.accountControls.mockImplementationOnce(async () => { throw new Error('node down'); });
+    renderCompose();
+    fireEvent.click(screen.getByTestId('tab-freeze'));
+    fireEvent.change(screen.getByTestId('account'), { target: { value: '44'.repeat(28) } });
+    await waitFor(() => expect(screen.getByTestId('compose-incomplete').textContent).toMatch(/Cannot read the account/));
+    expect((screen.getByTestId('compose-go') as HTMLButtonElement).disabled).toBe(true);
   });
 });

@@ -6,8 +6,8 @@ import { checkSignature } from './cose';
 import { fromHex } from './hex';
 import { decodeBody, type IssuerAction } from './issuer';
 import {
-  addSignatures, exportRequest, mergeRequest, newRequest, parseRequest, removeSignature, signaturesToSubmit,
-  thresholdProgress, type SigningRequest
+  addSignatures, exportRequest, mergeRequest, newRequest, parseRequest, removeSignature, requestProblem,
+  signaturesToSubmit, signersOf, thresholdProgress, withSignatures, type SigningRequest
 } from './signing';
 
 const body = fromHex(V.signed.body);
@@ -19,7 +19,7 @@ async function signed(...keys: typeof V.wallets): Promise<SigningRequest> {
     const result = await signDataWith(key, body);
     return { keyHash: key.keyHash, coseSign1Hex: result.signature, coseKeyHex: result.key };
   }));
-  const merged = await addSignatures(request, entries);
+  const merged = await addSignatures(request, entries, 0);
   expect(merged.rejected).toEqual([]);
   return merged.request;
 }
@@ -30,6 +30,11 @@ describe('a signer\'s CIP-8 signature', () => {
     expect(result.signature).toBe(V.signed.signatures[0].coseSign1);
     expect(result.key).toBe(V.signed.signatures[0].coseKey);
     expect(await checkSignature(result.signature, result.key, body, 0)).toEqual({ keyHash: W1.keyHash, verified: true });
+    // Without WebCrypto Ed25519, the pure-JS fallback verifies the same signature, and refuses a forged one.
+    expect(await checkSignature(result.signature, result.key, body, 0, false)).toEqual({ keyHash: W1.keyHash,
+      verified: true });
+    const forged = result.signature.slice(0, -2) + (result.signature.endsWith('00') ? '01' : '00');
+    await expect(checkSignature(forged, result.key, body, 0, false)).rejects.toThrow(/does not verify/);
   });
 
   it('is refused over other bytes, on another network, with another key or a forged signature', async () => {
@@ -42,6 +47,29 @@ describe('a signer\'s CIP-8 signature', () => {
     const forged = signature.slice(0, -2) + (signature.endsWith('00') ? '01' : '00');
     await expect(checkSignature(forged, key, body, 0)).rejects.toThrow(/does not verify/);
   });
+});
+
+describe('the ledger\'s COSE profile (CoseSign1Verifier)', () => {
+  it('refuses a COSE_Key that is not OKP/EdDSA/Ed25519, a part over 4,096 bytes and extra protected labels',
+    async () => {
+      const { signature, key } = await signDataWith(W1, body);
+      const pub = key.slice(-64);
+      const keyWith = (kty: string, alg: string, crv: string) => `a4 01 ${kty} 03 ${alg} 20 ${crv} 21 5820`
+        .replace(/ /g, '') + pub;
+      await expect(checkSignature(signature, keyWith('02', '27', '06'), body, 0)).rejects.toThrow(/kty must be OKP/);
+      await expect(checkSignature(signature, keyWith('01', '26', '06'), body, 0)).rejects.toThrow(/key alg/);
+      await expect(checkSignature(signature, keyWith('01', '27', '07'), body, 0)).rejects.toThrow(/crv must be/);
+      await expect(checkSignature(signature, 'a0', body, 0)).rejects.toThrow(/kty/);
+      await expect(checkSignature('00'.repeat(4_097), key, body, 0)).rejects.toThrow(/4096 bytes/);
+      // A protected header with an extra label (3: content type) is refused, as the Java verifier does.
+      // The protected bstr grows by two bytes: 0x58 len -> len + 2.
+      const header = 'a201276761646472657373';
+      const at = signature.indexOf(header);
+      const length = parseInt(signature.slice(at - 2, at), 16);
+      const extra = signature.slice(0, at - 2) + (length + 2).toString(16).padStart(2, '0')
+        + 'a3012703006761646472657373' + signature.slice(at + header.length);
+      await expect(checkSignature(extra, key, body, 0)).rejects.toThrow(/unexpected protected header label/);
+    });
 });
 
 describe('threshold tracking (AssetControls.authorized)', () => {
@@ -78,6 +106,30 @@ describe('threshold tracking (AssetControls.authorized)', () => {
     expect(progress(['55'.repeat(28)]).irrelevant).toEqual(['55'.repeat(28)]);
   });
 
+  it('counts only verified signatures, and merges into the latest session by body', async () => {
+    const request = await signed(W1);
+    const unverified = { ...request, signatures: [...request.signatures, { keyHash: W2.keyHash, coseSign1Hex: 'aa',
+      coseKeyHex: 'bb' }] };
+    expect(signersOf(unverified)).toEqual([W1.keyHash]);
+    expect(thresholdProgress(freeze, CONTROLS, signersOf(unverified)).met).toBe(false);
+    // A verified signature merges into the latest copy (which gained W3's meanwhile), not the stale one.
+    const latest = await signed(W1, W3);
+    const late = (await signed(W2)).signatures[0];
+    const merged = withSignatures(latest, request.bodyHex, [late]);
+    expect(merged.request.signatures.map((entry) => entry.keyHash)).toEqual([W1.keyHash, W3.keyHash, W2.keyHash]);
+    expect(withSignatures(newRequest('payments-devnet-1', 0, V.bodies.UNFREEZE_ACCOUNT), request.bodyHex, [late])
+      .added).toEqual([]);
+  });
+
+  it('judges an imported request by its body and the node\'s info, not by its own fields', async () => {
+    const request = await signed(W1);
+    const chain = { chainId: 'payments-devnet-1', domainId: V.domainId, addressNetworkId: 0 };
+    expect(requestProblem(request, chain)).toBeNull();
+    expect(requestProblem(request, { ...chain, domainId: '00'.repeat(32) })).toMatch(/another chain's domain/);
+    expect(requestProblem({ ...request, addressNetworkId: 1 }, chain)).toMatch(/address network 1/);
+    expect(requestProblem(request, { ...chain, chainId: 'other' })).toMatch(/for chain payments-devnet-1/);
+  });
+
   it('submits only the signatures that count', async () => {
     const request = await signed(W1, W2, W3);
     const controls = { ...CONTROLS, admin: view(1, [W1.keyHash]), roles: { ...CONTROLS.roles,
@@ -101,7 +153,7 @@ describe('signing requests across signers', () => {
   it('merges another signer\'s partial copy, keeping one signature per key', async () => {
     const mine = await signed(W1);
     const theirs = await signed(W2, W1);
-    const merged = await mergeRequest(mine, parseRequest(exportRequest(theirs)));
+    const merged = await mergeRequest(mine, parseRequest(exportRequest(theirs)), 0);
     expect(merged.added).toEqual([W2.keyHash]);
     expect(merged.duplicates).toEqual([W1.keyHash]);
     expect(merged.request.signatures.map((entry) => entry.keyHash)).toEqual([W1.keyHash, W2.keyHash]);
@@ -117,13 +169,18 @@ describe('signing requests across signers', () => {
     expect(() => parseRequest('{"format":"something-else"}')).toThrow(/not a signing request/);
     expect(() => parseRequest('not json')).toThrow(/not JSON/);
     const other = newRequest('payments-devnet-1', 0, V.bodies.UNFREEZE_ACCOUNT);
-    await expect(mergeRequest(request, other)).rejects.toThrow(/another command/);
+    await expect(mergeRequest(request, other, 0)).rejects.toThrow(/another command/);
     const wrong = await signDataWith(W2, fromHex(V.bodies.UNFREEZE_ACCOUNT));
     const result = await addSignatures(request, [{ keyHash: W2.keyHash, coseSign1Hex: wrong.signature,
-      coseKeyHex: wrong.key }]);
+      coseKeyHex: wrong.key }], 0);
     expect(result.rejected[0].reason).toMatch(/other bytes/);
     const mislabeled = await signDataWith(W2, body);
     expect((await addSignatures(request, [{ keyHash: W3.keyHash, coseSign1Hex: mislabeled.signature,
-      coseKeyHex: mislabeled.key }])).rejected[0].reason).toMatch(/not the key hash it names/);
+      coseKeyHex: mislabeled.key }], 0)).rejected[0].reason).toMatch(/not the key hash it names/);
+    // The request's own network is never trusted: verification uses the chain's (here 1), so this one is refused.
+    const lyingNetwork = { ...request, addressNetworkId: 1 };
+    const foreign = await signDataWith(W2, body);
+    expect((await addSignatures(lyingNetwork, [{ keyHash: W2.keyHash, coseSign1Hex: foreign.signature,
+      coseKeyHex: foreign.key }], 1)).rejected[0].reason).toMatch(/network 0, the chain on 1/);
   });
 });

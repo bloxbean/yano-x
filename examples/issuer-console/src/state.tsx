@@ -3,7 +3,10 @@
  * offers, the signing session in progress, and the commands this browser submitted. Reads go through TanStack Query.
  */
 import { useQuery } from '@tanstack/react-query';
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import {
+  createContext, useCallback, useContext, useEffect, useMemo, useState, type Dispatch, type ReactNode,
+  type SetStateAction
+} from 'react';
 import { discoverChain, IssuerApi, type Info } from './lib/api';
 import { loadConfig, loadScript, type ConsoleConfig } from './lib/config';
 import { errorMessage } from './lib/errors';
@@ -21,7 +24,8 @@ interface ConsoleValue {
   walletSdkError: string | null;
   /** The command being signed, if any. */
   session: SigningRequest | null;
-  setSession: (request: SigningRequest | null) => void;
+  /** Accepts an update function, so a merge applies to the latest session. */
+  setSession: Dispatch<SetStateAction<SigningRequest | null>>;
   history: SubmittedCommand[];
   remember: (command: SubmittedCommand) => void;
   now: number;

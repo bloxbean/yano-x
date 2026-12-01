@@ -12,6 +12,7 @@ import { addressBytes } from '../lib/wallet';
 import { credentialFromAddress } from '../lib/credential';
 import { accountIdBech32 } from '../lib/ids';
 import { reasonHash } from '../lib/issuer';
+import { errorMessage } from '../lib/errors';
 import { useConsole } from '../state';
 import { Badge, Copy, Field, inputClass, Mono } from '../ui';
 
@@ -26,15 +27,17 @@ export function useResolved(text: string, networkId: number): { account: Resolve
 
 /** The account's registration, balance and controls for one vault, polled while shown. */
 export function useAccountStatus(accountId: string | null, vaultId: string): { status: AccountStatus | null;
-  loading: boolean } {
+  loading: boolean; error: string | null } {
   const { api } = useConsole();
   const account = useQuery({ queryKey: ['account', api?.chainId, accountId], queryFn: () => api!.account(accountId!),
     enabled: !!api && !!accountId, refetchInterval: 10_000 });
   const controls = useQuery({ queryKey: ['account-controls', api?.chainId, accountId],
     queryFn: () => api!.accountControls(accountId!), enabled: !!api && !!accountId, refetchInterval: 10_000 });
-  if (!accountId) return { status: null, loading: false };
-  if (!account.data && !controls.data) return { status: null, loading: account.isLoading || controls.isLoading };
-  return { status: accountStatus(vaultId, account.data, controls.data), loading: false };
+  if (!accountId) return { status: null, loading: false, error: null };
+  const failed = account.error ?? controls.error;
+  // Known only once both reads succeeded: no refusal or permission is derived from a missing read.
+  const status = accountStatus(vaultId, account.data, controls.data);
+  return { status, loading: !status && !failed, error: failed ? errorMessage(failed) : null };
 }
 
 /** An account's bech32 id with its hex below it, as the payments client shows ids. */
@@ -55,10 +58,12 @@ export function StatusBadges({ status, decimals, ticker }: { status: AccountStat
     <span className="flex flex-wrap gap-1" data-testid="account-status">
       {status.registered ? <Badge tone="accent"><CheckCircle2 size={11} /> Registered</Badge>
         : <Badge tone="rose"><UserX size={11} /> Not registered</Badge>}
-      {status.available !== null && status.registered && (
+      {status.registered && (
         <Badge>{formatUnits(status.available, decimals)} {ticker} available</Badge>)}
       {status.frozen && <Badge tone="rose" data-testid="status-frozen"><Ban size={11} /> Frozen for this asset</Badge>}
       {status.held && <Badge tone="rose" data-testid="status-held"><Lock size={11} /> Held by the members</Badge>}
+      {status.kycVerified === true && <Badge tone="accent" data-testid="status-kyc">KYC verified</Badge>}
+      {status.kycVerified === false && <Badge tone="amber" data-testid="status-kyc">Not KYC-verified</Badge>}
     </span>
   );
 }
@@ -70,7 +75,7 @@ export function AccountField({ label, value, onChange, vaultId, decimals, ticker
   const { info } = useConsole();
   const networkId = info?.intentDomain.addressNetworkId ?? 0;
   const { account, problem } = useResolved(value, networkId);
-  const { status } = useAccountStatus(account?.accountId ?? null, vaultId);
+  const { status, error } = useAccountStatus(account?.accountId ?? null, vaultId);
   const prefix = networkId === 1 ? '' : '_test';
   return (
     <div className="space-y-1.5">
@@ -85,6 +90,7 @@ export function AccountField({ label, value, onChange, vaultId, decimals, ticker
           {account.address && <div className="text-[11px] text-faint">address resolves to account</div>}
           <AccountIds accountId={account.accountId} networkId={networkId} testId={`${testId}-account`} />
           {status && <StatusBadges status={status} decimals={decimals} ticker={ticker} />}
+          {error && <p className="text-xs text-rose" data-testid={`${testId}-error`}>Cannot read the account: {error}</p>}
         </div>
       )}
     </div>

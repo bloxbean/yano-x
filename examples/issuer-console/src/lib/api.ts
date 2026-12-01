@@ -76,8 +76,10 @@ export interface Info {
     applicationId: string };
   /** The chain's GatewayDomain id: the first field of every issuer body. */
   domainId?: string;
-  /** Issuer commands share the intents' TTL bound (ADR-066 D3). */
+  /** The intents' TTL bound; issuer commands used it until the node reports {@link issuerMaxTtlMs}. */
   maxIntentTtlMs: number;
+  /** ADR-066 r14: the issuer commands' own TTL bound (controls.issuer-max-ttl-ms), when the node reports it. */
+  issuerMaxTtlMs?: number;
   vaults: VaultView[];
   exitMode?: { frozen: boolean; height?: number };
 }
@@ -95,6 +97,8 @@ export interface AssetControlStatus {
   frozen: boolean;
   freeze: IssuerFlagView | null;
   issuerPaused: boolean;
+  transfersEnabled?: boolean;
+  kycVerified?: boolean | null;
   canSend: boolean;
   canReceive: boolean;
 }
@@ -138,14 +142,60 @@ export interface ForcedTransfersPage {
   scanned: number;
 }
 
+/** ADR-066 D6a: one trusted verifier's latest attestation of an account. */
+export interface KycAttestationView {
+  verifier: string;
+  seq?: number;
+  issuedAtMs?: number;
+  expiresAtMs?: number;
+  revoked?: boolean;
+  validNow?: boolean;
+  claimsHash?: string;
+  proof: ProofRef;
+}
+
+export interface AccountKycAsset {
+  vaultId: string;
+  ticker: string;
+  kycEnabled: boolean;
+  requireSender: boolean;
+  requireReceiver: boolean;
+  verified: boolean;
+  canSendByKyc: boolean;
+  canReceiveByKyc: boolean;
+  attestations: KycAttestationView[];
+}
+
+export interface AccountKycView {
+  accountId: string;
+  committed: Committed;
+  checkedAtMs?: number;
+  checkedAtBlockTimeMs?: number;
+  assets: AccountKycAsset[];
+}
+
+/** payments/kyc/verifiers: every verifier any policy has listed, with the assets that trust it now. */
+export interface KnownVerifiersPage {
+  committed?: Committed;
+  verifiers: { sequence?: number; verifier: string; knownSinceHeight: number | null; trustedBy: string[];
+    proof?: ProofRef }[];
+  nextBefore?: number | null;
+}
+
+export interface AssembledAttestation {
+  topic: string;
+  bodyHex: string;
+  revocation: boolean;
+}
+
 export interface IssuerReceiptView {
   vaultId: string;
   commandId: string;
   committed: Committed;
   found: boolean;
   proof: ProofRef;
-  receipt?: { action: number; outcome: 'ACCEPTED' | 'REJECTED'; reason: string; reasonText?: string | null;
-    height: number };
+  receipt?: { action: number; reasonHash?: string | null; outcome: 'ACCEPTED' | 'REJECTED'; reason: string;
+    reasonText?: string | null; height: number };
 }
 
 export interface EncodedCommand {
@@ -206,8 +256,19 @@ export class IssuerApi {
     this.get<AccountControlsView>(`accounts/${hexPath(accountId, 28)}/controls`);
   account = (accountId: string) => this.get<AccountView>(`accounts/${hexPath(accountId, 28)}`);
   address = (addressHex: string) => this.get<AddressView>(`addresses/${addressHex}`);
-  forcedTransfers = (before = 0, limit = 64) => this.get<ForcedTransfersPage>(
-    `forced-transfers?limit=${limit}${before > 0 ? `&before=${before}` : ''}`);
+  /** Forced transfers, newest first; {@code vault} narrows it where the node supports it (the console filters too). */
+  forcedTransfers = (before = 0, limit = 64, vault?: string) => this.get<ForcedTransfersPage>(`forced-transfers?`
+    + `limit=${limit}${before > 0 ? `&before=${before}` : ''}${vault ? `&vault=${hexPath(vault, 32)}` : ''}`);
+  accountKyc = (accountId: string) => this.get<AccountKycView>(`accounts/${hexPath(accountId, 28)}/kyc`);
+  kycVerifiers = (before = 0) => this.get<KnownVerifiersPage>(`kyc/verifiers?limit=64${before > 0 ? `&before=${before}`
+    : ''}`);
+  /** The node's canonical attestation body, compared with the console's (KycAttestationV1.Body). */
+  encodeAttestation = (request: { account: string; verifier: string; seq: number; issuedAtMs: number;
+    expiresAtMs: number; claimsHash: string }) => this.post<{ bodyHex: string; revocation: boolean }>(
+    'kyc/attestations/encode', request);
+  /** Assembles and pre-checks an attestation as the ledger will (signature, verifier, account, seq). */
+  assembleAttestation = (request: { bodyHex: string; coseSign1Hex: string; coseKeyHex: string }) =>
+    this.post<AssembledAttestation>('kyc/attestations/message', request);
   issuerReceipt = (vaultId: string, commandId: string) =>
     this.get<IssuerReceiptView>(`issuer-receipts/${hexPath(vaultId, 32)}/${hexPath(commandId, 32)}`);
   refusalCodes = () => this.get<{ refusals: Record<string, string> }>('refusal-codes');

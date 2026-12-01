@@ -26,6 +26,8 @@ export const MAX_KEYS = 8;
 /** 2 x 8: the current and the new admin both sign a RotateAdmin. */
 export const MAX_SIGNATURES = 16;
 const MAX_U64 = (1n << 64n) - 1n;
+/** The contracts read notAfterMs as a Java long (AssetCbor.uintLong): 2^63 and above do not decode. */
+export const MAX_NOT_AFTER = (1n << 63n) - 1n;
 
 export const ACTION_TYPES = ['FREEZE_ACCOUNT', 'UNFREEZE_ACCOUNT', 'FORCED_TRANSFER', 'ROTATE_ADMIN', 'SET_ROLE',
   'PAUSE_TRANSFERS', 'SET_KYC_POLICY'] as const;
@@ -147,7 +149,8 @@ function actionValue(action: IssuerAction): CborValue {
     case 'UNFREEZE_ACCOUNT':
       return [1, fromHex(hex28(action.account, 'account'), 28)];
     case 'FORCED_TRANSFER':
-      if (action.amount <= 0n || action.amount > MAX_U64) throw new Error('the amount is 1 to 2^64-1 base units');
+      // As the contracts: any u64 encodes and decodes; the ledger refuses a zero amount (BAD_AMOUNT).
+      if (action.amount < 0n || action.amount > MAX_U64) throw new Error('the amount is 0 to 2^64-1 base units');
       return [2, fromHex(hex28(action.from, 'from'), 28), fromHex(hex28(action.to, 'to'), 28), action.amount,
         fromHex(hex32(action.reasonHash, 'reason hash'))];
     case 'ROTATE_ADMIN':
@@ -159,6 +162,7 @@ function actionValue(action: IssuerAction): CborValue {
     case 'SET_KYC_POLICY': {
       const verifiers = action.policy.verifiers.map((key) => hex28(key, 'a verifier key')).sort();
       if (verifiers.length > MAX_KEYS) throw new Error(`a KYC policy trusts at most ${MAX_KEYS} verifiers`);
+      if (new Set(verifiers).size !== verifiers.length) throw new Error('a verifier appears once in a KYC policy');
       return [6, [action.policy.requireSender ? 1 : 0, action.policy.requireReceiver ? 1 : 0,
         verifiers.map((key) => fromHex(key, 28))]];
     }
@@ -167,7 +171,7 @@ function actionValue(action: IssuerAction): CborValue {
 
 /** The canonical IssuerBodyV1 bytes every signer signs. */
 export function encodeBody(body: IssuerBody): Uint8Array {
-  if (body.notAfterMs < 0n || body.notAfterMs > MAX_U64) throw new Error('notAfterMs is out of range');
+  if (body.notAfterMs < 0n || body.notAfterMs > MAX_NOT_AFTER) throw new Error('notAfterMs is out of range');
   return encode([fromHex(hex32(body.domainId, 'domain id')), fromHex(hex32(body.vaultId, 'vault id')),
     actionValue(body.action), fromHex(hex32(body.commandId, 'command id')), body.notAfterMs]);
 }
@@ -256,7 +260,6 @@ function actionOf(item: Item): IssuerAction {
     case 1: return { type: 'UNFREEZE_ACCOUNT', account: bytes(fields[1], 28, 'account') };
     case 2: {
       const amount = uint(fields[3], 'amount');
-      if (amount === 0n) fail('a forced transfer moves a positive amount');
       return { type: 'FORCED_TRANSFER', from: bytes(fields[1], 28, 'from'), to: bytes(fields[2], 28, 'to'), amount,
         reasonHash: bytes(fields[4], 32, 'reason hash') };
     }
@@ -271,9 +274,10 @@ function actionOf(item: Item): IssuerAction {
       reasonHash: bytes(fields[2], 32, 'reason hash') };
     default: {
       const [sender, receiver, verifiers] = array(fields[1], 3, 3, 'KYC policy');
+      const keys = array(verifiers, 0, MAX_KEYS, 'verifiers').map((key) => bytes(key, 28, 'verifier'));
+      for (let i = 1; i < keys.length; i++) if (keys[i - 1] >= keys[i]) fail('verifiers are strictly ascending');
       return { type: 'SET_KYC_POLICY', policy: { requireSender: flag(sender, 'requireSender'),
-        requireReceiver: flag(receiver, 'requireReceiver'),
-        verifiers: array(verifiers, 0, MAX_KEYS, 'verifiers').map((key) => bytes(key, 28, 'verifier')) } };
+        requireReceiver: flag(receiver, 'requireReceiver'), verifiers: keys } };
     }
   }
 }
@@ -292,6 +296,7 @@ export function decodeBody(bodyBytes: Uint8Array): IssuerBody {
   const [domain, vault, action, command, notAfter] = array(item, 5, 5, 'the issuer body is not a 5-element array');
   const body: IssuerBody = { domainId: bytes(domain, 32, 'domain id'), vaultId: bytes(vault, 32, 'vault id'),
     action: actionOf(action), commandId: bytes(command, 32, 'command id'), notAfterMs: uint(notAfter, 'notAfterMs') };
+  if (body.notAfterMs > MAX_NOT_AFTER) fail('notAfterMs is above 2^63-1');
   if (toHex(encodeBody(body)) !== toHex(bodyBytes)) fail('the body is not in canonical form');
   return body;
 }

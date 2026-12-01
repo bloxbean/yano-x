@@ -5,9 +5,9 @@
  */
 import { useQuery } from '@tanstack/react-query';
 import clsx from 'clsx';
-import { Ban, Gavel, History, KeyRound, PauseCircle, Search, ShieldCheck, Users } from 'lucide-react';
+import { BadgeCheck, Ban, Gavel, History, KeyRound, PauseCircle, Search, ShieldCheck, Users } from 'lucide-react';
 import { useState } from 'react';
-import type { AuthorityView, ControlsView, VaultView } from '../lib/api';
+import type { AuthorityView, ControlsView, ForcedTransferView, VaultView } from '../lib/api';
 import { formatUnits } from '../lib/amounts';
 import { assetIdText, POWER_TEXT, ROLE_TEXT, short, vaultLabel } from '../lib/display';
 import { describeCode, errorMessage } from '../lib/errors';
@@ -114,6 +114,24 @@ export function ControlsCard({ vault, controls, declaredPowers }: { vault: Vault
           </tbody>
         </table>
       </div>
+      {controls.powers.includes('KYC') && (
+        <div className="space-y-1.5 rounded-xl border border-line/70 bg-surface-2 px-3 py-2 text-sm" data-testid="kyc-policy">
+          <div className="font-medium">KYC policy</div>
+          {controls.kycPolicy ? (<>
+            <div className="flex flex-wrap gap-1">
+              <Badge tone={controls.kycPolicy.requireSender ? 'amber' : 'default'}>to send: {controls.kycPolicy.requireSender
+                ? 'required' : 'not required'}</Badge>
+              <Badge tone={controls.kycPolicy.requireReceiver ? 'amber' : 'default'}>to receive: {controls.kycPolicy
+                .requireReceiver ? 'required' : 'not required'}</Badge>
+              <Badge>{controls.kycPolicy.verifiers.length} trusted verifier(s)</Badge>
+            </div>
+            <span className="flex flex-col gap-0.5">{controls.kycPolicy.verifiers.map((key) =>
+              <Mono key={key} className="break-all text-[11px]" data-testid="kyc-policy-verifier">{key}</Mono>)}</span>
+          </>) : <span className="text-xs text-muted">No policy set.</span>}
+          <p className="text-[11px] text-faint">A forced transfer's destination must always be verified. Deposits,
+            withdrawals, forced withdrawals and exits are never gated by KYC.</p>
+        </div>
+      )}
       <p className="text-[11px] text-faint">Powers are fixed at genesis and never widened; the ledger's members can remove
         them (ASSET_CONTROLS_RELAX). The admin may sign any action in place of its role holder. The ledger checks every
         signature: this console is a convenience.</p>
@@ -135,20 +153,44 @@ export function AccountCheck({ vault }: { vault: VaultView }) {
   );
 }
 
-/** The vault's forced transfers, newest first, paged through the node's dense record sequence. */
+/**
+ * The vault's forced transfers, newest first. The node scans a bounded number of records per call and the filter by
+ * vault is applied here too, so pages are followed by {@code nextBefore} until records are found or the first record
+ * is reached; "none" is said only when the whole history was scanned (V8).
+ */
 export function ForcedTransferHistory({ vault }: { vault: VaultView }) {
   const { api, info } = useConsole();
-  const [before, setBefore] = useState(0);
-  const page = useQuery({ queryKey: ['forced-transfers', api?.chainId, before], queryFn: () => api!.forcedTransfers(before),
-    enabled: !!api, refetchInterval: before === 0 ? 10_000 : false });
-  const records = (page.data?.forcedTransfers ?? []).filter((record) => record.vaultId === vault.vaultId);
+  const [start, setStart] = useState(0);
+  const MAX_PAGES = 16;
+  const page = useQuery({
+    queryKey: ['forced-transfers', api?.chainId, vault.vaultId, start],
+    queryFn: async () => {
+      const records: ForcedTransferView[] = [];
+      let before = start;
+      let next = 0;
+      for (let i = 0; i < MAX_PAGES; i++) {
+        const read = await api!.forcedTransfers(before, 64, vault.vaultId);
+        records.push(...read.forcedTransfers.filter((record) => record.vaultId === vault.vaultId));
+        next = read.nextBefore;
+        if (!next || records.length > 0) break;
+        before = next;
+      }
+      return { records, nextBefore: next };
+    },
+    enabled: !!api,
+    refetchInterval: start === 0 ? 10_000 : false,
+  });
+  const records = page.data?.records ?? [];
   const networkId = info?.intentDomain.addressNetworkId ?? 0;
   return (
     <Card className="space-y-3 p-5" data-testid="forced-history">
       <h3 className="flex items-center gap-2 font-semibold"><Gavel size={16} className="text-rose" /> Forced transfers</h3>
       {page.isLoading && <Skeleton className="h-16 w-full" />}
       {page.isError && <ErrorBox>{errorMessage(page.error)}</ErrorBox>}
-      {page.data && records.length === 0 && <p className="text-sm text-muted">None on this page.</p>}
+      {page.data && records.length === 0 && (page.data.nextBefore
+        ? <p className="text-sm text-muted" data-testid="forced-partial">None among the records scanned so far.</p>
+        : <p className="text-sm text-muted" data-testid="forced-none">None{start ? ' older' : ''}: the whole history was
+          scanned.</p>)}
       <ul className="space-y-2">
         {records.map((record) => (
           <li key={record.sequence} className="space-y-1 rounded-xl border border-line/70 bg-surface-2 px-3 py-2 text-xs"
@@ -166,20 +208,24 @@ export function ForcedTransferHistory({ vault }: { vault: VaultView }) {
           </li>
         ))}
       </ul>
-      {page.data && (page.data.nextBefore > 0 || before > 0) && (
+      {page.data && (page.data.nextBefore > 0 || start > 0) && (
         <div className="flex gap-2">
-          {before > 0 && <Button variant="subtle" onClick={() => setBefore(0)}>Newest</Button>}
-          {page.data.nextBefore > 0 && <Button variant="subtle" onClick={() => setBefore(page.data!.nextBefore)}
-            data-testid="forced-older">Older</Button>}
+          {start > 0 && <Button variant="subtle" onClick={() => setStart(0)}>Newest</Button>}
+          {page.data.nextBefore > 0 && <Button variant="subtle" onClick={() => setStart(page.data!.nextBefore)}
+            data-testid="forced-older">{records.length ? 'Older' : 'Keep scanning'}</Button>}
         </div>
       )}
     </Card>
   );
 }
 
-/** One command's receipt, polled until it is final. */
+/**
+ * One command's receipt, polled until it is final. The receipt is the command's result (one per command id): a
+ * second copy of the same command changes nothing. {@code notAfterMs} null: a looked-up id whose expiry this browser
+ * does not know, so no receipt reads "No receipt yet", never as final (U6).
+ */
 export function ReceiptLine({ vaultId, commandId, notAfterMs, title }: { vaultId: string; commandId: string;
-  notAfterMs: number; title: string }) {
+  notAfterMs: number | null; title: string }) {
   const { api, now } = useConsole();
   const receipt = useQuery({
     queryKey: ['issuer-receipt', api?.chainId, vaultId, commandId],
@@ -189,7 +235,7 @@ export function ReceiptLine({ vaultId, commandId, notAfterMs, title }: { vaultId
       const data = query.state.data;
       if (!data) return 2_000;
       const state = receiptState(data, vaultId, commandId, notAfterMs, Date.now()).state;
-      return state === 'pending' ? 2_000 : false;
+      return state === 'pending' || (state === 'none' && notAfterMs === null) ? 5_000 : false;
     },
   });
   const state = receipt.data ? receiptState(receipt.data, vaultId, commandId, notAfterMs, now) : null;
@@ -201,14 +247,19 @@ export function ReceiptLine({ vaultId, commandId, notAfterMs, title }: { vaultId
         <b>{title}</b><Mono>{short(commandId, 8)}</Mono>
         {!state && (receipt.isError ? <Badge tone="amber">unavailable</Badge> : <Badge>reading…</Badge>)}
         {state?.state === 'pending' && <Badge data-testid="receipt-outcome">waiting for its block</Badge>}
-        {state?.state === 'accepted' && <Badge tone="accent" data-testid="receipt-outcome">Applied at height {state.height}</Badge>}
-        {state?.state === 'rejected' && <Badge tone="rose" data-testid="receipt-outcome">Refused: {state.code}</Badge>}
-        {state?.state === 'none' && <Badge tone="amber" data-testid="receipt-outcome">No receipt</Badge>}
+        {state?.state === 'accepted' && <Badge tone="accent" data-testid="receipt-outcome">Command applied at height
+          {' '}{state.height}</Badge>}
+        {state?.state === 'rejected' && <Badge tone="rose" data-testid="receipt-outcome">Command refused: {state.code}</Badge>}
+        {state?.state === 'none' && <Badge tone="amber" data-testid="receipt-outcome">
+          {notAfterMs === null ? 'No receipt yet' : 'No receipt'}</Badge>}
         {state?.state === 'inconsistent' && <Badge tone="rose" data-testid="receipt-outcome">Inconsistent</Badge>}
       </div>
       {state?.state === 'rejected' && <p className="text-rose" data-testid="receipt-reason">
         {describeCode(state.code) ?? reason ?? 'The ledger refused it.'}</p>}
-      {(state?.state === 'none' || state?.state === 'inconsistent') && <p className="text-muted">{state.text}</p>}
+      {(state?.state === 'accepted' || state?.state === 'rejected') && <p className="text-[11px] text-faint">One receipt
+        per command id: it is this command's result; a second copy of the same command changed nothing.</p>}
+      {state?.state === 'none' && notAfterMs !== null && <p className="text-muted">{state.text}</p>}
+      {state?.state === 'inconsistent' && <p className="text-muted">{state.text}</p>}
     </li>
   );
 }
@@ -225,7 +276,7 @@ export function IssuerReceipts({ vault }: { vault: VaultView }) {
       {mine.length === 0 && !shown && <EmptyState icon={<Ban size={18} />} title="No commands from this browser yet">
         The ledger writes a receipt for every authenticated command, applied or refused.</EmptyState>}
       <ul className="space-y-2">
-        {shown && <ReceiptLine vaultId={vault.vaultId} commandId={shown} notAfterMs={0} title="Looked up" />}
+        {shown && <ReceiptLine vaultId={vault.vaultId} commandId={shown} notAfterMs={null} title="Looked up" />}
         {mine.map((entry) => <ReceiptLine key={entry.commandId} vaultId={entry.vaultId} commandId={entry.commandId}
           notAfterMs={entry.notAfterMs} title={entry.title} />)}
       </ul>
@@ -237,6 +288,42 @@ export function IssuerReceipts({ vault }: { vault: VaultView }) {
         </Field>
         <Button type="submit" variant="ghost" disabled={!valid}>Look up</Button>
       </form>
+    </Card>
+  );
+}
+
+/** Every verifier any policy ever listed (known verifiers), and whether this asset trusts it now. */
+export function KnownVerifiers({ vault }: { vault: VaultView }) {
+  const { api } = useConsole();
+  const [before, setBefore] = useState(0);
+  const page = useQuery({ queryKey: ['kyc-verifiers', api?.chainId, before], queryFn: () => api!.kycVerifiers(before),
+    enabled: !!api, refetchInterval: before === 0 ? 15_000 : false });
+  return (
+    <Card className="space-y-3 p-5" data-testid="known-verifiers">
+      <h3 className="flex items-center gap-2 font-semibold"><BadgeCheck size={16} className="text-accent" /> Known KYC
+        verifiers</h3>
+      {page.isLoading && <Skeleton className="h-12 w-full" />}
+      {page.isError && <ErrorBox>{errorMessage(page.error)}</ErrorBox>}
+      {page.data && page.data.verifiers.length === 0 && <p className="text-sm text-muted">No verifier has been listed by
+        any policy.</p>}
+      <ul className="space-y-1.5">
+        {page.data?.verifiers.map((entry) => {
+          const trusted = entry.trustedBy.includes(vault.vaultId);
+          return (
+            <li key={entry.verifier} className="flex flex-wrap items-center gap-2 text-xs" data-testid={`verifier-${entry.verifier}`}>
+              <Mono className="break-all text-[11px]">{entry.verifier}</Mono>
+              <Badge tone={trusted ? 'accent' : 'default'} data-testid="verifier-trust">
+                {trusted ? `trusted by ${vaultLabel(vault)}` : `not trusted by ${vaultLabel(vault)}`}</Badge>
+              {entry.trustedBy.length > (trusted ? 1 : 0) && <span className="text-faint">and {entry.trustedBy.length
+                - (trusted ? 1 : 0)} other asset(s)</span>}
+            </li>
+          );
+        })}
+      </ul>
+      <p className="text-[11px] text-faint">A verifier stays known once listed, so its revocations are kept even while no
+        asset trusts it.</p>
+      {page.data?.nextBefore ? <Button variant="subtle" onClick={() => setBefore(page.data!.nextBefore!)}>Older</Button>
+        : before > 0 && <Button variant="subtle" onClick={() => setBefore(0)}>Newest</Button>}
     </Card>
   );
 }
@@ -256,6 +343,7 @@ export function VaultOverview({ vault }: { vault: VaultView }) {
       <div className="space-y-6">
         <IssuerReceipts vault={vault} />
         <AccountCheck vault={vault} />
+        {controls.powers.includes('KYC') && <KnownVerifiers vault={vault} />}
       </div>
     </div>
   );

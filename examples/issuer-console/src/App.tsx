@@ -1,13 +1,14 @@
 import clsx from 'clsx';
-import { FileSignature, Landmark, PenLine, ShieldAlert } from 'lucide-react';
+import { BadgeCheck, FileSignature, Landmark, PenLine, ShieldAlert } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { Compose } from './components/Compose';
 import { ImportRequest, SigningSession } from './components/Session';
+import { VerifierPage } from './components/Verifier';
 import { controlledVaults, VaultOverview, VaultPicker } from './components/Vaults';
 import { ConsoleProvider, useConsole } from './state';
 import { Badge, Card, EmptyState, ErrorBox, LiveDot, Logo, Skeleton } from './ui';
 
-type Page = 'vaults' | 'command';
+type Page = 'vaults' | 'command' | 'verifier';
 
 function Shell() {
   const { info, bootError, config, session } = useConsole();
@@ -31,7 +32,8 @@ function Shell() {
             <div className="text-[11px] text-faint">Yano X asset controls (ADR-066)</div>
           </div>
           <nav className="ml-4 flex gap-1" aria-label="Pages">
-            {([['vaults', 'Controlled vaults', Landmark], ['command', 'Command', PenLine]] as const).map(([id, label, Icon]) => (
+            {([['vaults', 'Controlled vaults', Landmark], ['command', 'Command', PenLine],
+              ['verifier', 'Verifier', BadgeCheck]] as const).map(([id, label, Icon]) => (
               <button key={id} type="button" onClick={() => setPage(id)} data-testid={`page-${id}`}
                 aria-current={page === id ? 'page' : undefined}
                 className={clsx('flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-sm font-medium transition',
@@ -61,6 +63,7 @@ function Shell() {
           <VaultPicker vaults={vaults} selected={selected} onSelect={setSelected} />
           {vault && <VaultOverview vault={vault} />}
         </>)}
+        {info && page === 'verifier' && <VerifierPage />}
         {info && page === 'command' && (session ? <SigningSession request={session} /> : (
           <div className="grid gap-6 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
             <div className="space-y-4">

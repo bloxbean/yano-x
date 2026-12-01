@@ -16,8 +16,8 @@ import { errorMessage } from '../lib/errors';
 import { fromHex } from '../lib/hex';
 import { actionTitle, mOfN, reasonHash, type Authority, type IssuerBody } from '../lib/issuer';
 import {
-  addSignatures, bodyOf, exportRequest, mergeRequest, parseRequest, removeSignature, requestFileName,
-  thresholdProgress, type Progress, type SigningRequest
+  addSignatures, bodyOf, exportRequest, parseRequest, removeSignature, requestFileName, requestProblem, signersOf,
+  thresholdProgress, verifyAll, verifySignature, withSignatures, type Progress, type SigningRequest
 } from '../lib/signing';
 import { connectWallet, matchingKeys, signBody, type ConnectedWallet, type WalletDescriptor } from '../lib/wallet';
 import { useConsole } from '../state';
@@ -153,19 +153,30 @@ export function ImportRequest({ mode }: { mode: 'open' | 'merge' }) {
   const take = async (raw: string) => {
     setMessage(null);
     try {
+      if (!info) throw new Error('the chain is not loaded yet');
       const incoming = parseRequest(raw);
-      if (info && incoming.chainId !== info.chainId) throw new Error(`this request is for chain ${incoming.chainId}`);
+      // V2: judged from the body bytes and the node's info, never from the request's own fields.
+      const problem = requestProblem(incoming, { chainId: info.chainId, domainId: info.domainId,
+        addressNetworkId: info.intentDomain.addressNetworkId });
+      if (problem) throw new Error(`${problem}; refusing it`);
+      const network = info.intentDomain.addressNetworkId;
       if (mode === 'open' || !session) {
-        const opened = await addSignatures({ ...incoming, signatures: [] }, incoming.signatures);
+        const opened = await addSignatures({ ...incoming, signatures: [] }, incoming.signatures, network);
         setSession(opened.request);
         setMessage({ tone: opened.rejected.length ? 'error' : 'ok', text: `Opened, with ${opened.added.length} valid `
           + `signature(s)${opened.rejected.length ? `; refused ${opened.rejected.length}: ${opened.rejected[0].reason}` : ''}.` });
       } else {
-        const merged = await mergeRequest(session, incoming);
-        setSession(merged.request);
-        setMessage({ tone: merged.rejected.length ? 'error' : 'ok', text: `Added ${merged.added.length} signature(s)`
-          + (merged.duplicates.length ? `, ${merged.duplicates.length} already here` : '')
-          + (merged.rejected.length ? `; refused ${merged.rejected.length}: ${merged.rejected[0].reason}` : '') + '.' });
+        if (incoming.bodyHex !== session.bodyHex) {
+          throw new Error('this request is for another command (its body bytes differ); open it instead of merging');
+        }
+        const { verified, rejected } = await verifyAll(session, incoming.signatures, network);
+        // V5: merged into the latest session, so a signature collected meanwhile is kept.
+        setSession((latest) => (latest ? withSignatures(latest, incoming.bodyHex, verified).request : latest));
+        // The counts as of this render's session; the update above merges into whichever session is latest.
+        const result = withSignatures(session, incoming.bodyHex, verified);
+        setMessage({ tone: rejected.length ? 'error' : 'ok', text: `Added ${result.added.length} signature(s)`
+          + (result.duplicates.length ? `, ${result.duplicates.length} already here` : '')
+          + (rejected.length ? `; refused ${rejected.length}: ${rejected[0].reason}` : '') + '.' });
       }
       setText('');
     } catch (error) {
@@ -207,8 +218,8 @@ export function SigningSession({ request }: { request: SigningRequest }) {
   const vault = info.vaults.find((entry) => entry.vaultId === body.vaultId);
   const controls = vault?.controls;
   const expired = now > request.notAfterMs;
-  const progress = controls ? thresholdProgress(body.action, controls, request.signatures.map((entry) => entry.keyHash))
-    : null;
+  // V3: only verified signatures count.
+  const progress = controls ? thresholdProgress(body.action, controls, signersOf(request)) : null;
   const mine = wallet && progress ? matchingKeys(wallet, progress.keys) : [];
 
   const run = async (label: string, action: () => Promise<void>) => {
@@ -229,10 +240,11 @@ export function SigningSession({ request }: { request: SigningRequest }) {
   const sign = (keyHash: string) => run(`sign-${keyHash}`, async () => {
     const signer = mine.find((entry) => entry.keyHash === keyHash)!;
     const result = await signBody(wallet!, signer, fromHex(request.bodyHex));
-    const added = await addSignatures(request, [{ keyHash, coseSign1Hex: result.signature, coseKeyHex: result.key,
-      label: wallet!.name }]);
-    if (added.rejected.length) throw new Error(added.rejected[0].reason);
-    setSession(added.request);
+    const entry = await verifySignature(request, { keyHash, coseSign1Hex: result.signature, coseKeyHex: result.key },
+      info.intentDomain.addressNetworkId);
+    // V5: merge into the latest session (an import may have landed during the wallet prompt), same body only.
+    setSession((latest) => (latest ? withSignatures(latest, request.bodyHex, [{ ...entry, label: wallet!.name }]).request
+      : latest));
   });
   const submit = () => run('submit', async () => {
     const result = await assembleAndSubmit(api, request, progress!);
@@ -293,8 +305,8 @@ export function SigningSession({ request }: { request: SigningRequest }) {
             <ul className="space-y-1" data-testid="collected">
               {request.signatures.map((entry) => (
                 <li key={entry.keyHash} className="flex items-center gap-2 text-[11px]">
-                  <Badge tone={entry.verified === true ? 'accent' : 'amber'}>{entry.verified === true ? 'verified here'
-                    : 'not verified here'}</Badge>
+                  <Badge tone={entry.verified === true ? 'accent' : 'rose'}>{entry.verified === true ? 'verified here'
+                    : 'not verified: not counted'}</Badge>
                   <Mono>{short(entry.keyHash, 10)}</Mono>
                   <button type="button" className="ml-auto text-faint hover:text-rose" title="Remove" aria-label="Remove signature"
                     onClick={() => setSession(removeSignature(request, entry.keyHash))}><Trash2 size={13} /></button>

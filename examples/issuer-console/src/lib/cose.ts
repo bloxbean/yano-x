@@ -1,19 +1,25 @@
 /**
- * CIP-8 / CIP-30 signData results: a COSE_Sign1 and a COSE_Key. The console checks each signature before counting it
- * toward a threshold, as the ledger's wallet authorization library (CoseSign1Verifier) will:
+ * CIP-8 / CIP-30 signData results: a COSE_Sign1 and a COSE_Key. The console checks each signature before it is
+ * collected or counted, with the acceptance profile of the ledger's CoseSign1Verifier (ADR-059 D13 §1):
  *
- *   - the payload is the exact body bytes, not their hash;
- *   - the protected header's address carries a key credential, on the chain's address network;
- *   - that credential's key hash is blake2b-224 of the COSE_Key's Ed25519 public key (label -2);
+ *   - each part is 1 to 4,096 bytes (IssuerCommandV1.MAX_PART_BYTES), 16 KiB together;
+ *   - COSE_Key: kty OKP (1), alg EdDSA (-8), crv Ed25519 (6), x 32 bytes;
+ *   - protected header: exactly alg -8 and "address" (plus an optional kid), no crit;
+ *   - unprotected header: "hashed" absent or false; the payload attached and exactly the body bytes;
+ *   - the address carries a key credential on the chain's network, whose key hash is blake2b-224 of x;
  *   - the Ed25519 signature verifies over Sig_structure ["Signature1", protected, h'', payload] (RFC 9052 §4.4),
- *     with WebCrypto where the browser supports Ed25519.
+ *     with WebCrypto, or with @noble/curves where the browser has no Ed25519.
  *
- * The ledger verifies every signature again at block time; this check only keeps a wrong or foreign signature from
- * being collected, exported or counted.
+ * A signature that fails any check is never collected, so only verified signatures count toward a threshold. The
+ * ledger verifies every signature again at block time.
  */
+import { ed25519 } from '@noble/curves/ed25519.js';
 import { concat, encode, readAll, type Item } from './cbor';
 import { credentialFromAddress, keyHashOf } from './credential';
 import { equalBytes, fromHex } from './hex';
+
+export const MAX_PART_BYTES = 4_096;
+const MAX_TOTAL_BYTES = 16 * 1_024;
 
 export interface CoseSign1View {
   protectedBytes: Uint8Array;
@@ -24,6 +30,12 @@ export interface CoseSign1View {
   signature: Uint8Array;
 }
 
+function isLabel(key: Item, label: number | string): boolean {
+  if (typeof label === 'string') return key.kind === 'text' && key.value === label;
+  return label >= 0 ? key.kind === 'uint' && key.value === BigInt(label) : key.kind === 'nint' && key.value === BigInt(label);
+}
+
+/** Parses a COSE_Sign1 without judging it (the wallet output checks in wallet.ts use this). */
 export function parseCoseSign1(bytes: Uint8Array): CoseSign1View {
   let item: Item = readAll(bytes);
   if (item.kind === 'tag') {
@@ -40,14 +52,14 @@ export function parseCoseSign1(bytes: Uint8Array): CoseSign1View {
     const header = readAll(protectedItem.value);
     if (header.kind !== 'map') throw new Error('COSE_Sign1 protected header is a map');
     for (const [key, value] of header.entries) {
-      if (key.kind === 'text' && key.value === 'address' && value.kind === 'bytes') protectedAddress = value.value;
-      if (key.kind === 'uint' && key.value === 1n && value.kind === 'nint') algorithm = Number(value.value);
+      if (isLabel(key, 'address') && value.kind === 'bytes') protectedAddress = value.value;
+      if (isLabel(key, 1) && value.kind === 'nint') algorithm = Number(value.value);
     }
   }
   let hashed: boolean | null = null;
   if (unprotectedItem.kind === 'map') {
     for (const [key, value] of unprotectedItem.entries) {
-      if (key.kind === 'text' && key.value === 'hashed' && value.kind === 'simple') hashed = value.value === 21;
+      if (isLabel(key, 'hashed') && value.kind === 'simple') hashed = value.value === 21;
     }
   }
   const payload = payloadItem.kind === 'bytes' ? payloadItem.value : null;
@@ -55,17 +67,50 @@ export function parseCoseSign1(bytes: Uint8Array): CoseSign1View {
     signature: signatureItem.value };
 }
 
-/** The Ed25519 public key (label -2) of an OKP COSE_Key. */
-export function coseKeyPublicKey(bytes: Uint8Array): Uint8Array {
-  const item = readAll(bytes);
-  if (item.kind !== 'map') throw new Error('COSE_Key is a map');
-  for (const [key, value] of item.entries) {
-    if (key.kind === 'nint' && key.value === -2n) {
-      if (value.kind !== 'bytes' || value.value.length !== 32) throw new Error('COSE_Key x is 32 bytes');
-      return value.value;
+/** The strict checks of CoseSign1Verifier.checkProtected and checkUnprotected; throws the reason. */
+function checkHeaders(sign1: Uint8Array): void {
+  let item: Item = readAll(sign1);
+  if (item.kind === 'tag') item = item.item;
+  if (item.kind !== 'array') throw new Error('COSE_Sign1 is a 4-element array');
+  const [protectedItem, unprotectedItem, payloadItem] = item.items;
+  if (protectedItem.kind !== 'bytes' || protectedItem.value.length === 0) throw new Error('protected header is empty');
+  const header = readAll(protectedItem.value);
+  if (header.kind !== 'map') throw new Error('protected header must hold a map');
+  for (const [key] of header.entries) {
+    if (isLabel(key, 2)) throw new Error('crit is not supported');
+    if (!isLabel(key, 1) && !isLabel(key, 4) && !isLabel(key, 'address')) {
+      throw new Error('unexpected protected header label');
     }
   }
-  throw new Error('COSE_Key has no public key (-2)');
+  const alg = header.entries.find(([key]) => isLabel(key, 1))?.[1];
+  if (!alg || alg.kind !== 'nint' || alg.value !== -8n) throw new Error('alg must be EdDSA (-8)');
+  const address = header.entries.find(([key]) => isLabel(key, 'address'))?.[1];
+  if (!address || address.kind !== 'bytes') throw new Error('protected address header is required');
+  if (unprotectedItem.kind !== 'map') throw new Error('unprotected header must be a map');
+  const hashed = unprotectedItem.entries.find(([key]) => isLabel(key, 'hashed'))?.[1];
+  if (hashed && (hashed.kind !== 'simple' || (hashed.value !== 20 && hashed.value !== 21))) {
+    throw new Error('hashed must be a boolean');
+  }
+  if (hashed && hashed.kind === 'simple' && hashed.value === 21) {
+    throw new Error('the signature is over a hash of the payload, not the body');
+  }
+  if (payloadItem.kind !== 'bytes') throw new Error('the payload must be attached');
+}
+
+/** The Ed25519 public key of a COSE_Key, as CoseSign1Verifier.parseKey accepts it: kty 1, alg -8, crv 6, x. */
+export function coseKeyPublicKey(bytes: Uint8Array): Uint8Array {
+  const item = readAll(bytes);
+  if (item.kind !== 'map') throw new Error('COSE_Key must be a map');
+  const get = (label: number) => item.entries.find(([key]) => isLabel(key, label))?.[1];
+  const kty = get(1);
+  if (!kty || kty.kind !== 'uint' || kty.value !== 1n) throw new Error('kty must be OKP (1)');
+  const alg = get(3);
+  if (!alg || alg.kind !== 'nint' || alg.value !== -8n) throw new Error('key alg must be EdDSA (-8)');
+  const crv = get(-1);
+  if (!crv || crv.kind !== 'uint' || crv.value !== 6n) throw new Error('crv must be Ed25519 (6)');
+  const x = get(-2);
+  if (!x || x.kind !== 'bytes' || x.value.length !== 32) throw new Error('x must be a 32-byte public key');
+  return x.value;
 }
 
 /** RFC 9052 Sig_structure for a COSE_Sign1 without external data. */
@@ -83,11 +128,26 @@ export async function ed25519Available(): Promise<boolean> {
   }
 }
 
+/** Ed25519 verification: WebCrypto where available, otherwise the pure-JS @noble/curves. */
+export async function verifyEd25519(signature: Uint8Array, message: Uint8Array, publicKey: Uint8Array,
+                                    webCrypto?: boolean): Promise<boolean> {
+  if (webCrypto ?? await ed25519Available()) {
+    const key = await crypto.subtle.importKey('raw', new Uint8Array(publicKey), { name: 'Ed25519' }, false,
+      ['verify']);
+    return crypto.subtle.verify({ name: 'Ed25519' }, key, new Uint8Array(signature), new Uint8Array(message));
+  }
+  try {
+    return ed25519.verify(signature, message, publicKey, { zip215: false });
+  } catch {
+    return false;
+  }
+}
+
 export interface SignatureCheck {
   /** The key hash the signature counts for (blake2b-224 of the COSE_Key). */
   keyHash: string;
-  /** True when the Ed25519 signature was verified here; null when this browser cannot verify Ed25519. */
-  verified: boolean | null;
+  /** Always true: a signature that does not verify is refused, never returned. */
+  verified: true;
 }
 
 /**
@@ -95,30 +155,34 @@ export interface SignatureCheck {
  * it would not count. See the file comment for what is checked.
  */
 export async function checkSignature(coseSign1Hex: string, coseKeyHex: string, body: Uint8Array,
-                                     addressNetworkId: number): Promise<SignatureCheck> {
-  const sign1 = parseCoseSign1(fromHex(coseSign1Hex));
-  if (sign1.hashed === true || !sign1.payload) throw new Error('the signature is over a hash of the payload, not the body');
-  if (!equalBytes(sign1.payload, body)) throw new Error('the signature is over other bytes than this command\'s body');
-  if (sign1.algorithm !== null && sign1.algorithm !== -8) throw new Error('the signature is not EdDSA');
-  if (!sign1.protectedAddress) throw new Error('the signature names no address in its protected header');
+                                     addressNetworkId: number, webCrypto?: boolean): Promise<SignatureCheck> {
+  const sign1Bytes = fromHex(coseSign1Hex);
+  const keyBytes = fromHex(coseKeyHex);
+  if (sign1Bytes.length < 1 || sign1Bytes.length > MAX_PART_BYTES || keyBytes.length < 1
+    || keyBytes.length > MAX_PART_BYTES || sign1Bytes.length + keyBytes.length > MAX_TOTAL_BYTES) {
+    throw new Error(`a COSE part is 1 to ${MAX_PART_BYTES} bytes`);
+  }
+  const publicKey = coseKeyPublicKey(keyBytes);
+  checkHeaders(sign1Bytes);
+  const sign1 = parseCoseSign1(sign1Bytes);
+  if (!sign1.payload || !equalBytes(sign1.payload, body)) {
+    throw new Error('the signature is over other bytes than this command\'s body');
+  }
   let credential;
   try {
-    credential = credentialFromAddress(sign1.protectedAddress);
+    credential = credentialFromAddress(sign1.protectedAddress!);
   } catch (error) {
     throw new Error(`the signing address has no key credential (${(error as Error).message})`);
   }
   if (credential.addressNetworkId !== addressNetworkId) {
     throw new Error(`the signing address is on network ${credential.addressNetworkId}, the chain on ${addressNetworkId}`);
   }
-  const publicKey = coseKeyPublicKey(fromHex(coseKeyHex));
   const keyHash = keyHashOf(publicKey);
   if (keyHash !== credential.keyHash) throw new Error('the COSE_Key is not the signing address\'s key');
   if (sign1.signature.length !== 64) throw new Error('an Ed25519 signature is 64 bytes');
-  if (!(await ed25519Available())) return { keyHash, verified: null };
-  const key = await crypto.subtle.importKey('raw', new Uint8Array(publicKey), { name: 'Ed25519' }, false, ['verify']);
-  const ok = await crypto.subtle.verify({ name: 'Ed25519' }, key, new Uint8Array(sign1.signature),
-    new Uint8Array(sigStructure(sign1.protectedBytes, sign1.payload)));
-  if (!ok) throw new Error('the Ed25519 signature does not verify');
+  if (!await verifyEd25519(sign1.signature, sigStructure(sign1.protectedBytes, sign1.payload), publicKey, webCrypto)) {
+    throw new Error('the Ed25519 signature does not verify');
+  }
   return { keyHash, verified: true };
 }
 
