@@ -7,7 +7,7 @@ import type { AccountView, Balance, ForcedTransferView } from '../lib/api';
 import { accountIdBech32 } from '../lib/ids';
 import { ACCOUNT, accountControls, CONTROLLED_USDM, INFO, USDM } from '../test/fixtures';
 import { BalanceCard } from './Balances';
-import { ForcedTransfers, HoldBanner, KycLine } from './Controls';
+import { ForcedTransfers, HoldBanner, IssuerControls, KycLine } from './Controls';
 import { ISSUER_VECTORS } from '../test/issuerVectors';
 import { LedgerPanel } from './Ledger';
 
@@ -111,6 +111,18 @@ describe('KYC status per asset (ADR-066 D6a), from the domain API\'s real answer
     cleanup();
     const { container } = render(<KycLine view={r.aliceKyc} vaultId={'01'.repeat(32)} />);
     expect(container.textContent).toBe('');
+  });
+
+  it('shows the ledger\'s KYC policy and the L1 KYC checks apart, from the controls view', () => {
+    const controls = r.vaultControls.controls!;
+    render(<IssuerControls controls={controls} />);
+    expect(screen.getByTestId('kyc-ledger').textContent).toBe('to send and to receive');
+    expect(screen.getByTestId('kyc-l1').textContent).toMatch(/^none/);
+  });
+
+  it('says when it was judged: at the committed block time', () => {
+    render(<KycLine view={r.aliceKyc} vaultId={usdm.vaultId} />);
+    expect(screen.getByTestId('kyc-line').textContent).toContain('Judged at the block time of height 3');
   });
 
   it('adds the CIP-113 exit note to a controlled token\'s restriction', () => {

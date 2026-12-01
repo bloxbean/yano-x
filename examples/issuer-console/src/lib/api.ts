@@ -56,6 +56,8 @@ export interface ControlsView {
   issuerTopic: string;
   proof: ProofRef;
   pauseProof: ProofRef;
+  /** The ledger's KYC flags now and the L1 substandard's own KYC checks (NONE, or UNKNOWN), shown apart. */
+  kyc?: { ledgerRequireSender: boolean; ledgerRequireReceiver: boolean; l1Kyc: string };
 }
 
 export interface VaultView {
@@ -98,9 +100,10 @@ export interface AssetControlStatus {
   freeze: IssuerFlagView | null;
   issuerPaused: boolean;
   transfersEnabled?: boolean;
+  /** With KYC set: verified now; null without a policy, or when the node cannot judge it (no block time). */
   kycVerified?: boolean | null;
-  canSend: boolean;
-  canReceive: boolean;
+  canSend: boolean | null;
+  canReceive: boolean | null;
 }
 
 export interface AccountControlsView {
@@ -149,7 +152,7 @@ export interface KycAttestationView {
   issuedAtMs?: number;
   expiresAtMs?: number;
   revoked?: boolean;
-  validNow?: boolean;
+  validNow?: boolean | null;
   claimsHash?: string;
   proof: ProofRef;
 }
@@ -160,9 +163,10 @@ export interface AccountKycAsset {
   kycEnabled: boolean;
   requireSender: boolean;
   requireReceiver: boolean;
-  verified: boolean;
-  canSendByKyc: boolean;
-  canReceiveByKyc: boolean;
+  /** Null: unknown, the node had no committed block time to judge expiry. */
+  verified: boolean | null;
+  canSendByKyc: boolean | null;
+  canReceiveByKyc: boolean | null;
   attestations: KycAttestationView[];
 }
 
@@ -170,7 +174,8 @@ export interface AccountKycView {
   accountId: string;
   committed: Committed;
   checkedAtMs?: number;
-  checkedAtBlockTimeMs?: number;
+  checkedAtBlockTimeMs?: number | null;
+  checkedAtHeight?: number;
   assets: AccountKycAsset[];
 }
 
@@ -186,6 +191,24 @@ export interface AssembledAttestation {
   topic: string;
   bodyHex: string;
   revocation: boolean;
+}
+
+/** vaults/{vault}/frozen: the accounts frozen now, most recently first frozen first. */
+export interface FrozenPage {
+  committed: Committed;
+  /** A freeze refuses only while the vault's FREEZE power is set (ADR-066 D2). */
+  freezeEffective: boolean;
+  frozen: { sequence: number; accountId: string; reasonHash: string; commandId: string; height: number;
+    proof: ProofRef }[];
+  nextBefore: number | null;
+}
+
+/** vaults/{vault}/issuer-receipts: the vault's issuer receipts, newest first. */
+export interface ReceiptPage {
+  committed: Committed;
+  receipts: { sequence: number; commandId: string; action: number; reasonHash: string | null;
+    outcome: 'ACCEPTED' | 'REJECTED'; reason: string; reasonText: string | null; height: number; proof: ProofRef }[];
+  nextBefore: number | null;
 }
 
 export interface IssuerReceiptView {
@@ -263,8 +286,8 @@ export class IssuerApi {
   kycVerifiers = (before = 0) => this.get<KnownVerifiersPage>(`kyc/verifiers?limit=64${before > 0 ? `&before=${before}`
     : ''}`);
   /** The node's canonical attestation body, compared with the console's (KycAttestationV1.Body). */
-  encodeAttestation = (request: { account: string; verifier: string; seq: number; issuedAtMs: number;
-    expiresAtMs: number; claimsHash: string }) => this.post<{ bodyHex: string; revocation: boolean }>(
+  encodeAttestation = (request: { account: string; verifier: string; seq: string; issuedAtMs: string;
+    expiresAtMs: string; claimsHash: string }) => this.post<{ bodyHex: string; revocation: boolean }>(
     'kyc/attestations/encode', request);
   /** Assembles and pre-checks an attestation as the ledger will (signature, verifier, account, seq). */
   assembleAttestation = (request: { bodyHex: string; coseSign1Hex: string; coseKeyHex: string }) =>
@@ -272,8 +295,13 @@ export class IssuerApi {
   issuerReceipt = (vaultId: string, commandId: string) =>
     this.get<IssuerReceiptView>(`issuer-receipts/${hexPath(vaultId, 32)}/${hexPath(commandId, 32)}`);
   refusalCodes = () => this.get<{ refusals: Record<string, string> }>('refusal-codes');
+  frozen = (vaultId: string, before = 0) => this.get<FrozenPage>(`vaults/${hexPath(vaultId, 32)}/frozen?limit=20`
+    + `${before > 0 ? `&before=${before}` : ''}`);
+  receipts = (vaultId: string, before = 0) => this.get<ReceiptPage>(`vaults/${hexPath(vaultId, 32)}/issuer-receipts?`
+    + `limit=20${before > 0 ? `&before=${before}` : ''}`);
   /** The node's canonical body bytes for a JSON-described command (cross-checked against the local encoding). */
-  encode = (request: { vaultId: string; commandId: string; notAfterMs: number; action: Record<string, unknown> }) =>
+  /** Numbers travel as decimal strings: the node reads any length and answers 422 OUT_OF_RANGE above 2^63-1. */
+  encode = (request: { vaultId: string; commandId: string; notAfterMs: string; action: Record<string, unknown> }) =>
     this.post<EncodedCommand>('issuer-commands/encode', request);
   /** Assembles the message and pre-checks it as the ledger will (signatures, threshold, expiry, replay). */
   assemble = (request: { bodyHex: string; signatures: { coseSign1Hex: string; coseKeyHex: string }[] }) =>

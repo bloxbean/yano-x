@@ -29,7 +29,8 @@ const CONTROLS_E2E = { ...CONTROLS, powers: [...CONTROLS.powers, 'KYC'], roles: 
   freezer: { enabled: true, holder: null, heldByAdmin: true },
   kycManager: { enabled: true, holder: null, heldByAdmin: true } },
   kycPolicy: { requireSender: false, requireReceiver: true, verifiers: [W3.keyHash] },
-  trustLabels: [...CONTROLS.trustLabels, 'KYC_POLICY'] };
+  trustLabels: [...CONTROLS.trustLabels, 'KYC_POLICY'],
+  kyc: { ledgerRequireSender: false, ledgerRequireReceiver: true, l1Kyc: 'NONE' } };
 const VAULT = { ...USDM, controls: CONTROLS_E2E };
 
 interface Mock {
@@ -68,7 +69,26 @@ async function mockNode(page: Page): Promise<Mock> {
     }
     if (!path.startsWith(BASE)) return json({ error: 'NOT_FOUND', message: path }, 404);
     const route_ = path.slice(BASE.length);
-    if (route_ === 'info') return json({ ...INFO, committed, vaults: [INFO.vaults[0], VAULT] });
+    if (route_ === 'info') {
+      return json({ ...INFO, committed, issuerMaxTtlMs: 86_400_000, vaults: [INFO.vaults[0], VAULT] });
+    }
+    if (route_ === 'refusal-codes') {
+      return json({ refusals: { RECIPIENT_FROZEN: 'The node says: the recipient is frozen for this asset.' } });
+    }
+    if (route_ === `vaults/${V.vaultId}/frozen`) {
+      return json({ committed, freezeEffective: true, nextBefore: null, scanned: 1, frozen: [...mock.frozen]
+        .map((accountId, i) => ({ sequence: i, accountId, reasonHash: V.reasonHash, commandId: 'ab'.repeat(32),
+          height: 4, proof: proof('aa', null) })) });
+    }
+    if (route_ === `vaults/${V.vaultId}/issuer-receipts`) {
+      return json({ committed, nextBefore: null, receipts: mock.submitted.map((hex, i) => {
+        const command = decodeCommand(fromHex(hex)).body;
+        return { sequence: i, commandId: command.commandId, action: 0, reasonHash: V.reasonHash, outcome: 'ACCEPTED',
+          reason: '', reasonText: null, height: committed.height, proof: proof('aa', null) };
+      }).concat([{ sequence: 99, commandId: 'ef'.repeat(32), action: 2, reasonHash: V.reasonHash,
+        outcome: 'REJECTED' as const, reason: 'RECIPIENT_FROZEN', reasonText: null, height: 5,
+        proof: proof('aa', null) }] as never[]) });
+    }
     if (route_ === `vaults/${V.vaultId}/controls`) {
       return json({ committed, vault: VAULT, declared: { ...CONTROLS_E2E }, controls: CONTROLS_E2E });
     }
@@ -239,6 +259,11 @@ test('view a controlled vault: powers, admin and roles with their M-of-N, pause 
   await expect(page.getByTestId('forced-0')).toContainText('25 USDM');
   await expect(page.getByTestId('forced-0').getByTestId('forced-from')).toHaveAttribute('data-bech32',
     accountIdBech32(HOLDER, 0));
+  // The node's frozen list and receipts, with the node's own refusal words.
+  await expect(page.getByTestId(`frozen-${FROZEN}`).getByTestId('frozen-account')).toHaveAttribute('data-hex', FROZEN);
+  await expect(page.getByTestId(`listed-receipt-${'ef'.repeat(32)}`)).toContainText('Command refused: RECIPIENT_FROZEN');
+  await expect(page.getByTestId(`listed-receipt-${'ef'.repeat(32)}`)).toContainText('The node says');
+  await expect(page.getByTestId('kyc-l1')).toContainText('none');
   await page.getByTestId('check-account').fill(accountIdBech32(FROZEN, 0));
   await expect(page.getByTestId('account-check').getByTestId('status-frozen')).toBeVisible();
   await shot(page, '01-vault.png');
@@ -287,6 +312,9 @@ test('a 2-of-3 freeze: sign in this browser, add a co-signer\'s signature from a
     await expect(page.getByTestId('threshold-status')).toHaveAttribute('data-met', 'true');
     await shot(page, '03-threshold-met.png');
 
+    // Validity defaults to an hour within the 24 h issuer window the node reports (issuerMaxTtlMs).
+    const expiry = Number((await page.getByTestId('fact-expiry').textContent())?.match(/in (\d+)m/)?.[1] ?? 0);
+    expect(expiry).toBeGreaterThanOrEqual(58);
     await page.getByTestId('submit').click();
     await expect(page.getByTestId('submitted').getByTestId('receipt-outcome')).toContainText('Command applied at height');
     expect(mock.submitted).toHaveLength(1);

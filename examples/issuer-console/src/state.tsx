@@ -9,7 +9,7 @@ import {
 } from 'react';
 import { discoverChain, IssuerApi, type Info } from './lib/api';
 import { loadConfig, loadScript, type ConsoleConfig } from './lib/config';
-import { errorMessage } from './lib/errors';
+import { errorMessage, setNodeRefusals } from './lib/errors';
 import { loadHistory, saveHistory, type SubmittedCommand } from './lib/history';
 import type { SigningRequest } from './lib/signing';
 import { installedWallets, type WalletDescriptor } from './lib/wallet';
@@ -55,6 +55,10 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
   const infoQuery = useQuery({ queryKey: ['info', api?.chainId], queryFn: () => api!.info(), enabled: !!api,
     refetchInterval: 5_000, retry: 1 });
   const info = infoQuery.data;
+  // The node's plain words for refusal codes; the console's own table stays the fallback.
+  const refusals = useQuery({ queryKey: ['refusal-codes', api?.chainId], queryFn: () => api!.refusalCodes(),
+    enabled: !!api, staleTime: Infinity, retry: false });
+  useEffect(() => setNodeRefusals(refusals.data?.refusals), [refusals.data]);
   const bootError = chain.error || (!info && infoQuery.error)
     ? `Cannot reach an asset-payments chain at ${config.data?.nodeUrl}: ${errorMessage(chain.error ?? infoQuery.error)}`
     : null;

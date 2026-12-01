@@ -96,7 +96,7 @@ export async function compose(api: Pick<IssuerApi, 'encode'>, info: Info, input:
   const notAfterMs = now + Math.floor(input.validityMs);
   const bytes = encodeBody({ domainId: info.domainId, vaultId: input.vault.vaultId, action: input.action, commandId,
     notAfterMs: BigInt(notAfterMs) });
-  const remote = await api.encode({ vaultId: input.vault.vaultId, commandId, notAfterMs,
+  const remote = await api.encode({ vaultId: input.vault.vaultId, commandId, notAfterMs: String(notAfterMs),
     action: actionJson(input.action) });
   if (remote.bodyHex !== toHex(bytes) || remote.commandId !== commandId) {
     throw new Error('the node encodes this command differently from this console; refusing to sign');
@@ -194,8 +194,9 @@ export function forcedTransferProblem(amount: bigint, from: AccountStatus, to: A
 export async function composeAttestation(api: Pick<IssuerApi, 'encodeAttestation'>, body: Attestation):
   Promise<Uint8Array> {
   const bytes = encodeAttestationBody(body);
-  const remote = await api.encodeAttestation({ account: body.account, verifier: body.verifier, seq: Number(body.seq),
-    issuedAtMs: Number(body.issuedAtMs), expiresAtMs: Number(body.expiresAtMs), claimsHash: body.claimsHash });
+  const remote = await api.encodeAttestation({ account: body.account, verifier: body.verifier,
+    seq: body.seq.toString(), issuedAtMs: body.issuedAtMs.toString(), expiresAtMs: body.expiresAtMs.toString(),
+    claimsHash: body.claimsHash });
   if (remote.bodyHex !== toHex(bytes)) {
     throw new Error('the node encodes this attestation differently from this console; refusing to sign');
   }

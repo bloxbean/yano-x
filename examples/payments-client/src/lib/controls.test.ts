@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { accountControls, USDM, USDM_CONTROLS } from '../test/fixtures';
 import {
-  authorityRows, controlLabels, restrictionOf, restrictionText, transferRefusal, trustLabelText, withdrawalRefusal
+  authorityRows, controlLabels, kycSummary, restrictionOf, restrictionText, transferRefusal, trustLabelText,
+  withdrawalRefusal
 } from './controls';
-import { describeCode } from './errors';
+import { describeCode, setNodeRefusals } from './errors';
 
 const OTHER = 'cd'.repeat(28);
 
@@ -76,5 +77,27 @@ describe('the trust label additions (ADR-066 D9)', () => {
     expect(controlLabels(['ISSUER_CONTROLLED', ...USDM_CONTROLS.trustLabels]).map(trustLabelText)).toEqual([
       'Issuer can freeze accounts', 'Issuer can force transfers', 'Issuer can pause transfers']);
     expect(controlLabels(undefined)).toEqual([]);
+  });
+});
+
+describe('KYC that the node cannot judge (no committed block time)', () => {
+  it('is unknown: never shown as unverified, never a refusal', () => {
+    const unknown = accountControls();
+    unknown.assets[0] = { ...unknown.assets[0], canSend: null, canReceive: null, kycVerified: null };
+    expect(transferRefusal(unknown, unknown, USDM.vaultId)).toBeNull();
+    const view = { accountId: 'aa', committed: { height: 3, stateRoot: '' }, checkedAtBlockTimeMs: null,
+      checkedAtHeight: 3, assets: [{ vaultId: USDM.vaultId, asset: USDM.asset, ticker: 'USDM', decimals: 6,
+        kycEnabled: true, requireSender: true, requireReceiver: false, verified: null, canSendByKyc: null,
+        canReceiveByKyc: true, attestations: [] }] };
+    expect(transferRefusal(accountControls(), null, USDM.vaultId, { senderKyc: view })).toBeNull();
+    expect(kycSummary(view, USDM.vaultId)).toMatchObject({ verified: null, text: expect.stringMatching(/unknown/) });
+  });
+
+  it('prefers the node\'s refusal words, keeping the client\'s table as the fallback', () => {
+    setNodeRefusals({ KYC_REQUIRED: 'Node words for KYC.' });
+    expect(describeCode('KYC_REQUIRED')).toBe('Node words for KYC.');
+    expect(describeCode('ACCOUNT_FROZEN')).toMatch(/frozen this account/);
+    setNodeRefusals(undefined);
+    expect(describeCode('KYC_REQUIRED')).toMatch(/KYC attestation/);
   });
 });

@@ -2,6 +2,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { AccountControlsView } from '../lib/api';
 import { accountIdBech32 } from '../lib/ids';
 import { reasonHash } from '../lib/issuer';
 import { CONTROLS, INFO, USDM } from '../test/fixtures';
@@ -12,7 +13,7 @@ const api = {
   chainId: 'c',
   account: vi.fn(async (id: string) => ({ accountId: id, committed: INFO.committed, registered: true,
     balances: [{ vaultId: USDM.vaultId, available: '5000000', decimals: 6, ticker: 'USDM' }] })),
-  accountControls: vi.fn(async (id: string) => ({ accountId: id, committed: INFO.committed, held: false, hold: null,
+  accountControls: vi.fn(async (id: string): Promise<AccountControlsView> => ({ accountId: id, committed: INFO.committed, held: false, hold: null,
     assets: [{ vaultId: USDM.vaultId, ticker: 'USDM', frozen: id === FROZEN, freeze: null, issuerPaused: false,
       canSend: true, canReceive: true }] })),
   encode: vi.fn(),
@@ -82,5 +83,19 @@ describe('composing', () => {
     fireEvent.change(screen.getByTestId('account'), { target: { value: '44'.repeat(28) } });
     await waitFor(() => expect(screen.getByTestId('compose-incomplete').textContent).toMatch(/Cannot read the account/));
     expect((screen.getByTestId('compose-go') as HTMLButtonElement).disabled).toBe(true);
+  });
+  it('shows an unjudgeable KYC as unknown and does not refuse on it', async () => {
+    const UNKNOWN = '66'.repeat(28);
+    api.accountControls.mockImplementation(async (id: string) => ({ accountId: id, committed: INFO.committed,
+      held: false, hold: null, assets: [{ vaultId: USDM.vaultId, ticker: 'USDM', frozen: false, freeze: null,
+        issuerPaused: false, kycVerified: id === UNKNOWN ? null : true, canSend: null, canReceive: null }] }));
+    renderCompose({ ...USDM, controls: { ...CONTROLS, powers: [...CONTROLS.powers, 'KYC'] } });
+    fireEvent.click(screen.getByTestId('tab-forced'));
+    fireEvent.change(screen.getByTestId('forced-from'), { target: { value: '11'.repeat(28) } });
+    fireEvent.change(screen.getByTestId('forced-to'), { target: { value: UNKNOWN } });
+    fireEvent.change(screen.getByTestId('forced-amount'), { target: { value: '1' } });
+    await waitFor(() => expect(screen.getAllByTestId('status-kyc').map((node) => node.textContent))
+      .toContain('KYC unknown'));
+    expect(screen.queryByTestId('compose-refusal')).toBeNull();
   });
 });

@@ -3,6 +3,8 @@ import {
   accountStatus, assembleAndSubmit, compose, composeAttestation, composeProblem, forcedTransferProblem, resolveAccount,
   submitAttestation, validityBounds
 } from './flows';
+import { ApiError } from './lib/api';
+import { errorMessage } from './lib/errors';
 import { fromHex, toHex } from './lib/hex';
 import { accountIdBech32 } from './lib/ids';
 import { decodeBody, encodeBody, encodeCommand, ISSUER_TOPIC, type IssuerAction } from './lib/issuer';
@@ -19,7 +21,7 @@ const freeze: IssuerAction = { type: 'FREEZE_ACCOUNT', account: A, reasonHash: V
 /** A node whose encoder agrees with the console unless told otherwise. */
 function node(wrong?: 'encode' | 'assemble') {
   return {
-    encode: vi.fn(async (request: { vaultId: string; commandId: string; notAfterMs: number }) => {
+    encode: vi.fn(async (request: { vaultId: string; commandId: string; notAfterMs: string }) => {
       const action = freeze;
       const hex = toHex(encodeBody({ domainId: V.domainId, vaultId: request.vaultId, action,
         commandId: request.commandId, notAfterMs: BigInt(request.notAfterMs) }));
@@ -45,7 +47,7 @@ describe('composing a command', () => {
     const body = decodeBody(fromHex(request.bodyHex));
     expect(body).toMatchObject({ domainId: V.domainId, vaultId: V.vaultId, notAfterMs: 1_300_000n, action: freeze });
     expect(request.commandId).toMatch(/^[0-9a-f]{64}$/);
-    expect(api.encode.mock.calls[0][0]).toMatchObject({ commandId: request.commandId, notAfterMs: 1_300_000 });
+    expect(api.encode.mock.calls[0][0]).toMatchObject({ commandId: request.commandId, notAfterMs: '1300000' });
     expect(request.reasonText).toBeUndefined();
     const again = await compose(api, INFO, { vault: USDM, action: freeze, validityMs: 300_000 });
     expect(again.commandId).not.toBe(request.commandId);
@@ -57,6 +59,18 @@ describe('composing a command', () => {
       defaultMs: 3_600_000 });
     expect(validityBounds({ ...INFO, maxIntentTtlMs: 40_000 })).toEqual({ minMs: 36_000, maxMs: 36_000,
       defaultMs: 36_000 });
+  });
+
+  it('surfaces the encoder\'s OUT_OF_RANGE (422) and malformed-number (400) answers in plain words', async () => {
+    const answer = (status: number, code: string) => ({ encode: async () => {
+      throw new ApiError(status, code, 'notAfterMs is 0..2^63-1');
+    } });
+    const out = await compose(answer(422, 'OUT_OF_RANGE'), INFO, { vault: USDM, action: freeze, validityMs: 300_000 })
+      .then(() => null, (error: unknown) => error);
+    expect(errorMessage(out)).toMatch(/^A value is larger than the ledger stores.*\(OUT_OF_RANGE: /);
+    const bad = await compose(answer(400, 'INVALID_NOTAFTERMS'), INFO, { vault: USDM, action: freeze,
+      validityMs: 300_000 }).then(() => null, (error: unknown) => error);
+    expect(errorMessage(bad)).toMatch(/malformed value.*\(INVALID_NOTAFTERMS: /);
   });
 
   it('refuses to sign what the node encodes differently, or a validity beyond the TTL', async () => {

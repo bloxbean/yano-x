@@ -32,6 +32,8 @@ const MESSAGES: Record<string, string> = {
   ACCOUNT_HELD: 'The ledger\'s members hold this account for every asset.',
   ASSET_PAUSED_BY_ISSUER: 'The issuer has paused this asset\'s transfers and withdrawals.',
   // Domain API pre-checks (issuer-commands/encode and message).
+  OUT_OF_RANGE: 'A value is larger than the ledger stores (0 to 2^63-1, 9223372036854775807): a message carrying it '
+    + 'would never be accepted.',
   NOT_AUTHORIZED: 'The signatures do not meet the threshold of the action\'s current authority (its role holder or the '
     + 'admin; both admins for a rotation), or one does not sign this body.',
   EXPIRED: 'The command has expired, or its expiry is further out than the chain\'s TTL allows.',
@@ -44,8 +46,21 @@ const MESSAGES: Record<string, string> = {
   NOT_A_PAYMENTS_CHAIN: 'This chain is not an asset-payments ledger.',
 };
 
+/** The node's words for each refusal code (payments/refusal-codes), once read; preferred over the table above. */
+let nodeWords: Record<string, string> = {};
+
+export function setNodeRefusals(words: Record<string, string> | undefined): void {
+  nodeWords = Object.fromEntries(Object.entries(words ?? {}).filter(([code, text]) =>
+    /^[A-Z0-9_]{1,64}$/.test(code) && typeof text === 'string' && text.length > 0 && text.length <= 600));
+}
+
 export function describeCode(code: string | null | undefined): string | undefined {
-  return code ? MESSAGES[code] : undefined;
+  if (!code) return undefined;
+  if (nodeWords[code] ?? MESSAGES[code]) return nodeWords[code] ?? MESSAGES[code];
+  // The encoders' 400 answers: INVALID_SEQ, INVALID_NOTAFTERMS, ... a malformed or fractional number.
+  if (code.startsWith('INVALID_')) return 'The node refused a malformed value: numbers are whole, non-negative and '
+    + 'written in decimal.';
+  return undefined;
 }
 
 export function errorMessage(error: unknown): string {

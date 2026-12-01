@@ -11,6 +11,7 @@ import type { AuthorityView, ControlsView, ForcedTransferView, VaultView } from 
 import { formatUnits } from '../lib/amounts';
 import { assetIdText, POWER_TEXT, ROLE_TEXT, short, vaultLabel } from '../lib/display';
 import { describeCode, errorMessage } from '../lib/errors';
+import { ACTION_TITLES, ACTION_TYPES } from '../lib/issuer';
 import { receiptState } from '../lib/receipt';
 import { useConsole } from '../state';
 import { Badge, Button, Card, EmptyState, ErrorBox, Field, inputClass, Mono, Skeleton } from '../ui';
@@ -128,6 +129,13 @@ export function ControlsCard({ vault, controls, declaredPowers }: { vault: Vault
             <span className="flex flex-col gap-0.5">{controls.kycPolicy.verifiers.map((key) =>
               <Mono key={key} className="break-all text-[11px]" data-testid="kyc-policy-verifier">{key}</Mono>)}</span>
           </>) : <span className="text-xs text-muted">No policy set.</span>}
+          {controls.kyc && <dl className="grid grid-cols-[auto_1fr] gap-x-3 text-xs" data-testid="kyc-split">
+            <dt className="text-faint">In the ledger</dt><dd data-testid="kyc-ledger">{[
+              controls.kyc.ledgerRequireSender && 'to send', controls.kyc.ledgerRequireReceiver && 'to receive']
+              .filter(Boolean).join(' and ') || 'not required'}</dd>
+            <dt className="text-faint">On Cardano (L1)</dt><dd data-testid="kyc-l1">{controls.kyc.l1Kyc === 'NONE'
+              ? 'none: the token\'s own L1 rules check no KYC' : 'unknown: its L1 rules may check KYC on exit'}</dd>
+          </dl>}
           <p className="text-[11px] text-faint">A forced transfer's destination must always be verified. Deposits,
             withdrawals, forced withdrawals and exits are never gated by KYC.</p>
         </div>
@@ -140,15 +148,50 @@ export function ControlsCard({ vault, controls, declaredPowers }: { vault: Vault
 }
 
 /** An account's freeze and hold for this vault. The API lists no frozen accounts, so the issuer checks one by one. */
+/** The accounts frozen for this vault now, most recently first frozen first (vaults/{id}/frozen). */
+export function FrozenAccounts({ vault }: { vault: VaultView }) {
+  const { api, info } = useConsole();
+  const [before, setBefore] = useState(0);
+  const page = useQuery({ queryKey: ['vault-frozen', api?.chainId, vault.vaultId, before],
+    queryFn: () => api!.frozen(vault.vaultId, before), enabled: !!api, refetchInterval: before === 0 ? 10_000 : false });
+  const networkId = info?.intentDomain.addressNetworkId ?? 0;
+  return (
+    <Card className="space-y-3 p-5" data-testid="frozen-accounts">
+      <h3 className="flex items-center gap-2 font-semibold"><Ban size={16} className="text-rose" /> Frozen accounts</h3>
+      {page.isLoading && <Skeleton className="h-12 w-full" />}
+      {page.isError && <ErrorBox>{errorMessage(page.error)}</ErrorBox>}
+      {page.data && !page.data.freezeEffective && <p className="text-xs text-amber" data-testid="freeze-inert">The
+        vault's FREEZE power is not set (removed by the members): these freezes refuse nothing now.</p>}
+      {page.data && page.data.frozen.length === 0 && <p className="text-sm text-muted" data-testid="frozen-none">No
+        account is frozen{before ? ' among older entries' : ''}.</p>}
+      <ul className="space-y-2">
+        {page.data?.frozen.map((entry) => (
+          <li key={entry.accountId} className="space-y-1 rounded-xl border border-line/70 bg-surface-2 px-3 py-2 text-xs"
+            data-testid={`frozen-${entry.accountId}`}>
+            <AccountIds accountId={entry.accountId} networkId={networkId} testId="frozen-account" />
+            <div className="text-faint">since height {entry.height}, command <Mono>{short(entry.commandId, 6)}</Mono>,
+              reason hash <Mono>{short(entry.reasonHash, 6)}</Mono></div>
+          </li>
+        ))}
+      </ul>
+      {page.data && (page.data.nextBefore || before > 0) && (
+        <div className="flex gap-2">
+          {before > 0 && <Button variant="subtle" onClick={() => setBefore(0)}>Newest</Button>}
+          {page.data.nextBefore && <Button variant="subtle" onClick={() => setBefore(page.data!.nextBefore!)}>Older</Button>}
+        </div>
+      )}
+    </Card>
+  );
+}
+
 export function AccountCheck({ vault }: { vault: VaultView }) {
   const [text, setText] = useState('');
   return (
     <Card className="space-y-3 p-5" data-testid="account-check">
       <h3 className="flex items-center gap-2 font-semibold"><Search size={16} className="text-accent" /> Check an account</h3>
       <AccountField label="Account" value={text} onChange={setText} vaultId={vault.vaultId} decimals={vault.decimals}
-        ticker={vaultLabel(vault)} testId="check-account" />
-      <p className="text-[11px] text-faint">The node serves an account's freeze and hold, not a list of frozen accounts;
-        the commands this browser submitted are under Issuer receipts.</p>
+        ticker={vaultLabel(vault)} testId="check-account" kyc={vault.controls?.powers.includes('KYC')} />
+      <p className="text-[11px] text-faint">An account's registration, balance, freeze, hold and KYC for this asset.</p>
     </Card>
   );
 }
@@ -265,16 +308,48 @@ export function ReceiptLine({ vaultId, commandId, notAfterMs, title }: { vaultId
 }
 
 export function IssuerReceipts({ vault }: { vault: VaultView }) {
-  const { history } = useConsole();
+  const { api, history } = useConsole();
   const [lookup, setLookup] = useState('');
   const [shown, setShown] = useState<string | null>(null);
-  const mine = history.filter((entry) => entry.vaultId === vault.vaultId);
+  const [before, setBefore] = useState(0);
+  const page = useQuery({ queryKey: ['vault-receipts', api?.chainId, vault.vaultId, before],
+    queryFn: () => api!.receipts(vault.vaultId, before), enabled: !!api, refetchInterval: before === 0 ? 5_000 : false });
+  const listed = new Set(page.data?.receipts.map((receipt) => receipt.commandId) ?? []);
+  // Commands this browser submitted that the node's page does not show yet (pending, or without a receipt).
+  const mine = history.filter((entry) => entry.vaultId === vault.vaultId && !listed.has(entry.commandId));
+  const titles = new Map(history.map((entry) => [entry.commandId, entry.title]));
   const valid = /^[0-9a-f]{64}$/.test(lookup.trim().toLowerCase());
   return (
     <Card className="space-y-3 p-5" data-testid="issuer-receipts">
       <h3 className="flex items-center gap-2 font-semibold"><History size={16} className="text-accent" /> Issuer receipts</h3>
-      {mine.length === 0 && !shown && <EmptyState icon={<Ban size={18} />} title="No commands from this browser yet">
-        The ledger writes a receipt for every authenticated command, applied or refused.</EmptyState>}
+      {page.isError && <ErrorBox>{errorMessage(page.error)}</ErrorBox>}
+      {page.data && page.data.receipts.length === 0 && mine.length === 0 && !shown && (
+        <EmptyState icon={<Ban size={18} />} title="No issuer receipts">
+          The ledger writes a receipt for every authenticated command, applied or refused.</EmptyState>)}
+      <ul className="space-y-2" data-testid="vault-receipts">
+        {page.data?.receipts.map((receipt) => (
+          <li key={receipt.sequence} className="space-y-1 rounded-xl border border-line/70 bg-surface-2 px-3 py-2 text-xs"
+            data-testid={`listed-receipt-${receipt.commandId}`}>
+            <div className="flex flex-wrap items-center gap-2">
+              <b>{titles.get(receipt.commandId) ?? ACTION_TITLES[ACTION_TYPES[receipt.action]] ?? `action ${receipt.action}`}</b>
+              <Mono>{short(receipt.commandId, 8)}</Mono>
+              {receipt.outcome === 'ACCEPTED'
+                ? <Badge tone="accent" data-testid="receipt-outcome">Command applied at height {receipt.height}</Badge>
+                : <Badge tone="rose" data-testid="receipt-outcome">Command refused: {receipt.reason}</Badge>}
+            </div>
+            {receipt.outcome === 'REJECTED' && <p className="text-rose">{describeCode(receipt.reason)
+              ?? receipt.reasonText ?? 'The ledger refused it.'}</p>}
+            {receipt.reasonHash && <p className="text-faint">Reason hash <Mono className="break-all">{receipt.reasonHash}
+            </Mono></p>}
+          </li>
+        ))}
+      </ul>
+      {page.data && (page.data.nextBefore || before > 0) && (
+        <div className="flex gap-2">
+          {before > 0 && <Button variant="subtle" onClick={() => setBefore(0)}>Newest</Button>}
+          {page.data.nextBefore && <Button variant="subtle" onClick={() => setBefore(page.data!.nextBefore!)}>Older</Button>}
+        </div>
+      )}
       <ul className="space-y-2">
         {shown && <ReceiptLine vaultId={vault.vaultId} commandId={shown} notAfterMs={null} title="Looked up" />}
         {mine.map((entry) => <ReceiptLine key={entry.commandId} vaultId={entry.vaultId} commandId={entry.commandId}
@@ -342,6 +417,7 @@ export function VaultOverview({ vault }: { vault: VaultView }) {
       </div>
       <div className="space-y-6">
         <IssuerReceipts vault={vault} />
+        {controls.powers.includes('FREEZE') && <FrozenAccounts vault={vault} />}
         <AccountCheck vault={vault} />
         {controls.powers.includes('KYC') && <KnownVerifiers vault={vault} />}
       </div>

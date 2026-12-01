@@ -18,7 +18,7 @@ import {
 import type { Guidance } from './lib/recovery';
 import { loadConfig, loadScript, type ClientConfig } from './lib/config';
 import { factOf } from './lib/display';
-import { describeCode, errorMessage } from './lib/errors';
+import { describeCode, errorMessage, setNodeRefusals } from './lib/errors';
 import { credentialFromAddress, type Credential } from './lib/intents';
 import type { Fact } from './lib/proof';
 import { ed25519Supported } from './lib/session';
@@ -279,6 +279,10 @@ export function PaymentsProvider({ children }: { children: ReactNode }) {
     retry: 1,
   });
   const info = infoQuery.data;
+  // The node's plain words for refusal codes; the client's own table stays the fallback.
+  const refusals = useQuery({ queryKey: ['refusal-codes', api?.chainId], queryFn: () => api!.refusalCodes(),
+    enabled: !!api, staleTime: Infinity, retry: false });
+  useEffect(() => setNodeRefusals(refusals.data?.refusals), [refusals.data]);
   const bootError = chain.error || (!info && infoQuery.error)
     ? `Cannot reach an asset-payments chain at ${config.data?.nodeUrl}: ${errorMessage(chain.error ?? infoQuery.error)}`
     : null;

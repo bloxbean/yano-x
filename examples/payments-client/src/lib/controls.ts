@@ -150,7 +150,8 @@ export function withdrawalRefusal(account: AccountControlsView, vaultId: string,
 /** The account's KYC for one asset, in words: verified by whom and until when, or what is missing. */
 export interface KycSummary {
   required: boolean;
-  verified: boolean;
+  /** Null: unknown (the node had no committed block time to judge expiry). */
+  verified: boolean | null;
   text: string;
   verifier?: string;
   expiresAtMs?: number;
@@ -161,6 +162,10 @@ export function kycSummary(view: AccountKycView | undefined, vaultId: string): K
   if (!asset?.kycEnabled) return null;
   const required = asset.requireSender || asset.requireReceiver;
   const needs = [asset.requireSender && 'send', asset.requireReceiver && 'receive'].filter(Boolean).join(' and ');
+  if (asset.verified === null) {
+    return { required, verified: null, text: 'KYC status unknown: the node could not judge expiry at the committed '
+      + 'block time' };
+  }
   const valid = asset.attestations.filter((entry) => entry.validNow)
     .sort((left, right) => (right.expiresAtMs ?? 0) - (left.expiresAtMs ?? 0))[0];
   if (asset.verified && valid) {
@@ -168,7 +173,8 @@ export function kycSummary(view: AccountKycView | undefined, vaultId: string): K
       text: `KYC verified until ${new Date(valid.expiresAtMs ?? 0).toLocaleDateString()}` };
   }
   const revoked = asset.attestations.some((entry) => entry.revoked);
-  const expired = asset.attestations.some((entry) => entry.seq !== undefined && !entry.revoked && !entry.validNow);
+  const expired = asset.attestations.some((entry) => entry.seq !== undefined && !entry.revoked
+    && entry.validNow === false);
   return { required, verified: false, text: required
     ? `Not KYC-verified${revoked ? ' (revoked)' : expired ? ' (expired)' : ''}: needed to ${needs} this asset`
     : 'Not KYC-verified (not required now)' };

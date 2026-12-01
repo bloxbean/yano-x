@@ -1,19 +1,29 @@
 # Issuer console
 
 A web console for the issuer of a controlled asset on an `asset-payments` app
-ledger (ADR-066, milestone M1). The issuer uses it to:
+ledger (ADR-066, milestones M1 and M1b), and for its KYC verifiers. The issuer
+uses it to:
 
 - **view** each controlled vault: its powers, the issuer admin's and each role's
-  M-of-N with their key hashes, the current issuer pause, the forced-transfer
-  history, issuer receipts, and any account's freeze and hold;
+  M-of-N with their key hashes, the current issuer pause, the frozen accounts,
+  the forced-transfer history, the issuer receipts, the KYC policy (the
+  ledger's flags and the L1 token's own checks, shown apart), the known
+  verifiers, and any account's freeze, hold and KYC;
 - **compose** an issuer command: `FreezeAccount`, `UnfreezeAccount`,
-  `ForcedTransfer`, `PauseTransfers`, `SetRole` or `RotateAdmin`;
+  `ForcedTransfer`, `PauseTransfers`, `SetRole`, `RotateAdmin` or
+  `SetKycPolicy`;
 - **collect** its M-of-N signatures, each signer with their own CIP-30 wallet,
   in this browser or on another machine;
 - **submit** it on the `asset-payments.issuer` topic and follow its issuer
   receipt.
 
-`SetKycPolicy` arrives with M1b. Its tab is already in the compose form, disabled.
+A **verifier** uses its **Verifier** page to attest that an account passed its
+KYC check, until a date, or to revoke that. It connects its single-key wallet
+and hashes its own record of the check (free text or a file) locally. Then it
+encodes the attestation with a `seq` greater than the stored one, signs it with
+`signData`, checks it, and submits it on `asset-payments.kyc`. The record never
+leaves the browser. The ledger stores only the account, the verifier, `seq`, the
+dates and the record's hash: no personal data (ADR-066 I65).
 
 It is a sibling of the [payments client](../payments-client/README.md), which
 holders use: same stack (Vite, React, TypeScript, Tailwind, TanStack Query), same
@@ -40,9 +50,14 @@ The console cannot make the ledger accept anything the signers did not sign.
   `issuer-commands/message`, which also pre-checks signatures, threshold, expiry
   and replay. If the two messages differ, it refuses to submit.
 - **Each signature is checked before it counts.** Its payload must be the exact
-  body, not a hash of it. Its protected address must be on the chain's network
-  and have a key credential, whose key hash is the COSE_Key's. The Ed25519
-  signature is verified with WebCrypto where the browser supports it.
+  body, not a hash of it. Its COSE_Key and headers must fit the ledger's own
+  profile (`CoseSign1Verifier`: kty OKP, alg EdDSA, crv Ed25519; only alg,
+  kid and address in the protected header; at most 4,096 bytes per part). Its
+  address must be on the chain's network (from the node's info, never from a
+  request file) and have a key credential, whose key hash is the COSE_Key's.
+  The Ed25519 signature is verified with WebCrypto, or with `@noble/curves`
+  where the browser has no Ed25519. A signature that is not verified is never
+  collected or counted.
 - **Only the configured node is contacted.** The page loads no fonts or scripts
   from elsewhere. The only exception is the Yaci DevKit wallet SDK, and only
   when `devkitWalletSdkUrl` is set (devnet).
@@ -65,7 +80,10 @@ The console cannot make the ledger accept anything the signers did not sign.
      `RECIPIENT_FROZEN`, `RECIPIENT_HELD`, `INSUFFICIENT_BALANCE`).
 
    **Encode and review** draws a fresh random `commandId` and sets `notAfterMs`
-   within the chain's TTL (`maxIntentTtlMs` from `payments/info`, less 30 s).
+   within the chain's expiry window for issuer commands (`issuerMaxTtlMs` from
+   `payments/info`, 24 h by default; `maxIntentTtlMs` on an older node), less a
+   margin for clock skew. The default validity is an hour. **Encode** is enabled
+   only after the accounts' reads have succeeded.
 2. **Sign.** Connect a wallet. The console finds the wallet's addresses whose key
    belongs to an authority of this action and offers to sign with each.
    **Signatures** lists every authority path with each key's state and
@@ -103,11 +121,11 @@ Signing request format (`yano-x/issuer-signing-request`, version 1):
 The body is what counts. On import, `domainId`, `vaultId`, `commandId` and
 `notAfterMs` must agree with the decoded body, or the request is refused.
 
-**Collect within the TTL.** A command expires at `notAfterMs`, which is at most
-the chain's `max-intent-ttl-ms` after composition (10 minutes by default).
-Collecting signatures across people takes time: plan the session, or run the
-chain with a longer `max-intent-ttl-ms`. That bound also applies to user
-intents.
+**Collect within the window.** A command expires at `notAfterMs`, which is at
+most the chain's issuer window (`controls.issuer-max-ttl-ms`, 24 h by default)
+after composition. On import, the body's domain must be this chain's, or the
+request is refused. A signature imported while a wallet prompt is open is
+merged into the latest session, not lost.
 
 ![Threshold met after a co-signer's copy is merged](docs/screenshots/03-threshold-met.png)
 
@@ -142,17 +160,23 @@ except the last two rows.
 | `GET info` | Domain id, TTL, vaults with their current controls |
 | `GET vaults/{vault}/controls` | Declared and current controls (removed powers are shown struck through) |
 | `GET accounts/{account}` and `…/controls` | Registration, available balance, hold, freeze |
-| `GET forced-transfers?before=&limit=` | Forced-transfer history, newest first |
-| `GET issuer-receipts/{vault}/{command}` | The outcome, bound to the record value its proof covers |
+| `GET forced-transfers?vault=&before=&limit=` | Forced-transfer history, newest first, followed by `nextBefore` |
+| `GET vaults/{vault}/frozen?before=` | The accounts frozen now, most recently first frozen first, with `freezeEffective` |
+| `GET vaults/{vault}/issuer-receipts?before=` | The vault's issuer receipts, newest first |
+| `GET issuer-receipts/{vault}/{command}` | One command's outcome, bound to the record value its proof covers |
+| `GET refusal-codes` | The node's plain words for every refusal code (the console's table is the fallback) |
+| `GET accounts/{account}/kyc`, `GET kyc/verifiers` | KYC per asset, judged at the committed block time (null: unknown), and the known verifiers |
+| `POST kyc/attestations/encode`, `POST kyc/attestations/message` | Attestation bytes and pre-check, compared with the console's |
 | `POST issuer-commands/encode` | The node's canonical body bytes, compared with the console's |
 | `POST issuer-commands/message` | Assembly and pre-check, compared with the console's |
 | `GET /api/v1/app-chain/chains` | Chain discovery, when no `chainId` is set |
 | `POST /api/v1/app-chain/chains/{chain}/messages` | Submission on `asset-payments.issuer` |
 
-The node does not list a vault's frozen accounts or its issuer receipts. The
-console checks an account on request, and lists the receipts of commands this
-browser submitted (kept in `localStorage`). Any other receipt can be looked up
-by command id.
+Numbers go to the encoders as decimal strings. A value above 2^63-1 is answered
+`422 OUT_OF_RANGE`, a malformed or fractional one `400 INVALID_<FIELD>`, and the
+console shows both in plain words. A receipt is the command's result (one per
+command id): a second copy of the same command changes nothing. A looked-up
+command id without a receipt reads "No receipt yet".
 
 ## Tests
 
@@ -164,9 +188,11 @@ npx playwright test   # mocked node, injected test wallets; writes docs/screensh
 ```
 
 - **Unit tests** cover:
-  - the body and command codec against vectors that the Java contracts produced
-    (`src/test/issuer-vectors-v1.json`: every action, the u64 maximum, canonical
-    key order, a 2-signature command);
+  - the body, command and KYC attestation codecs against the shared vectors
+    that `IssuerVectorsTest` asserts in Java
+    (`ledgers/asset-payments/ledger/src/test/resources/asset-payments/issuer-vectors-v1.json`:
+    every action, canonical key order, the wire-limit boundaries, a
+    2-signature command, an attestation and a revocation);
   - strict decoding;
   - the reason hash;
   - CIP-8 signature checks: a signature over other bytes, from another network
@@ -185,8 +211,10 @@ npx playwright test   # mocked node, injected test wallets; writes docs/screensh
   - expiry;
   - merging a co-signer's copy;
   - the reason hash display;
-  - the forced-transfer warning and destination checks;
-  - the KYC tab.
+  - the forced-transfer warning and destination checks, unknown KYC included;
+  - the KYC policy form;
+  - reads gating **Encode**;
+  - imports bound to another chain refused.
 - **The Playwright e2e** runs against a mocked node API that encodes, verifies
   signatures and thresholds, and assembles messages, and against injected
   CIP-30 test wallets:
@@ -196,7 +224,10 @@ npx playwright test   # mocked node, injected test wallets; writes docs/screensh
   - a co-signer opening a request;
   - a forced transfer blocked by a frozen destination, then encoded to an open
     one;
-  - the rotation's two-threshold path.
+  - the rotation's two-threshold path;
+  - the frozen list, the vault's receipts with the node's refusal words, the
+    KYC policy (ledger and L1) and the known verifiers;
+  - a verifier attesting an account, with the record hashed locally.
 
 ## Layout
 

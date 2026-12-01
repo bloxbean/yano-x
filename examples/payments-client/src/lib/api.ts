@@ -102,6 +102,8 @@ export interface ControlsView {
   issuerTopic: string;
   proof: ProofRef;
   pauseProof: ProofRef;
+  /** The ledger's KYC flags now, and the L1 substandard's own KYC checks (NONE, or UNKNOWN), shown apart. */
+  kyc?: { ledgerRequireSender: boolean; ledgerRequireReceiver: boolean; l1Kyc: string };
 }
 
 /** payments/vaults/{vault}/controls: the declared (genesis) and the current controls. */
@@ -125,10 +127,11 @@ export interface AssetControlStatus {
   issuerPaused: boolean;
   /** Whether the asset's transfers are enabled at all: the members' status and the issuer pause (K5). */
   transfersEnabled?: boolean;
-  /** With KYC set: whether the account holds a valid attestation (null: no KYC policy). */
+  /** With KYC set: whether the account holds a valid attestation (null: no KYC policy, or not judgeable now). */
   kycVerified?: boolean | null;
-  canSend: boolean;
-  canReceive: boolean;
+  /** Null when KYC decides it and the node cannot judge it (no committed block time): unknown, never false. */
+  canSend: boolean | null;
+  canReceive: boolean | null;
   freezeProof: ProofRef;
 }
 
@@ -151,7 +154,8 @@ export interface KycAttestationView {
   /** 0 is a revocation. */
   expiresAtMs?: number;
   revoked?: boolean;
-  validNow?: boolean;
+  /** Null when no committed block time is available to judge it. */
+  validNow?: boolean | null;
   claimsHash?: string;
   proof: ProofRef;
 }
@@ -164,9 +168,12 @@ export interface AccountKycAsset {
   kycEnabled: boolean;
   requireSender: boolean;
   requireReceiver: boolean;
-  verified: boolean;
-  canSendByKyc: boolean;
-  canReceiveByKyc: boolean;
+  /** Null: the node could not judge expiry at the committed block time (unknown, not unverified). */
+  verified: boolean | null;
+  canSendByKyc: boolean | null;
+  canReceiveByKyc: boolean | null;
+  /** The L1 substandard's own KYC checks, separate from the ledger's policy. */
+  l1Kyc?: string;
   attestations: KycAttestationView[];
 }
 
@@ -174,9 +181,10 @@ export interface AccountKycAsset {
 export interface AccountKycView {
   accountId: string;
   committed: Committed;
-  /** The time validity was judged at: the node's clock, or the committed block time once the node reports it. */
+  /** Validity is judged at the committed block's time (null: unavailable, so the answers are unknown). */
   checkedAtMs?: number;
-  checkedAtBlockTimeMs?: number;
+  checkedAtBlockTimeMs?: number | null;
+  checkedAtHeight?: number;
   assets: AccountKycAsset[];
 }
 
@@ -481,6 +489,8 @@ export class PaymentsApi {
     `forced-transfers?limit=${limit}${before > 0 ? `&before=${before}` : ''}${account ? `&account=${account}` : ''}`);
   /** ADR-066 D6a: the account's KYC per controlled asset. */
   accountKyc = (accountId: string) => this.get<AccountKycView>(`accounts/${accountId}/kyc`);
+  /** The node's plain words for every refusal code (preferred over the client's own table). */
+  refusalCodes = () => this.get<{ refusals: Record<string, string> }>('refusal-codes');
   issuerReceipt = (vaultId: string, commandId: string) =>
     this.get<IssuerReceiptView>(`issuer-receipts/${vaultId}/${commandId}`);
 

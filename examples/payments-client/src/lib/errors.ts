@@ -109,12 +109,21 @@ const MESSAGES: Record<string, string> = {
   NOT_FROZEN: 'The account is not frozen for this asset.',
   NOT_PAUSED: 'The asset is not paused by its issuer.',
   UNKNOWN_ACCOUNT: 'The source account is not registered on this ledger.',
-  BAD_AMOUNT: 'The amount must be positive.'
+  BAD_AMOUNT: 'The amount must be positive.',
+  OUT_OF_RANGE: 'A value is larger than the ledger stores (0 to 2^63-1).'
 };
 
-/** The explanation of a ledger or API code, or undefined for a code this client does not know. */
+/** The node's own words for each refusal code (payments/refusal-codes), once read; preferred over the table above. */
+let nodeWords: Record<string, string> = {};
+
+export function setNodeRefusals(words: Record<string, string> | undefined): void {
+  nodeWords = Object.fromEntries(Object.entries(words ?? {}).filter(([code, text]) =>
+    /^[A-Z0-9_]{1,64}$/.test(code) && typeof text === 'string' && text.length > 0 && text.length <= 600));
+}
+
+/** The explanation of a ledger or API code: the node's words, else this client's table, else undefined. */
 export function describeCode(code: string | undefined | null): string | undefined {
-  return code ? MESSAGES[code] : undefined;
+  return code ? nodeWords[code] ?? MESSAGES[code] : undefined;
 }
 
 /** Thrown when the user closes a review without signing; never shown as an error. */

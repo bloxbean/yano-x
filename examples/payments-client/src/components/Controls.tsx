@@ -111,6 +111,18 @@ export function IssuerControls({ controls, compact }: { controls: ControlsView; 
             </li>
           ))}
         </ul>
+        {controls.kyc && (controls.kyc.ledgerRequireSender || controls.kyc.ledgerRequireReceiver
+          || controls.kyc.l1Kyc !== 'NONE') && (
+          <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 rounded-xl border border-line/70 bg-surface-2 px-3 py-2"
+            data-testid="kyc-policy">
+            <dt className="text-faint">KYC in the ledger</dt>
+            <dd data-testid="kyc-ledger">{[controls.kyc.ledgerRequireSender && 'to send',
+              controls.kyc.ledgerRequireReceiver && 'to receive'].filter(Boolean).join(' and ') || 'not required'}</dd>
+            <dt className="text-faint">KYC on Cardano (L1)</dt>
+            <dd data-testid="kyc-l1">{controls.kyc.l1Kyc === 'NONE' ? 'none: the token\'s own L1 rules check no KYC'
+              : 'unknown: the token\'s own L1 rules may check KYC on exit'}</dd>
+          </dl>
+        )}
         {controls.issuerPause && (
           <p className="text-amber" data-testid="issuer-pause">Paused by the issuer at height {controls.issuerPause.height}
             {' '}(reason hash <Mono title={controls.issuerPause.reasonHash}>{short(controls.issuerPause.reasonHash, 6)}</Mono>).</p>
@@ -184,15 +196,16 @@ export function KycLine({ view, vaultId }: { view: AccountKycView | undefined; v
   return (
     <div className={clsx('flex flex-wrap items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs',
       summary.verified ? 'border-accent/30 bg-accent/5 text-accent-strong'
-        : summary.required ? 'border-amber/30 bg-amber/10 text-amber' : 'border-line bg-surface-2 text-muted')}
-      data-testid="kyc-line" data-verified={summary.verified}>
+        : summary.verified === null ? 'border-line bg-surface-2 text-muted'
+          : summary.required ? 'border-amber/30 bg-amber/10 text-amber' : 'border-line bg-surface-2 text-muted')}
+      data-testid="kyc-line" data-verified={String(summary.verified)}>
       {summary.verified ? <BadgeCheck size={13} /> : <ShieldQuestion size={13} />}
       <span data-testid="kyc-text">{summary.text}</span>
       {summary.verifier && <span className="text-faint">by verifier <Mono title={summary.verifier}>
         {short(summary.verifier, 6)}</Mono></span>}
       <span className="w-full text-[10px] text-faint">The ledger keeps only the verifier, the dates and a hash of the
-        verifier's own record: no personal data.{view?.checkedAtBlockTimeMs === undefined && view?.checkedAtMs
-          ? ' Judged by the node\'s clock; the ledger judges at block time.' : ''}</span>
+        verifier's own record: no personal data.{typeof view?.checkedAtBlockTimeMs === 'number'
+          ? ` Judged at the block time of height ${view.checkedAtHeight ?? '?'}, as the ledger judges.` : ''}</span>
     </div>
   );
 }

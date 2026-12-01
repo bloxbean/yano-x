@@ -53,7 +53,8 @@ export function AccountIds({ accountId, networkId, testId }: { accountId: string
   );
 }
 
-export function StatusBadges({ status, decimals, ticker }: { status: AccountStatus; decimals: number; ticker: string }) {
+export function StatusBadges({ status, decimals, ticker, kyc }: { status: AccountStatus; decimals: number;
+  ticker: string; kyc?: boolean }) {
   return (
     <span className="flex flex-wrap gap-1" data-testid="account-status">
       {status.registered ? <Badge tone="accent"><CheckCircle2 size={11} /> Registered</Badge>
@@ -64,13 +65,15 @@ export function StatusBadges({ status, decimals, ticker }: { status: AccountStat
       {status.held && <Badge tone="rose" data-testid="status-held"><Lock size={11} /> Held by the members</Badge>}
       {status.kycVerified === true && <Badge tone="accent" data-testid="status-kyc">KYC verified</Badge>}
       {status.kycVerified === false && <Badge tone="amber" data-testid="status-kyc">Not KYC-verified</Badge>}
+      {kyc && status.kycVerified === null && <Badge data-testid="status-kyc"
+        title="The node could not judge expiry at the committed block time">KYC unknown</Badge>}
     </span>
   );
 }
 
-export function AccountField({ label, value, onChange, vaultId, decimals, ticker, testId, hint }: {
+export function AccountField({ label, value, onChange, vaultId, decimals, ticker, testId, hint, kyc }: {
   label: string; value: string; onChange: (value: string) => void; vaultId: string; decimals: number; ticker: string;
-  testId: string; hint?: string;
+  testId: string; hint?: string; kyc?: boolean;
 }) {
   const { info } = useConsole();
   const networkId = info?.intentDomain.addressNetworkId ?? 0;
@@ -89,7 +92,7 @@ export function AccountField({ label, value, onChange, vaultId, decimals, ticker
         <div className="space-y-1 rounded-xl border border-line/70 bg-surface-2 px-3 py-2">
           {account.address && <div className="text-[11px] text-faint">address resolves to account</div>}
           <AccountIds accountId={account.accountId} networkId={networkId} testId={`${testId}-account`} />
-          {status && <StatusBadges status={status} decimals={decimals} ticker={ticker} />}
+          {status && <StatusBadges status={status} decimals={decimals} ticker={ticker} kyc={kyc} />}
           {error && <p className="text-xs text-rose" data-testid={`${testId}-error`}>Cannot read the account: {error}</p>}
         </div>
       )}

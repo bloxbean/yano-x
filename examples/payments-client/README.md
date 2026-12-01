@@ -425,7 +425,8 @@ pinned to the committed height the answer was read at.
 | `GET accounts/{accountId}/controls` | ADR-066: the members' hold (every asset) and, per controlled asset, `frozen`, `issuerPaused`, `canSend`, `canReceive`, with proofs |
 | `GET forced-transfers?account=&before=&limit=` | ADR-066 D5: forced-transfer records, newest first, each with its proof |
 | `GET issuer-receipts/{vaultId}/{commandId}` | ADR-066 D3: an issuer command's receipt (outcome and refusal code) |
-| `GET refusal-codes` | The refusal codes in plain words (the client keeps its own table, `lib/errors.ts`) |
+| `GET refusal-codes` | The refusal codes in plain words, preferred by the client; its own table (`lib/errors.ts`) is the fallback |
+| `GET accounts/{accountId}/kyc` | ADR-066 D6a: the account's KYC per controlled asset, judged at the committed block time (null: unknown) |
 
 `SETTLING` means the claim is in a settlement batch whose result isn't recorded
 yet. It is telemetry, not a consensus status. `PAID` is set only by the payout
@@ -475,8 +476,12 @@ where a holder decides:
   **Frozen** (the issuer, this asset), **Held** (the members, every asset) and
   **Paused by issuer** badges, with what is refused, and the account's KYC
   status where the asset requires KYC (`accounts/{id}/kyc`): verified by which
-  verifier and until when, or what is missing. The ledger stores only the
-  verifier, the dates and a hash of the verifier's own record.
+  verifier and until when, or what is missing. KYC is judged at the committed
+  block time (`checkedAtBlockTimeMs`). When the node cannot judge it, it
+  answers null, shown as "unknown", never as unverified. The ledger's KYC
+  policy and the L1 token's own KYC checks (`l1Kyc`) are shown apart. The
+  ledger stores only the verifier, the dates and a hash of the verifier's own
+  record.
 - **Before signing**, a send that the ledger would refuse is blocked with its
   code and meaning, in the ledger's order:
   1. the members' asset status, then the issuer pause, from the asset's entry

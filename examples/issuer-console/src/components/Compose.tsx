@@ -197,7 +197,7 @@ function ForcedForm({ vault, onDraft, share, onShare }: FormProps) {
     <AccountField label="From (the holder)" value={from} onChange={setFrom} vaultId={vault.vaultId}
       decimals={vault.decimals} ticker={vaultLabel(vault)} testId="forced-from" />
     <AccountField label="To (the destination)" value={to} onChange={setTo} vaultId={vault.vaultId}
-      decimals={vault.decimals} ticker={vaultLabel(vault)} testId="forced-to"
+      decimals={vault.decimals} ticker={vaultLabel(vault)} testId="forced-to" kyc={vault.controls?.powers.includes('KYC')}
       hint="The destination must be registered, not frozen for this asset and not held." />
     <Field label={`Amount (${vaultLabel(vault)})`} hint={units ? `${units} base units` : `${vault.decimals} decimals`}>
       <input className={clsx(inputClass, 'font-mono')} value={amount} onChange={(event) => setAmount(event.target.value)}
