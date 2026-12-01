@@ -141,6 +141,23 @@ describe('rule 1 is independent of the card', () => {
 });
 
 describe('rule 4: output 0 is the payout', () => {
+  it('accepts a payout to a wallet payment key under another stake credential, only as output 0 (item 26)', () => {
+    const otherStake = base(PAY_KEY, STRANGER_KEY);
+    const parts = set(exitClaim(), 1, [output(otherStake, value(10 * ADA)), ...outputs(exitClaim()).slice(1)]);
+    const report = check(parts);
+    expect(failing(report)).toEqual([]);
+    expect(report.outputs[0].owner).toBe('you');
+    // Not as change, not as a collateral return, not on another network, not for a kind that pays nothing.
+    const asChange = set(exitClaim(), 1, [...outputs(exitClaim()).slice(0, 2),
+      [otherStake, value(50 * ADA - 300_000)]]);
+    expect(failing(check(asChange))).toEqual(['wallet-value', 'outputs']);
+    expect(failing(check(set(exitClaim(), 16, output(otherStake, value(5 * ADA - 450_000)))))).toEqual(['collateral']);
+    const mainnet = set(exitClaim(), 1, [output(base(PAY_KEY, STRANGER_KEY, 1), value(10 * ADA)),
+      ...outputs(exitClaim()).slice(1)]);
+    expect(failing(check(mainnet))).toEqual(['payout', 'outputs']);
+    expect(failing(check(parts, { kind: 'CONSOLIDATE', cardAmount: null }))).toEqual(['outputs']);
+  });
+
   it('refuses a payout at another index than 0', () => {
     const [payout, vault, change] = outputs(exitClaim());
     const report = check(set(exitClaim(), 1, [vault, payout, change]));

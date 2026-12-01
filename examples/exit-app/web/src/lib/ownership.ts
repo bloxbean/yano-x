@@ -37,6 +37,12 @@ export interface Ownership {
   utxos: Map<string, TxOut>;
   /** An address the wallet's own payment key controls (see above). */
   isWalletKeyAddress(address: Uint8Array): boolean;
+  /**
+   * Item 26: a Shelley base, pointer or enterprise address on the deployment's network whose payment credential is
+   * one of the wallet's payment keys, whatever its stake credential. Discovery finds a claim by its payment key, so
+   * a payout's output 0 to such an address is the user's; change and the collateral return keep the exact rule.
+   */
+  isWalletPaymentAddress(address: Uint8Array): boolean;
   /** A CIP-113 smart-wallet address owned by one of the wallet's keys (see above). */
   isSmartWallet(address: Uint8Array): boolean;
 }
@@ -80,6 +86,15 @@ export function ownershipOf(wallet: WalletView, networkId: number, plbScriptHash
     paymentKeys, stakeKeys, utxos,
     isWalletKeyAddress(address: Uint8Array): boolean {
       return exact.has(toHex(address));
+    },
+    isWalletPaymentAddress(address: Uint8Array): boolean {
+      try {
+        const view = parseAddress(address);
+        return view.type <= 7 && view.networkId === networkId && view.payment?.kind === 'key'
+          && paymentKeys.has(view.payment.hash);
+      } catch {
+        return false;
+      }
     },
     isSmartWallet(address: Uint8Array): boolean {
       try {

@@ -169,10 +169,12 @@ export function checkTransaction(build: BuildResponse, wallet: WalletView, conte
   report('decode', [], 'A Conway transaction: body, witness set, validity flag, auxiliary data.');
   const body = decoded.body;
   // For a payout kind, output 0 is the payout (every support builder puts it there; the validators pay through it).
+  // It is yours at any address of a wallet payment key on this network (item 26); rule 1 never counts it.
   const payoutKind = PAYOUT_KINDS.has(context.kind);
   const outputs: CheckedOutput[] = body.outputs.map((out, index) => ({
     index, address: out.address, value: out.value,
     owner: own.isWalletKeyAddress(out.address) ? 'you'
+      : payoutKind && index === 0 && own.isWalletPaymentAddress(out.address) ? 'you'
       : payoutKind && index === 0 && own.isSmartWallet(out.address) ? 'smart-wallet'
         : deployment.scriptAddresses.has(toHex(out.address)) ? 'script' : 'other'
   }));
