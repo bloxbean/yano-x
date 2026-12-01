@@ -213,6 +213,27 @@ final class CommittedClaims implements SettleBodyCheck.Committed, AcceptBodyChec
         }
     }
 
+    /**
+     * ADR-066 D2: the issuer powers a CIP-113 vault's registry entry declares at genesis, its twelfth element
+     * {@code AssetControlsV1 = [admin, powers, roles, kyc]}; empty when the entry declares none, is absent or
+     * unreadable. Read for the node-local listing doctor only.
+     */
+    java.util.OptionalInt declaredControlPowers(Hash32 vaultId) {
+        Optional<byte[]> answer = payload(SettlementQueries.REGISTRY, vaultId.bytes());
+        if (answer.isEmpty() || answer.get().length == 0) return java.util.OptionalInt.empty();
+        try {
+            List<DataItem> items = AssetCbor.decodeArray(answer.get(), 10, 11, 12).getDataItems();
+            if (items.size() != 12 || AssetCbor.uintLong(items.get(0)) != 1
+                    || !Hash32.of(AssetCbor.bytes(items.get(1), 32, 32)).equals(vaultId)) {
+                return java.util.OptionalInt.empty();
+            }
+            long powers = AssetCbor.uintLong(AssetCbor.array(items.get(11), 4, 4).getDataItems().get(1));
+            return powers > 15 ? java.util.OptionalInt.empty() : java.util.OptionalInt.of((int) powers);
+        } catch (RuntimeException malformed) {
+            return java.util.OptionalInt.empty();
+        }
+    }
+
     /** The leading fields of a registry entry the runtime reads. */
     record RegistryAsset(Hash32 vaultId, AssetId asset, byte[] scriptHash) {
     }

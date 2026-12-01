@@ -194,6 +194,7 @@ final class ReconciliationTask {
         reportFile.ifPresent(this::write);
         // Q64: diagnostics only after the checked reports are published.
         if (openVault.isPresent()) doctor();
+        controlsDoctor();
         return String.join("; ", reports.stream().map(report -> "vault " + report.vaultId() + " "
                 + report.verdict() + persistence(report)).toList());
     }
@@ -446,6 +447,24 @@ final class ReconciliationTask {
         } catch (RuntimeException unavailable) {
             // The doctor reads only; an unavailable view is told by the reports.
         }
+    }
+
+    private List<String> lastControls = List.of();
+
+    /** ADR-066 D1: the listing check of issuer controls, logged as an error when it changes (node-local). */
+    private void controlsDoctor() {
+        try {
+            List<String> errors = ControlsListingDoctor.check(vaults, l1, committed);
+            if (!errors.equals(lastControls)) errors.forEach(error -> LOG.error("{}", error));
+            lastControls = errors;
+        } catch (RuntimeException unavailable) {
+            // The doctor reads only; an unavailable view is told by the reports.
+        }
+    }
+
+    /** The latest listing errors of issuer controls (ADR-066 D1); empty when none. */
+    List<String> controlsListingErrors() {
+        return lastControls;
     }
 
     private List<Report> unavailableAll(String why) {
