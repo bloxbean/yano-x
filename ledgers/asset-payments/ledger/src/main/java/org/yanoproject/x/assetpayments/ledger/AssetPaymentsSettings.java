@@ -672,6 +672,7 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                 componentId);
         checkExecutorLayout(all, componentId);
         checkExecutorVaults(all, chainId, domainId, vaults);
+        checkExecutorAnchorApplication(all, componentId);
         parsed.checkObserver(all, observerId, OBSERVER_TYPE);
         wiringId.ifPresent(id -> parsed.checkObserver(all, id, WIRING_OBSERVER_TYPE));
         parsed.payoutObserverId.ifPresent(id -> parsed.checkObserver(all, id, PAYOUT_OBSERVER_TYPE));
@@ -790,6 +791,29 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                         + e + "script-hash/address, the vault this node derives from the validator and the key layout"
                         + " (ADR-066 D8)");
             }
+        }
+    }
+
+    /** The state machine id of a declarative composite chain, which its anchor datum carries. */
+    static final String COMPOSITE_APPLICATION_ID = "declarative-composite";
+
+    /**
+     * ADR-066 D8 (composite drill, node startup): the scripts a settling node derives pin the application id the
+     * anchor datum carries, which is the chain's state machine id, not this ledger's {@code domain.application-id}.
+     * With a different one, no anchor ever matches the scripts and settlement stalls on "no live anchor", so the
+     * executor's {@code anchor.application-id} must be the chain's pinned anchor application
+     * ({@code anchor-profile.pinned.application-id}, which the framework checks against the chain) when the chain
+     * pins one, and otherwise {@value #COMPOSITE_APPLICATION_ID} for a composite component.
+     */
+    private static void checkExecutorAnchorApplication(Map<String, String> all, Optional<String> componentId) {
+        String executor = trimmed(all.get(EXECUTOR + "anchor.application-id"));
+        if (executor == null) return; // this node does not settle, or its executor refuses the missing setting
+        String pinned = trimmed(all.get("anchor-profile.pinned.application-id"));
+        String expected = pinned != null ? pinned : componentId.isPresent() ? COMPOSITE_APPLICATION_ID : null;
+        if (expected != null && !expected.equals(executor)) {
+            throw new IllegalArgumentException(EXECUTOR + "anchor.application-id (" + executor + ") must be the"
+                    + " application id the chain's anchor carries (" + expected + ", the chain's state machine id):"
+                    + " the scripts pin it, and with another no anchor matches them (ADR-066 D8)");
         }
     }
 

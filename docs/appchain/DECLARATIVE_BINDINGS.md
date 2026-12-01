@@ -274,7 +274,12 @@ parameters: its vaults, inbox and exit-mode thread are its own scripts. A
 settling node's `effects.executors.asset-settlement.component-id` must name the
 same component, and its vaults must be the registry's: a settling node refuses
 to start when a registered vault's script hash or address is not the one it
-derives. A payments component needs the escape hatch (a forced inbox and an
+derives. The scripts also pin the application id the anchor carries, which
+is the chain's state machine id: `declarative-composite`, not `asset-payments`.
+A settling node whose `effects.executors.asset-settlement.anchor.application-id`
+names another refuses to start. An exit-app manifest of a composite chain sets
+`anchor.applicationId` to `declarative-composite` and keeps
+`chain.applicationId` as `asset-payments` for the payments domain id. A payments component needs the escape hatch (a forced inbox and an
 exit-mode observer), and, on a chain with effects, `maxEffectsPerBlock` of at
 least 1 for its settlement batches.
 

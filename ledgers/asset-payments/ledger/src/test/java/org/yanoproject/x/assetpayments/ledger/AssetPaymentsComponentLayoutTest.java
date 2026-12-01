@@ -127,6 +127,37 @@ class AssetPaymentsComponentLayoutTest {
         assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, domain)).hasMessageContaining("another domain");
     }
 
+    /**
+     * The composite drill: the scripts pin the application id the anchor datum carries, the chain's state machine id.
+     * A composite settling node whose executor pins {@code asset-payments} would wait for a matching anchor forever,
+     * so it fails at startup instead; with a pinned chain anchor, the executor must name its application id.
+     */
+    @Test
+    void aSettlingNodesAnchorApplicationIsTheChainsStateMachineId() {
+        String e = "effects.executors.asset-settlement.";
+        Map<String, String> composite = new LinkedHashMap<>(AssetPaymentsForcedWithdrawalTest.dedicated());
+        composite.put(M + "component-id", "payments");
+        composite.put(e + "owner", "false");
+        composite.put(e + "component-id", "payments");
+        composite.put(e + "forced-inbox.policy-id", "f1".repeat(28));
+        composite.put(e + "anchor.application-id", "asset-payments");
+        assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, composite))
+                .hasMessageContaining(e + "anchor.application-id (asset-payments)")
+                .hasMessageContaining("declarative-composite");
+        composite.put(e + "anchor.application-id", "declarative-composite");
+        assertThat(AssetPaymentsSettings.parse(CHAIN, composite).componentId()).contains("payments");
+
+        // A chain that pins its anchor binds the executor to the pinned application id, standalone too.
+        Map<String, String> standalone = new LinkedHashMap<>(AssetPaymentsForcedWithdrawalTest.dedicated());
+        standalone.put(e + "owner", "false");
+        standalone.put(e + "forced-inbox.policy-id", "f1".repeat(28));
+        standalone.put(e + "anchor.application-id", "asset-payments");
+        assertThat(AssetPaymentsSettings.parse(CHAIN, standalone).componentId()).isEmpty();
+        standalone.put("anchor-profile.pinned.application-id", "other-app");
+        assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, standalone))
+                .hasMessageContaining("(other-app, the chain's state machine id)");
+    }
+
     /** ADR-066 D8 item 4: every query path is a declared query subject, and each is served. */
     @Test
     void theCapabilityManifestDeclaresEveryQueryPath() {
