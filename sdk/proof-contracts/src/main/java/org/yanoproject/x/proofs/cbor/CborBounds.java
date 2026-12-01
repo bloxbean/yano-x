@@ -1,11 +1,14 @@
 package org.yanoproject.x.proofs.cbor;
 
+import java.util.Arrays;
+
 /**
  * A bounded walk over the item headers of encoded CBOR (RFC 8949), run before the bytes reach a decoder. It allocates
  * nothing per item and checks, for every item, that its declared length fits the input that remains:
  * <ul>
  *   <li>a byte or text string (or each chunk of an indefinite one) declares at most the bytes left;</li>
  *   <li>an array declares at most one item per byte left, a map at most one key and one value per two bytes left;</li>
+ *   <li>an indefinite map holds whole key and value pairs, and a two-byte simple value is at least 32;</li>
  *   <li>nesting (arrays, maps, tags and indefinite strings) is at most {@code maxDepth} deep;</li>
  *   <li>at most {@code maxItems} data items in all; and the walk ends exactly at the end of the input.</li>
  * </ul>
@@ -18,7 +21,7 @@ package org.yanoproject.x.proofs.cbor;
  * (for example {@code AssetCbor}, {@code RoleWorkflowCbor}, {@code BindingCbor}) keep their own scans.
  */
 public final class CborBounds {
-    /** Default nesting bound: generous for Cardano data, far below a decoder's recursion limit. */
+    /** Default nesting bound: generous for fixed-shape contract values, far below a decoder's recursion limit. */
     public static final int DEFAULT_MAX_DEPTH = 128;
     /** Default item bound. */
     public static final int DEFAULT_MAX_ITEMS = 1 << 20;
@@ -29,6 +32,16 @@ public final class CborBounds {
     /** {@link #requireWithin(byte[], int, int)} with the default bounds. */
     public static void requireWithin(byte[] input) {
         requireWithin(input, DEFAULT_MAX_DEPTH, DEFAULT_MAX_ITEMS);
+    }
+
+    /**
+     * Checks every declared length and the exact end of {@code input}, with nesting depth and item count bounded by
+     * the input's own size (every item takes at least one byte). For general Cardano data, whose nesting a contract
+     * does not fix: it refuses nothing a decoder would decode, only declared lengths the input cannot hold.
+     */
+    public static void requireWithinInputSize(byte[] input) {
+        int size = input == null ? 1 : Math.max(1, input.length);
+        requireWithin(input, size, size);
     }
 
     /**
@@ -50,13 +63,16 @@ public final class CborBounds {
 
     private static final class Walk {
         private static final long INDEFINITE = -1;
+        private static final int MAP = -2;
         private final byte[] input;
         private final int maxDepth;
         private final int maxItems;
-        /** Per open container: items still expected, or {@link #INDEFINITE} until a break. */
-        private final long[] remaining;
-        /** Per open container: the major type of an indefinite string (its chunks), or -1. */
-        private final int[] chunkMajor;
+        /** Per open frame: items still expected, or {@link #INDEFINITE} until a break. Grown as nesting is met. */
+        private long[] remaining = new long[16];
+        /** Per open frame: the major type of an indefinite string's chunks, {@link #MAP} for a map, or -1. */
+        private int[] kind = new int[16];
+        /** Per open indefinite frame: the items it holds so far, so an indefinite map holds whole pairs. */
+        private long[] held = new long[16];
         private int depth;
         private int offset;
         private int items;
@@ -65,8 +81,6 @@ public final class CborBounds {
             this.input = input;
             this.maxDepth = maxDepth;
             this.maxItems = maxItems;
-            this.remaining = new long[maxDepth + 1];
-            this.chunkMajor = new int[maxDepth + 1];
         }
 
         void run() {
@@ -79,25 +93,33 @@ public final class CborBounds {
                 int initial = input[offset++] & 0xff;
                 if (initial == 0xff) {
                     if (depth == 0 || remaining[depth] != INDEFINITE) throw refused("unexpected break");
+                    if (kind[depth] == MAP && held[depth] % 2 != 0) throw refused("a map key has no value");
                     depth--;
                     continue;
                 }
-                if (depth > 0 && remaining[depth] != INDEFINITE) remaining[depth]--;
+                if (depth > 0) {
+                    if (remaining[depth] == INDEFINITE) held[depth]++;
+                    else remaining[depth]--;
+                }
                 if (++items > maxItems) throw refused("more than " + maxItems + " items");
                 int major = initial >>> 5;
                 int info = initial & 0x1f;
-                if (depth > 0 && chunkMajor[depth] >= 0 && (major != chunkMajor[depth] || info == 31)) {
+                if (depth > 0 && kind[depth] >= 0 && (major != kind[depth] || info == 31)) {
                     throw refused("an indefinite string holds a chunk of another kind");
                 }
                 if (info == 31) {
                     if (major == 0 || major == 1 || major == 6) throw refused("indefinite length on a scalar");
                     if (major == 7) throw refused("unexpected break");
-                    open(INDEFINITE, major == 2 || major == 3 ? major : -1);
+                    open(INDEFINITE, major == 2 || major == 3 ? major : major == 5 ? MAP : -1);
                     continue;
                 }
                 long argument = argument(info);
                 switch (major) {
-                    case 0, 1, 7 -> { }
+                    case 0, 1 -> { }
+                    case 7 -> {
+                        // RFC 8949 §3.3: a simple value below 32 has a one-byte form only.
+                        if (info == 24 && argument < 32) throw refused("a two-byte simple value below 32");
+                    }
                     case 2, 3 -> {
                         if (Long.compareUnsigned(argument, input.length - offset) > 0) {
                             throw refused("a string declares more bytes than remain");
@@ -124,11 +146,18 @@ public final class CborBounds {
             }
         }
 
-        private void open(long count, int stringMajor) {
+        private void open(long count, int frameKind) {
             requireDepth(depth + 1);
             depth++;
+            if (depth == remaining.length) {
+                int grown = (int) Math.min((long) remaining.length * 2, (long) maxDepth + 1);
+                remaining = Arrays.copyOf(remaining, grown);
+                kind = Arrays.copyOf(kind, grown);
+                held = Arrays.copyOf(held, grown);
+            }
             remaining[depth] = count;
-            chunkMajor[depth] = stringMajor;
+            kind[depth] = frameKind;
+            held[depth] = 0;
         }
 
         private void requireDepth(int next) {

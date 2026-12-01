@@ -189,6 +189,50 @@ class EutxoStateMachineTest {
         assertThat(firstState.stateRoot()).isEqualTo(secondState.stateRoot());
     }
 
+    /**
+     * A V1 payment whose metadata nests 129 lists is decoded and applied as before: the pre-decode CBOR check bounds
+     * nesting only by the transaction's own size.
+     */
+    @Test
+    void aPaymentWithDeeplyNestedMetadataIsAppliedAsBefore() throws Exception {
+        EutxoStateMachine machine = machine(ALICE.address(), 100);
+        MemoryAppState state = new MemoryAppState();
+        apply(machine, block(1), state);
+        EutxoRecord genesis = records(machine, state, ALICE.address()).getFirst();
+        com.bloxbean.cardano.client.metadata.cbor.CBORMetadataList nested =
+                new com.bloxbean.cardano.client.metadata.cbor.CBORMetadataList().add("leaf");
+        for (int level = 1; level < 129; level++) {
+            nested = new com.bloxbean.cardano.client.metadata.cbor.CBORMetadataList().add(nested);
+        }
+        com.bloxbean.cardano.client.metadata.cbor.CBORMetadata metadata =
+                new com.bloxbean.cardano.client.metadata.cbor.CBORMetadata();
+        metadata.put(BigInteger.ONE, nested);
+        com.bloxbean.cardano.client.transaction.spec.AuxiliaryData auxiliary =
+                com.bloxbean.cardano.client.transaction.spec.AuxiliaryData.builder().metadata(metadata).build();
+        Transaction unsigned = Transaction.builder()
+                .body(TransactionBody.builder()
+                        .inputs(List.of(TransactionInput.builder()
+                                .transactionId(genesis.outpoint().transactionId())
+                                .index(genesis.outpoint().index()).build()))
+                        .outputs(List.of(TransactionOutput.builder().address(BOB.address())
+                                .value(Value.fromCoin(BigInteger.valueOf(100))).build()))
+                        .fee(BigInteger.ZERO)
+                        .networkId(NetworkId.TESTNET)
+                        .auxiliaryDataHash(auxiliary.getAuxiliaryDataHash())
+                        .build())
+                .auxiliaryData(auxiliary)
+                .isValid(true)
+                .build();
+        Transaction signed = com.bloxbean.cardano.client.transaction.TransactionSigner.INSTANCE.sign(unsigned,
+                ALICE.signingKey());
+        AppMessage submitted = message(57, signed);
+        apply(machine, block(2, submitted), state);
+
+        assertThat(receipt(machine, state, submitted).status()).as(receipt(machine, state, submitted).code())
+                .isEqualTo(EutxoReceipt.Status.ACCEPTED);
+        assertThat(records(machine, state, BOB.address())).hasSize(1);
+    }
+
     @Test
     void threeMemberReplayRestartAndSnapshotProduceIdenticalRoots() {
         Map<String, String> settings = Map.of(
