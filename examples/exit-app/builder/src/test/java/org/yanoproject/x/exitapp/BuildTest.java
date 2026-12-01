@@ -465,7 +465,7 @@ class BuildTest {
     }
 
     @Test
-    void aBuildWhoseInputSourceTheL1ApiDoesNotServeIsRefused() {
+    void aBuildWhoseInputSourceTheL1ApiDoesNotServeGoesOutWithoutIt() {
         ExitAppFixtures.Dedicated d = new ExitAppFixtures.Dedicated(TOKEN);
         ClaimLeafV1 leaf = d.claim(6, 4);
         d.anchor(List.of(leaf), 1_001);
@@ -476,11 +476,11 @@ class BuildTest {
         Snapshot snapshot = Snapshot.parse(TestChain.snapshot(d, 1_001, "ANCHORED", List.of(Codec.concat(CLAIM_PREFIX,
                 leaf.claimId().bytes()), STATUS_KEY), Map.of(leaf.claimId().hex(), "vault:0")));
 
-        assertThatThrownBy(() -> planner.build(action(ExitAction.Kind.EXIT_CLAIM).claimId(leaf.claimId().hex())
-                .build(), TestChain.wallet(d), new Proofs(Optional.of(snapshot), Nodes.NONE)))
-                .isInstanceOf(UserExits.Refused.class).hasMessageContaining("txs/{h}/cbor")
-                .hasMessageContaining("created input");
-        assertThat(l1.cborRequests).doesNotContain(d.fee().outpoint().txId());
+        ExitPlanner.Built built = planner.build(action(ExitAction.Kind.EXIT_CLAIM).claimId(leaf.claimId().hex())
+                .build(), TestChain.wallet(d), new Proofs(Optional.of(snapshot), Nodes.NONE));
+
+        assertThat(built.inputTxs()).as("the page warns instead").isEmpty();
+        assertThat(l1.cborRequests).isNotEmpty().doesNotContain(d.fee().outpoint().txId());
     }
 
     @Test

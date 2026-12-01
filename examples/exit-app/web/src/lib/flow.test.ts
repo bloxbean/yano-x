@@ -3,8 +3,8 @@ import { tag } from '../test/cborenc';
 import { CIP113_VAULT, CIP113_VAULT_2, deployment, enterprise, INBOX_POLICY, output, PAY_KEY, PLB_SCRIPT, PLB_SCRIPT_2,
   STRANGER_KEY, TOKEN_POLICY, TOKEN_UNIT, TX_A, utxo, value, wallet, WALLET_ADDR } from '../test/txfixture';
 import type { Builder, Exit, ManifestResponse } from './api';
-import { balanceRecipient, cardAmount, fundingCandidates, MAX_FUNDING_UTXOS, prepare, submissionExpired,
-  TTL_GRACE_MS, type FlowOptions } from './flow';
+import { balanceRecipient, cardAmount, fundingCandidates, MAX_FUNDING_UTXOS, prepare, signAndSubmit, submissionExpired,
+  TTL_GRACE_MS, type FlowOptions, type Prepared } from './flow';
 import { fromHex, toHex } from './hex';
 import { ownershipOf, smartWalletAddress } from './ownership';
 import type { Cip30Api } from './wallet';
@@ -120,6 +120,17 @@ describe('prepare', () => {
     // The fixture wallet: 50 and 60 ADA plain, and 2 ADA with a token (left out).
     expect(sent).toEqual([wallet().utxos[2], wallet().utxos[0]]);
     expect(sent.every((hex) => !hex.includes(TOKEN_POLICY))).toBe(true);
+  });
+
+  it('does not sign a transaction with unverified inputs unless the user accepted the warning', async () => {
+    const signTx = vi.fn();
+    const opts = options(vi.fn());
+    opts.wallet.api.signTx = signTx;
+    const prepared = { input: { action: { kind: 'EXIT_CLAIM' }, title: 't' }, build: { unsignedTxCborHex: '84a0a0f5f6' },
+      report: { ok: true, decoded: {}, txId: '00'.repeat(32), unverifiedInputs: ['11'.repeat(32) + '#0'] } } as unknown as
+      Prepared;
+    await expect(signAndSubmit(prepared, opts)).rejects.toThrow(/could not be verified/);
+    expect(signTx).not.toHaveBeenCalled();
   });
 });
 

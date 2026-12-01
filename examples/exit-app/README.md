@@ -35,16 +35,21 @@ earlier (`gw frozen-snapshot`, or the SDK's proof saving).
   - every input the wallet did not report is a UTxO at a script address pinned in the manifest, with its spend
     redeemer. The page proves the address from the bytes of the transaction that created the input (the builder
     returns them as `inputTxs`): the blake2b-256 of that transaction's body must be the input's tx id, and its
-    output at the input's index gives the address. A forced request spends no input the wallet did not report;
+    output at the input's index gives the address. When the builder's L1 API does not serve those bytes
+    (`txs/{h}/cbor`), the page cannot prove the address: it shows a warning naming the unverified inputs, and signs
+    only after the user accepts it (they trust this builder and its data source, or checked the inputs on an
+    explorer). A forced request spends no input the wallet did not report;
   - minting and withdrawals are allow-listed;
   - the required signers are exactly those the chosen kind of action needs, and the wallet's own keys.
 
   So the page bounds the wallet's value and requires every other input to be a UTxO at a pinned deployment script
-  address, proved from the creating transaction's bytes. It does not model each validator's datum transitions: a
+  address, proved from the creating transaction's bytes (or, when the L1 API cannot serve them, accepted by the user
+  after a warning). It does not model each validator's datum transitions: a
   card that needs the wallet's signature is still a signature the pinned scripts act on.
 
   For each transaction signed, a dishonest builder can make the wallet lose at most the fee cap plus the 5 ADA
-  top-up cap, and the collateral cap if a script fails. The review shows each amount. A top-up goes to a script
+  top-up cap, and the collateral cap if a script fails. That bound assumes every unreported input was proved: a user
+  who accepts the unverified-inputs warning trusts the builder and its data source for those inputs. The review shows each amount. A top-up goes to a script
   output and is not returned, even when no script can later spend that output.
 - **The trust anchor is the hosted web app and its manifest.** The manifest decides which script addresses count as
   allowed outputs, which reward credentials a transaction may withdraw from, and which script makes an address a
@@ -73,7 +78,6 @@ java -jar examples/exit-app/builder/build/libs/yano-x-exit-app-builder-*-all.jar
   --manifest exit-manifest.json \
   --l1 http://localhost:7497/api/v1/ \
   --node http://localhost:7496/api/v1/app-chain/ --node http://localhost:7498/api/v1/app-chain/ \
-  --n2n localhost:3001 \
   --port 8787
 ```
 
@@ -90,8 +94,6 @@ Every flag can also be set through an environment variable:
 | `--concurrency <n>` | `EXIT_APP_CONCURRENCY` | How many discoveries and builds can run at once, default 4. |
 | `--shard-max-steps <n>` | `EXIT_APP_SHARD_MAX_STEPS` | The most shard spends one rebuild follows back, default 100000. |
 | `--claim-scan-limit <n>` | `EXIT_APP_CLAIM_SCAN_LIMIT` | How many of a node's newest claims one discovery reads, default 256. |
-| `--n2n <host:port>` | `EXIT_APP_N2N` | A Cardano node-to-node peer, optional (DevKit: `localhost:3001`). When the L1 API does not serve `txs/{h}/cbor`, the builder reads the source transaction's block from `txs/{h}` (`block`, `slot`), fetches that block over N2N block-fetch, and returns the body's exact bytes as `[body, {}, true, null]`. The page hashes element 0 itself, so the peer is not trusted. Bytes fetched this way are cached by tx id. |
-| `--n2n-magic <n>` | `EXIT_APP_N2N_MAGIC` | The peer's protocol magic, default the manifest's `networkMagic` (DevKit: 42). |
 
 At startup the builder:
 
@@ -103,7 +105,8 @@ At startup the builder:
    slots.
 3. Probes the L1 API for the reads it needs and logs any that is missing: address UTxOs, outpoints, `txs/{h}/utxos`,
    `txs/{h}/cbor`, `txs/{h}`, `accounts/{reward}` and protocol parameters.
-4. Logs where source-transaction bytes (`inputTxs`) come from: `txs/{h}/cbor`, N2N block-fetch, or neither.
+4. Logs whether the L1 API serves source-transaction bytes (`inputTxs`, from `txs/{h}/cbor`). If it does not, the
+   page warns on every build that spends a script input.
 
 At use, it checks that each pinned reference-script output carries the pinned script.
 
@@ -187,7 +190,7 @@ Errors have the form `{"error": {"code", "message"}}`:
 | `GET /api/manifest` | – | The manifest's fields, plus `builderVersion`, `trustLabel`, `l1 {networkId, tipSlot, tipTimeMs}`, `nodes`, `vaults [{kind, index?, unit, vaultId}]` (one entry per dedicated vault, open-vault lane and CIP-113 vault), `programmableLogicBaseScriptHash` (null without CIP-113), and `allowLists {scriptOutputAddresses, smartWalletPaymentScriptHashes, forcedInboxPolicyId, forcedInboxAddress, exitModeThreadAddress, withdrawalScriptHashes}`. The addresses are hex. |
 | `GET /api/status` | – | `{mode, frozenHeight?, frozenRoot?, frozenAtMs?, anchor {height, root, postedAtMs, outpoint} \| null, exitModeTriggers, nowMs}`. In `NORMAL`, `exitModeTriggers` is `[{name: stale\|censored\|paused, satisfied, readyAtMs?, reason?}]`. Each evaluated pending forced request gets its own `censored` entry, which also carries `request` (the outpoint), `requestId`, `deadlineMs` and `recorded`. If more requests are pending than are evaluated, one more `censored` entry carries their count in `unevaluated` and has no `request`. In `EXIT`, `exitModeTriggers` is null. One request at a time computes the status. The builder serves the result for 10 s after the computation completes; while a refresh runs, other requests get the last completed status at once. |
 | `POST /api/discover` | `{addresses: [hex], accountIds?: [hex], claimIds?: [hex], snapshot?: {...}}` | `{mode, height, root, proofSource, accounts, exits}`. Each exit is `{id, kind, vault, amount, detail?, state: READY\|NOT_YET\|BLOCKED, readyAtMs?, reason?, signer, action}`. See **Amounts** below. `accountIds` and `claimIds` take at most 16 entries each: 28-byte and 32-byte hex. |
-| `POST /api/build` | `{action, wallet: {utxos: [CIP-30 UTxO CBOR hex], changeAddress: hex}, snapshot?}` | `{unsignedTxCborHex, txId, fee, validFromSlot, ttlSlot, requiredSigners: [hex], expected: {payTo, value: {lovelace, assets: [{unit, quantity}]}} \| null, summary, inputTxs: [hex]}`. `inputTxs` is the CBOR of each distinct transaction that created a body input not in `wallet.utxos`, ordered by tx id (empty when every input is the wallet's). Each comes from the L1 API's `txs/{h}/cbor`, else from its block over N2N (`--n2n`). The builder refuses (`REFUSED`) when neither serves one. |
+| `POST /api/build` | `{action, wallet: {utxos: [CIP-30 UTxO CBOR hex], changeAddress: hex}, snapshot?}` | `{unsignedTxCborHex, txId, fee, validFromSlot, ttlSlot, requiredSigners: [hex], expected: {payTo, value: {lovelace, assets: [{unit, quantity}]}} \| null, summary, inputTxs: [hex]}`. `inputTxs` is the CBOR of each distinct transaction that created a body input not in `wallet.utxos`, ordered by tx id (empty when every input is the wallet's). Each comes from the L1 API's `txs/{h}/cbor`; one the API does not serve is left out, and the page then warns that it could not verify that input. |
 | `POST /api/submit` | `{signedTxCborHex}` | `{txId}`. The builder submits the transaction to L1. |
 | `GET /api/tx/{txId}` | – | `{confirmed, slot?}` |
 
@@ -268,12 +271,10 @@ first. A forced request is funded from outputs of the requester's own key.
     each wallet account's withdrawals and any claim ids the user enters.
   - A snapshot serves a proof only at its own height and root, and only if the proof verifies. Otherwise a node's
     proof is used.
-- **L1 API features.** Source-transaction bytes need either the L1 API's `txs/{h}/cbor` or an N2N peer (`--n2n`,
-  which also needs `txs/{h}` for the block hash and slot). The page checks each input the wallet did not report
-  against the transaction that created it, so the builder refuses a build whose source transactions neither serves.
-  A Yano node's `/api/v1/` does not serve `txs/{h}/cbor`, nor does a Yaci Store with CBOR saving off (as on
-  DevKit), so against them configure `--n2n`. Only a forced request, which spends the wallet's own outputs, needs
-  none. Without `txs/{h}/utxos`, the shard sets cannot be rebuilt from L1, and an open-vault claim falls back to a
+- **L1 API features.** The page proves each input the wallet did not report from the transaction that created it,
+  which the builder reads from the L1 API's `txs/{h}/cbor` (Blockfrost serves it). A Yano node's `/api/v1/` does
+  not serve it yet, nor does a Yaci Store with CBOR saving off (as on DevKit). Against them builds still go out, and
+  the page shows a warning naming the inputs it could not verify; the user signs only after accepting it. Without `txs/{h}/utxos`, the shard sets cannot be rebuilt from L1, and an open-vault claim falls back to a
   node's committed claims.
 - **A refund to an address outside the connected wallet.** A deposit's datum can name a refund signing key and a
   separate destination, for example a hot authorization key and a cold receive address. The page accepts a refund's
@@ -331,7 +332,7 @@ The checks, by rule (`web/src/lib/txcheck.ts`; the builder is trusted for nothin
 | 9 Outputs | an output to anything but a wallet key address, a manifest script address, or (a payout's output 0 only) an address of a wallet payment key or the wallet's CIP-113 smart wallet under a pinned vault's PLB; a forced request pays only its inbox output and wallet key addresses |
 | 10 Body | certificates, votes, proposals, treasury fields, auxiliary data, withdrawals not allow-listed, a pre-signed witness set |
 | 11 Forced request | an inbox output that is not exactly one request token at the inbox, over 5 ADA, or whose datum differs from what you asked for |
-| 12 Inputs | an input the wallet did not report without its spend redeemer, without a source transaction in `inputTxs` whose body hashes to its tx id and has its output index, or whose source output is not at a manifest script address or is at an address staked to one of the wallet's keys (a smart wallet; pin or no pin); for a forced request, any input the wallet did not report |
+| 12 Inputs | an input the wallet did not report without its spend redeemer, whose source transaction in `inputTxs` lacks its output index, or whose source output is not at a manifest script address or is at an address staked to one of the wallet's keys (a smart wallet; pin or no pin); for a forced request, any input the wallet did not report An input whose source transaction is missing (the L1 API does not serve `txs/{h}/cbor`) is shown as unverified, and signing needs the user to accept that warning. |
 
 After signing, signatures by keys other than those of the spent wallet inputs and the required signers are refused.
 

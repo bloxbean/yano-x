@@ -177,9 +177,17 @@ export interface Submitted {
   walletError?: string;
 }
 
-export async function signAndSubmit(prepared: Prepared, options: FlowOptions): Promise<Submitted> {
+/**
+ * {@code acceptUnverified}: the user accepted the warning that some inputs could not be verified (rule 12, the
+ * builder's L1 API does not serve txs/{hash}/cbor). Without it such a transaction is not signed.
+ */
+export async function signAndSubmit(prepared: Prepared, options: FlowOptions, acceptUnverified = false):
+  Promise<Submitted> {
   const { report, build } = prepared;
   if (!report.ok || !report.decoded || !report.txId) throw new Error('This transaction failed the check; it is not signed.');
+  if (report.unverifiedInputs.length > 0 && !acceptUnverified) {
+    throw new Error('Some inputs could not be verified; accept the warning to sign.');
+  }
   const unsigned = fromHex(build.unsignedTxCborHex);
   const witnessHex = await options.wallet.api.signTx(build.unsignedTxCborHex, true);
   const witnessSet = fromHex(witnessHex);

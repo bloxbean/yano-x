@@ -19,6 +19,7 @@
  *   EXIT_LIVE_PAID_CLAIM  a claim id that was paid: discovery must not offer it as READY
  *   EXIT_LIVE_CLAIM     a claim id entered in the page: its card is listed (NOT_YET with its delay, or READY)
  *   EXIT_LIVE_EXIT_CLAIM  1: if that entered claim is READY, exit it and follow it to PAID on every node
+ *   EXIT_LIVE_BURN      a request id already resolved at the inbox (paid, released or rejected): burn it
  *
  * Run: EXIT_LIVE_BUILDER=... EXIT_E2E_SEED=... npx playwright test e2e/live.spec.ts
  */
@@ -344,7 +345,8 @@ async function ruleResults(page: Page): Promise<string[]> {
   for (let i = 0; i < await rows.count(); i++) {
     const row = rows.nth(i);
     const ok = await row.getAttribute('data-ok') === 'true';
-    out.push(`${ok ? 'PASS' : 'FAIL'} ${(await row.innerText()).replace(/\s*\n\s*/g, ' | ')}`);
+    const warn = await row.getAttribute('data-warning') === 'true';
+    out.push(`${ok ? (warn ? 'WARN' : 'PASS') : 'FAIL'} ${(await row.innerText()).replace(/\s*\n\s*/g, ' | ')}`);
   }
   return out;
 }
@@ -356,6 +358,14 @@ async function signAndConfirm(page: Page, step: string): Promise<string> {
   note(`${step}: rules`, { rules });
   const failing = await page.getByTestId('checks').locator('[data-ok="false"]').allInnerTexts();
   expect(failing, `${step}: the page's checks`).toEqual([]);
+  // Against an L1 API without txs/{h}/cbor (a Yano node, DevKit's Yaci Store) a script input comes unproved: the page
+  // warns and signs only once the user accepts. The test accepts it, as a user who trusts this builder would.
+  const unverified = page.getByTestId('unverified');
+  if (await unverified.isVisible()) {
+    note(`${step}: unverified inputs accepted`, { inputs: await page.getByTestId('unverified-inputs').innerText() });
+    await expect(page.getByTestId('sheet-sign')).toBeDisabled();
+    await page.getByTestId('accept-unverified').check();
+  }
   const signedBefore = wallet.signed.length;
   await page.getByTestId('sheet-sign').click();
   const status = page.getByTestId('tx-status');
@@ -640,4 +650,15 @@ test('e: a paid claim is not offered as ready', async ({ page }) => {
   const card = page.getByTestId(`exit-EXIT_CLAIM:${claimId}`);
   if (exit) await expect(card.getByTestId('exit-act')).toBeDisabled();
   else await expect(card).toHaveCount(0);
+});
+
+test('f: a resolved request at the inbox is burnt', async ({ page }) => {
+  const requestId = process.env.EXIT_LIVE_BURN ?? '';
+  test.skip(!requestId, 'set EXIT_LIVE_BURN=<requestId>');
+  test.setTimeout(900_000);
+  await openApp(page);
+  const exit = (await discover()).exits.find((e) => e.id === `FORCED_BURN:${requestId}`);
+  expect(exit, `request ${requestId} at the inbox`).toBeTruthy();
+  note('f: request', { requestId, state: exit!.state, amount: exit!.amount });
+  await burnAndCheck(page, requestId, exit!, 'f: FORCED_BURN');
 });

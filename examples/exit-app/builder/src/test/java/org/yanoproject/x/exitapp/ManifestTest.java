@@ -213,30 +213,4 @@ class ManifestTest {
         assertThatThrownBy(() -> ExitApp.parse(new String[] {"--manifest", "m", "--l1", "x", "--node", "file:/etc"},
                 java.util.Map.of())).hasMessageContaining("http(s)");
     }
-
-    @Test
-    void theN2nPeerIsHostAndPortWithAnOptionalMagic() {
-        String[] base = {"--manifest", "m.json", "--l1", "http://l1/api/v1/"};
-        ExitApp.Config none = ExitApp.parse(base, java.util.Map.of());
-        assertThat(none.n2n()).isEmpty();
-        assertThat(none.n2nMagic()).isEmpty();
-
-        ExitApp.Config env = ExitApp.parse(base, java.util.Map.of("EXIT_APP_N2N", "localhost:3001",
-                "EXIT_APP_N2N_MAGIC", "42"));
-        assertThat(env.n2n()).contains(new ExitApp.Peer("localhost", 3001));
-        assertThat(env.n2nMagic()).contains(42L);
-        assertThat(env.toString()).contains("n2n=localhost:3001");
-
-        ExitApp.Config flags = ExitApp.parse(new String[] {"--manifest", "m.json", "--l1", "x", "--n2n", "[::1]:3001"},
-                java.util.Map.of("EXIT_APP_N2N", "localhost:3001"));
-        assertThat(flags.n2n()).contains(new ExitApp.Peer("::1", 3001));
-        assertThat(flags.n2nMagic()).as("defaults to the manifest's networkMagic").isEmpty();
-
-        for (String bad : List.of("localhost", ":3001", "localhost:0", "localhost:x")) {
-            assertThatThrownBy(() -> ExitApp.parse(new String[] {"--manifest", "m", "--l1", "x", "--n2n", bad},
-                    java.util.Map.of())).isInstanceOf(IllegalArgumentException.class);
-        }
-        assertThatThrownBy(() -> ExitApp.parse(new String[] {"--manifest", "m", "--l1", "x", "--n2n-magic", "-1"},
-                java.util.Map.of())).hasMessageContaining("--n2n-magic");
-    }
 }

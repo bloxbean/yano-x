@@ -103,10 +103,16 @@ function stakedToWallet(address: Uint8Array, own: Ownership): boolean {
  * builder chooses that list). A source output this page cannot decode refuses only an input that spends it (item 38).
  * Each such input also carries a spend redeemer at its index in the ledger's sorted input order. A forced request
  * (FORCED_WITHDRAW, FORCED_RELEASE) spends only wallet funding, so it may spend no input the wallet did not report.
+ *
+ * An input whose creating transaction did not come with the build (the builder's L1 API does not serve
+ * {@code txs/{h}/cbor}: a Yano node's REST API, a Yaci Store with CBOR saving off) is not refused: it is returned in
+ * {@code unverified}, and the page shows a warning the user must accept before signing. Every other check still
+ * applies to it (a spend redeemer, which the ledger refuses on a key-locked input; never a forced request).
  */
 export function checkInputs(decoded: DecodedTx, own: Ownership, deployment: Deployment, kind: ActionKind,
-                            inputTxs: readonly string[]): string[] {
+                            inputTxs: readonly string[]): { problems: string[]; unverified: string[] } {
   const problems: string[] = [];
+  const unverified: string[] = [];
   const sources = new Map<string, SourceTx>();
   inputTxs.forEach((hex, i) => {
     try {
@@ -128,8 +134,7 @@ export function checkInputs(decoded: DecodedTx, own: Ownership, deployment: Depl
     const source = sources.get(txId);
     const spent = source?.outputs[Number(ix)];
     if (!source) {
-      problems.push(`input ${input} is not one of your wallet's UTxOs, and no transaction that created it came with `
-        + 'the build');
+      unverified.push(input);
     } else if (spent === undefined) {
       problems.push(`input ${input} is not one of your wallet's UTxOs, and its source transaction has no output ${ix}`);
     } else if (spent === null) {
@@ -146,7 +151,7 @@ export function checkInputs(decoded: DecodedTx, own: Ownership, deployment: Depl
     }
     if (!spends.has(index)) problems.push(`input ${input} is not one of your wallet's UTxOs and has no spend redeemer`);
   });
-  return problems;
+  return { problems, unverified };
 }
 
 const FIELD_NAMES: Record<string, string> = {

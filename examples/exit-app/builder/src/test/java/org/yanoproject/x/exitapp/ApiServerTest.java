@@ -164,7 +164,7 @@ class ApiServerTest {
     }
 
     @Test
-    void aBuildIsRefusedWhenTheL1ApiDoesNotServeAnInputsSourceTransaction() throws Exception {
+    void aBuildGoesOutWithoutSourcesWhenTheL1ApiDoesNotServeThem() throws Exception {
         ClaimLeafV1 leaf = world.claim(5, 1);
         world.anchor(List.of(leaf), 1_002);
         JsonNode snapshot = TestChain.snapshot(world, 1_002, "ANCHORED", List.of(Codec.concat(CLAIM_PREFIX,
@@ -176,9 +176,10 @@ class ApiServerTest {
                 + TestChain.cip30(world.fee()) + "\"],\"changeAddress\":\"" + Codec.hex(FEE_ADDRESS) + "\"},"
                 + "\"snapshot\":" + snapshot + "}");
 
-        assertThat(response.statusCode()).as(response.body()).isEqualTo(422);
-        assertThat(json(response).path("error").path("code").asText()).isEqualTo("REFUSED");
-        assertThat(json(response).path("error").path("message").asText()).contains("txs/{h}/cbor");
+        // The page warns that it could not verify the input the wallet did not report; the user decides.
+        assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+        assertThat(json(response).path("unsignedTxCborHex").asText()).isNotEmpty();
+        assertThat(json(response).path("inputTxs")).isEmpty();
     }
 
     @Test

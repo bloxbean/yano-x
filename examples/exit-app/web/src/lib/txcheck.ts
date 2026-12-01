@@ -55,7 +55,8 @@ export interface BuildResponse {
   summary?: unknown;
   /**
    * CBOR hex of each distinct transaction that created a body input not in the funding the page sent. Rule 12 checks
-   * each one's id against the input; missing or empty means none, and every input the wallet did not report then fails.
+   * each one's id against the input; an input the wallet did not report whose source is missing is unverified, and
+   * the page asks the user to accept that before signing.
    */
   inputTxs?: string[];
 }
@@ -97,6 +98,8 @@ export interface RuleResult {
   id: RuleId;
   title: string;
   ok: boolean;
+  /** Passed, but with something this page could not verify (rule 12): the user must accept it before signing. */
+  warning?: boolean;
   /** Each problem found, or one line saying what was checked. */
   detail: string[];
 }
@@ -135,6 +138,11 @@ export interface CheckReport {
   collateralAtRisk: bigint;
   outputs: CheckedOutput[];
   ownership: Ownership;
+  /**
+   * Inputs the wallet did not report whose creating transaction did not come with the build (the builder's L1 API does
+   * not serve {@code txs/{h}/cbor}), so this page could not check where they are. Signing needs the user's consent.
+   */
+  unverifiedInputs: string[];
 }
 
 export function fmt(value: Value): string {
@@ -170,7 +178,7 @@ export function checkTransaction(build: BuildResponse, wallet: WalletView, conte
   } catch (error) {
     report('decode', [error instanceof DecodeError ? error.message : `it cannot be read (${String(error)})`], '');
     return { ok: false, rules, decoded: null, txId: null, fee: 0n, walletNet: emptyValue(), payout: null,
-      supplement: 0n, requestDeposit: 0n, collateralAtRisk: 0n, outputs: [], ownership: own };
+      supplement: 0n, requestDeposit: 0n, collateralAtRisk: 0n, outputs: [], ownership: own, unverifiedInputs: [] };
   }
   report('decode', [], 'A Conway transaction: body, witness set, validity flag, auxiliary data.');
   const body = decoded.body;
@@ -369,13 +377,21 @@ export function checkTransaction(build: BuildResponse, wallet: WalletView, conte
   // Rule 12: every input the wallet did not report is at a deployment script address, proved from the transaction
   // that created it, and carries a spend redeemer.
   const inputTxs = Array.isArray(build.inputTxs) ? build.inputTxs.filter((tx) => typeof tx === 'string') : [];
-  report('inputs', checkInputs(decoded, own, deployment, context.kind, inputTxs), `${body.inputs.length} input(s): `
-    + 'your UTxOs, or deployment script outputs proved from the transactions that created them, each with its '
-    + 'redeemer.');
+  const inputs = checkInputs(decoded, own, deployment, context.kind, inputTxs);
+  if (inputs.problems.length === 0 && inputs.unverified.length > 0) {
+    rules.push({ id: 'inputs', title: RULE_TITLES.inputs, ok: true, warning: true, detail: [
+      `Not verified: ${inputs.unverified.length} input(s) that are not your wallet's came without the transaction `
+        + 'that created them (the builder\'s L1 API does not serve txs/{hash}/cbor), so this page could not check '
+        + 'that they are deployment script outputs: ' + inputs.unverified.join(', '),
+      'Each has a spend redeemer, and every other input is yours or proved.'] });
+  } else {
+    report('inputs', inputs.problems, `${body.inputs.length} input(s): your UTxOs, or deployment script outputs `
+      + 'proved from the transactions that created them, each with its redeemer.');
+  }
 
   return {
     ok: rules.every((rule) => rule.ok), rules, decoded, txId, fee: body.fee, walletNet, payout: required,
     supplement, requestDeposit: deposit, collateralAtRisk: body.collateral.length > 0 && atRisk > 0n ? atRisk : 0n,
-    outputs, ownership: own
+    outputs, ownership: own, unverifiedInputs: inputs.problems.length === 0 ? inputs.unverified : []
   };
 }

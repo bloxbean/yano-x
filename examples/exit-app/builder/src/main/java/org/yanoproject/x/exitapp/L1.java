@@ -19,10 +19,6 @@ public interface L1 {
     record Tip(long slot, long timeMs, String hash) {
     }
 
-    /** The block a transaction is in: its slot and its hash (hex). */
-    record BlockPoint(long slot, String blockHash) {
-    }
-
     /** A transaction's spent inputs (resolved, with inline datums) and its outputs. */
     record TxIo(List<ResolvedOutput> inputs, List<ResolvedOutput> outputs) {
     }
@@ -59,9 +55,6 @@ public interface L1 {
 
     /** A confirmed transaction's CBOR; empty when this source does not serve it. */
     Optional<byte[]> transactionCbor(Hash32 txId);
-
-    /** The block a confirmed transaction is in ({@code txs/{h}}: {@code block} and {@code slot}); empty if unknown. */
-    Optional<BlockPoint> transactionBlock(Hash32 txId);
 
     /** Submits a signed transaction; returns its id. */
     Hash32 submit(byte[] signedCbor);

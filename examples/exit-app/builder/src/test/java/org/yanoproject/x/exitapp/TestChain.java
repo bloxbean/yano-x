@@ -54,8 +54,6 @@ final class TestChain {
         /** Whether {@code txs/{h}/cbor} is served. */
         boolean servesCbor = true;
         final List<Hash32> cborRequests = new java.util.concurrent.CopyOnWriteArrayList<>();
-        /** What {@code txs/{h}} reports of each transaction's block. */
-        final java.util.Map<Hash32, BlockPoint> blocks = new HashMap<>();
 
         FakeL1(ExitAppFixtures.World world) {
             this.world = world;
@@ -126,12 +124,6 @@ final class TestChain {
             check();
             cborRequests.add(txId);
             return servesCbor ? Optional.of(sourceCbor(txId)) : Optional.empty();
-        }
-
-        @Override
-        public Optional<BlockPoint> transactionBlock(Hash32 txId) {
-            check();
-            return Optional.ofNullable(blocks.get(txId));
         }
 
         @Override

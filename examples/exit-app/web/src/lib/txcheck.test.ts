@@ -248,12 +248,27 @@ describe('rule 12: inputs', () => {
 
   const inputsDetail = (report: CheckReport) => report.rules.find((r) => r.id === 'inputs')!.detail.join(' | ');
 
-  it('refuses a script input whose creating transaction did not come with the build', () => {
+  it('warns, without refusing, on a script input whose creating transaction did not come with the build', () => {
     for (const inputTxs of [[], undefined]) {
       const report = check(exitClaim(), {}, { inputTxs });
-      expect(failing(report)).toEqual(['inputs']);
-      expect(inputsDetail(report)).toMatch(new RegExp(`${TX_V}#0 .*no transaction that created it`));
+      expect(failing(report)).toEqual([]);
+      expect(report.ok).toBe(true);
+      expect(report.unverifiedInputs).toEqual([`${TX_V}#0`]);
+      const rule = report.rules.find((r) => r.id === 'inputs')!;
+      expect(rule.warning).toBe(true);
+      expect(inputsDetail(report)).toMatch(new RegExp(`Not verified: 1 input.*txs/\\{hash\\}/cbor.*${TX_V}#0`));
     }
+    // With its source, nothing is left to accept.
+    expect(check(exitClaim()).unverifiedInputs).toEqual([]);
+    expect(check(exitClaim()).rules.find((r) => r.id === 'inputs')!.warning).toBeUndefined();
+  });
+
+  it('still refuses an unverified input with no spend redeemer, or any unreported input of a forced request', () => {
+    const noRedeemer = { ...exitClaim(), witnesses: [[5, []]] as [number, Cbor][] };
+    const report = check(noRedeemer, {}, { inputTxs: [] });
+    expect(failing(report)).toEqual(['inputs']);
+    expect(report.unverifiedInputs).toEqual([]);
+    expect(inputsDetail(report)).toMatch(/has no spend redeemer/);
   });
 
   it('refuses a source transaction with another id, one without the output, and one that does not decode', () => {
@@ -261,8 +276,8 @@ describe('rule 12: inputs', () => {
     const other = sourceTx(outputs(exitClaim()).slice(1, 2), 1_000_000);
     expect(other.txId).not.toBe(TX_V);
     const report = check(exitClaim(), {}, { inputTxs: [other.hex] });
-    expect(failing(report)).toEqual(['inputs']);
-    expect(inputsDetail(report)).toMatch(/no transaction that created it/);
+    expect(failing(report)).toEqual([]);
+    expect(report.unverifiedInputs).toEqual([`${TX_V}#0`]);
     const missing = set(exitClaim(), 0, tag(258, [input(TX_V, 5), input(TX_A, 0)]));
     expect(inputsDetail(check(missing))).toMatch(new RegExp(`${TX_V}#5 .*has no output 5`));
     const junk = check(exitClaim(), {}, { inputTxs: [VAULT_SOURCE.hex, '8100'] });
@@ -288,8 +303,10 @@ describe('rule 12: inputs', () => {
     expect(failing(report)).toEqual(['inputs']);
     expect(inputsDetail(report)).toMatch(new RegExp(`${unseen.txId}#0 is at ${toHex(enterprise(PAY_KEY))}, which is `
       + 'neither'));
-    // With no source at all it is refused too.
-    expect(failing(check(parts))).toEqual(['inputs']);
+    // With no source at all it cannot be told apart from a script input: only the warning stands between them.
+    const bare = check(parts);
+    expect(failing(bare)).toEqual([]);
+    expect(bare.unverifiedInputs).toEqual([`${unseen.txId}#0`]);
   });
 
   it('refuses the wallet\'s own CIP-113 smart wallet as an input of a balance exit (item 23)', () => {

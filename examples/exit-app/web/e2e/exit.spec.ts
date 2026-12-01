@@ -12,7 +12,8 @@ interface Mock {
   txPolls: number;
 }
 
-async function mockBuilder(page: Page): Promise<Mock> {
+/** {@code withoutSources}: the builder's L1 API does not serve txs/{hash}/cbor, so builds come without inputTxs. */
+async function mockBuilder(page: Page, withoutSources = false): Promise<Mock> {
   const mock: Mock = { submitted: [], txPolls: 0 };
   await page.route('**/api/**', async (route) => {
     const request = route.request();
@@ -24,7 +25,10 @@ async function mockBuilder(page: Page): Promise<Mock> {
     if (path === '/api/manifest') return json(manifest());
     if (path === '/api/status') return json(status(now));
     if (path === '/api/discover') return json(discovery(now));
-    if (path === '/api/build') return json(build(body!.action as { claimId?: unknown; kind?: unknown }, now));
+    if (path === '/api/build') {
+      const built = build(body!.action as { claimId?: unknown; kind?: unknown }, now);
+      return json(withoutSources ? { ...built, inputTxs: [] } : built);
+    }
     if (path === '/api/submit') {
       mock.submitted.push(String(body!.signedTxCborHex));
       return json({ txId: txIdOf(fromHex(String(body!.signedTxCborHex))) });
@@ -38,9 +42,9 @@ async function mockBuilder(page: Page): Promise<Mock> {
   return mock;
 }
 
-async function open(page: Page, submitFails = false): Promise<Mock> {
+async function open(page: Page, submitFails = false, withoutSources = false): Promise<Mock> {
   await page.addInitScript(installFakeWallet, { ...fakeWalletData(), submitFails });
-  const mock = await mockBuilder(page);
+  const mock = await mockBuilder(page, withoutSources);
   await page.goto('/');
   await expect(page.getByTestId('mode-banner')).toHaveAttribute('data-mode', 'NORMAL');
   await page.getByTestId('connect-wallet').click();
@@ -65,6 +69,22 @@ test('connect, discover, review, sign, submit and follow an exit to confirmation
   await expect(tx).toContainText('Confirmed in slot 4242');
   expect(mock.submitted).toHaveLength(1);
   expect(await page.evaluate(() => (window as unknown as { __signed: string[] }).__signed.length)).toBe(1);
+});
+
+test('without source transactions the page warns, and signs only after the user accepts', async ({ page }) => {
+  const mock = await open(page, false, true);
+  await page.getByTestId('exit-claim-1').getByTestId('exit-act').click();
+  const warning = page.getByTestId('unverified');
+  await expect(warning).toContainText('Not fully verified');
+  await expect(page.getByTestId('unverified-inputs').locator('li')).toHaveCount(1);
+  await expect(page.getByTestId('rule-inputs')).toHaveAttribute('data-warning', 'true');
+  await expect(page.getByTestId('checks').locator('[data-ok="false"]')).toHaveCount(0);
+  await expect(page.getByTestId('sheet-sign')).toBeDisabled();
+  await page.getByTestId('accept-unverified').check();
+  await page.getByTestId('sheet-sign').click();
+  await expect(page.getByTestId('tx-status')).toHaveAttribute('data-confirmed', 'true');
+  expect(await page.evaluate(() => (window as unknown as { __signed: string[] }).__signed.length)).toBe(1);
+  expect(mock.txPolls).toBeGreaterThan(0);
 });
 
 test('a tampered transaction is refused and shown with the failing rule', async ({ page }) => {

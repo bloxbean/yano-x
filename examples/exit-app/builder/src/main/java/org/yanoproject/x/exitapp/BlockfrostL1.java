@@ -169,24 +169,14 @@ public final class BlockfrostL1 implements L1 {
     @Override
     public Optional<byte[]> transactionCbor(Hash32 txId) {
         try {
-            // A non-200 answer is about this transaction only (an API answers 404 for one it does not have yet):
-            // the next source is asked again.
+            // A non-200 answer (404 from an API without the route, or for a transaction it does not have yet) means
+            // the build goes out without these bytes and the page warns.
             HttpResponse<String> response = get("txs/" + txId.hex() + "/cbor");
             if (response.statusCode() != 200) return Optional.empty();
             return Optional.of(Codec.HEX.parseHex(JSON.readTree(response.body()).path("cbor").asText()));
         } catch (RuntimeException | java.io.IOException unavailable) {
             return Optional.empty();
         }
-    }
-
-    @Override
-    public Optional<BlockPoint> transactionBlock(Hash32 txId) {
-        HttpResponse<String> response = get("txs/" + txId.hex());
-        if (response.statusCode() == 404) return Optional.empty();
-        JsonNode tx = json(response, "txs");
-        String block = tx.path("block").asText("");
-        if (!tx.hasNonNull("slot") || !block.matches("[0-9a-f]{64}")) return Optional.empty();
-        return Optional.of(new BlockPoint(tx.get("slot").asLong(), block));
     }
 
     @Override
