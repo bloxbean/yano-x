@@ -127,6 +127,8 @@ public final class Cip113L1 {
     public static final String NOT_THE_ASSET_NODE = "NOT_THE_ASSET_NODE";
     public static final String THIRD_PARTY_LOGIC_PERMISSIONLESS = "THIRD_PARTY_LOGIC_PERMISSIONLESS";
     public static final String THIRD_PARTY_LOGIC_NOT_REVIEWED = "THIRD_PARTY_LOGIC_NOT_REVIEWED";
+    /** The node's transfer hook is one the adapter or the assembler cannot run (a key credential, or none). */
+    public static final String TRANSFER_HOOK_UNSUPPORTED = "TRANSFER_HOOK_UNSUPPORTED";
 
     /**
      * The token-specific third-party logic credential of a registry node ({@code third_party_logic}, field 4), or
@@ -143,9 +145,10 @@ public final class Cip113L1 {
     /**
      * ADR-066 D1, D2 and 061-D12 requirement 1, the <b>listing check</b> members run before they admit a genesis that
      * declares issuer controls on a CIP-113 asset (node-local, never consensus: the ledger cannot read L1 logic).
-     * Controls are offered only when the substandard has a working Yano X adapter and the asset's registry node
-     * permissions its third-party logic to a designated admin set: a verification-key credential, or a script
-     * credential the members reviewed ({@code reviewedScripts}, 28-byte hashes). An empty or missing credential is
+     * Controls are offered only when the substandard has a working Yano X adapter that serves the asset's registry
+     * node, the node's transfer hook is a script the assembler runs, and the node permissions its third-party logic
+     * to a designated admin set: a verification-key credential, or a script credential the members reviewed
+     * ({@code reviewedScripts}, 28-byte hashes). An empty or missing credential is
      * permissionless and refused, as is a node that is not {@code assetPolicy}'s. That permissioned third-party logic
      * is what lets the issuer move a holder's balance on L1, so it also backs a declared {@code FORCED_TRANSFER}.
      *
@@ -157,6 +160,12 @@ public final class Cip113L1 {
         if (!TEST_SUBSTANDARD.equals(substandard)) return Optional.of(NO_ADAPTER);
         Optional<Cip113Requirements.RegistryNode> node = registryNode(registryNodeOut, registryNodePolicy);
         if (node.isEmpty() || !Arrays.equals(node.get().key(), assetPolicy)) return Optional.of(NOT_THE_ASSET_NODE);
+        // K3: a deposit, Settle or Exit runs the node's transfer hook through the adapter; the assembler refuses a
+        // key-credential hook (ProgrammableVaultTxAssembler), and the adapter must serve this node.
+        if (!node.get().transferLogic().script()) return Optional.of(TRANSFER_HOOK_UNSUPPORTED);
+        if (adapter(substandard, assetPolicy).call(assetPolicy, node.get()).isEmpty()) {
+            return Optional.of(NO_ADAPTER);
+        }
         Optional<Cip113Requirements.Credential> thirdParty = thirdPartyLogic(registryNodeOut, registryNodePolicy);
         if (thirdParty.isEmpty()) return Optional.of(THIRD_PARTY_LOGIC_PERMISSIONLESS);
         if (!thirdParty.get().script()) return Optional.empty();

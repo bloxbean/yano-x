@@ -27,10 +27,14 @@ class Cip113ControlsListingTest {
 
     /** The drill's node datum: {@code Constr 0 [key, next, minting, transfer, third_party, unfracking, gs]}. */
     static ResolvedOutput node(ConstrPlutusData thirdParty) throws Exception {
+        return node(ConstrPlutusData.of(1, BytesPlutusData.of(HOOK)), thirdParty);
+    }
+
+    static ResolvedOutput node(ConstrPlutusData transferHook, ConstrPlutusData thirdParty) throws Exception {
         ConstrPlutusData none = ConstrPlutusData.of(0, BytesPlutusData.of(new byte[0]));
         ConstrPlutusData datum = ConstrPlutusData.of(0, BytesPlutusData.of(TOKEN_POLICY),
-                BytesPlutusData.of(filled(30, 0xff)), none, ConstrPlutusData.of(1, BytesPlutusData.of(HOOK)),
-                thirdParty, none, BytesPlutusData.of(new byte[0]));
+                BytesPlutusData.of(filled(30, 0xff)), none, transferHook, thirdParty, none,
+                BytesPlutusData.of(new byte[0]));
         return new ResolvedOutput(PayoutWorld.outpoint(0x5a, 0), PayoutWorld.cat(new byte[] {0x60},
                 filled(28, 0x01)), BigInteger.valueOf(3_000_000), PayoutWorld.assets(AssetId.of(REGISTRY_POLICY,
                 TOKEN_POLICY), 1), Optional.of(datum.serializeToBytes()), Optional.empty());
@@ -65,6 +69,18 @@ class Cip113ControlsListingTest {
         assertThat(check("freeze-and-seize", controlled, List.of())).contains(Cip113L1.NO_ADAPTER);
         assertThat(Cip113L1.controlsListingRefusal(Cip113L1.TEST_SUBSTANDARD, filled(28, 0xf1), controlled,
                 REGISTRY_POLICY, List.of())).contains(Cip113L1.NOT_THE_ASSET_NODE);
+    }
+
+    /** K3: a key-credential transfer hook, which the assembler refuses, is refused at listing too. */
+    @Test
+    void aKeyCredentialTransferHookIsRefused() throws Exception {
+        ConstrPlutusData keyGated = ConstrPlutusData.of(0, BytesPlutusData.of(ISSUER_KEY));
+        ResolvedOutput keyHook = node(ConstrPlutusData.of(0, BytesPlutusData.of(HOOK)), keyGated);
+        assertThat(check(Cip113L1.TEST_SUBSTANDARD, keyHook, List.of()))
+                .contains(Cip113L1.TRANSFER_HOOK_UNSUPPORTED);
+        ResolvedOutput noHook = node(ConstrPlutusData.of(0, BytesPlutusData.of(new byte[0])), keyGated);
+        assertThat(check(Cip113L1.TEST_SUBSTANDARD, noHook, List.of()))
+                .contains(Cip113L1.TRANSFER_HOOK_UNSUPPORTED);
     }
 
     @Test
