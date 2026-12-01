@@ -298,6 +298,8 @@ final class PaymentsHarness {
 
     /** Keys whose read fails as an unavailable store would, to test that such failures propagate. */
     java.util.function.Predicate<byte[]> failRead = key -> false;
+    /** Keys whose put or delete fails as an unavailable store would (H4). */
+    java.util.function.Predicate<byte[]> failWrite = key -> false;
     /** What a failing read throws: an unavailable store, or (a store that reports) a bad argument. */
     java.util.function.Supplier<RuntimeException> readFailure = () -> new IllegalStateException("store unavailable");
 
@@ -308,15 +310,59 @@ final class PaymentsHarness {
                 return Optional.ofNullable(state.get(HexFormat.of().formatHex(key))).map(byte[]::clone);
             }
             @Override public byte[] stateRoot() { return new byte[32]; }
-            @Override public void put(byte[] key, byte[] value) { state.put(HexFormat.of().formatHex(key), value.clone()); }
-            @Override public void delete(byte[] key) { state.remove(HexFormat.of().formatHex(key)); }
+            @Override public void put(byte[] key, byte[] value) {
+                if (failWrite.test(key)) throw new IllegalStateException("store unavailable");
+                state.put(HexFormat.of().formatHex(key), value.clone());
+            }
+            @Override public void delete(byte[] key) {
+                if (failWrite.test(key)) throw new IllegalStateException("store unavailable");
+                state.remove(HexFormat.of().formatHex(key));
+            }
         };
     }
 
     /** The timestamp of the latest block applied, which a committed query reads as its block time. */
     long lastTimestamp;
 
+    /**
+     * Applies one block. As production does with a candidate whose application throws, a failing block is discarded
+     * whole: the state, height, chain hash, sender sequence and recorded effects return to what they were (H4), and
+     * the failure propagates.
+     */
     void block(long timestamp, Message... messages) {
+        TreeMap<String, byte[]> savedState = new TreeMap<>(state);
+        long savedHeight = height;
+        long savedTimestamp = lastTimestamp;
+        byte[] savedPrev = prevHash;
+        long savedSeq = senderSeq;
+        int savedEmitted = emitted.size();
+        try {
+            applyBlock(timestamp, messages);
+        } catch (RuntimeException failure) {
+            state.clear();
+            state.putAll(savedState);
+            height = savedHeight;
+            lastTimestamp = savedTimestamp;
+            prevHash = savedPrev;
+            senderSeq = savedSeq;
+            while (emitted.size() > savedEmitted) emitted.removeLast();
+            throw failure;
+        }
+    }
+
+    /** A digest of the whole state, standing in for the state root this harness does not compute. */
+    byte[] digest() {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        state.forEach((key, value) -> {
+            out.writeBytes(key.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            out.write(0);
+            out.writeBytes(value);
+            out.write(0);
+        });
+        return com.bloxbean.cardano.client.crypto.Blake2bUtil.blake2bHash256(out.toByteArray());
+    }
+
+    private void applyBlock(long timestamp, Message... messages) {
         lastTimestamp = timestamp;
         height++;
         ordinal = 0;

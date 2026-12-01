@@ -199,13 +199,31 @@ final class ControlsJson {
     }
 
     static AssetControlsV1.Authority parseAuthority(JsonNode node) {
-        if (!node.isObject() || !node.path("threshold").canConvertToInt()) {
-            throw new IllegalArgumentException("an authority is {threshold, keys}");
-        }
+        if (!node.isObject()) throw new IllegalArgumentException("an authority is {threshold, keys}");
         List<byte[]> keys = new ArrayList<>();
         for (JsonNode key : PaymentsIntentJson.array(node, "keys")) keys.add(PaymentsIntentJson.parseHex(key.asText(),
                 28));
-        return new AssetControlsV1.Authority(node.path("threshold").asInt(), keys);
+        // H1: a whole number in 1..keys, never a fraction read down (1.9 is not 1).
+        java.math.BigInteger threshold = unsignedInteger(node, "threshold");
+        if (threshold.signum() == 0 || threshold.compareTo(java.math.BigInteger.valueOf(keys.size())) > 0) {
+            throw new IllegalArgumentException("threshold must be 1.." + keys.size() + ", the number of keys");
+        }
+        return new AssetControlsV1.Authority(threshold.intValueExact(), keys);
+    }
+
+    /**
+     * A strict unsigned integer: a JSON integer or a decimal string without sign, fraction or exponent. Its range
+     * is the caller's to check.
+     */
+    static java.math.BigInteger unsignedInteger(JsonNode node, String field) {
+        JsonNode value = node.path(field);
+        String digits = value.isIntegralNumber() ? value.bigIntegerValue().toString()
+                : value.isTextual() ? value.asText() : "";
+        if (!digits.matches("0|[1-9][0-9]*") || digits.length() > 4_096) {
+            throw new IllegalArgumentException(field + " must be a non-negative integer, as a JSON integer or a"
+                    + " decimal string");
+        }
+        return new java.math.BigInteger(digits);
     }
 
     private static AssetControlsV1.Role role(String name) {

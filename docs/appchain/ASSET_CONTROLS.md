@@ -195,7 +195,7 @@ fact carries its state key and proof path.
 | `POST kyc/attestations/encode` | The `bodyHex` a verifier signs, from `{account, verifier, seq, issuedAtMs, expiresAtMs, claimsHash}` |
 | `POST kyc/attestations/message` | The assembled attestation from `bodyHex`, `coseSign1Hex` and `coseKeyHex`, pre-checked as the ledger will: signature and network, a known verifier, a registered account, a greater `seq`, and an untrusted verifier only updating an existing pair |
 | `GET forced-transfers?account=&vault=&before=&limit=` | Forced-transfer records, newest first, for one account and/or one vault, or all |
-| `GET vaults/{vault_id}/frozen?before=&limit=` | The accounts the vault's issuer froze and that stay frozen, newest first, with `freezeEffective` (the `FREEZE` power still set) |
+| `GET vaults/{vault_id}/frozen?before=&limit=` | The accounts the vault's issuer froze and that stay frozen, most recently first frozen first (a refreeze keeps an account's place), with `freezeEffective` (the `FREEZE` power still set) |
 | `GET vaults/{vault_id}/issuer-receipts?before=&limit=` | The vault's issuer receipts, newest first, each with its plain-words reason |
 | `GET issuer-receipts/{vault_id}/{command_id}` | An issuer command's receipt: outcome, reason and its plain-words text |
 | `GET refusal-codes` | The refusal codes in plain words |
