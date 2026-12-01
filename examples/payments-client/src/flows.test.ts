@@ -4,7 +4,7 @@ import {
   releaseDeposit, runIntent,
   readReceipt, scopesOf, transfer, unlistedTarget, withdraw, type FlowContext
 } from './flows';
-import { ControlsRefusal, transferRefusal, withdrawalRefusal } from './lib/controls';
+import { ControlsRefusal, statusRefusal, transferRefusal, withdrawalRefusal } from './lib/controls';
 import { ISSUER_VECTORS } from './test/issuerVectors';
 import { describeCode, errorMessage } from './lib/errors';
 import { receiptKeyHex } from './lib/explorer';
@@ -547,13 +547,41 @@ describe('the pre-check against the domain API\'s real answers (IssuerVectorsTes
     return { ...context(api), info: { ...INFO, vaults: r.info.vaults }, credential: alice, account: alice };
   }
 
-  it('reads the issuer pause from payments/info (transfersEnabled false) before any account read', async () => {
+  it('reads the issuer pause from payments/info (transfersEnabled false)', async () => {
     expect(usdm.transfersEnabled).toBe(false);
-    const api = realApi();
-    const failure = await transfer(realContext(api), { vaultId: usdm.vaultId, to: r.bobAccountId, amount: '1' })
+    const failure = await transfer(realContext(realApi()), { vaultId: usdm.vaultId, to: r.bobAccountId, amount: '1' })
       .then(() => null, (error: unknown) => error);
     expect((failure as ControlsRefusal).code).toBe('ASSET_PAUSED_BY_ISSUER');
-    expect(api.accountControls).not.toHaveBeenCalled();
+  });
+
+  it('checks the members\' status where each Java handler does (W7)', async () => {
+    // The stranger is not registered; everyone else is.
+    const api = () => ({ ...realApi(), account: vi.fn(async (id: string) => ({ accountId: id,
+      registered: id !== 'cd'.repeat(28), owner: { credentialKind: 'PAYMENT_KEY', keyHash: 'ee'.repeat(28) },
+      committed: { height: 7 } })) });
+    const at = (status: string) => ({ ...realContext(api()), info: { ...INFO, vaults: r.info.vaults.map((vault) =>
+      vault.vaultId === eurc.vaultId ? { ...vault, status } : vault) } });
+    const code = (run: Promise<unknown>) => run.then(() => null, (error: unknown) => (error as ControlsRefusal).code
+      ?? (error as Error).message);
+    const stranger = accountIdBech32('cd'.repeat(28), 0);
+    // A transfer: the members' status before the recipient (an unregistered one here) ...
+    expect(await code(transfer(at('TRANSFERS_PAUSED'), { vaultId: eurc.vaultId, to: stranger, amount: '1' })))
+      .toBe('TRANSFERS_PAUSED');
+    expect(await code(transfer(at('ISSUER_HOLD'), { vaultId: eurc.vaultId, to: stranger, amount: '1' })))
+      .toBe('TRANSFERS_PAUSED');
+    // ... but the issuer pause after it, as AssetControls runs after the recipient check.
+    expect(await code(transfer(realContext(api()), { vaultId: usdm.vaultId, to: stranger, amount: '1' })))
+      .toMatch(/not registered/);
+    // A withdrawal: RETIRED, then ISSUER_HOLD, before the controls (alice is KYC-unverified on EURC: never gates it).
+    const to = bech32Encode('addr_test', fromHex(`60${OTHER_KEY}`));
+    const input = { vaultId: eurc.vaultId, amount: '1', all: false, lovelace: '1300000', to };
+    expect(await code(withdraw(at('RETIRED'), input, undefined))).toBe('ASSET_RETIRED');
+    expect(await code(withdraw(at('ISSUER_HOLD'), input, undefined))).toBe('ASSET_HELD');
+    // TRANSFERS_PAUSED and WIND_DOWN never stop a withdrawal at this point.
+    const review = vi.fn(async () => { throw new Error('reviewed'); });
+    expect(await code(withdraw({ ...at('TRANSFERS_PAUSED'), review }, input, undefined))).toBe('reviewed');
+    expect(statusRefusal({ status: 'WIND_DOWN' }, 'withdraw')).toBeNull();
+    expect(statusRefusal({ status: 'DEPOSITS_PAUSED' }, 'transfer')).toBeNull();
   });
 
   it('refuses a sender without the KYC the asset requires, from accounts/{id}/kyc', async () => {

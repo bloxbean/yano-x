@@ -45,11 +45,12 @@ export function Compose({ vault }: { vault: VaultView }) {
   const [draft, setDraft] = useState<Draft>({ action: null, incomplete: 'Fill in the command.', refusal: null });
   const [share, setShare] = useState(false);
   const bounds = info ? validityBounds(info) : { minMs: 60_000, maxMs: 60_000, defaultMs: 60_000 };
-  const [minutes, setMinutes] = useState(() => String(Math.floor(bounds.defaultMs / 60_000 * 100) / 100));
+  // W11: validity is integer milliseconds; null keeps the exact default, and minutes are only how it is displayed.
+  const [minutes, setMinutes] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   if (!info || !api) return null;
-  const validityMs = Number(minutes) * 60_000;
+  const validityMs = minutes === null ? bounds.defaultMs : Math.round(Number(minutes) * 60_000);
   const problem = draft.action ? composeProblem(info, vault, draft.action) : null;
   const blocked = !draft.action || !!draft.incomplete || !!draft.refusal || !!problem;
 
@@ -98,7 +99,8 @@ export function Compose({ vault }: { vault: VaultView }) {
         <Field label="Valid for (minutes)" hint={`The command expires then, signed or not: collect every signature and submit
           before. This chain allows ${formatDuration(bounds.minMs)} to ${formatDuration(bounds.maxMs)} (its TTL for
           issuer commands).`}>
-          <input className={clsx(inputClass, 'max-w-[140px] font-mono')} inputMode="decimal" value={minutes}
+          <input className={clsx(inputClass, 'max-w-[140px] font-mono')} inputMode="decimal"
+            value={minutes ?? String(Math.round(bounds.defaultMs / 600) / 100)}
             onChange={(event) => setMinutes(event.target.value)} data-testid="validity" />
         </Field>
         {draft.refusal && <ErrorBox data-testid="compose-refusal">{draft.refusal}</ErrorBox>}

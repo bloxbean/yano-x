@@ -677,7 +677,7 @@ ADR-066 controls:
 It also refreshes `docs/screenshots/controls-*.png`.
 
 ```bash
-npm run test:e2e:mocked     # dev server on PAYMENTS_MOCKED_PORT (5195)
+npm run test:e2e:mocked     # dev server on PAYMENTS_MOCKED_PORT (5199)
 ```
 
 ![A frozen account](docs/screenshots/controls-dashboard.png)

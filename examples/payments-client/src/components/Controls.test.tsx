@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { cleanup, render as renderBare, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render as renderBare, screen, within } from '@testing-library/react';
 import type { ReactElement } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AccountView, Balance, ForcedTransferView } from '../lib/api';
@@ -47,7 +47,7 @@ describe('a controlled asset\'s balance card (ADR-066 D9)', () => {
     expect(screen.getByTestId('badge-frozen').textContent).toBe(' Frozen');
     expect(screen.getByTestId('badge-paused')).toBeTruthy();
     expect(screen.getByTestId('restriction-notice').textContent).toMatch(/frozen this account for this asset.*paused/);
-    expect(screen.getByTestId('escape-note').textContent).toMatch(/Deposits still credit/);
+    expect(screen.getByTestId('escape-note').textContent).toMatch(/never block deposits, forced withdrawals or exits/);
     expect(screen.getByTestId('exit-app-link').getAttribute('href')).toBe('https://exit.example/help');
   });
 
@@ -71,6 +71,18 @@ describe('forced-transfer records', () => {
     expect(card.textContent).toContain(accountIdBech32('cd'.repeat(28), 0).slice(0, 15));
     expect(card.textContent).toMatch(/only its hash is recorded/);
     expect(within(card).getByTestId('proof-verify')).toBeTruthy();
+  });
+
+  it('continues to older records with nextBefore (W9)', () => {
+    const onStart = vi.fn();
+    const record: ForcedTransferView = { sequence: 0, vaultId: USDM.vaultId, asset: USDM.asset,
+      commandId: 'ab'.repeat(32), from: ACCOUNT.accountId, to: 'cd'.repeat(28), amount: '1', reasonHash: '5e'.repeat(32),
+      height: 4, proof };
+    render(<ForcedTransfers accountId={ACCOUNT.accountId} info={{ ...INFO, vaults: [CONTROLLED_USDM] }}
+      page={{ forcedTransfers: [record], committed: INFO.committed, nextBefore: 40, complete: false }} loading={false}
+      onStart={onStart} />);
+    fireEvent.click(screen.getByTestId('forced-older'));
+    expect(onStart).toHaveBeenCalledWith(40);
   });
 
   it('renders nothing in the activity feed until there is a record', () => {
@@ -129,5 +141,21 @@ describe('KYC status per asset (ADR-066 D6a), from the domain API\'s real answer
     render(<BalanceCard balance={balance} view={view} vault={CONTROLLED_USDM} controls={accountControls({ frozen: true })} />);
     expect(screen.getByTestId('cip113-exit-note').textContent).toMatch(/issuer's own rules on Cardano/);
     expect(screen.getByTestId('escape-note').textContent).not.toMatch(/always works/);
+  });
+
+  it('lists the trusted verifiers in the trust label (W13)', () => {
+    render(<IssuerControls controls={r.vaultControls.controls!} />);
+    expect(screen.getAllByTestId('kyc-verifiers')[0].textContent).toContain(
+      r.vaultControls.controls!.kycPolicy!.verifiers[0]);
+  });
+
+  it('says deposits credit only when the asset\'s status lets them (W10)', () => {
+    render(<BalanceCard balance={{ ...balance, status: 'ISSUER_HOLD' }} view={view} vault={CONTROLLED_USDM}
+      controls={accountControls({ frozen: true })} />);
+    expect(screen.getByTestId('deposits-credit').textContent).toBe('Deposits of this asset are not credited now: its '
+      + 'status is ISSUER_HOLD.');
+    cleanup();
+    render(<BalanceCard balance={balance} view={view} vault={CONTROLLED_USDM} controls={accountControls({ frozen: true })} />);
+    expect(screen.getByTestId('deposits-credit').textContent).toBe('Deposits of this asset credit now.');
   });
 });

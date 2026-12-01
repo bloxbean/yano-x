@@ -307,6 +307,17 @@ export class IssuerApi {
   assemble = (request: { bodyHex: string; signatures: { coseSign1Hex: string; coseKeyHex: string }[] }) =>
     this.post<AssembledCommand>('issuer-commands/message', request);
 
+  /** A committed block's time (the host's block route): the ledger's clock, which judges every expiry. */
+  async blockTime(height: number): Promise<number> {
+    const url = `${this.nodeUrl}/app-chain/chains/${encodeURIComponent(this.chainId)}/blocks/${Math.floor(height)}`;
+    const block = await this.json<{ height?: number; timestamp?: number }>(await fetch(url,
+      { headers: this.headers(url, false) }));
+    if (block.height !== Math.floor(height) || typeof block.timestamp !== 'number') {
+      throw new Error('the node answered with another block');
+    }
+    return block.timestamp;
+  }
+
   /** The host's ordinary SUBMIT route; the ledger authenticates the command again at block time. */
   async submit(topic: string, bodyHex: string): Promise<{ messageId?: string }> {
     const url = `${this.nodeUrl}/app-chain/chains/${encodeURIComponent(this.chainId)}/messages`;

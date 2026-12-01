@@ -10,7 +10,7 @@ import { encode, type CborValue } from './cbor';
 import { MAX_BODY_BYTES, parseMessage, type ChainMessage } from './chain';
 import {
   contextOf, decodeDepositValue, decodeForcedTransferValue, decodeIssuerReceiptValue, decodeMessage, depositKeyHex,
-  depositOutcome, GOVERNANCE_TOPIC, involves, ISSUER_TOPIC, issuerReceiptKeyHex, issuerReceiptOutcome, receiptKeyHex,
+  depositOutcome, GOVERNANCE_TOPIC, involves, ISSUER_TOPIC, KYC_TOPIC, issuerReceiptKeyHex, issuerReceiptOutcome, receiptKeyHex,
   receiptOutcome, type DecodedTx
 } from './explorer';
 import { fromHex, toHex } from './hex';
@@ -348,5 +348,31 @@ describe('decoding issuer commands (ADR-066 D3), from the Java contracts\' vecto
     const relax = decode(msg(GOVERNANCE_TOPIC, encode([1, 6, [9, fromHex(v.vaultId), 2]])));
     expect(relax.governance).toMatchObject({ command: 'ASSET_CONTROLS_RELAX', powers: ['FORCED_TRANSFER'] });
     expect(rowView(relax, []).to?.text).toMatch(/remove FORCED_TRANSFER/);
+  });
+});
+
+describe('decoding KYC attestations (ADR-066 D6a), from the Java vector', () => {
+  const v = issuerVectors;
+
+  it('decodes the signed KycAttestationV1: account, verifier, seq, dates and claims hash', () => {
+    const tx = decode(msg(KYC_TOPIC, v.kyc.message));
+    expect(tx.kind).toBe('kyc');
+    expect(tx.error).toBeUndefined();
+    expect(tx.kyc).toMatchObject({ domainId: v.domainId, account: '11'.repeat(28), verifier: v.wallets[2].keyHash,
+      seq: 7n, issuedAtMs: 1_764_000_000_000n, expiresAtMs: 1_800_000_000_000n, claimsHash: 'c1'.repeat(32),
+      revocation: false, signerAddress: v.wallets[2].address });
+    expect(involves(tx, '11'.repeat(28))).toBe(true);
+    const row = rowView(tx, []);
+    expect(row.title).toBe('KYC attestation');
+    expect(row.extra).toBe('seq 7, until 2027-01-15');
+  });
+
+  it('flags a revocation, and a signature over other bytes than the attestation', () => {
+    // The revocation body's seven elements with the attestation's signature: the payload is not this body.
+    const spliced = `89${v.kyc.revocationBody.slice(2)}${v.kyc.message.slice(v.kyc.body.length)}`;
+    const tx = decode(msg(KYC_TOPIC, spliced));
+    expect(tx.kyc?.revocation).toBe(true);
+    expect(tx.error).toMatch(/covers other bytes/);
+    expect(rowView(tx, []).title).toBe('KYC revocation');
   });
 });

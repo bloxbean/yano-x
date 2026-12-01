@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { V } from '../test/vectors';
+import { encode } from './cbor';
 import { fromHex, toHex } from './hex';
 import {
   actionJson, authority, decodeBody, decodeCommand, encodeBody, encodeCommand, reasonHash, type IssuerAction
@@ -93,5 +94,31 @@ describe('IssuerBodyV1, byte for byte as the Java contracts encode it', () => {
     const bytes = body({ type: 'FREEZE_ACCOUNT', account: A, reasonHash: hash });
     expect(bytes).toContain(hash);
     expect(bytes).not.toContain(toHex(new TextEncoder().encode('Court order')));
+  });
+
+  it('enforces IssuerCommandV1\'s envelope limits both ways (W6)', () => {
+    const signatures = V.signed.signatures.map((entry, i) => ({ keyHash: V.wallets[i].keyHash,
+      coseSign1Hex: entry.coseSign1, coseKeyHex: entry.coseKey }));
+    const body = fromHex(V.signed.body);
+    // One key in two cases is still one key.
+    expect(() => encodeCommand(body, [signatures[0], { ...signatures[1], keyHash: signatures[0].keyHash.toUpperCase() }]))
+      .toThrow(/at most once/);
+    expect(() => encodeCommand(body, [{ ...signatures[0], coseKeyHex: '' }])).toThrow(/1-4096 bytes/);
+    expect(() => encodeCommand(body, [{ ...signatures[0], coseSign1Hex: '00'.repeat(4_097) }])).toThrow(/1-4096 bytes/);
+    expect(encodeCommand(body, [{ ...signatures[0], coseSign1Hex: '00'.repeat(4_096) }]).length).toBeGreaterThan(4_096);
+    // 16 signatures of 4,096-byte parts is over 65,536 bytes.
+    const big = Array.from({ length: 16 }, (_, i) => ({ keyHash: i.toString(16).padStart(2, '0').repeat(28),
+      coseSign1Hex: '00'.repeat(4_096), coseKeyHex: '00'.repeat(4_096) }));
+    expect(() => encodeCommand(body, big)).toThrow(/at most 65536 bytes/);
+    expect(() => decodeCommand(new Uint8Array(65_537))).toThrow(/at most 65536 bytes/);
+    // The same limits when decoding: two entries for one key, an empty part.
+    const spliced = (entries: string) => fromHex(`82${V.signed.body}${entries}`);
+    const entry = (key: string, sign1: string, coseKey: string) => toHex(encode([fromHex(key), fromHex(sign1),
+      fromHex(coseKey)]));
+    expect(() => decodeCommand(spliced(`82${entry(V.wallets[0].keyHash, signatures[0].coseSign1Hex,
+      signatures[0].coseKeyHex)}${entry(V.wallets[0].keyHash, signatures[1].coseSign1Hex, signatures[1].coseKeyHex)}`)))
+      .toThrow(/at most once/);
+    expect(() => decodeCommand(spliced(`81${entry(V.wallets[0].keyHash, signatures[0].coseSign1Hex, '')}`)))
+      .toThrow(/1-4096 bytes/);
   });
 });

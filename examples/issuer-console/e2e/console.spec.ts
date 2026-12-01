@@ -37,7 +37,8 @@ interface Mock {
   submitted: string[];
   frozen: Set<string>;
   /** Stored KYC entries by account: the verifier's latest seq and expiry. */
-  kyc: Map<string, { seq: number; expiresAtMs: number; claimsHash: string }>;
+  /** The stored entry per account: KycAttestationV1.EntryV1 bytes (what the KYC view's proof value carries). */
+  kyc: Map<string, { seq: number; expiresAtMs: number; claimsHash: string; entryHex: string }>;
   attestations: string[];
 }
 
@@ -57,8 +58,14 @@ async function mockNode(page: Page): Promise<Mock> {
       && body.topic === 'asset-payments.kyc') {
       mock.attestations.push(String(body.bodyHex));
       const statement = decodeAttestationBody(fromHex(attestationBodyOf(String(body.bodyHex))));
-      mock.kyc.set(statement.account, { seq: Number(statement.seq), expiresAtMs: Number(statement.expiresAtMs),
-        claimsHash: statement.claimsHash });
+      const current = mock.kyc.get(statement.account);
+      // The ledger keeps only a greater seq.
+      if (!current || BigInt(current.seq) < statement.seq) {
+        mock.kyc.set(statement.account, { seq: Number(statement.seq), expiresAtMs: Number(statement.expiresAtMs),
+          claimsHash: statement.claimsHash, entryHex: toHex(encode([1, fromHex(statement.account),
+            fromHex(statement.verifier), statement.seq, statement.issuedAtMs, statement.expiresAtMs,
+            fromHex(statement.claimsHash)])) });
+      }
       return json({ messageId: 'c1'.repeat(32) });
     }
     if (path === `/api/v1/app-chain/chains/${CHAIN}/messages` && request.method() === 'POST') {
@@ -105,13 +112,17 @@ async function mockNode(page: Page): Promise<Mock> {
       return json({ accountId: match[1], committed, assets: [{ vaultId: V.vaultId, ticker: 'USDM', kycEnabled: true,
         requireSender: false, requireReceiver: true, verified: !!stored && stored.expiresAtMs > Date.now(),
         canSendByKyc: true, canReceiveByKyc: !!stored, attestations: [{ verifier: W3.keyHash,
-          proof: proof('aa', null), ...(stored ? { seq: stored.seq, issuedAtMs: 0, expiresAtMs: stored.expiresAtMs,
+          proof: proof('aa', stored?.entryHex ?? null), ...(stored ? { seq: stored.seq, issuedAtMs: 0, expiresAtMs: stored.expiresAtMs,
             revoked: stored.expiresAtMs === 0, validNow: stored.expiresAtMs > Date.now(),
             claimsHash: stored.claimsHash } : {}) }] }] });
     }
     if (route_ === 'kyc/verifiers') {
-      return json({ committed, nextBefore: null, verifiers: [{ sequence: 0, verifier: W3.keyHash, knownSinceHeight: 1,
-        trustedBy: [V.vaultId], proof: proof('aa', '8101') }] });
+      // Two pages: the verifier is on the second (W4: the page follows nextBefore).
+      return url.searchParams.get('before') === '7'
+        ? json({ committed, nextBefore: null, verifiers: [{ sequence: 0, verifier: W3.keyHash, knownSinceHeight: 1,
+          trustedBy: [V.vaultId], proof: proof('aa', '8101') }] })
+        : json({ committed, nextBefore: 7, verifiers: [{ sequence: 8, verifier: 'ab'.repeat(28), knownSinceHeight: 1,
+          trustedBy: [], proof: proof('aa', '8101') }] });
     }
     if (route_ === 'kyc/attestations/encode') {
       return json({ chainId: CHAIN, revocation: Number(body.expiresAtMs) === 0, bodyHex: toHex(encodeAttestationBody({
@@ -387,6 +398,7 @@ test('the KYC policy and the known verifiers are shown; a policy is composed wit
   await open(page);
   await expect(page.getByTestId('kyc-policy')).toContainText('to receive: required');
   await expect(page.getByTestId('kyc-policy-verifier')).toHaveText(W3.keyHash);
+  await page.getByTestId('known-verifiers').getByRole('button', { name: 'Older' }).click();
   await expect(page.getByTestId(`verifier-${W3.keyHash}`).getByTestId('verifier-trust')).toHaveText('trusted by USDM');
   await page.getByTestId('page-command').click();
   await page.getByTestId('tab-kyc').click();
@@ -411,11 +423,34 @@ test('a verifier attests an account: the record is hashed locally, signed, check
   await page.getByTestId('verifier-encode').click();
   await expect(page.getByTestId('attestation-facts')).toContainText('Attestation');
   await shot(page, '06-verifier.png');
+  // W2: changing a signed field drops the reviewed body; encoding again brings it back.
+  await page.getByTestId('verifier-notes').fill('Passport 123 checked by case officer 7.');
+  await expect(page.getByTestId('attestation-review')).toHaveCount(0);
+  await page.getByTestId('verifier-notes').fill('Passport 123 checked by case officer 7');
+  await page.getByTestId('verifier-encode').click();
   await page.getByTestId('verifier-sign').click();
   await page.getByTestId('verifier-submit').click();
-  await expect(page.getByTestId('verifier-submitted')).toContainText('Recorded: seq 1');
+  await expect(page.getByTestId('verifier-submitted')).toHaveAttribute('data-state', 'recorded');
+  await expect(page.getByTestId('verifier-submitted')).toContainText('Recorded as signed: seq 1');
   expect(mock.attestations).toHaveLength(1);
+  const attestationHash = await page.getByTestId('claims-hash').textContent();
+
+  // U9: a revocation in the same page session gets its own review, signature, submission and status.
+  await expect(page.getByTestId('verifier-stored')).toContainText('seq 1');
+  await page.getByTestId('kind-revoke').check();
+  await page.getByTestId('verifier-notes').fill('Revoked: document expired');
+  await page.getByTestId('verifier-encode').click();
+  await expect(page.getByTestId('verifier-submitted')).toHaveCount(0);
+  await expect(page.getByTestId('attestation-facts')).toContainText('Revocation');
+  await expect(page.getByTestId('attestation-facts')).toContainText('revoked (0)');
+  await page.getByTestId('verifier-sign').click();
+  await page.getByTestId('verifier-submit').click();
+  await expect(page.getByTestId('verifier-submitted')).toContainText('Revocation seq 2');
+  await expect(page.getByTestId('verifier-submitted')).toHaveAttribute('data-state', 'recorded');
+  expect(mock.attestations).toHaveLength(2);
+  expect(mock.kyc.get(OTHER)?.expiresAtMs).toBe(0);
+  expect(mock.kyc.get(OTHER)?.claimsHash).not.toBe(attestationHash);
   // The free text never left the browser: only its hash is in what was submitted.
   expect(mock.attestations[0]).not.toContain(toHex(new TextEncoder().encode('Passport')));
-  expect(mock.kyc.get(OTHER)?.claimsHash).toBe(await page.getByTestId('claims-hash').textContent());
+  expect(mock.attestations[1]).not.toContain(toHex(new TextEncoder().encode('Revoked')));
 });

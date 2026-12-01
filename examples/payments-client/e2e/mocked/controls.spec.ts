@@ -101,7 +101,7 @@ test('a frozen account sees why, what still works, the issuer\'s authorities and
   await expect(card.getByTestId('label-ISSUER_CONTROLLED')).toBeVisible();
   await expect(card.getByTestId('control-labels')).toContainText('Issuer can force transfers');
   await expect(card.getByTestId('restriction-notice')).toContainText('frozen this account for this asset');
-  await expect(card.getByTestId('escape-note')).toContainText('Deposits still credit');
+  await expect(card.getByTestId('escape-note')).toContainText('never block deposits');
   await expect(card.getByTestId('cip113-exit-note')).toContainText('issuer\'s own rules');
   await expect(card.getByTestId('kyc-line')).toHaveAttribute('data-verified', 'true');
   await expect(card.getByTestId('exit-app-link')).toHaveAttribute('href', /exit-app/);

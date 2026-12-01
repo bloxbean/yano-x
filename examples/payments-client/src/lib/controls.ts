@@ -14,8 +14,17 @@ import type {
 } from './api';
 
 /** What the ledger's controls leave available (I59, I62). */
-export const ESCAPE_NOTE = 'Deposits still credit, and no freeze, hold, pause or missing KYC in the ledger blocks a '
-  + 'forced withdrawal or an exit from Cardano.';
+export const ESCAPE_NOTE = 'Ledger controls never block deposits, forced withdrawals or exits; the asset\'s own L1 '
+  + 'rules and the vault\'s status still apply.';
+
+/**
+ * W10: whether deposits of the asset credit now, from its registry status: not while the members hold the asset
+ * (ISSUER_HOLD) or pause its deposits (depositsEnabled false). Null when the asset is not known here.
+ */
+export function depositsCredit(vault: { status?: string; depositsEnabled?: boolean } | undefined): boolean | null {
+  if (!vault?.status) return null;
+  return vault.status !== 'ISSUER_HOLD' && vault.depositsEnabled !== false;
+}
 
 /** ADR-066 D1, §1.5: for a CIP-113 token the exit itself still follows the issuer's own L1 rules. */
 export const CIP113_EXIT_NOTE = 'This is an issuer-controlled (CIP-113) token: its exit still follows the issuer\'s '
@@ -88,6 +97,21 @@ export interface AssetGate {
   status?: string;
   transfersEnabled?: boolean;
   controls?: Pick<ControlsView, 'issuerPaused'>;
+}
+
+/**
+ * W7: the members' asset status, at the point each Java handler checks it: a transfer (owner or session) is refused
+ * TRANSFERS_PAUSED before its recipient is looked at (AssetPaymentsStateMachine.transfer); a voluntary withdrawal is
+ * refused ASSET_RETIRED, then ASSET_HELD (ISSUER_HOLD), before the controls (AssetPaymentsStateMachine.withdraw).
+ */
+export function statusRefusal(vault: Pick<AssetGate, 'status'> | undefined, action: 'transfer' | 'withdraw'):
+  string | null {
+  const status = vault?.status;
+  if (!status) return null;
+  if (action === 'transfer') return TRANSFER_STATUSES.includes(status) ? null : 'TRANSFERS_PAUSED';
+  if (status === 'RETIRED') return 'ASSET_RETIRED';
+  if (status === 'ISSUER_HOLD') return 'ASSET_HELD';
+  return null;
 }
 
 export interface RefusalInput {

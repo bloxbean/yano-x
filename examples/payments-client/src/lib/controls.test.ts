@@ -59,7 +59,7 @@ describe('the controls pre-check (ADR-066 D4, D5a, D6), in AssetControls.transfe
       'NOT_FROZEN', 'NOT_PAUSED']) {
       expect(describeCode(code), code).toBeTruthy();
     }
-    expect(describeCode('ACCOUNT_FROZEN')).toMatch(/Deposits still credit.*leaves a forced withdrawal and an exit available/);
+    expect(describeCode('ACCOUNT_FROZEN')).toMatch(/never block deposits, forced withdrawals or exits; the asset's own L1 rules/);
   });
 });
 
@@ -94,10 +94,12 @@ describe('KYC that the node cannot judge (no committed block time)', () => {
   });
 
   it('prefers the node\'s refusal words, keeping the client\'s table as the fallback', () => {
-    setNodeRefusals({ KYC_REQUIRED: 'Node words for KYC.' });
-    expect(describeCode('KYC_REQUIRED')).toBe('Node words for KYC.');
+    setNodeRefusals({ RECIPIENT_FROZEN: 'Node words.', KYC_REQUIRED: 'Node words for KYC.' });
+    expect(describeCode('RECIPIENT_FROZEN')).toBe('Node words.');
+    // W10: the codes that qualify what still works keep this client's scoped text until the node words it so.
+    expect(describeCode('KYC_REQUIRED')).toMatch(/KYC never gates deposits/);
     expect(describeCode('ACCOUNT_FROZEN')).toMatch(/frozen this account/);
     setNodeRefusals(undefined);
-    expect(describeCode('KYC_REQUIRED')).toMatch(/KYC attestation/);
+    expect(describeCode('RECIPIENT_FROZEN')).toMatch(/frozen the recipient/);
   });
 });

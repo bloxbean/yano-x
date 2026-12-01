@@ -8,12 +8,12 @@ import { Ban, BadgeCheck, ExternalLink, Gavel, Lock, PauseCircle, ShieldAlert, S
 import type { AccountControlsView, AccountKycView, ControlsView, ForcedTransferView, Info } from '../lib/api';
 import { formatUnits } from '../lib/amounts';
 import {
-  authorityRows, CIP113_EXIT_NOTE, controlLabels, ESCAPE_NOTE, kycSummary, restricted, restrictionText,
+  authorityRows, CIP113_EXIT_NOTE, controlLabels, depositsCredit, ESCAPE_NOTE, kycSummary, restricted, restrictionText,
   trustLabelText, type Restriction
 } from '../lib/controls';
 import { factOf, short, vaultLabel } from '../lib/display';
 import { usePayments } from '../state';
-import { Badge, Card, EmptyState, ErrorBox, Mono, Skeleton } from '../ui';
+import { Badge, Button, Card, EmptyState, ErrorBox, Mono, Skeleton } from '../ui';
 import { ProofCheck } from './common';
 import { AccountId, useNetworkId } from './ids';
 
@@ -47,12 +47,16 @@ export function RestrictionBadges({ restriction }: { restriction: Restriction })
  * What the ledger's controls leave available: deposits credit, and a forced withdrawal and an exit stay open. For a
  * CIP-113 token ({@code cip113}) the exit still follows the issuer's own L1 rules (ADR-066 D1, §1.5).
  */
-export function EscapeNote({ className, cip113 }: { className?: string; cip113?: boolean }) {
+export function EscapeNote({ className, cip113, vault }: { className?: string; cip113?: boolean;
+  vault?: { status?: string; depositsEnabled?: boolean } }) {
   const { config } = usePayments();
   const href = config?.exitAppUrl;
+  const credit = depositsCredit(vault);
   return (
     <p className={clsx('text-[11px] text-muted', className)} data-testid="escape-note">
-      {ESCAPE_NOTE}{cip113 && <> <span data-testid="cip113-exit-note">{CIP113_EXIT_NOTE}</span></>}{href && <>{' '}
+      {ESCAPE_NOTE}{credit !== null && <> <span data-testid="deposits-credit">{credit
+        ? 'Deposits of this asset credit now.'
+        : `Deposits of this asset are not credited now: its status is ${vault?.status}.`}</span></>}{cip113 && <> <span data-testid="cip113-exit-note">{CIP113_EXIT_NOTE}</span></>}{href && <>{' '}
         <a href={href} target="_blank" rel="noopener noreferrer" data-testid="exit-app-link"
           className="inline-flex items-center gap-0.5 font-medium text-accent-strong hover:underline">
           How to force a withdrawal or exit <ExternalLink size={11} /></a></>}
@@ -61,14 +65,15 @@ export function EscapeNote({ className, cip113 }: { className?: string; cip113?:
 }
 
 /** A balance card's notice for a restricted account and asset. */
-export function RestrictionNotice({ restriction, cip113 }: { restriction: Restriction; cip113?: boolean }) {
+export function RestrictionNotice({ restriction, cip113, vault }: { restriction: Restriction; cip113?: boolean;
+  vault?: { status?: string; depositsEnabled?: boolean } }) {
   const text = restrictionText(restriction);
   if (!restricted(restriction) || !text) return null;
   return (
     <div role="status" data-testid="restriction-notice"
       className="space-y-1 rounded-xl border border-rose/30 bg-rose/5 px-3 py-2 text-xs text-rose">
       <div className="flex gap-1.5"><ShieldAlert size={13} className="mt-0.5 shrink-0" /><span>{text}</span></div>
-      <EscapeNote cip113={cip113} />
+      <EscapeNote cip113={cip113} vault={vault} />
     </div>
   );
 }
@@ -118,6 +123,11 @@ export function IssuerControls({ controls, compact }: { controls: ControlsView; 
             <dt className="text-faint">KYC in the ledger</dt>
             <dd data-testid="kyc-ledger">{[controls.kyc.ledgerRequireSender && 'to send',
               controls.kyc.ledgerRequireReceiver && 'to receive'].filter(Boolean).join(' and ') || 'not required'}</dd>
+            <dt className="text-faint">Trusted verifiers</dt>
+            <dd data-testid="kyc-verifiers">{controls.kycPolicy?.verifiers.length
+              ? <span className="flex flex-col gap-0.5">{controls.kycPolicy.verifiers.map((key) =>
+                <Mono key={key} className="break-all text-[10px]" title={key}>{key}</Mono>)}</span>
+              : 'none: no attestation counts'}</dd>
             <dt className="text-faint">KYC on Cardano (L1)</dt>
             <dd data-testid="kyc-l1">{controls.kyc.l1Kyc === 'NONE' ? 'none: the token\'s own L1 rules check no KYC'
               : 'unknown: the token\'s own L1 rules may check KYC on exit'}</dd>
@@ -135,11 +145,16 @@ export function IssuerControls({ controls, compact }: { controls: ControlsView; 
 }
 
 /** The forced transfers that moved this account's balance (ADR-066 D5), newest first, each with its proof. */
-export function ForcedTransfers({ accountId, info, page, loading, error, title = 'Forced transfers', hideEmpty }: {
+export function ForcedTransfers({ accountId, info, page, loading, error, title = 'Forced transfers', hideEmpty,
+  start = 0, onStart }: {
   accountId: string; info: Info; page: { forcedTransfers: ForcedTransferView[]; committed: { height: number;
-    stateRoot: string }; complete?: boolean } | undefined; loading: boolean; error?: unknown; title?: string;
+    stateRoot: string }; complete?: boolean; nextBefore?: number } | undefined; loading: boolean; error?: unknown;
+  title?: string;
   /** Renders nothing until there is a record (the activity feed). */
   hideEmpty?: boolean;
+  /** W9: where this page starts (0 = newest), and how to continue to older records or back. */
+  start?: number;
+  onStart?: (before: number) => void;
 }) {
   const networkId = useNetworkId();
   const records = page?.forcedTransfers ?? [];
@@ -185,6 +200,13 @@ export function ForcedTransfers({ accountId, info, page, loading, error, title =
           </Card>
         );
       })}
+      {onStart && page && (page.nextBefore || start > 0) ? (
+        <div className="flex gap-2" data-testid="forced-continue">
+          {start > 0 && <Button variant="subtle" onClick={() => onStart(0)}>Newest</Button>}
+          {!!page.nextBefore && <Button variant="subtle" onClick={() => onStart(page.nextBefore!)}
+            data-testid="forced-older">Older forced transfers</Button>}
+        </div>
+      ) : null}
     </section>
   );
 }

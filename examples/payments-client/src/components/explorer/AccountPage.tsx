@@ -41,7 +41,8 @@ export function AccountPage({ accountId }: { accountId: string }) {
   const networkId = useNetworkId();
   const controls = useAccountControls(accountId);
   const kyc = useAccountKyc(accountId);
-  const forced = useForcedTransfers(accountId);
+  const [forcedStart, setForcedStart] = useState(0);
+  const forced = useForcedTransfers(accountId, forcedStart);
   const restrictedAssets = (controls.data?.assets ?? []).filter((asset) => asset.frozen || asset.issuerPaused);
   return (
     <div className="space-y-6" data-testid="account-page">
@@ -97,6 +98,7 @@ export function AccountPage({ accountId }: { accountId: string }) {
         )}
       </section>
       {info && <ForcedTransfers accountId={accountId} info={info} page={forced.data} loading={forced.isLoading}
+        start={forcedStart} onStart={setForcedStart}
         error={forced.error} />}
       <AccountTransactions accountId={accountId} />
       <section className="space-y-3" aria-labelledby="x-withdrawals">

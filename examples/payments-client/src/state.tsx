@@ -223,13 +223,13 @@ export function useAccountKyc(accountId: string | undefined) {
 }
 
 /** ADR-066 D5: the forced transfers that moved this account's balance, newest first (one page). */
-export function useForcedTransfers(accountId: string | undefined) {
+export function useForcedTransfers(accountId: string | undefined, start = 0) {
   const { api } = usePayments();
   return useQuery({
-    queryKey: ['forced-transfers', api?.chainId, accountId],
-    queryFn: () => scanForcedTransfers((before) => api!.forcedTransfers(accountId, before)),
+    queryKey: ['forced-transfers', api?.chainId, accountId, start],
+    queryFn: () => scanForcedTransfers((before) => api!.forcedTransfers(accountId, before), 20, 8, start),
     enabled: !!api && !!accountId,
-    refetchInterval: 10_000,
+    refetchInterval: start === 0 ? 10_000 : false,
     retry: 1,
   });
 }

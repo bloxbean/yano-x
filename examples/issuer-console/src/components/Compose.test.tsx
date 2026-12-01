@@ -4,7 +4,8 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AccountControlsView } from '../lib/api';
 import { accountIdBech32 } from '../lib/ids';
-import { reasonHash } from '../lib/issuer';
+import { toHex } from '../lib/hex';
+import { encodeBody, reasonHash } from '../lib/issuer';
 import { CONTROLS, INFO, USDM } from '../test/fixtures';
 import { Compose } from './Compose';
 
@@ -18,11 +19,13 @@ const api = {
       canSend: true, canReceive: true }] })),
   encode: vi.fn(),
 };
-const state = vi.hoisted(() => ({ info: undefined as unknown, api: undefined as unknown, setSession: () => {} }));
+const state = vi.hoisted(() => ({ info: undefined as unknown, api: undefined as unknown,
+  setSession: (() => {}) as (value: unknown) => void }));
 vi.mock('../state', () => ({ useConsole: () => state }));
 
 beforeEach(() => {
   state.info = INFO;
+  state.setSession = () => {};
   state.api = api;
 });
 afterEach(cleanup);
@@ -97,5 +100,45 @@ describe('composing', () => {
     await waitFor(() => expect(screen.getAllByTestId('status-kyc').map((node) => node.textContent))
       .toContain('KYC unknown'));
     expect(screen.queryByTestId('compose-refusal')).toBeNull();
+  });
+
+  it('keeps validity in integer milliseconds: a 65 s issuer window encodes its exact default (W11)', async () => {
+    const info = { ...INFO, issuerMaxTtlMs: 65_000 };
+    state.info = info;
+    const encode = vi.fn(async (request: { vaultId: string; commandId: string; notAfterMs: string }) => ({
+      vaultId: request.vaultId, commandId: request.commandId, action: {},
+      bodyHex: toHex(encodeBody({ domainId: info.domainId!, vaultId: request.vaultId, commandId: request.commandId,
+        notAfterMs: BigInt(request.notAfterMs), action: { type: 'PAUSE_TRANSFERS', paused: true,
+          reasonHash: reasonHash('') } })) }));
+    api.encode = encode;
+    const setSession = vi.fn();
+    state.setSession = setSession;
+    renderCompose();
+    fireEvent.click(screen.getByTestId('tab-pause'));
+    expect((screen.getByTestId('validity') as HTMLInputElement).value).toBe('0.98');
+    const before = Date.now();
+    fireEvent.click(screen.getByTestId('compose-go'));
+    await waitFor(() => expect(setSession).toHaveBeenCalled());
+    const notAfter = Number(encode.mock.calls[0][0].notAfterMs);
+    // The default is the window less its margin, 58,500 ms, exactly: never rounded through the display.
+    expect(notAfter - before).toBeGreaterThanOrEqual(58_500);
+    expect(notAfter - before).toBeLessThan(58_500 + 1_000);
+    expect(screen.queryByTestId('compose-error')).toBeNull();
+  });
+
+  it('makes a status unavailable when a refetch fails, even with an older answer cached (W8)', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const id = '77'.repeat(28);
+    client.setQueryData(['account', 'c', id], { accountId: id, committed: INFO.committed, registered: true,
+      balances: [] });
+    client.setQueryData(['account-controls', 'c', id], { accountId: id, committed: INFO.committed, held: false,
+      hold: null, assets: [] });
+    api.accountControls.mockImplementationOnce(async () => { throw new Error('node down'); });
+    render(<QueryClientProvider client={client}><Compose vault={USDM} /></QueryClientProvider>);
+    fireEvent.click(screen.getByTestId('tab-freeze'));
+    fireEvent.change(screen.getByTestId('account'), { target: { value: id } });
+    await waitFor(() => expect(screen.getByTestId('compose-incomplete').textContent).toMatch(/Cannot read the account/));
+    expect((screen.getByTestId('compose-go') as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByTestId('account-status')).toBeNull();
   });
 });

@@ -72,3 +72,49 @@ export function claimsHash(record: Uint8Array | string): string {
   const bytes = typeof record === 'string' ? new TextEncoder().encode(record) : record;
   return toHex(blake2b(bytes, { dkLen: 32 }));
 }
+
+/** A stored entry, ap/kyc/<account>/<verifier>: [1, account, verifier, seq, issued_at_ms, expires_at_ms, claims_hash]. */
+export interface StoredEntry {
+  account: string;
+  verifier: string;
+  seq: bigint;
+  issuedAtMs: bigint;
+  expiresAtMs: bigint;
+  claimsHash: string;
+}
+
+/** Decodes a stored entry from its proven state value (KycAttestationV1.EntryV1), seq as bigint. */
+export function decodeStoredEntry(valueHex: string): StoredEntry {
+  const item = readAll(fromHex(valueHex));
+  if (item.kind !== 'array' || item.items.length !== 7) throw new Error('a KYC entry is a 7-element array');
+  const [version, account, verifier, seq, issued, expires, claims] = item.items;
+  if (version.kind !== 'uint' || version.value !== 1n) throw new Error('unknown KYC entry version');
+  const b = (value: typeof account, length: number) => {
+    if (value.kind !== 'bytes' || value.value.length !== length) throw new Error('malformed KYC entry');
+    return toHex(value.value);
+  };
+  const u = (value: typeof account) => {
+    if (value.kind !== 'uint') throw new Error('malformed KYC entry');
+    return value.value;
+  };
+  return { account: b(account, 28), verifier: b(verifier, 28), seq: u(seq), issuedAtMs: u(issued),
+    expiresAtMs: u(expires), claimsHash: b(claims, 32) };
+}
+
+/** What the stored entry says about a submitted statement (W1): recorded as signed, superseded, or not yet there. */
+export type Confirmation =
+  | { state: 'recorded' }
+  | { state: 'superseded'; seq: bigint; text: string }
+  | { state: 'waiting'; storedSeq: bigint | null };
+
+export function confirmation(statement: Attestation, stored: StoredEntry | null): Confirmation {
+  if (!stored || stored.seq < statement.seq) return { state: 'waiting', storedSeq: stored?.seq ?? null };
+  if (stored.seq === statement.seq && stored.issuedAtMs === statement.issuedAtMs
+    && stored.expiresAtMs === statement.expiresAtMs && stored.claimsHash === statement.claimsHash
+    && stored.account === statement.account && stored.verifier === statement.verifier) {
+    return { state: 'recorded' };
+  }
+  return { state: 'superseded', seq: stored.seq, text: stored.seq > statement.seq
+    ? `Superseded: a later statement (seq ${stored.seq}) is stored for this pair.`
+    : `A different statement with seq ${stored.seq} is stored for this pair; this one was not recorded.` };
+}

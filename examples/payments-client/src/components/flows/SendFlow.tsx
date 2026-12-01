@@ -62,7 +62,7 @@ export function SendFlow({ onClose, initialVault }: { onClose: () => void; initi
           <div role="alert" data-testid="controls-refusal"
             className="space-y-1 rounded-xl border border-rose/30 bg-rose/10 px-3 py-2 text-sm text-rose">
             <div>{describeCode(refused)} <span className="font-mono text-[11px]">({refused})</span></div>
-            <EscapeNote cip113={vault?.trustLabels?.includes('ISSUER_CONTROLLED')} />
+            <EscapeNote cip113={vault?.trustLabels?.includes('ISSUER_CONTROLLED')} vault={vault} />
           </div>
         )}
         <RecipientCheck state={recipient} />

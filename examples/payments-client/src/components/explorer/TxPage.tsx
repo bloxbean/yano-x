@@ -159,6 +159,21 @@ export function txFacts(tx: DecodedTx, info: Pick<Info, 'vaults' | 'intentDomain
     push('Reason hash', g.reasonHash && <Mono className="break-all text-[11px]">{g.reasonHash}</Mono>);
     push('Command sequence', String(g.sequence));
   }
+  if (tx.kyc) {
+    const statement = tx.kyc;
+    push('Statement', statement.revocation ? 'revocation (expiresAtMs = 0)' : 'attestation');
+    push('Attested account', <AccountLink id={statement.account} networkId={networkId} />);
+    push('Verifier (key hash)', <Mono className="break-all text-[11px]">{statement.verifier}</Mono>);
+    push('seq', statement.seq.toString());
+    push('Issued', expiry(statement.issuedAtMs));
+    push('Valid until', statement.revocation ? 'revoked' : expiry(statement.expiresAtMs));
+    push('Claims hash', <span className="flex flex-col gap-0.5"><Mono className="break-all text-[11px]">
+      {statement.claimsHash}</Mono><span className="text-[11px] text-faint">A hash of the verifier's own record: no
+      personal data is on the ledger.</span></span>);
+    push('Domain id', <span><Mono className="break-all text-[11px]">{statement.domainId}</Mono>
+      {info.domainId && <> <Badge tone={info.domainId === statement.domainId ? 'accent' : 'rose'}>
+        {info.domainId === statement.domainId ? 'this chain' : 'another domain'}</Badge></>}</span>);
+  }
   if (tx.issuer) {
     const command = tx.issuer;
     push('Issuer action', command.action);

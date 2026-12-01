@@ -45,30 +45,33 @@ export function decodeIssuerReceipt(valueHex: string): IssuerReceiptValue {
 }
 
 /** How long after its expiry a command without a receipt is still awaited (the block may lag the clock). */
-export const RECEIPT_GRACE_MS = 30_000;
-
 export type ReceiptState =
-  | { state: 'pending' }
+  | { state: 'pending'; text?: string }
   | { state: 'none'; text: string }
   | { state: 'accepted'; height: number }
   | { state: 'rejected'; code: string; height: number }
   | { state: 'inconsistent'; text: string };
 
 /**
- * {@code notAfterMs} null: a looked-up command whose expiry this console does not know, so its absence of a receipt
- * is only "none yet", never final.
+ * W12: the absence of a receipt is final only from the ledger's own clock, never this browser's: once the committed
+ * block the view was read at ({@code committedBlockTimeMs}, the block time at view.committed.height) is past the
+ * command's expiry, no later block can authenticate it, and every earlier block is already in the view. Until then
+ * the absence is reported at the observed height and polled. {@code notAfterMs} null: a looked-up command whose
+ * expiry this console does not know, so its absence is only "none yet".
  */
 export function receiptState(view: IssuerReceiptView, vaultId: string, commandId: string, notAfterMs: number | null,
-                             nowMs: number): ReceiptState {
+                             committedBlockTimeMs: number | null): ReceiptState {
   if (view.proof?.keyHex !== issuerReceiptKeyHex(vaultId, commandId)) {
     return { state: 'inconsistent', text: 'The node returned the receipt of another command.' };
   }
   if (!view.found || !view.proof.valueHex) {
-    if (notAfterMs === null) return { state: 'none', text: 'No receipt yet.' };
-    return nowMs > notAfterMs + RECEIPT_GRACE_MS
-      ? { state: 'none', text: 'No receipt after the command expired: it did not authenticate (too few valid '
-        + 'signatures, expired at block time) or was never sequenced. It changed nothing.' }
-      : { state: 'pending' };
+    if (notAfterMs === null) return { state: 'none', text: `No receipt yet (at height ${view.committed.height}).` };
+    if (committedBlockTimeMs !== null && committedBlockTimeMs > notAfterMs) {
+      return { state: 'none', text: `No receipt, and the committed block at height ${view.committed.height} is past `
+        + 'the command\'s expiry: it did not authenticate (too few valid signatures, expired at block time) or was '
+        + 'never sequenced, so it changed nothing.' };
+    }
+    return { state: 'pending', text: `No receipt at height ${view.committed.height} yet.` };
   }
   let value: IssuerReceiptValue;
   try {

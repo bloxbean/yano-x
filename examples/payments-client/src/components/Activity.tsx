@@ -1,4 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
+import { useState } from 'react';
 import clsx from 'clsx';
 import { ArrowDownToLine, ArrowUpFromLine, History, KeyRound, PackageCheck, Send, Undo2, UserPlus, XCircle } from 'lucide-react';
 import { short } from '../lib/display';
@@ -19,7 +20,8 @@ const ICONS = {
 /** What this tab submitted, newest first, each followed to its receipt or deposit record. */
 export function ActivityFeed() {
   const { activity, account, info } = usePayments();
-  const forced = useForcedTransfers(account?.accountId);
+  const [forcedStart, setForcedStart] = useState(0);
+  const forced = useForcedTransfers(account?.accountId, forcedStart);
   return (
     <section className="space-y-3 lg:sticky lg:top-20 lg:self-start" aria-labelledby="activity-title">
       <div className="flex items-center justify-between">
@@ -36,7 +38,8 @@ export function ActivityFeed() {
         {activity.map((item) => <ActivityCard key={item.id} item={item} />)}
       </div>
       {account && info && <ForcedTransfers accountId={account.accountId} info={info} page={forced.data}
-        loading={false} error={forced.error} title="Forced transfers on your account" hideEmpty />}
+        loading={false} error={forced.error} title="Forced transfers on your account" hideEmpty={forcedStart === 0}
+        start={forcedStart} onStart={setForcedStart} />}
     </section>
   );
 }
