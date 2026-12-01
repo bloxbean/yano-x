@@ -59,7 +59,10 @@ public final class AssetPaymentsStateMachineProvider implements AppStateMachineP
                 new IllegalArgumentException("asset-payments requires the chain's consensus profile"));
         // ADR-059 D8g R5: the depth term on every node, the cadence term only where this node anchors (R8); the plugin
         // settings carry neither.
-        AssetPaymentsSettings settings = AssetPaymentsSettings.parse(context.chainId(), context.settings(),
+        // ADR-066 D8: a composite child's committed configuration is expanded for the parser; standalone settings
+        // pass unchanged.
+        AssetPaymentsSettings settings = AssetPaymentsSettings.parse(context.chainId(),
+                AssetPaymentsSettings.expandComponentConfiguration(context.settings()),
                 new AssetPaymentsSettings.FrameworkTiming(profile.l1StabilityDepth(), context.anchorMaxIntervalMs()));
         pruningWarning(settings, context.settings()).ifPresent(warning -> LOG.warn("{}", warning));
         if (profile.l1StabilityDepth() < settings.minStabilityDepth()) {

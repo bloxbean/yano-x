@@ -296,6 +296,199 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
         }
     }
 
+    // ------------------------------------------------------------------ component configuration (ADR-066 D8)
+
+    /** The component-configuration keys holding one bounded canonical list each. */
+    static final String VAULTS = "vaults";
+    static final String LANES = "open-vault.lanes";
+    private static final List<String> REQUIRED_INTEGERS = List.of("domain.address-network-id",
+            "domain.network-magic");
+    private static final List<String> REQUIRED_TEXT = List.of("domain.genesis-id", "deposit-observer-id");
+    /** Optional settings; the empty text means "not configured", so the parser applies its own default. */
+    private static final List<String> OPTIONAL_TEXT = List.of("domain.application-id", "domain.profile-id",
+            "domain.profile-version", "payout-observer-id", "exit-delay-ms", "max-intent-ttl-ms",
+            "min-stability-depth", "retire-after-wind-down-ms", "min-ada-payout", "payout-lovelace-cap",
+            "settlement.batch-size", "settlement.batch-wait-ms", "settlement.expiry-blocks",
+            "settlement.min-queued-vault-lovelace", "cip113.wiring-observer-id", "exit-mode-observer-id",
+            "forced.observer-id", "forced.deadline-ms", "forced.heartbeat-timeout-ms", "controls.issuer-max-ttl-ms",
+            "open-vault.script-hash", "open-vault.address", "open-vault.shard-policy", "open-vault.shard-address",
+            "open-vault.backend", "open-vault.max-lanes", "open-vault.continuation-floor",
+            "open-vault.coins-per-utxo-byte-bound", "open-vault.shard-bootstrap-observer-id",
+            "open-vault.anchor-observer-id");
+
+    /**
+     * ADR-066 D8, framework item 2: the configuration a payments component commits in its composite profile. Every
+     * {@code machines.asset-payments.*} setting is declared; the dedicated vaults ({@code vaults}) and the open
+     * vault's genesis lanes ({@code open-vault.lanes}) are each one bounded canonical encoding
+     * ({@link #encodeList}), because sixteen vaults with four keys each already fill the 64-entry configuration.
+     */
+    static org.yanoproject.x.framework.api.appchain.transition.ConfigurationDescriptor componentConfiguration() {
+        var integer = org.yanoproject.x.framework.api.appchain.transition.TransitionScalars.Type.INTEGER;
+        var text = org.yanoproject.x.framework.api.appchain.transition.TransitionScalars.Type.TEXT;
+        var bytes = org.yanoproject.x.framework.api.appchain.transition.TransitionScalars.Type.BYTES;
+        List<org.yanoproject.x.framework.api.appchain.transition.ConfigurationDescriptor.Setting> settings =
+                new ArrayList<>();
+        REQUIRED_INTEGERS.forEach(name -> settings.add(setting(name, integer, null)));
+        REQUIRED_TEXT.forEach(name -> settings.add(setting(name, text, null)));
+        settings.add(setting(VAULTS, bytes, null));
+        OPTIONAL_TEXT.forEach(name -> settings.add(setting(name, text, "")));
+        settings.add(setting(LANES, bytes, new byte[0]));
+        return new org.yanoproject.x.framework.api.appchain.transition.ConfigurationDescriptor(settings);
+    }
+
+    private static org.yanoproject.x.framework.api.appchain.transition.ConfigurationDescriptor.Setting setting(
+            String name, org.yanoproject.x.framework.api.appchain.transition.TransitionScalars.Type type,
+            Object fallback) {
+        return new org.yanoproject.x.framework.api.appchain.transition.ConfigurationDescriptor.Setting(name, type,
+                fallback);
+    }
+
+    /**
+     * The committed component configuration for these {@code machines.asset-payments.*} settings (prefix included):
+     * every declared key, the vaults and lanes as their canonical encodings, the empty text for an absent optional.
+     * Rejects a setting the component configuration does not declare.
+     */
+    static Map<String, Object> componentConfigurationOf(Map<String, String> standalone) {
+        Map<String, String> own = new LinkedHashMap<>();
+        standalone.forEach((key, value) -> {
+            if (key.startsWith(PREFIX)) own.put(key.substring(PREFIX.length()), value);
+        });
+        Map<String, Object> configuration = new LinkedHashMap<>();
+        for (String name : REQUIRED_INTEGERS) configuration.put(name, Long.parseLong(required(own, name)));
+        for (String name : REQUIRED_TEXT) configuration.put(name, required(own, name));
+        configuration.put(VAULTS, encodeList(indexed(own, "vaults.", VAULT_SETTINGS, AssetPaymentsContract.MAX_VAULTS),
+                AssetPaymentsContract.MAX_VAULTS));
+        for (String name : OPTIONAL_TEXT) configuration.put(name, own.getOrDefault(name, ""));
+        configuration.put(LANES, encodeList(indexed(own, "open-vault.lanes.", LANE_SETTINGS, MAX_LANE_ENTRIES),
+                MAX_LANE_ENTRIES));
+        for (String key : own.keySet()) {
+            boolean listed = key.startsWith("vaults.") || key.startsWith("open-vault.lanes.");
+            if (!listed && !configuration.containsKey(key)) {
+                throw new IllegalArgumentException("not a component setting: " + PREFIX + key);
+            }
+        }
+        return configuration;
+    }
+
+    /** The genesis lanes one encoding holds at most: the open vault's lane bound. */
+    static final int MAX_LANE_ENTRIES = AssetPaymentsContract.MAX_LANES;
+
+    /**
+     * ADR-066 D8, framework item 2: expands a composite child's committed configuration for {@link #parse}. A
+     * configuration with the {@code vaults} encoding is a component's: its lists become {@code vaults.N.*} and
+     * {@code open-vault.lanes.N.*}, and an empty optional is dropped. Standalone settings, which never carry the
+     * encoding, are returned unchanged. Every other (forwarded chain-level) setting is kept.
+     */
+    static Map<String, String> expandComponentConfiguration(Map<String, String> all) {
+        String encoded = all.get(PREFIX + VAULTS);
+        if (encoded == null) return all;
+        Map<String, String> expanded = new LinkedHashMap<>();
+        all.forEach((key, value) -> {
+            if (!key.startsWith(PREFIX)) {
+                expanded.put(key, value);
+                return;
+            }
+            String own = key.substring(PREFIX.length());
+            if (own.startsWith("vaults.") || own.startsWith("open-vault.lanes.")) {
+                throw new IllegalArgumentException(PREFIX + own + " cannot accompany the component's " + VAULTS);
+            }
+            if (own.equals(VAULTS) || own.equals(LANES) || value.isEmpty()) return;
+            expanded.put(key, value);
+        });
+        expand(expanded, PREFIX + "vaults.", decodeList(hexBytes(encoded), AssetPaymentsContract.MAX_VAULTS,
+                VAULT_SETTINGS));
+        String lanes = all.getOrDefault(PREFIX + LANES, "");
+        if (!lanes.isEmpty()) {
+            expand(expanded, PREFIX + "open-vault.lanes.", decodeList(hexBytes(lanes), MAX_LANE_ENTRIES,
+                    LANE_SETTINGS));
+        }
+        return expanded;
+    }
+
+    private static void expand(Map<String, String> target, String prefix, List<Map<String, String>> entries) {
+        for (int index = 0; index < entries.size(); index++) {
+            int position = index;
+            entries.get(index).forEach((key, value) -> target.put(prefix + position + "." + key, value));
+        }
+    }
+
+    private static byte[] hexBytes(String hex) {
+        try {
+            return HexFormat.of().parseHex(hex);
+        } catch (IllegalArgumentException invalid) {
+            throw new IllegalArgumentException("a component list must be hex bytes", invalid);
+        }
+    }
+
+    private static List<Map<String, String>> indexed(Map<String, String> own, String prefix, Set<String> keys,
+                                                     int maximum) {
+        List<Map<String, String>> entries = new ArrayList<>();
+        for (int index = 0; index <= maximum; index++) {
+            String entry = prefix + index + ".";
+            Map<String, String> values = new java.util.TreeMap<>();
+            own.forEach((key, value) -> {
+                if (key.startsWith(entry)) values.put(key.substring(entry.length()), value);
+            });
+            if (values.isEmpty()) break;
+            entries.add(values);
+        }
+        return entries;
+    }
+
+    /**
+     * One bounded canonical list of text maps: a CBOR array of at most {@code maximum} byte strings, each the canonical
+     * {@code TransitionScalars} encoding of one entry's text settings. An empty list is the empty byte string.
+     */
+    static byte[] encodeList(List<Map<String, String>> entries, int maximum) {
+        if (entries.size() > maximum) throw new IllegalArgumentException("component list exceeds " + maximum);
+        if (entries.isEmpty()) return new byte[0];
+        co.nstant.in.cbor.model.Array array = new co.nstant.in.cbor.model.Array();
+        for (Map<String, String> entry : entries) {
+            array.add(new co.nstant.in.cbor.model.ByteString(
+                    org.yanoproject.x.framework.api.appchain.transition.TransitionScalars.encode(entry)));
+        }
+        return com.bloxbean.cardano.yaci.core.util.CborSerializationUtil.serialize(array);
+    }
+
+    /** Decodes {@link #encodeList} strictly: canonical bytes, bounded, text values of declared keys only. */
+    static List<Map<String, String>> decodeList(byte[] encoded, int maximum, Set<String> keys) {
+        if (encoded.length == 0) return List.of();
+        List<Map<String, String>> entries = new ArrayList<>();
+        try {
+            List<co.nstant.in.cbor.model.DataItem> items;
+            try {
+                items = new co.nstant.in.cbor.CborDecoder(new java.io.ByteArrayInputStream(encoded)).decode();
+            } catch (co.nstant.in.cbor.CborException undecodable) {
+                throw new IllegalArgumentException("component list CBOR", undecodable);
+            }
+            if (items.size() != 1) throw new IllegalArgumentException("component list root");
+            co.nstant.in.cbor.model.DataItem item = items.getFirst();
+            if (!(item instanceof co.nstant.in.cbor.model.Array array) || array.getDataItems().size() > maximum) {
+                throw new IllegalArgumentException("component list shape");
+            }
+            for (co.nstant.in.cbor.model.DataItem element : array.getDataItems()) {
+                if (!(element instanceof co.nstant.in.cbor.model.ByteString bytes)) {
+                    throw new IllegalArgumentException("component list entry");
+                }
+                Map<String, String> entry = new java.util.TreeMap<>();
+                org.yanoproject.x.framework.api.appchain.transition.TransitionScalars.decode(bytes.getBytes())
+                        .forEach((key, value) -> {
+                            if (!(value instanceof String text) || !keys.contains(key)) {
+                                throw new IllegalArgumentException("component list setting " + key);
+                            }
+                            entry.put(key, text);
+                        });
+                entries.add(entry);
+            }
+        } catch (RuntimeException malformed) {
+            throw new IllegalArgumentException("malformed component list: " + malformed.getMessage(), malformed);
+        }
+        if (!Arrays.equals(encodeList(entries, maximum), encoded)) {
+            throw new IllegalArgumentException("component list is not canonical");
+        }
+        return entries;
+    }
+
     static AssetPaymentsSettings parse(String chainId, Map<String, String> all) {
         return parse(chainId, all, FrameworkTiming.DEFAULTS);
     }

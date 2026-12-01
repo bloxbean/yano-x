@@ -121,8 +121,14 @@ class AssetPaymentsKernelTest {
                 "ownerKeyHash", "viaSession", "asset", "toAccount", "vaultId", "recipient", "amount");
         assertThat(kernel.ruleValueViews()).extracting(RuleValueView::namespace)
                 .containsExactly("account", "hold", "frozen", "kyc", "balance");
-        assertThat(kernel.events()).isEmpty();
-        assertThat(kernel.configuration().settings()).isEmpty();
+        // D8: the intent outcome events, the after-commit events of the L1-driven steps, and every ledger setting.
+        assertThat(kernel.events()).extracting(event -> event.eventId()).containsExactly(
+                "asset-payments.transfer.accepted.v1", "asset-payments.withdrawal.reserved.v1",
+                "asset-payments.session.authorized.v1");
+        assertThat(kernel.afterCommitEvents()).extracting(event -> event.eventId()).containsExactly(
+                "asset-payments.deposit.recorded.v1", "asset-payments.payout.confirmed.v1",
+                "asset-payments.forced.recorded.v1");
+        assertThat(kernel.configuration().settings()).hasSizeLessThanOrEqualTo(64);
         // The codec is the wire codec: what the ingress accepts is what the kernel decodes.
         PaymentsHarness.Message intent = new Ledger().chain.register(alice);
         assertThat(kernel.codec().encode(kernel.codec().decode(intent.body()))).isEqualTo(intent.body());

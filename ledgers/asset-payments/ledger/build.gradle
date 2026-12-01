@@ -33,6 +33,8 @@ dependencies {
     testImplementation project(':framework:core')
     // C2: the chain's settings go through the framework's config parser into the provider.
     testImplementation project(':framework:config')
+    // ADR-066 D8: the payments component inside a declarative composite.
+    testImplementation project(':composition:runtime')
     // The in-process ingress test drives real L1 block bytes through the deposit observer.
     testImplementation project(':capabilities:asset-gateway-cardano')
     // The in-process settlement test builds a Settle with the support library's builder and body check.

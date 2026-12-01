@@ -61,7 +61,9 @@ import org.yanoproject.x.framework.api.appchain.effects.EffectResult;
 import org.yanoproject.x.framework.api.appchain.effects.FinalityGate;
 import org.yanoproject.x.framework.api.appchain.effects.ResultPolicy;
 import org.yanoproject.x.framework.api.appchain.l1view.L1Observation;
+import org.yanoproject.x.framework.api.appchain.transition.AfterCommitEvents;
 import org.yanoproject.x.framework.api.appchain.transition.StateMutation;
+import org.yanoproject.x.framework.api.appchain.transition.TransitionScalars;
 import org.yanoproject.x.framework.api.appchain.transition.TransitionContext;
 import org.yanoproject.x.framework.api.appchain.transition.TransitionDecision;
 import org.yanoproject.x.framework.api.appchain.transition.TransitionKernel;
@@ -440,13 +442,17 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         pruneUsedIntents(state, block.timestamp());
         pruneUsedIssuerCommands(state, block.timestamp());
         List<AppMessage> messages = context.messages();
+        // ADR-066 D8: only a composite component with a subscribing binding ever receives a subscription.
+        AfterCommitEvents.Subscription after = context.afterCommitSubscription().orElse(null);
         for (int visible = 0; visible < messages.size(); visible++) {
             AppMessage message = messages.get(visible);
             String topic = message.getTopic();
+            Emit emit = after == null ? null : new Emit(after, new AfterCommitEvents.Origin(message.getSender(),
+                    block.height(), context.originalMessageIndex(visible)));
             if (settings.depositTopic().equals(topic)) {
                 context.l1ObservationAt(context.originalMessageIndex(visible))
                         .map(SequencedL1Observation::observation)
-                        .ifPresent(observation -> creditDeposit(state, observation, block.height()));
+                        .ifPresent(observation -> creditDeposit(state, observation, block.height(), emit));
             } else if (settings.wiringTopic().filter(topic::equals).isPresent()) {
                 // ADR-061 I48: the canonical order puts a block's wiring observations before its deposits.
                 context.l1ObservationAt(context.originalMessageIndex(visible))
@@ -455,11 +461,11 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             } else if (settings.payoutTopic().filter(topic::equals).isPresent()) {
                 context.l1ObservationAt(context.originalMessageIndex(visible))
                         .map(SequencedL1Observation::observation)
-                        .ifPresent(observation -> confirmPayout(state, observation, block));
+                        .ifPresent(observation -> confirmPayout(state, observation, block, emit));
             } else if (forcedTopic(topic)) {
                 context.l1ObservationAt(context.originalMessageIndex(visible))
                         .map(SequencedL1Observation::observation)
-                        .ifPresent(observation -> processForced(state, observation, block));
+                        .ifPresent(observation -> processForced(state, observation, block, emit));
             } else if (gateTopic(topic)) {
                 context.l1ObservationAt(context.originalMessageIndex(visible))
                         .map(SequencedL1Observation::observation)
@@ -839,17 +845,17 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         return true;
     }
 
-    private void creditDeposit(AssetAccounts.Store state, L1Observation observation, long height) {
+    private void creditDeposit(AssetAccounts.Store state, L1Observation observation, long height, Emit emit) {
         // A store failure escapes (the block is retried); only the observation's own errors are decided here.
         StagedStore staged = new StagedStore(StagedStore.guarded(state));
         DepositAdmission.Outcome outcome;
         try {
             if (creditProgrammableDeposit(staged, observation, height)) {
-                staged.commit();
+                commitDeposit(state, staged, emit);
                 return;
             }
             if (creditOpenDeposit(staged, observation, height)) {
-                staged.commit();
+                commitDeposit(state, staged, emit);
                 return;
             }
             byte[] anchor = observation.anchor() instanceof L1Observation.TransactionAnchor tx
@@ -869,7 +875,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             outcome.credit().ifPresent(credit -> accounts.credit(credit.vaultId(), credit.beneficiary(),
                     account(staged, credit.beneficiary()).orElseThrow().keyHash(), credit.amount(),
                     credit.minAdaCredit()));
-            staged.commit();
+            commitDeposit(state, staged, emit);
         } catch (StagedStore.StoreFailure failure) {
             throw failure.original();
         } catch (RuntimeException unexpected) {
@@ -1124,7 +1130,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
      * value would sit in separate governed counters (D8d); this ledger reserves none yet, so it has none
      * to settle.
      */
-    private void confirmPayout(AssetAccounts.Store state, L1Observation observation, AppBlock block) {
+    private void confirmPayout(AssetAccounts.Store state, L1Observation observation, AppBlock block, Emit emit) {
         // A store failure escapes (the block is retried); only the observation's own errors are decided here.
         StagedStore staged = new StagedStore(StagedStore.guarded(state));
         PayoutConfirmation.Result result;
@@ -1146,6 +1152,17 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             // Deterministic on every member; the staged writes are dropped and the chain continues (I2).
             dropped("payout", block.height(), unexpected);
             return;
+        }
+        if (emit != null && result.disposition() == PayoutConfirmation.Disposition.RECORDED) {
+            byte[] txId = observation.anchor() instanceof L1Observation.TransactionAnchor tx
+                    ? tx.transactionHash() : new byte[0];
+            List<ClaimLeafV1> paid = new ArrayList<>();
+            result.claims().stream().filter(claim -> claim.outcome() == PayoutConfirmation.Outcome.PAID)
+                    .forEach(claim -> claim.leaf().ifPresent(paid::add));
+            result.governed().forEach(governed -> paid.add(governed.leaf()));
+            for (ClaimLeafV1 leaf : paid) {
+                offer(state, emit, AssetPaymentsKernel.PAYOUT_CONFIRMED, () -> payoutEvent(state, leaf, txId, emit));
+            }
         }
         observe("payout", () -> countPayout(result, block.timestamp()));
     }
@@ -1358,7 +1375,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
      * exactly once, never a rejection on one node where another would reserve; any other exception while deciding is
      * the request's own and records {@code MALFORMED}.
      */
-    private void processForced(AssetAccounts.Store state, L1Observation observation, AppBlock block) {
+    private void processForced(AssetAccounts.Store state, L1Observation observation, AppBlock block, Emit emit) {
         // A store failure escapes (the block is retried); only the observation's own errors are decided here.
         StagedStore staged = new StagedStore(StagedStore.guarded(state));
         String counted;
@@ -1367,6 +1384,11 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             staged.commit();
         } catch (StagedStore.StoreFailure failure) {
             throw failure.original();
+        }
+        // ADR-066 D8: a request recorded by this step (not a duplicate, a burn or an ignored observation).
+        if (emit != null && (counted.startsWith("rejected.") || counted.equals("reserved")
+                || counted.equals("released"))) {
+            offer(state, emit, AssetPaymentsKernel.FORCED_RECORDED, () -> forcedEvent(state, observation, emit));
         }
         observe("forced", () -> diagnostics.count("forced." + counted));
     }
@@ -1788,6 +1810,111 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
      * claims, deposit records and absences the user exits prove). After the freeze the ledger refuses every intent,
      * reservation and credit, so the state kept above the frozen height stays bounded. Empty before exit mode.
      */
+    // ------------------------------------------------------------------ after-commit events (ADR-066 D8)
+
+    /** The block's subscriptions and the producing observation message's authenticated origin. */
+    private record Emit(AfterCommitEvents.Subscription subscription, AfterCommitEvents.Origin origin) { }
+
+    /**
+     * ADR-066 D8, framework item 6: this machine holds users' balances and names the exit-mode proof-retention floor,
+     * so a composite never retires it.
+     */
+    @Override
+    public boolean retainsCustody() {
+        return true;
+    }
+
+    /**
+     * Offers one after-commit event once its step has committed. Building it never fails the step: an event that
+     * cannot be built is recorded as dropped, like one that does not fit the queue.
+     */
+    private void offer(AssetAccounts.Store state, Emit emit, String event,
+                       java.util.function.Supplier<Map<String, Object>> fields) {
+        if (emit == null || !emit.subscription().subscribes(event)) return;
+        byte[] payload;
+        try {
+            payload = TransitionScalars.encode(fields.get());
+        } catch (StagedStore.StoreFailure failure) {
+            throw failure.original();
+        } catch (RuntimeException unbuildable) {
+            payload = null;
+        }
+        AfterCommitEvents.offer(afterStore(state), emit.subscription(), event, payload, emit.origin());
+    }
+
+    private static AfterCommitEvents.Store afterStore(AssetAccounts.Store state) {
+        return new AfterCommitEvents.Store() {
+            @Override public Optional<byte[]> get(byte[] key) { return state.get(key); }
+            @Override public void put(byte[] key, byte[] value) { state.put(key, value); }
+            @Override public void delete(byte[] key) { state.delete(key); }
+        };
+    }
+
+    /** Commits a deposit step, then offers one {@code deposit.recorded} event per deposit record it wrote. */
+    private void commitDeposit(AssetAccounts.Store state, StagedStore staged, Emit emit) {
+        List<DepositRecordV1> recorded = new ArrayList<>();
+        if (emit != null && emit.subscription().subscribes(AssetPaymentsKernel.DEPOSIT_RECORDED)) {
+            for (StateMutation write : staged.mutations()) {
+                if (write.kind() != StateMutation.Kind.PUT) continue;
+                try {
+                    DepositRecordV1 record = DepositRecordV1.decode(write.value());
+                    if (Arrays.equals(write.key(), depositRecordKey(record.depositId()))) recorded.add(record);
+                } catch (RuntimeException notARecord) {
+                    // Another write of the step.
+                }
+            }
+        }
+        staged.commit();
+        for (DepositRecordV1 record : recorded) {
+            offer(state, emit, AssetPaymentsKernel.DEPOSIT_RECORDED, () -> depositEvent(state, record, emit));
+        }
+    }
+
+    private Map<String, Object> depositEvent(AssetAccounts.Store state, DepositRecordV1 record, Emit emit) {
+        Map<String, Object> fields = new LinkedHashMap<>();
+        fields.put("depositId", record.depositId().bytes());
+        if (record.beneficiary().length > 0) fields.put("account", record.beneficiary());
+        if (record.reason() != DepositAdmission.Reason.MIXED_ASSETS) {
+            registry(state, record.vaultId()).ifPresent(entry -> fields.put("asset", entry.asset().toString()));
+        }
+        fields.put("status", record.status().name());
+        fields.putAll(AssetPaymentsKernel.quantityFields("amount", record.status() == DepositRecordV1.Status.CREDITED
+                ? record.creditedAmount() : record.registeredQuantity()));
+        origin(fields, emit);
+        return fields;
+    }
+
+    private Map<String, Object> payoutEvent(AssetAccounts.Store state, ClaimLeafV1 leaf, byte[] txId, Emit emit) {
+        AssetId asset = registry(state, leaf.vaultId()).map(RegistryEntryV1::asset).orElseThrow();
+        Map<String, Object> fields = new LinkedHashMap<>();
+        fields.put("claimId", leaf.claimId().bytes());
+        fields.put("recipient", leaf.recipient());
+        fields.put("asset", asset.toString());
+        fields.put("l1TxId", txId);
+        fields.putAll(AssetPaymentsKernel.quantityFields("amount", leaf.value().quantityOf(asset)));
+        origin(fields, emit);
+        return fields;
+    }
+
+    private Map<String, Object> forcedEvent(AssetAccounts.Store state, L1Observation observation, Emit emit) {
+        ForcedWithdrawalObservationV1 claim = ForcedWithdrawalObservationV1.decode(observation.claim());
+        PaymentsRecords.ForcedRecordV1 record = state.get(AssetPaymentsContract.forcedKey(claim.requestId()))
+                .map(PaymentsRecords.ForcedRecordV1::decode).orElseThrow();
+        Map<String, Object> fields = new LinkedHashMap<>();
+        fields.put("requestId", claim.requestId().bytes());
+        if (record.reason() != PaymentsRecords.ForcedReason.MALFORMED) {
+            claim.request().ifPresent(request -> fields.put("account", request.accountId()));
+        }
+        fields.put("outcome", record.outcome().name());
+        origin(fields, emit);
+        return fields;
+    }
+
+    private static void origin(Map<String, Object> fields, Emit emit) {
+        fields.put("originHeight", emit.origin().height());
+        fields.put("originIndex", (long) emit.origin().index());
+    }
+
     @Override
     public OptionalLong proofRetentionFloor(AppStateReader committedState) {
         Optional<byte[]> recorded = committedState.get(AssetPaymentsContract.exitModeKey());
