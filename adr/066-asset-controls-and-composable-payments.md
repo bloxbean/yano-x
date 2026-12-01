@@ -1,8 +1,8 @@
 # ADR-066 — Asset controls in the payment ledger, and `asset-payments` as a composable machine
 
-- **Status:** Proposed (2026-12-01, r7). r2–r4 answer review rounds 1–3 (Fable approved r2 and
+- **Status:** Proposed (2026-12-01, r8). r2–r4 answer review rounds 1–3 (Fable approved r2 and
   r3); r5 records the maintainer's decisions on Q1–Q7; r6 aligns Part A with the BaFin CIP-113
-  substandard and CMTAT; r7 answers review round 4 (revision history).
+  substandard and CMTAT; r7 answers review round 4; r8 records Fable's approval of r7 (revision history).
 - **Extends:** ADR-059 r26 (the asset gateway and the `asset-payments` ledger), ADR-061 r7 (CIP-113
   custody) and ADR-065 r18 (the open vault). All three are Accepted in PR #120.
 - **Builds on (Yano X app layer):** app-layer/031.1 (declarative event bindings), app-layer/031.3
@@ -232,9 +232,11 @@ Authority = [threshold : uint, keys : [+ bytes .size 28]]       ; M-of-N, 1 <= M
   (`admin_credential_hash`, which may itself be a script). An issuer can hold each key in an HSM or
   an MPC wallet; an MPC key appears here as one key. A lost key is covered by the threshold, not by
   an operator override: as in BaFin and CMTAT, the ledger has no recovery path for a lost admin, so
-  whenever `FORCED_TRANSFER` is set, listing requires a threshold of at least 2 signatures for the
-  admin and for every `forcedTransfer` holder `SetRole` installs, so no single key can move a
-  balance; the client shows each authority's M-of-N.
+  whenever `FORCED_TRANSFER` is set, the admin and every `forcedTransfer` holder need a threshold
+  of at least 2, so no single key can move a balance. This is a consensus check, not only a listing
+  one: genesis validation, `SetRole` for `forcedTransfer` and `RotateAdmin` each refuse an
+  authority with a lower threshold (`THRESHOLD_TOO_LOW`, with a receipt). The client shows each
+  authority's M-of-N.
 - **Roles**, each held by the admin or by an assigned M-of-N authority:
 
   | Role | Power bit | What it does | BaFin | CMTAT |
@@ -726,7 +728,7 @@ misread (the 031.3 §1.12 convention). Specifically:
   queue and `AfterEventDroppedV1`; governance actions 7–9; after-commit event descriptors; refusal
   codes
   `ACCOUNT_FROZEN`, `RECIPIENT_FROZEN`, `ACCOUNT_HELD`, `RECIPIENT_HELD`, `ISSUER_POWER_ABSENT`,
-  `ASSET_PAUSED_BY_ISSUER`, `KYC_REQUIRED`, `RECIPIENT_KYC_REQUIRED`,
+  `ASSET_PAUSED_BY_ISSUER`, `KYC_REQUIRED`, `RECIPIENT_KYC_REQUIRED`, `THRESHOLD_TOO_LOW`,
   `NO_ESCAPE_HATCH`,
   and (composite only) `AMOUNT_UNREPRESENTABLE`.
 - Framework (Part B): directly owned topics for declarative components, settings forwarding to
@@ -761,7 +763,9 @@ M1 and M1b do not depend on M2 or M3.
 
 ## 10. Verification
 
-- **Admin and roles:** an action signed by another role's holder writes nothing; the admin may sign
+- **Admin and roles:** with `FORCED_TRANSFER` set, `SetRole(forcedTransfer, 1-of-N)` and a
+  `RotateAdmin` to a 1-of-N admin are refused `THRESHOLD_TOO_LOW`; an action signed by another
+  role's holder writes nothing; the admin may sign
   any action; `SetRole` replaces a holder at the next command; `RotateAdmin` with only the old or
   only the new admin's signatures writes nothing; M-of-N met and not met, duplicate keys; a key
   valid only before a rotation; governance cannot set the admin, a role, the policy or a power.
@@ -1012,3 +1016,6 @@ BaFin substandard and CMTAT:
   - §10 after-commit cases; M3 framework items 1–7; I65 moved; §11 threshold wording.
   - Disputed, for the final reviewer: C8 (the admin may sign any role's action, as CMTAT's admin
     holds every role) and C26 (forced transfer during an issuer pause, as in CMTAT).
+- r8 (2026-12-01, Fable APPROVED r7 and decided C8 and C26: keep the design):
+  - F25 → D2: the threshold of at least 2 for forced-transfer authorities is a consensus check on
+    genesis, `SetRole` and `RotateAdmin` (`THRESHOLD_TOO_LOW`); §7, §10.
