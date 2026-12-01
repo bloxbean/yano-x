@@ -353,25 +353,26 @@ final class PaymentsHarness {
             }
         }
         List<String> trace = new ArrayList<>();
-        java.util.Set<String> failedWrites = new java.util.HashSet<>();
+        java.util.Set<Integer> failedWrites = new java.util.HashSet<>();
         RuntimeException failure = null;
         try {
-            step.run(machine, tracing(state, trace, key -> {
+            step.run(machine, tracing(state, trace, (ordinal, key) -> {
                 boolean fails = failWrite.test(key);
-                if (fails) failedWrites.add(HexFormat.of().formatHex(key));
+                if (fails) failedWrites.add(ordinal);
                 return fails;
             }), effects);
         } catch (RuntimeException thrown) {
             failure = thrown;
         }
         if (reference != null) {
-            // G5: the reference writes through its own trace and fails exactly the writes the machine's predicate
-            // failed, without calling the predicate, so it can never satisfy a test's assertion about the machine.
+            // G5, Z4: the reference writes through its own trace and fails exactly the writes, by their position in
+            // the block's writes, that the machine's predicate failed, without calling the predicate, so it can never
+            // satisfy a test's assertion about the machine, and two writes to one key are told apart.
             List<String> referenceTrace = new ArrayList<>();
             RuntimeException expected = null;
             try {
                 step.run(reference, tracing(referenceState, referenceTrace,
-                        key -> failedWrites.contains(HexFormat.of().formatHex(key))), referenceEffects);
+                        (ordinal, key) -> failedWrites.contains(ordinal)), referenceEffects);
             } catch (RuntimeException thrown) {
                 expected = thrown;
             }
@@ -411,12 +412,16 @@ final class PaymentsHarness {
         return writer(state);
     }
 
+    /** Whether the write at {@code ordinal} (its position among the block's writes) to {@code key} fails. */
+    interface WriteFailure {
+        boolean fails(int ordinal, byte[] key);
+    }
+
     /**
      * A writer over {@code state} that records every put and delete, in order and including one that fails, in
      * {@code trace}, and fails a write when {@code failing} says so.
      */
-    private AppStateWriter tracing(TreeMap<String, byte[]> state, List<String> trace,
-                                   java.util.function.Predicate<byte[]> failing) {
+    private AppStateWriter tracing(TreeMap<String, byte[]> state, List<String> trace, WriteFailure failing) {
         return new AppStateWriter() {
             @Override public Optional<byte[]> get(byte[] key) {
                 if (failRead.test(key)) throw readFailure.get();
@@ -425,12 +430,12 @@ final class PaymentsHarness {
             @Override public byte[] stateRoot() { return new byte[32]; }
             @Override public void put(byte[] key, byte[] value) {
                 trace.add("put " + HexFormat.of().formatHex(key) + " " + HexFormat.of().formatHex(value));
-                if (failing.test(key)) throw new IllegalStateException("store unavailable");
+                if (failing.fails(trace.size() - 1, key)) throw new IllegalStateException("store unavailable");
                 state.put(HexFormat.of().formatHex(key), value.clone());
             }
             @Override public void delete(byte[] key) {
                 trace.add("delete " + HexFormat.of().formatHex(key));
-                if (failing.test(key)) throw new IllegalStateException("store unavailable");
+                if (failing.fails(trace.size() - 1, key)) throw new IllegalStateException("store unavailable");
                 state.remove(HexFormat.of().formatHex(key));
             }
         };

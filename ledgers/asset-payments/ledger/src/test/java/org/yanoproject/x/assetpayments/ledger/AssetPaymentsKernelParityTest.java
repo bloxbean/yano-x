@@ -470,4 +470,30 @@ class AssetPaymentsKernelParityTest {
         assertThat(ledger.ledger.digest()).isEqualTo(digest);
         assertThat(ledger.ledger.parityBlocks).isEqualTo(ledger.ledger.height);
     }
+
+    /**
+     * Z4: when the machine's store fails the second of two writes to one key in a block, the reference fails that
+     * same write, by its position, not the first write to the key; both blocks fail alike and the block is discarded.
+     */
+    @Test
+    void aFailedWriteIsReplayedAtItsPositionNotByItsKey() {
+        Ledger ledger = new Ledger(ControlsFixture.uncontrolled(), false);
+        TestWallet alice = TestWallet.of(1);
+        TestWallet bob = TestWallet.of(2);
+        ledger.register(alice, bob);
+        ledger.block(ledger.usdm(alice, 50));
+        byte[] meta = AssetPaymentsContract.usedQueueMetaKey();
+        int[] seen = {0};
+        ledger.ledger.failWrite = key -> java.util.Arrays.equals(key, meta) && ++seen[0] == 2;
+        byte[] before = ledger.ledger.digest();
+        long height = ledger.ledger.height;
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> ledger.block(
+                ledger.chain.owner(alice, ledger.transfer(alice, USDM, bob, 1)),
+                ledger.chain.owner(alice, ledger.transfer(alice, USDM, bob, 2))))
+                .isExactlyInstanceOf(IllegalStateException.class).hasMessage("store unavailable");
+        assertThat(seen[0]).isEqualTo(2);
+        assertThat(ledger.ledger.digest()).isEqualTo(before);
+        assertThat(ledger.ledger.height).isEqualTo(height);
+        ledger.ledger.failWrite = key -> false;
+    }
 }
