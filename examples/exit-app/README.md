@@ -66,6 +66,7 @@ java -jar examples/exit-app/builder/build/libs/yano-x-exit-app-builder-*-all.jar
   --manifest exit-manifest.json \
   --l1 http://localhost:7497/api/v1/ \
   --node http://localhost:7496/api/v1/app-chain/ --node http://localhost:7498/api/v1/app-chain/ \
+  --n2n localhost:3001 \
   --port 8787
 ```
 
@@ -82,6 +83,8 @@ Every flag can also be set through an environment variable:
 | `--concurrency <n>` | `EXIT_APP_CONCURRENCY` | How many discoveries and builds can run at once, default 4. |
 | `--shard-max-steps <n>` | `EXIT_APP_SHARD_MAX_STEPS` | The most shard spends one rebuild follows back, default 100000. |
 | `--claim-scan-limit <n>` | `EXIT_APP_CLAIM_SCAN_LIMIT` | How many of a node's newest claims one discovery reads, default 256. |
+| `--n2n <host:port>` | `EXIT_APP_N2N` | A Cardano node-to-node peer, optional (DevKit: `localhost:3001`). When the L1 API does not serve `txs/{h}/cbor`, the builder reads the source transaction's block from `txs/{h}` (`block`, `slot`), fetches that block over N2N block-fetch, and returns the body's exact bytes as `[body, {}, true, null]`. The page hashes element 0 itself, so the peer is not trusted. Bytes fetched this way are cached by tx id. |
+| `--n2n-magic <n>` | `EXIT_APP_N2N_MAGIC` | The peer's protocol magic, default the manifest's `networkMagic` (DevKit: 42). |
 
 At startup the builder:
 
@@ -93,6 +96,7 @@ At startup the builder:
    slots.
 3. Probes the L1 API for the reads it needs and logs any that is missing: address UTxOs, outpoints, `txs/{h}/utxos`,
    `txs/{h}/cbor`, `txs/{h}`, `accounts/{reward}` and protocol parameters.
+4. Logs where source-transaction bytes (`inputTxs`) come from: `txs/{h}/cbor`, N2N block-fetch, or neither.
 
 At use, it checks that each pinned reference-script output carries the pinned script.
 
@@ -176,7 +180,7 @@ Errors have the form `{"error": {"code", "message"}}`:
 | `GET /api/manifest` | – | The manifest's fields, plus `builderVersion`, `trustLabel`, `l1 {networkId, tipSlot, tipTimeMs}`, `nodes`, `vaults [{kind, index?, unit, vaultId}]` (one entry per dedicated vault, open-vault lane and CIP-113 vault), `programmableLogicBaseScriptHash` (null without CIP-113), and `allowLists {scriptOutputAddresses, smartWalletPaymentScriptHashes, forcedInboxPolicyId, forcedInboxAddress, exitModeThreadAddress, withdrawalScriptHashes}`. The addresses are hex. |
 | `GET /api/status` | – | `{mode, frozenHeight?, frozenRoot?, frozenAtMs?, anchor {height, root, postedAtMs, outpoint} \| null, exitModeTriggers, nowMs}`. In `NORMAL`, `exitModeTriggers` is `[{name: stale\|censored\|paused, satisfied, readyAtMs?, reason?}]`. Each evaluated pending forced request gets its own `censored` entry, which also carries `request` (the outpoint), `requestId`, `deadlineMs` and `recorded`. If more requests are pending than are evaluated, one more `censored` entry carries their count in `unevaluated` and has no `request`. In `EXIT`, `exitModeTriggers` is null. One request at a time computes the status. The builder serves the result for 10 s after the computation completes; while a refresh runs, other requests get the last completed status at once. |
 | `POST /api/discover` | `{addresses: [hex], accountIds?: [hex], claimIds?: [hex], snapshot?: {...}}` | `{mode, height, root, proofSource, accounts, exits}`. Each exit is `{id, kind, vault, amount, detail?, state: READY\|NOT_YET\|BLOCKED, readyAtMs?, reason?, signer, action}`. See **Amounts** below. `accountIds` and `claimIds` take at most 16 entries each: 28-byte and 32-byte hex. |
-| `POST /api/build` | `{action, wallet: {utxos: [CIP-30 UTxO CBOR hex], changeAddress: hex}, snapshot?}` | `{unsignedTxCborHex, txId, fee, validFromSlot, ttlSlot, requiredSigners: [hex], expected: {payTo, value: {lovelace, assets: [{unit, quantity}]}} \| null, summary, inputTxs: [hex]}`. `inputTxs` is the CBOR of each distinct transaction that created a body input not in `wallet.utxos`, ordered by tx id (empty when every input is the wallet's). The builder refuses (`REFUSED`) when the L1 API does not serve one. |
+| `POST /api/build` | `{action, wallet: {utxos: [CIP-30 UTxO CBOR hex], changeAddress: hex}, snapshot?}` | `{unsignedTxCborHex, txId, fee, validFromSlot, ttlSlot, requiredSigners: [hex], expected: {payTo, value: {lovelace, assets: [{unit, quantity}]}} \| null, summary, inputTxs: [hex]}`. `inputTxs` is the CBOR of each distinct transaction that created a body input not in `wallet.utxos`, ordered by tx id (empty when every input is the wallet's). Each comes from the L1 API's `txs/{h}/cbor`, else from its block over N2N (`--n2n`). The builder refuses (`REFUSED`) when neither serves one. |
 | `POST /api/submit` | `{signedTxCborHex}` | `{txId}`. The builder submits the transaction to L1. |
 | `GET /api/tx/{txId}` | – | `{confirmed, slot?}` |
 
@@ -257,9 +261,11 @@ first. A forced request is funded from outputs of the requester's own key.
     each wallet account's withdrawals and any claim ids the user enters.
   - A snapshot serves a proof only at its own height and root, and only if the proof verifies. Otherwise a node's
     proof is used.
-- **L1 API features.** `txs/{h}/cbor` is required to build a transaction the page will sign: the page checks each
-  input the wallet did not report against the transaction that created it, so the builder refuses a build whose
-  source transactions the L1 API does not serve. Only a forced request, which spends the wallet's own outputs, needs
+- **L1 API features.** Source-transaction bytes need either the L1 API's `txs/{h}/cbor` or an N2N peer (`--n2n`,
+  which also needs `txs/{h}` for the block hash and slot). The page checks each input the wallet did not report
+  against the transaction that created it, so the builder refuses a build whose source transactions neither serves.
+  A Yano node's `/api/v1/` does not serve `txs/{h}/cbor`, nor does a Yaci Store with CBOR saving off (as on
+  DevKit), so against them configure `--n2n`. Only a forced request, which spends the wallet's own outputs, needs
   none. Without `txs/{h}/utxos`, the shard sets cannot be rebuilt from L1, and an open-vault claim falls back to a
   node's committed claims.
 - **A refund to an address outside the connected wallet.** A deposit's datum can name a refund signing key and a
