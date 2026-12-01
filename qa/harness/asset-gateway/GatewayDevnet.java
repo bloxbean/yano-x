@@ -23,6 +23,7 @@ import com.bloxbean.cardano.client.transaction.spec.script.ScriptPubkey;
 import com.bloxbean.cardano.client.transaction.util.TransactionUtil;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.julclang.clientlib.JulcScriptAdapter;
 import org.julclang.core.PlutusData;
@@ -77,6 +78,7 @@ import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -85,6 +87,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Properties;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -198,7 +201,10 @@ public final class GatewayDevnet {
                               forced-withdraw <holder>[=<accountIdHex>] <0|1|name|unit> <amount|ALL>
                                               [requesterWallet] [payoutWallet] [submit]
                               forced-release <deposit tx#index> [requesterWallet] [submit]
-                              forced-status <requestId> | forced-burn <requestId> [feeWallet] [submit]""");
+                              forced-status <requestId> | forced-burn <requestId> [feeWallet] [submit]
+                    the exit app (examples/exit-app):
+                              exit-manifest <file>   (the deployment's yano-x-exit-manifest/v1; no secrets;
+                                              GW_CIP113_MANIFEST names CIP-113 vault entries to include)""");
             return;
         }
         dir = Path.of(Objects.requireNonNull(System.getenv("GW_DIR"), "GW_DIR"));
@@ -307,6 +313,7 @@ public final class GatewayDevnet {
             case "forced-status" -> System.out.println(get(plugin() + "payments/forced/"
                     + Hash32.ofHex(rest[0]).hex()));
             case "forced-burn" -> refusing(() -> forcedBurn(rest));
+            case "exit-manifest" -> exitManifest(Path.of(rest[0]));
             default -> throw new IllegalArgumentException("unknown command " + command);
         }
     }
@@ -2236,6 +2243,147 @@ public final class GatewayDevnet {
         });
     }
 
+    // ------------------------------------------------------------------ the exit app's manifest
+
+    /**
+     * {@code exit-manifest <file>}: writes this deployment's {@code yano-x-exit-manifest/v1} for the exit app's
+     * builder (examples/exit-app): the network, the chain identity, the anchor, exit-mode and inbox pins, the key
+     * prefixes and profile, each dedicated vault, the open vault with the lanes this tool minted, and the CIP-113
+     * vaults of the file {@code GW_CIP113_MANIFEST} names (see {@link #cip113Vaults}). It holds no seed, key or
+     * credential; the builder re-derives every pinned script from these parameters at startup.
+     */
+    static void exitManifest(Path file) throws Exception {
+        ObjectNode m = JSON.createObjectNode();
+        m.put("format", "yano-x-exit-manifest/v1");
+        m.put("networkId", NETWORK_ID);
+        m.put("networkMagic", NETWORK_MAGIC);
+        m.put("chainId", need("chain-id"));
+        ObjectNode slots = m.putObject("slotConfig");
+        slots.put("zeroTimeMs", Long.parseLong(need("genesis-time-ms")));
+        slots.put("zeroSlot", 0);
+        slots.put("slotLengthMs", slotLengthMs());
+        ObjectNode chain = m.putObject("chain");
+        chain.put("genesisId", chainGenesis());
+        chain.put("applicationId", APPLICATION);
+        chain.put("domainProfile", PROFILE_ID);
+        chain.put("domainVersion", 1);
+        chain.put("commitmentProfile", COMMITMENT_PROFILE);
+        chain.put("formatFingerprint", FPRINT);
+        chain.put("domainId", domain().hex());
+        ObjectNode anchor = m.putObject("anchor");
+        anchor.put("policyId", need("anchor.policy-id"));
+        anchor.put("assetName", need("anchor.asset-name"));
+        anchor.put("scriptHash", need("anchor.script-hash"));
+        ObjectNode exit = m.putObject("exitMode");
+        exit.put("policyId", need("exit.policy-id"));
+        exit.put("scriptHash", need("exit.script-hash"));
+        exit.put("address", need("exit.address"));
+        exit.put("heartbeatTimeoutMs", HEARTBEAT);
+        exit.put("forcedDeadlineMs", FORCED_DEADLINE);
+        exit.put("maxPauseMs", MAX_PAUSE);
+        ObjectNode inbox = m.putObject("forcedInbox");
+        inbox.put("policyId", need("inbox.policy-id"));
+        inbox.put("address", scriptAddress(need("inbox.policy-id")));
+        inbox.put("maxMintWindowMs", MINT_WINDOW);
+        ObjectNode keys = m.putObject("keys");
+        keys.put("claimPrefix", HEX.formatHex(ascii(CLAIM_PREFIX)));
+        keys.put("depositPrefix", HEX.formatHex(ascii(DEPOSIT_PREFIX)));
+        keys.put("exitPrefix", HEX.formatHex(ascii(EXIT_PREFIX)));
+        keys.put("domainStatusKey", HEX.formatHex(ascii(STATUS_KEY)));
+        keys.put("forcedPrefix", HEX.formatHex(ascii(FORCED_PREFIX)));
+        ObjectNode profile = m.putObject("profile");
+        profile.put("maxSettleBatch", 16);
+        profile.put("maxExitBatch", 8);
+        profile.put("exitDelayFloorMs", EXIT_DELAY_FLOOR);
+        profile.put("exitDelayCeilingMs", EXIT_DELAY_CEILING);
+        profile.put("shardBackend", need("shard-backend"));
+        var dedicated = m.putArray("dedicatedVaults");
+        Set<Integer> indexes = new HashSet<>();
+        for (int v = 0; v < 2; v++) {
+            if (!state.containsKey("vault." + v + ".script-hash")) continue;
+            indexes.add(v);
+            String p = "vault." + v + ".";
+            ObjectNode vault = dedicated.addObject();
+            vault.put("index", v);
+            vault.put("unit", v == 0 ? "lovelace" : unitString(asset(v)));
+            vault.put("vaultId", vaultId(v).hex());
+            vault.put("scriptHash", need(p + "script-hash"));
+            vault.put("address", need(p + "address"));
+            vault.put("continuationFloor", Long.toString(FLOOR));
+            ObjectNode shard = vault.putObject("shard");
+            shard.put("policyId", need(p + "shard-policy-id"));
+            shard.put("scriptHash", need(p + "shard-script-hash"));
+            shard.put("address", need(p + "shard-address"));
+            ObjectNode refs = vault.putObject("referenceScripts");
+            refs.put("vault", need("ref.vault." + v));
+            refs.put("shard", need("ref.shard." + v));
+        }
+        if (openVault()) {
+            ObjectNode open = m.putObject("openVault");
+            open.put("vaultId", need("open.vault-id"));
+            open.put("backend", need("open.backend"));
+            open.put("scriptHash", need("open.script-hash"));
+            open.put("address", need("open.address"));
+            open.put("exitDelegateHash", need("open.exit-delegate-hash"));
+            open.put("continuationFloor", need("open.continuation-floor"));
+            ObjectNode shard = open.putObject("shard");
+            shard.put("policyId", need("open.shard-policy-id"));
+            shard.put("scriptHash", need("open.shard-script-hash"));
+            shard.put("address", need("open.shard-address"));
+            ObjectNode refs = open.putObject("referenceScripts");
+            refs.put("vault", need("ref.open.vault"));
+            refs.put("shard", need("ref.open.shard"));
+            refs.put("delegate", need("ref.open.delegate"));
+            var lanes = open.putArray("lanes");
+            for (String key : new TreeMap<>(state).keySet().stream().map(Object::toString)
+                    .filter(k -> k.startsWith("newtoken.")).toList()) {
+                String unit = state.getProperty(key);
+                lanes.addObject().put("unit", unit).put("laneId", laneId(unit(unit)).hex());
+            }
+        }
+        m.set("cip113Vaults", cip113Vaults(indexes));
+        Path temporary = file.resolveSibling(file.getFileName() + ".tmp");
+        Files.writeString(temporary, JSON.writerWithDefaultPrettyPrinter().writeValueAsString(m) + "\n");
+        Files.move(temporary, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        System.out.println("{\"file\":" + JSON.writeValueAsString(file.toString()) + "}");
+    }
+
+    /**
+     * The CIP-113 vault entries of the file {@code GW_CIP113_MANIFEST} names, as {@code Cip113Devnet
+     * exit-manifest-vault} writes them: one entry or a list. Without the variable there are none. Each entry must be
+     * a vault of this deployment's domain (its vault id is {@code vaultId(domain, unit, ordinal)}: a vault deployed
+     * for another domain is refused here, as the builder would refuse it) and its index must be unused.
+     */
+    static ArrayNode cip113Vaults(Set<Integer> indexes) throws Exception {
+        ArrayNode out = JSON.createArrayNode();
+        String from = System.getenv("GW_CIP113_MANIFEST");
+        if (from == null || from.isBlank()) return out;
+        JsonNode read = JSON.readTree(Files.readString(Path.of(from)));
+        List<JsonNode> entries = new ArrayList<>();
+        if (read.isArray()) read.forEach(entries::add);
+        else entries.add(read);
+        for (JsonNode entry : entries) {
+            if (!entry.isObject() || !entry.path("index").canConvertToInt()) {
+                throw new IllegalArgumentException(from + ": a CIP-113 vault entry is an object with an index");
+            }
+            int index = entry.path("index").asInt();
+            if (!indexes.add(index)) {
+                throw new IllegalArgumentException(from + ": CIP-113 vault index " + index + " is already used");
+            }
+            Hash32 expected = GatewayIds.vaultId(domain(), unit(entry.path("unit").asText()),
+                    entry.path("ordinal").asLong());
+            if (!expected.hex().equals(entry.path("vaultId").asText())) {
+                throw new IllegalStateException(from + ": CIP-113 vault " + index + " is not a vault of this"
+                        + " deployment's domain " + domain().hex() + " (its vault id is not vaultId(domain, unit,"
+                        + " ordinal) = " + expected.hex() + "): export the entry of a CIP-113 vault deployed for"
+                        + " this domain");
+            }
+            out.add(entry);
+        }
+        return out;
+    }
+
     // ------------------------------------------------------------------ frozen-root proof availability (D8g §7)
 
     /** A saved proof snapshot: the node's proof envelopes at one {@code (height, root)}, by key hex. */
@@ -2669,9 +2817,10 @@ public final class GatewayDevnet {
     }
 
     /**
-     * The proof envelope of {@code key} at {@code height}, exactly as a node's {@code state/proof} answers it: from
-     * the proof node, or from the {@code frozen-snapshot} file named by {@code GW_PROOFS=file:<path>} (only for the
-     * height it was saved at). Nothing here is trusted: every caller checks the root, and the scripts check again.
+     * The proof envelope of {@code key} at {@code height}, exactly as a node's {@code chains/{chainId}/state/proof}
+     * answers it (a node hosting several chains serves no unscoped route): from the proof node, or from the
+     * {@code frozen-snapshot} file named by {@code GW_PROOFS=file:<path>} (only for the height it was saved at).
+     * Nothing here is trusted: every caller checks the root, and the scripts check again.
      */
     static Optional<JsonNode> proofEnvelope(long height, byte[] key) throws Exception {
         Optional<Snapshot> snapshot = snapshotSource();
@@ -2679,8 +2828,9 @@ public final class GatewayDevnet {
             if (snapshot.get().height() != height) return Optional.empty();
             return Optional.ofNullable(snapshot.get().proofs().get(HEX.formatHex(key)));
         }
-        HttpResponse<String> response = HTTP.send(HttpRequest.newBuilder(URI.create(proofNode() + "state/proof/"
-                + HEX.formatHex(key) + "?height=" + height)).GET().build(), HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> response = HTTP.send(HttpRequest.newBuilder(URI.create(proofNode() + "chains/"
+                + need("chain-id") + "/state/proof/" + HEX.formatHex(key) + "?height=" + height)).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
         return response.statusCode() == 200 ? Optional.of(JSON.readTree(response.body())) : Optional.empty();
     }
 

@@ -309,6 +309,14 @@
       "bundleArtifactId": null
     },
     {
+      "modulePath": ":examples:exit-app-builder",
+      "directory": "examples/exit-app/builder",
+      "artifactId": "yano-x-exit-app-builder",
+      "publicationType": "application",
+      "pluginBundleId": null,
+      "bundleArtifactId": null
+    },
+    {
       "modulePath": ":connectors:kafka",
       "directory": "connectors/kafka",
       "artifactId": "yano-x-kafka",
