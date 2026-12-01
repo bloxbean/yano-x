@@ -189,7 +189,11 @@ Numbers go to the encoders as decimal strings. A value above 2^63-1 is answered
 `422 OUT_OF_RANGE`, a malformed or fractional one `400 INVALID_<FIELD>`, and the
 console shows both in plain words. A receipt is the command's result (one per
 command id): a second copy of the same command changes nothing. A looked-up
-command id without a receipt reads "No receipt yet".
+command id without a receipt reads "No receipt yet". For a submitted command,
+a missing receipt is reported at the observed height and polled, and declared
+final only once the committed block's own time is past the command's expiry,
+never from this browser's clock. Validity is kept in integer milliseconds; the
+minutes field only displays it.
 
 ## Tests
 

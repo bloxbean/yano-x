@@ -483,9 +483,10 @@ where a holder decides:
   ledger stores only the verifier, the dates and a hash of the verifier's own
   record.
 - **Before signing**, a send that the ledger would refuse is blocked with its
-  code and meaning, in the ledger's order:
-  1. the members' asset status, then the issuer pause, from the asset's entry
-     in `payments/info` (`TRANSFERS_PAUSED`, `ASSET_PAUSED_BY_ISSUER`);
+  code and meaning, in the order of the ledger's handler:
+  1. the members' asset status, before the recipient is looked at
+     (`TRANSFERS_PAUSED`), then the recipient check, then the issuer pause from
+     the asset's entry in `payments/info` (`ASSET_PAUSED_BY_ISSUER`);
   2. the sender's hold, freeze and KYC (`ACCOUNT_HELD`, `ACCOUNT_FROZEN`,
      `KYC_REQUIRED`);
   3. the recipient's hold, freeze and KYC (`RECIPIENT_HELD`, `RECIPIENT_FROZEN`,
@@ -493,17 +494,22 @@ where a holder decides:
 
   KYC is read from `accounts/{id}/kyc`. A false `canSend` or `canReceive` that
   no other flag explains is also read as missing KYC. A voluntary withdrawal is
-  blocked only by the issuer pause, a hold or a freeze: neither KYC nor the
-  members' pause gates it. The ledger decides again at block time.
-- **Next to every restriction**: deposits still credit, and no ledger control
-  blocks a forced withdrawal or an exit (ADR-066 I59, I62). The note links to
+  blocked by a retired (`ASSET_RETIRED`) or held (`ASSET_HELD`) asset, then by
+  the issuer pause, a hold or a freeze: neither KYC nor the members' transfer
+  pause gates it. The ledger decides again at block time.
+- **Next to every restriction**: ledger controls never block deposits, forced
+  withdrawals or exits; the asset's own L1 rules and the vault's status still
+  apply (ADR-066 I59, I62). Whether deposits of the asset credit now is read
+  from its status (not while it is held or its deposits are paused). The note links to
   the exit app (`exitAppUrl` in `payments-client.json`, by default the exit
   app's README). For an issuer-controlled (CIP-113) token it adds that the exit
   still follows the issuer's own L1 rules.
 - **Forced transfers** that moved the account's balance are listed in the
   activity column and on the explorer's account page, each with its issuer
-  command, reason hash and proof. The explorer decodes issuer commands
-  (`asset-payments.issuer`) and the members' hold, resume and relax commands,
+  command, reason hash and proof, with a continuation to older ones. The
+  explorer decodes issuer commands (`asset-payments.issuer`), KYC attestations
+  and revocations (`asset-payments.kyc`) and the members' hold, resume and relax
+  commands,
   and binds each issuer command to its issuer receipt. A command without a
   receipt did not authenticate and changed nothing.
 
