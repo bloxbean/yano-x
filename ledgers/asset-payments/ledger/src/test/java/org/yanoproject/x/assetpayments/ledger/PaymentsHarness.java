@@ -283,6 +283,7 @@ final class PaymentsHarness {
 
     /** Incorporates one terminal effect outcome in a new block, before that block's (empty) messages. */
     void effectResult(long timestamp, EffectId id, EffectIntent intent, EffectOutcome outcome) {
+        lastTimestamp = timestamp;
         height++;
         ordinal = 0;
         AppBlock block = new AppBlock(AppBlock.BLOCK_VERSION, CHAIN, height, prevHash, 0, new byte[0], timestamp,
@@ -320,6 +321,11 @@ final class PaymentsHarness {
         };
     }
 
+    /** The timestamp of the latest block applied, which a committed query reads as its block time. */
+    long lastTimestamp;
+    /** A query context that cannot give the committed block's time (H3), as a host without it would. */
+    boolean blockTimeUnavailable;
+
     /**
      * Applies one block. As production does with a candidate whose application throws, a failing block is discarded
      * whole: the state, height, chain hash, sender sequence and recorded effects return to what they were (H4), and
@@ -328,6 +334,7 @@ final class PaymentsHarness {
     void block(long timestamp, Message... messages) {
         TreeMap<String, byte[]> savedState = new TreeMap<>(state);
         long savedHeight = height;
+        long savedTimestamp = lastTimestamp;
         byte[] savedPrev = prevHash;
         long savedSeq = senderSeq;
         int savedEmitted = emitted.size();
@@ -337,6 +344,7 @@ final class PaymentsHarness {
             state.clear();
             state.putAll(savedState);
             height = savedHeight;
+            lastTimestamp = savedTimestamp;
             prevHash = savedPrev;
             senderSeq = savedSeq;
             while (emitted.size() > savedEmitted) emitted.removeLast();
@@ -357,6 +365,7 @@ final class PaymentsHarness {
     }
 
     private void applyBlock(long timestamp, Message... messages) {
+        lastTimestamp = timestamp;
         height++;
         ordinal = 0;
         byte[] sender = DEFAULT_SENDER;
@@ -386,6 +395,10 @@ final class PaymentsHarness {
             @Override public Optional<byte[]> get(byte[] key) { return PaymentsHarness.this.get(key); }
             @Override public byte[] stateRoot() { return new byte[32]; }
             @Override public long committedHeight() { return height; }
+            @Override public java.util.OptionalLong committedBlockTimestampMs() {
+                return height == 0 || blockTimeUnavailable ? java.util.OptionalLong.empty()
+                        : java.util.OptionalLong.of(lastTimestamp);
+            }
         });
     }
 

@@ -199,6 +199,34 @@ class AssetControlsCodecTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    /** ADR-066 D6a: the attestation body bytes, the 9-element message, and the stored entry (I65). */
+    @Test
+    void kycAttestationsAndEntriesRoundTrip() {
+        KycAttestationV1.Body body = new KycAttestationV1.Body(Hash32.of(filled(32, 0x0d)), filled(28, 0x31),
+                filled(28, 0x32), 5, 1_000, 2_000, REASON);
+        assertThat(HexFormat.of().formatHex(body.encode())).isEqualTo("87" + "5820" + "0d".repeat(32) + "581c"
+                + "31".repeat(28) + "581c" + "32".repeat(28) + "05" + "1903e8" + "1907d0" + "5820" + "22".repeat(32));
+        assertThat(KycAttestationV1.Body.decode(body.encode())).isEqualTo(body);
+        KycAttestationV1 message = KycAttestationV1.assemble(body, new byte[] {1}, new byte[] {2});
+        byte[] bytes = message.encode();
+        assertThat(AssetCbor.decodeArray(bytes).getDataItems()).hasSize(9);
+        assertThat(KycAttestationV1.decode(bytes).body()).isEqualTo(body);
+        // The message's first seven elements are exactly the signed body.
+        assertThat(HexFormat.of().formatHex(bytes)).startsWith("89" + HexFormat.of().formatHex(body.encode())
+                .substring(2));
+        KycAttestationV1.EntryV1 entry = KycAttestationV1.EntryV1.of(body);
+        assertThat(KycAttestationV1.EntryV1.decode(entry.encode())).isEqualTo(entry);
+        assertThat(AssetCbor.decodeArray(entry.encode()).getDataItems()).hasSize(7);
+        assertThat(entry.validAt(1_999)).isTrue();
+        assertThat(entry.validAt(2_000)).isFalse();
+        KycAttestationV1.Body revocation = new KycAttestationV1.Body(body.domainId(), body.account(),
+                body.verifier(), 6, 1_500, 0, REASON);
+        assertThat(revocation.revocation()).isTrue();
+        assertThat(KycAttestationV1.EntryV1.of(revocation).validAt(0)).isFalse();
+        assertThatThrownBy(() -> KycAttestationV1.decode(new byte[] {(byte) 0x87, 0x00}))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     @Test
     void controlRecordsRoundTrip() {
         ControlRecords.IssuerReceiptV1 receipt = new ControlRecords.IssuerReceiptV1(VAULT, REASON, 2,

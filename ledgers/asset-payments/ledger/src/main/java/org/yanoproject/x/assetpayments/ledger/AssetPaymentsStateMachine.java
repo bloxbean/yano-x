@@ -5,6 +5,7 @@ import org.yanoproject.x.assetpayments.contracts.AssetControlsV1;
 import org.yanoproject.x.assetpayments.contracts.AssetPaymentsContract;
 import org.yanoproject.x.assetpayments.contracts.ControlRecords;
 import org.yanoproject.x.assetpayments.contracts.IssuerCommandV1;
+import org.yanoproject.x.assetpayments.contracts.KycAttestationV1;
 import org.yanoproject.x.assetpayments.contracts.OpenVaultQueries;
 import org.yanoproject.x.assetpayments.contracts.PaymentsBodies;
 import org.yanoproject.x.assetpayments.contracts.PaymentsGovernanceV1;
@@ -257,6 +258,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             return AdmissionResult.accept();
         }
         if (IssuerCommandV1.TOPIC.equals(message.getTopic())) return validateIssuer(message.getBody());
+        if (KycAttestationV1.TOPIC.equals(message.getTopic())) return validateKyc(message.getBody());
         if (!AssetPaymentsContract.INTENT_TOPIC.equals(message.getTopic())) {
             return AdmissionResult.reject("asset-payments accepts only topic " + AssetPaymentsContract.INTENT_TOPIC);
         }
@@ -296,9 +298,33 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         }
     }
 
+    /** ADR-066 D6a, advisory: a decodable attestation of this domain; the rest is decided against state. */
+    private AdmissionResult validateKyc(byte[] body) {
+        try {
+            if (!KycAttestationV1.decode(body).body().domainId().equals(settings.domainId())) {
+                return AdmissionResult.reject("WRONG_DOMAIN");
+            }
+            return AdmissionResult.accept();
+        } catch (RuntimeException invalid) {
+            return AdmissionResult.reject("INVALID_KYC_ATTESTATION");
+        }
+    }
+
     @Override
     public AdmissionResult validateForBlock(AppMessage message, long candidateHeight, AppStateReader committed) {
         AdmissionResult structural = validate(message);
+        if (structural.isAccepted() && KycAttestationV1.TOPIC.equals(message.getTopic())) {
+            try {
+                // H2: as for intents and issuer commands, a failed read keeps the attestation for a later block.
+                String refusal = controls.attestation(StagedStore.guarded(StagedStore.readOnly(committed)),
+                        message.getBody()).refusal();
+                return refusal.isEmpty() ? AdmissionResult.accept() : AdmissionResult.reject(refusal);
+            } catch (StagedStore.StoreFailure failure) {
+                throw failure.original();
+            } catch (RuntimeException invalid) {
+                return AdmissionResult.reject("INVALID_KYC_ATTESTATION");
+            }
+        }
         if (structural.isAccepted() && IssuerCommandV1.TOPIC.equals(message.getTopic())) {
             try {
                 // H2: a failed read of the committed state is the store's, never the command's: it escapes, so the
@@ -419,6 +445,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 processGovernance(state, message, block);
             } else if (IssuerCommandV1.TOPIC.equals(topic)) {
                 processIssuer(state, message.getBody(), block);
+            } else if (KycAttestationV1.TOPIC.equals(topic)) {
+                processKyc(state, message.getBody(), block);
             }
             // Every other topic (framework '~' topics included) is not this ledger's.
         }
@@ -509,8 +537,11 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                         custody.thirdPartyDelegate(), custody.unfrackingDelegate()));
             });
             // ADR-066 D2: the current controls start as the genesis declaration.
-            vault.controls().ifPresent(declared -> state.put(AssetPaymentsContract.controlsKey(vault.vaultId()),
-                    declared.encode()));
+            vault.controls().ifPresent(declared -> {
+                state.put(AssetPaymentsContract.controlsKey(vault.vaultId()), declared.encode());
+                // ADR-066 D6a: the genesis policy's verifiers are known from the first block.
+                declared.kyc().ifPresent(policy -> AssetControls.markKnown(state, policy, block.height()));
+            });
             if (vault.status() == PaymentsRecords.AssetStatus.WIND_DOWN) {
                 // A vault configured in WIND_DOWN starts its retirement window at genesis (D14).
                 state.put(AssetPaymentsContract.windDownKey(vault.vaultId()),
@@ -624,7 +655,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 return;
             }
             StagedStore action = new StagedStore(staged);
-            String refusal = controls.execute(action, authenticated.get(), block.height(), frozen(staged));
+            String refusal = controls.execute(action, authenticated.get(), block.height(), block.timestamp(),
+                    frozen(staged));
             if (refusal.isEmpty()) action.commit();
             markIssuerUsed(staged, vaultId, commandId, command.notAfterMs());
             indexReceipt(staged, vaultId, commandId);
@@ -641,6 +673,26 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             return;
         }
         observe("issuer", () -> diagnostics.count(counted));
+    }
+
+    /**
+     * ADR-066 D6a: one KYC attestation or revocation in block order, stored when {@link AssetControls#attestation}
+     * accepts it against the state as committed so far; otherwise nothing is written. Ordering is the verifier's
+     * {@code seq}, never time, so no node-local clock is read.
+     */
+    private void processKyc(AssetAccounts.Store state, byte[] body, AppBlock block) {
+        StagedStore staged = new StagedStore(StagedStore.guarded(state));
+        String outcome;
+        try {
+            outcome = controls.attest(staged, body);
+            staged.commit();
+        } catch (StagedStore.StoreFailure failure) {
+            throw failure.original();
+        } catch (RuntimeException unexpected) {
+            dropped("kyc", block.height(), unexpected);
+            return;
+        }
+        observe("kyc", () -> diagnostics.count("kyc." + outcome));
     }
 
     /** The vault's dense index of its issuer receipts, in decision order ({@code ap/issuer-receipt-index/}). */
@@ -1337,7 +1389,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         Optional<AccountRecordV1> recipient = account(state, to);
         if (recipient.isEmpty()) return Result.rejected("UNKNOWN_RECIPIENT").about(body.asset(), body.amount());
         // ADR-066 D4, D5a, D6: an issuer pause, a hold or a freeze of either side refuses the transfer.
-        String control = AssetControls.transferRefusal(state, vaultId, from, to);
+        String control = AssetControls.transferRefusal(state, vaultId, from, to, blockTimeMs);
         if (control != null) return Result.rejected(control).about(body.asset(), body.amount());
         if (authorized.grant().isPresent()) {
             SessionGrantV1 grant = authorized.grant().get();
@@ -2101,6 +2153,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                     yield SettlementQueries.encodeCounters(state.committedHeight(),
                             new AssetAccounts(AssetPaymentsContract.PREFIX, store).counters(vaultId));
                 }
+                // ADR-066 D6a (J3): the committed block's time, so a view judges expiry as a transition there would.
+                case ControlViews.BLOCK_TIME -> ControlViews.blockTime(state.committedBlockTimestampMs());
                 case PaymentsGovernanceV1.STATUS_QUERY -> new PaymentsGovernanceV1.Status(
                         PaymentsGovernance.sequence(store),
                         store.get(AssetPaymentsContract.governanceProposalsKey())

@@ -289,9 +289,10 @@ class AssetControlsDomainApiTest {
         JsonNode words = get(AssetPaymentsDomainApi.REFUSAL_CODES, Map.of(), Map.of()).path("refusals");
         assertThat(receipt.path("reasonText").asText()).isEqualTo(words.path("INSUFFICIENT_BALANCE").asText());
         // Codes an intent, an issuer command and a KYC attestation may all carry name no single producer.
-        for (String shared : List.of("UNKNOWN_ACCOUNT", "INSUFFICIENT_BALANCE", "BALANCE_OVERFLOW", "EXIT_MODE")) {
-            assertThat(words.path(shared).asText()).as(shared).doesNotContain("attestation")
-                    .doesNotContain("intent").doesNotContain("forced transfer");
+        for (String shared : List.of("UNKNOWN_ACCOUNT", "INSUFFICIENT_BALANCE", "BALANCE_OVERFLOW", "EXIT_MODE",
+                "MALFORMED", "UNAUTHENTICATED", "WRONG_DOMAIN", "WRONG_NETWORK", "OUT_OF_RANGE")) {
+            assertThat(words.path(shared).asText()).as(shared).isNotEmpty().doesNotContain("attestation")
+                    .doesNotContain("intent").doesNotContain("forced transfer").doesNotContain("verifier");
         }
     }
 
