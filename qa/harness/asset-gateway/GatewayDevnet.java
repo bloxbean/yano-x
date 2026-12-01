@@ -2817,9 +2817,10 @@ public final class GatewayDevnet {
     }
 
     /**
-     * The proof envelope of {@code key} at {@code height}, exactly as a node's {@code state/proof} answers it: from
-     * the proof node, or from the {@code frozen-snapshot} file named by {@code GW_PROOFS=file:<path>} (only for the
-     * height it was saved at). Nothing here is trusted: every caller checks the root, and the scripts check again.
+     * The proof envelope of {@code key} at {@code height}, exactly as a node's {@code chains/{chainId}/state/proof}
+     * answers it (a node hosting several chains serves no unscoped route): from the proof node, or from the
+     * {@code frozen-snapshot} file named by {@code GW_PROOFS=file:<path>} (only for the height it was saved at).
+     * Nothing here is trusted: every caller checks the root, and the scripts check again.
      */
     static Optional<JsonNode> proofEnvelope(long height, byte[] key) throws Exception {
         Optional<Snapshot> snapshot = snapshotSource();
@@ -2827,8 +2828,9 @@ public final class GatewayDevnet {
             if (snapshot.get().height() != height) return Optional.empty();
             return Optional.ofNullable(snapshot.get().proofs().get(HEX.formatHex(key)));
         }
-        HttpResponse<String> response = HTTP.send(HttpRequest.newBuilder(URI.create(proofNode() + "state/proof/"
-                + HEX.formatHex(key) + "?height=" + height)).GET().build(), HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> response = HTTP.send(HttpRequest.newBuilder(URI.create(proofNode() + "chains/"
+                + need("chain-id") + "/state/proof/" + HEX.formatHex(key) + "?height=" + height)).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
         return response.statusCode() == 200 ? Optional.of(JSON.readTree(response.body())) : Optional.empty();
     }
 
