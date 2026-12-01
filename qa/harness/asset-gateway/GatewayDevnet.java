@@ -120,9 +120,21 @@ public final class GatewayDevnet {
     static final long FLOOR = 2_000_000L;
     static final long EXIT_DELAY_FLOOR = 6 * HOUR;
     static final long EXIT_DELAY_CEILING = 30 * DAY;
-    static final long MAX_PAUSE = 7 * DAY;
-    static final long HEARTBEAT = 72 * HOUR;
-    static final long FORCED_DEADLINE = 72 * HOUR;
+    /**
+     * The escape hatch's timeouts (ADR-059 D8g §8), script parameters with on-chain bounds: [72 h, 30 d], [24 h, 30 d]
+     * and [24 h, 30 d]. {@code derive} takes them from {@code GW_MAX_PAUSE_MS}, {@code GW_HEARTBEAT_MS} and
+     * {@code GW_FORCED_DEADLINE_MS} (defaults 7 d, 72 h, 72 h) and records them in the deployment, which every later
+     * command reads back ({@link #loadTimings}).
+     */
+    static long MAX_PAUSE = 7 * DAY;
+    static long HEARTBEAT = 72 * HOUR;
+    static long FORCED_DEADLINE = 72 * HOUR;
+
+    static void loadTimings() {
+        MAX_PAUSE = Long.parseLong(state.getProperty("timing.max-pause-ms", Long.toString(7 * DAY)));
+        HEARTBEAT = Long.parseLong(state.getProperty("timing.heartbeat-timeout-ms", Long.toString(72 * HOUR)));
+        FORCED_DEADLINE = Long.parseLong(state.getProperty("timing.forced-deadline-ms", Long.toString(72 * HOUR)));
+    }
     static final long MINT_WINDOW = 10 * 60_000L;
     static final long ANCHOR_MAX_WINDOW = 600_000L;
     /**
@@ -171,6 +183,8 @@ public final class GatewayDevnet {
     static final String TOKEN_NAME = "M4-DRILL-TOKEN-USDM-32-BYTE-NAME";
 
     /** Fixed public devnet wallets: name -> seed byte (32 x that byte). */
+    static final int USERS = Math.max(12, Math.min(64, Integer.parseInt(System.getenv().getOrDefault("GW_USERS",
+            "12"))));
     static final Map<String, Integer> WALLETS = new LinkedHashMap<>();
     /** The ADR-066 controls drill's wallets, added to {@link #WALLETS} only for a CIP-113 deployment. */
     static final Map<String, Integer> CONTROL_WALLETS = new LinkedHashMap<>();
@@ -194,6 +208,8 @@ public final class GatewayDevnet {
         WALLETS.put("memberB", 0x02);
         WALLETS.put("memberC", 0x05);
         for (int i = 1; i <= 12; i++) WALLETS.put("user" + i, 0x40 + i);
+        // GW_USERS (12 to 64) adds user13 and up, for the exit-mode drill's mass exit (ADR-059 M4a drill 9).
+        for (int i = 13; i <= USERS; i++) WALLETS.put("user" + i, 0x60 + i - 13);
         // ADR-066 controls drill: the CIP-113 deployment's keys, the issuer admin and role holders, a KYC verifier.
         // Registered only for a CIP-113 deployment (GW_CIP113_VAULT=1, or one already derived), so the other demos'
         // `wallets` listings are unchanged.
@@ -284,6 +300,7 @@ public final class GatewayDevnet {
             }
         }
         if (cip113Requested()) WALLETS.putAll(CONTROL_WALLETS);
+        loadTimings();
         String[] rest = Arrays.copyOfRange(args, 1, args.length);
         Properties before = (Properties) state.clone();
         try {
@@ -342,7 +359,16 @@ public final class GatewayDevnet {
             case "publish-refs" -> publishRefs();
             case "boot-shards" -> bootShards(Integer.parseInt(rest[0]));
             case "boot-exit" -> bootExit();
-            case "floor-topup" -> floorTopUp(Integer.parseInt(rest[0]), Long.parseLong(rest[1]));
+            case "floor-topup" -> floorTopUp(Integer.parseInt(rest[0]), Long.parseLong(rest[1]),
+                    rest.length > 2 ? Integer.parseInt(rest[2]) : 1);
+            case "deposit-many" -> depositMany(rest[0], Integer.parseInt(rest[1]), Integer.parseInt(rest[2]),
+                    new BigInteger(rest[3]), rest.length > 4 ? Long.parseLong(rest[4]) : 2_000_000L);
+            case "gov-domain" -> govDomain(rest);
+            case "pay-many" -> payMany(rest[0], rest[1], Integer.parseInt(rest[2]), Long.parseLong(rest[3]));
+            case "settle-probe" -> settleProbe(Integer.parseInt(rest[0]), Hash32.ofHex(rest[1]));
+            case "escape-shard" -> System.out.println(DedicatedUserExits.balanceExitShard(
+                    vaultPins(Integer.parseInt(rest[0])), accountId(rest[1])));
+            case "mass-exit" -> massExit(Integer.parseInt(rest[0]), Arrays.copyOfRange(rest, 1, rest.length));
             case "deposit" -> deposit(rest[0], Integer.parseInt(rest[1]), new BigInteger(rest[2]),
                     rest.length > 3 ? Long.parseLong(rest[3]) : 2_000_000L);
             case "register" -> System.out.println(submitIntent(rest[0], "REGISTER_ACCOUNT",
@@ -605,7 +631,8 @@ public final class GatewayDevnet {
         plan.add(new String[] {"exitseed", "20"});
         plan.add(new String[] {"shardseed0", "60"});
         plan.add(new String[] {"shardseed1", "60"});
-        plan.add(new String[] {"issuer", "100"});
+        // The issuer pays 3 ADA with each user's tokens (send-token).
+        plan.add(new String[] {"issuer", Integer.toString(Math.max(100, 40 + 4 * USERS))});
         if (cip113Requested()) {
             // ADR-066 controls demo: the CIP-113 deployment's keys and its vault's one-shot shard seed.
             plan.add(new String[] {"cissuer", "100"});
@@ -615,13 +642,17 @@ public final class GatewayDevnet {
         }
         plan.add(new String[] {"refs", "250"});
         plan.add(new String[] {"refs", "250"});
-        plan.add(new String[] {"floor", "50"});
+        plan.add(new String[] {"floor", "200"});
         for (int i = 0; i < 12; i++) plan.add(new String[] {"ownerfee", "50"});
         for (int i = 0; i < 6; i++) plan.add(new String[] {"relayfee", "50"});
         for (int i = 0; i < 4; i++) plan.add(new String[] {"thirdparty", "50"});
         for (int u = 1; u <= 12; u++) {
             plan.add(new String[] {"user" + u, "300"});
             plan.add(new String[] {"user" + u, "100"});
+        }
+        for (int u = 13; u <= USERS; u++) {
+            plan.add(new String[] {"user" + u, "60"});
+            plan.add(new String[] {"user" + u, "20"});
         }
         if (openVaultRequested()) {
             // ADR-065: the open vault's own one-shot shard seed and the issuer of the tokens minted after genesis.
@@ -754,6 +785,13 @@ public final class GatewayDevnet {
         }
         state.setProperty("chain-genesis-id", System.getenv().getOrDefault("GW_CHAIN_GENESIS", GENID));
         state.setProperty("genesis-time-ms", Long.toString(genesisTimeMs));
+        state.setProperty("timing.max-pause-ms", System.getenv().getOrDefault("GW_MAX_PAUSE_MS",
+                Long.toString(7 * DAY)));
+        state.setProperty("timing.heartbeat-timeout-ms", System.getenv().getOrDefault("GW_HEARTBEAT_MS",
+                Long.toString(72 * HOUR)));
+        state.setProperty("timing.forced-deadline-ms", System.getenv().getOrDefault("GW_FORCED_DEADLINE_MS",
+                Long.toString(72 * HOUR)));
+        loadTimings();
         state.setProperty("shard-backend", backend);
         state.setProperty("stability-depth", System.getenv().getOrDefault("GW_DEPTH", "4"));
         // The L1 slot length: 200 ms on a Yano devnet, 1000 ms on Yaci DevKit.
@@ -1739,8 +1777,7 @@ public final class GatewayDevnet {
                 && out.referenceScript().isEmpty()).sorted((a, b) -> b.lovelace().compareTo(a.lovelace())).limit(2)
                 .toList();
         long now = System.currentTimeMillis();
-        long t0 = Long.parseLong(need("genesis-time-ms"));
-        long slot = (now - t0) / slotLengthMs();
+        long slot = nowSlot();
         var context = new OpenVaultTxBuilder.Context(pins, exitMode, Optional.of(anchorOut),
                 List.of(output(need("ref.open.vault"))), new PayoutTxBuilder.Funding(funding, rawAddress(wallet)),
                 slot - 30, slot + Math.min(600, 120_000 / slotLengthMs()), pp, BigInteger.ZERO);
@@ -2280,11 +2317,68 @@ public final class GatewayDevnet {
                 .withSigner(SignerProviders.signerFrom(secret("exitseed"))));
     }
 
-    static void floorTopUp(int v, long lovelace) throws Exception {
-        Tx tx = new Tx().payToContract(need("vault." + v + ".address"), Amount.lovelace(BigInteger.valueOf(lovelace)),
-                ConstrPlutusData.of(2)).from(walletAddress("floor"));
-        submit("floor-" + v + "-" + System.currentTimeMillis(), builder().compose(tx)
+    static void floorTopUp(int v, long lovelace, int count) throws Exception {
+        Tx tx = new Tx();
+        for (int i = 0; i < count; i++) {
+            tx.payToContract(need("vault." + v + ".address"), Amount.lovelace(BigInteger.valueOf(lovelace)),
+                    ConstrPlutusData.of(2));
+        }
+        tx.from(walletAddress("floor"));
+        submit("floor-" + v + "-" + System.currentTimeMillis(), builder().compose(tx).mergeOutputs(false)
                 .withSigner(SignerProviders.signerFrom(secret("floor"))));
+    }
+
+    /**
+     * {@code deposit-many <user> <vault> <count> <quantity> [lovelace]}: {@code count} deposits of the user, each its
+     * own output (ADR-059 V5 A9: several deposits in one transaction), so a vault's custody can be made of many small
+     * accepted outputs (M4a drill 10).
+     */
+    static void depositMany(String user, int v, int count, BigInteger quantity, long lovelace) throws Exception {
+        DepositDatumV1 datum = new DepositDatumV1(accountId(user), rawAddress(user), keyHash(user));
+        com.bloxbean.cardano.client.plutus.spec.PlutusData plutus =
+                com.bloxbean.cardano.client.plutus.spec.PlutusData.deserialize(datum.encode());
+        List<Amount> amounts = v == 0 ? List.of(Amount.lovelace(quantity))
+                : List.of(Amount.lovelace(BigInteger.valueOf(lovelace)), Amount.asset(tokenUnit(), quantity));
+        Tx tx = new Tx();
+        for (int i = 0; i < count; i++) tx.payToContract(need("vault." + v + ".address"), amounts, plutus);
+        tx.from(walletAddress(user));
+        String hash = submit("deposits-" + user + "-" + v + "-" + System.currentTimeMillis(), builder().compose(tx)
+                .mergeOutputs(false).withSigner(SignerProviders.signerFrom(secret(user))));
+        System.out.println("{\"tx\":\"" + hash + "\",\"deposits\":" + count + "}");
+    }
+
+    /**
+     * {@code pay-many <fromWallet> <toWallet> <count> <ada>}: {@code count} separate outputs in one L1 transaction, so
+     * a node's fee wallet holds many small outputs that every member's L1 view sees (a devnet faucet's direct credit is
+     * local to the faucet node).
+     */
+    static void payMany(String from, String to, int count, long ada) throws Exception {
+        Tx tx = new Tx();
+        for (int i = 0; i < count; i++) tx.payToAddress(walletAddress(to), Amount.ada(ada));
+        tx.from(walletAddress(from));
+        submit("pay-many-" + to + "-" + System.currentTimeMillis(), builder().compose(tx).mergeOutputs(false)
+                .withSigner(SignerProviders.signerFrom(secret(from))));
+    }
+
+    /**
+     * {@code gov-domain pause|resume <appBase>...}: a threshold domain {@code PAUSE} or {@code RESUME}
+     * (PaymentsGovernanceV1), proposed and approved by each named member node (ADR-059 D8a; M4a drill 6).
+     */
+    static void govDomain(String[] args) throws Exception {
+        JsonNode status = JSON.readTree(get(plugin() + "payments-governance"));
+        long sequence = status.path("sequence").asLong();
+        PaymentsGovernanceV1.Action action = switch (args[0]) {
+            case "pause" -> new PaymentsGovernanceV1.Pause();
+            case "resume" -> new PaymentsGovernanceV1.Resume();
+            default -> throw new IllegalArgumentException("pause or resume");
+        };
+        byte[] command = new PaymentsGovernanceV1.Command(sequence, action).encode();
+        for (int i = 1; i < args.length; i++) {
+            String base = args[i].endsWith("/") ? args[i] : args[i] + "/";
+            String url = base.replace("/app-chain/", "/plugins/org.yanoproject.x.asset-payments/chains/"
+                    + need("chain-id") + "/") + "payments-governance/commands";
+            System.out.println(post(url, command, "application/octet-stream"));
+        }
     }
 
     static void deposit(String user, int v, BigInteger quantity, long lovelace) throws Exception {
@@ -2497,7 +2591,7 @@ public final class GatewayDevnet {
         long now = System.currentTimeMillis();
         long t0 = Long.parseLong(need("genesis-time-ms"));
         long slotMs = slotLengthMs();
-        long slot = (now - t0) / slotMs;
+        long slot = nowSlot();
         long validFrom = slot - 60;
         var batches = org.yanoproject.x.assets.cardano.support.settlement.ExitRelayer.plan(candidates, pins, exitMode,
                 height, status, t0 + validFrom * slotMs, shard -> mirrors.getOrDefault(shard,
@@ -2778,9 +2872,24 @@ public final class GatewayDevnet {
 
     static Window window() {
         long t0 = Long.parseLong(need("genesis-time-ms"));
-        long slot = (System.currentTimeMillis() - t0) / slotLengthMs();
+        long slot = nowSlot();
         long from = slot - 30;
         return new Window(from, slot + Math.min(600, 120_000 / slotLengthMs()), t0 + from * slotLengthMs());
+    }
+
+    /**
+     * The slot a transaction built now starts from: the later of the wall clock's slot and the L1 tip's. On a devnet
+     * whose L1 time was advanced past the wall clock (Yano's {@code devnet/time/advance}) the tip is ahead, and a
+     * window taken from the wall clock alone would already have expired.
+     */
+    static long nowSlot() {
+        long t0 = Long.parseLong(need("genesis-time-ms"));
+        long wall = (System.currentTimeMillis() - t0) / slotLengthMs();
+        try {
+            return Math.max(wall, JSON.readTree(get(l1() + "blocks/latest")).path("slot").asLong(0));
+        } catch (Exception unreadable) {
+            return wall;
+        }
     }
 
     static com.bloxbean.cardano.client.api.TransactionEvaluator evaluator(BFBackendService backend) {
@@ -2795,8 +2904,20 @@ public final class GatewayDevnet {
         tx.getWitnessSet().setVkeyWitnesses(List.of(
                 new com.bloxbean.cardano.client.transaction.spec.VkeyWitness(pub(wallet), signature)));
         byte[] signed = tx.serialize();
+        // The declared execution units, as the L1 node evaluated them (ADR-059 M4a drill 9: measured budgets).
+        StringBuilder units = new StringBuilder("[");
+        if (tx.getWitnessSet().getRedeemers() != null) {
+            for (var redeemer : tx.getWitnessSet().getRedeemers()) {
+                if (units.length() > 1) units.append(',');
+                units.append("{\"tag\":\"").append(redeemer.getTag()).append("\",\"index\":")
+                        .append(redeemer.getIndex()).append(",\"mem\":").append(redeemer.getExUnits().getMem())
+                        .append(",\"steps\":").append(redeemer.getExUnits().getSteps()).append('}');
+            }
+        }
+        units.append(']');
         System.out.println("{\"" + key + "\":\"" + txId.hex() + "\",\"signer\":\"" + wallet + "\",\"bytes\":"
-                + signed.length + ",\"submit\":" + submit + "}");
+                + signed.length + ",\"fee\":" + tx.getBody().getFee() + ",\"exUnits\":" + units + ",\"submit\":"
+                + submit + "}");
         if (!submit) return;
         String response = post(l1() + "tx/submit", signed, "application/cbor");
         state.setProperty("tx." + key + "-" + System.currentTimeMillis(), txId.hex());
@@ -3038,17 +3159,31 @@ public final class GatewayDevnet {
      * the requester's key: with the record's inclusion proof under the live anchor's root (any node's, or a saved
      * snapshot), or, in exit mode, with the thread in {@code EXIT}. The fee payer defaults to the requester.
      */
+    /**
+     * {@code forced-burn <requestId>[,<requestId>...] [feeWallet] [submit]}: the R2 burn of one requester's requests in
+     * one transaction, with one summed refund to the requester (ADR-059 M4a drill 11, I33).
+     */
     static void forcedBurn(String[] rest) throws Exception {
-        Hash32 requestId = Hash32.ofHex(rest[0]);
         ForcedRequests.Pins pins = forcedPins();
-        AssetId token = AssetId.of(pins.inboxPolicyId(), requestId.bytes());
-        ResolvedOutput request = outputs(scriptAddress(need("inbox.policy-id"))).stream()
-                .filter(out -> out.quantityOf(token).equals(BigInteger.ONE)).findFirst()
-                .orElseThrow(() -> new UserExits.Refused("request " + requestId.hex() + " is not at the inbox: it"
-                        + " was burned, or never minted"));
-        byte[] requester = org.yanoproject.x.assets.contracts.ForcedWithdrawalDatumV1.decode(request.inlineDatum()
-                .orElseThrow()).orElseThrow(() -> new UserExits.Refused("the request's datum is malformed"))
-                .requesterKeyHash();
+        List<ResolvedOutput> inbox = outputs(scriptAddress(need("inbox.policy-id")));
+        List<ResolvedOutput> requests = new ArrayList<>();
+        byte[] requester = null;
+        for (String id : rest[0].split(",")) {
+            Hash32 requestId = Hash32.ofHex(id.trim());
+            AssetId token = AssetId.of(pins.inboxPolicyId(), requestId.bytes());
+            ResolvedOutput request = inbox.stream().filter(out -> out.quantityOf(token).equals(BigInteger.ONE))
+                    .findFirst().orElseThrow(() -> new UserExits.Refused("request " + requestId.hex() + " is not at"
+                            + " the inbox: it was burned, or never minted"));
+            byte[] key = org.yanoproject.x.assets.contracts.ForcedWithdrawalDatumV1.decode(request.inlineDatum()
+                    .orElseThrow()).orElseThrow(() -> new UserExits.Refused("the request's datum is malformed"))
+                    .requesterKeyHash();
+            if (requester != null && !Arrays.equals(requester, key)) {
+                throw new UserExits.Refused("one burn refunds one requester: request " + requestId.hex()
+                        + " has another requester");
+            }
+            requester = key;
+            requests.add(request);
+        }
         String feeWallet = rest.length > 1 && !rest[1].equals("submit") ? rest[1] : walletOf(requester);
         boolean submit = rest[rest.length - 1].equals("submit");
         ResolvedOutput thread = exitModeThread();
@@ -3063,9 +3198,11 @@ public final class GatewayDevnet {
         }
         var backend = new BFBackendService(l1(), "yano-devnet");
         var pp = backend.getEpochService().getProtocolParameters().getValue();
-        var burned = ForcedRequests.burn(forcedContext(userFunding(feeWallet), pp), List.of(request), path,
+        var burned = ForcedRequests.burn(forcedContext(userFunding(feeWallet), pp), requests, path,
                 evaluator(backend));
-        System.out.println("{\"burned\":\"" + requestId.hex() + "\",\"refund\":" + burned.refund() + ",\"path\":\""
+        BigInteger locked = requests.stream().map(ResolvedOutput::lovelace).reduce(BigInteger.ZERO, BigInteger::add);
+        System.out.println("{\"burned\":\"" + rest[0] + "\",\"requests\":" + requests.size() + ",\"lockedLovelace\":"
+                + locked + ",\"refund\":" + burned.refund() + ",\"path\":\""
                 + (path instanceof ForcedRequests.InExitMode ? "exit-mode" : "recorded") + "\"}");
         signAndSubmit("forced-burn", burned.cbor(), burned.txId(), feeWallet, submit);
     }
@@ -3770,6 +3907,217 @@ public final class GatewayDevnet {
             }
         }
         return OptionalInt.empty();
+    }
+
+    /**
+     * {@code settle-probe <vault> <claimId>} (ADR-059 M4a drill 5): builds the co-signed {@code Settle} of one claim
+     * against the live (stale) anchor and the exit-mode thread, names members A and B as required signers, and asks the
+     * L1 node to evaluate it. In {@code EXIT} the vault script rejects every {@code Settle} (D8g §4), so the
+     * evaluation fails; nothing is signed or submitted. Prints the evaluator's verdict.
+     */
+    static void settleProbe(int v, Hash32 claimId) throws Exception {
+        VaultPins pins = vaultPins(v);
+        ClaimLeafV1 leaf = SettlementQueries.decodeClaim(claimId, query(SettlementQueries.CLAIM, claimId.bytes()))
+                .orElseThrow(() -> new IllegalStateException("no claim " + claimId.hex())).leaf();
+        int shard = org.yanoproject.x.assets.contracts.SettlementBatchV1.shardOf(claimId);
+        ResolvedOutput shardInput = dedicatedShard(v, shard);
+        LiveAnchor live = liveAnchor();
+        ResolvedOutput exitMode = exitModeThread();
+        var backend = new BFBackendService(l1(), "yano-devnet");
+        var pp = backend.getEpochService().getProtocolParameters().getValue();
+        Window w = window();
+        List<ResolvedOutput> custody = outputs(need("vault." + v + ".address")).stream()
+                .filter(out -> PayoutTxBuilder.accepted(out, pins)).toList();
+        var context = new PayoutTxBuilder.Context(pins, custody, shardInput, live.output(), exitMode, dedicatedRefs(v),
+                userFunding("thirdparty"), w.validFrom(), w.ttl(), pp, 8);
+        List<byte[]> signers = List.of(keyHash("memberA"), keyHash("memberB"));
+        ObjectNode out = JSON.createObjectNode();
+        out.put("claimId", claimId.hex());
+        out.put("exitMode", UserExits.mode(exitMode).exit() ? "EXIT" : "NORMAL");
+        out.put("anchorHeight", live.anchored().height());
+        try {
+            var built = PayoutTxBuilder.settle(context, List.of(leaf), dedicatedShardMirror(v, shard, shardInput),
+                    signers, evaluator(backend));
+            out.put("settle", "evaluated without error (a defect in EXIT)");
+            out.put("txId", built.txId().hex());
+        } catch (PayoutTxBuilder.BuildException rejected) {
+            out.put("settle", "rejected");
+            out.put("reason", String.valueOf(rejected.getMessage()));
+        }
+        System.out.println(out);
+    }
+
+    /** The holder of a mass exit: its wallet, account, frozen exit leaf and escape shard. */
+    record MassHolder(String user, byte[] holder, ExitLeafV1 leaf, int shard) {
+    }
+
+    /**
+     * {@code mass-exit <vault> <user>...} (ADR-059 M4a drill 9): every named holder's {@code BalanceExit} of a
+     * dedicated vault, as fast as the protocol allows. Holders queue by escape shard (16 lanes per vault). Each round
+     * builds, for every shard with a holder waiting, that holder's exit on the shard's live output, with custody no
+     * other exit of the round spends (the largest accepted outputs that cover the leaf plus the continuation floor),
+     * each paid and signed by its own holder; then submits the whole round at once and waits for every transaction.
+     * Records per transaction its round, shard, size, fee, execution units and block, and prints the exits per block
+     * and the protocol limits.
+     */
+    static void massExit(int v, String[] users) throws Exception {
+        VaultPins pins = vaultPins(v);
+        ResolvedOutput exitMode = exitModeThread();
+        UserExits.Mode mode = UserExits.mode(exitMode);
+        if (!mode.exit()) throw new UserExits.Refused("mass-exit runs in exit mode only");
+        StateProof.Source proofs = UserExits.frozenProofs(mode, GatewayDevnet::restProof);
+        var backend = new BFBackendService(l1(), "yano-devnet");
+        var pp = backend.getEpochService().getProtocolParameters().getValue();
+        Map<Integer, java.util.ArrayDeque<MassHolder>> queues = new TreeMap<>();
+        ArrayNode skipped = JSON.createArrayNode();
+        for (String user : users) {
+            byte[] holder = accountId(user);
+            byte[] key = cat(cat(exitPrefix(), pins.vaultId().bytes()), holder);
+            Optional<StateProof> proof = proofs.inclusion(key);
+            if (proof.isEmpty()) {
+                skipped.add(user + ": no exit leaf");
+                continue;
+            }
+            ExitLeafV1 leaf = ExitLeafV1.decode(proof.get().value());
+            if (leaf.amount().signum() == 0 && leaf.vaultLovelace().signum() == 0) {
+                skipped.add(user + ": empty leaf");
+                continue;
+            }
+            int shard = DedicatedUserExits.balanceExitShard(pins, holder);
+            queues.computeIfAbsent(shard, ignored -> new java.util.ArrayDeque<>())
+                    .add(new MassHolder(user, holder, leaf, shard));
+        }
+        ArrayNode txs = JSON.createArrayNode();
+        int round = 0;
+        long started = System.currentTimeMillis();
+        while (queues.values().stream().anyMatch(q -> !q.isEmpty())) {
+            round++;
+            List<ResolvedOutput> pool = new ArrayList<>(outputs(need("vault." + v + ".address")).stream()
+                    .filter(out -> PayoutTxBuilder.accepted(out, pins)).toList());
+            pool.sort(java.util.Comparator.comparing((ResolvedOutput out) -> pins.adaVault() ? out.lovelace()
+                    : out.quantityOf(pins.asset())).thenComparing(ResolvedOutput::lovelace).reversed());
+            Set<ResolvedOutput.Outpoint> used = new HashSet<>();
+            List<Object[]> built = new ArrayList<>();
+            Window w = window();
+            for (var entry : queues.entrySet()) {
+                MassHolder next = entry.getValue().peek();
+                if (next == null) continue;
+                BigInteger needAsset = pins.adaVault() ? BigInteger.ZERO : next.leaf().amount();
+                BigInteger needLovelace = (pins.adaVault() ? next.leaf().amount() : next.leaf().vaultLovelace())
+                        .add(BigInteger.valueOf(FLOOR + 1_000_000));
+                List<ResolvedOutput> picked = new ArrayList<>();
+                BigInteger asset = BigInteger.ZERO;
+                BigInteger lovelace = BigInteger.ZERO;
+                for (ResolvedOutput out : pool) {
+                    if (used.contains(out.outpoint())) continue;
+                    if (asset.compareTo(needAsset) >= 0 && lovelace.compareTo(needLovelace) >= 0) break;
+                    picked.add(out);
+                    asset = asset.add(pins.adaVault() ? BigInteger.ZERO : out.quantityOf(pins.asset()));
+                    lovelace = lovelace.add(out.lovelace());
+                }
+                if (asset.compareTo(needAsset) < 0 || lovelace.compareTo(needLovelace) < 0) {
+                    ObjectNode row = JSON.createObjectNode();
+                    row.put("round", round).put("user", next.user()).put("shard", next.shard())
+                            .put("waiting", "no free custody covers it this round");
+                    txs.add(row);
+                    continue;
+                }
+                try {
+                    ResolvedOutput shardInput = dedicatedShard(v, next.shard());
+                    var context = new PayoutTxBuilder.Context(pins, picked, shardInput, exitMode, exitMode,
+                            dedicatedRefs(v), userFunding(next.user()), w.validFrom(), w.ttl(), pp, picked.size());
+                    var exit = DedicatedUserExits.balanceExit(context, exitPrefix(), next.holder(),
+                            keyHash(next.user()), rawAddress(next.user()), dedicatedShardMirror(v, next.shard(),
+                                    shardInput), proofs, evaluator(backend));
+                    Transaction tx = Transaction.deserialize(exit.cbor());
+                    byte[] signature = com.bloxbean.cardano.client.crypto.config.CryptoConfiguration.INSTANCE
+                            .getSigningProvider().sign(exit.txId().bytes(), seed(next.user()));
+                    tx.getWitnessSet().setVkeyWitnesses(List.of(
+                            new com.bloxbean.cardano.client.transaction.spec.VkeyWitness(pub(next.user()), signature)));
+                    built.add(new Object[] {next, exit, tx.serialize()});
+                    used.addAll(picked.stream().map(ResolvedOutput::outpoint).toList());
+                } catch (PayoutTxBuilder.BuildException refused) {
+                    ObjectNode row = JSON.createObjectNode();
+                    row.put("round", round).put("user", next.user()).put("shard", next.shard())
+                            .put("refused", String.valueOf(refused.getMessage()));
+                    txs.add(row);
+                    entry.getValue().poll();
+                }
+            }
+            if (built.isEmpty()) {
+                if (queues.values().stream().allMatch(java.util.ArrayDeque::isEmpty)) break;
+                Thread.sleep(3_000);
+                if (round > 400) break;
+                continue;
+            }
+            long submittedAt = System.currentTimeMillis();
+            for (Object[] item : built) {
+                var exit = (PayoutTxBuilder.Built) item[1];
+                try {
+                    post(l1() + "tx/submit", (byte[]) item[2], "application/cbor");
+                } catch (Exception rejected) {
+                    ObjectNode row = JSON.createObjectNode();
+                    row.put("round", round).put("txId", exit.txId().hex()).put("submitRejected",
+                            String.valueOf(rejected.getMessage()));
+                    txs.add(row);
+                }
+            }
+            for (Object[] item : built) {
+                MassHolder holder = (MassHolder) item[0];
+                var exit = (PayoutTxBuilder.Built) item[1];
+                ObjectNode row = JSON.createObjectNode();
+                row.put("round", round).put("user", holder.user()).put("shard", holder.shard())
+                        .put("txId", exit.txId().hex()).put("bytes", ((byte[]) item[2]).length)
+                        .put("fee", exit.fee().longValue()).put("vaultInputs", exit.resolvedInputs().stream()
+                                .filter(in -> in.sameAddress(pins.vaultAddress())).count());
+                long mem = 0;
+                long steps = 0;
+                for (var redeemer : exit.transaction().getWitnessSet().getRedeemers()) {
+                    mem += redeemer.getExUnits().getMem().longValue();
+                    steps += redeemer.getExUnits().getSteps().longValue();
+                }
+                row.put("mem", mem).put("steps", steps);
+                if (waitTx(exit.txId().hex(), 120)) {
+                    JsonNode info = JSON.readTree(get(l1() + "txs/" + exit.txId().hex()));
+                    row.put("block", info.path("block_height").asLong(info.path("blockHeight").asLong(-1)));
+                    row.put("slot", info.path("slot").asLong(-1));
+                    row.put("confirmedAfterMs", System.currentTimeMillis() - submittedAt);
+                    queues.get(holder.shard()).poll();
+                } else {
+                    row.put("confirmed", false);
+                    queues.get(holder.shard()).poll();
+                }
+                txs.add(row);
+            }
+        }
+        ObjectNode summary = JSON.createObjectNode();
+        Map<Long, Integer> perBlock = new TreeMap<>();
+        long memMax = 0;
+        long stepsMax = 0;
+        long bytesMax = 0;
+        int confirmed = 0;
+        for (JsonNode row : txs) {
+            if (!row.has("block")) continue;
+            confirmed++;
+            perBlock.merge(row.path("block").asLong(), 1, Integer::sum);
+            memMax = Math.max(memMax, row.path("mem").asLong());
+            stepsMax = Math.max(stepsMax, row.path("steps").asLong());
+            bytesMax = Math.max(bytesMax, row.path("bytes").asLong());
+        }
+        summary.put("vault", v).put("holders", users.length).put("exited", confirmed).put("rounds", round)
+                .put("elapsedMs", System.currentTimeMillis() - started)
+                .put("shardsUsed", queues.size()).put("blocks", perBlock.size())
+                .put("maxExitsInOneBlock", perBlock.values().stream().mapToInt(Integer::intValue).max().orElse(0))
+                .put("maxTxMem", memMax).put("maxTxSteps", stepsMax).put("maxTxBytes", bytesMax)
+                .put("protocolMaxTxExMem", pp.getMaxTxExMem()).put("protocolMaxTxExSteps", pp.getMaxTxExSteps())
+                .put("protocolMaxBlockExMem", pp.getMaxBlockExMem())
+                .put("protocolMaxBlockExSteps", pp.getMaxBlockExSteps())
+                .put("protocolMaxBlockBodySize", pp.getMaxBlockSize()).put("protocolMaxTxSize", pp.getMaxTxSize());
+        ObjectNode blocks = summary.putObject("exitsPerBlock");
+        perBlock.forEach((block, count) -> blocks.put(Long.toString(block), count));
+        summary.set("skipped", skipped);
+        System.out.println(JSON.writerWithDefaultPrettyPrinter().writeValueAsString(txs));
+        System.out.println(JSON.writerWithDefaultPrettyPrinter().writeValueAsString(summary));
     }
 
     static List<ResolvedOutput> dedicatedRefs(int v) throws Exception {
