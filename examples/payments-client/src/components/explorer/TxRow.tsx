@@ -1,6 +1,7 @@
 import clsx from 'clsx';
 import {
-  ArrowDownToLine, ArrowRight, ArrowUpFromLine, Banknote, CircleHelp, ExternalLink, Eye, KeyRound, Landmark,
+  ArrowDownToLine, ArrowRight, ArrowUpFromLine, BadgeCheck, Banknote, CircleHelp, ExternalLink, Eye, Gavel, KeyRound, Landmark,
+  ShieldAlert,
   PackageCheck, RefreshCw, Send, Undo2, UserPlus, XCircle, Zap, type LucideIcon
 } from 'lucide-react';
 import type { ReactNode } from 'react';
@@ -18,7 +19,7 @@ export const KIND_ICONS: Record<TxKind, LucideIcon> = {
   register: UserPlus, transfer: Send, 'session-pay': Zap, 'session-authorize': KeyRound, revoke: XCircle,
   withdraw: ArrowUpFromLine, rotate: RefreshCw, 'claim-deposit': PackageCheck, 'release-deposit': Undo2,
   deposit: ArrowDownToLine, payout: Banknote, observation: Eye,
-  governance: Landmark, unknown: CircleHelp,
+  governance: Landmark, issuer: ShieldAlert, 'forced-transfer': Gavel, kyc: BadgeCheck, unknown: CircleHelp,
 };
 
 const TILE: Record<RowTone, string> = {
@@ -27,9 +28,9 @@ const TILE: Record<RowTone, string> = {
   default: 'bg-ink/5 text-faint',
 };
 
-/** Kinds that leave a ledger record (a receipt or a deposit record) whose proof can be checked. */
+/** Kinds that leave a ledger record (a receipt, a deposit record or an issuer receipt) whose proof can be checked. */
 export function hasRecord(tx: DecodedTx): boolean {
-  return !!tx.intentId || tx.kind === 'deposit';
+  return !!tx.intentId || tx.kind === 'deposit' || !!tx.issuer;
 }
 
 export function OutcomeBadge({ tx, outcome, error }: { tx: DecodedTx; outcome?: Outcome; error?: boolean }) {
@@ -41,7 +42,8 @@ export function OutcomeBadge({ tx, outcome, error }: { tx: DecodedTx; outcome?: 
     return error ? <Badge tone="amber" data-testid="outcome" title="The node did not answer">unavailable</Badge>
       : <Skeleton className="h-5 w-20" />;
   }
-  const label = {
+  const label = tx.issuer && (outcome.state === 'accepted' || outcome.state === 'rejected')
+    ? (outcome.state === 'accepted' ? 'Command applied' : 'Command refused') : {
     accepted: 'Accepted', rejected: 'Rejected', credited: 'Credited', uncredited: 'Uncredited', none: 'No receipt',
     pending: 'Pending', inconsistent: 'Inconsistent',
   }[outcome.state];

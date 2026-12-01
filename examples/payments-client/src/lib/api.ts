@@ -59,6 +59,168 @@ export interface VaultView {
   creditable?: boolean;
   /** A lane: the ledger's codes for each unmet credit gate (DEPOSITS_PAUSED, LANE_NOT_FUNDED, ...). */
   creditBlockedBy?: string[];
+  /** ADR-066 D9: a controlled asset's current issuer controls (info only; absent for an asset without controls). */
+  controls?: ControlsView;
+}
+
+// ------------------------------------------------------------------ ADR-066 asset controls
+
+/** An M-of-N set of key hashes (ADR-066 D2): {@code threshold} of the {@code keys} must sign. */
+export interface AuthorityView {
+  threshold: number;
+  keys: string[];
+  /** e.g. "2-of-3". */
+  mOfN: string;
+}
+
+/** One role: whether its power is still set, and its holder (null: only the admin holds it). */
+export interface RoleView {
+  enabled: boolean;
+  holder: AuthorityView | null;
+  heldByAdmin: boolean;
+}
+
+export type RoleName = 'freezer' | 'forcedTransfer' | 'pauser' | 'kycManager';
+
+/** The issuer command that set a freeze or a pause, and its reason hash. */
+export interface IssuerFlagView {
+  reasonHash: string;
+  commandId: string;
+  height: number;
+}
+
+/** A vault's current controls (ap/controls/<vault>) and issuer pause (ap/issuer-pause/<vault>). */
+export interface ControlsView {
+  powers: string[];
+  admin: AuthorityView;
+  roles: Record<RoleName, RoleView>;
+  kycPolicy: { requireSender: boolean; requireReceiver: boolean; verifiers: string[] } | null;
+  /** The labels of the powers still set: ISSUER_CAN_FREEZE_ACCOUNTS, ISSUER_CAN_FORCE_TRANSFERS, ... */
+  trustLabels: string[];
+  issuerPaused: boolean;
+  issuerPause: IssuerFlagView | null;
+  issuerTopic: string;
+  proof: ProofRef;
+  pauseProof: ProofRef;
+  /** The ledger's KYC flags now, and the L1 substandard's own KYC checks (NONE, or UNKNOWN), shown apart. */
+  kyc?: { ledgerRequireSender: boolean; ledgerRequireReceiver: boolean; l1Kyc: string };
+}
+
+/** payments/vaults/{vault}/controls: the declared (genesis) and the current controls. */
+export interface VaultControlsView {
+  chainId: string;
+  committed: Committed;
+  declared: Omit<ControlsView, 'issuerPaused' | 'issuerPause' | 'issuerTopic' | 'proof' | 'pauseProof'> | null;
+  controls: ControlsView | null;
+}
+
+/** One controlled asset in an account's controls view: frozen for it, paused by its issuer. */
+export interface AssetControlStatus {
+  vaultId: string;
+  asset: AssetView;
+  ticker: string;
+  decimals: number;
+  status: string;
+  trustLabels?: string[];
+  frozen: boolean;
+  freeze: IssuerFlagView | null;
+  issuerPaused: boolean;
+  /** Whether the asset's transfers are enabled at all: the members' status and the issuer pause (K5). */
+  transfersEnabled?: boolean;
+  /** With KYC set: whether the account holds a valid attestation (null: no KYC policy, or not judgeable now). */
+  kycVerified?: boolean | null;
+  /** Null when KYC decides it and the node cannot judge it (no committed block time): unknown, never false. */
+  canSend: boolean | null;
+  canReceive: boolean | null;
+  freezeProof: ProofRef;
+}
+
+/** payments/accounts/{account}/controls: the members' hold (every asset) and each controlled asset's flags. */
+export interface AccountControlsView {
+  chainId: string;
+  accountId: string;
+  committed: Committed;
+  held: boolean;
+  hold: { reasonHash: string; decisionSequence: number; height: number } | null;
+  holdProof: ProofRef;
+  assets: AssetControlStatus[];
+}
+
+/** ADR-066 D6a: one trusted verifier's latest attestation of the account (absent fields: none stored). */
+export interface KycAttestationView {
+  verifier: string;
+  seq?: number;
+  issuedAtMs?: number;
+  /** 0 is a revocation. */
+  expiresAtMs?: number;
+  revoked?: boolean;
+  /** Null when no committed block time is available to judge it. */
+  validNow?: boolean | null;
+  claimsHash?: string;
+  proof: ProofRef;
+}
+
+export interface AccountKycAsset {
+  vaultId: string;
+  asset: AssetView;
+  ticker: string;
+  decimals: number;
+  kycEnabled: boolean;
+  requireSender: boolean;
+  requireReceiver: boolean;
+  /** Null: the node could not judge expiry at the committed block time (unknown, not unverified). */
+  verified: boolean | null;
+  canSendByKyc: boolean | null;
+  canReceiveByKyc: boolean | null;
+  /** The L1 substandard's own KYC checks, separate from the ledger's policy. */
+  l1Kyc?: string;
+  attestations: KycAttestationView[];
+}
+
+/** payments/accounts/{account}/kyc: the account's KYC per controlled asset. */
+export interface AccountKycView {
+  accountId: string;
+  committed: Committed;
+  /** Validity is judged at the committed block's time (null: unavailable, so the answers are unknown). */
+  checkedAtMs?: number;
+  checkedAtBlockTimeMs?: number | null;
+  checkedAtHeight?: number;
+  assets: AccountKycAsset[];
+}
+
+/** One applied forced transfer (ForcedTransferRecordV1). */
+export interface ForcedTransferView {
+  sequence: number;
+  vaultId: string;
+  asset?: AssetView;
+  commandId: string;
+  from: string;
+  to: string;
+  amount: string;
+  reasonHash: string;
+  height: number;
+  proof: ProofRef;
+}
+
+export interface ForcedTransfersPage {
+  committed: Committed;
+  forcedTransfers: ForcedTransferView[];
+  /** Set by {@link scanForcedTransfers}: whether the scan reached the first record (nothing older is unread). */
+  complete?: boolean;
+  /** The {@code before} of the next (older) page; 0 once the first record was scanned. */
+  nextBefore: number;
+  scanned: number;
+}
+
+/** payments/issuer-receipts/{vault}/{command}: written for every authenticated, unused issuer command. */
+export interface IssuerReceiptView {
+  vaultId: string;
+  commandId: string;
+  committed: Committed;
+  found: boolean;
+  proof: ProofRef;
+  receipt?: { action: number; reasonHash?: string | null; outcome: 'ACCEPTED' | 'REJECTED'; reason: string;
+    reasonText?: string | null; height: number };
 }
 
 /** ADR-065 D13: the open vault, which holds every listed lane's token and any unlisted token. */
@@ -318,6 +480,19 @@ export class PaymentsApi {
     this.get<AssetInstructions>(`assets/${unit}/deposit-instructions?address=${addressHex}&account=${accountId}`);
   /** The account of a raw address (hex), as the ledger derives it. */
   address = (addressHex: string) => this.get<AddressView>(`addresses/${addressHex}`);
+  /** ADR-066 D9: the account's hold and, per controlled asset, whether it is frozen or paused now. */
+  accountControls = (accountId: string) => this.get<AccountControlsView>(`accounts/${accountId}/controls`);
+  /** ADR-066 D9: a vault's declared and current controls. */
+  vaultControls = (vaultId: string) => this.get<VaultControlsView>(`vaults/${vaultId}/controls`);
+  /** ADR-066 D5: forced-transfer records, newest first; of one account, or all. */
+  forcedTransfers = (account?: string, before = 0, limit = 20) => this.get<ForcedTransfersPage>(
+    `forced-transfers?limit=${limit}${before > 0 ? `&before=${before}` : ''}${account ? `&account=${account}` : ''}`);
+  /** ADR-066 D6a: the account's KYC per controlled asset. */
+  accountKyc = (accountId: string) => this.get<AccountKycView>(`accounts/${accountId}/kyc`);
+  /** The node's plain words for every refusal code (preferred over the client's own table). */
+  refusalCodes = () => this.get<{ refusals: Record<string, string> }>('refusal-codes');
+  issuerReceipt = (vaultId: string, commandId: string) =>
+    this.get<IssuerReceiptView>(`issuer-receipts/${vaultId}/${commandId}`);
 
   // ---------------------------------------------------------------- public chain reads (explorer)
 
@@ -439,4 +614,23 @@ export async function discoverChain(nodeUrl: string, apiKey: string): Promise<st
     }
   }
   throw new Error('no asset-payments chain is hosted by this node');
+}
+
+/**
+ * Pages forced-transfer records (newest first) by {@code nextBefore} until {@code want} records are found or the
+ * first record is reached, at most {@code maxPages} pages: a page of an account's records can be empty while older
+ * ones exist, since the node scans a bounded number of records per call.
+ */
+export async function scanForcedTransfers(read: (before: number) => Promise<ForcedTransfersPage>, want = 20,
+                                          maxPages = 8, start = 0): Promise<ForcedTransfersPage> {
+  const records: ForcedTransferView[] = [];
+  let before = start;
+  let page: ForcedTransfersPage | undefined;
+  for (let i = 0; i < maxPages; i++) {
+    page = await read(before);
+    records.push(...page.forcedTransfers);
+    if (!page.nextBefore || records.length >= want) break;
+    before = page.nextBefore;
+  }
+  return { ...page!, forcedTransfers: records, complete: !page!.nextBefore };
 }
