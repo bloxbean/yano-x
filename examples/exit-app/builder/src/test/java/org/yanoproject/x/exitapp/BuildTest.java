@@ -2,6 +2,8 @@ package org.yanoproject.x.exitapp;
 
 import com.bloxbean.cardano.client.transaction.spec.Transaction;
 import com.bloxbean.cardano.client.transaction.util.TransactionUtil;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
 import org.yanoproject.x.assets.cardano.support.settlement.ExitAppFixtures;
 import org.yanoproject.x.assets.cardano.support.settlement.ForcedRequests;
@@ -13,6 +15,8 @@ import org.yanoproject.x.assets.contracts.DepositAdmission;
 import org.yanoproject.x.assets.contracts.DepositRecordV1;
 import org.yanoproject.x.assets.contracts.ExitLeafV1;
 import org.yanoproject.x.assets.contracts.Hash32;
+import org.yanoproject.x.assets.contracts.SettlementQueries;
+import org.yanoproject.x.assets.contracts.SettlementRecords;
 
 import java.math.BigInteger;
 import java.util.Arrays;
@@ -400,6 +404,64 @@ class BuildTest {
         Hash32 unsaved = Hash32.of(filled(32, 0x3d));
         assertThatThrownBy(() -> planner.claimView(unsaved, proofs)).isInstanceOf(UserExits.Refused.class)
                 .hasMessageContaining("no node is configured");
+    }
+
+    /**
+     * An index-less snapshot whose saved claim leaf is damaged does not hide the node's claim: with a node the build
+     * reads the node's committed claim and proofs; with none it is refused as before.
+     */
+    @Test
+    void aDamagedIndexLessSavedLeafFallsBackToTheNodesClaim() throws Exception {
+        ExitAppFixtures.Dedicated d = new ExitAppFixtures.Dedicated(TOKEN);
+        ClaimLeafV1 leaf = d.claim(6, 4);
+        ClaimLeafV1 other = d.claim(7, 2);
+        d.anchor(List.of(leaf, other), 1_001);
+        ExitPlanner planner = TestChain.planner(TestChain.deployment(TestChain.dedicatedManifest(d),
+                Deployment.EscapeScripts.NONE), new TestChain.FakeL1(d));
+        byte[] claimKey = Codec.concat(CLAIM_PREFIX, leaf.claimId().bytes());
+        TestChain.FakeNodes envelopes = new TestChain.FakeNodes(d);
+        Nodes node = new Nodes() {
+            @Override
+            public boolean configured() {
+                return true;
+            }
+
+            @Override
+            public Optional<JsonNode> proof(long height, byte[] key) {
+                return envelopes.proof(height, key);
+            }
+
+            @Override
+            public Optional<byte[]> query(String path, byte[] params) {
+                if (!path.equals(SettlementQueries.CLAIM) || !Arrays.equals(params, leaf.claimId().bytes())) {
+                    return Optional.empty();
+                }
+                return Optional.of(SettlementQueries.encodeClaim(Optional.of(leaf.encode()), Optional.of(
+                        SettlementRecords.ClaimStatusV1.reserved(leaf.claimId(), 1_000).encode())));
+            }
+
+            @Override
+            public Optional<JsonNode> plugin(String path) {
+                return Optional.empty();
+            }
+        };
+        for (String damage : List.of("00", Codec.hex(other.encode()))) {
+            var file = TestChain.snapshot(d, 1_001, "ANCHORED", List.of(claimKey, STATUS_KEY), Map.of());
+            file.remove("claims");
+            ((ObjectNode) file.path("proofs").path(Codec.hex(claimKey)))
+                    .put("valueHex", damage);
+            Snapshot snapshot = Snapshot.parse(file);
+
+            ExitPlanner.Built built = planner.build(action(ExitAction.Kind.EXIT_CLAIM).claimId(leaf.claimId().hex())
+                    .build(), TestChain.wallet(d), new Proofs(Optional.of(snapshot), node));
+            assertBuilt(built);
+            assertThat(built.expected().orElseThrow().payTo()).isEqualTo(leaf.recipient());
+            assertThat(built.expected().get().assets()).containsEntry(TOKEN, BigInteger.valueOf(1_004));
+
+            assertThatThrownBy(() -> planner.claimView(leaf.claimId(), new Proofs(Optional.of(snapshot),
+                    Nodes.NONE))).isInstanceOf(UserExits.Refused.class)
+                    .hasMessageContaining(damage.equals("00") ? "does not decode" : "holds another claim");
+        }
     }
 
     @Test

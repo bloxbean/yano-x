@@ -394,7 +394,8 @@ public final class ExitPlanner {
      * formula, and it reads as RESERVED: one already paid on L1 is refused by the shard set rebuilt from L1), else
      * from a saved PRESENT proof of the claim that the snapshot's claims index does not list (its vault resolved from
      * the leaf's vault id), else from a node's committed claim, its lane through the committed registry. A saved proof
-     * is verified at the root in use when the transaction is built.
+     * is verified at the root in use when the transaction is built. An index-less saved leaf that does not decode or
+     * names another claim falls through to the node when one is configured.
      */
     public ClaimView claimView(Hash32 claimId, Proofs proofs) {
         Optional<Snapshot> snapshot = proofs.snapshot();
@@ -411,12 +412,25 @@ public final class ExitPlanner {
             return new ClaimView(leaf, target, SettlementRecords.ClaimStatus.RESERVED);
         }
         if (proof != null && proof.path("presence").asText().equals("PRESENT")) {
-            // Not in the snapshot's claims index, but its proof is saved: the leaf names its vault.
-            ClaimLeafV1 leaf = savedLeaf(proof, claimId);
-            if (!leaf.claimId().equals(claimId)) {
-                throw new UserExits.Refused("the snapshot's proof of claim " + claimId.hex() + " holds another claim");
+            // Not in the snapshot's claims index, but its proof is saved: the leaf names its vault. A saved leaf that
+            // does not decode or names another claim never hides a node's claim: with a node, the node is asked.
+            UserExits.Refused unusable = null;
+            ClaimLeafV1 leaf = null;
+            try {
+                leaf = savedLeaf(proof, claimId);
+            } catch (UserExits.Refused malformed) {
+                unusable = malformed;
             }
-            return new ClaimView(leaf, target(leaf.vaultId(), proofs.nodes()), SettlementRecords.ClaimStatus.RESERVED);
+            if (leaf != null && !leaf.claimId().equals(claimId)) {
+                unusable = new UserExits.Refused("the snapshot's proof of claim " + claimId.hex()
+                        + " holds another claim");
+            }
+            if (unusable == null) {
+                return new ClaimView(leaf, target(leaf.vaultId(), proofs.nodes()),
+                        SettlementRecords.ClaimStatus.RESERVED);
+            }
+            if (!proofs.nodes().configured()) throw unusable;
+            LOG.warn("{}; asking the node for the claim", unusable.getMessage());
         }
         if (!proofs.nodes().configured()) {
             throw new UserExits.Refused("the snapshot holds no reserved claim " + claimId.hex()
