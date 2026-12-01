@@ -143,6 +143,58 @@ class AfterCommitDrainTest {
                 .hasMessageContaining("unavailable workflow generation");
     }
 
+    /**
+     * Codex P4: a later profile lowers maxDerivedPerBlock to 1 (its after-event share would be zero) while an event
+     * pinned to the earlier generation is queued. The entry is drained against its own generation's share, so it
+     * fires instead of being rejected for capacity.
+     */
+    @Test
+    void aPinnedEntryIsDrainedWithinItsOwnGenerationsShare() {
+        Fixture original = new Fixture(limits(4096, 32), false);
+        EventBindingWorkflow lowered = original.workflow(document(limits(1, 32), false, 5, false), 5);
+        original.enqueue(4, 0);
+        original.pinned.put(1L, original.engine);
+        original.applyWith(lowered, 6);
+        assertThat(original.receipt(0).accepted()).isTrue();
+        assertThat(original.ledgerRecords()).hasSize(1);
+        assertThat(original.header().count()).isZero();
+    }
+
+    /**
+     * Codex P6: once the share's derived allowance is spent, a queued event whose conditions are all false still
+     * completes with its receipt in the same block; only a matching binding is stopped by the allowance.
+     */
+    @Test
+    void anEventMatchingNoBindingCompletesWhenTheDerivedShareIsSpent() {
+        var mapping = BindingIrV1.Mapping.fields(List.of(
+                new BindingIrV1.Assignment("amount", new BindingSourceV1.Field("amount")),
+                new BindingIrV1.Assignment("memo", new BindingSourceV1.Literal("deposit"))));
+        BindingIrV1 small = new BindingIrV1(List.of(
+                new BindingIrV1.Component("vault", "vault", "vault.command.v1", Map.of(), 0),
+                new BindingIrV1.Component("ledger", "ledger", "ledger.command.v1",
+                        Map.of("tier", new BindingSourceV1.Literal("standard")), 0)), List.of(),
+                List.of(new BindingIrV1.Binding("credit-small", "vault", EVENT, List.of(
+                        new BindingIrV1.FieldClause("amount", BindingIrV1.Operator.LT,
+                                List.of(new BindingSourceV1.Literal(100L)))),
+                        new BindingIrV1.CommandTarget("ledger", "transfer", mapping))), limits(2, 32), 1);
+        Fixture fixture = new Fixture(small);
+        fixture.enqueue(1, 0);
+        fixture.enqueue(200, 0);
+        fixture.enqueue(2, 0);
+        fixture.apply(2);
+        assertThat(fixture.receipt(0).accepted()).isTrue();
+        BindingReceiptV1 unmatched = fixture.receipt(1);
+        assertThat(unmatched.accepted()).isTrue();
+        assertThat(unmatched.steps().getFirst().conditions()).singleElement()
+                .satisfies(condition -> assertThat(condition.failedClause()).isZero());
+        // The third matches, and the spent allowance defers it to the next block.
+        assertThat(fixture.receiptBytes(2)).isEmpty();
+        assertThat(fixture.header().count()).isEqualTo(1);
+        fixture.apply(3);
+        assertThat(fixture.receipt(2).accepted()).isTrue();
+        assertThat(fixture.ledgerRecords()).hasSize(2);
+    }
+
     @Test
     void anAfterCommitBindingCannotCrossATopicWriterPolicy() {
         assertThatThrownBy(() -> new Fixture(limits(4096, 32), false, true))
