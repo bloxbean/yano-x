@@ -111,5 +111,7 @@ These machines are written to be deterministic under block replay:
 - no local file reads
 - all rejected application commands become deterministic no-ops or admission
   rejections
+- CBOR command bodies and stored values are checked before decoding: nesting at most
+  128 levels, at most 2^20 items, and every declared length within the input
 
 Custom state-machine plugins should follow the same rules.
