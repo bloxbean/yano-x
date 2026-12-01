@@ -7,7 +7,7 @@ import { toHex } from '../lib/hex';
 import { accountId, PAYMENT_KEY, STAKE_KEY } from '../lib/ids';
 import { enterpriseAddress, smartWalletAddress } from '../lib/ownership';
 import { manifest } from '../test/scenario';
-import { ForcedPanel } from './ForcedPanel';
+import { accountOptions, ForcedPanel } from './ForcedPanel';
 
 const KEY = 'ab'.repeat(28);
 const DEPOSIT = 'da'.repeat(32);
@@ -110,6 +110,22 @@ describe('the forced request form binds the requester to the account (item 8)', 
     fill(DEPOSIT);
     fireEvent.click(screen.getByTestId('forced-submit'));
     expect(onAct.mock.calls[0][0].request).toMatchObject({ accountId: rotated, requesterKeyHash: OTHER });
+  });
+
+  it('lets an entered account that is an old wallet key\'s account pick its current requester (item 27)', () => {
+    // The account was KEY's and rotated to OTHER; both keys are still in the wallet.
+    const rotated = accountId(PAYMENT_KEY, KEY);
+    const options = accountOptions({ addresses: [ADDRESS], paymentKeys: [KEY, OTHER], stakeKeys: [] }, [rotated]);
+    expect(options.filter((o) => o.id === rotated)).toEqual([expect.objectContaining({ kind: 'ENTERED', key: KEY })]);
+    const onAct = form([rotated]);
+    fireEvent.change(screen.getByTestId('forced-account'), { target: { value: rotated } });
+    const picker = screen.getByTestId('forced-requester') as HTMLSelectElement;
+    expect(picker.value).toBe(KEY);
+    fireEvent.change(picker, { target: { value: OTHER } });
+    fill(DEPOSIT);
+    fireEvent.click(screen.getByTestId('forced-submit'));
+    expect(onAct.mock.calls[0][0].request).toMatchObject({ accountId: rotated, requesterKeyHash: OTHER });
+    expect(onAct.mock.calls[0][0].action).toMatchObject({ accountId: rotated, requesterKeyHash: OTHER });
   });
 
   it('pays a CIP-113 withdrawal to the requester\'s smart wallet and hides "Pay to"', () => {
