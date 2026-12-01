@@ -9,7 +9,7 @@ import { toHex } from './hex';
 import type { Ownership } from './ownership';
 import { matchForcedDatum } from './plutus';
 import type { ActionKind, CheckContext, CheckedOutput, Limits } from './txcheck';
-import { sortedInputs, SPEND, type DecodedTx, type TxBody } from './txdecode';
+import { sortedInputs, sourceOutput, SPEND, type DecodedTx, type SourceTx, type TxBody } from './txdecode';
 import { LOVELACE, lovelaceOf } from './value';
 
 /** Kinds whose support builder sets no required signer: anyone may run them, the wallet only funds the fee. */
@@ -78,15 +78,51 @@ export function checkOutputs(outputs: CheckedOutput[], own: Ownership, context: 
 }
 
 /**
- * Rule 12: an input the wallet did not report must be a script input, so it carries a spend redeemer at its index in
- * the ledger's sorted input order. A key-locked input the page cannot see (a missed page of UTxOs) would otherwise be
- * spent by the same signature with its value outside the wallet-value rule; with a redeemer the ledger refuses a
- * key input, so every value the wallet's keys unlock is one this page counted.
+ * Rule 12 (items 22, 23): every input the wallet did not report is a UTxO at a pinned deployment script address, and
+ * that is proved here, not taken from the builder. The body commits only to outpoints, so each such input is resolved
+ * from the bytes of the transaction that created it ({@code inputTxs}): the blake2b-256 of that transaction's body must
+ * be the input's tx id, and its output at the input's index must pay an address in {@code deployment.scriptAddresses}.
+ * A UTxO at one of the wallet's keys that the wallet did not list (this app pays burn refunds and releases to the key's
+ * enterprise address) is therefore refused, and so is the user's own CIP-113 smart wallet, which is not a manifest
+ * script address: their value would otherwise move outside rule 1 under the wallet's signature. Each such input also
+ * carries a spend redeemer at its index in the ledger's sorted input order. A forced request (FORCED_WITHDRAW,
+ * FORCED_RELEASE) spends only wallet funding, so it may spend no input the wallet did not report.
  */
-export function checkInputs(decoded: DecodedTx, own: Ownership): string[] {
+export function checkInputs(decoded: DecodedTx, own: Ownership, deployment: Deployment, kind: ActionKind,
+                            inputTxs: readonly string[]): string[] {
+  const problems: string[] = [];
+  const sources = new Map<string, SourceTx>();
+  inputTxs.forEach((hex, i) => {
+    try {
+      const source = sourceOutput(hex);
+      sources.set(source.txId, source);
+    } catch (error) {
+      problems.push(`source transaction ${i} cannot be read (${error instanceof Error ? error.message : error})`);
+    }
+  });
   const spends = new Set(decoded.redeemers.filter((r) => r.tag === SPEND).map((r) => r.index));
-  return sortedInputs(decoded.body.inputs).flatMap((input, index) => own.utxos.has(input) || spends.has(index) ? []
-    : [`input ${input} is neither one of your wallet's UTxOs nor a script input with a redeemer`]);
+  const forced = kind === 'FORCED_WITHDRAW' || kind === 'FORCED_RELEASE';
+  sortedInputs(decoded.body.inputs).forEach((input, index) => {
+    if (own.utxos.has(input)) return;
+    if (forced) {
+      problems.push(`input ${input} is not one of your wallet's UTxOs; a forced request spends only your wallet's`);
+      return;
+    }
+    const [txId, ix] = input.split('#');
+    const source = sources.get(txId);
+    const spent = source?.outputs[Number(ix)];
+    if (!source) {
+      problems.push(`input ${input} is not one of your wallet's UTxOs, and no transaction that created it came with `
+        + 'the build');
+    } else if (!spent) {
+      problems.push(`input ${input} is not one of your wallet's UTxOs, and its source transaction has no output ${ix}`);
+    } else if (!deployment.scriptAddresses.has(toHex(spent.address))) {
+      problems.push(`input ${input} is at ${toHex(spent.address)}, which is neither one of your wallet's UTxOs nor a `
+        + 'deployment script address');
+    }
+    if (!spends.has(index)) problems.push(`input ${input} is not one of your wallet's UTxOs and has no spend redeemer`);
+  });
+  return problems;
 }
 
 const FIELD_NAMES: Record<string, string> = {

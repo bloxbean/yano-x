@@ -1,9 +1,11 @@
+import { blake2b } from '@noble/hashes/blake2.js';
 import { describe, expect, it } from 'vitest';
-import { cbor, map, tag, type Cbor } from '../test/cborenc';
+import { cbor, map, raw, tag, type Cbor } from '../test/cborenc';
 import { ADA, encodeTx, exitClaim, input, INBOX_ADDR, INBOX_POLICY, output, PAY_KEY, set, TOKEN_POLICY, TX_A, TX_B,
   TX_V, value, VAULT_ADDR, WALLET_ADDR } from '../test/txfixture';
+import { concat } from './cbor';
 import { fromHex, toHex } from './hex';
-import { decodeTransaction, decodeUtxo, sortedInputs } from './txdecode';
+import { decodeTransaction, decodeUtxo, sortedInputs, sourceOutput } from './txdecode';
 import { LOVELACE } from './value';
 
 describe('decoding a Conway transaction', () => {
@@ -89,5 +91,34 @@ describe('decoding a Conway transaction', () => {
     const legacy = toHex(cbor([[fromHex(TX_A), 3], [WALLET_ADDR, 5]]));
     expect(decodeUtxo(legacy).outpoint).toBe(`${TX_A}#3`);
     expect(decodeUtxo(legacy).output.value.get(LOVELACE)).toBe(5n);
+  });
+});
+
+describe('reading the transaction that created an input', () => {
+  it('computes the id from the body bytes as they appear, and reads legacy and map outputs', () => {
+    // An indefinite-length output list: the id is the hash of these bytes, not of a re-encoding.
+    const outputs = concat(fromHex('9f'), cbor([VAULT_ADDR, 7 * ADA]), cbor(output(INBOX_ADDR, value(2 * ADA))),
+      fromHex('ff'));
+    const body = concat(fromHex('a3'), cbor(0), cbor([[fromHex(TX_A), 0]]), cbor(1), outputs, cbor(2), cbor(1));
+    const source = sourceOutput(toHex(cbor([raw(body), map(), true, null])));
+    expect(source.txId).toBe(toHex(blake2b(body, { dkLen: 32 })));
+    expect(source.outputs.map((o) => [toHex(o.address), o.format])).toEqual([[toHex(VAULT_ADDR), 'legacy'],
+      [toHex(INBOX_ADDR), 'post-alonzo']]);
+    expect(source.outputs[0].value.get(LOVELACE)).toBe(7n * BigInt(ADA));
+  });
+
+  it('reads an older-era transaction and decodes no field but the outputs', () => {
+    // Shelley: [body, witnesses, metadata]; a body field this page would refuse in a transaction it signs.
+    const body = cbor(map([0, [[fromHex(TX_A), 0]]], [1, [[VAULT_ADDR, 5]]], [2, 1], [6, [map(), 3]], [99, 'x']));
+    const source = sourceOutput(toHex(cbor([raw(body), map(), null])));
+    expect(source.txId).toBe(toHex(blake2b(body, { dkLen: 32 })));
+    expect(source.outputs).toHaveLength(1);
+  });
+
+  it('refuses bytes that are not a transaction, a body without one output list, and a malformed output', () => {
+    expect(() => sourceOutput('zz')).toThrow(/not a transaction/);
+    expect(() => sourceOutput(toHex(cbor([map([0, []]), map()])))).toThrow(/exactly one output list/);
+    expect(() => sourceOutput(toHex(cbor([map([1, []], [1, [[VAULT_ADDR, 5]]]), map()])))).toThrow(/exactly one/);
+    expect(() => sourceOutput(toHex(cbor([map([1, [[VAULT_ADDR]]]), map()])))).toThrow(/output 0 is malformed/);
   });
 });

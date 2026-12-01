@@ -53,6 +53,11 @@ export interface BuildResponse {
   expected: { payTo: string; value: ApiValue } | null;
   /** The builder's description of the transaction (an object of plain fields); shown as text, never trusted. */
   summary?: unknown;
+  /**
+   * CBOR hex of each distinct transaction that created a body input not in the funding the page sent. Rule 12 checks
+   * each one's id against the input; missing or empty means none, and every input the wallet did not report then fails.
+   */
+  inputTxs?: string[];
 }
 
 export interface CheckContext {
@@ -85,7 +90,7 @@ export const RULE_TITLES: Record<RuleId, string> = {
   outputs: 'Rule 9 · Every output pays you or a deployment script',
   body: 'Rule 10 · Only allowed transaction fields',
   request: 'Rule 11 · The forced request is what you entered',
-  inputs: 'Rule 12 · Every input is yours or a script\'s',
+  inputs: 'Rule 12 · Every input is yours or a deployment script\'s',
 };
 
 export interface RuleResult {
@@ -353,9 +358,12 @@ export function checkTransaction(build: BuildResponse, wallet: WalletView, conte
     report('request', request.problems, 'One inbox output with one request token and the datum you entered.');
   }
 
-  // Rule 12: every input the wallet did not report is a script input with a spend redeemer.
-  report('inputs', checkInputs(decoded, own), `${body.inputs.length} input(s): your UTxOs or script inputs, each `
-    + 'with its redeemer.');
+  // Rule 12: every input the wallet did not report is at a deployment script address, proved from the transaction
+  // that created it, and carries a spend redeemer.
+  const inputTxs = Array.isArray(build.inputTxs) ? build.inputTxs.filter((tx) => typeof tx === 'string') : [];
+  report('inputs', checkInputs(decoded, own, deployment, context.kind, inputTxs), `${body.inputs.length} input(s): `
+    + 'your UTxOs, or deployment script outputs proved from the transactions that created them, each with its '
+    + 'redeemer.');
 
   return {
     ok: rules.every((rule) => rule.ok), rules, decoded, txId, fee: body.fee, walletNet, payout: required,

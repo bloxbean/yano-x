@@ -58,7 +58,7 @@ depends on the manifest's script, so it is accepted only as output 0 of a payout
 | 9 Outputs | an output paying anything but a wallet key address, a manifest script address or (output 0 of a payout only) a smart-wallet address; for a forced request, any script output but its one inbox output |
 | 10 Body | certificates, votes, proposals, treasury fields, an auxiliary data hash or data, unknown fields, an invalid flag, withdrawals other than from manifest script reward credentials, a builder witness set that already has keys 0, 1 or 2 |
 | 11 Forced request | an inbox output that is not exactly one, not at the inbox address, without exactly one token, over 5 ADA, or whose datum differs from what was entered (posting time outside the validity window) |
-| 12 Inputs | an input the wallet did not report without a spend redeemer at its index in the ledger's sorted input order (redeemers read in the list and the map form); a key input the page never saw cannot be spent unaccounted |
+| 12 Inputs | an input the wallet did not report unless the build's `inputTxs` holds the transaction that created it (blake2b-256 of its body bytes is the input's tx id) and that transaction's output at the input's index pays a manifest script address; such an input without a spend redeemer at its index in the ledger's sorted input order (list or map form); for FORCED_WITHDRAW / FORCED_RELEASE, any input the wallet did not report. A UTxO at a wallet key the wallet did not list, or at the wallet's own smart wallet, cannot be spent outside rule 1 |
 
 The page offers the builder at most 100 funding UTxOs: lovelace-only outputs at wallet key addresses, largest first
 (the requester key's first for a forced request). Discovery gets every address the wallet reports (used, unused,
