@@ -6,11 +6,14 @@ import { bech32Encode } from '../../lib/bech32';
 import { fromHex } from '../../lib/hex';
 import { accountIdBech32 } from '../../lib/ids';
 import { credentialFromAddress } from '../../lib/intents';
-import { ACCOUNT, INFO } from '../../test/fixtures';
+import type { AccountControlsView } from '../../lib/api';
+import { ACCOUNT, INFO, USDM } from '../../test/fixtures';
 
 const RECIPIENT_KEY = '0e'.repeat(28);
 const RECIPIENT_ADDRESS = bech32Encode('addr_test', fromHex(`60${RECIPIENT_KEY}`));
 const RECIPIENT_ACCOUNT = credentialFromAddress(fromHex(`60${RECIPIENT_KEY}`)).accountId;
+
+const controls: { current: AccountControlsView | undefined } = { current: undefined };
 
 const api = {
   chainId: INFO.chainId,
@@ -22,12 +25,14 @@ vi.mock('../../state', () => ({
   usePayments: () => ({ api, info: INFO, account: { accountId: ACCOUNT.accountId }, flow: vi.fn(), track: vi.fn(),
     toast: vi.fn() }),
   useAccountView: () => ({ data: undefined }),
+  useAccountControls: () => ({ data: controls.current }),
 }));
 
 const { SendFlow } = await import('./SendFlow');
 
 afterEach(cleanup);
 beforeEach(() => {
+  controls.current = undefined;
   HTMLDialogElement.prototype.showModal ??= function showModal(this: HTMLDialogElement) { this.setAttribute('open', ''); };
   api.address.mockReset().mockImplementation(async (hex: string) => ({
     accountId: credentialFromAddress(fromHex(hex)).accountId, networkMatches: true }));
@@ -76,5 +81,41 @@ describe('the Send form\'s recipient', () => {
     typeTo(`${RECIPIENT_ADDRESS.slice(0, -1)}${RECIPIENT_ADDRESS.endsWith('q') ? 'p' : 'q'}`);
     expect(screen.getByTestId('recipient-problem').textContent).toMatch(/bad checksum/);
     expect(screen.getByTestId('transfer-go').hasAttribute('disabled')).toBe(true);
+  });
+});
+
+describe('the Send form under ADR-066 controls', () => {
+  const proof = { keyHex: 'aa', valueHex: null, height: 7, proofPath: '' };
+  const view = (flags: { held?: boolean; frozen?: boolean; issuerPaused?: boolean }): AccountControlsView => ({
+    chainId: INFO.chainId, accountId: ACCOUNT.accountId, committed: INFO.committed, held: !!flags.held, hold: null,
+    holdProof: proof, assets: [{ vaultId: USDM.vaultId, asset: USDM.asset, ticker: 'USDM', decimals: 6,
+      status: 'ACTIVE', frozen: !!flags.frozen, freeze: null, issuerPaused: !!flags.issuerPaused, canSend: false,
+      canReceive: false, freezeProof: proof }] });
+
+  it('blocks a frozen asset with the reason, and says deposits, forced withdrawal and exit still work', async () => {
+    controls.current = view({ frozen: true });
+    render(<QueryClientProvider client={new QueryClient()}><SendFlow onClose={() => {}} initialVault={USDM.vaultId} />
+    </QueryClientProvider>);
+    fireEvent.change(screen.getByTestId('transfer-amount'), { target: { value: '1' } });
+    typeTo(RECIPIENT_ADDRESS);
+    await waitFor(() => expect(screen.getByTestId('recipient-status')).toBeTruthy());
+    expect(screen.getByTestId('controls-refusal').textContent).toMatch(/frozen this account.*\(ACCOUNT_FROZEN\)/);
+    expect(screen.getByTestId('escape-note').textContent).toMatch(/Deposits still credit.*forced withdrawal.*exit/);
+    expect(screen.getByTestId('transfer-go').hasAttribute('disabled')).toBe(true);
+  });
+
+  it('leaves another asset of a frozen account sendable', async () => {
+    controls.current = view({ frozen: true });
+    renderSend();
+    typeTo(RECIPIENT_ADDRESS);
+    await waitFor(() => expect(screen.getByTestId('transfer-go').hasAttribute('disabled')).toBe(false));
+    expect(screen.queryByTestId('controls-refusal')).toBeNull();
+  });
+
+  it('names the issuer pause first, as the ledger does', () => {
+    controls.current = view({ held: true, issuerPaused: true });
+    render(<QueryClientProvider client={new QueryClient()}><SendFlow onClose={() => {}} initialVault={USDM.vaultId} />
+    </QueryClientProvider>);
+    expect(screen.getByTestId('controls-refusal').textContent).toMatch(/\(ASSET_PAUSED_BY_ISSUER\)/);
   });
 });

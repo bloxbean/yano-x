@@ -1,0 +1,90 @@
+// @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { cleanup, render as renderBare, screen, within } from '@testing-library/react';
+import type { ReactElement } from 'react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { AccountView, Balance, ForcedTransferView } from '../lib/api';
+import { accountIdBech32 } from '../lib/ids';
+import { ACCOUNT, accountControls, CONTROLLED_USDM, INFO, USDM } from '../test/fixtures';
+import { BalanceCard } from './Balances';
+import { ForcedTransfers, HoldBanner } from './Controls';
+import { LedgerPanel } from './Ledger';
+
+const payments = vi.hoisted(() => ({
+  api: { chainId: 'c' } as unknown, info: undefined as unknown,
+  config: { exitAppUrl: 'https://exit.example/help' },
+}));
+vi.mock('../state', () => ({ usePayments: () => payments }));
+
+afterEach(cleanup);
+
+const render = (ui: ReactElement) => renderBare(<QueryClientProvider client={new QueryClient()}>{ui}
+</QueryClientProvider>);
+
+const proof = { keyHex: 'aa', valueHex: 'bb', height: 7, proofPath: '' };
+const balance: Balance = { ...CONTROLLED_USDM, available: '5000000', minAdaCredit: '1500000', reserved: '0',
+  reservedMinAda: '0', proof };
+const view: AccountView = { accountId: ACCOUNT.accountId, committed: INFO.committed, registered: true,
+  balances: [balance], proof };
+
+describe('a controlled asset\'s balance card (ADR-066 D9)', () => {
+  it('shows the issuer\'s powers in plain words and each authority\'s M-of-N', () => {
+    payments.info = { ...INFO, vaults: [CONTROLLED_USDM] };
+    render(<BalanceCard balance={balance} view={view} vault={CONTROLLED_USDM} controls={accountControls()} />);
+    expect(screen.getByTestId('label-ISSUER_CONTROLLED')).toBeTruthy();
+    expect(screen.getByTestId('control-labels').textContent).toBe(
+      ' Issuer can freeze accounts Issuer can force transfers Issuer can pause transfers');
+    const controls = screen.getByTestId('issuer-controls');
+    expect(within(controls).getAllByTestId('m-of-n').map((node) => node.textContent))
+      .toEqual(['2-of-3', '1-of-1', '2-of-2', '2-of-3']);
+    expect(screen.queryByTestId('restriction-notice')).toBeNull();
+  });
+
+  it('shows a frozen account\'s badge, the refusal, and that deposits, forced withdrawal and exit still work', () => {
+    render(<BalanceCard balance={balance} view={view} vault={CONTROLLED_USDM}
+      controls={accountControls({ frozen: true, issuerPaused: true })} />);
+    expect(screen.getByTestId('badge-frozen').textContent).toBe(' Frozen');
+    expect(screen.getByTestId('badge-paused')).toBeTruthy();
+    expect(screen.getByTestId('restriction-notice').textContent).toMatch(/frozen this account for this asset.*paused/);
+    expect(screen.getByTestId('escape-note').textContent).toMatch(/Deposits still credit/);
+    expect(screen.getByTestId('exit-app-link').getAttribute('href')).toBe('https://exit.example/help');
+  });
+
+  it('a hold covers the account, with its own banner', () => {
+    render(<HoldBanner view={accountControls({ held: true })} />);
+    expect(screen.getByTestId('account-held').textContent).toMatch(/members have put this account on hold \(decision 3/);
+    expect(screen.getByTestId('escape-note')).toBeTruthy();
+  });
+});
+
+describe('forced-transfer records', () => {
+  it('lists a forced transfer out of the account with its counterparty, reason hash and proof', () => {
+    const record: ForcedTransferView = { sequence: 0, vaultId: USDM.vaultId, asset: USDM.asset,
+      commandId: 'ab'.repeat(32), from: ACCOUNT.accountId, to: 'cd'.repeat(28), amount: '25000000',
+      reasonHash: '5e'.repeat(32), height: 42, proof };
+    payments.info = { ...INFO, vaults: [CONTROLLED_USDM] };
+    render(<ForcedTransfers accountId={ACCOUNT.accountId} info={{ ...INFO, vaults: [CONTROLLED_USDM] }}
+      page={{ forcedTransfers: [record], committed: INFO.committed }} loading={false} />);
+    const card = screen.getByTestId('forced-0');
+    expect(within(card).getByTestId('forced-amount').textContent).toBe('−25 USDM');
+    expect(card.textContent).toContain(accountIdBech32('cd'.repeat(28), 0).slice(0, 15));
+    expect(card.textContent).toMatch(/only its hash is recorded/);
+    expect(within(card).getByTestId('proof-verify')).toBeTruthy();
+  });
+
+  it('renders nothing in the activity feed until there is a record', () => {
+    const { container } = render(<ForcedTransfers accountId={ACCOUNT.accountId} info={INFO}
+      page={{ forcedTransfers: [], committed: INFO.committed }} loading={false} hideEmpty />);
+    expect(container.textContent).toBe('');
+  });
+});
+
+describe('the ledger panel', () => {
+  it('lists a controlled asset\'s labels and authorities in the registry', () => {
+    payments.info = { ...INFO, vaults: [CONTROLLED_USDM] };
+    render(<LedgerPanel info={{ ...INFO, vaults: [CONTROLLED_USDM] }} />);
+    const row = screen.getByTestId(`registry-${USDM.vaultId}`);
+    expect(within(row).getByTestId('control-labels').textContent).toContain('Issuer can force transfers');
+    expect(within(row).getByTestId('issuer-controls').textContent).toContain('admin 2-of-3');
+  });
+});

@@ -5,13 +5,16 @@ import { formatUnits } from '../../lib/amounts';
 import { addressToBech32 } from '../../lib/bech32';
 import { inputTicker, vaultLabel } from '../../lib/display';
 import { describeCode } from '../../lib/errors';
-import { useAccountView, usePayments } from '../../state';
+import { withdrawalRefusal } from '../../lib/controls';
+import { useAccountControls, useAccountView, usePayments } from '../../state';
+import { EscapeNote } from '../Controls';
 import { Button, ErrorBox, Field, inputClass, Modal } from '../../ui';
 import { AmountInput, AssetSelect, Stepper, useAction } from '../common';
 
 export function WithdrawFlow({ onClose, initialVault }: { onClose: () => void; initialVault?: string }) {
-  const { info, wallet, flow, track, toast } = usePayments();
+  const { info, wallet, account, flow, track, toast } = usePayments();
   const view = useAccountView().data;
+  const controls = useAccountControls(account?.accountId).data;
   const vaults = info?.vaults ?? [];
   const [vaultId, setVaultId] = useState(initialVault ?? vaults[0]?.vaultId ?? '');
   const [amount, setAmount] = useState('');
@@ -31,6 +34,8 @@ export function WithdrawFlow({ onClose, initialVault }: { onClose: () => void; i
   }, [vaultId, balance?.minAdaCredit]); // the vault and its credit only: the user may edit the field after
   const lovelaceValue = /^\d+$/.test(lovelace.trim()) ? BigInt(lovelace.trim()) : 0n;
   const exitOnly = minAda !== null && lovelaceValue < minAda;
+  // ADR-066: a hold, a freeze or the issuer pause refuses a voluntary withdrawal; a forced withdrawal still works.
+  const refused = controls ? withdrawalRefusal(controls, vaultId) : null;
 
   const go = () => action.run(async () => {
     const submitted = await withdraw(flow(), { vaultId, amount, all, lovelace, to }, balance);
@@ -45,7 +50,7 @@ export function WithdrawFlow({ onClose, initialVault }: { onClose: () => void; i
       footer={<>
         <Button variant="ghost" onClick={onClose}>Cancel</Button>
         <Button onClick={() => void go()} busy={action.busy}
-          disabled={!vault || !to.trim() || (!all && !amount.trim()) || !info?.withdrawalsEnabled || exitOnly}
+          disabled={!vault || !to.trim() || (!all && !amount.trim()) || !info?.withdrawalsEnabled || exitOnly || !!refused}
           data-testid="withdraw-go">Review &amp; sign</Button>
       </>}>
       <form className="space-y-4" onSubmit={(event) => { event.preventDefault(); void go(); }}>
@@ -54,6 +59,13 @@ export function WithdrawFlow({ onClose, initialVault }: { onClose: () => void; i
           <AssetSelect vaults={vaults} value={vaultId} onChange={setVaultId} balances={view?.balances}
             disabled={action.busy} data-testid="withdraw-vault" />
         </Field>
+        {refused && (
+          <div role="alert" data-testid="controls-refusal"
+            className="space-y-1 rounded-xl border border-rose/30 bg-rose/10 px-3 py-2 text-sm text-rose">
+            <div>{describeCode(refused)} <span className="font-mono text-[11px]">({refused})</span></div>
+            <EscapeNote />
+          </div>
+        )}
         <Field label="Amount" hint={<>
           {balance && `${formatUnits(balance.available, balance.decimals)} available. `}
           {vault?.asset.ada && info && `At least ${formatUnits(info.minAdaPayout, 6)} ADA.`}

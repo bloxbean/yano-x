@@ -18,6 +18,11 @@ export interface ClientConfig {
   networkLabel: string;
   /** The highest L1 deposit fee, in lovelace, this client lets a wallet sign. */
   maxDepositFeeLovelace: string;
+  /**
+   * Where a holder learns to leave without this client or the operator: the deployment's hosted exit app, or by
+   * default the exit app's documentation (ADR-066 I62: forced withdrawal and exit always work).
+   */
+  exitAppUrl: string;
 }
 
 const DEFAULTS: ClientConfig = {
@@ -27,7 +32,8 @@ const DEFAULTS: ClientConfig = {
   devkitWalletSdkUrl: '',
   explorerTxUrl: '',
   networkLabel: '',
-  maxDepositFeeLovelace: '2000000'
+  maxDepositFeeLovelace: '2000000',
+  exitAppUrl: 'https://github.com/bloxbean/yano-x/blob/main/examples/exit-app/README.md'
 };
 
 /**
@@ -52,6 +58,7 @@ export function resolveConfig(file: Partial<ClientConfig>, search: string, pageU
   for (const key of Object.keys(DEFAULTS) as (keyof ClientConfig)[]) {
     if (typeof file[key] === 'string') config[key] = file[key] as string;
   }
+  if (!config.exitAppUrl) config.exitAppUrl = DEFAULTS.exitAppUrl;
   const deployedNode = config.nodeUrl;
   const params = new URLSearchParams(search);
   if (params.get('chain')) config.chainId = params.get('chain')!;

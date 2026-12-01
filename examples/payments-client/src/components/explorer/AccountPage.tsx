@@ -2,8 +2,11 @@ import { useQuery } from '@tanstack/react-query';
 import { ArrowUpFromLine, CheckCircle2, ChevronDown, Coins, Rows3, UserPlus, UserRound } from 'lucide-react';
 import { useState } from 'react';
 import { newestFirst } from '../../lib/chain';
+import { short } from '../../lib/display';
 import { involves } from '../../lib/explorer';
-import { usePayments } from '../../state';
+import { restrictionOf } from '../../lib/controls';
+import { useAccountControls, useForcedTransfers, usePayments } from '../../state';
+import { ForcedTransfers, HoldBanner, RestrictionBadges } from '../Controls';
 import { Badge, Button, EmptyState, ErrorBox, Skeleton } from '../../ui';
 import { BalanceCard } from '../Balances';
 import { AccountId, OwnerAddress, ownerLabel, useNetworkId } from '../ids';
@@ -36,6 +39,9 @@ export function AccountPage({ accountId }: { accountId: string }) {
   });
   const registered = !!view.data?.registered;
   const networkId = useNetworkId();
+  const controls = useAccountControls(accountId);
+  const forced = useForcedTransfers(accountId);
+  const restrictedAssets = (controls.data?.assets ?? []).filter((asset) => asset.frozen || asset.issuerPaused);
   return (
     <div className="space-y-6" data-testid="account-page">
       <section className="rise rounded-3xl border border-line bg-surface p-5 sm:p-6">
@@ -55,7 +61,16 @@ export function AccountPage({ accountId }: { accountId: string }) {
                 <Badge title={`owner key hash ${view.data.owner.keyHash}`}>owner: {view.data.owner.credentialKind.toLowerCase().replace('_', ' ')}</Badge>
               )}
               {view.data && <Badge>at height {view.data.committed.height}</Badge>}
+              {controls.data?.held && <RestrictionBadges restriction={{ held: true, frozen: false, issuerPaused: false }} />}
             </div>
+            {restrictedAssets.length > 0 && (
+              <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-faint" data-testid="explorer-restrictions">
+                {restrictedAssets.map((asset) => (
+                  <span key={asset.vaultId} className="flex items-center gap-1">{asset.ticker || short(asset.vaultId, 4)}:
+                    <RestrictionBadges restriction={{ ...restrictionOf(controls.data, asset.vaultId), held: false }} /></span>
+                ))}
+              </div>
+            )}
             {view.data?.owner && (
               <div className="mt-3 min-w-0" data-testid="explorer-owner">
                 <div className="text-[11px] font-medium text-faint">{ownerLabel(view.data.owner)}</div>
@@ -66,12 +81,13 @@ export function AccountPage({ accountId }: { accountId: string }) {
         </div>
       </section>
       {view.isError && <ErrorBox>Cannot read the account: {(view.error as Error).message}</ErrorBox>}
+      <HoldBanner view={controls.data} />
       <section className="space-y-3" aria-labelledby="x-balances">
         <h2 id="x-balances" className="flex items-center gap-2 text-lg font-semibold"><Coins size={18} className="text-accent" /> Balances</h2>
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3" data-testid="explorer-balances">
           {view.isLoading && [0, 1].map((i) => <Skeleton key={i} className="h-48" />)}
           {view.data?.balances.map((balance) => (
-            <BalanceCard key={balance.vaultId} balance={balance} view={view.data}
+            <BalanceCard key={balance.vaultId} balance={balance} view={view.data} controls={controls.data}
               vault={info?.vaults.find((vault) => vault.vaultId === balance.vaultId)} />
           ))}
         </div>
@@ -79,6 +95,8 @@ export function AccountPage({ accountId }: { accountId: string }) {
           <EmptyState icon={<Coins size={18} />} title="No balances">This account holds nothing on the ledger.</EmptyState>
         )}
       </section>
+      {info && <ForcedTransfers accountId={accountId} info={info} page={forced.data} loading={forced.isLoading}
+        error={forced.error} />}
       <AccountTransactions accountId={accountId} />
       <section className="space-y-3" aria-labelledby="x-withdrawals">
         <h2 id="x-withdrawals" className="flex items-center gap-2 text-lg font-semibold">

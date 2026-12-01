@@ -1,13 +1,24 @@
 import { ArrowDownToLine, Coins, Info as InfoIcon } from 'lucide-react';
-import type { AccountView, Balance, VaultView } from '../lib/api';
+import type { AccountControlsView, AccountView, Balance, VaultView } from '../lib/api';
+import { restrictionOf, trustLabelText } from '../lib/controls';
 import { formatUnits } from '../lib/amounts';
 import { assetIdText, factOf, listingBadge, listingText, inputTicker, vaultLabel, vaultStatus } from '../lib/display';
 import { Badge, Button, Card, EmptyState, Skeleton } from '../ui';
 import { ProofCheck } from './common';
+import { ControlLabels, IssuerControls, RestrictionBadges, RestrictionNotice } from './Controls';
 
-/** One asset's balance: available, reserved for withdrawals, and the min-ADA credit, with its proof. */
-export function BalanceCard({ balance, view, vault }: { balance: Balance; view: AccountView; vault?: VaultView }) {
+/**
+ * One asset's balance: available, reserved for withdrawals, and the min-ADA credit, with its proof; for a controlled
+ * asset (ADR-066 D9) its issuer's powers with each authority's M-of-N, and whether this account is frozen, held or
+ * paused for it.
+ */
+export function BalanceCard({ balance, view, vault, controls }: { balance: Balance; view: AccountView; vault?: VaultView;
+  controls?: AccountControlsView }) {
   const partial = view.reservedFrom?.complete === false;
+  const restriction = restrictionOf(controls, balance.vaultId);
+  // The registry's labels (ISSUER_CONTROLLED and the declared powers); the current controls drop relaxed powers.
+  const registry = vault?.trustLabels ?? balance.trustLabels ?? [];
+  const labels = vault?.controls?.trustLabels ?? registry;
   const status = vaultStatus(balance.status);
   const trust = vault?.trustLabel;
   return (
@@ -28,10 +39,14 @@ export function BalanceCard({ balance, view, vault }: { balance: Balance; view: 
         <div className="flex flex-wrap justify-end gap-1">
           <Badge tone={status.tone} title={`Registry status ${balance.status}`}>{status.label}</Badge>
           {trust && <Badge tone="cyan">{trust}</Badge>}
+          {registry.includes('ISSUER_CONTROLLED') && <Badge tone="cyan" data-testid="label-ISSUER_CONTROLLED"
+            title={trustLabelText('ISSUER_CONTROLLED')}>Issuer-controlled</Badge>}
           {balance.kind === 'LANE' && <Badge tone="cyan" title={listingText(balance)}>
             {listingBadge(balance.listing) ?? 'Lane'}</Badge>}
+          <RestrictionBadges restriction={restriction} />
         </div>
       </div>
+      <ControlLabels labels={labels} className="relative mt-2" />
       <div className="relative mt-4">
         <div className="text-[11px] text-faint">Available</div>
         <div className="font-display text-3xl font-bold tracking-tight">
@@ -54,6 +69,8 @@ export function BalanceCard({ balance, view, vault }: { balance: Balance; view: 
           <dd className="font-mono text-ink" data-testid="min-ada">{formatUnits(balance.minAdaCredit, 6)} ADA</dd>
         </div>
       </dl>
+      <div className="relative mt-3"><RestrictionNotice restriction={restriction} /></div>
+      {vault?.controls && <div className="relative mt-3"><IssuerControls controls={vault.controls} compact /></div>}
       <div className="relative mt-4 border-t border-line/70 pt-3">
         <ProofCheck fact={factOf(balance.proof, view.committed)} />
       </div>
@@ -61,8 +78,9 @@ export function BalanceCard({ balance, view, vault }: { balance: Balance; view: 
   );
 }
 
-export function Balances({ view, vaults, loading, onDeposit }: {
+export function Balances({ view, vaults, loading, onDeposit, controls }: {
   view: AccountView | undefined; vaults: VaultView[]; loading: boolean; onDeposit: () => void;
+  controls?: AccountControlsView;
 }) {
   return (
     <section className="space-y-3" aria-labelledby="balances-title">
@@ -76,7 +94,7 @@ export function Balances({ view, vaults, loading, onDeposit }: {
             <Skeleton className="h-12 w-full" /></Card>
         ))}
         {view?.balances.map((balance) => (
-          <BalanceCard key={balance.vaultId} balance={balance} view={view}
+          <BalanceCard key={balance.vaultId} balance={balance} view={view} controls={controls}
             vault={vaults.find((vault) => vault.vaultId === balance.vaultId)} />
         ))}
       </div>

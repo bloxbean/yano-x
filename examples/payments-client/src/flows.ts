@@ -27,6 +27,7 @@ import { proofMismatch, type Fact } from './lib/proof';
 import { recipientFields, recipientProblem, resolveRecipient, type ResolvedRecipient } from './lib/recipient';
 import { deleteSession, generateSessionKey, isStale, listSessions, MAX_SESSION_VALIDITY_MS, saveSession,
   signWithSession, type StoredSession } from './lib/session';
+import { ControlsRefusal, transferRefusal, withdrawalRefusal } from './lib/controls';
 import { assembleSignedTx } from './lib/tx';
 import { addressBytes, signEnvelope, type ConnectedWallet } from './lib/wallet';
 
@@ -105,6 +106,30 @@ export async function checkedRecipient(ctx: Pick<FlowContext, 'api' | 'info' | '
   const problem = recipientProblem(resolved, ctx.account.accountId);
   if (problem) throw new Error(problem);
   return resolved;
+}
+
+/**
+ * ADR-066: refuses, before any review or signature, a transfer (with {@code toAccount}) or a voluntary withdrawal
+ * that the asset controls refuse now: the issuer pause, the account's hold or freeze, and the recipient's. The ledger
+ * decides again at block time; a node that does not serve the controls routes (404) is not checked here.
+ */
+export async function checkControls(ctx: Pick<FlowContext, 'api' | 'account'>, vaultId: string,
+                                    toAccount?: string): Promise<void> {
+  const read = async (accountId: string) => {
+    try {
+      const view = await ctx.api.accountControls(accountId);
+      if (view.accountId !== accountId) throw new Error('the node answered with another account\'s controls');
+      return view;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return null;
+      throw error;
+    }
+  };
+  const sender = await read(ctx.account.accountId);
+  if (!sender) return;
+  const recipient = toAccount ? await read(toAccount) : null;
+  const code = toAccount ? transferRefusal(sender, recipient, vaultId) : withdrawalRefusal(sender, vaultId);
+  if (code) throw new ControlsRefusal(code, describeCode(code) ?? 'The asset\'s controls refuse this now.');
 }
 
 /** The fields every owner-signed intent's review adds: who acts, on which chain and genesis, until when. */
@@ -202,6 +227,7 @@ export async function transferBase(ctx: FlowContext, vaultId: string, toText: st
                                    extra: Field[] = []): Promise<Submitted> {
   const vault = vaultById(ctx.info, vaultId);
   const to = await checkedRecipient(ctx, toText);
+  await checkControls(ctx, vault.vaultId, to.accountId);
   return runIntent(ctx, 'TRANSFER', { asset: { policyId: vault.asset.policyId, assetName: vault.asset.assetName },
     toAccount: to.accountId, amount: amount.toString() },
   [...transferFields(vault, amount, to, networkOf(ctx.info)), ...extra]);
@@ -256,6 +282,7 @@ export async function sessionPay(ctx: FlowContext, session: StoredSession, vault
   const vault = vaultById(ctx.info, vaultId);
   const amount = toBaseUnits(amountText, vault.decimals);
   const to = await checkedRecipient(ctx, toText);
+  await checkControls(ctx, vault.vaultId, to.accountId);
   return runIntent(ctx, 'TRANSFER', { asset: { policyId: vault.asset.policyId, assetName: vault.asset.assetName },
     toAccount: to.accountId, amount: amount.toString() }, [['Send', `${formatUnits(amount, vault.decimals)} ${vaultLabel(vault)}`],
     ['Amount (base units)', amount.toString()], ['To account', accountIdBech32(to.accountId, networkOf(ctx.info))],
@@ -300,6 +327,7 @@ export async function withdraw(ctx: FlowContext, input: WithdrawInput, balance: 
     throw new Error(`a ${vaultLabel(vault)} withdrawal needs at least ${formatUnits(minAda, 6)} ADA of min-ADA `
       + 'credit; with less, the operator never settles it and only Exit can pay it');
   }
+  await checkControls(ctx, vault.vaultId);
   return runIntent(ctx, 'REQUEST_WITHDRAWAL', { vaultId: vault.vaultId, recipient: toHex(recipient),
     amount: amount.toString(), vaultLovelace: vaultLovelace.toString() },
   [['Withdraw', `${formatUnits(amount, vault.decimals)} ${vaultLabel(vault)}` + (vaultLovelace > 0n

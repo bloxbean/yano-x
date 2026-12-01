@@ -7,7 +7,7 @@ import { formatUnits } from '../../lib/amounts';
 import { addressToBech32 } from '../../lib/bech32';
 import { short, vaultLabel } from '../../lib/display';
 import {
-  decodeDepositValue, decodeReceiptValue, decodeMessage, KIND_LABELS, type DecodedTx, type Outcome
+  decodeDepositValue, decodeIssuerReceiptValue, decodeReceiptValue, decodeMessage, KIND_LABELS, type DecodedTx, type Outcome
 } from '../../lib/explorer';
 import { fromHex } from '../../lib/hex';
 import { credentialFromAddress } from '../../lib/intents';
@@ -20,7 +20,7 @@ import { AccountId, OwnerAddress, ownerLabel, useNetworkId } from '../ids';
 import { lifecycleBadge, lifecycleNote, lifecycleSteps } from '../Withdrawals';
 import { Panel } from './Explorer';
 import { useDecodeContext, useOutcome } from './hooks';
-import { KIND_ICONS, L1Link, OutcomeBadge } from './TxRow';
+import { hasRecord, KIND_ICONS, L1Link, OutcomeBadge } from './TxRow';
 
 function Hex({ value, label }: { value: string; label: string }) {
   return (
@@ -72,7 +72,8 @@ function addressText(hex: string, plain?: boolean): ReactNode {
 }
 
 /** Every decoded field of a message, as label/value rows. */
-export function txFacts(tx: DecodedTx, info: Pick<Info, 'vaults' | 'intentDomain'>, template = ''): [string, ReactNode][] {
+export function txFacts(tx: DecodedTx, info: Pick<Info, 'vaults' | 'intentDomain' | 'domainId'>, template = ''):
+  [string, ReactNode][] {
   const { vaults } = info;
   const networkId = info.intentDomain.addressNetworkId;
   const rows: [string, ReactNode][] = [['Kind', KIND_LABELS[tx.kind]]];
@@ -146,12 +147,46 @@ export function txFacts(tx: DecodedTx, info: Pick<Info, 'vaults' | 'intentDomain
   push('Paid claims', tx.payout && <span className="space-y-0.5">{tx.payout.claimIds.map((id) =>
     <Mono key={id} className="block break-all text-[11px]">{id}</Mono>)}</span>);
   if (tx.governance) {
-    push('Command', tx.governance.command === 'ASSET_STATUS' ? `asset status → ${tx.governance.status}`
-      : tx.governance.command === 'PAUSE' ? 'pause the payments domain' : 'resume the payments domain');
-    push('Command sequence', String(tx.governance.sequence));
+    const g = tx.governance;
+    push('Command', {
+      ASSET_STATUS: `asset status → ${g.status}`, PAUSE: 'pause the payments domain',
+      RESUME: 'resume the payments domain', ACCOUNT_HOLD: 'hold the account for every asset (ADR-066 D6)',
+      ACCOUNT_RESUME: 'lift the account hold (ADR-066 D6)',
+      ASSET_CONTROLS_RELAX: `remove issuer powers: ${g.powers?.join(', ') || 'none'} (ADR-066 D6)`,
+      OTHER: `governance action ${g.code}`,
+    }[g.command]);
+    push('Held account', g.accountId && <AccountLink id={g.accountId} networkId={networkId} />);
+    push('Reason hash', g.reasonHash && <Mono className="break-all text-[11px]">{g.reasonHash}</Mono>);
+    push('Command sequence', String(g.sequence));
+  }
+  if (tx.issuer) {
+    const command = tx.issuer;
+    push('Issuer action', command.action);
+    push(tx.kind === 'forced-transfer' ? 'Forced from' : 'Account', command.action !== 'FORCED_TRANSFER'
+      && command.account && <AccountLink id={command.account} networkId={networkId} />);
+    push('Paused', command.paused !== undefined && (command.paused ? 'pause transfers and withdrawals' : 'resume'));
+    push('Role', command.role);
+    push('Role holder', command.role && (command.holder ? authorityText(command.holder) : 'none: the admin holds it'));
+    push('New admin', command.newAdmin && authorityText(command.newAdmin));
+    push('Reason hash', command.reasonHash && <span className="flex flex-col gap-0.5">
+      <Mono className="break-all text-[11px]">{command.reasonHash}</Mono>
+      <span className="text-[11px] text-faint">The issuer's reason stays off the ledger; only its hash is recorded.</span>
+    </span>);
+    push('Command id', <Hex value={command.commandId} label="command id" />);
+    push('Signed by (key hashes)', <span className="space-y-0.5">{command.signers.map((key) =>
+      <Mono key={key} className="block break-all text-[11px]">{key}</Mono>)}</span>);
+    push('Command expires', expiry(command.notAfterMs));
+    push('Domain id', <span><Mono className="break-all text-[11px]">{command.domainId}</Mono>
+      {info.domainId && <> <Badge tone={info.domainId === command.domainId ? 'accent' : 'rose'}>
+        {info.domainId === command.domainId ? 'this chain' : 'another domain'}</Badge></>}</span>);
   }
   push('Decode error', tx.error && <span className="text-rose">{tx.error}</span>);
   return rows;
+}
+
+function authorityText(authority: { threshold: number; keys: string[] }): ReactNode {
+  return <span className="flex flex-col gap-0.5"><span>{authority.threshold}-of-{authority.keys.length}</span>
+    {authority.keys.map((key) => <Mono key={key} className="block break-all text-[11px]">{key}</Mono>)}</span>;
 }
 
 function expiry(ms: bigint): string {
@@ -184,13 +219,18 @@ function Raw({ label, hex, testId }: { label: string; hex: string; testId: strin
 function RecordPanel({ tx, outcome, raw, error }: { tx: DecodedTx; outcome?: Outcome; raw?: unknown; error?: boolean }) {
   const { info, config } = usePayments();
   const networkId = useNetworkId();
-  if (!tx.intentId && tx.kind !== 'deposit') return null;
+  if (!hasRecord(tx)) return null;
   const receipt = tx.intentId ? raw as ReceiptView | undefined : undefined;
   let rows: [string, ReactNode][] = [];
   const valueHex = outcome?.fact?.valueHex;
   if (valueHex) {
     try {
-      if (tx.intentId) {
+      if (tx.issuer) {
+        const value = decodeIssuerReceiptValue(valueHex);
+        rows = [['Outcome', value.outcome], ['Reason', value.reason || '—'], ['Action', value.action],
+          ['Command id', <Mono className="break-all text-[11px]">{value.commandId}</Mono>],
+          ['Decided at height', String(value.height)]];
+      } else if (tx.intentId) {
         const value = decodeReceiptValue(valueHex);
         rows = [['Outcome', value.outcome], ['Reason', value.reason || '—'], ['Action', value.action],
           ['Account', <AccountLink id={value.accountId} networkId={networkId} />], ['Amount', `${value.amount} base units`],
@@ -208,7 +248,7 @@ function RecordPanel({ tx, outcome, raw, error }: { tx: DecodedTx; outcome?: Out
   }
   const claims = Array.isArray(receipt?.withdrawals) ? receipt.withdrawals : [];
   return (
-    <Panel title={tx.intentId ? 'Receipt' : 'Deposit record'} icon={<ReceiptText size={17} className="text-accent" />}
+    <Panel title={tx.issuer ? 'Issuer receipt' : tx.intentId ? 'Receipt' : 'Deposit record'} icon={<ReceiptText size={17} className="text-accent" />}
       data-testid="record-panel" aside={<span className="text-[11px] text-faint">state record, as reported by the node</span>}>
       <div className="space-y-3 p-4">
         <div className="flex flex-wrap items-center gap-2">
@@ -219,7 +259,8 @@ function RecordPanel({ tx, outcome, raw, error }: { tx: DecodedTx; outcome?: Out
         {rows.length > 0 && <Facts rows={rows} data-testid="record-facts" />}
         {outcome?.fact && (
           <div className="space-y-1">
-            <ProofCheck fact={outcome.fact} label={tx.intentId ? 'Verify receipt' : 'Verify deposit record'} />
+            <ProofCheck fact={outcome.fact} label={tx.issuer ? 'Verify issuer receipt' : tx.intentId ? 'Verify receipt'
+              : 'Verify deposit record'} />
             <p className="text-[11px] text-faint">The values above are decoded from the record value this proof covers, at
               height {outcome.fact.height}; the record's key is derived here from the message, so the proof cannot be
               for another one.</p>
@@ -312,7 +353,7 @@ function TxDetail({ tx, info }: { tx: DecodedTx; info: Info }) {
         </div>
         <div className="space-y-6">
           <RecordPanel tx={tx} outcome={outcome} raw={raw} error={error} />
-          {!tx.intentId && tx.kind !== 'deposit' && (
+          {!hasRecord(tx) && (
             <EmptyState icon={<ReceiptText size={18} />} title="No ledger record to check">
               This message leaves no receipt or deposit record, so there is no proof to verify for it.
             </EmptyState>

@@ -4,5 +4,6 @@
   "apiKey": "",
   "devkitWalletSdkUrl": "",
   "explorerTxUrl": "",
-  "networkLabel": ""
+  "networkLabel": "",
+  "exitAppUrl": ""
 }

@@ -421,6 +421,11 @@ pinned to the committed height the answer was read at.
 | `POST deposits/build` | Unsigned deposit transaction CBOR built from the wallet's `getUtxos()`, for a `vaultId` or any `asset`, with `outcome` (`CREDITED` or `HELD`); a deposit the ledger would never credit is refused (`NEVER_CREDITED`) |
 | `POST intents/encode` | Canonical envelope bytes and intent id for a JSON-described intent |
 | `POST intents/message` | `PaymentsMessageV1` body for a `signData` result or a session signature, after an advisory authorization pre-check |
+| `GET vaults/{vaultId}/controls` | ADR-066: a controlled asset's declared and current controls: powers, the admin's and each role's M-of-N key hashes, trust labels, the issuer pause, with proofs |
+| `GET accounts/{accountId}/controls` | ADR-066: the members' hold (every asset) and, per controlled asset, `frozen`, `issuerPaused`, `canSend`, `canReceive`, with proofs |
+| `GET forced-transfers?account=&before=&limit=` | ADR-066 D5: forced-transfer records, newest first, each with its proof |
+| `GET issuer-receipts/{vaultId}/{commandId}` | ADR-066 D3: an issuer command's receipt (outcome and refusal code) |
+| `GET refusal-codes` | The refusal codes in plain words (the client keeps its own table, `lib/errors.ts`) |
 
 `SETTLING` means the claim is in a settlement batch whose result isn't recorded
 yet. It is telemetry, not a consensus status. `PAID` is set only by the payout
@@ -431,7 +436,9 @@ the chain's `minQueuedVaultLovelace` (`settlement.min-queued-vault-lovelace`,
 ADR-059 D11). The ledger never puts it in a settlement batch, because its payout
 would need min-UTxO from the operator's fee wallet, so only `Exit` can pay it.
 The client refuses such a withdrawal before the review and labels an existing
-one **Exit only**. Tokens received by transfer carry no min-ADA credit, so their
+one **Paid by exit**. The same holds for a forced `ALL` withdrawal of a balance
+below the payout minimum (ADR-066 D4): it is reserved, never queued, and paid by
+`Exit`, where the relayer or the holder adds the missing lovelace. Tokens received by transfer carry no min-ADA credit, so their
 owner has to deposit the asset from Cardano before withdrawing it (ADR-059
 Q19).
 
@@ -451,6 +458,42 @@ larger than the deposit observer reads (`observers.<id>.datum.max-bytes` and
 
 An accepted withdrawal's receipt names its claim through the ledger's
 `intent-claim/<IntentId>` entry, with that entry's proof as `intentLinkProof`.
+
+## Asset controls (ADR-066)
+
+A CIP-113 asset can declare issuer controls at genesis: freeze accounts, force
+transfers, pause transfers. The ledger's members can also hold an account for
+every asset, and can remove (never add) an issuer power. The client shows them
+where a holder decides:
+
+- **Per asset**, on the welcome page, each balance card and the ledger panel:
+  the trust labels in plain words ("Issuer can freeze accounts", "Issuer can
+  force transfers", "Issuer can pause transfers") and, under **Issuer
+  controls**, the issuer admin's and each role's M-of-N with its key hashes. A
+  role without its own holder is the admin's.
+- **Per account and asset**, on the dashboard and the explorer's account page:
+  **Frozen** (the issuer, this asset), **Held** (the members, every asset) and
+  **Paused by issuer** badges, with what is refused.
+- **Before signing**, a send or a voluntary withdrawal that the controls refuse
+  is blocked with the ledger's code and its meaning, in the ledger's order: the
+  issuer pause, the sender's hold and freeze, then the recipient's hold and
+  freeze (`ASSET_PAUSED_BY_ISSUER`, `ACCOUNT_HELD`, `ACCOUNT_FROZEN`,
+  `RECIPIENT_HELD`, `RECIPIENT_FROZEN`). A controlled asset whose `canSend` or
+  `canReceive` is false for none of these reasons is the members'
+  `TRANSFERS_PAUSED`. The ledger decides again at block time.
+- **Always**, next to every restriction: deposits still credit, and a forced
+  withdrawal or an exit always works (ADR-066 I59, I62), with a link to the exit
+  app (`exitAppUrl` in `payments-client.json`, by default the exit app's
+  README).
+- **Forced transfers** that moved the account's balance are listed in the
+  activity column and on the explorer's account page, each with its issuer
+  command, reason hash and proof. The explorer decodes issuer commands
+  (`asset-payments.issuer`) and the members' hold, resume and relax commands,
+  and binds each issuer command to its issuer receipt. A command without a
+  receipt did not authenticate and changed nothing.
+
+Issuers compose and co-sign their commands with the
+[issuer console](../issuer-console/README.md).
 
 ## Run it
 
@@ -485,6 +528,7 @@ to the stored session keys.
 | `explorerTxUrl` | | L1 explorer link template, with `{tx}` |
 | `networkLabel` | | Display label only |
 | `maxDepositFeeLovelace` | | The highest deposit fee the client lets a wallet sign. The default is `2000000`. |
+| `exitAppUrl` | | Where a restricted holder learns to force a withdrawal or exit: the deployment's hosted exit app, or (empty) the exit app's README |
 
 ### Devnet with Yaci DevKit
 
@@ -548,6 +592,11 @@ deposit and a withdrawal captured from a devnet chain, payouts and governance;
 malformed, oversized and deeply nested input; outcomes bound to the record
 value; the row mapping; chain-response checks; routes; search parsing and
 resolution; and component tests of the transaction row and the search box.
+For asset controls (ADR-066): the pre-check's order and scope, the refusal codes,
+the trust labels and authorities, the balance card, hold banner, forced-transfer
+records and ledger panel, the Send form's block, and the explorer's decoding of
+issuer commands, issuer receipts and forced-transfer records from vectors the
+Java contracts produced (`src/test/issuer-vectors-v1.json`).
 
 ## End-to-end test
 

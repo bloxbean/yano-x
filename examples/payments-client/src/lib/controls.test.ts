@@ -1,0 +1,72 @@
+import { describe, expect, it } from 'vitest';
+import { accountControls, USDM, USDM_CONTROLS } from '../test/fixtures';
+import {
+  authorityRows, controlLabels, restrictionOf, restrictionText, transferRefusal, trustLabelText, withdrawalRefusal
+} from './controls';
+import { describeCode } from './errors';
+
+const OTHER = 'cd'.repeat(28);
+
+describe('the controls pre-check (ADR-066 D4, D5a, D6), in AssetControls.transferRefusal\'s order', () => {
+  it('lets an unrestricted transfer and withdrawal through', () => {
+    expect(transferRefusal(accountControls(), accountControls({}, OTHER), USDM.vaultId)).toBeNull();
+    expect(withdrawalRefusal(accountControls(), USDM.vaultId)).toBeNull();
+  });
+
+  it('refuses the issuer pause first, then the sender\'s hold and freeze, then the recipient\'s', () => {
+    const all = accountControls({ held: true, frozen: true, issuerPaused: true });
+    expect(transferRefusal(all, accountControls({ held: true }, OTHER), USDM.vaultId)).toBe('ASSET_PAUSED_BY_ISSUER');
+    expect(transferRefusal(accountControls({ held: true, frozen: true }), null, USDM.vaultId)).toBe('ACCOUNT_HELD');
+    expect(transferRefusal(accountControls({ frozen: true }), null, USDM.vaultId)).toBe('ACCOUNT_FROZEN');
+    expect(transferRefusal(accountControls(), accountControls({ held: true, frozen: true }, OTHER), USDM.vaultId))
+      .toBe('RECIPIENT_HELD');
+    expect(transferRefusal(accountControls(), accountControls({ frozen: true }, OTHER), USDM.vaultId))
+      .toBe('RECIPIENT_FROZEN');
+    expect(withdrawalRefusal(accountControls({ frozen: true }), USDM.vaultId)).toBe('ACCOUNT_FROZEN');
+  });
+
+  it('applies a freeze to its asset only, and a hold to every asset', () => {
+    const frozen = accountControls({ frozen: true });
+    expect(transferRefusal(frozen, null, '01'.repeat(32))).toBeNull();
+    expect(withdrawalRefusal(accountControls({ held: true }), '01'.repeat(32))).toBe('ACCOUNT_HELD');
+  });
+
+  it('reads a false canSend or canReceive with no flag of its own as the members\' TRANSFERS_PAUSED', () => {
+    const paused = accountControls();
+    paused.assets[0] = { ...paused.assets[0], canSend: false, canReceive: false };
+    expect(transferRefusal(paused, accountControls({}, OTHER), USDM.vaultId)).toBe('TRANSFERS_PAUSED');
+    // The members' pause refuses transfers only, never a withdrawal.
+    expect(withdrawalRefusal(paused, USDM.vaultId)).toBeNull();
+  });
+
+  it('describes a restriction and every new refusal code in plain words', () => {
+    expect(restrictionText(restrictionOf(accountControls({ frozen: true }), USDM.vaultId)))
+      .toBe('The issuer has frozen this account for this asset. Sending and voluntary withdrawals are refused.');
+    expect(restrictionText(restrictionOf(accountControls(), USDM.vaultId))).toBeNull();
+    // ControlsJson.REFUSALS' codes (AssetControlsDomainApiTest checks the node serves each one).
+    for (const code of ['ACCOUNT_FROZEN', 'RECIPIENT_FROZEN', 'ACCOUNT_HELD', 'RECIPIENT_HELD', 'ASSET_PAUSED_BY_ISSUER',
+      'ISSUER_POWER_ABSENT', 'THRESHOLD_TOO_LOW', 'NO_ESCAPE_HATCH', 'KYC_REQUIRED', 'RECIPIENT_KYC_REQUIRED',
+      'TRANSFERS_PAUSED', 'ASSET_HELD', 'EXIT_MODE', 'BELOW_MINIMUM', 'BALANCE_OVERFLOW', 'INSUFFICIENT_BALANCE',
+      'NOT_FROZEN', 'NOT_PAUSED']) {
+      expect(describeCode(code), code).toBeTruthy();
+    }
+    expect(describeCode('ACCOUNT_FROZEN')).toMatch(/Deposits still credit.*forced withdrawal or an exit still works/);
+  });
+});
+
+describe('the trust label additions (ADR-066 D9)', () => {
+  it('lists each authority\'s M-of-N, the admin\'s for a role it holds, and skips a role whose power is not set', () => {
+    expect(authorityRows(USDM_CONTROLS).map((row) => [row.role, row.mOfN, row.note])).toEqual([
+      ['Issuer admin', '2-of-3', expect.stringContaining('holds every role')],
+      ['Freezer', '1-of-1', 'or the admin'],
+      ['Forced transfer', '2-of-2', 'or the admin'],
+      ['Pauser', '2-of-3', 'held by the admin'],
+    ]);
+  });
+
+  it('names the powers in plain words and keeps the asset-kind label apart', () => {
+    expect(controlLabels(['ISSUER_CONTROLLED', ...USDM_CONTROLS.trustLabels]).map(trustLabelText)).toEqual([
+      'Issuer can freeze accounts', 'Issuer can force transfers', 'Issuer can pause transfers']);
+    expect(controlLabels(undefined)).toEqual([]);
+  });
+});

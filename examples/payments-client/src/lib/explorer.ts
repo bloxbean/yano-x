@@ -6,7 +6,10 @@
  *                                 / [1, 2, current_sign1, current_key, new_sign1, new_key], over IntentEnvelopeV1
  *   ~l1/<observer>                L1Observation [1, observer_id, [0, tx_id] / [1, epoch], ordinal, slot, block_hash,
  *                                 claim], the claim an AssetDepositClaimV1 or a PayoutObservationV1
- *   ~governance/asset-payments    PaymentsGovernanceV1 [1, sequence, [0, vault_id, status] / [1] / [2]]
+ *   ~governance/asset-payments    PaymentsGovernanceV1 [1, sequence, [0, vault_id, status] / [1] / [2]
+ *                                 / [7, account_id, reason_hash] / [8, account_id] / [9, vault_id, powers]]
+ *   asset-payments.issuer         IssuerCommandV1 [[domain_id, vault_id, action, command_id, not_after_ms],
+ *                                 [+ [key_hash, cose_sign1, cose_key]]] (ADR-066 D3)
  *
  * Every input is node data. A body is decoded only up to MAX_BODY_BYTES and MAX_DEPTH, every error is caught, and
  * a message that does not decode is an "unknown message" with its topic and size. Nothing decoded here is verified:
@@ -35,13 +38,51 @@ export const DEPOSIT_REASONS = ['NONE', 'NOT_A_DEPOSIT', 'FLOOR_TOP_UP', 'DATUM_
   'PENDING_LISTING', 'RELEASED', 'NOT_A_TOKEN', 'DEDICATED_ASSET'] as const;
 
 export type TxKind = 'register' | 'transfer' | 'session-pay' | 'session-authorize' | 'revoke' | 'withdraw' | 'rotate'
-  | 'claim-deposit' | 'release-deposit' | 'deposit' | 'payout' | 'observation' | 'governance' | 'unknown';
+  | 'claim-deposit' | 'release-deposit' | 'deposit' | 'payout' | 'observation' | 'governance' | 'issuer'
+  | 'forced-transfer' | 'unknown';
+
+/** ADR-066 D3: the issuer command topic. */
+export const ISSUER_TOPIC = 'asset-payments.issuer';
+/** IssuerCommandV1 action codes 0-6. */
+export const ISSUER_ACTIONS = ['FREEZE_ACCOUNT', 'UNFREEZE_ACCOUNT', 'FORCED_TRANSFER', 'ROTATE_ADMIN', 'SET_ROLE',
+  'PAUSE_TRANSFERS', 'SET_KYC_POLICY'] as const;
+export const ISSUER_ROLES = ['FREEZER', 'FORCED_TRANSFER', 'PAUSER', 'KYC_MANAGER'] as const;
+/** The power bits of ADR-066 D2. */
+export const POWER_NAMES = ['FREEZE', 'FORCED_TRANSFER', 'PAUSE', 'KYC'] as const;
+
+export function powerNames(powers: number): string[] {
+  return POWER_NAMES.filter((_, bit) => (powers & (1 << bit)) !== 0);
+}
+
+export interface Authority {
+  threshold: number;
+  keys: string[];
+}
+
+/** A decoded issuer command (ADR-066 D3). Nothing here is verified: the ledger checks every signature. */
+export interface IssuerCommand {
+  domainId: string;
+  vaultId: string;
+  commandId: string;
+  action: typeof ISSUER_ACTIONS[number];
+  notAfterMs: bigint;
+  /** The key hashes the command says signed it. */
+  signers: string[];
+  account?: string;
+  reasonHash?: string;
+  paused?: boolean;
+  role?: typeof ISSUER_ROLES[number];
+  /** SetRole's holder; null hands the role back to the admin. */
+  holder?: Authority | null;
+  newAdmin?: Authority;
+}
 
 export const KIND_LABELS: Record<TxKind, string> = {
   register: 'Register', transfer: 'Transfer', 'session-pay': 'Session pay', 'session-authorize': 'Session authorize',
   revoke: 'Revoke session', withdraw: 'Withdraw', rotate: 'Rotate owner', 'claim-deposit': 'Claim deposit',
   'release-deposit': 'Release deposit', deposit: 'Deposit (L1)',
-  payout: 'Payout (L1)', observation: 'L1 observation', governance: 'Governance', unknown: 'Unknown message',
+  payout: 'Payout (L1)', observation: 'L1 observation', governance: 'Governance', issuer: 'Issuer command',
+  'forced-transfer': 'Forced transfer', unknown: 'Unknown message',
 };
 
 export interface SessionTerms {
@@ -103,12 +144,18 @@ export interface DecodedTx {
   payout?: { claimIds: string[] };
   epoch?: bigint;
   // Governance
-  governance?: { sequence: bigint; command: 'ASSET_STATUS' | 'PAUSE' | 'RESUME'; vaultId?: string; status?: string };
+  governance?: { sequence: bigint; command: 'ASSET_STATUS' | 'PAUSE' | 'RESUME' | 'ACCOUNT_HOLD' | 'ACCOUNT_RESUME'
+    | 'ASSET_CONTROLS_RELAX' | 'OTHER'; vaultId?: string; status?: string; accountId?: string; reasonHash?: string;
+    powers?: string[]; code?: number };
+  // Issuer commands (ADR-066 D3)
+  issuer?: IssuerCommand;
 }
 
 /** What the decoder needs to know about the chain: its topics. */
 export interface DecodeContext {
   intentTopic: string;
+  /** ADR-066: the issuer command topic (asset-payments.issuer when absent). */
+  issuerTopic?: string;
   depositTopic?: string;
   payoutTopic?: string;
 }
@@ -429,7 +476,87 @@ function decodeGovernance(body: Uint8Array): Partial<DecodedTx> {
   if ((code === 1 || code === 2) && action.length === 1) {
     return { kind: 'governance', governance: { sequence, command: code === 1 ? 'PAUSE' : 'RESUME' } };
   }
+  // ADR-066 D6: the members' account hold and resume, and the relaxation of an asset's issuer powers.
+  if (code === 7 && action.length === 3) {
+    return { kind: 'governance', governance: { sequence, command: 'ACCOUNT_HOLD',
+      accountId: toHex(bytes(action[1], 'account id', 28)), reasonHash: toHex(bytes(action[2], 'reason hash', 32)) } };
+  }
+  if (code === 8 && action.length === 2) {
+    return { kind: 'governance', governance: { sequence, command: 'ACCOUNT_RESUME',
+      accountId: toHex(bytes(action[1], 'account id', 28)) } };
+  }
+  if (code === 9 && action.length === 3) {
+    const powers = small(action[2], 'powers');
+    if (powers > 15) fail('powers');
+    return { kind: 'governance', vaultId: toHex(bytes(action[1], 'vault id', 32)), governance: { sequence,
+      command: 'ASSET_CONTROLS_RELAX', vaultId: toHex(bytes(action[1], 'vault id', 32)), powers: powerNames(powers) } };
+  }
+  // ASSET_HOLD, ASSET_RESUME, ASSET_REWIRE and ASSET_REGISTER (codes 3-6): shown by code only.
+  if (code >= 3 && code <= 6) return { kind: 'governance', governance: { sequence, command: 'OTHER', code } };
   fail('unknown governance action');
+}
+
+// ------------------------------------------------------------------ issuer commands (ADR-066 D3)
+
+function authorityOf(item: Item | undefined, what: string): Authority {
+  const [threshold, keys] = array(item, 2, 2, what);
+  const list = array(keys, 1, 8, what).map((key) => toHex(bytes(key, `${what} key`, 28)));
+  const m = small(threshold, what);
+  if (m < 1 || m > list.length) fail(what);
+  return { threshold: m, keys: list };
+}
+
+/** The body every signer signs: [domain_id, vault_id, action, command_id, not_after_ms]. */
+export function decodeIssuerBody(item: Item): Omit<IssuerCommand, 'signers'> {
+  const [domain, vault, actionItem, command, notAfter] = array(item, 5, 5, 'the issuer body is not a 5-element array');
+  const action = array(actionItem, 2, 5, 'issuer action');
+  const code = small(action[0], 'issuer action');
+  const name = ISSUER_ACTIONS[code] ?? fail('unknown issuer action');
+  const arity = [3, 2, 5, 2, 3, 3, 2][code];
+  if (action.length !== arity) fail(`${name} takes ${arity - 1} fields`);
+  const base = { domainId: toHex(bytes(domain, 'domain id', 32)), vaultId: toHex(bytes(vault, 'vault id', 32)),
+    commandId: toHex(bytes(command, 'command id', 32)), notAfterMs: uint(notAfter, 'expiry'), action: name };
+  switch (name) {
+    case 'FREEZE_ACCOUNT':
+      return { ...base, account: toHex(bytes(action[1], 'account', 28)), reasonHash: toHex(bytes(action[2], 'reason', 32)) };
+    case 'UNFREEZE_ACCOUNT':
+      return { ...base, account: toHex(bytes(action[1], 'account', 28)) };
+    case 'FORCED_TRANSFER':
+      return { ...base, account: toHex(bytes(action[1], 'from', 28)), reasonHash: toHex(bytes(action[4], 'reason', 32)) };
+    case 'ROTATE_ADMIN':
+      return { ...base, newAdmin: authorityOf(action[1], 'new admin') };
+    case 'SET_ROLE': {
+      const role = ISSUER_ROLES[small(action[1], 'role')] ?? fail('unknown role');
+      const holder = action[2]?.kind === 'array' && action[2].items.length === 0 ? null : authorityOf(action[2], 'holder');
+      return { ...base, role, holder };
+    }
+    case 'PAUSE_TRANSFERS': {
+      const flag = small(action[1], 'paused');
+      if (flag > 1) fail('paused');
+      return { ...base, paused: flag === 1, reasonHash: toHex(bytes(action[2], 'reason', 32)) };
+    }
+    default:
+      return base;
+  }
+}
+
+function decodeIssuer(body: Uint8Array): Partial<DecodedTx> {
+  const [bodyItem, signatures] = array(readBounded(body), 2, 2, 'not an issuer command');
+  const command = decodeIssuerBody(bodyItem);
+  const signers = array(signatures, 1, 16, 'issuer signatures').map((entry) => {
+    const [key, sign1, coseKey] = array(entry, 3, 3, 'issuer signature');
+    bytes(sign1, 'COSE_Sign1');
+    bytes(coseKey, 'COSE_Key');
+    return toHex(bytes(key, 'signer key hash', 28));
+  });
+  const issuer: IssuerCommand = { ...command, signers };
+  if (command.action === 'FORCED_TRANSFER') {
+    const action = array(array(bodyItem, 5, 5, 'issuer body')[2], 5, 5, 'forced transfer');
+    return { kind: 'forced-transfer', issuer, vaultId: command.vaultId, from: toHex(bytes(action[1], 'from', 28)),
+      to: toHex(bytes(action[2], 'to', 28)), amount: uint(action[3], 'amount') };
+  }
+  return { kind: 'issuer', issuer, vaultId: command.vaultId,
+    ...(command.account ? { to: command.account } : {}) };
 }
 
 // ------------------------------------------------------------------ entry point
@@ -448,6 +575,7 @@ export function decodeMessage(message: ChainMessage, ctx: DecodeContext): Decode
     if (message.topic === ctx.intentTopic) return { ...base, ...decodeIntent(body) };
     if (message.topic.startsWith('~l1/')) return { ...base, ...decodeObservation(body, ctx, message.topic) };
     if (message.topic === GOVERNANCE_TOPIC) return { ...base, ...decodeGovernance(body) };
+    if (message.topic === (ctx.issuerTopic ?? ISSUER_TOPIC)) return { ...base, ...decodeIssuer(body) };
     return { ...base, error: 'not a topic this ledger reads' };
   } catch (error) {
     return { ...base, kind: 'unknown', error: error instanceof Malformed || error instanceof Error ? error.message
@@ -457,7 +585,8 @@ export function decodeMessage(message: ChainMessage, ctx: DecodeContext): Decode
 
 /** Whether a decoded message names an account: as signer, recipient, beneficiary or session recipient. */
 export function involves(tx: DecodedTx, accountId: string): boolean {
-  return tx.from === accountId || tx.to === accountId || !!tx.session?.recipients.includes(accountId);
+  return tx.from === accountId || tx.to === accountId || !!tx.session?.recipients.includes(accountId)
+    || tx.issuer?.account === accountId || tx.governance?.accountId === accountId;
 }
 
 // ------------------------------------------------------------------ outcomes bound to the message
@@ -465,6 +594,54 @@ export function involves(tx: DecodedTx, accountId: string): boolean {
 const ascii = new TextEncoder();
 export const receiptKeyHex = (intentId: string): string => toHex(ascii.encode('ap/receipt/')) + intentId;
 export const depositKeyHex = (depositId: string): string => toHex(ascii.encode('ap/deposit/')) + depositId;
+export const issuerReceiptKeyHex = (vaultId: string, commandId: string): string =>
+  toHex(ascii.encode('ap/issuer-receipt/')) + vaultId + commandId;
+
+export interface IssuerReceiptValue {
+  vaultId: string;
+  commandId: string;
+  action: string;
+  outcome: 'ACCEPTED' | 'REJECTED';
+  reason: string;
+  height: number;
+}
+
+/** IssuerReceiptV1 [1, vault_id, command_id, action, outcome, reason, height] from its state value. */
+export function decodeIssuerReceiptValue(valueHex: string): IssuerReceiptValue {
+  const items = array(readBounded(fromHex(valueHex)), 7, 7, 'the issuer receipt is malformed');
+  if (uint(items[0], 'issuer receipt version') !== 1n) fail('unknown issuer receipt version');
+  const outcome = small(items[4], 'issuer receipt outcome');
+  if (outcome > 1) fail('issuer receipt outcome');
+  return {
+    vaultId: toHex(bytes(items[1], 'issuer receipt vault', 32)),
+    commandId: toHex(bytes(items[2], 'issuer receipt command', 32)),
+    action: ISSUER_ACTIONS[small(items[3], 'issuer receipt action')] ?? fail('issuer receipt action'),
+    outcome: outcome === 0 ? 'ACCEPTED' : 'REJECTED',
+    reason: text(items[5], 'issuer receipt reason'),
+    height: small(items[6], 'issuer receipt height'),
+  };
+}
+
+export interface ForcedTransferValue {
+  vaultId: string;
+  commandId: string;
+  from: string;
+  to: string;
+  amount: bigint;
+  reasonHash: string;
+  height: number;
+}
+
+/** ForcedTransferRecordV1 [1, vault_id, command_id, from, to, amount, reason_hash, height] from its state value. */
+export function decodeForcedTransferValue(valueHex: string): ForcedTransferValue {
+  const items = array(readBounded(fromHex(valueHex)), 8, 8, 'the forced transfer record is malformed');
+  if (uint(items[0], 'forced transfer version') !== 1n) fail('unknown forced transfer version');
+  return {
+    vaultId: toHex(bytes(items[1], 'vault id', 32)), commandId: toHex(bytes(items[2], 'command id', 32)),
+    from: toHex(bytes(items[3], 'from', 28)), to: toHex(bytes(items[4], 'to', 28)), amount: uint(items[5], 'amount'),
+    reasonHash: toHex(bytes(items[6], 'reason hash', 32)), height: small(items[7], 'height'),
+  };
+}
 
 export interface ReceiptValue {
   intentId: string;
@@ -598,6 +775,41 @@ export function receiptOutcome(intentId: string, txHeight: number, raw: unknown)
   if (value.outcome === 'ACCEPTED') return { state: 'accepted', text: `Accepted at height ${value.height}.`, fact };
   return { state: 'rejected', code: value.reason,
     text: describeCode(value.reason) ?? 'The ledger rejected it.', fact };
+}
+
+/**
+ * The outcome of an issuer command from its issuer receipt view (ADR-066 D3), bound the same way: the view must be
+ * for this command's receipt key, and the outcome is read from the proven record value. No receipt means the command
+ * did not authenticate (below the threshold, expired, a vault without controls) or was a replay: it wrote nothing.
+ */
+export function issuerReceiptOutcome(vaultId: string, commandId: string, txHeight: number, raw: unknown): Outcome {
+  if (!wellFormed(raw)) return { state: 'inconsistent', text: 'The node returned a malformed issuer receipt view.' };
+  const view = raw as RecordView & { receipt?: { outcome?: unknown; reason?: unknown } };
+  if (view.proof.keyHex !== issuerReceiptKeyHex(vaultId, commandId)) {
+    return { state: 'inconsistent', text: 'The node returned the receipt of another issuer command.' };
+  }
+  const fact = factOfView(view);
+  if (!view.found || view.proof.valueHex === null) {
+    if (view.found) return { state: 'inconsistent', text: 'The issuer receipt view has no record value.', fact };
+    return view.committed.height < txHeight
+      ? { state: 'pending', text: `The node's view (height ${view.committed.height}) is behind this block.` }
+      : { state: 'none', text: 'No receipt: the command did not authenticate (too few valid signatures, expired, '
+        + 'or a vault without controls) or was a replay, so it changed nothing.', fact };
+  }
+  let value: IssuerReceiptValue;
+  try {
+    value = decodeIssuerReceiptValue(view.proof.valueHex);
+  } catch (error) {
+    return { state: 'inconsistent', text: `The issuer receipt does not decode: ${(error as Error).message}.`, fact };
+  }
+  if (value.vaultId !== vaultId || value.commandId !== commandId) {
+    return { state: 'inconsistent', text: 'The issuer receipt names another command.', fact };
+  }
+  if (view.receipt && (view.receipt.outcome !== value.outcome || (view.receipt.reason ?? '') !== value.reason)) {
+    return { state: 'inconsistent', text: 'The issuer receipt view disagrees with its own record value.', fact };
+  }
+  if (value.outcome === 'ACCEPTED') return { state: 'accepted', text: `Applied at height ${value.height}.`, fact };
+  return { state: 'rejected', code: value.reason, text: describeCode(value.reason) ?? 'The ledger refused it.', fact };
 }
 
 /** The outcome of an observed deposit from its record view, bound to the claim's deposit id the same way. */

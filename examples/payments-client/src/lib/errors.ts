@@ -4,6 +4,7 @@
  * ledger decided; the text only explains it.
  */
 import { ApiError } from './api';
+import { ControlsRefusal } from './controls';
 
 const MESSAGES: Record<string, string> = {
   // Receipt rejections (the state machine decided the intent).
@@ -86,7 +87,27 @@ const MESSAGES: Record<string, string> = {
   NEVER_CREDITED: 'The ledger would never credit this deposit.',
   PROGRAMMABLE_VAULT: 'This vault holds a programmable (CIP-113) asset; this client does not build its deposits.',
   CREDITED_IF_FITS: 'Credited once Cardano is stable, if the amount fits the account\'s balance limits.',
-  UNPAYABLE_REFUND_ADDRESS: 'The open vault cannot refund to this wallet\'s address.'
+  UNPAYABLE_REFUND_ADDRESS: 'The open vault cannot refund to this wallet\'s address.',
+  // ADR-066: asset controls. A control never stops a deposit, a forced withdrawal or an exit (I59, I62).
+  ACCOUNT_FROZEN: 'The asset\'s issuer has frozen this account for this asset: it cannot send or withdraw it. '
+    + 'Deposits still credit, and a forced withdrawal or an exit still works.',
+  RECIPIENT_FROZEN: 'The asset\'s issuer has frozen the recipient\'s account for this asset: it cannot receive it.',
+  ACCOUNT_HELD: 'The ledger\'s members have put this account on hold: it cannot send or withdraw any asset. '
+    + 'Deposits still credit, and a forced withdrawal or an exit still works.',
+  RECIPIENT_HELD: 'The ledger\'s members have put the recipient\'s account on hold: it cannot receive any asset.',
+  ASSET_PAUSED_BY_ISSUER: 'The asset\'s issuer has paused its transfers and withdrawals in the ledger. Deposits, '
+    + 'forced withdrawals and exits are unaffected.',
+  ISSUER_POWER_ABSENT: 'The asset does not give its issuer this power, or the ledger\'s members have removed it.',
+  THRESHOLD_TOO_LOW: 'With forced transfers enabled, the issuer admin and every forced-transfer authority need at '
+    + 'least two signatures.',
+  NO_ESCAPE_HATCH: 'This ledger has no forced-withdrawal escape hatch, so an account cannot be put on hold.',
+  KYC_REQUIRED: 'The asset requires the sender to hold a valid KYC attestation.',
+  RECIPIENT_KYC_REQUIRED: 'The asset requires the recipient to hold a valid KYC attestation.',
+  ASSET_HELD: 'The ledger\'s members hold this asset after an issuer event: its transfers and withdrawals are paused.',
+  NOT_FROZEN: 'The account is not frozen for this asset.',
+  NOT_PAUSED: 'The asset is not paused by its issuer.',
+  UNKNOWN_ACCOUNT: 'The source account is not registered on this ledger.',
+  BAD_AMOUNT: 'The amount must be positive.'
 };
 
 /** The explanation of a ledger or API code, or undefined for a code this client does not know. */
@@ -104,6 +125,7 @@ export class Cancelled extends Error {
 /** A readable message for any error a flow throws (null for a user cancel). */
 export function errorMessage(error: unknown): string | null {
   if (error instanceof Cancelled) return null;
+  if (error instanceof ControlsRefusal) return `${error.message} (${error.code})`;
   if (error instanceof ApiError) {
     const known = describeCode(error.code);
     return known ? `${known} (${error.code})` : `${error.code}: ${error.message}`;

@@ -3,15 +3,19 @@ import { useState } from 'react';
 import { transfer } from '../../flows';
 import { formatUnits } from '../../lib/amounts';
 import { inputTicker } from '../../lib/display';
-import { useAccountView, usePayments } from '../../state';
+import { withdrawalRefusal as senderRefusal } from '../../lib/controls';
+import { describeCode } from '../../lib/errors';
+import { useAccountControls, useAccountView, usePayments } from '../../state';
+import { EscapeNote } from '../Controls';
 import { Button, ErrorBox, Field, inputClass, Modal } from '../../ui';
 import { AmountInput, AssetSelect, useAction } from '../common';
 import { useNetworkId } from '../ids';
 import { RecipientCheck, useRecipient } from '../Recipient';
 
 export function SendFlow({ onClose, initialVault }: { onClose: () => void; initialVault?: string }) {
-  const { info, flow, track, toast } = usePayments();
+  const { info, account, flow, track, toast } = usePayments();
   const view = useAccountView().data;
+  const controls = useAccountControls(account?.accountId).data;
   const vaults = (info?.vaults ?? []).filter((vault) => vault.transfersEnabled || vault.vaultId === initialVault);
   const [vaultId, setVaultId] = useState(initialVault ?? vaults[0]?.vaultId ?? '');
   const [to, setTo] = useState('');
@@ -21,6 +25,8 @@ export function SendFlow({ onClose, initialVault }: { onClose: () => void; initi
   const prefix = useNetworkId() === 1 ? '' : '_test';
   const vault = info?.vaults.find((entry) => entry.vaultId === vaultId);
   const balance = view?.balances.find((entry) => entry.vaultId === vaultId);
+  // ADR-066: the sender's hold, freeze or the issuer pause; the recipient's is checked before review (flows.ts).
+  const refused = controls ? senderRefusal(controls, vaultId) : null;
 
   const go = () => action.run(async () => {
     const submitted = await transfer(flow(), { vaultId, to, amount });
@@ -34,7 +40,7 @@ export function SendFlow({ onClose, initialVault }: { onClose: () => void; initi
       subtitle="An owner-signed transfer to another account on this ledger. Final in about a block."
       footer={<>
         <Button variant="ghost" onClick={onClose}>Cancel</Button>
-        <Button onClick={() => void go()} busy={action.busy} disabled={!vault || !to.trim() || !amount.trim() || !!recipient.problem || recipient.loading}
+        <Button onClick={() => void go()} busy={action.busy} disabled={!vault || !to.trim() || !amount.trim() || !!recipient.problem || recipient.loading || !!refused}
           data-testid="transfer-go">Review &amp; sign</Button>
       </>}>
       <form className="space-y-4" onSubmit={(event) => { event.preventDefault(); void go(); }}>
@@ -48,6 +54,13 @@ export function SendFlow({ onClose, initialVault }: { onClose: () => void; initi
             disabled={action.busy} placeholder={`acct${prefix}1… or addr${prefix}1…`} autoComplete="off" spellCheck={false}
             data-testid="transfer-to" />
         </Field>
+        {refused && (
+          <div role="alert" data-testid="controls-refusal"
+            className="space-y-1 rounded-xl border border-rose/30 bg-rose/10 px-3 py-2 text-sm text-rose">
+            <div>{describeCode(refused)} <span className="font-mono text-[11px]">({refused})</span></div>
+            <EscapeNote />
+          </div>
+        )}
         <RecipientCheck state={recipient} />
         <Field label="Amount" hint={balance && `${formatUnits(balance.available, balance.decimals)} available`}>
           <AmountInput value={amount} onChange={setAmount} ticker={vault ? inputTicker(vault) : ''} disabled={action.busy}

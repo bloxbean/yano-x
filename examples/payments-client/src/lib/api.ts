@@ -59,6 +59,117 @@ export interface VaultView {
   creditable?: boolean;
   /** A lane: the ledger's codes for each unmet credit gate (DEPOSITS_PAUSED, LANE_NOT_FUNDED, ...). */
   creditBlockedBy?: string[];
+  /** ADR-066 D9: a controlled asset's current issuer controls (info only; absent for an asset without controls). */
+  controls?: ControlsView;
+}
+
+// ------------------------------------------------------------------ ADR-066 asset controls
+
+/** An M-of-N set of key hashes (ADR-066 D2): {@code threshold} of the {@code keys} must sign. */
+export interface AuthorityView {
+  threshold: number;
+  keys: string[];
+  /** e.g. "2-of-3". */
+  mOfN: string;
+}
+
+/** One role: whether its power is still set, and its holder (null: only the admin holds it). */
+export interface RoleView {
+  enabled: boolean;
+  holder: AuthorityView | null;
+  heldByAdmin: boolean;
+}
+
+export type RoleName = 'freezer' | 'forcedTransfer' | 'pauser' | 'kycManager';
+
+/** The issuer command that set a freeze or a pause, and its reason hash. */
+export interface IssuerFlagView {
+  reasonHash: string;
+  commandId: string;
+  height: number;
+}
+
+/** A vault's current controls (ap/controls/<vault>) and issuer pause (ap/issuer-pause/<vault>). */
+export interface ControlsView {
+  powers: string[];
+  admin: AuthorityView;
+  roles: Record<RoleName, RoleView>;
+  kycPolicy: { requireSender: boolean; requireReceiver: boolean; verifiers: string[] } | null;
+  /** The labels of the powers still set: ISSUER_CAN_FREEZE_ACCOUNTS, ISSUER_CAN_FORCE_TRANSFERS, ... */
+  trustLabels: string[];
+  issuerPaused: boolean;
+  issuerPause: IssuerFlagView | null;
+  issuerTopic: string;
+  proof: ProofRef;
+  pauseProof: ProofRef;
+}
+
+/** payments/vaults/{vault}/controls: the declared (genesis) and the current controls. */
+export interface VaultControlsView {
+  chainId: string;
+  committed: Committed;
+  declared: Omit<ControlsView, 'issuerPaused' | 'issuerPause' | 'issuerTopic' | 'proof' | 'pauseProof'> | null;
+  controls: ControlsView | null;
+}
+
+/** One controlled asset in an account's controls view: frozen for it, paused by its issuer. */
+export interface AssetControlStatus {
+  vaultId: string;
+  asset: AssetView;
+  ticker: string;
+  decimals: number;
+  status: string;
+  trustLabels?: string[];
+  frozen: boolean;
+  freeze: IssuerFlagView | null;
+  issuerPaused: boolean;
+  canSend: boolean;
+  canReceive: boolean;
+  freezeProof: ProofRef;
+}
+
+/** payments/accounts/{account}/controls: the members' hold (every asset) and each controlled asset's flags. */
+export interface AccountControlsView {
+  chainId: string;
+  accountId: string;
+  committed: Committed;
+  held: boolean;
+  hold: { reasonHash: string; decisionSequence: number; height: number } | null;
+  holdProof: ProofRef;
+  assets: AssetControlStatus[];
+}
+
+/** One applied forced transfer (ForcedTransferRecordV1). */
+export interface ForcedTransferView {
+  sequence: number;
+  vaultId: string;
+  asset?: AssetView;
+  commandId: string;
+  from: string;
+  to: string;
+  amount: string;
+  reasonHash: string;
+  height: number;
+  proof: ProofRef;
+}
+
+export interface ForcedTransfersPage {
+  committed: Committed;
+  forcedTransfers: ForcedTransferView[];
+  /** The {@code before} of the next (older) page; 0 once the first record was scanned. */
+  nextBefore: number;
+  scanned: number;
+}
+
+/** payments/issuer-receipts/{vault}/{command}: written for every authenticated, unused issuer command. */
+export interface IssuerReceiptView {
+  vaultId: string;
+  commandId: string;
+  committed: Committed;
+  found: boolean;
+  proof: ProofRef;
+  receipt?: { action: number; outcome: 'ACCEPTED' | 'REJECTED'; reason: string; reasonText?: string | null;
+    height: number };
 }
 
 /** ADR-065 D13: the open vault, which holds every listed lane's token and any unlisted token. */
@@ -318,6 +429,15 @@ export class PaymentsApi {
     this.get<AssetInstructions>(`assets/${unit}/deposit-instructions?address=${addressHex}&account=${accountId}`);
   /** The account of a raw address (hex), as the ledger derives it. */
   address = (addressHex: string) => this.get<AddressView>(`addresses/${addressHex}`);
+  /** ADR-066 D9: the account's hold and, per controlled asset, whether it is frozen or paused now. */
+  accountControls = (accountId: string) => this.get<AccountControlsView>(`accounts/${accountId}/controls`);
+  /** ADR-066 D9: a vault's declared and current controls. */
+  vaultControls = (vaultId: string) => this.get<VaultControlsView>(`vaults/${vaultId}/controls`);
+  /** ADR-066 D5: forced-transfer records, newest first; of one account, or all. */
+  forcedTransfers = (account?: string, before = 0, limit = 20) => this.get<ForcedTransfersPage>(
+    `forced-transfers?limit=${limit}${before > 0 ? `&before=${before}` : ''}${account ? `&account=${account}` : ''}`);
+  issuerReceipt = (vaultId: string, commandId: string) =>
+    this.get<IssuerReceiptView>(`issuer-receipts/${vaultId}/${commandId}`);
 
   // ---------------------------------------------------------------- public chain reads (explorer)
 
