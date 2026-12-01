@@ -210,6 +210,30 @@ class AssetControlsIssuerTest {
                 .isEqualTo(PaymentsGovernanceV1.Outcome.APPLIED);
     }
 
+    /**
+     * R4: a store failure while an intent runs (here the recipient's balance read of a transfer, and the account read
+     * authentication needs) escapes and fails the block; it is never an unauthenticated or rejected intent. A healthy
+     * replay applies the transfer.
+     */
+    @Test
+    void aStoreFailureAbortsAnIntentAndAReplayAppliesIt() {
+        Ledger ledger = funded();
+        org.yanoproject.x.walletauth.IntentEnvelopeV1 transfer = ledger.transfer(alice, PaymentsHarness.USDM, bob, 5);
+        Message intent = ledger.chain.owner(alice, transfer);
+        for (byte[] failing : List.of(PaymentsHarness.KEYS.exitLeafKey(USDM_VAULT, bob.accountId()),
+                AssetPaymentsContract.accountKey(alice.accountId()))) {
+            Map<String, byte[]> before = new TreeMap<>(ledger.ledger.state);
+            ledger.ledger.failRead = key -> java.util.Arrays.equals(key, failing);
+            assertThatThrownBy(() -> ledger.block(intent)).isInstanceOf(IllegalStateException.class);
+            ledger.ledger.failRead = key -> false;
+            assertThat(ledger.ledger.state.keySet()).isEqualTo(before.keySet());
+            assertThat(ledger.ledger.receipt(transfer)).isEmpty();
+        }
+        ledger.block(intent);
+        assertThat(ledger.chain.reason(transfer)).isEmpty();
+        assertThat(ledger.usdmBalance(bob)).isEqualTo(BigInteger.valueOf(15));
+    }
+
     /** K9: the receipt keeps the signed reason of a freeze, forced transfer, pause and resume, and none otherwise. */
     @Test
     void theReceiptKeepsTheSignedReason() {
