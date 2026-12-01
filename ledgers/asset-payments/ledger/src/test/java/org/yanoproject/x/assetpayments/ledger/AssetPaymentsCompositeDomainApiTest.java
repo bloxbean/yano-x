@@ -36,6 +36,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.yanoproject.x.assetpayments.ledger.PaymentsHarness.CHAIN;
 import static org.yanoproject.x.assetpayments.ledger.PaymentsHarness.INTENT_DOMAIN;
 import static org.yanoproject.x.assetpayments.ledger.PaymentsHarness.T0;
@@ -108,6 +109,11 @@ class AssetPaymentsCompositeDomainApiTest {
                 } else {
                     throw new AppQueryException(AppQueryException.Code.UNSUPPORTED, "unsupported composite path");
                 }
+                // Codex N16: the first profile read can be one block behind the scoped reads that follow it.
+                if (path.equals(PaymentsComponent.ACTIVE_PROFILE) && staleProfileReads > 0) {
+                    staleProfileReads--;
+                    return new AppQueryResult(chainId, "composite", ledger.height - 1, filled(32, 0x3b), payload);
+                }
                 return new AppQueryResult(chainId, "composite", ledger.height, filled(32, 0x3c), payload);
             }
         };
@@ -163,6 +169,24 @@ class AssetPaymentsCompositeDomainApiTest {
         assertThat(paths).contains(PaymentsComponent.ACTIVE_PROFILE, "components/payments/asset-payments/info")
                 .allMatch(path -> path.equals(PaymentsViewQueries.INFO)
                         || path.equals(PaymentsComponent.ACTIVE_PROFILE) || path.startsWith("components/payments/"));
+    }
+
+    int staleProfileReads;
+
+    /** Codex N16: a profile read at another committed point than the component's INFO read retries discovery. */
+    @Test
+    void discoveryIsRetriedWhenTheProfileAndInfoReadsAreAtDifferentPoints() throws Exception {
+        AssetPaymentsDomainApi api = api(profile(INGRESS));
+        ledger.block(T0 + 1_000, register());
+        staleProfileReads = 1;
+        paths.clear();
+        JsonNode info = get(api, AssetPaymentsDomainApi.INFO, "info", Map.of());
+        assertThat(info.path("componentId").asText()).isEqualTo(COMPONENT);
+        assertThat(paths.stream().filter(PaymentsComponent.ACTIVE_PROFILE::equals)).hasSize(2);
+        // A chain that keeps moving between the two reads is reported busy, never answered from mixed points.
+        staleProfileReads = Integer.MAX_VALUE;
+        assertThatThrownBy(() -> get(api, AssetPaymentsDomainApi.INFO, "info", Map.of()))
+                .hasMessageContaining("committed new blocks");
     }
 
     @Test

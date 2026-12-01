@@ -207,9 +207,12 @@ final class AssetPaymentsDomainApi implements DomainApi {
         // again.
         Moved last = null;
         for (int attempt = 0; attempt < CONSISTENT_ATTEMPTS; attempt++) {
-            Optional<Chain> info = chain(chain);
-            if (info.isEmpty()) return error(404, "NOT_A_PAYMENTS_CHAIN", "this chain does not run asset-payments");
             try {
+                // Codex N16: discovery itself is two reads on a composite chain, so it is retried with the route.
+                Optional<Chain> info = chain(chain);
+                if (info.isEmpty()) {
+                    return error(404, "NOT_A_PAYMENTS_CHAIN", "this chain does not run asset-payments");
+                }
                 return route(info, request);
             } catch (Moved moved) {
                 // Read again at the new committed point.
@@ -2131,8 +2134,13 @@ final class AssetPaymentsDomainApi implements DomainApi {
         if (components.size() != 1) return Optional.empty();
         PaymentsComponent component = components.getFirst();
         ProofKeyLayout layout = ProofKeyLayout.composite(component.componentId());
-        return infoAt(chainId, layout.queryPath(PaymentsViewQueries.INFO))
-                .map(result -> chain(chainId, result, layout, component.ingressTopic()));
+        Optional<AppQueryResult> info = infoAt(chainId, layout.queryPath(PaymentsViewQueries.INFO));
+        // Codex N16: the component is resolved from the profile at the INFO read's committed point, or not at all.
+        if (info.isPresent() && (info.get().committedHeight() != profile.get().committedHeight()
+                || !Arrays.equals(info.get().stateRoot(), profile.get().stateRoot()))) {
+            throw new Moved();
+        }
+        return info.map(result -> chain(chainId, result, layout, component.ingressTopic()));
     }
 
     /** A committed read that is empty when the chain does not answer {@code path}. */
