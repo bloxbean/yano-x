@@ -178,7 +178,6 @@ export function manifestPin(manifest: Manifest): string {
 
 /** The served manifest without {@link PIN_EXCLUDED_FIELDS}: what the pin hashes and all that deploymentOf reads. */
 export function pinnedView(manifest: Manifest): Manifest {
-  const pinned: Manifest = {};
-  for (const [key, value] of Object.entries(manifest)) if (!PIN_EXCLUDED_FIELDS.includes(key)) pinned[key] = value;
-  return pinned;
+  // Own data properties only (item 37): a JSON key "__proto__" stays an own key, so it is hashed and never inherited.
+  return Object.fromEntries(Object.entries(manifest).filter(([key]) => !PIN_EXCLUDED_FIELDS.includes(key)));
 }

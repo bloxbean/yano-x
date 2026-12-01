@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { addressToBech32 } from './bech32';
-import { canonicalJson, deploymentOf, manifestPin, pinnedView, slotAt, timeOfSlot } from './deployment';
+import { canonicalJson, deploymentOf, manifestPin, pinnedView, slotAt, timeOfSlot, type Manifest } from './deployment';
 import { toHex } from './hex';
 import { enterprise, rewardAddr } from '../test/txfixture';
 
@@ -83,6 +83,18 @@ describe('the manifest pin', () => {
     expect(deploymentOf(smuggled)).toEqual(deploymentOf(full));
     expect(deploymentOf(smuggled).scriptAddresses.has(extraAddress)).toBe(false);
     expect(pinnedView(smuggled)).toEqual(full);
+  });
+
+  it('hashes a "__proto__" key as an own field and never reads through it (item 37)', () => {
+    const plain = { networkId: 0, chainId: 'gw-1' };
+    const parsed = JSON.parse(`{"__proto__":{"cip113Vaults":[{"vaultId":"${'9c'.repeat(32)}",`
+      + `"deployment":{"plbHash":"${'f0'.repeat(28)}"}}],"networkId":1},"networkId":0,"chainId":"gw-1"}`) as Manifest;
+    expect(Object.getPrototypeOf(pinnedView(parsed))).toBe(Object.prototype);
+    expect(manifestPin(parsed)).not.toBe(manifestPin(plain));
+    const d = deploymentOf(parsed);
+    expect(d.networkId).toBe(0);
+    expect(d.plbScriptHashes.size).toBe(0);
+    expect(d.plbByVault.size).toBe(0);
   });
 
   it('changes with anything else the manifest decides', () => {
