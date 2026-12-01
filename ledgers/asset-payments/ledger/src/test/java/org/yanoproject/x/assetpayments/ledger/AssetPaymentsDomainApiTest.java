@@ -265,7 +265,7 @@ class AssetPaymentsDomainApiTest {
 
     @Test
     void routesAreValidatedAndEveryRouteIsRead() {
-        assertThat(DomainApiRouteSet.validateAndOrder(api.routes())).hasSize(27);
+        assertThat(DomainApiRouteSet.validateAndOrder(api.routes())).hasSize(28);
         assertThat(api.routes()).allSatisfy(route -> {
             assertThat(route.access()).isEqualTo(DomainApiAccess.READ);
             assertThat(route.template()).startsWith("chains/{chain_id}/payments/");
