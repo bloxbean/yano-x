@@ -3,7 +3,8 @@
  * serves the manifest, so it is pinned by the hoster, not by the user; it decides which script addresses an output
  * may pay and which script reward accounts may be withdrawn from, never how much of the wallet's value may leave.
  *
- * Fields read (names agreed with the builder):
+ * Fields read (names agreed with the builder), only from the pinned view (pinnedView: never under l1, nodes or
+ * builderVersion):
  *   networkId, chainId                      numbers / strings
  *   slotConfig { zeroTimeMs, zeroSlot, slotLengthMs }
  *   forcedInbox { policyId, address }       the inbox minting policy and address
@@ -11,7 +12,9 @@
  *     under "anchor": the allow-listed script outputs (vaults, shards, open vault, inbox, exit thread)
  *   any "exitDelegateHash" and every entry of a "withdrawalScriptHashes" list: script reward credentials a
  *     transaction may withdraw from (open-vault exit delegate, CIP-113 delegates)
- *   "programmableLogicBaseScriptHash": the CIP-113 smart-wallet payment credential
+ *   cip113Vaults[] { vaultId, deployment { plbHash } }: each CIP-113 vault's programmable logic base, the payment
+ *     credential of the smart wallets it pays (vaults may differ; the top-level scalar the builder also serves is not
+ *     read)
  */
 import { sha256 } from '@noble/hashes/sha2.js';
 import { parseAddress } from './address';
@@ -33,7 +36,10 @@ export interface Deployment {
   /** Hex of every allow-listed script address. */
   scriptAddresses: Set<string>;
   withdrawalScriptHashes: Set<string>;
-  plbScriptHash: string | null;
+  /** Each CIP-113 vault's programmable logic base script hash, by vault id (lower-case hex). */
+  plbByVault: Map<string, string>;
+  /** Every pinned programmable logic base: a smart wallet under any of them is recognised as the user's. */
+  plbScriptHashes: Set<string>;
 }
 
 export type Manifest = Record<string, unknown>;
@@ -57,7 +63,13 @@ function hash28(value: unknown): string | null {
   return typeof value === 'string' && HASH28.test(value.toLowerCase()) ? value.toLowerCase() : null;
 }
 
-export function deploymentOf(manifest: Manifest): Deployment {
+/**
+ * Item 24: the deployment is read from exactly the object the pin hashes, the served manifest without
+ * {@link PIN_EXCLUDED_FIELDS}. Those fields (the builder's L1 tip, its node list, its version) are telemetry: shown,
+ * and used for the clock when the manifest has no slot configuration, but never searched for addresses or credentials.
+ */
+export function deploymentOf(served: Manifest): Deployment {
+  const manifest = pinnedView(served);
   const networkId = Number(manifest.networkId);
   if (!Number.isInteger(networkId) || networkId < 0 || networkId > 15) throw new Error('the manifest has no network id');
   const deployment: Deployment = {
@@ -68,7 +80,8 @@ export function deploymentOf(manifest: Manifest): Deployment {
     inboxAddress: null,
     scriptAddresses: new Set(),
     withdrawalScriptHashes: new Set(),
-    plbScriptHash: null
+    plbByVault: new Map(),
+    plbScriptHashes: new Set()
   };
   const slots = record(manifest.slotConfig);
   if (slots && [slots.zeroTimeMs, slots.zeroSlot, slots.slotLengthMs].every((n) => Number.isFinite(Number(n)))
@@ -107,12 +120,26 @@ export function deploymentOf(manifest: Manifest): Deployment {
     if (!object) {
       if (/address$/i.test(key)) addScriptAddress(node);
       if (key === 'exitDelegateHash' && hash28(node)) deployment.withdrawalScriptHashes.add(hash28(node)!);
-      if (key === 'programmableLogicBaseScriptHash' && hash28(node)) deployment.plbScriptHash = hash28(node);
       return;
     }
     for (const [child, value] of Object.entries(object)) walk(value, child);
   };
   walk(manifest, '');
+
+  // Item 25: the PLB of each CIP-113 vault, from its own entry. A vault named twice with different PLBs gets none.
+  const conflicting = new Set<string>();
+  for (const entry of Array.isArray(manifest.cip113Vaults) ? manifest.cip113Vaults : []) {
+    const vault = record(entry);
+    const vaultId = typeof vault?.vaultId === 'string' && /^[0-9a-fA-F]{64}$/.test(vault.vaultId)
+      ? vault.vaultId.toLowerCase() : null;
+    const plb = hash28(record(vault?.deployment)?.plbHash);
+    if (!vaultId || !plb) continue;
+    deployment.plbScriptHashes.add(plb);
+    const known = deployment.plbByVault.get(vaultId);
+    if (known !== undefined && known !== plb) conflicting.add(vaultId);
+    else deployment.plbByVault.set(vaultId, plb);
+  }
+  for (const vaultId of conflicting) deployment.plbByVault.delete(vaultId);
   return deployment;
 }
 
@@ -146,7 +173,12 @@ export function canonicalJson(value: unknown): string {
  * inbox or withdrawal credentials).
  */
 export function manifestPin(manifest: Manifest): string {
+  return toHex(sha256(new TextEncoder().encode(canonicalJson(pinnedView(manifest)))));
+}
+
+/** The served manifest without {@link PIN_EXCLUDED_FIELDS}: what the pin hashes and all that deploymentOf reads. */
+export function pinnedView(manifest: Manifest): Manifest {
   const pinned: Manifest = {};
   for (const [key, value] of Object.entries(manifest)) if (!PIN_EXCLUDED_FIELDS.includes(key)) pinned[key] = value;
-  return toHex(sha256(new TextEncoder().encode(canonicalJson(pinned))));
+  return pinned;
 }

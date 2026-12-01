@@ -53,6 +53,26 @@ describe('entering exit mode for a named censored request', () => {
       action: { kind: 'ENTER_EXIT_MODE', trigger: 'censored', request: request.toLowerCase() } });
   });
 
+  it('keeps a satisfied censored trigger\'s request from status, one card per request (item 34)', () => {
+    const a = `${'aa'.repeat(32)}#0`;
+    const b = `${'bb'.repeat(32)}#1`;
+    const fromStatus: StatusResponse = { mode: 'NORMAL', exitModeTriggers: [
+      { name: 'stale', satisfied: false }, { name: 'censored', satisfied: true, request: a.toUpperCase() },
+      { name: 'censored', satisfied: true, request: b },
+      { name: 'censored', satisfied: false, request: `${'cc'.repeat(32)}#2` }] };
+    const onAct = vi.fn();
+    // Discovery already offers b's card: it is not offered again from status.
+    const discoveredB = { id: `ENTER_EXIT_MODE:censored:${b}`, kind: 'ENTER_EXIT_MODE' as const,
+      state: 'READY' as const, action: { kind: 'ENTER_EXIT_MODE' as const, trigger: 'censored', request: b } };
+    render(<HelpVaultPanel exits={[discoveredB]} status={fromStatus} connected now={Date.now()} onAct={onAct} />);
+    const card = screen.getByTestId(`exit-enter-censored-${a}`);
+    expect(screen.queryByTestId(`exit-enter-censored-${b}`)).toBeNull();
+    expect(screen.getByTestId(`exit-ENTER_EXIT_MODE:censored:${b}`)).toBeTruthy();
+    expect(screen.queryByTestId('exit-enter-censored')).toBeNull();
+    fireEvent.click(within(card).getByTestId('exit-act'));
+    expect(onAct.mock.calls[0][0].action).toEqual({ kind: 'ENTER_EXIT_MODE', trigger: 'censored', request: a });
+  });
+
   it('is not offered in exit mode', () => {
     render(<HelpVaultPanel exits={[]} status={{ mode: 'EXIT' }} connected now={Date.now()} onAct={vi.fn()} />);
     expect(screen.queryByTestId('censored-request')).toBeNull();

@@ -117,15 +117,19 @@ export function fundingCandidates(utxos: string[], ownership: Ownership, request
 }
 
 /**
- * The BALANCE_EXIT recipient the browser chooses (A2): the CIP-113 smart-wallet address for a CIP-113 vault (the
- * deployment's programmable logic base, staked to the holder key), otherwise the wallet's change address.
+ * The BALANCE_EXIT recipient the browser chooses (A2): for a CIP-113 vault, the smart-wallet address of that vault's
+ * own programmable logic base (from the pinned manifest) staked to the holder key; otherwise the wallet's change
+ * address.
  */
 export function balanceRecipient(exit: Exit, changeAddress: string, deployment: Deployment): string {
-  if (exit.vault?.kind === 'CIP113' && deployment.plbScriptHash) {
+  if (exit.vault?.kind === 'CIP113') {
+    const vaultId = String(exit.vault.vaultId ?? '').toLowerCase();
+    const plb = deployment.plbByVault.get(vaultId);
+    if (!plb) throw new Error(`The pinned manifest names no programmable logic base for CIP-113 vault ${vaultId}.`);
     const change = parseAddress(fromHex(changeAddress));
     const stakeKey = exit.signer ?? (change.payment?.kind === 'key' ? change.payment.hash : null);
     if (!stakeKey) throw new Error('no key to own the smart-wallet address');
-    return toHex(smartWalletAddress(deployment.plbScriptHash, stakeKey, deployment.networkId));
+    return toHex(smartWalletAddress(plb, stakeKey, deployment.networkId));
   }
   return changeAddress;
 }
@@ -148,7 +152,7 @@ export async function prepare(input: FlowInput, options: FlowOptions): Promise<P
     recipient = balanceRecipient(input.exit, before.changeAddress, deployment);
     action.recipient = recipient;
   }
-  const ownership = ownershipOf(before, deployment.networkId, deployment.plbScriptHash);
+  const ownership = ownershipOf(before, deployment.networkId, deployment.plbScriptHashes);
   const requester = input.request?.requesterKeyHash.toLowerCase() ?? null;
   const utxos = fundingCandidates(before.utxos, ownership, requester);
   const build = await builder.build({ action, wallet: { utxos, changeAddress: before.changeAddress },

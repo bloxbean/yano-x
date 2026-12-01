@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { resolveConfig } from './config';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { loadConfig, resolveConfig } from './config';
 
 describe('configuration', () => {
   const PIN = 'AB'.repeat(32);
@@ -30,5 +30,33 @@ describe('configuration', () => {
   it('refuses a builder URL that is not http(s)', () => {
     expect(() => resolveConfig({ manifestPin: PIN }, '?builder=javascript:alert(1)', null)).toThrow(/http/);
     expect(() => resolveConfig({}, '', 'javascript:alert(1)')).toThrow(/http/);
+  });
+});
+
+describe('loading exit-app.json (item 32)', () => {
+  const PIN = 'cd'.repeat(32);
+  const serve = (answer: () => Promise<Response>) => vi.stubGlobal('fetch', vi.fn(answer));
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('takes the pin and the fee cap from a loaded file', async () => {
+    serve(async () => new Response(JSON.stringify({ manifestPin: PIN, maxFeeLovelace: '1000000' })));
+    expect(await loadConfig({ search: '' })).toMatchObject({ manifestPin: PIN, maxFeeLovelace: 1_000_000n });
+  });
+
+  it('fails, never falling back to an empty configuration, on a fetch error, non-OK answer or bad JSON', async () => {
+    serve(async () => {
+      throw new TypeError('network down');
+    });
+    await expect(loadConfig({ search: '' })).rejects.toThrow(/could not be fetched.*network down/);
+    serve(async () => new Response('missing', { status: 404 }));
+    await expect(loadConfig({ search: '' })).rejects.toThrow(/HTTP 404/);
+    serve(async () => new Response('oops', { status: 500 }));
+    await expect(loadConfig({ search: '' })).rejects.toThrow(/HTTP 500/);
+    serve(async () => new Response('{"manifestPin": '));
+    await expect(loadConfig({ search: '' })).rejects.toThrow(/not valid JSON/);
+    for (const body of ['null', '[]', '"x"']) {
+      serve(async () => new Response(body));
+      await expect(loadConfig({ search: '' })).rejects.toThrow(/not a JSON object/);
+    }
   });
 });

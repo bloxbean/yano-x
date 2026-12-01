@@ -2,6 +2,7 @@ import { Megaphone } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { displayAddress, paymentKeyHash } from '../lib/address';
 import type { DiscoveredAccount, Exit, ManifestResponse } from '../lib/api';
+import type { Deployment } from '../lib/deployment';
 import type { FlowInput } from '../lib/flow';
 import { fromHex, toHex } from '../lib/hex';
 import { accountId, PAYMENT_KEY, STAKE_KEY } from '../lib/ids';
@@ -28,7 +29,10 @@ export function manifestVaults(manifest: ManifestResponse): { vaultId: string; k
 export interface AccountOption {
   id: string;
   kind: 'PAYMENT_KEY' | 'STAKE_KEY' | 'ENTERED';
-  /** The wallet key that owns the account (payment or stake), or null for an entered account. */
+  /**
+   * The wallet key that owns the account (payment or stake); for an entered account, the wallet payment key its id
+   * was derived from, if any (only the default of the requester picker), else null.
+   */
   key: string | null;
   label: string;
   /** Why this wallet cannot post a forced request for it, or null. */
@@ -43,15 +47,23 @@ const STAKE_BLOCKED = 'A stake-key account\'s forced request is funded and signe
 /**
  * The accounts a forced request may name: each wallet payment key's account (that key requests), each stake key's
  * (blocked: a wallet cannot fund it), and each entered id (after an owner rotation; the user picks which wallet
- * payment key is the account's current owner).
+ * payment key is the account's current owner). An entered id is always an entered account, even when it is the
+ * account of a payment key still in the wallet (item 27): after a rotation that old key is no longer the owner, so the
+ * picker is shown, defaulting to that key.
  */
 export function accountOptions(keys: WalletKeys | null, extraAccountIds: string[], discovered: DiscoveredAccount[] = [])
   : AccountOption[] {
   if (!keys) return [];
   const note = (id: string) => discovered.find((a) => a.accountId === id)?.reason ?? null;
+  const entered = new Set(extraAccountIds);
   const options: AccountOption[] = [
-    ...keys.paymentKeys.map((k) => ({ id: accountId(PAYMENT_KEY, k), kind: 'PAYMENT_KEY' as const, key: k,
-      label: `payment key ${k.slice(0, 8)}…`, blocked: null, note: null })),
+    ...keys.paymentKeys.map((k) => {
+      const id = accountId(PAYMENT_KEY, k);
+      return entered.has(id)
+        ? { id, kind: 'ENTERED' as const, key: k, label: 'entered', blocked: null, note: note(id) }
+        : { id, kind: 'PAYMENT_KEY' as const, key: k, label: `payment key ${k.slice(0, 8)}…`, blocked: null,
+          note: null };
+    }),
     ...keys.stakeKeys.map((k) => {
       const id = accountId(STAKE_KEY, k);
       return { id, kind: 'STAKE_KEY' as const, key: k, label: `stake key ${k.slice(0, 8)}…`,
@@ -72,12 +84,12 @@ export function accountOptions(keys: WalletKeys | null, extraAccountIds: string[
  * withdrawal from a CIP-113 vault pays the requester's smart wallet. The held deposits the builder found are offered
  * for a forced release; old requests to burn are listed below the form.
  */
-export function ForcedPanel({ manifest, networkId, keys, extraAccountIds, accounts: discovered = [],
-  plbScriptHash = null, releases = [], burns, now, onAct }: {
-  manifest: ManifestResponse; networkId: number; keys: WalletKeys | null; extraAccountIds: string[];
-  accounts?: DiscoveredAccount[]; plbScriptHash?: string | null;
-  releases?: Exit[]; burns: Exit[]; now: number; onAct: (input: FlowInput) => void;
+export function ForcedPanel({ manifest, deployment, keys, extraAccountIds, accounts: discovered = [],
+  releases = [], burns, now, onAct }: {
+  manifest: ManifestResponse; deployment: Deployment; keys: WalletKeys | null; extraAccountIds: string[];
+  accounts?: DiscoveredAccount[]; releases?: Exit[]; burns: Exit[]; now: number; onAct: (input: FlowInput) => void;
 }) {
+  const { networkId } = deployment;
   const [kind, setKind] = useState<'FORCED_WITHDRAW' | 'FORCED_RELEASE'>('FORCED_WITHDRAW');
   const [account, setAccount] = useState('');
   const [requesterChoice, setRequesterChoice] = useState('');
@@ -91,9 +103,11 @@ export function ForcedPanel({ manifest, networkId, keys, extraAccountIds, accoun
     [keys, extraAccountIds, discovered]);
   const selected = accounts.find((a) => a.id === account) ?? accounts[0] ?? null;
   const requester = !selected || selected.blocked ? null
-    : selected.kind === 'PAYMENT_KEY' ? selected.key : requesterChoice || keys?.paymentKeys[0] || null;
+    : selected.kind === 'PAYMENT_KEY' ? selected.key : requesterChoice || selected.key || keys?.paymentKeys[0] || null;
   const target = (vaultId || vaults[0]?.vaultId || '').trim().toLowerCase();
-  const cip113 = kind === 'FORCED_WITHDRAW' && vaults.some((v) => v.vaultId === target && v.kind === 'CIP113');
+  // A CIP-113 vault pays the requester's smart wallet under that vault's own programmable logic base (item 25).
+  const cip113 = kind === 'FORCED_WITHDRAW' && (deployment.plbByVault.has(target)
+    || vaults.some((v) => v.vaultId === target && v.kind === 'CIP113'));
 
   /**
    * A held deposit's forced release, from a discovered card. The card is the builder's, so its account and requester
@@ -151,8 +165,9 @@ export function ForcedPanel({ manifest, networkId, keys, extraAccountIds, accoun
       } else {
         let to: string;
         if (cip113) {
-          if (!plbScriptHash) throw new Error('The manifest names no programmable logic base for this CIP-113 vault.');
-          to = toHex(smartWalletAddress(plbScriptHash, requester, networkId));
+          const plb = deployment.plbByVault.get(target);
+          if (!plb) throw new Error('The pinned manifest names no programmable logic base for this CIP-113 vault.');
+          to = toHex(smartWalletAddress(plb, requester, networkId));
         } else {
           to = recipient || keys.addresses[0];
           if (!to || paymentKeyHash(fromHex(to)) === null) {
@@ -198,7 +213,10 @@ export function ForcedPanel({ manifest, networkId, keys, extraAccountIds, accoun
         </Field>
         <Field label="Account" hint={selected?.blocked ?? selected?.note ?? undefined}>
           <select className={inputClass} value={selected?.id ?? ''} data-testid="forced-account"
-            onChange={(event) => setAccount(event.target.value)}>
+            onChange={(event) => {
+              setAccount(event.target.value);
+              setRequesterChoice('');
+            }}>
             {accounts.map((a) => <option key={a.id} value={a.id}>{a.id.slice(0, 12)}… ({a.label}{a.blocked
               ? ', unavailable' : ''})</option>)}
           </select>

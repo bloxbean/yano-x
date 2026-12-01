@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { sanitizeDiscovery } from './api';
+import { sanitizeDiscovery, triggersOf } from './api';
 
 const action = { kind: 'ACCEPT_PROVED' };
 
@@ -47,5 +47,15 @@ describe('discovery as the page shows it', () => {
       keyHash: 'BB', forcedRequests: 'BLOCKED', reason: 'why' }, { accountId: 3 }] });
     expect(accounts).toEqual([{ accountId: 'aa', credentialKind: 'STAKE_KEY', keyHash: 'bb', forcedRequests: 'BLOCKED',
       reason: 'why' }]);
+  });
+});
+
+describe('exit-mode triggers from status', () => {
+  it('keeps a censored trigger\'s request outpoint (item 34), lower-case, and drops a malformed one', () => {
+    const request = `${'AB'.repeat(32)}#4`;
+    const triggers = triggersOf({ mode: 'NORMAL', exitModeTriggers: [
+      { name: 'censored', satisfied: true, request }, { name: 'censored', satisfied: true, request: 'nope' },
+      { name: 'stale', satisfied: false }] });
+    expect(triggers.map((t) => t.request)).toEqual([request.toLowerCase(), undefined, undefined]);
   });
 });

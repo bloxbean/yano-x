@@ -22,6 +22,10 @@ export const SHARD_SCRIPT = h('de', 28);
 export const INBOX_SCRIPT = h('ef', 28);
 export const INBOX_POLICY = h('ee', 28);
 export const PLB_SCRIPT = h('f0', 28);
+/** A second CIP-113 vault on another programmable logic base. */
+export const PLB_SCRIPT_2 = h('f2', 28);
+export const CIP113_VAULT = h('9c', 32);
+export const CIP113_VAULT_2 = h('9d', 32);
 export const DELEGATE_SCRIPT = h('d1', 28);
 export const TOKEN_POLICY = h('ab', 28);
 export const TOKEN_UNIT = TOKEN_POLICY + '544f4b';
@@ -40,7 +44,6 @@ export const SMART_WALLET_ADDR = base(PLB_SCRIPT, PAY_KEY, 0, 1);
 
 export const TX_A = h('a1', 32);
 export const TX_B = h('b2', 32);
-export const TX_V = h('c3', 32);
 export const ADA = 1_000_000;
 
 export type Assets = Record<string, Record<string, number | bigint>>;
@@ -57,6 +60,31 @@ export const output = (address: Uint8Array, v: Cbor, extra: [Cbor, Cbor][] = [])
   map([0, address], [1, v], ...extra);
 
 export const utxo = (tx: string, index: number, out: Cbor) => toHex(cbor([[fromHex(tx), index], out]));
+
+/**
+ * A transaction that created outputs the wallet does not report (rule 12): a Conway-shaped body whose key 1 holds
+ * {@code outputs}, with {@code nonce} as its fee. Its id is the blake2b-256 of the body bytes, computed here exactly as
+ * the page does, so an input naming that id is an output of these bytes.
+ */
+export function sourceTx(outputs: Cbor[], nonce = 0): { hex: string; txId: string } {
+  const body = cbor(map([0, tag(258, [[fromHex(h('e1', 32)), 0]])], [1, outputs], [2, nonce]));
+  return { hex: toHex(cbor([raw(body), map(), true, null])), txId: toHex(blake2b(body, { dkLen: 32 })) };
+}
+
+/**
+ * The deployment's script UTxOs the fixtures spend: #0 the vault (an exit claim's input), #1 the vault's reference
+ * script, #2 an inbox request (a burn's input). The nonce is the first that puts the id after TX_B and before 'f0..',
+ * so the sorted-input indexes the fixtures' redeemers use are those of the earlier fixed id.
+ */
+export const VAULT_SOURCE = (() => {
+  const outs = [output(VAULT_ADDR, value(100 * ADA)), output(VAULT_ADDR, value(20 * ADA)),
+    output(INBOX_ADDR, value(2 * ADA, { [INBOX_POLICY]: { ['56'.repeat(32)]: 1 } }))];
+  for (let nonce = 0; ; nonce++) {
+    const source = sourceTx(outs, nonce);
+    if (source.txId > TX_B && source.txId < 'f0') return source;
+  }
+})();
+export const TX_V = VAULT_SOURCE.txId;
 
 export const WALLET_UTXOS = [
   utxo(TX_A, 0, output(WALLET_ADDR, value(50 * ADA))),
@@ -76,7 +104,9 @@ export function deployment(overrides: Partial<Deployment> = {}): Deployment {
     networkId: 0, chainId: 'exit-test', slotConfig: { zeroTimeMs: 0, zeroSlot: 0, slotLengthMs: 1000 },
     inboxPolicyId: INBOX_POLICY, inboxAddress: toHex(INBOX_ADDR),
     scriptAddresses: new Set([VAULT_ADDR, SHARD_ADDR, INBOX_ADDR].map(toHex)),
-    withdrawalScriptHashes: new Set([DELEGATE_SCRIPT]), plbScriptHash: PLB_SCRIPT, ...overrides
+    withdrawalScriptHashes: new Set([DELEGATE_SCRIPT]),
+    plbByVault: new Map([[CIP113_VAULT, PLB_SCRIPT], [CIP113_VAULT_2, PLB_SCRIPT_2]]),
+    plbScriptHashes: new Set([PLB_SCRIPT, PLB_SCRIPT_2]), ...overrides
   };
 }
 
@@ -141,7 +171,7 @@ export function response(parts: TxParts, extra: Partial<BuildResponse> = {}): Bu
   const { tx, txId } = encodeTx(parts);
   const fee = get(parts, 2);
   return { unsignedTxCborHex: toHex(tx), txId, fee: String(fee), validFromSlot: 500, ttlSlot: 1000,
-    requiredSigners: [PAY_KEY], expected: null, ...extra };
+    requiredSigners: [PAY_KEY], expected: null, inputTxs: [VAULT_SOURCE.hex], ...extra };
 }
 
 /** A witness set as a wallet returns it: one vkey witness for FAKE_VKEY with a dummy signature. */

@@ -36,7 +36,7 @@ describe('merging the wallet\'s signatures', () => {
 
 describe('the keys the wallet signed with', () => {
   const body = decodeTransaction(toHex(encodeTx(exitClaim()).tx)).body;
-  const ownership = ownershipOf(wallet(), 0, deployment().plbScriptHash);
+  const ownership = ownershipOf(wallet(), 0, deployment().plbScriptHashes);
 
   it('accepts the key of the spent wallet input', () => {
     expect(unexpectedSigners(walletWitnessSet(), body, ownership)).toEqual([]);

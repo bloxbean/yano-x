@@ -1,11 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
-import { deployment, enterprise, INBOX_POLICY, output, PAY_KEY, STRANGER_KEY, TOKEN_POLICY, TOKEN_UNIT, TX_A, utxo,
-  value, wallet, WALLET_ADDR } from '../test/txfixture';
+import { CIP113_VAULT, CIP113_VAULT_2, deployment, enterprise, INBOX_POLICY, output, PAY_KEY, PLB_SCRIPT, PLB_SCRIPT_2,
+  STRANGER_KEY, TOKEN_POLICY, TOKEN_UNIT, TX_A, utxo, value, wallet, WALLET_ADDR } from '../test/txfixture';
 import type { Builder, Exit, ManifestResponse } from './api';
-import { cardAmount, fundingCandidates, MAX_FUNDING_UTXOS, prepare, submissionExpired, TTL_GRACE_MS,
-  type FlowOptions } from './flow';
+import { balanceRecipient, cardAmount, fundingCandidates, MAX_FUNDING_UTXOS, prepare, submissionExpired,
+  TTL_GRACE_MS, type FlowOptions } from './flow';
 import { toHex } from './hex';
-import { ownershipOf } from './ownership';
+import { ownershipOf, smartWalletAddress } from './ownership';
 import type { Cip30Api } from './wallet';
 import { LOVELACE } from './value';
 
@@ -35,7 +35,7 @@ describe('the card amount the payout rule requires', () => {
 });
 
 describe('the funding the page offers the builder', () => {
-  const own = ownershipOf(wallet(), 0, null);
+  const own = ownershipOf(wallet(), 0, new Set());
   const plain = (i: number, ada: number, address = WALLET_ADDR) =>
     utxo(TX_A, i, output(address, value(ada * 1_000_000)));
 
@@ -48,13 +48,31 @@ describe('the funding the page offers the builder', () => {
 
   it('puts the requester key\'s UTxOs first and sends at most 100', () => {
     const other = enterprise(STRANGER_KEY);
-    const withOther = ownershipOf({ ...wallet(), addresses: [WALLET_ADDR, other] }, 0, null);
+    const withOther = ownershipOf({ ...wallet(), addresses: [WALLET_ADDR, other] }, 0, new Set());
     const many = Array.from({ length: 150 }, (_, i) => plain(i, 100 + i, other));
     const requester = plain(200, 1);
     const picked = fundingCandidates([...many, requester], withOther, PAY_KEY);
     expect(picked).toHaveLength(MAX_FUNDING_UTXOS);
     expect(picked[0]).toBe(requester);
     expect(picked[1]).toBe(plain(149, 249, other));
+  });
+});
+
+describe('the balance-exit recipient', () => {
+  const exit = (vaultId: string, kind: 'CIP113' | 'DEDICATED' = 'CIP113'): Exit => ({ id: 'b', kind: 'BALANCE_EXIT',
+    state: 'READY', signer: PAY_KEY, vault: { kind, unit: 'lovelace', vaultId }, action: { kind: 'BALANCE_EXIT' } });
+  const change = toHex(WALLET_ADDR);
+
+  it('is the smart wallet of the selected CIP-113 vault\'s own PLB (item 25)', () => {
+    expect(balanceRecipient(exit(CIP113_VAULT), change, deployment()))
+      .toBe(toHex(smartWalletAddress(PLB_SCRIPT, PAY_KEY, 0)));
+    expect(balanceRecipient(exit(CIP113_VAULT_2.toUpperCase()), change, deployment()))
+      .toBe(toHex(smartWalletAddress(PLB_SCRIPT_2, PAY_KEY, 0)));
+    expect(balanceRecipient(exit('11'.repeat(32), 'DEDICATED'), change, deployment())).toBe(change);
+  });
+
+  it('is refused for a CIP-113 vault the pinned manifest gives no PLB', () => {
+    expect(() => balanceRecipient(exit('9e'.repeat(32)), change, deployment())).toThrow(/no programmable logic base/);
   });
 });
 

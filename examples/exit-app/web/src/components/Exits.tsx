@@ -106,10 +106,16 @@ export function HelpVaultPanel({ exits, status, connected, now, onAct }: {
 }) {
   const vault = (exits ?? []).filter((exit) => VAULT_KINDS.includes(exit.kind));
   const satisfied = status && status.mode === 'NORMAL' ? triggersOf(status).filter((t) => t.satisfied) : [];
-  const offered = new Set(vault.filter((e) => e.kind === 'ENTER_EXIT_MODE').map((e) => String(e.action.trigger ?? '')));
-  const fromStatus: Exit[] = satisfied.filter((t) => !offered.has(t.name)).map((t) => ({
-    id: `enter-${t.name}`, kind: 'ENTER_EXIT_MODE', state: 'READY', reason: t.detail,
-    action: { kind: 'ENTER_EXIT_MODE', trigger: t.name }
+  // Item 34: a censored-request trigger carries its request's outpoint, which the action needs; each request is its
+  // own card, and one discovery already offers (same trigger and request) is not offered twice.
+  const triggerKey = (trigger: unknown, request: unknown) => `${String(trigger ?? '')}|${String(request ?? '')
+    .toLowerCase()}`;
+  const offered = new Set(vault.filter((e) => e.kind === 'ENTER_EXIT_MODE')
+    .map((e) => triggerKey(e.action.trigger, e.action.request)));
+  const fromStatus: Exit[] = satisfied.filter((t) => !offered.has(triggerKey(t.name, t.request))).map((t) => ({
+    id: t.request ? `enter-censored-${t.request}` : `enter-${t.name}`, kind: 'ENTER_EXIT_MODE', state: 'READY',
+    reason: t.detail,
+    action: { kind: 'ENTER_EXIT_MODE', trigger: t.name, ...(t.request ? { request: t.request } : {}) }
   }));
   const all = [...fromStatus, ...vault];
   return (

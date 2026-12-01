@@ -9,9 +9,10 @@
  *     the deployment's network (the forced inbox refunds a burn, and a D18 release, to the requester's key address).
  *     Only these count as "yours" for the wallet-value rule, change and the collateral return: the wallet's own key
  *     controls spending them.
- *   - a CIP-113 SMART-WALLET address: the deployment's programmable-logic-base script as payment credential and one
- *     of the wallet's payment or stake keys as stake credential. Spending it depends on the manifest's script, so it
- *     is accepted only as output 0 of a payout kind (the payout itself) and never counts toward the wallet's value.
+ *   - a CIP-113 SMART-WALLET address: one of the deployment's programmable-logic-base scripts (each CIP-113 vault
+ *     names its own) as payment credential and one of the wallet's payment or stake keys as stake credential.
+ *     Spending it depends on the manifest's script, so it is accepted only as output 0 of a payout kind (the payout
+ *     itself) and never counts toward the wallet's value.
  */
 import { parseAddress, paymentKeyHash } from './address';
 import { fromHex, toHex } from './hex';
@@ -36,6 +37,12 @@ export interface Ownership {
   utxos: Map<string, TxOut>;
   /** An address the wallet's own payment key controls (see above). */
   isWalletKeyAddress(address: Uint8Array): boolean;
+  /**
+   * Item 26: a Shelley base, pointer or enterprise address on the deployment's network whose payment credential is
+   * one of the wallet's payment keys, whatever its stake credential. Discovery finds a claim by its payment key, so
+   * a payout's output 0 to such an address is the user's; change and the collateral return keep the exact rule.
+   */
+  isWalletPaymentAddress(address: Uint8Array): boolean;
   /** A CIP-113 smart-wallet address owned by one of the wallet's keys (see above). */
   isSmartWallet(address: Uint8Array): boolean;
 }
@@ -49,7 +56,7 @@ export function smartWalletAddress(plbScriptHash: string, keyHash: string, netwo
   return Uint8Array.of(0x10 | networkId, ...fromHex(plbScriptHash, 28), ...fromHex(keyHash, 28));
 }
 
-export function ownershipOf(wallet: WalletView, networkId: number, plbScriptHash: string | null): Ownership {
+export function ownershipOf(wallet: WalletView, networkId: number, plbScriptHashes: ReadonlySet<string>): Ownership {
   const paymentKeys = new Set<string>();
   const stakeKeys = new Set<string>();
   const utxos = new Map<string, TxOut>();
@@ -80,12 +87,20 @@ export function ownershipOf(wallet: WalletView, networkId: number, plbScriptHash
     isWalletKeyAddress(address: Uint8Array): boolean {
       return exact.has(toHex(address));
     },
+    isWalletPaymentAddress(address: Uint8Array): boolean {
+      try {
+        const view = parseAddress(address);
+        return view.type <= 7 && view.networkId === networkId && view.payment?.kind === 'key'
+          && paymentKeys.has(view.payment.hash);
+      } catch {
+        return false;
+      }
+    },
     isSmartWallet(address: Uint8Array): boolean {
-      if (!plbScriptHash) return false;
       try {
         const view = parseAddress(address);
         return view.type <= 3 && view.networkId === networkId && view.payment?.kind === 'script'
-          && view.payment.hash === plbScriptHash && view.stake?.kind === 'key'
+          && plbScriptHashes.has(view.payment.hash) && view.stake?.kind === 'key'
           && (paymentKeys.has(view.stake.hash) || stakeKeys.has(view.stake.hash));
       } catch {
         return false;

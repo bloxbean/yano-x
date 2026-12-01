@@ -1,14 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { cbor, map, tag, type Cbor } from '../test/cborenc';
 import { ADA, base, deployment, DELEGATE_SCRIPT, encodeTx, enterprise, exitClaim, get, input, INBOX_ADDR, INBOX_POLICY,
-  output, PAY_KEY, PLB_SCRIPT, response, rewardAddr, set, SHARD_ADDR, SMART_WALLET_ADDR, STAKE_KEY, STRANGER_ADDR,
-  STRANGER_KEY, TOKEN_POLICY, TOKEN_UNIT, TX_A, TX_B, TX_V, utxo, value, VAULT_ADDR, wallet, WALLET_ADDR,
-  type TxParts } from '../test/txfixture';
+  output, PAY_KEY, PLB_SCRIPT, PLB_SCRIPT_2, response, rewardAddr, set, SHARD_ADDR, SMART_WALLET_ADDR, STAKE_KEY, STRANGER_ADDR,
+  STRANGER_KEY, sourceTx, TOKEN_POLICY, TOKEN_UNIT, TX_A, TX_B, TX_V, utxo, value, VAULT_ADDR, VAULT_SOURCE, wallet,
+  WALLET_ADDR, type TxParts } from '../test/txfixture';
 import { concat } from './cbor';
 import { fromHex, toHex } from './hex';
 import type { WalletView } from './ownership';
 import type { ForcedRequestSpec } from './plutus';
 import { checkTransaction, type BuildResponse, type CheckContext, type CheckReport, type RuleId } from './txcheck';
+import { sortedInputs } from './txdecode';
 import { LOVELACE } from './value';
 
 const ada = (n: number) => new Map([[LOVELACE, BigInt(Math.round(n * ADA))]]);
@@ -49,6 +50,16 @@ describe('a well-formed exit passes every rule', () => {
     const card = new Map([[TOKEN_UNIT, 40n], [LOVELACE, 2_000_000n]]);
     const report = check(parts, { kind: 'BALANCE_EXIT', cardAmount: card, recipient: toHex(SMART_WALLET_ADDR) });
     expect(failing(report)).toEqual([]);
+  });
+
+  it('accepts an exit claim paid to the smart wallet of a second CIP-113 vault\'s PLB (item 25)', () => {
+    const second = base(PLB_SCRIPT_2, PAY_KEY, 0, 1);
+    const parts = set(exitClaim(), 1, [output(second, value(10 * ADA)), ...outputs(exitClaim()).slice(1)]);
+    const report = check(parts);
+    expect(failing(report)).toEqual([]);
+    expect(report.outputs[0].owner).toBe('smart-wallet');
+    expect(failing(check(parts, { deployment: deployment({ plbScriptHashes: new Set([PLB_SCRIPT]) }) })))
+      .toEqual(['payout', 'outputs']);
   });
 
   it('allows a stake-key holder signing a balance exit, and a withdrawal from the delegate script', () => {
@@ -130,6 +141,23 @@ describe('rule 1 is independent of the card', () => {
 });
 
 describe('rule 4: output 0 is the payout', () => {
+  it('accepts a payout to a wallet payment key under another stake credential, only as output 0 (item 26)', () => {
+    const otherStake = base(PAY_KEY, STRANGER_KEY);
+    const parts = set(exitClaim(), 1, [output(otherStake, value(10 * ADA)), ...outputs(exitClaim()).slice(1)]);
+    const report = check(parts);
+    expect(failing(report)).toEqual([]);
+    expect(report.outputs[0].owner).toBe('you');
+    // Not as change, not as a collateral return, not on another network, not for a kind that pays nothing.
+    const asChange = set(exitClaim(), 1, [...outputs(exitClaim()).slice(0, 2),
+      [otherStake, value(50 * ADA - 300_000)]]);
+    expect(failing(check(asChange))).toEqual(['wallet-value', 'outputs']);
+    expect(failing(check(set(exitClaim(), 16, output(otherStake, value(5 * ADA - 450_000)))))).toEqual(['collateral']);
+    const mainnet = set(exitClaim(), 1, [output(base(PAY_KEY, STRANGER_KEY, 1), value(10 * ADA)),
+      ...outputs(exitClaim()).slice(1)]);
+    expect(failing(check(mainnet))).toEqual(['payout', 'outputs']);
+    expect(failing(check(parts, { kind: 'CONSOLIDATE', cardAmount: null }))).toEqual(['outputs']);
+  });
+
   it('refuses a payout at another index than 0', () => {
     const [payout, vault, change] = outputs(exitClaim());
     const report = check(set(exitClaim(), 1, [vault, payout, change]));
@@ -215,6 +243,73 @@ describe('rule 12: inputs', () => {
   it('accepts the redeemer in the Conway map form', () => {
     const asMap = { ...exitClaim(), witnesses: [[5, map([[0, 1], [tag(121, []), [1, 2]]])]] as [number, Cbor][] };
     expect(failing(check(asMap))).toEqual([]);
+  });
+
+  const inputsDetail = (report: CheckReport) => report.rules.find((r) => r.id === 'inputs')!.detail.join(' | ');
+
+  it('refuses a script input whose creating transaction did not come with the build', () => {
+    for (const inputTxs of [[], undefined]) {
+      const report = check(exitClaim(), {}, { inputTxs });
+      expect(failing(report)).toEqual(['inputs']);
+      expect(inputsDetail(report)).toMatch(new RegExp(`${TX_V}#0 .*no transaction that created it`));
+    }
+  });
+
+  it('refuses a source transaction with another id, one without the output, and one that does not decode', () => {
+    // The same outputs in another body: its id is not the input's, so it proves nothing about TX_V#0.
+    const other = sourceTx(outputs(exitClaim()).slice(1, 2), 1_000_000);
+    expect(other.txId).not.toBe(TX_V);
+    const report = check(exitClaim(), {}, { inputTxs: [other.hex] });
+    expect(failing(report)).toEqual(['inputs']);
+    expect(inputsDetail(report)).toMatch(/no transaction that created it/);
+    const missing = set(exitClaim(), 0, tag(258, [input(TX_V, 5), input(TX_A, 0)]));
+    expect(inputsDetail(check(missing))).toMatch(new RegExp(`${TX_V}#5 .*has no output 5`));
+    const junk = check(exitClaim(), {}, { inputTxs: [VAULT_SOURCE.hex, '8100'] });
+    expect(failing(junk)).toEqual(['inputs']);
+    expect(inputsDetail(junk)).toMatch(/source transaction 1 cannot be read/);
+  });
+
+  /** Adds {@code extra} to the exit claim's inputs, with a spend redeemer for every non-wallet input. */
+  function spending(parts: TxParts, extra: string[]): TxParts {
+    const inputs = [`${TX_V}#0`, `${TX_A}#0`, ...extra];
+    const sorted = sortedInputs(inputs);
+    const redeemers = sorted.flatMap((op, index) => op.startsWith(TX_A) ? [] : [[0, index, tag(121, []), [1, 2]]]);
+    const withInputs = set(parts, 0, tag(258, inputs.map((op) => input(op.split('#')[0], Number(op.split('#')[1])))));
+    return { ...withInputs, witnesses: [[5, redeemers]] as [number, Cbor][] };
+  }
+
+  it('refuses an unreported UTxO at a wallet key, even with a redeemer, moved into a script output (item 22)', () => {
+    // The page pays burn refunds and releases to the key's enterprise address; the wallet does not list this one.
+    const unseen = sourceTx([output(enterprise(PAY_KEY), value(40 * ADA))]);
+    const parts = spending(set(exitClaim(), 1, [outputs(exitClaim())[0], output(VAULT_ADDR, value(130 * ADA)),
+      outputs(exitClaim())[2]]), [`${unseen.txId}#0`]);
+    const report = check(parts, {}, { inputTxs: [VAULT_SOURCE.hex, unseen.hex] });
+    expect(failing(report)).toEqual(['inputs']);
+    expect(inputsDetail(report)).toMatch(new RegExp(`${unseen.txId}#0 is at ${toHex(enterprise(PAY_KEY))}, which is `
+      + 'neither'));
+    // With no source at all it is refused too.
+    expect(failing(check(parts))).toEqual(['inputs']);
+  });
+
+  it('refuses the wallet\'s own CIP-113 smart wallet as an input of a balance exit (item 23)', () => {
+    const smart = sourceTx([output(SMART_WALLET_ADDR, value(2 * ADA, { [TOKEN_POLICY]: { '544f4b': 40 } }))]);
+    let parts = set(exitClaim(), 1, [outputs(exitClaim())[0],
+      output(VAULT_ADDR, value(92 * ADA, { [TOKEN_POLICY]: { '544f4b': 40 } })), outputs(exitClaim())[2]]);
+    parts = set(spending(parts, [`${smart.txId}#0`]), 14, tag(258, [fromHex(PAY_KEY)]));
+    const report = check(parts, { kind: 'BALANCE_EXIT', recipient: toHex(WALLET_ADDR) },
+      { inputTxs: [VAULT_SOURCE.hex, smart.hex] });
+    expect(failing(report)).toEqual(['inputs']);
+    expect(inputsDetail(report)).toMatch(new RegExp(`${smart.txId}#0 is at ${toHex(SMART_WALLET_ADDR)}`));
+  });
+
+  it('refuses any input the wallet did not report in a forced posting, even a proved deployment script input', () => {
+    for (const kind of ['FORCED_WITHDRAW', 'FORCED_RELEASE'] as const) {
+      const parts = { ...set(forcedRequest(), 0, tag(258, [input(TX_A, 0), input(TX_V, 0)])),
+        witnesses: [[5, [[0, 1, tag(121, []), [1, 2]], [1, 0, tag(121, []), [1, 2]]]]] as [number, Cbor][] };
+      const report = check(parts, request({ kind }));
+      expect(failing(report), kind).toEqual(['inputs']);
+      expect(inputsDetail(report)).toMatch(new RegExp(`${TX_V}#0 .*a forced request spends only your wallet's`));
+    }
   });
 });
 

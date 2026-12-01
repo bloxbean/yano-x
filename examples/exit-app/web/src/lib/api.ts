@@ -22,6 +22,8 @@ export interface Trigger {
   /** When it can be satisfied, if it is not yet. */
   atMs: number | null;
   detail: string | null;
+  /** For a censored-request trigger, the forced request's outpoint ("tx id#index"), which ENTER_EXIT_MODE takes. */
+  request?: string;
 }
 
 export interface StatusResponse {
@@ -177,11 +179,14 @@ export function triggersOf(status: StatusResponse): Trigger[] {
   return entries.map(([name, value]) => {
     const item = (value ?? {}) as Record<string, unknown>;
     const at = item.atMs ?? item.satisfiableAtMs ?? item.readyAtMs;
+    const request = typeof item.request === 'string' && /^[0-9a-f]{64}#\d{1,5}$/i.test(item.request)
+      ? item.request.toLowerCase() : undefined;
     return {
       name,
       satisfied: item.satisfied === true,
       atMs: typeof at === 'number' ? at : null,
-      detail: typeof item.detail === 'string' ? item.detail : typeof item.reason === 'string' ? item.reason : null
+      detail: typeof item.detail === 'string' ? item.detail : typeof item.reason === 'string' ? item.reason : null,
+      ...(request ? { request } : {})
     };
   });
 }

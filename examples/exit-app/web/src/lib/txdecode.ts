@@ -4,6 +4,7 @@
  * blake2b-256 is the transaction id. Field and output shapes follow the Conway CDDL; the decoding style (strict
  * shapes, refusing repeated map keys) follows examples/payments-client/src/lib/deposit.ts.
  */
+import { blake2b } from '@noble/hashes/blake2.js';
 import { arrayElementSpans, read, readAll, type Item } from './cbor';
 import { fromHex, toHex } from './hex';
 import { emptyValue, LOVELACE, unitOf, type Value } from './value';
@@ -338,6 +339,49 @@ export function decodeTransaction(txHex: string): DecodedTx {
   }
   return { bodyBytes, body, witnessSetBytes, redeemers, isValid: valid[0] === 0xf5,
     auxiliaryData: toHex(part(3)) !== 'f6' };
+}
+
+/** A transaction the builder supplied as the source of an input, as far as the input rule reads it. */
+export interface SourceTx {
+  /** blake2b-256 of the body's bytes exactly as they appear in the transaction. */
+  txId: string;
+  outputs: TxOut[];
+}
+
+/**
+ * The outputs of a transaction that created an input (rule 12), and its id. Only element 0 (the body, hashed as the
+ * raw bytes it is) and the body's key 1 (the outputs, legacy or post-Alonzo form) are read; no other field is decoded,
+ * so a transaction of an older era reads as well as a Conway one. The id is computed here: an input whose tx id is
+ * this id is an output of these bytes, whatever the builder claims.
+ */
+export function sourceOutput(txCborHex: string): SourceTx {
+  let tx: Uint8Array;
+  let spans: [number, number][];
+  try {
+    tx = fromHex(txCborHex);
+    spans = arrayElementSpans(tx).spans;
+  } catch (error) {
+    fail(`a source transaction is not a transaction (${error instanceof Error ? error.message : 'malformed'})`);
+  }
+  if (spans.length < 1) fail('a source transaction has no body');
+  const bodyBytes = tx.slice(spans[0][0], spans[0][1]);
+  const txId = toHex(blake2b(bodyBytes, { dkLen: 32 }));
+  let body: Item;
+  try {
+    body = readAll(bodyBytes);
+  } catch (error) {
+    fail(`source transaction ${txId} has a malformed body (${error instanceof Error ? error.message : 'malformed'})`);
+  }
+  if (body.kind !== 'map') fail(`source transaction ${txId} has no body map`);
+  const outputItems = body.entries.filter(([key]) => key.kind === 'uint' && key.value === 1n);
+  if (outputItems.length !== 1) fail(`source transaction ${txId} does not have exactly one output list`);
+  const list = outputItems[0][1];
+  if (list.kind !== 'array') fail(`source transaction ${txId} has outputs that are not a list`);
+  try {
+    return { txId, outputs: list.items.map((item, i) => decodeOutput(item, `output ${i}`)) };
+  } catch (error) {
+    fail(`source transaction ${txId}: ${error instanceof Error ? error.message : 'malformed'}`);
+  }
 }
 
 /** A CIP-30 UTxO: [transaction_input, transaction_output]. */
