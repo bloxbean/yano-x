@@ -110,14 +110,17 @@ export async function checkedRecipient(ctx: Pick<FlowContext, 'api' | 'info' | '
 
 /**
  * ADR-066: refuses, before any review or signature, a transfer (with {@code toAccount}) or a voluntary withdrawal
- * that the asset controls refuse now: the issuer pause, the account's hold or freeze, and the recipient's. The ledger
- * decides again at block time; a node that does not serve the controls routes (404) is not checked here.
+ * that the ledger refuses now: the asset's members' status and issuer pause (its registry entry in payments/info),
+ * then the sender's hold, freeze and KYC, then the recipient's (AssetControls.transferRefusal). KYC is read from
+ * accounts/{id}/kyc. The ledger decides again at block time; a node that does not serve a route (404) leaves that
+ * check to the ledger.
  */
-export async function checkControls(ctx: Pick<FlowContext, 'api' | 'account'>, vaultId: string,
+export async function checkControls(ctx: Pick<FlowContext, 'api' | 'account' | 'info'>, vaultId: string,
                                     toAccount?: string): Promise<void> {
-  const read = async (accountId: string) => {
+  const vault = ctx.info.vaults.find((entry) => entry.vaultId === vaultId);
+  const optional = async <T extends { accountId: string }>(read: () => Promise<T>, accountId: string) => {
     try {
-      const view = await ctx.api.accountControls(accountId);
+      const view = await read();
       if (view.accountId !== accountId) throw new Error('the node answered with another account\'s controls');
       return view;
     } catch (error) {
@@ -125,10 +128,26 @@ export async function checkControls(ctx: Pick<FlowContext, 'api' | 'account'>, v
       throw error;
     }
   };
-  const sender = await read(ctx.account.accountId);
+  if (toAccount && vault?.transfersEnabled === false) {
+    // payments/info alone settles it: the members' status or the issuer pause stops every transfer of the asset.
+    const code = vault.controls?.issuerPaused && ['ACTIVE', 'DEPOSITS_PAUSED'].includes(vault.status)
+      ? 'ASSET_PAUSED_BY_ISSUER' : 'TRANSFERS_PAUSED';
+    throw new ControlsRefusal(code, describeCode(code) ?? 'Transfers of this asset are paused.');
+  }
+  const from = ctx.account.accountId;
+  const sender = await optional(() => ctx.api.accountControls(from), from);
   if (!sender) return;
-  const recipient = toAccount ? await read(toAccount) : null;
-  const code = toAccount ? transferRefusal(sender, recipient, vaultId) : withdrawalRefusal(sender, vaultId);
+  let code: string | null;
+  if (toAccount) {
+    const [recipient, senderKyc, recipientKyc] = await Promise.all([
+      optional(() => ctx.api.accountControls(toAccount), toAccount),
+      optional(() => ctx.api.accountKyc(from), from),
+      optional(() => ctx.api.accountKyc(toAccount), toAccount),
+    ]);
+    code = transferRefusal(sender, recipient, vaultId, { vault, senderKyc, recipientKyc });
+  } else {
+    code = withdrawalRefusal(sender, vaultId, vault);
+  }
   if (code) throw new ControlsRefusal(code, describeCode(code) ?? 'The asset\'s controls refuse this now.');
 }
 

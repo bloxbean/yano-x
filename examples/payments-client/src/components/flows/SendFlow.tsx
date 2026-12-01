@@ -3,9 +3,9 @@ import { useState } from 'react';
 import { transfer } from '../../flows';
 import { formatUnits } from '../../lib/amounts';
 import { inputTicker } from '../../lib/display';
-import { withdrawalRefusal as senderRefusal } from '../../lib/controls';
+import { transferRefusal } from '../../lib/controls';
 import { describeCode } from '../../lib/errors';
-import { useAccountControls, useAccountView, usePayments } from '../../state';
+import { useAccountControls, useAccountKyc, useAccountView, usePayments } from '../../state';
 import { EscapeNote } from '../Controls';
 import { Button, ErrorBox, Field, inputClass, Modal } from '../../ui';
 import { AmountInput, AssetSelect, useAction } from '../common';
@@ -16,7 +16,10 @@ export function SendFlow({ onClose, initialVault }: { onClose: () => void; initi
   const { info, account, flow, track, toast } = usePayments();
   const view = useAccountView().data;
   const controls = useAccountControls(account?.accountId).data;
-  const vaults = (info?.vaults ?? []).filter((vault) => vault.transfersEnabled || vault.vaultId === initialVault);
+  const kyc = useAccountKyc(account?.accountId).data;
+  // A controlled asset stays listed while its transfers are refused, so the form can say why.
+  const vaults = (info?.vaults ?? []).filter((vault) => vault.transfersEnabled || !!vault.controls
+    || vault.vaultId === initialVault);
   const [vaultId, setVaultId] = useState(initialVault ?? vaults[0]?.vaultId ?? '');
   const [to, setTo] = useState('');
   const [amount, setAmount] = useState('');
@@ -25,8 +28,9 @@ export function SendFlow({ onClose, initialVault }: { onClose: () => void; initi
   const prefix = useNetworkId() === 1 ? '' : '_test';
   const vault = info?.vaults.find((entry) => entry.vaultId === vaultId);
   const balance = view?.balances.find((entry) => entry.vaultId === vaultId);
-  // ADR-066: the sender's hold, freeze or the issuer pause; the recipient's is checked before review (flows.ts).
-  const refused = controls ? senderRefusal(controls, vaultId) : null;
+  // ADR-066: the asset's pauses, then the sender's hold, freeze and KYC; the recipient's are checked before review
+  // (flows.ts checkControls).
+  const refused = controls ? transferRefusal(controls, null, vaultId, { vault, senderKyc: kyc }) : null;
 
   const go = () => action.run(async () => {
     const submitted = await transfer(flow(), { vaultId, to, amount });
@@ -58,7 +62,7 @@ export function SendFlow({ onClose, initialVault }: { onClose: () => void; initi
           <div role="alert" data-testid="controls-refusal"
             className="space-y-1 rounded-xl border border-rose/30 bg-rose/10 px-3 py-2 text-sm text-rose">
             <div>{describeCode(refused)} <span className="font-mono text-[11px]">({refused})</span></div>
-            <EscapeNote />
+            <EscapeNote cip113={vault?.trustLabels?.includes('ISSUER_CONTROLLED')} />
           </div>
         )}
         <RecipientCheck state={recipient} />

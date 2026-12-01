@@ -5,7 +5,7 @@ import { newestFirst } from '../../lib/chain';
 import { short } from '../../lib/display';
 import { involves } from '../../lib/explorer';
 import { restrictionOf } from '../../lib/controls';
-import { useAccountControls, useForcedTransfers, usePayments } from '../../state';
+import { useAccountControls, useAccountKyc, useForcedTransfers, usePayments } from '../../state';
 import { ForcedTransfers, HoldBanner, RestrictionBadges } from '../Controls';
 import { Badge, Button, EmptyState, ErrorBox, Skeleton } from '../../ui';
 import { BalanceCard } from '../Balances';
@@ -40,6 +40,7 @@ export function AccountPage({ accountId }: { accountId: string }) {
   const registered = !!view.data?.registered;
   const networkId = useNetworkId();
   const controls = useAccountControls(accountId);
+  const kyc = useAccountKyc(accountId);
   const forced = useForcedTransfers(accountId);
   const restrictedAssets = (controls.data?.assets ?? []).filter((asset) => asset.frozen || asset.issuerPaused);
   return (
@@ -87,7 +88,7 @@ export function AccountPage({ accountId }: { accountId: string }) {
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3" data-testid="explorer-balances">
           {view.isLoading && [0, 1].map((i) => <Skeleton key={i} className="h-48" />)}
           {view.data?.balances.map((balance) => (
-            <BalanceCard key={balance.vaultId} balance={balance} view={view.data} controls={controls.data}
+            <BalanceCard key={balance.vaultId} balance={balance} view={view.data} controls={controls.data} kyc={kyc.data}
               vault={info?.vaults.find((vault) => vault.vaultId === balance.vaultId)} />
           ))}
         </div>

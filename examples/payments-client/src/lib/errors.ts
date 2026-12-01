@@ -90,10 +90,10 @@ const MESSAGES: Record<string, string> = {
   UNPAYABLE_REFUND_ADDRESS: 'The open vault cannot refund to this wallet\'s address.',
   // ADR-066: asset controls. A control never stops a deposit, a forced withdrawal or an exit (I59, I62).
   ACCOUNT_FROZEN: 'The asset\'s issuer has frozen this account for this asset: it cannot send or withdraw it. '
-    + 'Deposits still credit, and a forced withdrawal or an exit still works.',
+    + 'Deposits still credit, and the ledger leaves a forced withdrawal and an exit available.',
   RECIPIENT_FROZEN: 'The asset\'s issuer has frozen the recipient\'s account for this asset: it cannot receive it.',
   ACCOUNT_HELD: 'The ledger\'s members have put this account on hold: it cannot send or withdraw any asset. '
-    + 'Deposits still credit, and a forced withdrawal or an exit still works.',
+    + 'Deposits still credit, and the ledger leaves a forced withdrawal and an exit available.',
   RECIPIENT_HELD: 'The ledger\'s members have put the recipient\'s account on hold: it cannot receive any asset.',
   ASSET_PAUSED_BY_ISSUER: 'The asset\'s issuer has paused its transfers and withdrawals in the ledger. Deposits, '
     + 'forced withdrawals and exits are unaffected.',
@@ -101,8 +101,10 @@ const MESSAGES: Record<string, string> = {
   THRESHOLD_TOO_LOW: 'With forced transfers enabled, the issuer admin and every forced-transfer authority need at '
     + 'least two signatures.',
   NO_ESCAPE_HATCH: 'This ledger has no forced-withdrawal escape hatch, so an account cannot be put on hold.',
-  KYC_REQUIRED: 'The asset requires the sender to hold a valid KYC attestation.',
-  RECIPIENT_KYC_REQUIRED: 'The asset requires the recipient to hold a valid KYC attestation.',
+  KYC_REQUIRED: 'This asset requires the sender to hold a valid KYC attestation from one of its trusted verifiers, '
+    + 'and this account has none now (none, expired or revoked). Deposits, withdrawals and exits are not gated by KYC.',
+  RECIPIENT_KYC_REQUIRED: 'This asset requires the recipient to hold a valid KYC attestation from one of its trusted '
+    + 'verifiers, and the recipient has none now.',
   ASSET_HELD: 'The ledger\'s members hold this asset after an issuer event: its transfers and withdrawals are paused.',
   NOT_FROZEN: 'The account is not frozen for this asset.',
   NOT_PAUSED: 'The asset is not paused by its issuer.',

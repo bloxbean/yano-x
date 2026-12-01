@@ -9,7 +9,7 @@ import type { Info } from '../lib/api';
 import { addressToBech32 } from '../lib/bech32';
 import { accountIdBech32 } from '../lib/ids';
 import { PAYMENT_KEY } from '../lib/intents';
-import { useAccountControls, useAccountView, usePayments, useSessions, useWithdrawals } from '../state';
+import { useAccountControls, useAccountKyc, useAccountView, usePayments, useSessions, useWithdrawals } from '../state';
 import { HoldBanner } from './Controls';
 import { Badge, Button, Card, Copy, ErrorBox, LiveDot, Skeleton } from '../ui';
 import { ActivityFeed } from './Activity';
@@ -34,6 +34,7 @@ export function Dashboard({ info }: { info: Info }) {
   const { account, credential, payLink, takePayLink } = usePayments();
   const view = useAccountView();
   const controls = useAccountControls(view.data?.registered ? account?.accountId : undefined);
+  const kyc = useAccountKyc(view.data?.registered ? account?.accountId : undefined);
   const [sheet, setSheet] = useState<Sheet>(null);
   const [link, setLink] = useState<string | null>(null);
   const registered = !!view.data?.registered;
@@ -82,7 +83,7 @@ export function Dashboard({ info }: { info: Info }) {
             <>
               <HoldBanner view={controls.data} />
               <Balances view={view.data} vaults={info.vaults} loading={view.isLoading} onDeposit={() => setSheet('deposit')}
-                controls={controls.data} />
+                controls={controls.data} kyc={kyc.data} />
               <HeldDeposits info={info} view={view.data} />
               <Panels info={info} onAction={setSheet} />
             </>

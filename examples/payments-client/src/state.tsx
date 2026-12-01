@@ -12,7 +12,8 @@ import {
   type DepositSubmitted, type FlowContext, type ReviewRequest, type Submitted
 } from './flows';
 import {
-  discoverChain, PaymentsApi, type AccountView, type Committed, type DepositRecordView, type Info, type ReceiptView
+  discoverChain, PaymentsApi, scanForcedTransfers, type AccountView, type Committed, type DepositRecordView,
+  type Info, type ReceiptView
 } from './lib/api';
 import type { Guidance } from './lib/recovery';
 import { loadConfig, loadScript, type ClientConfig } from './lib/config';
@@ -209,12 +210,24 @@ export function useAccountControls(accountId: string | undefined) {
   });
 }
 
+/** ADR-066 D6a: the account's KYC per controlled asset (polled; a node without the route answers 404). */
+export function useAccountKyc(accountId: string | undefined) {
+  const { api } = usePayments();
+  return useQuery({
+    queryKey: ['account-kyc', api?.chainId, accountId],
+    queryFn: () => api!.accountKyc(accountId!),
+    enabled: !!api && !!accountId,
+    refetchInterval: 15_000,
+    retry: 1,
+  });
+}
+
 /** ADR-066 D5: the forced transfers that moved this account's balance, newest first (one page). */
 export function useForcedTransfers(accountId: string | undefined) {
   const { api } = usePayments();
   return useQuery({
     queryKey: ['forced-transfers', api?.chainId, accountId],
-    queryFn: () => api!.forcedTransfers(accountId),
+    queryFn: () => scanForcedTransfers((before) => api!.forcedTransfers(accountId, before)),
     enabled: !!api && !!accountId,
     refetchInterval: 10_000,
     retry: 1,
@@ -237,7 +250,8 @@ export function useWithdrawals(enabled: boolean) {
 }
 
 function invalidateAccount(queries: QueryClient): void {
-  for (const key of ['account', 'sessions', 'withdrawals', 'info', 'account-controls', 'forced-transfers']) {
+  for (const key of ['account', 'sessions', 'withdrawals', 'info', 'account-controls', 'account-kyc',
+    'forced-transfers']) {
     void queries.invalidateQueries({ queryKey: [key] });
   }
 }

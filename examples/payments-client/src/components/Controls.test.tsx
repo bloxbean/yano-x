@@ -7,7 +7,8 @@ import type { AccountView, Balance, ForcedTransferView } from '../lib/api';
 import { accountIdBech32 } from '../lib/ids';
 import { ACCOUNT, accountControls, CONTROLLED_USDM, INFO, USDM } from '../test/fixtures';
 import { BalanceCard } from './Balances';
-import { ForcedTransfers, HoldBanner } from './Controls';
+import { ForcedTransfers, HoldBanner, KycLine } from './Controls';
+import { ISSUER_VECTORS } from '../test/issuerVectors';
 import { LedgerPanel } from './Ledger';
 
 const payments = vi.hoisted(() => ({
@@ -86,5 +87,35 @@ describe('the ledger panel', () => {
     const row = screen.getByTestId(`registry-${USDM.vaultId}`);
     expect(within(row).getByTestId('control-labels').textContent).toContain('Issuer can force transfers');
     expect(within(row).getByTestId('issuer-controls').textContent).toContain('admin 2-of-3');
+  });
+});
+
+describe('KYC status per asset (ADR-066 D6a), from the domain API\'s real answers', () => {
+  const r = ISSUER_VECTORS.responses;
+  const usdm = r.info.vaults.find((vault) => vault.ticker === 'USDM')!;
+  const eurc = r.info.vaults.find((vault) => vault.ticker === 'EURC')!;
+
+  it('shows verified, by which verifier and until when', () => {
+    render(<KycLine view={r.aliceKyc} vaultId={usdm.vaultId} />);
+    const line = screen.getByTestId('kyc-line');
+    expect(line.getAttribute('data-verified')).toBe('true');
+    expect(screen.getByTestId('kyc-text').textContent).toBe(`KYC verified until ${new Date(4_102_444_800_000)
+      .toLocaleDateString()}`);
+    expect(line.textContent).toContain('by verifier');
+    expect(line.textContent).toContain('no personal data');
+  });
+
+  it('shows what is missing where the asset requires KYC, and nothing for an asset without KYC', () => {
+    render(<KycLine view={r.aliceKyc} vaultId={eurc.vaultId} />);
+    expect(screen.getByTestId('kyc-text').textContent).toBe('Not KYC-verified: needed to send and receive this asset');
+    cleanup();
+    const { container } = render(<KycLine view={r.aliceKyc} vaultId={'01'.repeat(32)} />);
+    expect(container.textContent).toBe('');
+  });
+
+  it('adds the CIP-113 exit note to a controlled token\'s restriction', () => {
+    render(<BalanceCard balance={balance} view={view} vault={CONTROLLED_USDM} controls={accountControls({ frozen: true })} />);
+    expect(screen.getByTestId('cip113-exit-note').textContent).toMatch(/issuer's own rules on Cardano/);
+    expect(screen.getByTestId('escape-note').textContent).not.toMatch(/always works/);
   });
 });

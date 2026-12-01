@@ -463,7 +463,7 @@ function decodeObservation(body: Uint8Array, ctx: DecodeContext, topic: string):
 function decodeGovernance(body: Uint8Array): Partial<DecodedTx> {
   const items = array(readBounded(body), 3, 3, 'not a governance command');
   if (uint(items[0], 'governance version') !== 1n) fail('unknown governance version');
-  const action = array(items[2], 1, 3, 'governance action');
+  const action = array(items[2], 1, 6, 'governance action');
   const code = small(action[0], 'governance action');
   const sequence = uint(items[1], 'governance sequence');
   if (code === 0 && action.length === 3) {
@@ -473,6 +473,7 @@ function decodeGovernance(body: Uint8Array): Partial<DecodedTx> {
       governance: { sequence, command: 'ASSET_STATUS', vaultId: toHex(bytes(action[1], 'vault id', 32)),
         status: ASSET_STATUSES[status] } };
   }
+  if (code === 0) fail('asset status takes a vault and a status');
   if ((code === 1 || code === 2) && action.length === 1) {
     return { kind: 'governance', governance: { sequence, command: code === 1 ? 'PAUSE' : 'RESUME' } };
   }
@@ -601,24 +602,29 @@ export interface IssuerReceiptValue {
   vaultId: string;
   commandId: string;
   action: string;
+  /** The command's reason hash, for the actions that carry one. */
+  reasonHash: string | null;
   outcome: 'ACCEPTED' | 'REJECTED';
   reason: string;
   height: number;
 }
 
-/** IssuerReceiptV1 [1, vault_id, command_id, action, outcome, reason, height] from its state value. */
+/** IssuerReceiptV1 [1, vault_id, command_id, action, reason_hash / h'', outcome, reason, height] from its value. */
 export function decodeIssuerReceiptValue(valueHex: string): IssuerReceiptValue {
-  const items = array(readBounded(fromHex(valueHex)), 7, 7, 'the issuer receipt is malformed');
+  const items = array(readBounded(fromHex(valueHex)), 8, 8, 'the issuer receipt is malformed');
   if (uint(items[0], 'issuer receipt version') !== 1n) fail('unknown issuer receipt version');
-  const outcome = small(items[4], 'issuer receipt outcome');
+  const reasonHash = bytes(items[4], 'issuer receipt reason hash');
+  if (reasonHash.length !== 0 && reasonHash.length !== 32) fail('issuer receipt reason hash');
+  const outcome = small(items[5], 'issuer receipt outcome');
   if (outcome > 1) fail('issuer receipt outcome');
   return {
     vaultId: toHex(bytes(items[1], 'issuer receipt vault', 32)),
     commandId: toHex(bytes(items[2], 'issuer receipt command', 32)),
     action: ISSUER_ACTIONS[small(items[3], 'issuer receipt action')] ?? fail('issuer receipt action'),
+    reasonHash: reasonHash.length ? toHex(reasonHash) : null,
     outcome: outcome === 0 ? 'ACCEPTED' : 'REJECTED',
-    reason: text(items[5], 'issuer receipt reason'),
-    height: small(items[6], 'issuer receipt height'),
+    reason: text(items[6], 'issuer receipt reason'),
+    height: small(items[7], 'issuer receipt height'),
   };
 }
 
@@ -808,7 +814,12 @@ export function issuerReceiptOutcome(vaultId: string, commandId: string, txHeigh
   if (view.receipt && (view.receipt.outcome !== value.outcome || (view.receipt.reason ?? '') !== value.reason)) {
     return { state: 'inconsistent', text: 'The issuer receipt view disagrees with its own record value.', fact };
   }
-  if (value.outcome === 'ACCEPTED') return { state: 'accepted', text: `Applied at height ${value.height}.`, fact };
+  // One receipt per (vault, command id): it is the command's result. A second copy of the command (a replay, or the
+  // same message submitted twice) wrote nothing and shares it.
+  if (value.outcome === 'ACCEPTED') {
+    return { state: 'accepted', text: `The command was applied at height ${value.height}; a second copy of it `
+      + 'changes nothing.', fact };
+  }
   return { state: 'rejected', code: value.reason, text: describeCode(value.reason) ?? 'The ledger refused it.', fact };
 }
 

@@ -436,7 +436,7 @@ the chain's `minQueuedVaultLovelace` (`settlement.min-queued-vault-lovelace`,
 ADR-059 D11). The ledger never puts it in a settlement batch, because its payout
 would need min-UTxO from the operator's fee wallet, so only `Exit` can pay it.
 The client refuses such a withdrawal before the review and labels an existing
-one **Paid by exit**. The same holds for a forced `ALL` withdrawal of a balance
+one **Payable by exit**. The same holds for a forced `ALL` withdrawal of a balance
 below the payout minimum (ADR-066 D4): it is reserved, never queued, and paid by
 `Exit`, where the relayer or the holder adds the missing lovelace. Tokens received by transfer carry no min-ADA credit, so their
 owner has to deposit the asset from Cardano before withdrawing it (ADR-059
@@ -473,18 +473,28 @@ where a holder decides:
   role without its own holder is the admin's.
 - **Per account and asset**, on the dashboard and the explorer's account page:
   **Frozen** (the issuer, this asset), **Held** (the members, every asset) and
-  **Paused by issuer** badges, with what is refused.
-- **Before signing**, a send or a voluntary withdrawal that the controls refuse
-  is blocked with the ledger's code and its meaning, in the ledger's order: the
-  issuer pause, the sender's hold and freeze, then the recipient's hold and
-  freeze (`ASSET_PAUSED_BY_ISSUER`, `ACCOUNT_HELD`, `ACCOUNT_FROZEN`,
-  `RECIPIENT_HELD`, `RECIPIENT_FROZEN`). A controlled asset whose `canSend` or
-  `canReceive` is false for none of these reasons is the members'
-  `TRANSFERS_PAUSED`. The ledger decides again at block time.
-- **Always**, next to every restriction: deposits still credit, and a forced
-  withdrawal or an exit always works (ADR-066 I59, I62), with a link to the exit
-  app (`exitAppUrl` in `payments-client.json`, by default the exit app's
-  README).
+  **Paused by issuer** badges, with what is refused, and the account's KYC
+  status where the asset requires KYC (`accounts/{id}/kyc`): verified by which
+  verifier and until when, or what is missing. The ledger stores only the
+  verifier, the dates and a hash of the verifier's own record.
+- **Before signing**, a send that the ledger would refuse is blocked with its
+  code and meaning, in the ledger's order:
+  1. the members' asset status, then the issuer pause, from the asset's entry
+     in `payments/info` (`TRANSFERS_PAUSED`, `ASSET_PAUSED_BY_ISSUER`);
+  2. the sender's hold, freeze and KYC (`ACCOUNT_HELD`, `ACCOUNT_FROZEN`,
+     `KYC_REQUIRED`);
+  3. the recipient's hold, freeze and KYC (`RECIPIENT_HELD`, `RECIPIENT_FROZEN`,
+     `RECIPIENT_KYC_REQUIRED`).
+
+  KYC is read from `accounts/{id}/kyc`. A false `canSend` or `canReceive` that
+  no other flag explains is also read as missing KYC. A voluntary withdrawal is
+  blocked only by the issuer pause, a hold or a freeze: neither KYC nor the
+  members' pause gates it. The ledger decides again at block time.
+- **Next to every restriction**: deposits still credit, and no ledger control
+  blocks a forced withdrawal or an exit (ADR-066 I59, I62). The note links to
+  the exit app (`exitAppUrl` in `payments-client.json`, by default the exit
+  app's README). For an issuer-controlled (CIP-113) token it adds that the exit
+  still follows the issuer's own L1 rules.
 - **Forced transfers** that moved the account's balance are listed in the
   activity column and on the explorer's account page, each with its issuer
   command, reason hash and proof. The explorer decodes issuer commands
@@ -596,7 +606,11 @@ For asset controls (ADR-066): the pre-check's order and scope, the refusal codes
 the trust labels and authorities, the balance card, hold banner, forced-transfer
 records and ledger panel, the Send form's block, and the explorer's decoding of
 issuer commands, issuer receipts and forced-transfer records from vectors the
-Java contracts produced (`src/test/issuer-vectors-v1.json`).
+Java contracts produced
+(`ledgers/asset-payments/ledger/src/test/resources/asset-payments/issuer-vectors-v1.json`,
+asserted by `IssuerVectorsTest`, shared with the issuer console). The same file
+carries the domain API's real answers for an issuer-paused, KYC-gated asset,
+which the pre-check and KYC tests run against.
 
 ## End-to-end test
 
@@ -651,7 +665,9 @@ ADR-066 controls:
 - the asset's trust labels and its admin's and roles' M-of-N;
 - a forced transfer in the activity;
 - a send and a withdrawal blocked before signing (`ACCOUNT_FROZEN`);
-- a members' hold that covers every asset (`ACCOUNT_HELD`).
+- a members' hold that covers every asset (`ACCOUNT_HELD`);
+- KYC status, a send blocked for missing KYC (`KYC_REQUIRED`), and a withdrawal
+  of the same asset left open.
 
 It also refreshes `docs/screenshots/controls-*.png`.
 

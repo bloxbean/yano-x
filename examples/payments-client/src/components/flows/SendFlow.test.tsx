@@ -6,7 +6,7 @@ import { bech32Encode } from '../../lib/bech32';
 import { fromHex } from '../../lib/hex';
 import { accountIdBech32 } from '../../lib/ids';
 import { credentialFromAddress } from '../../lib/intents';
-import type { AccountControlsView } from '../../lib/api';
+import type { AccountControlsView, AccountKycView } from '../../lib/api';
 import { ACCOUNT, INFO, USDM } from '../../test/fixtures';
 
 const RECIPIENT_KEY = '0e'.repeat(28);
@@ -14,6 +14,7 @@ const RECIPIENT_ADDRESS = bech32Encode('addr_test', fromHex(`60${RECIPIENT_KEY}`
 const RECIPIENT_ACCOUNT = credentialFromAddress(fromHex(`60${RECIPIENT_KEY}`)).accountId;
 
 const controls: { current: AccountControlsView | undefined } = { current: undefined };
+const kyc: { current: AccountKycView | undefined } = { current: undefined };
 
 const api = {
   chainId: INFO.chainId,
@@ -26,6 +27,7 @@ vi.mock('../../state', () => ({
     toast: vi.fn() }),
   useAccountView: () => ({ data: undefined }),
   useAccountControls: () => ({ data: controls.current }),
+  useAccountKyc: () => ({ data: kyc.current }),
 }));
 
 const { SendFlow } = await import('./SendFlow');
@@ -33,6 +35,7 @@ const { SendFlow } = await import('./SendFlow');
 afterEach(cleanup);
 beforeEach(() => {
   controls.current = undefined;
+  kyc.current = undefined;
   HTMLDialogElement.prototype.showModal ??= function showModal(this: HTMLDialogElement) { this.setAttribute('open', ''); };
   api.address.mockReset().mockImplementation(async (hex: string) => ({
     accountId: credentialFromAddress(fromHex(hex)).accountId, networkMatches: true }));
@@ -110,6 +113,18 @@ describe('the Send form under ADR-066 controls', () => {
     typeTo(RECIPIENT_ADDRESS);
     await waitFor(() => expect(screen.getByTestId('transfer-go').hasAttribute('disabled')).toBe(false));
     expect(screen.queryByTestId('controls-refusal')).toBeNull();
+  });
+
+  it('blocks a sender without the KYC the asset requires, from the account\'s KYC view', () => {
+    controls.current = view({});
+    controls.current.assets[0] = { ...controls.current.assets[0], canSend: true, canReceive: true };
+    kyc.current = { accountId: ACCOUNT.accountId, committed: INFO.committed, assets: [{ vaultId: USDM.vaultId,
+      asset: USDM.asset, ticker: 'USDM', decimals: 6, kycEnabled: true, requireSender: true, requireReceiver: false,
+      verified: false, canSendByKyc: false, canReceiveByKyc: true, attestations: [] }] };
+    render(<QueryClientProvider client={new QueryClient()}><SendFlow onClose={() => {}} initialVault={USDM.vaultId} />
+    </QueryClientProvider>);
+    expect(screen.getByTestId('controls-refusal').textContent).toMatch(/KYC attestation.*\(KYC_REQUIRED\)/);
+    expect(screen.getByTestId('transfer-go').hasAttribute('disabled')).toBe(true);
   });
 
   it('names the issuer pause first, as the ledger does', () => {

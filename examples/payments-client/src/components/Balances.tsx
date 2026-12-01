@@ -1,19 +1,19 @@
 import { ArrowDownToLine, Coins, Info as InfoIcon } from 'lucide-react';
-import type { AccountControlsView, AccountView, Balance, VaultView } from '../lib/api';
+import type { AccountControlsView, AccountKycView, AccountView, Balance, VaultView } from '../lib/api';
 import { restrictionOf, trustLabelText } from '../lib/controls';
 import { formatUnits } from '../lib/amounts';
 import { assetIdText, factOf, listingBadge, listingText, inputTicker, vaultLabel, vaultStatus } from '../lib/display';
 import { Badge, Button, Card, EmptyState, Skeleton } from '../ui';
 import { ProofCheck } from './common';
-import { ControlLabels, IssuerControls, RestrictionBadges, RestrictionNotice } from './Controls';
+import { ControlLabels, IssuerControls, KycLine, RestrictionBadges, RestrictionNotice } from './Controls';
 
 /**
  * One asset's balance: available, reserved for withdrawals, and the min-ADA credit, with its proof; for a controlled
  * asset (ADR-066 D9) its issuer's powers with each authority's M-of-N, and whether this account is frozen, held or
  * paused for it.
  */
-export function BalanceCard({ balance, view, vault, controls }: { balance: Balance; view: AccountView; vault?: VaultView;
-  controls?: AccountControlsView }) {
+export function BalanceCard({ balance, view, vault, controls, kyc }: { balance: Balance; view: AccountView;
+  vault?: VaultView; controls?: AccountControlsView; kyc?: AccountKycView }) {
   const partial = view.reservedFrom?.complete === false;
   const restriction = restrictionOf(controls, balance.vaultId);
   // The registry's labels (ISSUER_CONTROLLED and the declared powers); the current controls drop relaxed powers.
@@ -69,7 +69,10 @@ export function BalanceCard({ balance, view, vault, controls }: { balance: Balan
           <dd className="font-mono text-ink" data-testid="min-ada">{formatUnits(balance.minAdaCredit, 6)} ADA</dd>
         </div>
       </dl>
-      <div className="relative mt-3"><RestrictionNotice restriction={restriction} /></div>
+      <div className="relative mt-3 space-y-2">
+        <KycLine view={kyc} vaultId={balance.vaultId} />
+        <RestrictionNotice restriction={restriction} cip113={registry.includes('ISSUER_CONTROLLED')} />
+      </div>
       {vault?.controls && <div className="relative mt-3"><IssuerControls controls={vault.controls} compact /></div>}
       <div className="relative mt-4 border-t border-line/70 pt-3">
         <ProofCheck fact={factOf(balance.proof, view.committed)} />
@@ -78,9 +81,9 @@ export function BalanceCard({ balance, view, vault, controls }: { balance: Balan
   );
 }
 
-export function Balances({ view, vaults, loading, onDeposit, controls }: {
+export function Balances({ view, vaults, loading, onDeposit, controls, kyc }: {
   view: AccountView | undefined; vaults: VaultView[]; loading: boolean; onDeposit: () => void;
-  controls?: AccountControlsView;
+  controls?: AccountControlsView; kyc?: AccountKycView;
 }) {
   return (
     <section className="space-y-3" aria-labelledby="balances-title">
@@ -94,7 +97,7 @@ export function Balances({ view, vaults, loading, onDeposit, controls }: {
             <Skeleton className="h-12 w-full" /></Card>
         ))}
         {view?.balances.map((balance) => (
-          <BalanceCard key={balance.vaultId} balance={balance} view={view} controls={controls}
+          <BalanceCard key={balance.vaultId} balance={balance} view={view} controls={controls} kyc={kyc}
             vault={vaults.find((vault) => vault.vaultId === balance.vaultId)} />
         ))}
       </div>

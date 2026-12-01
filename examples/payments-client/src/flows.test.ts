@@ -4,11 +4,12 @@ import {
   releaseDeposit, runIntent,
   readReceipt, scopesOf, transfer, unlistedTarget, withdraw, type FlowContext
 } from './flows';
-import { ControlsRefusal } from './lib/controls';
+import { ControlsRefusal, transferRefusal, withdrawalRefusal } from './lib/controls';
+import { ISSUER_VECTORS } from './test/issuerVectors';
 import { describeCode, errorMessage } from './lib/errors';
 import { receiptKeyHex } from './lib/explorer';
 import { depositQuery, EXPIRY_GRACE_MS, intentState, receiptQuery } from './state';
-import { ApiError, type AccountControlsView, type AssetControlStatus, type AssetInstructions, type DepositLookup,
+import { ApiError, type AccountControlsView, type AccountKycView, type AssetControlStatus, type AssetInstructions, type DepositLookup,
   type PaymentsApi } from './lib/api';
 import { bech32Encode } from './lib/bech32';
 import { accountIdBech32 } from './lib/ids';
@@ -46,6 +47,10 @@ function fakeApi(overrides: { encode?: 'wrong'; prepare?: 'wrong'; unregistered?
       if (overrides.noControlsRoute) throw new ApiError(404, 'UNKNOWN_ROUTE', 'no such route');
       return { chainId: INFO.chainId, accountId: id, committed: INFO.committed, held: false, hold: null,
         holdProof: proofRef, assets: [], ...overrides.controls?.[id] };
+    }),
+    accountKyc: vi.fn(async (id: string): Promise<AccountKycView> => {
+      if (overrides.noControlsRoute) throw new ApiError(404, 'UNKNOWN_ROUTE', 'no such route');
+      return { accountId: id, committed: INFO.committed, assets: [] };
     }),
     account: vi.fn(async (id: string) => ({ accountId: id, registered: id !== overrides.unregistered,
       owner: { credentialKind: 'PAYMENT_KEY', keyHash: id === overrides.rotated ? '99'.repeat(28) : OTHER_KEY },
@@ -519,5 +524,57 @@ describe('an honest node whose proof route is down', () => {
     const receipt = await receiptQuery(api, intent).queryFn();
     expect(intentState(intent, { data: receipt }, 1).state).toBe('accepted');
     expect(down).not.toHaveBeenCalled();
+  });
+});
+
+describe('the pre-check against the domain API\'s real answers (IssuerVectorsTest responses)', () => {
+  const r = ISSUER_VECTORS.responses;
+  const usdm = r.info.vaults.find((vault) => vault.ticker === 'USDM')!;
+  const eurc = r.info.vaults.find((vault) => vault.ticker === 'EURC')!;
+  const alice = credentialFromAddress(fromHex(ISSUER_VECTORS.wallets[0].address));
+
+  function realApi(views: Partial<Record<'aliceControls' | 'bobControls' | 'aliceKyc' | 'bobKyc', unknown>> = {}) {
+    const all = { ...r, ...views } as typeof r;
+    const pick = (id: string, a: unknown, b: unknown) => (id === r.aliceAccountId ? a : b);
+    return {
+      ...fakeApi().api,
+      accountControls: vi.fn(async (id: string) => pick(id, all.aliceControls, all.bobControls)),
+      accountKyc: vi.fn(async (id: string) => pick(id, all.aliceKyc, all.bobKyc)),
+    };
+  }
+
+  function realContext(api: unknown) {
+    return { ...context(api), info: { ...INFO, vaults: r.info.vaults }, credential: alice, account: alice };
+  }
+
+  it('reads the issuer pause from payments/info (transfersEnabled false) before any account read', async () => {
+    expect(usdm.transfersEnabled).toBe(false);
+    const api = realApi();
+    const failure = await transfer(realContext(api), { vaultId: usdm.vaultId, to: r.bobAccountId, amount: '1' })
+      .then(() => null, (error: unknown) => error);
+    expect((failure as ControlsRefusal).code).toBe('ASSET_PAUSED_BY_ISSUER');
+    expect(api.accountControls).not.toHaveBeenCalled();
+  });
+
+  it('refuses a sender without the KYC the asset requires, from accounts/{id}/kyc', async () => {
+    // Alice holds V2's attestation, which EURC does not trust.
+    expect(eurc.transfersEnabled).toBe(true);
+    const failure = await transfer(realContext(realApi()), { vaultId: eurc.vaultId, to: r.bobAccountId, amount: '1' })
+      .then(() => null, (error: unknown) => error);
+    expect((failure as ControlsRefusal).code).toBe('KYC_REQUIRED');
+    expect(errorMessage(failure)).toMatch(/KYC attestation.*\(KYC_REQUIRED\)$/);
+  });
+
+  it('maps a recipient without KYC to RECIPIENT_KYC_REQUIRED, and keeps KYC out of withdrawals', () => {
+    // Alice on USDM with the pause lifted: verified by V2. Bob: no attestation, and USDM requires one to receive.
+    const lifted = { ...r.aliceControls, assets: r.aliceControls.assets.map((asset) => asset.vaultId === usdm.vaultId
+      ? { ...asset, issuerPaused: false, transfersEnabled: true, canSend: true, canReceive: true } : asset) };
+    const bob = { ...r.bobControls, assets: r.bobControls.assets.map((asset) => ({ ...asset, issuerPaused: false })) };
+    expect(transferRefusal(lifted, bob, usdm.vaultId, { senderKyc: r.aliceKyc, recipientKyc: r.bobKyc }))
+      .toBe('RECIPIENT_KYC_REQUIRED');
+    // Without the KYC views, canReceive (which the node computes with KYC) says the same.
+    expect(transferRefusal(lifted, bob, usdm.vaultId)).toBe('RECIPIENT_KYC_REQUIRED');
+    expect(withdrawalRefusal(r.bobControls, eurc.vaultId, eurc)).toBeNull();
+    expect(withdrawalRefusal(r.aliceControls, usdm.vaultId, usdm)).toBe('ASSET_PAUSED_BY_ISSUER');
   });
 });

@@ -5,6 +5,7 @@ import {
   DEPOSIT_ID, DEPOSIT_MESSAGE, DEPOSIT_RECORD, LIVE_ACCOUNT, LIVE_ADA_VAULT, MEMBER, WITHDRAW_INTENT_ID,
   WITHDRAW_MESSAGE, WITHDRAW_RECEIPT
 } from '../test/explorer-fixtures';
+import { ISSUER_VECTORS } from '../test/issuerVectors';
 import { encode, type CborValue } from './cbor';
 import { MAX_BODY_BYTES, parseMessage, type ChainMessage } from './chain';
 import {
@@ -257,16 +258,7 @@ describe('outcomes bound to the message', () => {
 
 // ------------------------------------------------------------------ ADR-066 issuer commands and controls records
 
-/** ADR-066 vectors from the Java contracts (IssuerCommandV1, ControlRecords); see the file's _comment. */
-const issuerVectors = JSON.parse(readFileSync(fileURLToPath(new URL('../test/issuer-vectors-v1.json', import.meta.url)),
-  'utf8')) as {
-  domainId: string; vaultId: string; commandId: string; notAfterMs: number; reasonHash: string;
-  wallets: { keyHash: string }[]; authority: { threshold: number; keys: string[] };
-  bodies: Record<'FREEZE_ACCOUNT' | 'UNFREEZE_ACCOUNT' | 'FORCED_TRANSFER' | 'FORCED_TRANSFER_SMALL' | 'ROTATE_ADMIN'
-    | 'SET_ROLE' | 'SET_ROLE_CLEAR' | 'PAUSE_TRANSFERS' | 'RESUME_TRANSFERS', string>;
-  signed: { body: string; message: string };
-  forcedTransferRecord: string; issuerReceipt: string; issuerReceiptAccepted: string;
-};
+const issuerVectors = ISSUER_VECTORS;
 
 describe('decoding issuer commands (ADR-066 D3), from the Java contracts\' vectors', () => {
   const v = issuerVectors;
@@ -313,7 +305,9 @@ describe('decoding issuer commands (ADR-066 D3), from the Java contracts\' vecto
       committed: { height: 50, stateRoot: '3c'.repeat(32) }, found,
       proof: { keyHex: key, valueHex, height: 50, proofPath: '' } });
     expect(decodeIssuerReceiptValue(v.issuerReceipt)).toMatchObject({ action: 'FORCED_TRANSFER', outcome: 'REJECTED',
-      reason: 'RECIPIENT_FROZEN', height: 43 });
+      reasonHash: v.reasonHash, reason: 'RECIPIENT_FROZEN', height: 43 });
+    expect(decodeIssuerReceiptValue(v.issuerReceiptAccepted)).toMatchObject({ action: 'SET_ROLE', reasonHash: null,
+      outcome: 'ACCEPTED', height: 44 });
     const rejected = issuerReceiptOutcome(v.vaultId, v.commandId, 40, view(v.issuerReceipt));
     expect(rejected).toMatchObject({ state: 'rejected', code: 'RECIPIENT_FROZEN' });
     expect(rejected.text).toMatch(/frozen the recipient/);
@@ -329,6 +323,20 @@ describe('decoding issuer commands (ADR-066 D3), from the Java contracts\' vecto
   it('decodes a ForcedTransferRecordV1', () => {
     expect(decodeForcedTransferValue(v.forcedTransferRecord)).toEqual({ vaultId: v.vaultId, commandId: v.commandId,
       from: '11'.repeat(28), to: '22'.repeat(28), amount: 25n, reasonHash: v.reasonHash, height: 42 });
+  });
+
+  it('decodes the issuer\'s SET_KYC_POLICY and shows governance actions of up to six fields', () => {
+    const head = v.signed.message.slice(0, 2);
+    const rest = v.signed.message.slice(2 + v.signed.body.length);
+    expect(decode(msg(ISSUER_TOPIC, head + v.bodies.SET_KYC_POLICY + rest)).issuer?.action).toBe('SET_KYC_POLICY');
+    // ASSET_REWIRE: [5, params_policy, [tx_id, index], transfer, third_party, unfracking].
+    const rewire = decode(msg(GOVERNANCE_TOPIC, encode([1, 9, [5, fromHex('aa'.repeat(28)),
+      [fromHex('bb'.repeat(32)), 0], fromHex('cc'.repeat(28)), fromHex('dd'.repeat(28)), fromHex('ee'.repeat(28))]])));
+    expect(rewire.error).toBeUndefined();
+    expect(rewire.governance).toMatchObject({ command: 'OTHER', code: 5 });
+    const register = decode(msg(GOVERNANCE_TOPIC, encode([1, 10, [6, [fromHex('aa'.repeat(28)), fromHex('4e')],
+      'NEWT', 2]])));
+    expect(register.governance).toMatchObject({ command: 'OTHER', code: 6 });
   });
 
   it('decodes the members\' account hold, resume and controls relaxation (governance 7-9)', () => {

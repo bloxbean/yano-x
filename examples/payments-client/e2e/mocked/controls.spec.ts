@@ -12,7 +12,18 @@ const BASE = `/api/v1/plugins/org.yanoproject.x.asset-payments/chains/${CHAIN}/p
 const OTHER = 'cd'.repeat(28);
 const proof = { keyHex: 'aa', valueHex: null, height: 9, proofPath: '' };
 
-async function mockNode(page: Page, flags: { frozen?: boolean; held?: boolean }): Promise<void> {
+type Flags = { frozen?: boolean; held?: boolean; kyc?: 'verified' | 'missing' };
+
+function kycView(accountId: string, kyc: Flags['kyc']) {
+  const verified = kyc === 'verified';
+  return { accountId, committed: INFO.committed, assets: kyc ? [{ vaultId: USDM.vaultId, asset: USDM.asset,
+    ticker: 'USDM', decimals: 6, kycEnabled: true, requireSender: true, requireReceiver: true, verified,
+    canSendByKyc: verified, canReceiveByKyc: verified, attestations: [{ verifier: 'ab'.repeat(28), proof,
+      ...(verified ? { seq: 3, issuedAtMs: 1_764_000_000_000, expiresAtMs: 4_102_444_800_000, revoked: false,
+        validNow: true, claimsHash: 'c1'.repeat(32) } : {}) }] }] : [] };
+}
+
+async function mockNode(page: Page, flags: Flags): Promise<void> {
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
     const path = url.pathname;
@@ -34,7 +45,13 @@ async function mockNode(page: Page, flags: { frozen?: boolean; held?: boolean })
       return json({ accountId: OTHER, committed, registered: true, owner: { credentialKind: 'PAYMENT_KEY',
         keyHash: 'ee'.repeat(28) }, proof, balances: [] });
     }
-    if (rest === `accounts/${ACCOUNT.accountId}/controls`) return json(accountControls(flags));
+    if (rest === `accounts/${ACCOUNT.accountId}/controls`) {
+      const view = accountControls(flags);
+      if (flags.kyc === 'missing') view.assets[0] = { ...view.assets[0], canSend: false, canReceive: false };
+      return json(view);
+    }
+    if (rest === `accounts/${ACCOUNT.accountId}/kyc`) return json(kycView(ACCOUNT.accountId, flags.kyc));
+    if (rest === `accounts/${OTHER}/kyc`) return json(kycView(OTHER, flags.kyc ? 'verified' : undefined));
     if (rest === `accounts/${OTHER}/controls`) return json(accountControls({}, OTHER));
     if (rest.endsWith('/sessions')) return json({ grants: [], committed });
     if (rest.endsWith('/withdrawals')) return json({ withdrawals: [], nextBefore: null });
@@ -62,7 +79,7 @@ function installWallet(address: string): void {
     enable: async () => api } };
 }
 
-async function open(page: Page, flags: { frozen?: boolean; held?: boolean }): Promise<void> {
+async function open(page: Page, flags: Flags): Promise<void> {
   await page.addInitScript(installWallet, ACCOUNT.addressHex);
   await mockNode(page, flags);
   await page.goto('/');
@@ -78,13 +95,15 @@ async function shot(page: Page, name: string): Promise<void> {
 }
 
 test('a frozen account sees why, what still works, the issuer\'s authorities and the forced transfer', async ({ page }) => {
-  await open(page, { frozen: true });
+  await open(page, { frozen: true, kyc: 'verified' });
   const card = page.getByTestId(`balance-${USDM.vaultId}`);
   await expect(card.getByTestId('badge-frozen')).toBeVisible();
   await expect(card.getByTestId('label-ISSUER_CONTROLLED')).toBeVisible();
   await expect(card.getByTestId('control-labels')).toContainText('Issuer can force transfers');
   await expect(card.getByTestId('restriction-notice')).toContainText('frozen this account for this asset');
   await expect(card.getByTestId('escape-note')).toContainText('Deposits still credit');
+  await expect(card.getByTestId('cip113-exit-note')).toContainText('issuer\'s own rules');
+  await expect(card.getByTestId('kyc-line')).toHaveAttribute('data-verified', 'true');
   await expect(card.getByTestId('exit-app-link')).toHaveAttribute('href', /exit-app/);
   await card.getByTestId('issuer-controls').locator('summary').click();
   await expect(card.getByTestId('issuer-controls').getByTestId('m-of-n').first()).toHaveText('2-of-3');
@@ -116,4 +135,20 @@ test('a held account sees the members\' hold for every asset', async ({ page }) 
   await page.getByTestId('action-send').click();
   await page.getByTestId('transfer-vault').selectOption(ADA.vaultId);
   await expect(page.getByTestId('controls-refusal')).toContainText('ACCOUNT_HELD');
+});
+
+test('an account without the KYC an asset requires is told so and cannot send it', async ({ page }) => {
+  await open(page, { kyc: 'missing' });
+  const card = page.getByTestId(`balance-${USDM.vaultId}`);
+  await expect(card.getByTestId('kyc-text')).toHaveText('Not KYC-verified: needed to send and receive this asset');
+  await page.getByTestId('action-send').click();
+  await page.getByTestId('transfer-vault').selectOption(USDM.vaultId);
+  await expect(page.getByTestId('controls-refusal')).toContainText('KYC_REQUIRED');
+  await expect(page.getByTestId('transfer-go')).toBeDisabled();
+  await shot(page, 'controls-kyc-required.png');
+  // KYC never gates a withdrawal.
+  await page.getByTestId('modal-close').click();
+  await page.getByTestId('action-withdraw').click();
+  await page.getByTestId('withdraw-vault').selectOption(USDM.vaultId);
+  await expect(page.getByTestId('controls-refusal')).toHaveCount(0);
 });

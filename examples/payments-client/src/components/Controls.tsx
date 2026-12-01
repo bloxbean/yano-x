@@ -4,11 +4,12 @@
  * stay available, and the forced-transfer records that moved the account's balance.
  */
 import clsx from 'clsx';
-import { Ban, ExternalLink, Gavel, Lock, PauseCircle, ShieldAlert, Users } from 'lucide-react';
-import type { AccountControlsView, ControlsView, ForcedTransferView, Info } from '../lib/api';
+import { Ban, BadgeCheck, ExternalLink, Gavel, Lock, PauseCircle, ShieldAlert, ShieldQuestion, Users } from 'lucide-react';
+import type { AccountControlsView, AccountKycView, ControlsView, ForcedTransferView, Info } from '../lib/api';
 import { formatUnits } from '../lib/amounts';
 import {
-  authorityRows, controlLabels, ESCAPE_NOTE, restricted, restrictionText, trustLabelText, type Restriction
+  authorityRows, CIP113_EXIT_NOTE, controlLabels, ESCAPE_NOTE, kycSummary, restricted, restrictionText,
+  trustLabelText, type Restriction
 } from '../lib/controls';
 import { factOf, short, vaultLabel } from '../lib/display';
 import { usePayments } from '../state';
@@ -42,13 +43,16 @@ export function RestrictionBadges({ restriction }: { restriction: Restriction })
   </>);
 }
 
-/** What still works for a restricted account: deposits credit; forced withdrawal and exit are always available. */
-export function EscapeNote({ className }: { className?: string }) {
+/**
+ * What the ledger's controls leave available: deposits credit, and a forced withdrawal and an exit stay open. For a
+ * CIP-113 token ({@code cip113}) the exit still follows the issuer's own L1 rules (ADR-066 D1, §1.5).
+ */
+export function EscapeNote({ className, cip113 }: { className?: string; cip113?: boolean }) {
   const { config } = usePayments();
   const href = config?.exitAppUrl;
   return (
     <p className={clsx('text-[11px] text-muted', className)} data-testid="escape-note">
-      {ESCAPE_NOTE}{href && <>{' '}
+      {ESCAPE_NOTE}{cip113 && <> <span data-testid="cip113-exit-note">{CIP113_EXIT_NOTE}</span></>}{href && <>{' '}
         <a href={href} target="_blank" rel="noopener noreferrer" data-testid="exit-app-link"
           className="inline-flex items-center gap-0.5 font-medium text-accent-strong hover:underline">
           How to force a withdrawal or exit <ExternalLink size={11} /></a></>}
@@ -57,14 +61,14 @@ export function EscapeNote({ className }: { className?: string }) {
 }
 
 /** A balance card's notice for a restricted account and asset. */
-export function RestrictionNotice({ restriction }: { restriction: Restriction }) {
+export function RestrictionNotice({ restriction, cip113 }: { restriction: Restriction; cip113?: boolean }) {
   const text = restrictionText(restriction);
   if (!restricted(restriction) || !text) return null;
   return (
     <div role="status" data-testid="restriction-notice"
       className="space-y-1 rounded-xl border border-rose/30 bg-rose/5 px-3 py-2 text-xs text-rose">
       <div className="flex gap-1.5"><ShieldAlert size={13} className="mt-0.5 shrink-0" /><span>{text}</span></div>
-      <EscapeNote />
+      <EscapeNote cip113={cip113} />
     </div>
   );
 }
@@ -121,7 +125,7 @@ export function IssuerControls({ controls, compact }: { controls: ControlsView; 
 /** The forced transfers that moved this account's balance (ADR-066 D5), newest first, each with its proof. */
 export function ForcedTransfers({ accountId, info, page, loading, error, title = 'Forced transfers', hideEmpty }: {
   accountId: string; info: Info; page: { forcedTransfers: ForcedTransferView[]; committed: { height: number;
-    stateRoot: string } } | undefined; loading: boolean; error?: unknown; title?: string;
+    stateRoot: string }; complete?: boolean } | undefined; loading: boolean; error?: unknown; title?: string;
   /** Renders nothing until there is a record (the activity feed). */
   hideEmpty?: boolean;
 }) {
@@ -135,7 +139,11 @@ export function ForcedTransfers({ accountId, info, page, loading, error, title =
         className="text-rose" /> {title}</h3>
       {loading && <Skeleton className="h-16 w-full" />}
       {!!error && <ErrorBox>Cannot read the forced transfers: {(error as Error).message}</ErrorBox>}
-      {!loading && records.length === 0 && !error && (
+      {!loading && records.length === 0 && !error && page?.complete === false && (
+        <p className="text-xs text-muted" data-testid="forced-partial">None among the newest records the node scanned;
+          older ones may exist.</p>
+      )}
+      {!loading && records.length === 0 && !error && page?.complete !== false && (
         <EmptyState icon={<Gavel size={18} />} title="No forced transfers">
           The issuer of a controlled asset can move a balance only with its forced-transfer authority's signatures;
           every such move is listed here.</EmptyState>
@@ -166,5 +174,25 @@ export function ForcedTransfers({ accountId, info, page, loading, error, title =
         );
       })}
     </section>
+  );
+}
+
+/** The account's KYC for one asset (ADR-066 D6a): verified by which verifier and until when, or what is missing. */
+export function KycLine({ view, vaultId }: { view: AccountKycView | undefined; vaultId: string }) {
+  const summary = kycSummary(view, vaultId);
+  if (!summary) return null;
+  return (
+    <div className={clsx('flex flex-wrap items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs',
+      summary.verified ? 'border-accent/30 bg-accent/5 text-accent-strong'
+        : summary.required ? 'border-amber/30 bg-amber/10 text-amber' : 'border-line bg-surface-2 text-muted')}
+      data-testid="kyc-line" data-verified={summary.verified}>
+      {summary.verified ? <BadgeCheck size={13} /> : <ShieldQuestion size={13} />}
+      <span data-testid="kyc-text">{summary.text}</span>
+      {summary.verifier && <span className="text-faint">by verifier <Mono title={summary.verifier}>
+        {short(summary.verifier, 6)}</Mono></span>}
+      <span className="w-full text-[10px] text-faint">The ledger keeps only the verifier, the dates and a hash of the
+        verifier's own record: no personal data.{view?.checkedAtBlockTimeMs === undefined && view?.checkedAtMs
+          ? ' Judged by the node\'s clock; the ledger judges at block time.' : ''}</span>
+    </div>
   );
 }

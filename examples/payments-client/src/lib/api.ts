@@ -123,6 +123,10 @@ export interface AssetControlStatus {
   frozen: boolean;
   freeze: IssuerFlagView | null;
   issuerPaused: boolean;
+  /** Whether the asset's transfers are enabled at all: the members' status and the issuer pause (K5). */
+  transfersEnabled?: boolean;
+  /** With KYC set: whether the account holds a valid attestation (null: no KYC policy). */
+  kycVerified?: boolean | null;
   canSend: boolean;
   canReceive: boolean;
   freezeProof: ProofRef;
@@ -137,6 +141,43 @@ export interface AccountControlsView {
   hold: { reasonHash: string; decisionSequence: number; height: number } | null;
   holdProof: ProofRef;
   assets: AssetControlStatus[];
+}
+
+/** ADR-066 D6a: one trusted verifier's latest attestation of the account (absent fields: none stored). */
+export interface KycAttestationView {
+  verifier: string;
+  seq?: number;
+  issuedAtMs?: number;
+  /** 0 is a revocation. */
+  expiresAtMs?: number;
+  revoked?: boolean;
+  validNow?: boolean;
+  claimsHash?: string;
+  proof: ProofRef;
+}
+
+export interface AccountKycAsset {
+  vaultId: string;
+  asset: AssetView;
+  ticker: string;
+  decimals: number;
+  kycEnabled: boolean;
+  requireSender: boolean;
+  requireReceiver: boolean;
+  verified: boolean;
+  canSendByKyc: boolean;
+  canReceiveByKyc: boolean;
+  attestations: KycAttestationView[];
+}
+
+/** payments/accounts/{account}/kyc: the account's KYC per controlled asset. */
+export interface AccountKycView {
+  accountId: string;
+  committed: Committed;
+  /** The time validity was judged at: the node's clock, or the committed block time once the node reports it. */
+  checkedAtMs?: number;
+  checkedAtBlockTimeMs?: number;
+  assets: AccountKycAsset[];
 }
 
 /** One applied forced transfer (ForcedTransferRecordV1). */
@@ -156,6 +197,8 @@ export interface ForcedTransferView {
 export interface ForcedTransfersPage {
   committed: Committed;
   forcedTransfers: ForcedTransferView[];
+  /** Set by {@link scanForcedTransfers}: whether the scan reached the first record (nothing older is unread). */
+  complete?: boolean;
   /** The {@code before} of the next (older) page; 0 once the first record was scanned. */
   nextBefore: number;
   scanned: number;
@@ -168,8 +211,8 @@ export interface IssuerReceiptView {
   committed: Committed;
   found: boolean;
   proof: ProofRef;
-  receipt?: { action: number; outcome: 'ACCEPTED' | 'REJECTED'; reason: string; reasonText?: string | null;
-    height: number };
+  receipt?: { action: number; reasonHash?: string | null; outcome: 'ACCEPTED' | 'REJECTED'; reason: string;
+    reasonText?: string | null; height: number };
 }
 
 /** ADR-065 D13: the open vault, which holds every listed lane's token and any unlisted token. */
@@ -436,6 +479,8 @@ export class PaymentsApi {
   /** ADR-066 D5: forced-transfer records, newest first; of one account, or all. */
   forcedTransfers = (account?: string, before = 0, limit = 20) => this.get<ForcedTransfersPage>(
     `forced-transfers?limit=${limit}${before > 0 ? `&before=${before}` : ''}${account ? `&account=${account}` : ''}`);
+  /** ADR-066 D6a: the account's KYC per controlled asset. */
+  accountKyc = (accountId: string) => this.get<AccountKycView>(`accounts/${accountId}/kyc`);
   issuerReceipt = (vaultId: string, commandId: string) =>
     this.get<IssuerReceiptView>(`issuer-receipts/${vaultId}/${commandId}`);
 
@@ -559,4 +604,23 @@ export async function discoverChain(nodeUrl: string, apiKey: string): Promise<st
     }
   }
   throw new Error('no asset-payments chain is hosted by this node');
+}
+
+/**
+ * Pages forced-transfer records (newest first) by {@code nextBefore} until {@code want} records are found or the
+ * first record is reached, at most {@code maxPages} pages: a page of an account's records can be empty while older
+ * ones exist, since the node scans a bounded number of records per call.
+ */
+export async function scanForcedTransfers(read: (before: number) => Promise<ForcedTransfersPage>, want = 20,
+                                          maxPages = 8): Promise<ForcedTransfersPage> {
+  const records: ForcedTransferView[] = [];
+  let before = 0;
+  let page: ForcedTransfersPage | undefined;
+  for (let i = 0; i < maxPages; i++) {
+    page = await read(before);
+    records.push(...page.forcedTransfers);
+    if (!page.nextBefore || records.length >= want) break;
+    before = page.nextBefore;
+  }
+  return { ...page!, forcedTransfers: records, complete: !page!.nextBefore };
 }

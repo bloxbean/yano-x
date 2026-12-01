@@ -42,7 +42,8 @@ export function OutcomeBadge({ tx, outcome, error }: { tx: DecodedTx; outcome?: 
     return error ? <Badge tone="amber" data-testid="outcome" title="The node did not answer">unavailable</Badge>
       : <Skeleton className="h-5 w-20" />;
   }
-  const label = {
+  const label = tx.issuer && (outcome.state === 'accepted' || outcome.state === 'rejected')
+    ? (outcome.state === 'accepted' ? 'Command applied' : 'Command refused') : {
     accepted: 'Accepted', rejected: 'Rejected', credited: 'Credited', uncredited: 'Uncredited', none: 'No receipt',
     pending: 'Pending', inconsistent: 'Inconsistent',
   }[outcome.state];

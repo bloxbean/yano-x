@@ -31,12 +31,20 @@ describe('the controls pre-check (ADR-066 D4, D5a, D6), in AssetControls.transfe
     expect(withdrawalRefusal(accountControls({ held: true }), '01'.repeat(32))).toBe('ACCOUNT_HELD');
   });
 
-  it('reads a false canSend or canReceive with no flag of its own as the members\' TRANSFERS_PAUSED', () => {
-    const paused = accountControls();
-    paused.assets[0] = { ...paused.assets[0], canSend: false, canReceive: false };
-    expect(transferRefusal(paused, accountControls({}, OTHER), USDM.vaultId)).toBe('TRANSFERS_PAUSED');
-    // The members' pause refuses transfers only, never a withdrawal.
-    expect(withdrawalRefusal(paused, USDM.vaultId)).toBeNull();
+  it('reads the members\' status and transfersEnabled first, and a false canSend or canReceive as missing KYC', () => {
+    expect(transferRefusal(accountControls(), null, USDM.vaultId, { vault: { status: 'TRANSFERS_PAUSED' } }))
+      .toBe('TRANSFERS_PAUSED');
+    // Both pauses at once: the members' status is checked first, as the ledger does.
+    expect(transferRefusal(accountControls({ issuerPaused: true }), null, USDM.vaultId,
+      { vault: { status: 'WIND_DOWN' } })).toBe('TRANSFERS_PAUSED');
+    expect(transferRefusal(accountControls(), null, USDM.vaultId, { vault: { status: 'ACTIVE',
+      transfersEnabled: false } })).toBe('TRANSFERS_PAUSED');
+    const noKyc = accountControls();
+    noKyc.assets[0] = { ...noKyc.assets[0], canSend: false, canReceive: false };
+    expect(transferRefusal(noKyc, accountControls({}, OTHER), USDM.vaultId)).toBe('KYC_REQUIRED');
+    expect(transferRefusal(accountControls(), noKyc, USDM.vaultId)).toBe('RECIPIENT_KYC_REQUIRED');
+    // KYC and the members' pause never gate a withdrawal.
+    expect(withdrawalRefusal(noKyc, USDM.vaultId, { status: 'TRANSFERS_PAUSED' })).toBeNull();
   });
 
   it('describes a restriction and every new refusal code in plain words', () => {
@@ -50,7 +58,7 @@ describe('the controls pre-check (ADR-066 D4, D5a, D6), in AssetControls.transfe
       'NOT_FROZEN', 'NOT_PAUSED']) {
       expect(describeCode(code), code).toBeTruthy();
     }
-    expect(describeCode('ACCOUNT_FROZEN')).toMatch(/Deposits still credit.*forced withdrawal or an exit still works/);
+    expect(describeCode('ACCOUNT_FROZEN')).toMatch(/Deposits still credit.*leaves a forced withdrawal and an exit available/);
   });
 });
 
