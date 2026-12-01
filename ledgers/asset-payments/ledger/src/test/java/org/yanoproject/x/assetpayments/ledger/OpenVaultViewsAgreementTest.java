@@ -38,6 +38,9 @@ import static org.yanoproject.x.assetpayments.ledger.PaymentsHarness.*;
 class OpenVaultViewsAgreementTest {
     static final Path MACHINE = Path.of("src/main/java/org/yanoproject/x/assetpayments/ledger/"
             + "AssetPaymentsStateMachine.java");
+    /** ADR-066 D7: the intents, claimDeposit and releaseDeposit among them, are the kernel's. */
+    static final Path KERNEL = Path.of("src/main/java/org/yanoproject/x/assetpayments/ledger/"
+            + "AssetPaymentsKernel.java");
     static final Path VIEWS = Path.of("src/main/java/org/yanoproject/x/assetpayments/ledger/OpenVaultViews.java");
     /** Codes the ledger emits that the domain API checks before the views (session-signed, malformed body). */
     static final Set<String> CHECKED_BEFORE = Set.of("OWNER_ONLY", "BAD_BODY");
@@ -230,13 +233,14 @@ class OpenVaultViewsAgreementTest {
     /** claimDeposit's and releaseDeposit's rejections, creditGate's gates, refuseCredit's reasons and the freeze. */
     static Set<String> ledgerCodes() throws IOException {
         String source = Files.readString(MACHINE);
+        String kernel = Files.readString(KERNEL);
         Set<String> codes = new TreeSet<>();
         // Every rejection site is either a literal code or one of the known computed ones: claimDeposit's two (the
         // credit gate's code and refuseCredit's reason), releaseDeposit's one (releaseRefusal's code, shared with the
         // forced release of ADR-065 D18).
         for (Map.Entry<String, Integer> method : Map.of("private Result claimDeposit(", 2,
                 "private Result releaseDeposit(", 1).entrySet()) {
-            String body = body(source, method.getKey());
+            String body = body(kernel, method.getKey());
             int sites = count(Pattern.compile("Result\\.rejected\\(\\s*").matcher(body));
             Matcher literal = Pattern.compile("Result\\.rejected\\(\\s*\"([A-Z_]+)\"\\s*\\)").matcher(body);
             int literals = 0;
@@ -246,18 +250,18 @@ class OpenVaultViewsAgreementTest {
             }
             assertThat(sites).as(method.getKey()).isEqualTo(literals + method.getValue());
         }
-        assertThat(body(source, "private Result claimDeposit(")).contains("creditGate(", "refuseCredit(", "lane(");
-        assertThat(body(source, "private Result releaseDeposit(")).contains("releaseRefusal(");
-        String refusal = body(source, "private Optional<String> releaseRefusal(");
+        assertThat(body(kernel, "private Result claimDeposit(")).contains("creditGate(", "refuseCredit(", "lane(");
+        assertThat(body(kernel, "private Result releaseDeposit(")).contains("releaseRefusal(");
+        String refusal = body(source, "    Optional<String> releaseRefusal(");
         assertThat(refusal).contains("openVaultRecord(");
         Matcher released = Pattern.compile("Optional\\.of\\(\"([A-Z_]+)\"\\)").matcher(refusal);
         while (released.find()) codes.add(released.group(1));
-        Matcher gate = Pattern.compile("return \"([A-Z_]+)\";").matcher(body(source, "private String creditGate("));
+        Matcher gate = Pattern.compile("return \"([A-Z_]+)\";").matcher(body(source, "    String creditGate("));
         while (gate.find()) codes.add(gate.group(1));
         Matcher credit = Pattern.compile("DepositAdmission\\.Reason\\.([A-Z_]+)")
-                .matcher(body(source, "private Optional<DepositAdmission.Reason> refuseCredit("));
+                .matcher(body(source, "    Optional<DepositAdmission.Reason> refuseCredit("));
         while (credit.find()) codes.add(credit.group(1));
-        assertThat(body(source, "private Result execute(")).contains("Result.rejected(\"EXIT_MODE\")");
+        assertThat(body(kernel, "private Result execute(")).contains("Result.rejected(\"EXIT_MODE\")");
         codes.add("EXIT_MODE");
         return codes;
     }
