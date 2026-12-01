@@ -114,7 +114,8 @@ class AssetControlsIssuerTest {
         writesNothing(ledger, Ledger.issuer(new IssuerCommandV1.Body(DOMAIN, USDM_VAULT, freeze(alice),
                 ledger.nextCommand(), ledger.now()), FREEZER));
         writesNothing(ledger, Ledger.issuer(new IssuerCommandV1.Body(DOMAIN, USDM_VAULT, freeze(alice),
-                ledger.nextCommand(), ledger.now() + 10 * 600_000), FREEZER));
+                ledger.nextCommand(), ledger.now() + 1_000 + AssetPaymentsSettings.DEFAULT_ISSUER_MAX_TTL_MS + 1),
+                FREEZER));
         // Malformed bytes.
         writesNothing(ledger, new Message(IssuerCommandV1.TOPIC, new byte[] {(byte) 0x82, 0x01, 0x02}));
         assertThat(ledger.ledger.get(AssetPaymentsContract.frozenKey(USDM_VAULT, alice.accountId()))).isEmpty();
@@ -250,6 +251,45 @@ class AssetControlsIssuerTest {
         assertThat(ledger.ledger.get(AssetPaymentsContract.issuerPauseKey(USDM_VAULT))).isEmpty();
         assertThat(ledger.receipt(USDM_VAULT, unfreeze).orElseThrow().reasonHash()).isEmpty();
         assertThat(ledger.receipt(USDM_VAULT, unfreeze).orElseThrow().reason()).isEqualTo("NOT_FROZEN");
+    }
+
+    /**
+     * ADR-066 D3 (r14): issuer commands have their own expiry window, {@code controls.issuer-max-ttl-ms} (default
+     * 24 h, at most 7 d), so signatures can be collected across people; intents keep theirs.
+     */
+    @Test
+    void issuerCommandsHaveTheirOwnExpiryWindow() {
+        Ledger ledger = funded();
+        long next = ledger.now() + 1_000;
+        long day = AssetPaymentsSettings.DEFAULT_ISSUER_MAX_TTL_MS;
+        Hash32 within = ledger.nextCommand();
+        ledger.block(Ledger.issuer(new IssuerCommandV1.Body(DOMAIN, USDM_VAULT, freeze(alice), within,
+                next + day - 3_600_000), FREEZER));
+        assertThat(ledger.receipt(USDM_VAULT, within)).isPresent();
+        writesNothing(ledger, Ledger.issuer(new IssuerCommandV1.Body(DOMAIN, USDM_VAULT, freeze(bob),
+                ledger.nextCommand(), ledger.now() + 1_000 + day + 1), FREEZER));
+        // Exactly at the window's edge is still accepted.
+        Hash32 edge = ledger.nextCommand();
+        ledger.block(Ledger.issuer(new IssuerCommandV1.Body(DOMAIN, USDM_VAULT, freeze(bob), edge,
+                ledger.now() + 1_000 + day), FREEZER));
+        assertThat(ledger.receipt(USDM_VAULT, edge)).isPresent();
+        // A chain may set it, within 7 days; it joins the settings digest.
+        Map<String, String> custom = ControlsFixture.settings();
+        custom.put(ControlsFixture.M + "controls.issuer-max-ttl-ms", String.valueOf(2 * day));
+        AssetPaymentsSettings parsed = AssetPaymentsSettings.parse(PaymentsHarness.CHAIN, custom);
+        assertThat(parsed.issuerMaxTtlMs()).isEqualTo(2 * day);
+        assertThat(parsed.digest()).isNotEqualTo(AssetPaymentsSettings.parse(PaymentsHarness.CHAIN,
+                ControlsFixture.settings()).digest());
+        for (String bad : List.of("0", String.valueOf(AssetPaymentsSettings.MAX_ISSUER_MAX_TTL_MS + 1), "1.5")) {
+            Map<String, String> refused = ControlsFixture.settings();
+            refused.put(ControlsFixture.M + "controls.issuer-max-ttl-ms", bad);
+            assertThatThrownBy(() -> AssetPaymentsSettings.parse(PaymentsHarness.CHAIN, refused))
+                    .hasMessageContaining("issuer-max-ttl-ms");
+        }
+        Map<String, String> plain = ControlsFixture.uncontrolled();
+        plain.put(ControlsFixture.M + "controls.issuer-max-ttl-ms", String.valueOf(day));
+        assertThatThrownBy(() -> AssetPaymentsSettings.parse(PaymentsHarness.CHAIN, plain))
+                .hasMessageContaining("needs a vault with issuer controls");
     }
 
     // ------------------------------------------------------------------ refusals with receipts (D3 step 3)

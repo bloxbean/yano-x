@@ -81,6 +81,9 @@ import java.util.Set;
  *                                                                         (below)
  * vaults.N.controls.*                                                    ADR-066 D2: a CIP-113 vault's issuer
  *                                                                         controls (below)
+ * controls.issuer-max-ttl-ms (86400000)                                  ADR-066 D3: the furthest an issuer
+ *                                                                         command's notAfterMs may lie past the block
+ *                                                                         time, at most 7 d; only with controls
  * </pre>
  *
  * <p><b>Issuer controls</b> (ADR-066 D1, D2). Absent, the vault's registry entry keeps its bytes. Present:
@@ -152,7 +155,11 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                              long minAdaPayout, long payoutLovelaceCap, Settlement settlement,
                              long retireAfterWindDownMs, DatumBounds depositDatumBounds,
                              Optional<String> wiringObserverId, Optional<String> exitModeObserverId,
-                             Optional<OpenVault> openVault, Optional<Forced> forced) {
+                             Optional<OpenVault> openVault, Optional<Forced> forced, long issuerMaxTtlMs) {
+    /** ADR-066 D3 (r14): the issuer commands' expiry window, default 24 h, at most 7 d. */
+    static final long DEFAULT_ISSUER_MAX_TTL_MS = 24L * 3_600_000;
+    static final long MAX_ISSUER_MAX_TTL_MS = 7L * 24 * 3_600_000;
+
     /** ADR-059 D8g: the forced-withdrawal inbox the ledger records requests of, and its exit-mode timings. */
     record Forced(String observerId, long deadlineMs, long heartbeatTimeoutMs) {
         String topic() {
@@ -427,6 +434,13 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                 throw new IllegalArgumentException(PREFIX + "a forced inbox needs exit-mode-observer-id (ADR-059 D8g)");
             }
         }
+        boolean controlled = vaults.stream().anyMatch(vault -> vault.controls().isPresent());
+        if (!controlled && settings.containsKey("controls.issuer-max-ttl-ms")) {
+            throw new IllegalArgumentException(PREFIX + "controls.issuer-max-ttl-ms needs a vault with issuer"
+                    + " controls");
+        }
+        long issuerTtl = bounded(optional(settings, "controls.issuer-max-ttl-ms",
+                String.valueOf(DEFAULT_ISSUER_MAX_TTL_MS)), 1, MAX_ISSUER_MAX_TTL_MS, "controls.issuer-max-ttl-ms");
         List<String> ids = new ArrayList<>(List.of(observerId));
         if (!payoutId.isEmpty()) ids.add(payoutId);
         wiringId.ifPresent(ids::add);
@@ -443,7 +457,7 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                 profileId, profileVersion, domainId, observerId,
                 payoutId.isEmpty() ? Optional.empty() : Optional.of(payoutId), ttl, minDepth, exitDelay, vaults,
                 minAdaPayout, payoutLovelaceCap, settlement, retireAfter, datumBounds(all, observerId), wiringId,
-                exitModeId.isEmpty() ? Optional.empty() : Optional.of(exitModeId), openVault, forced);
+                exitModeId.isEmpty() ? Optional.empty() : Optional.of(exitModeId), openVault, forced, issuerTtl);
         parsed.checkObserver(all, observerId, OBSERVER_TYPE);
         wiringId.ifPresent(id -> parsed.checkObserver(all, id, WIRING_OBSERVER_TYPE));
         parsed.payoutObserverId.ifPresent(id -> parsed.checkObserver(all, id, PAYOUT_OBSERVER_TYPE));
@@ -1101,6 +1115,10 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
             }
         });
         for (PaymentsRecords.RegistryEntryV1 vault : vaults) fields.add("vault=" + HexFormat.of().formatHex(vault.encode()));
+        // ADR-066 D3 (r14): the issuer window joins the digest only on a chain with controls, so others keep theirs.
+        if (vaults.stream().anyMatch(vault -> vault.controls().isPresent())) {
+            fields.add("controls.issuer-max-ttl-ms=" + issuerMaxTtlMs);
+        }
         try {
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             try (DataOutputStream output = new DataOutputStream(bytes)) {

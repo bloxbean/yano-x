@@ -58,6 +58,14 @@ final class ControlsJson {
         out.put("INSUFFICIENT_BALANCE", "The account's available balance is too small.");
         out.put("NOT_FROZEN", "The account is not frozen for this asset.");
         out.put("NOT_PAUSED", "The asset is not paused by its issuer.");
+        out.put("SELF_TRANSFER", "A forced transfer names the same account as source and destination.");
+        out.put("UNKNOWN_ACCOUNT", "The account is not registered in this ledger.");
+        out.put("UNKNOWN_RECIPIENT", "The destination account is not registered in this ledger.");
+        out.put("BAD_AMOUNT", "The amount must be positive.");
+        out.put("NO_CONTROLS", "This asset declares no issuer controls.");
+        out.put("NO_CHANGE", "The command would change nothing: the powers named are already cleared.");
+        out.put("ALREADY_HELD", "The account is already on hold.");
+        out.put("NOT_HELD", "The account is not on hold.");
         return java.util.Collections.unmodifiableMap(out);
     }
 

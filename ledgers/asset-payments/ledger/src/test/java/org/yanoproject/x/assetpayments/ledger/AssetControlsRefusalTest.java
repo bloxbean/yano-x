@@ -270,8 +270,8 @@ class AssetControlsRefusalTest {
 
     // ------------------------------------------------------------------ I59, I62
 
-    static final List<String> CONTROL_KEYS = List.of("ap/frozen/", "ap/account-hold/", "ap/issuer-pause/",
-            "ap/issuer-used", "ap/issuer-receipt/", "ap/gov-");
+    static final List<String> CONTROL_KEYS = List.of("ap/frozen", "ap/account-hold/", "ap/issuer-pause/",
+            "ap/issuer-used", "ap/issuer-receipt", "ap/gov-");
 
     /**
      * Two chains see the same L1 observations and the same intents; on one, alice is frozen, held and her asset
