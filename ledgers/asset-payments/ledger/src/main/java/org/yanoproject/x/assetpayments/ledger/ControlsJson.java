@@ -31,11 +31,13 @@ final class ControlsJson {
     private static Map<String, String> refusals() {
         Map<String, String> out = new LinkedHashMap<>();
         out.put(ControlRecords.ACCOUNT_FROZEN, "The asset's issuer has frozen this account for this asset: it cannot"
-                + " send or withdraw it. Deposits still credit, and a forced withdrawal or exit still works.");
+                + " send or withdraw it. Ledger controls never block deposits, forced withdrawals or exits; the"
+                + " asset's own L1 rules and the vault's status still apply.");
         out.put(ControlRecords.RECIPIENT_FROZEN, "The asset's issuer has frozen the recipient's account for this asset:"
                 + " it cannot receive it.");
         out.put(ControlRecords.ACCOUNT_HELD, "The ledger's members have put this account on hold: it cannot send or"
-                + " withdraw any asset. Deposits still credit, and a forced withdrawal or exit still works.");
+                + " withdraw any asset. Ledger controls never block deposits, forced withdrawals or exits; the"
+                + " asset's own L1 rules and the vault's status still apply.");
         out.put(ControlRecords.RECIPIENT_HELD, "The ledger's members have put the recipient's account on hold: it"
                 + " cannot receive any asset.");
         out.put(ControlRecords.ASSET_PAUSED_BY_ISSUER, "The asset's issuer has paused its transfers and withdrawals in"
