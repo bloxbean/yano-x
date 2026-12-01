@@ -71,7 +71,8 @@ export function BalanceCard({ balance, view, vault, controls, kyc }: { balance: 
       </dl>
       <div className="relative mt-3 space-y-2">
         <KycLine view={kyc} vaultId={balance.vaultId} />
-        <RestrictionNotice restriction={restriction} cip113={registry.includes('ISSUER_CONTROLLED')} />
+        <RestrictionNotice restriction={restriction} cip113={registry.includes('ISSUER_CONTROLLED')}
+          vault={{ status: balance.status, depositsEnabled: vault?.depositsEnabled }} />
       </div>
       {vault?.controls && <div className="relative mt-3"><IssuerControls controls={vault.controls} compact /></div>}
       <div className="relative mt-4 border-t border-line/70 pt-3">

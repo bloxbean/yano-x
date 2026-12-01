@@ -8,6 +8,8 @@
  *                                 claim], the claim an AssetDepositClaimV1 or a PayoutObservationV1
  *   ~governance/asset-payments    PaymentsGovernanceV1 [1, sequence, [0, vault_id, status] / [1] / [2]
  *                                 / [7, account_id, reason_hash] / [8, account_id] / [9, vault_id, powers]]
+ *   asset-payments.kyc            KycAttestationV1 [domain_id, account, verifier, seq, issued_at_ms, expires_at_ms,
+ *                                 claims_hash, cose_sign1, cose_key] (ADR-066 D6a)
  *   asset-payments.issuer         IssuerCommandV1 [[domain_id, vault_id, action, command_id, not_after_ms],
  *                                 [+ [key_hash, cose_sign1, cose_key]]] (ADR-066 D3)
  *
@@ -15,7 +17,7 @@
  * a message that does not decode is an "unknown message" with its topic and size. Nothing decoded here is verified:
  * only a state proof of the receipt or deposit record makes an outcome verified, and the explorer says so.
  */
-import { readAll, type Item } from './cbor';
+import { encode, readAll, type Item } from './cbor';
 import { MAX_BODY_BYTES, type ChainMessage } from './chain';
 import { parseCoseSign1 } from './cose';
 import { describeCode } from './errors';
@@ -39,7 +41,25 @@ export const DEPOSIT_REASONS = ['NONE', 'NOT_A_DEPOSIT', 'FLOOR_TOP_UP', 'DATUM_
 
 export type TxKind = 'register' | 'transfer' | 'session-pay' | 'session-authorize' | 'revoke' | 'withdraw' | 'rotate'
   | 'claim-deposit' | 'release-deposit' | 'deposit' | 'payout' | 'observation' | 'governance' | 'issuer'
-  | 'forced-transfer' | 'unknown';
+  | 'forced-transfer' | 'kyc' | 'unknown';
+
+/** ADR-066 D6a: the KYC attestation topic. */
+export const KYC_TOPIC = 'asset-payments.kyc';
+
+/** A decoded KYC attestation or revocation. Nothing here is verified: the ledger checks the verifier's signature. */
+export interface KycStatement {
+  domainId: string;
+  account: string;
+  verifier: string;
+  seq: bigint;
+  issuedAtMs: bigint;
+  /** 0 is a revocation. */
+  expiresAtMs: bigint;
+  claimsHash: string;
+  revocation: boolean;
+  /** The raw address in the signature's protected header, as reported. */
+  signerAddress?: string;
+}
 
 /** ADR-066 D3: the issuer command topic. */
 export const ISSUER_TOPIC = 'asset-payments.issuer';
@@ -82,7 +102,7 @@ export const KIND_LABELS: Record<TxKind, string> = {
   revoke: 'Revoke session', withdraw: 'Withdraw', rotate: 'Rotate owner', 'claim-deposit': 'Claim deposit',
   'release-deposit': 'Release deposit', deposit: 'Deposit (L1)',
   payout: 'Payout (L1)', observation: 'L1 observation', governance: 'Governance', issuer: 'Issuer command',
-  'forced-transfer': 'Forced transfer', unknown: 'Unknown message',
+  'forced-transfer': 'Forced transfer', kyc: 'KYC attestation', unknown: 'Unknown message',
 };
 
 export interface SessionTerms {
@@ -149,6 +169,8 @@ export interface DecodedTx {
     powers?: string[]; code?: number };
   // Issuer commands (ADR-066 D3)
   issuer?: IssuerCommand;
+  // KYC attestations (ADR-066 D6a)
+  kyc?: KycStatement;
 }
 
 /** What the decoder needs to know about the chain: its topics. */
@@ -156,6 +178,8 @@ export interface DecodeContext {
   intentTopic: string;
   /** ADR-066: the issuer command topic (asset-payments.issuer when absent). */
   issuerTopic?: string;
+  /** ADR-066 D6a: the KYC attestation topic (asset-payments.kyc when absent). */
+  kycTopic?: string;
   depositTopic?: string;
   payoutTopic?: string;
 }
@@ -541,6 +565,29 @@ export function decodeIssuerBody(item: Item): Omit<IssuerCommand, 'signers'> {
   }
 }
 
+/**
+ * KycAttestationV1: the body's seven elements, then the verifier's COSE_Sign1 and COSE_Key. The signature's payload
+ * must be exactly the body (re-encoded here from its elements, the canonical form); a mismatch is reported.
+ */
+function decodeKyc(body: Uint8Array): Partial<DecodedTx> {
+  const items = array(readBounded(body), 9, 9, 'not a KYC attestation');
+  const statement: KycStatement = {
+    domainId: toHex(bytes(items[0], 'domain id', 32)), account: toHex(bytes(items[1], 'account', 28)),
+    verifier: toHex(bytes(items[2], 'verifier', 28)), seq: uint(items[3], 'seq'),
+    issuedAtMs: uint(items[4], 'issuedAtMs'), expiresAtMs: uint(items[5], 'expiresAtMs'),
+    claimsHash: toHex(bytes(items[6], 'claims hash', 32)), revocation: false,
+  };
+  statement.revocation = statement.expiresAtMs === 0n;
+  bytes(items[8], 'COSE_Key');
+  const { payload, address } = signedParts(bytes(items[7], 'COSE_Sign1'));
+  if (address && address.length > 0 && address.length <= 128) statement.signerAddress = toHex(address);
+  const signed = encode([fromHex(statement.domainId), fromHex(statement.account), fromHex(statement.verifier),
+    statement.seq, statement.issuedAtMs, statement.expiresAtMs, fromHex(statement.claimsHash)]);
+  const fields: Partial<DecodedTx> = { kind: 'kyc', kyc: statement, to: statement.account };
+  return toHex(payload) === toHex(signed) ? fields
+    : { ...fields, error: 'the signature covers other bytes than this attestation' };
+}
+
 function decodeIssuer(body: Uint8Array): Partial<DecodedTx> {
   const [bodyItem, signatures] = array(readBounded(body), 2, 2, 'not an issuer command');
   const command = decodeIssuerBody(bodyItem);
@@ -577,6 +624,7 @@ export function decodeMessage(message: ChainMessage, ctx: DecodeContext): Decode
     if (message.topic.startsWith('~l1/')) return { ...base, ...decodeObservation(body, ctx, message.topic) };
     if (message.topic === GOVERNANCE_TOPIC) return { ...base, ...decodeGovernance(body) };
     if (message.topic === (ctx.issuerTopic ?? ISSUER_TOPIC)) return { ...base, ...decodeIssuer(body) };
+    if (message.topic === (ctx.kycTopic ?? KYC_TOPIC)) return { ...base, ...decodeKyc(body) };
     return { ...base, error: 'not a topic this ledger reads' };
   } catch (error) {
     return { ...base, kind: 'unknown', error: error instanceof Malformed || error instanceof Error ? error.message

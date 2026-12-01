@@ -5,7 +5,7 @@ import { formatUnits } from '../../lib/amounts';
 import { addressToBech32 } from '../../lib/bech32';
 import { inputTicker, vaultLabel } from '../../lib/display';
 import { describeCode } from '../../lib/errors';
-import { withdrawalRefusal } from '../../lib/controls';
+import { statusRefusal, withdrawalRefusal } from '../../lib/controls';
 import { useAccountControls, useAccountView, usePayments } from '../../state';
 import { EscapeNote } from '../Controls';
 import { Button, ErrorBox, Field, inputClass, Modal } from '../../ui';
@@ -35,7 +35,7 @@ export function WithdrawFlow({ onClose, initialVault }: { onClose: () => void; i
   const lovelaceValue = /^\d+$/.test(lovelace.trim()) ? BigInt(lovelace.trim()) : 0n;
   const exitOnly = minAda !== null && lovelaceValue < minAda;
   // ADR-066: a hold, a freeze or the issuer pause refuses a voluntary withdrawal; a forced withdrawal still works.
-  const refused = controls ? withdrawalRefusal(controls, vaultId, vault) : null;
+  const refused = statusRefusal(vault, 'withdraw') ?? (controls ? withdrawalRefusal(controls, vaultId, vault) : null);
 
   const go = () => action.run(async () => {
     const submitted = await withdraw(flow(), { vaultId, amount, all, lovelace, to }, balance);
@@ -63,7 +63,7 @@ export function WithdrawFlow({ onClose, initialVault }: { onClose: () => void; i
           <div role="alert" data-testid="controls-refusal"
             className="space-y-1 rounded-xl border border-rose/30 bg-rose/10 px-3 py-2 text-sm text-rose">
             <div>{describeCode(refused)} <span className="font-mono text-[11px]">({refused})</span></div>
-            <EscapeNote cip113={vault?.trustLabels?.includes('ISSUER_CONTROLLED')} />
+            <EscapeNote cip113={vault?.trustLabels?.includes('ISSUER_CONTROLLED')} vault={vault} />
           </div>
         )}
         <Field label="Amount" hint={<>

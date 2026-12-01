@@ -162,8 +162,11 @@ export function FrozenAccounts({ vault }: { vault: VaultView }) {
       {page.isError && <ErrorBox>{errorMessage(page.error)}</ErrorBox>}
       {page.data && !page.data.freezeEffective && <p className="text-xs text-amber" data-testid="freeze-inert">The
         vault's FREEZE power is not set (removed by the members): these freezes refuse nothing now.</p>}
-      {page.data && page.data.frozen.length === 0 && <p className="text-sm text-muted" data-testid="frozen-none">No
-        account is frozen{before ? ' among older entries' : ''}.</p>}
+      {/* W9: "none" only once the cursor is exhausted; a page can be empty while older entries remain. */}
+      {page.data && page.data.frozen.length === 0 && (page.data.nextBefore
+        ? <p className="text-sm text-muted" data-testid="frozen-partial">None on this page; older entries remain.</p>
+        : <p className="text-sm text-muted" data-testid="frozen-none">No account is frozen
+          {before ? ' among the older entries' : ''}.</p>)}
       <ul className="space-y-2">
         {page.data?.frozen.map((entry) => (
           <li key={entry.accountId} className="space-y-1 rounded-xl border border-line/70 bg-surface-2 px-3 py-2 text-xs"
@@ -269,27 +272,35 @@ export function ForcedTransferHistory({ vault }: { vault: VaultView }) {
  */
 export function ReceiptLine({ vaultId, commandId, notAfterMs, title }: { vaultId: string; commandId: string;
   notAfterMs: number | null; title: string }) {
-  const { api, now } = useConsole();
+  const { api } = useConsole();
   const receipt = useQuery({
     queryKey: ['issuer-receipt', api?.chainId, vaultId, commandId],
-    queryFn: () => api!.issuerReceipt(vaultId, commandId),
+    queryFn: async () => {
+      const view = await api!.issuerReceipt(vaultId, commandId);
+      // Without a receipt, the committed block's time tells whether the absence is final (W12).
+      const blockTimeMs = !view.found && notAfterMs !== null
+        ? await api!.blockTime(view.committed.height).catch(() => null) : null;
+      return { view, blockTimeMs };
+    },
     enabled: !!api,
     refetchInterval: (query) => {
       const data = query.state.data;
       if (!data) return 2_000;
-      const state = receiptState(data, vaultId, commandId, notAfterMs, Date.now()).state;
-      return state === 'pending' || (state === 'none' && notAfterMs === null) ? 5_000 : false;
+      const state = receiptState(data.view, vaultId, commandId, notAfterMs, data.blockTimeMs).state;
+      return state === 'pending' || (state === 'none' && notAfterMs === null) ? 3_000 : false;
     },
   });
-  const state = receipt.data ? receiptState(receipt.data, vaultId, commandId, notAfterMs, now) : null;
-  const reason = receipt.data?.receipt?.reasonText;
+  const state = receipt.data ? receiptState(receipt.data.view, vaultId, commandId, notAfterMs, receipt.data.blockTimeMs)
+    : null;
+  const reason = receipt.data?.view.receipt?.reasonText;
   return (
     <li className="space-y-1 rounded-xl border border-line/70 bg-surface-2 px-3 py-2 text-xs"
       data-testid={`receipt-${commandId}`}>
       <div className="flex flex-wrap items-center gap-2">
         <b>{title}</b><Mono>{short(commandId, 8)}</Mono>
         {!state && (receipt.isError ? <Badge tone="amber">unavailable</Badge> : <Badge>reading…</Badge>)}
-        {state?.state === 'pending' && <Badge data-testid="receipt-outcome">waiting for its block</Badge>}
+        {state?.state === 'pending' && <Badge data-testid="receipt-outcome" title={state.text}>
+          {state.text ?? 'waiting for its block'}</Badge>}
         {state?.state === 'accepted' && <Badge tone="accent" data-testid="receipt-outcome">Command applied at height
           {' '}{state.height}</Badge>}
         {state?.state === 'rejected' && <Badge tone="rose" data-testid="receipt-outcome">Command refused: {state.code}</Badge>}

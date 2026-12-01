@@ -3,13 +3,16 @@ import {
   accountStatus, assembleAndSubmit, compose, composeAttestation, composeProblem, forcedTransferProblem, resolveAccount,
   submitAttestation, validityBounds
 } from './flows';
-import { ApiError } from './lib/api';
+import { ApiError, type KnownVerifiersPage } from './lib/api';
 import { errorMessage } from './lib/errors';
 import { fromHex, toHex } from './lib/hex';
 import { accountIdBech32 } from './lib/ids';
 import { decodeBody, encodeBody, encodeCommand, ISSUER_TOPIC, type IssuerAction } from './lib/issuer';
 import { issuerReceiptKeyHex, receiptState } from './lib/receipt';
-import { claimsHash, decodeAttestationBody, encodeAttestation, KYC_TOPIC } from './lib/kyc';
+import { claimsHash, confirmation, decodeAttestationBody, decodeStoredEntry, encodeAttestation, KYC_TOPIC }
+  from './lib/kyc';
+import { encode } from './lib/cbor';
+import { findVerifier, storedPair } from './components/Verifier';
 import { addSignatures, thresholdProgress } from './lib/signing';
 import { CONTROLS, INFO, USDM, W1, W2 } from './test/fixtures';
 import { signDataWith } from './test/testWallet';
@@ -217,5 +220,55 @@ describe('KYC attestations (ADR-066 D6a), byte for byte as KycAttestationV1', ()
   it('hashes the verifier\'s record locally: only the hash is in the body', () => {
     expect(claimsHash('')).toBe('0e5751c026e543b2e8ab2eb06099daa1d1e5df47778f7787faab45cdf12fe3a8');
     expect(claimsHash(new TextEncoder().encode('passport checked'))).toBe(claimsHash('passport checked'));
+  });
+});
+
+describe('the verifier page\'s reads (U9, W1, W3, W4)', () => {
+  const W3 = V.wallets[2];
+  const entryHex = (seq: bigint, expires: bigint, claims = 'c1'.repeat(32)) => toHex(encode([1,
+    fromHex('11'.repeat(28)), fromHex(W3.keyHash), seq, 1_764_000_000_000n, expires, fromHex(claims)]));
+  const statement = decodeAttestationBody(fromHex(V.kyc.body));
+
+  it('finds the selected verifier past the first page, and tells absent from unreadable', async () => {
+    const pages = [{ verifiers: [{ verifier: 'aa'.repeat(28), knownSinceHeight: 1, trustedBy: [] }], nextBefore: 5 },
+      { verifiers: [{ verifier: W3.keyHash, knownSinceHeight: 2, trustedBy: ['v'] }], nextBefore: null }];
+    const api = { kycVerifiers: vi.fn(async (before = 0): Promise<KnownVerifiersPage> => pages[before === 0 ? 0 : 1]) };
+    expect((await findVerifier(api, W3.keyHash))?.knownSinceHeight).toBe(2);
+    expect(api.kycVerifiers).toHaveBeenCalledWith(5);
+    expect(await findVerifier(api, 'bb'.repeat(28))).toBeNull();
+    await expect(findVerifier({ kycVerifiers: async () => { throw new Error('down'); } }, W3.keyHash))
+      .rejects.toThrow('down');
+  });
+
+  it('reads the stored pair from its proven value, seq as bigint past 2^53, and knows when it is not visible', () => {
+    const big = (1n << 60n) + 1n;
+    const view = (verifier: string, valueHex: string | null) => ({ assets: [{ attestations: [{ verifier,
+      proof: { valueHex } }] }] });
+    expect(storedPair(view(W3.keyHash, entryHex(big, 5n)), W3.keyHash)).toMatchObject({ visible: true,
+      entry: { seq: big } });
+    expect(storedPair(view(W3.keyHash, entryHex(big, 5n)), W3.keyHash).entry!.seq + 1n).toBe(big + 1n);
+    expect(storedPair(view(W3.keyHash, null), W3.keyHash)).toEqual({ visible: true, entry: null });
+    expect(storedPair(view('aa'.repeat(28), null), W3.keyHash)).toEqual({ visible: false, entry: null });
+  });
+
+  it('confirms only the statement as signed; a different or later one supersedes it', () => {
+    const exact = decodeStoredEntry(toHex(encode([1, fromHex(statement.account), fromHex(statement.verifier),
+      statement.seq, statement.issuedAtMs, statement.expiresAtMs, fromHex(statement.claimsHash)])));
+    expect(confirmation(statement, exact)).toEqual({ state: 'recorded' });
+    expect(confirmation(statement, null)).toEqual({ state: 'waiting', storedSeq: null });
+    expect(confirmation(statement, { ...exact, seq: statement.seq - 1n })).toMatchObject({ state: 'waiting' });
+    expect(confirmation(statement, { ...exact, seq: statement.seq + 1n })).toMatchObject({ state: 'superseded',
+      text: expect.stringMatching(/later statement/) });
+    expect(confirmation(statement, { ...exact, claimsHash: '00'.repeat(32) })).toMatchObject({ state: 'superseded',
+      text: expect.stringMatching(/different statement/) });
+  });
+
+  it('declares a missing receipt final only from the committed block time (W12)', () => {
+    const view = { vaultId: V.vaultId, commandId: V.commandId, committed: { height: 9, stateRoot: '' }, found: false,
+      proof: { keyHex: issuerReceiptKeyHex(V.vaultId, V.commandId), valueHex: null, height: 9, proofPath: '' } };
+    expect(receiptState(view, V.vaultId, V.commandId, 1_000, null)).toMatchObject({ state: 'pending',
+      text: 'No receipt at height 9 yet.' });
+    expect(receiptState(view, V.vaultId, V.commandId, 1_000, 1_000).state).toBe('pending');
+    expect(receiptState(view, V.vaultId, V.commandId, 1_000, 1_001).state).toBe('none');
   });
 });

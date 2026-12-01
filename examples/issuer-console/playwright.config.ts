@@ -3,7 +3,7 @@ import { defineConfig, devices } from '@playwright/test';
 // E2E against a mocked node API (route interception) and injected CIP-30 test wallets that sign with fixed test
 // seeds (the ledger tests' TestWallet keys): no chain, no node. The proxy target is never reached, except by the live
 // run (e2e/controls-live.spec.ts, skipped unless its ISSUER_LIVE_* variables are set), which sets ISSUER_NODE_URL.
-const port = Number(process.env.ISSUER_CONSOLE_PORT ?? 5193);
+const port = Number(process.env.ISSUER_CONSOLE_PORT ?? 5197);
 
 export default defineConfig({
   testDir: 'e2e',

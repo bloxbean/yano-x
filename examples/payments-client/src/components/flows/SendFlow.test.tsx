@@ -103,7 +103,7 @@ describe('the Send form under ADR-066 controls', () => {
     typeTo(RECIPIENT_ADDRESS);
     await waitFor(() => expect(screen.getByTestId('recipient-status')).toBeTruthy());
     expect(screen.getByTestId('controls-refusal').textContent).toMatch(/frozen this account.*\(ACCOUNT_FROZEN\)/);
-    expect(screen.getByTestId('escape-note').textContent).toMatch(/Deposits still credit.*forced withdrawal.*exit/);
+    expect(screen.getByTestId('escape-note').textContent).toMatch(/never block deposits, forced withdrawals or exits/);
     expect(screen.getByTestId('transfer-go').hasAttribute('disabled')).toBe(true);
   });
 

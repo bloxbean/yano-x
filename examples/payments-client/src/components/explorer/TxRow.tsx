@@ -1,6 +1,6 @@
 import clsx from 'clsx';
 import {
-  ArrowDownToLine, ArrowRight, ArrowUpFromLine, Banknote, CircleHelp, ExternalLink, Eye, Gavel, KeyRound, Landmark,
+  ArrowDownToLine, ArrowRight, ArrowUpFromLine, BadgeCheck, Banknote, CircleHelp, ExternalLink, Eye, Gavel, KeyRound, Landmark,
   ShieldAlert,
   PackageCheck, RefreshCw, Send, Undo2, UserPlus, XCircle, Zap, type LucideIcon
 } from 'lucide-react';
@@ -19,7 +19,7 @@ export const KIND_ICONS: Record<TxKind, LucideIcon> = {
   register: UserPlus, transfer: Send, 'session-pay': Zap, 'session-authorize': KeyRound, revoke: XCircle,
   withdraw: ArrowUpFromLine, rotate: RefreshCw, 'claim-deposit': PackageCheck, 'release-deposit': Undo2,
   deposit: ArrowDownToLine, payout: Banknote, observation: Eye,
-  governance: Landmark, issuer: ShieldAlert, 'forced-transfer': Gavel, unknown: CircleHelp,
+  governance: Landmark, issuer: ShieldAlert, 'forced-transfer': Gavel, kyc: BadgeCheck, unknown: CircleHelp,
 };
 
 const TILE: Record<RowTone, string> = {

@@ -90,19 +90,23 @@ const MESSAGES: Record<string, string> = {
   UNPAYABLE_REFUND_ADDRESS: 'The open vault cannot refund to this wallet\'s address.',
   // ADR-066: asset controls. A control never stops a deposit, a forced withdrawal or an exit (I59, I62).
   ACCOUNT_FROZEN: 'The asset\'s issuer has frozen this account for this asset: it cannot send or withdraw it. '
-    + 'Deposits still credit, and the ledger leaves a forced withdrawal and an exit available.',
+    + 'Ledger controls never block deposits, forced withdrawals or exits; the asset\'s own L1 rules and the vault\'s '
+    + 'status still apply.',
   RECIPIENT_FROZEN: 'The asset\'s issuer has frozen the recipient\'s account for this asset: it cannot receive it.',
   ACCOUNT_HELD: 'The ledger\'s members have put this account on hold: it cannot send or withdraw any asset. '
-    + 'Deposits still credit, and the ledger leaves a forced withdrawal and an exit available.',
+    + 'Ledger controls never block deposits, forced withdrawals or exits; the asset\'s own L1 rules and the vault\'s '
+    + 'status still apply.',
   RECIPIENT_HELD: 'The ledger\'s members have put the recipient\'s account on hold: it cannot receive any asset.',
-  ASSET_PAUSED_BY_ISSUER: 'The asset\'s issuer has paused its transfers and withdrawals in the ledger. Deposits, '
-    + 'forced withdrawals and exits are unaffected.',
+  ASSET_PAUSED_BY_ISSUER: 'The asset\'s issuer has paused its transfers and withdrawals in the ledger. Ledger '
+    + 'controls never block deposits, forced withdrawals or exits; the asset\'s own L1 rules and the vault\'s status '
+    + 'still apply.',
   ISSUER_POWER_ABSENT: 'The asset does not give its issuer this power, or the ledger\'s members have removed it.',
   THRESHOLD_TOO_LOW: 'With forced transfers enabled, the issuer admin and every forced-transfer authority need at '
     + 'least two signatures.',
   NO_ESCAPE_HATCH: 'This ledger has no forced-withdrawal escape hatch, so an account cannot be put on hold.',
   KYC_REQUIRED: 'This asset requires the sender to hold a valid KYC attestation from one of its trusted verifiers, '
-    + 'and this account has none now (none, expired or revoked). Deposits, withdrawals and exits are not gated by KYC.',
+    + 'and this account has none now (none, expired or revoked). KYC never gates deposits, withdrawals, forced '
+    + 'withdrawals or exits; the asset\'s own L1 rules and the vault\'s status still apply.',
   RECIPIENT_KYC_REQUIRED: 'This asset requires the recipient to hold a valid KYC attestation from one of its trusted '
     + 'verifiers, and the recipient has none now.',
   ASSET_HELD: 'The ledger\'s members hold this asset after an issuer event: its transfers and withdrawals are paused.',
@@ -121,9 +125,16 @@ export function setNodeRefusals(words: Record<string, string> | undefined): void
     /^[A-Z0-9_]{1,64}$/.test(code) && typeof text === 'string' && text.length > 0 && text.length <= 600));
 }
 
+/**
+ * W10: codes whose text qualifies what still works (deposits, forced withdrawals, exits). Until the node words them
+ * with their scope ("the asset's own L1 rules and the vault's status still apply"), this client's text wins.
+ */
+const LOCAL_FIRST = new Set(['ACCOUNT_FROZEN', 'ACCOUNT_HELD', 'ASSET_PAUSED_BY_ISSUER', 'KYC_REQUIRED']);
+
 /** The explanation of a ledger or API code: the node's words, else this client's table, else undefined. */
 export function describeCode(code: string | undefined | null): string | undefined {
-  return code ? nodeWords[code] ?? MESSAGES[code] : undefined;
+  if (!code) return undefined;
+  return LOCAL_FIRST.has(code) ? MESSAGES[code] ?? nodeWords[code] : nodeWords[code] ?? MESSAGES[code];
 }
 
 /** Thrown when the user closes a review without signing; never shown as an error. */

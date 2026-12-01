@@ -2,7 +2,8 @@
  * CIP-8 / CIP-30 signData results: a COSE_Sign1 and a COSE_Key. The console checks each signature before it is
  * collected or counted, with the acceptance profile of the ledger's CoseSign1Verifier (ADR-059 D13 §1):
  *
- *   - each part is 1 to 4,096 bytes (IssuerCommandV1.MAX_PART_BYTES), 16 KiB together;
+ *   - each part is 1 to 4,096 bytes (IssuerCommandV1.MAX_PART_BYTES), 16 KiB together, and reads under the rules
+ *     of the ledger's StrictCbor (strictCbor.ts: definite lengths, unique map keys, a tag only at the root);
  *   - COSE_Key: kty OKP (1), alg EdDSA (-8), crv Ed25519 (6), x 32 bytes;
  *   - protected header: exactly alg -8 and "address" (plus an optional kid), no crit;
  *   - unprotected header: "hashed" absent or false; the payload attached and exactly the body bytes;
@@ -15,6 +16,7 @@
  */
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { concat, encode, readAll, type Item } from './cbor';
+import { strictDecode } from './strictCbor';
 import { credentialFromAddress, keyHashOf } from './credential';
 import { equalBytes, fromHex } from './hex';
 
@@ -69,12 +71,15 @@ export function parseCoseSign1(bytes: Uint8Array): CoseSign1View {
 
 /** The strict checks of CoseSign1Verifier.checkProtected and checkUnprotected; throws the reason. */
 function checkHeaders(sign1: Uint8Array): void {
-  let item: Item = readAll(sign1);
-  if (item.kind === 'tag') item = item.item;
-  if (item.kind !== 'array') throw new Error('COSE_Sign1 is a 4-element array');
+  let item: Item = strictDecode(sign1, true);
+  if (item.kind === 'tag') {
+    if (item.tag !== 18n) throw new Error('unexpected tag');
+    item = item.item;
+  }
+  if (item.kind !== 'array' || item.items.length !== 4) throw new Error('COSE_Sign1 must be a 4-element array');
   const [protectedItem, unprotectedItem, payloadItem] = item.items;
   if (protectedItem.kind !== 'bytes' || protectedItem.value.length === 0) throw new Error('protected header is empty');
-  const header = readAll(protectedItem.value);
+  const header = strictDecode(protectedItem.value);
   if (header.kind !== 'map') throw new Error('protected header must hold a map');
   for (const [key] of header.entries) {
     if (isLabel(key, 2)) throw new Error('crit is not supported');
@@ -99,7 +104,7 @@ function checkHeaders(sign1: Uint8Array): void {
 
 /** The Ed25519 public key of a COSE_Key, as CoseSign1Verifier.parseKey accepts it: kty 1, alg -8, crv 6, x. */
 export function coseKeyPublicKey(bytes: Uint8Array): Uint8Array {
-  const item = readAll(bytes);
+  const item = strictDecode(bytes);
   if (item.kind !== 'map') throw new Error('COSE_Key must be a map');
   const get = (label: number) => item.entries.find(([key]) => isLabel(key, label))?.[1];
   const kty = get(1);

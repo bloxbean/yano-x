@@ -2,7 +2,7 @@ import { defineConfig, devices } from '@playwright/test';
 
 // E2E against a mocked node API (route interception) and an injected CIP-30 test wallet: no chain, no node, no
 // DevKit. Covers what a holder sees of ADR-066 asset controls and captures docs/screenshots/controls-*.png.
-const port = Number(process.env.PAYMENTS_MOCKED_PORT ?? 5195);
+const port = Number(process.env.PAYMENTS_MOCKED_PORT ?? 5199);
 
 export default defineConfig({
   testDir: 'e2e/mocked',

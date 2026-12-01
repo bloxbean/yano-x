@@ -38,7 +38,7 @@ export interface RowView {
 const TONES: Record<TxKind, RowTone> = {
   register: 'accent', transfer: 'accent', 'session-pay': 'cyan', 'session-authorize': 'violet', revoke: 'amber',
   withdraw: 'amber', rotate: 'violet', 'claim-deposit': 'lime', 'release-deposit': 'amber', deposit: 'lime',
-  payout: 'lime', observation: 'default', governance: 'violet', issuer: 'rose', 'forced-transfer': 'rose',
+  payout: 'lime', observation: 'default', governance: 'violet', issuer: 'rose', 'forced-transfer': 'rose', kyc: 'cyan',
   unknown: 'default',
 };
 
@@ -157,6 +157,15 @@ export function rowView(tx: DecodedTx, vaults: VaultView[], networkId = 0): RowV
       const view = tx.amount !== undefined ? money(tx.amount, vault, `vault ${short(tx.vaultId ?? '', 4)}`) : {};
       return { ...base, from: account(tx.from), to: account(tx.to), ...view,
         extra: `issuer, ${tx.issuer?.signers.length ?? 0} signature${tx.issuer?.signers.length === 1 ? '' : 's'}` };
+    }
+    case 'kyc': {
+      const statement = tx.kyc;
+      if (!statement) return base;
+      return { ...base, title: statement.revocation ? 'KYC revocation' : 'KYC attestation',
+        from: { text: `verifier ${short(statement.verifier, 4)}`, title: statement.verifier }, to: account(statement.account),
+        extra: statement.revocation ? `revokes (seq ${statement.seq})` : `seq ${statement.seq}, until `
+          + `${statement.expiresAtMs <= BigInt(8.64e15) ? new Date(Number(statement.expiresAtMs)).toISOString().slice(0, 10)
+            : statement.expiresAtMs.toString()}`, ...(tx.error ? { note: tx.error } : {}) };
     }
     case 'issuer': {
       const command = tx.issuer;

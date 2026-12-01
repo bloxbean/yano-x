@@ -25,6 +25,10 @@ export const ISSUER_TOPIC = 'asset-payments.issuer';
 export const MAX_KEYS = 8;
 /** 2 x 8: the current and the new admin both sign a RotateAdmin. */
 export const MAX_SIGNATURES = 16;
+/** IssuerCommandV1.MAX_PART_BYTES: each COSE part. */
+export const MAX_PART_BYTES = 4_096;
+/** AssetCbor.MAX_WIRE_BYTES: a whole message. */
+export const MAX_MESSAGE_BYTES = 65_536;
 const MAX_U64 = (1n << 64n) - 1n;
 /** The contracts read notAfterMs as a Java long (AssetCbor.uintLong): 2^63 and above do not decode. */
 export const MAX_NOT_AFTER = (1n << 63n) - 1n;
@@ -181,16 +185,35 @@ export function encodeBody(body: IssuerBody): Uint8Array {
  * A key signs at most once.
  */
 export function encodeCommand(bodyBytes: Uint8Array, signatures: IssuerSignature[]): Uint8Array {
-  if (signatures.length < 1 || signatures.length > MAX_SIGNATURES) {
-    throw new Error(`an issuer command carries 1 to ${MAX_SIGNATURES} signatures`);
-  }
-  if (new Set(signatures.map((entry) => entry.keyHash)).size !== signatures.length) {
-    throw new Error('a key signs an issuer command at most once');
-  }
+  checkSignatureList(signatures.map((entry) => ({ keyHash: hex28(entry.keyHash, 'key hash'),
+    coseSign1: fromHex(entry.coseSign1Hex), coseKey: fromHex(entry.coseKeyHex) })));
   decodeBody(bodyBytes);
   const list = encode(signatures.map((entry) => [fromHex(hex28(entry.keyHash, 'key hash'), 28),
     fromHex(entry.coseSign1Hex), fromHex(entry.coseKeyHex)]));
-  return concat(head(4, 2n), bodyBytes, list);
+  const message = concat(head(4, 2n), bodyBytes, list);
+  if (message.length > MAX_MESSAGE_BYTES) throw new Error(`an issuer command is at most ${MAX_MESSAGE_BYTES} bytes`);
+  return message;
+}
+
+/**
+ * IssuerCommandV1's envelope limits, both ways: 1 to 16 signatures, each key (normalised lower-case hex) once, each
+ * COSE part 1 to 4,096 bytes (IssuerCommandV1.MAX_PART_BYTES). The whole message is at most 65,536 bytes
+ * (AssetCbor.MAX_WIRE_BYTES).
+ */
+function checkSignatureList(entries: { keyHash: string; coseSign1: Uint8Array; coseKey: Uint8Array }[]): void {
+  if (entries.length < 1 || entries.length > MAX_SIGNATURES) {
+    throw new Malformed(`an issuer command carries 1 to ${MAX_SIGNATURES} signatures`);
+  }
+  if (new Set(entries.map((entry) => entry.keyHash.toLowerCase())).size !== entries.length) {
+    throw new Malformed('a key signs an issuer command at most once');
+  }
+  for (const entry of entries) {
+    for (const part of [entry.coseSign1, entry.coseKey]) {
+      if (part.length < 1 || part.length > MAX_PART_BYTES) {
+        throw new Malformed(`COSE parts are 1-${MAX_PART_BYTES} bytes`);
+      }
+    }
+  }
 }
 
 /** The JSON form the domain API's issuer-commands/encode route parses (ControlsJson.parseAction). */
@@ -303,6 +326,7 @@ export function decodeBody(bodyBytes: Uint8Array): IssuerBody {
 
 /** Decodes an assembled IssuerCommandV1: the body and each signer's entry. */
 export function decodeCommand(message: Uint8Array): { body: IssuerBody; bodyHex: string; signatures: IssuerSignature[] } {
+  if (message.length > MAX_MESSAGE_BYTES) fail(`an issuer command is at most ${MAX_MESSAGE_BYTES} bytes`);
   const item = readAll(message);
   const [, signatures] = array(item, 2, 2, 'not an issuer command');
   // The body's own bytes: the message minus its 1-byte array head and the signature list.
@@ -310,6 +334,11 @@ export function decodeCommand(message: Uint8Array): { body: IssuerBody; bodyHex:
     const [key, sign1, coseKey] = array(entry, 3, 3, 'issuer signature');
     if (sign1.kind !== 'bytes' || coseKey.kind !== 'bytes') fail('issuer signature');
     return [fromHex(bytes(key, 28, 'signer key hash')), sign1.value, coseKey.value];
+  }));
+  checkSignatureList((signatures as Extract<Item, { kind: 'array' }>).items.map((entry) => {
+    const [key, sign1, coseKey] = (entry as Extract<Item, { kind: 'array' }>).items;
+    return { keyHash: toHex((key as Extract<Item, { kind: 'bytes' }>).value),
+      coseSign1: (sign1 as Extract<Item, { kind: 'bytes' }>).value, coseKey: (coseKey as Extract<Item, { kind: 'bytes' }>).value };
   }));
   const bodyBytes = message.slice(1, message.length - list.length);
   if (message[0] !== 0x82 || toHex(message.slice(message.length - list.length)) !== toHex(list)) {

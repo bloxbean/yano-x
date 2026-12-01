@@ -18,7 +18,16 @@ uses it to:
   receipt.
 
 A **verifier** uses its **Verifier** page to attest that an account passed its
-KYC check, until a date, or to revoke that. It connects its single-key wallet
+KYC check, until a date, or to revoke that. Review is gated in the ledger's
+order: a known verifier (all pages of the known verifiers are read), a
+registered account, a `seq` greater than the stored one (read from the entry's
+proven value, as a bigint), then permission to create the pair. A failed read
+is never taken for an absent entry. Changing a signed field drops the reviewed
+body and its signature. Each submission follows its own `(account, verifier)`
+entry, and is shown as recorded only when the stored statement equals the
+signed one (`seq`, dates and claims hash); a later or different one is shown
+as superseding it. The node shows a pair only while an asset trusts the
+verifier; for any other verifier, enter `seq` yourself. It connects its single-key wallet
 and hashes its own record of the check (free text or a file) locally. Then it
 encodes the attestation with a `seq` greater than the stored one, signs it with
 `signData`, checks it, and submits it on `asset-payments.kyc`. The record never
@@ -52,7 +61,11 @@ The console cannot make the ledger accept anything the signers did not sign.
 - **Each signature is checked before it counts.** Its payload must be the exact
   body, not a hash of it. Its COSE_Key and headers must fit the ledger's own
   profile (`CoseSign1Verifier`: kty OKP, alg EdDSA, crv Ed25519; only alg,
-  kid and address in the protected header; at most 4,096 bytes per part). Its
+  kid and address in the protected header; at most 4,096 bytes per part), and
+  read under the rules of the ledger's `StrictCbor` (definite lengths, unique
+  map keys, a tag only at the root, depth 8, 512 items). An assembled command
+  keeps Java's envelope limits both ways: each key once (lower-case hex), each
+  COSE part 1 to 4,096 bytes, the whole message at most 65,536 bytes. Its
   address must be on the chain's network (from the node's info, never from a
   request file) and have a key credential, whose key hash is the COSE_Key's.
   The Ed25519 signature is verified with WebCrypto, or with `@noble/curves`
@@ -176,7 +189,11 @@ Numbers go to the encoders as decimal strings. A value above 2^63-1 is answered
 `422 OUT_OF_RANGE`, a malformed or fractional one `400 INVALID_<FIELD>`, and the
 console shows both in plain words. A receipt is the command's result (one per
 command id): a second copy of the same command changes nothing. A looked-up
-command id without a receipt reads "No receipt yet".
+command id without a receipt reads "No receipt yet". For a submitted command,
+a missing receipt is reported at the observed height and polled, and declared
+final only once the committed block's own time is past the command's expiry,
+never from this browser's clock. Validity is kept in integer milliseconds; the
+minutes field only displays it.
 
 ## Tests
 

@@ -622,9 +622,9 @@ export async function discoverChain(nodeUrl: string, apiKey: string): Promise<st
  * ones exist, since the node scans a bounded number of records per call.
  */
 export async function scanForcedTransfers(read: (before: number) => Promise<ForcedTransfersPage>, want = 20,
-                                          maxPages = 8): Promise<ForcedTransfersPage> {
+                                          maxPages = 8, start = 0): Promise<ForcedTransfersPage> {
   const records: ForcedTransferView[] = [];
-  let before = 0;
+  let before = start;
   let page: ForcedTransfersPage | undefined;
   for (let i = 0; i < maxPages; i++) {
     page = await read(before);

@@ -36,8 +36,10 @@ export function useAccountStatus(accountId: string | null, vaultId: string): { s
   if (!accountId) return { status: null, loading: false, error: null };
   const failed = account.error ?? controls.error;
   // Known only once both reads succeeded: no refusal or permission is derived from a missing read.
+  // W8: a failed read makes the status unavailable, even when an older answer is cached.
+  if (failed) return { status: null, loading: false, error: errorMessage(failed) };
   const status = accountStatus(vaultId, account.data, controls.data);
-  return { status, loading: !status && !failed, error: failed ? errorMessage(failed) : null };
+  return { status, loading: !status, error: null };
 }
 
 /** An account's bech32 id with its hex below it, as the payments client shows ids. */
