@@ -380,6 +380,37 @@ class EutxoStateMachineTest {
         assertThat(records(machine, state, scriptAddress)).hasSize(1);
     }
 
+    /**
+     * The stable-vault deposit with {@code depositorSigned=false} written as the two-byte simple value {@code f8 14}
+     * still yields one deposit record: the pre-decode check leaves simple-value forms to the decoder.
+     */
+    @Test
+    void aDepositClaimWithATwoByteFalseStillYieldsOneDepositRecord() throws Exception {
+        String vaultAddress = "addr_test1_bridge_vault";
+        String vaultScriptHash = "11".repeat(28);
+        EutxoStateMachine machine = (EutxoStateMachine) new EutxoStateMachineProvider().create(context(Map.of(
+                "machines.eutxo.profile", EutxoProfile.V2.id(),
+                "machines.eutxo.bridge.observer-id", "bridge-deposits",
+                "machines.eutxo.bridge.vault-address", vaultAddress,
+                "machines.eutxo.bridge.vault-script-hash", vaultScriptHash)));
+        MemoryAppState state = new MemoryAppState();
+        EutxoDepositClaim claim = depositClaim(vaultAddress, vaultScriptHash, BigInteger.valueOf(25));
+        assertThat(claim.depositorSigned()).isFalse();
+        byte[] encoded = claim.encode();
+        assertThat(encoded[encoded.length - 1]).isEqualTo((byte) 0xf4);
+        byte[] twoByteFalse = Arrays.copyOf(encoded, encoded.length + 1);
+        twoByteFalse[encoded.length - 1] = (byte) 0xf8;
+        twoByteFalse[encoded.length] = 0x14;
+        L1Observation observation = L1Observation.transaction("bridge-deposits",
+                java.util.HexFormat.of().parseHex(claim.acceptedOutpoint().transactionId()), claim.l1Slot(),
+                claim.l1BlockHash(), twoByteFalse);
+
+        apply(machine, block(1, observationMessage(52, observation)), state);
+
+        assertThat(state.get(EutxoStateKeys.deposit(claim.acceptedOutpoint()))).isPresent();
+        assertThat(records(machine, state, ALICE.address())).hasSize(1);
+    }
+
     @Test
     void stableVaultObservationCreditsExactlyOnceAndUpdatesReserveAtomically()
             throws Exception {
