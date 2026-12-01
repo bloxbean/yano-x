@@ -771,7 +771,9 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
         Map<AssetId, Integer> executor = new HashMap<>();
         for (int index = 0; all.containsKey(EXECUTOR + "vaults." + index + ".asset"); index++) {
             String field = EXECUTOR + "vaults." + index + ".asset";
-            executor.put(asset(trimmed(all.get(field)), field), index);
+            String assetText = trimmed(all.get(field));
+            if (assetText == null) throw new IllegalArgumentException(field + " is required");
+            executor.put(asset(assetText, field), index);
         }
         for (PaymentsRecords.RegistryEntryV1 vault : vaults) {
             Integer index = executor.get(vault.asset());

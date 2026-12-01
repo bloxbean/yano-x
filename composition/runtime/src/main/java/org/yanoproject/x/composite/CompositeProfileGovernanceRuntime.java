@@ -479,7 +479,7 @@ final class CompositeProfileGovernanceRuntime {
         return product != null && product.product().retainsCustody();
     }
 
-        private List<Drain> transitionDrains(CompositeProfile base,
+    private List<Drain> transitionDrains(CompositeProfile base,
                                          CompositeProfile target,
                                          long activationHeight,
                                          List<Drain> existing) {
