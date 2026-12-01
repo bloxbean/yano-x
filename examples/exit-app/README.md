@@ -14,6 +14,10 @@ The app has two parts:
 | [`builder/`](builder) | A small stateless Java service (`:examples:exit-app-builder`). It reads L1 through a Blockfrost-compatible API and state proofs from configured app-chain nodes or from a snapshot file the browser uploads. It returns **unsigned** transactions built by the support module's builders. It holds no key and signs nothing. |
 | `web/` | The browser app. It connects a CIP-30 wallet, asks the builder for an unsigned transaction, **decodes and checks it independently**, has the wallet sign it, and submits it. |
 
+The builder jar bundles the web app and serves it at `/`, so one `java -jar` runs both on one origin
+(`http://localhost:8787/`). The web app can also be hosted on its own (a static site, IPFS, a wallet vendor) and
+pointed at any builder; see [Web app](#web-app).
+
 The exit app keeps working when every operator node is gone. The builder then needs only L1 and a snapshot saved
 earlier (`gw frozen-snapshot`, or the SDK's proof saving).
 
@@ -62,7 +66,11 @@ earlier (`gw frozen-snapshot`, or the SDK's proof saving).
   staked to one of the wallet's keys, whatever the manifest lists. But a false manifest can misdirect the payout,
   for example to a look-alike script, and can name any other script, so anything else the user holds at a script
   that their signature unlocks is not protected. Pin the manifest on any site that real users open. To remove this
-  trust, self-host the web app and the builder, with a manifest you verified, and pin it. The builder re-derives
+  trust, self-host the web app and the builder, with a manifest you verified, and pin it.
+- **Whoever serves the page is trusted.** The page's checks protect against the builder only when the page comes
+  from someone else. The bundled UI comes from the builder's own jar: running your own jar is fine; opening someone
+  else's bundled UI means trusting them as much as their builder. To use a builder you do not trust, open a page
+  hosted by someone you do (or yourself), pinned to the manifest, and point it at that builder. The builder re-derives
   every pinned script from its parameters at startup (below).
 - **Trust labels** (ADR-059 D8g §9): the custody is `FEDERATED_COSIGNED_WITH_ESCAPE_HATCH`. A CIP-113 asset is also
   `ISSUER_CONTROLLED` (ADR-061): its issuer can freeze or seize the vault, and then no exit of that asset succeeds.
@@ -79,7 +87,12 @@ java -jar examples/exit-app/builder/build/libs/yano-x-exit-app-builder-*-all.jar
   --l1 http://localhost:7497/api/v1/ \
   --node http://localhost:7496/api/v1/app-chain/ --node http://localhost:7498/api/v1/app-chain/ \
   --port 8787
+# open http://localhost:8787/
 ```
+
+Building the jar builds the web app too (the node-gradle plugin downloads Node 22 and runs `npm ci` and
+`npm run build` in `web/`, as `framework/rest` does for the app-chain console), and `check` runs the web type check
+and unit tests.
 
 Every flag can also be set through an environment variable:
 
@@ -94,6 +107,8 @@ Every flag can also be set through an environment variable:
 | `--concurrency <n>` | `EXIT_APP_CONCURRENCY` | How many discoveries and builds can run at once, default 4. |
 | `--shard-max-steps <n>` | `EXIT_APP_SHARD_MAX_STEPS` | The most shard spends one rebuild follows back, default 100000. |
 | `--claim-scan-limit <n>` | `EXIT_APP_CLAIM_SCAN_LIMIT` | How many of a node's newest claims one discovery reads, default 256. |
+| `--ui <true\|false>` | `EXIT_APP_UI` | Serve the bundled web app at `/`, default `true`. `false` serves only `/api/*` (the page hosted elsewhere). |
+| `--ui-config <file>` | `EXIT_APP_UI_CONFIG` | An `exit-app.json` served in place of the bundled one, for example with a `manifestPin` or another fee cap. The bundled one names no builder URL (this origin) and no pin. |
 
 At startup the builder:
 
@@ -293,7 +308,9 @@ first. A forced request is funded from outputs of the requester's own key.
 
 ## Web app
 
-[`web/`](web) is a static Vite + React page; host its `dist/` anywhere. It talks to one builder (`builderUrl` in
+[`web/`](web) is a static Vite + React page. The builder jar serves it at `/`; it can also be built on its own
+(`npm run build`) and its `dist/` hosted anywhere, with `builderUrl` naming a builder (the builder's API allows
+CORS from any origin; run that builder with `--ui false` if it should serve only the API). It talks to one builder (`builderUrl` in
 `exit-app.json`, or, when the site pins its manifest with `manifestPin`, `?builder=<url>` or the field on the page)
 and to the user's CIP-30 wallet. See [`web/README.md`](web/README.md) for configuration and tests.
 
@@ -338,7 +355,7 @@ After signing, signatures by keys other than those of the spent wallet inputs an
 
 ### Against DevKit
 
-With the builder running as above (port 8787):
+With the builder running as above (port 8787), open `http://localhost:8787/`. To work on the page with hot reload:
 
 ```bash
 cd examples/exit-app/web
@@ -357,6 +374,9 @@ EXIT_LIVE_NODES=http://localhost:7496,http://localhost:7497,http://localhost:749
 EXIT_LIVE_WITHDRAW=<vaultId>:<amount> EXIT_LIVE_RELEASE=1 \
   npx playwright test e2e/live.spec.ts
 ```
+
+Add `EXIT_E2E_BASE_URL=http://localhost:8787` to drive the page the builder jar serves instead of a Vite dev server,
+and `EXIT_LIVE_BURN=<requestId>` to burn a request already resolved at the inbox.
 
 It covers discovery, a forced withdrawal followed to `RESERVED` and `PAID` (or `EXIT_ONLY`) on every node and then
 its burn, a forced release of a held deposit with its refund and burn, a build tampered in transit that the page

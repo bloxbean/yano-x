@@ -25,6 +25,9 @@ import java.util.Optional;
  *   --concurrency &lt;n&gt;        EXIT_APP_CONCURRENCY    concurrent discoveries and builds, default 4
  *   --shard-max-steps &lt;n&gt;    EXIT_APP_SHARD_MAX_STEPS shard spends one rebuild follows, default 100000
  *   --claim-scan-limit &lt;n&gt;   EXIT_APP_CLAIM_SCAN_LIMIT newest node claims a discovery reads, default 256
+ *   --ui &lt;true|false&gt;       EXIT_APP_UI             serve the bundled web UI at /, default true
+ *   --ui-config &lt;file&gt;      EXIT_APP_UI_CONFIG      an exit-app.json served in place of the bundled one (for
+ *                                                     a manifestPin or another fee cap); optional
  * </pre>
  * The service holds no key, signs nothing and accepts no private key. It refuses to start when the manifest is not
  * valid, when a pinned script does not re-derive from its parameters, or when the manifest's slot conversion
@@ -36,12 +39,12 @@ public final class ExitApp {
 
     /** The parsed configuration. The project id is never logged. */
     record Config(Path manifest, String l1, Optional<String> projectId, List<String> nodes, int port, String bind,
-                  int concurrency, int shardMaxSteps, int claimScanLimit) {
+                  int concurrency, int shardMaxSteps, int claimScanLimit, boolean ui, Optional<Path> uiConfig) {
         @Override
         public String toString() {
             return "Config[manifest=" + manifest + ", l1=" + l1 + ", projectId=" + (projectId.isPresent() ? "set"
                     : "unset") + ", nodes=" + nodes + ", port=" + port
-                    + ", bind=" + bind + "]";
+                    + ", bind=" + bind + ", ui=" + ui + uiConfig.map(c -> " (config " + c + ")").orElse("") + "]";
         }
     }
 
@@ -55,7 +58,7 @@ public final class ExitApp {
         } catch (IllegalArgumentException usage) {
             System.err.println(usage.getMessage());
             System.err.println("usage: exit-app-builder --manifest <file> --l1 <url> [--l1-project-id <id>]"
-                    + " [--node <url>]... [--port 8787] [--bind 127.0.0.1]");
+                    + " [--node <url>]... [--ui true|false] [--ui-config <file>] [--port 8787] [--bind 127.0.0.1]");
             System.exit(2);
             return;
         }
@@ -80,10 +83,13 @@ public final class ExitApp {
                 ExitPlanner.Settings.DEFAULT.maxFundingInputs()));
         probeSources(planner, deployment);
         String version = Optional.ofNullable(ExitApp.class.getPackage().getImplementationVersion()).orElse("dev");
-        ApiServer server = new ApiServer(planner, nodes, version, config.concurrency());
+        Optional<WebUi> ui = config.ui() ? WebUi.bundled(config.uiConfig()) : Optional.empty();
+        if (config.ui() && ui.isEmpty()) LOG.warn("this jar was built without the web UI; serving the API only");
+        ApiServer server = new ApiServer(planner, nodes, version, config.concurrency(), ui);
         int port = server.start(config.bind(), config.port());
         LOG.info("exit-app builder {} for chain {} listening on http://{}:{}/api/ ({} node(s))", version,
                 manifest.chainId(), config.bind(), port, config.nodes().size());
+        ui.ifPresent(served -> LOG.info("exit app UI: http://{}:{}/", config.bind(), port));
     }
 
     /**
@@ -137,6 +143,8 @@ public final class ExitApp {
         int concurrency = integer(env.getOrDefault("EXIT_APP_CONCURRENCY", "4"), "concurrency");
         int steps = integer(env.getOrDefault("EXIT_APP_SHARD_MAX_STEPS", "100000"), "shard-max-steps");
         int scan = integer(env.getOrDefault("EXIT_APP_CLAIM_SCAN_LIMIT", "256"), "claim-scan-limit");
+        String ui = env.getOrDefault("EXIT_APP_UI", "true");
+        String uiConfig = env.get("EXIT_APP_UI_CONFIG");
         boolean flagNodes = false;
         for (int i = 0; i < args.length; i++) {
             String flag = args[i];
@@ -156,6 +164,8 @@ public final class ExitApp {
                 case "--concurrency" -> concurrency = integer(value, "concurrency");
                 case "--shard-max-steps" -> steps = integer(value, "shard-max-steps");
                 case "--claim-scan-limit" -> scan = integer(value, "claim-scan-limit");
+                case "--ui" -> ui = value;
+                case "--ui-config" -> uiConfig = value;
                 default -> throw new IllegalArgumentException("unknown flag " + flag);
             }
         }
@@ -169,8 +179,10 @@ public final class ExitApp {
         if (port < 0 || port > 65_535 || concurrency < 1 || steps < 1 || scan < 0) {
             throw new IllegalArgumentException("port, concurrency, shard-max-steps or claim-scan-limit out of range");
         }
+        if (!ui.equals("true") && !ui.equals("false")) throw new IllegalArgumentException("--ui is true or false");
         return new Config(Path.of(manifest), l1, Optional.ofNullable(projectId).filter(p -> !p.isBlank()),
-                List.copyOf(nodes), port, bind, concurrency, steps, scan);
+                List.copyOf(nodes), port, bind, concurrency, steps, scan, ui.equals("true"),
+                Optional.ofNullable(uiConfig).filter(c -> !c.isBlank()).map(Path::of));
     }
 
     private static int integer(String value, String what) {

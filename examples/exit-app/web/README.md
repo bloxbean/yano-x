@@ -7,11 +7,17 @@ value; any builder for the same deployment works. See `../README.md` for the tru
 
 ## Run
 
+The builder jar bundles this page and serves it at `/` (`http://localhost:8787/`), with the bundled
+`exit-app.json` (`builderUrl` empty: the same origin). To develop it, or to host it on its own:
+
 ```bash
 npm ci
 EXIT_BUILDER_URL=http://localhost:8787 npm run dev   # http://localhost:5189, /api proxied to the builder
 npm run build                                        # static files in dist/, host them anywhere
 ```
+
+A separately hosted page names its builder in `exit-app.json` (`builderUrl`). The builder's jar can serve its own
+`exit-app.json` instead of the bundled one with `--ui-config <file>`, or no page at all with `--ui false`.
 
 The page loads `exit-app.json` from its own origin:
 

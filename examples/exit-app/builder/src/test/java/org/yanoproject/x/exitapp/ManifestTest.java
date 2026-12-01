@@ -213,4 +213,20 @@ class ManifestTest {
         assertThatThrownBy(() -> ExitApp.parse(new String[] {"--manifest", "m", "--l1", "x", "--node", "file:/etc"},
                 java.util.Map.of())).hasMessageContaining("http(s)");
     }
+
+    @Test
+    void theWebUiIsOnByDefaultAndCanBeTurnedOffOrGivenAConfig() {
+        String[] base = {"--manifest", "m.json", "--l1", "http://l1/api/v1/"};
+        ExitApp.Config standard = ExitApp.parse(base, java.util.Map.of());
+        assertThat(standard.ui()).isTrue();
+        assertThat(standard.uiConfig()).isEmpty();
+
+        ExitApp.Config off = ExitApp.parse(new String[] {"--manifest", "m", "--l1", "x", "--ui", "false",
+                "--ui-config", "site.json"}, java.util.Map.of("EXIT_APP_UI", "true"));
+        assertThat(off.ui()).isFalse();
+        assertThat(off.uiConfig()).contains(java.nio.file.Path.of("site.json"));
+        assertThat(ExitApp.parse(base, java.util.Map.of("EXIT_APP_UI", "false")).ui()).isFalse();
+        assertThatThrownBy(() -> ExitApp.parse(new String[] {"--manifest", "m", "--l1", "x", "--ui", "no"},
+                java.util.Map.of())).hasMessageContaining("--ui");
+    }
 }

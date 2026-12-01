@@ -17,6 +17,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.math.BigInteger;
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -38,6 +39,9 @@ import java.util.concurrent.TimeUnit;
  * upstream work per poll and holds no worker waiting. Errors are
  * {@code {"error": {"code", "message"}}}: 4xx for the request or a refusal (a refusal's message is the support
  * builder's plain reason), 5xx when L1 or the service failed.
+ *
+ * <p>With a {@link WebUi}, every other {@code GET} serves the exit app's web UI from this jar ({@code /} is its page),
+ * so the page and the API share one origin.
  */
 public final class ApiServer {
     private static final Logger LOG = LoggerFactory.getLogger(ApiServer.class);
@@ -75,6 +79,7 @@ public final class ApiServer {
     private final Nodes nodes;
     private final String version;
     private final Semaphore heavy;
+    private final Optional<WebUi> ui;
     private final Object statusLock = new Object();
     private CachedStatus statusCache;
     private CompletableFuture<JsonNode> statusInFlight;
@@ -82,6 +87,12 @@ public final class ApiServer {
     private ExecutorService executor;
 
     public ApiServer(ExitPlanner planner, Nodes nodes, String version, int concurrency) {
+        this(planner, nodes, version, concurrency, Optional.empty());
+    }
+
+    /** {@code ui}: the web UI served at {@code /}; empty serves the API only. */
+    ApiServer(ExitPlanner planner, Nodes nodes, String version, int concurrency, Optional<WebUi> ui) {
+        this.ui = ui;
         this.planner = planner;
         this.discovery = new Discovery(planner);
         this.nodes = nodes;
@@ -116,6 +127,11 @@ public final class ApiServer {
                 exchange.sendResponseHeaders(204, -1);
                 return;
             }
+            String path = exchange.getRequestURI().getPath();
+            if (ui.isPresent() && !path.startsWith("/api/") && !path.equals("/api")) {
+                serveUi(exchange, ui.get(), path);
+                return;
+            }
             Response response;
             try {
                 byte[] body = exchange.getRequestMethod().equals("POST") ? readBody(exchange) : new byte[0];
@@ -126,6 +142,46 @@ public final class ApiServer {
             byte[] bytes = JSON.writeValueAsBytes(response.body());
             headers.set("Content-Type", "application/json");
             exchange.sendResponseHeaders(response.status(), bytes.length);
+            try (OutputStream out = exchange.getResponseBody()) {
+                out.write(bytes);
+            }
+        }
+    }
+
+    /** A file of the web UI, or a plain 404/405. The page is never framed (it asks a wallet to sign). */
+    private static void serveUi(HttpExchange exchange, WebUi ui, String path) throws IOException {
+        var headers = exchange.getResponseHeaders();
+        headers.remove("Access-Control-Allow-Origin");
+        headers.remove("Access-Control-Allow-Methods");
+        headers.remove("Access-Control-Allow-Headers");
+        headers.remove("Access-Control-Max-Age");
+        headers.set("X-Content-Type-Options", "nosniff");
+        headers.set("X-Frame-Options", "DENY");
+        headers.set("Content-Security-Policy", "frame-ancestors 'none'");
+        headers.set("Referrer-Policy", "no-referrer");
+        String method = exchange.getRequestMethod();
+        if (!method.equals("GET") && !method.equals("HEAD")) {
+            headers.set("Allow", "GET, HEAD");
+            exchange.sendResponseHeaders(405, -1);
+            return;
+        }
+        Optional<WebUi.Asset> asset = ui.asset(path);
+        if (asset.isEmpty()) {
+            byte[] missing = "not found\n".getBytes(StandardCharsets.UTF_8);
+            headers.set("Content-Type", "text/plain; charset=utf-8");
+            exchange.sendResponseHeaders(404, method.equals("HEAD") ? -1 : missing.length);
+            if (!method.equals("HEAD")) {
+                try (OutputStream out = exchange.getResponseBody()) {
+                    out.write(missing);
+                }
+            }
+            return;
+        }
+        headers.set("Content-Type", asset.get().contentType());
+        headers.set("Cache-Control", asset.get().cacheControl());
+        byte[] bytes = asset.get().bytes();
+        exchange.sendResponseHeaders(200, method.equals("HEAD") ? -1 : bytes.length);
+        if (!method.equals("HEAD")) {
             try (OutputStream out = exchange.getResponseBody()) {
                 out.write(bytes);
             }
