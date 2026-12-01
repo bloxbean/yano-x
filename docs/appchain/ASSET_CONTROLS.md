@@ -153,7 +153,7 @@ fact carries its state key and proof path.
 | `GET vaults/{vault_id}/controls` | The declared and current controls: powers, the admin's and each role's M-of-N (`heldByAdmin` when unassigned), the issuer pause, the trust labels |
 | `GET accounts/{account_id}/controls` | The account's hold, and per controlled asset whether it is frozen or paused now; `transfersEnabled`, `canSend` and `canReceive` combine the members' status, the issuer pause, the freeze and the hold |
 | `GET forced-transfers?account=&vault=&before=&limit=` | Forced-transfer records, newest first, for one account and/or one vault, or all |
-| `GET vaults/{vault_id}/frozen?before=&limit=` | The accounts the vault's issuer froze and that stay frozen, newest first, with `freezeEffective` (the `FREEZE` power still set) |
+| `GET vaults/{vault_id}/frozen?before=&limit=` | The accounts the vault's issuer froze and that stay frozen, most recently first frozen first (a refreeze keeps an account's place), with `freezeEffective` (the `FREEZE` power still set) |
 | `GET vaults/{vault_id}/issuer-receipts?before=&limit=` | The vault's issuer receipts, newest first, each with its plain-words reason |
 | `GET issuer-receipts/{vault_id}/{command_id}` | An issuer command's receipt: outcome, reason and its plain-words text |
 | `GET refusal-codes` | The refusal codes in plain words |

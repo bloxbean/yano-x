@@ -7,6 +7,7 @@ import org.yanoproject.x.assetpayments.contracts.AssetPaymentsContract;
 import org.yanoproject.x.assetpayments.contracts.ControlRecords;
 import org.yanoproject.x.assetpayments.contracts.IssuerCommandV1;
 import org.yanoproject.x.assetpayments.contracts.PaymentsGovernanceV1;
+import org.yanoproject.x.assets.contracts.Hash32;
 import org.yanoproject.x.framework.api.appchain.AppQueryResult;
 import org.yanoproject.x.framework.api.plugin.domain.DomainApiContext;
 import org.yanoproject.x.framework.api.plugin.domain.DomainApiRequest;
@@ -236,6 +237,62 @@ class AssetControlsDomainApiTest {
         // The issuer window is shown in info.
         assertThat(get(AssetPaymentsDomainApi.INFO, Map.of(), Map.of()).path("issuerMaxTtlMs").asLong())
                 .isEqualTo(AssetPaymentsSettings.DEFAULT_ISSUER_MAX_TTL_MS);
+    }
+
+    /** H6: the frozen list is ordered by first freeze, most recent first; a refreeze keeps an account's place. */
+    @Test
+    void theFrozenListIsMostRecentlyFirstFrozenFirst() throws Exception {
+        ledger.register(alice, bob);
+        assertThat(ledger.run(new IssuerCommandV1.FreezeAccount(alice.accountId(), REASON), FREEZER)).contains("");
+        assertThat(ledger.run(new IssuerCommandV1.FreezeAccount(bob.accountId(), REASON), FREEZER)).contains("");
+        assertThat(ledger.run(new IssuerCommandV1.UnfreezeAccount(alice.accountId()), FREEZER)).contains("");
+        assertThat(ledger.run(new IssuerCommandV1.FreezeAccount(alice.accountId(), REASON), FREEZER)).contains("");
+        assertThat(get(AssetPaymentsDomainApi.VAULT_FROZEN, Map.of("vault_id", USDM_VAULT.hex()), Map.of())
+                .path("frozen")).extracting(node -> node.path("accountId").asText())
+                .containsExactly(HEX.formatHex(bob.accountId()), HEX.formatHex(alice.accountId()));
+    }
+
+    /** H1: an authority's threshold is a whole number in 1..keys; a fraction is never read down. */
+    @Test
+    void anAuthorityThresholdMustBeAWholeNumberWithinItsKeys() throws Exception {
+        List<String> keys = List.of(HEX.formatHex(alice.keyHash()), HEX.formatHex(bob.keyHash()));
+        for (Object threshold : List.of(1.9, 0, 3, "2.0", -1)) {
+            for (Map<String, Object> action : List.<Map<String, Object>>of(
+                    Map.of("type", "SET_ROLE", "role", "PAUSER", "holder", Map.of("threshold", threshold,
+                            "keys", keys)),
+                    Map.of("type", "ROTATE_ADMIN", "newAdmin", Map.of("threshold", threshold, "keys", keys)))) {
+                call(AssetPaymentsDomainApi.ISSUER_ENCODE, DomainHttpMethod.POST, "x", Map.of(), Map.of(),
+                        Map.of("vaultId", USDM_VAULT.hex(), "notAfterMs", 1, "action", action), 400);
+            }
+        }
+        for (Object threshold : List.of(2, "2")) {
+            JsonNode encoded = call(AssetPaymentsDomainApi.ISSUER_ENCODE, DomainHttpMethod.POST, "x", Map.of(),
+                    Map.of(), Map.of("vaultId", USDM_VAULT.hex(), "notAfterMs", 1, "action", Map.of("type",
+                            "ROTATE_ADMIN", "newAdmin", Map.of("threshold", threshold, "keys", keys))), 200);
+            assertThat(encoded.path("action").path("newAdmin").path("mOfN").asText()).isEqualTo("2-of-2");
+        }
+    }
+
+    /**
+     * H8: a client reads an issuer refusal's words through the same lookup as the receipt route, and the words of a
+     * code that several producers share are true for each.
+     */
+    @Test
+    void anIssuerRefusalReadsTheSameWordsAsTheRefusalCodes() throws Exception {
+        ledger.register(alice, bob);
+        Hash32 id = ledger.nextCommand();
+        ledger.block(ledger.issuer(new IssuerCommandV1.ForcedTransfer(alice.accountId(), bob.accountId(),
+                java.math.BigInteger.ONE, REASON), id, ENFORCER1, ENFORCER2));
+        JsonNode receipt = get(AssetPaymentsDomainApi.ISSUER_RECEIPT, Map.of("vault_id", USDM_VAULT.hex(),
+                "command_id", id.hex()), Map.of()).path("receipt");
+        assertThat(receipt.path("reason").asText()).isEqualTo("INSUFFICIENT_BALANCE");
+        JsonNode words = get(AssetPaymentsDomainApi.REFUSAL_CODES, Map.of(), Map.of()).path("refusals");
+        assertThat(receipt.path("reasonText").asText()).isEqualTo(words.path("INSUFFICIENT_BALANCE").asText());
+        // Codes an intent, an issuer command and a KYC attestation may all carry name no single producer.
+        for (String shared : List.of("UNKNOWN_ACCOUNT", "INSUFFICIENT_BALANCE", "BALANCE_OVERFLOW", "EXIT_MODE")) {
+            assertThat(words.path(shared).asText()).as(shared).doesNotContain("attestation")
+                    .doesNotContain("intent").doesNotContain("forced transfer");
+        }
     }
 
     /**
