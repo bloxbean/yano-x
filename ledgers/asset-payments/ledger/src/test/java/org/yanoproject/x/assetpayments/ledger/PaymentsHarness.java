@@ -344,27 +344,40 @@ final class PaymentsHarness {
             referenceState.putAll(state);
             referenceEmitted.clear();
             referenceOrdinal = 0;
+            // G6: admission is judged for the block being applied, at its height.
+            long candidate = context.block().height();
             for (AppMessage message : messages) {
                 Parity.sameAdmission(machine.validate(message), reference.validate(message), "validate");
-                Parity.sameAdmission(admission(machine, message, writer()),
-                        admission(reference, message, writer(referenceState)), "validateForBlock");
+                Parity.sameAdmission(admission(machine, message, writer(), candidate),
+                        admission(reference, message, writer(referenceState), candidate), "validateForBlock");
             }
         }
+        List<String> trace = new ArrayList<>();
+        java.util.Set<String> failedWrites = new java.util.HashSet<>();
         RuntimeException failure = null;
         try {
-            step.run(machine, writer(), effects);
+            step.run(machine, tracing(state, trace, key -> {
+                boolean fails = failWrite.test(key);
+                if (fails) failedWrites.add(HexFormat.of().formatHex(key));
+                return fails;
+            }), effects);
         } catch (RuntimeException thrown) {
             failure = thrown;
         }
         if (reference != null) {
+            // G5: the reference writes through its own trace and fails exactly the writes the machine's predicate
+            // failed, without calling the predicate, so it can never satisfy a test's assertion about the machine.
+            List<String> referenceTrace = new ArrayList<>();
             RuntimeException expected = null;
             try {
-                step.run(reference, writer(referenceState), referenceEffects);
+                step.run(reference, tracing(referenceState, referenceTrace,
+                        key -> failedWrites.contains(HexFormat.of().formatHex(key))), referenceEffects);
             } catch (RuntimeException thrown) {
                 expected = thrown;
             }
             parityBlocks++;
             Parity.sameOutcome(height, failure, expected);
+            Parity.sameWrites(height, trace, referenceTrace);
             if (failure == null) {
                 Parity.sameState(height, state, referenceState);
                 Parity.sameEffects(height, emitted.subList(emittedBefore, emitted.size()), referenceEmitted);
@@ -379,9 +392,9 @@ final class PaymentsHarness {
     }
 
     /** validateForBlock's answer, or the failure it throws (a failed read keeps the message for retry). */
-    private Object admission(AppStateMachine target, AppMessage message, AppStateWriter committed) {
+    private Object admission(AppStateMachine target, AppMessage message, AppStateWriter committed, long candidate) {
         try {
-            return target.validateForBlock(message, height + 1, committed);
+            return target.validateForBlock(message, candidate, committed);
         } catch (RuntimeException failure) {
             return failure.getClass();
         }
@@ -396,6 +409,31 @@ final class PaymentsHarness {
 
     AppStateWriter writer() {
         return writer(state);
+    }
+
+    /**
+     * A writer over {@code state} that records every put and delete, in order and including one that fails, in
+     * {@code trace}, and fails a write when {@code failing} says so.
+     */
+    private AppStateWriter tracing(TreeMap<String, byte[]> state, List<String> trace,
+                                   java.util.function.Predicate<byte[]> failing) {
+        return new AppStateWriter() {
+            @Override public Optional<byte[]> get(byte[] key) {
+                if (failRead.test(key)) throw readFailure.get();
+                return Optional.ofNullable(state.get(HexFormat.of().formatHex(key))).map(byte[]::clone);
+            }
+            @Override public byte[] stateRoot() { return new byte[32]; }
+            @Override public void put(byte[] key, byte[] value) {
+                trace.add("put " + HexFormat.of().formatHex(key) + " " + HexFormat.of().formatHex(value));
+                if (failing.test(key)) throw new IllegalStateException("store unavailable");
+                state.put(HexFormat.of().formatHex(key), value.clone());
+            }
+            @Override public void delete(byte[] key) {
+                trace.add("delete " + HexFormat.of().formatHex(key));
+                if (failing.test(key)) throw new IllegalStateException("store unavailable");
+                state.remove(HexFormat.of().formatHex(key));
+            }
+        };
     }
 
     private AppStateWriter writer(TreeMap<String, byte[]> state) {

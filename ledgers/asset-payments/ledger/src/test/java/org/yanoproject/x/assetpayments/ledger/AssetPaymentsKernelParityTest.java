@@ -256,9 +256,15 @@ class AssetPaymentsKernelParityTest {
                 }
                 case 13 -> {
                     // A replay of anything sent before, or a body that is no intent: a truncated intent, an
-                    // unknown kind or version, or an empty array.
+                    // unknown kind or version, an empty array, or arbitrary bytes.
                     if (!sent.isEmpty() && random.nextBoolean()) return sent.get(random.nextInt(sent.size()));
-                    byte[] junk = switch (random.nextInt(4)) {
+                    byte[] junk = switch (random.nextInt(5)) {
+                        case 4 -> {
+                            // Arbitrary bytes: declared lengths are checked against the input before decoding.
+                            byte[] bytes = new byte[1 + random.nextInt(40)];
+                            random.nextBytes(bytes);
+                            yield bytes;
+                        }
                         case 0 -> new byte[] {(byte) 0x84, 0x01, 0x09, 0x41, 0x00, 0x41, 0x00};
                         case 1 -> new byte[] {(byte) 0x84, 0x02, 0x00, 0x41, 0x00, 0x41, 0x00};
                         case 2 -> new byte[] {(byte) 0x80};

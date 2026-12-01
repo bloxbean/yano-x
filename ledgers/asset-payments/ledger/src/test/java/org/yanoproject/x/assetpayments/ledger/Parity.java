@@ -58,6 +58,20 @@ final class Parity {
         }
     }
 
+    /** G5: the same puts and deletes in the same order, up to and including a write that fails. */
+    static void sameWrites(long height, List<String> actual, List<String> expected) {
+        for (int i = 0; i < Math.min(actual.size(), expected.size()); i++) {
+            if (!actual.get(i).equals(expected.get(i))) {
+                throw new AssertionError("I63: write " + i + " differs at height " + height + ": " + actual.get(i)
+                        + " vs " + expected.get(i));
+            }
+        }
+        if (actual.size() != expected.size()) {
+            throw new AssertionError("I63: " + actual.size() + " writes at height " + height + ", the reference "
+                    + expected.size());
+        }
+    }
+
     static void sameState(long height, TreeMap<String, byte[]> actual, TreeMap<String, byte[]> expected) {
         if (!actual.keySet().equals(expected.keySet())) {
             TreeMap<String, String> extra = new TreeMap<>();
