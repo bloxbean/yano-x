@@ -32,9 +32,16 @@ earlier (`gw frozen-snapshot`, or the SDK's proof saving).
   - the wallet's own inputs only pay the fee, a forced request's deposit and capped top-ups, whatever the payout;
   - output 0 is the payout, to a wallet address (for a balance exit, exactly the address the page chose);
   - every output pays a wallet key address or a script address pinned in the manifest;
-  - every input the wallet did not report is a script input with its redeemer;
+  - every input the wallet did not report is a UTxO at a script address pinned in the manifest, with its spend
+    redeemer. The page proves the address from the bytes of the transaction that created the input (the builder
+    returns them as `inputTxs`): the blake2b-256 of that transaction's body must be the input's tx id, and its
+    output at the input's index gives the address. A forced request spends no input the wallet did not report;
   - minting and withdrawals are allow-listed;
   - the required signers are exactly those the chosen kind of action needs, and the wallet's own keys.
+
+  So the page bounds the wallet's value and requires every other input to be a UTxO at a pinned deployment script
+  address, proved from the creating transaction's bytes. It does not model each validator's datum transitions: a
+  card that needs the wallet's signature is still a signature the pinned scripts act on.
 - **The trust anchor is the hosted web app and its manifest.** The manifest decides which script addresses count as
   allowed outputs, which reward credentials a transaction may withdraw from, and which script makes an address a
   CIP-113 smart wallet. The builder serves it, so the hoster pins it: `manifestPin` in the web app's
@@ -167,9 +174,9 @@ Errors have the form `{"error": {"code", "message"}}`:
 | Method, path | Body | Returns |
 |---|---|---|
 | `GET /api/manifest` | – | The manifest's fields, plus `builderVersion`, `trustLabel`, `l1 {networkId, tipSlot, tipTimeMs}`, `nodes`, `vaults [{kind, index?, unit, vaultId}]` (one entry per dedicated vault, open-vault lane and CIP-113 vault), `programmableLogicBaseScriptHash` (null without CIP-113), and `allowLists {scriptOutputAddresses, smartWalletPaymentScriptHashes, forcedInboxPolicyId, forcedInboxAddress, exitModeThreadAddress, withdrawalScriptHashes}`. The addresses are hex. |
-| `GET /api/status` | – | `{mode, frozenHeight?, frozenRoot?, frozenAtMs?, anchor {height, root, postedAtMs, outpoint} \| null, exitModeTriggers, nowMs}`. In `NORMAL`, `exitModeTriggers` is `[{name: stale\|censored\|paused, satisfied, readyAtMs?, reason?}]`. Each evaluated pending forced request gets its own `censored` entry, which also carries `request` (the outpoint), `requestId`, `deadlineMs` and `recorded`. If more requests are pending than are evaluated, one more `censored` entry carries their count in `unevaluated` and has no `request`. In `EXIT`, `exitModeTriggers` is null. One request at a time computes the status, and the builder serves the result for 10 s. |
+| `GET /api/status` | – | `{mode, frozenHeight?, frozenRoot?, frozenAtMs?, anchor {height, root, postedAtMs, outpoint} \| null, exitModeTriggers, nowMs}`. In `NORMAL`, `exitModeTriggers` is `[{name: stale\|censored\|paused, satisfied, readyAtMs?, reason?}]`. Each evaluated pending forced request gets its own `censored` entry, which also carries `request` (the outpoint), `requestId`, `deadlineMs` and `recorded`. If more requests are pending than are evaluated, one more `censored` entry carries their count in `unevaluated` and has no `request`. In `EXIT`, `exitModeTriggers` is null. One request at a time computes the status. The builder serves the result for 10 s after the computation completes; while a refresh runs, other requests get the last completed status at once. |
 | `POST /api/discover` | `{addresses: [hex], accountIds?: [hex], claimIds?: [hex], snapshot?: {...}}` | `{mode, height, root, proofSource, accounts, exits}`. Each exit is `{id, kind, vault, amount, detail?, state: READY\|NOT_YET\|BLOCKED, readyAtMs?, reason?, signer, action}`. See **Amounts** below. `accountIds` and `claimIds` take at most 16 entries each: 28-byte and 32-byte hex. |
-| `POST /api/build` | `{action, wallet: {utxos: [CIP-30 UTxO CBOR hex], changeAddress: hex}, snapshot?}` | `{unsignedTxCborHex, txId, fee, validFromSlot, ttlSlot, requiredSigners: [hex], expected: {payTo, value: {lovelace, assets: [{unit, quantity}]}} \| null, summary}` |
+| `POST /api/build` | `{action, wallet: {utxos: [CIP-30 UTxO CBOR hex], changeAddress: hex}, snapshot?}` | `{unsignedTxCborHex, txId, fee, validFromSlot, ttlSlot, requiredSigners: [hex], expected: {payTo, value: {lovelace, assets: [{unit, quantity}]}} \| null, summary, inputTxs: [hex]}`. `inputTxs` is the CBOR of each distinct transaction that created a body input not in `wallet.utxos`, ordered by tx id (empty when every input is the wallet's). The builder refuses (`REFUSED`) when the L1 API does not serve one. |
 | `POST /api/submit` | `{signedTxCborHex}` | `{txId}`. The builder submits the transaction to L1. |
 | `GET /api/tx/{txId}` | – | `{confirmed, slot?}` |
 
@@ -191,11 +198,12 @@ them they are `BLOCKED`, with the reason.
   the smart wallet of that vault's PLB owned by one of the wallet's payment or stake keys. The builder looks in the
   snapshot's claims and in a node's newest claims. It also reads each wallet account's withdrawals, following
   `nextBefore` for up to 10 pages. Each `claimIds` entry is looked up directly, in the snapshot and then the nodes,
-  and is always listed. It is `BLOCKED`, with the reason, when no source knows it, when it pays someone else, or
-  when it is no longer reserved.
+  and is always listed. A snapshot serves an entered claim id by its saved proof alone, even when its `claims` index
+  does not list the id; the claim's vault is then resolved from the leaf's vault id. An entered claim is `BLOCKED`,
+  with the reason, when no source knows it, when it pays someone else, or when it is no longer reserved.
 - **Lanes.** The builder probes the manifest's vaults and lanes, plus up to 64 more lanes: one for each token that the
   open vault holds on L1. Each lane's id follows the lane-id formula. A lane created after the manifest was exported
-  is therefore found offline too.
+  is therefore found offline too, while the open vault holds its token (see **Limits**).
 - **Censored requests.** The builder decodes every inbox entry. It looks up proofs for at most 50 of them: the
   wallet's own requests first, then the oldest. An `ENTER_EXIT_MODE` action with `trigger: "censored"` and any
   `request` outpoint is checked directly at build time, so the web app can submit a request that discovery did not
@@ -249,8 +257,22 @@ first. A forced request is funded from outputs of the requester's own key.
     each wallet account's withdrawals and any claim ids the user enters.
   - A snapshot serves a proof only at its own height and root, and only if the proof verifies. Otherwise a node's
     proof is used.
-- **L1 API features.** Without `txs/{h}/cbor`, the shard sets are rebuilt from the vault continuations. Without
-  `txs/{h}/utxos`, they cannot be rebuilt from L1, and an open-vault claim falls back to a node's committed claims.
+- **L1 API features.** `txs/{h}/cbor` is required to build a transaction the page will sign: the page checks each
+  input the wallet did not report against the transaction that created it, so the builder refuses a build whose
+  source transactions the L1 API does not serve. Only a forced request, which spends the wallet's own outputs, needs
+  none. Without `txs/{h}/utxos`, the shard sets cannot be rebuilt from L1, and an open-vault claim falls back to a
+  node's committed claims.
+- **A refund to an address outside the connected wallet.** A deposit's datum can name a refund signing key and a
+  separate destination, for example a hot authorization key and a cold receive address. The page accepts a refund's
+  output 0 only at an address of the connected wallet, so when the destination belongs to another wallet the refund
+  cannot be approved here. Use the CLI (`gw refund-released`, `gw refund-uncredited`, `gw refund-absent`).
+- **A lovelace-only lane created after the manifest export.** Offline, the builder finds a lane that the manifest
+  does not list only by a token the open vault holds of it. A lane that holds only lovelace is therefore found only
+  when the manifest lists it. Export the manifest together with each snapshot: it lists every lane. With a node, the
+  lane resolves through the node's registry.
+- **CIP-113 recovery material.** `gw frozen-snapshot` does not save a CIP-113 vault's proofs, and the stock drill
+  cannot produce a combined manifest (see [Writing a manifest](#writing-a-manifest)). CIP-113 exits need a node, or
+  a snapshot an operator made with the same proof keys.
 
 ## Web app
 
@@ -293,7 +315,7 @@ The checks, by rule (`web/src/lib/txcheck.ts`; the builder is trusted for nothin
 | 9 Outputs | an output to anything but a wallet key address, a manifest script address, or (a payout's output 0 only) the wallet's CIP-113 smart wallet; a forced request pays only its inbox output and wallet key addresses |
 | 10 Body | certificates, votes, proposals, treasury fields, auxiliary data, withdrawals not allow-listed, a pre-signed witness set |
 | 11 Forced request | an inbox output that is not exactly one request token at the inbox, over 5 ADA, or whose datum differs from what you asked for |
-| 12 Inputs | an input the wallet did not report without its spend redeemer |
+| 12 Inputs | an input the wallet did not report without its spend redeemer, without a source transaction in `inputTxs` whose body hashes to its tx id and has its output index, or whose source output is not at a manifest script address; for a forced request, any input the wallet did not report |
 
 After signing, signatures by keys other than those of the spent wallet inputs and the required signers are refused.
 
