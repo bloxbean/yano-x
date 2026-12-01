@@ -38,7 +38,7 @@ const OTHER_ACCOUNT = credentialFromAddress(fromHex(`60${OTHER_KEY}`)).accountId
 
 /** A node whose encoder agrees with this client, unless told otherwise; every account but `unregistered` exists. */
 function fakeApi(overrides: { encode?: 'wrong'; prepare?: 'wrong'; unregistered?: string; rotated?: string;
-  controls?: Record<string, Partial<AccountControlsView>>; noControlsRoute?: boolean } = {}) {
+  controls?: Record<string, Partial<AccountControlsView>>; noControlsRoute?: boolean; topic?: string } = {}) {
   const calls = { submit: vi.fn(async () => ({ messageId: 'm' })) };
   const api = {
     chainId: INFO.chainId,
@@ -65,7 +65,8 @@ function fakeApi(overrides: { encode?: 'wrong'; prepare?: 'wrong'; unregistered?
     prepareMessage: async (request: { envelopeHex: string; signatureHex: string }) => {
       const body = sessionMessage(fromHex(request.envelopeHex), fromHex(request.signatureHex));
       if (overrides.prepare === 'wrong') body[0] ^= 1;
-      return { topic: INFO.intentTopic, bodyHex: toHex(body), intentId: intentId(fromHex(request.envelopeHex)) };
+      return { topic: overrides.topic ?? INFO.intentTopic, bodyHex: toHex(body),
+        intentId: intentId(fromHex(request.envelopeHex)) };
     },
     submit: calls.submit,
   };
@@ -107,6 +108,12 @@ describe('the intent pipeline', () => {
     expect(ctx.wallet.api.signData).not.toHaveBeenCalled();
     expect(calls.submit).toHaveBeenCalledWith(INFO.intentTopic, expect.stringMatching(/^[0-9a-f]+$/));
     expect(submitted.intentId).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('submits to the ingress topic the node names, as a composite component has its own', async () => {
+    const { api, calls } = fakeApi({ topic: 'payments.command.v1' });
+    await runIntent(context(api), 'TRANSFER', body, [], await session());
+    expect(calls.submit).toHaveBeenCalledWith('payments.command.v1', expect.stringMatching(/^[0-9a-f]+$/));
   });
 
   it('refuses to submit a prepared message that is not the signed intent', async () => {

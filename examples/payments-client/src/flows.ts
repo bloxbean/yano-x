@@ -210,7 +210,10 @@ export async function runIntent(ctx: FlowContext, action: Action, bodyJson: Reco
   if (prepared.bodyHex !== toHex(wrapped) || prepared.intentId !== id) {
     throw new Error('the prepared message differs from the signed intent; refusing to submit');
   }
-  await api.submit(INTENT_TOPIC, prepared.bodyHex);
+  // The node names the ledger's ingress topic: the standalone intent topic, or a composite component's own ingress.
+  const topic = typeof prepared.topic === 'string' && /^[A-Za-z0-9._-]{1,128}$/.test(prepared.topic)
+    ? prepared.topic : INTENT_TOPIC;
+  await api.submit(topic, prepared.bodyHex);
   return { intentId: id, action, title: actionTitle(action), fields, notAfterMs };
 }
 
