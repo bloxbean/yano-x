@@ -74,4 +74,19 @@ class Cip30UtxoTest {
         assertThatThrownBy(() -> Cip30Utxo.decode("8182")).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> Cip30Utxo.decode(null)).hasMessageContaining("required");
     }
+
+    /**
+     * Y3: a UTxO nested deeper than the default bound within the 32 KiB limit is refused as malformed before the
+     * recursive decoder runs, so the API answers with an error instead of failing the request.
+     */
+    @Test
+    void aDeeplyNestedUtxoIsRefusedBeforeDecoding() {
+        int depth = 30_000;
+        StringBuilder hex = new StringBuilder("82").append("8100").append("81".repeat(depth)).append("00");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> Cip30Utxo.decode(hex.toString()))
+                .isExactlyInstanceOf(IllegalArgumentException.class).hasMessage("a CIP-30 UTxO is not CBOR");
+        StringBuilder shallow = new StringBuilder("82").append("8100").append("81".repeat(120)).append("00");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> Cip30Utxo.decode(shallow.toString()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageNotContaining("not CBOR");
+    }
 }

@@ -48,7 +48,7 @@ public record ShowcaseReleaseCommand(String releaseId, byte[] orderKey, String a
 
     public static ShowcaseReleaseCommand decode(byte[] encoded) {
         try {
-            CborBounds.requireWithin(encoded);
+            CborBounds.requireLengthsWithin(encoded, CborBounds.DEFAULT_MAX_DEPTH, CborBounds.DEFAULT_MAX_ITEMS);
             Array value = (Array) CborSerializationUtil.deserializeOne(encoded);
             List<DataItem> items = value.getDataItems();
             if (items.size() != 4

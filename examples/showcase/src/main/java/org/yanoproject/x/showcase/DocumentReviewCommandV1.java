@@ -55,7 +55,7 @@ public record DocumentReviewCommandV1(
     }
 
     public static DocumentReviewCommandV1 decode(byte[] encoded) {
-        CborBounds.requireWithin(encoded);
+        CborBounds.requireLengthsWithin(encoded, CborBounds.DEFAULT_MAX_DEPTH, CborBounds.DEFAULT_MAX_ITEMS);
         DataItem item = CborSerializationUtil.deserializeOne(encoded);
         if (!(item instanceof Array array) || array.getDataItems().size() != 7) {
             throw new IllegalArgumentException("invalid document-review command");
