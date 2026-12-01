@@ -1260,7 +1260,7 @@ public final class EutxoStateMachine implements AppStateMachine {
 
     private static BigInteger mirroredLovelace(EutxoDepositClaim claim) {
         try {
-            CborBounds.requireWithin(claim.mirroredOutputCbor());
+            CborBounds.requireWithinInputSize(claim.mirroredOutputCbor());
             TransactionOutput output = TransactionOutput.deserialize(
                     com.bloxbean.cardano.client.common.cbor.CborSerializationUtil.deserialize(
                             claim.mirroredOutputCbor()));

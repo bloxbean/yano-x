@@ -71,4 +71,67 @@ class CborBoundsTest {
         assertThatCode(() -> CborBounds.requireWithin(wide)).doesNotThrowAnyException();
         assertThatThrownBy(() -> CborBounds.requireWithin(wide, 8, 300)).isInstanceOf(IllegalArgumentException.class);
     }
+
+    /** Z7: an indefinite map holds whole key and value pairs. */
+    @Test
+    void anIndefiniteMapKeyWithoutAValueIsRefused() {
+        assertThatThrownBy(() -> CborBounds.requireWithin(hex("bf 00 ff")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> CborBounds.requireWithin(hex("bf 01 02 03 ff")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatCode(() -> CborBounds.requireWithin(hex("bf 00 01 ff"))).doesNotThrowAnyException();
+        assertThatCode(() -> CborBounds.requireWithin(hex("bf 00 bf 01 02 ff ff"))).doesNotThrowAnyException();
+        assertThatCode(() -> CborBounds.requireWithin(hex("bf ff"))).doesNotThrowAnyException();
+    }
+
+    /** Z8: a two-byte simple value is at least 32 (RFC 8949 §3.3). */
+    @Test
+    void aTwoByteSimpleValueBelowThirtyTwoIsRefused() {
+        for (String input : List.of("f8 00", "f8 13", "f8 1f")) {
+            assertThatThrownBy(() -> CborBounds.requireWithin(hex(input))).as(input)
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThatCode(() -> CborBounds.requireWithin(hex("f8 20"))).doesNotThrowAnyException();
+        assertThatCode(() -> CborBounds.requireWithin(hex("f8 ff"))).doesNotThrowAnyException();
+    }
+
+    /** Z9: the frame stack grows as nesting is met, so any depth bound up to Integer.MAX_VALUE is usable. */
+    @Test
+    void anyDepthBoundIsUsable() {
+        byte[] deep = new byte[5_001];
+        java.util.Arrays.fill(deep, (byte) 0x81);
+        deep[deep.length - 1] = 0x00;
+        assertThatCode(() -> CborBounds.requireWithin(deep, Integer.MAX_VALUE, Integer.MAX_VALUE))
+                .doesNotThrowAnyException();
+        assertThatCode(() -> CborBounds.requireWithin(hex("00"), Integer.MAX_VALUE, Integer.MAX_VALUE))
+                .doesNotThrowAnyException();
+        assertThatThrownBy(() -> CborBounds.requireWithin(deep, 4_999, Integer.MAX_VALUE))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    /**
+     * General Cardano data: nesting and item count are bounded by the input's own size, so nothing a decoder would
+     * decode is refused, while a declared length the input cannot hold still is (Z2 step 1, Z6).
+     */
+    @Test
+    void theInputSizeBoundRefusesOnlyDeclaredLengthsTheInputCannotHold() {
+        byte[] deep = new byte[201];
+        java.util.Arrays.fill(deep, (byte) 0x81);
+        deep[deep.length - 1] = 0x00;
+        assertThatThrownBy(() -> CborBounds.requireWithin(deep)).isInstanceOf(IllegalArgumentException.class);
+        assertThatCode(() -> CborBounds.requireWithinInputSize(deep)).doesNotThrowAnyException();
+        int count = CborBounds.DEFAULT_MAX_ITEMS + 1;
+        byte[] wide = new byte[5 + count];
+        wide[0] = (byte) 0x9a;
+        wide[1] = (byte) (count >>> 24);
+        wide[2] = (byte) (count >>> 16);
+        wide[3] = (byte) (count >>> 8);
+        wide[4] = (byte) count;
+        assertThatThrownBy(() -> CborBounds.requireWithin(wide)).isInstanceOf(IllegalArgumentException.class);
+        assertThatCode(() -> CborBounds.requireWithinInputSize(wide)).doesNotThrowAnyException();
+        for (String header : HUGE) {
+            assertThatThrownBy(() -> CborBounds.requireWithinInputSize(hex("82 01 " + header))).as(header)
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
 }
