@@ -11,6 +11,7 @@ import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -40,15 +41,18 @@ public final class ControlRecords {
             NO_ESCAPE_HATCH);
 
     /**
-     * D3: {@code ap/issuer-receipt/<VaultId><CommandId>}, {@code [1, vault_id, command_id, action, outcome, reason,
-     * height]}, written once for every authenticated, unused issuer command, applied or refused. {@code action} is
-     * the {@link IssuerCommandV1.Action#code()}; {@code outcome} is {@link PaymentsRecords.Outcome}'s ordinal.
+     * D3: {@code ap/issuer-receipt/<VaultId><CommandId>}, {@code [1, vault_id, command_id, action, reason_hash / h'',
+     * outcome, reason, height]}, written once for every authenticated, unused issuer command, applied or refused.
+     * {@code action} is the {@link IssuerCommandV1.Action#code()}; {@code reason_hash} is the signed reason of an
+     * action that carries one (freeze, forced transfer, pause and resume), so the audit trail keeps it after the flag
+     * it set is removed; {@code outcome} is {@link PaymentsRecords.Outcome}'s ordinal.
      */
-    public record IssuerReceiptV1(Hash32 vaultId, Hash32 commandId, int action, PaymentsRecords.Outcome outcome,
-                                  String reason, long height) {
+    public record IssuerReceiptV1(Hash32 vaultId, Hash32 commandId, int action, Optional<Hash32> reasonHash,
+                                  PaymentsRecords.Outcome outcome, String reason, long height) {
         public IssuerReceiptV1 {
             Objects.requireNonNull(vaultId, "vault id");
             Objects.requireNonNull(commandId, "command id");
+            Objects.requireNonNull(reasonHash, "reason hash");
             Objects.requireNonNull(outcome, "outcome");
             if (action < 0 || action > 6 || reason == null || reason.length() > 64 || height < 0
                     || (outcome == PaymentsRecords.Outcome.ACCEPTED) != reason.isEmpty()) {
@@ -62,6 +66,7 @@ public final class ControlRecords {
             array.add(AssetCbor.bstr(vaultId.bytes()));
             array.add(AssetCbor.bstr(commandId.bytes()));
             array.add(AssetCbor.uint(action));
+            array.add(AssetCbor.bstr(reasonHash.map(Hash32::bytes).orElse(new byte[0])));
             array.add(AssetCbor.uint(outcome.ordinal()));
             array.add(new UnicodeString(reason));
             array.add(AssetCbor.uint(height));
@@ -69,16 +74,20 @@ public final class ControlRecords {
         }
 
         public static IssuerReceiptV1 decode(byte[] bytes) {
-            List<DataItem> items = AssetCbor.decodeArray(bytes, 7).getDataItems();
+            List<DataItem> items = AssetCbor.decodeArray(bytes, 8).getDataItems();
             if (AssetCbor.uintLong(items.get(0)) != 1) throw AssetCbor.malformed("issuer receipt version");
             long action = AssetCbor.uintLong(items.get(3));
-            long outcome = AssetCbor.uintLong(items.get(4));
-            if (action > 6 || outcome > 1) throw AssetCbor.malformed("issuer receipt action or outcome");
+            byte[] reasonHash = AssetCbor.bytes(items.get(4), 0, 32);
+            long outcome = AssetCbor.uintLong(items.get(5));
+            if (action > 6 || outcome > 1 || (reasonHash.length != 0 && reasonHash.length != 32)) {
+                throw AssetCbor.malformed("issuer receipt action, reason hash or outcome");
+            }
             try {
                 return new IssuerReceiptV1(Hash32.of(AssetCbor.bytes(items.get(1), 32, 32)),
                         Hash32.of(AssetCbor.bytes(items.get(2), 32, 32)), (int) action,
-                        PaymentsRecords.Outcome.values()[(int) outcome], AssetCbor.text(items.get(5), 64),
-                        AssetCbor.uintLong(items.get(6)));
+                        reasonHash.length == 0 ? Optional.empty() : Optional.of(Hash32.of(reasonHash)),
+                        PaymentsRecords.Outcome.values()[(int) outcome], AssetCbor.text(items.get(6), 64),
+                        AssetCbor.uintLong(items.get(7)));
             } catch (IllegalArgumentException invalid) {
                 throw AssetCbor.malformed(invalid.getMessage());
             }

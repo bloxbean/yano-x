@@ -6,6 +6,7 @@ import org.yanoproject.x.assetpayments.contracts.ControlRecords;
 import org.yanoproject.x.assetpayments.contracts.ControlRecords.ForcedTransferRecordV1;
 import org.yanoproject.x.assetpayments.contracts.ControlRecords.IssuerFlagV1;
 import org.yanoproject.x.assetpayments.contracts.IssuerCommandV1;
+import org.yanoproject.x.assetpayments.contracts.KycAttestationV1;
 import org.yanoproject.x.assetpayments.contracts.PaymentsRecords;
 import org.yanoproject.x.assetpayments.contracts.PaymentsRecords.AccountRecordV1;
 import org.yanoproject.x.assets.contracts.AssetAccounts;
@@ -67,16 +68,131 @@ final class AssetControls {
     }
 
     /**
-     * What a freeze, hold or issuer pause refuses of a transfer from {@code from} to {@code to} of the vault's asset
-     * (D4, D5a, D6), or null: the pause, then the sender's hold and freeze, then the recipient's.
+     * What a freeze, hold, issuer pause or missing KYC refuses of a transfer from {@code from} to {@code to} of the
+     * vault's asset (D4, D5a, D6, D6a) at {@code blockTimeMs}, or null: the pause, then the sender's hold, freeze and
+     * KYC ({@code requireSender}), then the recipient's ({@code requireReceiver}).
      */
-    static String transferRefusal(AssetAccounts.Store state, Hash32 vaultId, byte[] from, byte[] to) {
+    static String transferRefusal(AssetAccounts.Store state, Hash32 vaultId, byte[] from, byte[] to,
+                                  long blockTimeMs) {
         if (issuerPaused(state, vaultId)) return ControlRecords.ASSET_PAUSED_BY_ISSUER;
         if (held(state, from)) return ControlRecords.ACCOUNT_HELD;
         if (frozen(state, vaultId, from)) return ControlRecords.ACCOUNT_FROZEN;
+        Optional<AssetControlsV1.KycPolicyV1> kyc = kycPolicy(state, vaultId);
+        if (kyc.filter(AssetControlsV1.KycPolicyV1::requireSender).isPresent()
+                && !verified(state, kyc.get(), from, blockTimeMs)) {
+            return ControlRecords.KYC_REQUIRED;
+        }
         if (held(state, to)) return ControlRecords.RECIPIENT_HELD;
         if (frozen(state, vaultId, to)) return ControlRecords.RECIPIENT_FROZEN;
+        if (kyc.filter(AssetControlsV1.KycPolicyV1::requireReceiver).isPresent()
+                && !verified(state, kyc.get(), to, blockTimeMs)) {
+            return ControlRecords.RECIPIENT_KYC_REQUIRED;
+        }
         return null;
+    }
+
+    // ------------------------------------------------------------------ KYC (D6a)
+
+    /** The vault's current KYC policy: present only while its {@code KYC} power is set. */
+    static Optional<AssetControlsV1.KycPolicyV1> kycPolicy(AssetAccounts.Store state, Hash32 vaultId) {
+        return controls(state, vaultId).filter(c -> c.has(AssetControlsV1.KYC)).flatMap(AssetControlsV1::kyc);
+    }
+
+    static Optional<KycAttestationV1.EntryV1> kycEntry(AssetAccounts.Store state, byte[] account, byte[] verifier) {
+        return state.get(AssetPaymentsContract.kycKey(account, verifier)).map(KycAttestationV1.EntryV1::decode);
+    }
+
+    /**
+     * D6a: {@code account} holds an attestation from one of {@code policy}'s verifiers whose {@code expiresAtMs} is
+     * after the block time; a revocation ({@code 0}) never is.
+     */
+    static boolean verified(AssetAccounts.Store state, AssetControlsV1.KycPolicyV1 policy, byte[] account,
+                            long blockTimeMs) {
+        for (byte[] verifier : policy.verifiers()) {
+            if (kycEntry(state, account, verifier).filter(entry -> entry.validAt(blockTimeMs)).isPresent()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** D6a: a verifier becomes known the first time a policy lists it, at genesis or by {@code SetKycPolicy}. */
+    static void markKnown(AssetAccounts.Store state, AssetControlsV1.KycPolicyV1 policy, long height) {
+        for (byte[] verifier : policy.verifiers()) {
+            byte[] key = AssetPaymentsContract.kycVerifierKey(verifier);
+            if (state.get(key).isPresent()) continue;
+            state.put(key, PaymentsRecords.encodeU64s(height));
+            long sequence = state.get(AssetPaymentsContract.kycVerifierSequenceKey())
+                    .map(bytes -> PaymentsRecords.decodeU64s(bytes, 1)[0]).orElse(0L);
+            state.put(AssetPaymentsContract.kycVerifierIndexKey(sequence), verifier);
+            state.put(AssetPaymentsContract.kycVerifierSequenceKey(), PaymentsRecords.encodeU64s(sequence + 1));
+        }
+    }
+
+    /** Whether some controlled asset's current policy trusts {@code verifier}. */
+    boolean trustedByAnyAsset(AssetAccounts.Store state, byte[] verifier) {
+        for (PaymentsRecords.RegistryEntryV1 vault : settings.vaults()) {
+            if (vault.controls().isEmpty()) continue;
+            if (kycPolicy(state, vault.vaultId()).filter(policy -> policy.verifiers().stream()
+                    .anyMatch(key -> Arrays.equals(key, verifier))).isPresent()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** An attestation the ledger would store, with the refusal that keeps it out otherwise. */
+    record Attestation(Optional<KycAttestationV1.Body> body, String refusal) {
+        static Attestation refused(String refusal) {
+            return new Attestation(Optional.empty(), refusal);
+        }
+    }
+
+    /**
+     * D6a: whether {@code message} (a {@link KycAttestationV1}) is stored against {@code state}. In order: it decodes,
+     * the verifier's CIP-8 signature covers exactly its body and is the body's verifier, on this domain and network;
+     * the verifier is known; the account is registered; its {@code seq} is greater than the stored one of the pair;
+     * and a verifier no asset trusts now may only update a pair that already has an entry. Anything refused writes
+     * nothing.
+     */
+    Attestation attestation(AssetAccounts.Store state, byte[] message) {
+        KycAttestationV1 attestation;
+        try {
+            attestation = KycAttestationV1.decode(message);
+        } catch (IllegalArgumentException malformed) {
+            return Attestation.refused("MALFORMED");
+        }
+        CoseSign1Verifier.Verified verified;
+        try {
+            verified = attestation.verify();
+        } catch (WalletAuthException | IllegalArgumentException invalid) {
+            return Attestation.refused("UNAUTHENTICATED");
+        }
+        KycAttestationV1.Body body = attestation.body();
+        if (!body.domainId().equals(settings.domainId())) return Attestation.refused("WRONG_DOMAIN");
+        if (verified.credential().addressNetworkId() != settings.addressNetworkId()) {
+            return Attestation.refused("WRONG_NETWORK");
+        }
+        if (state.get(AssetPaymentsContract.kycVerifierKey(body.verifier())).isEmpty()) {
+            return Attestation.refused("UNKNOWN_VERIFIER");
+        }
+        if (account(state, body.account()).isEmpty()) return Attestation.refused("UNKNOWN_ACCOUNT");
+        Optional<KycAttestationV1.EntryV1> stored = kycEntry(state, body.account(), body.verifier());
+        if (stored.isPresent() && body.seq() <= stored.get().seq()) return Attestation.refused("STALE_SEQ");
+        if (stored.isEmpty() && !trustedByAnyAsset(state, body.verifier())) {
+            return Attestation.refused("UNTRUSTED_VERIFIER");
+        }
+        return new Attestation(Optional.of(body), "");
+    }
+
+    /** Stores an accepted attestation or revocation at {@code ap/kyc/<account>/<verifier>}; returns the outcome. */
+    String attest(AssetAccounts.Store state, byte[] message) {
+        Attestation attestation = attestation(state, message);
+        if (attestation.body().isEmpty()) return attestation.refusal();
+        KycAttestationV1.Body body = attestation.body().get();
+        state.put(AssetPaymentsContract.kycKey(body.account(), body.verifier()),
+                KycAttestationV1.EntryV1.of(body).encode());
+        return body.revocation() ? "REVOKED" : "ATTESTED";
     }
 
     /** What a freeze, hold or issuer pause refuses of a voluntary withdrawal (D4, D5a, D6), or null. */
@@ -160,7 +276,8 @@ final class AssetControls {
      * Decides an authenticated, unused command into {@code state} (the caller's staged action store, committed only
      * when this returns the empty string); returns the refusal code otherwise.
      */
-    String execute(AssetAccounts.Store state, Authenticated authenticated, long height, boolean exitMode) {
+    String execute(AssetAccounts.Store state, Authenticated authenticated, long height, long blockTimeMs,
+                   boolean exitMode) {
         IssuerCommandV1.Body body = authenticated.body();
         AssetControlsV1 controls = authenticated.controls();
         IssuerCommandV1.Action action = body.action();
@@ -180,7 +297,8 @@ final class AssetControls {
                 state.delete(key);
                 yield "";
             }
-            case IssuerCommandV1.ForcedTransfer transfer -> forcedTransfer(state, body, transfer, height);
+            case IssuerCommandV1.ForcedTransfer transfer -> forcedTransfer(state, body, transfer, height,
+                    blockTimeMs);
             case IssuerCommandV1.RotateAdmin rotate -> {
                 if (AssetControlsV1.thresholdTooLow(controls.powers(), rotate.newAdmin(),
                         controls.roles().forcedTransfer())) {
@@ -207,9 +325,10 @@ final class AssetControls {
                 }
                 yield "";
             }
-            // D6a (M1b): genesis cannot declare KYC in M1, so the power check above refuses this today.
+            // D6a: the new policy takes effect at the next message; its new verifiers become known for good.
             case IssuerCommandV1.SetKycPolicy kyc -> {
                 write(state, vaultId, controls.withKyc(kyc.policy()));
+                markKnown(state, kyc.policy(), height);
                 yield "";
             }
         };
@@ -225,7 +344,7 @@ final class AssetControls {
      * {@link ForcedTransferRecordV1}. Allowed during an issuer pause (D5a) and whatever the asset status (D3).
      */
     private String forcedTransfer(AssetAccounts.Store state, IssuerCommandV1.Body body,
-                                  IssuerCommandV1.ForcedTransfer transfer, long height) {
+                                  IssuerCommandV1.ForcedTransfer transfer, long height, long blockTimeMs) {
         Hash32 vaultId = body.vaultId();
         byte[] from = transfer.from();
         byte[] to = transfer.to();
@@ -241,7 +360,11 @@ final class AssetControls {
         if (available.compareTo(amount) < 0) return "INSUFFICIENT_BALANCE";
         if (held(state, to)) return ControlRecords.RECIPIENT_HELD;
         if (frozen(state, vaultId, to)) return ControlRecords.RECIPIENT_FROZEN;
-        // D6a (M1b): with KYC set, the destination must hold a valid attestation (RECIPIENT_KYC_REQUIRED).
+        // D5, D6a: with KYC set, the destination must always be verified, whatever the policy's flags.
+        Optional<AssetControlsV1.KycPolicyV1> kyc = kycPolicy(state, vaultId);
+        if (kyc.isPresent() && !verified(state, kyc.get(), to, blockTimeMs)) {
+            return ControlRecords.RECIPIENT_KYC_REQUIRED;
+        }
         BigInteger received = accounts.balance(vaultId, to).map(ExitLeafV1::amount).orElse(BigInteger.ZERO);
         if (received.add(amount).compareTo(Quantities.MAX_U64) > 0) return "BALANCE_OVERFLOW";
         accounts.transfer(vaultId, from, to, recipient.get().keyHash(), amount);

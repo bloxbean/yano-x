@@ -5,6 +5,7 @@ import org.yanoproject.x.assetpayments.contracts.AssetControlsV1;
 import org.yanoproject.x.assetpayments.contracts.AssetPaymentsContract;
 import org.yanoproject.x.assetpayments.contracts.ControlRecords;
 import org.yanoproject.x.assetpayments.contracts.IssuerCommandV1;
+import org.yanoproject.x.assetpayments.contracts.KycAttestationV1;
 import org.yanoproject.x.assetpayments.contracts.OpenVaultQueries;
 import org.yanoproject.x.assetpayments.contracts.PaymentsBodies;
 import org.yanoproject.x.assetpayments.contracts.PaymentsGovernanceV1;
@@ -252,6 +253,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             return AdmissionResult.accept();
         }
         if (IssuerCommandV1.TOPIC.equals(message.getTopic())) return validateIssuer(message.getBody());
+        if (KycAttestationV1.TOPIC.equals(message.getTopic())) return validateKyc(message.getBody());
         if (!AssetPaymentsContract.INTENT_TOPIC.equals(message.getTopic())) {
             return AdmissionResult.reject("asset-payments accepts only topic " + AssetPaymentsContract.INTENT_TOPIC);
         }
@@ -291,9 +293,29 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         }
     }
 
+    /** ADR-066 D6a, advisory: a decodable attestation of this domain; the rest is decided against state. */
+    private AdmissionResult validateKyc(byte[] body) {
+        try {
+            if (!KycAttestationV1.decode(body).body().domainId().equals(settings.domainId())) {
+                return AdmissionResult.reject("WRONG_DOMAIN");
+            }
+            return AdmissionResult.accept();
+        } catch (RuntimeException invalid) {
+            return AdmissionResult.reject("INVALID_KYC_ATTESTATION");
+        }
+    }
+
     @Override
     public AdmissionResult validateForBlock(AppMessage message, long candidateHeight, AppStateReader committed) {
         AdmissionResult structural = validate(message);
+        if (structural.isAccepted() && KycAttestationV1.TOPIC.equals(message.getTopic())) {
+            try {
+                String refusal = controls.attestation(StagedStore.readOnly(committed), message.getBody()).refusal();
+                return refusal.isEmpty() ? AdmissionResult.accept() : AdmissionResult.reject(refusal);
+            } catch (RuntimeException invalid) {
+                return AdmissionResult.reject("INVALID_KYC_ATTESTATION");
+            }
+        }
         if (structural.isAccepted() && IssuerCommandV1.TOPIC.equals(message.getTopic())) {
             try {
                 AssetAccounts.Store store = StagedStore.readOnly(committed);
@@ -407,6 +429,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 processGovernance(state, message, block);
             } else if (IssuerCommandV1.TOPIC.equals(topic)) {
                 processIssuer(state, message.getBody(), block);
+            } else if (KycAttestationV1.TOPIC.equals(topic)) {
+                processKyc(state, message.getBody(), block);
             }
             // Every other topic (framework '~' topics included) is not this ledger's.
         }
@@ -497,8 +521,11 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                         custody.thirdPartyDelegate(), custody.unfrackingDelegate()));
             });
             // ADR-066 D2: the current controls start as the genesis declaration.
-            vault.controls().ifPresent(declared -> state.put(AssetPaymentsContract.controlsKey(vault.vaultId()),
-                    declared.encode()));
+            vault.controls().ifPresent(declared -> {
+                state.put(AssetPaymentsContract.controlsKey(vault.vaultId()), declared.encode());
+                // ADR-066 D6a: the genesis policy's verifiers are known from the first block.
+                declared.kyc().ifPresent(policy -> AssetControls.markKnown(state, policy, block.height()));
+            });
             if (vault.status() == PaymentsRecords.AssetStatus.WIND_DOWN) {
                 // A vault configured in WIND_DOWN starts its retirement window at genesis (D14).
                 state.put(AssetPaymentsContract.windDownKey(vault.vaultId()),
@@ -593,7 +620,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
      * {@link ControlRecords.IssuerReceiptV1} are written, and the action's writes only when it is applied.
      */
     private void processIssuer(AssetAccounts.Store state, byte[] body, AppBlock block) {
-        StagedStore staged = new StagedStore(state);
+        // A store failure escapes (the block is retried), so no node can apply part of a command another applies whole.
+        StagedStore staged = new StagedStore(StagedStore.guarded(state));
         String counted;
         try {
             Optional<AssetControls.Authenticated> authenticated = controls.authenticate(body, staged,
@@ -611,19 +639,43 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 return;
             }
             StagedStore action = new StagedStore(staged);
-            String refusal = controls.execute(action, authenticated.get(), block.height(), frozen(staged));
+            String refusal = controls.execute(action, authenticated.get(), block.height(), block.timestamp(),
+                    frozen(staged));
             if (refusal.isEmpty()) action.commit();
             markIssuerUsed(staged, vaultId, commandId, command.notAfterMs());
             staged.put(AssetPaymentsContract.issuerReceiptKey(vaultId, commandId), new ControlRecords.IssuerReceiptV1(
-                    vaultId, commandId, command.action().code(), refusal.isEmpty() ? PaymentsRecords.Outcome.ACCEPTED
-                    : PaymentsRecords.Outcome.REJECTED, refusal, block.height()).encode());
+                    vaultId, commandId, command.action().code(), command.action().reason(),
+                    refusal.isEmpty() ? PaymentsRecords.Outcome.ACCEPTED : PaymentsRecords.Outcome.REJECTED, refusal,
+                    block.height()).encode());
             staged.commit();
             counted = refusal.isEmpty() ? "issuer.applied." + command.action().name() : "issuer.refused." + refusal;
+        } catch (StagedStore.StoreFailure failure) {
+            throw failure.original();
         } catch (RuntimeException unexpected) {
             dropped("issuer", block.height(), unexpected);
             return;
         }
         observe("issuer", () -> diagnostics.count(counted));
+    }
+
+    /**
+     * ADR-066 D6a: one KYC attestation or revocation in block order, stored when {@link AssetControls#attestation}
+     * accepts it against the state as committed so far; otherwise nothing is written. Ordering is the verifier's
+     * {@code seq}, never time, so no node-local clock is read.
+     */
+    private void processKyc(AssetAccounts.Store state, byte[] body, AppBlock block) {
+        StagedStore staged = new StagedStore(StagedStore.guarded(state));
+        String outcome;
+        try {
+            outcome = controls.attest(staged, body);
+            staged.commit();
+        } catch (StagedStore.StoreFailure failure) {
+            throw failure.original();
+        } catch (RuntimeException unexpected) {
+            dropped("kyc", block.height(), unexpected);
+            return;
+        }
+        observe("kyc", () -> diagnostics.count("kyc." + outcome));
     }
 
     private void markIssuerUsed(AssetAccounts.Store state, Hash32 vaultId, Hash32 commandId, long notAfterMs) {
@@ -638,11 +690,14 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     // ------------------------------------------------------------------ governance (D14, D8a)
 
     private void processGovernance(AssetAccounts.Store state, AppMessage message, AppBlock block) {
-        StagedStore staged = new StagedStore(state);
+        // A store failure escapes (the block is retried); only the command's own errors are decided here.
+        StagedStore staged = new StagedStore(StagedStore.guarded(state));
         PaymentsGovernance.Result result;
         try {
             result = governance.process(staged, message.getSender(), message.getBody(), block);
             staged.commit();
+        } catch (StagedStore.StoreFailure failure) {
+            throw failure.original();
         } catch (RuntimeException unexpected) {
             // Deterministic on every member; the staged writes are dropped and the chain continues.
             dropped("governance", block.height(), unexpected);
@@ -1304,7 +1359,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         Optional<AccountRecordV1> recipient = account(state, to);
         if (recipient.isEmpty()) return Result.rejected("UNKNOWN_RECIPIENT").about(body.asset(), body.amount());
         // ADR-066 D4, D5a, D6: an issuer pause, a hold or a freeze of either side refuses the transfer.
-        String control = AssetControls.transferRefusal(state, vaultId, from, to);
+        String control = AssetControls.transferRefusal(state, vaultId, from, to, blockTimeMs);
         if (control != null) return Result.rejected(control).about(body.asset(), body.amount());
         if (authorized.grant().isPresent()) {
             SessionGrantV1 grant = authorized.grant().get();
@@ -1510,7 +1565,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         if (balance.map(ExitLeafV1::vaultLovelace).orElse(BigInteger.ZERO).compareTo(lovelace) < 0) {
             return Result.rejected("INSUFFICIENT_MIN_ADA_CREDIT").about(asset, amount);
         }
-        Hash32 claimId = reserveClaim(state, entry.get(), accountId, body.recipient(), amount, lovelace, block, true);
+        Hash32 claimId = reserveClaim(state, entry.get(), accountId, body.recipient(), amount, lovelace, block);
         state.put(AssetPaymentsContract.intentClaimKey(authorized.intentId()), claimId.bytes());
         return Result.accepted().about(asset, amount);
     }
@@ -1532,11 +1587,11 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
      * immutable {@code USER_WITHDRAWAL} claim leaf with a {@code RESERVED} status, its dense index entry, and (on a
      * chain with effects) its settlement queue entry. The caller has checked feasibility and the balances. Shared by
      * {@code REQUEST_WITHDRAWAL} and a forced withdrawal (ADR-059 D8g R3), which reserve exactly the same claim.
-     * {@code queue} false (ADR-066 D4: a forced {@code ALL} below the payout minimum) keeps the claim out of every
-     * settlement queue, so it is paid by {@code Exit} with a supplement.
+     * A forced {@code ALL} below the payout minimum (ADR-066 D4) is reserved the same way and, by {@link #queued},
+     * joins no settlement queue, so it is paid by {@code Exit} with a supplement.
      */
     private Hash32 reserveClaim(StagedStore state, RegistryEntryV1 entry, byte[] accountId, byte[] recipient,
-                                BigInteger amount, BigInteger lovelace, AppBlock block, boolean queue) {
+                                BigInteger amount, BigInteger lovelace, AppBlock block) {
         Hash32 vaultId = entry.vaultId();
         AssetId asset = entry.asset();
         long sequence = state.get(AssetPaymentsContract.claimSequenceKey())
@@ -1550,7 +1605,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         payouts(state).writeReserved(state, leaf);
         state.put(AssetPaymentsContract.claimIndexKey(sequence), claimId.bytes());
         state.put(AssetPaymentsContract.claimSequenceKey(), PaymentsRecords.encodeU64s(sequence + 1));
-        if (batching && queue && queued(asset, amount, lovelace)) enqueue(state, vaultId, claimId, block.timestamp());
+        if (batching && queued(asset, amount, lovelace)) enqueue(state, vaultId, claimId, block.timestamp());
         return claimId;
     }
 
@@ -1696,8 +1751,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         boolean exitOnly = belowMinimum && request.all() && (amount.signum() > 0 || lovelace.signum() > 0);
         if (belowMinimum && !exitOnly) return rejected(PaymentsRecords.ForcedReason.BELOW_MINIMUM, height);
         if (available.compareTo(amount) < 0) return rejected(PaymentsRecords.ForcedReason.INSUFFICIENT_BALANCE, height);
-        Hash32 claimId = reserveClaim(state, entry, accountId, request.recipient(), amount, lovelace, block,
-                !exitOnly);
+        Hash32 claimId = reserveClaim(state, entry, accountId, request.recipient(), amount, lovelace, block);
         return PaymentsRecords.ForcedRecordV1.reserved(claimId, height);
     }
 
@@ -1731,15 +1785,17 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     // ------------------------------------------------------------------ settlement batches (D7 step 4)
 
     /**
-     * Whether a reserved claim joins a settlement queue. A token claim whose {@code vaultLovelace} is below
+     * Whether a reserved claim joins a settlement queue ({@link AssetPaymentsContract#queuedForSettlement}, shared
+     * with the domain API). A token claim whose {@code vaultLovelace} is below
      * {@code settlement.min-queued-vault-lovelace} could be paid by a co-signed batch only with a supplement from the
      * operator's fee wallet (D11), which the executor refuses by default; batching it would only cycle effects, so it
      * stays {@code RESERVED} and payable by {@code Exit}, where the relayer or the user supplements it. ADA and
-     * credit-only claims pay at least {@code min-ada-payout} of lovelace and always queue.
+     * credit-only claims queue when they pay at least {@code min-ada-payout}; below it they are ADR-066 D4's forced
+     * {@code ALL}s, never queued.
      */
     private boolean queued(AssetId asset, BigInteger amount, BigInteger vaultLovelace) {
-        return asset.isAda() || amount.signum() == 0
-                || vaultLovelace.compareTo(BigInteger.valueOf(settings.settlement().minQueuedVaultLovelace())) >= 0;
+        return AssetPaymentsContract.queuedForSettlement(asset, amount, vaultLovelace, settings.minAdaPayout(),
+                settings.settlement().minQueuedVaultLovelace());
     }
 
     private void enqueue(AssetAccounts.Store state, Hash32 vaultId, Hash32 claimId, long queuedAtMs) {

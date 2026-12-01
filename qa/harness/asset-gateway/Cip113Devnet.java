@@ -154,11 +154,12 @@ public final class Cip113Devnet {
                 case "settle" -> settle();
                 case "deregister" -> deregister();
                 case "runtime" -> runtime();
-                case "all" -> { fund(); deploy(); deposit(); accept(); settle(); }
+                case "controls-listing" -> controlsListing();
+                case "all" -> { fund(); deploy(); controlsListing(); deposit(); accept(); settle(); }
                 case "exit-manifest-vault" -> exitManifestVault(Path.of(args[1]), args.length > 2
                         ? Integer.parseInt(args[2]) : 2);
-                default -> throw new IllegalArgumentException("fund | deploy | deposit | accept | settle | runtime"
-                        + " | all | exit-manifest-vault <file> [index]");
+                default -> throw new IllegalArgumentException("fund | deploy | controls-listing | deposit | accept"
+                        + " | settle | runtime | all | exit-manifest-vault <file> [index]");
             }
         } finally {
             try (Writer out = Files.newBufferedWriter(stateFile)) { STATE.store(out, "ADR-061 devnet drill"); }
@@ -400,7 +401,6 @@ public final class Cip113Devnet {
         deployment.put("paramsUtxoAt", wallet("issuer"));
         deployment.put("registryUtxosAt", wallet("issuer"));
         deployment.put("substandard", Cip113L1.TEST_SUBSTANDARD);
-        deployment.put("controlledThirdPartyLogic", CONTROLLED);
         ArrayNode deploymentRefs = deployment.putArray("referenceScripts");
         for (String ref : List.of("plb", "dispatcher", "transfer", "hook")) {
             deploymentRefs.add(STATE.getProperty("ref." + ref));
@@ -495,6 +495,35 @@ public final class Cip113Devnet {
         ProgrammableVaultTxAssembler.Assembled assembled = ProgrammableVaultTxAssembler.assemble(w.deployment(),
                 wiring(w), txPlan, l1(w), adapter(), hash -> BigInteger.ZERO, pp(), evaluator());
         STATE.setProperty("settle", submitSigned("settle", sign(assembled.transaction(), "payer", "m1", "m2")));
+    }
+
+    /**
+     * ADR-066 D1 (K4): the listing check of issuer controls against this drill's live registry node, as the member
+     * doctor runs it. With {@code CIP113_CONTROLLED=true} the controlled variant must pass, and the drill fails when
+     * it is refused; without it the default fixture (an empty third-party credential) must be refused as
+     * permissionless, so both fixtures are exercised.
+     */
+    static void controlsListing() throws Exception {
+        World w = world();
+        String fixtures = STATE.getProperty("fixtures");
+        if (fixtures == null) throw new IllegalStateException("run deploy first: no fixtures");
+        byte[] registryPolicy = w.deployment().registryNodePolicy();
+        byte[] tokenPolicy = w.token().policyId();
+        ResolvedOutput node = at(wallet("issuer")).stream()
+                .filter(out -> out.outpoint().txIdHex().equals(fixtures))
+                .filter(out -> Cip113L1.registryNode(out, registryPolicy)
+                        .filter(found -> Arrays.equals(found.key(), tokenPolicy)).isPresent())
+                .findFirst().orElseThrow(() -> new IllegalStateException("the token's registry node is not live"));
+        Optional<String> refusal = Cip113L1.controlsListingRefusal(Cip113L1.TEST_SUBSTANDARD, tokenPolicy, node,
+                registryPolicy, List.of());
+        if (CONTROLLED && refusal.isPresent()) {
+            throw new IllegalStateException("controls listing refused for the controlled fixture: " + refusal.get());
+        }
+        if (!CONTROLLED && !refusal.equals(Optional.of(Cip113L1.THIRD_PARTY_LOGIC_PERMISSIONLESS))) {
+            throw new IllegalStateException("the default fixture must be refused as permissionless, got " + refusal);
+        }
+        System.out.println("{\"controlsListing\":" + (refusal.isEmpty() ? "\"PASS\"" : "\"" + refusal.get() + "\"")
+                + ",\"controlled\":" + CONTROLLED + "}");
     }
 
     /**

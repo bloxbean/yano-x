@@ -68,6 +68,12 @@ import java.util.Set;
  * ap/issuer-receipt/&lt;VaultId&gt;&lt;CommandId&gt;  IssuerReceiptV1   D3: write-once, kept
  * ap/forced-transfer-seq                     [next]            D5: the next forced-transfer sequence
  * ap/forced-transfer/&lt;u64 be&gt;              ForcedTransferRecordV1
+ * ap/kyc/&lt;AccountId&gt;/&lt;verifier&gt;          KycAttestationV1.EntryV1   D6a: the pair's latest attestation or
+ *                                                                revocation, by the verifier's seq
+ * ap/kyc-verifier/&lt;verifier&gt;               [height]          D6a: a known verifier, first listed by a policy at
+ *                                                                this height; never deleted
+ * ap/kyc-verifier-seq                        [next]            the next known-verifier index
+ * ap/kyc-verifier-index/&lt;u64 be&gt;           verifier(28)      dense index of the known verifiers, from 0
  * </pre>
  *
  * <p>The used-intent queue is FIFO by insertion. Because every accepted intent expires within
@@ -290,12 +296,48 @@ public final class AssetPaymentsContract {
         return concat(PREFIX, ascii("issuer-receipt/"), vaultId.bytes(), commandId.bytes());
     }
 
+    public static byte[] kycKey(byte[] accountId, byte[] verifier) {
+        return concat(PREFIX, ascii("kyc/"), requireAccount(accountId), ascii("/"), requireKey(verifier));
+    }
+
+    public static byte[] kycVerifierKey(byte[] verifier) {
+        return concat(PREFIX, ascii("kyc-verifier/"), requireKey(verifier));
+    }
+
+    public static byte[] kycVerifierSequenceKey() {
+        return concat(PREFIX, ascii("kyc-verifier-seq"));
+    }
+
+    public static byte[] kycVerifierIndexKey(long sequence) {
+        return concat(PREFIX, ascii("kyc-verifier-index/"), u64(sequence));
+    }
+
+    static byte[] requireKey(byte[] keyHash) {
+        if (keyHash == null || keyHash.length != 28) throw new IllegalArgumentException("a key hash is 28 bytes");
+        return keyHash;
+    }
+
     public static byte[] forcedTransferSequenceKey() {
         return concat(PREFIX, ascii("forced-transfer-seq"));
     }
 
     public static byte[] forcedTransferKey(long sequence) {
         return concat(PREFIX, ascii("forced-transfer/"), u64(sequence));
+    }
+
+    /**
+     * Whether a reserved claim joins a settlement queue (ADR-059 D7, D11; ADR-066 D4), the one rule the ledger and
+     * the domain API share. An ADA claim and a credit-only token claim queue when they pay at least
+     * {@code min-ada-payout}; below it they are the forced {@code ALL}s of ADR-066 D4, paid by {@code Exit} only. A
+     * token claim queues when its {@code vaultLovelace} reaches {@code settlement.min-queued-vault-lovelace}; below it
+     * a co-signed batch would need a fee-wallet supplement, so {@code Exit} pays it.
+     */
+    public static boolean queuedForSettlement(org.yanoproject.x.assets.contracts.AssetId asset,
+                                              java.math.BigInteger amount, java.math.BigInteger vaultLovelace,
+                                              long minAdaPayout, long minQueuedVaultLovelace) {
+        if (asset.isAda()) return amount.compareTo(java.math.BigInteger.valueOf(minAdaPayout)) >= 0;
+        if (amount.signum() == 0) return vaultLovelace.compareTo(java.math.BigInteger.valueOf(minAdaPayout)) >= 0;
+        return vaultLovelace.compareTo(java.math.BigInteger.valueOf(minQueuedVaultLovelace)) >= 0;
     }
 
     static byte[] u64(long value) {

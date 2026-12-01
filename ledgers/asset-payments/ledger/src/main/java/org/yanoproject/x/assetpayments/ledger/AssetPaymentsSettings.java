@@ -86,17 +86,21 @@ import java.util.Set;
  * <p><b>Issuer controls</b> (ADR-066 D1, D2). Absent, the vault's registry entry keeps its bytes. Present:
  * <pre>
  * vaults.N.controls.powers                                               required; comma-separated FREEZE,
- *                                                                         FORCED_TRANSFER, PAUSE (KYC is M1b)
+ *                                                                         FORCED_TRANSFER, PAUSE, KYC
  * vaults.N.controls.admin.threshold, vaults.N.controls.admin.keys         required; M-of-N, keys comma-separated
  *                                                                         28-byte lowercase hex, M &lt;= N &lt;= 8
  * vaults.N.controls.roles.&lt;role&gt;.threshold, .keys                         optional initial holders of freezer,
  *                                                                         forced-transfer, pauser, kyc-manager;
  *                                                                         absent means only the admin
+ * vaults.N.controls.kyc.require-sender, .require-receiver (false)        with KYC: the initial policy's flags
+ * vaults.N.controls.kyc.verifiers ("")                                   with KYC: up to 8 trusted verifier keys,
+ *                                                                         comma-separated 28-byte lowercase hex
  * </pre>
  * Genesis refuses controls on a native vault, on a CIP-113 substandard without a working Yano X adapter
  * ({@link AssetPaymentsContract#CONTROLLABLE_SUBSTANDARDS}), on a chain without the escape hatch ({@code forced.*}
  * and the exit-mode observer, ADR-059 D8g), {@code FORCED_TRANSFER} without {@code FREEZE}, a role holder for a power
- * that is not declared, and, with {@code FORCED_TRANSFER}, an admin or {@code forced-transfer} holder whose threshold
+ * that is not declared, {@code kyc.*} without {@code KYC}, and, with {@code FORCED_TRANSFER}, an admin or
+ * {@code forced-transfer} holder whose threshold
  * is below 2 ({@code THRESHOLD_TOO_LOW}, F25).
  *
  * <p><b>The forced-withdrawal inbox</b> (ADR-059 D8g R1-R5). Absent, nothing below exists and the settings digest is
@@ -257,7 +261,8 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
             "controls.powers", "controls.admin.threshold", "controls.admin.keys", "controls.roles.freezer.threshold",
             "controls.roles.freezer.keys", "controls.roles.forced-transfer.threshold",
             "controls.roles.forced-transfer.keys", "controls.roles.pauser.threshold", "controls.roles.pauser.keys",
-            "controls.roles.kyc-manager.threshold", "controls.roles.kyc-manager.keys");
+            "controls.roles.kyc-manager.threshold", "controls.roles.kyc-manager.keys", "controls.kyc.require-sender",
+            "controls.kyc.require-receiver", "controls.kyc.verifiers");
 
     AssetPaymentsSettings {
         vaults = List.copyOf(vaults);
@@ -568,10 +573,9 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                 case "FREEZE" -> AssetControlsV1.FREEZE;
                 case "FORCED_TRANSFER" -> AssetControlsV1.FORCED_TRANSFER;
                 case "PAUSE" -> AssetControlsV1.PAUSE;
-                case "KYC" -> throw new IllegalArgumentException(PREFIX + c + "powers: KYC (ADR-066 D6a) is not"
-                        + " supported before milestone M1b");
-                default -> throw new IllegalArgumentException(PREFIX + c + "powers lists FREEZE, FORCED_TRANSFER"
-                        + " and PAUSE");
+                case "KYC" -> AssetControlsV1.KYC;
+                default -> throw new IllegalArgumentException(PREFIX + c + "powers lists FREEZE, FORCED_TRANSFER,"
+                        + " PAUSE and KYC");
             };
         }
         if ((powers & AssetControlsV1.FORCED_TRANSFER) != 0 && (powers & AssetControlsV1.FREEZE) == 0) {
@@ -593,7 +597,36 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                     + " the forced-transfer holder need a threshold of at least "
                     + AssetControlsV1.MIN_FORCED_TRANSFER_THRESHOLD + " (ADR-066 D2)");
         }
-        return Optional.of(new AssetControlsV1(admin, powers, roles, Optional.empty()));
+        return Optional.of(new AssetControlsV1(admin, powers, roles, kycPolicy(settings, c, powers)));
+    }
+
+    /** ADR-066 D6a: the genesis KYC policy, present exactly when {@code KYC} is declared. */
+    private static Optional<AssetControlsV1.KycPolicyV1> kycPolicy(Map<String, String> settings, String c,
+                                                                   int powers) {
+        boolean any = settings.keySet().stream().anyMatch(key -> key.startsWith(c + "kyc."));
+        if ((powers & AssetControlsV1.KYC) == 0) {
+            if (any) throw new IllegalArgumentException(PREFIX + c + "kyc.* needs the KYC power (ADR-066 D6a)");
+            return Optional.empty();
+        }
+        List<byte[]> verifiers = new ArrayList<>();
+        String listed = optional(settings, c + "kyc.verifiers", "");
+        if (!listed.isEmpty()) {
+            for (String key : listed.split(",")) verifiers.add(hex(key.trim(), 28, c + "kyc.verifiers"));
+        }
+        try {
+            return Optional.of(new AssetControlsV1.KycPolicyV1(flag(settings, c + "kyc.require-sender"),
+                    flag(settings, c + "kyc.require-receiver"), verifiers));
+        } catch (IllegalArgumentException invalid) {
+            throw new IllegalArgumentException(PREFIX + c + "kyc.*: " + invalid.getMessage(), invalid);
+        }
+    }
+
+    private static boolean flag(Map<String, String> settings, String key) {
+        String value = optional(settings, key, "false");
+        if (!value.equals("true") && !value.equals("false")) {
+            throw new IllegalArgumentException(PREFIX + key + " must be true or false");
+        }
+        return Boolean.parseBoolean(value);
     }
 
     /** ADR-066 D2: the settings name of a role. */

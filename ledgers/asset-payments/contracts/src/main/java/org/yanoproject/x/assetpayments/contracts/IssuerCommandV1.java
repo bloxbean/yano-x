@@ -181,6 +181,11 @@ public record IssuerCommandV1(Body body, List<Signature> signatures) {
 
         /** The receipt's action name. */
         String name();
+
+        /** The signed reason of an action that carries one; the receipt keeps it (D3). */
+        default Optional<Hash32> reason() {
+            return Optional.empty();
+        }
     }
 
     public record FreezeAccount(byte[] account, Hash32 reasonHash) implements Action {
@@ -194,6 +199,7 @@ public record IssuerCommandV1(Body body, List<Signature> signatures) {
         @Override public Optional<Role> authorizingRole() { return Optional.of(Role.FREEZER); }
         @Override public int power() { return AssetControlsV1.FREEZE; }
         @Override public String name() { return "FREEZE_ACCOUNT"; }
+        @Override public Optional<Hash32> reason() { return Optional.of(reasonHash); }
     }
 
     public record UnfreezeAccount(byte[] account) implements Action {
@@ -222,6 +228,7 @@ public record IssuerCommandV1(Body body, List<Signature> signatures) {
         @Override public Optional<Role> authorizingRole() { return Optional.of(Role.FORCED_TRANSFER); }
         @Override public int power() { return AssetControlsV1.FORCED_TRANSFER; }
         @Override public String name() { return "FORCED_TRANSFER"; }
+        @Override public Optional<Hash32> reason() { return Optional.of(reasonHash); }
     }
 
     public record RotateAdmin(Authority newAdmin) implements Action {
@@ -257,6 +264,7 @@ public record IssuerCommandV1(Body body, List<Signature> signatures) {
         @Override public Optional<Role> authorizingRole() { return Optional.of(Role.PAUSER); }
         @Override public int power() { return AssetControlsV1.PAUSE; }
         @Override public String name() { return "PAUSE_TRANSFERS"; }
+        @Override public Optional<Hash32> reason() { return Optional.of(reasonHash); }
     }
 
     /** D6a; decoded in M1 so the wire format is final, executed from M1b. */
@@ -269,6 +277,11 @@ public record IssuerCommandV1(Body body, List<Signature> signatures) {
         @Override public Optional<Role> authorizingRole() { return Optional.of(Role.KYC_MANAGER); }
         @Override public int power() { return AssetControlsV1.KYC; }
         @Override public String name() { return "SET_KYC_POLICY"; }
+    }
+
+    /** The canonical bytes of one action, as they appear inside the body (test vectors, client checks). */
+    public static byte[] actionItemBytes(Action action) {
+        return AssetCbor.encode(actionItem(action));
     }
 
     static Array actionItem(Action action) {
