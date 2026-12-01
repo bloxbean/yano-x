@@ -12,7 +12,7 @@ import { accountIdBech32 } from '../src/lib/ids';
 import { decodeBody, decodeCommand, encodeBody, encodeCommand, type IssuerAction } from '../src/lib/issuer';
 import { issuerReceiptKeyHex } from '../src/lib/receipt';
 import { parseRequest, thresholdProgress } from '../src/lib/signing';
-import { decodeAttestationBody, encodeAttestation, encodeAttestationBody } from '../src/lib/kyc';
+import { decodeAttestationBody, encodeAttestation, encodeAttestationBody, kycKeyHex } from '../src/lib/kyc';
 import { CONTROLS, INFO, USDM, W1, W2, W3 } from '../src/test/fixtures';
 import { signDataWith, type TestKey } from '../src/test/testWallet';
 import { V } from '../src/test/vectors';
@@ -105,6 +105,15 @@ async function mockNode(page: Page): Promise<Mock> {
         ticker: 'USDM', frozen: mock.frozen.has(match[1]), freeze: null, issuerPaused: false,
         kycVerified: match[1] === OTHER ? mock.kyc.has(OTHER) : true,
         canSend: !mock.frozen.has(match[1]), canReceive: !mock.frozen.has(match[1]) }] });
+    }
+    match = /^kyc\/entries\/([0-9a-f]{56})\/([0-9a-f]{56})$/.exec(route_);
+    if (match) {
+      const stored = match[2] === W3.keyHash ? mock.kyc.get(match[1]) : undefined;
+      if (!stored) return json({ error: 'KYC_ENTRY_NOT_FOUND', message: 'none' }, 404);
+      return json({ accountId: match[1], verifier: match[2], committed, seq: stored.seq, issuedAtMs: 0,
+        expiresAtMs: stored.expiresAtMs, claimsHash: stored.claimsHash, revoked: stored.expiresAtMs === 0,
+        verifierKnown: true, verifierTrusted: true, trustedBy: [V.vaultId],
+        proof: proof(kycKeyHex(match[1], match[2]), stored.entryHex) });
     }
     match = /^accounts\/([0-9a-f]{56})\/kyc$/.exec(route_);
     if (match) {

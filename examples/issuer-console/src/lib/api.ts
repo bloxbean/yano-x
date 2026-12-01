@@ -187,6 +187,23 @@ export interface KnownVerifiersPage {
   nextBefore?: number | null;
 }
 
+/** payments/kyc/entries/{account}/{verifier}: the stored entry of one pair, trusted now or not (404: none). */
+export interface KycEntryView {
+  accountId: string;
+  verifier: string;
+  committed: Committed;
+  /** JSON numbers: the console reads seq and the times from the proven value instead (bigint). */
+  seq: number;
+  issuedAtMs: number;
+  expiresAtMs: number;
+  claimsHash: string;
+  revoked: boolean;
+  verifierKnown: boolean;
+  verifierTrusted: boolean;
+  trustedBy: string[];
+  proof: ProofRef;
+}
+
 export interface AssembledAttestation {
   topic: string;
   bodyHex: string;
@@ -285,6 +302,9 @@ export class IssuerApi {
   accountKyc = (accountId: string) => this.get<AccountKycView>(`accounts/${hexPath(accountId, 28)}/kyc`);
   kycVerifiers = (before = 0) => this.get<KnownVerifiersPage>(`kyc/verifiers?limit=64${before > 0 ? `&before=${before}`
     : ''}`);
+  /** One (account, verifier) entry, whether or not an asset trusts the verifier now; 404 KYC_ENTRY_NOT_FOUND: none. */
+  kycEntry = (accountId: string, verifier: string) =>
+    this.get<KycEntryView>(`kyc/entries/${hexPath(accountId, 28)}/${hexPath(verifier, 28)}`);
   /** The node's canonical attestation body, compared with the console's (KycAttestationV1.Body). */
   encodeAttestation = (request: { account: string; verifier: string; seq: string; issuedAtMs: string;
     expiresAtMs: string; claimsHash: string }) => this.post<{ bodyHex: string; revocation: boolean }>(

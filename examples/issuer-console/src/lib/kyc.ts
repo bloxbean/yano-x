@@ -118,3 +118,9 @@ export function confirmation(statement: Attestation, stored: StoredEntry | null)
     ? `Superseded: a later statement (seq ${stored.seq}) is stored for this pair.`
     : `A different statement with seq ${stored.seq} is stored for this pair; this one was not recorded.` };
 }
+
+/** ap/kyc/<account>/<verifier>: the state key of a pair's entry (AssetPaymentsContract.kycKey). */
+export function kycKeyHex(account: string, verifier: string): string {
+  const ascii = (text: string) => toHex(new TextEncoder().encode(text));
+  return `${ascii('ap/kyc/')}${account}${ascii('/')}${verifier}`;
+}

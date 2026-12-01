@@ -3,16 +3,16 @@ import {
   accountStatus, assembleAndSubmit, compose, composeAttestation, composeProblem, forcedTransferProblem, resolveAccount,
   submitAttestation, validityBounds
 } from './flows';
-import { ApiError, type KnownVerifiersPage } from './lib/api';
+import { ApiError, type KnownVerifiersPage, type KycEntryView } from './lib/api';
 import { errorMessage } from './lib/errors';
 import { fromHex, toHex } from './lib/hex';
 import { accountIdBech32 } from './lib/ids';
 import { decodeBody, encodeBody, encodeCommand, ISSUER_TOPIC, type IssuerAction } from './lib/issuer';
 import { issuerReceiptKeyHex, receiptState } from './lib/receipt';
-import { claimsHash, confirmation, decodeAttestationBody, decodeStoredEntry, encodeAttestation, KYC_TOPIC }
-  from './lib/kyc';
+import { claimsHash, confirmation, decodeAttestationBody, decodeStoredEntry, encodeAttestation, KYC_TOPIC,
+  kycKeyHex } from './lib/kyc';
 import { encode } from './lib/cbor';
-import { findVerifier, storedPair } from './components/Verifier';
+import { findVerifier, readEntry } from './components/Verifier';
 import { addSignatures, thresholdProgress } from './lib/signing';
 import { CONTROLS, INFO, USDM, W1, W2 } from './test/fixtures';
 import { signDataWith } from './test/testWallet';
@@ -250,16 +250,26 @@ describe('the verifier page\'s reads (U9, W1, W3, W4)', () => {
     await expect(findVerifier(stuck, W3.keyHash)).rejects.toThrow(/does not advance/);
   });
 
-  it('reads the stored pair from its proven value, seq as bigint past 2^53, and knows when it is not visible', () => {
-    const big = (1n << 60n) + 1n;
-    const view = (verifier: string, valueHex: string | null) => ({ assets: [{ attestations: [{ verifier,
-      proof: { valueHex } }] }] });
-    expect(storedPair(view(W3.keyHash, entryHex(big, 5n)), W3.keyHash)).toMatchObject({ visible: true,
-      entry: { seq: big } });
-    expect(storedPair(view(W3.keyHash, entryHex(big, 5n)), W3.keyHash).entry!.seq + 1n).toBe(big + 1n);
-    expect(storedPair(view(W3.keyHash, null), W3.keyHash)).toEqual({ visible: true, entry: null });
-    expect(storedPair(view('aa'.repeat(28), null), W3.keyHash)).toEqual({ visible: false, entry: null });
-  });
+  it('reads one pair\'s entry from kyc/entries: bigint seq, 404 as nothing stored, other failures as failed reads',
+    async () => {
+      const big = (1n << 60n) + 1n;
+      const view = (seq: bigint, key = kycKeyHex('11'.repeat(28), W3.keyHash)) => ({ accountId: '11'.repeat(28),
+        verifier: W3.keyHash, committed: { height: 3, stateRoot: '' }, seq: Number(seq), issuedAtMs: 0, expiresAtMs: 5,
+        claimsHash: 'c1'.repeat(32), revoked: false, verifierKnown: true, verifierTrusted: false, trustedBy: [],
+        proof: { keyHex: key, valueHex: entryHex(seq, 5n), height: 3, proofPath: '' } });
+      const read = (answer: () => Promise<KycEntryView>) => readEntry({ kycEntry: answer }, '11'.repeat(28), W3.keyHash);
+      const found = await read(async () => view(big));
+      // Served whether or not an asset trusts the verifier now; seq exact past 2^53.
+      expect(found.entry!.seq).toBe(big);
+      expect(found.entry!.seq + 1n).toBe(big + 1n);
+      expect(found.view!.verifierTrusted).toBe(false);
+      expect(await read(async () => { throw new ApiError(404, 'KYC_ENTRY_NOT_FOUND', 'none'); }))
+        .toEqual({ entry: null, view: null });
+      // A 404 for another reason (an older node without the route) is a failed read, never "nothing stored".
+      await expect(read(async () => { throw new ApiError(404, 'UNKNOWN_ROUTE', 'no route'); })).rejects.toThrow();
+      await expect(read(async () => { throw new Error('down'); })).rejects.toThrow('down');
+      await expect(read(async () => view(1n, kycKeyHex('22'.repeat(28), W3.keyHash)))).rejects.toThrow(/another pair/);
+    });
 
   it('confirms only the statement as signed; a different or later one supersedes it', () => {
     const exact = decodeStoredEntry(toHex(encode([1, fromHex(statement.account), fromHex(statement.verifier),

@@ -16,12 +16,12 @@ import clsx from 'clsx';
 import { BadgeCheck, FileUp, PenLine, Send, ShieldOff, Wallet } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { composeAttestation, submitAttestation } from '../flows';
-import type { IssuerApi, KnownVerifiersPage } from '../lib/api';
+import { ApiError, type IssuerApi, type KnownVerifiersPage, type KycEntryView } from '../lib/api';
 import { short } from '../lib/display';
 import { errorMessage } from '../lib/errors';
 import { toHex } from '../lib/hex';
 import {
-  claimsHash, confirmation, decodeAttestationBody, decodeStoredEntry, type Attestation, type StoredEntry
+  claimsHash, confirmation, decodeAttestationBody, decodeStoredEntry, kycKeyHex, type Attestation, type StoredEntry
 } from '../lib/kyc';
 import { connectWallet, signBody, type ConnectedWallet, type WalletDescriptor, type WalletKey } from '../lib/wallet';
 import { useConsole } from '../state';
@@ -55,15 +55,27 @@ export async function findVerifier(api: Pick<IssuerApi, 'kycVerifiers'>, verifie
 }
 
 /**
- * W3: the stored (account, verifier) entry as accounts/{id}/kyc shows it: decoded from its proven value (seq as
- * bigint). The view lists only the verifiers some asset trusts now, so for any other verifier the pair is not visible
- * ({@code visible: false}), which is not the same as absent.
+ * W3: the stored (account, verifier) entry, from kyc/entries/{account}/{verifier}: served whether or not an asset
+ * trusts the verifier now. 404 KYC_ENTRY_NOT_FOUND is "nothing stored"; any other failure is a failed read, never an
+ * absent entry. seq and the times are decoded from the proven value (bigint), bound to this pair's key.
  */
-export function storedPair(view: { assets: { attestations: { verifier: string; proof: { valueHex: string | null } }[] }[] },
-                           verifier: string): { visible: boolean; entry: StoredEntry | null } {
-  const listed = view.assets.flatMap((asset) => asset.attestations).filter((entry) => entry.verifier === verifier);
-  const value = listed.find((entry) => entry.proof.valueHex)?.proof.valueHex;
-  return { visible: listed.length > 0, entry: value ? decodeStoredEntry(value) : null };
+export async function readEntry(api: Pick<IssuerApi, 'kycEntry'>, account: string, verifier: string):
+  Promise<{ entry: StoredEntry | null; view: KycEntryView | null }> {
+  let view: KycEntryView;
+  try {
+    view = await api.kycEntry(account, verifier);
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404 && error.code === 'KYC_ENTRY_NOT_FOUND') {
+      return { entry: null, view: null };
+    }
+    throw error;
+  }
+  if (view.proof?.keyHex !== kycKeyHex(account, verifier) || !view.proof.valueHex) {
+    throw new Error('the node answered with another pair\'s entry');
+  }
+  const entry = decodeStoredEntry(view.proof.valueHex);
+  if (entry.account !== account || entry.verifier !== verifier) throw new Error('the stored entry names another pair');
+  return { entry, view };
 }
 
 interface Review {
@@ -98,27 +110,27 @@ export function VerifierPage() {
   const accountId = resolved.account?.accountId ?? null;
   const known = useQuery({ queryKey: ['kyc-verifier', api?.chainId, signer?.keyHash],
     queryFn: () => findVerifier(api!, signer!.keyHash), enabled: !!api && !!signer, retry: false });
-  const kyc = useQuery({ queryKey: ['account-kyc', api?.chainId, accountId], queryFn: () => api!.accountKyc(accountId!),
-    enabled: !!api && !!accountId, retry: false, refetchInterval: 15_000 });
+  const pairRead = useQuery({ queryKey: ['kyc-entry', api?.chainId, accountId, signer?.keyHash],
+    queryFn: () => readEntry(api!, accountId!, signer!.keyHash), enabled: !!api && !!accountId && !!signer,
+    retry: false, refetchInterval: 15_000 });
   const account = useQuery({ queryKey: ['account', api?.chainId, accountId], queryFn: () => api!.account(accountId!),
     enabled: !!api && !!accountId, retry: false });
   // The submitted statement's own pair, polled until its outcome is known (W1).
   const followed = useQuery({
-    queryKey: ['account-kyc', api?.chainId, submitted?.account],
-    queryFn: () => api!.accountKyc(submitted!.account),
+    // The same key as the page's own read of this pair, so the stored entry shown above follows it too.
+    queryKey: ['kyc-entry', api?.chainId, submitted?.account, submitted?.verifier],
+    queryFn: () => readEntry(api!, submitted!.account, submitted!.verifier),
     enabled: !!api && !!submitted,
-    refetchInterval: (query) => {
-      if (!submitted || !query.state.data) return 2_000;
-      const pair = storedPair(query.state.data, submitted.verifier);
-      return pair.visible && confirmation(submitted, pair.entry).state !== 'waiting' ? false : 2_000;
-    },
+    refetchInterval: (query) => !submitted || !query.state.data
+      || confirmation(submitted, query.state.data.entry).state === 'waiting' ? 2_000 : false,
   });
 
-  const pair = signer && kyc.data ? storedPair(kyc.data, signer.keyHash) : null;
+  // The stored entry; null when the read failed (then, and only then, seq is entered by hand).
+  const pair = signer && accountId && pairRead.isSuccess ? pairRead.data : null;
   const stored = pair?.entry ?? null;
   const nextSeq = stored ? stored.seq + 1n : 1n;
   const seq = seqText.trim() ? (/^\d+$/.test(seqText.trim()) ? BigInt(seqText.trim()) : -1n)
-    : pair?.visible ? nextSeq : -1n;
+    : pair ? nextSeq : -1n;
   const expiresAtMs = revoke ? 0n : BigInt(Date.parse(`${expires}T00:00:00Z`) || 0);
   const claims = record?.hash ?? (notes.trim() ? claimsHash(notes) : null);
   const draftKey = JSON.stringify([signer?.keyHash, accountId, seq.toString(), expiresAtMs.toString(), claims]);
@@ -144,15 +156,13 @@ export function VerifierPage() {
               : !account.isSuccess ? 'Reading the account…'
                 : !account.data.registered ? 'The account is not registered: attestations are accepted only for '
                   + 'registered accounts (UNKNOWN_ACCOUNT).'
-                  : kyc.isError ? `Cannot read the account's KYC: ${errorMessage(kyc.error)}`
-                    : !kyc.isSuccess ? 'Reading the account\'s KYC…'
-                      : seq < 0n ? (pair?.visible ? 'seq is a whole number.' : 'The node shows a pair only for '
-                        + 'verifiers an asset trusts now: enter seq yourself, greater than your last one.')
-                        : seq > MAX_LONG ? 'seq is at most 2^63-1 (OUT_OF_RANGE).'
-                          : stored && seq <= stored.seq ? `seq must be greater than the stored ${stored.seq} (STALE_SEQ).`
-                            : pair?.visible && !stored && trustedBy.length === 0 ? 'No asset trusts this verifier now, '
-                              + 'and it has no entry for this account: it may only update existing entries '
-                              + '(UNTRUSTED_VERIFIER).'
+                  : pairRead.isPending && !pairRead.isError ? 'Reading the stored entry…'
+                    : seq < 0n ? (pair ? 'seq is a whole number.' : `Cannot read the stored entry (`
+                      + `${errorMessage(pairRead.error)}): enter seq yourself, greater than your last one.`)
+                      : seq > MAX_LONG ? 'seq is at most 2^63-1 (OUT_OF_RANGE).'
+                        : stored && seq <= stored.seq ? `seq must be greater than the stored ${stored.seq} (STALE_SEQ).`
+                          : pair && !stored && trustedBy.length === 0 ? 'No asset trusts this verifier now, and it has '
+                            + 'no entry for this account: it may only update existing entries (UNTRUSTED_VERIFIER).'
                               : !revoke && expiresAtMs <= BigInt(Date.now()) ? 'The expiry must be in the future.'
                                 : !claims ? 'Add the verifier\'s record (text or a file) to hash.' : null;
 
@@ -199,8 +209,7 @@ export function VerifierPage() {
     setSubmitted(decodeAttestationBody(review!.body));
   });
   const decoded = review ? decodeAttestationBody(review.body) : null;
-  const followedPair = submitted && followed.data ? storedPair(followed.data, submitted.verifier) : null;
-  const outcome = submitted && followedPair?.visible ? confirmation(submitted, followedPair.entry) : null;
+  const outcome = submitted && followed.data ? confirmation(submitted, followed.data.entry) : null;
 
   return (
     <div className="grid gap-6 lg:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]" data-testid="verifier-page">
@@ -234,11 +243,14 @@ export function VerifierPage() {
         {resolved.problem && <p className="text-xs text-rose">{resolved.problem}</p>}
         {accountId && <div className="rounded-xl border border-line/70 bg-surface-2 px-3 py-2">
           <AccountIds accountId={accountId} networkId={networkId} testId="verifier-account-ids" />
-          {signer && pair && <p className="mt-1 text-[11px] text-faint" data-testid="verifier-stored">{!pair.visible
-            ? 'The node shows this pair only while an asset trusts this verifier, so its stored entry is not visible.'
-            : stored ? `Stored from this verifier: seq ${stored.seq}, ${stored.expiresAtMs === 0n ? 'revoked'
-              : `valid until ${new Date(Number(stored.expiresAtMs)).toLocaleDateString()}`}.`
-              : 'Nothing stored from this verifier for the account yet.'}</p>}
+          {signer && pairRead.isError && <p className="mt-1 text-[11px] text-amber" data-testid="verifier-stored">
+            Cannot read the stored entry: {errorMessage(pairRead.error)}. Enter seq yourself.</p>}
+          {signer && pair && <p className="mt-1 text-[11px] text-faint" data-testid="verifier-stored">{stored
+            ? `Stored from this verifier: seq ${stored.seq}, ${stored.expiresAtMs === 0n ? 'revoked'
+              : `valid until ${new Date(Number(stored.expiresAtMs)).toLocaleDateString()}`}`
+              + (pair.view && !pair.view.verifierTrusted ? '; no asset trusts this verifier now, so it counts for none.'
+                : '.')
+            : 'Nothing stored from this verifier for the account yet.'}</p>}
         </div>}
         <div className="flex gap-4 text-sm">
           <label className="flex items-center gap-2"><input type="radio" checked={!revoke} onChange={() => setRevoke(false)}
@@ -250,10 +262,10 @@ export function VerifierPage() {
           <input type="date" className={clsx(inputClass, 'max-w-[200px]')} value={expires}
             onChange={(event) => setExpires(event.target.value)} data-testid="verifier-expires" />
         </Field>}
-        <Field label="seq" hint={pair?.visible ? `The verifier's sequence for this pair: greater than the stored one. `
+        <Field label="seq" hint={pair ? `The verifier's sequence for this pair: greater than the stored one. `
           + `Default ${nextSeq}.` : 'The verifier\'s sequence for this pair: greater than your last one for it.'}>
           <input className={clsx(inputClass, 'max-w-[220px] font-mono')} value={seqText}
-            placeholder={pair?.visible ? nextSeq.toString() : 'required'}
+            placeholder={pair ? nextSeq.toString() : 'required'}
             onChange={(event) => setSeqText(event.target.value)} inputMode="numeric" data-testid="verifier-seq" />
         </Field>
         <Field label="Your record of the check" hint="Hashed here (blake2b-256); the text or file never leaves this browser.">
@@ -311,8 +323,6 @@ export function VerifierPage() {
             <div className="font-semibold">{submitted.expiresAtMs === 0n ? 'Revocation' : 'Attestation'} seq
               {' '}{submitted.seq.toString()} for <Mono>{short(submitted.account, 6)}</Mono></div>
             {followed.isError && <p className="text-amber">Cannot read the pair now: {errorMessage(followed.error)}</p>}
-            {followedPair && !followedPair.visible && <p className="text-muted">Submitted on asset-payments.kyc. The node
-              shows this pair only while an asset trusts the verifier, so its outcome cannot be read here.</p>}
             {outcome?.state === 'recorded' && <Badge tone="accent">Recorded as signed: seq {submitted.seq.toString()}</Badge>}
             {outcome?.state === 'superseded' && <Badge tone="amber" title={outcome.text}>{outcome.text}</Badge>}
             {outcome?.state === 'waiting' && <Badge>Submitted; waiting for its block (stored seq

@@ -20,14 +20,16 @@ uses it to:
 A **verifier** uses its **Verifier** page to attest that an account passed its
 KYC check, until a date, or to revoke that. Review is gated in the ledger's
 order: a known verifier (all pages of the known verifiers are read), a
-registered account, a `seq` greater than the stored one (read from the entry's
-proven value, as a bigint), then permission to create the pair. A failed read
-is never taken for an absent entry. Changing a signed field drops the reviewed
-body and its signature. Each submission follows its own `(account, verifier)`
-entry, and is shown as recorded only when the stored statement equals the
-signed one (`seq`, dates and claims hash); a later or different one is shown
-as superseding it. The node shows a pair only while an asset trusts the
-verifier; for any other verifier, enter `seq` yourself. It connects its single-key wallet
+registered account, a `seq` greater than the stored one, then permission to
+create the pair. The stored entry comes from `kyc/entries/{account}/{verifier}`,
+which serves a pair whether or not an asset trusts the verifier now (so an
+entry stays visible after trust is removed). `seq` is read from the entry's
+proven value, as a bigint. A 404 `KYC_ENTRY_NOT_FOUND` means nothing is stored;
+any other failure is a failed read, and only then is `seq` entered by hand.
+Changing a signed field drops the reviewed body and its signature. Each
+submission follows its own pair's entry, and is shown as recorded only when the
+stored statement equals the signed one (`seq`, dates and claims hash); a later
+or different one is shown as superseding it. It connects its single-key wallet
 and hashes its own record of the check (free text or a file) locally. Then it
 encodes the attestation with a `seq` greater than the stored one, signs it with
 `signData`, checks it, and submits it on `asset-payments.kyc`. The record never
@@ -178,6 +180,7 @@ except the last two rows.
 | `GET vaults/{vault}/issuer-receipts?before=` | The vault's issuer receipts, newest first |
 | `GET issuer-receipts/{vault}/{command}` | One command's outcome, bound to the record value its proof covers |
 | `GET refusal-codes` | The node's plain words for every refusal code (the console's table is the fallback) |
+| `GET kyc/entries/{account}/{verifier}` | One pair's stored entry, trusted now or not (404 `KYC_ENTRY_NOT_FOUND`: none) |
 | `GET accounts/{account}/kyc`, `GET kyc/verifiers` | KYC per asset, judged at the committed block time (null: unknown), and the known verifiers |
 | `POST kyc/attestations/encode`, `POST kyc/attestations/message` | Attestation bytes and pre-check, compared with the console's |
 | `POST issuer-commands/encode` | The node's canonical body bytes, compared with the console's |
