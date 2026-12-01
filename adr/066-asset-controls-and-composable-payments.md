@@ -1,6 +1,6 @@
 # ADR-066 — Asset controls in the payment ledger, and `asset-payments` as a composable machine
 
-- **Status:** Proposed (2026-12-01, r10). r2–r4 answer review rounds 1–3 (Fable approved r2 and
+- **Status:** Proposed (2026-12-02, r11). r2–r4 answer review rounds 1–3 (Fable approved r2 and
   r3); r5 records the maintainer's decisions on Q1–Q7; r6 aligns Part A with the BaFin CIP-113
   substandard and CMTAT; r7 answers review round 4; r8 records Fable's approval of r7; r9 folds in Codex round 5; Fable approved r9, and r10 adds its last two notes (revision history).
 - **Extends:** ADR-059 r26 (the asset gateway and the `asset-payments` ledger), ADR-061 r7 (CIP-113
@@ -218,6 +218,11 @@ Roles     = [freezer : Authority / null, forcedTransfer : Authority / null,
              pauser : Authority / null, kycManager : Authority / null]
 Authority = [threshold : uint, keys : [+ bytes .size 28]]       ; M-of-N, 1 <= M <= N <= 8
 ```
+
+**Wire form.** These formats use the payments codec's strict CBOR subset, which has no `null` and
+no booleans: every `X / null` above is encoded as an empty array `[]` when absent, every `bool` as
+the integer `0` or `1`, and key lists are strictly ascending. The same applies to `IssuerBodyV1`
+(D3) and `KycPolicyV1` (D6a). `IssuerBodyV1.domain` is the 32-byte `GatewayDomain` id (059-D4).
 
 - Absent means no issuer controls; that is the default and today's behaviour.
 - **Powers are fixed at genesis and never added or widened.** A holder therefore knows, before
@@ -1057,3 +1062,5 @@ BaFin substandard and CMTAT:
     existing pairs; §10.
   - F27 → D8 item 7: the subscribed ids ride the routed execution context; pinned generations stay
     executable until drained.
+- r11 (2026-12-02, M1 code review K8): D2 states the wire form (`[]` for an absent value, `0`/`1`
+  for a boolean, the 32-byte `GatewayDomain` id), matching the codec.
