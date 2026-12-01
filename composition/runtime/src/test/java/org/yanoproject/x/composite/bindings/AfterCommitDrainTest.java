@@ -1,0 +1,314 @@
+package org.yanoproject.x.composite.bindings;
+
+import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
+import org.junit.jupiter.api.Test;
+import org.yanoproject.x.composite.ComponentGeneration;
+import org.yanoproject.x.composite.CompositeWorkflow;
+import org.yanoproject.x.composite.CompositeWorkflowContext;
+import org.yanoproject.x.composite.WorkflowDescriptor;
+import org.yanoproject.x.composite.bindings.CascadeHarness.MemoryState;
+import org.yanoproject.x.composite.bindings.CascadeHarness.RecordKernel;
+import org.yanoproject.x.composite.contracts.BindingIrV1;
+import org.yanoproject.x.composite.contracts.BindingReceiptV1;
+import org.yanoproject.x.composite.contracts.BindingSourceV1;
+import org.yanoproject.x.framework.api.appchain.AppBlock;
+import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
+import org.yanoproject.x.framework.api.appchain.AppStateReader;
+import org.yanoproject.x.framework.api.appchain.AppStateWriter;
+import org.yanoproject.x.framework.api.appchain.FinalityCert;
+import org.yanoproject.x.framework.api.appchain.codec.MessageCodec;
+import org.yanoproject.x.framework.api.appchain.effects.AppEffectEmitter;
+import org.yanoproject.x.framework.api.appchain.effects.EffectId;
+import org.yanoproject.x.framework.api.appchain.topics.TopicWire;
+import org.yanoproject.x.framework.api.appchain.transition.AfterCommitEvents;
+import org.yanoproject.x.framework.api.appchain.transition.CommandDescriptor;
+import org.yanoproject.x.framework.api.appchain.transition.ConfigurationDescriptor;
+import org.yanoproject.x.framework.api.appchain.transition.EventDescriptor;
+import org.yanoproject.x.framework.api.appchain.transition.TransitionContext;
+import org.yanoproject.x.framework.api.appchain.transition.TransitionDecision;
+import org.yanoproject.x.framework.api.appchain.transition.TransitionKernel;
+import org.yanoproject.x.framework.api.appchain.transition.TransitionPlan;
+import org.yanoproject.x.framework.api.appchain.transition.TransitionScalars;
+import org.yanoproject.x.testkit.AppChainTestProfiles;
+
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * ADR-066 D8 steps 1-4 at the engine: after-commit events drained before message sources, by position against the
+ * after-event share of the block budgets, from the generation they were enqueued under.
+ */
+class AfterCommitDrainTest {
+    private static final String EVENT = "deposit.recorded.v1";
+    private static final byte[] NODE = new byte[]{5, 5, 5};
+
+    @Test
+    void anEventFiresOnceAfterItsStepAndItsReceiptAndDequeueCommitTogether() {
+        Fixture fixture = new Fixture(limits(4096, 32), false);
+        fixture.enqueue(7, 3);
+        fixture.apply(2);
+        assertThat(fixture.ledgerRecords()).hasSize(1);
+        BindingReceiptV1 receipt = fixture.receipt(0);
+        assertThat(receipt.accepted()).isTrue();
+        assertThat(receipt.height()).isEqualTo(2);
+        assertThat(receipt.steps().getFirst().eventsProduced()).containsExactly(EVENT);
+        assertThat(fixture.header().count()).isZero();
+        // The derived command carries the stored origin's sender and the origin's block index as provenance.
+        TransitionContext derived = fixture.ledger.decided.getFirst();
+        assertThat(derived.sender()).containsExactly(NODE);
+        assertThat(derived.height()).isEqualTo(2);
+        assertThat(derived.originalMessageIndex()).isEqualTo(3);
+        assertThat(derived.messageId()).containsExactly(EventBindingWorkflow.derivedId(
+                EventBindingWorkflow.afterSourceId("vault", 0), "credit", 1));
+        fixture.apply(3);
+        assertThat(fixture.ledgerRecords()).hasSize(1);
+    }
+
+    @Test
+    void aBudgetStoppedEventIsDeferredWithoutAReceiptAndFiresNextBlock() {
+        // maxDerivedPerBlock 2: the after-event share is one derived command per block.
+        Fixture fixture = new Fixture(limits(2, 32), false);
+        fixture.enqueue(1, 0);
+        fixture.enqueue(2, 0);
+        fixture.apply(2);
+        assertThat(fixture.receiptBytes(0)).isPresent();
+        assertThat(fixture.receiptBytes(1)).isEmpty();
+        assertThat(fixture.header()).isEqualTo(new AfterCommitEvents.Header(1, 2, 1, 0, -1));
+        assertThat(fixture.engine.operationalStatus()).containsEntry("afterDeferred", 1);
+        fixture.apply(3);
+        assertThat(fixture.receipt(1).accepted()).isTrue();
+        assertThat(fixture.ledgerRecords()).hasSize(2);
+        assertThat(fixture.header().count()).isZero();
+    }
+
+    @Test
+    void aPoisonHeadThatCannotFitIsFinalAndDoesNotBlockTheQueue() {
+        // An amount above 100 fans out to two derived commands, more than the share of one can ever hold.
+        Fixture fixture = new Fixture(limits(2, 32), true);
+        fixture.enqueue(500, 0);
+        fixture.enqueue(1, 0);
+        fixture.apply(2);
+        BindingReceiptV1 poison = fixture.receipt(0);
+        assertThat(poison.accepted()).isFalse();
+        assertThat(poison.code()).isEqualTo("CAPACITY_EXCEEDED");
+        assertThat(fixture.receiptBytes(1)).isEmpty();
+        assertThat(fixture.header().head()).isEqualTo(1);
+        fixture.apply(3);
+        assertThat(fixture.receipt(1).accepted()).isTrue();
+        assertThat(fixture.ledgerRecords()).hasSize(1);
+    }
+
+    @Test
+    void theDrainIsCappedAndHalfOfEachBudgetStaysWithMessageSources() {
+        Fixture capped = new Fixture(limits(4096, 2), false);
+        for (int index = 0; index < 3; index++) capped.enqueue(index + 1, 0);
+        capped.apply(2);
+        assertThat(capped.header().count()).isEqualTo(1);
+        assertThat(capped.ledgerRecords()).hasSize(2);
+
+        // Three queued events and one user message, with two derived commands per block: the queue takes one,
+        // the message still derives its own.
+        Fixture shared = new Fixture(limits(2, 32), false);
+        for (int index = 0; index < 3; index++) shared.enqueue(index + 1, 0);
+        shared.apply(2, CascadeHarness.message(9, "vault.command.v1", new byte[]{1}));
+        assertThat(shared.header().count()).isEqualTo(2);
+        assertThat(shared.ledgerRecords()).hasSize(2);
+        assertThat(BindingReceiptV1.decode(shared.workflow.get(CascadeHarness.message(9, "vault.command.v1",
+                new byte[]{1}).getMessageId()).orElseThrow()).accepted()).isTrue();
+    }
+
+    @Test
+    void anEntryIsDrainedByTheGenerationItWasEnqueuedUnder() {
+        Fixture original = new Fixture(limits(4096, 32), false);
+        // The replacement generation (from height 5) has no binding on the event.
+        BindingIrV1 replacement = document(limits(4096, 32), false, 5, false);
+        EventBindingWorkflow next = original.workflow(replacement, 5);
+        original.enqueue(4, 0);
+        original.pinned.put(1L, original.engine);
+        original.applyWith(next, 6);
+        assertThat(original.ledgerRecords()).hasSize(1);
+        assertThat(original.receipt(0).accepted()).isTrue();
+
+        Fixture orphan = new Fixture(limits(4096, 32), false);
+        orphan.enqueue(4, 0);
+        assertThatThrownBy(() -> orphan.applyWith(orphan.workflow(replacement, 5), 6))
+                .hasMessageContaining("unavailable workflow generation");
+    }
+
+    @Test
+    void anAfterCommitBindingCannotCrossATopicWriterPolicy() {
+        assertThatThrownBy(() -> new Fixture(limits(4096, 32), false, true))
+                .hasMessageContaining("cannot cross a topic writer policy");
+    }
+
+    @Test
+    void subscriptionsAreTheBoundAfterCommitEventsOnly() {
+        Fixture fixture = new Fixture(limits(4096, 32), false);
+        assertThat(fixture.engine.afterCommitSubscription("vault")).contains(
+                new AfterCommitEvents.Subscription(Set.of(EVENT), 1));
+        assertThat(fixture.engine.afterCommitSubscription("ledger")).isEmpty();
+        assertThat(fixture.workflow(document(limits(4096, 32), false, 1, false), 1)
+                .afterCommitSubscription("vault")).isEmpty();
+    }
+
+    private static BindingIrV1.Limits limits(int derivedPerBlock, int afterEvents) {
+        return new BindingIrV1.Limits(8, 32, derivedPerBlock, 65536, 2, 8, 65536, 128, 16, 65536, 1048576,
+                33554432, 4, afterEvents);
+    }
+
+    private static BindingIrV1 document(BindingIrV1.Limits limits, boolean poison, long generation, boolean bound) {
+        return document(limits, poison, generation, bound, false);
+    }
+
+    private static BindingIrV1 document(BindingIrV1.Limits limits, boolean poison, long generation, boolean bound,
+                                        boolean crossing) {
+        List<BindingIrV1.Binding> bindings = new ArrayList<>();
+        var mapping = BindingIrV1.Mapping.fields(List.of(
+                new BindingIrV1.Assignment("amount", new BindingSourceV1.Field("amount")),
+                new BindingIrV1.Assignment("memo", new BindingSourceV1.Literal("deposit"))));
+        if (bound) {
+            bindings.add(new BindingIrV1.Binding("credit", "vault", EVENT, List.of(),
+                    new BindingIrV1.CommandTarget("ledger", "transfer", mapping), crossing));
+            if (poison) {
+                bindings.add(new BindingIrV1.Binding("credit-large", "vault", EVENT, List.of(
+                        new BindingIrV1.FieldClause("amount", BindingIrV1.Operator.GT,
+                                List.of(new BindingSourceV1.Literal(100L)))),
+                        new BindingIrV1.CommandTarget("ledger", "transfer", mapping)));
+            }
+        }
+        // The user-message path: a vault command's baseline event derives one ledger transfer.
+        bindings.add(new BindingIrV1.Binding("user", "vault", BindingProgram.BASELINE, List.of(),
+                new BindingIrV1.CommandTarget("ledger", "transfer", BindingIrV1.Mapping.fields(List.of(
+                        new BindingIrV1.Assignment("amount", new BindingSourceV1.Field("bodyLength")),
+                        new BindingIrV1.Assignment("memo", new BindingSourceV1.Literal("user")))))));
+        return new BindingIrV1(List.of(
+                new BindingIrV1.Component("vault", "vault", "vault.command.v1", Map.of(), 0),
+                new BindingIrV1.Component("ledger", "ledger", "ledger.command.v1",
+                        Map.of("tier", new BindingSourceV1.Literal("standard")), 0)),
+                List.of(), bindings, limits, generation);
+    }
+
+    /** One workflow generation over in-memory component states, with older generations by height. */
+    private static final class Fixture implements CompositeWorkflowContext {
+        final MemoryState vault = new MemoryState();
+        final MemoryState ledgerState = new MemoryState();
+        final MemoryState workflow = new MemoryState();
+        final RecordKernel ledger = new RecordKernel();
+        final Map<Long, CompositeWorkflow> pinned = new LinkedHashMap<>();
+        final Map<String, ComponentGeneration> generations = Map.of(
+                "vault", new ComponentGeneration("vault", "1", 1), "ledger", new ComponentGeneration("ledger", "1", 1));
+        final EventBindingWorkflow engine;
+
+        Fixture(BindingIrV1.Limits limits, boolean poison) {
+            this(limits, poison, false);
+        }
+
+        Fixture(BindingIrV1.Limits limits, boolean poison, boolean crossing) {
+            ledger.selfId = "ledger";
+            engine = workflow(document(limits, poison, 1, true, crossing), 1);
+        }
+
+        EventBindingWorkflow workflow(BindingIrV1 ir, long generation) {
+            BindingProgram program = new BindingProgram(ir, Map.of("vault", new VaultKernel(), "ledger", ledger));
+            var descriptor = new WorkflowDescriptor(EventBindingWorkflow.ID, "1",
+                    List.of("vault.command.v1", "ledger.command.v1"), generation, 0,
+                    List.copyOf(generations.values()), 16);
+            return new EventBindingWorkflow(program, descriptor, generations, AppChainTestProfiles.enabledEffects(16));
+        }
+
+        void enqueue(long amount, int index) {
+            byte[] depositId = new byte[]{(byte) amount};
+            AfterCommitEvents.offer(AfterCommitEvents.Store.of(vault),
+                    new AfterCommitEvents.Subscription(Set.of(EVENT), 1), EVENT,
+                    TransitionScalars.encode(Map.of("depositId", depositId, "amount", amount)),
+                    new AfterCommitEvents.Origin(NODE, 1, index));
+        }
+
+        void apply(long height, AppMessage... messages) {
+            applyWith(engine, height, messages);
+        }
+
+        void applyWith(EventBindingWorkflow workflow, long height, AppMessage... messages) {
+            AppBlock block = new AppBlock(1, "chain", height, new byte[32], 0, new byte[0], height,
+                    new byte[32], new byte[32], List.of(messages), new byte[32], FinalityCert.empty());
+            workflow.apply(AppBlockExecutionContext.fromValidatedBlock(block), this);
+        }
+
+        AfterCommitEvents.Header header() {
+            return AfterCommitEvents.header(AfterCommitEvents.Store.of(vault));
+        }
+
+        Optional<byte[]> receiptBytes(long eventId) {
+            return workflow.get(EventBindingWorkflow.afterSourceId("vault", eventId));
+        }
+
+        BindingReceiptV1 receipt(long eventId) {
+            return BindingReceiptV1.decode(receiptBytes(eventId).orElseThrow());
+        }
+
+        List<String> ledgerRecords() { return ledgerState.businessKeys(); }
+
+        @Override public AppStateWriter state(ComponentGeneration participant) {
+            return participant.componentId().equals("vault") ? vault : ledgerState;
+        }
+        @Override public AppEffectEmitter effects(ComponentGeneration owner) {
+            return new AppEffectEmitter() {
+                @Override public EffectId emit(org.yanoproject.x.framework.api.appchain.effects.EffectIntent intent) {
+                    throw new AssertionError("no effects");
+                }
+                @Override public long pendingCount() { return 0; }
+            };
+        }
+        @Override public TopicWire.EffectiveOutcome topicPolicy(String topic) {
+            return new TopicWire.EffectiveOutcome(TopicWire.OutcomeKind.DISABLED, null, null, List.of());
+        }
+        @Override public Optional<byte[]> topicSchema(String irHash) { return Optional.empty(); }
+        @Override public AppStateWriter workflowState() { return workflow; }
+        @Override public int remainingEffectCapacity() { return 16; }
+        @Override public ClaimResult claim(String id, byte[] hash) { return ClaimResult.CLAIMED; }
+        @Override public Optional<CompositeWorkflow> generation(long fromHeight) {
+            return Optional.ofNullable(pinned.get(fromHeight));
+        }
+    }
+
+    /** A vault whose L1 steps run in its own apply; its kernel only declares the after-commit event. */
+    static final class VaultKernel implements TransitionKernel<byte[], Object> {
+        @Override public MessageCodec<byte[]> codec() {
+            return new MessageCodec<>() {
+                @Override public byte[] encode(byte[] value) { return value.clone(); }
+                @Override public byte[] decode(byte[] body) { return body.clone(); }
+                @Override public Class<byte[]> type() { return byte[].class; }
+            };
+        }
+        @Override public Object facts(byte[] command, TransitionContext context, AppStateReader state) {
+            return Boolean.TRUE;
+        }
+        @Override public TransitionDecision decide(byte[] command, TransitionContext context, Object facts) {
+            return TransitionDecision.approve(new TransitionPlan(List.of(), List.of(), List.of(), List.of(),
+                    List.of()));
+        }
+        @Override public List<CommandDescriptor> commands() {
+            return List.of(new CommandDescriptor("raw", CommandDescriptor.Layout.RAW_BYTES, 0, List.of()));
+        }
+        @Override public List<EventDescriptor> events() { return List.of(); }
+        @Override public List<EventDescriptor> afterCommitEvents() {
+            return List.of(new EventDescriptor(EVENT, List.of(
+                    new CommandDescriptor.Field("depositId", TransitionScalars.Type.BYTES, true,
+                            CommandDescriptor.Role.DATA),
+                    new CommandDescriptor.Field("amount", TransitionScalars.Type.INTEGER, true,
+                            CommandDescriptor.Role.DATA))));
+        }
+        @Override public ConfigurationDescriptor configuration() { return ConfigurationDescriptor.empty(); }
+    }
+
+    @SuppressWarnings("unused")
+    private static String hex(byte[] bytes) { return HexFormat.of().formatHex(bytes); }
+}

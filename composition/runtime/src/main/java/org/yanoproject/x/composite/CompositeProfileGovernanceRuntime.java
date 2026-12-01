@@ -452,6 +452,18 @@ final class CompositeProfileGovernanceRuntime {
                         }
                     });
         }
+        // ADR-066 D8, framework item 6: a component that retains custody (its liabilities and its proof-retention
+        // floor) is never retired, so it stays in every target profile, open-ended.
+        for (ComponentDescriptor oldDescriptor : base.components()) {
+            var product = catalog.componentProducts().get(oldDescriptor.generation());
+            if (product == null || !product.product().retainsCustody()) continue;
+            boolean retained = target.components().stream().anyMatch(candidate ->
+                    candidate.componentId().equals(oldDescriptor.componentId()) && candidate.untilHeight() == 0);
+            if (!retained) {
+                throw new IllegalArgumentException("a component that retains custody cannot be retired: "
+                        + oldDescriptor.componentId());
+            }
+        }
         target.validateGovernedEffectBudget(frameworkMaxEffects, config.resultDrainBlocks());
         List<Drain> drains = transitionDrains(base, target, activationHeight,
                 pruneDrains(readDrains(state), activationHeight));

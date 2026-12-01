@@ -19,6 +19,7 @@ import org.yanoproject.x.framework.api.appchain.AppStateWriter;
 import org.yanoproject.x.framework.api.appchain.effects.AppEffectEmitter;
 import org.yanoproject.x.framework.api.appchain.effects.EffectId;
 import org.yanoproject.x.framework.api.appchain.effects.EffectIntent;
+import org.yanoproject.x.framework.api.appchain.effects.EffectLimitExceededException;
 import org.yanoproject.x.framework.api.appchain.effects.EffectResult;
 import org.yanoproject.x.framework.api.appchain.effects.FxResultBody;
 import org.yanoproject.x.framework.api.appchain.effects.ResultPolicy;
@@ -157,6 +158,7 @@ public final class CompositeStateMachine implements AppStateMachine {
     ) {
         this.machineId = CompositeValidation.id(machineId, "machineId");
         this.catalog = Objects.requireNonNull(catalog, "catalog");
+        requireCustodyRetained(catalog);
         CompositeProfileCatalog.Entry initial = catalog.require(initialProfileDigest);
         this.profile = initial.profile();
         this.profileBytes = profile.canonicalBytes();
@@ -385,7 +387,11 @@ public final class CompositeStateMachine implements AppStateMachine {
             }
             List<Integer> routed = routeIndexes(
                     context, descriptor.topics()::contains);
-            component.product().apply(context.routeToMessageIndexes(routed),
+            AppBlockExecutionContext route = context.routeToMessageIndexes(routed);
+            // ADR-066 D8, framework item 7: the active profile's subscribed after-commit events, set per block.
+            var subscription = afterCommitSubscription(runtime, descriptor.componentId(), block.height());
+            if (subscription.isPresent()) route = route.withAfterCommitSubscription(subscription.get());
+            component.product().apply(route,
                     NamespacedStateViews.writer(descriptor.componentId(), writer),
                     new OwnedEmitter(block.height(), descriptor, writer, effects));
         }
@@ -895,6 +901,34 @@ public final class CompositeStateMachine implements AppStateMachine {
     private record ComponentBinding(ComponentDescriptor descriptor, AppStateMachine product) {
     }
 
+    /** The active declarative workflow's after-commit subscriptions for a component at this height, if any. */
+    private static Optional<org.yanoproject.x.framework.api.appchain.transition.AfterCommitEvents.Subscription>
+            afterCommitSubscription(RuntimeEntry runtime, String componentId, long height) {
+        for (WorkflowBinding workflow : runtime.workflows()) {
+            if (workflow.descriptor().activeAt(height) && workflow.product() instanceof EventBindingWorkflow bindings) {
+                return bindings.afterCommitSubscription(componentId);
+            }
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * ADR-066 D8, framework item 6: a component that retains custody is never retired. Every profile of the catalog
+     * keeps it open-ended ({@code untilHeight == 0}); a governed transition that drops or ends it is refused by
+     * {@link CompositeProfileGovernanceRuntime}.
+     */
+    private static void requireCustodyRetained(CompositeProfileCatalog catalog) {
+        for (CompositeProfileCatalog.Entry entry : catalog.entries()) {
+            for (int index = 0; index < entry.machines().size(); index++) {
+                ComponentDescriptor descriptor = entry.profile().components().get(index);
+                if (entry.machines().get(index).retainsCustody() && descriptor.untilHeight() != 0) {
+                    throw new IllegalArgumentException("a component that retains custody cannot be retired: "
+                            + descriptor.componentId());
+                }
+            }
+        }
+    }
+
     private record WorkflowBinding(WorkflowDescriptor descriptor, CompositeWorkflow product) {
     }
 
@@ -949,7 +983,9 @@ public final class CompositeStateMachine implements AppStateMachine {
             byte[] quotaKey = CompositeStateKeys.quotaKey(blockHeight, owner.generation());
             int used = writer.get(quotaKey).map(CompositeStateMachine::decodeQuota).orElse(0);
             if (used >= owner.maxEffectsPerBlock()) {
-                throw new IllegalStateException("component effect quota exceeded: "
+                // ADR-066 D8, framework item 5: the signal a machine parks its effect cursor on, as a standalone
+                // machine's emitter raises it, so a component's round-robin flush holds in a composite.
+                throw new EffectLimitExceededException("component effect quota exceeded: "
                         + owner.componentId());
             }
             EffectId effectId = delegate.emit(intent);
@@ -1056,8 +1092,23 @@ public final class CompositeStateMachine implements AppStateMachine {
             return ClaimResult.CLAIMED;
         }
 
+        /**
+         * ADR-066 D8: an older generation of this workflow stays executable for its pinned after-commit entries; its
+         * participants are reachable through this context, and its effects count against this context's quota.
+         */
+        @Override
+        public Optional<CompositeWorkflow> generation(long fromHeight) {
+            return allWorkflows.stream()
+                    .filter(candidate -> candidate.descriptor().workflowId().equals(workflow.workflowId()))
+                    .filter(candidate -> candidate.descriptor().fromHeight() == fromHeight)
+                    .map(WorkflowBinding::product).findFirst();
+        }
+
         private void requireParticipant(ComponentGeneration participant) {
-            if (!workflow.participants().contains(participant)) {
+            boolean pinned = allWorkflows.stream()
+                    .filter(candidate -> candidate.descriptor().workflowId().equals(workflow.workflowId()))
+                    .anyMatch(candidate -> candidate.descriptor().participants().contains(participant));
+            if (!workflow.participants().contains(participant) && !pinned) {
                 throw new IllegalArgumentException("workflow attempted undeclared component access: "
                         + participant);
             }

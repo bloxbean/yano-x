@@ -65,6 +65,8 @@ public final class BindingExpressionEvaluator {
             this.maximum = maximum;
         }
         public long used() { return used; }
+        /** Whether the budget is spent: a charge failed, or the last charge used it exactly. */
+        public boolean exhausted() { return used >= maximum; }
         /**
          * Charges work without overflowing the counter, saturating it when the request cannot be satisfied.
          *
