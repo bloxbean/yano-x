@@ -153,7 +153,7 @@ export function checkTransaction(build: BuildResponse, wallet: WalletView, conte
   const limits: Limits = { ...LIMITS, ...context.limits };
   if (limits.maxFeeLovelace > FEE_CAP_CEILING) limits.maxFeeLovelace = FEE_CAP_CEILING;
   const { deployment } = context;
-  const own = ownershipOf(wallet, deployment.networkId, deployment.plbScriptHash);
+  const own = ownershipOf(wallet, deployment.networkId, deployment.plbScriptHashes);
   const rules: RuleResult[] = [];
   const report = (id: RuleId, problems: string[], okText: string) =>
     rules.push({ id, title: RULE_TITLES[id], ok: problems.length === 0, detail: problems.length ? problems : [okText] });

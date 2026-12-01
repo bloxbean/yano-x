@@ -12,7 +12,9 @@
  *     under "anchor": the allow-listed script outputs (vaults, shards, open vault, inbox, exit thread)
  *   any "exitDelegateHash" and every entry of a "withdrawalScriptHashes" list: script reward credentials a
  *     transaction may withdraw from (open-vault exit delegate, CIP-113 delegates)
- *   "programmableLogicBaseScriptHash": the CIP-113 smart-wallet payment credential
+ *   cip113Vaults[] { vaultId, deployment { plbHash } }: each CIP-113 vault's programmable logic base, the payment
+ *     credential of the smart wallets it pays (vaults may differ; the top-level scalar the builder also serves is not
+ *     read)
  */
 import { sha256 } from '@noble/hashes/sha2.js';
 import { parseAddress } from './address';
@@ -34,7 +36,10 @@ export interface Deployment {
   /** Hex of every allow-listed script address. */
   scriptAddresses: Set<string>;
   withdrawalScriptHashes: Set<string>;
-  plbScriptHash: string | null;
+  /** Each CIP-113 vault's programmable logic base script hash, by vault id (lower-case hex). */
+  plbByVault: Map<string, string>;
+  /** Every pinned programmable logic base: a smart wallet under any of them is recognised as the user's. */
+  plbScriptHashes: Set<string>;
 }
 
 export type Manifest = Record<string, unknown>;
@@ -75,7 +80,8 @@ export function deploymentOf(served: Manifest): Deployment {
     inboxAddress: null,
     scriptAddresses: new Set(),
     withdrawalScriptHashes: new Set(),
-    plbScriptHash: null
+    plbByVault: new Map(),
+    plbScriptHashes: new Set()
   };
   const slots = record(manifest.slotConfig);
   if (slots && [slots.zeroTimeMs, slots.zeroSlot, slots.slotLengthMs].every((n) => Number.isFinite(Number(n)))
@@ -114,12 +120,26 @@ export function deploymentOf(served: Manifest): Deployment {
     if (!object) {
       if (/address$/i.test(key)) addScriptAddress(node);
       if (key === 'exitDelegateHash' && hash28(node)) deployment.withdrawalScriptHashes.add(hash28(node)!);
-      if (key === 'programmableLogicBaseScriptHash' && hash28(node)) deployment.plbScriptHash = hash28(node);
       return;
     }
     for (const [child, value] of Object.entries(object)) walk(value, child);
   };
   walk(manifest, '');
+
+  // Item 25: the PLB of each CIP-113 vault, from its own entry. A vault named twice with different PLBs gets none.
+  const conflicting = new Set<string>();
+  for (const entry of Array.isArray(manifest.cip113Vaults) ? manifest.cip113Vaults : []) {
+    const vault = record(entry);
+    const vaultId = typeof vault?.vaultId === 'string' && /^[0-9a-fA-F]{64}$/.test(vault.vaultId)
+      ? vault.vaultId.toLowerCase() : null;
+    const plb = hash28(record(vault?.deployment)?.plbHash);
+    if (!vaultId || !plb) continue;
+    deployment.plbScriptHashes.add(plb);
+    const known = deployment.plbByVault.get(vaultId);
+    if (known !== undefined && known !== plb) conflicting.add(vaultId);
+    else deployment.plbByVault.set(vaultId, plb);
+  }
+  for (const vaultId of conflicting) deployment.plbByVault.delete(vaultId);
   return deployment;
 }
 

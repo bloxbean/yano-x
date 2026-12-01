@@ -15,8 +15,12 @@ describe('reading the deployment manifest', () => {
     vaults: [{ kind: 'DEDICATED', address: addressToBech32(vault), shardAddress: toHex(enterprise('de'.repeat(28), 0,
       true)), changeAddress: toHex(enterprise('cc'.repeat(28))) },
     { kind: 'OPEN', address: toHex(enterprise('d0'.repeat(28), 1, true)), exitDelegateHash: 'd1'.repeat(28) }],
-    cip113: { programmableLogicBaseScriptHash: 'f0'.repeat(28), withdrawalScriptHashes: ['d2'.repeat(28)],
-      scriptAddresses: [toHex(enterprise('d3'.repeat(28), 0, true))] }
+    cip113: { withdrawalScriptHashes: ['d2'.repeat(28)],
+      scriptAddresses: [toHex(enterprise('d3'.repeat(28), 0, true))] },
+    // The builder's scalar (the first vault's PLB) is not read: each CIP-113 vault names its own.
+    programmableLogicBaseScriptHash: 'f0'.repeat(28),
+    cip113Vaults: [{ vaultId: '9C'.repeat(32), deployment: { plbHash: 'f0'.repeat(28) } },
+      { vaultId: '9d'.repeat(32), deployment: { plbHash: 'F2'.repeat(28) } }]
   };
 
   it('collects script addresses, withdrawal credentials, the inbox and the smart-wallet credential', () => {
@@ -26,10 +30,20 @@ describe('reading the deployment manifest', () => {
     expect([...d.scriptAddresses].sort()).toEqual([toHex(vault), toHex(enterprise('de'.repeat(28), 0, true)),
       toHex(enterprise('ef'.repeat(28), 0, true)), toHex(enterprise('d3'.repeat(28), 0, true))].sort());
     expect([...d.withdrawalScriptHashes].sort()).toEqual(['d1'.repeat(28), 'd2'.repeat(28)]);
-    expect(d.plbScriptHash).toBe('f0'.repeat(28));
+    expect(d.plbByVault).toEqual(new Map([['9c'.repeat(32), 'f0'.repeat(28)], ['9d'.repeat(32), 'f2'.repeat(28)]]));
+    expect(d.plbScriptHashes).toEqual(new Set(['f0'.repeat(28), 'f2'.repeat(28)]));
     // A key address, the anchor and an address on another network are never allow-listed outputs.
     expect(d.scriptAddresses.has(toHex(anchor))).toBe(false);
     expect(d.scriptAddresses.has(toHex(rewardAddr('d1'.repeat(28), true)))).toBe(false);
+  });
+
+  it('reads no PLB from the scalar, and none for a vault named twice with different PLBs (item 25)', () => {
+    expect(deploymentOf({ networkId: 0, programmableLogicBaseScriptHash: 'f0'.repeat(28) }).plbScriptHashes.size)
+      .toBe(0);
+    const twice = deploymentOf({ networkId: 0, cip113Vaults: [
+      { vaultId: '9c'.repeat(32), deployment: { plbHash: 'f0'.repeat(28) } },
+      { vaultId: '9c'.repeat(32), deployment: { plbHash: 'f2'.repeat(28) } }] });
+    expect(twice.plbByVault.has('9c'.repeat(32))).toBe(false);
   });
 
   it('converts slots and times with the Shelley-era linear rule', () => {

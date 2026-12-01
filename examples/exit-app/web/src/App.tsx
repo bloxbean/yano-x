@@ -78,7 +78,7 @@ function Main({ config, onBuilderUrl }: { config: AppConfig; onBuilderUrl: (url:
     if (!deployment) throw new Error('The deployment is not loaded yet.');
     const wallet = await connectWallet(descriptor, deployment.networkId);
     const view = await readWalletView(wallet.api);
-    const ownership = ownershipOf(view, deployment.networkId, deployment.plbScriptHash);
+    const ownership = ownershipOf(view, deployment.networkId, deployment.plbScriptHashes);
     const change = view.changeAddress;
     const payable = [change, ...view.addresses.map(toHex)]
       .filter((hex, i, all) => all.indexOf(hex) === i && paymentKeyHash(fromHex(hex)) !== null);
@@ -144,9 +144,8 @@ function Main({ config, onBuilderUrl }: { config: AppConfig; onBuilderUrl: (url:
                   <HelpVaultPanel exits={exits} status={status.data} connected={!!state} now={now}
                     onAct={(exit) => setFlow({ action: exit.action, exit, title: `Help the vault: ${KIND_LABELS[exit.kind] ?? exit.kind}` })} />
                   {mode !== 'EXIT' || (exits ?? []).some((e) => e.kind === 'FORCED_BURN') ? (
-                    <ForcedPanel manifest={manifest.data} networkId={deployment.networkId} keys={state?.keys ?? null}
+                    <ForcedPanel manifest={manifest.data} deployment={deployment} keys={state?.keys ?? null}
                       extraAccountIds={accountIds} now={now} onAct={setFlow} accounts={discover.data?.accounts}
-                      plbScriptHash={deployment.plbScriptHash}
                       releases={mode === 'EXIT' ? [] : (exits ?? []).filter((e) => e.kind === 'FORCED_RELEASE')}
                       burns={(exits ?? []).filter((e) => e.kind === 'FORCED_BURN')} />
                   ) : null}

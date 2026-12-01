@@ -22,6 +22,10 @@ export const SHARD_SCRIPT = h('de', 28);
 export const INBOX_SCRIPT = h('ef', 28);
 export const INBOX_POLICY = h('ee', 28);
 export const PLB_SCRIPT = h('f0', 28);
+/** A second CIP-113 vault on another programmable logic base. */
+export const PLB_SCRIPT_2 = h('f2', 28);
+export const CIP113_VAULT = h('9c', 32);
+export const CIP113_VAULT_2 = h('9d', 32);
 export const DELEGATE_SCRIPT = h('d1', 28);
 export const TOKEN_POLICY = h('ab', 28);
 export const TOKEN_UNIT = TOKEN_POLICY + '544f4b';
@@ -100,7 +104,9 @@ export function deployment(overrides: Partial<Deployment> = {}): Deployment {
     networkId: 0, chainId: 'exit-test', slotConfig: { zeroTimeMs: 0, zeroSlot: 0, slotLengthMs: 1000 },
     inboxPolicyId: INBOX_POLICY, inboxAddress: toHex(INBOX_ADDR),
     scriptAddresses: new Set([VAULT_ADDR, SHARD_ADDR, INBOX_ADDR].map(toHex)),
-    withdrawalScriptHashes: new Set([DELEGATE_SCRIPT]), plbScriptHash: PLB_SCRIPT, ...overrides
+    withdrawalScriptHashes: new Set([DELEGATE_SCRIPT]),
+    plbByVault: new Map([[CIP113_VAULT, PLB_SCRIPT], [CIP113_VAULT_2, PLB_SCRIPT_2]]),
+    plbScriptHashes: new Set([PLB_SCRIPT, PLB_SCRIPT_2]), ...overrides
   };
 }
 

@@ -42,8 +42,10 @@ exit card's amount, the BALANCE_EXIT recipient, a forced request's fields) and t
 
 Two kinds of wallet address are kept apart. A **key address** is one the wallet reported (used, unused, change, or
 of one of its UTxOs) with one of its payment keys as payment credential, or the enterprise address of such a key.
-A **smart-wallet address** is the manifest's CIP-113 programmable logic base staked to a wallet key: its spending
-depends on the manifest's script, so it is accepted only as output 0 of a payout and never counts as wallet value.
+A **smart-wallet address** is a CIP-113 programmable logic base of the pinned manifest (each `cip113Vaults[]` entry
+names its own `deployment.plbHash`) staked to a wallet key: its spending depends on the manifest's script, so it is
+accepted only as output 0 of a payout and never counts as wallet value. A BALANCE_EXIT or forced withdrawal from a
+CIP-113 vault pays the smart wallet under that vault's own PLB.
 
 | Rule | Refuses |
 |---|---|

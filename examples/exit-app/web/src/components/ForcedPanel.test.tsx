@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Exit, ManifestResponse } from '../lib/api';
+import { deploymentOf } from '../lib/deployment';
 import { toHex } from '../lib/hex';
 import { accountId, PAYMENT_KEY, STAKE_KEY } from '../lib/ids';
 import { enterpriseAddress, smartWalletAddress } from '../lib/ownership';
@@ -19,7 +20,7 @@ function releaseCard(requester: string, account = accountId(PAYMENT_KEY, KEY)): 
 }
 
 function panel(release: Exit, onAct = vi.fn()) {
-  render(<ForcedPanel manifest={manifest() as unknown as ManifestResponse} networkId={0}
+  render(<ForcedPanel manifest={manifest() as unknown as ManifestResponse} deployment={deploymentOf(manifest())}
     keys={{ addresses: [ADDRESS], paymentKeys: [KEY], stakeKeys: [] }} extraAccountIds={[]} releases={[release]}
     burns={[]} now={Date.now()} onAct={onAct} />);
   return onAct;
@@ -57,13 +58,21 @@ describe('the forced request form binds the requester to the account (item 8)', 
   const OTHER = 'cd'.repeat(28);
   const STAKE = 'ef'.repeat(28);
   const PLB = 'f0'.repeat(28);
+  const PLB_2 = 'f2'.repeat(28);
   const CIP113_VAULT = '9c'.repeat(32);
-  const withCip113 = { ...manifest(), vaults: [...manifest().vaults, { kind: 'CIP113', vaultId: CIP113_VAULT,
-    unit: 'ab'.repeat(28) + '01' }] } as unknown as ManifestResponse;
+  const CIP113_VAULT_2 = '9d'.repeat(32);
+  const CIP113_BARE = '9e'.repeat(32);
+  // Two CIP-113 vaults on different PLBs; the builder's scalar names only the first.
+  const withCip113 = { ...manifest(), vaults: [...manifest().vaults,
+    ...[CIP113_VAULT, CIP113_VAULT_2, CIP113_BARE].map((vaultId) => ({ kind: 'CIP113', vaultId,
+      unit: 'ab'.repeat(28) + '01' }))],
+  programmableLogicBaseScriptHash: PLB,
+  cip113Vaults: [{ vaultId: CIP113_VAULT, deployment: { plbHash: PLB } },
+    { vaultId: CIP113_VAULT_2, deployment: { plbHash: PLB_2 } }] } as unknown as ManifestResponse;
 
   function form(extraAccountIds: string[] = [], onAct = vi.fn(), accounts = [] as { accountId: string;
     credentialKind: string; reason?: string }[]) {
-    render(<ForcedPanel manifest={withCip113} networkId={0} plbScriptHash={PLB} accounts={accounts}
+    render(<ForcedPanel manifest={withCip113} deployment={deploymentOf(withCip113)} accounts={accounts}
       keys={{ addresses: [ADDRESS], paymentKeys: [KEY, OTHER], stakeKeys: [STAKE] }} extraAccountIds={extraAccountIds}
       burns={[]} now={Date.now()} onAct={onAct} />);
     return onAct;
@@ -112,5 +121,21 @@ describe('the forced request form binds the requester to the account (item 8)', 
     const recipient = toHex(smartWalletAddress(PLB, KEY, 0));
     expect(onAct.mock.calls[0][0].request).toMatchObject({ recipient, requesterKeyHash: KEY, amount: 5n });
     expect(onAct.mock.calls[0][0].action).toMatchObject({ recipient });
+  });
+
+  it('pays a second CIP-113 vault\'s withdrawal under that vault\'s own PLB (item 25)', () => {
+    const onAct = form();
+    fill(CIP113_VAULT_2);
+    fireEvent.click(screen.getByTestId('forced-submit'));
+    const recipient = toHex(smartWalletAddress(PLB_2, KEY, 0));
+    expect(onAct.mock.calls[0][0].request).toMatchObject({ recipient, vaultId: CIP113_VAULT_2 });
+  });
+
+  it('refuses a CIP-113 withdrawal from a vault the pinned manifest gives no PLB', () => {
+    const onAct = form();
+    fill(CIP113_BARE);
+    fireEvent.click(screen.getByTestId('forced-submit'));
+    expect(screen.getByText(/names no programmable logic base/)).toBeTruthy();
+    expect(onAct).not.toHaveBeenCalled();
   });
 });

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { cbor, map, tag, type Cbor } from '../test/cborenc';
 import { ADA, base, deployment, DELEGATE_SCRIPT, encodeTx, enterprise, exitClaim, get, input, INBOX_ADDR, INBOX_POLICY,
-  output, PAY_KEY, PLB_SCRIPT, response, rewardAddr, set, SHARD_ADDR, SMART_WALLET_ADDR, STAKE_KEY, STRANGER_ADDR,
+  output, PAY_KEY, PLB_SCRIPT, PLB_SCRIPT_2, response, rewardAddr, set, SHARD_ADDR, SMART_WALLET_ADDR, STAKE_KEY, STRANGER_ADDR,
   STRANGER_KEY, sourceTx, TOKEN_POLICY, TOKEN_UNIT, TX_A, TX_B, TX_V, utxo, value, VAULT_ADDR, VAULT_SOURCE, wallet,
   WALLET_ADDR, type TxParts } from '../test/txfixture';
 import { concat } from './cbor';
@@ -50,6 +50,16 @@ describe('a well-formed exit passes every rule', () => {
     const card = new Map([[TOKEN_UNIT, 40n], [LOVELACE, 2_000_000n]]);
     const report = check(parts, { kind: 'BALANCE_EXIT', cardAmount: card, recipient: toHex(SMART_WALLET_ADDR) });
     expect(failing(report)).toEqual([]);
+  });
+
+  it('accepts an exit claim paid to the smart wallet of a second CIP-113 vault\'s PLB (item 25)', () => {
+    const second = base(PLB_SCRIPT_2, PAY_KEY, 0, 1);
+    const parts = set(exitClaim(), 1, [output(second, value(10 * ADA)), ...outputs(exitClaim()).slice(1)]);
+    const report = check(parts);
+    expect(failing(report)).toEqual([]);
+    expect(report.outputs[0].owner).toBe('smart-wallet');
+    expect(failing(check(parts, { deployment: deployment({ plbScriptHashes: new Set([PLB_SCRIPT]) }) })))
+      .toEqual(['payout', 'outputs']);
   });
 
   it('allows a stake-key holder signing a balance exit, and a withdrawal from the delegate script', () => {
