@@ -66,6 +66,17 @@ final class ControlsJson {
         out.put("NO_CHANGE", "The command would change nothing: the powers named are already cleared.");
         out.put("ALREADY_HELD", "The account is already on hold.");
         out.put("NOT_HELD", "The account is not on hold.");
+        // ADR-066 D6a: why a KYC attestation is not stored (the ledger writes nothing for it).
+        out.put("MALFORMED", "The message does not decode as a KYC attestation.");
+        out.put("UNAUTHENTICATED", "The attestation's signature does not verify over its body, or is not its"
+                + " verifier's.");
+        out.put("WRONG_DOMAIN", "The attestation names another ledger domain.");
+        out.put("WRONG_NETWORK", "The verifier signed from an address on another Cardano network.");
+        out.put("UNKNOWN_VERIFIER", "No asset's KYC policy has ever listed this verifier.");
+        out.put("STALE_SEQ", "The pair already holds an attestation or revocation with this seq or a greater one.");
+        out.put("UNTRUSTED_VERIFIER", "No asset trusts this verifier now, so it may only update an account it"
+                + " already attested.");
+        out.put("OUT_OF_RANGE", "A seq or time is above 2^63-1, which the ledger cannot store.");
         return java.util.Collections.unmodifiableMap(out);
     }
 
