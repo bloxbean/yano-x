@@ -243,7 +243,7 @@ class AssetControlsIssuerTest {
         assertThat(freezeOnly.run(new SetRole(Role.PAUSER, Optional.of(authority(1, PAUSER))), ADMIN1, ADMIN2))
                 .contains(ControlRecords.ISSUER_POWER_ABSENT);
         assertThat(freezeOnly.run(forced(alice, bob, 1), ADMIN1, ADMIN2)).contains(ControlRecords.ISSUER_POWER_ABSENT);
-        // SetKycPolicy (M1b) is refused for want of the KYC power, which no M1 genesis declares.
+        // SetKycPolicy is refused for want of the KYC power, which this genesis does not declare.
         assertThat(freezeOnly.run(new IssuerCommandV1.SetKycPolicy(new AssetControlsV1.KycPolicyV1(true, true,
                 List.of(filled(28, 0x0c)))), ADMIN1, ADMIN2)).contains(ControlRecords.ISSUER_POWER_ABSENT);
 

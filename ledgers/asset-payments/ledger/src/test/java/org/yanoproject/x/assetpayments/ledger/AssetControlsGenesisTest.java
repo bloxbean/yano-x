@@ -24,7 +24,7 @@ import static org.yanoproject.x.assetpayments.ledger.PaymentsHarness.USDM_VAULT;
  * ADR-066 D1, D2 at genesis: {@code AssetControlsV1} as the optional trailing registry element (entries without it
  * keep their bytes), {@code ap/controls/} initialized from it, and every genesis refusal: a native vault, a
  * substandard without a working adapter, no escape hatch, {@code FORCED_TRANSFER} without {@code FREEZE}, a role for
- * an undeclared power, KYC before M1b, and {@code THRESHOLD_TOO_LOW} (F25).
+ * an undeclared power, {@code kyc.*} without {@code KYC}, and {@code THRESHOLD_TOO_LOW} (F25).
  */
 class AssetControlsGenesisTest {
     static AssetPaymentsSettings parse(Map<String, String> settings) {
@@ -104,9 +104,21 @@ class AssetControlsGenesisTest {
         noFreeze.keySet().removeIf(key -> key.startsWith(C + "roles.freezer."));
         assertThatThrownBy(() -> parse(noFreeze)).hasMessageContaining("FORCED_TRANSFER requires FREEZE");
 
+        // M1b: KYC is declared with its initial policy; its keys need the power.
         Map<String, String> kyc = ControlsFixture.settings();
-        kyc.put(C + "powers", "FREEZE,KYC");
-        assertThatThrownBy(() -> parse(kyc)).hasMessageContaining("M1b");
+        kyc.put(C + "powers", "FREEZE,FORCED_TRANSFER,PAUSE,KYC");
+        kyc.put(C + "kyc.require-sender", "true");
+        kyc.put(C + "kyc.verifiers", keys(ADMIN1));
+        AssetControlsV1 declared = parse(kyc).vaults().get(1).controls().orElseThrow();
+        assertThat(declared.kyc().orElseThrow().requireSender()).isTrue();
+        assertThat(declared.kyc().orElseThrow().requireReceiver()).isFalse();
+        assertThat(declared.kyc().orElseThrow().verifiers()).hasSize(1);
+        Map<String, String> kycWithoutPower = ControlsFixture.settings();
+        kycWithoutPower.put(C + "kyc.require-sender", "true");
+        assertThatThrownBy(() -> parse(kycWithoutPower)).hasMessageContaining("needs the KYC power");
+        Map<String, String> badFlag = new java.util.HashMap<>(kyc);
+        badFlag.put(C + "kyc.require-receiver", "yes");
+        assertThatThrownBy(() -> parse(badFlag)).hasMessageContaining("true or false");
 
         Map<String, String> undeclared = ControlsFixture.settings();
         undeclared.put(C + "powers", "FREEZE,FORCED_TRANSFER");

@@ -201,6 +201,30 @@ final class ControlsFixture {
                     List.of(AssetPaymentsCip113Test.outpoint(0xa0)), quantity);
         }
 
+        /** A credited CIP-113 deposit into {@code vault} (USDM or, with {@link #twoVaults()}, EURC). */
+        Message cip113(Hash32 vault, TestWallet wallet, long quantity) {
+            int fill = deposit++;
+            ProgrammableDepositDatumV1 datum = new ProgrammableDepositDatumV1(wallet.accountId(), smartWallet(wallet),
+                    wallet.keyHash(), Hash32.of(filled(32, fill)), 0, 0);
+            List<ProgrammableDepositDatumV1.Outpoint> inputs = List.of(AssetPaymentsCip113Test.outpoint(fill));
+            List<org.yanoproject.x.assets.contracts.ProgrammableDepositClaimV1.Withdrawal> withdrawals = List.of(
+                    new org.yanoproject.x.assets.contracts.ProgrammableDepositClaimV1.Withdrawal(
+                            AssetPaymentsCip113Test.D, Optional.of(0L)),
+                    new org.yanoproject.x.assets.contracts.ProgrammableDepositClaimV1.Withdrawal(
+                            AssetPaymentsCip113Test.T, Optional.of(0L)));
+            Hash32 tx = Hash32.of(filled(32, fill + 0x40));
+            byte[] claim = new org.yanoproject.x.assets.contracts.ProgrammableDepositClaimV1(vault, tx, 0,
+                    1_000 + fill, Hash32.of(AssetPaymentsCip113Test.BLOCK),
+                    org.yanoproject.x.assets.contracts.ProgrammableDepositClaimV1.Shape.DEPOSIT,
+                    Optional.of(new org.yanoproject.x.assets.contracts.ProgrammableDepositClaimV1.Deposit(datum,
+                            datum.originSpent(inputs, 0))), BigInteger.valueOf(quantity),
+                    BigInteger.valueOf(2_000_000), 0, Hash32.of(filled(32, 0x5e)), Optional.of(withdrawals), false,
+                    Optional.of(List.of(AssetPaymentsCip113Test.outpoint(0xa0)))).encode();
+            return PaymentsHarness.deposit(new org.yanoproject.x.framework.api.appchain.l1view.L1Observation(
+                    PaymentsHarness.OBSERVER, new org.yanoproject.x.framework.api.appchain.l1view.L1Observation
+                    .TransactionAnchor(tx.bytes()), 0, 1_000 + fill, AssetPaymentsCip113Test.BLOCK, claim));
+        }
+
         /** An ADA deposit of {@code lovelace} to {@code wallet}, through the real deposit observer. */
         Message[] ada(TestWallet wallet, long lovelace) {
             return observer.l1(AssetPaymentsStateMachineTest.output(
