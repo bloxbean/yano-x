@@ -1,8 +1,8 @@
 # ADR-066 — Asset controls in the payment ledger, and `asset-payments` as a composable machine
 
-- **Status:** Proposed (2026-12-01, r9). r2–r4 answer review rounds 1–3 (Fable approved r2 and
+- **Status:** Proposed (2026-12-01, r10). r2–r4 answer review rounds 1–3 (Fable approved r2 and
   r3); r5 records the maintainer's decisions on Q1–Q7; r6 aligns Part A with the BaFin CIP-113
-  substandard and CMTAT; r7 answers review round 4; r8 records Fable's approval of r7; r9 folds in Codex round 5 (revision history).
+  substandard and CMTAT; r7 answers review round 4; r8 records Fable's approval of r7; r9 folds in Codex round 5; Fable approved r9, and r10 adds its last two notes (revision history).
 - **Extends:** ADR-059 r26 (the asset gateway and the `asset-payments` ledger), ADR-061 r7 (CIP-113
   custody) and ADR-065 r18 (the open vault). All three are Accepted in PR #120.
 - **Builds on (Yano X app layer):** app-layer/031.1 (declarative event bindings), app-layer/031.3
@@ -447,7 +447,10 @@ KycAttestationV1 = [domain : bytes, account : bytes .size 28, verifier : bytes .
     known verifier are stored whether or not any asset trusts it at that moment, so a revocation is
     never lost while its verifier is untrusted, and restoring trust cannot revive an older
     attestation. Messages from an unknown verifier write nothing, so nobody can fill the store with
-    self-made keys.
+    self-made keys. The store stays bounded: an attestation is accepted only for a registered
+    account, and while a known verifier is trusted by no asset it may only update pairs that
+    already have an entry (which still keeps every revocation), so a removed or compromised verifier
+    cannot create new entries.
   - It is stored once per `(account, verifier)` at `ap/kyc/<account>/<verifier>` and serves every
     asset that trusts that verifier, so one KYC is reused across assets. A revocation
     (`expiresAtMs = 0`) is stored like an attestation, with its `seq`.
@@ -572,7 +575,11 @@ claimed.
    the proof-retention floor (l.1846-1859), and a composite asks only active components for floors
    (`CompositeStateMachine.java:474-484`). An ADR-015 profile change that retires a payments
    component is refused, so its floor and its liabilities never leave the profile.
-7. **After-commit events.** The dense per-component queue with stored origins, the capped drain in
+7. **After-commit events.** The active profile's subscribed event ids reach the component's
+   `apply` as a field of the routed execution context (`AppBlockExecutionContext`), set by
+   `CompositeStateMachine` per block (today it calls `apply` without it, l.388-390). The composite
+   keeps a pinned older workflow generation executable until its queue entries are gone. The dense
+   per-component queue with stored origins, the capped drain in
    component order before message sources, the deferred outcome and position-based retry, the
    overflow counter, and the ban on `crossesTopicPolicy` for these bindings (above). Components
    without subscribed after-commit events are unchanged.
@@ -788,7 +795,9 @@ M1 and M1b do not depend on M2 or M3.
   available, of reserved funds, to self, to a frozen, held or unverified account, to an
   unregistered account, into an account at `MAX_U64`; pause and resume, with deposits, forced
   withdrawals and exits unaffected while paused.
-- **KYC:** an attestation from an untrusted verifier writes nothing; one attestation serves two
+- **KYC:** an attestation for an unregistered account writes nothing; a removed verifier cannot
+  create new entries but its revocation of an existing one is stored; an attestation from an
+  unknown verifier writes nothing; one attestation serves two
   assets that trust its verifier; expiry at the block time; a revocation, then a replay of the
   older attestation, which writes nothing; a verifier removed from the policy; each flag alone;
   deposits, voluntary withdrawals and exits of an unverified account.
@@ -1043,3 +1052,8 @@ BaFin substandard and CMTAT:
     the topic-policy ban on every descendant step, half of each budget reserved for messages, the
     workflow generation pinned at enqueue, subscribed ids passed to the component per block.
   - C40 → M1: the drill uses a test substandard variant with permissioned third-party logic.
+- r10 (2026-12-01, Fable APPROVED r9):
+  - F26 → D6a: attestations only for registered accounts; an untrusted known verifier only updates
+    existing pairs; §10.
+  - F27 → D8 item 7: the subscribed ids ride the routed execution context; pinned generations stay
+    executable until drained.
