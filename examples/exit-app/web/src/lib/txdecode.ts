@@ -5,7 +5,7 @@
  * shapes, refusing repeated map keys) follows examples/payments-client/src/lib/deposit.ts.
  */
 import { blake2b } from '@noble/hashes/blake2.js';
-import { arrayElementSpans, read, readAll, type Item } from './cbor';
+import { arrayElementSpans, firstElementSpan, read, readAll, type Item } from './cbor';
 import { fromHex, toHex } from './hex';
 import { emptyValue, LOVELACE, unitOf, type Value } from './value';
 
@@ -345,7 +345,8 @@ export function decodeTransaction(txHex: string): DecodedTx {
 export interface SourceTx {
   /** blake2b-256 of the body's bytes exactly as they appear in the transaction. */
   txId: string;
-  outputs: TxOut[];
+  /** Each output at its index; null where that output does not decode (only the spent index matters). */
+  outputs: (TxOut | null)[];
 }
 
 /**
@@ -353,18 +354,21 @@ export interface SourceTx {
  * raw bytes it is) and the body's key 1 (the outputs, legacy or post-Alonzo form) are read; no other field is decoded,
  * so a transaction of an older era reads as well as a Conway one. The id is computed here: an input whose tx id is
  * this id is an output of these bytes, whatever the builder claims.
+ *
+ * Item 38: nothing after the body is read (the witness set, the validity flag and the auxiliary data, which whoever
+ * created a shared output chooses and may nest as deep as they like), and each output is decoded on its own, so one
+ * sibling output this page cannot decode does not hide the others.
  */
 export function sourceOutput(txCborHex: string): SourceTx {
   let tx: Uint8Array;
-  let spans: [number, number][];
+  let span: [number, number];
   try {
     tx = fromHex(txCborHex);
-    spans = arrayElementSpans(tx).spans;
+    span = firstElementSpan(tx);
   } catch (error) {
     fail(`a source transaction is not a transaction (${error instanceof Error ? error.message : 'malformed'})`);
   }
-  if (spans.length < 1) fail('a source transaction has no body');
-  const bodyBytes = tx.slice(spans[0][0], spans[0][1]);
+  const bodyBytes = tx.slice(span[0], span[1]);
   const txId = toHex(blake2b(bodyBytes, { dkLen: 32 }));
   let body: Item;
   try {
@@ -377,11 +381,16 @@ export function sourceOutput(txCborHex: string): SourceTx {
   if (outputItems.length !== 1) fail(`source transaction ${txId} does not have exactly one output list`);
   const list = outputItems[0][1];
   if (list.kind !== 'array') fail(`source transaction ${txId} has outputs that are not a list`);
-  try {
-    return { txId, outputs: list.items.map((item, i) => decodeOutput(item, `output ${i}`)) };
-  } catch (error) {
-    fail(`source transaction ${txId}: ${error instanceof Error ? error.message : 'malformed'}`);
-  }
+  return {
+    txId,
+    outputs: list.items.map((item, i) => {
+      try {
+        return decodeOutput(item, `output ${i}`);
+      } catch {
+        return null;
+      }
+    })
+  };
 }
 
 /** A CIP-30 UTxO: [transaction_input, transaction_output]. */

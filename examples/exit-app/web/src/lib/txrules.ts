@@ -78,15 +78,31 @@ export function checkOutputs(outputs: CheckedOutput[], own: Ownership, context: 
 }
 
 /**
+ * Item 36: an address whose stake credential is one of the wallet's keys, such as a CIP-113 smart wallet under any
+ * programmable logic base. The keys come from the wallet, not the manifest, so this holds without a pin, when the
+ * builder chooses the script list.
+ */
+function stakedToWallet(address: Uint8Array, own: Ownership): boolean {
+  try {
+    const stake = parseAddress(address).stake;
+    return stake?.kind === 'key' && (own.paymentKeys.has(stake.hash) || own.stakeKeys.has(stake.hash));
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Rule 12 (items 22, 23): every input the wallet did not report is a UTxO at a pinned deployment script address, and
  * that is proved here, not taken from the builder. The body commits only to outpoints, so each such input is resolved
  * from the bytes of the transaction that created it ({@code inputTxs}): the blake2b-256 of that transaction's body must
  * be the input's tx id, and its output at the input's index must pay an address in {@code deployment.scriptAddresses}.
  * A UTxO at one of the wallet's keys that the wallet did not list (this app pays burn refunds and releases to the key's
  * enterprise address) is therefore refused, and so is the user's own CIP-113 smart wallet, which is not a manifest
- * script address: their value would otherwise move outside rule 1 under the wallet's signature. Each such input also
- * carries a spend redeemer at its index in the ledger's sorted input order. A forced request (FORCED_WITHDRAW,
- * FORCED_RELEASE) spends only wallet funding, so it may spend no input the wallet did not report.
+ * script address: their value would otherwise move outside rule 1 under the wallet's signature. An input at an
+ * address staked to one of the wallet's keys is refused even when the manifest lists it (item 36: without a pin the
+ * builder chooses that list). A source output this page cannot decode refuses only an input that spends it (item 38).
+ * Each such input also carries a spend redeemer at its index in the ledger's sorted input order. A forced request
+ * (FORCED_WITHDRAW, FORCED_RELEASE) spends only wallet funding, so it may spend no input the wallet did not report.
  */
 export function checkInputs(decoded: DecodedTx, own: Ownership, deployment: Deployment, kind: ActionKind,
                             inputTxs: readonly string[]): string[] {
@@ -114,11 +130,19 @@ export function checkInputs(decoded: DecodedTx, own: Ownership, deployment: Depl
     if (!source) {
       problems.push(`input ${input} is not one of your wallet's UTxOs, and no transaction that created it came with `
         + 'the build');
-    } else if (!spent) {
+    } else if (spent === undefined) {
       problems.push(`input ${input} is not one of your wallet's UTxOs, and its source transaction has no output ${ix}`);
-    } else if (!deployment.scriptAddresses.has(toHex(spent.address))) {
-      problems.push(`input ${input} is at ${toHex(spent.address)}, which is neither one of your wallet's UTxOs nor a `
-        + 'deployment script address');
+    } else if (spent === null) {
+      problems.push(`input ${input} is not one of your wallet's UTxOs, and its source output cannot be read`);
+    } else {
+      if (!deployment.scriptAddresses.has(toHex(spent.address))) {
+        problems.push(`input ${input} is at ${toHex(spent.address)}, which is neither one of your wallet's UTxOs nor `
+          + 'a deployment script address');
+      }
+      if (stakedToWallet(spent.address, own)) {
+        problems.push(`input ${input} is at an address staked to your key (your smart wallet); this page never `
+          + 'spends it');
+      }
     }
     if (!spends.has(index)) problems.push(`input ${input} is not one of your wallet's UTxOs and has no spend redeemer`);
   });

@@ -102,9 +102,9 @@ describe('reading the transaction that created an input', () => {
     const body = concat(fromHex('a3'), cbor(0), cbor([[fromHex(TX_A), 0]]), cbor(1), outputs, cbor(2), cbor(1));
     const source = sourceOutput(toHex(cbor([raw(body), map(), true, null])));
     expect(source.txId).toBe(toHex(blake2b(body, { dkLen: 32 })));
-    expect(source.outputs.map((o) => [toHex(o.address), o.format])).toEqual([[toHex(VAULT_ADDR), 'legacy'],
+    expect(source.outputs.map((o) => [toHex(o!.address), o!.format])).toEqual([[toHex(VAULT_ADDR), 'legacy'],
       [toHex(INBOX_ADDR), 'post-alonzo']]);
-    expect(source.outputs[0].value.get(LOVELACE)).toBe(7n * BigInt(ADA));
+    expect(source.outputs[0]!.value.get(LOVELACE)).toBe(7n * BigInt(ADA));
   });
 
   it('reads an older-era transaction and decodes no field but the outputs', () => {
@@ -119,6 +119,35 @@ describe('reading the transaction that created an input', () => {
     expect(() => sourceOutput('zz')).toThrow(/not a transaction/);
     expect(() => sourceOutput(toHex(cbor([map([0, []]), map()])))).toThrow(/exactly one output list/);
     expect(() => sourceOutput(toHex(cbor([map([1, []], [1, [[VAULT_ADDR, 5]]]), map()])))).toThrow(/exactly one/);
-    expect(() => sourceOutput(toHex(cbor([map([1, [[VAULT_ADDR]]]), map()])))).toThrow(/output 0 is malformed/);
+    expect(() => sourceOutput('80')).toThrow(/not a transaction .*empty/);
+    expect(() => sourceOutput('9fff')).toThrow(/not a transaction .*empty/);
+    expect(() => sourceOutput('a0')).toThrow(/not a transaction/);
+  });
+
+  /** {@code depth} nested one-element arrays around 0. */
+  const nested = (depth: number): Cbor => {
+    let item: Cbor = 0;
+    for (let i = 0; i < depth; i++) item = [item];
+    return item;
+  };
+
+  it('reads only the body: metadata and witnesses nested 40 deep do not refuse the source (item 38)', () => {
+    const body = cbor(map([0, [[fromHex(TX_A), 0]]], [1, [output(VAULT_ADDR, value(5 * ADA))]], [2, 1]));
+    const expected = toHex(blake2b(body, { dkLen: 32 }));
+    const deep = sourceOutput(toHex(cbor([raw(body), map([5, nested(40)]), true, map([674, nested(40)])])));
+    expect(deep.txId).toBe(expected);
+    expect(toHex(deep.outputs[0]!.address)).toBe(toHex(VAULT_ADDR));
+    // The indefinite form, and bytes after the body that are not CBOR at all, are not read either.
+    const indefinite = concat(fromHex('9f'), body, fromHex('ff'));
+    expect(sourceOutput(toHex(indefinite)).txId).toBe(expected);
+    expect(sourceOutput(toHex(concat(cbor([raw(body), map(), true, null]).slice(0, body.length + 1), fromHex('1c'))))
+      .txId).toBe(expected);
+  });
+
+  it('resolves one output when a sibling output does not decode (item 38)', () => {
+    const source = sourceOutput(toHex(cbor([map([1, [[VAULT_ADDR], output(VAULT_ADDR, value(5 * ADA))]]), map()])));
+    expect(source.outputs).toHaveLength(2);
+    expect(source.outputs[0]).toBeNull();
+    expect(source.outputs[1]?.value.get(LOVELACE)).toBe(5n * BigInt(ADA));
   });
 });
