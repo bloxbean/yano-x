@@ -639,6 +639,28 @@ PAYMENTS_NODE_URL=http://localhost:7470 npx playwright test e2e/explorer.spec.ts
 PAYMENTS_NODE_URL=http://localhost:7470 npm run screenshots -- -g explorer
 ```
 
+### Asset controls, against a mocked node
+
+`e2e/mocked/controls.spec.ts` needs no chain, node or DevKit: it intercepts the
+node API and injects a CIP-30 test wallet. It covers what a holder sees of
+ADR-066 controls:
+
+- a frozen account's badge and notice, with the note that deposits still credit
+  and that forced withdrawal and exit stay available, and the link to the exit
+  app;
+- the asset's trust labels and its admin's and roles' M-of-N;
+- a forced transfer in the activity;
+- a send and a withdrawal blocked before signing (`ACCOUNT_FROZEN`);
+- a members' hold that covers every asset (`ACCOUNT_HELD`).
+
+It also refreshes `docs/screenshots/controls-*.png`.
+
+```bash
+npm run test:e2e:mocked     # dev server on PAYMENTS_MOCKED_PORT (5195)
+```
+
+![A frozen account](docs/screenshots/controls-dashboard.png)
+
 ## Wallet compatibility
 
 Every entry is **untested** until the interoperability track runs it. Record the

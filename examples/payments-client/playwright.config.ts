@@ -6,7 +6,7 @@ const port = Number(process.env.PAYMENTS_CLIENT_PORT ?? 5174);
 
 export default defineConfig({
   testDir: 'e2e',
-  testIgnore: ['screenshots.spec.ts'],
+  testIgnore: ['screenshots.spec.ts', 'mocked/**'],
   timeout: 10 * 60_000,
   expect: { timeout: 90_000 },
   workers: 1,
