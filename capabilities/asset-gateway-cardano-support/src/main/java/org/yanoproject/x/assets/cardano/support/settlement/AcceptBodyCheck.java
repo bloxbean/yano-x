@@ -1,5 +1,6 @@
 package org.yanoproject.x.assets.cardano.support.settlement;
 
+import org.yanoproject.x.proofs.cbor.CborBounds;
 import com.bloxbean.cardano.client.plutus.spec.CostMdls;
 import com.bloxbean.cardano.client.plutus.spec.PlutusData;
 import com.bloxbean.cardano.client.transaction.spec.Transaction;
@@ -81,6 +82,7 @@ public final class AcceptBodyCheck {
      */
     public static boolean isAcceptRequest(byte[] fullUnsignedTx) {
         try {
+            CborBounds.requireWithin(fullUnsignedTx);
             Transaction tx = Transaction.deserialize(fullUnsignedTx);
             var redeemers = tx.getWitnessSet() == null ? null : tx.getWitnessSet().getRedeemers();
             return redeemers != null && redeemers.stream().anyMatch(r -> GatewayPlutus.isAcceptCosigned(r.getData())

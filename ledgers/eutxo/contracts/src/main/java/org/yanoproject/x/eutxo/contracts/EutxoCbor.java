@@ -1,5 +1,6 @@
 package org.yanoproject.x.eutxo.contracts;
 
+import org.yanoproject.x.proofs.cbor.CborBounds;
 import co.nstant.in.cbor.CborDecoder;
 import co.nstant.in.cbor.CborException;
 import co.nstant.in.cbor.CborEncoder;
@@ -494,6 +495,7 @@ final class EutxoCbor {
     private static DataItem item(byte[] bytes) {
         Objects.requireNonNull(bytes, "bytes");
         try {
+            CborBounds.requireWithin(bytes);
             List<DataItem> items = new CborDecoder(new ByteArrayInputStream(bytes)).decode();
             if (items.size() != 1) {
                 throw new IllegalArgumentException("expected one canonical CBOR item");

@@ -1,5 +1,6 @@
 package org.yanoproject.x.stdlib;
 
+import org.yanoproject.x.proofs.cbor.CborBounds;
 import co.nstant.in.cbor.model.ByteString;
 import co.nstant.in.cbor.model.DataItem;
 import co.nstant.in.cbor.model.NegativeInteger;
@@ -416,6 +417,7 @@ final class AuthenticatedMapTransitionKernel implements
         if (members.isEmpty() || value.length == 0) return Map.of();
         DataItem decoded;
         try {
+            CborBounds.requireWithin(value);
             decoded = CborSerializationUtil.deserializeOne(value);
         } catch (RuntimeException undecodable) {
             return Map.of();
