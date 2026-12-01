@@ -307,12 +307,12 @@ The checks, by rule (`web/src/lib/txcheck.ts`; the builder is trusted for nothin
 | 1 Wallet value | independent of the card: the wallet's key addresses (outputs, not counting a payout's output 0) minus its inputs below −(fee + request deposit + 5 ADA of script top-ups), or any wallet token leaving |
 | 2 Fee | a fee above the cap (10 ADA by default, never above 25 ADA) |
 | 3 Collateral | collateral the wallet did not report, a collateral return to anything but a wallet key address, too much collateral at risk |
-| 4 Payout | for a payout kind, output 0 not paying a wallet address at least the card's amount and tokens (the build's `expected` only raises it); for `BALANCE_EXIT`, output 0 not exactly the recipient the page chose |
+| 4 Payout | for a payout kind, output 0 not paying at least the card's amount and tokens (the build's `expected` only raises it) to a wallet key address, an address on the deployment's network whose payment credential is a wallet payment key (any stake credential), or the wallet's CIP-113 smart wallet under a pinned vault's PLB; for `BALANCE_EXIT`, output 0 not exactly the recipient the page chose (for a CIP-113 vault, the smart wallet under that vault's own PLB) |
 | 5 Minting | any mint but one inbox token for a forced request, or burns of inbox tokens for `FORCED_BURN` |
 | 6 Signers | signers other than the kind needs: none for `EXIT_CLAIM`, maintenance, `ENTER_EXIT_MODE` and `FORCED_BURN`; at most one wallet key for `BALANCE_EXIT` and `REFUND_*`; exactly the requester for a forced request |
 | 7 Network, validity | another network, or a missing or past TTL |
 | 8 Transaction id | an id other than blake2b-256 of the body |
-| 9 Outputs | an output to anything but a wallet key address, a manifest script address, or (a payout's output 0 only) the wallet's CIP-113 smart wallet; a forced request pays only its inbox output and wallet key addresses |
+| 9 Outputs | an output to anything but a wallet key address, a manifest script address, or (a payout's output 0 only) an address of a wallet payment key or the wallet's CIP-113 smart wallet under a pinned vault's PLB; a forced request pays only its inbox output and wallet key addresses |
 | 10 Body | certificates, votes, proposals, treasury fields, auxiliary data, withdrawals not allow-listed, a pre-signed witness set |
 | 11 Forced request | an inbox output that is not exactly one request token at the inbox, over 5 ADA, or whose datum differs from what you asked for |
 | 12 Inputs | an input the wallet did not report without its spend redeemer, without a source transaction in `inputTxs` whose body hashes to its tx id and has its output index, or whose source output is not at a manifest script address; for a forced request, any input the wallet did not report |
