@@ -1,0 +1,262 @@
+/**
+ * The controlled vaults and what the issuer can see of them: the admin, roles and powers with their M-of-N, the
+ * current pause, an account's freeze and hold, the forced-transfer history and the issuer receipts of commands this
+ * browser submitted (or looked up by command id). Every value is the node's committed view.
+ */
+import { useQuery } from '@tanstack/react-query';
+import clsx from 'clsx';
+import { Ban, Gavel, History, KeyRound, PauseCircle, Search, ShieldCheck, Users } from 'lucide-react';
+import { useState } from 'react';
+import type { AuthorityView, ControlsView, VaultView } from '../lib/api';
+import { formatUnits } from '../lib/amounts';
+import { assetIdText, POWER_TEXT, ROLE_TEXT, short, vaultLabel } from '../lib/display';
+import { describeCode, errorMessage } from '../lib/errors';
+import { receiptState } from '../lib/receipt';
+import { useConsole } from '../state';
+import { Badge, Button, Card, EmptyState, ErrorBox, Field, inputClass, Mono, Skeleton } from '../ui';
+import { AccountField, AccountIds } from './Fields';
+
+export function controlledVaults(vaults: VaultView[]): VaultView[] {
+  return vaults.filter((vault) => !!vault.controls);
+}
+
+export function VaultPicker({ vaults, selected, onSelect }: { vaults: VaultView[]; selected: string;
+  onSelect: (vaultId: string) => void }) {
+  return (
+    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3" data-testid="vault-picker">
+      {vaults.map((vault) => (
+        <button key={vault.vaultId} type="button" onClick={() => onSelect(vault.vaultId)}
+          data-testid={`vault-${vault.vaultId}`} aria-pressed={vault.vaultId === selected}
+          className={clsx('rounded-2xl border bg-surface p-4 text-left transition hover:border-accent/50',
+            vault.vaultId === selected ? 'border-accent shadow-[0_0_0_3px_rgba(19,134,106,0.12)]' : 'border-line')}>
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-display text-lg font-semibold">{vaultLabel(vault)}</span>
+            {vault.controls?.issuerPaused && <Badge tone="amber"><PauseCircle size={11} /> Paused</Badge>}
+          </div>
+          <Mono className="block truncate text-[10px]" title={vault.vaultId}>vault {short(vault.vaultId, 10)}</Mono>
+          <div className="mt-2 flex flex-wrap gap-1">
+            {vault.controls?.powers.map((power) => <Badge key={power} tone="cyan">{POWER_TEXT[power] ?? power}</Badge>)}
+            {vault.controls && <Badge tone="violet">admin {vault.controls.admin.mOfN}</Badge>}
+          </div>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function Keys({ authority }: { authority: AuthorityView }) {
+  return (
+    <span className="flex flex-col gap-0.5">
+      {authority.keys.map((key) => <Mono key={key} className="break-all text-[11px]">{key}</Mono>)}
+    </span>
+  );
+}
+
+/** The admin, each role and the powers, current and as declared at genesis. */
+export function ControlsCard({ vault, controls, declaredPowers }: { vault: VaultView; controls: ControlsView;
+  declaredPowers?: string[] }) {
+  const removed = (declaredPowers ?? []).filter((power) => !controls.powers.includes(power));
+  return (
+    <Card className="space-y-4 p-5" data-testid="controls-card">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="flex items-center gap-2 text-lg font-semibold"><ShieldCheck size={18} className="text-accent" />
+            {vaultLabel(vault)} controls</h2>
+          <Mono className="block break-all text-[11px]">{assetIdText(vault)}</Mono>
+          <Mono className="block break-all text-[11px]">vault {vault.vaultId}</Mono>
+        </div>
+        <div className="flex flex-wrap gap-1" data-testid="powers">
+          {controls.powers.map((power) => <Badge key={power} tone="cyan">{POWER_TEXT[power] ?? power}</Badge>)}
+          {removed.map((power) => <Badge key={power} tone="default" title="Removed by the ledger's members (D6)">
+            <s>{POWER_TEXT[power] ?? power}</s> removed</Badge>)}
+        </div>
+      </div>
+      <div className={clsx('flex items-center gap-2 rounded-xl border px-3 py-2 text-sm',
+        controls.issuerPaused ? 'border-amber/30 bg-amber/10 text-amber' : 'border-line/70 bg-surface-2 text-muted')}
+        data-testid="pause-status">
+        <PauseCircle size={15} />
+        {controls.issuerPaused && controls.issuerPause
+          ? <span>Paused by the issuer since height {controls.issuerPause.height} (command{' '}
+            <Mono>{short(controls.issuerPause.commandId, 6)}</Mono>, reason hash <Mono>{short(controls.issuerPause.reasonHash, 6)}
+            </Mono>): transfers and withdrawals refused; deposits, forced withdrawals and exits unaffected.</span>
+          : <span>Not paused by the issuer.</span>}
+      </div>
+      <div className="overflow-x-auto rounded-xl border border-line">
+        <table className="w-full min-w-[560px] text-sm" data-testid="authorities">
+          <thead className="bg-surface-2 text-left text-[11px] uppercase tracking-wider text-faint">
+            <tr><th className="px-3 py-2">Authority</th><th className="px-3 py-2">Power</th>
+              <th className="px-3 py-2">M-of-N</th><th className="px-3 py-2">Key hashes</th></tr>
+          </thead>
+          <tbody className="divide-y divide-line/70">
+            <tr className="align-top" data-testid="authority-admin">
+              <td className="px-3 py-2 font-medium"><span className="flex items-center gap-1.5"><KeyRound size={13} /> Issuer
+                admin</span><span className="text-[11px] text-faint">holds every role; assigns holders; rotates with the
+                new admin</span></td>
+              <td className="px-3 py-2 text-xs text-muted">all</td>
+              <td className="px-3 py-2"><Badge tone="violet" data-testid="m-of-n">{controls.admin.mOfN}</Badge></td>
+              <td className="px-3 py-2"><Keys authority={controls.admin} /></td>
+            </tr>
+            {(Object.keys(controls.roles) as (keyof ControlsView['roles'])[]).map((name) => {
+              const role = controls.roles[name];
+              return (
+                <tr key={name} className={clsx('align-top', !role.enabled && 'opacity-60')} data-testid={`authority-${name}`}>
+                  <td className="px-3 py-2 font-medium"><span className="flex items-center gap-1.5"><Users size={13} />
+                    {ROLE_TEXT[name]}</span>{role.heldByAdmin && <span className="text-[11px] text-faint">held by the admin</span>}</td>
+                  <td className="px-3 py-2 text-xs">{role.enabled ? <Badge tone="cyan">set</Badge>
+                    : <Badge>not set</Badge>}</td>
+                  <td className="px-3 py-2"><Badge tone="violet" data-testid="m-of-n">
+                    {role.holder ? role.holder.mOfN : controls.admin.mOfN}</Badge></td>
+                  <td className="px-3 py-2">{role.holder ? <Keys authority={role.holder} />
+                    : <span className="text-xs text-faint">the admin's keys</span>}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      <p className="text-[11px] text-faint">Powers are fixed at genesis and never widened; the ledger's members can remove
+        them (ASSET_CONTROLS_RELAX). The admin may sign any action in place of its role holder. The ledger checks every
+        signature: this console is a convenience.</p>
+    </Card>
+  );
+}
+
+/** An account's freeze and hold for this vault. The API lists no frozen accounts, so the issuer checks one by one. */
+export function AccountCheck({ vault }: { vault: VaultView }) {
+  const [text, setText] = useState('');
+  return (
+    <Card className="space-y-3 p-5" data-testid="account-check">
+      <h3 className="flex items-center gap-2 font-semibold"><Search size={16} className="text-accent" /> Check an account</h3>
+      <AccountField label="Account" value={text} onChange={setText} vaultId={vault.vaultId} decimals={vault.decimals}
+        ticker={vaultLabel(vault)} testId="check-account" />
+      <p className="text-[11px] text-faint">The node serves an account's freeze and hold, not a list of frozen accounts;
+        the commands this browser submitted are under Issuer receipts.</p>
+    </Card>
+  );
+}
+
+/** The vault's forced transfers, newest first, paged through the node's dense record sequence. */
+export function ForcedTransferHistory({ vault }: { vault: VaultView }) {
+  const { api, info } = useConsole();
+  const [before, setBefore] = useState(0);
+  const page = useQuery({ queryKey: ['forced-transfers', api?.chainId, before], queryFn: () => api!.forcedTransfers(before),
+    enabled: !!api, refetchInterval: before === 0 ? 10_000 : false });
+  const records = (page.data?.forcedTransfers ?? []).filter((record) => record.vaultId === vault.vaultId);
+  const networkId = info?.intentDomain.addressNetworkId ?? 0;
+  return (
+    <Card className="space-y-3 p-5" data-testid="forced-history">
+      <h3 className="flex items-center gap-2 font-semibold"><Gavel size={16} className="text-rose" /> Forced transfers</h3>
+      {page.isLoading && <Skeleton className="h-16 w-full" />}
+      {page.isError && <ErrorBox>{errorMessage(page.error)}</ErrorBox>}
+      {page.data && records.length === 0 && <p className="text-sm text-muted">None on this page.</p>}
+      <ul className="space-y-2">
+        {records.map((record) => (
+          <li key={record.sequence} className="space-y-1 rounded-xl border border-line/70 bg-surface-2 px-3 py-2 text-xs"
+            data-testid={`forced-${record.sequence}`}>
+            <div className="flex flex-wrap items-center gap-2"><Badge tone="rose">#{record.sequence}</Badge>
+              <b>{formatUnits(record.amount, vault.decimals)} {vaultLabel(vault)}</b>
+              <span className="text-faint">at height {record.height}, command <Mono>{short(record.commandId, 6)}</Mono></span></div>
+            <div className="grid gap-2 sm:grid-cols-2">
+              <div><span className="text-faint">From</span><AccountIds accountId={record.from} networkId={networkId}
+                testId="forced-from" /></div>
+              <div><span className="text-faint">To</span><AccountIds accountId={record.to} networkId={networkId}
+                testId="forced-to" /></div>
+            </div>
+            <div className="text-faint">Reason hash <Mono className="break-all">{record.reasonHash}</Mono></div>
+          </li>
+        ))}
+      </ul>
+      {page.data && (page.data.nextBefore > 0 || before > 0) && (
+        <div className="flex gap-2">
+          {before > 0 && <Button variant="subtle" onClick={() => setBefore(0)}>Newest</Button>}
+          {page.data.nextBefore > 0 && <Button variant="subtle" onClick={() => setBefore(page.data!.nextBefore)}
+            data-testid="forced-older">Older</Button>}
+        </div>
+      )}
+    </Card>
+  );
+}
+
+/** One command's receipt, polled until it is final. */
+export function ReceiptLine({ vaultId, commandId, notAfterMs, title }: { vaultId: string; commandId: string;
+  notAfterMs: number; title: string }) {
+  const { api, now } = useConsole();
+  const receipt = useQuery({
+    queryKey: ['issuer-receipt', api?.chainId, vaultId, commandId],
+    queryFn: () => api!.issuerReceipt(vaultId, commandId),
+    enabled: !!api,
+    refetchInterval: (query) => {
+      const data = query.state.data;
+      if (!data) return 2_000;
+      const state = receiptState(data, vaultId, commandId, notAfterMs, Date.now()).state;
+      return state === 'pending' ? 2_000 : false;
+    },
+  });
+  const state = receipt.data ? receiptState(receipt.data, vaultId, commandId, notAfterMs, now) : null;
+  const reason = receipt.data?.receipt?.reasonText;
+  return (
+    <li className="space-y-1 rounded-xl border border-line/70 bg-surface-2 px-3 py-2 text-xs"
+      data-testid={`receipt-${commandId}`}>
+      <div className="flex flex-wrap items-center gap-2">
+        <b>{title}</b><Mono>{short(commandId, 8)}</Mono>
+        {!state && (receipt.isError ? <Badge tone="amber">unavailable</Badge> : <Badge>reading…</Badge>)}
+        {state?.state === 'pending' && <Badge data-testid="receipt-outcome">waiting for its block</Badge>}
+        {state?.state === 'accepted' && <Badge tone="accent" data-testid="receipt-outcome">Applied at height {state.height}</Badge>}
+        {state?.state === 'rejected' && <Badge tone="rose" data-testid="receipt-outcome">Refused: {state.code}</Badge>}
+        {state?.state === 'none' && <Badge tone="amber" data-testid="receipt-outcome">No receipt</Badge>}
+        {state?.state === 'inconsistent' && <Badge tone="rose" data-testid="receipt-outcome">Inconsistent</Badge>}
+      </div>
+      {state?.state === 'rejected' && <p className="text-rose" data-testid="receipt-reason">
+        {describeCode(state.code) ?? reason ?? 'The ledger refused it.'}</p>}
+      {(state?.state === 'none' || state?.state === 'inconsistent') && <p className="text-muted">{state.text}</p>}
+    </li>
+  );
+}
+
+export function IssuerReceipts({ vault }: { vault: VaultView }) {
+  const { history } = useConsole();
+  const [lookup, setLookup] = useState('');
+  const [shown, setShown] = useState<string | null>(null);
+  const mine = history.filter((entry) => entry.vaultId === vault.vaultId);
+  const valid = /^[0-9a-f]{64}$/.test(lookup.trim().toLowerCase());
+  return (
+    <Card className="space-y-3 p-5" data-testid="issuer-receipts">
+      <h3 className="flex items-center gap-2 font-semibold"><History size={16} className="text-accent" /> Issuer receipts</h3>
+      {mine.length === 0 && !shown && <EmptyState icon={<Ban size={18} />} title="No commands from this browser yet">
+        The ledger writes a receipt for every authenticated command, applied or refused.</EmptyState>}
+      <ul className="space-y-2">
+        {shown && <ReceiptLine vaultId={vault.vaultId} commandId={shown} notAfterMs={0} title="Looked up" />}
+        {mine.map((entry) => <ReceiptLine key={entry.commandId} vaultId={entry.vaultId} commandId={entry.commandId}
+          notAfterMs={entry.notAfterMs} title={entry.title} />)}
+      </ul>
+      <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => { event.preventDefault();
+        if (valid) setShown(lookup.trim().toLowerCase()); }}>
+        <Field label="Look up a command id" className="min-w-[260px] flex-1">
+          <input className={clsx(inputClass, 'font-mono text-[12px]')} value={lookup} spellCheck={false}
+            onChange={(event) => setLookup(event.target.value)} placeholder="64 hex characters" data-testid="receipt-lookup" />
+        </Field>
+        <Button type="submit" variant="ghost" disabled={!valid}>Look up</Button>
+      </form>
+    </Card>
+  );
+}
+
+export function VaultOverview({ vault }: { vault: VaultView }) {
+  const { api } = useConsole();
+  const detail = useQuery({ queryKey: ['vault-controls', api?.chainId, vault.vaultId],
+    queryFn: () => api!.vaultControls(vault.vaultId), enabled: !!api, refetchInterval: 5_000 });
+  const controls = detail.data?.controls ?? vault.controls;
+  if (!controls) return null;
+  return (
+    <div className="grid gap-6 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
+      <div className="space-y-6">
+        <ControlsCard vault={vault} controls={controls} declaredPowers={detail.data?.declared?.powers} />
+        <ForcedTransferHistory vault={vault} />
+      </div>
+      <div className="space-y-6">
+        <IssuerReceipts vault={vault} />
+        <AccountCheck vault={vault} />
+      </div>
+    </div>
+  );
+}
