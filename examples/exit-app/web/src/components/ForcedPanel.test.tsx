@@ -128,6 +128,47 @@ describe('the forced request form binds the requester to the account (item 8)', 
     expect(onAct.mock.calls[0][0].action).toMatchObject({ accountId: rotated, requesterKeyHash: OTHER });
   });
 
+  it('treats an entered id that is a stake key\'s account as entered, not blocked (item 40)', () => {
+    const rotated = accountId(STAKE_KEY, STAKE);
+    const options = accountOptions({ addresses: [ADDRESS], paymentKeys: [KEY, OTHER], stakeKeys: [STAKE] }, [rotated]);
+    expect(options.filter((o) => o.id === rotated)).toEqual([expect.objectContaining({ kind: 'ENTERED', key: null,
+      blocked: null })]);
+    const onAct = form([rotated]);
+    fireEvent.change(screen.getByTestId('forced-account'), { target: { value: rotated } });
+    const picker = screen.getByTestId('forced-requester') as HTMLSelectElement;
+    expect(picker.value).toBe(KEY);
+    fireEvent.change(picker, { target: { value: OTHER } });
+    fill(DEPOSIT);
+    expect(screen.getByTestId('forced-submit').hasAttribute('disabled')).toBe(false);
+    fireEvent.click(screen.getByTestId('forced-submit'));
+    expect(onAct.mock.calls[0][0].request).toMatchObject({ accountId: rotated, requesterKeyHash: OTHER });
+  });
+
+  it('releases a held deposit of an entered account with the requesting key chosen in the form (item 40)', () => {
+    // The account was KEY's and rotated to OTHER; the card's requester is KEY, the key that derives the account.
+    const rotated = accountId(PAYMENT_KEY, KEY);
+    const onAct = vi.fn();
+    render(<ForcedPanel manifest={withCip113} deployment={deploymentOf(withCip113)} extraAccountIds={[rotated]}
+      keys={{ addresses: [ADDRESS], paymentKeys: [OTHER, KEY], stakeKeys: [STAKE] }} releases={[releaseCard(KEY)]}
+      burns={[]} now={Date.now()} onAct={onAct} />);
+    const act = () => fireEvent.click(screen.getByTestId('exit-FORCED_RELEASE:ff#0')
+      .querySelector('[data-testid="exit-act"]')!);
+    // Another account is selected: the page selects this one and asks for its requesting key first.
+    expect((screen.getByTestId('forced-account') as HTMLSelectElement).value).toBe(accountId(PAYMENT_KEY, OTHER));
+    act();
+    expect(onAct).not.toHaveBeenCalled();
+    expect(screen.getByText(/entered by id: choose its requesting key above, then press Request again/)).toBeTruthy();
+    expect((screen.getByTestId('forced-account') as HTMLSelectElement).value).toBe(rotated);
+    fireEvent.change(screen.getByTestId('forced-requester'), { target: { value: OTHER } });
+    act();
+    expect(onAct).toHaveBeenCalledWith({
+      action: { kind: 'FORCED_RELEASE', accountId: rotated, depositId: DEPOSIT, requesterKeyHash: OTHER },
+      request: { accountId: rotated, vaultId: DEPOSIT, amount: null, requesterKeyHash: OTHER,
+        recipient: toHex(enterpriseAddress(OTHER, 0)) },
+      title: 'Forced deposit release'
+    });
+  });
+
   it('pays a CIP-113 withdrawal to the requester\'s smart wallet and hides "Pay to"', () => {
     const onAct = form();
     fill(CIP113_VAULT);

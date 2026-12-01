@@ -5,6 +5,7 @@ import { ADA, base, deployment, DELEGATE_SCRIPT, encodeTx, enterprise, exitClaim
   STRANGER_KEY, sourceTx, TOKEN_POLICY, TOKEN_UNIT, TX_A, TX_B, TX_V, utxo, value, VAULT_ADDR, VAULT_SOURCE, wallet,
   WALLET_ADDR, type TxParts } from '../test/txfixture';
 import { concat } from './cbor';
+import { deploymentOf } from './deployment';
 import { fromHex, toHex } from './hex';
 import type { WalletView } from './ownership';
 import type { ForcedRequestSpec } from './plutus';
@@ -302,6 +303,45 @@ describe('rule 12: inputs', () => {
     expect(inputsDetail(report)).toMatch(new RegExp(`${smart.txId}#0 is at ${toHex(SMART_WALLET_ADDR)}`));
   });
 
+  it('refuses a smart wallet even when an unpinned manifest lists it as a script address (item 36)', () => {
+    // An unpinned builder chooses the script list: here it names the user's smart wallet, under a PLB the page does
+    // not know, as one of its script addresses. The input rule refuses it by the wallet's own key.
+    const unknownPlb = 'f9'.repeat(28);
+    const smartAddress = base(unknownPlb, PAY_KEY, 0, 1);
+    const false_ = deploymentOf({ networkId: 0, chainId: 'exit-test', forcedInbox: { policyId: INBOX_POLICY,
+      address: toHex(INBOX_ADDR) }, vaults: [{ address: toHex(VAULT_ADDR), shardAddress: toHex(SHARD_ADDR) }],
+    smartWalletAddress: toHex(smartAddress) });
+    expect(false_.scriptAddresses.has(toHex(smartAddress))).toBe(true);
+    const smart = sourceTx([output(smartAddress, value(2 * ADA, { [TOKEN_POLICY]: { '544f4b': 40 } }))]);
+    let parts = set(exitClaim(), 1, [outputs(exitClaim())[0],
+      output(VAULT_ADDR, value(92 * ADA, { [TOKEN_POLICY]: { '544f4b': 40 } })), outputs(exitClaim())[2]]);
+    parts = set(spending(parts, [`${smart.txId}#0`]), 14, tag(258, [fromHex(PAY_KEY)]));
+    const ctx = { kind: 'BALANCE_EXIT' as const, recipient: toHex(WALLET_ADDR), deployment: false_ };
+    const report = check(parts, ctx, { inputTxs: [VAULT_SOURCE.hex, smart.hex] });
+    expect(failing(report)).toEqual(['inputs']);
+    expect(inputsDetail(report)).toMatch(new RegExp(`${smart.txId}#0 is at an address staked to your key`));
+    expect(inputsDetail(report)).not.toMatch(/neither one of your wallet's UTxOs nor/);
+    // Staked to the wallet's stake key, it is refused too.
+    const byStake = sourceTx([output(base(unknownPlb, STAKE_KEY, 0, 1), value(2 * ADA))]);
+    const stakeParts = set(spending(exitClaim(), [`${byStake.txId}#0`]), 1, [outputs(exitClaim())[0],
+      output(VAULT_ADDR, value(92 * ADA)), outputs(exitClaim())[2]]);
+    const scripts = new Set([...false_.scriptAddresses, toHex(base(unknownPlb, STAKE_KEY, 0, 1))]);
+    expect(inputsDetail(check(stakeParts, { deployment: { ...false_, scriptAddresses: scripts } },
+      { inputTxs: [VAULT_SOURCE.hex, byStake.hex] }))).toMatch(/staked to your key/);
+  });
+
+  it('refuses an input whose source output does not decode, and ignores an undecodable sibling (item 38)', () => {
+    const mixed = sourceTx([[VAULT_ADDR], output(VAULT_ADDR, value(40 * ADA))]);
+    const spendBroken = spending(set(exitClaim(), 1, [outputs(exitClaim())[0], output(VAULT_ADDR, value(130 * ADA)),
+      outputs(exitClaim())[2]]), [`${mixed.txId}#0`]);
+    const broken = check(spendBroken, {}, { inputTxs: [VAULT_SOURCE.hex, mixed.hex] });
+    expect(failing(broken)).toEqual(['inputs']);
+    expect(inputsDetail(broken)).toMatch(new RegExp(`${mixed.txId}#0 .*its source output cannot be read`));
+    const spendGood = spending(set(exitClaim(), 1, [outputs(exitClaim())[0], output(VAULT_ADDR, value(130 * ADA)),
+      outputs(exitClaim())[2]]), [`${mixed.txId}#1`]);
+    expect(failing(check(spendGood, {}, { inputTxs: [VAULT_SOURCE.hex, mixed.hex] }))).toEqual([]);
+  });
+
   it('refuses any input the wallet did not report in a forced posting, even a proved deployment script input', () => {
     for (const kind of ['FORCED_WITHDRAW', 'FORCED_RELEASE'] as const) {
       const parts = { ...set(forcedRequest(), 0, tag(258, [input(TX_A, 0), input(TX_V, 0)])),
@@ -344,6 +384,15 @@ describe('rule 3: collateral', () => {
     parts = set(parts, 16, output(WALLET_ADDR, value(55 * ADA)));
     parts = set(parts, 17, 25 * ADA);
     expect(failing(check(parts, {}, {}, wallet({ collateral: [big] })))).toEqual(['collateral']);
+  });
+
+  it('reports the collateral at risk from the inputs and the return, not the total field (item 42)', () => {
+    expect(check(exitClaim()).collateralAtRisk).toBe(450_000n);
+    // 5 ADA of collateral, no return and no total-collateral field: all 5 ADA are at risk.
+    const bare = check(set(set(exitClaim(), 16, undefined), 17, undefined));
+    expect(failing(bare)).toEqual([]);
+    expect(bare.collateralAtRisk).toBe(5n * BigInt(ADA));
+    expect(check(set(set(exitClaim(), 13, undefined), 16, undefined)).collateralAtRisk).toBe(0n);
   });
 });
 

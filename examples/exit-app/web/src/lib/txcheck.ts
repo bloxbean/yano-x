@@ -127,6 +127,12 @@ export interface CheckReport {
   supplement: bigint;
   /** Lovelace locked in a forced request's inbox output. */
   requestDeposit: bigint;
+  /**
+   * Item 42: lovelace of the wallet's collateral the transaction keeps if a script fails (collateral inputs minus the
+   * collateral return), as rule 3 bounds it; 0 with no collateral. Not the body's total-collateral field, which a
+   * build may leave out.
+   */
+  collateralAtRisk: bigint;
   outputs: CheckedOutput[];
   ownership: Ownership;
 }
@@ -164,7 +170,7 @@ export function checkTransaction(build: BuildResponse, wallet: WalletView, conte
   } catch (error) {
     report('decode', [error instanceof DecodeError ? error.message : `it cannot be read (${String(error)})`], '');
     return { ok: false, rules, decoded: null, txId: null, fee: 0n, walletNet: emptyValue(), payout: null,
-      supplement: 0n, requestDeposit: 0n, outputs: [], ownership: own };
+      supplement: 0n, requestDeposit: 0n, collateralAtRisk: 0n, outputs: [], ownership: own };
   }
   report('decode', [], 'A Conway transaction: body, witness set, validity flag, auxiliary data.');
   const body = decoded.body;
@@ -369,6 +375,7 @@ export function checkTransaction(build: BuildResponse, wallet: WalletView, conte
 
   return {
     ok: rules.every((rule) => rule.ok), rules, decoded, txId, fee: body.fee, walletNet, payout: required,
-    supplement, requestDeposit: deposit, outputs, ownership: own
+    supplement, requestDeposit: deposit, collateralAtRisk: body.collateral.length > 0 && atRisk > 0n ? atRisk : 0n,
+    outputs, ownership: own
   };
 }

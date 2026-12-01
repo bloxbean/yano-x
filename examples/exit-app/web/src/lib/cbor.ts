@@ -152,6 +152,26 @@ export function arrayElementSpans(bytes: Uint8Array): { headerEnd: number; spans
   return { headerEnd, spans };
 }
 
+/**
+ * The byte offsets [start, end) of element 0 of the top-level array (definite or indefinite) in {@code bytes}. Only
+ * the array head and that one element are read: nothing after it, so later elements and trailing bytes are not
+ * checked.
+ */
+export function firstElementSpan(bytes: Uint8Array): [number, number] {
+  const initial = bytes[0];
+  if (initial === undefined || initial >> 5 !== 4) throw new Error('expected a CBOR array');
+  const info = initial & 0x1f;
+  let headerEnd = 1;
+  if (info !== 31) {
+    const [count, end] = readArgument(bytes, 1, info);
+    if (count === 0n) throw new Error('the CBOR array is empty');
+    headerEnd = end;
+  } else if (bytes[1] === 0xff) {
+    throw new Error('the CBOR array is empty');
+  }
+  return [headerEnd, read(bytes, headerEnd).end];
+}
+
 export function concat(...parts: Uint8Array[]): Uint8Array {
   let length = 0;
   for (const part of parts) length += part.length;

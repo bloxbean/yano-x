@@ -96,8 +96,9 @@ export const MAX_FUNDING_UTXOS = 100;
 
 /**
  * B1 / item 17: the wallet UTxOs offered to the builder as funding: lovelace-only outputs at the wallet's own key
- * addresses, largest first, at most {@link MAX_FUNDING_UTXOS}; for a forced request, the requester key's first (the
- * request must be funded from it). The full view stays in the page for the check.
+ * addresses with no datum and no reference script (item 43), largest first, at most {@link MAX_FUNDING_UTXOS}; for a
+ * forced request, the requester key's first (the request must be funded from it). The full view stays in the page for
+ * the check.
  */
 export function fundingCandidates(utxos: string[], ownership: Ownership, requesterKeyHash: string | null): string[] {
   const candidates = utxos.flatMap((hex) => {
@@ -105,6 +106,8 @@ export function fundingCandidates(utxos: string[], ownership: Ownership, request
     const key = paymentKeyHash(output.address);
     if (!key || !ownership.isWalletKeyAddress(output.address)) return [];
     if ([...output.value.keys()].some((unit) => unit !== LOVELACE)) return [];
+    // Item 43: the builder drops an output with a datum or a reference script, so sending one wastes a slot.
+    if (output.datum !== null || output.scriptRef !== null) return [];
     return [{ hex, key, lovelace: lovelaceOf(output.value) }];
   });
   candidates.sort((a, b) => {

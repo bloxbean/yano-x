@@ -1,10 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
+import { tag } from '../test/cborenc';
 import { CIP113_VAULT, CIP113_VAULT_2, deployment, enterprise, INBOX_POLICY, output, PAY_KEY, PLB_SCRIPT, PLB_SCRIPT_2,
   STRANGER_KEY, TOKEN_POLICY, TOKEN_UNIT, TX_A, utxo, value, wallet, WALLET_ADDR } from '../test/txfixture';
 import type { Builder, Exit, ManifestResponse } from './api';
 import { balanceRecipient, cardAmount, fundingCandidates, MAX_FUNDING_UTXOS, prepare, submissionExpired,
   TTL_GRACE_MS, type FlowOptions } from './flow';
-import { toHex } from './hex';
+import { fromHex, toHex } from './hex';
 import { ownershipOf, smartWalletAddress } from './ownership';
 import type { Cip30Api } from './wallet';
 import { LOVELACE } from './value';
@@ -44,6 +45,15 @@ describe('the funding the page offers the builder', () => {
     const script = utxo(TX_A, 8, output(enterprise('dd'.repeat(28), 0, true), value(80_000_000)));
     const picked = fundingCandidates([plain(0, 5), tokens, plain(1, 50), script, plain(2, 20)], own, null);
     expect(picked).toEqual([plain(1, 50), plain(2, 20), plain(0, 5)]);
+  });
+
+  it('skips outputs with a datum or a reference script, so 100 of them do not hide a plain one (item 43)', () => {
+    const datumHash = fromHex('77'.repeat(32));
+    const withDatum = (i: number) => utxo(TX_A, i, output(WALLET_ADDR, value(90_000_000), [[2, [0, datumHash]]]));
+    const withScript = utxo(TX_A, 300, output(WALLET_ADDR, value(90_000_000), [[3, tag(24, fromHex('8200'))]]));
+    const legacyHash = utxo(TX_A, 301, [WALLET_ADDR, 90_000_000, fromHex('66'.repeat(32))]);
+    const many = Array.from({ length: 100 }, (_, i) => withDatum(i));
+    expect(fundingCandidates([...many, withScript, legacyHash, plain(200, 5)], own, null)).toEqual([plain(200, 5)]);
   });
 
   it('puts the requester key\'s UTxOs first and sends at most 100', () => {
