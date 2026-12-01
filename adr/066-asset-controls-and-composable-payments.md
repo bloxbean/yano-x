@@ -1,7 +1,8 @@
 # ADR-066 — Asset controls in the payment ledger, and `asset-payments` as a composable machine
 
-- **Status:** Proposed (2026-12-01, r5). r2–r4 answer review rounds 1–3 (Fable approved r2 and
-  r3); r5 records the maintainer's decisions on Q1–Q7 (revision history).
+- **Status:** Proposed (2026-12-01, r6). r2–r4 answer review rounds 1–3 (Fable approved r2 and
+  r3); r5 records the maintainer's decisions on Q1–Q7; r6 aligns Part A with the BaFin CIP-113
+  substandard and CMTAT (revision history).
 - **Extends:** ADR-059 r26 (the asset gateway and the `asset-payments` ledger), ADR-061 r7 (CIP-113
   custody) and ADR-065 r18 (the open vault). All three are Accepted in PR #120.
 - **Builds on (Yano X app layer):** app-layer/031.1 (declarative event bindings), app-layer/031.3
@@ -21,7 +22,7 @@ are this ADR's. Invariant numbers continue the shared series (059: I1–I33, 061
 I49–I58). No validator **code** changes; a composite chain instantiates the existing validators with
 different parameters (D8).
 
-**Structure.** Part A (D1–D6, milestone M1) adds the controls to the standalone machine and stands
+**Structure.** Part A (D1–D6a, milestones M1 and M1b) adds the controls to the standalone machine and stands
 alone. Part B (D7–D8, milestones M2–M3) makes the machine composable.
 
 ## 1. Context
@@ -101,7 +102,8 @@ Asset-level brakes exist and stay:
   (061-D14): deposits are recorded `UNCREDITED(ASSET_HELD)`, transfers and voluntary withdrawals
   are refused, forced withdrawals and proof exits are unchanged.
 
-What is missing is control of **one account**, and a seizure that lands on that account.
+What is missing is control of **one account**, a forced transfer that lands on that account, an
+issuer-controlled pause, and KYC.
 
 ### 1.5 The guarantee for issuer-controlled assets is already conditional
 
@@ -116,7 +118,8 @@ and this ADR does not change it. It adds no new way for the issuer or anyone els
 ### 2.1 Goals
 
 1. An issuer of a CIP-113 asset can freeze and unfreeze one account for that asset in the ledger,
-   and seize from it, with its own signatures, when the asset declared these powers at genesis.
+   force-transfer from it, pause the asset's transfers and require KYC, through an M-of-N admin and
+   roles, when the asset declared these powers at genesis (the BaFin substandard and CMTAT model).
 2. Members can put one account on hold across the domain by threshold governance.
 3. No control refuses or drops an L1-driven step, and none stops the escape hatch.
 4. `asset-payments` can be a component of a declarative composite: a binding source, a
@@ -140,8 +143,9 @@ and this ADR does not change it. It adds no new way for the issuer or anyone els
 
 | Actor | New power | Bound |
 |---|---|---|
-| **Issuer** (the asset's current control authority) | Freeze, unfreeze and seize one account's balance of its own asset in the ledger; rotate its authority. | Only for an asset whose genesis registry entry declares the power (D2). Only with the current authority's threshold of signatures (D3). Seizure moves available balance to another registered account; it never mints, burns, or touches reserved claims (D5). Never another asset, never after exit mode (I60). |
-| **Members** | Hold one account across the domain; clear an issuer's powers; replace who can freeze. | Refusals only, in the decision history (D6). Clearing a power can only remove it, and governance can never name who seizes (D2). Members could already censor by not sequencing; this makes it visible. |
+| **Issuer** (the asset's admin and its roles) | Freeze, unfreeze, force-transfer and pause its own asset in the ledger; set its KYC policy; assign roles; rotate its admin. | Only for an asset whose genesis registry entry declares the power (D2). Only with the M-of-N signatures of the role holder or the admin (D3). A forced transfer moves available balance to another registered, unfrozen, verified account; it never mints, burns, or touches reserved claims (D5). Never another asset, never after exit mode (I60). |
+| **KYC verifier** | Attest and revoke an account's KYC. | Counts only for assets whose policy trusts it (D6a). Gates transfers only, never deposits, withdrawals or exits. |
+| **Members** | Hold one account across the domain; clear an issuer's powers. | Refusals only, in the decision history (D6). They never set the admin, a role, the KYC policy or a power. Members could already censor by not sequencing; this makes it visible. |
 | **Composite author** | Bind payment events to other machines; attach admission rules. | Rules only refuse. Bindings carry the originator's authority and the user's signed intent byte for byte (031.1 §5.11). Neither can reach an L1-driven, governance or issuer step (I59). |
 | **Holder** | None. | Sees which controls exist on each asset (D9). |
 
@@ -150,32 +154,37 @@ and this ADR does not change it. It adds no new way for the issuer or anyone els
 | Reference | Version | Used for |
 |---|---|---|
 | CIP-0113 | cardano-foundation/CIPs `e759a4a56c03c87175f3561b136283398fefccfe` (the commit 061 pins) | Substandard components and third-party logic (l.82-87); third-party actions and seizure balance rules (l.411-450); unfracking and per-policy freezes (l.452-462); substandard verification (l.630, l.675); existing substandards and the admin set (l.798-819). |
+| BaFin CIP-113 substandard | FluidTokens/fn-bafin-cardano-sc `7ae4ce3db39afeccc47d36740b3c145ef990659e` (2026-08-03) | The role model (`lib/types/power_users.ak`: `is_admin`, `can_force_transfer`, `can_pause`), the admin and `RotateAdmin` with old and new signatures (`validators/global_state.ak`), trusted KYC entities and the sender/receiver KYC flags (`lib/types/global_state.ak`), sender and destination denylist checks (`validators/transfer_logic_script.ak`), forced transfer to verified, non-denylisted holders (`validators/third_party_transfer_logic_script.ak`). |
+| CMTAT | CMTA/CMTAT v3.3.0 (2026-11-04) | Roles (`doc/technical/access-control.md`: `DEFAULT_ADMIN_ROLE`, `ENFORCER_ROLE`, `PAUSER_ROLE`, `forcedTransfer`), account freeze restricting sending or receiving (`doc/modules/core/Enforcement/enforcement.md`). |
 | app-layer/031.1 | as in this branch | Composability rules (§5.10), cascade atomicity (§1.5, §5.6), effect boundaries (§5.7), authority of derived commands (§5.11), deferred delegation policy (§13.5), rejected adapter (§13.10). |
 | app-layer/031.3 | as in this branch | Forbid-only rules (§1.3), inputs (§1.4), slots (§1.5), command view (§5.4), single-machine usage (§5.13). |
 | app-layer/031.4 | as in this branch | State reads (§1.1), governed parameters (§1.3, §6.1). |
 
-# Part A — Controls (milestone M1)
+# Part A — Controls (milestones M1, M1b)
 
 ### D1. Two kinds of control, and one principle
 
+The controls follow the role model of the two regulated-token standards an enterprise issuer is
+likely to know (§4): the BaFin CIP-113 substandard and CMTAT. In both, one **issuer admin** assigns
+**roles** (freeze, forced transfer, pause) and manages KYC; the platform operator holds no override.
+
 | Kind | Examples | Effect on funds |
 |---|---|---|
-| **Refusal** | Account freeze, account hold, asset `TRANSFERS_PAUSED`, KYC limits | Refuses ledger transfers and voluntary withdrawals. The holder can always leave through the escape hatch (059-D8g), so the ledger locks nothing; for a CIP-113 asset that exit remains subject to the issuer's L1 rules (§1.5). |
-| **Balance change** | Seizure | Moves a balance between accounts. Total liabilities of the asset are unchanged. |
+| **Refusal** | Account freeze, transfer pause, missing KYC, account hold, asset `TRANSFERS_PAUSED` | Refuses ledger transfers (and, for freeze, hold and pause, voluntary withdrawals). The holder can always leave through the escape hatch (059-D8g), so the ledger locks nothing; for a CIP-113 asset that exit remains subject to the issuer's L1 rules (§1.5). |
+| **Balance change** | Forced transfer | Moves a balance between accounts. Total liabilities of the asset are unchanged. |
 
 **Principle: the ledger mirrors an issuer's L1 powers and does not exceed them.** A balance change
-is allowed only for an asset whose own L1 rules already let the issuer take tokens without the
-holder's consent, and only by that issuer's own keys (D2's seize authority). The ledger cannot
-read L1 authority, so the principle is kept by the issuer, not enforced: the seize authority is the
-issuer's declared key set, and it can diverge from the L1 admin set until the issuer sends
-`RotateAuthority` or members relax the power. The trust label states this. For any
-other asset nobody can move a holder's balance without the holder's signature, which is 059's
-guarantee today.
+is allowed only for an asset whose own L1 rules already let the issuer move tokens without the
+holder's consent, and only by the issuer's own keys (D2). The ledger cannot read L1 authority, so
+the principle is kept by the issuer, not enforced: the ledger's admin and roles are the issuer's
+declared key sets, and they can diverge from L1 until the issuer rotates them (D3) or members relax
+the powers (D6). The trust label states this. For any other asset nobody can move a holder's
+balance without the holder's signature, which is 059's guarantee today.
 
-Refusals are allowed for any asset, by issuers (on their own asset) and by members (D6), because
-they never lock funds.
+Refusals are allowed for any controlled asset, by the issuer's roles, and for every asset by members
+(D6), because they never lock funds.
 
-Consequence: issuer controls (D2–D5) are offered only for **CIP-113 vaults** whose substandard has
+Consequence: issuer controls (D2–D6a) are offered only for **CIP-113 vaults** whose substandard has
 permissioned third-party logic (061-D12 requirement 1). Open-vault lanes cannot be CIP-113
 (065-D6 item 5), so lanes never carry issuer controls.
 
@@ -186,7 +195,7 @@ the exit-mode observer). A dedicated-only chain may omit those settings
 validation refuses `AssetControlsV1` there, and `ACCOUNT_HOLD` is decided as refused with reason
 `NO_ESCAPE_HATCH`.
 
-### D2. Controls are declared at genesis in the vault's registry entry
+### D2. Controls, the issuer admin and roles, declared at genesis
 
 Controls are **per asset and optional** (maintainer decision, Q1). A CIP-113 vault's genesis
 registry entry gains an optional trailing `AssetControlsV1`, decoded like the optional `custody`
@@ -194,38 +203,48 @@ element (`PaymentsRecords.java:225-227`), so entries without controls keep their
 
 ```
 AssetControlsV1 = [
-  freezeAuthority : Authority,
-  seizeAuthority  : Authority / null,                          ; null unless SEIZE is set
-  powers          : uint,         ; bit 0 FREEZE, bit 1 SEIZE, bit 2 FREEZE_BLOCKS_RECEIVE
+  admin   : Authority,
+  powers  : uint,        ; bit 0 FREEZE, bit 1 FORCED_TRANSFER, bit 2 PAUSE, bit 3 KYC
+  roles   : Roles,       ; initial role holders; null = only the admin
+  kyc     : KycPolicyV1 / null,                ; present iff KYC is set (D6a)
 ]
-Authority = [threshold : uint, keys : [+ bytes .size 28]]      ; key hashes, 1..8
+Roles     = [freezer : Authority / null, forcedTransfer : Authority / null,
+             pauser : Authority / null, kycManager : Authority / null]
+Authority = [threshold : uint, keys : [+ bytes .size 28]]       ; M-of-N, 1 <= M <= N <= 8
 ```
 
 - Absent means no issuer controls; that is the default and today's behaviour.
 - **Powers are fixed at genesis and never added or widened.** A holder therefore knows, before
-  depositing, the most any control can do. `FREEZE_BLOCKS_RECEIVE` is the receive option of D4.
-- **Two authorities, because the powers differ in risk.**
-  - **Who can freeze is changed by governance** (maintainer decision, Q1):
-    `ASSET_FREEZE_AUTHORITY(vaultId, authority)`, governed action code 10, replaces
-    `freezeAuthority`. A freeze is a refusal that never locks funds (I62), and members already hold
-    the same refusal through `ACCOUNT_HOLD` (D6), so letting governance name who freezes adds no
-    power over holders' funds. The genesis value is normally the issuer's admin set; governance can
-    move it to an issuer's new keys or to a compliance team.
-  - **Who can seize changes only with the issuer's own keys.** `RotateAuthority` (D3), signed at
-    the current `seizeAuthority`'s threshold, replaces it. Governance can never set it, so no
-    operator ever gains a power to move holders' balances; members can only clear `SEIZE`.
-- At genesis, members check that each authority matches the substandard's admin keys at
-  registration, and that each declared power is one the substandard can perform (a `SEIZE` power
-  only where its third-party logic can reduce a holder's balance). Consensus cannot read L1 logic,
-  so this is a listing check, like 061-D12's registry-node baseline.
-- **Members can clear powers.** `ASSET_CONTROLS_RELAX(vaultId, powers)`, governed action code 9,
-  only clears bits. It is the members' lever when an authority no longer matches L1 or its keys are
-  compromised.
-- `SEIZE` requires `FREEZE`, at genesis and after every relax: clearing `FREEZE` clears `SEIZE`.
-- **A freeze is effective only while the vault's `FREEZE` bit is set.** Clearing it lifts every
-  existing freeze of that vault at once; the `ap/frozen/` entries become inert and are not read.
+  depositing, the most any control can do. `FORCED_TRANSFER` requires `FREEZE`.
+- **The issuer admin** is the asset's top authority, as BaFin's global-state admin and CMTAT's
+  `DEFAULT_ADMIN_ROLE` are. It holds every role itself, assigns and removes role holders
+  (`SetRole`), and changes itself only by `RotateAdmin`, signed by **both** the current admin and
+  the new one, as BaFin's `RotateAdmin` requires. Governance can never set the admin or any role.
+- **Every authority is multi-signature.** An `Authority` is M-of-N key hashes; a command carries one
+  CIP-8 signature per signer (D3). An issuer can hold each key in an HSM or an MPC wallet; an MPC
+  key appears here as one key. A lost key is covered by the threshold, not by an operator override:
+  as in BaFin and CMTAT, the ledger has no recovery path for a lost admin, so listing requires an
+  admin of at least 2 keys whenever `FORCED_TRANSFER` is set, and the client shows each authority's
+  M-of-N.
+- **Roles**, each held by the admin or by an assigned M-of-N authority:
 
-The current authorities and powers are stored at `ap/controls/<vaultId>`, initialized from
+  | Role | Power bit | What it does | BaFin | CMTAT |
+  |---|---|---|---|---|
+  | `freezer` | `FREEZE` | Freeze and unfreeze accounts (D4) | power user with `is_admin` (denylist) | `ENFORCER_ROLE` |
+  | `forcedTransfer` | `FORCED_TRANSFER` | Move a balance between accounts (D5) | `can_force_transfer` | `forcedTransfer` (admin) |
+  | `pauser` | `PAUSE` | Pause and resume transfers of the asset (D5a) | `can_pause` | `PAUSER_ROLE` |
+  | `kycManager` | `KYC` | Set the trusted verifiers and the KYC policy (D6a) | admin (trusted entities, KYC flags) | allowlist / rule engine |
+
+  Minting and burning are not mirrored: the ledger never mints.
+- At genesis, members check that the admin and roles match the substandard's admin keys at
+  registration, and that each declared power is one the substandard can perform (`FORCED_TRANSFER`
+  only where its third-party logic can move a holder's balance). Consensus cannot read L1 logic, so
+  this is a listing check, like 061-D12's registry-node baseline.
+- **A power is effective only while its bit is set.** Members can clear bits (D6). Clearing `FREEZE`
+  lifts every existing freeze of that vault at once (the `ap/frozen/` entries become inert) and
+  clears `FORCED_TRANSFER`; clearing `PAUSE` ends a pause; clearing `KYC` ends KYC checks.
+
+The current admin, roles, powers and policy are stored at `ap/controls/<vaultId>`, initialized from
 genesis.
 
 ### D3. Issuer commands
@@ -240,59 +259,58 @@ IssuerCommandV1 = [
 IssuerBodyV1 = [
   domain    : bytes,                 ; the intent domain (059-D4)
   vaultId   : bytes .size 32,
-  action    : FreezeAccount / UnfreezeAccount / Seize / RotateAuthority,
-                                     ; Freeze/Unfreeze: freezeAuthority; Seize/Rotate: seizeAuthority
+  action    : Action,
   commandId : bytes .size 32,        ; single-use
   notAfterMs: uint,                  ; same TTL bound as intents
 ]
-FreezeAccount   = [0, account : bytes .size 28, reasonHash : bytes .size 32]
-UnfreezeAccount = [1, account : bytes .size 28]
-Seize           = [2, from : bytes .size 28, to : bytes .size 28, amount : uint,
-                   reasonHash : bytes .size 32]
-RotateAuthority = [3, authority : Authority]
+Action = FreezeAccount / UnfreezeAccount / ForcedTransfer / RotateAdmin / SetRole
+       / PauseTransfers / SetKycPolicy
+FreezeAccount   = [0, account : bytes .size 28, reasonHash : bytes .size 32]    ; freezer
+UnfreezeAccount = [1, account : bytes .size 28]                                 ; freezer
+ForcedTransfer  = [2, from : bytes .size 28, to : bytes .size 28, amount : uint,
+                   reasonHash : bytes .size 32]                                 ; forcedTransfer
+RotateAdmin     = [3, newAdmin : Authority]                ; current admin AND newAdmin sign
+SetRole         = [4, role : 0..3, holder : Authority / null]                   ; admin
+PauseTransfers  = [5, paused : bool, reasonHash : bytes .size 32]               ; pauser
+SetKycPolicy    = [6, policy : KycPolicyV1]                                     ; kycManager
 ```
 
 - Each signature is a CIP-8 `COSE_Sign1` over the canonical `IssuerBodyV1` bytes, verified with the
-  059-D13 wallet authorization library, by a distinct key in the vault's **current** authority. At
-  least its threshold must verify.
+  059-D13 wallet authorization library. The admin may sign any action in place of its role holder.
 - **Order of checks** (the 059-D14 "Receipts" rule: only an authenticated, unused command writes):
-  1. Authenticate: at least the threshold of the action's **current** authority verifies
-     (`freezeAuthority` for `FreezeAccount` and `UnfreezeAccount`, `seizeAuthority` for `Seize` and
-     `RotateAuthority`). A command that fails, or names a vault with no controls or with no such
-     authority, writes **nothing**: no marker, no receipt.
+  1. Authenticate: at least the threshold of distinct keys of the action's current authority verify
+     (its role holder or the admin; for `RotateAdmin`, both the current admin's threshold and
+     `newAdmin`'s). A command that fails, or names a vault with no controls, writes **nothing**: no
+     marker, no receipt.
   2. Replay: the single-use marker is keyed by `(vaultId, commandId)` and pruned after
      `notAfterMs`, with the same bounds as intents (l.468-479). A replay writes nothing.
   3. Then, each refusal with a receipt and the marker consumed: `EXIT_MODE` once exit mode is
-     recorded (the existing check, l.1033); `ISSUER_POWER_ABSENT` when the action's power is not
-     set (`RotateAuthority` needs `SEIZE`); and the action's own checks below.
+     recorded (the existing check, l.1033); `ISSUER_POWER_ABSENT` when the action's power bit is
+     not set (`SetRole` for a role whose power is not set; `RotateAdmin` needs any power); and the
+     action's own checks.
 - Asset status (`ISSUER_HOLD`, `TRANSFERS_PAUSED`, `WIND_DOWN`, `RETIRED`) does not affect issuer
   commands: they act on ledger balances, not on custody.
 - `reasonHash` commits to the issuer's off-ledger reason (an order, a case number). The ledger does
-  not interpret it; it is kept in the record for audit.
+  not interpret it; it is kept in the record for audit, as both standards require reasons in their
+  enforcement events.
 
 ### D4. What a freeze refuses
 
 `FreezeAccount` writes `ap/frozen/<vaultId>/<account>`; `UnfreezeAccount` deletes it. A frozen
-account, for that asset only:
+account, for that asset only, **neither sends nor receives**, as in BaFin (whose transfer logic
+checks every sender and every destination against the denylist, `fn-bafin-cardano-sc` `7ae4ce3d`,
+`validators/transfer_logic_script.ak`) and CMTAT (a frozen address is "restricted from sending or
+receiving"):
 
 | Activity | While frozen |
 |---|---|
 | Transfer out (owner- or session-signed) | Refused, `ACCOUNT_FROZEN`. |
-| Transfer in | Refused, `RECIPIENT_FROZEN`, when the asset sets `FREEZE_BLOCKS_RECEIVE` (the default); otherwise allowed. |
+| Transfer in | Refused, `RECIPIENT_FROZEN`. |
 | Voluntary withdrawal | Refused, `ACCOUNT_FROZEN`. |
 | Deposits, `CLAIM_DEPOSIT` and `RELEASE_DEPOSIT` | **Unchanged.** A deposit is credited as today. |
 | Forced withdrawal, proof `Exit`, `BalanceExit`, exit mode | **Unchanged** (059-D8g). |
 | Session authorize and revoke, owner rotation | Allowed. The freeze is keyed by account id, which a rotation does not change (059-D14a). |
 | Other assets of the same account | Unaffected. |
-
-**Receiving is an option per asset** (maintainer decision, Q3). The reference freeze-and-seize
-substandard checks, on L1, only the credentials of the programmable-token inputs, that is the
-senders, against its denylist (`cip113-programmable-tokens-platform` `dd94999e`,
-`src/modules/freeze-and-seize/validators/example_transfer_logic.ak`, `extract_required_witnesses`),
-so a frozen holder can still receive on L1. The ledger refuses transfers **in** by default, so a
-payer cannot strand funds in an account that cannot spend them, and an issuer that wants the ledger
-to match its L1 behaviour exactly leaves `FREEZE_BLOCKS_RECEIVE` unset at genesis. Deposits always
-credit either way.
 
 **Why deposits keep crediting.** A control must never decide an L1-driven step (I59).
 
@@ -313,55 +331,112 @@ l.562) and 059-D8g R3's `BELOW_MINIMUM` step, for frozen and held accounts only.
 **What a ledger freeze does and does not do.** It stops ledger activity only. A frozen holder can
 still post a forced withdrawal; the ledger reserves it (I62), and the tokens go to an L1 smart
 wallet the holder names (061-D7, 059-D8g R1). The issuer's own L1 rules then apply to that wallet,
-including an L1 freeze or seizure of it, without touching the pool. A ledger freeze therefore makes
-the ledger agree with the issuer during normal operation; it is not a lock, by design.
+including an L1 freeze or forced transfer of it, without touching the pool. A ledger freeze
+therefore makes the ledger agree with the issuer during normal operation; it is not a lock, by
+design.
 
-### D5. Seizure
+### D5. Forced transfer
 
-`Seize(from, to, amount)` on vault `v`, applied only if all hold:
+`ForcedTransfer(from, to, amount)` on vault `v`, applied only if all hold:
 
-1. `v`'s current controls include `SEIZE`, and exit mode is not recorded;
+1. `v`'s current powers include `FORCED_TRANSFER`, and exit mode is not recorded;
 2. `from` and `to` are registered accounts and differ;
 3. `amount` is positive and at most `from`'s **available** balance of `v`'s asset. Amounts reserved
-   for claims and forced withdrawals (059-D7, 059-D8g) are never seized. An issuer that must seize
-   in the ledger sends `Seize` at once; no prior freeze is required;
-4. `to` is neither frozen for `v` nor held (D6);
+   for claims and forced withdrawals (059-D7, 059-D8g) are never moved. No prior freeze is
+   required;
+4. `to` is neither frozen for `v` nor held (D6), and, when `v` has `KYC` set, holds a valid
+   attestation (D6a), as BaFin moves tokens only "to any verified and non-blacklisted address";
 5. `to`'s balance can take `amount`: the checked transfer operation refuses a `u64` overflow with
    `BALANCE_OVERFLOW` before writing (l.1182-1192).
 
-It reuses that checked transfer operation. A successful seizure writes the two exit leaves (which
-are the balances), a `SeizureRecordV1(commandId, from, to, amount, reasonHash, height)` that the
-account views and the explorer show, and the issuer command's marker and receipt.
+It reuses that checked transfer operation. A successful forced transfer writes the two exit leaves
+(which are the balances), a `ForcedTransferRecordV1(commandId, from, to, amount, reasonHash,
+height)` that the account views and the explorer show, and the issuer command's marker and
+receipt.
 
 **Amendment to 061.** 061-I36 says no issuer action changes ledger liabilities. It becomes: no
 issuer, third-party or upgrade-authority action **on L1** changes ledger liabilities; the only
-ledger-side issuer action that changes a balance is a D5 seizure, which leaves the asset's total
-liabilities unchanged (I61). The same statement is amended where 061 repeats it: §3 (the issuer
-row), D14 label item 2 ("Balances in the ledger stay"), and §13a.
+ledger-side issuer action that changes a balance is a D5 forced transfer, which leaves the asset's
+total liabilities unchanged (I61). The same statement is amended where 061 repeats it: §3 (the
+issuer row), D14 label item 2 ("Balances in the ledger stay"), and §13a.
 
-Why this helps holders: a seizure in the ledger takes exactly the named holder's available balance
-and leaves L1 custody whole. The issuer no longer needs to seize the pooled vault, whose loss would
-fall on the last holders to exit (061-D14 item 7). The issuer still can seize the vault on L1;
-nothing in the ledger can stop that, and 061-D14's detection and `ISSUER_HOLD` still apply.
+Why this helps holders: a forced transfer in the ledger takes exactly the named holder's available
+balance and leaves L1 custody whole. The issuer no longer needs to seize the pooled vault, whose loss
+would fall on the last holders to exit (061-D14 item 7). The issuer still can act on the vault on
+L1; nothing in the ledger can stop that, and 061-D14's detection and `ISSUER_HOLD` still apply.
 
-### D6. Account hold by members
+### D5a. Transfer pause
+
+`PauseTransfers(true)` writes `ap/issuer-pause/<vaultId>`; `PauseTransfers(false)` removes it.
+While paused, every transfer and voluntary withdrawal of the asset is refused with
+`ASSET_PAUSED_BY_ISSUER`, as BaFin's global `transfers_paused` and CMTAT's `pause()` stop every
+transfer. Deposits credit; forced transfers, forced withdrawals and exits are unchanged. It is the
+issuer's counterpart of the members' `ASSET_STATUS TRANSFERS_PAUSED`; either one refuses.
+
+### D6. Member governance: account hold and relax
 
 Governed actions on 059-D14's privileged governance route, after `AssetRegister` (code 6):
 
 - `ACCOUNT_HOLD(account, reason)`, code 7: writes `ap/account-hold/<account>`;
 - `ACCOUNT_RESUME(account)`, code 8: removes it;
-- `ASSET_CONTROLS_RELAX(vaultId, powers)`, code 9: D2;
-- `ASSET_FREEZE_AUTHORITY(vaultId, authority)`, code 10: D2. Refused for a vault without
-  `FREEZE`.
+- `ASSET_CONTROLS_RELAX(vaultId, powers)`, code 9: clears power bits (D2), never sets one. It is
+  the members' lever when the issuer's keys are compromised or no longer match L1.
 
-A held account is refused exactly as a frozen one (the D4 table), for **every** asset, with code
-`ACCOUNT_HELD`, and transfers in are always refused (`RECIPIENT_HELD`). Deposits, claims, releases, forced withdrawals
-and exits are unchanged. Each decision is in the governance decision history, so the hold is public
-and attributable to the approving members.
+Members never set the admin, a role, the KYC policy or a power (maintainer decision: as in BaFin and
+CMTAT, only the issuer admin manages roles).
+
+A held account is refused exactly as a frozen one (the D4 table), for **every** asset, with codes
+`ACCOUNT_HELD` and `RECIPIENT_HELD`. Deposits, claims, releases, forced withdrawals and exits are
+unchanged. Each decision is in the governance decision history, so the hold is public and
+attributable to the approving members.
 
 This is the native form of an operator blacklist. It needs no composite and works on every
 standalone payments chain that meets D1's escape-hatch requirement. Deployment-specific rules
 beyond it (limits, tiers, allowlists) are admission rules on the composite form (D8).
+
+### D6a. KYC (optional, per asset)
+
+KYC is optional per asset, as in BaFin (maintainer decision). The ledger stores **attestations**:
+statements signed by a trusted verifier that an account passed KYC, until an expiry. It never
+stores personal data: the verifier keeps that off-ledger, as BaFin's register keeps holder
+identities off-chain and maps them by hash.
+
+```
+KycPolicyV1      = [requireSender : bool, requireReceiver : bool,
+                    verifiers : [* bytes .size 28]]            ; trusted verifier keys, 0..8
+KycAttestationV1 = [domain : bytes, account : bytes .size 28, verifier : bytes .size 28,
+                    issuedAtMs : uint, expiresAtMs : uint / 0, ; 0 = revocation
+                    claimsHash : bytes .size 32,               ; hash of the verifier's own record
+                    coseSign1 : bytes, coseKey : bytes]        ; the verifier's CIP-8 signature
+```
+
+- **Who is trusted.** The asset's `kycManager` (or admin) sets the policy with `SetKycPolicy`: the
+  verifier keys and the two flags, as BaFin's admin manages `trusted_entity_vkeys` and
+  `requires_sender_kyc` / `requires_receiver_kyc`. Removing a verifier ends the effect of all its
+  attestations for that asset at once.
+- **How an attestation arrives.** Anyone (the holder's client, the verifier's service) submits a
+  `KycAttestationV1` on the topic `asset-payments.kyc`. It is accepted when its signature verifies,
+  its `verifier` is trusted by at least one controlled asset of the domain, and its `issuedAtMs` is
+  later than the stored one for that `(account, verifier)`; otherwise it writes nothing. It is
+  stored once per `(account, verifier)` at `ap/kyc/<account>/<verifier>` and serves every asset that
+  trusts that verifier, so one KYC is reused across assets. A later attestation with
+  `expiresAtMs = 0` is a revocation and keeps its `issuedAtMs`, so an older attestation cannot be
+  replayed after it.
+- **What it gates.** An account is verified for asset `v` when it holds an attestation from one of
+  `v`'s verifiers whose `expiresAtMs` is after the block time. With `requireSender`, a transfer out
+  of an unverified account is refused (`KYC_REQUIRED`); with `requireReceiver`, a transfer in to one
+  is refused (`RECIPIENT_KYC_REQUIRED`); a forced transfer's destination must always be verified
+  (D5). Deposits, voluntary withdrawals (whose L1 payout runs the issuer's own transfer logic,
+  including its receiver check), forced withdrawals and exits are never gated (I62).
+
+**Why in the payments machine, and when a separate registry.** In the standalone form the check
+must live in `asset-payments`: a standalone chain runs one machine and has no policy plane
+(031.3 §5.13), and the sender and receiver checks belong to the same transfer decision. In the
+composite form (Part B), KYC can instead be one shared registry for every app on the chain: an
+`authenticated-map` collection whose writers are the verifiers (a role-gated collection, 031.3 §6.3),
+read by an admission rule on `facts.account` and `facts.toAccount` (031.4 §1.1). That needs no new
+machine, only configuration, and lets other components (an order book, a fund register) use the
+same KYC. A composite asset uses one source or the other: native `KYC` set, or the rule.
 
 # Part B — Composability (milestones M2, M3)
 
@@ -395,7 +470,7 @@ directly owned topics, and only then the workflows (`CompositeStateMachine.java:
 payments component uses both:
 
 - **Directly owned topics**, handled by its own `apply`: the configured `~l1/<observer-id>` topics,
-  `~governance/asset-payments`, and `asset-payments.issuer`. These steps never enter the cascade
+  `~governance/asset-payments`, `asset-payments.issuer` and `asset-payments.kyc`. These steps never enter the cascade
   engine, so no engine limit (`CAPACITY_EXCEEDED`, `COMMAND_WORK_EXCEEDED`,
   `EFFECT_CAPACITY_EXCEEDED`, `EventBindingWorkflow.java:221-247, 559-577`), no rule and no binding
   can refuse or drop them (I59). Genesis, marker pruning and the settlement flush run there too.
@@ -474,7 +549,8 @@ signature verification (031.3 §1.5 fact slot):
 
 Rules are written over facts, command-agnostic, as 031.3 does for the authenticated map. Value
 views are exact-key reads (031.4 §1.1): `account` (the registration record), `hold`
-(`ap/account-hold/<account>`), `frozen` (`ap/frozen/<vaultId>/<account>`) and `balance` (the
+(`ap/account-hold/<account>`), `frozen` (`ap/frozen/<vaultId>/<account>`), `kyc`
+(`ap/kyc/<account>/<verifier>`) and `balance` (the
 balance leaf: available amount and min-ADA credit). There is no reserved-total view, because the
 ledger keeps no such total. Both leaf quantities are `u64`, so the view exposes each as a signed
 64-bit integer **saturated** at 2^63−1, with a boolean `…Saturated` beside it. Comparisons with
@@ -551,11 +627,12 @@ release is the separate ADR of Q7.
 ### D9. Surfaces
 
 - The 059-D18 trust label gains the asset's controls: "Issuer can freeze accounts", "Issuer can
-  seize from accounts", "Frozen accounts cannot receive" when set, with both authorities' key
-  hashes. Shown wherever
+  force transfers", "Issuer can pause transfers", "KYC required to send / to receive", with the
+  admin's and each role's M-of-N key hashes and the trusted verifiers. Shown wherever
   `ISSUER_CONTROLLED` is.
 - The payments client shows a frozen or held account, the refusal codes in plain words, and
-  seizure records. The domain API serves `ap/controls`, `ap/frozen`, `ap/account-hold` and seizure
+  forced-transfer records, the pause, and the account's KYC status per asset. The domain API serves
+  `ap/controls`, `ap/frozen`, `ap/account-hold`, `ap/issuer-pause`, `ap/kyc` and forced-transfer
   records.
 - On the standalone form, the exit app needs no change: exits are unaffected (D4). On a composite
   chain it needs D8 item 3's key derivation.
@@ -565,9 +642,10 @@ release is the separate ADR of Q7.
 | ID | Invariant | Decisions |
 |---|---|---|
 | I59 | No issuer control, account hold, admission rule, binding or engine limit refuses, drops or reverses an L1-driven step (deposit observation, payout confirmation, forced request, exit mode, wiring, shard bootstrap or anchor) or a governance command. A deposit is credited regardless of freezes and holds. A binding on an after-commit event runs only after its step has committed, and its outcome never changes that step. | D4, D6, D8 |
-| I60 | Issuer controls exist only for a CIP-113 vault whose genesis registry entry declares them, are exercised only with at least the threshold of distinct signatures of the action's current authority, apply only to that vault's asset, and are refused once exit mode is recorded. Powers are never added after genesis. Governance can replace the freeze authority but never the seize authority. | D1, D2, D3 |
-| I61 | A seizure moves available balance of one asset between two registered accounts. It never changes the asset's total liabilities and never touches amounts reserved for claims or forced withdrawals. | D5 |
-| I62 | A freeze or hold never stops the ledger from reserving and processing a forced withdrawal or a forced release (065-I58), nor any exit path of 059-D8g. Controls are enabled only on chains with that path configured. | D1, D4, D6 |
+| I60 | Issuer controls exist only for a CIP-113 vault whose genesis registry entry declares them, are exercised only with at least the threshold of distinct signatures of the action's role holder or of the admin (both admins for `RotateAdmin`), apply only to that vault's asset, and are refused once exit mode is recorded. Powers are never added after genesis. Governance never sets the admin, a role, the KYC policy or a power. | D1, D2, D3, D6 |
+| I61 | A forced transfer moves available balance of one asset between two registered accounts. It never changes the asset's total liabilities and never touches amounts reserved for claims or forced withdrawals. | D5 |
+| I62 | A freeze, hold, pause or missing KYC never stops a deposit from crediting, nor the ledger from reserving and processing a forced withdrawal or a forced release (065-I58), nor any exit path of 059-D8g. Controls are enabled only on chains with that path configured. | D1, D4, D5a, D6, D6a |
+| I65 | The ledger stores no personal data for KYC: an attestation holds only the account, the verifier, its times and a hash of the verifier's own record. An attestation counts only for assets whose current policy trusts its verifier, and only until its expiry or a later revocation. | D6a |
 | I63 | The standalone machine after D7 produces byte-identical state roots, receipts and effects to the machine before D7 for every existing fixture. | D7 |
 | I64 | A command derived into `asset-payments` carries the user's signed envelope unchanged, and is verified as a direct submission would be. A derived payment that is refused rejects the whole cascade and consumes nothing. No binding creates payment authority. | D7, D8 |
 
@@ -581,10 +659,12 @@ misread (the 031.3 §1.12 convention). Specifically:
 
 - `RegistryEntryV1` gains the optional trailing `AssetControlsV1`; entries without it keep their
   bytes.
-- New: `IssuerCommandV1` and topic `asset-payments.issuer`; `SeizureRecordV1`; keys
-  `ap/controls/`, `ap/frozen/`, `ap/account-hold/`, the `~after/` queue and
-  `AfterEventDroppedV1`; governance actions 7–10; after-commit event descriptors; refusal codes
+- New: `IssuerCommandV1` and topic `asset-payments.issuer`;
+  `KycAttestationV1`, `KycPolicyV1` and topic `asset-payments.kyc`; `ForcedTransferRecordV1`;
+  `ap/controls/`, `ap/frozen/`, `ap/account-hold/`, `ap/issuer-pause/`, `ap/kyc/`, the `~after/`
+  queue and `AfterEventDroppedV1`; governance actions 7–9; after-commit event descriptors; refusal codes
   `ACCOUNT_FROZEN`, `RECIPIENT_FROZEN`, `ACCOUNT_HELD`, `RECIPIENT_HELD`, `ISSUER_POWER_ABSENT`,
+  `ASSET_PAUSED_BY_ISSUER`, `KYC_REQUIRED`, `RECIPIENT_KYC_REQUIRED`,
   `NO_ESCAPE_HATCH`,
   and (composite only) `AMOUNT_UNREPRESENTABLE`.
 - Framework (Part B): directly owned topics for declarative components, settings forwarding to
@@ -599,11 +679,12 @@ misread (the 031.3 §1.12 convention). Specifically:
 
 | Milestone | Scope | Entry gate | Exit criteria |
 |---|---|---|---|
-| **M1** controls | D1–D6, D9 on the standalone machine | This ADR accepted | I59–I62 tested; DevKit drill with a freeze-and-seize token: freeze, refused transfer in and out, credited deposit, forced withdrawal of a frozen account reserved and paid, seizure, seize-authority rotation, a governed freeze-authority change, a transfer in to a frozen account with the receive option set and unset, account hold, relax. |
+| **M1** controls | D1–D6, D9 on the standalone machine | This ADR accepted | I59–I62 tested; DevKit drill with a controlled CIP-113 token and a 2-of-3 admin: role assignment, freeze, refused transfer in and out, credited deposit, forced withdrawal of a frozen account reserved and paid, forced transfer, pause and resume, `RotateAdmin` with both signatures, account hold, relax. |
+| **M1b** KYC | D6a | M1 merged | I65 tested; DevKit drill: an attestation reused by two assets, sender and receiver flags, expiry, revocation and replay of the older attestation, a verifier removed from the policy, a forced transfer to an unverified account refused, exits of an unverified account. |
 | **M2** kernel | D7 | M1 merged | I63: byte parity on every existing fixture plus a differential run of random message sequences; standalone DevKit drill unchanged. |
 | **M3** composite | D8: framework items 1–4, facts, views, events | M2 merged | On a composite chain on DevKit: the relayer discovers and pays a reserved claim; a forced withdrawal, a proof `Exit`, a `BalanceExit` and a `RefundUncredited` succeed; L1 observations are processed with every block budget exhausted; one rule (KYC tier from a governed map), one source binding, one pass-through target binding, one binding on a credited deposit that fires once after the deposit commits (also with the block budget exhausted, firing in the next block); static rejection of rules and bindings that name non-intent commands; I64 tested. |
 
-M1 does not depend on M2 or M3.
+M1 and M1b do not depend on M2 or M3.
 
 ## 9. Consequences
 
@@ -618,15 +699,20 @@ M1 does not depend on M2 or M3.
 
 ## 10. Verification
 
-- **Authorities:** a freeze signed by the seize authority only, and a seizure signed by the freeze
-  authority only, both write nothing; `ASSET_FREEZE_AUTHORITY` takes effect at the next command;
-  governance cannot touch `seizeAuthority`.
+- **Admin and roles:** an action signed by another role's holder writes nothing; the admin may sign
+  any action; `SetRole` replaces a holder at the next command; `RotateAdmin` with only the old or
+  only the new admin's signatures writes nothing; M-of-N met and not met, duplicate keys; a key
+  valid only before a rotation; governance cannot set the admin, a role, the policy or a power.
 - **Issuer commands:** an unauthenticated command, or one naming a vault without controls, writes
-  nothing; the same `commandId` on two vaults; threshold met and not met; duplicate keys; key outside the current
-  authority; a key valid only before a `RotateAuthority`; wrong domain or vault; expired; replayed
-  `commandId`; power absent or relaxed; any command after exit mode; seizure above available, of
-  reserved funds, to self, to a frozen or held account, to an unregistered account, into an account
-  at `MAX_U64`.
+  nothing; the same `commandId` on two vaults; wrong domain or vault; expired; replayed
+  `commandId`; power absent or relaxed; any command after exit mode; a forced transfer above
+  available, of reserved funds, to self, to a frozen, held or unverified account, to an
+  unregistered account, into an account at `MAX_U64`; pause and resume, with deposits, forced
+  withdrawals and exits unaffected while paused.
+- **KYC:** an attestation from an untrusted verifier writes nothing; one attestation serves two
+  assets that trust its verifier; expiry at the block time; a revocation, then a replay of the
+  older attestation, which writes nothing; a verifier removed from the policy; each flag alone;
+  deposits, voluntary withdrawals and exits of an unverified account.
 - **Freeze and hold:** a frozen or held ADA account below the payout minimum in a
   `DEPOSITS_PAUSED` vault leaves by forced `ALL`, its claim paid by `Exit` and never entering a
   settlement batch; relaxing `FREEZE` lifts existing freezes;
@@ -635,7 +721,7 @@ M1 does not depend on M2 or M3.
   below the forced minimum tops up by deposit and then withdraws everything.
 - **I59:** deposits, payouts, forced requests, forced releases and exit mode for frozen and held
   accounts, compared against the unfrozen case.
-- **I61:** total liabilities per asset before and after every seizure, in a property test over
+- **I61:** total liabilities per asset before and after every forced transfer, in a property test over
   random sequences of intents and issuer commands.
 - **I63:** byte parity on the existing fixtures, including two ready settlement queues with one
   effect slot, the 16-grant expiry fixture (`AssetPaymentsStateMachineTest.java:352-366`), and
@@ -649,11 +735,17 @@ M1 does not depend on M2 or M3.
 
 ## 11. Risks
 
-- **Issuer key compromise** lets an attacker freeze and seize that asset's balances in the ledger
-  until the issuer rotates its authority or members relax the powers, bounded by I61 (balances move
-  to a registered account and can be traced). Mitigation: the threshold, `RotateAuthority`,
-  `ASSET_CONTROLS_RELAX`, and the stated label.
-- **Ledger authority out of step with L1** (an L1 admin change not mirrored by `RotateAuthority`).
+- **Issuer key compromise** (below the threshold of a role or the admin) lets an attacker freeze,
+  pause and force-transfer that asset's balances in the ledger until the issuer rotates the role or
+  admin or members relax the powers, bounded by I61 (balances move to a registered, verified account
+  and can be traced). Mitigation: M-of-N authorities with at least 2 admin keys for
+  `FORCED_TRANSFER`, `SetRole`, `RotateAdmin`, `ASSET_CONTROLS_RELAX`, and the stated label.
+- **A lost admin** (below its threshold) cannot be recovered, as in BaFin and CMTAT. The roles keep
+  working, and members can still relax powers; the asset is otherwise frozen in its last
+  configuration. Mitigation: the threshold and the issuer's key custody.
+- **Verifier compromise** lets an attacker mark accounts as verified for assets that trust it, which
+  only relaxes a refusal. Mitigation: `SetKycPolicy` removes the verifier, voiding its attestations.
+- **Ledger authority out of step with L1** (an L1 admin change not mirrored by `RotateAdmin`).
   Mitigation: an onboarding obligation on the issuer to rotate on the ledger with every L1 admin
   change, or ask members to relax. The 061-D14 drift check is only a secondary signal: it watches
   the registry node's logic credentials, and an admin set kept in the substandard's own state need
@@ -665,18 +757,21 @@ M1 does not depend on M2 or M3.
 
 ## 12. Production and audit gates
 
-In addition to 059-§12 and 061's gates: an audit of the issuer command verification and of the
-seizure write set; M2's parity evidence attached to its PR; for M3, an audit of the composite
+In addition to 059-§12 and 061's gates: an audit of the issuer command verification, of the
+forced-transfer write set and of the KYC attestation checks; M2's parity evidence attached to its
+PR; for M3, an audit of the composite
 proof-key derivation across the ledger, scripts and exit tooling; the trust-label text reviewed for
 every controlled asset before listing.
 
 ## 13. Decisions on the open questions
 
-The maintainer decided r4's questions on 2026-12-01:
+The maintainer decided r4's questions on 2026-12-01, and revised Q1 and Q3 for r6 to follow the
+BaFin substandard and CMTAT:
 
-- **Q1. Per asset, optional, configured at genesis; who can freeze is changed by governance.**
-  D2's two authorities: governance replaces the freeze authority; only the issuer's own keys
-  replace the seize authority.
+- **Q1. Per asset, optional, configured at genesis; only the issuer admin manages roles** (r6).
+  D2: an M-of-N issuer admin that assigns M-of-N role holders and rotates only with old and new
+  signatures; no governance replacement and no operator recovery, as in both standards. (r5 had let
+  governance replace the freeze authority; withdrawn in r6.)
 - **Q2. A duplicate list in the ledger, not automatic mirroring.** Mirroring is not always possible.
   CIP-113 fixes no denylist format: each substandard manages user state its own way (CIP-113
   l.800-803), and an issuer may keep its list partly or wholly off-chain. Even the reference
@@ -686,10 +781,11 @@ The maintainer decided r4's questions on 2026-12-01:
   keyed by an account id whose owner key can rotate and need not be the holder's L1 smart-wallet
   credential. So the issuer keeps the ledger list itself, through D3's commands. A per-substandard
   observer that proposes freezes from an on-chain denylist is a possible later addition.
-- **Q3. A frozen account does not receive transfers by default; deposits still credit.**
-  Configurable per asset at genesis (`FREEZE_BLOCKS_RECEIVE`, D4). Recommendation: keep the default
-  set; unset it only for an issuer that wants the ledger to match a substandard that lets frozen
-  holders receive.
+- **Q3. A frozen account neither sends nor receives; deposits still credit** (r6). As in BaFin and
+  CMTAT (D4). r5's receive option is withdrawn.
+- **Q8. KYC is optional per asset, as in BaFin** (r6). Native verifier-signed attestations in the
+  payments machine, reusable across assets; in the composite form, optionally a shared
+  role-gated registry read by an admission rule instead (D6a).
 - **Q5. Account hold is domain-wide** (D6).
 - **Q6. Bindings fire on deposits and payouts** as after-commit events (D8), never able to undo the
   L1-driven step.
@@ -699,9 +795,18 @@ The maintainer decided r4's questions on 2026-12-01:
 ## 14. Alternatives considered
 
 - **Admission rules only, no native controls.** Rejected: rules need the composite form (031.3
-  §5.13), so standalone chains would get nothing, and rules cannot express a seizure (they only
-  refuse).
-- **Seizure through a binding.** Rejected: a binding acts with the originator's authority (031.1
+  §5.13), so standalone chains would get nothing, and rules cannot express a forced transfer (they
+  only refuse).
+- **Governance assigning issuer roles** (r5). Rejected in r6: both standards leave role management
+  to the issuer admin, and an operator able to name who freezes or moves balances is a power over
+  holders that regulated issuers do not grant.
+- **KYC as a new state machine.** Rejected: a standalone chain runs one machine, so it could not be
+  used there, and in a composite an `authenticated-map` collection with verifier roles already
+  provides it (D6a).
+- **KYC proofs attached to every transfer** (BaFin's on-chain form). Rejected for the ledger: the
+  sender cannot attach the receiver's proof without fetching it, and stored attestations need no
+  per-transfer data.
+- **Forced transfer through a binding.** Rejected: a binding acts with the originator's authority (031.1
   §5.11); it cannot debit an account the originator does not own.
 - **Leave everything to L1.** Rejected: §1.1's two problems remain.
 - **Every payments message as a kernel step, with a block-boundary hook** (r1). Rejected in r2:
@@ -794,3 +899,14 @@ The maintainer decided r4's questions on 2026-12-01:
     bounded queue drained by the workflow; framework item 7; I59; M3.
   - Q7 → separate ADR, now also covering a delegation policy for bindings.
   - Every identifier stays v1 (§7).
+- r6 (2026-12-01, maintainer decision: follow the BaFin CIP-113 substandard and CMTAT):
+  - D2 rewritten: an M-of-N issuer admin per controlled asset that holds every role, assigns role
+    holders (`freezer`, `forcedTransfer`, `pauser`, `kycManager`) and rotates only with old and new
+    signatures; governance never sets the admin or a role (Q1 revised; `ASSET_FREEZE_AUTHORITY`
+    withdrawn); listing requires a 2-key admin with `FORCED_TRANSFER`.
+  - D3: actions `ForcedTransfer`, `RotateAdmin`, `SetRole`, `PauseTransfers`, `SetKycPolicy`.
+  - D4: a frozen account neither sends nor receives (Q3 revised; the receive option withdrawn).
+  - D5: seizure renamed forced transfer; destination unfrozen, unheld and, with KYC, verified.
+  - D5a new: issuer transfer pause. D6a new: optional per-asset KYC by verifier attestations (Q8).
+  - §3, §4 (BaFin substandard and CMTAT pinned), D8 views and topics, D9, I60, I62, new I65, §7,
+    M1, new M1b, §10, §11, §12, §13, §14 updated.
