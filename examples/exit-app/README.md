@@ -42,16 +42,23 @@ earlier (`gw frozen-snapshot`, or the SDK's proof saving).
   So the page bounds the wallet's value and requires every other input to be a UTxO at a pinned deployment script
   address, proved from the creating transaction's bytes. It does not model each validator's datum transitions: a
   card that needs the wallet's signature is still a signature the pinned scripts act on.
+
+  For each transaction signed, a dishonest builder can make the wallet lose at most the fee cap plus the 5 ADA
+  top-up cap, and the collateral cap if a script fails. The review shows each amount. A top-up goes to a script
+  output and is not returned, even when no script can later spend that output.
 - **The trust anchor is the hosted web app and its manifest.** The manifest decides which script addresses count as
   allowed outputs, which reward credentials a transaction may withdraw from, and which script makes an address a
   CIP-113 smart wallet. The builder serves it, so the hoster pins it: `manifestPin` in the web app's
   `exit-app.json` is the manifest's hash, shown on the page, and the page refuses a builder serving any other
   manifest. Without a pin, a link cannot switch the builder (`?builder=` is ignored) and a builder chosen in the
-  page is used under a warning. Even with a false manifest, the wallet's own funds stay protected: change and
-  collateral returns must go to wallet key addresses, and a smart-wallet address is accepted only as the payout. A
-  false manifest could still make an exit's payout go to a look-alike script. To remove this trust, self-host the
-  web app and the builder, with a manifest you verified, and pin it. The builder re-derives every pinned script from
-  its parameters at startup (below).
+  page is used under a warning. Without a pin the builder chooses the script list. Key-address funds and the user's
+  smart wallets stay protected: change and collateral returns must go to wallet key addresses, a smart-wallet
+  address is accepted only as the payout, and an input the wallet did not report is refused when its address is
+  staked to one of the wallet's keys, whatever the manifest lists. But a false manifest can misdirect the payout,
+  for example to a look-alike script, and can name any other script, so anything else the user holds at a script
+  that their signature unlocks is not protected. Pin the manifest on any site that real users open. To remove this
+  trust, self-host the web app and the builder, with a manifest you verified, and pin it. The builder re-derives
+  every pinned script from its parameters at startup (below).
 - **Trust labels** (ADR-059 D8g §9): the custody is `FEDERATED_COSIGNED_WITH_ESCAPE_HATCH`. A CIP-113 asset is also
   `ISSUER_CONTROLLED` (ADR-061): its issuer can freeze or seize the vault, and then no exit of that asset succeeds.
 
@@ -272,6 +279,9 @@ first. A forced request is funded from outputs of the requester's own key.
   separate destination, for example a hot authorization key and a cold receive address. The page accepts a refund's
   output 0 only at an address of the connected wallet, so when the destination belongs to another wallet the refund
   cannot be approved here. Use the CLI (`gw refund-released`, `gw refund-uncredited`, `gw refund-absent`).
+- **A deposit created as a collateral return.** A deposit that reached the vault as the collateral return of a
+  phase-2-invalid transaction is not handled by the page, which reads only a source transaction's ordinary outputs.
+  Use the CLI.
 - **A lovelace-only lane created after the manifest export.** Offline, the builder finds a lane that the manifest
   does not list only by a token the open vault holds of it. A lane that holds only lovelace is therefore found only
   when the manifest lists it. Export the manifest together with each snapshot: it lists every lane. With a node, the
@@ -321,7 +331,7 @@ The checks, by rule (`web/src/lib/txcheck.ts`; the builder is trusted for nothin
 | 9 Outputs | an output to anything but a wallet key address, a manifest script address, or (a payout's output 0 only) an address of a wallet payment key or the wallet's CIP-113 smart wallet under a pinned vault's PLB; a forced request pays only its inbox output and wallet key addresses |
 | 10 Body | certificates, votes, proposals, treasury fields, auxiliary data, withdrawals not allow-listed, a pre-signed witness set |
 | 11 Forced request | an inbox output that is not exactly one request token at the inbox, over 5 ADA, or whose datum differs from what you asked for |
-| 12 Inputs | an input the wallet did not report without its spend redeemer, without a source transaction in `inputTxs` whose body hashes to its tx id and has its output index, or whose source output is not at a manifest script address; for a forced request, any input the wallet did not report |
+| 12 Inputs | an input the wallet did not report without its spend redeemer, without a source transaction in `inputTxs` whose body hashes to its tx id and has its output index, or whose source output is not at a manifest script address or is at an address staked to one of the wallet's keys (a smart wallet; pin or no pin); for a forced request, any input the wallet did not report |
 
 After signing, signatures by keys other than those of the spent wallet inputs and the required signers are refused.
 

@@ -14,7 +14,9 @@ import org.yanoproject.x.assets.contracts.Hash32;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 
@@ -102,16 +104,61 @@ class SourceTxTest {
         assertThatThrownBy(() -> SourceTx.body(devnetBlock(), other)).isInstanceOf(SourceTx.NotFound.class)
                 .hasMessageContaining("no transaction body");
         byte[] block = devnetBlock();
-        assertThatThrownBy(() -> SourceTx.body(java.util.Arrays.copyOf(block, block.length - 7), DEVNET_TX))
+        // Cut inside tx_bodies: the bodies cannot be walked.
+        int bodiesEnd = SourceTx.end(block, SourceTx.end(block, 3, 0), 0);
+        assertThatThrownBy(() -> SourceTx.body(Arrays.copyOf(block, bodiesEnd - 1), DEVNET_TX))
                 .isInstanceOf(SourceTx.NotFound.class);
         assertThatThrownBy(() -> SourceTx.body(HEX.parseHex("8201" + "83808080"), DEVNET_TX))
                 .isInstanceOf(SourceTx.NotFound.class).hasMessageContaining("Byron");
         assertThatThrownBy(() -> SourceTx.body(HEX.parseHex("a0"), DEVNET_TX)).isInstanceOf(SourceTx.NotFound.class);
-        assertThatThrownBy(() -> SourceTx.body(Codec.concat(block, HEX.parseHex("00")), DEVNET_TX))
-                .isInstanceOf(SourceTx.NotFound.class).hasMessageContaining("trailing");
+        assertThatThrownBy(() -> SourceTx.body(HEX.parseHex("8207" + "83" + "808080"), DEVNET_TX))
+                .isInstanceOf(SourceTx.NotFound.class).hasMessageContaining("post-Byron");
         byte[] deep = new byte[SourceTx.MAX_DEPTH + 10];
-        java.util.Arrays.fill(deep, (byte) 0x81);
+        Arrays.fill(deep, (byte) 0x81);
         assertThatThrownBy(() -> SourceTx.body(Codec.concat(HEX.parseHex("8207" + "84" + "80" + "81"), deep),
                 DEVNET_TX)).isInstanceOf(SourceTx.NotFound.class);
+    }
+
+    /**
+     * Nothing after {@code tx_bodies} is read: a cut or extended tail (witness sets, auxiliary data, trailing bytes)
+     * does not change the body served, whose hash is the id either way.
+     */
+    @Test
+    void whatFollowsTheBodiesIsNotRead() throws Exception {
+        byte[] block = devnetBlock();
+        byte[] body = SourceTx.body(block, DEVNET_TX);
+        assertThat(SourceTx.body(Arrays.copyOf(block, block.length - 7), DEVNET_TX)).isEqualTo(body);
+        assertThat(SourceTx.body(Codec.concat(block, HEX.parseHex("00")), DEVNET_TX)).isEqualTo(body);
+    }
+
+    /**
+     * The captured block rebuilt with the other transaction's witness set and auxiliary data nested 300 deep, deeper
+     * than {@link SourceTx#MAX_DEPTH}: the target body is still served, plain and tag-24 wrapped.
+     */
+    @Test
+    void anotherTransactionsDeeplyNestedWitnessesAndMetadataDoNotHideTheBody() throws Exception {
+        byte[] block = devnetBlock();
+        assertThat(HEX.formatHex(block, 0, 3)).as("[era, [5 fields").isEqualTo("820785");
+        int bodiesEnd = SourceTx.end(block, SourceTx.end(block, 3, 0), 0);
+        List<String> ids = BlockSerializer.INSTANCE.deserialize(block).getTransactionBodies().stream()
+                .map(TransactionBody::getTxHash).toList();
+        int other = ids.indexOf(ids.stream().filter(id -> !id.equals(DEVNET_TX.hex())).findFirst().orElseThrow());
+        int target = ids.indexOf(DEVNET_TX.hex());
+        String deep = "81".repeat(300) + "00";
+        String[] witnesses = new String[2];
+        witnesses[target] = "a0";
+        witnesses[other] = "a1" + "04" + deep; // plutus_data nested 300 deep
+        String aux = "a1" + "0" + other + "a1" + "1902a2" + deep; // {other: {674: deep metadata}}
+        byte[] rebuilt = Codec.concat(Arrays.copyOfRange(block, 0, bodiesEnd),
+                HEX.parseHex("82" + witnesses[0] + witnesses[1] + aux + "80"));
+
+        assertThatThrownBy(() -> SourceTx.end(rebuilt, 0, 0)).as("the whole block is deeper than the limit")
+                .isInstanceOf(IllegalArgumentException.class);
+        byte[] body = SourceTx.body(rebuilt, DEVNET_TX);
+        assertThat(Blake2bUtil.blake2bHash256(body)).isEqualTo(DEVNET_TX.bytes());
+        assertThat(body).isEqualTo(SourceTx.body(block, DEVNET_TX));
+        byte[] wrapped = Codec.concat(HEX.parseHex("d8185a"), ByteBuffer.allocate(4).putInt(rebuilt.length)
+                .array(), rebuilt);
+        assertThat(SourceTx.body(wrapped, DEVNET_TX)).isEqualTo(body);
     }
 }
