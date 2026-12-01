@@ -1,7 +1,7 @@
 # ADR-066 — Asset controls in the payment ledger, and `asset-payments` as a composable machine
 
-- **Status:** Proposed (2026-12-01, r3). r2 answers review round 1; r3 folds in round 2's
-  non-blocking findings (revision history). Fable approved r2.
+- **Status:** Proposed (2026-12-01, r4). r2 answers review round 1, r3 round 2, r4 round 3
+  (revision history). Fable approved r2 and r3.
 - **Extends:** ADR-059 r26 (the asset gateway and the `asset-payments` ledger), ADR-061 r7 (CIP-113
   custody) and ADR-065 r18 (the open vault). All three are Accepted in PR #120.
 - **Builds on (Yano X app layer):** app-layer/031.1 (declarative event bindings), app-layer/031.3
@@ -165,7 +165,10 @@ and this ADR does not change it. It adds no new way for the issuer or anyone els
 
 **Principle: the ledger mirrors an issuer's L1 powers and does not exceed them.** A balance change
 is allowed only for an asset whose own L1 rules already let the issuer take tokens without the
-holder's consent, and only by that issuer, under the authority it currently holds (D2). For any
+holder's consent, and only by that issuer (D2). The ledger cannot read L1 authority, so the
+principle is kept by the issuer, not enforced: the ledger authority is the issuer's declared key
+set, and it can diverge from the L1 admin set until the issuer sends `RotateAuthority` or members
+relax the powers. The trust label states this. For any
 other asset nobody can move a holder's balance without the holder's signature, which is 059's
 guarantee today.
 
@@ -279,7 +282,13 @@ holder can consolidate first; a frozen or held one cannot, and a top-up may be i
 vault is `DEPOSITS_PAUSED`. So for a frozen or held account, a forced `ALL` with a positive amount
 is reserved even below the minimum, and the payout transaction adds the missing lovelace from
 non-vault inputs, which 059-V5 already allows ("the builder may add more lovelace from non-vault
-inputs"). The relayer or the holder's own builder funds it. No validator changes.
+inputs"). No validator changes.
+
+Such a claim is **reserved but never queued** for co-signed settlement: the `Settle` builder leaves
+out claims that need a supplement (`PayoutTxBuilder.java:70-72`), so a queued one would only cycle
+settlement effects. It is paid by `Exit`, where the relayer or the holder supplements, exactly like
+059-Q19's `EXIT_ONLY` token claims. This amends 059-D7 (an ADA claim is at least `minAdaPayout`,
+l.562) and 059-D8g R3's `BELOW_MINIMUM` step, for frozen and held accounts only.
 
 **What a ledger freeze does and does not do.** It stops ledger activity only. A frozen holder can
 still post a forced withdrawal; the ledger reserves it (I62), and the tokens go to an L1 smart
@@ -560,7 +569,8 @@ M1 does not depend on M2 or M3.
   reserved funds, to self, to a frozen or held account, to an unregistered account, into an account
   at `MAX_U64`.
 - **Freeze and hold:** a frozen or held ADA account below the payout minimum in a
-  `DEPOSITS_PAUSED` vault leaves by forced `ALL`; relaxing `FREEZE` lifts existing freezes;
+  `DEPOSITS_PAUSED` vault leaves by forced `ALL`, its claim paid by `Exit` and never entering a
+  settlement batch; relaxing `FREEZE` lifts existing freezes;
   every row of the D4 table, for owner- and session-signed transfers; another
   asset of the same account unaffected; owner rotation does not lift a freeze; a frozen account
   below the forced minimum tops up by deposit and then withdraws everything.
@@ -585,7 +595,10 @@ M1 does not depend on M2 or M3.
   to a registered account and can be traced). Mitigation: the threshold, `RotateAuthority`,
   `ASSET_CONTROLS_RELAX`, and the stated label.
 - **Ledger authority out of step with L1** (an L1 admin change not mirrored by `RotateAuthority`).
-  Mitigation: the 061-D14 drift check alerts members, who relax the powers.
+  Mitigation: an onboarding obligation on the issuer to rotate on the ledger with every L1 admin
+  change, or ask members to relax. The 061-D14 drift check is only a secondary signal: it watches
+  the registry node's logic credentials, and an admin set kept in the substandard's own state need
+  not move them.
 - **A kernel regression** in M2 could change balances. Mitigation: I63 parity and the differential
   run.
 - **Operator abuse of `ACCOUNT_HOLD`**: censorship, now visible in the decision history; exits
@@ -694,3 +707,9 @@ every controlled asset before listing.
       trusted for its own asset under `ISSUER_CONTROLLED`; L1 evidence of the admin set is
       substandard-specific (Q2's reason), and members' `ASSET_CONTROLS_RELAX` is the remedy when
       the ledger authority and L1 diverge. Left to the final reviewer.
+- r4 (2026-12-01, responds to review round 3 of `9df2bfcaa`; Fable APPROVED r3 and decided C8: keep
+  the design, no L1 evidence and no disabling):
+  - F17 → D4: a sub-minimum forced claim of a frozen or held account is reserved but never queued,
+    paid by `Exit`; amends 059-D7 and 059-D8g R3 for those accounts; §10.
+  - F18 → D1 and §11: the principle is kept by the issuer, not enforced; the ledger authority can
+    diverge from L1; an issuer onboarding obligation, with the drift check as a secondary signal.
