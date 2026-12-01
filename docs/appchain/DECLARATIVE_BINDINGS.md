@@ -124,6 +124,7 @@ node-local tuning overrides; changing them changes the profile.
 | `maxExpressionWorkPerCascade` | 1,048,576 | 4,194,304 |
 | `maxExpressionWorkPerBlock` | 33,554,432 | 67,108,864 |
 | `maxRulesPerComponent` | 4 | 16 |
+| `afterEventsPerBlock` | 32 | 4,096 |
 
 Documents additionally cap components at 16, bindings at 256, clauses per
 binding at 8, assignments per mapping at 16, admission rules at 64, clauses per
@@ -246,6 +247,58 @@ batch establishes counts only; reading `facts.roles` for it fails closed. Value
 views, the map write view and its coverage are listed in
 [Typed views](bindings/08-typed-views.md) with the recipes and patterns.
 
+## Owned topics and after-commit events
+
+Some machines do more than decide commands: the `asset-payments` ledger also
+applies L1 observations, governance and issuer commands. A component lists
+those topics under `ownedTopics` (at most 64; the compiler sorts them). An owned
+topic reaches the component's own `apply` directly, never the binding engine,
+so its messages run no rules or bindings. Ordinary topics, `~l1/<observer-id>`
+and `~governance/<id>` are allowed; any other `~` topic is refused.
+
+```yaml
+components:
+  - id: payments
+    machine: asset-payments
+    topic: shop.payments.v1          # intents arrive here, through the kernel
+    maxEffectsPerBlock: 1
+    ownedTopics: [~l1/deposits, ~l1/payouts, ~l1/exitmode, ~l1/forced,
+                  ~governance/asset-payments, asset-payments.issuer, asset-payments.kyc]
+```
+
+A payments component must own every topic its ledger handles and may not own
+`asset-payments.intents`: its intents come only through its ingress topic and
+the kernel, so rules see them. Its component id is the ledger's `component-id`,
+at most 21 characters, and the scripts take the component's key layout as
+parameters: its vaults, inbox and exit-mode thread are its own scripts. A
+settling node's `effects.executors.asset-settlement.component-id` must name the
+same component. A payments component needs the escape hatch (a forced inbox
+and an exit-mode observer), and, on a chain with effects, `maxEffectsPerBlock`
+of at least 1 for its settlement batches.
+
+A step that changes state outside a command can still be a binding source. A
+machine declares such **after-commit events** (for `asset-payments`:
+`asset-payments.deposit.recorded.v1`, `asset-payments.payout.confirmed.v1` and
+`asset-payments.forced.recorded.v1`). When a binding subscribes to one, the
+component writes the event into its bounded queue (4,096 entries) in the same
+write set as the change itself. Each block drains the queue before any message
+source, at most `afterEventsPerBlock` events and half of each block budget. An
+event the budget stops stays queued for the next block; one that fails on its
+own is final, with its receipt, and does not block the queue. Each queued event
+has its own receipt, under the source id `blake2b-256("after" ‖ componentId ‖
+u64(eventId))`.
+
+A full queue drops the new event and never the change that raised it. The
+workflow's operational status reports, for each component, `afterQueued`,
+`afterDropped` and `lastDroppedId`; the payments diagnostics count
+`after.dropped.<event>`, and the gateway doctor warns while the count is not
+zero. A drop is not replayed: reconcile from the committed records.
+
+The compiler and the provider refuse an after-commit binding when
+`maxDerivedPerBlock` is below 2, or when its cascade can reach an effect and the
+components' summed `maxEffectsPerBlock` is below 2, because queued events may
+use only half of each budget.
+
 ## Submission validity and retry
 
 The event limit covers encoded **body plus metadata**, not just raw command
@@ -298,8 +351,9 @@ Not every maximum-size cascade fits: select and test event, mapping, fan-out
 and work limits together.
 
 Declarative workflow/profile version 1.1.0 introduced this reservation order.
-The current version, 1.2.0, keeps it and runs the admission-slot rules before
-any work is reserved. Explicit IR limits are preserved on decode. Recompiling
+Version 1.2.0 kept it and runs the admission-slot rules before any work is
+reserved. The current version, 1.3.0 (ADR-066), keeps both and drains queued
+after-commit events before the block's message sources. Explicit IR limits are preserved on decode. Recompiling
 YAML with omitted limits uses the defaults above and changes the committed
 identity; do not replace a retained deployment from an earlier version in place
 (see the [upgrade reference](DECLARATIVE_BINDINGS_UPGRADES.md#current-execution-version-boundary)).
