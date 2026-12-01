@@ -55,6 +55,21 @@ import java.util.Set;
  * ap/open-vault-gate             OpenVaultGateV1     the open vault's shard bootstrap and the 059-D8b anchor gate
  * </pre>
  *
+ * <p><b>Asset controls (ADR-066)</b>. Only a chain whose genesis declares {@code AssetControlsV1} on a vault, or whose
+ * members decide an {@code ACCOUNT_HOLD}, writes these:
+ * <pre>
+ * ap/controls/&lt;VaultId&gt;                   AssetControlsV1   current admin, roles, powers and KYC policy (genesis)
+ * ap/frozen/&lt;VaultId&gt;/&lt;AccountId&gt;        IssuerFlagV1      D4: the account is frozen for the vault's asset
+ * ap/issuer-pause/&lt;VaultId&gt;               IssuerFlagV1      D5a: the issuer paused the asset's transfers
+ * ap/account-hold/&lt;AccountId&gt;             AccountHoldV1     D6: members hold the account for every asset
+ * ap/issuer-used/&lt;VaultId&gt;&lt;CommandId&gt;     [not_after_ms]    D3: single-use marker, pruned after expiry
+ * ap/issuer-used-queue/&lt;u64 be&gt;            QueuedCommand
+ * ap/issuer-used-queue-meta                  [head, tail]
+ * ap/issuer-receipt/&lt;VaultId&gt;&lt;CommandId&gt;  IssuerReceiptV1   D3: write-once, kept
+ * ap/forced-transfer-seq                     [next]            D5: the next forced-transfer sequence
+ * ap/forced-transfer/&lt;u64 be&gt;              ForcedTransferRecordV1
+ * </pre>
+ *
  * <p>The used-intent queue is FIFO by insertion. Because every accepted intent expires within
  * {@code max-intent-ttl-ms} of its block, a marker becomes prunable at most
  * {@code max-intent-ttl-ms} plus the forward clock skew after the block that wrote it, even when an
@@ -232,6 +247,55 @@ public final class AssetPaymentsContract {
     /** ADR-065 D6: the open vault's committed shard bootstrap and anchor gate. */
     public static byte[] openVaultGateKey() {
         return concat(PREFIX, ascii("open-vault-gate"));
+    }
+
+    // ------------------------------------------------------------------ ADR-066 asset controls
+
+    /**
+     * ADR-066 D1: the CIP-113 substandards with a working Yano X adapter (deposits, settlement payouts and holder
+     * {@code Exit}s), the only ones whose vaults may declare issuer controls. Today that is the Yano X test
+     * substandard ({@code Cip113L1.TEST_SUBSTANDARD}).
+     */
+    public static final Set<String> CONTROLLABLE_SUBSTANDARDS = Set.of("yano-x-test");
+
+    public static byte[] controlsKey(Hash32 vaultId) {
+        return concat(PREFIX, ascii("controls/"), vaultId.bytes());
+    }
+
+    public static byte[] frozenKey(Hash32 vaultId, byte[] accountId) {
+        return concat(PREFIX, ascii("frozen/"), vaultId.bytes(), ascii("/"), requireAccount(accountId));
+    }
+
+    public static byte[] issuerPauseKey(Hash32 vaultId) {
+        return concat(PREFIX, ascii("issuer-pause/"), vaultId.bytes());
+    }
+
+    public static byte[] accountHoldKey(byte[] accountId) {
+        return concat(PREFIX, ascii("account-hold/"), requireAccount(accountId));
+    }
+
+    public static byte[] issuerUsedKey(Hash32 vaultId, Hash32 commandId) {
+        return concat(PREFIX, ascii("issuer-used/"), vaultId.bytes(), commandId.bytes());
+    }
+
+    public static byte[] issuerUsedQueueKey(long sequence) {
+        return concat(PREFIX, ascii("issuer-used-queue/"), u64(sequence));
+    }
+
+    public static byte[] issuerUsedQueueMetaKey() {
+        return concat(PREFIX, ascii("issuer-used-queue-meta"));
+    }
+
+    public static byte[] issuerReceiptKey(Hash32 vaultId, Hash32 commandId) {
+        return concat(PREFIX, ascii("issuer-receipt/"), vaultId.bytes(), commandId.bytes());
+    }
+
+    public static byte[] forcedTransferSequenceKey() {
+        return concat(PREFIX, ascii("forced-transfer-seq"));
+    }
+
+    public static byte[] forcedTransferKey(long sequence) {
+        return concat(PREFIX, ascii("forced-transfer/"), u64(sequence));
     }
 
     static byte[] u64(long value) {

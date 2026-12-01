@@ -1,6 +1,8 @@
 package org.yanoproject.x.assetpayments.ledger;
 
+import org.yanoproject.x.assetpayments.contracts.AssetControlsV1;
 import org.yanoproject.x.assetpayments.contracts.AssetPaymentsContract;
+import org.yanoproject.x.assetpayments.contracts.ControlRecords;
 import org.yanoproject.x.assetpayments.contracts.PaymentsGovernanceV1;
 import org.yanoproject.x.assetpayments.contracts.PaymentsGovernanceV1.Command;
 import org.yanoproject.x.assetpayments.contracts.PaymentsGovernanceV1.DecisionV1;
@@ -68,6 +70,14 @@ import java.util.function.Function;
  * (dedicated or lane, I29), at {@code max-lanes}, for a CIP-113 policy, for a ticker that is not 1-16 printable
  * characters or equals an existing ticker ignoring ASCII case, for decimals outside 0-19, and while the domain is
  * {@code HALTED}. No command rebinds or removes a lane; lanes use {@code ASSET_STATUS} like any vault.
+ *
+ * <p><b>Accounts and issuer controls</b> (ADR-066 D6). {@code ACCOUNT_HOLD} writes {@code ap/account-hold/<account>},
+ * which refuses the account's transfers in and out and its voluntary withdrawals for every asset; it is refused
+ * {@code NO_ESCAPE_HATCH} on a chain without {@code forced.*}, so a hold is always escapable. {@code ACCOUNT_RESUME}
+ * removes it. {@code ASSET_CONTROLS_RELAX} clears issuer power bits of a controlled vault ({@code ap/controls/}), never
+ * sets one; clearing {@code FREEZE} clears {@code FORCED_TRANSFER} and makes every freeze of the vault inert, and
+ * clearing {@code PAUSE} ends an issuer pause. Members never set the admin, a role, the KYC policy or a power. The
+ * decision's {@code from} and {@code to} are 0 / 1 (not held / held) for a hold and the power bits for a relax.
  *
  * <p><b>Replay safety.</b> A command names the number of governance commands decided so far; deciding one, applied
  * or refused, advances that number, writes its {@link DecisionV1} history record and voids every open proposal.
@@ -209,7 +219,55 @@ final class PaymentsGovernance {
             case PaymentsGovernanceV1.AssetRewire rewire -> rewire(state, sequence, bytes, rewire, approvers, block);
             case PaymentsGovernanceV1.AssetRegister register -> register(state, sequence, bytes, register, approvers,
                     block);
+            case PaymentsGovernanceV1.AccountHold hold -> accountHold(state, sequence, bytes, hold, approvers, block);
+            case PaymentsGovernanceV1.AccountResume resume -> accountResume(state, sequence, bytes, resume, approvers,
+                    block);
+            case PaymentsGovernanceV1.AssetControlsRelax relax -> relax(state, sequence, bytes, relax, approvers,
+                    block);
         };
+    }
+
+    /** ADR-066 D6 {@code ACCOUNT_HOLD}: only on a chain whose escape hatch is configured (D1). */
+    private DecisionV1 accountHold(AssetAccounts.Store state, long sequence, byte[] bytes,
+                                   PaymentsGovernanceV1.AccountHold hold, List<byte[]> approvers, AppBlock block) {
+        byte[] key = AssetPaymentsContract.accountHoldKey(hold.accountId());
+        int from = state.get(key).isPresent() ? 1 : 0;
+        if (settings.flatMap(AssetPaymentsSettings::forced).isEmpty()
+                || settings.flatMap(AssetPaymentsSettings::exitModeObserverId).isEmpty()) {
+            return refused(sequence, bytes, block, approvers, Optional.empty(), from, ControlRecords.NO_ESCAPE_HATCH);
+        }
+        if (from == 1) return refused(sequence, bytes, block, approvers, Optional.empty(), from, "ALREADY_HELD");
+        state.put(key, new ControlRecords.AccountHoldV1(hold.reasonHash(), sequence, block.height()).encode());
+        return new DecisionV1(sequence, bytes, block.height(), block.timestamp(), approvers, Optional.empty(), 0, 1,
+                PaymentsGovernanceV1.Outcome.APPLIED, "");
+    }
+
+    /** ADR-066 D6 {@code ACCOUNT_RESUME}. */
+    private static DecisionV1 accountResume(AssetAccounts.Store state, long sequence, byte[] bytes,
+                                            PaymentsGovernanceV1.AccountResume resume, List<byte[]> approvers,
+                                            AppBlock block) {
+        byte[] key = AssetPaymentsContract.accountHoldKey(resume.accountId());
+        if (state.get(key).isEmpty()) return refused(sequence, bytes, block, approvers, Optional.empty(), 0, "NOT_HELD");
+        state.delete(key);
+        return new DecisionV1(sequence, bytes, block.height(), block.timestamp(), approvers, Optional.empty(), 1, 0,
+                PaymentsGovernanceV1.Outcome.APPLIED, "");
+    }
+
+    /** ADR-066 D6 {@code ASSET_CONTROLS_RELAX}: clear-only, on a vault whose genesis declared controls. */
+    private static DecisionV1 relax(AssetAccounts.Store state, long sequence, byte[] bytes,
+                                    PaymentsGovernanceV1.AssetControlsRelax relax, List<byte[]> approvers,
+                                    AppBlock block) {
+        Optional<Hash32> subject = Optional.of(relax.vaultId());
+        Optional<AssetControlsV1> current = AssetControls.controls(state, relax.vaultId());
+        if (current.isEmpty()) return refused(sequence, bytes, block, approvers, subject, 0, "NO_CONTROLS");
+        AssetControlsV1 next = current.get().relaxed(relax.powers());
+        int from = current.get().powers();
+        if (next.powers() == from) return refused(sequence, bytes, block, approvers, subject, from, "NO_CHANGE");
+        state.put(AssetPaymentsContract.controlsKey(relax.vaultId()), next.encode());
+        byte[] pause = AssetPaymentsContract.issuerPauseKey(relax.vaultId());
+        if (!next.has(AssetControlsV1.PAUSE) && state.get(pause).isPresent()) state.delete(pause);
+        return new DecisionV1(sequence, bytes, block.height(), block.timestamp(), approvers, subject, from,
+                next.powers(), PaymentsGovernanceV1.Outcome.APPLIED, "");
     }
 
     /** ADR-065 D6 {@code ASSET_REGISTER}: the seven conditions, then one registry entry and one {@code ap/lanes} id. */
