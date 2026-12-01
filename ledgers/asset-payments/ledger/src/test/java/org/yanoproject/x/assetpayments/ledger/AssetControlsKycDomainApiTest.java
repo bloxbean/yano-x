@@ -222,6 +222,40 @@ class AssetControlsKycDomainApiTest {
                 .path("error").asText()).isEqualTo("OUT_OF_RANGE");
     }
 
+    /** One pair's stored entry, read directly, before and after its verifier loses every asset's trust; 404 if none. */
+    @Test
+    void oneEntryIsReadDirectlyWhetherOrNotItsVerifierIsTrusted() throws Exception {
+        ledger.register(alice, bob);
+        ledger.block(AssetControlsKycTest.attest(V2, alice, 3, FUTURE));
+        Map<String, String> pair = Map.of("account_id", HEX.formatHex(alice.accountId()), "verifier",
+                HEX.formatHex(V2.keyHash()));
+        JsonNode entry = get(AssetPaymentsDomainApi.KYC_ENTRY, pair);
+        assertThat(entry.path("seq").asLong()).isEqualTo(3);
+        assertThat(entry.path("expiresAtMs").asLong()).isEqualTo(FUTURE);
+        assertThat(entry.path("issuedAtMs").asLong()).isEqualTo(PaymentsHarness.T0);
+        assertThat(entry.path("claimsHash").asText()).isEqualTo(AssetControlsKycTest.CLAIMS.hex());
+        assertThat(entry.path("revoked").asBoolean()).isFalse();
+        assertThat(entry.path("verifierKnown").asBoolean()).isTrue();
+        assertThat(entry.path("verifierTrusted").asBoolean()).isTrue();
+        assertThat(json.convertValue(entry.path("trustedBy"), List.class)).containsExactly(USDM_VAULT.hex());
+        assertThat(entry.path("proof").isObject()).isTrue();
+        // USDM's policy drops V2: no asset trusts it, and its stored entry is still read.
+        assertThat(ledger.run(new org.yanoproject.x.assetpayments.contracts.IssuerCommandV1.SetKycPolicy(
+                new org.yanoproject.x.assetpayments.contracts.AssetControlsV1.KycPolicyV1(true, false,
+                        List.of(V1.keyHash()))), ControlsFixture.ADMIN1, ControlsFixture.ADMIN2)).contains("");
+        JsonNode untrusted = get(AssetPaymentsDomainApi.KYC_ENTRY, pair);
+        assertThat(untrusted.path("seq").asLong()).isEqualTo(3);
+        assertThat(untrusted.path("verifierKnown").asBoolean()).isTrue();
+        assertThat(untrusted.path("verifierTrusted").asBoolean()).isFalse();
+        assertThat(untrusted.path("trustedBy")).isEmpty();
+        // No entry: a clear 404.
+        assertThat(call(AssetPaymentsDomainApi.KYC_ENTRY, DomainHttpMethod.GET, Map.of("account_id",
+                HEX.formatHex(bob.accountId()), "verifier", HEX.formatHex(V2.keyHash())), Map.of(), null, 404)
+                .path("error").asText()).isEqualTo("KYC_ENTRY_NOT_FOUND");
+        call(AssetPaymentsDomainApi.KYC_ENTRY, DomainHttpMethod.GET, Map.of("account_id", "zz", "verifier",
+                HEX.formatHex(V2.keyHash())), Map.of(), null, 400);
+    }
+
     /** J5: the ledger's KYC flags and the substandard's own L1 KYC checks are shown apart. */
     @Test
     void theLedgerPolicyAndTheL1ChecksAreShownApart() throws Exception {

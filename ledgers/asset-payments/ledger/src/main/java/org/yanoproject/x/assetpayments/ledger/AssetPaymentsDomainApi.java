@@ -133,6 +133,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
     /** ADR-066 D6a: KYC status, known verifiers, and the attestation encoder and assembler. */
     static final String ACCOUNT_KYC = "payments.account-kyc";
     static final String KYC_VERIFIERS = "payments.kyc-verifiers";
+    static final String KYC_ENTRY = "payments.kyc-entry";
     static final String KYC_ENCODE = "payments.kyc-encode";
     static final String KYC_MESSAGE = "payments.kyc-message";
     static final String VAULT_FROZEN = "payments.vault-frozen";
@@ -161,6 +162,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
             route(ISSUER_MESSAGE, DomainHttpMethod.POST, "issuer-commands/message"),
             route(ACCOUNT_KYC, DomainHttpMethod.GET, "accounts/{account_id}/kyc"),
             route(KYC_VERIFIERS, DomainHttpMethod.GET, "kyc/verifiers"),
+            route(KYC_ENTRY, DomainHttpMethod.GET, "kyc/entries/{account_id}/{verifier}"),
             route(KYC_ENCODE, DomainHttpMethod.POST, "kyc/attestations/encode"),
             route(KYC_MESSAGE, DomainHttpMethod.POST, "kyc/attestations/message"),
             route(VAULT_FROZEN, DomainHttpMethod.GET, "vaults/{vault_id}/frozen"),
@@ -250,6 +252,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
                 case ISSUER_MESSAGE -> issuerMessage(info.get(), body(request));
                 case ACCOUNT_KYC -> accountKyc(info.get(), accountId(request));
                 case KYC_VERIFIERS -> kycVerifiers(info.get(), request.queryParameters());
+                case KYC_ENTRY -> kycEntry(info.get(), accountId(request), verifier(request));
                 case KYC_ENCODE -> kycEncode(info.get(), body(request));
                 case KYC_MESSAGE -> kycMessage(info.get(), body(request));
                 case VAULT_FROZEN -> vaultFrozen(info.get(), hash(request, "vault_id"), request.queryParameters());
@@ -1315,6 +1318,40 @@ final class AssetPaymentsDomainApi implements DomainApi {
         return ok(out);
     }
 
+    /**
+     * ADR-066 D6a: the stored entry of one {@code (account, verifier)} pair, whether or not any asset trusts the
+     * verifier now, with whether the verifier is known and which assets trust it, and the entry's proof. 404 when the
+     * pair has no entry.
+     */
+    private DomainApiResponse kycEntry(Chain chain, byte[] accountId, byte[] verifier) {
+        AppQueryResult result = at(chain, ControlViews.KYC_ENTRY, ControlViews.kycEntryRequest(accountId, verifier));
+        Optional<byte[]> stored = PaymentsViewQueries.decodeSingle(result.payload());
+        if (stored.isEmpty()) {
+            return error(404, "KYC_ENTRY_NOT_FOUND", "no attestation or revocation is stored for this account and"
+                    + " verifier");
+        }
+        KycAttestationV1.EntryV1 entry = KycAttestationV1.EntryV1.decode(stored.get());
+        boolean known = PaymentsViewQueries.decodeSingle(at(chain, ControlViews.KYC_VERIFIER, verifier).payload())
+                .isPresent();
+        List<String> trustedBy = policies(chain).entrySet().stream().filter(policy -> policy.getValue().verifiers()
+                .stream().anyMatch(key -> Arrays.equals(key, verifier))).map(policy -> policy.getKey().hex()).toList();
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("chainId", chain.id());
+        out.put("committed", committed(result));
+        out.put("accountId", HEX.formatHex(accountId));
+        out.put("verifier", HEX.formatHex(verifier));
+        out.put("seq", entry.seq());
+        out.put("issuedAtMs", entry.issuedAtMs());
+        out.put("expiresAtMs", entry.expiresAtMs());
+        out.put("claimsHash", entry.claimsHash().hex());
+        out.put("revoked", entry.revoked());
+        out.put("verifierKnown", known);
+        out.put("verifierTrusted", !trustedBy.isEmpty());
+        out.put("trustedBy", trustedBy);
+        out.put("proof", proof(result, chain.id(), AssetPaymentsContract.kycKey(accountId, verifier), stored.get()));
+        return ok(out);
+    }
+
     /** The current KYC policy of every controlled asset that has KYC set, at INFO's point. */
     private Map<Hash32, AssetControlsV1.KycPolicyV1> policies(Chain chain) {
         Map<Hash32, AssetControlsV1.KycPolicyV1> out = new LinkedHashMap<>();
@@ -2340,6 +2377,14 @@ final class AssetPaymentsDomainApi implements DomainApi {
             return PaymentsIntentJson.parseHex(request.pathParameters().get("account_id"), 28);
         } catch (IllegalArgumentException invalid) {
             throw new BadRequest("INVALID_ACCOUNT_ID", "account id must be 28 bytes of hex");
+        }
+    }
+
+    private static byte[] verifier(DomainApiRequest request) {
+        try {
+            return PaymentsIntentJson.parseHex(request.pathParameters().get("verifier"), 28);
+        } catch (IllegalArgumentException invalid) {
+            throw new BadRequest("INVALID_VERIFIER", "verifier must be its 28-byte key hash in hex");
         }
     }
 
