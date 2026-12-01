@@ -28,6 +28,7 @@ import org.yanoproject.x.framework.api.appchain.transition.TransitionWorkReferen
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -171,6 +172,33 @@ public final class BindingProgram {
         Map<String, Set<String>> frozen = new LinkedHashMap<>();
         subscribed.forEach((component, events) -> frozen.put(component, Set.copyOf(events)));
         this.afterCommitSubscriptions = Collections.unmodifiableMap(frozen);
+        // ADR-066 D8 (Fable M7): after-commit events get half of each block budget, so with a single derived command
+        // per block they could never fire; the halves are not rounded up, which would leave messages nothing.
+        if (!afterCommitSubscriptions.isEmpty() && ir.limits().maxDerivedPerBlock() < 2) {
+            throw invalid("AFTER_EVENT_BUDGET", "after-commit bindings need maxDerivedPerBlock >= 2: queued events"
+                    + " may use half of each block budget");
+        }
+    }
+
+    /**
+     * ADR-066 D8 (Fable M7): whether a cascade sourced from an after-commit event can reach an effect target, through
+     * its own bindings or those of every component it derives commands into. The composite then needs a workflow effect
+     * quota of at least 2, of which queued events may use half.
+     */
+    public boolean afterCommitReachesEffect() {
+        Set<String> reached = new HashSet<>();
+        ArrayDeque<Binding> pending = new ArrayDeque<>();
+        for (Binding binding : ir.bindings()) {
+            if (afterCommitEvent(binding.sourceComponent(), binding.eventId())) pending.add(binding);
+        }
+        while (!pending.isEmpty()) {
+            Binding binding = pending.removeFirst();
+            if (!(binding.target() instanceof CommandTarget target)) return true;
+            if (!reached.add(target.component())) continue;
+            ir.bindings().stream().filter(next -> next.sourceComponent().equals(target.component()))
+                    .forEach(pending::add);
+        }
+        return false;
     }
 
     /**

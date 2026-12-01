@@ -169,6 +169,24 @@ class CompositeProfileGovernanceTest {
         apply(control, controlState, 3, command(A, new CompositeProfileGovernanceV1.Seal(proposalId)));
         assertThat(status(control, controlState).proposal()).isNotNull();
 
+        // Codex N9: a replacement generation of the custody component that starts after the switch leaves a gap.
+        ComponentDescriptor late = descriptor("vault", "2.0.0", 10, "vault.v2");
+        CompositeProfile gapped = CompositeProfile.of("gapped", "3", List.of(late, other));
+        CompositeProfileCatalog gapCatalog = new CompositeProfileCatalog(List.of(
+                new CompositeProfileCatalog.Entry(withVault, List.of(vault, records), List.of()),
+                new CompositeProfileCatalog.Entry(gapped, List.of(new RecordingComponent(late, true), records),
+                        List.of())), 4, 3);
+        CompositeStateMachine gap = CompositeStateMachine.create(context(limits), gapCatalog, withVault.digest());
+        MemoryState gapState = new MemoryState();
+        apply(gap, gapState, 1);
+        CompositeProfileGovernanceV1.Begin gapBegin = new CompositeProfileGovernanceV1.Begin(
+                proposalId, withVault.digest(), membership().digest(), gapped.digest(),
+                gapped.canonicalBytes().length, 1, 8, 12);
+        apply(gap, gapState, 2, command(A, gapBegin),
+                command(A, new CompositeProfileGovernanceV1.Chunk(proposalId, 0, gapped.canonicalBytes())));
+        apply(gap, gapState, 3, command(A, new CompositeProfileGovernanceV1.Seal(proposalId)));
+        assertThat(status(gap, gapState).proposal()).isNull();
+
         // A catalog profile that ends a custody component is refused at construction.
         ComponentDescriptor ending = new ComponentDescriptor("vault", "1.0.0", "config", "records-state-v1", 1, 9,
                 List.of("vault.v1"), List.of("get"), 1);

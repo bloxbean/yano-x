@@ -33,6 +33,7 @@ import java.util.OptionalLong;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * ADR-066 D8 framework items 1, 2 and 7 through the declarative provider: owned topics reach the component's own
@@ -93,6 +94,37 @@ class DeclarativeOwnedTopicsTest {
                 "m", Map.of("bytes", new byte[]{1, 2}, "number", 3L))).containsExactly(
                 Map.entry("machines.m.bytes", "0102"), Map.entry("machines.m.number", "3"),
                 Map.entry("observers.a.type", "t"));
+    }
+
+    /** Codex N11: owned topics are part of a component generation, so changing them needs a new generation. */
+    @Test
+    void changedOwnedTopicsNeedANewComponentGeneration() {
+        BindingIrV1 first = document(true);
+        var vault = first.components().getFirst();
+        BindingIrV1 moved = new BindingIrV1(List.of(vault.withOwnedTopics(List.of("vault.deposits")),
+                first.components().get(1)), List.of(), first.bindings(), first.limits(), 5);
+        Fixture fixture = new Fixture(true, moved);
+        assertThatThrownBy(() -> new DeclarativeCompositeProvider().create(fixture))
+                .hasMessageContaining("component changes require a new generation height: vault");
+    }
+
+    /** Fable M7: an after-commit cascade that can reach an effect needs a workflow effect quota of at least 2. */
+    @Test
+    void anAfterCommitCascadeReachingAnEffectNeedsTwoEffectSlots() {
+        BindingIrV1 base = document(true);
+        var notify = new BindingIrV1.Binding("notify", "ledger", "recorded.v1", List.of(),
+                new BindingIrV1.EffectTarget("notify", "app-final", "none", 0, BindingIrV1.Mapping.identity()));
+        List<BindingIrV1.Binding> bindings = new ArrayList<>(base.bindings());
+        bindings.add(notify);
+        BindingIrV1 none = new BindingIrV1(base.components(), List.of(), bindings, base.limits(), 1);
+        assertThatThrownBy(() -> new DeclarativeCompositeProvider().create(new Fixture(none)))
+                .hasMessageContaining("effect quota of at least 2");
+        var ledger = base.components().get(1);
+        BindingIrV1 two = new BindingIrV1(List.of(base.components().getFirst(), new BindingIrV1.Component(
+                ledger.id(), ledger.machineId(), ledger.ingressTopic(), ledger.configuration(), 2)), List.of(),
+                bindings, base.limits(), 1);
+        assertThat(new DeclarativeCompositeProvider().create(new Fixture(two))).isInstanceOf(
+                CompositeStateMachine.class);
     }
 
     private static void apply(CompositeStateMachine machine, AppStateWriter state, long height,
@@ -158,7 +190,23 @@ class DeclarativeOwnedTopicsTest {
         private final Map<String, String> settings = new LinkedHashMap<>();
 
         Fixture(boolean bound) {
-            settings.put(DeclarativeCompositeProvider.IR_SETTING, HexFormat.of().formatHex(document(bound).encode()));
+            this(document(bound));
+        }
+
+        Fixture(BindingIrV1 document) {
+            settings.put(DeclarativeCompositeProvider.IR_SETTING, HexFormat.of().formatHex(document.encode()));
+            common();
+        }
+
+        /** A governed catalog of the genesis document and one dormant replacement. */
+        Fixture(boolean bound, BindingIrV1 replacement) {
+            this(document(bound));
+            settings.put("membership.mode", "governed");
+            settings.put("machines.composite.profile-mode", "governed");
+            settings.put("machines.composite.binding-ir-catalog[0]", HexFormat.of().formatHex(replacement.encode()));
+        }
+
+        private void common() {
             settings.put("observers.deposits.type", "asset-vault-deposit-v1");
             settings.put("anchor-profile.pinned.genesis-id", "ab");
             settings.put("effects.executors.asset-settlement.network", "x");
@@ -171,6 +219,10 @@ class DeclarativeOwnedTopicsTest {
             return Optional.of(AppChainTestProfiles.enabledEffects(10));
         }
         @Override public OptionalLong anchorMaxIntervalMs() { return OptionalLong.of(60_000); }
+        @Override public Optional<org.yanoproject.x.framework.api.appchain.AppChainMembershipView> membershipView() {
+            return Optional.of(height -> new org.yanoproject.x.framework.api.appchain.AppChainMembershipEpoch(0,
+                    List.of("01".repeat(32)), 1));
+        }
         @Override public Optional<AppStateMachineResolver> stateMachineResolver() {
             return Optional.of((id, context) -> {
                 children.put(id, context);

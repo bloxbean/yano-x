@@ -84,9 +84,6 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
     public static final String ID = "event-bindings";
     private static final byte[] WORK_KEY = "work".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] EXPRESSION_KEY = "expression-work".getBytes(StandardCharsets.US_ASCII);
-    /** Codes of a cascade stopped by a block-level budget rather than by its own content. */
-    private static final Set<String> BLOCK_BUDGET_CODES = Set.of("CAPACITY_EXCEEDED", "CRYPTO_WORK_EXCEEDED",
-            "EFFECT_CAPACITY_EXCEEDED");
     /** A source cascade's outcome; only an after-commit cascade can be {@code DEFERRED}. */
     enum Outcome { ACCEPTED, REJECTED, REPLAYED, DEFERRED }
     private final BindingProgram program;
@@ -212,6 +209,7 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
         status.put("evaluationWork", work.expressions.used());
         status.put("afterDrained", after.accepted + after.rejected + after.replayed);
         status.put("afterDeferred", after.deferred);
+        status.put("afterQueues", after.queues);
         diagnostics = Map.copyOf(status);
     }
 
@@ -223,21 +221,27 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
      */
     private Work drainAfterEvents(AppBlock block, CompositeWorkflowContext context, Work work) {
         var limits = program.ir().limits();
-        List<String> pending = new ArrayList<>();
-        for (var component : program.ir().components()) {
-            var store = AfterCommitEvents.Store.of(context.state(generations.get(component.id())));
-            if (AfterCommitEvents.header(store).count() > 0) pending.add(component.id());
+        List<String> order = program.ir().components().stream().map(BindingIrV1.Component::id).toList();
+        boolean pending = false;
+        for (String component : order) {
+            var store = AfterCommitEvents.Store.of(context.state(generations.get(component)));
+            if (AfterCommitEvents.header(store).count() > 0) pending = true;
         }
-        int effects = pending.isEmpty() ? 0 : context.remainingEffectCapacity();
+        int effects = pending ? context.remainingEffectCapacity() : 0;
         Work share = new Work(limits.maxExpressionWorkPerBlock() / 2, limits.maxDerivedPerBlock() / 2);
         share.afterShare(effects, effects / 2);
-        if (pending.isEmpty()) return share;
-        int start = (int) Math.floorMod(block.height(), (long) pending.size());
+        if (!pending) {
+            share.queues = queueStatus(order, context);
+            return share;
+        }
+        // Codex N13: the start rotates over the fixed committed order, so no non-empty queue can be passed over
+        // forever by a changing set of others; empty queues are skipped.
+        int start = (int) Math.floorMod(block.height(), (long) order.size());
         int drained = 0;
         int ran = 0;
         drain:
-        for (int offset = 0; offset < pending.size(); offset++) {
-            String component = pending.get((start + offset) % pending.size());
+        for (int offset = 0; offset < order.size(); offset++) {
+            String component = order.get((start + offset) % order.size());
             var store = AfterCommitEvents.Store.of(context.state(generations.get(component)));
             while (drained < limits.afterEventsPerBlock()) {
                 var entry = AfterCommitEvents.peek(store).orElse(null);
@@ -256,7 +260,24 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
         }
         work.expressions.charge(share.expressions.used());
         work.derived += share.derived;
+        share.queues = queueStatus(order, context);
         return share;
+    }
+
+    /**
+     * Node-local diagnostics of each non-empty or overflowed queue after the drain (Codex N18): entries still queued,
+     * events dropped because the queue was full or unencodable, and the last dropped event id.
+     */
+    private Map<String, Object> queueStatus(List<String> order, CompositeWorkflowContext context) {
+        Map<String, Object> queues = new LinkedHashMap<>();
+        for (String component : order) {
+            var store = AfterCommitEvents.Store.of(context.state(generations.get(component)));
+            var header = AfterCommitEvents.header(store);
+            if (header.count() == 0 && header.overflow() == 0) continue;
+            queues.put(component, Map.of("afterQueued", header.count(), "afterDropped", header.overflow(),
+                    "lastDroppedId", header.lastDroppedId()));
+        }
+        return Map.copyOf(queues);
     }
 
     /** One queued event as a cascade source: its stored origin's sender, the draining block's height and time. */
@@ -330,6 +351,8 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
         List<String> currentEvents = List.of();
         List<BindingReceiptV1.Condition> conditions = new ArrayList<>();
         BindingReceiptV1.RuleTrace currentRules = BindingReceiptV1.RuleTrace.NONE;
+        work.budgetStop = false;
+        long refusedCharges = work.expressions.failures();
         try {
             if (context.workflowState().get(source.getMessageId()).isPresent()) {
                 work.replayed++;
@@ -338,7 +361,7 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
             if (work.derived >= work.derivedCap
                     && program.ir().bindings().stream()
                             .anyMatch(binding -> binding.sourceComponent().equals(component))) {
-                throw new BindingFailure("CAPACITY_EXCEEDED");
+                throw work.stop("CAPACITY_EXCEEDED");
             }
             while (!queue.isEmpty()) {
                 current = queue.removeFirst();
@@ -389,7 +412,7 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
                     try {
                         decision = decide(program.kernel(current.component), current, overlays.get(current.component),
                                 Map.copyOf(participants), context, bindingContext(origin, current), overlays,
-                                expressionBudget, work.expressions, rules, work.cryptoShare);
+                                expressionBudget, work.expressions, rules, work);
                     } finally {
                         currentRules = rules.trace();
                     }
@@ -432,7 +455,7 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
                         conditions.add(new BindingReceiptV1.Condition(binding.id(), failed));
                         if (failed >= 0) continue;
                         if (produced == limits.maxDerivedPerSourceMessage()) throw new BindingFailure("LIMIT_FANOUT");
-                        if (work.derived >= work.derivedCap) throw new BindingFailure("CAPACITY_EXCEEDED");
+                        if (work.derived >= work.derivedCap) throw work.stop("CAPACITY_EXCEEDED");
                         produced++;
                         work.derived++;
                         byte[] id = derivedId(source.getMessageId(), binding.id(), produced);
@@ -498,7 +521,8 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
             EffectFailure effectFailure = preflightEffects(plans, origin.height(), work.remainingEffects(context));
             if (effectFailure != null) {
                 current = effectFailure.step();
-                throw new BindingFailure(effectFailure.code());
+                throw effectFailure.code().equals("EFFECT_CAPACITY_EXCEEDED") ? work.stop(effectFailure.code())
+                        : new BindingFailure(effectFailure.code());
             }
             byte[] commandHash = Blake2bUtil.blake2bHash256(source.getBody());
             if (context.claim(HexFormat.of().formatHex(source.getMessageId()), commandHash)
@@ -509,7 +533,8 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
                 conditions.add(new BindingReceiptV1.Condition(rejected.bindingId(), rejected.clause()));
             }
         }
-        if (failure != null && after != null && !after.first && budgetStopped(failure, work)) {
+        if (failure != null && after != null && !after.first
+                && (work.budgetStop || work.expressions.failures() > refusedCharges)) {
             // ADR-066 D8 step 3: stopped by the after-event share after an earlier cascade of this block. No
             // receipt and no claim are written, so the event stays at the head and is retried next block.
             work.deferred++;
@@ -553,11 +578,6 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
         context.workflowState().put(source.getMessageId(), encoded);
         if (failure == null) work.accepted++; else work.rejected++;
         return failure == null ? Outcome.ACCEPTED : Outcome.REJECTED;
-    }
-
-    /** Whether a failure is a block-level budget stop (derived, expression, crypto or effect capacity). */
-    private static boolean budgetStopped(String code, Work work) {
-        return BLOCK_BUDGET_CODES.contains(code) || work.expressions.exhausted();
     }
 
     /**
@@ -636,7 +656,7 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
                                             CompositeWorkflowContext context, Map<String, Object> ruleContext,
                                             Map<String, Overlay> overlays, BindingExpressionEvaluator.Budget cascade,
                                             BindingExpressionEvaluator.Budget block, BindingRules.Run rules,
-                                            boolean cryptoShare) {
+                                            Work work) {
         C command;
         var codec = kernel.codec();
         try { command = codec.decode(step.body); }
@@ -658,12 +678,13 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
         kernel.workRequest(command, step.context).ifPresent(request -> {
             var budget = program.workBudget(step.component, request.reference());
             var owner = generations.get(request.reference().participantId());
-            if (cryptoShare && !withinHalf(context.state(owner), budget, step.context.height(), request.units())) {
-                throw new BindingFailure("CRYPTO_WORK_EXCEEDED");
+            if (work.cryptoShare && !withinHalf(context.state(owner), budget, step.context.height(),
+                    request.units())) {
+                throw work.stop("CRYPTO_WORK_EXCEEDED");
             }
             if (!TransitionWorkAccounting.reserve(context.state(owner), budget, step.context.height(),
                     request.units())) {
-                throw new BindingFailure("CRYPTO_WORK_EXCEEDED");
+                throw work.stop("CRYPTO_WORK_EXCEEDED");
             }
         });
         F facts = kernel.facts(command, step.context, state, participants);
@@ -805,6 +826,17 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
         private boolean cryptoShare;
         private int initialEffects = -1;
         private int effectLimit;
+        /**
+         * ADR-066 D8 step 3 (Codex N12): whether the current cascade was stopped by a block-level budget check (derived
+         * commands, crypto work or effect capacity); with a refused block expression charge, only this defers an
+         * after-commit cascade. A step's own business rejection is final whatever the budgets hold.
+         */
+        private boolean budgetStop;
+        private Map<String, Object> queues = Map.of();
+        BindingFailure stop(String code) {
+            budgetStop = true;
+            return new BindingFailure(code);
+        }
         Work(long maximum, int derivedCap) {
             expressions = new BindingExpressionEvaluator.Budget(maximum);
             this.derivedCap = derivedCap;

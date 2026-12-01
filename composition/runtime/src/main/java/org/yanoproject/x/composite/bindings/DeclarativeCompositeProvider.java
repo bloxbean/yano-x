@@ -129,7 +129,7 @@ public final class DeclarativeCompositeProvider implements AppStateMachineProvid
             Map<String, String> settings = childSettings(context.settings(), component.machineId(), supplied);
             String generationKey = component.id() + "@" + component.fromHeight();
             byte[] specification = BindingCbor.encode(List.of(component.machineId(), supplied,
-                    component.maxEffectsPerBlock()));
+                    component.maxEffectsPerBlock(), component.ownedTopics()));
             ComponentProduct cached = assembly.components.get(generationKey);
             if (cached != null) {
                 if (!Arrays.equals(cached.specification(), specification)) {
@@ -170,6 +170,11 @@ public final class DeclarativeCompositeProvider implements AppStateMachineProvid
             effects = Math.addExact(effects, component.maxEffectsPerBlock());
         }
         BindingProgram program = new BindingProgram(ir, kernels);
+        if (program.afterCommitReachesEffect() && effects < 2) {
+            throw new IllegalArgumentException("an after-commit binding that can reach an effect needs a workflow"
+                    + " effect quota of at least 2 (the sum of the components' maxEffectsPerBlock): queued events may"
+                    + " use half of it (ADR-066 D8)");
+        }
         WorkflowDescriptor workflowDescriptor = new WorkflowDescriptor(EventBindingWorkflow.ID, EXECUTION_VERSION,
                 ir.components().stream().map(BindingIrV1.Component::ingressTopic).toList(), ir.workflowFromHeight(), 0,
                 components.stream().map(ComponentDescriptor::generation).toList(), effects);

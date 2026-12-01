@@ -457,8 +457,10 @@ final class CompositeProfileGovernanceRuntime {
         for (ComponentDescriptor oldDescriptor : base.components()) {
             var product = catalog.componentProducts().get(oldDescriptor.generation());
             if (product == null || !product.product().retainsCustody()) continue;
+            // Active from the transition height on and open-ended: a replacement starting later leaves a gap.
             boolean retained = target.components().stream().anyMatch(candidate ->
-                    candidate.componentId().equals(oldDescriptor.componentId()) && candidate.untilHeight() == 0);
+                    candidate.componentId().equals(oldDescriptor.componentId()) && candidate.untilHeight() == 0
+                            && candidate.fromHeight() <= activationHeight);
             if (!retained) {
                 throw new IllegalArgumentException("a component that retains custody cannot be retired: "
                         + oldDescriptor.componentId());

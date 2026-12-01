@@ -159,6 +159,91 @@ class AfterCommitDrainTest {
                 .afterCommitSubscription("vault")).isEmpty();
     }
 
+    /** Codex N12: a step's own rejection is final; only a refused block-budget check defers the event. */
+    @Test
+    void aBusinessRejectionOfALaterCascadeIsFinalNotDeferred() {
+        Fixture fixture = new Fixture(limits(4096, 32), false);
+        // The ledger refuses with a code that looks like a budget code: still a business rejection.
+        fixture.ledger.rejectCode = "CRYPTO_WORK_EXCEEDED";
+        fixture.enqueue(1, 0);
+        fixture.enqueue(2, 0);
+        fixture.apply(2);
+        assertThat(fixture.receipt(0).accepted()).isFalse();
+        assertThat(fixture.receipt(1).accepted()).isFalse();
+        assertThat(fixture.receipt(1).code()).isEqualTo("CRYPTO_WORK_EXCEEDED");
+        assertThat(fixture.header().count()).isZero();
+        assertThat(fixture.engine.operationalStatus()).containsEntry("afterDeferred", 0);
+    }
+
+    /** Codex N13: the start rotates over the fixed committed component order and skips empty queues. */
+    @Test
+    void theDrainStartRotatesOverTheCommittedOrderAndSkipsEmptyQueues() {
+        Fixture fixture = new Fixture(twoVaults(limits(4096, 1)));
+        for (int index = 0; index < 3; index++) {
+            fixture.enqueue(fixture.vault, index + 1, 0);
+            fixture.enqueue(fixture.vault2, index + 11, 0);
+        }
+        // Order vault, ledger, vault2: height 3 starts at vault, 4 at ledger (empty, so vault2), 5 at vault2.
+        fixture.apply(3);
+        assertThat(fixture.headerOf(fixture.vault).count()).isEqualTo(2);
+        fixture.apply(4);
+        assertThat(fixture.headerOf(fixture.vault2).count()).isEqualTo(2);
+        fixture.apply(5);
+        assertThat(fixture.headerOf(fixture.vault2).count()).isEqualTo(1);
+        assertThat(fixture.headerOf(fixture.vault).count()).isEqualTo(2);
+    }
+
+    /** Codex N18: each queue's backlog and drops are node-local diagnostics of the workflow. */
+    @Test
+    void theWorkflowReportsQueuedAndDroppedEventsPerComponent() {
+        Fixture fixture = new Fixture(limits(4096, 1), false);
+        fixture.enqueue(1, 0);
+        fixture.enqueue(2, 0);
+        fixture.apply(2);
+        assertThat(fixture.engine.operationalStatus().get("afterQueues")).isEqualTo(Map.of("vault",
+                Map.of("afterQueued", 1L, "afterDropped", 0L, "lastDroppedId", -1L)));
+    }
+
+    /** Fable M7: queued events get half of the derived budget, so they need at least two derived commands. */
+    @Test
+    void afterCommitBindingsNeedTwoDerivedCommandsPerBlock() {
+        assertThatThrownBy(() -> new Fixture(limits(1, 32), false))
+                .hasMessageContaining("after-commit bindings need maxDerivedPerBlock >= 2");
+        assertThat(new Fixture(limits(2, 32), false).engine.afterCommitSubscription("vault")).isPresent();
+        BindingIrV1 effects = new BindingIrV1(List.of(
+                new BindingIrV1.Component("vault", "vault", "vault.command.v1", Map.of(), 0),
+                new BindingIrV1.Component("ledger", "ledger", "ledger.command.v1",
+                        Map.of("tier", new BindingSourceV1.Literal("standard")), 0)), List.of(),
+                List.of(new BindingIrV1.Binding("credit", "vault", EVENT, List.of(),
+                        new BindingIrV1.CommandTarget("ledger", "transfer", BindingIrV1.Mapping.fields(List.of(
+                                new BindingIrV1.Assignment("amount", new BindingSourceV1.Field("amount")),
+                                new BindingIrV1.Assignment("memo", new BindingSourceV1.Literal("deposit")))))),
+                        new BindingIrV1.Binding("notify", "ledger", "recorded.v1", List.of(),
+                                new BindingIrV1.EffectTarget("notify", "app-final", "none", 0,
+                                        BindingIrV1.Mapping.identity()))), limits(4096, 32), 1);
+        Fixture reaching = new Fixture(effects);
+        assertThat(reaching.engine).isNotNull();
+        assertThat(new BindingProgram(effects, Map.of("vault", new VaultKernel(), "ledger", new RecordKernel()))
+                .afterCommitReachesEffect()).isTrue();
+        assertThat(new BindingProgram(document(limits(4096, 32), false, 1, true), Map.of("vault", new VaultKernel(),
+                "ledger", new RecordKernel())).afterCommitReachesEffect()).isFalse();
+    }
+
+    private static BindingIrV1 twoVaults(BindingIrV1.Limits limits) {
+        var mapping = BindingIrV1.Mapping.fields(List.of(
+                new BindingIrV1.Assignment("amount", new BindingSourceV1.Field("amount")),
+                new BindingIrV1.Assignment("memo", new BindingSourceV1.Literal("deposit"))));
+        return new BindingIrV1(List.of(
+                new BindingIrV1.Component("vault", "vault", "vault.command.v1", Map.of(), 0),
+                new BindingIrV1.Component("ledger", "ledger", "ledger.command.v1",
+                        Map.of("tier", new BindingSourceV1.Literal("standard")), 0),
+                new BindingIrV1.Component("vault2", "vault", "vault2.command.v1", Map.of(), 0)), List.of(),
+                List.of(new BindingIrV1.Binding("credit", "vault", EVENT, List.of(),
+                                new BindingIrV1.CommandTarget("ledger", "transfer", mapping)),
+                        new BindingIrV1.Binding("credit2", "vault2", EVENT, List.of(),
+                                new BindingIrV1.CommandTarget("ledger", "transfer", mapping))), limits, 1);
+    }
+
     private static BindingIrV1.Limits limits(int derivedPerBlock, int afterEvents) {
         return new BindingIrV1.Limits(8, 32, derivedPerBlock, 65536, 2, 8, 65536, 128, 16, 65536, 1048576,
                 33554432, 4, afterEvents);
@@ -199,12 +284,14 @@ class AfterCommitDrainTest {
     /** One workflow generation over in-memory component states, with older generations by height. */
     private static final class Fixture implements CompositeWorkflowContext {
         final MemoryState vault = new MemoryState();
+        final MemoryState vault2 = new MemoryState();
         final MemoryState ledgerState = new MemoryState();
         final MemoryState workflow = new MemoryState();
         final RecordKernel ledger = new RecordKernel();
         final Map<Long, CompositeWorkflow> pinned = new LinkedHashMap<>();
         final Map<String, ComponentGeneration> generations = Map.of(
-                "vault", new ComponentGeneration("vault", "1", 1), "ledger", new ComponentGeneration("ledger", "1", 1));
+                "vault", new ComponentGeneration("vault", "1", 1), "ledger", new ComponentGeneration("ledger", "1", 1),
+                "vault2", new ComponentGeneration("vault2", "1", 1));
         final EventBindingWorkflow engine;
 
         Fixture(BindingIrV1.Limits limits, boolean poison) {
@@ -212,21 +299,32 @@ class AfterCommitDrainTest {
         }
 
         Fixture(BindingIrV1.Limits limits, boolean poison, boolean crossing) {
+            this(document(limits, poison, 1, true, crossing));
+        }
+
+        Fixture(BindingIrV1 document) {
             ledger.selfId = "ledger";
-            engine = workflow(document(limits, poison, 1, true, crossing), 1);
+            engine = workflow(document, 1);
         }
 
         EventBindingWorkflow workflow(BindingIrV1 ir, long generation) {
-            BindingProgram program = new BindingProgram(ir, Map.of("vault", new VaultKernel(), "ledger", ledger));
+            Map<String, TransitionKernel<?, ?>> kernels = new LinkedHashMap<>();
+            ir.components().forEach(component -> kernels.put(component.id(),
+                    component.id().equals("ledger") ? ledger : new VaultKernel()));
+            BindingProgram program = new BindingProgram(ir, kernels);
             var descriptor = new WorkflowDescriptor(EventBindingWorkflow.ID, "1",
-                    List.of("vault.command.v1", "ledger.command.v1"), generation, 0,
-                    List.copyOf(generations.values()), 16);
+                    ir.components().stream().map(BindingIrV1.Component::ingressTopic).toList(), generation, 0,
+                    ir.components().stream().map(component -> generations.get(component.id())).toList(), 16);
             return new EventBindingWorkflow(program, descriptor, generations, AppChainTestProfiles.enabledEffects(16));
         }
 
         void enqueue(long amount, int index) {
+            enqueue(vault, amount, index);
+        }
+
+        void enqueue(MemoryState store, long amount, int index) {
             byte[] depositId = new byte[]{(byte) amount};
-            AfterCommitEvents.offer(AfterCommitEvents.Store.of(vault),
+            AfterCommitEvents.offer(AfterCommitEvents.Store.of(store),
                     new AfterCommitEvents.Subscription(Set.of(EVENT), 1), EVENT,
                     TransitionScalars.encode(Map.of("depositId", depositId, "amount", amount)),
                     new AfterCommitEvents.Origin(NODE, 1, index));
@@ -243,7 +341,11 @@ class AfterCommitDrainTest {
         }
 
         AfterCommitEvents.Header header() {
-            return AfterCommitEvents.header(AfterCommitEvents.Store.of(vault));
+            return headerOf(vault);
+        }
+
+        AfterCommitEvents.Header headerOf(MemoryState store) {
+            return AfterCommitEvents.header(AfterCommitEvents.Store.of(store));
         }
 
         Optional<byte[]> receiptBytes(long eventId) {
@@ -257,7 +359,11 @@ class AfterCommitDrainTest {
         List<String> ledgerRecords() { return ledgerState.businessKeys(); }
 
         @Override public AppStateWriter state(ComponentGeneration participant) {
-            return participant.componentId().equals("vault") ? vault : ledgerState;
+            return switch (participant.componentId()) {
+                case "vault" -> vault;
+                case "vault2" -> vault2;
+                default -> ledgerState;
+            };
         }
         @Override public AppEffectEmitter effects(ComponentGeneration owner) {
             return new AppEffectEmitter() {
