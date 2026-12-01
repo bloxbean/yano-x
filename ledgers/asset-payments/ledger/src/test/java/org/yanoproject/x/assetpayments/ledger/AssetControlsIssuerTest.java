@@ -180,6 +180,54 @@ class AssetControlsIssuerTest {
         writesNothing(ledger, ledger.issuer(freeze(alice), id, FREEZER));
     }
 
+    /**
+     * K1: a store failure while an issuer command or a governance action 7-9 runs escapes and fails the block, so no
+     * node applies part of it; a healthy replay of the same command applies it whole.
+     */
+    @Test
+    void aStoreFailureAbortsTheBlockAndAReplayAppliesTheCommand() {
+        Ledger ledger = funded();
+        byte[] leaf = PaymentsHarness.KEYS.exitLeafKey(USDM_VAULT, bob.accountId());
+        Hash32 id = ledger.nextCommand();
+        Message command = ledger.issuer(forced(alice, bob, 5), id, ENFORCER1, ENFORCER2);
+        Map<String, byte[]> before = new TreeMap<>(ledger.ledger.state);
+        ledger.ledger.failRead = key -> java.util.Arrays.equals(key, leaf);
+        assertThatThrownBy(() -> ledger.block(command)).isInstanceOf(IllegalStateException.class);
+        ledger.ledger.failRead = key -> false;
+        assertThat(ledger.ledger.state.keySet()).isEqualTo(before.keySet());
+        assertThat(ledger.receipt(USDM_VAULT, id)).isEmpty();
+        ledger.block(command);
+        assertThat(ledger.receipt(USDM_VAULT, id).orElseThrow().reason()).isEmpty();
+        assertThat(ledger.usdmBalance(bob)).isEqualTo(BigInteger.valueOf(15));
+
+        byte[] hold = AssetPaymentsContract.accountHoldKey(alice.accountId());
+        ledger.ledger.failRead = key -> java.util.Arrays.equals(key, hold);
+        assertThatThrownBy(() -> ledger.govern(new PaymentsGovernanceV1.AccountHold(alice.accountId(), REASON)))
+                .isInstanceOf(IllegalStateException.class);
+        ledger.ledger.failRead = key -> false;
+        assertThat(ledger.ledger.get(hold)).isEmpty();
+        assertThat(ledger.govern(new PaymentsGovernanceV1.AccountHold(alice.accountId(), REASON)).outcome())
+                .isEqualTo(PaymentsGovernanceV1.Outcome.APPLIED);
+    }
+
+    /** K9: the receipt keeps the signed reason of a freeze, forced transfer, pause and resume, and none otherwise. */
+    @Test
+    void theReceiptKeepsTheSignedReason() {
+        Ledger ledger = funded();
+        Hash32 resumeReason = Hash32.of(filled(32, 0x6f));
+        Hash32 pause = ledger.nextCommand();
+        Hash32 resume = ledger.nextCommand();
+        Hash32 unfreeze = ledger.nextCommand();
+        ledger.block(ledger.issuer(new PauseTransfers(true, REASON), pause, PAUSER));
+        ledger.block(ledger.issuer(new PauseTransfers(false, resumeReason), resume, PAUSER));
+        ledger.block(ledger.issuer(new UnfreezeAccount(alice.accountId()), unfreeze, FREEZER));
+        assertThat(ledger.receipt(USDM_VAULT, pause).orElseThrow().reasonHash()).contains(REASON);
+        assertThat(ledger.receipt(USDM_VAULT, resume).orElseThrow().reasonHash()).contains(resumeReason);
+        assertThat(ledger.ledger.get(AssetPaymentsContract.issuerPauseKey(USDM_VAULT))).isEmpty();
+        assertThat(ledger.receipt(USDM_VAULT, unfreeze).orElseThrow().reasonHash()).isEmpty();
+        assertThat(ledger.receipt(USDM_VAULT, unfreeze).orElseThrow().reason()).isEqualTo("NOT_FROZEN");
+    }
+
     // ------------------------------------------------------------------ refusals with receipts (D3 step 3)
 
     @Test

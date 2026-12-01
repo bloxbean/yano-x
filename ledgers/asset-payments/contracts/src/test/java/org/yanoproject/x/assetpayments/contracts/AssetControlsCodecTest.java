@@ -120,6 +120,28 @@ class AssetControlsCodecTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    /** K8: the wire forms of a flag (0 / 1) and of an absent role holder ({@code []}), pinned byte for byte. */
+    @Test
+    void pauseFlagsAndAnAbsentRoleHolderHavePinnedBytes() {
+        String reason = "5820" + "22".repeat(32);
+        assertThat(HexFormat.of().formatHex(IssuerCommandV1.actionItemBytes(new IssuerCommandV1.PauseTransfers(true,
+                REASON)))).isEqualTo("83" + "05" + "01" + reason);
+        assertThat(HexFormat.of().formatHex(IssuerCommandV1.actionItemBytes(new IssuerCommandV1.PauseTransfers(false,
+                REASON)))).isEqualTo("83" + "05" + "00" + reason);
+        assertThat(HexFormat.of().formatHex(IssuerCommandV1.actionItemBytes(new IssuerCommandV1.SetRole(Role.PAUSER,
+                Optional.empty())))).isEqualTo("83" + "04" + "02" + "80");
+        assertThat(HexFormat.of().formatHex(IssuerCommandV1.actionItemBytes(new IssuerCommandV1.SetRole(
+                Role.FREEZER, Optional.of(Authority.of(1, filled(28, 0x09)))))))
+                .isEqualTo("83" + "04" + "00" + "8201" + "81" + "581c" + "09".repeat(28));
+        // A flag of 2 is malformed.
+        IssuerCommandV1.Body body = new IssuerCommandV1.Body(Hash32.of(filled(32, 0x0d)), VAULT,
+                new IssuerCommandV1.PauseTransfers(true, REASON), Hash32.of(filled(32, 0x0e)), 1_000);
+        byte[] bytes = body.encode();
+        String hex = HexFormat.of().formatHex(bytes).replace("830501" + reason, "830502" + reason);
+        assertThatThrownBy(() -> IssuerCommandV1.Body.decode(HexFormat.of().parseHex(hex)))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static Array body(Array ignored, int code) {
         Array array = new Array();
         array.add(AssetCbor.bstr(filled(32, 1)));
@@ -180,8 +202,14 @@ class AssetControlsCodecTest {
     @Test
     void controlRecordsRoundTrip() {
         ControlRecords.IssuerReceiptV1 receipt = new ControlRecords.IssuerReceiptV1(VAULT, REASON, 2,
-                PaymentsRecords.Outcome.REJECTED, ControlRecords.RECIPIENT_FROZEN, 9);
+                Optional.of(REASON), PaymentsRecords.Outcome.REJECTED, ControlRecords.RECIPIENT_FROZEN, 9);
         assertThat(ControlRecords.IssuerReceiptV1.decode(receipt.encode())).isEqualTo(receipt);
+        ControlRecords.IssuerReceiptV1 noReason = new ControlRecords.IssuerReceiptV1(VAULT, REASON, 3,
+                Optional.empty(), PaymentsRecords.Outcome.ACCEPTED, "", 9);
+        assertThat(ControlRecords.IssuerReceiptV1.decode(noReason.encode())).isEqualTo(noReason);
+        // K9: freeze, forced transfer and pause carry their signed reason; the others carry none.
+        assertThat(new IssuerCommandV1.PauseTransfers(false, REASON).reason()).contains(REASON);
+        assertThat(new IssuerCommandV1.UnfreezeAccount(filled(28, 1)).reason()).isEmpty();
         ControlRecords.ForcedTransferRecordV1 record = new ControlRecords.ForcedTransferRecordV1(VAULT, REASON,
                 filled(28, 1), filled(28, 2), BigInteger.TEN, REASON, 3);
         assertThat(ControlRecords.ForcedTransferRecordV1.decode(record.encode())).isEqualTo(record);

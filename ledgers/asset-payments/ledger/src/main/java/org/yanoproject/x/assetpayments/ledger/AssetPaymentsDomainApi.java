@@ -290,11 +290,15 @@ final class AssetPaymentsDomainApi implements DomainApi {
             view.put("activeFromSlot", vault.activeFromSlot());
             view.put("addedAtHeight", vault.addedAtHeight());
             view.put("depositsEnabled", vault.status().depositsEnabled());
-            view.put("transfersEnabled", vault.status().transfersEnabled());
+            // ADR-066 D9: a controlled asset's current controls, next to its ISSUER_CONTROLLED label.
+            Map<String, Object> current = vault.controls().isPresent() ? currentControls(chain, vault.vaultId())
+                    : null;
+            // ADR-066 D5a (K7): transfers run only while neither the members' status nor the issuer pauses them.
+            view.put("transfersEnabled", Availability.transfersEnabled(vault, current != null
+                    && Boolean.TRUE.equals(current.get("issuerPaused"))));
             view.put("proof", proof(chain, AssetPaymentsContract.registryKey(vault.vaultId()), vault.encode()));
             if (isLane(chain, vault)) view.putAll(open.laneView(vault.vaultId()));
-            // ADR-066 D9: a controlled asset's current controls, next to its ISSUER_CONTROLLED label.
-            if (vault.controls().isPresent()) view.put("controls", currentControls(chain, vault.vaultId()));
+            if (current != null) view.put("controls", current);
             vaults.add(view);
         }
         out.put("vaults", vaults);
@@ -1118,6 +1122,23 @@ final class AssetPaymentsDomainApi implements DomainApi {
         return view;
     }
 
+    /**
+     * ADR-066 K7: what the ledger would let an account do with an asset now, from the same refusals in the same
+     * order: the members' status and the issuer pause stop every transfer of the asset; a freeze or a hold then
+     * stops the account's own. One rule for {@code info} and {@code accounts/{id}/controls}.
+     */
+    record Availability(boolean transfersEnabled, boolean canSend, boolean canReceive) {
+        static boolean transfersEnabled(RegistryEntryV1 vault, boolean issuerPaused) {
+            return vault.status().transfersEnabled() && !issuerPaused;
+        }
+
+        static Availability of(RegistryEntryV1 vault, boolean issuerPaused, boolean frozen, boolean held) {
+            boolean asset = transfersEnabled(vault, issuerPaused);
+            boolean account = asset && !frozen && !held;
+            return new Availability(asset, account, account);
+        }
+    }
+
     private static Map<String, Object> flagView(ControlRecords.IssuerFlagV1 flag) {
         Map<String, Object> view = new LinkedHashMap<>();
         view.put("reasonHash", flag.reasonHash().hex());
@@ -1173,8 +1194,10 @@ final class AssetPaymentsDomainApi implements DomainApi {
             entry.put("freeze", flag.frozen().map(bytes -> flagView(ControlRecords.IssuerFlagV1.decode(bytes)))
                     .orElse(null));
             entry.put("issuerPaused", paused);
-            entry.put("canSend", !frozen && !paused && view.hold().isEmpty());
-            entry.put("canReceive", !frozen && !paused && view.hold().isEmpty());
+            Availability availability = Availability.of(vault, paused, frozen, view.hold().isPresent());
+            entry.put("transfersEnabled", availability.transfersEnabled());
+            entry.put("canSend", availability.canSend());
+            entry.put("canReceive", availability.canReceive());
             entry.put("freezeProof", proof(result, chain.id(), AssetPaymentsContract.frozenKey(flag.vaultId(),
                     accountId), flag.frozen().orElse(null)));
             assets.add(entry);
@@ -1238,6 +1261,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
         bytes.map(ControlRecords.IssuerReceiptV1::decode).ifPresent(receipt -> {
             Map<String, Object> view = new LinkedHashMap<>();
             view.put("action", receipt.action());
+            view.put("reasonHash", receipt.reasonHash().map(Hash32::hex).orElse(null));
             view.put("outcome", receipt.outcome().name());
             view.put("reason", receipt.reason());
             view.put("reasonText", ControlsJson.REFUSALS.get(receipt.reason()));
@@ -1593,9 +1617,10 @@ final class AssetPaymentsDomainApi implements DomainApi {
         view.put("reservedHeight", leaf.reservedHeight());
         view.put("reservedAtMs", leaf.reservedAtMs());
         view.put("status", status.status().name());
-        // D11: a token claim below settlement.min-queued-vault-lovelace never joins a settlement queue; only Exit pays it.
-        boolean queued = vault.map(entry -> entry.asset().isAda()).orElse(true) || amount.signum() == 0
-                || leaf.vaultLovelace().compareTo(chain.info().minQueuedVaultLovelace()) >= 0;
+        // D11, ADR-066 D4: the ledger's own queue rule; a claim that never joins a settlement queue is paid by Exit.
+        boolean queued = vault.map(entry -> AssetPaymentsContract.queuedForSettlement(entry.asset(), amount,
+                leaf.vaultLovelace(), chain.info().minAdaPayout().longValueExact(),
+                chain.info().minQueuedVaultLovelace().longValueExact())).orElse(true);
         view.put("lifecycle", switch (status.status()) {
             case RESERVED -> claim.inOpenBatch() ? "SETTLING" : queued ? "RESERVED" : "EXIT_ONLY";
             case PAID -> "PAID";

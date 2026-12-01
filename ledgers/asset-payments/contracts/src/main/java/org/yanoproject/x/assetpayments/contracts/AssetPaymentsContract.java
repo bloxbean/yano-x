@@ -298,6 +298,21 @@ public final class AssetPaymentsContract {
         return concat(PREFIX, ascii("forced-transfer/"), u64(sequence));
     }
 
+    /**
+     * Whether a reserved claim joins a settlement queue (ADR-059 D7, D11; ADR-066 D4), the one rule the ledger and
+     * the domain API share. An ADA claim and a credit-only token claim queue when they pay at least
+     * {@code min-ada-payout}; below it they are the forced {@code ALL}s of ADR-066 D4, paid by {@code Exit} only. A
+     * token claim queues when its {@code vaultLovelace} reaches {@code settlement.min-queued-vault-lovelace}; below it
+     * a co-signed batch would need a fee-wallet supplement, so {@code Exit} pays it.
+     */
+    public static boolean queuedForSettlement(org.yanoproject.x.assets.contracts.AssetId asset,
+                                              java.math.BigInteger amount, java.math.BigInteger vaultLovelace,
+                                              long minAdaPayout, long minQueuedVaultLovelace) {
+        if (asset.isAda()) return amount.compareTo(java.math.BigInteger.valueOf(minAdaPayout)) >= 0;
+        if (amount.signum() == 0) return vaultLovelace.compareTo(java.math.BigInteger.valueOf(minAdaPayout)) >= 0;
+        return vaultLovelace.compareTo(java.math.BigInteger.valueOf(minQueuedVaultLovelace)) >= 0;
+    }
+
     static byte[] u64(long value) {
         byte[] index = new byte[8];
         for (int i = 0; i < 8; i++) index[i] = (byte) (value >>> (56 - 8 * i));

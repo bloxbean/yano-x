@@ -142,6 +142,54 @@ class AssetControlsDomainApiTest {
         for (String code : ControlRecords.REFUSALS) assertThat(codes.path(code).asText()).isNotBlank();
     }
 
+    /** K5: a sub-minimum forced ALL is reported EXIT_ONLY, as the ledger never queues it; an ordinary claim is not. */
+    @Test
+    void aSubMinimumForcedAllIsReportedExitOnly() throws Exception {
+        ledger.register(alice, bob);
+        java.util.List<PaymentsHarness.Message> deposits = new java.util.ArrayList<>(List.of(ledger.ada(alice,
+                500_000)));
+        deposits.addAll(List.of(ledger.ada(bob, 5_000_000)));
+        ledger.block(deposits.toArray(PaymentsHarness.Message[]::new));
+        ledger.block(ledger.forced(ledger.nextRequest(), alice, PaymentsHarness.ADA_VAULT, null, alice.address()),
+                ledger.forced(ledger.nextRequest(), bob, PaymentsHarness.ADA_VAULT, null, bob.address()));
+        JsonNode small = get(AssetPaymentsDomainApi.WITHDRAWALS, Map.of("account_id",
+                HEX.formatHex(alice.accountId())), Map.of()).path("withdrawals");
+        assertThat(small).hasSize(1);
+        assertThat(small.get(0).path("lifecycle").asText()).isEqualTo("EXIT_ONLY");
+        JsonNode ordinary = get(AssetPaymentsDomainApi.WITHDRAWALS, Map.of("account_id",
+                HEX.formatHex(bob.accountId())), Map.of()).path("withdrawals");
+        assertThat(ordinary.get(0).path("lifecycle").asText()).isEqualTo("RESERVED");
+    }
+
+    /** K7: availability combines the members' status, the issuer pause, the freeze and the hold, in both routes. */
+    @Test
+    void availabilityFollowsBothPausesAndTheAccountRestrictions() throws Exception {
+        ledger.register(alice, bob);
+        ledger.govern(new PaymentsGovernanceV1.AssetStatusChange(USDM_VAULT,
+                org.yanoproject.x.assetpayments.contracts.PaymentsRecords.AssetStatus.TRANSFERS_PAUSED));
+        JsonNode paused = get(AssetPaymentsDomainApi.ACCOUNT_CONTROLS, Map.of("account_id",
+                HEX.formatHex(alice.accountId())), Map.of()).path("assets").get(0);
+        assertThat(paused.path("canSend").asBoolean()).isFalse();
+        assertThat(paused.path("canReceive").asBoolean()).isFalse();
+        assertThat(paused.path("transfersEnabled").asBoolean()).isFalse();
+        ledger.govern(new PaymentsGovernanceV1.AssetStatusChange(USDM_VAULT,
+                org.yanoproject.x.assetpayments.contracts.PaymentsRecords.AssetStatus.ACTIVE));
+        assertThat(get(AssetPaymentsDomainApi.INFO, Map.of(), Map.of()).path("vaults").get(1)
+                .path("transfersEnabled").asBoolean()).isTrue();
+        assertThat(ledger.run(new IssuerCommandV1.PauseTransfers(true, REASON), PAUSER)).contains("");
+        assertThat(get(AssetPaymentsDomainApi.INFO, Map.of(), Map.of()).path("vaults").get(1)
+                .path("transfersEnabled").asBoolean()).isFalse();
+        assertThat(ledger.run(new IssuerCommandV1.PauseTransfers(false, REASON), PAUSER)).contains("");
+        assertThat(ledger.run(new IssuerCommandV1.FreezeAccount(alice.accountId(), REASON), FREEZER)).contains("");
+        JsonNode frozen = get(AssetPaymentsDomainApi.ACCOUNT_CONTROLS, Map.of("account_id",
+                HEX.formatHex(alice.accountId())), Map.of()).path("assets").get(0);
+        assertThat(frozen.path("transfersEnabled").asBoolean()).isTrue();
+        assertThat(frozen.path("canSend").asBoolean()).isFalse();
+        assertThat(get(AssetPaymentsDomainApi.ACCOUNT_CONTROLS, Map.of("account_id",
+                HEX.formatHex(bob.accountId())), Map.of()).path("assets").get(0).path("canSend").asBoolean())
+                .isTrue();
+    }
+
     @Test
     void forcedTransfersAndIssuerReceiptsAreListed() throws Exception {
         ledger.register(alice, bob);
