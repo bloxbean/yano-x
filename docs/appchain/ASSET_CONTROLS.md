@@ -139,6 +139,9 @@ KycAttestationV1 = [domain_id(32), account(28), verifier(28), seq, issued_at_ms,
   for a registered account. While no asset trusts a known verifier, it may only update pairs that already have an
   entry, so its revocations are never lost but it cannot create new entries.
 - One entry at `ap/kyc/<account>/<verifier>` serves every asset that trusts the verifier.
+- `seq` and the times are `0..2^63-1`.
+- The asset's controls show the ledger's flags (`ledgerRequireSender`, `ledgerRequireReceiver`) apart from the
+  substandard's own L1 KYC checks (`l1Kyc`, `NONE` for `yano-x-test`).
 
 An account is **verified** for an asset when it holds an entry from one of the asset's current verifiers whose
 `expires_at_ms` is after the block time. With `require_sender`, a transfer out of an unverified account is refused
@@ -196,8 +199,10 @@ fact carries its state key and proof path.
 | `POST issuer-commands/encode` | The `bodyHex` every signer signs, from a JSON action such as `{"type": "FREEZE_ACCOUNT", "account": ..., "reasonHash": ...}` |
 | `POST issuer-commands/message` | The assembled message from `bodyHex` and each signer's `{coseSign1Hex, coseKeyHex}`, pre-checked against the controls committed now |
 
-Like `intents/message`, the message routes never submit. KYC validity in these routes is judged at this node's clock
-(`checkedAtMs`); the ledger judges at the block time. The client posts `submitBody` to the host's ordinary
+Like `intents/message`, the message routes never submit. KYC validity in these routes is judged at the timestamp of
+the committed block they read (`checkedAtBlockTimeMs`, `checkedAtHeight`), as a transition at that height would judge
+it. The encode routes take unsigned values as JSON integers or decimal strings and refuse fractions; `seq`,
+`issuedAtMs`, `expiresAtMs` and `notAfterMs` are `0..2^63-1`, and a larger one is refused `OUT_OF_RANGE`. The client posts `submitBody` to the host's ordinary
 messages route. The `info` route also shows a controlled vault's current controls.
 
 ## Refusal codes

@@ -283,6 +283,7 @@ final class PaymentsHarness {
 
     /** Incorporates one terminal effect outcome in a new block, before that block's (empty) messages. */
     void effectResult(long timestamp, EffectId id, EffectIntent intent, EffectOutcome outcome) {
+        lastTimestamp = timestamp;
         height++;
         ordinal = 0;
         AppBlock block = new AppBlock(AppBlock.BLOCK_VERSION, CHAIN, height, prevHash, 0, new byte[0], timestamp,
@@ -312,7 +313,11 @@ final class PaymentsHarness {
         };
     }
 
+    /** The timestamp of the latest block applied, which a committed query reads as its block time. */
+    long lastTimestamp;
+
     void block(long timestamp, Message... messages) {
+        lastTimestamp = timestamp;
         height++;
         ordinal = 0;
         byte[] sender = DEFAULT_SENDER;
@@ -342,6 +347,9 @@ final class PaymentsHarness {
             @Override public Optional<byte[]> get(byte[] key) { return PaymentsHarness.this.get(key); }
             @Override public byte[] stateRoot() { return new byte[32]; }
             @Override public long committedHeight() { return height; }
+            @Override public java.util.OptionalLong committedBlockTimestampMs() {
+                return height == 0 ? java.util.OptionalLong.empty() : java.util.OptionalLong.of(lastTimestamp);
+            }
         });
     }
 

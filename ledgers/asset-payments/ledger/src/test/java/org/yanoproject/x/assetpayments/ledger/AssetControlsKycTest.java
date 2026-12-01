@@ -314,8 +314,30 @@ class AssetControlsKycTest {
         ledger.block(ledger.forced(request, alice, USDM_VAULT, null, smartWallet(alice)));
         assertThat(ledger.forcedRecord(request).orElseThrow().outcome())
                 .isEqualTo(PaymentsRecords.ForcedOutcome.RESERVED);
-        ledger.block(ledger.chain.exitMode());
-        assertThat(ledger.ledger.get(AssetPaymentsContract.exitModeKey())).isPresent();
+        // J4: exit mode freezes the root at this height. The unverified holder's reserved claim, its status and the
+        // holder's exit leaf are in that frozen state, so a proof Exit or BalanceExit pays them; no KYC check exists
+        // on that path. (Building and validating the Exit itself is ExitRelayerTest's, in the support module.)
+        Hash32 claimId = ledger.forcedRecord(request).orElseThrow().id().orElseThrow();
+        long frozenHeight = ledger.ledger.height;
+        byte[] claimLeaf = AssetPaymentsWithdrawalTest.RECORDS.claimLeafKey(claimId);
+        byte[] claimStatus = AssetPaymentsWithdrawalTest.RECORDS.claimStatusKey(claimId);
+        byte[] exitLeaf = PaymentsHarness.KEYS.exitLeafKey(USDM_VAULT, alice.accountId());
+        Map<String, byte[]> frozen = new TreeMap<>(ledger.ledger.state);
+        Hash32 tx = ledger.chain.nextTx();
+        ledger.block(OpenVaultFixture.Chain.l1(OpenVaultFixture.EXIT, tx, 0,
+                new org.yanoproject.x.assets.contracts.ExitModeObservationV1(tx, 0, 1_000,
+                        Hash32.of(OpenVaultFixture.L1_BLOCK), Hash32.of(filled(32, 0x5f)), frozenHeight,
+                        PaymentsHarness.T0).encode()));
+        assertThat(PaymentsRecords.ExitModeV1.decode(ledger.ledger.get(AssetPaymentsContract.exitModeKey())
+                .orElseThrow()).frozenHeight()).isEqualTo(frozenHeight);
+        for (byte[] key : List.of(claimLeaf, claimStatus, exitLeaf)) {
+            String hex = HexFormat.of().formatHex(key);
+            assertThat(frozen).as(hex).containsKey(hex);
+            assertThat(ledger.ledger.state.get(hex)).as(hex).isEqualTo(frozen.get(hex));
+        }
+        assertThat(AssetPaymentsWithdrawalTest.status(ledger.ledger, claimId).orElseThrow().status())
+                .isEqualTo(org.yanoproject.x.assets.contracts.SettlementRecords.ClaimStatus.RESERVED);
+        assertThat(ledger.ledger.minAda(USDM_VAULT, alice)).isPositive();
     }
 
     // ------------------------------------------------------------------ I65, I62

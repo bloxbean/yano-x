@@ -2128,6 +2128,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                     yield SettlementQueries.encodeCounters(state.committedHeight(),
                             new AssetAccounts(AssetPaymentsContract.PREFIX, store).counters(vaultId));
                 }
+                // ADR-066 D6a (J3): the committed block's time, so a view judges expiry as a transition there would.
+                case ControlViews.BLOCK_TIME -> ControlViews.blockTime(state.committedBlockTimestampMs());
                 case PaymentsGovernanceV1.STATUS_QUERY -> new PaymentsGovernanceV1.Status(
                         PaymentsGovernance.sequence(store),
                         store.get(AssetPaymentsContract.governanceProposalsKey())

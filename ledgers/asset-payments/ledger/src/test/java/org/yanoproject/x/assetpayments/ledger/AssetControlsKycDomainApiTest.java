@@ -59,7 +59,8 @@ class AssetControlsKycDomainApiTest {
     }
 
     /** Encodes, signs with {@code signer} and assembles; returns the assembler's answer. */
-    JsonNode assemble(TestWallet verifier, TestWallet signer, TestWallet account, long seq, long expires, int status)
+    JsonNode assemble(TestWallet verifier, TestWallet signer, TestWallet account, long seq, long expires,
+                      int status)
             throws Exception {
         JsonNode encoded = call(AssetPaymentsDomainApi.KYC_ENCODE, DomainHttpMethod.POST, Map.of(), Map.of(),
                 request(verifier, account, seq, expires), 200);
@@ -87,6 +88,83 @@ class AssetControlsKycDomainApiTest {
         assertThat(assemble(V1, V1, carol, 1, far, 422).path("error").asText()).isEqualTo("UNKNOWN_ACCOUNT");
         assertThat(assemble(V1, V2, alice, 2, far, 422).path("error").asText()).isEqualTo("NOT_AUTHORIZED");
         assertThat(assemble(V1, V1, alice, 2, 0, 200).path("revocation").asBoolean()).isTrue();
+    }
+
+    /** J1: seq and the times are 0..2^63-1; a larger one is refused before signing and before submitting. */
+    @Test
+    void aSeqBeyondTwoToTheSixtyThreeIsRefusedWithAClearError() throws Exception {
+        ledger.register(alice);
+        Map<String, Object> edge = new LinkedHashMap<>(request(V1, alice, 1, FUTURE));
+        edge.put("seq", "9223372036854775807");
+        assertThat(call(AssetPaymentsDomainApi.KYC_ENCODE, DomainHttpMethod.POST, Map.of(), Map.of(), edge, 200)
+                .path("bodyHex").asText()).isNotEmpty();
+        Map<String, Object> over = new LinkedHashMap<>(edge);
+        over.put("seq", new java.math.BigInteger("9223372036854775808"));
+        assertThat(call(AssetPaymentsDomainApi.KYC_ENCODE, DomainHttpMethod.POST, Map.of(), Map.of(), over, 422)
+                .path("error").asText()).isEqualTo("OUT_OF_RANGE");
+        // A body built elsewhere with seq = 2^63 is refused by the assembler too.
+        String body = HEX.formatHex(new KycAttestationV1.Body(PaymentsHarness.DOMAIN, alice.accountId(),
+                V1.keyHash(), 1, PaymentsHarness.T0, FUTURE, CLAIMS).encode()).replace("581c"
+                + HEX.formatHex(V1.keyHash()) + "01", "581c" + HEX.formatHex(V1.keyHash()) + "1b8000000000000000");
+        byte[][] cose = V1.signData(HEX.parseHex(body));
+        assertThat(call(AssetPaymentsDomainApi.KYC_MESSAGE, DomainHttpMethod.POST, Map.of(), Map.of(),
+                Map.of("bodyHex", body, "coseSign1Hex", HEX.formatHex(cose[0]), "coseKeyHex",
+                        HEX.formatHex(cose[1])), 422).path("error").asText()).isEqualTo("OUT_OF_RANGE");
+        // The largest seq is accepted end to end.
+        JsonNode accepted = assemble(V1, V1, alice, Long.MAX_VALUE, FUTURE, 200);
+        ledger.block(new PaymentsHarness.Message(KycAttestationV1.TOPIC,
+                HEX.parseHex(accepted.path("bodyHex").asText())));
+        assertThat(AssetControlsKycTest.entry(ledger, alice, V1).orElseThrow().seq()).isEqualTo(Long.MAX_VALUE);
+    }
+
+    /** J2: a fractional or exponent value is refused, never truncated (0.5 is not a revocation). */
+    @Test
+    void fractionalValuesAreRefusedInBothEncoders() throws Exception {
+        Map<String, Object> fraction = new LinkedHashMap<>(request(V1, alice, 1, FUTURE));
+        fraction.put("expiresAtMs", 0.5);
+        assertThat(call(AssetPaymentsDomainApi.KYC_ENCODE, DomainHttpMethod.POST, Map.of(), Map.of(), fraction, 400)
+                .path("error").asText()).isEqualTo("INVALID_EXPIRESATMS");
+        Map<String, Object> exponent = new LinkedHashMap<>(request(V1, alice, 1, FUTURE));
+        exponent.put("seq", "1e3");
+        call(AssetPaymentsDomainApi.KYC_ENCODE, DomainHttpMethod.POST, Map.of(), Map.of(), exponent, 400);
+        Map<String, Object> issuer = new LinkedHashMap<>(Map.of("vaultId", USDM_VAULT.hex(), "notAfterMs", 1.5,
+                "action", Map.of("type", "UNFREEZE_ACCOUNT", "account", HEX.formatHex(alice.accountId()))));
+        assertThat(call(AssetPaymentsDomainApi.ISSUER_ENCODE, DomainHttpMethod.POST, Map.of(), Map.of(), issuer, 400)
+                .path("error").asText()).isEqualTo("INVALID_NOTAFTERMS");
+    }
+
+    /** J3: expiry is judged at the committed block's time, never this node's clock, and that time is returned. */
+    @Test
+    void kycIsJudgedAtTheCommittedBlockTime() throws Exception {
+        ledger.register(alice);
+        // Expires two blocks ahead in block time: valid now, not after; long past by any wall clock today.
+        long expires = ledger.now() + 2_000;
+        ledger.block(AssetControlsKycTest.attest(V1, alice, 1, expires));
+        JsonNode valid = get(AssetPaymentsDomainApi.ACCOUNT_KYC, Map.of("account_id",
+                HEX.formatHex(alice.accountId())));
+        assertThat(valid.path("checkedAtBlockTimeMs").asLong()).isEqualTo(ledger.now());
+        assertThat(valid.path("checkedAtHeight").asLong()).isEqualTo(ledger.ledger.height);
+        assertThat(valid.path("assets").get(0).path("verified").asBoolean()).isTrue();
+        assertThat(get(AssetPaymentsDomainApi.ACCOUNT_CONTROLS, Map.of("account_id",
+                HEX.formatHex(alice.accountId()))).path("kyc").path("checkedAtBlockTimeMs").asLong())
+                .isEqualTo(ledger.now());
+        ledger.block();
+        assertThat(ledger.now()).isEqualTo(expires);
+        assertThat(get(AssetPaymentsDomainApi.ACCOUNT_KYC, Map.of("account_id", HEX.formatHex(alice.accountId())))
+                .path("assets").get(0).path("verified").asBoolean()).isFalse();
+    }
+
+    /** J5: the ledger's KYC flags and the substandard's own L1 KYC checks are shown apart. */
+    @Test
+    void theLedgerPolicyAndTheL1ChecksAreShownApart() throws Exception {
+        ledger.register(alice);
+        JsonNode kyc = get(AssetPaymentsDomainApi.CONTROLS, Map.of("vault_id", USDM_VAULT.hex()))
+                .path("controls").path("kyc");
+        assertThat(kyc.path("ledgerRequireSender").asBoolean()).isTrue();
+        assertThat(kyc.path("ledgerRequireReceiver").asBoolean()).isFalse();
+        assertThat(kyc.path("l1Kyc").asText()).isEqualTo("NONE");
+        assertThat(get(AssetPaymentsDomainApi.ACCOUNT_KYC, Map.of("account_id", HEX.formatHex(alice.accountId())))
+                .path("assets").get(0).path("l1Kyc").asText()).isEqualTo("NONE");
     }
 
     @Test

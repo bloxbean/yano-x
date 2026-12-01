@@ -43,6 +43,8 @@ final class ControlViews {
     static final String ISSUER_RECEIPT = "asset-payments/issuer-receipt";
     static final String FORCED_TRANSFERS = "asset-payments/forced-transfers";
     static final String KYC_STATUS = "asset-payments/kyc-status";
+    /** {@code h''} -> {@code [block_time_ms] / []}: the committed block's timestamp, when the host knows it. */
+    static final String BLOCK_TIME = "asset-payments/block-time";
     static final String KYC_ENTRY = "asset-payments/kyc-entry";
     static final String KYC_VERIFIER = "asset-payments/kyc-verifier";
     static final String KYC_VERIFIERS = "asset-payments/kyc-verifiers";
@@ -188,6 +190,18 @@ final class ControlViews {
     }
 
     // ------------------------------------------------------------------ request and response codecs
+
+    static byte[] blockTime(java.util.OptionalLong time) {
+        Array out = new Array();
+        time.ifPresent(value -> out.add(AssetCbor.uint(value)));
+        return AssetCbor.encode(out);
+    }
+
+    static java.util.OptionalLong decodeBlockTime(byte[] payload) {
+        List<DataItem> items = AssetCbor.decodeArray(payload, 0, 1).getDataItems();
+        return items.isEmpty() ? java.util.OptionalLong.empty()
+                : java.util.OptionalLong.of(AssetCbor.uintLong(items.getFirst()));
+    }
 
     static byte[] kycEntryRequest(byte[] accountId, byte[] verifier) {
         Array array = new Array();

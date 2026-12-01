@@ -20,6 +20,7 @@ import org.yanoproject.x.assetpayments.contracts.PaymentsRecords.RegistryEntryV1
 import org.yanoproject.x.assets.contracts.AssetAccounts;
 import org.yanoproject.x.assets.contracts.AssetId;
 import org.yanoproject.x.assets.contracts.CardanoAddresses;
+import org.yanoproject.x.assets.contracts.Cip113Requirements;
 import org.yanoproject.x.assets.contracts.ClaimLeafV1;
 import org.yanoproject.x.assets.contracts.DepositAdmission;
 import org.yanoproject.x.assets.contracts.DepositDatumV1;
@@ -1129,6 +1130,15 @@ final class AssetPaymentsDomainApi implements DomainApi {
         view.put("issuerPause", pair.second().map(bytes -> flagView(ControlRecords.IssuerFlagV1.decode(bytes)))
                 .orElse(null));
         view.put("issuerTopic", IssuerCommandV1.TOPIC);
+        // J5: the ledger's current KYC flags and the L1 substandard's own KYC checks, shown apart.
+        Optional<AssetControlsV1.KycPolicyV1> policy = controls.filter(value -> value.has(AssetControlsV1.KYC))
+                .flatMap(AssetControlsV1::kyc);
+        Map<String, Object> kyc = new LinkedHashMap<>();
+        kyc.put("ledgerRequireSender", policy.map(AssetControlsV1.KycPolicyV1::requireSender).orElse(false));
+        kyc.put("ledgerRequireReceiver", policy.map(AssetControlsV1.KycPolicyV1::requireReceiver).orElse(false));
+        kyc.put("l1Kyc", chain.vault(vaultId).flatMap(RegistryEntryV1::custody)
+                .map(custody -> Cip113Requirements.l1KycChecks(custody.substandard())).orElse("NONE"));
+        view.put("kyc", kyc);
         view.put("proof", proof(result, chain.id(), AssetPaymentsContract.controlsKey(vaultId),
                 pair.first().orElse(null)));
         view.put("pauseProof", proof(result, chain.id(), AssetPaymentsContract.issuerPauseKey(vaultId),
@@ -1160,9 +1170,9 @@ final class AssetPaymentsDomainApi implements DomainApi {
     }
 
     /**
-     * ADR-066 D6a: one account's KYC per controlled asset, from one committed read: the asset's policy (only while
-     * {@code KYC} is set), each trusted verifier's entry, and whether the account counts as verified at
-     * {@code nowMs}. The ledger judges at the block time; this node's clock makes the answer advisory.
+     * ADR-066 D6a: one account's KYC per controlled asset, from committed reads at INFO's point: the asset's policy
+     * (only while {@code KYC} is set), each trusted verifier's entry, and whether the account counts as verified at
+     * {@code blockTimeMs}, the timestamp of that committed block (J3), as a transition there would judge it.
      */
     private record Kyc(Hash32 vaultId, Optional<AssetControlsV1.KycPolicyV1> policy,
                        List<ControlViews.KycPair> entries, boolean verified) {
@@ -1175,7 +1185,21 @@ final class AssetPaymentsDomainApi implements DomainApi {
         }
     }
 
-    private Map<Hash32, Kyc> kyc(Chain chain, byte[] accountId, long nowMs) {
+    /** The committed block's time at INFO's point (J3); empty before the first block. */
+    private java.util.OptionalLong blockTime(Chain chain) {
+        return ControlViews.decodeBlockTime(at(chain, ControlViews.BLOCK_TIME, new byte[0]).payload());
+    }
+
+    private Map<String, Object> checkedAt(Chain chain, java.util.OptionalLong time) {
+        Map<String, Object> view = new LinkedHashMap<>();
+        view.put("checkedAtBlockTimeMs", time.isPresent() ? time.getAsLong() : null);
+        view.put("checkedAtHeight", chain.result().committedHeight());
+        return view;
+    }
+
+    private Map<Hash32, Kyc> kyc(Chain chain, byte[] accountId, java.util.OptionalLong blockTimeMs) {
+        // Before any block there is no attestation, so nothing is verified; Long.MAX_VALUE expires everything.
+        long nowMs = blockTimeMs.orElse(Long.MAX_VALUE);
         Map<Hash32, Kyc> out = new LinkedHashMap<>();
         for (ControlViews.KycVault vault : ControlViews.decodeKycStatus(at(chain, ControlViews.KYC_STATUS,
                 accountId).payload())) {
@@ -1190,14 +1214,15 @@ final class AssetPaymentsDomainApi implements DomainApi {
 
     /** ADR-066 D6a: the account's KYC per controlled asset, with each entry's proof. */
     private DomainApiResponse accountKyc(Chain chain, byte[] accountId) {
-        long now = System.currentTimeMillis();
+        java.util.OptionalLong time = blockTime(chain);
+        long now = time.orElse(Long.MAX_VALUE);
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("chainId", chain.id());
         out.put("accountId", HEX.formatHex(accountId));
         out.put("committed", committed(chain.result()));
-        out.put("checkedAtMs", now);
+        out.putAll(checkedAt(chain, time));
         List<Object> assets = new ArrayList<>();
-        for (Kyc kyc : kyc(chain, accountId, now).values()) {
+        for (Kyc kyc : kyc(chain, accountId, time).values()) {
             RegistryEntryV1 vault = chain.vault(kyc.vaultId()).orElseThrow(() -> new Moved(
                     "the KYC view names vault " + kyc.vaultId().hex() + ", which INFO does not list"));
             Map<String, Object> view = entryView(chain, vault);
@@ -1205,6 +1230,9 @@ final class AssetPaymentsDomainApi implements DomainApi {
             view.put("requireSender", kyc.policy().map(AssetControlsV1.KycPolicyV1::requireSender).orElse(false));
             view.put("requireReceiver", kyc.policy().map(AssetControlsV1.KycPolicyV1::requireReceiver)
                     .orElse(false));
+            // J5: the ledger's policy and the L1 substandard's own checks, shown apart.
+            view.put("l1Kyc", vault.custody().map(custody -> Cip113Requirements.l1KycChecks(custody.substandard()))
+                    .orElse("NONE"));
             view.put("verified", kyc.verified());
             view.put("canSendByKyc", kyc.sendOk());
             view.put("canReceiveByKyc", kyc.receiveOk());
@@ -1275,14 +1303,15 @@ final class AssetPaymentsDomainApi implements DomainApi {
 
     /** ADR-066 D6a: the canonical attestation body a verifier signs with CIP-30 {@code signData}. */
     private DomainApiResponse kycEncode(Chain chain, JsonNode body) {
+        Map<String, Long> values = new LinkedHashMap<>();
         for (String field : List.of("seq", "issuedAtMs", "expiresAtMs")) {
-            if (!body.path(field).canConvertToLong() || body.path(field).asLong() < 0) {
-                throw new BadRequest("INVALID_" + field.toUpperCase(Locale.ROOT), field + " is a non-negative integer");
-            }
+            BigInteger value = unsigned(body, field);
+            if (value.compareTo(BigInteger.valueOf(Long.MAX_VALUE)) > 0) return outOfRange(field);
+            values.put(field, value.longValueExact());
         }
         KycAttestationV1.Body attestation = new KycAttestationV1.Body(chain.domainId(),
                 PaymentsIntentJson.hex(body, "account", 28), PaymentsIntentJson.hex(body, "verifier", 28),
-                body.path("seq").asLong(), body.path("issuedAtMs").asLong(), body.path("expiresAtMs").asLong(),
+                values.get("seq"), values.get("issuedAtMs"), values.get("expiresAtMs"),
                 Hash32.of(PaymentsIntentJson.hex(body, "claimsHash", 32)));
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("chainId", chain.id());
@@ -1298,8 +1327,17 @@ final class AssetPaymentsDomainApi implements DomainApi {
      * untrusted verifier only updating an existing pair) against committed state. It never submits.
      */
     private DomainApiResponse kycMessage(Chain chain, JsonNode body) {
-        KycAttestationV1 attestation = KycAttestationV1.assemble(KycAttestationV1.Body.decode(
-                PaymentsIntentJson.parseHex(text(body, "bodyHex"), PaymentsIntentJson.ANY)),
+        byte[] bodyBytes = PaymentsIntentJson.parseHex(text(body, "bodyHex"), PaymentsIntentJson.ANY);
+        // J1: seq and the times are 0..2^63-1; a larger one would never land, so the verifier is told here.
+        List<co.nstant.in.cbor.model.DataItem> fields = AssetCbor.decodeArray(bodyBytes, 7).getDataItems();
+        String[] names = {"seq", "issuedAtMs", "expiresAtMs"};
+        for (int i = 0; i < names.length; i++) {
+            if (AssetCbor.uint(fields.get(3 + i), org.yanoproject.x.assets.contracts.Quantities.MAX_U64)
+                    .compareTo(BigInteger.valueOf(Long.MAX_VALUE)) > 0) {
+                return outOfRange(names[i]);
+            }
+        }
+        KycAttestationV1 attestation = KycAttestationV1.assemble(KycAttestationV1.Body.decode(bodyBytes),
                 PaymentsIntentJson.parseHex(text(body, "coseSign1Hex"), PaymentsIntentJson.ANY),
                 PaymentsIntentJson.parseHex(text(body, "coseKeyHex"), PaymentsIntentJson.ANY));
         org.yanoproject.x.walletauth.CoseSign1Verifier.Verified verified;
@@ -1386,9 +1424,9 @@ final class AssetPaymentsDomainApi implements DomainApi {
         out.put("holdProof", proof(result, chain.id(), AssetPaymentsContract.accountHoldKey(accountId),
                 view.hold().orElse(null)));
         List<Object> assets = new ArrayList<>();
-        long now = System.currentTimeMillis();
-        Map<Hash32, Kyc> kyc = kyc(chain, accountId, now);
-        out.put("kycCheckedAtMs", now);
+        java.util.OptionalLong time = blockTime(chain);
+        Map<Hash32, Kyc> kyc = kyc(chain, accountId, time);
+        out.put("kyc", checkedAt(chain, time));
         for (ControlViews.VaultFlag flag : view.vaults()) {
             RegistryEntryV1 vault = chain.vault(flag.vaultId()).orElseThrow(() -> new Moved(
                     "the account controls name vault " + flag.vaultId().hex() + ", which INFO does not list"));
@@ -1503,9 +1541,10 @@ final class AssetPaymentsDomainApi implements DomainApi {
         } else {
             commandId = Hash32.of(PaymentsIntentJson.hex(body, "commandId", 32));
         }
-        if (!body.path("notAfterMs").canConvertToLong()) throw new BadRequest("INVALID_NOT_AFTER", "notAfterMs");
+        BigInteger notAfter = unsigned(body, "notAfterMs");
+        if (notAfter.compareTo(BigInteger.valueOf(Long.MAX_VALUE)) > 0) return outOfRange("notAfterMs");
         IssuerCommandV1.Body command = new IssuerCommandV1.Body(chain.domainId(), vaultId,
-                ControlsJson.parseAction(body.path("action")), commandId, body.path("notAfterMs").asLong());
+                ControlsJson.parseAction(body.path("action")), commandId, notAfter.longValueExact());
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("chainId", chain.id());
         out.put("vaultId", vaultId.hex());
@@ -2215,6 +2254,26 @@ final class AssetPaymentsDomainApi implements DomainApi {
         } catch (IllegalArgumentException invalid) {
             throw new BadRequest("INVALID_" + name.toUpperCase(Locale.ROOT), name + " must be 32 bytes of hex");
         }
+    }
+
+    /**
+     * J2: an unsigned integer field, a JSON integer or a decimal string, never a fraction or an exponent form
+     * ({@code 0.5} is refused rather than read as 0); its range is the caller's to check.
+     */
+    static BigInteger unsigned(JsonNode body, String field) {
+        JsonNode value = body.path(field);
+        String digits = value.isIntegralNumber() ? value.bigIntegerValue().toString()
+                : value.isTextual() ? value.asText() : "";
+        if (!digits.matches("0|[1-9][0-9]{0,39}")) {
+            throw new BadRequest("INVALID_" + field.toUpperCase(Locale.ROOT), field + " must be a non-negative"
+                    + " integer, as a JSON integer or a decimal string");
+        }
+        return new BigInteger(digits);
+    }
+
+    private DomainApiResponse outOfRange(String field) {
+        return error(422, "OUT_OF_RANGE", field + " is 0..2^63-1 (9223372036854775807): the ledger stores no larger"
+                + " value, so a message carrying one would never be accepted");
     }
 
     private static String text(JsonNode body, String field) {
