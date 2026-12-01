@@ -1,6 +1,6 @@
 # ADR-066 — Asset controls in the payment ledger, and `asset-payments` as a composable machine
 
-- **Status:** Proposed (2026-12-01, r1).
+- **Status:** Proposed (2026-12-01, r2). r2 answers review round 1 (revision history).
 - **Extends:** ADR-059 r26 (the asset gateway and the `asset-payments` ledger), ADR-061 r7 (CIP-113
   custody) and ADR-065 r18 (the open vault). All three are Accepted in PR #120.
 - **Builds on (Yano X app layer):** app-layer/031.1 (declarative event bindings), app-layer/031.3
@@ -13,11 +13,15 @@
 - **Numbering note:** core Yano uses 062–064 and Yano X uses 065; 066 is unused in both
   repositories and in every open pull request.
 - **Risk:** high. It gives an asset's issuer a signed power to move ledger balances, amends 061-I36,
-  and changes the execution form of a machine that moves real Cardano value.
+  and runs a machine that moves real Cardano value inside a composite.
 
-**Notation.** As in ADR-065: `059-D8g`, `061-D14`, `065-D6` name items of those ADRs; plain D1, I59
+**Notation.** As in ADR-065: `059-D8`, `061-D14`, `065-D6` name items of those ADRs; plain D1, I59
 are this ADR's. Invariant numbers continue the shared series (059: I1–I33, 061: I34–I48, 065:
-I49–I58). No on-chain validator changes, so no V rule is added.
+I49–I58). No validator **code** changes; a composite chain instantiates the existing validators with
+different parameters (D8).
+
+**Structure.** Part A (D1–D6, milestone M1) adds the controls to the standalone machine and stands
+alone. Part B (D7–D8, milestones M2–M3) makes the machine composable.
 
 ## 1. Context
 
@@ -65,26 +69,25 @@ They are not available to `asset-payments`:
 1,962 lines) implements `AppStateMachine` directly (l.153) and applies a whole block in `apply`
 (l.321-359):
 
-- It reads six kinds of L1 observations by topic (deposits, CIP-113 wiring, payouts, forced
-  requests, exit mode, shard bootstrap and anchors), each through
-  `context.l1ObservationAt(originalMessageIndex)` (l.331-351).
-- It has per-block duties that belong to no message: pruning single-use intent markers
-  (l.468-479), dropping expired session grants (l.1089-1090), and queueing and flushing settlement
-  batches as effects (`flushSettlementBatches`, l.359 and l.1634).
+- At block start it writes genesis state (`ensureGenesis`, l.325) and prunes expired single-use
+  intent markers (l.326, l.468-479).
+- It reads L1 observations through `context.l1ObservationAt(originalMessageIndex)` in five topic
+  branches (l.330-350): deposits, CIP-113 wiring, payouts, forced requests, and a gate branch
+  (`gateTopic`) for exit mode, shard bootstrap and anchors.
+- It handles intents and governance commands in block order, and then flushes settlement batches as
+  effects (`flushSettlementBatches`, l.359, l.1634). The flush reacts to the effect emitter: a
+  limit refusal parks the queue cursor, and any other refusal drops only that batch's staged writes
+  (l.1629-1693).
 - Intents authorize themselves: the owner's CIP-8 signature or a session key's signature travels in
   the body (`PaymentsMessageV1`: `Owner`, `Session`, `Rotation`). The envelope sender is the node
   the client posted to, and the machine ignores it for intents; it uses it only for governance
   (l.509).
+- An authenticated intent that fails a business check still consumes its single-use marker and
+  writes a `REJECTED` receipt (l.977-997, 059-D14 "Receipts").
 
-The framework already has the dual-mode pattern this ADR needs. `BalancesStateMachine` exposes its
+The framework already has the dual-mode pattern Part B uses. `BalancesStateMachine` exposes its
 kernel through `transitionKernel()` (l.69), and its standalone `apply` decodes each message, calls
-the same `decide`, and commits with `TransitionPlans.commitIfApproved` (l.103-117). The same
-machine therefore runs standalone or as a composite component.
-
-Two framework pieces are missing for `asset-payments`. `TransitionContext`
-(`framework/api/.../transition/TransitionContext.java`) carries height, timestamp, index, message
-id, topic and sender, but not the sequenced L1 observation. And a kernel has no block-boundary
-step.
+the same `decide`, and commits with `TransitionPlans.commitIfApproved` (l.103-117).
 
 ### 1.4 What already exists at the asset level
 
@@ -94,10 +97,18 @@ Asset-level brakes exist and stay:
   `WIND_DOWN` and `RETIRED` by threshold governance (059-D14, 065-D6). `TRANSFERS_PAUSED` is an
   asset freeze in the ledger.
 - `ASSET_HOLD` / `ASSET_RESUME` put a CIP-113 asset in `ISSUER_HOLD` after an issuer event
-  (061-D14): deposits are held, transfers and voluntary withdrawals refused, forced withdrawals and
-  proof exits unchanged.
+  (061-D14): deposits are recorded `UNCREDITED(ASSET_HELD)`, transfers and voluntary withdrawals
+  are refused, forced withdrawals and proof exits are unchanged.
 
 What is missing is control of **one account**, and a seizure that lands on that account.
+
+### 1.5 The guarantee for issuer-controlled assets is already conditional
+
+For a CIP-113 asset, 061-D14 (decided by the maintainer) already states that the issuer can freeze
+the vault and block every exit of that asset, including the min-ADA held with it, and that "the
+escape hatch does not override the issuer" (items 1, 6, 9). That is the `ISSUER_CONTROLLED` label,
+and this ADR does not change it. It adds no new way for the issuer or anyone else to block an exit
+(I62).
 
 ## 2. Goals and non-goals
 
@@ -106,21 +117,21 @@ What is missing is control of **one account**, and a seizure that lands on that 
 1. An issuer of a CIP-113 asset can freeze and unfreeze one account for that asset in the ledger,
    and seize from it, with its own signatures, when the asset declared these powers at genesis.
 2. Members can put one account on hold across the domain by threshold governance.
-3. No control ever stops the escape hatch or loses a deposit: funds are never locked by the ledger.
-4. `asset-payments` exposes a transition kernel, so it can be a component of a declarative
-   composite: a binding source, a pass-through binding target, and a component that admission
-   rules attach to.
+3. No control refuses or drops an L1-driven step, and none stops the escape hatch.
+4. `asset-payments` can be a component of a declarative composite: a binding source, a
+   pass-through binding target, and a component that admission rules attach to.
 5. The standalone machine keeps working, with the same state, receipts and effects as before for
    everything it already does.
 
 ### 2.2 Non-goals
 
-- Any change to on-chain validators or to how L1 enforces an issuer's rules.
+- Any change to validator code or to how L1 enforces an issuer's rules.
 - Issuer controls for assets that are not CIP-113 (D1 explains why).
 - Burning ("wipe") in the ledger. It changes liabilities and needs a coordinated L1 burn.
-- **Program accounts**: accounts whose debits a component authorizes without a fresh user
-  signature (escrow released by an approval). That needs the delegation policy that 031.1 §13.5
-  deferred and gets its own ADR (Q7).
+- **Conditional payments and program accounts**: a payment that can execute only when another
+  component's condition holds, or an account whose debits a component authorizes without a fresh
+  user signature. Both need the delegation policy that 031.1 §13.5 deferred, and get their own ADR
+  (Q7).
 - Converting a running standalone chain into a composite in place. A composite has a different
   state namespace (031.3 §5.13), so that is a new chain.
 
@@ -128,14 +139,10 @@ What is missing is control of **one account**, and a seizure that lands on that 
 
 | Actor | New power | Bound |
 |---|---|---|
-| **Issuer** (the asset's pinned control authority) | Freeze, unfreeze and seize one account's balance of its own asset in the ledger. | Only for an asset whose genesis registry entry declares the power (D2). Only with the pinned key set's threshold of signatures (D3). Seizure moves available balance to another registered account; it never mints, burns, or touches reserved claims (D5). Never another asset (I60). |
-| **Members** | Hold one account across the domain by threshold governance. | Refusals only; the hold is in the decision history (D6). They already could censor by not sequencing; this makes it visible. |
-| **Composite author** | Bind payment events to other machines; attach admission rules. | Rules only refuse. Bindings carry the originator's authority and the user's signed intent byte for byte (031.1 §5.11). Neither can refuse or undo an L1-driven step (I59). |
-| **Holder** | None. | Gains a stated label: which controls exist on each asset (D9). |
-
-The trust model of 061 is unchanged in one respect that matters: the issuer could already freeze
-and seize on L1. D1 makes the ledger **mirror** those powers, at a finer grain, and never exceed
-them.
+| **Issuer** (the asset's current control authority) | Freeze, unfreeze and seize one account's balance of its own asset in the ledger; rotate its authority. | Only for an asset whose genesis registry entry declares the power (D2). Only with the current authority's threshold of signatures (D3). Seizure moves available balance to another registered account; it never mints, burns, or touches reserved claims (D5). Never another asset, never after exit mode (I60). |
+| **Members** | Hold one account across the domain; clear an issuer's powers. | Refusals only, in the decision history (D6). Clearing a power can only remove it (D2). Members could already censor by not sequencing; this makes it visible. |
+| **Composite author** | Bind payment events to other machines; attach admission rules. | Rules only refuse. Bindings carry the originator's authority and the user's signed intent byte for byte (031.1 §5.11). Neither can reach an L1-driven, governance or issuer step (I59). |
+| **Holder** | None. | Sees which controls exist on each asset (D9). |
 
 ## 4. Pinned references
 
@@ -143,22 +150,23 @@ them.
 |---|---|---|
 | CIP-0113 | cardano-foundation/CIPs `e759a4a56c03c87175f3561b136283398fefccfe` (the commit 061 pins) | Substandard components and third-party logic (l.82-87); third-party actions and seizure balance rules (l.411-450); unfracking and per-policy freezes (l.452-462); substandard verification (l.630, l.675); existing substandards and the admin set (l.798-819). |
 | app-layer/031.1 | as in this branch | Composability rules (§5.10), cascade atomicity (§1.5, §5.6), effect boundaries (§5.7), authority of derived commands (§5.11), deferred delegation policy (§13.5), rejected adapter (§13.10). |
-| app-layer/031.3 | as in this branch | Forbid-only rules (§1.3), inputs (§1.4), slots (§1.5), single-machine usage (§5.13). |
+| app-layer/031.3 | as in this branch | Forbid-only rules (§1.3), inputs (§1.4), slots (§1.5), command view (§5.4), single-machine usage (§5.13). |
 | app-layer/031.4 | as in this branch | State reads (§1.1), governed parameters (§1.3, §6.1). |
 
-## 5. Decisions
+# Part A — Controls (milestone M1)
 
 ### D1. Two kinds of control, and one principle
 
 | Kind | Examples | Effect on funds |
 |---|---|---|
-| **Refusal** | Account freeze, account hold, asset `TRANSFERS_PAUSED`, KYC limits | Refuses ledger operations. The holder can always leave through the escape hatch (059-D8g), so nothing is locked. |
+| **Refusal** | Account freeze, account hold, asset `TRANSFERS_PAUSED`, KYC limits | Refuses ledger transfers and voluntary withdrawals. The holder can always leave through the escape hatch (059-D8g), so nothing is locked. |
 | **Balance change** | Seizure | Moves a balance between accounts. Total liabilities of the asset are unchanged. |
 
-**Principle: the ledger mirrors an issuer's L1 powers and never exceeds them.** A balance change is
-allowed only for an asset whose own L1 rules already let the issuer take tokens without the
-holder's consent, and only by that issuer. For any other asset nobody can move a holder's balance
-without the holder's signature, which is 059's guarantee today.
+**Principle: the ledger mirrors an issuer's L1 powers and does not exceed them.** A balance change
+is allowed only for an asset whose own L1 rules already let the issuer take tokens without the
+holder's consent, and only by that issuer, under the authority it currently holds (D2). For any
+other asset nobody can move a holder's balance without the holder's signature, which is 059's
+guarantee today.
 
 Refusals are allowed for any asset, by issuers (on their own asset) and by members (D6), because
 they never lock funds.
@@ -167,27 +175,42 @@ Consequence: issuer controls (D2–D5) are offered only for **CIP-113 vaults** w
 permissioned third-party logic (061-D12 requirement 1). Open-vault lanes cannot be CIP-113
 (065-D6 item 5), so lanes never carry issuer controls.
 
+**Escape hatch required.** A chain may enable issuer controls or `ACCOUNT_HOLD` only when it
+configures the complete, pin-checked forced-withdrawal and exit-mode path (059-D8g: `forced.*` and
+the exit-mode observer). A dedicated-only chain may omit those settings
+(`AssetPaymentsSettings.java:370-394`); on such a chain a refusal could not be escaped, so genesis
+validation refuses the controls there.
+
 ### D2. Controls are declared at genesis in the vault's registry entry
 
-A CIP-113 vault's genesis registry entry gains an optional `AssetControlsV1`:
+A CIP-113 vault's genesis registry entry gains an optional trailing `AssetControlsV1`, decoded like
+the optional `custody` element (`PaymentsRecords.java:225-227`), so entries without controls keep
+their bytes:
 
 ```
 AssetControlsV1 = [
-  authority : [threshold : uint, keys : [+ bytes .size 28]],   ; issuer admin key hashes, 1..8
+  authority : Authority,
   powers    : uint,                                            ; bit 0 FREEZE, bit 1 SEIZE
 ]
+Authority = [threshold : uint, keys : [+ bytes .size 28]]      ; issuer admin key hashes, 1..8
 ```
 
 - Absent means no issuer controls; that is the default and today's behaviour.
-- The authority is the issuer's key set, not the operator's. At genesis, members check that it
-  equals the substandard's admin set at registration, the same way 061-D12 pins the registry-node
-  baseline. It is informational after that: a later L1 rewrite of the admin set is registry-node
-  drift (061-D14) and does not change the ledger's authority.
-- **Genesis-fixed, like the vault set (059-D5).** No governed command adds or widens controls. A
-  holder therefore knows, before depositing, exactly which controls apply. Whether governance may
-  remove a power is Q4.
-- `SEIZE` requires `FREEZE` (an issuer that can seize but not freeze has no orderly way to stop a
-  holder moving funds first).
+- **Powers are genesis-fixed and never added or widened.** A holder therefore knows, before
+  depositing, the most any control can do.
+- At genesis, members check that the authority equals the substandard's admin set at registration
+  and that each declared power is one the substandard's third-party logic can perform (a `SEIZE`
+  power only where that logic can reduce a holder's balance). Consensus cannot read L1 logic, so
+  this is a listing check, like 061-D12's registry-node baseline.
+- **The authority changes with L1.** An issuer that rotates its admin set on L1 sends
+  `RotateAuthority` (D3) signed at the current threshold, so old keys lose ledger power with their
+  L1 power.
+- **Members can clear powers.** `ASSET_CONTROLS_RELAX(vaultId, powers)` is a governed action
+  (code 9) that only clears bits. It is the members' lever when the ledger authority no longer
+  matches L1 (registry-node drift, 061-D14) or the issuer's keys are compromised.
+- `SEIZE` requires `FREEZE`.
+
+The current authority is stored at `ap/controls/<vaultId>`, initialized from genesis.
 
 ### D3. Issuer commands
 
@@ -201,7 +224,7 @@ IssuerCommandV1 = [
 IssuerBodyV1 = [
   domain    : bytes,                 ; the intent domain (059-D4)
   vaultId   : bytes .size 32,
-  action    : FreezeAccount / UnfreezeAccount / Seize,
+  action    : FreezeAccount / UnfreezeAccount / Seize / RotateAuthority,
   commandId : bytes .size 32,        ; single-use
   notAfterMs: uint,                  ; same TTL bound as intents
 ]
@@ -209,146 +232,178 @@ FreezeAccount   = [0, account : bytes .size 28, reasonHash : bytes .size 32]
 UnfreezeAccount = [1, account : bytes .size 28]
 Seize           = [2, from : bytes .size 28, to : bytes .size 28, amount : uint,
                    reasonHash : bytes .size 32]
+RotateAuthority = [3, authority : Authority]
 ```
 
 - Each signature is a CIP-8 `COSE_Sign1` over the canonical `IssuerBodyV1` bytes, verified with the
-  059-D13 wallet authorization library, by a distinct key in the vault's `authority`. At least
-  `threshold` must verify.
+  059-D13 wallet authorization library, by a distinct key in the vault's **current** authority. At
+  least its threshold must verify.
 - `commandId` is consumed like an intent's single-use marker and pruned after `notAfterMs`, with the
   same bounds (l.468-479).
-- The action must be in the vault's `powers`; otherwise the command is refused with
-  `ISSUER_POWER_ABSENT`.
+- Refusals, each with a receipt: `EXIT_MODE` once exit mode is recorded (the existing check,
+  l.1033); `ISSUER_POWER_ABSENT` when the vault has no controls or the action's power is not set
+  (`RotateAuthority` needs any power); and the action's own checks below.
+- Asset status (`ISSUER_HOLD`, `TRANSFERS_PAUSED`, `WIND_DOWN`, `RETIRED`) does not affect issuer
+  commands: they act on ledger balances, not on custody.
 - `reasonHash` commits to the issuer's off-ledger reason (an order, a case number). The ledger does
   not interpret it; it is kept in the record for audit.
-- Every outcome writes a receipt, like an intent's.
 
-### D4. What an account freeze refuses
+### D4. What a freeze refuses
 
-`FreezeAccount` writes `ap/frozen/<vaultId>/<account>`. A frozen account, for that asset only:
+`FreezeAccount` writes `ap/frozen/<vaultId>/<account>`; `UnfreezeAccount` deletes it. A frozen
+account, for that asset only:
 
 | Activity | While frozen |
 |---|---|
-| Transfer out, owner- or session-signed | Refused, `ACCOUNT_FROZEN`. |
+| Transfer out (owner- or session-signed) | Refused, `ACCOUNT_FROZEN`. |
 | Transfer in | Refused, `RECIPIENT_FROZEN`, so payers do not strand funds in a frozen account. |
 | Voluntary withdrawal | Refused, `ACCOUNT_FROZEN`. |
-| `CLAIM_DEPOSIT` of a held deposit (065-D8) | Refused, `ACCOUNT_FROZEN`. |
-| `RELEASE_DEPOSIT` (065-D9) | **Allowed.** The refund is an L1 payment that runs the issuer's transfer logic, so the issuer's L1 rule decides. |
-| A deposit observed for the account | **Recorded**, as `UNCREDITED(ACCOUNT_FROZEN)`, a new releasable reason with the 065-D9 refund path. Never dropped (I59). |
-| Forced withdrawal (059-D8g) | **Unchanged.** Reserved and processed as today. |
-| Proof `Exit`, `BalanceExit`, exit mode | **Unchanged.** |
-| Session authorize and revoke, owner rotation | Allowed. The freeze is keyed by account id, which a rotation does not change (059-D14a), so rotating keys does not escape it. |
+| Deposits, `CLAIM_DEPOSIT` and `RELEASE_DEPOSIT` | **Unchanged.** A deposit is credited as today. |
+| Forced withdrawal, proof `Exit`, `BalanceExit`, exit mode | **Unchanged** (059-D8g). |
+| Session authorize and revoke, owner rotation | Allowed. The freeze is keyed by account id, which a rotation does not change (059-D14a). |
 | Other assets of the same account | Unaffected. |
 
-Why the escape hatch stays open: under the 059 invariant, no ledger party can lock a holder's funds.
-Every exit of a CIP-113 asset pays a smart wallet and runs the issuer's transfer logic (061-D14
-item 9). If the issuer freezes the holder on L1 as well, the exit is refused there, by the issuer,
-as 061-D14 item 6 already states ("the escape hatch does not override the issuer"). The ledger adds
-no lock of its own.
+**Why deposits keep crediting.** A control must never decide an L1-driven step (I59). Crediting
+also keeps every holder's way out: a frozen account whose balance is below the forced-withdrawal
+minimum (`BELOW_MINIMUM`, l.1529-1552) can deposit more of the asset, or ADA, and then withdraw
+everything by the forced path.
 
-So a ledger freeze alone can be escaped through the forced path, slowly and at the holder's cost.
-An issuer that needs a hard freeze freezes on L1 too; the ledger freeze then makes the ledger agree
-with L1 instead of letting the holder trade until payout.
+**What a ledger freeze does and does not do.** It stops ledger activity only. A frozen holder can
+still post a forced withdrawal; the ledger reserves it (I62), and the tokens go to an L1 smart
+wallet the holder names (061-D7, 059-D8g R1). The issuer's own L1 rules then apply to that wallet,
+including an L1 freeze or seizure of it, without touching the pool. A ledger freeze therefore makes
+the ledger agree with the issuer during normal operation; it is not a lock, by design.
 
 ### D5. Seizure
 
 `Seize(from, to, amount)` on vault `v`, applied only if all hold:
 
-1. `v`'s controls include `SEIZE`;
+1. `v`'s current controls include `SEIZE`, and exit mode is not recorded;
 2. `from` and `to` are registered accounts and differ;
 3. `amount` is positive and at most `from`'s **available** balance of `v`'s asset. Amounts reserved
-   for in-flight claims (059-D7) and forced withdrawals are never seized;
-4. `to` is not frozen for `v`.
+   for claims and forced withdrawals (059-D7, 059-D8g) are never seized. An issuer that must seize
+   in the ledger sends `Seize` at once; no prior freeze is required;
+4. `to` is neither frozen for `v` nor held (D6).
 
-It debits `from` and credits `to` in one write set. `from` need not be frozen, but an issuer will
-normally freeze first. The ledger writes a `SeizureRecordV1(commandId, from, to, amount,
-reasonHash, height)` that the account views and the explorer show.
+It writes the same set as a `TRANSFER` of `v`'s asset from `from` to `to` (balances, both exit
+leaves and counters), plus a `SeizureRecordV1(commandId, from, to, amount, reasonHash, height)` that
+the account views and the explorer show.
 
-**Amendment to 061-I36.** 061-I36 says no issuer action changes ledger liabilities. It becomes: no
-issuer, third-party or upgrade-authority action **on L1** changes ledger liabilities, and the only
+**Amendment to 061.** 061-I36 says no issuer action changes ledger liabilities. It becomes: no
+issuer, third-party or upgrade-authority action **on L1** changes ledger liabilities; the only
 ledger-side issuer action that changes a balance is a D5 seizure, which leaves the asset's total
-liabilities unchanged (I61).
+liabilities unchanged (I61). The same statement is amended where 061 repeats it: §3 (the issuer
+row), D14 label item 2 ("Balances in the ledger stay"), and §13a.
 
-Why this helps holders: a seizure on the ledger takes exactly the named holder's balance and leaves
-L1 custody whole. The issuer no longer needs to seize the pooled vault, whose loss would fall on the
-last holders to exit (061-D14 item 7). The issuer still can seize the vault on L1; nothing in the
-ledger can stop that, and 061-D14's detection and `ISSUER_HOLD` still apply.
+Why this helps holders: a seizure in the ledger takes exactly the named holder's available balance
+and leaves L1 custody whole. The issuer no longer needs to seize the pooled vault, whose loss would
+fall on the last holders to exit (061-D14 item 7). The issuer still can seize the vault on L1;
+nothing in the ledger can stop that, and 061-D14's detection and `ISSUER_HOLD` still apply.
 
 ### D6. Account hold by members
 
-Two governed actions on 059-D14's privileged governance route, after `AssetRegister` (code 6):
+Governed actions on 059-D14's privileged governance route, after `AssetRegister` (code 6):
 
 - `ACCOUNT_HOLD(account, reason)`, code 7: writes `ap/account-hold/<account>`;
-- `ACCOUNT_RESUME(account)`, code 8: removes it.
+- `ACCOUNT_RESUME(account)`, code 8: removes it;
+- `ASSET_CONTROLS_RELAX(vaultId, powers)`, code 9: D2.
 
-A held account is refused exactly as a frozen one (D4 table), for **every** asset, with code
-`ACCOUNT_HELD`. Deposits to it are recorded `UNCREDITED(ACCOUNT_HELD)`, releasable. Forced
-withdrawals and exits are unchanged. Each decision is in the governance decision history, so the
-hold is public and attributable to the approving members.
+A held account is refused exactly as a frozen one (the D4 table), for **every** asset, with code
+`ACCOUNT_HELD` (`RECIPIENT_HELD` for a transfer in). Deposits, claims, releases, forced withdrawals
+and exits are unchanged. Each decision is in the governance decision history, so the hold is public
+and attributable to the approving members.
 
 This is the native form of an operator blacklist. It needs no composite and works on every
-standalone payments chain. Deployment-specific rules beyond it (limits, tiers, allowlists) are
-admission rules on the composite form (D8).
+standalone payments chain that meets D1's escape-hatch requirement. Deployment-specific rules
+beyond it (limits, tiers, allowlists) are admission rules on the composite form (D8).
 
-### D7. Plan form, with the standalone machine kept
+# Part B — Composability (milestones M2, M3)
 
-`AssetPaymentsStateMachine` is restructured on the `BalancesStateMachine` pattern:
+### D7. A kernel for intents, with the standalone machine kept
 
-- A kernel, `AssetPaymentsKernel`, decides one message into a `TransitionPlan`: its state
-  mutations, effects, single-use consumptions, receipts and events. Every message kind is a
-  command: intents, issuer commands, governance commands and L1 observations.
-- `transitionKernel()` returns it.
-- Standalone `apply` becomes: for each message, decode, `decide`, `commitIfApproved`; then the
-  block-boundary step (below). Chains configured with `state-machine=asset-payments` keep working
-  unchanged.
+Only **intents** become kernel commands. Everything else stays in the machine's own `apply`:
 
-Two framework additions, both in Yano X `framework/api` (no Yano host change, ADR-064):
+- `AssetPaymentsKernel.decide` decides one intent (`Owner`, `Session` or `Rotation` envelope) into
+  a `TransitionDecision`. `transitionKernel()` returns the kernel.
+- **Business refusals are `Rejected(code)`.** In standalone `apply`, the driver keeps today's
+  behaviour: on `Rejected` from an authenticated intent it writes the single-use marker and the
+  `REJECTED` receipt, exactly as now (l.977-997). In a composite, a `Rejected` step rejects the
+  cascade (031.1 §5.6); the `BindingReceiptV1` is the record, and the intent is **not** consumed
+  there, so it stays submittable until `notAfterMs`. A failed derived payment can therefore never
+  count as a successful step.
+- Standalone `apply` keeps its structure: genesis and marker pruning at block start; L1
+  observations, governance and issuer commands in block order as today; intents through
+  `decide`; settlement flush at block end. Grant expiry stays inside `AUTHORIZE_SESSION`
+  (l.1072, l.1088-1110). Chains configured with `state-machine=asset-payments` keep working
+  unchanged (I63).
 
-1. **The sequenced L1 observation in the transition context.** `TransitionContext` gains an
-   optional `l1Observation` for messages on `~l1/<observer-id>` topics, filled from
-   `AppBlockExecutionContext.l1ObservationAt` by the standalone driver and by the composite.
-   Composites already accept `~l1/` topics (`CompositeValidation.java:53`).
-2. **A block-boundary step.** `TransitionKernel.blockEnd(BlockContext, AppStateReader) →
-   TransitionPlan`, default empty. It runs once per block after every message: standalone, by the
-   machine's `apply`; in a composite, by the runtime for each component in component order, after
-   all cascades. It is never a binding source and never rule-selectable. `asset-payments` moves
-   marker pruning, grant expiry and settlement batch flushing into it.
-
-The refactor is gated on byte parity (I63): every existing conformance, ingress, open-vault and
-forced-withdrawal fixture must produce identical state roots, receipts and effects before and after.
+No block-boundary hook and no L1 observation in `TransitionContext` are needed: the composite runs
+the same non-intent path through the component's own `apply` (D8).
 
 ### D8. `asset-payments` as a composite component
 
-**Commands.** The kernel publishes command descriptors for the intent kinds (`REGISTER_ACCOUNT`,
-`TRANSFER`, `AUTHORIZE_SESSION`, `REVOKE_SESSION`, `REQUEST_WITHDRAWAL`, `ROTATE_OWNER`,
-`CLAIM_DEPOSIT`, `RELEASE_DEPOSIT`; a session payment is a `TRANSFER` in a `Session` envelope). For
-each, the signed envelope (`Owner`, `Session` or `Rotation`) is an **evidence field**, so a binding
-can supply it only by copying an event field (031.1 §5.3).
+**Two routes into one component.** A composite already runs each component's own `apply` on its
+directly owned topics, and only then the workflows (`CompositeStateMachine.java:370-402`). The
+payments component uses both:
 
-L1-observation, issuer, governance and block-boundary steps are **not selectable**: no admission
-rule may name them and no binding may target them. Profile construction rejects either statically.
+- **Directly owned topics**, handled by its own `apply`: the configured `~l1/<observer-id>` topics,
+  `~governance/asset-payments`, and `asset-payments.issuer`. These steps never enter the cascade
+  engine, so no engine limit (`CAPACITY_EXCEEDED`, `COMMAND_WORK_EXCEEDED`,
+  `EFFECT_CAPACITY_EXCEEDED`, `EventBindingWorkflow.java:221-247, 559-577`), no rule and no binding
+  can refuse or drop them (I59). Genesis, marker pruning and the settlement flush run there too.
+- **The ingress topic**, handled by the event-binding workflow through the kernel: intents only.
 
-**Events.** Declared events only for intent outcomes, for example
-`asset-payments.transfer.accepted.v1 {intentId, from, to, asset, amount}`,
-`asset-payments.withdrawal.reserved.v1 {claimId, account, asset, amount}`,
-`asset-payments.session.authorized.v1 {account, grantId}`. Their account fields are the
-**verified** account, never `context.sender` (which is the submitting node, §1.3).
+Consequences: in a composite block, L1 observations, governance and issuer commands apply before
+the block's intents, and a withdrawal reserved by an intent is flushed in the next block. This
+differs from the standalone order but is deterministic; a composite is a new chain, so no parity is
+claimed.
 
-L1-observation steps emit no declared events and **no baseline event**. This needs a framework
-switch: a kernel marks a command kind as `cascadeSource = false`, and the engine derives no
-baseline event for it. Reason: under 031.1 §5.6 a downstream rejection makes the whole source
-message a no-op. For a deposit observation that would mean a real L1 deposit is never recorded.
-Bindings on payouts and deposits are Q6.
+**Framework work this needs (Yano X only, no Yano host change, ADR-064):**
 
-**Rules.** The kernel declares, for admission rules (031.3, 031.4):
+1. **Owned topics for a declarative component.** Today a `BindingIrV1.Component` has one
+   `ingressTopic` and rejects any starting with `~` (`BindingIrV1.java:110-118`), and the
+   declarative provider builds each component descriptor with no topics
+   (`DeclarativeCompositeProvider.java:153-166`). The IR gains a bounded list of directly owned
+   topics per component, validated like programmatic topics (`CompositeValidation.java:42-53`), so
+   the privileged governance submission check (`CompositeStateMachine.java:406-428`) finds its
+   owner.
+2. **Parent settings for the child.** The payments provider reads chain-level observer, anchor and
+   executor settings (`observers.<id>.type`, thread pins, `anchorMaxIntervalMs`) that a composite
+   child does not receive today (`DeclarativeCompositeProvider.java:115-145`,
+   `AssetPaymentsSettings.java:416-464, 876-883`). The composite forwards those, while the
+   component's own settings stay committed in the profile. Whether the payments settings fit the
+   component configuration contract (bounded scalar entries) is checked in M3, with indexed vault
+   settings flattened if needed.
+3. **Composite proof keys.** A component's physical key is
+   `domain ‖ len(id) ‖ id ‖ u16(len(local)) ‖ local` (`CompositeCommitmentV1.java:51-67`). Every
+   proof the vault, inbox and exit-mode scripts check uses fixed key prefixes that are script
+   parameters (059-V2), today derived for the standalone layout
+   (`AssetPaymentsSettings.java:845-864`, the vault pins,
+   `examples/exit-app/.../ManifestDerivations.java:75-147`). A composite chain derives the physical
+   prefixes for its component at genesis and instantiates the existing validators with them (new
+   script hashes and addresses), and settings validation, the relayer, the user-exit builders,
+   snapshots and the exit app use the same derivation. Without this, a composite chain has no
+   trustless exit; M3 is gated on it.
+4. **Domain API.** The payments routes require the top-level machine id `asset-payments`
+   (`AssetPaymentsDomainApi.java:164-169`). They resolve the payments component from the committed
+   profile and use its scoped query paths (`components/<id>/…`).
 
-- verified facts: `account`, `ownerKeyHash`, `viaSession` (fact slot, after signature verification);
-- value views: `accounts` (registered, frozen and held flags) and `balances` (available, reserved
-  per asset);
-- command fields: `asset`, `amount`, `toAccount`, `vaultId`, `recipient`.
+**Commands and rules.** Payments messages start with a version and the authentication kind
+(`[1, kind, …]`); the action, asset and amount are inside the signed payload (`PaymentsMessageV1`,
+`IntentEnvelopeV1`). So the kernel publishes descriptors for the three wire kinds with their signed
+parts as **evidence**, and exposes the rule inputs as **verified facts**, established after
+signature verification (031.3 §1.5 fact slot):
 
-A rule that reads only command fields runs in the admission slot, before signature verification.
-That is safe: rules only refuse, and a message that lies about its account fails verification in
-`decide` anyway.
+- `action`, `account`, `ownerKeyHash`, `viaSession`, `asset`, `toAccount`, `vaultId`, `recipient`;
+- `amount` as a signed 64-bit integer. A composite refuses an intent whose amount exceeds 2^63−1
+  with `AMOUNT_UNREPRESENTABLE` before rules run, so no rule ever sees a narrowed value. A user can
+  split such a payment. Tested at 2^63−1, 2^63 and 2^64−1.
+
+Rules are written over facts, command-agnostic, as 031.3 does for the authenticated map. Value
+views are exact-key reads (031.4 §1.1): `account` (the registration record), `hold`
+(`ap/account-hold/<account>`), `frozen` (`ap/frozen/<vaultId>/<account>`) and `balance` (the
+balance leaf: available amount and min-ADA credit). There is no reserved-total view, because the
+ledger keeps no such total.
 
 Example, a KYC tier limit held in a governed map collection (the 031.4 §6.1 pattern):
 
@@ -363,69 +418,80 @@ composite:
       machine: authenticated-map-component
   rules:
     - id: kyc-tier
-      command: TRANSFER
       deny: TIER_LIMIT_EXCEEDED
       reads:
         holder: { component: registry, namespace: holders, key: { fact: account } }
       require:
-        - expr: 'reads.holder.present && command.amount <= reads.holder.value.maxTransfer'
+        - expr: 'facts.action != "TRANSFER" || (reads.holder.present
+                 && facts.amount <= reads.holder.value.maxTransfer)'
 ```
+
+**Events.** Declared events only for intent outcomes, for example
+`asset-payments.transfer.accepted.v1 {intentId, from, to, asset, amount}`,
+`asset-payments.withdrawal.reserved.v1 {claimId, account, asset, amount}`,
+`asset-payments.session.authorized.v1 {account, grantId}`. Their account fields are the
+**verified** account, never `context.sender` (the submitting node, §1.3). The non-intent steps of
+the component's own `apply` emit no events. Bindings on deposits and payouts are Q6.
 
 **Payments as a binding source.** For example, `transfer.accepted` to a merchant account marks an
 order paid in an `authenticated-map`, atomically with the transfer.
 
-**Payments as a binding target: signed intents only.** A derived payment needs the account owner's
-signature, which no binding can make (031.1 §5.11). The supported pattern is pass-through: the user
-signs a `TRANSFER` intent in advance; another component holds it; when its condition is met, a
-binding copies the signed envelope unchanged into the payments command; payments verifies and
-consumes it exactly as a direct submission. Intent markers are single-use and not sequential, so a
-held intent blocks none of the user's other payments. The condition must be met before the intent's
-`notAfterMs`, bounded by `maxIntentTtlMs`. Anything else (escrow released without a fresh
-signature) is the program-accounts ADR (Q7).
+**Payments as a binding target: atomic sequencing only.** A derived payment needs the account
+owner's signature, which no binding can make (031.1 §5.11). The supported pattern is pass-through:
+a binding copies a signed `TRANSFER` envelope, unchanged, from an event into the payments command,
+and payments verifies it exactly as a direct submission. This gives **atomic sequencing, not
+conditionality**: the signed intent is valid on the payments ingress by itself, and it is readable
+by anyone who can read the holding component's state, so anyone can submit it directly before the
+condition holds. The signer must accept execution at any time before `notAfterMs`. Conditional
+release is the separate ADR of Q7.
 
 ### D9. Surfaces
 
 - The 059-D18 trust label gains the asset's controls: "Issuer can freeze accounts", "Issuer can
-  seize from accounts", with the authority's key hashes. Shown wherever `ISSUER_CONTROLLED` is.
+  seize from accounts", with the current authority's key hashes. Shown wherever
+  `ISSUER_CONTROLLED` is.
 - The payments client shows a frozen or held account, the refusal codes in plain words, and
-  seizure records. The domain API serves `ap/frozen`, `ap/account-hold` and seizure records.
-- The exit app needs no change: exits are unaffected (D4).
+  seizure records. The domain API serves `ap/controls`, `ap/frozen`, `ap/account-hold` and seizure
+  records.
+- On the standalone form, the exit app needs no change: exits are unaffected (D4). On a composite
+  chain it needs D8 item 3's key derivation.
 
 ## 6. Invariants
 
 | ID | Invariant | Decisions |
 |---|---|---|
-| I59 | No issuer control, account hold, admission rule or binding refuses, drops or reverses an L1-driven step: deposit observation, payout confirmation, forced request, exit mode, wiring, shard bootstrap or anchor. A deposit for a frozen or held account is recorded with a refund path. | D4, D6, D8 |
-| I60 | Issuer controls exist only for a CIP-113 vault whose genesis registry entry declares them, are exercised only with at least `threshold` distinct signatures of the pinned authority, and apply only to that vault's asset. | D1, D2, D3 |
+| I59 | No issuer control, account hold, admission rule, binding or engine limit refuses, drops or reverses an L1-driven step (deposit observation, payout confirmation, forced request, exit mode, wiring, shard bootstrap or anchor) or a governance command. A deposit is credited regardless of freezes and holds. | D4, D6, D8 |
+| I60 | Issuer controls exist only for a CIP-113 vault whose genesis registry entry declares them, are exercised only with at least the current authority's threshold of distinct signatures, apply only to that vault's asset, and are refused once exit mode is recorded. Powers are never added after genesis. | D1, D2, D3 |
 | I61 | A seizure moves available balance of one asset between two registered accounts. It never changes the asset's total liabilities and never touches amounts reserved for claims or forced withdrawals. | D5 |
-| I62 | A freeze or hold never stops the ledger from reserving and processing a forced withdrawal, nor any exit path of 059-D8g. | D4, D6 |
+| I62 | A freeze or hold never stops the ledger from reserving and processing a forced withdrawal or a forced release (065-I58), nor any exit path of 059-D8g. Controls are enabled only on chains with that path configured. | D1, D4, D6 |
 | I63 | The standalone machine after D7 produces byte-identical state roots, receipts and effects to the machine before D7 for every existing fixture. | D7 |
-| I64 | A command derived into `asset-payments` carries the user's signed envelope unchanged, and is verified and consumed as a direct submission would be. No binding creates payment authority. | D8 |
+| I64 | A command derived into `asset-payments` carries the user's signed envelope unchanged, and is verified as a direct submission would be. A derived payment that is refused rejects the whole cascade and consumes nothing. No binding creates payment authority. | D7, D8 |
 
 ## 7. Compatibility
 
-The payments formats are unreleased, so they are amended in place, with arity changes so that old
-bytes fail decode instead of being misread (the 031.3 §1.12 convention):
+The payments formats are unreleased, so they are amended in place:
 
-- `RegistryEntryV1` gains the optional `AssetControlsV1`.
-- New: `IssuerCommandV1`, topic `asset-payments.issuer`, `SeizureRecordV1`, the `ap/frozen/` and
-  `ap/account-hold/` keys, governance actions 7 and 8, deposit reasons `ACCOUNT_FROZEN` and
-  `ACCOUNT_HELD`, refusal codes `ACCOUNT_FROZEN`, `RECIPIENT_FROZEN`, `ACCOUNT_HELD`,
-  `ISSUER_POWER_ABSENT`.
-- Framework: `TransitionContext.l1Observation`, `TransitionKernel.blockEnd`, and the
-  `cascadeSource` flag on command descriptors. All are additive defaults; existing kernels are
-  unchanged.
+- `RegistryEntryV1` gains the optional trailing `AssetControlsV1`; entries without it keep their
+  bytes.
+- New: `IssuerCommandV1` and topic `asset-payments.issuer`; `SeizureRecordV1`; keys
+  `ap/controls/`, `ap/frozen/`, `ap/account-hold/`; governance actions 7–9; refusal codes
+  `ACCOUNT_FROZEN`, `RECIPIENT_FROZEN`, `ACCOUNT_HELD`, `RECIPIENT_HELD`, `ISSUER_POWER_ABSENT`,
+  and (composite only) `AMOUNT_UNREPRESENTABLE`.
+- Framework (Part B): directly owned topics for declarative components, settings forwarding to
+  composite children, composite proof-key derivation shared by the ledger, the scripts'
+  parameters, the relayer and the exit tooling, and component-scoped payments routes. Existing
+  composites and kernels are unchanged.
 - Existing devnet chains are re-created; no migration is offered.
 
 ## 8. Milestones
 
 | Milestone | Scope | Entry gate | Exit criteria |
 |---|---|---|---|
-| **M1** native controls | D2–D6, D9 on the standalone machine | This ADR accepted | I59–I62 tested; DevKit drill: freeze, refused transfer, recorded deposit, forced withdrawal of a frozen account still reserved, seizure, account hold. |
-| **M2** plan form | D7 and the two framework additions | M1 merged | I63: parity on every existing fixture; standalone DevKit drill unchanged. |
-| **M3** composite | D8: descriptors, events, `cascadeSource`, facts and views | M2 merged | A composite drill with one rule (KYC tier from a governed map), one source binding (transfer marks an order paid), one pass-through target binding; static rejection of rules and bindings on L1-driven steps; I64 tested. |
+| **M1** controls | D1–D6, D9 on the standalone machine | This ADR accepted | I59–I62 tested; DevKit drill with a freeze-and-seize token: freeze, refused transfer in and out, credited deposit, forced withdrawal of a frozen account reserved and paid, seizure, authority rotation, account hold, relax. |
+| **M2** kernel | D7 | M1 merged | I63: byte parity on every existing fixture plus a differential run of random message sequences; standalone DevKit drill unchanged. |
+| **M3** composite | D8: framework items 1–4, facts, views, events | M2 merged | On a composite chain on DevKit: a forced withdrawal, a proof `Exit`, a `BalanceExit` and a `RefundUncredited` succeed; L1 observations are processed with every block budget exhausted; one rule (KYC tier from a governed map), one source binding, one pass-through target binding; static rejection of rules and bindings that name non-intent commands; I64 tested. |
 
-M1 does not depend on M2 or M3, and delivers the issuer and operator controls on its own.
+M1 does not depend on M2 or M3.
 
 ## 9. Consequences
 
@@ -433,46 +499,49 @@ M1 does not depend on M2 or M3, and delivers the issuer and operator controls on
   the named holder instead of the pooled vault.
 - Holders of a controlled asset accept a stated issuer power over their ledger balance. Holders of
   every other asset keep 059's guarantee unchanged.
-- A ledger freeze alone does not stop a determined holder leaving through the forced path. That is
-  the cost of never locking funds; the issuer's hard lever stays on L1.
-- `asset-payments` joins the composable machines, so operators get the full policy plane without a
-  fork.
-- The refactor touches a machine that moves real value, which is why M2 is parity-gated and
-  separate.
+- A ledger freeze does not stop a holder leaving through the forced path. That is the cost of never
+  locking funds; the issuer's lever on the exited tokens stays on L1, on the holder's own wallet.
+- `asset-payments` joins the composable machines, so operators get the policy plane without a fork.
+  A composite payments chain has its own script parameters and addresses.
 
 ## 10. Verification
 
-- **Issuer commands:** threshold met and not met; duplicate keys; key outside the authority;
-  wrong domain or vault; expired; replayed `commandId`; power absent; seizure above available, of
-  reserved funds, to self, to a frozen account, to an unregistered account.
-- **Freeze and hold:** every row of the D4 table, for direct intents and session payments; another
-  asset of the same account unaffected; owner rotation does not lift a freeze.
-- **I59:** deposits, payouts, forced requests and exit mode for a frozen and a held account, with
-  receipts and records compared against the unfrozen case.
+- **Issuer commands:** threshold met and not met; duplicate keys; key outside the current
+  authority; a key valid only before a `RotateAuthority`; wrong domain or vault; expired; replayed
+  `commandId`; power absent or relaxed; any command after exit mode; seizure above available, of
+  reserved funds, to self, to a frozen or held account, to an unregistered account.
+- **Freeze and hold:** every row of the D4 table, for owner- and session-signed transfers; another
+  asset of the same account unaffected; owner rotation does not lift a freeze; a frozen account
+  below the forced minimum tops up by deposit and then withdraws everything.
+- **I59:** deposits, payouts, forced requests, forced releases and exit mode for frozen and held
+  accounts, compared against the unfrozen case.
 - **I61:** total liabilities per asset before and after every seizure, in a property test over
   random sequences of intents and issuer commands.
-- **I63:** byte parity on the existing fixtures, plus a differential run of random message
-  sequences through the old and new machines.
-- **M3:** static rejection of a rule or binding on a non-selectable command; a rule reading an
-  unverified field cannot admit a message that fails verification; a pass-through binding with a
-  modified envelope is rejected by the target.
-- **Live:** the M1 and M3 drills on DevKit with a freeze-and-seize token registered through the
-  061 fixture deployment.
+- **I63:** byte parity on the existing fixtures, including two ready settlement queues with one
+  effect slot, the 16-grant expiry fixture (`AssetPaymentsStateMachineTest.java:352-366`), and a
+  business-refused intent that consumes its marker.
+- **M3:** the exit drill on a composite chain; L1 observations under exhausted budgets; a
+  pass-through payment refused for insufficient balance rejects the cascade and leaves the intent
+  unconsumed; the amount bounds.
 
 ## 11. Risks
 
-- **Issuer key compromise** lets an attacker freeze and seize that asset's balances in the ledger,
-  bounded by I61 (balances move to a registered account and can be traced). The same compromise
-  already gives L1 freeze and seize. Mitigation: the threshold, and the stated label.
-- **A refactor regression** in M2 could change balances. Mitigation: I63 parity and the
-  differential run.
+- **Issuer key compromise** lets an attacker freeze and seize that asset's balances in the ledger
+  until the issuer rotates its authority or members relax the powers, bounded by I61 (balances move
+  to a registered account and can be traced). Mitigation: the threshold, `RotateAuthority`,
+  `ASSET_CONTROLS_RELAX`, and the stated label.
+- **Ledger authority out of step with L1** (an L1 admin change not mirrored by `RotateAuthority`).
+  Mitigation: the 061-D14 drift check alerts members, who relax the powers.
+- **A kernel regression** in M2 could change balances. Mitigation: I63 parity and the differential
+  run.
 - **Operator abuse of `ACCOUNT_HOLD`**: censorship, now visible in the decision history; exits
   remain (I62).
 
 ## 12. Production and audit gates
 
 In addition to 059-§12 and 061's gates: an audit of the issuer command verification and of the
-seizure write set; M2's parity evidence attached to its PR; the trust-label text reviewed for
+seizure write set; M2's parity evidence attached to its PR; for M3, an audit of the composite
+proof-key derivation across the ledger, scripts and exit tooling; the trust-label text reviewed for
 every controlled asset before listing.
 
 ## 13. Open questions
@@ -480,18 +549,16 @@ every controlled asset before listing.
 - **Q1. Freeze per asset or per policy.** CIP-113 freezes per policy (061-D1). Lean: per vault
   (asset) in the ledger, so an issuer acts precisely; an issuer with two assets sends two commands.
 - **Q2. Mirror the issuer's L1 freeze list automatically.** An L1 observer could read the
-  substandard's own freeze state and freeze accounts without issuer commands. Lean: not in v1. The
-  state is substandard-specific, and mapping an L1 credential to a ledger account is not unique
-  after an owner rotation.
-- **Q3. Receiving while frozen.** Lean: refused (D4), to protect payers. Some issuers may want
-  receive allowed.
-- **Q4. Removing a power.** Lean: a governed `ASSET_CONTROLS_RELAX(vaultId, powers)` that can only
-  clear bits, never set them. Not in v1 unless asked.
+  substandard's own freeze state. Lean: not in v1. The state is substandard-specific, and mapping
+  an L1 credential to a ledger account is not unique after an owner rotation.
+- **Q3. Receiving while frozen.** Lean: refused for transfers (D4), to protect payers; deposits
+  always credit.
 - **Q5. Account hold scope.** Lean: domain-wide (D6). A per-asset member hold may be wanted.
-- **Q6. Bindings on deposits and payouts.** Allowed only if a downstream rejection cannot undo the
-  L1-driven step, for example by committing the step first and running the cascade as a separate
-  source. Lean: out of v1.
-- **Q7. Program accounts.** A separate ADR, following 031.1 §13.5.
+- **Q6. Bindings on deposits and payouts.** Only if a downstream rejection cannot undo the
+  L1-driven step, for example a cascade started after the step has committed. Lean: out of v1.
+- **Q7. Conditional payments and program accounts.** A separate ADR, following 031.1 §13.5.
+
+(Q4, removing a power, is decided in r2: D2's `ASSET_CONTROLS_RELAX`.)
 
 ## 14. Alternatives considered
 
@@ -501,6 +568,11 @@ every controlled asset before listing.
 - **Seizure through a binding.** Rejected: a binding acts with the originator's authority (031.1
   §5.11); it cannot debit an account the originator does not own.
 - **Leave everything to L1.** Rejected: §1.1's two problems remain.
+- **Every payments message as a kernel step, with a block-boundary hook** (r1). Rejected in r2:
+  L1-driven steps would run under the cascade engine's limits and failure semantics, which can drop
+  them, and the settlement flush cannot be expressed as one pure plan.
+- **Deposits to a frozen account recorded `UNCREDITED`** (r1). Rejected in r2: dedicated vaults
+  have no holder-driven release in normal mode, so such a deposit could not be recovered.
 - **An adapter so the inline machine can be a step.** Rejected by 031.1 §13.10; plan form is the
   contract.
 - **Controls for every asset.** Rejected by D1: it would give the operator or an issuer powers that
@@ -515,3 +587,28 @@ every controlled asset before listing.
 
 - r1 (2026-12-01): initial draft, from the maintainer's questions on composing `asset-payments` with
   declarative bindings and on CIP-113 blacklist, freeze and seize rules.
+- r2 (2026-12-01, responds to review round 1 of `3fae908e7` by Fable, F1–F12, and Codex, C1–C17):
+  - Deposits always credit; a freeze or hold refuses transfers and voluntary withdrawals only (F7,
+    C2, C3; D4, D6, I59, §14).
+  - Controls require the configured escape hatch (C10; D1, I62).
+  - Authority follows L1: `RotateAuthority`, and members' clear-only `ASSET_CONTROLS_RELAX` in v1;
+    listing check of powers against the substandard (F8, C8; D2, D3, Q4 decided).
+  - Issuer commands refused after exit mode; asset status stated; `to` not held; seizure write set
+    stated (F11, C9; D3, D5).
+  - D4's closing text corrected: a ledger freeze is not a lock, and the forced path's recipient is
+    any payable smart wallet (F10).
+  - 061 amendment extended to §3, D14 item 2 and §13a (F12).
+  - Part B rebuilt: only intents are kernel commands; L1, governance and issuer topics run in the
+    component's own `apply`, outside the cascade engine; no block-boundary hook (F1, F6, C6, C13,
+    C14; D7, D8).
+  - Business refusals are `Rejected`, with the standalone driver keeping marker and receipt, and a
+    refused derived payment rejecting the cascade (F4, C12; D7, I63, I64).
+  - Framework work listed: owned topics for declarative components, settings forwarding, composite
+    proof keys with an M3 exit drill, component-scoped domain API (F2, F3, C4, C5, C7, C17; D8, M3).
+  - Rules read verified facts, not command fields; exact-key views; amounts above 2^63−1 refused in
+    a composite (F5, C11, C15, C16; D8).
+  - Pass-through gives atomic sequencing only; conditional payment moved to Q7 (F9; D8).
+  - C1 (exits of a CIP-113 asset depend on the issuer) is the existing 061-D14 label, decided by
+    the maintainer; stated in §1.5, no change in this ADR.
+  - Nits: observation branches, "two framework additions", optional trailing element, `ISSUER_HOLD`
+    wording (F12).
