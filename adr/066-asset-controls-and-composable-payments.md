@@ -1,6 +1,6 @@
 # ADR-066 — Asset controls in the payment ledger, and `asset-payments` as a composable machine
 
-- **Status:** Proposed (2026-12-02, r13). r2–r4 answer review rounds 1–3 (Fable approved r2 and
+- **Status:** Proposed (2026-12-02, r14). r2–r4 answer review rounds 1–3 (Fable approved r2 and
   r3); r5 records the maintainer's decisions on Q1–Q7; r6 aligns Part A with the BaFin CIP-113
   substandard and CMTAT; r7 answers review round 4; r8 records Fable's approval of r7; r9 folds in Codex round 5; Fable approved r9, and r10 adds its last two notes (revision history).
 - **Extends:** ADR-059 r26 (the asset gateway and the `asset-payments` ledger), ADR-061 r7 (CIP-113
@@ -278,7 +278,7 @@ IssuerBodyV1 = [
   vaultId   : bytes .size 32,
   action    : Action,
   commandId : bytes .size 32,        ; single-use
-  notAfterMs: uint,                  ; same TTL bound as intents
+  notAfterMs: uint,                  ; within issuerMaxTtlMs of the block time
 ]
 Action = FreezeAccount / UnfreezeAccount / ForcedTransfer / RotateAdmin / SetRole
        / PauseTransfers / SetKycPolicy
@@ -295,6 +295,10 @@ SetKycPolicy    = [6, policy : KycPolicyV1]                                     
 - Each signature is a CIP-8 `COSE_Sign1` over the canonical `IssuerBodyV1` bytes, verified with the
   059-D13 wallet authorization library. As for intents, the signing address in the CIP-8 header
   must be on the chain's network; a signature from another network does not count. The admin may sign any action in place of its role holder.
+- **Expiry window.** Collecting M-of-N signatures across people takes longer than a user intent,
+  so issuer commands have their own bound, `controls.issuer-max-ttl-ms` (genesis-fixed, default
+  24 hours, at most 7 days), instead of the intents' `maxIntentTtlMs`. Only authenticated commands
+  write markers, so the longer window does not let anyone else grow the marker store.
 - **Order of checks** (the 059-D14 "Receipts" rule: only an authenticated, unused command writes):
   1. Authenticate: at least the threshold of distinct keys of the action's current authority verify
      (its role holder or the admin; for `RotateAdmin`, both the current admin's threshold and
@@ -1069,3 +1073,6 @@ BaFin substandard and CMTAT:
 - r12 (2026-12-02, M1b code review R6): D3 and D6a state the CIP-8 signing-address network rule
   the implementation applies to issuer commands and attestations.
 - r13 (2026-12-02, M1b code review J1): `seq` is bounded to 0..2^63−1, the range the codec carries.
+- r14 (2026-12-02, UI implementation feedback): issuer commands get their own expiry window,
+  `controls.issuer-max-ttl-ms` (default 24 h, at most 7 days), so multi-signature collection across
+  people fits (D3).
