@@ -7,7 +7,8 @@ import type { AppConfig } from './lib/config';
 import { manifestPin } from './lib/deployment';
 import { fromHex, toHex } from './lib/hex';
 import { txIdOf } from './lib/witness';
-import { build, discovery, fakeWalletData, installFakeWallet, manifest, status, VAULT_ID } from './test/scenario';
+import { bareCollateral, build, discovery, fakeWalletData, installFakeWallet, manifest, status, VAULT_ID }
+  from './test/scenario';
 import { FAKE_VKEY } from './test/txfixture';
 
 type Call = { path: string; body: Record<string, unknown> | null };
@@ -180,6 +181,18 @@ describe('the exit app', () => {
     expect(screen.queryByTestId('connect-wallet')).toBeNull();
     expect(screen.queryByTestId('builder-url')).toBeNull();
     expect(calls.some((c) => c.path.startsWith('/api/'))).toBe(false);
+  });
+
+  it('shows the collateral at risk when the build names no total collateral and no return (item 42)', async () => {
+    const mocked = fetch;
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => String(url) === '/api/build'
+      ? new Response(JSON.stringify(bareCollateral(Date.now())), { status: 200 }) : mocked(url, init)));
+    installFakeWallet(fakeWalletData());
+    renderApp();
+    await connect();
+    fireEvent.click(within(await screen.findByTestId('exit-claim-1')).getByTestId('exit-act'));
+    await screen.findByTestId('sheet-sign');
+    expect(screen.getByTestId('review-facts').textContent).toMatch(/Collateral at risk\s*5 ADA \(only if a script/);
   });
 
   it('sends entered claim ids with discovery', async () => {

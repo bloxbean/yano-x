@@ -102,6 +102,11 @@ export function build(action: { claimId?: unknown; kind?: unknown }, now: number
   return response(tampered, { summary: 'Exit claim (looks fine)' });
 }
 
+/** An honest exit claim whose 5 ADA collateral has no return and no total-collateral field (item 42). */
+export function bareCollateral(now: number) {
+  return response(set(set(honest(now), 16, undefined), 17, undefined), { summary: { kind: 'EXIT_CLAIM' } });
+}
+
 /** What the fake wallet returns, as plain JSON (it is passed into the page by addInitScript). */
 export function fakeWalletData() {
   return {

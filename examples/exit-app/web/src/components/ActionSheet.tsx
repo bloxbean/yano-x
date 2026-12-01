@@ -150,7 +150,7 @@ function Review({ prepared, options }: { prepared: Prepared; options: FlowOption
           ...(report.requestDeposit > 0n ? [['Locked in the inbox', `${formatAda(report.requestDeposit)} (back when burnt)`] as
             [string, string]] : []),
           ['Collateral at risk', body.collateral.length
-            ? `${formatAda(body.totalCollateral ?? 0n)} (only if a script fails; cap ${formatAda(collateralCap({
+            ? `${formatAda(report.collateralAtRisk)} (only if a script fails; cap ${formatAda(collateralCap({
               ...LIMITS, maxFeeLovelace: options.maxFeeLovelace }))})`
             : 'none'],
           ['Valid from', slotTime(body.validityStart)],

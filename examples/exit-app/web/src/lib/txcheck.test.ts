@@ -385,6 +385,15 @@ describe('rule 3: collateral', () => {
     parts = set(parts, 17, 25 * ADA);
     expect(failing(check(parts, {}, {}, wallet({ collateral: [big] })))).toEqual(['collateral']);
   });
+
+  it('reports the collateral at risk from the inputs and the return, not the total field (item 42)', () => {
+    expect(check(exitClaim()).collateralAtRisk).toBe(450_000n);
+    // 5 ADA of collateral, no return and no total-collateral field: all 5 ADA are at risk.
+    const bare = check(set(set(exitClaim(), 16, undefined), 17, undefined));
+    expect(failing(bare)).toEqual([]);
+    expect(bare.collateralAtRisk).toBe(5n * BigInt(ADA));
+    expect(check(set(set(exitClaim(), 13, undefined), 16, undefined)).collateralAtRisk).toBe(0n);
+  });
 });
 
 describe('rule 4: payout', () => {
