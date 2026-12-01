@@ -1,5 +1,6 @@
 package org.yanoproject.x.assets.cardano.support.settlement;
 
+import org.yanoproject.x.proofs.cbor.CborBounds;
 import co.nstant.in.cbor.CborDecoder;
 import co.nstant.in.cbor.model.Array;
 import co.nstant.in.cbor.model.ByteString;
@@ -128,6 +129,7 @@ public final class NodeStateProofs {
         byte[] path = MpfNormalizedProof.nibbles(Blake2bUtil.blake2bHash256(key));
         List<DataItem> decoded;
         try {
+            CborBounds.requireWithin(proof.wire());
             decoded = new CborDecoder(new ByteArrayInputStream(proof.wire())).decode();
         } catch (Exception failure) {
             throw new IllegalArgumentException("invalid MPF proof CBOR", failure);

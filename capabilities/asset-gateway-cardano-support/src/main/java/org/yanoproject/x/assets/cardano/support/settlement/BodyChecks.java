@@ -1,5 +1,6 @@
 package org.yanoproject.x.assets.cardano.support.settlement;
 
+import org.yanoproject.x.proofs.cbor.CborBounds;
 import com.bloxbean.cardano.client.crypto.Blake2bUtil;
 import com.bloxbean.cardano.client.plutus.spec.CostMdls;
 import com.bloxbean.cardano.client.plutus.spec.PlutusData;
@@ -64,6 +65,7 @@ final class BodyChecks {
         Transaction tx;
         byte[] reserialized;
         try {
+            CborBounds.requireWithin(fullUnsignedTx);
             tx = Transaction.deserialize(fullUnsignedTx);
             reserialized = tx.serialize();
         } catch (Exception malformed) {
