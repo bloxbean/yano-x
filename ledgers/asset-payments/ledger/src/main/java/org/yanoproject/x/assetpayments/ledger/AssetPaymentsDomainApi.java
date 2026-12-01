@@ -1160,7 +1160,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
      * order: the members' status and the issuer pause stop every transfer of the asset; a freeze or a hold then
      * stops the account's own. One rule for {@code info} and {@code accounts/{id}/controls}.
      */
-    record Availability(boolean transfersEnabled, boolean canSend, boolean canReceive) {
+    record Availability(boolean transfersEnabled, Boolean canSend, Boolean canReceive) {
         static boolean transfersEnabled(RegistryEntryV1 vault, boolean issuerPaused) {
             return vault.status().transfersEnabled() && !issuerPaused;
         }
@@ -1169,12 +1169,16 @@ final class AssetPaymentsDomainApi implements DomainApi {
             return of(vault, issuerPaused, frozen, held, true, true);
         }
 
-        /** With ADR-066 D6a: {@code kycSend} / {@code kycReceive} false when the policy requires a missing KYC. */
+        /**
+         * With ADR-066 D6a: {@code kycSend} / {@code kycReceive} false when the policy requires a missing KYC, and
+         * null when the KYC cannot be judged (H3). A refusal that comes first still answers false; otherwise an
+         * unknown KYC leaves the answer unknown (null), never false.
+         */
         static Availability of(RegistryEntryV1 vault, boolean issuerPaused, boolean frozen, boolean held,
-                               boolean kycSend, boolean kycReceive) {
+                               Boolean kycSend, Boolean kycReceive) {
             boolean asset = transfersEnabled(vault, issuerPaused);
             boolean account = asset && !frozen && !held;
-            return new Availability(asset, account && kycSend, account && kycReceive);
+            return new Availability(asset, account ? kycSend : Boolean.FALSE, account ? kycReceive : Boolean.FALSE);
         }
     }
 
@@ -1182,16 +1186,29 @@ final class AssetPaymentsDomainApi implements DomainApi {
      * ADR-066 D6a: one account's KYC per controlled asset, from committed reads at INFO's point: the asset's policy
      * (only while {@code KYC} is set), each trusted verifier's entry, and whether the account counts as verified at
      * {@code blockTimeMs}, the timestamp of that committed block (J3), as a transition there would judge it.
+     * {@code verified} is null when that time is unavailable at a committed height (H3): expiry cannot be judged, so
+     * the answer is unknown rather than false. Every answer that depends on it is then null too.
      */
     private record Kyc(Hash32 vaultId, Optional<AssetControlsV1.KycPolicyV1> policy,
-                       List<ControlViews.KycPair> entries, boolean verified) {
-        boolean sendOk() {
-            return policy.isEmpty() || !policy.get().requireSender() || verified;
+                       List<ControlViews.KycPair> entries, Boolean verified) {
+        Boolean sendOk() {
+            return policy.isEmpty() || !policy.get().requireSender() ? Boolean.TRUE : verified;
         }
 
-        boolean receiveOk() {
-            return policy.isEmpty() || !policy.get().requireReceiver() || verified;
+        Boolean receiveOk() {
+            return policy.isEmpty() || !policy.get().requireReceiver() ? Boolean.TRUE : verified;
         }
+    }
+
+    /**
+     * The block time a KYC view judges expiry at: the committed block's time; before the first block (height 0)
+     * nothing is attested, so {@code Long.MAX_VALUE} (everything expired) gives the empty answer; at a committed
+     * height whose time is unavailable, empty, so the view answers unknown (H3).
+     */
+    private static java.util.OptionalLong kycTime(Chain chain, java.util.OptionalLong blockTimeMs) {
+        if (blockTimeMs.isPresent()) return blockTimeMs;
+        return chain.result().committedHeight() == 0 ? java.util.OptionalLong.of(Long.MAX_VALUE)
+                : java.util.OptionalLong.empty();
     }
 
     /** The committed block's time at INFO's point (J3); empty before the first block. */
@@ -1207,15 +1224,15 @@ final class AssetPaymentsDomainApi implements DomainApi {
     }
 
     private Map<Hash32, Kyc> kyc(Chain chain, byte[] accountId, java.util.OptionalLong blockTimeMs) {
-        // Before any block there is no attestation, so nothing is verified; Long.MAX_VALUE expires everything.
-        long nowMs = blockTimeMs.orElse(Long.MAX_VALUE);
+        java.util.OptionalLong nowMs = kycTime(chain, blockTimeMs);
         Map<Hash32, Kyc> out = new LinkedHashMap<>();
         for (ControlViews.KycVault vault : ControlViews.decodeKycStatus(at(chain, ControlViews.KYC_STATUS,
                 accountId).payload())) {
             Optional<AssetControlsV1.KycPolicyV1> policy = vault.controls().map(AssetControlsV1::decode)
                     .filter(controls -> controls.has(AssetControlsV1.KYC)).flatMap(AssetControlsV1::kyc);
-            boolean verified = vault.entries().stream().flatMap(pair -> pair.entry().stream())
-                    .map(KycAttestationV1.EntryV1::decode).anyMatch(entry -> entry.validAt(nowMs));
+            Boolean verified = nowMs.isEmpty() ? null : vault.entries().stream()
+                    .flatMap(pair -> pair.entry().stream()).map(KycAttestationV1.EntryV1::decode)
+                    .anyMatch(entry -> entry.validAt(nowMs.getAsLong()));
             out.put(vault.vaultId(), new Kyc(vault.vaultId(), policy, vault.entries(), verified));
         }
         return out;
@@ -1224,7 +1241,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
     /** ADR-066 D6a: the account's KYC per controlled asset, with each entry's proof. */
     private DomainApiResponse accountKyc(Chain chain, byte[] accountId) {
         java.util.OptionalLong time = blockTime(chain);
-        long now = time.orElse(Long.MAX_VALUE);
+        java.util.OptionalLong now = kycTime(chain, time);
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("chainId", chain.id());
         out.put("accountId", HEX.formatHex(accountId));
@@ -1254,7 +1271,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
                     entry.put("issuedAtMs", stored.issuedAtMs());
                     entry.put("expiresAtMs", stored.expiresAtMs());
                     entry.put("revoked", stored.revoked());
-                    entry.put("validNow", stored.validAt(now));
+                    entry.put("validNow", now.isPresent() ? stored.validAt(now.getAsLong()) : null);
                     entry.put("claimsHash", stored.claimsHash().hex());
                 });
                 entry.put("proof", proof(chain, AssetPaymentsContract.kycKey(accountId, pair.verifier()),
@@ -1453,7 +1470,8 @@ final class AssetPaymentsDomainApi implements DomainApi {
             entry.put("issuerPaused", paused);
             Optional<Kyc> assetKyc = Optional.ofNullable(kyc.get(flag.vaultId()));
             Availability availability = Availability.of(vault, paused, frozen, view.hold().isPresent(),
-                    assetKyc.map(Kyc::sendOk).orElse(true), assetKyc.map(Kyc::receiveOk).orElse(true));
+                    assetKyc.isPresent() ? assetKyc.get().sendOk() : Boolean.TRUE,
+                    assetKyc.isPresent() ? assetKyc.get().receiveOk() : Boolean.TRUE);
             entry.put("kycVerified", assetKyc.filter(value -> value.policy().isPresent()).map(Kyc::verified)
                     .orElse(null));
             entry.put("transfersEnabled", availability.transfersEnabled());
@@ -2346,13 +2364,14 @@ final class AssetPaymentsDomainApi implements DomainApi {
 
     /**
      * J2: an unsigned integer field, a JSON integer or a decimal string, never a fraction or an exponent form
-     * ({@code 0.5} is refused rather than read as 0); its range is the caller's to check.
+     * ({@code 0.5} is refused rather than read as 0). Only the syntax is checked here: its range is the caller's to
+     * check, so a well-formed value of any length (H7) is out of range (422), never malformed (400).
      */
     static BigInteger unsigned(JsonNode body, String field) {
         JsonNode value = body.path(field);
         String digits = value.isIntegralNumber() ? value.bigIntegerValue().toString()
                 : value.isTextual() ? value.asText() : "";
-        if (!digits.matches("0|[1-9][0-9]{0,39}")) {
+        if (!digits.matches("0|[1-9][0-9]*")) {
             throw new BadRequest("INVALID_" + field.toUpperCase(Locale.ROOT), field + " must be a non-negative"
                     + " integer, as a JSON integer or a decimal string");
         }

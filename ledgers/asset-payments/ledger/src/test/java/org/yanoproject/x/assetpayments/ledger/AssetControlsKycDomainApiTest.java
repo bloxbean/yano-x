@@ -154,6 +154,74 @@ class AssetControlsKycDomainApiTest {
                 .path("assets").get(0).path("verified").asBoolean()).isFalse();
     }
 
+    /**
+     * H3: at a committed height whose block time the node cannot give, KYC is unknown: {@code verified},
+     * {@code validNow} and the KYC part of {@code canSend} are null, never false; a flag the policy does not require
+     * still answers true, and a freeze still answers false. Before the first block nothing is attested: false.
+     */
+    @Test
+    void kycIsUnknownWhenACommittedBlockHasNoTime() throws Exception {
+        String account = HEX.formatHex(alice.accountId());
+        JsonNode genesis = get(AssetPaymentsDomainApi.ACCOUNT_KYC, Map.of("account_id", account));
+        assertThat(genesis.path("checkedAtHeight").asLong()).isZero();
+        assertThat(genesis.path("assets")).hasSize(2);
+        for (JsonNode asset : genesis.path("assets")) {
+            assertThat(asset.path("verified").isBoolean()).isTrue();
+            assertThat(asset.path("verified").asBoolean()).isFalse();
+        }
+        ledger.register(alice, bob);
+        ledger.block(AssetControlsKycTest.attest(V1, alice, 1, FUTURE));
+        ledger.ledger.blockTimeUnavailable = true;
+        JsonNode kyc = get(AssetPaymentsDomainApi.ACCOUNT_KYC, Map.of("account_id", account));
+        assertThat(kyc.path("checkedAtHeight").asLong()).isPositive();
+        assertThat(kyc.path("checkedAtBlockTimeMs").isNull()).isTrue();
+        JsonNode usdm = kyc.path("assets").get(0);
+        assertThat(usdm.path("verified").isNull()).isTrue();
+        assertThat(usdm.path("canSendByKyc").isNull()).isTrue();
+        assertThat(usdm.path("canReceiveByKyc").asBoolean()).isTrue();
+        JsonNode attested = null;
+        for (JsonNode pair : usdm.path("attestations")) {
+            if (pair.path("verifier").asText().equals(HEX.formatHex(V1.keyHash()))) attested = pair;
+        }
+        assertThat(attested.path("seq").asLong()).isEqualTo(1);
+        assertThat(attested.path("validNow").isNull()).isTrue();
+        JsonNode controls = get(AssetPaymentsDomainApi.ACCOUNT_CONTROLS, Map.of("account_id", account))
+                .path("assets").get(0);
+        assertThat(controls.path("kycVerified").isNull()).isTrue();
+        assertThat(controls.path("canSend").isNull()).isTrue();
+        assertThat(controls.path("canReceive").asBoolean()).isTrue();
+        // A refusal that comes before KYC still answers false.
+        ledger.ledger.blockTimeUnavailable = false;
+        ledger.block(ledger.issuer(new org.yanoproject.x.assetpayments.contracts.IssuerCommandV1.FreezeAccount(
+                alice.accountId(), ControlsFixture.REASON), ledger.nextCommand(), ControlsFixture.FREEZER));
+        ledger.ledger.blockTimeUnavailable = true;
+        controls = get(AssetPaymentsDomainApi.ACCOUNT_CONTROLS, Map.of("account_id", account)).path("assets").get(0);
+        assertThat(controls.path("frozen").asBoolean()).isTrue();
+        assertThat(controls.path("canSend").isBoolean()).isTrue();
+        assertThat(controls.path("canSend").asBoolean()).isFalse();
+    }
+
+    /** H7: a well-formed value of any length above 2^63-1 is out of range (422), never malformed (400). */
+    @Test
+    void aHugeDecimalIsOutOfRangeNotMalformed() throws Exception {
+        String huge = "1" + "0".repeat(40);
+        for (String field : List.of("seq", "issuedAtMs", "expiresAtMs")) {
+            Map<String, Object> over = new LinkedHashMap<>(request(V1, alice, 1, FUTURE));
+            over.put(field, huge);
+            assertThat(call(AssetPaymentsDomainApi.KYC_ENCODE, DomainHttpMethod.POST, Map.of(), Map.of(), over, 422)
+                    .path("error").asText()).as(field).isEqualTo("OUT_OF_RANGE");
+            over.put(field, new java.math.BigInteger(huge));
+            assertThat(call(AssetPaymentsDomainApi.KYC_ENCODE, DomainHttpMethod.POST, Map.of(), Map.of(), over, 422)
+                    .path("error").asText()).as(field).isEqualTo("OUT_OF_RANGE");
+            over.put(field, "01");
+            call(AssetPaymentsDomainApi.KYC_ENCODE, DomainHttpMethod.POST, Map.of(), Map.of(), over, 400);
+        }
+        Map<String, Object> issuer = new LinkedHashMap<>(Map.of("vaultId", USDM_VAULT.hex(), "notAfterMs", huge,
+                "action", Map.of("type", "UNFREEZE_ACCOUNT", "account", HEX.formatHex(alice.accountId()))));
+        assertThat(call(AssetPaymentsDomainApi.ISSUER_ENCODE, DomainHttpMethod.POST, Map.of(), Map.of(), issuer, 422)
+                .path("error").asText()).isEqualTo("OUT_OF_RANGE");
+    }
+
     /** J5: the ledger's KYC flags and the substandard's own L1 KYC checks are shown apart. */
     @Test
     void theLedgerPolicyAndTheL1ChecksAreShownApart() throws Exception {

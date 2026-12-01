@@ -323,6 +323,8 @@ final class PaymentsHarness {
 
     /** The timestamp of the latest block applied, which a committed query reads as its block time. */
     long lastTimestamp;
+    /** A query context that cannot give the committed block's time (H3), as a host without it would. */
+    boolean blockTimeUnavailable;
 
     /**
      * Applies one block. As production does with a candidate whose application throws, a failing block is discarded
@@ -394,7 +396,8 @@ final class PaymentsHarness {
             @Override public byte[] stateRoot() { return new byte[32]; }
             @Override public long committedHeight() { return height; }
             @Override public java.util.OptionalLong committedBlockTimestampMs() {
-                return height == 0 ? java.util.OptionalLong.empty() : java.util.OptionalLong.of(lastTimestamp);
+                return height == 0 || blockTimeUnavailable ? java.util.OptionalLong.empty()
+                        : java.util.OptionalLong.of(lastTimestamp);
             }
         });
     }

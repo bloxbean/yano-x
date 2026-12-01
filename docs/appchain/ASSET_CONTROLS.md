@@ -204,8 +204,11 @@ fact carries its state key and proof path.
 
 Like `intents/message`, the message routes never submit. KYC validity in these routes is judged at the timestamp of
 the committed block they read (`checkedAtBlockTimeMs`, `checkedAtHeight`), as a transition at that height would judge
-it. The encode routes take unsigned values as JSON integers or decimal strings and refuse fractions; `seq`,
-`issuedAtMs`, `expiresAtMs` and `notAfterMs` are `0..2^63-1`, and a larger one is refused `OUT_OF_RANGE`. The client
+it. If a node cannot give that block's time at a committed height, `verified`, `validNow` and the KYC part of
+`canSend` and `canReceive` are `null` (unknown), never `false`; a freeze, hold or pause still answers `false`. The
+encode routes take unsigned values as JSON integers or decimal strings and refuse fractions and exponents with a 400;
+`seq`, `issuedAtMs`, `expiresAtMs` and `notAfterMs` are `0..2^63-1`, and a well-formed larger one, of any length, is
+refused `OUT_OF_RANGE` (422). The client
 posts `submitBody` to the host's ordinary messages route. The `info` route also shows a controlled vault's current controls and, on a chain with controls,
 `issuerMaxTtlMs`.
 
