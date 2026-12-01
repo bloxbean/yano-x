@@ -3172,6 +3172,18 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
 
         @Override
+        public java.util.OptionalLong committedBlockTimestampMs() {
+            beginRead();
+            try {
+                return ledger.block(committedHeight)
+                        .map(block -> java.util.OptionalLong.of(block.timestamp()))
+                        .orElse(java.util.OptionalLong.empty());
+            } finally {
+                endRead();
+            }
+        }
+
+        @Override
         public boolean authenticatedSnapshotOnline(String seriesId, long sequence) {
             beginRead();
             try {
