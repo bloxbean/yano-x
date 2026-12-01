@@ -1873,6 +1873,15 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     }
 
     /**
+     * ADR-066 D8, framework item 5: with effects, the settlement flush emits batches each block and parks its
+     * round-robin cursor on the effect quota, so a payments component needs a quota of at least one.
+     */
+    @Override
+    public int requiredEffectsPerBlock() {
+        return batching ? 1 : 0;
+    }
+
+    /**
      * Offers one after-commit event once its step has committed. Building it never fails the step: an event that
      * cannot be built is recorded as dropped, like one that does not fit the queue.
      */

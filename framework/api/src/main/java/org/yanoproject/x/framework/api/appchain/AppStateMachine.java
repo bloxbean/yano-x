@@ -123,6 +123,16 @@ public interface AppStateMachine {
         return false;
     }
 
+    /**
+     * ADR-066 D8, framework item 5: the fewest effects per block this machine needs to make progress, as constructed
+     * (for example one settlement batch per block on a chain with effects). A composite refuses a component whose
+     * {@code maxEffectsPerBlock} is below it at profile construction. 0 by default: the machine emits no effects it
+     * depends on.
+     */
+    default int requiredEffectsPerBlock() {
+        return 0;
+    }
+
     /** Immutable application/composition discovery data; never used as mutable health state. */
     default AppCapabilityManifest capabilityManifest() {
         return AppCapabilityManifest.application(id());

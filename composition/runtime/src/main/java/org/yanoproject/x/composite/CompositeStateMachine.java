@@ -915,7 +915,8 @@ public final class CompositeStateMachine implements AppStateMachine {
     /**
      * ADR-066 D8, framework item 6: a component that retains custody is never retired. Every profile of the catalog
      * keeps it open-ended ({@code untilHeight == 0}); a governed transition that drops or ends it is refused by
-     * {@link CompositeProfileGovernanceRuntime}.
+     * {@link CompositeProfileGovernanceRuntime}. Item 5: every component's quota covers the effects it needs
+     * ({@link AppStateMachine#requiredEffectsPerBlock}).
      */
     private static void requireCustodyRetained(CompositeProfileCatalog catalog) {
         for (CompositeProfileCatalog.Entry entry : catalog.entries()) {
@@ -924,6 +925,12 @@ public final class CompositeStateMachine implements AppStateMachine {
                 if (entry.machines().get(index).retainsCustody() && descriptor.untilHeight() != 0) {
                     throw new IllegalArgumentException("a component that retains custody cannot be retired: "
                             + descriptor.componentId());
+                }
+                // ADR-066 D8, framework item 5: a component that needs effects gets a quota it can make progress on.
+                int required = entry.machines().get(index).requiredEffectsPerBlock();
+                if (descriptor.maxEffectsPerBlock() < required) {
+                    throw new IllegalArgumentException("component " + descriptor.componentId()
+                            + " needs maxEffectsPerBlock >= " + required + ", has " + descriptor.maxEffectsPerBlock());
                 }
             }
         }

@@ -8,6 +8,7 @@ import org.yanoproject.x.assetpayments.contracts.KycAttestationV1;
 import org.yanoproject.x.assetpayments.contracts.PaymentsGovernanceV1;
 import org.yanoproject.x.assetpayments.contracts.PaymentsMessageV1;
 import org.yanoproject.x.assets.contracts.AssetId;
+import org.yanoproject.x.assets.contracts.ClaimLeafV1;
 import org.yanoproject.x.assets.contracts.Hash32;
 import org.yanoproject.x.composite.CompositeStateKeys;
 import org.yanoproject.x.composite.CompositeStateMachine;
@@ -235,6 +236,58 @@ class AssetPaymentsCompositeTest {
     }
 
     @Test
+    void aBindingOnAPayoutFiresOnceForAClaimThatNewlyBecomesPaid() {
+        Map<String, String> settings = AssetPaymentsPayoutTest.settings();
+        Composite chain = new Composite(settings, l1Document(settings, List.of("~l1/" + OBSERVER,
+                "~l1/" + AssetPaymentsPayoutTest.PAYOUTS), AssetPaymentsKernel.PAYOUT_CONFIRMED, "claimId",
+                "amount", "recipient"));
+        chain.block(chain.intent(register(alice)));
+        chain.block(chain.l1(deposits.l1(output(USDM_ADDRESS, alice, lovelace(1_500_000), token(USDM, 100)))));
+        ClaimLeafV1 leaf = chain.reserve(alice, 60, 1_000_000);
+        AssetPaymentsPayoutTest payouts = new AssetPaymentsPayoutTest();
+        AppMessage[] paid = chain.l1(payouts.settle(leaf, alice.address(), true));
+        chain.block(paid);
+        Map<String, Object> marked = chain.record(leaf.claimId().bytes()).orElseThrow();
+        assertThat(marked).containsEntry("amount", 60L).containsEntry("from", alice.address());
+        assertThat(chain.afterReceipt(0).accepted()).isTrue();
+        // Redelivery of the payout is a no-op for the ledger, so no second event fires.
+        chain.block(paid);
+        assertThat(chain.afterReceiptBytes(1)).isEmpty();
+        assertThat(chain.header()).isEqualTo(new AfterCommitEvents.Header(1, 1, 0, 0, -1));
+    }
+
+    @Test
+    void aBindingOnAForcedRequestFiresOnceItIsRecorded() {
+        Map<String, String> settings = AssetPaymentsForcedWithdrawalTest.dedicated();
+        Composite chain = new Composite(settings, l1Document(settings, List.of("~l1/" + OBSERVER,
+                "~l1/" + AssetPaymentsPayoutTest.PAYOUTS, "~l1/" + OpenVaultFixture.EXIT,
+                "~l1/" + AssetPaymentsForcedWithdrawalTest.FORCED), AssetPaymentsKernel.FORCED_RECORDED, "requestId",
+                "originHeight", "account"));
+        chain.block(chain.intent(register(alice)));
+        chain.block(chain.l1(deposits.l1(output(USDM_ADDRESS, alice, lovelace(1_500_000), token(USDM, 100)))));
+        Hash32 requestId = Hash32.of(filled(32, 0x31));
+        Hash32 tx = Hash32.of(filled(32, 0x32));
+        Message request = OpenVaultFixture.Chain.l1(AssetPaymentsForcedWithdrawalTest.FORCED, tx, 0,
+                org.yanoproject.x.assets.contracts.ForcedWithdrawalObservationV1.request(DOMAIN, tx, 0, 1_000,
+                        Hash32.of(OpenVaultFixture.L1_BLOCK), requestId, Optional.of(
+                                new org.yanoproject.x.assets.contracts.ForcedWithdrawalDatumV1(alice.accountId(),
+                                        USDM_VAULT, Optional.of(BigInteger.TEN), alice.address(), alice.keyHash(),
+                                        T0))).encode());
+        AppMessage observed = chain.l1(request)[0];
+        chain.block(observed);
+        String outcome = chain.payments(AssetPaymentsContract.forcedKey(requestId))
+                .map(org.yanoproject.x.assetpayments.contracts.PaymentsRecords.ForcedRecordV1::decode)
+                .orElseThrow().outcome().name();
+        Map<String, Object> marked = chain.record(requestId.bytes()).orElseThrow();
+        assertThat(marked).containsEntry("status", outcome).containsEntry("from", alice.accountId())
+                .containsEntry("amount", chain.height);
+        assertThat(chain.afterReceipt(0).accepted()).isTrue();
+        // A redelivered request is a duplicate: nothing new is recorded, so nothing fires.
+        chain.block(observed);
+        assertThat(chain.afterReceiptBytes(1)).isEmpty();
+    }
+
+    @Test
     void aFullQueueDropsTheEventButNeverTheDeposit() {
         Composite chain = new Composite(BindingIrV1.Limits.DEFAULT, false);
         chain.block(chain.intent(register(alice)));
@@ -376,6 +429,25 @@ class AssetPaymentsCompositeTest {
     }
 
     @Test
+    void onAChainWithEffectsAPaymentsComponentNeedsAnEffectQuota() {
+        Map<String, Object> configuration = AssetPaymentsSettings.componentConfigurationOf(PaymentsHarness.settings());
+        BindingIrV1.Component none = paymentsComponent(configuration, List.of());
+        BindingIrV1.Component one = new BindingIrV1.Component(none.id(), none.machineId(), none.ingressTopic(),
+                none.configuration(), 1, 1, List.of(), Map.of(), none.ownedTopics());
+        Context withoutQuota = new Context(PaymentsHarness.settings(),
+                new BindingIrV1(List.of(none), List.of(), BindingIrV1.Limits.DEFAULT, 1), null, profile(1, true));
+        assertThatThrownBy(() -> new DeclarativeCompositeProvider().create(withoutQuota))
+                .hasMessageContaining("needs maxEffectsPerBlock >= 1");
+        Context withQuota = new Context(PaymentsHarness.settings(),
+                new BindingIrV1(List.of(one), List.of(), BindingIrV1.Limits.DEFAULT, 1), null, profile(1, true));
+        assertThat(new DeclarativeCompositeProvider().create(withQuota)).isInstanceOf(CompositeStateMachine.class);
+        // Without effects the ledger emits none, so a zero quota is enough.
+        assertThat(new DeclarativeCompositeProvider().create(new Context(PaymentsHarness.settings(),
+                new BindingIrV1(List.of(none), List.of(), BindingIrV1.Limits.DEFAULT, 1), null)))
+                .isInstanceOf(CompositeStateMachine.class);
+    }
+
+    @Test
     void eventQuantitiesAreSaturatedAndExact() {
         BigInteger max = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE);
         assertThat(AssetPaymentsKernel.quantityFields("amount", BigInteger.valueOf(Long.MAX_VALUE)))
@@ -498,6 +570,29 @@ class AssetPaymentsCompositeTest {
                 List.of(new BindingIrV1.RuleAttachment("kyc-tier", Map.of())));
     }
 
+    /** A composite whose only binding marks the given L1-driven after-commit event in the registry. */
+    static BindingIrV1 l1Document(Map<String, String> settings, List<String> observers, String event, String key,
+                                  String amount, String from) {
+        List<String> owned = new ArrayList<>(observers);
+        owned.addAll(List.of(PaymentsGovernanceV1.TOPIC, IssuerCommandV1.TOPIC, KycAttestationV1.TOPIC));
+        Map<String, BindingSourceV1.Literal> literals = new LinkedHashMap<>();
+        AssetPaymentsSettings.componentConfigurationOf(settings)
+                .forEach((name, value) -> literals.put(name, new BindingSourceV1.Literal(value)));
+        var payments = new BindingIrV1.Component("payments", AssetPaymentsContract.STATE_MACHINE_ID, INGRESS,
+                literals, 0, 1, List.of(), Map.of(), owned.stream().sorted().toList());
+        var binding = new BindingIrV1.Binding("l1-mark", "payments", event, List.of(),
+                new BindingIrV1.CommandTarget("registry", "put", BindingIrV1.Mapping.fields(List.of(
+                        new BindingIrV1.Assignment("key", new BindingSourceV1.Field(key)),
+                        new BindingIrV1.Assignment("amount", new BindingSourceV1.Field(amount)),
+                        new BindingIrV1.Assignment("status", new BindingSourceV1.Field(
+                                event.equals(AssetPaymentsKernel.FORCED_RECORDED) ? "outcome" : "asset")),
+                        new BindingIrV1.Assignment("from", new BindingSourceV1.Field(from))))));
+        return new BindingIrV1(List.of(payments,
+                new BindingIrV1.Component("registry", "test-registry", "registry.command.v1", Map.of(), 0),
+                new BindingIrV1.Component("holder", "test-holder", "holder.command.v1", Map.of(), 0)),
+                List.of(), List.of(binding), BindingIrV1.Limits.DEFAULT, 1);
+    }
+
     static String hex(byte[] bytes) {
         return HexFormat.of().formatHex(bytes);
     }
@@ -518,12 +613,40 @@ class AssetPaymentsCompositeTest {
         }
 
         Composite(BindingIrV1 document) {
+            this(PaymentsHarness.settings(), document);
+        }
+
+        Composite(Map<String, String> settings, BindingIrV1 document) {
             // Alice and bob are KYC-tier holders with a 50 transfer limit; nobody else is.
             byte[] tier = TransitionScalars.encode(Map.of("maxTransfer", 50L));
             Map<String, byte[]> holders = Map.of(hex(TestWallet.of(1).accountId()), tier,
                     hex(TestWallet.of(2).accountId()), tier);
             machine = (CompositeStateMachine) new DeclarativeCompositeProvider().create(
-                    new Context(PaymentsHarness.settings(), document, holders));
+                    new Context(settings, document, holders));
+        }
+
+        /** Reserves a user withdrawal of {@code wallet}'s USDM in the component's state, as the intent would. */
+        ClaimLeafV1 reserve(TestWallet wallet, long amount, long vaultLovelace) {
+            AfterCommitEvents.Store payments = paymentsStore();
+            org.yanoproject.x.assets.contracts.AssetAccounts.Store store =
+                    new org.yanoproject.x.assets.contracts.AssetAccounts.Store() {
+                @Override public Optional<byte[]> get(byte[] key) { return payments.get(key); }
+                @Override public void put(byte[] key, byte[] value) { payments.put(key, value); }
+                @Override public void delete(byte[] key) { payments.delete(key); }
+            };
+            var value = org.yanoproject.x.assets.contracts.AssetValue.single(USDM, BigInteger.valueOf(amount));
+            Hash32 claimId = org.yanoproject.x.assets.contracts.GatewayIds.claimId(DOMAIN, USDM_VAULT,
+                    org.yanoproject.x.assets.contracts.ClaimKind.USER_WITHDRAWAL, wallet.accountId(),
+                    wallet.address(), value, BigInteger.valueOf(vaultLovelace), 1);
+            ClaimLeafV1 leaf = new ClaimLeafV1(claimId, USDM_VAULT,
+                    org.yanoproject.x.assets.contracts.ClaimKind.USER_WITHDRAWAL, value,
+                    BigInteger.valueOf(vaultLovelace), wallet.address(), height, T0);
+            new org.yanoproject.x.assets.contracts.AssetAccounts(AssetPaymentsContract.PREFIX, store).reserve(
+                    USDM_VAULT, wallet.accountId(), BigInteger.valueOf(amount), BigInteger.valueOf(vaultLovelace));
+            new org.yanoproject.x.assets.contracts.PayoutConfirmation(AssetPaymentsContract.PREFIX,
+                    AssetPaymentsPayoutTest.PAYOUTS, DOMAIN, 86_400_000L, id -> Optional.empty())
+                    .writeReserved(store, leaf);
+            return leaf;
         }
 
         void fund(AssetPaymentsCompositeTest test) {
@@ -639,7 +762,15 @@ class AssetPaymentsCompositeTest {
         private final Map<String, String> settings = new LinkedHashMap<>();
         private final Map<String, byte[]> holders;
 
+        private final AppChainConsensusProfile consensus;
+
         Context(Map<String, String> chain, BindingIrV1 document, Map<String, byte[]> holders) {
+            this(chain, document, holders, profile(1));
+        }
+
+        Context(Map<String, String> chain, BindingIrV1 document, Map<String, byte[]> holders,
+                AppChainConsensusProfile consensus) {
+            this.consensus = consensus;
             chain.forEach((key, value) -> {
                 if (!key.startsWith("machines.")) settings.put(key, value);
             });
@@ -649,7 +780,7 @@ class AssetPaymentsCompositeTest {
 
         @Override public String chainId() { return CHAIN; }
         @Override public Map<String, String> settings() { return Map.copyOf(settings); }
-        @Override public Optional<AppChainConsensusProfile> consensusProfile() { return Optional.of(profile(1)); }
+        @Override public Optional<AppChainConsensusProfile> consensusProfile() { return Optional.of(consensus); }
         @Override public Optional<AppChainMembershipView> membershipView() { return Optional.of(MEMBERSHIP); }
         @Override public Optional<AppStateMachineResolver> stateMachineResolver() {
             return Optional.of((id, context) -> switch (id) {
