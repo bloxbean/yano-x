@@ -99,7 +99,8 @@ public record IssuerCommandV1(Body body, List<Signature> signatures) {
         for (DataItem item : AssetCbor.array(items.get(1), 1, MAX_SIGNATURES).getDataItems()) {
             List<DataItem> fields = AssetCbor.array(item, 3, 3).getDataItems();
             signatures.add(new Signature(AssetCbor.bytes(fields.get(0), 28, 28),
-                    AssetCbor.bytes(fields.get(1), 1, MAX_PART_BYTES), AssetCbor.bytes(fields.get(2), 1, MAX_PART_BYTES)));
+                    AssetCbor.bytes(fields.get(1), 1, MAX_PART_BYTES),
+                    AssetCbor.bytes(fields.get(2), 1, MAX_PART_BYTES)));
         }
         try {
             return new IssuerCommandV1(body, signatures);

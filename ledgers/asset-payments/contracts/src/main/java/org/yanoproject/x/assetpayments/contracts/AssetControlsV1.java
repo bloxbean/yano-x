@@ -18,7 +18,7 @@ import java.util.Optional;
  * <pre>
  * AssetControlsV1 = [admin : Authority, powers : uint, roles : Roles, kyc : KycPolicyV1 / []]
  * Roles           = [freezer, forcedTransfer, pauser, kycManager]     ; each Authority / [] (only the admin)
- * Authority       = [threshold : uint, [+ key_hash(28)]]               ; M-of-N, 1 &lt;= M &lt;= N &lt;= 8, keys ascending
+ * Authority       = [threshold : uint, [+ key_hash(28)]]     ; M-of-N, 1 &lt;= M &lt;= N &lt;= 8, keys ascending
  * KycPolicyV1     = [requireSender : 0 / 1, requireReceiver : 0 / 1, [* verifier(28)]]   ; 0..8, ascending
  * </pre>
  *

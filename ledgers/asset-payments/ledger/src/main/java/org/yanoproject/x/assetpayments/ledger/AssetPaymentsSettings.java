@@ -88,7 +88,7 @@ import java.util.Set;
  * vaults.N.controls.powers                                               required; comma-separated FREEZE,
  *                                                                         FORCED_TRANSFER, PAUSE (KYC is M1b)
  * vaults.N.controls.admin.threshold, vaults.N.controls.admin.keys         required; M-of-N, keys comma-separated
- *                                                                         28-byte lowercase hex, 1 &lt;= M &lt;= N &lt;= 8
+ *                                                                         28-byte lowercase hex, M &lt;= N &lt;= 8
  * vaults.N.controls.roles.&lt;role&gt;.threshold, .keys                         optional initial holders of freezer,
  *                                                                         forced-transfer, pauser, kyc-manager;
  *                                                                         absent means only the admin

@@ -247,7 +247,9 @@ final class PaymentsGovernance {
                                             PaymentsGovernanceV1.AccountResume resume, List<byte[]> approvers,
                                             AppBlock block) {
         byte[] key = AssetPaymentsContract.accountHoldKey(resume.accountId());
-        if (state.get(key).isEmpty()) return refused(sequence, bytes, block, approvers, Optional.empty(), 0, "NOT_HELD");
+        if (state.get(key).isEmpty()) {
+            return refused(sequence, bytes, block, approvers, Optional.empty(), 0, "NOT_HELD");
+        }
         state.delete(key);
         return new DecisionV1(sequence, bytes, block.height(), block.timestamp(), approvers, Optional.empty(), 1, 0,
                 PaymentsGovernanceV1.Outcome.APPLIED, "");

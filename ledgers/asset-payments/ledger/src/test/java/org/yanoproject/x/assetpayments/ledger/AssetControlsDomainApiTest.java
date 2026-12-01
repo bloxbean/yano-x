@@ -166,7 +166,8 @@ class AssetControlsDomainApiTest {
         assertThat(receipt.path("receipt").path("reason").asText()).isEqualTo("SELF_TRANSFER");
     }
 
-    record Hash32Ids(org.yanoproject.x.assets.contracts.Hash32 first, org.yanoproject.x.assets.contracts.Hash32 second) {
+    record Hash32Ids(org.yanoproject.x.assets.contracts.Hash32 first,
+                     org.yanoproject.x.assets.contracts.Hash32 second) {
     }
 
     @Test

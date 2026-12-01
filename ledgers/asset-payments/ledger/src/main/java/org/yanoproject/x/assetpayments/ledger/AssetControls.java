@@ -143,7 +143,7 @@ final class AssetControls {
         return signers;
     }
 
-    /** D3: the role holder's or the admin's threshold; both admins' for {@code RotateAdmin}; the admin's for SetRole. */
+    /** D3: the role holder's or the admin's threshold; both admins' for RotateAdmin; the admin's for SetRole. */
     static boolean authorized(IssuerCommandV1.Action action, AssetControlsV1 controls, List<byte[]> signers) {
         boolean admin = controls.admin().satisfiedBy(signers);
         return switch (action) {
