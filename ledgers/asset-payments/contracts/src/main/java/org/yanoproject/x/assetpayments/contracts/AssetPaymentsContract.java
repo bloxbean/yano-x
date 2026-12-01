@@ -68,6 +68,12 @@ import java.util.Set;
  * ap/issuer-receipt/&lt;VaultId&gt;&lt;CommandId&gt;  IssuerReceiptV1   D3: write-once, kept
  * ap/forced-transfer-seq                     [next]            D5: the next forced-transfer sequence
  * ap/forced-transfer/&lt;u64 be&gt;              ForcedTransferRecordV1
+ * ap/kyc/&lt;AccountId&gt;/&lt;verifier&gt;          KycAttestationV1.EntryV1   D6a: the pair's latest attestation or
+ *                                                                revocation, by the verifier's seq
+ * ap/kyc-verifier/&lt;verifier&gt;               [height]          D6a: a known verifier, first listed by a policy at
+ *                                                                this height; never deleted
+ * ap/kyc-verifier-seq                        [next]            the next known-verifier index
+ * ap/kyc-verifier-index/&lt;u64 be&gt;           verifier(28)      dense index of the known verifiers, from 0
  * </pre>
  *
  * <p>The used-intent queue is FIFO by insertion. Because every accepted intent expires within
@@ -288,6 +294,27 @@ public final class AssetPaymentsContract {
 
     public static byte[] issuerReceiptKey(Hash32 vaultId, Hash32 commandId) {
         return concat(PREFIX, ascii("issuer-receipt/"), vaultId.bytes(), commandId.bytes());
+    }
+
+    public static byte[] kycKey(byte[] accountId, byte[] verifier) {
+        return concat(PREFIX, ascii("kyc/"), requireAccount(accountId), ascii("/"), requireKey(verifier));
+    }
+
+    public static byte[] kycVerifierKey(byte[] verifier) {
+        return concat(PREFIX, ascii("kyc-verifier/"), requireKey(verifier));
+    }
+
+    public static byte[] kycVerifierSequenceKey() {
+        return concat(PREFIX, ascii("kyc-verifier-seq"));
+    }
+
+    public static byte[] kycVerifierIndexKey(long sequence) {
+        return concat(PREFIX, ascii("kyc-verifier-index/"), u64(sequence));
+    }
+
+    static byte[] requireKey(byte[] keyHash) {
+        if (keyHash == null || keyHash.length != 28) throw new IllegalArgumentException("a key hash is 28 bytes");
+        return keyHash;
     }
 
     public static byte[] forcedTransferSequenceKey() {
