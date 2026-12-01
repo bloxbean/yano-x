@@ -173,8 +173,8 @@ final class EutxoBridgeDomainApi implements DomainApi {
         try {
             byte[] unsigned = parseHex(body.unsignedTxCborHex(), L1TransactionBuilderService.MAX_TRANSACTION_BYTES);
             byte[] witnesses = parseHex(body.witnessSetCborHex(), 256 * 1024);
-            CborBounds.requireWithin(unsigned);
-            CborBounds.requireWithin(witnesses);
+            CborBounds.requireWithinInputSize(unsigned);
+            CborBounds.requireWithinInputSize(witnesses);
             Transaction transaction = Transaction.deserialize(unsigned);
             TransactionWitnessSet provided = TransactionWitnessSet.deserialize(
                     (co.nstant.in.cbor.model.Map) CborSerializationUtil.deserialize(witnesses));

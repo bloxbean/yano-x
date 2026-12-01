@@ -65,7 +65,7 @@ final class BodyChecks {
         Transaction tx;
         byte[] reserialized;
         try {
-            CborBounds.requireWithin(fullUnsignedTx);
+            CborBounds.requireWithinInputSize(fullUnsignedTx);
             tx = Transaction.deserialize(fullUnsignedTx);
             reserialized = tx.serialize();
         } catch (Exception malformed) {

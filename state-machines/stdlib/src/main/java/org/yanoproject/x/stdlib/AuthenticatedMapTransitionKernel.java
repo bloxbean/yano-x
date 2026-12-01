@@ -417,7 +417,7 @@ final class AuthenticatedMapTransitionKernel implements
         if (members.isEmpty() || value.length == 0) return Map.of();
         DataItem decoded;
         try {
-            CborBounds.requireWithin(value);
+            CborBounds.requireWithinInputSize(value);
             decoded = CborSerializationUtil.deserializeOne(value);
         } catch (RuntimeException undecodable) {
             return Map.of();
