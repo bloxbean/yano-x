@@ -429,13 +429,29 @@ public final class Discovery {
     }
 
     /**
+     * The claim leaf the snapshot saved for an entered {@code id}: the indexed one, or, when the claims index does not
+     * list it, the leaf of a saved PRESENT proof of {@code claimPrefix || id} that decodes as that claim.
+     */
+    private Optional<ClaimLeafV1> enteredLeaf(Snapshot snapshot, Hash32 id) {
+        if (snapshot.claims().containsKey(id.hex())) return snapshotLeaf(snapshot, id);
+        JsonNode proof = snapshot.proofs().get(Codec.hex(Codec.concat(deployment.claimPrefix(), id.bytes())));
+        if (proof == null || !proof.path("presence").asText().equals("PRESENT")) return Optional.empty();
+        try {
+            ClaimLeafV1 leaf = ClaimLeafV1.decode(Codec.HEX.parseHex(proof.path("valueHex").asText("")));
+            return leaf.claimId().equals(id) ? Optional.of(leaf) : Optional.empty();
+        } catch (RuntimeException malformed) {
+            return Optional.empty();
+        }
+    }
+
+    /**
      * A claim id the user entered, looked up directly (snapshot first, then the nodes): a candidate when it is a
      * reserved claim paying this wallet, otherwise listed {@code BLOCKED} with the reason.
      */
     private void entered(Context c, Hash32 id, Map<Hash32, ClaimCandidate> candidates) {
         String exitId = "EXIT_CLAIM:" + id.hex();
         ExitAction action = ExitAction.of(ExitAction.Kind.EXIT_CLAIM, null).claimId(id.hex()).build();
-        Optional<ClaimCandidate> found = c.proofs.snapshot().flatMap(snapshot -> snapshotLeaf(snapshot, id))
+        Optional<ClaimCandidate> found = c.proofs.snapshot().flatMap(snapshot -> enteredLeaf(snapshot, id))
                 .map(leaf -> new ClaimCandidate(leaf, SettlementRecords.ClaimStatus.RESERVED, true));
         if (found.isEmpty() && c.proofs.nodes().configured()) {
             try {

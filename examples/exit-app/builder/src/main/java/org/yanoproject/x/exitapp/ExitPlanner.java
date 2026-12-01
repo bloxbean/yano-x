@@ -5,6 +5,7 @@ import com.bloxbean.cardano.client.api.model.ProtocolParams;
 import com.bloxbean.cardano.client.transaction.spec.Transaction;
 import com.bloxbean.cardano.client.transaction.spec.TransactionInput;
 import com.bloxbean.cardano.client.transaction.spec.TransactionOutput;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.slf4j.Logger;
@@ -379,26 +380,31 @@ public final class ExitPlanner {
     /**
      * The claim from the uploaded snapshot (its leaf is its saved proof's value, its lane the saved unit checked by
      * formula, and it reads as RESERVED: one already paid on L1 is refused by the shard set rebuilt from L1), else
-     * from a node's committed claim, its lane through the committed registry.
+     * from a saved PRESENT proof of the claim that the snapshot's claims index does not list (its vault resolved from
+     * the leaf's vault id), else from a node's committed claim, its lane through the committed registry. A saved proof
+     * is verified at the root in use when the transaction is built.
      */
     public ClaimView claimView(Hash32 claimId, Proofs proofs) {
         Optional<Snapshot> snapshot = proofs.snapshot();
         String saved = snapshot.map(s -> s.claims().get(claimId.hex())).orElse(null);
+        var proof = snapshot.map(s -> s.proofs().get(Codec.hex(Codec.concat(deployment.claimPrefix(),
+                claimId.bytes())))).orElse(null);
         if (saved != null) {
-            var proof = snapshot.get().proofs().get(Codec.hex(Codec.concat(deployment.claimPrefix(),
-                    claimId.bytes())));
             if (proof == null) throw new UserExits.Refused("the snapshot holds no proof of claim " + claimId.hex());
-            ClaimLeafV1 leaf;
-            try {
-                leaf = ClaimLeafV1.decode(Codec.HEX.parseHex(proof.path("valueHex").asText("")));
-            } catch (RuntimeException malformed) {
-                throw new UserExits.Refused("the snapshot's claim leaf of " + claimId.hex() + " does not decode");
-            }
+            ClaimLeafV1 leaf = savedLeaf(proof, claimId);
             Deployment.Target target = savedTarget(saved, leaf);
             if (!leaf.claimId().equals(claimId) || !target.vaultId().equals(leaf.vaultId())) {
                 throw new UserExits.Refused("the snapshot's lane of claim " + claimId.hex() + " is not its lane");
             }
             return new ClaimView(leaf, target, SettlementRecords.ClaimStatus.RESERVED);
+        }
+        if (proof != null && proof.path("presence").asText().equals("PRESENT")) {
+            // Not in the snapshot's claims index, but its proof is saved: the leaf names its vault.
+            ClaimLeafV1 leaf = savedLeaf(proof, claimId);
+            if (!leaf.claimId().equals(claimId)) {
+                throw new UserExits.Refused("the snapshot's proof of claim " + claimId.hex() + " holds another claim");
+            }
+            return new ClaimView(leaf, target(leaf.vaultId(), proofs.nodes()), SettlementRecords.ClaimStatus.RESERVED);
         }
         if (!proofs.nodes().configured()) {
             throw new UserExits.Refused("the snapshot holds no reserved claim " + claimId.hex()
@@ -408,6 +414,14 @@ public final class ExitPlanner {
                 claimId.bytes())).orElseThrow(() -> new UserExits.Refused("the node has no committed claim "
                 + claimId.hex()));
         return new ClaimView(view.leaf(), target(view.leaf().vaultId(), proofs.nodes()), view.status().status());
+    }
+
+    private static ClaimLeafV1 savedLeaf(JsonNode proof, Hash32 claimId) {
+        try {
+            return ClaimLeafV1.decode(Codec.HEX.parseHex(proof.path("valueHex").asText("")));
+        } catch (RuntimeException malformed) {
+            throw new UserExits.Refused("the snapshot's claim leaf of " + claimId.hex() + " does not decode");
+        }
     }
 
     private Deployment.Target savedTarget(String saved, ClaimLeafV1 leaf) {

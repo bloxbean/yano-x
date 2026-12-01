@@ -284,6 +284,30 @@ class DiscoveryTest {
     }
 
     @Test
+    void anEnteredClaimIdWithItsSavedProofIsReadyFromASnapshotWithoutAClaimsIndex() {
+        ExitAppFixtures.Dedicated d = new ExitAppFixtures.Dedicated(TOKEN);
+        ClaimLeafV1 leaf = d.claim(5, 1);
+        d.anchor(List.of(leaf), 1_001);
+        ExitPlanner planner = TestChain.planner(TestChain.deployment(TestChain.dedicatedManifest(d),
+                Deployment.EscapeScripts.NONE), new TestChain.FakeL1(d));
+        ObjectNode file = TestChain.snapshot(d, 1_001, "ANCHORED", List.of(Codec.concat(CLAIM_PREFIX,
+                leaf.claimId().bytes()), STATUS_KEY), Map.of());
+        file.remove("claims");
+        Proofs proofs = new Proofs(Optional.of(Snapshot.parse(file)), Nodes.NONE);
+        WalletIdentity wallet = WalletIdentity.of(List.of(leaf.recipient()), 0, List.of());
+
+        assertThat(exits(new Discovery(planner).discover(wallet, proofs), "EXIT_CLAIM")).as("not entered")
+                .isEmpty();
+        ObjectNode result = new Discovery(planner).discover(wallet, proofs, List.of(leaf.claimId()));
+
+        assertThat(exits(result, "EXIT_CLAIM")).singleElement().satisfies(exit -> {
+            assertThat(exit.path("action").path("claimId").asText()).isEqualTo(leaf.claimId().hex());
+            assertThat(exit.path("state").asText()).as(exit.toString()).isEqualTo("READY");
+            assertThat(exit.path("vault").path("vaultId").asText()).isEqualTo(d.pins().vaultId().hex());
+        });
+    }
+
+    @Test
     void anAccountsWithdrawalsAreFollowedPageByPage() {
         ExitAppFixtures.Dedicated d = new ExitAppFixtures.Dedicated(TOKEN);
         ClaimLeafV1 newer = d.claim(5, 1);

@@ -378,6 +378,31 @@ class BuildTest {
     // ------------------------------------------------------------------ refusals with a plain reason
 
     @Test
+    void aClaimExitsFromItsSavedProofWhenTheSnapshotHasNoClaimsIndex() throws Exception {
+        ExitAppFixtures.Open o = TestChain.open();
+        ClaimLeafV1 leaf = o.claim(LANE_A, 5, 1);
+        o.anchor(List.of(leaf), 1_001);
+        ExitPlanner planner = TestChain.planner(TestChain.deployment(TestChain.openManifest(o, STAND_IN_INBOX),
+                Deployment.EscapeScripts.NONE), new TestChain.FakeL1(o));
+        var file = TestChain.snapshot(o, 1_001, "ANCHORED", List.of(Codec.concat(CLAIM_PREFIX,
+                leaf.claimId().bytes()), STATUS_KEY), Map.of());
+        file.remove("claims");
+        Proofs proofs = new Proofs(Optional.of(Snapshot.parse(file)), Nodes.NONE);
+
+        assertThat(planner.claimView(leaf.claimId(), proofs).target().asset()).isEqualTo(LANE_A);
+        ExitPlanner.Built built = planner.build(action(ExitAction.Kind.EXIT_CLAIM).claimId(leaf.claimId().hex())
+                .build(), TestChain.wallet(o), proofs);
+
+        assertBuilt(built);
+        assertThat(built.expected().orElseThrow().payTo()).isEqualTo(leaf.recipient());
+        assertThat(built.expected().get().assets()).containsEntry(LANE_A, BigInteger.valueOf(1_001));
+
+        Hash32 unsaved = Hash32.of(filled(32, 0x3d));
+        assertThatThrownBy(() -> planner.claimView(unsaved, proofs)).isInstanceOf(UserExits.Refused.class)
+                .hasMessageContaining("no node is configured");
+    }
+
+    @Test
     void aBuildWhoseInputSourceTheL1ApiDoesNotServeIsRefused() {
         ExitAppFixtures.Dedicated d = new ExitAppFixtures.Dedicated(TOKEN);
         ClaimLeafV1 leaf = d.claim(6, 4);
