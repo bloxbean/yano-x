@@ -331,6 +331,53 @@ class AssetControlsRefusalTest {
         assertThat(restricted.ledger.get(AssetPaymentsContract.accountHoldKey(alice.accountId()))).isPresent();
     }
 
+    /**
+     * I59, I62 on an open-vault chain (065-I58): a held account's {@code CLAIM_DEPOSIT} credits, and its
+     * {@code RELEASE_DEPOSIT} and a forced release reach exactly the records an unheld twin chain reaches.
+     */
+    @Test
+    void aHeldAccountClaimsAndReleasesHeldDepositsLikeAnUnheldOne() {
+        Ledger held = new Ledger(AssetPaymentsForcedWithdrawalTest.open());
+        Ledger free = new Ledger(AssetPaymentsForcedWithdrawalTest.open());
+        List<Ledger> both = List.of(held, free);
+        both.forEach(ledger -> ledger.register(alice));
+        held.govern(new PaymentsGovernanceV1.AccountHold(alice.accountId(), REASON));
+        free.block();
+        assertThat(held.ledger.get(AssetPaymentsContract.accountHoldKey(alice.accountId()))).isPresent();
+        List<List<OpenVaultFixture.Observed>> deposits = new ArrayList<>();
+        for (Ledger ledger : both) {
+            List<OpenVaultFixture.Observed> three = new ArrayList<>();
+            for (int i = 0; i < 3; i++) {
+                three.add(ledger.chain.deposit(alice, Map.of(OpenVaultFixture.NEWT, BigInteger.valueOf(10 + i))));
+            }
+            ledger.block(three.stream().map(OpenVaultFixture.Observed::message).toArray(Message[]::new));
+            assertThat(ledger.chain.held(alice)).hasSize(3);
+            ledger.chain.creditable(OpenVaultFixture.NEWT, "NEWT");
+            deposits.add(three);
+        }
+        for (int i = 0; i < both.size(); i++) {
+            Ledger ledger = both.get(i);
+            List<OpenVaultFixture.Observed> three = deposits.get(i);
+            IntentEnvelopeV1 claim = ledger.chain.claim(alice, three.get(0).depositId());
+            assertThat(ledger.intent(alice, claim)).isEmpty();
+            IntentEnvelopeV1 release = ledger.chain.release(alice, three.get(1).depositId());
+            assertThat(ledger.intent(alice, release)).isEmpty();
+            Hash32 request = Hash32.of(filled(32, 0x93));
+            ledger.block(ledger.forced(request, alice, three.get(2).depositId(), null, alice.address()));
+            assertThat(ledger.forcedRecord(request).orElseThrow()).isEqualTo(
+                    PaymentsRecords.ForcedRecordV1.released(three.get(2).depositId(), ledger.ledger.height));
+            assertThat(ledger.ledger.balance(OpenVaultFixture.NEWT_LANE, alice)).isEqualTo(BigInteger.TEN);
+            assertThat(ledger.chain.record(three.get(0).depositId()).status())
+                    .isEqualTo(org.yanoproject.x.assets.contracts.DepositRecordV1.Status.CREDITED);
+            assertThat(ledger.chain.record(three.get(1).depositId()).reason())
+                    .isEqualTo(org.yanoproject.x.assets.contracts.DepositAdmission.Reason.RELEASED);
+            assertThat(ledger.chain.record(three.get(2).depositId()).reason())
+                    .isEqualTo(org.yanoproject.x.assets.contracts.DepositAdmission.Reason.RELEASED);
+            assertThat(ledger.chain.held(alice)).isEmpty();
+        }
+        assertThat(withoutControls(held)).isEqualTo(withoutControls(free));
+    }
+
     private PaymentsGovernanceV1.DecisionV1 decideStatus(Ledger ledger) {
         return ledger.govern(new PaymentsGovernanceV1.AssetStatusChange(EURC_VAULT,
                 PaymentsRecords.AssetStatus.DEPOSITS_PAUSED));
