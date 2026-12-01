@@ -247,4 +247,52 @@ class ApiServerTest {
         assertThat(counted.listings.get() - before).as("one computation for every concurrent poll")
                 .isEqualTo(perStatus);
     }
+
+    @Test
+    void aSlowRefreshServesTheLastStatusToOtherPollsAndIsStampedWhenItCompletes() throws Exception {
+        java.util.concurrent.atomic.AtomicLong clock = new java.util.concurrent.atomic.AtomicLong(NOW_MS + 30_000);
+        TestChain.FakeL1 slow = new TestChain.FakeL1(world);
+        ExitPlanner planner = new ExitPlanner(TestChain.deployment(TestChain.dedicatedManifest(world),
+                Deployment.EscapeScripts.NONE), slow, clock::get, ExitPlanner.Settings.DEFAULT);
+        ApiServer cached = new ApiServer(planner, new TestChain.FakeNodes(world), "test", 2);
+        ApiServer.Response first = cached.handle("GET", "/api/status", new byte[0]);
+        assertThat(first.status()).isEqualTo(200);
+
+        clock.addAndGet(ApiServer.STATUS_TTL_MS);
+        java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        slow.beforeListing = () -> {
+            entered.countDown();
+            try {
+                release.await();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+        try {
+            var refresh = pool.submit(() -> cached.handle("GET", "/api/status", new byte[0]));
+            assertThat(entered.await(10, java.util.concurrent.TimeUnit.SECONDS)).as("the refresh started").isTrue();
+            List<java.util.concurrent.Future<ApiServer.Response>> polls = new java.util.ArrayList<>();
+            for (int i = 0; i < 3; i++) polls.add(pool.submit(() -> cached.handle("GET", "/api/status", new byte[0])));
+            for (var poll : polls) {
+                ApiServer.Response answer = poll.get(5, java.util.concurrent.TimeUnit.SECONDS);
+                assertThat(answer.status()).isEqualTo(200);
+                assertThat(answer.body()).as("the last completed status").isSameAs(first.body());
+            }
+            assertThat(refresh.isDone()).as("the refresh is still running").isFalse();
+
+            clock.addAndGet(5_000);
+            release.countDown();
+            assertThat(refresh.get(10, java.util.concurrent.TimeUnit.SECONDS).status()).isEqualTo(200);
+        } finally {
+            slow.beforeListing = null;
+            pool.shutdownNow();
+        }
+
+        int before = slow.listings.get();
+        clock.addAndGet(ApiServer.STATUS_TTL_MS - 1);
+        assertThat(cached.handle("GET", "/api/status", new byte[0]).status()).isEqualTo(200);
+        assertThat(slow.listings.get()).as("cached from the refresh's completion, not its start").isEqualTo(before);
+    }
 }

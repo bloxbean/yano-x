@@ -49,6 +49,8 @@ final class TestChain {
         /** Address listings served. */
         final java.util.concurrent.atomic.AtomicInteger listings = new java.util.concurrent.atomic.AtomicInteger();
         boolean down;
+        /** Runs before each address listing (a test's slow L1). */
+        volatile Runnable beforeListing;
         /** Whether {@code txs/{h}/cbor} is served. */
         boolean servesCbor = true;
         final List<Hash32> cborRequests = new java.util.concurrent.CopyOnWriteArrayList<>();
@@ -70,6 +72,8 @@ final class TestChain {
         @Override
         public List<ResolvedOutput> outputsAt(byte[] address) {
             check();
+            Runnable hook = beforeListing;
+            if (hook != null) hook.run();
             listings.incrementAndGet();
             return world.utxos().values().stream().filter(out -> out.sameAddress(address)).toList();
         }

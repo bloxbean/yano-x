@@ -34,7 +34,8 @@ import java.util.concurrent.TimeUnit;
  * open ({@code *}, no credentials), there is no authentication and no cookie: the service holds no key and returns
  * only unsigned transactions. Bodies are limited ({@link #MAX_BODY_BYTES}); discovery and builds run under a
  * concurrency cap; {@code /api/status} is computed by one request at a time and served from a cache for
- * {@value #STATUS_TTL_MS} ms, so polling it costs no upstream work per poll. Errors are
+ * {@value #STATUS_TTL_MS} ms after each refresh completes (the last status while one runs), so polling it costs no
+ * upstream work per poll and holds no worker waiting. Errors are
  * {@code {"error": {"code", "message"}}}: 4xx for the request or a refusal (a refusal's message is the support
  * builder's plain reason), 5xx when L1 or the service failed.
  */
@@ -178,8 +179,9 @@ public final class ApiServer {
     }
 
     /**
-     * The status, computed by at most one request at a time (the others wait for its answer, success or failure) and
-     * served from the cache for {@value #STATUS_TTL_MS} ms after a success.
+     * The status, computed by at most one request at a time and served from the cache for {@value #STATUS_TTL_MS} ms
+     * after a success completes. While a refresh runs, the other requests get the last completed status at once; only
+     * a cold start (no status completed yet) waits for the refresh's answer, success or failure.
      */
     private JsonNode status() {
         CompletableFuture<JsonNode> flight;
@@ -192,15 +194,16 @@ public final class ApiServer {
             if (statusInFlight == null) {
                 statusInFlight = new CompletableFuture<>();
                 owner = true;
+            } else if (statusCache != null) {
+                return statusCache.body();
             }
             flight = statusInFlight;
         }
         if (owner) {
             try {
-                long at = planner.now();
                 JsonNode body = discovery.status(proofs(Optional.empty()));
                 synchronized (statusLock) {
-                    statusCache = new CachedStatus(at, body);
+                    statusCache = new CachedStatus(planner.now(), body);
                     statusInFlight = null;
                 }
                 flight.complete(body);
