@@ -8,7 +8,8 @@ import { useEffect, useMemo, useState } from 'react';
 import type { PaymentsApi, ReceiptView } from '../../lib/api';
 import { MAX_BODY_BYTES, parseMessage, type Block, type ChainMessage } from '../../lib/chain';
 import {
-  contextOf, decodeMessage, depositOutcome, receiptOutcome, type DecodeContext, type DecodedTx, type Outcome
+  contextOf, decodeMessage, depositOutcome, issuerReceiptOutcome, receiptOutcome, type DecodeContext, type DecodedTx,
+  type Outcome
 } from '../../lib/explorer';
 import { usePayments } from '../../state';
 
@@ -186,6 +187,18 @@ export function useOutcome(tx: DecodedTx): { outcome?: Outcome; error?: boolean;
     refetchInterval: (query) => deposit && query.state.data ? refetch(depositOutcome(tx.depositId!, tx.height,
       query.state.data)) : false,
   });
+  const issuer = !!api && !!tx.issuer;
+  const issued = useQuery({
+    queryKey: ['x-issuer-receipt', api?.chainId, tx.issuer?.vaultId, tx.issuer?.commandId],
+    queryFn: () => api!.issuerReceipt(tx.issuer!.vaultId, tx.issuer!.commandId),
+    enabled: issuer,
+    refetchInterval: (query) => issuer && query.state.data ? refetch(issuerReceiptOutcome(tx.issuer!.vaultId,
+      tx.issuer!.commandId, tx.height, query.state.data)) : false,
+  });
+  if (issuer) {
+    return { outcome: issued.data ? issuerReceiptOutcome(tx.issuer!.vaultId, tx.issuer!.commandId, tx.height,
+      issued.data) : undefined, error: issued.isError, raw: issued.data };
+  }
   if (intent) {
     return { outcome: receipt.data ? receiptOutcome(tx.intentId!, tx.height, receipt.data) : undefined,
       error: receipt.isError, raw: receipt.data };
