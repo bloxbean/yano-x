@@ -75,7 +75,12 @@ public record ExitManifest(String format, Integer networkId, Long networkMagic, 
                         long domainVersion, String commitmentProfile, String formatFingerprint, String domainId) {
     }
 
-    public record Anchor(String policyId, String assetName, String scriptHash) {
+    /**
+     * @param applicationId the application id the anchor datum carries (the chain's state machine id), when it is not
+     *                      {@code chain.applicationId}: {@code declarative-composite} on a composite chain
+     */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record Anchor(String policyId, String assetName, String scriptHash, String applicationId) {
     }
 
     @JsonInclude(JsonInclude.Include.NON_NULL)

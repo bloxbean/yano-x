@@ -46,10 +46,15 @@ class ForcedRequestsTest {
 
     /** The forced inbox of these worlds' parameters, applied with {@code layout}'s forced key prefix. */
     static Program inbox(ProofKeyLayout layout) {
+        return inbox(layout, PayoutWorld.APPLICATION);
+    }
+
+    /** The same inbox under an anchor that carries {@code anchorApplication} (a composite chain's machine id). */
+    static Program inbox(ProofKeyLayout layout, byte[] anchorApplication) {
         return OpenVaultWorld.template("ForcedInboxValidator").applyParams(
                 PlutusData.bytes(PayoutWorld.DOMAIN.bytes()), PlutusData.bytes(PayoutWorld.ANCHOR_POLICY),
                 PlutusData.bytes(PayoutWorld.ANCHOR_NAME), PlutusData.bytes(PayoutWorld.ANCHOR_HASH),
-                PlutusData.bytes(PayoutWorld.GENESIS.bytes()), PlutusData.bytes(PayoutWorld.APPLICATION),
+                PlutusData.bytes(PayoutWorld.GENESIS.bytes()), PlutusData.bytes(anchorApplication),
                 PlutusData.bytes(PayoutWorld.PROFILE), PlutusData.bytes(PayoutWorld.FINGERPRINT),
                 PlutusData.bytes(PayoutWorld.EXIT_POLICY), PlutusData.bytes(layout.forcedKeyPrefix()),
                 PlutusData.integer(WINDOW));

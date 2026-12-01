@@ -187,6 +187,29 @@ class CompositeProfileGovernanceTest {
         apply(gap, gapState, 3, command(A, new CompositeProfileGovernanceV1.Seal(proposalId)));
         assertThat(status(gap, gapState).proposal()).isNull();
 
+        // Codex P3: a same-id replacement that does not retain custody could be retired by a later transition, so
+        // a catalog with one is refused at construction; a custody-retaining replacement is accepted.
+        ComponentDescriptor next = descriptor("vault", "2.0.0", 8, "vault.v2");
+        CompositeProfile replaced = CompositeProfile.of("replaced", "4", List.of(next, other));
+        assertThatThrownBy(() -> CompositeStateMachine.create(context(limits), new CompositeProfileCatalog(List.of(
+                new CompositeProfileCatalog.Entry(withVault, List.of(vault, records), List.of()),
+                new CompositeProfileCatalog.Entry(replaced, List.of(new RecordingComponent(next), records),
+                        List.of())), 4, 3), withVault.digest()))
+                .hasMessageContaining("keeps it in every later generation: vault 2.0.0 at 8");
+        CompositeStateMachine kept = CompositeStateMachine.create(context(limits), new CompositeProfileCatalog(List.of(
+                new CompositeProfileCatalog.Entry(withVault, List.of(vault, records), List.of()),
+                new CompositeProfileCatalog.Entry(replaced, List.of(new RecordingComponent(next, true), records),
+                        List.of())), 4, 3), withVault.digest());
+        MemoryState keptState = new MemoryState();
+        apply(kept, keptState, 1);
+        CompositeProfileGovernanceV1.Begin keptBegin = new CompositeProfileGovernanceV1.Begin(
+                proposalId, withVault.digest(), membership().digest(), replaced.digest(),
+                replaced.canonicalBytes().length, 1, 8, 12);
+        apply(kept, keptState, 2, command(A, keptBegin),
+                command(A, new CompositeProfileGovernanceV1.Chunk(proposalId, 0, replaced.canonicalBytes())));
+        apply(kept, keptState, 3, command(A, new CompositeProfileGovernanceV1.Seal(proposalId)));
+        assertThat(status(kept, keptState).proposal()).isNotNull();
+
         // A catalog profile that ends a custody component is refused at construction.
         ComponentDescriptor ending = new ComponentDescriptor("vault", "1.0.0", "config", "records-state-v1", 1, 9,
                 List.of("vault.v1"), List.of("get"), 1);

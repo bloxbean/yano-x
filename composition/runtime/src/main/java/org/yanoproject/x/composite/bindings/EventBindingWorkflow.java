@@ -77,7 +77,8 @@ import java.util.Set;
  * together. A cascade stopped by a block budget is decided by position: after an earlier cascade of the block it is
  * <em>deferred</em>, with no receipt and no claim, and stays at the head; as the block's first cascade, on fresh
  * budgets, it can never fit and is rejected with a receipt like any final outcome. An entry is drained by the bindings
- * of the workflow generation it was enqueued under ({@link CompositeWorkflowContext#generation}). No step of a cascade
+ * of the workflow generation it was enqueued under ({@link CompositeWorkflowContext#generation}), against that
+ * generation's half of its own derived and expression budgets (Codex P4). No step of a cascade
  * sourced from an after-commit event may cross a topic writer policy.
  */
 public final class EventBindingWorkflow implements CompositeWorkflow {
@@ -228,8 +229,7 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
             if (AfterCommitEvents.header(store).count() > 0) pending = true;
         }
         int effects = pending ? context.remainingEffectCapacity() : 0;
-        Work share = new Work(limits.maxExpressionWorkPerBlock() / 2, limits.maxDerivedPerBlock() / 2);
-        share.afterShare(effects, effects / 2);
+        Work share = afterShare(effects);
         if (!pending) {
             share.queues = queueStatus(order, context);
             return share;
@@ -239,6 +239,11 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
         int start = (int) Math.floorMod(block.height(), (long) order.size());
         int drained = 0;
         int ran = 0;
+        // Codex P4: an entry pinned to an earlier generation is drained against that generation's own share of
+        // its limits, so a profile that lowers a budget can never turn a queued event into a capacity rejection.
+        // Effect and crypto shares stay block-wide: every share reads the same remaining capacity.
+        Map<Long, Work> shares = new LinkedHashMap<>();
+        shares.put(descriptor.fromHeight(), share);
         drain:
         for (int offset = 0; offset < order.size(); offset++) {
             String component = order.get((start + offset) % order.size());
@@ -252,15 +257,33 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
                                 .orElseThrow(() -> new IllegalStateException(
                                         "after-commit entry pins an unavailable workflow generation: "
                                                 + entry.workflowGeneration()));
-                Outcome outcome = owner.afterCascade(component, entry, block, context, share, ran++ == 0);
+                Work ownerShare = shares.computeIfAbsent(entry.workflowGeneration(),
+                        generation -> owner.afterShare(effects));
+                Outcome outcome = owner.afterCascade(component, entry, block, context, ownerShare, ran++ == 0);
                 if (outcome == Outcome.DEFERRED) break drain;
                 AfterCommitEvents.remove(store, entry);
                 drained++;
             }
         }
-        work.expressions.charge(share.expressions.used());
-        work.derived += share.derived;
+        for (Work used : shares.values()) {
+            // A pinned generation's share can exceed the active budget; what remains for message sources saturates.
+            work.expressions.absorb(used.expressions.used());
+            work.derived += used.derived;
+            if (used == share) continue;
+            share.accepted += used.accepted;
+            share.rejected += used.rejected;
+            share.replayed += used.replayed;
+            share.deferred += used.deferred;
+        }
         share.queues = queueStatus(order, context);
+        return share;
+    }
+
+    /** This generation's after-event share: half of its block budgets, and half of the block's effect capacity. */
+    private Work afterShare(int effects) {
+        var limits = program.ir().limits();
+        Work share = new Work(limits.maxExpressionWorkPerBlock() / 2, limits.maxDerivedPerBlock() / 2);
+        share.afterShare(effects, effects / 2);
         return share;
     }
 
@@ -358,7 +381,9 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
                 work.replayed++;
                 return Outcome.REPLAYED;
             }
-            if (work.derived >= work.derivedCap
+            // Codex P6: a queued after-commit event is checked only where a binding matches (below), so an event
+            // whose conditions are all false completes with its receipt even when the derived allowance is spent.
+            if (after == null && work.derived >= work.derivedCap
                     && program.ir().bindings().stream()
                             .anyMatch(binding -> binding.sourceComponent().equals(component))) {
                 throw work.stop(new BindingFailure("CAPACITY_EXCEEDED"));

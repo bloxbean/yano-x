@@ -45,6 +45,32 @@ class PaymentsComponentCompileTest {
         assertThat(session.validate(ir)).isNotNull();
     }
 
+    /**
+     * Codex P5 (Fable M12): the authoring catalog probes a document's component as the node constructs it, with its
+     * authored id and owned topics, so on a settling node (whose executor names the component) the payments probe is
+     * available; and the id is part of the probe's identity.
+     */
+    @Test
+    void theAuthoringCatalogProbesTheComponentWithItsIdOnASettlingNode() {
+        var authored = BindingDocumentCompiler.authoredComponents(BindingDocumentCompiler.parseDocument(
+                document("payments")));
+        List<Map<String, Object>> instances = BindingAuthoringCatalog.instances(session(), authored, List.of(),
+                java.util.Set.of(), false);
+        assertThat(instances).filteredOn(instance -> "asset-payments".equals(instance.get("machineId")))
+                .singleElement().satisfies(instance -> {
+                    assertThat(instance.get("status")).as(String.valueOf(instance.get("diagnostic")))
+                            .isEqualTo("available");
+                    assertThat(instance.get("componentIds")).isEqualTo(List.of("payments"));
+                });
+        // Another component id is another probe: here its executor names "payments", so it cannot settle.
+        var other = BindingDocumentCompiler.authoredComponents(BindingDocumentCompiler.parseDocument(
+                document("shop")));
+        assertThat(BindingAuthoringCatalog.instances(session(), other, List.of(), java.util.Set.of(), false))
+                .filteredOn(instance -> "asset-payments".equals(instance.get("machineId")))
+                .singleElement().satisfies(instance -> assertThat(instance.get("status"))
+                        .isEqualTo("construction-failed"));
+    }
+
     @Test
     void aComponentIdTooLongForTheScriptsFailsAtCompileTime() {
         assertThatThrownBy(() -> BindingDocumentCompiler.compile(document("payments-component-ids"), session()))

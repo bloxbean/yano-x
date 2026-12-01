@@ -358,7 +358,7 @@ public final class BindingDocumentCompiler {
     }
 
     /** ADR-066 D8: a component's directly owned topics, committed sorted; the contract validates each route. */
-    private static List<String> ownedTopics(JsonNode node, BindingDocumentPath path) {
+    static List<String> ownedTopics(JsonNode node, BindingDocumentPath path) {
         if (!node.has("ownedTopics")) return List.of();
         var topics = array(node.get("ownedTopics"), path.field("ownedTopics"), Component.MAX_OWNED_TOPICS);
         List<String> result = new ArrayList<>();
@@ -399,7 +399,12 @@ public final class BindingDocumentCompiler {
      * @param node the authored component object
      */
     record AuthoredComponent(int index, BindingDocumentPath path, String id, String machine,
-                             Map<String, Object> configuration, JsonNode node) { }
+                             Map<String, Object> configuration, JsonNode node) {
+        /** ADR-066 D8: the component's sorted owned topics, read with the compiler's own rules. */
+        List<String> ownedTopics() {
+            return BindingDocumentCompiler.ownedTopics(node, path);
+        }
+    }
 
     /**
      * Reads the authored components of a composite body (not the wrapper) with the compiler's own structural rules,

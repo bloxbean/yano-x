@@ -18,6 +18,7 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
@@ -670,6 +671,8 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                 exitModeId.isEmpty() ? Optional.empty() : Optional.of(exitModeId), openVault, forced, issuerTtl,
                 componentId);
         checkExecutorLayout(all, componentId);
+        checkExecutorVaults(all, chainId, domainId, vaults);
+        checkExecutorAnchorApplication(all, componentId);
         parsed.checkObserver(all, observerId, OBSERVER_TYPE);
         wiringId.ifPresent(id -> parsed.checkObserver(all, id, WIRING_OBSERVER_TYPE));
         parsed.payoutObserverId.ifPresent(id -> parsed.checkObserver(all, id, PAYOUT_OBSERVER_TYPE));
@@ -734,6 +737,83 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                     + ") differs from this genesis' " + PREFIX + "component-id ("
                     + componentId.orElse("absent") + "): the executor derives the scripts' key prefixes from it"
                     + " (ADR-066 D8)");
+        }
+    }
+
+    /**
+     * ADR-066 D8 (Codex P1, node startup): a settling node's executor derives each dedicated vault from this
+     * release's validator, its parameters and the key layout, and refuses a pin that does not match. The registry
+     * this genesis installs (and the domain API advertises) must name exactly those vaults: each registry vault is
+     * matched to the executor's vault of the same domain and asset, and its script hash and address must be the
+     * executor's. The ledger itself carries too few of the scripts' parameters to derive them, so only a node that
+     * settles checks this; an executor without vaults is refused by the executor itself.
+     */
+    private static void checkExecutorVaults(Map<String, String> all, String chainId, Hash32 domainId,
+                                            List<PaymentsRecords.RegistryEntryV1> vaults) {
+        if (!all.containsKey(EXECUTOR + "vaults.0.asset")) return; // this node does not settle
+        String d = EXECUTOR + "domain.";
+        Hash32 executorDomain;
+        try {
+            executorDomain = GatewayIds.domainId(
+                    (int) bounded(trimmed(all.get(d + "address-network-id")), 0, 15, d + "address-network-id"),
+                    bounded(trimmed(all.get(d + "network-magic")), 0, 0xFFFF_FFFFL, d + "network-magic"),
+                    Optional.ofNullable(trimmed(all.get(d + "chain-id"))).orElse(chainId),
+                    Hash32.of(hex(trimmed(all.get(d + "genesis-id")), 32, d + "genesis-id")),
+                    Optional.ofNullable(trimmed(all.get(d + "application-id"))).orElse("asset-payments"),
+                    Optional.ofNullable(trimmed(all.get(d + "profile-id"))).orElse("anchored-claim-vault-v1"),
+                    bounded(Optional.ofNullable(trimmed(all.get(d + "profile-version"))).orElse("1"), 0,
+                            Long.MAX_VALUE, d + "profile-version"));
+        } catch (RuntimeException invalid) {
+            throw new IllegalArgumentException(d + "* does not name a domain: " + invalid.getMessage(), invalid);
+        }
+        if (!executorDomain.equals(domainId)) {
+            throw new IllegalArgumentException(d + "* names another domain than this genesis (ADR-066 D8)");
+        }
+        Map<AssetId, Integer> executor = new HashMap<>();
+        for (int index = 0; all.containsKey(EXECUTOR + "vaults." + index + ".asset"); index++) {
+            String field = EXECUTOR + "vaults." + index + ".asset";
+            String assetText = trimmed(all.get(field));
+            if (assetText == null) throw new IllegalArgumentException(field + " is required");
+            executor.put(asset(assetText, field), index);
+        }
+        for (PaymentsRecords.RegistryEntryV1 vault : vaults) {
+            Integer index = executor.get(vault.asset());
+            if (index == null) {
+                if (vault.custody().isPresent()) continue;
+                throw new IllegalArgumentException(EXECUTOR + "vaults has no vault of " + vault.asset() + ": a settling"
+                        + " node derives every dedicated vault this genesis registers (ADR-066 D8)");
+            }
+            String e = EXECUTOR + "vaults." + index + ".";
+            String hash = trimmed(all.get(e + "script-hash"));
+            if (hash == null || !hash.equalsIgnoreCase(HexFormat.of().formatHex(vault.scriptHash()))
+                    || !vault.vaultAddress().equals(trimmed(all.get(e + "address")))) {
+                throw new IllegalArgumentException(PREFIX + "the vault of " + vault.asset() + " differs from "
+                        + e + "script-hash/address, the vault this node derives from the validator and the key layout"
+                        + " (ADR-066 D8)");
+            }
+        }
+    }
+
+    /** The state machine id of a declarative composite chain, which its anchor datum carries. */
+    static final String COMPOSITE_APPLICATION_ID = "declarative-composite";
+
+    /**
+     * ADR-066 D8 (composite drill, node startup): the scripts a settling node derives pin the application id the
+     * anchor datum carries, which is the chain's state machine id, not this ledger's {@code domain.application-id}.
+     * With a different one, no anchor ever matches the scripts and settlement stalls on "no live anchor", so the
+     * executor's {@code anchor.application-id} must be the chain's pinned anchor application
+     * ({@code anchor-profile.pinned.application-id}, which the framework checks against the chain) when the chain
+     * pins one, and otherwise {@value #COMPOSITE_APPLICATION_ID} for a composite component.
+     */
+    private static void checkExecutorAnchorApplication(Map<String, String> all, Optional<String> componentId) {
+        String executor = trimmed(all.get(EXECUTOR + "anchor.application-id"));
+        if (executor == null) return; // this node does not settle, or its executor refuses the missing setting
+        String pinned = trimmed(all.get("anchor-profile.pinned.application-id"));
+        String expected = pinned != null ? pinned : componentId.isPresent() ? COMPOSITE_APPLICATION_ID : null;
+        if (expected != null && !expected.equals(executor)) {
+            throw new IllegalArgumentException(EXECUTOR + "anchor.application-id (" + executor + ") must be the"
+                    + " application id the chain's anchor carries (" + expected + ", the chain's state machine id):"
+                    + " the scripts pin it, and with another no anchor matches them (ADR-066 D8)");
         }
     }
 

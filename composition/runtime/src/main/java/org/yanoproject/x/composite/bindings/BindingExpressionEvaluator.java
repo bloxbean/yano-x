@@ -75,6 +75,11 @@ public final class BindingExpressionEvaluator {
          *
          * @throws BindingFailure with {@code EXPRESSION_CAPACITY_EXCEEDED} when the charge is invalid or too large
          */
+        /** Adds work already performed elsewhere, saturating at the maximum; never a failure. */
+        public void absorb(long work) {
+            used = work < 0 || work > maximum - used ? maximum : used + work;
+        }
+
         public void charge(long work) {
             if (work < 0 || work > maximum - used) {
                 used = maximum;
