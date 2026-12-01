@@ -411,6 +411,35 @@ class EutxoStateMachineTest {
         assertThat(records(machine, state, ALICE.address())).hasSize(1);
     }
 
+    /**
+     * Q1: a stable-vault deposit claim prefixed with an indefinite-length tag ({@code df}) was read as one tagged
+     * array by the decoder before the pre-decode check, and credited; it still credits one record.
+     */
+    @Test
+    void aDepositClaimPrefixedWithAnIndefiniteTagStillCreditsOneRecord() throws Exception {
+        String vaultAddress = "addr_test1_bridge_vault";
+        String vaultScriptHash = "11".repeat(28);
+        EutxoStateMachine machine = (EutxoStateMachine) new EutxoStateMachineProvider().create(context(Map.of(
+                "machines.eutxo.profile", EutxoProfile.V2.id(),
+                "machines.eutxo.bridge.observer-id", "bridge-deposits",
+                "machines.eutxo.bridge.vault-address", vaultAddress,
+                "machines.eutxo.bridge.vault-script-hash", vaultScriptHash)));
+        MemoryAppState state = new MemoryAppState();
+        EutxoDepositClaim claim = depositClaim(vaultAddress, vaultScriptHash, BigInteger.valueOf(25));
+        byte[] encoded = claim.encode();
+        byte[] tagged = new byte[encoded.length + 1];
+        tagged[0] = (byte) 0xdf;
+        System.arraycopy(encoded, 0, tagged, 1, encoded.length);
+        L1Observation observation = L1Observation.transaction("bridge-deposits",
+                java.util.HexFormat.of().parseHex(claim.acceptedOutpoint().transactionId()), claim.l1Slot(),
+                claim.l1BlockHash(), tagged);
+
+        apply(machine, block(1, observationMessage(53, observation)), state);
+
+        assertThat(state.get(EutxoStateKeys.deposit(claim.acceptedOutpoint()))).isPresent();
+        assertThat(records(machine, state, ALICE.address())).hasSize(1);
+    }
+
     @Test
     void stableVaultObservationCreditsExactlyOnceAndUpdatesReserveAtomically()
             throws Exception {
