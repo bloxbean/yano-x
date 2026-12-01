@@ -128,7 +128,7 @@ public final class ShowcaseReleaseStateMachine implements AppStateMachine {
 
         static ReleaseRecord decode(byte[] encoded) {
             try {
-                CborBounds.requireWithin(encoded);
+                CborBounds.requireLengthsWithin(encoded, CborBounds.DEFAULT_MAX_DEPTH, CborBounds.DEFAULT_MAX_ITEMS);
                 List<DataItem> items = ((Array) CborSerializationUtil.deserializeOne(encoded))
                         .getDataItems();
                 if (items.size() != 9

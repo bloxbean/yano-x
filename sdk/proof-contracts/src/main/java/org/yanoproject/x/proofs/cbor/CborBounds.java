@@ -45,7 +45,8 @@ public final class CborBounds {
      * exactly with the last item, with nesting and item count bounded by the input's own size (every item takes at
      * least one byte). It reads headers as the decoder does (an indefinite length on an integer or a tag carries no
      * argument, a break closes only an indefinite item and is otherwise an item of its own, a two-byte simple value
-     * has any value) and leaves well-formedness to the decoder.
+     * has any value, an indefinite string's chunks are items like any other) and leaves well-formedness to the
+     * decoder: whatever the decoder accepts passes, and a refusal is one the decoder makes too.
      *
      * @throws IllegalArgumentException when a declared length exceeds the remaining input, a header is cut short or
      *                                  reserved, an open item is not closed, or bytes follow the last item
@@ -130,7 +131,9 @@ public final class CborBounds {
                 if (++items > maxItems) throw refused("more than " + maxItems + " items");
                 int major = initial >>> 5;
                 int info = initial & 0x1f;
-                if (depth > 0 && kind[depth] >= 0 && (major != kind[depth] || info == 31)) {
+                // Strict: an indefinite string holds definite chunks of its own kind. Otherwise the decoder judges its
+                // chunks (it reads a tagged or nested indefinite chunk); the walk still checks their lengths.
+                if (strict && depth > 0 && kind[depth] >= 0 && (major != kind[depth] || info == 31)) {
                     throw refused("an indefinite string holds a chunk of another kind");
                 }
                 if (info == 31) {

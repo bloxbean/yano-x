@@ -692,4 +692,21 @@ class EutxoContractCodecTest {
         assertThat(decoded).hasSize(count);
         assertThat(decoded.getLast().outpoint().index()).isEqualTo((count - 1) % 65_536);
     }
+
+    /**
+     * Q4: a single fixed-shape value keeps the default item ceiling; only a record list counts its items against its
+     * own length.
+     */
+    @Test
+    void aSingleValueKeepsTheDefaultItemCeiling() {
+        int count = (1 << 20) + 1;
+        byte[] wide = new byte[5 + count];
+        wide[0] = (byte) 0x9a;
+        wide[1] = (byte) (count >>> 24);
+        wide[2] = (byte) (count >>> 16);
+        wide[3] = (byte) (count >>> 8);
+        wide[4] = (byte) count;
+        assertThatThrownBy(() -> EutxoSettlementBatch.decode(wide)).hasMessageContaining("more than 1048576 items");
+        assertThatThrownBy(() -> EutxoRecord.decode(wide)).hasMessageContaining("more than 1048576 items");
+    }
 }
