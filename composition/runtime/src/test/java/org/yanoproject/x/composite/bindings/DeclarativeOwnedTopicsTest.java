@@ -87,6 +87,8 @@ class DeclarativeOwnedTopicsTest {
                 .containsEntry("effects.executors.asset-settlement.network", "x")
                 .doesNotContainKeys("machines.vault.uncommitted", "unrelated.setting", "membership.mode");
         assertThat(fixture.children.get("vault").anchorMaxIntervalMs()).hasValue(60_000);
+        assertThat(fixture.children.get("vault").componentId()).contains("vault");
+        assertThat(fixture.children.get("ledger").componentId()).contains("ledger");
         assertThat(DeclarativeCompositeProvider.childSettings(Map.of("observers.a.type", "t", "other", "o"),
                 "m", Map.of("bytes", new byte[]{1, 2}, "number", 3L))).containsExactly(
                 Map.entry("machines.m.bytes", "0102"), Map.entry("machines.m.number", "3"),

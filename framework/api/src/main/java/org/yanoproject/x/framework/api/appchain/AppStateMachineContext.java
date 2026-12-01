@@ -61,6 +61,14 @@ public interface AppStateMachineContext {
         return java.util.OptionalLong.empty();
     }
 
+    /**
+     * ADR-066 D8: the component id when this machine is constructed as a component of a composite, which namespaces
+     * its state; empty when it is the chain's own state machine.
+     */
+    default Optional<String> componentId() {
+        return Optional.empty();
+    }
+
     /** Immutable authenticated-state profile and chain-generation identity. */
     default Optional<StateCommitmentIdentity> stateCommitmentIdentity() {
         return Optional.empty();

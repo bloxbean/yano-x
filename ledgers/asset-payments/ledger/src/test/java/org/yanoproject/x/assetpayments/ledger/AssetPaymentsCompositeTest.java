@@ -344,6 +344,38 @@ class AssetPaymentsCompositeTest {
     }
 
     @Test
+    void theCompositeComponentIdIsTheLedgersAndALongOneIsRefusedAtConstruction() {
+        AppStateMachineContext child = new AppStateMachineContext() {
+            @Override public String chainId() { return CHAIN; }
+            @Override public Map<String, String> settings() { return PaymentsHarness.settings(); }
+            @Override public Optional<String> componentId() { return Optional.of("payments"); }
+        };
+        assertThat(AssetPaymentsStateMachineProvider.settings(child))
+                .containsEntry("machines.asset-payments.component-id", "payments");
+        Map<String, String> differing = new LinkedHashMap<>(PaymentsHarness.settings());
+        differing.put("machines.asset-payments.component-id", "other");
+        assertThatThrownBy(() -> AssetPaymentsStateMachineProvider.settings(new AppStateMachineContext() {
+            @Override public String chainId() { return CHAIN; }
+            @Override public Map<String, String> settings() { return differing; }
+            @Override public Optional<String> componentId() { return Optional.of("payments"); }
+        })).hasMessageContaining("differs from the component id");
+        // Standalone, nothing is added.
+        assertThat(AssetPaymentsStateMachineProvider.settings(PaymentsHarness.context(PaymentsHarness.settings(),
+                Optional.of(profile(1)), MEMBERSHIP))).doesNotContainKey("machines.asset-payments.component-id");
+
+        String longId = "payments-component-ids";
+        assertThat(longId).hasSize(22);
+        BindingIrV1.Component component = paymentsComponent(
+                AssetPaymentsSettings.componentConfigurationOf(PaymentsHarness.settings()), List.of());
+        BindingIrV1.Component renamed = new BindingIrV1.Component(longId, component.machineId(),
+                component.ingressTopic(), component.configuration(), 0, 1, List.of(), Map.of(),
+                component.ownedTopics());
+        assertThatThrownBy(() -> new DeclarativeCompositeProvider().create(new Context(PaymentsHarness.settings(),
+                new BindingIrV1(List.of(renamed), List.of(), BindingIrV1.Limits.DEFAULT, 1), null)))
+                .hasStackTraceContaining("longer than 21 characters");
+    }
+
+    @Test
     void eventQuantitiesAreSaturatedAndExact() {
         BigInteger max = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE);
         assertThat(AssetPaymentsKernel.quantityFields("amount", BigInteger.valueOf(Long.MAX_VALUE)))

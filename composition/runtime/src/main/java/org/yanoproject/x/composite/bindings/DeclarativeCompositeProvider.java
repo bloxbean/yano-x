@@ -143,7 +143,8 @@ public final class DeclarativeCompositeProvider implements AppStateMachineProvid
                 effects = Math.addExact(effects, component.maxEffectsPerBlock());
                 continue;
             }
-            AppStateMachine machine = resolver.create(component.machineId(), new ComponentContext(context, settings));
+            AppStateMachine machine = resolver.create(component.machineId(),
+                    new ComponentContext(context, settings, component.id()));
             TransitionKernel<?, ?> kernel = machine.transitionKernel().orElseThrow(() ->
                     new IllegalArgumentException("component has no transition kernel: " + component.id()));
             byte[] normalized = TransitionScalars.encode(kernel.configuration().normalize(supplied));
@@ -224,9 +225,11 @@ public final class DeclarativeCompositeProvider implements AppStateMachineProvid
     private record WorkflowProduct(byte[] document, EventBindingWorkflow workflow) { }
 
     /** No resolver is forwarded: children cannot recursively activate further composites. */
-    private record ComponentContext(AppStateMachineContext parent, Map<String, String> settings)
+    private record ComponentContext(AppStateMachineContext parent, Map<String, String> settings, String id)
             implements AppStateMachineContext {
         private ComponentContext { settings = Map.copyOf(settings); }
+        /** ADR-066 D8: the child's own component id, from which a custody machine derives its physical key layout. */
+        @Override public Optional<String> componentId() { return Optional.of(id); }
         @Override public String chainId() { return parent.chainId(); }
         @Override public Optional<AppChainConsensusProfile> consensusProfile() { return parent.consensusProfile(); }
         @Override public Optional<ObservationProfileV1> observationProfile() { return parent.observationProfile(); }
