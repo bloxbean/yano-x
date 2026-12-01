@@ -48,8 +48,8 @@ const STAKE_BLOCKED = 'A stake-key account\'s forced request is funded and signe
  * The accounts a forced request may name: each wallet payment key's account (that key requests), each stake key's
  * (blocked: a wallet cannot fund it), and each entered id (after an owner rotation; the user picks which wallet
  * payment key is the account's current owner). An entered id is always an entered account, even when it is the
- * account of a payment key still in the wallet (item 27): after a rotation that old key is no longer the owner, so the
- * picker is shown, defaulting to that key.
+ * account of a key still in the wallet (items 27, 40): after a rotation that old key is no longer the owner, so the
+ * picker is shown, defaulting to that payment key, or to the first payment key for a stake key's account.
  */
 export function accountOptions(keys: WalletKeys | null, extraAccountIds: string[], discovered: DiscoveredAccount[] = [])
   : AccountOption[] {
@@ -64,10 +64,12 @@ export function accountOptions(keys: WalletKeys | null, extraAccountIds: string[
         : { id, kind: 'PAYMENT_KEY' as const, key: k, label: `payment key ${k.slice(0, 8)}…`, blocked: null,
           note: null };
     }),
-    ...keys.stakeKeys.map((k) => {
+    ...keys.stakeKeys.map((k): AccountOption => {
       const id = accountId(STAKE_KEY, k);
-      return { id, kind: 'STAKE_KEY' as const, key: k, label: `stake key ${k.slice(0, 8)}…`,
-        blocked: note(id) ?? STAKE_BLOCKED, note: null };
+      return entered.has(id)
+        ? { id, kind: 'ENTERED', key: null, label: 'entered', blocked: null, note: note(id) }
+        : { id, kind: 'STAKE_KEY', key: k, label: `stake key ${k.slice(0, 8)}…`, blocked: note(id) ?? STAKE_BLOCKED,
+          note: null };
     })];
   for (const id of extraAccountIds) {
     if (!options.some((o) => o.id === id)) {
@@ -111,30 +113,46 @@ export function ForcedPanel({ manifest, deployment, keys, extraAccountIds, accou
 
   /**
    * A held deposit's forced release, from a discovered card. The card is the builder's, so its account and requester
-   * must be this wallet's before the page takes them as what the user asks for (rule 11 then checks the datum).
+   * must be this wallet's before the page takes them as what the user asks for (rule 11 then checks the datum). For
+   * an entered (rotated) account the card's requester is the key that derives the account, not its owner now (item
+   * 40), so the requester is the one chosen in the form for that account.
    */
   const release = (exit: Exit) => {
     setError(null);
     const { accountId: account0, depositId, requesterKeyHash } = exit.action as Record<string, unknown>;
-    const requesterKey = String(requesterKeyHash ?? '').toLowerCase();
+    let requesterKey = String(requesterKeyHash ?? '').toLowerCase();
     const accountIdHex = String(account0 ?? '').toLowerCase();
     const deposit = String(depositId ?? '').toLowerCase();
-    if (!keys || !keys.paymentKeys.includes(requesterKey)) {
-      setError('This release would be signed by a key that is not this wallet\'s; it is not offered.');
-      return;
-    }
     const option = accounts.find((a) => a.id === accountIdHex);
-    if (!option) {
-      setError('This release names an account that is not this wallet\'s; it is not offered.');
-      return;
-    }
-    if (option.blocked) {
-      setError(option.blocked);
-      return;
-    }
-    if (option.kind === 'PAYMENT_KEY' && option.key !== requesterKey) {
-      setError('This release would be requested by another key than the account\'s owner; it is not offered.');
-      return;
+    if (option?.kind === 'ENTERED') {
+      if (selected?.id !== option.id) {
+        setAccount(option.id);
+        setRequesterChoice('');
+        setError('This account was entered by id: choose its requesting key above, then press Request again.');
+        return;
+      }
+      if (!keys || !requester || !keys.paymentKeys.includes(requester)) {
+        setError('Choose which of your payment keys owns the account now.');
+        return;
+      }
+      requesterKey = requester;
+    } else {
+      if (!keys || !keys.paymentKeys.includes(requesterKey)) {
+        setError('This release would be signed by a key that is not this wallet\'s; it is not offered.');
+        return;
+      }
+      if (!option) {
+        setError('This release names an account that is not this wallet\'s; it is not offered.');
+        return;
+      }
+      if (option.blocked) {
+        setError(option.blocked);
+        return;
+      }
+      if (option.kind === 'PAYMENT_KEY' && option.key !== requesterKey) {
+        setError('This release would be requested by another key than the account\'s owner; it is not offered.');
+        return;
+      }
     }
     if (!/^[0-9a-f]{64}$/.test(deposit)) {
       setError('This release names no deposit id.');
