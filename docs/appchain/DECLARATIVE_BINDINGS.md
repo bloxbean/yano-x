@@ -272,9 +272,11 @@ the kernel, so rules see them. Its component id is the ledger's `component-id`,
 at most 21 characters, and the scripts take the component's key layout as
 parameters: its vaults, inbox and exit-mode thread are its own scripts. A
 settling node's `effects.executors.asset-settlement.component-id` must name the
-same component. A payments component needs the escape hatch (a forced inbox
-and an exit-mode observer), and, on a chain with effects, `maxEffectsPerBlock`
-of at least 1 for its settlement batches.
+same component, and its vaults must be the registry's: a settling node refuses
+to start when a registered vault's script hash or address is not the one it
+derives. A payments component needs the escape hatch (a forced inbox and an
+exit-mode observer), and, on a chain with effects, `maxEffectsPerBlock` of at
+least 1 for its settlement batches.
 
 A step that changes state outside a command can still be a binding source. A
 machine declares such **after-commit events** (for `asset-payments`:
@@ -284,8 +286,15 @@ component writes the event into its bounded queue (4,096 entries) in the same
 write set as the change itself. Each block drains the queue before any message
 source, at most `afterEventsPerBlock` events and half of each block budget. An
 event the budget stops stays queued for the next block; one that fails on its
-own is final, with its receipt, and does not block the queue. Each queued event
-has its own receipt, under the source id `blake2b-256("after" ‖ componentId ‖
+own is final, with its receipt, and does not block the queue. One exception: an
+event that is the block's first cascade, on a fresh half-budget, and still does
+not fit never will, so it is rejected finally (`CAPACITY_EXCEEDED`, with its
+receipt) and dequeued instead of blocking the queue. Only a binding whose conditions
+match is stopped by a spent derived allowance; an event that matches none
+completes. An event is drained by the bindings of the workflow generation it
+was queued under, within that generation's own half-budgets, so a later
+profile that lowers a budget does not reject it. Each queued event has its own
+receipt, under the source id `blake2b-256("after" ‖ componentId ‖
 u64(eventId))`.
 
 A full queue drops the new event and never the change that raised it. The

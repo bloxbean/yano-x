@@ -79,7 +79,14 @@ Declarative composition is experimental. A declarative chain that predates
 ADR-066 (any 1.2.0, 1.1.0 or 1.0.0 chain) must be re-created from its YAML with
 this release; do not upgrade it in place. Add `ownedTopics` for any component
 that handles its own topics (an `asset-payments` component must own all of
-them) before recompiling. Keep a retained chain on
+them) before recompiling.
+
+Settling nodes of `asset-payments` (standalone or composite) now re-derive
+each dedicated vault from this release's validator, its parameters and the key
+layout, and refuse to start when the pinned script hash, or the registry's
+vault, differs. A retained deployment whose vaults were applied from another
+build will therefore refuse to start until it is checked: compare its pinned
+hashes with this release's derivation before upgrading a settling node. Keep a retained chain on
 its exact qualified runtime, or design and independently qualify a migration.
 A fresh chain with a new identity is a separate deployment, not preservation of
 the old history. Do not delete state, rewrite profile markers, regenerate a
