@@ -201,6 +201,18 @@ class AssetControlsDomainApiTest {
         call(AssetPaymentsDomainApi.ISSUER_MESSAGE, DomainHttpMethod.POST, "x", Map.of(), Map.of(),
                 Map.of("bodyHex", HEX.formatHex(body), "signatures", List.of(Map.of("coseSign1Hex",
                         HEX.formatHex(pauser[0]), "coseKeyHex", HEX.formatHex(pauser[1])))), 422);
+        // The admin's keys signing from mainnet addresses: the ledger would not count them, so neither does this.
+        List<Map<String, String>> mainnet = List.of(ADMIN1, ADMIN2).stream().map(wallet -> {
+            byte[] address = wallet.address().clone();
+            address[0] = 0x61;
+            TestWallet other = new TestWallet(wallet.seed(), wallet.publicKey(), address,
+                    org.yanoproject.x.walletauth.CardanoCredential.fromAddress(address));
+            byte[][] cose = other.signData(body);
+            return Map.of("coseSign1Hex", HEX.formatHex(cose[0]), "coseKeyHex", HEX.formatHex(cose[1]));
+        }).toList();
+        assertThat(call(AssetPaymentsDomainApi.ISSUER_MESSAGE, DomainHttpMethod.POST, "x", Map.of(), Map.of(),
+                Map.of("bodyHex", HEX.formatHex(body), "signatures", mainnet), 422).path("message").asText())
+                .contains("network");
         // An encoder refusal: a vault without controls.
         Map<String, Object> uncontrolled = new LinkedHashMap<>(encode);
         uncontrolled.put("vaultId", EURC_VAULT.hex());

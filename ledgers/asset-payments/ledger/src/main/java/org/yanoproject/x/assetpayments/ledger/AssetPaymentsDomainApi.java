@@ -1294,9 +1294,15 @@ final class AssetPaymentsDomainApi implements DomainApi {
                 signature = IssuerCommandV1.signature(
                         PaymentsIntentJson.parseHex(text(entry, "coseSign1Hex"), PaymentsIntentJson.ANY),
                         PaymentsIntentJson.parseHex(text(entry, "coseKeyHex"), PaymentsIntentJson.ANY));
-                if (!Arrays.equals(org.yanoproject.x.walletauth.CoseSign1Verifier.verify(signature.coseSign1(),
-                        signature.coseKey()).payload(), command.encode())) {
+                org.yanoproject.x.walletauth.CoseSign1Verifier.Verified verified = org.yanoproject.x.walletauth
+                        .CoseSign1Verifier.verify(signature.coseSign1(), signature.coseKey());
+                if (!Arrays.equals(verified.payload(), command.encode())) {
                     return error(422, "NOT_AUTHORIZED", "a signature does not sign bodyHex");
+                }
+                // The ledger's check (AssetControls.signers): the signing address is on the domain's network.
+                if (verified.credential().addressNetworkId() != chain.domain().addressNetworkId()) {
+                    return error(422, "NOT_AUTHORIZED", "a signature's address is not on the domain's network ("
+                            + chain.domain().addressNetworkId() + ")");
                 }
             } catch (WalletAuthException invalid) {
                 return error(422, "NOT_AUTHORIZED", invalid.getMessage());
