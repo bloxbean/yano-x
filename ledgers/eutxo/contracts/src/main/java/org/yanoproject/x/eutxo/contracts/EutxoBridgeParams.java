@@ -120,7 +120,7 @@ public record EutxoBridgeParams(
 
     public static EutxoBridgeParams decode(byte[] bytes) {
         try {
-            CborBounds.requireWithinInputSize(bytes);
+            CborBounds.requireWithin(bytes);
             List<DataItem> items = new CborDecoder(
                     new ByteArrayInputStream(bytes)).decode();
             if (items.size() != 1 || !(items.getFirst() instanceof Array array)
