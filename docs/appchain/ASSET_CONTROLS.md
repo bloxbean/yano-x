@@ -33,6 +33,7 @@ registry bytes.
 | `vaults.N.controls.powers` | Required. Comma-separated `FREEZE`, `FORCED_TRANSFER`, `PAUSE`, `KYC`. |
 | `vaults.N.controls.admin.threshold` | Required. M of the admin's M-of-N, 1 ≤ M ≤ N ≤ 8. |
 | `vaults.N.controls.admin.keys` | Required. Comma-separated 28-byte key hashes, lowercase hex. |
+| `controls.issuer-max-ttl-ms` | Chain-wide, only with controls: how far past the block time an issuer command's `notAfterMs` may lie. Default 24 hours, at most 7 days, so signatures can be collected across people. |
 | `vaults.N.controls.roles.<role>.threshold`, `.keys` | Optional initial holder of `freezer`, `forced-transfer`, `pauser` or `kyc-manager`. Absent means only the admin. |
 | `vaults.N.controls.kyc.require-sender`, `.require-receiver` | With `KYC`: the initial policy's flags, `true` or `false` (default `false`). |
 | `vaults.N.controls.kyc.verifiers` | With `KYC`: up to 8 trusted verifier key hashes, comma-separated lowercase hex (default none). |
@@ -95,7 +96,7 @@ Authority = [threshold, [+ key_hash(28)]]                    ; keys ascending
   interpret it.
 
 **Order of checks.** A command that does not decode, names another domain or a vault without controls, has expired,
-lies further out than `max-intent-ttl-ms`, or misses its threshold writes **nothing**. A replay of the same
+lies further out than `controls.issuer-max-ttl-ms`, or misses its threshold writes **nothing**. A replay of the same
 `(vault_id, command_id)` writes nothing. Every other command consumes a single-use marker and writes one
 `IssuerReceiptV1`, applied or refused, which keeps the signed `reason_hash` of a freeze, a forced transfer, a pause
 or a resume: `EXIT_MODE` once exit mode is recorded, `ISSUER_POWER_ABSENT` when the action's
@@ -139,6 +140,9 @@ KycAttestationV1 = [domain_id(32), account(28), verifier(28), seq, issued_at_ms,
   for a registered account. While no asset trusts a known verifier, it may only update pairs that already have an
   entry, so its revocations are never lost but it cannot create new entries.
 - One entry at `ap/kyc/<account>/<verifier>` serves every asset that trusts the verifier.
+- `seq` and the times are `0..2^63-1`.
+- The asset's controls show the ledger's flags (`ledgerRequireSender`, `ledgerRequireReceiver`) apart from the
+  substandard's own L1 KYC checks (`l1Kyc`, `NONE` for `yano-x-test`).
 
 An account is **verified** for an asset when it holds an entry from one of the asset's current verifiers whose
 `expires_at_ms` is after the block time. With `require_sender`, a transfer out of an unverified account is refused
@@ -190,15 +194,23 @@ fact carries its state key and proof path.
 | `GET kyc/verifiers?before=&limit=` | The known verifiers, newest first, each with the assets whose current policy trusts it |
 | `POST kyc/attestations/encode` | The `bodyHex` a verifier signs, from `{account, verifier, seq, issuedAtMs, expiresAtMs, claimsHash}` |
 | `POST kyc/attestations/message` | The assembled attestation from `bodyHex`, `coseSign1Hex` and `coseKeyHex`, pre-checked as the ledger will: signature and network, a known verifier, a registered account, a greater `seq`, and an untrusted verifier only updating an existing pair |
-| `GET forced-transfers?account=&before=&limit=` | Forced-transfer records, newest first, for one account or all |
+| `GET forced-transfers?account=&vault=&before=&limit=` | Forced-transfer records, newest first, for one account and/or one vault, or all |
+| `GET vaults/{vault_id}/frozen?before=&limit=` | The accounts the vault's issuer froze and that stay frozen, most recently first frozen first (a refreeze keeps an account's place), with `freezeEffective` (the `FREEZE` power still set) |
+| `GET vaults/{vault_id}/issuer-receipts?before=&limit=` | The vault's issuer receipts, newest first, each with its plain-words reason |
 | `GET issuer-receipts/{vault_id}/{command_id}` | An issuer command's receipt: outcome, reason and its plain-words text |
 | `GET refusal-codes` | The refusal codes in plain words |
 | `POST issuer-commands/encode` | The `bodyHex` every signer signs, from a JSON action such as `{"type": "FREEZE_ACCOUNT", "account": ..., "reasonHash": ...}` |
 | `POST issuer-commands/message` | The assembled message from `bodyHex` and each signer's `{coseSign1Hex, coseKeyHex}`, pre-checked against the controls committed now |
 
-Like `intents/message`, the message routes never submit. KYC validity in these routes is judged at this node's clock
-(`checkedAtMs`); the ledger judges at the block time. The client posts `submitBody` to the host's ordinary
-messages route. The `info` route also shows a controlled vault's current controls.
+Like `intents/message`, the message routes never submit. KYC validity in these routes is judged at the timestamp of
+the committed block they read (`checkedAtBlockTimeMs`, `checkedAtHeight`), as a transition at that height would judge
+it. If a node cannot give that block's time at a committed height, `verified`, `validNow` and the KYC part of
+`canSend` and `canReceive` are `null` (unknown), never `false`; a freeze, hold or pause still answers `false`. The
+encode routes take unsigned values as JSON integers or decimal strings and refuse fractions and exponents with a 400;
+`seq`, `issuedAtMs`, `expiresAtMs` and `notAfterMs` are `0..2^63-1`, and a well-formed larger one, of any length, is
+refused `OUT_OF_RANGE` (422). The client
+posts `submitBody` to the host's ordinary messages route. The `info` route also shows a controlled vault's current controls and, on a chain with controls,
+`issuerMaxTtlMs`.
 
 ## Refusal codes
 
@@ -213,7 +225,8 @@ messages route. The `info` route also shows a controlled vault's current control
 | `KYC_REQUIRED` / `RECIPIENT_KYC_REQUIRED` | The asset requires a valid KYC attestation from the sender or the recipient (a forced transfer's destination always) |
 
 Issuer receipts can also carry `EXIT_MODE`, `NOT_FROZEN`, `NOT_PAUSED`, `SELF_TRANSFER`, `UNKNOWN_ACCOUNT`,
-`UNKNOWN_RECIPIENT`, `BAD_AMOUNT`, `INSUFFICIENT_BALANCE` and `BALANCE_OVERFLOW`.
+`UNKNOWN_RECIPIENT`, `BAD_AMOUNT`, `INSUFFICIENT_BALANCE` and `BALANCE_OVERFLOW`, and the members' decisions on the
+controls `NO_CONTROLS`, `NO_CHANGE`, `ALREADY_HELD` and `NOT_HELD`. `refusal-codes` gives each of them in plain words.
 
 ## Trust labels
 

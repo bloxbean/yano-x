@@ -21,6 +21,7 @@ import java.util.Optional;
 import java.util.TreeMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.yanoproject.x.assetpayments.ledger.ControlsFixture.ADMIN1;
 import static org.yanoproject.x.assetpayments.ledger.ControlsFixture.ADMIN2;
 import static org.yanoproject.x.assetpayments.ledger.ControlsFixture.ENFORCER1;
@@ -125,6 +126,21 @@ class AssetControlsKycTest {
                 HexFormat.of().formatHex(V2.keyHash()));
     }
 
+    /** H2: a failed read while admitting an attestation is the store's: it escapes, so the message stays for retry. */
+    @Test
+    void aFailedReadDuringAdmissionKeepsTheAttestationForRetry() {
+        Ledger ledger = funded(true, true);
+        Message attestation = attest(V1, alice, 1, FAR);
+        byte[] verifier = AssetPaymentsContract.kycVerifierKey(V1.keyHash());
+        var machine = ledger.ledger.machine;
+        ledger.ledger.failRead = key -> java.util.Arrays.equals(key, verifier);
+        assertThatThrownBy(() -> machine.validateForBlock(AssetControlsIssuerTest.appMessage(attestation),
+                ledger.ledger.height + 1, ledger.ledger.writer())).isInstanceOf(IllegalStateException.class);
+        ledger.ledger.failRead = key -> false;
+        assertThat(machine.validateForBlock(AssetControlsIssuerTest.appMessage(attestation), ledger.ledger.height + 1,
+                ledger.ledger.writer()).isAccepted()).isTrue();
+    }
+
     @Test
     void anUnregisteredAccountOrAnUnknownVerifierWritesNothing() {
         Ledger ledger = funded(true, true);
@@ -137,6 +153,37 @@ class AssetControlsKycTest {
         writesNothing(ledger, new Message(KycAttestationV1.TOPIC, new byte[] {(byte) 0x81, 0x00}));
         ledger.block(attest(V1, alice, 1, FAR));
         assertThat(entry(ledger, alice, V1)).isPresent();
+    }
+
+    /** R5: the verifier's CIP-8 address must be on the domain's network, as for issuer commands. */
+    @Test
+    void anAttestationSignedFromAnotherNetworkWritesNothing() {
+        Ledger ledger = funded(true, true);
+        byte[] mainnet = V1.address().clone();
+        mainnet[0] = 0x61;
+        TestWallet elsewhere = new TestWallet(V1.seed(), V1.publicKey(), mainnet,
+                org.yanoproject.x.walletauth.CardanoCredential.fromAddress(mainnet));
+        writesNothing(ledger, attest(elsewhere, body(V1, alice, 1, PaymentsHarness.T0, FAR)));
+        ledger.block(attest(V1, alice, 1, FAR));
+        assertThat(entry(ledger, alice, V1)).isPresent();
+    }
+
+    /**
+     * R5: in one block, an attestation that comes before the {@code SetKycPolicy} first listing its verifier writes
+     * nothing (the verifier is not yet known); after it, the attestation is stored.
+     */
+    @Test
+    void aVerifierIsKnownOnlyFromThePolicyCommandOnInBlockOrder() {
+        IssuerCommandV1.SetKycPolicy listing = new IssuerCommandV1.SetKycPolicy(new AssetControlsV1.KycPolicyV1(
+                true, false, List.of(V1.keyHash(), UNKNOWN.keyHash())));
+        Ledger before = funded(true, false);
+        before.block(attest(UNKNOWN, alice, 1, FAR), before.issuer(listing, before.nextCommand(), ADMIN1, ADMIN2));
+        assertThat(before.ledger.get(AssetPaymentsContract.kycVerifierKey(UNKNOWN.keyHash()))).isPresent();
+        assertThat(entry(before, alice, UNKNOWN)).isEmpty();
+        Ledger after = funded(true, false);
+        after.block(after.issuer(listing, after.nextCommand(), ADMIN1, ADMIN2), attest(UNKNOWN, alice, 1, FAR));
+        assertThat(entry(after, alice, UNKNOWN)).isPresent();
+        assertThat(transfer(after, alice, USDM, bob)).isEmpty();
     }
 
     @Test
@@ -283,8 +330,30 @@ class AssetControlsKycTest {
         ledger.block(ledger.forced(request, alice, USDM_VAULT, null, smartWallet(alice)));
         assertThat(ledger.forcedRecord(request).orElseThrow().outcome())
                 .isEqualTo(PaymentsRecords.ForcedOutcome.RESERVED);
-        ledger.block(ledger.chain.exitMode());
-        assertThat(ledger.ledger.get(AssetPaymentsContract.exitModeKey())).isPresent();
+        // J4: exit mode freezes the root at this height. The unverified holder's reserved claim, its status and the
+        // holder's exit leaf are in that frozen state, so a proof Exit or BalanceExit pays them; no KYC check exists
+        // on that path. (Building and validating the Exit itself is ExitRelayerTest's, in the support module.)
+        Hash32 claimId = ledger.forcedRecord(request).orElseThrow().id().orElseThrow();
+        long frozenHeight = ledger.ledger.height;
+        byte[] claimLeaf = AssetPaymentsWithdrawalTest.RECORDS.claimLeafKey(claimId);
+        byte[] claimStatus = AssetPaymentsWithdrawalTest.RECORDS.claimStatusKey(claimId);
+        byte[] exitLeaf = PaymentsHarness.KEYS.exitLeafKey(USDM_VAULT, alice.accountId());
+        Map<String, byte[]> frozen = new TreeMap<>(ledger.ledger.state);
+        Hash32 tx = ledger.chain.nextTx();
+        ledger.block(OpenVaultFixture.Chain.l1(OpenVaultFixture.EXIT, tx, 0,
+                new org.yanoproject.x.assets.contracts.ExitModeObservationV1(tx, 0, 1_000,
+                        Hash32.of(OpenVaultFixture.L1_BLOCK), Hash32.of(filled(32, 0x5f)), frozenHeight,
+                        PaymentsHarness.T0).encode()));
+        assertThat(PaymentsRecords.ExitModeV1.decode(ledger.ledger.get(AssetPaymentsContract.exitModeKey())
+                .orElseThrow()).frozenHeight()).isEqualTo(frozenHeight);
+        for (byte[] key : List.of(claimLeaf, claimStatus, exitLeaf)) {
+            String hex = HexFormat.of().formatHex(key);
+            assertThat(frozen).as(hex).containsKey(hex);
+            assertThat(ledger.ledger.state.get(hex)).as(hex).isEqualTo(frozen.get(hex));
+        }
+        assertThat(AssetPaymentsWithdrawalTest.status(ledger.ledger, claimId).orElseThrow().status())
+                .isEqualTo(org.yanoproject.x.assets.contracts.SettlementRecords.ClaimStatus.RESERVED);
+        assertThat(ledger.ledger.minAda(USDM_VAULT, alice)).isPositive();
     }
 
     // ------------------------------------------------------------------ I65, I62

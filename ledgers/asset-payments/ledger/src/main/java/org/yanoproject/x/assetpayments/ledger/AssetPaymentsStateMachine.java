@@ -190,6 +190,11 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         if (settings.maxIntentTtlMs() <= maxForwardSkewMs) {
             throw new IllegalArgumentException("max-intent-ttl-ms must exceed the chain's maximum forward clock skew");
         }
+        if (settings.vaults().stream().anyMatch(vault -> vault.controls().isPresent())
+                && settings.issuerMaxTtlMs() <= maxForwardSkewMs) {
+            throw new IllegalArgumentException("controls.issuer-max-ttl-ms must exceed the chain's maximum forward"
+                    + " clock skew");
+        }
         this.settings = settings;
         this.maxForwardSkewMs = maxForwardSkewMs;
         this.authorizer = new WalletAuthorizer(settings.intentDomain(), settings.maxIntentTtlMs());
@@ -310,15 +315,21 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         AdmissionResult structural = validate(message);
         if (structural.isAccepted() && KycAttestationV1.TOPIC.equals(message.getTopic())) {
             try {
-                String refusal = controls.attestation(StagedStore.readOnly(committed), message.getBody()).refusal();
+                // H2: as for intents and issuer commands, a failed read keeps the attestation for a later block.
+                String refusal = controls.attestation(StagedStore.guarded(StagedStore.readOnly(committed)),
+                        message.getBody()).refusal();
                 return refusal.isEmpty() ? AdmissionResult.accept() : AdmissionResult.reject(refusal);
+            } catch (StagedStore.StoreFailure failure) {
+                throw failure.original();
             } catch (RuntimeException invalid) {
                 return AdmissionResult.reject("INVALID_KYC_ATTESTATION");
             }
         }
         if (structural.isAccepted() && IssuerCommandV1.TOPIC.equals(message.getTopic())) {
             try {
-                AssetAccounts.Store store = StagedStore.readOnly(committed);
+                // H2: a failed read of the committed state is the store's, never the command's: it escapes, so the
+                // engine keeps the message for a later block instead of evicting it.
+                AssetAccounts.Store store = StagedStore.guarded(StagedStore.readOnly(committed));
                 Optional<AssetControls.Authenticated> authenticated = controls.authenticate(message.getBody(), store,
                         0, false);
                 if (authenticated.isEmpty()) return AdmissionResult.reject("UNAUTHENTICATED");
@@ -329,6 +340,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                     return AdmissionResult.reject("REPLAYED");
                 }
                 return AdmissionResult.accept();
+            } catch (StagedStore.StoreFailure failure) {
+                throw failure.original();
             } catch (RuntimeException invalid) {
                 return AdmissionResult.reject("INVALID_ISSUER_COMMAND");
             }
@@ -337,7 +350,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             return structural;
         }
         try {
-            AssetAccounts.Store store = StagedStore.readOnly(committed);
+            // H2: a failed account or grant read escapes, so the message stays in the pool for a later block.
+            AssetAccounts.Store store = StagedStore.guarded(StagedStore.readOnly(committed));
             // Advisory only: the clock check happens again, against the block timestamp, in apply().
             WalletAuthorizer.Authorized authorized = authorize(PaymentsMessageV1.decode(message.getBody()), store,
                     Long.MAX_VALUE / 4, false);
@@ -346,6 +360,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 return AdmissionResult.reject("REPLAYED");
             }
             return AdmissionResult.accept();
+        } catch (StagedStore.StoreFailure failure) {
+            throw failure.original();
         } catch (WalletAuthException unauthenticated) {
             return AdmissionResult.reject("UNAUTHENTICATED");
         } catch (RuntimeException invalid) {
@@ -643,6 +659,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                     frozen(staged));
             if (refusal.isEmpty()) action.commit();
             markIssuerUsed(staged, vaultId, commandId, command.notAfterMs());
+            indexReceipt(staged, vaultId, commandId);
             staged.put(AssetPaymentsContract.issuerReceiptKey(vaultId, commandId), new ControlRecords.IssuerReceiptV1(
                     vaultId, commandId, command.action().code(), command.action().reason(),
                     refusal.isEmpty() ? PaymentsRecords.Outcome.ACCEPTED : PaymentsRecords.Outcome.REJECTED, refusal,
@@ -676,6 +693,14 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             return;
         }
         observe("kyc", () -> diagnostics.count("kyc." + outcome));
+    }
+
+    /** The vault's dense index of its issuer receipts, in decision order ({@code ap/issuer-receipt-index/}). */
+    private static void indexReceipt(AssetAccounts.Store state, Hash32 vaultId, Hash32 commandId) {
+        long sequence = state.get(AssetPaymentsContract.issuerReceiptSequenceKey(vaultId))
+                .map(bytes -> PaymentsRecords.decodeU64s(bytes, 1)[0]).orElse(0L);
+        state.put(AssetPaymentsContract.issuerReceiptIndexKey(vaultId, sequence), commandId.bytes());
+        state.put(AssetPaymentsContract.issuerReceiptSequenceKey(vaultId), PaymentsRecords.encodeU64s(sequence + 1));
     }
 
     private void markIssuerUsed(AssetAccounts.Store state, Hash32 vaultId, Hash32 commandId, long notAfterMs) {
@@ -1154,12 +1179,15 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     }
 
     private void processIntent(AssetAccounts.Store state, byte[] body, AppBlock block) {
-        StagedStore staged = new StagedStore(state);
+        // A store failure escapes (the block is retried): no node drops or half-writes an intent another applies.
+        StagedStore staged = new StagedStore(StagedStore.guarded(state));
         String counted;
         try {
             WalletAuthorizer.Authorized authorized;
             try {
                 authorized = authorize(PaymentsMessageV1.decode(body), staged, block.timestamp(), true);
+            } catch (StagedStore.StoreFailure failure) {
+                throw failure; // a failed account or grant read is the store's, never an unauthenticated intent
             } catch (RuntimeException unauthenticated) {
                 diagnostics.count("intents.unauthenticated");
                 return; // unauthenticated, expired or malformed: nothing is written (D14)
@@ -1187,6 +1215,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             staged.commit();
             counted = result.rejection().isEmpty() ? "intents.accepted." + envelope.action()
                     : "intents.rejected." + result.rejection();
+        } catch (StagedStore.StoreFailure failure) {
+            throw failure.original();
         } catch (RuntimeException unexpected) {
             // Deterministic on every member; nothing of this intent is written and the chain continues.
             dropped("intent", block.height(), unexpected);
@@ -1882,7 +1912,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         boolean emitted = false;
         for (int step = 0; step < pairs.size(); step++) {
             Pair pair = pairs.get((start + step) % pairs.size());
-            StagedStore staged = new StagedStore(state);
+            StagedStore staged = new StagedStore(StagedStore.guarded(state));
             try {
                 long before = batchSequence(staged);
                 if (flushQueue(staged, pair.id(), pair.shard(), block, effects, policy)) {
@@ -1894,6 +1924,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 diagnostics.count("batches.notEmitted");
                 resume = pair;
                 break;
+            } catch (StagedStore.StoreFailure failure) {
+                throw failure.original();
             } catch (RuntimeException refused) {
                 diagnostics.count("batches.notEmitted");
             }
@@ -1931,10 +1963,12 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                                 AssetPaymentsSettings.Settlement policy) {
         for (RegistryEntryV1 vault : settings.vaults()) {
             for (int shard = 0; shard < SettlementBatchV1.SHARDS; shard++) {
-                StagedStore staged = new StagedStore(state);
+                StagedStore staged = new StagedStore(StagedStore.guarded(state));
                 try {
                     if (!flushQueue(staged, vault.vaultId(), shard, block, effects, policy)) continue;
                     staged.commit();
+                } catch (StagedStore.StoreFailure failure) {
+                    throw failure.original();
                 } catch (RuntimeException refused) {
                     // Deterministic on every member; this shard's staged writes are dropped and the next shard runs.
                     // A per-block effect limit lands here by design, so it is counted but not logged as a failure.
@@ -2003,7 +2037,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         if (sequence < 0) return;
         diagnostics.begin(context.block().height());
         AssetAccounts.Store state = StagedStore.over(writer);
-        StagedStore staged = new StagedStore(state);
+        StagedStore staged = new StagedStore(StagedStore.guarded(state));
         try {
             byte[] key = AssetPaymentsContract.settleBatchKey(sequence);
             Optional<byte[]> record = staged.get(key);
@@ -2021,6 +2055,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 }
             }
             staged.commit();
+        } catch (StagedStore.StoreFailure failure) {
+            throw failure.original();
         } catch (RuntimeException unexpected) {
             // Deterministic on every member; nothing is written.
             dropped("effect-result", context.block().height(), unexpected);
@@ -2117,6 +2153,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                     yield SettlementQueries.encodeCounters(state.committedHeight(),
                             new AssetAccounts(AssetPaymentsContract.PREFIX, store).counters(vaultId));
                 }
+                // ADR-066 D6a (J3): the committed block's time, so a view judges expiry as a transition there would.
+                case ControlViews.BLOCK_TIME -> ControlViews.blockTime(state.committedBlockTimestampMs());
                 case PaymentsGovernanceV1.STATUS_QUERY -> new PaymentsGovernanceV1.Status(
                         PaymentsGovernance.sequence(store),
                         store.get(AssetPaymentsContract.governanceProposalsKey())

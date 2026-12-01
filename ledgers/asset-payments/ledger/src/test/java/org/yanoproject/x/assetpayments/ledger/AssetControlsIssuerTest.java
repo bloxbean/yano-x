@@ -114,7 +114,8 @@ class AssetControlsIssuerTest {
         writesNothing(ledger, Ledger.issuer(new IssuerCommandV1.Body(DOMAIN, USDM_VAULT, freeze(alice),
                 ledger.nextCommand(), ledger.now()), FREEZER));
         writesNothing(ledger, Ledger.issuer(new IssuerCommandV1.Body(DOMAIN, USDM_VAULT, freeze(alice),
-                ledger.nextCommand(), ledger.now() + 10 * 600_000), FREEZER));
+                ledger.nextCommand(), ledger.now() + 1_000 + AssetPaymentsSettings.DEFAULT_ISSUER_MAX_TTL_MS + 1),
+                FREEZER));
         // Malformed bytes.
         writesNothing(ledger, new Message(IssuerCommandV1.TOPIC, new byte[] {(byte) 0x82, 0x01, 0x02}));
         assertThat(ledger.ledger.get(AssetPaymentsContract.frozenKey(USDM_VAULT, alice.accountId()))).isEmpty();
@@ -210,6 +211,102 @@ class AssetControlsIssuerTest {
                 .isEqualTo(PaymentsGovernanceV1.Outcome.APPLIED);
     }
 
+    /**
+     * R4: a store failure while an intent runs (here the recipient's balance read of a transfer, and the account read
+     * authentication needs) escapes and fails the block; it is never an unauthenticated or rejected intent. A healthy
+     * replay applies the transfer.
+     */
+    @Test
+    void aStoreFailureAbortsAnIntentAndAReplayAppliesIt() {
+        Ledger ledger = funded();
+        org.yanoproject.x.walletauth.IntentEnvelopeV1 transfer = ledger.transfer(alice, PaymentsHarness.USDM, bob, 5);
+        Message intent = ledger.chain.owner(alice, transfer);
+        for (byte[] failing : List.of(PaymentsHarness.KEYS.exitLeafKey(USDM_VAULT, bob.accountId()),
+                AssetPaymentsContract.accountKey(alice.accountId()))) {
+            Map<String, byte[]> before = new TreeMap<>(ledger.ledger.state);
+            ledger.ledger.failRead = key -> java.util.Arrays.equals(key, failing);
+            assertThatThrownBy(() -> ledger.block(intent)).isInstanceOf(IllegalStateException.class);
+            ledger.ledger.failRead = key -> false;
+            assertThat(ledger.ledger.state.keySet()).isEqualTo(before.keySet());
+            assertThat(ledger.ledger.receipt(transfer)).isEmpty();
+        }
+        ledger.block(intent);
+        assertThat(ledger.chain.reason(transfer)).isEmpty();
+        assertThat(ledger.usdmBalance(bob)).isEqualTo(BigInteger.valueOf(15));
+    }
+
+    /**
+     * H4: a store write that fails after earlier writes of the same command (a transition commits its writes in key
+     * order, so the receipt and the forced-transfer record land before the destination's balance leaf) discards the
+     * whole block: state and height are unchanged. Replaying the identical block then
+     * gives exactly the state and effects of a clean run.
+     */
+    @Test
+    void aWriteFailureAfterEarlierWritesDiscardsTheBlockAndTheReplayMatchesACleanRun() {
+        Ledger failing = new Ledger(ControlsFixture.settings(), true);
+        Ledger clean = new Ledger(ControlsFixture.settings(), true);
+        for (Ledger ledger : List.of(failing, clean)) {
+            ledger.register(alice, bob);
+            ledger.block(ledger.usdm(alice, 100));
+        }
+        Hash32 id = failing.nextCommand();
+        clean.nextCommand();
+        long time = failing.now() + 1_000;
+        Message command = Ledger.issuer(new IssuerCommandV1.Body(DOMAIN, USDM_VAULT, forced(alice, bob, 30), id,
+                time + 60_000), ENFORCER1, ENFORCER2);
+        byte[] root = failing.ledger.digest();
+        long height = failing.ledger.height;
+        byte[] receipt = AssetPaymentsContract.issuerReceiptKey(USDM_VAULT, id);
+        byte[] destination = PaymentsHarness.KEYS.exitLeafKey(USDM_VAULT, bob.accountId());
+        java.util.List<byte[]> written = new java.util.ArrayList<>();
+        failing.ledger.failWrite = key -> {
+            if (java.util.Arrays.equals(key, destination)) return true;
+            written.add(key);
+            return false;
+        };
+        assertThatThrownBy(() -> failing.ledger.block(time, command)).isInstanceOf(IllegalStateException.class);
+        // Earlier writes of the command reached the store before the failing one...
+        assertThat(written).anyMatch(key -> java.util.Arrays.equals(key, receipt));
+        // ...and the discarded block left nothing of them.
+        failing.ledger.failWrite = key -> false;
+        assertThat(failing.ledger.digest()).isEqualTo(root);
+        assertThat(failing.ledger.height).isEqualTo(height);
+        failing.ledger.block(time, command);
+        clean.ledger.block(time, command);
+        assertThat(failing.ledger.digest()).isEqualTo(clean.ledger.digest());
+        assertThat(failing.ledger.height).isEqualTo(clean.ledger.height);
+        assertThat(failing.ledger.emitted.stream().map(entry -> entry.getKey() + "/" + java.util.HexFormat.of()
+                .formatHex(entry.getValue().payload())).toList()).isEqualTo(clean.ledger.emitted.stream()
+                .map(entry -> entry.getKey() + "/" + java.util.HexFormat.of().formatHex(entry.getValue().payload())).toList());
+        assertThat(failing.usdmBalance(bob)).isEqualTo(BigInteger.valueOf(30));
+    }
+
+    /**
+     * H2: admission whose read of committed state fails throws instead of refusing, so the engine keeps the message
+     * in its pool for a later block rather than evicting it; a healthy read admits it.
+     */
+    @Test
+    void aFailedReadDuringAdmissionKeepsTheMessageForRetry() {
+        Ledger ledger = funded();
+        AppStateMachine machine = ledger.ledger.machine;
+        org.yanoproject.x.walletauth.IntentEnvelopeV1 transfer = ledger.transfer(alice, PaymentsHarness.USDM, bob, 1);
+        Message intent = ledger.chain.owner(alice, transfer);
+        Message issuer = ledger.issuer(freeze(bob), ledger.nextCommand(), FREEZER);
+        byte[] account = AssetPaymentsContract.accountKey(alice.accountId());
+        byte[] controlsKey = AssetPaymentsContract.controlsKey(USDM_VAULT);
+        ledger.ledger.failRead = key -> java.util.Arrays.equals(key, account) || java.util.Arrays.equals(key,
+                controlsKey);
+        for (Message message : List.of(intent, issuer)) {
+            assertThatThrownBy(() -> machine.validateForBlock(appMessage(message), ledger.ledger.height + 1,
+                    ledger.ledger.writer())).isInstanceOf(IllegalStateException.class);
+        }
+        ledger.ledger.failRead = key -> false;
+        for (Message message : List.of(intent, issuer)) {
+            assertThat(machine.validateForBlock(appMessage(message), ledger.ledger.height + 1,
+                    ledger.ledger.writer()).isAccepted()).isTrue();
+        }
+    }
+
     /** K9: the receipt keeps the signed reason of a freeze, forced transfer, pause and resume, and none otherwise. */
     @Test
     void theReceiptKeepsTheSignedReason() {
@@ -226,6 +323,45 @@ class AssetControlsIssuerTest {
         assertThat(ledger.ledger.get(AssetPaymentsContract.issuerPauseKey(USDM_VAULT))).isEmpty();
         assertThat(ledger.receipt(USDM_VAULT, unfreeze).orElseThrow().reasonHash()).isEmpty();
         assertThat(ledger.receipt(USDM_VAULT, unfreeze).orElseThrow().reason()).isEqualTo("NOT_FROZEN");
+    }
+
+    /**
+     * ADR-066 D3 (r14): issuer commands have their own expiry window, {@code controls.issuer-max-ttl-ms} (default
+     * 24 h, at most 7 d), so signatures can be collected across people; intents keep theirs.
+     */
+    @Test
+    void issuerCommandsHaveTheirOwnExpiryWindow() {
+        Ledger ledger = funded();
+        long next = ledger.now() + 1_000;
+        long day = AssetPaymentsSettings.DEFAULT_ISSUER_MAX_TTL_MS;
+        Hash32 within = ledger.nextCommand();
+        ledger.block(Ledger.issuer(new IssuerCommandV1.Body(DOMAIN, USDM_VAULT, freeze(alice), within,
+                next + day - 3_600_000), FREEZER));
+        assertThat(ledger.receipt(USDM_VAULT, within)).isPresent();
+        writesNothing(ledger, Ledger.issuer(new IssuerCommandV1.Body(DOMAIN, USDM_VAULT, freeze(bob),
+                ledger.nextCommand(), ledger.now() + 1_000 + day + 1), FREEZER));
+        // Exactly at the window's edge is still accepted.
+        Hash32 edge = ledger.nextCommand();
+        ledger.block(Ledger.issuer(new IssuerCommandV1.Body(DOMAIN, USDM_VAULT, freeze(bob), edge,
+                ledger.now() + 1_000 + day), FREEZER));
+        assertThat(ledger.receipt(USDM_VAULT, edge)).isPresent();
+        // A chain may set it, within 7 days; it joins the settings digest.
+        Map<String, String> custom = ControlsFixture.settings();
+        custom.put(ControlsFixture.M + "controls.issuer-max-ttl-ms", String.valueOf(2 * day));
+        AssetPaymentsSettings parsed = AssetPaymentsSettings.parse(PaymentsHarness.CHAIN, custom);
+        assertThat(parsed.issuerMaxTtlMs()).isEqualTo(2 * day);
+        assertThat(parsed.digest()).isNotEqualTo(AssetPaymentsSettings.parse(PaymentsHarness.CHAIN,
+                ControlsFixture.settings()).digest());
+        for (String bad : List.of("0", String.valueOf(AssetPaymentsSettings.MAX_ISSUER_MAX_TTL_MS + 1), "1.5")) {
+            Map<String, String> refused = ControlsFixture.settings();
+            refused.put(ControlsFixture.M + "controls.issuer-max-ttl-ms", bad);
+            assertThatThrownBy(() -> AssetPaymentsSettings.parse(PaymentsHarness.CHAIN, refused))
+                    .hasMessageContaining("issuer-max-ttl-ms");
+        }
+        Map<String, String> plain = ControlsFixture.uncontrolled();
+        plain.put(ControlsFixture.M + "controls.issuer-max-ttl-ms", String.valueOf(day));
+        assertThatThrownBy(() -> AssetPaymentsSettings.parse(PaymentsHarness.CHAIN, plain))
+                .hasMessageContaining("needs a vault with issuer controls");
     }
 
     // ------------------------------------------------------------------ refusals with receipts (D3 step 3)

@@ -58,6 +58,27 @@ final class ControlsJson {
         out.put("INSUFFICIENT_BALANCE", "The account's available balance is too small.");
         out.put("NOT_FROZEN", "The account is not frozen for this asset.");
         out.put("NOT_PAUSED", "The asset is not paused by its issuer.");
+        out.put("SELF_TRANSFER", "A forced transfer names the same account as source and destination.");
+        out.put("UNKNOWN_ACCOUNT", "The account is not registered in this ledger.");
+        out.put("UNKNOWN_RECIPIENT", "The destination account is not registered in this ledger.");
+        out.put("BAD_AMOUNT", "The amount must be positive.");
+        out.put("NO_CONTROLS", "This asset declares no issuer controls.");
+        out.put("NO_CHANGE", "The command would change nothing: the powers named are already cleared.");
+        out.put("ALREADY_HELD", "The account is already on hold.");
+        out.put("NOT_HELD", "The account is not on hold.");
+        // ADR-066 D6a: why a KYC attestation is not stored (the ledger writes nothing for it).
+        // H8: codes that intents, issuer commands and KYC attestations share are worded for every producer.
+        out.put("MALFORMED", "The message does not decode as the kind its topic names.");
+        out.put("UNAUTHENTICATED", "A signature does not verify over the signed body, or is not by the key the"
+                + " message names.");
+        out.put("WRONG_DOMAIN", "The message names another ledger domain.");
+        out.put("WRONG_NETWORK", "A signer signed from an address on another Cardano network.");
+        out.put("UNKNOWN_VERIFIER", "No asset's KYC policy has ever listed this verifier.");
+        out.put("STALE_SEQ", "The pair already holds an attestation or revocation with this seq or a greater one.");
+        out.put("UNTRUSTED_VERIFIER", "No asset trusts this verifier now, so it may only update an account it"
+                + " already attested.");
+        out.put("OUT_OF_RANGE", "A number such as a seq, a time or a deadline is above 2^63-1, which the ledger"
+                + " cannot store.");
         return java.util.Collections.unmodifiableMap(out);
     }
 
@@ -180,13 +201,31 @@ final class ControlsJson {
     }
 
     static AssetControlsV1.Authority parseAuthority(JsonNode node) {
-        if (!node.isObject() || !node.path("threshold").canConvertToInt()) {
-            throw new IllegalArgumentException("an authority is {threshold, keys}");
-        }
+        if (!node.isObject()) throw new IllegalArgumentException("an authority is {threshold, keys}");
         List<byte[]> keys = new ArrayList<>();
         for (JsonNode key : PaymentsIntentJson.array(node, "keys")) keys.add(PaymentsIntentJson.parseHex(key.asText(),
                 28));
-        return new AssetControlsV1.Authority(node.path("threshold").asInt(), keys);
+        // H1: a whole number in 1..keys, never a fraction read down (1.9 is not 1).
+        java.math.BigInteger threshold = unsignedInteger(node, "threshold");
+        if (threshold.signum() == 0 || threshold.compareTo(java.math.BigInteger.valueOf(keys.size())) > 0) {
+            throw new IllegalArgumentException("threshold must be 1.." + keys.size() + ", the number of keys");
+        }
+        return new AssetControlsV1.Authority(threshold.intValueExact(), keys);
+    }
+
+    /**
+     * A strict unsigned integer: a JSON integer or a decimal string without sign, fraction or exponent. Its range
+     * is the caller's to check.
+     */
+    static java.math.BigInteger unsignedInteger(JsonNode node, String field) {
+        JsonNode value = node.path(field);
+        String digits = value.isIntegralNumber() ? value.bigIntegerValue().toString()
+                : value.isTextual() ? value.asText() : "";
+        if (!digits.matches("0|[1-9][0-9]*") || digits.length() > 4_096) {
+            throw new IllegalArgumentException(field + " must be a non-negative integer, as a JSON integer or a"
+                    + " decimal string");
+        }
+        return new java.math.BigInteger(digits);
     }
 
     private static AssetControlsV1.Role role(String name) {

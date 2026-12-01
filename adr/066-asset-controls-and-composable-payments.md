@@ -1,6 +1,6 @@
 # ADR-066 — Asset controls in the payment ledger, and `asset-payments` as a composable machine
 
-- **Status:** Proposed (2026-12-02, r11). r2–r4 answer review rounds 1–3 (Fable approved r2 and
+- **Status:** Proposed (2026-12-02, r14). r2–r4 answer review rounds 1–3 (Fable approved r2 and
   r3); r5 records the maintainer's decisions on Q1–Q7; r6 aligns Part A with the BaFin CIP-113
   substandard and CMTAT; r7 answers review round 4; r8 records Fable's approval of r7; r9 folds in Codex round 5; Fable approved r9, and r10 adds its last two notes (revision history).
 - **Extends:** ADR-059 r26 (the asset gateway and the `asset-payments` ledger), ADR-061 r7 (CIP-113
@@ -278,7 +278,7 @@ IssuerBodyV1 = [
   vaultId   : bytes .size 32,
   action    : Action,
   commandId : bytes .size 32,        ; single-use
-  notAfterMs: uint,                  ; same TTL bound as intents
+  notAfterMs: uint,                  ; within issuerMaxTtlMs of the block time
 ]
 Action = FreezeAccount / UnfreezeAccount / ForcedTransfer / RotateAdmin / SetRole
        / PauseTransfers / SetKycPolicy
@@ -293,14 +293,20 @@ SetKycPolicy    = [6, policy : KycPolicyV1]                                     
 ```
 
 - Each signature is a CIP-8 `COSE_Sign1` over the canonical `IssuerBodyV1` bytes, verified with the
-  059-D13 wallet authorization library. The admin may sign any action in place of its role holder.
+  059-D13 wallet authorization library. As for intents, the signing address in the CIP-8 header
+  must be on the chain's network; a signature from another network does not count. The admin may sign any action in place of its role holder.
+- **Expiry window.** Collecting M-of-N signatures across people takes longer than a user intent,
+  so issuer commands have their own bound, `controls.issuer-max-ttl-ms` (genesis-fixed, default
+  24 hours, at most 7 days), instead of the intents' `maxIntentTtlMs`. Only authenticated commands
+  write markers, so the longer window does not let anyone else grow the marker store.
 - **Order of checks** (the 059-D14 "Receipts" rule: only an authenticated, unused command writes):
   1. Authenticate: at least the threshold of distinct keys of the action's current authority verify
      (its role holder or the admin; for `RotateAdmin`, both the current admin's threshold and
      `newAdmin`'s). A command that fails, or names a vault with no controls, writes **nothing**: no
      marker, no receipt.
   2. Replay: the single-use marker is keyed by `(vaultId, commandId)` and pruned after
-     `notAfterMs`, with the same bounds as intents (l.468-479). A replay writes nothing.
+     `notAfterMs`, by the same bounded pruning as intent markers (l.468-479). A replay writes
+     nothing.
   3. Then, each refusal with a receipt and the marker consumed: `EXIT_MODE` once exit mode is
      recorded (the existing check, l.1033); `ISSUER_POWER_ABSENT` when the action's power bit is
      not set (`SetRole` for a role whose power is not set; `RotateAdmin` needs any power); and the
@@ -427,7 +433,7 @@ identities off-chain and maps them by hash.
 KycPolicyV1      = [requireSender : bool, requireReceiver : bool,
                     verifiers : [* bytes .size 28]]            ; trusted verifier keys, 0..8
 KycAttestationV1 = [domain : bytes, account : bytes .size 28, verifier : bytes .size 28,
-                    seq : uint,                                ; per (account, verifier)
+                    seq : uint,                   ; per (account, verifier), 0..2^63-1
                     issuedAtMs : uint, expiresAtMs : uint / 0, ; 0 = revocation
                     claimsHash : bytes .size 32,               ; hash of the verifier's own record
                     coseSign1 : bytes, coseKey : bytes]        ; the verifier's CIP-8 signature
@@ -442,7 +448,8 @@ KycAttestationV1 = [domain : bytes, account : bytes .size 28, verifier : bytes .
   `[domain, account, verifier, seq, issuedAtMs, expiresAtMs, claimsHash]`. The ledger decodes the
   attestation from the verified payload and requires its `domain` to equal this chain's intent
   domain and its `verifier` to equal the verified credential's key hash
-  (`verified.credential().keyHash()`, the hash of the 32-byte public key in `coseKey`).
+  (`verified.credential().keyHash()`, the hash of the 32-byte public key in `coseKey`), and the
+  signing address must be on the chain's network, as for intents and issuer commands.
   - **Order is the verifier's sequence, not time.** Each `(account, verifier)` pair has a
     monotonic `seq` chosen by the verifier; an attestation or revocation is accepted only if its
     `seq` is greater than the stored one. Times decide validity only (`expiresAtMs` against the
@@ -1064,3 +1071,9 @@ BaFin substandard and CMTAT:
     executable until drained.
 - r11 (2026-12-02, M1 code review K8): D2 states the wire form (`[]` for an absent value, `0`/`1`
   for a boolean, the 32-byte `GatewayDomain` id), matching the codec.
+- r12 (2026-12-02, M1b code review R6): D3 and D6a state the CIP-8 signing-address network rule
+  the implementation applies to issuer commands and attestations.
+- r13 (2026-12-02, M1b code review J1): `seq` is bounded to 0..2^63−1, the range the codec carries.
+- r14 (2026-12-02, UI implementation feedback): issuer commands get their own expiry window,
+  `controls.issuer-max-ttl-ms` (default 24 h, at most 7 days), so multi-signature collection across
+  people fits (D3).
