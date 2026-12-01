@@ -305,7 +305,8 @@ SetKycPolicy    = [6, policy : KycPolicyV1]                                     
      `newAdmin`'s). A command that fails, or names a vault with no controls, writes **nothing**: no
      marker, no receipt.
   2. Replay: the single-use marker is keyed by `(vaultId, commandId)` and pruned after
-     `notAfterMs`, with the same bounds as intents (l.468-479). A replay writes nothing.
+     `notAfterMs`, by the same bounded pruning as intent markers (l.468-479). A replay writes
+     nothing.
   3. Then, each refusal with a receipt and the marker consumed: `EXIT_MODE` once exit mode is
      recorded (the existing check, l.1033); `ISSUER_POWER_ABSENT` when the action's power bit is
      not set (`SetRole` for a role whose power is not set; `RotateAdmin` needs any power); and the
