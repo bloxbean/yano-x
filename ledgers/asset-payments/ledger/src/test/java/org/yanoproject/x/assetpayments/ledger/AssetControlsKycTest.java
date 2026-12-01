@@ -21,6 +21,7 @@ import java.util.Optional;
 import java.util.TreeMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.yanoproject.x.assetpayments.ledger.ControlsFixture.ADMIN1;
 import static org.yanoproject.x.assetpayments.ledger.ControlsFixture.ADMIN2;
 import static org.yanoproject.x.assetpayments.ledger.ControlsFixture.ENFORCER1;
@@ -123,6 +124,21 @@ class AssetControlsKycTest {
                 AssetPaymentsContract.kycVerifierIndexKey(i)).orElseThrow())).toList();
         assertThat(indexed).containsExactlyInAnyOrder(HexFormat.of().formatHex(V1.keyHash()),
                 HexFormat.of().formatHex(V2.keyHash()));
+    }
+
+    /** H2: a failed read while admitting an attestation is the store's: it escapes, so the message stays for retry. */
+    @Test
+    void aFailedReadDuringAdmissionKeepsTheAttestationForRetry() {
+        Ledger ledger = funded(true, true);
+        Message attestation = attest(V1, alice, 1, FAR);
+        byte[] verifier = AssetPaymentsContract.kycVerifierKey(V1.keyHash());
+        var machine = ledger.ledger.machine;
+        ledger.ledger.failRead = key -> java.util.Arrays.equals(key, verifier);
+        assertThatThrownBy(() -> machine.validateForBlock(AssetControlsIssuerTest.appMessage(attestation),
+                ledger.ledger.height + 1, ledger.ledger.writer())).isInstanceOf(IllegalStateException.class);
+        ledger.ledger.failRead = key -> false;
+        assertThat(machine.validateForBlock(AssetControlsIssuerTest.appMessage(attestation), ledger.ledger.height + 1,
+                ledger.ledger.writer()).isAccepted()).isTrue();
     }
 
     @Test

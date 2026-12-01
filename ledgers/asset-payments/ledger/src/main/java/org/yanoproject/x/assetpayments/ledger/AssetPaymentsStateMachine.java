@@ -315,8 +315,12 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         AdmissionResult structural = validate(message);
         if (structural.isAccepted() && KycAttestationV1.TOPIC.equals(message.getTopic())) {
             try {
-                String refusal = controls.attestation(StagedStore.readOnly(committed), message.getBody()).refusal();
+                // H2: as for intents and issuer commands, a failed read keeps the attestation for a later block.
+                String refusal = controls.attestation(StagedStore.guarded(StagedStore.readOnly(committed)),
+                        message.getBody()).refusal();
                 return refusal.isEmpty() ? AdmissionResult.accept() : AdmissionResult.reject(refusal);
+            } catch (StagedStore.StoreFailure failure) {
+                throw failure.original();
             } catch (RuntimeException invalid) {
                 return AdmissionResult.reject("INVALID_KYC_ATTESTATION");
             }
