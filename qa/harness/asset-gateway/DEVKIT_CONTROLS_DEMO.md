@@ -87,7 +87,7 @@ The other commands are `stop`, `status`, `urls`, `reset` (deletes `RUN`), and `g
 The drill below uses these shell helpers:
 
 ```bash
-H=qa/harness/asset-gateway
+H=$PWD/qa/harness/asset-gateway   # from the repository root; absolute, so the helpers work from any directory
 gw() { $H/devkit-controls-demo.sh gw "$@"; }
 P=http://localhost:7500/api/v1/plugins/org.yanoproject.x.asset-payments/chains/ctl-devkit-controls-1/payments
 VAULT=$(grep '^cvault.vault-id=' $RUN/gw/deploy.properties | cut -d= -f2)
@@ -189,8 +189,8 @@ request, as if made on another machine. The console then submits the command and
 ```bash
 cd examples/issuer-console
 ISSUER_NODE_URL=http://localhost:7500 ISSUER_LIVE_CHAIN=ctl-devkit-controls-1 \
-  ISSUER_LIVE_SIGNER="$(../../$H/devkit-controls-demo.sh gw test-key admin1)" \
-  ISSUER_LIVE_COSIGNER="$(../../$H/devkit-controls-demo.sh gw test-key admin2)" \
+  ISSUER_LIVE_SIGNER="$(gw test-key admin1)" \
+  ISSUER_LIVE_COSIGNER="$(gw test-key admin2)" \
   npx playwright test e2e/controls-live.spec.ts            # default ISSUER_LIVE_ACTION=pause: toggles the pause
 ```
 
