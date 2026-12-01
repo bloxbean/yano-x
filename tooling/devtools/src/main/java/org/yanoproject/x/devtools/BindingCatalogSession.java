@@ -234,17 +234,20 @@ final class BindingCatalogSession implements BindingDocumentCompiler.DescriptorC
     }
 
     /**
-     * Constructs one catalog-selected component exactly as authoring does: state-identity settings plus
-     * {@code machines.<machine>.*} settings from the supplied configuration, with no child resolver.
+     * Constructs one catalog-selected component exactly as authoring does: state-identity settings plus the
+     * declarative provider's child projection ({@link DeclarativeCompositeProvider#childSettings}: forwarded
+     * chain-level settings and {@code machines.<machine>.*} from the supplied configuration), with no child
+     * resolver.
      * This executes trusted installed plugin code; it is not a sandbox for untrusted bundles.
      */
     AppStateMachine component(String machineId, Map<String, Object> values) {
         if (MACHINE.equals(machineId)) {
             throw new IllegalArgumentException("nested declarative composites are unsupported");
         }
+        // ADR-066 D8, framework item 2: the node's own projection, so a profile compiles as the node constructs it
+        // (for example a payments component whose provider reads the chain's observer settings).
         Map<String, String> settings = new LinkedHashMap<>(identity.settings());
-        values.forEach((key, value) -> settings.put("machines." + machineId + "." + key,
-                value instanceof byte[] bytes ? HexFormat.of().formatHex(bytes) : value.toString()));
+        settings.putAll(DeclarativeCompositeProvider.childSettings(input.settings(), machineId, values));
         return resolve(machineId, new Context(settings, false));
     }
 

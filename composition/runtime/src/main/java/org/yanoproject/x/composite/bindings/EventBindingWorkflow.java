@@ -649,7 +649,10 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
         if (admitted.isAccepted()) {
             admitted = Objects.requireNonNull(kernel.admit(command, step.context), "kernel admission");
         }
-        if (!admitted.isAccepted()) throw new BindingFailure(admissionCode(admitted));
+        if (!admitted.isAccepted()) {
+            String reason = kernelReason(admitted);
+            throw new BindingFailure(reason != null ? reason : "ADMISSION");
+        }
         program.rules().admissionSlot(step.component, step.body, ruleContext, overlays::get, cascade, block, rules,
                 () -> kernel.ruleWrites(command));
         kernel.workRequest(command, step.context).ifPresent(request -> {
@@ -673,13 +676,14 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
         return decision;
     }
     /**
-     * A kernel's bounded admission reason ({@code [A-Z][A-Z0-9_]{0,62}}, not an engine rule code) is the step's code,
-     * for example {@code AMOUNT_UNREPRESENTABLE}; any other reason, or none, is the generic {@code ADMISSION}.
+     * A kernel's bounded admission reason ({@code [A-Z][A-Z0-9_]{0,62}}, not an engine rule code), which becomes the
+     * step's code, for example {@code AMOUNT_UNREPRESENTABLE}; {@code null} for any other reason, or none, where the
+     * step's code is the generic {@code ADMISSION}.
      */
-    static String admissionCode(AdmissionResult rejected) {
+    static String kernelReason(AdmissionResult rejected) {
         String reason = rejected.reason();
         return reason != null && reason.matches("[A-Z][A-Z0-9_]{0,62}")
-                && !reason.startsWith(BindingIrV1.AdmissionRule.RESERVED_PREFIX) ? reason : "ADMISSION";
+                && !reason.startsWith(BindingIrV1.AdmissionRule.RESERVED_PREFIX) ? reason : null;
     }
 
     /** ADR-066 D8: whether a reservation stays within half of the block's crypto work budget. */
