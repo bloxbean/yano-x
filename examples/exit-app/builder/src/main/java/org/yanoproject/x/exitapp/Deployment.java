@@ -126,9 +126,13 @@ public final class Deployment {
         checks.require(domainId.equals(pinnedDomain), "chain.domainId", "is " + domainId.hex()
                 + " derived from the network, chain id, genesis id, application and domain profile");
 
+        // The anchor datum carries the chain's state machine id, which is the payments application id only on a
+        // standalone chain (a composite chain's is declarative-composite).
+        byte[] anchorApplication = a.applicationId() == null ? application
+                : ascii(checks, "anchor.applicationId", a.applicationId());
         anchor = checks.get("anchor", () -> new VaultPins.Anchor(hash28(a.policyId(), "policy id"),
                 hex(a.assetName(), 0, 32, "asset name"), hash28(a.scriptHash(), "script hash"), genesis.bytes(),
-                application, commitment, fingerprint));
+                anchorApplication, commitment, fingerprint));
         anchorAddress = anchor == null ? null : Codec.enterpriseScript(anchor.scriptHash(), networkId);
         claimPrefix = checks.get("keys.claimPrefix", () -> hex(keys.claimPrefix(), 1, 64, "claim prefix"));
         depositPrefix = checks.get("keys.depositPrefix", () -> hex(keys.depositPrefix(), 1, 64, "deposit prefix"));

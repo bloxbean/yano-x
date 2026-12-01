@@ -66,13 +66,23 @@ public final class ExitAppFixtures {
 
     /** The forced inbox of these worlds' parameters applied with {@code layout}'s forced key prefix. */
     public static PlutusV3Script inboxScript(ProofKeyLayout layout) {
-        return JulcScriptAdapter.fromProgram(ForcedRequestsTest.inbox(layout));
+        return JulcScriptAdapter.fromProgram(ForcedRequestsTest.inbox(layout, anchorApplication(layout)));
     }
 
     /** The policy id of {@link #inboxScript}. */
     public static byte[] inboxHash(ProofKeyLayout layout) {
         return HexFormat.of().parseHex(JulcScriptAdapter.scriptHash(
-                ForcedRequestsTest.inbox(layout)));
+                ForcedRequestsTest.inbox(layout, anchorApplication(layout))));
+    }
+
+    /**
+     * The application id a chain's anchor carries: its state machine id, {@code asset-payments} standalone and
+     * {@code declarative-composite} for a composite component's ledger.
+     */
+    public static byte[] anchorApplication(ProofKeyLayout layout) {
+        return layout.componentId().isPresent()
+                ? "declarative-composite".getBytes(java.nio.charset.StandardCharsets.US_ASCII)
+                : PayoutWorld.APPLICATION;
     }
 
     private ExitAppFixtures() {
@@ -114,9 +124,17 @@ public final class ExitAppFixtures {
             w = new PayoutWorld(asset);
         }
 
-        /** The world of a ledger laid out as {@code layout} (a composite component's, ADR-066 D8). */
+        /**
+         * The world of a ledger laid out as {@code layout} (a composite component's, ADR-066 D8). A composite chain's
+         * anchor carries its state machine id, {@code declarative-composite}, not the payments application id.
+         */
         public Dedicated(AssetId asset, ProofKeyLayout layout) {
-            w = new PayoutWorld(asset, ShardBackend.JULC, layout);
+            w = new PayoutWorld(asset, ShardBackend.JULC, layout, ExitAppFixtures.anchorApplication(layout));
+        }
+
+        /** The application id the anchor datum carries and the scripts pin. */
+        public byte[] anchorApplication() {
+            return w.anchorApplication.clone();
         }
 
         public ProofKeyLayout layout() {

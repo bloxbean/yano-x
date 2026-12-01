@@ -61,6 +61,20 @@ class CompositeBuildTest {
         assertThat(deployment.exitPrefix()).isEqualTo(LAYOUT.exitKeyPrefix());
         assertThat(deployment.forcedPins().forcedKey(Hash32.of(filled(32, 1))))
                 .isEqualTo(LAYOUT.physicalKey(ascii("ap/forced/" + "\u0001".repeat(32))));
+        // The drill's bug: a composite chain's anchor carries its state machine id, not the payments application id.
+        // The payments domain keeps chain.applicationId; the anchor pins take anchor.applicationId.
+        assertThat(manifest.path("chain").path("applicationId").asText()).isEqualTo("asset-payments");
+        assertThat(manifest.path("anchor").path("applicationId").asText()).isEqualTo("declarative-composite");
+        assertThat(deployment.anchor().applicationId()).isEqualTo(ascii("declarative-composite"));
+        assertThat(deployment.domainId()).isEqualTo(DOMAIN);
+        // The vault derives only under the anchor's own application id (the fixture's exit-mode thread is a stand-in,
+        // so only the vault's derivation is compared here; the forced test below evaluates the component's inbox).
+        ObjectNode split = TestChain.dedicatedManifest(d, inboxHash(LAYOUT));
+        assertThat(ManifestDerivations.problems(TestChain.deployment(split, Deployment.EscapeScripts.NONE)))
+                .noneMatch(problem -> problem.startsWith("dedicatedVaults"));
+        ((ObjectNode) split.path("anchor")).remove("applicationId");
+        assertThat(ManifestDerivations.problems(TestChain.deployment(split, Deployment.EscapeScripts.NONE)))
+                .anyMatch(problem -> problem.startsWith("dedicatedVaults[index 0].scriptHash"));
         // A prefix that is not the named component's, or the standalone one under a component id, is refused.
         ObjectNode standaloneKeys = TestChain.dedicatedManifest(d);
         ((ObjectNode) standaloneKeys.path("keys")).put("claimPrefix", Codec.hex(ascii("ap/claim/")));

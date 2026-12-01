@@ -116,6 +116,11 @@ final class PayoutWorld {
     final AssetId asset;
     /** ADR-066 D8: where the ledger's proved records are, standalone or a composite component's. */
     final ProofKeyLayout layout;
+    /**
+     * The application id the anchor datum carries, and the scripts pin: the chain's state machine id, which is
+     * {@code asset-payments} standalone and {@code declarative-composite} on a composite chain.
+     */
+    final byte[] anchorApplication;
     final byte[] claimPrefix;
     final byte[] exitPrefix;
     final byte[] statusKey;
@@ -152,8 +157,14 @@ final class PayoutWorld {
      * written at its physical key (a composite component's, ADR-066 D8).
      */
     PayoutWorld(AssetId asset, ShardBackend backend, ProofKeyLayout layout) {
+        this(asset, backend, layout, APPLICATION);
+    }
+
+    /** The world whose anchor carries {@code anchorApplication} (a composite chain's state machine id). */
+    PayoutWorld(AssetId asset, ShardBackend backend, ProofKeyLayout layout, byte[] anchorApplication) {
         this.asset = asset;
         this.layout = layout;
+        this.anchorApplication = anchorApplication.clone();
         this.claimPrefix = layout.claimKeyPrefix();
         this.exitPrefix = layout.exitKeyPrefix();
         this.statusKey = layout.domainStatusKey();
@@ -161,7 +172,7 @@ final class PayoutWorld {
         vaultProgram = template("AssetVaultValidator").applyParams(PlutusData.bytes(DOMAIN.bytes()),
                 PlutusData.bytes(asset.policyId()), PlutusData.bytes(asset.assetName()), PlutusData.integer(0),
                 PlutusData.integer(0), PlutusData.bytes(ANCHOR_POLICY), PlutusData.bytes(ANCHOR_NAME),
-                PlutusData.bytes(ANCHOR_HASH), PlutusData.bytes(GENESIS.bytes()), PlutusData.bytes(APPLICATION),
+                PlutusData.bytes(ANCHOR_HASH), PlutusData.bytes(GENESIS.bytes()), PlutusData.bytes(anchorApplication),
                 PlutusData.bytes(PROFILE), PlutusData.bytes(FINGERPRINT), PlutusData.bytes(SHARD_POLICY),
                 PlutusData.bytes(EXIT_POLICY), PlutusData.bytes(EXIT_HASH), PlutusData.bytes(claimPrefix),
                 PlutusData.bytes(layout.depositKeyPrefix()), PlutusData.bytes(exitPrefix), PlutusData.bytes(statusKey),
@@ -176,7 +187,7 @@ final class PayoutWorld {
         shardHash = HexFormat.of().parseHex(JulcScriptAdapter.scriptHash(shardProgram));
         pins = new VaultPins(vaultId, asset, 0, vaultHash, cat(new byte[] {0x70}, vaultHash), SHARD_POLICY, shardHash,
                 cat(new byte[] {0x70}, shardHash), new VaultPins.Anchor(ANCHOR_POLICY, ANCHOR_NAME, ANCHOR_HASH,
-                GENESIS.bytes(), APPLICATION, PROFILE, FINGERPRINT), EXIT_POLICY, EXIT_HASH, claimPrefix,
+                GENESIS.bytes(), anchorApplication, PROFILE, FINGERPRINT), EXIT_POLICY, EXIT_HASH, claimPrefix,
                 layout.depositKeyPrefix(), statusKey, BigInteger.valueOf(FLOOR), 16, 8, MAX_PAUSE, backend);
 
         // Accepted custody: one continuation with plenty of the asset and lovelace, and a floor top-up.
@@ -505,7 +516,7 @@ final class PayoutWorld {
                 com.bloxbean.cardano.client.plutus.spec.BigIntPlutusData.of(2),
                 com.bloxbean.cardano.client.plutus.spec.BytesPlutusData.of(ANCHOR_NAME),
                 com.bloxbean.cardano.client.plutus.spec.BytesPlutusData.of(GENESIS.bytes()),
-                com.bloxbean.cardano.client.plutus.spec.BytesPlutusData.of(APPLICATION),
+                com.bloxbean.cardano.client.plutus.spec.BytesPlutusData.of(anchorApplication),
                 com.bloxbean.cardano.client.plutus.spec.BytesPlutusData.of(PROFILE),
                 com.bloxbean.cardano.client.plutus.spec.BytesPlutusData.of(FINGERPRINT),
                 com.bloxbean.cardano.client.plutus.spec.BigIntPlutusData.of(height),

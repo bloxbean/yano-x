@@ -265,6 +265,10 @@ final class TestChain {
     /** A dedicated vault's deployment with the forced inbox {@code inboxHash}, in the world's key layout. */
     static ObjectNode dedicatedManifest(ExitAppFixtures.Dedicated d, byte[] inboxHash) {
         ObjectNode m = base(inboxHash, Optional.empty(), d.layout());
+        String anchorApplication = new String(d.anchorApplication(), java.nio.charset.StandardCharsets.US_ASCII);
+        if (!anchorApplication.equals("asset-payments")) {
+            ((ObjectNode) m.get("anchor")).put("applicationId", anchorApplication);
+        }
         var pins = d.pins();
         ObjectNode vault = ((ArrayNode) m.get("dedicatedVaults")).addObject();
         vault.put("index", 0);
