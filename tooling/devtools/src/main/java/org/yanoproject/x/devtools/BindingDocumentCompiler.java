@@ -104,6 +104,15 @@ public final class BindingDocumentCompiler {
         }
 
         /**
+         * ADR-066 D8 (Codex N8): as {@link #configuration(String, Map)}, for the authored component id and owned topics
+         * the node will give the child, so a provider that derives its layout from them normalizes as it constructs.
+         */
+        default ConfigurationDescriptor configuration(String componentId, List<String> ownedTopics, String machineId,
+                                                      Map<String, Object> authoredConfig) {
+            return configuration(machineId, authoredConfig);
+        }
+
+        /**
          * Returns scalar fields for one native or baseline event of this normalized component instance.
          *
          * @param component normalized component generation
@@ -254,7 +263,8 @@ public final class BindingDocumentCompiler {
             Map<String, Object> supplied = authored.configuration();
             Map<String, BindingSourceV1.Literal> normalized = new LinkedHashMap<>();
             at("COMPONENT_CONFIGURATION_INVALID", path.field("config"), () -> {
-                catalog.configuration(authored.machine(), Map.copyOf(supplied)).normalize(supplied)
+                catalog.configuration(authored.id(), ownedTopics(node, path), authored.machine(),
+                        Map.copyOf(supplied)).normalize(supplied)
                         .forEach((key, value) -> normalized.put(key, new BindingSourceV1.Literal(value)));
                 return normalized;
             });

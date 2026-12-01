@@ -354,7 +354,9 @@ final class BindingAuthoringCatalog {
         instance.put("applicationVersion", constructed.capabilityManifest().applicationVersion());
         instance.put("status", "available");
         instance.put("normalizedConfiguration", typedMap(normalized));
-        instance.put("events", kernel.events().stream().map(event -> {
+        // ADR-066 D8 (Codex N7): a binding may subscribe to an after-commit event like a native one.
+        instance.put("events", java.util.stream.Stream.concat(kernel.events().stream(),
+                kernel.afterCommitEvents().stream()).map(event -> {
             Map<String, Object> value = new LinkedHashMap<>();
             value.put("eventId", event.eventId());
             value.put("fields", fields(event.fields()));

@@ -361,7 +361,7 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
             if (work.derived >= work.derivedCap
                     && program.ir().bindings().stream()
                             .anyMatch(binding -> binding.sourceComponent().equals(component))) {
-                throw work.stop("CAPACITY_EXCEEDED");
+                throw work.stop(new BindingFailure("CAPACITY_EXCEEDED"));
             }
             while (!queue.isEmpty()) {
                 current = queue.removeFirst();
@@ -455,7 +455,9 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
                         conditions.add(new BindingReceiptV1.Condition(binding.id(), failed));
                         if (failed >= 0) continue;
                         if (produced == limits.maxDerivedPerSourceMessage()) throw new BindingFailure("LIMIT_FANOUT");
-                        if (work.derived >= work.derivedCap) throw work.stop("CAPACITY_EXCEEDED");
+                        if (work.derived >= work.derivedCap) {
+                            throw work.stop(new BindingFailure("CAPACITY_EXCEEDED"));
+                        }
                         produced++;
                         work.derived++;
                         byte[] id = derivedId(source.getMessageId(), binding.id(), produced);
@@ -521,8 +523,8 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
             EffectFailure effectFailure = preflightEffects(plans, origin.height(), work.remainingEffects(context));
             if (effectFailure != null) {
                 current = effectFailure.step();
-                throw effectFailure.code().equals("EFFECT_CAPACITY_EXCEEDED") ? work.stop(effectFailure.code())
-                        : new BindingFailure(effectFailure.code());
+                BindingFailure stopped = new BindingFailure(effectFailure.code());
+                throw effectFailure.code().equals("EFFECT_CAPACITY_EXCEEDED") ? work.stop(stopped) : stopped;
             }
             byte[] commandHash = Blake2bUtil.blake2bHash256(source.getBody());
             if (context.claim(HexFormat.of().formatHex(source.getMessageId()), commandHash)
@@ -680,11 +682,11 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
             var owner = generations.get(request.reference().participantId());
             if (work.cryptoShare && !withinHalf(context.state(owner), budget, step.context.height(),
                     request.units())) {
-                throw work.stop("CRYPTO_WORK_EXCEEDED");
+                throw work.stop(new BindingFailure("CRYPTO_WORK_EXCEEDED"));
             }
             if (!TransitionWorkAccounting.reserve(context.state(owner), budget, step.context.height(),
                     request.units())) {
-                throw work.stop("CRYPTO_WORK_EXCEEDED");
+                throw work.stop(new BindingFailure("CRYPTO_WORK_EXCEEDED"));
             }
         });
         F facts = kernel.facts(command, step.context, state, participants);
@@ -833,9 +835,9 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
          */
         private boolean budgetStop;
         private Map<String, Object> queues = Map.of();
-        BindingFailure stop(String code) {
+        BindingFailure stop(BindingFailure failure) {
             budgetStop = true;
-            return new BindingFailure(code);
+            return failure;
         }
         Work(long maximum, int derivedCap) {
             expressions = new BindingExpressionEvaluator.Budget(maximum);
