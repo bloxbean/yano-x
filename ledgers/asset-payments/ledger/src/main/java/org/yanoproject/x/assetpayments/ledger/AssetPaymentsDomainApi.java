@@ -128,6 +128,8 @@ final class AssetPaymentsDomainApi implements DomainApi {
     static final String REFUSAL_CODES = "payments.refusal-codes";
     static final String ISSUER_ENCODE = "payments.issuer-encode";
     static final String ISSUER_MESSAGE = "payments.issuer-message";
+    static final String VAULT_FROZEN = "payments.vault-frozen";
+    static final String VAULT_ISSUER_RECEIPTS = "payments.vault-issuer-receipts";
     static final List<DomainApiRoute> ROUTES = DomainApiRouteSet.validateAndOrder(List.of(
             route(INFO, DomainHttpMethod.GET, "info"),
             route(ACCOUNT, DomainHttpMethod.GET, "accounts/{account_id}"),
@@ -149,7 +151,9 @@ final class AssetPaymentsDomainApi implements DomainApi {
             route(ISSUER_RECEIPT, DomainHttpMethod.GET, "issuer-receipts/{vault_id}/{command_id}"),
             route(REFUSAL_CODES, DomainHttpMethod.GET, "refusal-codes"),
             route(ISSUER_ENCODE, DomainHttpMethod.POST, "issuer-commands/encode"),
-            route(ISSUER_MESSAGE, DomainHttpMethod.POST, "issuer-commands/message")));
+            route(ISSUER_MESSAGE, DomainHttpMethod.POST, "issuer-commands/message"),
+            route(VAULT_FROZEN, DomainHttpMethod.GET, "vaults/{vault_id}/frozen"),
+            route(VAULT_ISSUER_RECEIPTS, DomainHttpMethod.GET, "vaults/{vault_id}/issuer-receipts")));
     /** Pages of {@code claims-of} an account view reads to total its reserved claims. */
     static final int RESERVED_PAGES = 8;
     /** How often a route that combines committed reads is read again when the chain commits in between. */
@@ -233,6 +237,9 @@ final class AssetPaymentsDomainApi implements DomainApi {
                 case REFUSAL_CODES -> ok(Map.of("refusals", ControlsJson.REFUSALS));
                 case ISSUER_ENCODE -> issuerEncode(info.get(), body(request));
                 case ISSUER_MESSAGE -> issuerMessage(info.get(), body(request));
+                case VAULT_FROZEN -> vaultFrozen(info.get(), hash(request, "vault_id"), request.queryParameters());
+                case VAULT_ISSUER_RECEIPTS -> vaultIssuerReceipts(info.get(), hash(request, "vault_id"),
+                        request.queryParameters());
                 default -> error(404, "UNKNOWN_ROUTE", "unknown payments route");
             };
         } catch (BadRequest invalid) {
@@ -262,6 +269,8 @@ final class AssetPaymentsDomainApi implements DomainApi {
         out.put("profileId", chain.profileId());
         out.put("profileVersion", chain.profileVersion());
         out.put("maxIntentTtlMs", chain.info().maxIntentTtlMs());
+        // ADR-066 D3 (r14): an issuer command's notAfterMs lies at most this far past the block time.
+        issuerMaxTtl(chain).ifPresent(ttl -> out.put("issuerMaxTtlMs", ttl));
         out.put("actions", actions(chain).stream().sorted().toList());
         out.put("sessionActions", AssetPaymentsContract.SESSION_ACTIONS.stream().sorted().toList());
         out.put("depositObserverId", chain.info().depositObserverId());
@@ -1214,11 +1223,18 @@ final class AssetPaymentsDomainApi implements DomainApi {
                 throw new BadRequest("INVALID_ACCOUNT", "account must be 28 bytes of hex");
             }
         });
+        Optional<Hash32> vault = single(query, "vault").map(value -> {
+            try {
+                return Hash32.of(PaymentsIntentJson.parseHex(value, 32));
+            } catch (IllegalArgumentException invalid) {
+                throw new BadRequest("INVALID_VAULT", "vault must be 32 bytes of hex");
+            }
+        });
         long before = longParameter(query, "before", 0, Long.MAX_VALUE);
         int limit = (int) longParameter(query, "limit", 20, ControlViews.MAX_PAGE);
         if (limit < 1) throw new BadRequest("INVALID_LIMIT", "limit is 1..64");
         AppQueryResult result = query(chain.id(), ControlViews.FORCED_TRANSFERS,
-                ControlViews.forcedTransfersRequest(account, before, limit));
+                ControlViews.forcedTransfersRequest(account, vault, before, limit));
         ControlViews.ForcedTransfers page = ControlViews.ForcedTransfers.decode(result.payload());
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("chainId", chain.id());
@@ -1229,7 +1245,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
             Map<String, Object> view = new LinkedHashMap<>();
             view.put("sequence", entry.sequence());
             view.put("vaultId", record.vaultId().hex());
-            chain.vault(record.vaultId()).ifPresent(vault -> view.put("asset", assetView(vault.asset())));
+            chain.vault(record.vaultId()).ifPresent(found -> view.put("asset", assetView(found.asset())));
             view.put("commandId", record.commandId().hex());
             view.put("from", HEX.formatHex(record.from()));
             view.put("to", HEX.formatHex(record.to()));
@@ -1258,17 +1274,88 @@ final class AssetPaymentsDomainApi implements DomainApi {
         out.put("found", bytes.isPresent());
         out.put("proof", proof(result, chain.id(), AssetPaymentsContract.issuerReceiptKey(vaultId, commandId),
                 bytes.orElse(null)));
-        bytes.map(ControlRecords.IssuerReceiptV1::decode).ifPresent(receipt -> {
-            Map<String, Object> view = new LinkedHashMap<>();
-            view.put("action", receipt.action());
-            view.put("reasonHash", receipt.reasonHash().map(Hash32::hex).orElse(null));
-            view.put("outcome", receipt.outcome().name());
-            view.put("reason", receipt.reason());
-            view.put("reasonText", ControlsJson.REFUSALS.get(receipt.reason()));
-            view.put("height", receipt.height());
-            out.put("receipt", view);
-        });
+        bytes.map(ControlRecords.IssuerReceiptV1::decode).ifPresent(receipt -> out.put("receipt",
+                receiptView(receipt)));
         return ok(out);
+    }
+
+    private static Map<String, Object> receiptView(ControlRecords.IssuerReceiptV1 receipt) {
+        Map<String, Object> view = new LinkedHashMap<>();
+        view.put("commandId", receipt.commandId().hex());
+        view.put("action", receipt.action());
+        view.put("reasonHash", receipt.reasonHash().map(Hash32::hex).orElse(null));
+        view.put("outcome", receipt.outcome().name());
+        view.put("reason", receipt.reason());
+        view.put("reasonText", receipt.reason().isEmpty() ? null : ControlsJson.REFUSALS.get(receipt.reason()));
+        view.put("height", receipt.height());
+        return view;
+    }
+
+    private ControlViews.Page page(Hash32 vaultId, Map<String, List<String>> query) {
+        long before = longParameter(query, "before", 0, Long.MAX_VALUE);
+        int limit = (int) longParameter(query, "limit", 20, ControlViews.MAX_PAGE);
+        if (limit < 1) throw new BadRequest("INVALID_LIMIT", "limit is 1..64");
+        return new ControlViews.Page(vaultId, before, limit);
+    }
+
+    /** The accounts the vault's issuer froze and that stay frozen now, newest first, each with its flag's proof. */
+    private DomainApiResponse vaultFrozen(Chain chain, Hash32 vaultId, Map<String, List<String>> query) {
+        RegistryEntryV1 vault = chain.vault(vaultId).orElse(null);
+        if (vault == null) return error(404, "UNKNOWN_VAULT", "no vault with this id is registered");
+        AppQueryResult result = at(chain, ControlViews.FROZEN_OF, page(vaultId, query).encode());
+        ControlViews.FrozenPage page = ControlViews.FrozenPage.decode(result.payload());
+        boolean effective = ControlViews.Pair.decode(at(chain, ControlViews.CONTROLS, vaultId.bytes()).payload())
+                .first().map(AssetControlsV1::decode).filter(value -> value.has(AssetControlsV1.FREEZE)).isPresent();
+        List<Object> accounts = new ArrayList<>();
+        for (ControlViews.FrozenAccount frozen : page.accounts()) {
+            Map<String, Object> view = new LinkedHashMap<>();
+            view.put("sequence", frozen.sequence());
+            view.put("accountId", HEX.formatHex(frozen.account()));
+            view.putAll(flagView(ControlRecords.IssuerFlagV1.decode(frozen.flag())));
+            view.put("proof", proof(result, chain.id(), AssetPaymentsContract.frozenKey(vaultId, frozen.account()),
+                    frozen.flag()));
+            accounts.add(view);
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("chainId", chain.id());
+        out.put("vaultId", vaultId.hex());
+        out.put("committed", committed(result));
+        // A freeze refuses only while the vault's FREEZE power is set (ADR-066 D2).
+        out.put("freezeEffective", effective);
+        out.put("frozen", accounts);
+        out.put("nextBefore", page.nextBefore() == 0 ? null : page.nextBefore());
+        out.put("scanned", page.scanned());
+        return ok(out);
+    }
+
+    /** The vault's issuer receipts, newest first, each with its proof. */
+    private DomainApiResponse vaultIssuerReceipts(Chain chain, Hash32 vaultId, Map<String, List<String>> query) {
+        if (chain.vault(vaultId).isEmpty()) return error(404, "UNKNOWN_VAULT", "no vault with this id is registered");
+        AppQueryResult result = query(chain.id(), ControlViews.ISSUER_RECEIPTS_OF, page(vaultId, query).encode());
+        ControlViews.ReceiptPage page = ControlViews.ReceiptPage.decode(result.payload());
+        List<Object> receipts = new ArrayList<>();
+        for (ControlViews.ForcedTransfer entry : page.receipts()) {
+            ControlRecords.IssuerReceiptV1 receipt = ControlRecords.IssuerReceiptV1.decode(entry.record());
+            Map<String, Object> view = receiptView(receipt);
+            view.put("sequence", entry.sequence());
+            view.put("proof", proof(result, chain.id(), AssetPaymentsContract.issuerReceiptKey(vaultId,
+                    receipt.commandId()), entry.record()));
+            receipts.add(view);
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("chainId", chain.id());
+        out.put("vaultId", vaultId.hex());
+        out.put("committed", committed(result));
+        out.put("receipts", receipts);
+        out.put("nextBefore", page.nextBefore() == 0 ? null : page.nextBefore());
+        return ok(out);
+    }
+
+    /** ADR-066 D3 (r14): the issuer commands' expiry window, read only on a chain with controls. */
+    private Optional<Long> issuerMaxTtl(Chain chain) {
+        if (chain.info().vaults().stream().noneMatch(vault -> vault.controls().isPresent())) return Optional.empty();
+        return Optional.of(ControlViews.decodeIssuerMaxTtl(at(chain, ControlViews.CONTROLS_SETTINGS, new byte[0])
+                .payload()));
     }
 
     /**
@@ -1342,8 +1429,9 @@ final class AssetPaymentsDomainApi implements DomainApi {
             return error(422, "NO_CONTROLS", "this vault declares no issuer controls");
         }
         long now = System.currentTimeMillis();
-        if (now > command.notAfterMs() || command.notAfterMs() - now > chain.info().maxIntentTtlMs()) {
-            return error(422, "EXPIRED", "notAfterMs is past, or further out than " + chain.info().maxIntentTtlMs()
+        long window = issuerMaxTtl(chain).orElse(chain.info().maxIntentTtlMs());
+        if (now > command.notAfterMs() || command.notAfterMs() - now > window) {
+            return error(422, "EXPIRED", "notAfterMs is past, or further out than " + window
                     + " ms");
         }
         AssetControlsV1 controls = ControlViews.Pair.decode(at(chain, ControlViews.CONTROLS,

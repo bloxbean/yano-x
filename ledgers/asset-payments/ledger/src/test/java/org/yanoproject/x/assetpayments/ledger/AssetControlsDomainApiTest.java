@@ -190,6 +190,77 @@ class AssetControlsDomainApiTest {
                 .isTrue();
     }
 
+    /** UI: the frozen accounts and the issuer receipts of a vault, paged; forced transfers by vault. */
+    @Test
+    void frozenAccountsIssuerReceiptsAndForcedTransfersArePagedPerVault() throws Exception {
+        TestWallet carol = TestWallet.of(3);
+        ledger.register(alice, bob, carol);
+        ledger.block(ledger.usdm(alice, 100));
+        for (TestWallet wallet : List.of(alice, bob, carol)) {
+            assertThat(ledger.run(new IssuerCommandV1.FreezeAccount(wallet.accountId(), REASON), FREEZER))
+                    .contains("");
+        }
+        assertThat(ledger.run(new IssuerCommandV1.UnfreezeAccount(bob.accountId()), FREEZER)).contains("");
+        // Freezing alice again does not list her twice.
+        assertThat(ledger.run(new IssuerCommandV1.FreezeAccount(alice.accountId(), REASON), FREEZER)).contains("");
+        JsonNode frozen = get(AssetPaymentsDomainApi.VAULT_FROZEN, Map.of("vault_id", USDM_VAULT.hex()), Map.of());
+        assertThat(frozen.path("freezeEffective").asBoolean()).isTrue();
+        assertThat(frozen.path("frozen")).extracting(node -> node.path("accountId").asText())
+                .containsExactly(HEX.formatHex(carol.accountId()), HEX.formatHex(alice.accountId()));
+        JsonNode first = get(AssetPaymentsDomainApi.VAULT_FROZEN, Map.of("vault_id", USDM_VAULT.hex()),
+                Map.of("limit", List.of("1")));
+        assertThat(first.path("frozen")).hasSize(1);
+        JsonNode rest = get(AssetPaymentsDomainApi.VAULT_FROZEN, Map.of("vault_id", USDM_VAULT.hex()),
+                Map.of("before", List.of(first.path("nextBefore").asText())));
+        assertThat(rest.path("frozen")).extracting(node -> node.path("accountId").asText())
+                .containsExactly(HEX.formatHex(alice.accountId()));
+        assertThat(ledger.ledger.get(AssetPaymentsContract.frozenSequenceKey(USDM_VAULT))
+                .map(bytes -> org.yanoproject.x.assetpayments.contracts.PaymentsRecords.decodeU64s(bytes, 1)[0]))
+                .contains(3L);
+        // Issuer receipts, newest first, with their plain-words reason.
+        assertThat(ledger.run(new IssuerCommandV1.UnfreezeAccount(bob.accountId()), FREEZER)).contains("NOT_FROZEN");
+        JsonNode receipts = get(AssetPaymentsDomainApi.VAULT_ISSUER_RECEIPTS, Map.of("vault_id", USDM_VAULT.hex()),
+                Map.of());
+        assertThat(receipts.path("receipts")).hasSize(6);
+        assertThat(receipts.path("receipts").get(0).path("reason").asText()).isEqualTo("NOT_FROZEN");
+        assertThat(receipts.path("receipts").get(0).path("reasonText").asText()).isNotBlank();
+        assertThat(receipts.path("receipts").get(1).path("reasonText").isNull()).isTrue();
+        // Forced transfers filtered by vault.
+        assertThat(ledger.run(new IssuerCommandV1.UnfreezeAccount(alice.accountId()), FREEZER)).contains("");
+        assertThat(ledger.run(new IssuerCommandV1.ForcedTransfer(alice.accountId(), bob.accountId(),
+                java.math.BigInteger.TWO, REASON), ENFORCER1, ENFORCER2)).contains("");
+        assertThat(get(AssetPaymentsDomainApi.FORCED_TRANSFERS, Map.of(), Map.of("vault",
+                List.of(USDM_VAULT.hex()))).path("forcedTransfers")).hasSize(1);
+        assertThat(get(AssetPaymentsDomainApi.FORCED_TRANSFERS, Map.of(), Map.of("vault",
+                List.of(EURC_VAULT.hex()))).path("forcedTransfers")).isEmpty();
+        // The issuer window is shown in info.
+        assertThat(get(AssetPaymentsDomainApi.INFO, Map.of(), Map.of()).path("issuerMaxTtlMs").asLong())
+                .isEqualTo(AssetPaymentsSettings.DEFAULT_ISSUER_MAX_TTL_MS);
+    }
+
+    /**
+     * UI: every code an issuer receipt, a control refusal or a members' decision on the controls can carry has plain
+     * words: the codes are read from the ledger's own source, so a new one cannot be missed.
+     */
+    @Test
+    void everyControlRefusalCodeHasPlainWords() throws Exception {
+        java.util.Set<String> codes = new java.util.TreeSet<>();
+        String controls = java.nio.file.Files.readString(java.nio.file.Path.of(
+                "src/main/java/org/yanoproject/x/assetpayments/ledger/AssetControls.java"));
+        java.util.regex.Matcher literal = java.util.regex.Pattern.compile(
+                "(?:yield|return|refused\\() *\"([A-Z][A-Z_]+)\"").matcher(controls);
+        while (literal.find()) codes.add(literal.group(1));
+        java.util.regex.Matcher constant = java.util.regex.Pattern.compile("ControlRecords\\.([A-Z][A-Z_]+)")
+                .matcher(controls);
+        while (constant.find()) codes.add(constant.group(1));
+        codes.addAll(ControlRecords.REFUSALS);
+        codes.addAll(List.of("EXIT_MODE", "NO_CONTROLS", "NO_CHANGE", "ALREADY_HELD", "NOT_HELD"));
+        assertThat(codes).contains("SELF_TRANSFER", "UNKNOWN_ACCOUNT", "UNKNOWN_RECIPIENT", "BAD_AMOUNT",
+                "RECIPIENT_FROZEN", "RECIPIENT_HELD", "BALANCE_OVERFLOW");
+        JsonNode words = get(AssetPaymentsDomainApi.REFUSAL_CODES, Map.of(), Map.of()).path("refusals");
+        for (String code : codes) assertThat(words.path(code).asText()).as(code).isNotBlank();
+    }
+
     @Test
     void forcedTransfersAndIssuerReceiptsAreListed() throws Exception {
         ledger.register(alice, bob);

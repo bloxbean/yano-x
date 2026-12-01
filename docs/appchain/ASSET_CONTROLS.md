@@ -34,6 +34,7 @@ registry bytes.
 | `vaults.N.controls.powers` | Required. Comma-separated `FREEZE`, `FORCED_TRANSFER`, `PAUSE`. `KYC` is refused until M1b. |
 | `vaults.N.controls.admin.threshold` | Required. M of the admin's M-of-N, 1 ≤ M ≤ N ≤ 8. |
 | `vaults.N.controls.admin.keys` | Required. Comma-separated 28-byte key hashes, lowercase hex. |
+| `controls.issuer-max-ttl-ms` | Chain-wide, only with controls: how far past the block time an issuer command's `notAfterMs` may lie. Default 24 hours, at most 7 days, so signatures can be collected across people. |
 | `vaults.N.controls.roles.<role>.threshold`, `.keys` | Optional initial holder of `freezer`, `forced-transfer`, `pauser` or `kyc-manager`. Absent means only the admin. |
 
 Genesis is refused when:
@@ -92,7 +93,7 @@ Authority = [threshold, [+ key_hash(28)]]                    ; keys ascending
   interpret it.
 
 **Order of checks.** A command that does not decode, names another domain or a vault without controls, has expired,
-lies further out than `max-intent-ttl-ms`, or misses its threshold writes **nothing**. A replay of the same
+lies further out than `controls.issuer-max-ttl-ms`, or misses its threshold writes **nothing**. A replay of the same
 `(vault_id, command_id)` writes nothing. Every other command consumes a single-use marker and writes one
 `IssuerReceiptV1`, applied or refused, which keeps the signed `reason_hash` of a freeze, a forced transfer, a pause
 or a resume: `EXIT_MODE` once exit mode is recorded, `ISSUER_POWER_ABSENT` when the action's
@@ -151,14 +152,17 @@ fact carries its state key and proof path.
 |---|---|
 | `GET vaults/{vault_id}/controls` | The declared and current controls: powers, the admin's and each role's M-of-N (`heldByAdmin` when unassigned), the issuer pause, the trust labels |
 | `GET accounts/{account_id}/controls` | The account's hold, and per controlled asset whether it is frozen or paused now; `transfersEnabled`, `canSend` and `canReceive` combine the members' status, the issuer pause, the freeze and the hold |
-| `GET forced-transfers?account=&before=&limit=` | Forced-transfer records, newest first, for one account or all |
+| `GET forced-transfers?account=&vault=&before=&limit=` | Forced-transfer records, newest first, for one account and/or one vault, or all |
+| `GET vaults/{vault_id}/frozen?before=&limit=` | The accounts the vault's issuer froze and that stay frozen, newest first, with `freezeEffective` (the `FREEZE` power still set) |
+| `GET vaults/{vault_id}/issuer-receipts?before=&limit=` | The vault's issuer receipts, newest first, each with its plain-words reason |
 | `GET issuer-receipts/{vault_id}/{command_id}` | An issuer command's receipt: outcome, reason and its plain-words text |
 | `GET refusal-codes` | The refusal codes in plain words |
 | `POST issuer-commands/encode` | The `bodyHex` every signer signs, from a JSON action such as `{"type": "FREEZE_ACCOUNT", "account": ..., "reasonHash": ...}` |
 | `POST issuer-commands/message` | The assembled message from `bodyHex` and each signer's `{coseSign1Hex, coseKeyHex}`, pre-checked against the controls committed now |
 
 Like `intents/message`, the message route never submits. The client posts `submitBody` to the host's ordinary
-messages route. The `info` route also shows a controlled vault's current controls.
+messages route. The `info` route also shows a controlled vault's current controls and, on a chain with controls,
+`issuerMaxTtlMs`.
 
 ## Refusal codes
 
@@ -173,7 +177,8 @@ messages route. The `info` route also shows a controlled vault's current control
 | `KYC_REQUIRED` / `RECIPIENT_KYC_REQUIRED` | Reserved for M1b |
 
 Issuer receipts can also carry `EXIT_MODE`, `NOT_FROZEN`, `NOT_PAUSED`, `SELF_TRANSFER`, `UNKNOWN_ACCOUNT`,
-`UNKNOWN_RECIPIENT`, `BAD_AMOUNT`, `INSUFFICIENT_BALANCE` and `BALANCE_OVERFLOW`.
+`UNKNOWN_RECIPIENT`, `BAD_AMOUNT`, `INSUFFICIENT_BALANCE` and `BALANCE_OVERFLOW`, and the members' decisions on the
+controls `NO_CONTROLS`, `NO_CHANGE`, `ALREADY_HELD` and `NOT_HELD`. `refusal-codes` gives each of them in plain words.
 
 ## Trust labels
 
