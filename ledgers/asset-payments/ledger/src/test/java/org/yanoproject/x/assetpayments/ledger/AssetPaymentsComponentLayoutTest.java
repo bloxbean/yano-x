@@ -9,6 +9,7 @@ import org.yanoproject.x.framework.api.appchain.AppQueryException;
 import org.yanoproject.x.framework.api.appchain.AppStateMachine;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
@@ -81,6 +82,49 @@ class AssetPaymentsComponentLayoutTest {
         assertThat(AssetPaymentsSettings.parse(CHAIN, both).componentId()).contains("payments");
         both.put(e + "component-id", "other");
         assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, both)).hasMessageContaining("differs");
+    }
+
+    /**
+     * Codex P1: a settling node's executor derives each dedicated vault from the validator and the key layout; the
+     * registry this genesis installs, which the domain API advertises, must name exactly those vaults, matched by
+     * domain and asset. A composite registry that still names a standalone vault is refused.
+     */
+    @Test
+    void aSettlingNodeBindsTheRegistrysVaultsToTheExecutorsDerivedOnes() {
+        String e = "effects.executors.asset-settlement.";
+        Map<String, String> settles = new LinkedHashMap<>(AssetPaymentsForcedWithdrawalTest.dedicated());
+        settles.put(e + "owner", "false");
+        settles.put(e + "forced-inbox.policy-id", "f1".repeat(28));
+        for (String key : List.of("address-network-id", "network-magic", "genesis-id")) {
+            settles.put(e + "domain." + key, settles.get(M + "domain." + key));
+        }
+        settles.put(e + "domain.chain-id", CHAIN);
+        for (int index = 0; settles.containsKey(M + "vaults." + index + ".asset"); index++) {
+            for (String key : List.of("asset", "script-hash", "address")) {
+                settles.put(e + "vaults." + index + "." + key, settles.get(M + "vaults." + index + "." + key));
+            }
+        }
+        assertThat(AssetPaymentsSettings.parse(CHAIN, settles).vaults()).isNotEmpty();
+
+        // The genesis registers a vault the executor did not derive (as a composite registry naming the
+        // standalone vault would, its executor deriving the component's).
+        Map<String, String> other = new LinkedHashMap<>(settles);
+        other.put(e + "vaults.0.script-hash", "0d".repeat(28));
+        assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, other))
+                .hasMessageContaining("differs from " + e + "vaults.0.script-hash/address");
+        Map<String, String> address = new LinkedHashMap<>(settles);
+        address.put(e + "vaults.0.address", settles.get(M + "vaults.1.address"));
+        assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, address)).hasMessageContaining("differs");
+        // Every dedicated vault of the registry is one the executor derives.
+        Map<String, String> missing = new LinkedHashMap<>(settles);
+        int last = 0;
+        while (missing.containsKey(e + "vaults." + (last + 1) + ".asset")) last++;
+        for (String key : List.of("asset", "script-hash", "address")) missing.remove(e + "vaults." + last + "." + key);
+        assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, missing)).hasMessageContaining("has no vault of");
+        // The executor's vaults are matched within this domain only.
+        Map<String, String> domain = new LinkedHashMap<>(settles);
+        domain.put(e + "domain.network-magic", "7");
+        assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, domain)).hasMessageContaining("another domain");
     }
 
     /** ADR-066 D8 item 4: every query path is a declared query subject, and each is served. */
