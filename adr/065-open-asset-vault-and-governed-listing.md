@@ -1,7 +1,7 @@
 # ADR-065 — Open asset vault: one genesis vault for any native token, credited only after a governed listing
 
-- **Status:** Proposed (2026-11-30, r17). r2–r6 answer review rounds 1–5; r7–r14 are implementation-review clarifications by Fable and Codex;
-  r17 records the D18 implementation (revision history).
+- **Status:** Accepted (2026-12-01, r18). r2–r6 answer review rounds 1–5; r7–r14 are implementation-review clarifications by Fable and Codex;
+  r17 records the D18 implementation; r18 records acceptance (revision history).
 - **Extends:** ADR-059 r25 (the Cardano asset gateway, custody profile `anchored-claim-vault-v1`, and
   the `asset-payments` ledger, PR #111) and ADR-061 r5 (CIP-113 custody, PR #115).
 - **Issues:** [#110](https://github.com/bloxbean/yano-x/issues/110) (generic Cardano asset ingress
@@ -1109,3 +1109,4 @@ three observers producing identical claims on two nodes at different ledger heig
   enterprise address. The prerequisite paragraph and I58 now state that 059-M4a R1–R5 are built and
   `forced.*` is required with an open vault, and that the remaining deployment caveat is 059-D8g §7's
   data availability; the devnet D18 drill step passed. No script changes.
+- **r18** (2026-12-01): status Proposed → Accepted, by the maintainer. No design change.

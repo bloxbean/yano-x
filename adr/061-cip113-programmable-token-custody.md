@@ -1,9 +1,9 @@
 # ADR-061 — Custody of CIP-113 programmable tokens in the asset gateway
 
-- **Status:** Proposed (2026-11-30, r6). Three decisions were taken by the maintainer before
+- **Status:** Accepted (2026-12-01, r7). Three decisions were taken by the maintainer before
   drafting (§1.3); the open questions are in §13. r2 to r4 answer three review rounds by Fable and
   Codex; r5 aligns the text with the C1/C2 implementation and its review fixes; r6 records the
-  user-side exits (revision history).
+  user-side exits; r7 records acceptance (revision history).
 - **Extends:** ADR-059 r23, the Cardano asset gateway and its custody profile
   `anchored-claim-vault-v1` (PR #111).
 - **Issues:** [#110](https://github.com/bloxbean/yano-x/issues/110) (generic Cardano asset ingress
@@ -1821,3 +1821,4 @@ under the devnet's protocol version.
   - D14: label item 9: every exit path runs the asset's transfer logic, so the issuer or the
     upgrade authority can block every exit of that asset, including refunds of mixed deposits
     holding it; unregistered tokens never block a refund.
+- **r7** (2026-12-01): status Proposed → Accepted, by the maintainer. No design change.

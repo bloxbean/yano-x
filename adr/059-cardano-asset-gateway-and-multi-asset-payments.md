@@ -1,6 +1,6 @@
 # ADR-059 — Cardano asset gateway, with a multi-asset payment ledger as its first consumer
 
-- **Status:** Proposed (2026-11-30, r25). Design approved by reviewer3 (r8), review A, Fable (r11), and review B, Codex (r13). Approved by reviewer3 (r8) and by review A, Fable (r11). The maintainer decided D8 in r3 and the open questions in r4. r15 to r23 record the rules settled while implementing M4, and r25 those settled while implementing M4a's forced requests (see the revision history).
+- **Status:** Accepted (2026-12-01, r26), implementation in progress (M4a). Design approved by reviewer3 (r8), review A, Fable (r11), and review B, Codex (r13). Approved by reviewer3 (r8) and by review A, Fable (r11). The maintainer decided D8 in r3 and the open questions in r4. r15 to r23 record the rules settled while implementing M4, and r25 those settled while implementing M4a's forced requests (see the revision history).
 - **Issues:**
   - [#110](https://github.com/bloxbean/yano-x/issues/110): generic Cardano asset ingress and
     settlement framework.
@@ -3100,3 +3100,5 @@ names "a direct ZeroJ validity proof" as the selected long-term settlement direc
     what is not built yet.
   - §8: M4a status, with the forced-request drill passed on DevKit. §10 V2: the forced-request
     vectors.
+- **r26** (2026-12-01): status Proposed → Accepted, by the maintainer. M4a stays in progress: the
+  items D8g §7 lists as not built and the exit-mode drills (1)–(11) remain. No design change.
