@@ -182,4 +182,16 @@ class PaymentsCodecsTest {
     private static boolean startsWith(byte[] value, byte[] prefix) {
         return value.length >= prefix.length && Arrays.equals(Arrays.copyOf(value, prefix.length), prefix);
     }
+
+    /** A payments message whose part declares far more bytes than follow is refused before decoding, quickly. */
+    @Test
+    void aDeclaredLengthBeyondTheInputIsRefused() {
+        org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(2), () -> {
+            for (String body : List.of("8401005a7fffffff00", "8401005b400000000000000000", "9a7fffffff01",
+                    "84010041007a7fffffff61", "840100ba7fffffff0000")) {
+                assertThatThrownBy(() -> PaymentsMessageV1.decode(HexFormat.of().parseHex(body))).as(body)
+                        .isInstanceOf(IllegalArgumentException.class);
+            }
+        });
+    }
 }

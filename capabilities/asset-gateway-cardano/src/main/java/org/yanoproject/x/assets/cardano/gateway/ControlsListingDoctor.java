@@ -9,6 +9,7 @@ import org.yanoproject.x.assets.contracts.Hash32;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 /**
@@ -19,24 +20,55 @@ import java.util.Optional;
  * names the vault and the reason, for the members to decide on (for example a governed {@code ASSET_CONTROLS_RELAX}).
  *
  * <p>Node-local and read-only, never consensus: the ledger cannot read L1 logic, so the check informs members and
- * changes nothing. A vault whose node is not in this node's view, or whose entry cannot be read, is not reported.
+ * changes nothing. Each vault's outcome is logged when it changes: a pass at INFO, a refusal as an error, and a
+ * registry node that is not in this node's view as a warning.
  */
 final class ControlsListingDoctor {
     private ControlsListingDoctor() {
     }
 
+    /** One controlled vault's listing check: it passes, it is refused, or its registry node is not in view. */
+    record Outcome(Hash32 vaultId, Kind kind, String reason) {
+        enum Kind { PASSED, REFUSED, NOT_VISIBLE }
+
+        /** The line the doctor logs for this outcome. */
+        String line() {
+            return switch (kind) {
+                case REFUSED -> message(vaultId, reason);
+                case PASSED -> "asset controls: the listing of issuer controls on CIP-113 vault " + vaultId.hex()
+                        + " passes (ADR-066 D1, 061-D12 requirement 1; node-local check, never consensus)";
+                case NOT_VISIBLE -> "asset controls: the registry node of CIP-113 vault " + vaultId.hex()
+                        + " is not in this node's L1 view, so its listing of issuer controls is not checked"
+                        + " (node-local check, never consensus)";
+            };
+        }
+    }
+
     /** The errors of one check, one per refused vault; empty when every controlled vault passes or none is visible. */
     static List<String> check(List<VaultPins> vaults, NodeL1View l1, CommittedClaims committed) {
-        List<String> errors = new ArrayList<>();
+        return outcomes(vaults, l1, committed).stream().filter(outcome -> outcome.kind() == Outcome.Kind.REFUSED)
+                .map(Outcome::line).toList();
+    }
+
+    /** The outcome of every controlled CIP-113 vault, in vault order. */
+    static List<Outcome> outcomes(List<VaultPins> vaults, NodeL1View l1, CommittedClaims committed) {
+        List<Outcome> outcomes = new ArrayList<>();
         for (VaultPins pins : vaults) {
             if (pins.programmable().isEmpty()) continue;
             if (committed.declaredControlPowers(pins.vaultId()).isEmpty()) continue;
             VaultPins.Programmable programmable = pins.programmable().get();
-            refusal(programmable.substandard(), pins.asset().policyId(),
-                    programmable.deployment().registryNodePolicy(), l1.at(programmable.registryAddress()))
-                    .ifPresent(reason -> errors.add(message(pins.vaultId(), reason)));
+            outcomes.add(outcome(pins.vaultId(), programmable.substandard(), pins.asset().policyId(),
+                    programmable.deployment().registryNodePolicy(), l1.at(programmable.registryAddress())));
         }
-        return errors;
+        return outcomes;
+    }
+
+    /**
+     * The outcomes to log: each vault's outcome when it differs from {@code previous} (its last logged outcome), so a
+     * pass, a refusal or a node out of view is told once, and again only when it changes.
+     */
+    static List<Outcome> changed(Map<Hash32, Outcome> previous, List<Outcome> outcomes) {
+        return outcomes.stream().filter(outcome -> !outcome.equals(previous.get(outcome.vaultId()))).toList();
     }
 
     /**
@@ -46,13 +78,23 @@ final class ControlsListingDoctor {
      */
     static Optional<String> refusal(String substandard, byte[] assetPolicy, byte[] registryPolicy,
                                     List<ResolvedOutput> registryOutputs) {
-        if (!Cip113L1.TEST_SUBSTANDARD.equals(substandard)) return Optional.of(Cip113L1.NO_ADAPTER);
+        Outcome outcome = outcome(null, substandard, assetPolicy, registryPolicy, registryOutputs);
+        return outcome.kind() == Outcome.Kind.REFUSED ? Optional.of(outcome.reason()) : Optional.empty();
+    }
+
+    static Outcome outcome(Hash32 vaultId, String substandard, byte[] assetPolicy, byte[] registryPolicy,
+                           List<ResolvedOutput> registryOutputs) {
+        if (!Cip113L1.TEST_SUBSTANDARD.equals(substandard)) {
+            return new Outcome(vaultId, Outcome.Kind.REFUSED, Cip113L1.NO_ADAPTER);
+        }
         Optional<ResolvedOutput> node = registryOutputs.stream()
                 .filter(out -> Cip113L1.registryNode(out, registryPolicy).map(Cip113Requirements.RegistryNode::key)
                         .filter(key -> Arrays.equals(key, assetPolicy)).isPresent())
                 .findFirst();
-        if (node.isEmpty()) return Optional.empty();
-        return Cip113L1.controlsListingRefusal(substandard, assetPolicy, node.get(), registryPolicy, List.of());
+        if (node.isEmpty()) return new Outcome(vaultId, Outcome.Kind.NOT_VISIBLE, "");
+        return Cip113L1.controlsListingRefusal(substandard, assetPolicy, node.get(), registryPolicy, List.of())
+                .map(reason -> new Outcome(vaultId, Outcome.Kind.REFUSED, reason))
+                .orElseGet(() -> new Outcome(vaultId, Outcome.Kind.PASSED, ""));
     }
 
     static String message(Hash32 vaultId, String reason) {

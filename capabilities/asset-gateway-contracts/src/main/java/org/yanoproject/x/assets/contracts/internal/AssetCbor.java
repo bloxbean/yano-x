@@ -64,6 +64,7 @@ public final class AssetCbor {
         if (input == null || input.length == 0 || input.length > maxBytes) {
             throw malformed("input is empty or too large");
         }
+        requireDeclaredLengthsWithin(input);
         try {
             CborDecoder decoder = new CborDecoder(new ByteArrayInputStream(input));
             decoder.setMaxPreallocationSize(maxBytes);
@@ -82,6 +83,66 @@ public final class AssetCbor {
         } catch (Exception | StackOverflowError failure) {
             throw malformed("input is not valid CBOR");
         }
+    }
+
+    /**
+     * Checks declared CBOR lengths against the remaining input before decoding, for the contract subset: every
+     * header is an unsigned integer, a byte or text string, or an array, in definite form; a string declares at most
+     * the bytes left, an array at most one item per byte left; nesting is at most {@value #MAX_DEPTH} deep and the
+     * value has at most {@value #MAX_ITEMS} items; and the value ends exactly at the end of the input. So the decoder
+     * never sizes a buffer or a list beyond the input. Refused with the usual malformed error.
+     */
+    public static void requireDeclaredLengthsWithin(byte[] input) {
+        if (input == null || input.length == 0) throw malformed("input is empty");
+        long[] remaining = new long[MAX_DEPTH + 1];
+        remaining[0] = 1;
+        int depth = 0;
+        int offset = 0;
+        int items = 0;
+        while (depth >= 0) {
+            if (remaining[depth] == 0) {
+                depth--;
+                continue;
+            }
+            remaining[depth]--;
+            if (++items > MAX_ITEMS) throw malformed("value has too many items");
+            if (offset >= input.length) throw malformed("input ends inside a value");
+            int initial = input[offset++] & 0xff;
+            int major = initial >>> 5;
+            int info = initial & 0x1f;
+            long argument;
+            if (info < 24) {
+                argument = info;
+            } else if (info <= 27) {
+                int width = 1 << (info - 24);
+                if (input.length - offset < width) throw malformed("input ends inside a header");
+                argument = 0;
+                for (int i = 0; i < width; i++) argument = argument << 8 | (input[offset++] & 0xff);
+            } else {
+                throw malformed("indefinite or reserved header");
+            }
+            switch (major) {
+                case 0 -> { }
+                case 2, 3 -> {
+                    if (Long.compareUnsigned(argument, input.length - offset) > 0) {
+                        throw malformed("declared length exceeds the remaining input");
+                    }
+                    offset += (int) argument;
+                }
+                case 4 -> {
+                    if (Long.compareUnsigned(argument, input.length - offset) > 0) {
+                        throw malformed("declared length exceeds the remaining input");
+                    }
+                    if (argument > 0) {
+                        // The array's items sit one level below it: at most MAX_DEPTH levels in all.
+                        if (depth + 2 > MAX_DEPTH) throw malformed("value nests too deeply");
+                        remaining[++depth] = argument;
+                    }
+                }
+                default -> throw malformed("unsupported CBOR item");
+            }
+        }
+        if (offset != input.length) throw malformed("bytes follow the value");
     }
 
     public static Array array(DataItem value, int minItems, int maxItems) {

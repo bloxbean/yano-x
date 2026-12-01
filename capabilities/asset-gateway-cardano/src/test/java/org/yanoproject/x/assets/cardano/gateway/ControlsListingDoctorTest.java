@@ -66,6 +66,32 @@ class ControlsListingDoctorTest {
                 .contains(VAULT.hex()).contains(Cip113L1.THIRD_PARTY_LOGIC_PERMISSIONLESS).contains("never consensus");
     }
 
+    /** Each vault's outcome is told once and again only when it changes: a pass, a refusal, a node out of view. */
+    @Test
+    void eachOutcomeIsLoggedOnlyWhenItChanges() throws Exception {
+        ResolvedOutput controlled = node(ConstrPlutusData.of(0, BytesPlutusData.of(filled(28, 0x1a))));
+        ResolvedOutput drill = node(ConstrPlutusData.of(0, BytesPlutusData.of(new byte[0])));
+        ControlsListingDoctor.Outcome passed = ControlsListingDoctor.outcome(VAULT, Cip113L1.TEST_SUBSTANDARD,
+                TOKEN_POLICY, REGISTRY_POLICY, List.of(controlled));
+        ControlsListingDoctor.Outcome hidden = ControlsListingDoctor.outcome(VAULT, Cip113L1.TEST_SUBSTANDARD,
+                TOKEN_POLICY, REGISTRY_POLICY, List.of());
+        ControlsListingDoctor.Outcome refused = ControlsListingDoctor.outcome(VAULT, Cip113L1.TEST_SUBSTANDARD,
+                TOKEN_POLICY, REGISTRY_POLICY, List.of(drill));
+        assertThat(passed.kind()).isEqualTo(ControlsListingDoctor.Outcome.Kind.PASSED);
+        assertThat(passed.line()).contains(VAULT.hex()).contains("passes");
+        assertThat(hidden.kind()).isEqualTo(ControlsListingDoctor.Outcome.Kind.NOT_VISIBLE);
+        assertThat(hidden.line()).contains(VAULT.hex()).contains("not in this node's L1 view");
+        assertThat(refused.kind()).isEqualTo(ControlsListingDoctor.Outcome.Kind.REFUSED);
+        assertThat(refused.line()).isEqualTo(ControlsListingDoctor.message(VAULT,
+                Cip113L1.THIRD_PARTY_LOGIC_PERMISSIONLESS));
+        assertThat(ControlsListingDoctor.changed(java.util.Map.of(), List.of(passed))).containsExactly(passed);
+        assertThat(ControlsListingDoctor.changed(java.util.Map.of(VAULT, passed), List.of(passed))).isEmpty();
+        assertThat(ControlsListingDoctor.changed(java.util.Map.of(VAULT, passed), List.of(hidden)))
+                .containsExactly(hidden);
+        assertThat(ControlsListingDoctor.changed(java.util.Map.of(VAULT, hidden), List.of(refused)))
+                .containsExactly(refused);
+    }
+
     @Test
     void theDeclaredPowersAreReadFromTheCommittedRegistryEntry() {
         PaymentsRecords.Cip113Custody custody = new PaymentsRecords.Cip113Custody(filled(32, 1), filled(28, 2),

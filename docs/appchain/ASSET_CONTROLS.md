@@ -195,6 +195,7 @@ fact carries its state key and proof path.
 | `GET accounts/{account_id}/controls` | The account's hold, and per controlled asset whether it is frozen, paused or KYC-verified now; `transfersEnabled`, `canSend` and `canReceive` combine the members' status, the issuer pause, the freeze, the hold and the KYC flags |
 | `GET accounts/{account_id}/kyc` | Per controlled asset: the KYC policy's flags, each trusted verifier's entry (`seq`, times, revoked) with its proof, and whether the account counts as verified |
 | `GET kyc/verifiers?before=&limit=` | The known verifiers, newest first, each with the assets whose current policy trusts it |
+| `GET kyc/entries/{account_id}/{verifier}` | The stored entry of one account and verifier (`seq`, `issuedAtMs`, `expiresAtMs`, `claimsHash`, `revoked`) with its proof, whether the verifier is known and which assets trust it now; it is read whether or not the verifier is still trusted, and is 404 `KYC_ENTRY_NOT_FOUND` when the pair has no entry |
 | `POST kyc/attestations/encode` | The `bodyHex` a verifier signs, from `{account, verifier, seq, issuedAtMs, expiresAtMs, claimsHash}` |
 | `POST kyc/attestations/message` | The assembled attestation from `bodyHex`, `coseSign1Hex` and `coseKeyHex`, pre-checked as the ledger will: signature and network, a known verifier, a registered account, a greater `seq`, and an untrusted verifier only updating an existing pair |
 | `GET forced-transfers?account=&vault=&before=&limit=` | Forced-transfer records, newest first, for one account and/or one vault, or all |
