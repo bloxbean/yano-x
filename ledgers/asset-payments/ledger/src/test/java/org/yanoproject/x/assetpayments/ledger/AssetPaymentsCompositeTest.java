@@ -5,11 +5,14 @@ import org.junit.jupiter.api.Test;
 import org.yanoproject.x.assetpayments.contracts.AssetPaymentsContract;
 import org.yanoproject.x.assetpayments.contracts.IssuerCommandV1;
 import org.yanoproject.x.assetpayments.contracts.KycAttestationV1;
+import org.yanoproject.x.assetpayments.contracts.PaymentsBodies;
 import org.yanoproject.x.assetpayments.contracts.PaymentsGovernanceV1;
 import org.yanoproject.x.assetpayments.contracts.PaymentsMessageV1;
+import org.yanoproject.x.assetpayments.contracts.PaymentsRecords;
 import org.yanoproject.x.assets.contracts.AssetId;
 import org.yanoproject.x.assets.contracts.ClaimLeafV1;
 import org.yanoproject.x.assets.contracts.Hash32;
+import org.yanoproject.x.assets.contracts.SettlementBatchV1;
 import org.yanoproject.x.composite.CompositeStateKeys;
 import org.yanoproject.x.composite.CompositeStateMachine;
 import org.yanoproject.x.composite.bindings.DeclarativeCompositeProvider;
@@ -35,6 +38,8 @@ import org.yanoproject.x.framework.api.appchain.AppStateWriter;
 import org.yanoproject.x.framework.api.appchain.FinalityCert;
 import org.yanoproject.x.framework.api.appchain.codec.MessageCodec;
 import org.yanoproject.x.framework.api.appchain.effects.AppEffectEmitter;
+import org.yanoproject.x.framework.api.appchain.effects.EffectId;
+import org.yanoproject.x.framework.api.appchain.effects.EffectIntent;
 import org.yanoproject.x.framework.api.appchain.transition.AfterCommitEvents;
 import org.yanoproject.x.framework.api.appchain.transition.CommandDescriptor;
 import org.yanoproject.x.framework.api.appchain.transition.ConfigurationDescriptor;
@@ -454,6 +459,74 @@ class AssetPaymentsCompositeTest {
                 .isInstanceOf(CompositeStateMachine.class);
     }
 
+    /**
+     * Fable M9: two settlement queues ready in one block share the payments component's one effect slot. The
+     * composite's quota, not the chain's, refuses the second batch; the refused queue keeps its claims and emits in
+     * the next block, so neither queue starves. Claims reserved through the ingress are batched from the next block:
+     * the component's step, which flushes, runs before the ingress workflow decides the block's intents.
+     */
+    @Test
+    void twoReadySettlementQueuesShareTheComponentsOneEffectSlot() {
+        BindingIrV1.Component base = paymentsComponent(AssetPaymentsSettings.componentConfigurationOf(
+                chainSettings()), List.of());
+        BindingIrV1.Component payments = new BindingIrV1.Component(base.id(), base.machineId(), base.ingressTopic(),
+                base.configuration(), 1, 1, List.of(), Map.of(), base.ownedTopics());
+        Composite chain = new Composite(chainSettings(), new BindingIrV1(List.of(payments), List.of(),
+                BindingIrV1.Limits.DEFAULT, 1), profile(1, true));
+        List<EffectIntent> emitted = new ArrayList<>();
+        chain.effects = new AppEffectEmitter() {
+            @Override public EffectId emit(EffectIntent intent) {
+                emitted.add(intent);
+                return new EffectId(CHAIN, chain.height, emitted.size() - 1);
+            }
+            @Override public long pendingCount() { return 0; }
+        };
+        chain.block(chain.intent(register(alice)));
+        chain.block(chain.l1(deposits.l1(output(USDM_ADDRESS, alice, lovelace(10_000_000), token(USDM, 100)))));
+        assertThat(emitted).isEmpty();
+
+        long sequence = chain.payments(AssetPaymentsContract.claimSequenceKey())
+                .map(bytes -> PaymentsRecords.decodeU64s(bytes, 1)[0]).orElse(0L);
+        chain.block(chain.intent(withdrawal(recipient(sequence, 3))),
+                chain.intent(withdrawal(recipient(sequence + 1, 9))));
+        // The ingress workflow reserves the claims after the component's own step has flushed this block.
+        assertThat(emitted).isEmpty();
+        assertThat(chain.payments(AssetPaymentsContract.settleQueueMetaKey(USDM_VAULT, 3))).isPresent();
+        assertThat(chain.payments(AssetPaymentsContract.settleQueueMetaKey(USDM_VAULT, 9))).isPresent();
+        chain.block();
+        assertThat(emitted).as("one batch in the first block both queues are ready").hasSize(1);
+        chain.block();
+        assertThat(emitted).as("the refused queue emits in the next block").hasSize(2);
+        chain.block();
+        assertThat(emitted).hasSize(2);
+        assertThat(emitted.stream().map(intent -> SettlementBatchV1.decode(intent.payload()).shardIndex()))
+                .containsExactly(3, 9);
+    }
+
+    private static final long WITHDRAWAL_LOVELACE = 1_400_000;
+
+    private PaymentsMessageV1 withdrawal(byte[] recipient) {
+        return owner(alice, envelope(alice.accountId(), AssetPaymentsContract.REQUEST_WITHDRAWAL, OWNER, ++nonce,
+                EXPIRY, new PaymentsBodies.RequestWithdrawal(USDM_VAULT, recipient, BigInteger.valueOf(5),
+                        BigInteger.valueOf(WITHDRAWAL_LOVELACE)).encode()));
+    }
+
+    /** A recipient whose claim, reserved at {@code sequence}, routes to {@code shard}. */
+    private byte[] recipient(long sequence, int shard) {
+        for (int salt = 0; ; salt++) {
+            byte[] recipient = new byte[29];
+            recipient[0] = 0x60;
+            Arrays.fill(recipient, 1, 29, (byte) 0x5a);
+            recipient[1] = (byte) salt;
+            recipient[2] = (byte) (salt >>> 8);
+            Hash32 claimId = org.yanoproject.x.assets.contracts.GatewayIds.claimId(DOMAIN, USDM_VAULT,
+                    org.yanoproject.x.assets.contracts.ClaimKind.USER_WITHDRAWAL, alice.accountId(), recipient,
+                    org.yanoproject.x.assets.contracts.AssetValue.single(USDM, BigInteger.valueOf(5)),
+                    BigInteger.valueOf(WITHDRAWAL_LOVELACE), sequence);
+            if (SettlementBatchV1.shardOf(claimId) == shard) return recipient;
+        }
+    }
+
     @Test
     void eventQuantitiesAreSaturatedAndExact() {
         BigInteger max = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE);
@@ -639,13 +712,20 @@ class AssetPaymentsCompositeTest {
         }
 
         Composite(Map<String, String> settings, BindingIrV1 document) {
+            this(settings, document, profile(1));
+        }
+
+        Composite(Map<String, String> settings, BindingIrV1 document, AppChainConsensusProfile consensus) {
             // Alice and bob are KYC-tier holders with a 50 transfer limit; nobody else is.
             byte[] tier = TransitionScalars.encode(Map.of("maxTransfer", 50L));
             Map<String, byte[]> holders = Map.of(hex(TestWallet.of(1).accountId()), tier,
                     hex(TestWallet.of(2).accountId()), tier);
             machine = (CompositeStateMachine) new DeclarativeCompositeProvider().create(
-                    new Context(settings, document, holders));
+                    new Context(settings, document, holders, consensus));
         }
+
+        /** The chain's emitter: effects disabled unless a test records them. */
+        AppEffectEmitter effects = AppEffectEmitter.rejecting("effects are disabled");
 
         /** Reserves a user withdrawal of {@code wallet}'s USDM in the component's state, as the intent would. */
         ClaimLeafV1 reserve(TestWallet wallet, long amount, long vaultLovelace) {
@@ -703,8 +783,7 @@ class AssetPaymentsCompositeTest {
             height++;
             AppBlock block = new AppBlock(1, CHAIN, height, new byte[32], height, new byte[32], T0 + height * 1_000,
                     new byte[32], new byte[32], List.of(messages), new byte[32], FinalityCert.empty());
-            machine.apply(AppBlockExecutionContext.fromValidatedBlock(block), writer(),
-                    AppEffectEmitter.rejecting("effects are disabled"));
+            machine.apply(AppBlockExecutionContext.fromValidatedBlock(block), writer(), effects);
         }
 
         AppStateWriter writer() {
