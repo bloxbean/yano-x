@@ -29,6 +29,10 @@ The page loads `exit-app.json` from its own origin:
   manifest, and the builder may be changed with `?builder=<url>` or in the page. Without a pin, `?builder=` is
   ignored (a link cannot switch the deployment), and a builder saved or typed in the page is used under a warning.
 
+The file ships with the site: if it cannot be fetched, answers with an error status or is not a JSON object, the page
+shows an error with a reload button and builds and signs nothing (it never falls back to an empty configuration,
+which would drop the pin and the fee cap).
+
 No analytics, fonts or scripts from other origins; no network name is hard-coded (the wallet must be on the
 manifest's network id).
 

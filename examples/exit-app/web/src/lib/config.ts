@@ -78,14 +78,29 @@ export function saveBuilder(url: string | null): void {
   }
 }
 
-export async function loadConfig(location: Location): Promise<AppConfig> {
-  let file: Record<string, unknown> = {};
+/**
+ * Loads the hosted exit-app.json (item 32). It ships with the site, so any failure (no answer, a non-OK status,
+ * anything but a JSON object) is an error, never an empty configuration: an empty one would drop the hoster's manifest
+ * pin and fee cap and let a saved builder decide the deployment.
+ */
+export async function loadConfig(location: Pick<Location, 'search'>): Promise<AppConfig> {
+  let response: Response;
   try {
-    const response = await fetch('exit-app.json', { cache: 'no-store' });
-    if (response.ok) file = (await response.json()) as Record<string, unknown>;
-  } catch {
-    // The defaults call this origin's /api.
+    response = await fetch('exit-app.json', { cache: 'no-store' });
+  } catch (error) {
+    throw new Error(`exit-app.json could not be fetched (${error instanceof Error ? error.message : String(error)})`);
   }
+  if (!response.ok) throw new Error(`exit-app.json could not be loaded (HTTP ${response.status})`);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await response.text());
+  } catch {
+    throw new Error('exit-app.json is not valid JSON');
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('exit-app.json is not a JSON object');
+  }
+  const file = parsed as Record<string, unknown>;
   try {
     return resolveConfig(file, location.search, savedBuilder());
   } catch {

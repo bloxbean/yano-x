@@ -32,9 +32,22 @@ function errorText(error: unknown): string | null {
 
 export default function App({ initialConfig }: { initialConfig?: AppConfig }) {
   const [config, setConfig] = useState<AppConfig | null>(initialConfig ?? null);
+  const [configError, setConfigError] = useState<string | null>(null);
   useEffect(() => {
-    if (!config) void loadConfig(window.location).then(setConfig);
-  }, [config]);
+    if (!config && !configError) {
+      void loadConfig(window.location).then(setConfig, (error) => setConfigError(errorText(error) ?? 'unknown error'));
+    }
+  }, [config, configError]);
+  // Item 32: without the site's own configuration (its manifest pin and fee cap) nothing is built or signed.
+  if (configError) {
+    return (
+      <div className="mx-auto max-w-5xl space-y-3 px-4 py-5" data-testid="config-error">
+        <ErrorBox>This site's configuration could not be loaded: {configError}. Without it the page cannot tell which
+          deployment and fee cap the site uses, so it builds and signs nothing.</ErrorBox>
+        <Button onClick={() => window.location.reload()} data-testid="config-reload">Reload</Button>
+      </div>
+    );
+  }
   if (!config) return <div className="mx-auto max-w-5xl p-4"><Skeleton className="h-24" /></div>;
   return <Main config={config} onBuilderUrl={(url) => setConfig({ ...config, ignoredBuilderUrl: null,
     builderUrl: url || (config.fileBuilderUrl ?? ''), builderSource: url ? 'saved' : 'file' })} />;

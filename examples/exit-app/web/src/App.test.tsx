@@ -170,6 +170,18 @@ describe('the exit app', () => {
     expect(screen.queryByTestId('builder-override-warning')).toBeNull();
   });
 
+  it('shows an error and nothing that can build or sign when exit-app.json does not load (item 32)', async () => {
+    installFakeWallet(fakeWalletData());
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<QueryClientProvider client={client}><App /></QueryClientProvider>);
+    expect((await screen.findByTestId('config-error')).textContent)
+      .toMatch(/exit-app\.json could not be loaded \(HTTP 404\)/);
+    expect(screen.getByTestId('config-reload')).toBeTruthy();
+    expect(screen.queryByTestId('connect-wallet')).toBeNull();
+    expect(screen.queryByTestId('builder-url')).toBeNull();
+    expect(calls.some((c) => c.path.startsWith('/api/'))).toBe(false);
+  });
+
   it('sends entered claim ids with discovery', async () => {
     installFakeWallet(fakeWalletData());
     renderApp();
