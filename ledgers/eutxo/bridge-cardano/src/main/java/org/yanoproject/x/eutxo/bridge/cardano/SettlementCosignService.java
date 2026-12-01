@@ -300,7 +300,7 @@ public final class SettlementCosignService
             if (body == null || body.length == 0 || body.length > MAX_BODY_BYTES) {
                 return null;
             }
-            CborBounds.requireWithinInputSize(body);
+            CborBounds.requireWithin(body);
             Array array = (Array) CborSerializationUtil.deserialize(body);
             List<DataItem> items = array.getDataItems();
             if (items.size() != 2
@@ -333,7 +333,7 @@ public final class SettlementCosignService
             if (body == null || body.length == 0 || body.length > 512) {
                 return null;
             }
-            CborBounds.requireWithinInputSize(body);
+            CborBounds.requireWithin(body);
             Array array = (Array) CborSerializationUtil.deserialize(body);
             List<DataItem> items = array.getDataItems();
             if (items.size() != 3

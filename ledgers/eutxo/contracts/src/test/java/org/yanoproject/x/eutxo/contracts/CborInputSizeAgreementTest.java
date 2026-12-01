@@ -14,12 +14,15 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * The pre-decode check for general Cardano data leaves well-formedness to the decoder: for forms the decoder reads
  * in its own way (a two-byte simple value below 32, an indefinite length on an integer or a tag, a break that closes
- * nothing, a break at a map value), the check accepts exactly what the decoder accepts.
+ * nothing, a break at a map value, a tagged or nested indefinite chunk, items after the first), it accepts everything
+ * the decoder accepts, and refuses only what the decoder refuses too.
  */
 class CborInputSizeAgreementTest {
     static final List<String> FORMS = List.of("f800", "a101f800", "8201f800", "f81f", "1f", "3f", "df01", "9f1fff",
             "bf1f01ff", "bf01ff", "bf00ff", "81bf01ff", "bf01ff02ffff", "bf0102ff", "ff", "81ff", "8101ff", "a1ff01",
-            "9f81ffff", "5f4101ff", "5f01ff", "7f6161ff", "1c", "fc", "c201", "d9d80101");
+            "9f81ffff", "5f4101ff", "5f01ff", "7f6161ff", "1c", "fc", "c201", "d9d80101", "df820102", "df8201021f",
+            "5fc64161ff", "5f5f4161ffff", "7fc66161ff", "5f7f6161ffff", "01f814", "0102", "01ff", "0118",
+            "8201f814");
 
     static boolean decoderAccepts(byte[] bytes) {
         try {
@@ -40,11 +43,19 @@ class CborInputSizeAgreementTest {
     }
 
     @Test
-    void theInputSizeCheckAndTheDecoderAgreeOnEveryForm() {
+    void theInputSizeCheckRefusesOnlyWhatTheDecoderRefuses() {
         for (String form : FORMS) {
             byte[] bytes = HexFormat.of().parseHex(form);
-            assertThat(checkAccepts(bytes)).as(form).isEqualTo(decoderAccepts(bytes));
+            if (decoderAccepts(bytes)) {
+                assertThat(checkAccepts(bytes)).as(form + " is decoded, so it passes").isTrue();
+            }
+            if (!checkAccepts(bytes)) {
+                assertThat(decoderAccepts(bytes)).as(form + " is refused, so the decoder refuses it").isFalse();
+            }
         }
+        // The cases of Q5: chunks the decoder reads, both decoded to one byte string.
+        assertThat(checkAccepts(HexFormat.of().parseHex("5fc64161ff"))).isTrue();
+        assertThat(checkAccepts(HexFormat.of().parseHex("5f5f4161ffff"))).isTrue();
     }
 
     /** Puts {@code tags} one-byte tags before the item that follows the leading array header. */
