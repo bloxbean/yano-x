@@ -81,8 +81,8 @@ function Triggers({ status, now }: { status: StatusResponse; now: number }) {
     <div className="space-y-1.5" data-testid="triggers">
       <div className="text-xs font-medium text-faint">Exit-mode triggers</div>
       {triggers.map((trigger) => (
-        <div key={trigger.name} className="flex flex-wrap items-center justify-between gap-2 text-sm"
-          data-testid={`trigger-${trigger.name}`}>
+        <div key={`${trigger.name}-${trigger.request ?? ''}`}
+          className="flex flex-wrap items-center justify-between gap-2 text-sm" data-testid={`trigger-${trigger.name}`}>
           <span className="min-w-0">{trigger.name.replaceAll('_', ' ').toLowerCase()}
             {trigger.detail && <span className="block text-xs text-muted">{trigger.detail}</span>}</span>
           {trigger.satisfied ? <Badge tone="amber">satisfied now</Badge>
