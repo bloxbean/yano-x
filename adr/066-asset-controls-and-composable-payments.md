@@ -1,6 +1,6 @@
 # ADR-066 — Asset controls in the payment ledger, and `asset-payments` as a composable machine
 
-- **Status:** Proposed (2026-12-02, r11). r2–r4 answer review rounds 1–3 (Fable approved r2 and
+- **Status:** Proposed (2026-12-02, r12). r2–r4 answer review rounds 1–3 (Fable approved r2 and
   r3); r5 records the maintainer's decisions on Q1–Q7; r6 aligns Part A with the BaFin CIP-113
   substandard and CMTAT; r7 answers review round 4; r8 records Fable's approval of r7; r9 folds in Codex round 5; Fable approved r9, and r10 adds its last two notes (revision history).
 - **Extends:** ADR-059 r26 (the asset gateway and the `asset-payments` ledger), ADR-061 r7 (CIP-113
@@ -293,7 +293,8 @@ SetKycPolicy    = [6, policy : KycPolicyV1]                                     
 ```
 
 - Each signature is a CIP-8 `COSE_Sign1` over the canonical `IssuerBodyV1` bytes, verified with the
-  059-D13 wallet authorization library. The admin may sign any action in place of its role holder.
+  059-D13 wallet authorization library. As for intents, the signing address in the CIP-8 header
+  must be on the chain's network; a signature from another network does not count. The admin may sign any action in place of its role holder.
 - **Order of checks** (the 059-D14 "Receipts" rule: only an authenticated, unused command writes):
   1. Authenticate: at least the threshold of distinct keys of the action's current authority verify
      (its role holder or the admin; for `RotateAdmin`, both the current admin's threshold and
@@ -442,7 +443,8 @@ KycAttestationV1 = [domain : bytes, account : bytes .size 28, verifier : bytes .
   `[domain, account, verifier, seq, issuedAtMs, expiresAtMs, claimsHash]`. The ledger decodes the
   attestation from the verified payload and requires its `domain` to equal this chain's intent
   domain and its `verifier` to equal the verified credential's key hash
-  (`verified.credential().keyHash()`, the hash of the 32-byte public key in `coseKey`).
+  (`verified.credential().keyHash()`, the hash of the 32-byte public key in `coseKey`), and the
+  signing address must be on the chain's network, as for intents and issuer commands.
   - **Order is the verifier's sequence, not time.** Each `(account, verifier)` pair has a
     monotonic `seq` chosen by the verifier; an attestation or revocation is accepted only if its
     `seq` is greater than the stored one. Times decide validity only (`expiresAtMs` against the
@@ -1064,3 +1066,5 @@ BaFin substandard and CMTAT:
     executable until drained.
 - r11 (2026-12-02, M1 code review K8): D2 states the wire form (`[]` for an absent value, `0`/`1`
   for a boolean, the 32-byte `GatewayDomain` id), matching the codec.
+- r12 (2026-12-02, M1b code review R6): D3 and D6a state the CIP-8 signing-address network rule
+  the implementation applies to issuer commands and attestations.
