@@ -1106,12 +1106,15 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     }
 
     private void processIntent(AssetAccounts.Store state, byte[] body, AppBlock block) {
-        StagedStore staged = new StagedStore(state);
+        // A store failure escapes (the block is retried): no node drops or half-writes an intent another applies.
+        StagedStore staged = new StagedStore(StagedStore.guarded(state));
         String counted;
         try {
             WalletAuthorizer.Authorized authorized;
             try {
                 authorized = authorize(PaymentsMessageV1.decode(body), staged, block.timestamp(), true);
+            } catch (StagedStore.StoreFailure failure) {
+                throw failure; // a failed account or grant read is the store's, never an unauthenticated intent
             } catch (RuntimeException unauthenticated) {
                 diagnostics.count("intents.unauthenticated");
                 return; // unauthenticated, expired or malformed: nothing is written (D14)
@@ -1139,6 +1142,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             staged.commit();
             counted = result.rejection().isEmpty() ? "intents.accepted." + envelope.action()
                     : "intents.rejected." + result.rejection();
+        } catch (StagedStore.StoreFailure failure) {
+            throw failure.original();
         } catch (RuntimeException unexpected) {
             // Deterministic on every member; nothing of this intent is written and the chain continues.
             dropped("intent", block.height(), unexpected);
@@ -1834,7 +1839,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         boolean emitted = false;
         for (int step = 0; step < pairs.size(); step++) {
             Pair pair = pairs.get((start + step) % pairs.size());
-            StagedStore staged = new StagedStore(state);
+            StagedStore staged = new StagedStore(StagedStore.guarded(state));
             try {
                 long before = batchSequence(staged);
                 if (flushQueue(staged, pair.id(), pair.shard(), block, effects, policy)) {
@@ -1846,6 +1851,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 diagnostics.count("batches.notEmitted");
                 resume = pair;
                 break;
+            } catch (StagedStore.StoreFailure failure) {
+                throw failure.original();
             } catch (RuntimeException refused) {
                 diagnostics.count("batches.notEmitted");
             }
@@ -1883,10 +1890,12 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                                 AssetPaymentsSettings.Settlement policy) {
         for (RegistryEntryV1 vault : settings.vaults()) {
             for (int shard = 0; shard < SettlementBatchV1.SHARDS; shard++) {
-                StagedStore staged = new StagedStore(state);
+                StagedStore staged = new StagedStore(StagedStore.guarded(state));
                 try {
                     if (!flushQueue(staged, vault.vaultId(), shard, block, effects, policy)) continue;
                     staged.commit();
+                } catch (StagedStore.StoreFailure failure) {
+                    throw failure.original();
                 } catch (RuntimeException refused) {
                     // Deterministic on every member; this shard's staged writes are dropped and the next shard runs.
                     // A per-block effect limit lands here by design, so it is counted but not logged as a failure.
@@ -1955,7 +1964,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         if (sequence < 0) return;
         diagnostics.begin(context.block().height());
         AssetAccounts.Store state = StagedStore.over(writer);
-        StagedStore staged = new StagedStore(state);
+        StagedStore staged = new StagedStore(StagedStore.guarded(state));
         try {
             byte[] key = AssetPaymentsContract.settleBatchKey(sequence);
             Optional<byte[]> record = staged.get(key);
@@ -1973,6 +1982,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 }
             }
             staged.commit();
+        } catch (StagedStore.StoreFailure failure) {
+            throw failure.original();
         } catch (RuntimeException unexpected) {
             // Deterministic on every member; nothing is written.
             dropped("effect-result", context.block().height(), unexpected);
