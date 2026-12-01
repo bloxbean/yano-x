@@ -223,8 +223,10 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         this.membership = membership;
         settings.vaults().forEach(vault -> dedicatedIds.add(vault.vaultId()));
         this.controls = new AssetControls(settings);
-        this.intents = new AssetPaymentsKernel(this, settings, authorizer, false);
-        this.componentKernel = new AssetPaymentsKernel(this, settings, authorizer, true);
+        // The driver drops a failed intent itself; the component kernel reports one through the same diagnostics.
+        this.intents = new AssetPaymentsKernel(this, settings, authorizer, false, (height, failure) -> { });
+        this.componentKernel = new AssetPaymentsKernel(this, settings, authorizer, true,
+                (height, failure) -> dropped("intent", height, failure));
     }
 
     /**
@@ -1211,9 +1213,11 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 return; // malformed: nothing is written (D14)
             }
             AssetAccounts.Store view = StagedStore.guarded(StagedStore.readOnly(state));
-            AssetPaymentsKernel.Decided decided = intents.decideIntent(
-                    TransitionContext.of(block, originalIndex, message), intents.verify(decoded, block.timestamp(),
-                            view));
+            // R9: every message of a block applied here has a 32-byte message id and sender: proposals and catch-up
+            // blocks are refused otherwise (AppChainEngine.java:692-695 and 1296-1299, validFinalizedMessageProfile
+            // at 2354-2367), and a local proposal draws only such messages from the pool (944).
+            AssetPaymentsKernel.Decided decided = intents.evaluate(decoded,
+                    TransitionContext.of(block, originalIndex, message), view).decided();
             List<StateMutation> writes = switch (decided.disposition()) {
                 case ACCEPTED -> {
                     TransitionPlan plan = ((TransitionDecision.Approved) decided.decision()).plan();
@@ -1235,7 +1239,6 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                     dropped("intent", block.height(), decided.failure().orElseThrow());
                     yield null;
                 }
-                case UNREPRESENTABLE -> throw new IllegalStateException("the standalone kernel decides every amount");
             };
             if (writes == null) return;
             StagedStore staged = new StagedStore(StagedStore.guarded(state));

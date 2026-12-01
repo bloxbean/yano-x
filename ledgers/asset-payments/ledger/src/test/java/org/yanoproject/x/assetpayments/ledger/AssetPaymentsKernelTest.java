@@ -111,11 +111,10 @@ class AssetPaymentsKernelTest {
             assertThat(command.layout()).isEqualTo(CommandDescriptor.Layout.ARRAY);
             assertThat(command.fields().subList(0, 2)).extracting(CommandDescriptor.Field::name)
                     .containsExactly("version", "kind");
-            assertThat(command.fields().subList(0, 2)).allMatch(field -> field.role() == CommandDescriptor.Role.DATA);
-            assertThat(command.fields().subList(2, command.fields().size()))
-                    .allMatch(field -> field.role() == CommandDescriptor.Role.EVIDENCE
-                            && field.type() == org.yanoproject.x.framework.api.appchain.transition.TransitionScalars
-                            .Type.BYTES);
+            // G3: every field is evidence, the version and kind included, so a binding can only copy the message.
+            assertThat(command.fields()).allMatch(field -> field.role() == CommandDescriptor.Role.EVIDENCE);
+            assertThat(command.fields().subList(2, command.fields().size())).allMatch(field -> field.type()
+                    == org.yanoproject.x.framework.api.appchain.transition.TransitionScalars.Type.BYTES);
         }
         assertThat(kernel.commands().get(2).fields()).hasSize(6);
         assertThat(kernel.ruleFacts()).extracting(RuleFact::name).containsExactly("action", "account",
@@ -184,7 +183,7 @@ class AssetPaymentsKernelTest {
         assertThat(decision).isInstanceOf(TransitionDecision.Rejected.class);
         assertThat(((TransitionDecision.Rejected) decision).rejection().code())
                 .isEqualTo(ControlRecords.ACCOUNT_FROZEN);
-        AssetPaymentsKernel.Decided decided = ((AssetPaymentsKernel) kernel).decideIntent(context, facts);
+        AssetPaymentsKernel.Decided decided = facts.decided();
         assertThat(decided.disposition()).isEqualTo(AssetPaymentsKernel.Disposition.REFUSED);
         assertThat(decided.asset()).contains(USDM);
         assertThat(decided.amount()).isEqualTo(BigInteger.valueOf(7));
@@ -229,29 +228,106 @@ class AssetPaymentsKernelTest {
     }
 
     /**
-     * D8: the component-mode kernel refuses an amount above 2^63-1 before rules run; 2^63-1 itself is decided as any
-     * amount. The standalone machine has no such bound, so its parity holds above 2^63-1.
+     * D8 (G4): the component-mode kernel refuses an amount above 2^63-1 at admission, before any rule reads the facts;
+     * 2^63-1 itself is admitted and decided as any amount. The standalone machine has no such bound, so its parity
+     * holds above 2^63-1.
      */
     @Test
-    void theComponentKernelRefusesAnAmountRulesCannotRepresent() {
+    void theComponentKernelRefusesAnAmountRulesCannotRepresentAtAdmission() {
         Ledger ledger = funded(ControlsFixture.uncontrolled());
         TransitionKernel<PaymentsMessageV1, AssetPaymentsKernel.Facts> kernel = kernel(ledger);
-        Map<BigInteger, String> expected = Map.of(TWO_63.subtract(BigInteger.ONE), "INSUFFICIENT_BALANCE",
-                TWO_63, AssetPaymentsKernel.AMOUNT_UNREPRESENTABLE,
-                BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE), AssetPaymentsKernel.AMOUNT_UNREPRESENTABLE);
-        for (Map.Entry<BigInteger, String> amount : expected.entrySet()) {
+        record Case(BigInteger amount, boolean admitted) { }
+        for (Case amount : List.of(new Case(TWO_63.subtract(BigInteger.ONE), true), new Case(TWO_63, false),
+                new Case(BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE), false))) {
             IntentEnvelopeV1 transfer = ledger.chain.env(alice, AssetPaymentsContract.TRANSFER,
-                    new PaymentsBodies.Transfer(USDM, bob.accountId(), amount.getKey()).encode());
+                    new PaymentsBodies.Transfer(USDM, bob.accountId(), amount.amount()).encode());
             PaymentsMessageV1 message = decode(ledger.chain.owner(alice, transfer));
-            TransitionContext context = next(ledger);
-            AssetPaymentsKernel.Facts facts = kernel.facts(message, context, new View(ledger.ledger));
-            assertThat(((TransitionDecision.Rejected) kernel.decide(message, context, facts)).rejection().code())
-                    .as(amount.getKey().toString()).isEqualTo(amount.getValue());
-            assertThat(kernel.ruleFactValues(message, context, facts).containsKey("amount"))
-                    .isEqualTo(amount.getKey().compareTo(TWO_63) < 0);
+            var admission = kernel.admit(message);
+            assertThat(admission.isAccepted()).as(amount.amount().toString()).isEqualTo(amount.admitted());
+            if (amount.admitted()) {
+                TransitionContext context = next(ledger);
+                AssetPaymentsKernel.Facts facts = kernel.facts(message, context, new View(ledger.ledger));
+                assertThat(((TransitionDecision.Rejected) kernel.decide(message, context, facts)).rejection().code())
+                        .isEqualTo("INSUFFICIENT_BALANCE");
+                assertThat(kernel.ruleFactValues(message, context, facts)).containsEntry("amount", Long.MAX_VALUE);
+            } else {
+                assertThat(admission.reason()).isEqualTo(AssetPaymentsKernel.AMOUNT_UNREPRESENTABLE);
+            }
             // Standalone: the same intent is decided on its balance, and consumed.
             assertThat(ledger.intent(alice, transfer)).isEqualTo("INSUFFICIENT_BALANCE");
         }
+        // A session message carries its envelope in the clear; the bound reads it the same way.
+        IntentEnvelopeV1 session = envelope(alice.accountId(), AssetPaymentsContract.TRANSFER,
+                new IntentEnvelopeV1.Session(Hash32.of(filled(32, 0x01))), ++ledger.chain.nonce,
+                ledger.now() + 600_000, new PaymentsBodies.Transfer(USDM, bob.accountId(), TWO_63).encode());
+        assertThat(kernel.admit(decode(PaymentsHarness.intent(PaymentsHarness.session(filled(32, 0x55), session))))
+                .reason()).isEqualTo(AssetPaymentsKernel.AMOUNT_UNREPRESENTABLE);
+        // The standalone driver's kernel admits every amount.
+        assertThat(new AssetPaymentsKernel(null, null, null, false, (height, failure) -> { })
+                .admit(decode(ledger.chain.owner(alice, ledger.chain.env(alice, AssetPaymentsContract.TRANSFER,
+                        new PaymentsBodies.Transfer(USDM, bob.accountId(), TWO_63).encode())))).isAccepted())
+                .isTrue();
+    }
+
+    /**
+     * G2: the facts hold the whole decision, so a change to the view after {@code facts} cannot change what
+     * {@code decide} returns.
+     */
+    @Test
+    void theDecisionIsAPureFunctionOfTheFacts() {
+        Ledger ledger = funded(ControlsFixture.uncontrolled());
+        TransitionKernel<PaymentsMessageV1, AssetPaymentsKernel.Facts> kernel = kernel(ledger);
+        PaymentsMessageV1 message = decode(ledger.chain.owner(alice, ledger.transfer(alice, USDM, bob, 30)));
+        TransitionContext context = next(ledger);
+        View view = new View(ledger.ledger);
+        AssetPaymentsKernel.Facts facts = kernel.facts(message, context, view);
+        TransitionDecision first = kernel.decide(message, context, facts);
+        // Empty the balance behind the facts' back: the decision stays the one the facts hold.
+        view.delete(PaymentsHarness.KEYS.exitLeafKey(USDM_VAULT, alice.accountId()));
+        view.failing = key -> true;
+        TransitionDecision second = kernel.decide(message, context, facts);
+        assertThat(first).isInstanceOf(TransitionDecision.Approved.class);
+        assertThat(second).isSameAs(first);
+    }
+
+    /**
+     * G1: two payments in one cascade. Each plan consumes only its own marker; the pruning queue's entry and metadata
+     * are mutations, so no consumption key repeats across the cascade. Applied in turn to one overlay, they leave
+     * the state the standalone machine leaves for the same two intents in one block.
+     */
+    @Test
+    void twoPaymentsInOneCascadeConsumeOnlyTheirOwnMarkers() {
+        Ledger ledger = funded(ControlsFixture.uncontrolled());
+        TransitionKernel<PaymentsMessageV1, AssetPaymentsKernel.Facts> kernel = kernel(ledger);
+        IntentEnvelopeV1 first = ledger.transfer(alice, USDM, bob, 10);
+        IntentEnvelopeV1 second = ledger.transfer(alice, USDM, bob, 20);
+        PaymentsHarness.Message one = ledger.chain.owner(alice, first);
+        PaymentsHarness.Message two = ledger.chain.owner(alice, second);
+        View overlay = new View(ledger.ledger);
+        TransitionContext context = next(ledger);
+        java.util.Set<String> consumed = new java.util.HashSet<>();
+        for (Map.Entry<PaymentsHarness.Message, IntentEnvelopeV1> intent : List.of(Map.entry(one, first),
+                Map.entry(two, second))) {
+            PaymentsMessageV1 message = decode(intent.getKey());
+            var plan = ((TransitionDecision.Approved) kernel.decide(message, context,
+                    kernel.facts(message, context, overlay))).plan();
+            assertThat(plan.consumptions()).hasSize(1);
+            assertThat(plan.consumptions().getFirst().key())
+                    .isEqualTo(AssetPaymentsContract.usedKey(intentId(intent.getValue())));
+            assertThat(plan.mutations()).anyMatch(write -> java.util.Arrays.equals(write.key(),
+                    AssetPaymentsContract.usedQueueMetaKey()));
+            for (var write : plan.consumptions()) {
+                assertThat(consumed.add(HexFormat.of().formatHex(write.key()))).isTrue();
+            }
+            TransitionPlans.commit(plan, overlay, new AppEffectEmitter() {
+                @Override public EffectId emit(EffectIntent effect) { throw new AssertionError("no effect"); }
+                @Override public long pendingCount() { return 0; }
+            });
+        }
+        ledger.block(one, two);
+        assertThat(ledger.chain.reason(first)).isEmpty();
+        assertThat(ledger.chain.reason(second)).isEmpty();
+        assertThat(same(overlay.state, ledger.ledger.state)).isTrue();
     }
 
     /** A failure of the store is never a decision: the store's own exception escapes from the kernel. */
@@ -267,11 +343,11 @@ class AssetPaymentsKernelTest {
         accountUnavailable.failing = key -> java.util.Arrays.equals(key, account);
         assertThatThrownBy(() -> kernel.facts(message, context, accountUnavailable))
                 .isExactlyInstanceOf(IllegalStateException.class).hasMessage("store unavailable");
+        // A read the decision makes fails while the facts are established, never later.
         View leafUnavailable = new View(ledger.ledger);
-        AssetPaymentsKernel.Facts facts = kernel.facts(message, context, leafUnavailable);
         byte[] leaf = PaymentsHarness.KEYS.exitLeafKey(USDM_VAULT, alice.accountId());
         leafUnavailable.failing = key -> java.util.Arrays.equals(key, leaf);
-        assertThatThrownBy(() -> kernel.decide(message, context, facts))
+        assertThatThrownBy(() -> kernel.facts(message, context, leafUnavailable))
                 .isExactlyInstanceOf(IllegalStateException.class).hasMessage("store unavailable");
     }
 

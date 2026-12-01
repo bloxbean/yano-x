@@ -17,6 +17,7 @@ import org.yanoproject.x.assets.contracts.ExitLeafV1;
 import org.yanoproject.x.assets.contracts.GatewayIds;
 import org.yanoproject.x.assets.contracts.Hash32;
 import org.yanoproject.x.assets.contracts.Quantities;
+import org.yanoproject.x.framework.api.appchain.AppStateMachine.AdmissionResult;
 import org.yanoproject.x.framework.api.appchain.AppStateReader;
 import org.yanoproject.x.framework.api.appchain.codec.MessageCodec;
 import org.yanoproject.x.framework.api.appchain.transition.CommandDescriptor;
@@ -31,6 +32,7 @@ import org.yanoproject.x.framework.api.appchain.transition.TransitionKernel;
 import org.yanoproject.x.framework.api.appchain.transition.TransitionPlan;
 import org.yanoproject.x.framework.api.appchain.transition.TransitionScalars;
 import org.yanoproject.x.walletauth.CardanoCredential;
+import org.yanoproject.x.walletauth.CoseSign1Verifier;
 import org.yanoproject.x.walletauth.IntentEnvelopeV1;
 import org.yanoproject.x.walletauth.SessionGrantV1;
 import org.yanoproject.x.walletauth.WalletAuthException;
@@ -52,12 +54,12 @@ import java.util.Optional;
  *
  * <p><b>Facts.</b> {@link #facts} authenticates the intent against the component view it is given (the owner's
  * CIP-8 signature, the session key's signature with its grant, or both signatures of an owner rotation; expiry
- * against the block timestamp only) and establishes the verified rule facts. The facts keep that read-only view: which
- * keys an intent reads depends on its verified content (its asset's vault, its grant's usage, its deposit record), so
- * the decision reads them from the same view, through a write buffer that never reaches it.
+ * against the block timestamp only), decides it against that view through a write buffer that never reaches it, and
+ * keeps the decision and the verified rule facts. The facts are immutable, so {@link #decide} is a pure function of
+ * the command, the context and the facts.
  *
  * <p><b>Decision.</b> An authenticated, unused intent that passes every business check is {@code Approved} with one
- * plan: its writes as mutations, the single-use marker as consumptions, and the {@code ACCEPTED} receipt. Every
+ * plan: its writes as mutations, its single-use marker as the only consumption, and the {@code ACCEPTED} receipt. Every
  * business refusal, the ADR-066 freeze, hold, pause and KYC refusals among them, is {@code Rejected(code)}; the
  * receipt's asset and amount ({@code Result.about}) ride beside it in {@link Decided}, and the standalone driver writes
  * the marker and the {@code REJECTED} receipt exactly as before. In a composite a rejection rejects the cascade and
@@ -65,7 +67,7 @@ import java.util.Optional;
  * authenticate or was already used is rejected and writes nothing in either mode.
  *
  * <p><b>Component mode.</b> The kernel {@link AssetPaymentsStateMachine#transitionKernel()} returns also refuses an
- * amount above 2^63-1 with {@code AMOUNT_UNREPRESENTABLE}, so no rule sees a narrowed value; the standalone driver's
+ * amount above 2^63-1 with {@code AMOUNT_UNREPRESENTABLE} at admission, so no rule sees a narrowed value; the driver's
  * kernel does not, so standalone parity holds above 2^63-1 (D8).
  *
  * <p>A failure of the state store is never a decision: it escapes as the store's own exception and fails the block.
@@ -86,59 +88,96 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
     private final AssetPaymentsSettings settings;
     private final WalletAuthorizer authorizer;
     private final boolean componentMode;
+    private final Dropped dropped;
+
+    /** Node-local diagnostics for an intent whose decision failed unexpectedly: logged and counted, never consensus. */
+    @FunctionalInterface
+    interface Dropped {
+        void dropped(long height, RuntimeException failure);
+    }
 
     AssetPaymentsKernel(AssetPaymentsStateMachine ledger, AssetPaymentsSettings settings, WalletAuthorizer authorizer,
-                        boolean componentMode) {
+                        boolean componentMode, Dropped dropped) {
         this.ledger = ledger;
         this.settings = settings;
         this.authorizer = authorizer;
         this.componentMode = componentMode;
+        this.dropped = dropped;
+    }
+
+    // ------------------------------------------------------------------ admission
+
+    /**
+     * D8, component mode: an amount above 2^63-1 is refused {@code AMOUNT_UNREPRESENTABLE} here, before any admission
+     * rule reads the facts (031.3 §1.5), so no rule ever sees a narrowed value. The amount is read from the signed
+     * envelope without verifying it; the signature is verified when the facts are established. The standalone
+     * driver's kernel admits every amount, so standalone parity holds above 2^63-1.
+     */
+    @Override
+    public AdmissionResult admit(PaymentsMessageV1 command) {
+        if (!componentMode) return AdmissionResult.accept();
+        return unverifiedAmount(command).filter(amount -> amount.compareTo(MAX_INT64) > 0).isPresent()
+                ? AdmissionResult.reject(AMOUNT_UNREPRESENTABLE) : AdmissionResult.accept();
+    }
+
+    private static Optional<BigInteger> unverifiedAmount(PaymentsMessageV1 message) {
+        try {
+            byte[] envelope = switch (message) {
+                case PaymentsMessageV1.Owner owner -> CoseSign1Verifier.unverifiedPayload(owner.coseSign1());
+                case PaymentsMessageV1.Session session -> session.envelope();
+                case PaymentsMessageV1.Rotation rotation -> CoseSign1Verifier.unverifiedPayload(rotation.currentSign1());
+            };
+            IntentEnvelopeV1 decoded = IntentEnvelopeV1.decode(envelope);
+            return amount(decoded.action(), decoded.body());
+        } catch (RuntimeException malformed) {
+            return Optional.empty(); // the facts refuse it
+        }
     }
 
     // ------------------------------------------------------------------ facts
 
     /**
-     * One intent's verified facts: the authorization (empty when the intent does not authenticate, has expired or
-     * names an unsupported action) and the read-only, store-guarded view it was established against.
+     * One intent's immutable facts: its whole decision, established in {@link #facts} against the view given there,
+     * and its verified rule facts. {@link #decide} is a pure function of the facts: a later change to the view
+     * cannot change the decision.
      */
     static final class Facts {
-        private final AssetAccounts.Store state;
-        private final Optional<WalletAuthorizer.Authorized> authorized;
+        private final Decided decided;
         private final Map<String, Object> ruleFacts;
 
-        private Facts(AssetAccounts.Store state, Optional<WalletAuthorizer.Authorized> authorized,
-                      Map<String, Object> ruleFacts) {
-            this.state = state;
-            this.authorized = authorized;
+        private Facts(Decided decided, Map<String, Object> ruleFacts) {
+            this.decided = decided;
             this.ruleFacts = Map.copyOf(ruleFacts);
         }
 
-        Optional<WalletAuthorizer.Authorized> authorized() {
-            return authorized;
+        Decided decided() {
+            return decided;
         }
     }
 
     /**
-     * Authenticates {@code message} at {@code blockTimeMs} against {@code state}, which must be read-only and guarded
-     * ({@link StagedStore#guarded}): a {@link StagedStore.StoreFailure} escapes, every other failure means the intent
-     * does not authenticate.
+     * Authenticates and decides {@code message} at {@code context}'s height and block time against {@code state},
+     * which must be read-only and guarded ({@link StagedStore#guarded}): a {@link StagedStore.StoreFailure} escapes,
+     * every other failure to authenticate means the intent does not authenticate. Pure: the decision reads the view
+     * through a write buffer.
      */
-    Facts verify(PaymentsMessageV1 message, long blockTimeMs, AssetAccounts.Store state) {
+    Facts evaluate(PaymentsMessageV1 message, TransitionContext context, AssetAccounts.Store state) {
         WalletAuthorizer.Authorized authorized;
         try {
-            authorized = authorize(message, state, blockTimeMs, true);
+            authorized = authorize(message, state, context.timestamp(), true);
         } catch (StagedStore.StoreFailure failure) {
             throw failure; // a failed account or grant read is the store's, never an unauthenticated intent
         } catch (RuntimeException unauthenticated) {
-            return new Facts(state, Optional.empty(), Map.of());
+            return new Facts(Decided.nothing(Disposition.UNAUTHENTICATED, "UNAUTHENTICATED", Optional.empty()),
+                    Map.of());
         }
-        return new Facts(state, Optional.of(authorized), ruleFacts(authorized, state));
+        return new Facts(decideIntent(context, authorized, state), ruleFacts(authorized, state));
     }
 
     @Override
     public Facts facts(PaymentsMessageV1 command, TransitionContext context, AppStateReader state) {
         try {
-            return verify(command, context.timestamp(), StagedStore.guarded(StagedStore.readOnly(state)));
+            return evaluate(command, context, StagedStore.guarded(StagedStore.readOnly(state)));
         } catch (StagedStore.StoreFailure failure) {
             throw failure.original();
         }
@@ -156,8 +195,6 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
         UNAUTHENTICATED,
         /** Already used: nothing is written, so a receipt is never overwritten. */
         REPLAYED,
-        /** Component mode only: an amount above 2^63-1; nothing is written. */
-        UNREPRESENTABLE,
         /** An unexpected failure while deciding: nothing is written. */
         FAILED
     }
@@ -179,31 +216,32 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
         }
     }
 
+    /**
+     * The decision the facts hold. An unexpected failure is logged and counted as node-local diagnostics, as the
+     * standalone driver drops it, and rejected {@code INTENT_FAILED}: nothing of the intent is written.
+     */
     @Override
     public TransitionDecision decide(PaymentsMessageV1 command, TransitionContext context, Facts facts) {
-        try {
-            return decideIntent(context, facts).decision();
-        } catch (StagedStore.StoreFailure failure) {
-            throw failure.original();
+        Decided decided = facts.decided;
+        if (decided.disposition() == Disposition.FAILED) {
+            dropped.dropped(context.height(), decided.failure().orElseThrow());
         }
+        return decided.decision();
     }
 
     /**
-     * Decides one verified intent at {@code context}'s height and block time. Pure: it reads the facts' view through a
-     * write buffer and returns the plan; a {@link StagedStore.StoreFailure} escapes.
+     * Decides one authenticated intent at {@code context}'s height and block time against {@code state}; a
+     * {@link StagedStore.StoreFailure} escapes. An approved plan consumes only the intent's single-use marker
+     * ({@code used/<IntentId>}): the pruning queue's entry and metadata are ordinary mutations, so two intents in one
+     * composite cascade never conflict over the shared queue keys.
      */
-    Decided decideIntent(TransitionContext context, Facts facts) {
-        if (facts.authorized.isEmpty()) return Decided.nothing(Disposition.UNAUTHENTICATED, "UNAUTHENTICATED",
-                Optional.empty());
-        WalletAuthorizer.Authorized authorized = facts.authorized.get();
+    private Decided decideIntent(TransitionContext context, WalletAuthorizer.Authorized authorized,
+                                 AssetAccounts.Store state) {
+        Optional<WalletAuthorizer.Authorized> verified = Optional.of(authorized);
         Hash32 intentId = authorized.intentId();
-        AssetAccounts.Store state = facts.state;
         if (state.get(AssetPaymentsContract.usedKey(intentId)).isPresent()
                 || state.get(AssetPaymentsContract.receiptKey(intentId)).isPresent()) {
-            return Decided.nothing(Disposition.REPLAYED, "REPLAYED", facts.authorized);
-        }
-        if (componentMode && facts.ruleFacts.get("amount") == null && amount(authorized).isPresent()) {
-            return Decided.nothing(Disposition.UNREPRESENTABLE, AMOUNT_UNREPRESENTABLE, facts.authorized);
+            return Decided.nothing(Disposition.REPLAYED, "REPLAYED", verified);
         }
         IntentEnvelopeV1 envelope = authorized.envelope();
         try {
@@ -215,22 +253,28 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
                 result = Result.rejected("INVALID_COMMAND");
             }
             if (!result.rejection().isEmpty()) {
-                return new Decided(TransitionDecision.reject(result.rejection(), ""), Disposition.REFUSED,
-                        facts.authorized, result.asset(), result.amount(), Optional.empty());
+                return new Decided(TransitionDecision.reject(result.rejection(), ""), Disposition.REFUSED, verified,
+                        result.asset(), result.amount(), Optional.empty());
             }
             StagedStore marker = new StagedStore(action);
             markUsed(marker, intentId, envelope.notAfterMs());
+            byte[] usedKey = AssetPaymentsContract.usedKey(intentId);
+            List<StateMutation> mutations = new ArrayList<>(action.mutations());
+            List<StateMutation> consumptions = new ArrayList<>();
+            for (StateMutation write : marker.mutations()) {
+                (Arrays.equals(write.key(), usedKey) ? consumptions : mutations).add(write);
+            }
             byte[] receipt = new ReceiptV1(intentId, envelope.accountId(), envelope.action(), result.asset(),
                     result.amount(), PaymentsRecords.Outcome.ACCEPTED, "", context.height()).encode();
-            TransitionPlan plan = new TransitionPlan(action.mutations(), List.of(), marker.mutations(),
+            TransitionPlan plan = new TransitionPlan(mutations, List.of(), consumptions,
                     List.of(StateMutation.put(AssetPaymentsContract.receiptKey(intentId), receipt)), List.of());
-            return new Decided(TransitionDecision.approve(plan), Disposition.ACCEPTED, facts.authorized,
-                    result.asset(), result.amount(), Optional.empty());
+            return new Decided(TransitionDecision.approve(plan), Disposition.ACCEPTED, verified, result.asset(),
+                    result.amount(), Optional.empty());
         } catch (StagedStore.StoreFailure failure) {
             throw failure;
         } catch (RuntimeException unexpected) {
             // Deterministic on every member; nothing of this intent is written and the chain continues.
-            return new Decided(TransitionDecision.reject(INTENT_FAILED, ""), Disposition.FAILED, facts.authorized,
+            return new Decided(TransitionDecision.reject(INTENT_FAILED, ""), Disposition.FAILED, verified,
                     Optional.empty(), BigInteger.ZERO, Optional.of(unexpected));
         }
     }
@@ -683,14 +727,13 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
 
     // ------------------------------------------------------------------ rule facts (D8)
 
-    /** The transfer or withdrawal amount of a verified intent, when its body decodes. */
-    private static Optional<BigInteger> amount(WalletAuthorizer.Authorized authorized) {
+    /** The transfer or withdrawal amount an intent's body carries, when it decodes. */
+    private static Optional<BigInteger> amount(String action, byte[] body) {
         try {
-            return switch (authorized.envelope().action()) {
-                case AssetPaymentsContract.TRANSFER ->
-                        Optional.of(PaymentsBodies.Transfer.decode(authorized.envelope().body()).amount());
+            return switch (action) {
+                case AssetPaymentsContract.TRANSFER -> Optional.of(PaymentsBodies.Transfer.decode(body).amount());
                 case AssetPaymentsContract.REQUEST_WITHDRAWAL ->
-                        Optional.of(PaymentsBodies.RequestWithdrawal.decode(authorized.envelope().body()).amount());
+                        Optional.of(PaymentsBodies.RequestWithdrawal.decode(body).amount());
                 default -> Optional.empty();
             };
         } catch (IllegalArgumentException malformed) {
@@ -732,7 +775,7 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
         } catch (IllegalArgumentException malformed) {
             // BAD_BODY is the decision's; the body's facts are absent.
         }
-        amount(authorized).filter(value -> value.compareTo(MAX_INT64) <= 0)
+        amount(envelope.action(), envelope.body()).filter(value -> value.compareTo(MAX_INT64) <= 0)
                 .ifPresent(value -> facts.put("amount", value.longValueExact()));
         return facts;
     }
@@ -876,8 +919,9 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
     }
 
     /**
-     * The three wire kinds of {@link PaymentsMessageV1}, {@code [1, kind, …]}: the version and kind are data, and
-     * every signed part is evidence, which a binding may copy from an event field but never build. The action, asset
+     * The three wire kinds of {@link PaymentsMessageV1}, {@code [1, kind, …]}: every field, the version and kind
+     * among them, is evidence, which a binding may copy from an event field but never build or replace with a
+     * constant. The action, asset
      * and amount are inside the signed payload, so rules read them as verified facts, not as command fields.
      */
     @Override
@@ -892,9 +936,10 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
                         evidence("newKey"))));
     }
 
+    /** The version and kind are evidence too: D8's pass-through copies the whole signed message field by field. */
     private static CommandDescriptor.Field data(String name) {
         return new CommandDescriptor.Field(name, TransitionScalars.Type.INTEGER, true,
-                CommandDescriptor.Role.DATA);
+                CommandDescriptor.Role.EVIDENCE);
     }
 
     private static CommandDescriptor.Field evidence(String name) {
