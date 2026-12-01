@@ -387,6 +387,8 @@ public final class ApiServer {
             }
         }, () -> out.putNull("expected"));
         out.set("summary", built.summary());
+        ArrayNode inputTxs = out.putArray("inputTxs");
+        built.inputTxs().forEach(source -> inputTxs.add(Codec.hex(source)));
         return out;
     }
 

@@ -48,6 +48,16 @@ class BuildTest {
                 .anyMatch(out -> ExitPlanner.pays(out, expected)));
     }
 
+    /** {@code built.inputTxs} is the source of each distinct non-wallet body input's transaction, by tx id. */
+    static void assertInputTxs(ExitPlanner.Built built, ExitPlanner.Wallet wallet) throws Exception {
+        List<ResolvedOutput.Outpoint> own = wallet.utxos().stream().map(Cip30Utxo::outpoint).toList();
+        List<String> expected = Transaction.deserialize(built.cbor()).getBody().getInputs().stream()
+                .map(in -> new ResolvedOutput.Outpoint(Hash32.ofHex(in.getTransactionId()), in.getIndex()))
+                .filter(outpoint -> !own.contains(outpoint)).map(ResolvedOutput.Outpoint::txId).distinct().sorted()
+                .map(id -> Codec.hex(TestChain.sourceCbor(id))).toList();
+        assertThat(built.inputTxs().stream().map(Codec::hex).toList()).isEqualTo(expected);
+    }
+
     @Test
     void anOpenLaneClaimExitsUnderTheLiveAnchorFromASnapshotAlone() throws Exception {
         ExitAppFixtures.Open o = TestChain.open();
@@ -65,6 +75,8 @@ class BuildTest {
                 .build(), TestChain.wallet(o), new Proofs(Optional.of(snapshot), Nodes.NONE));
 
         assertBuilt(built);
+        assertInputTxs(built, TestChain.wallet(o));
+        assertThat(built.inputTxs()).as("custody and shard inputs").isNotEmpty();
         assertThat(l1.evaluated).as("phase-2 evaluations").isPositive();
         assertThat(built.requiredSigners()).isEmpty();
         assertThat(built.expected().orElseThrow().payTo()).isEqualTo(leaf.recipient());
@@ -324,6 +336,7 @@ class BuildTest {
                 Nodes.NONE));
 
         assertBuilt(built);
+        assertThat(built.inputTxs()).as("a posting spends wallet funding only").isEmpty();
         assertThat(built.summary().path("lockedLovelace").asText()).matches("[1-9][0-9]*");
         Transaction tx = Transaction.deserialize(built.cbor());
         assertThat(tx.getBody().getMint()).singleElement()
@@ -363,6 +376,25 @@ class BuildTest {
     }
 
     // ------------------------------------------------------------------ refusals with a plain reason
+
+    @Test
+    void aBuildWhoseInputSourceTheL1ApiDoesNotServeIsRefused() {
+        ExitAppFixtures.Dedicated d = new ExitAppFixtures.Dedicated(TOKEN);
+        ClaimLeafV1 leaf = d.claim(6, 4);
+        d.anchor(List.of(leaf), 1_001);
+        TestChain.FakeL1 l1 = new TestChain.FakeL1(d);
+        l1.servesCbor = false;
+        ExitPlanner planner = TestChain.planner(TestChain.deployment(TestChain.dedicatedManifest(d),
+                Deployment.EscapeScripts.NONE), l1);
+        Snapshot snapshot = Snapshot.parse(TestChain.snapshot(d, 1_001, "ANCHORED", List.of(Codec.concat(CLAIM_PREFIX,
+                leaf.claimId().bytes()), STATUS_KEY), Map.of(leaf.claimId().hex(), "vault:0")));
+
+        assertThatThrownBy(() -> planner.build(action(ExitAction.Kind.EXIT_CLAIM).claimId(leaf.claimId().hex())
+                .build(), TestChain.wallet(d), new Proofs(Optional.of(snapshot), Nodes.NONE)))
+                .isInstanceOf(UserExits.Refused.class).hasMessageContaining("txs/{h}/cbor")
+                .hasMessageContaining("created input");
+        assertThat(l1.cborRequests).doesNotContain(d.fee().outpoint().txId());
+    }
 
     @Test
     void aClaimWhoseDelayHasNotElapsedIsRefusedWithTheTime() {

@@ -147,6 +147,13 @@ class ApiServerTest {
         assertThat(built.path("expected").path("value").path("assets").get(0).path("unit").asText())
                 .isEqualTo(Codec.unit(TOKEN));
         assertThat(built.path("summary").path("kind").asText()).isEqualTo("EXIT_CLAIM");
+        assertThat(built.path("inputTxs").isArray()).isTrue();
+        assertThat(built.path("inputTxs")).isNotEmpty().allSatisfy(source -> assertThat(source.asText())
+                .matches("([0-9a-f]{2})+"));
+        List<String> sources = new java.util.ArrayList<>();
+        built.path("inputTxs").forEach(source -> sources.add(source.asText()));
+        assertThat(sources).doesNotHaveDuplicates().isSorted()
+                .doesNotContain(Codec.hex(TestChain.sourceCbor(world.fee().outpoint().txId())));
 
         JsonNode discovered = json(send("POST", "/api/discover", "{\"addresses\":[\""
                 + Codec.hex(leaf.recipient()) + "\"],\"snapshot\":" + snapshot + "}"));
@@ -154,6 +161,24 @@ class ApiServerTest {
             assertThat(exit.path("kind").asText()).isEqualTo("EXIT_CLAIM");
             assertThat(exit.path("state").asText()).isEqualTo("READY");
         });
+    }
+
+    @Test
+    void aBuildIsRefusedWhenTheL1ApiDoesNotServeAnInputsSourceTransaction() throws Exception {
+        ClaimLeafV1 leaf = world.claim(5, 1);
+        world.anchor(List.of(leaf), 1_002);
+        JsonNode snapshot = TestChain.snapshot(world, 1_002, "ANCHORED", List.of(Codec.concat(CLAIM_PREFIX,
+                leaf.claimId().bytes()), STATUS_KEY), Map.of(leaf.claimId().hex(), "vault:0"));
+        l1.servesCbor = false;
+
+        HttpResponse<String> response = send("POST", "/api/build", "{\"action\":{\"kind\":\"EXIT_CLAIM\","
+                + "\"claimId\":\"" + leaf.claimId().hex() + "\"},\"wallet\":{\"utxos\":[\""
+                + TestChain.cip30(world.fee()) + "\"],\"changeAddress\":\"" + Codec.hex(FEE_ADDRESS) + "\"},"
+                + "\"snapshot\":" + snapshot + "}");
+
+        assertThat(response.statusCode()).as(response.body()).isEqualTo(422);
+        assertThat(json(response).path("error").path("code").asText()).isEqualTo("REFUSED");
+        assertThat(json(response).path("error").path("message").asText()).contains("txs/{h}/cbor");
     }
 
     @Test

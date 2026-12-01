@@ -3,6 +3,7 @@ package org.yanoproject.x.exitapp;
 import com.bloxbean.cardano.client.api.TransactionEvaluator;
 import com.bloxbean.cardano.client.api.model.ProtocolParams;
 import com.bloxbean.cardano.client.transaction.spec.Transaction;
+import com.bloxbean.cardano.client.transaction.spec.TransactionInput;
 import com.bloxbean.cardano.client.transaction.spec.TransactionOutput;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -42,9 +43,12 @@ import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
@@ -115,9 +119,21 @@ public final class ExitPlanner {
     public record Window(long validFrom, long ttl, long validFromMs, long ttlMs) {
     }
 
-    /** A built, unsigned transaction and what the browser checks it against. */
+    /**
+     * A built, unsigned transaction and what the browser checks it against. {@code inputTxs} is the CBOR of each
+     * distinct transaction that created a body input the wallet did not report, ordered by tx id: the browser
+     * authenticates each such input from those bytes (the body's hash is the outpoint's tx id) before it signs.
+     */
     public record Built(byte[] cbor, Hash32 txId, BigInteger fee, long validFromSlot, long ttlSlot,
-                        List<byte[]> requiredSigners, Optional<Expected> expected, ObjectNode summary) {
+                        List<byte[]> requiredSigners, Optional<Expected> expected, ObjectNode summary,
+                        List<byte[]> inputTxs) {
+        public Built {
+            inputTxs = List.copyOf(inputTxs);
+        }
+
+        Built withInputTxs(List<byte[]> sources) {
+            return new Built(cbor, txId, fee, validFromSlot, ttlSlot, requiredSigners, expected, summary, sources);
+        }
     }
 
     /** The payout a transaction must make: at least {@code lovelace} and {@code assets} to {@code payTo}. */
@@ -556,7 +572,8 @@ public final class ExitPlanner {
         if (action == null || action.kind() == null) throw new BadRequest("action.kind is required");
         for (int attempt = 1; ; attempt++) {
             try {
-                return buildOnce(action, wallet, proofs);
+                Built built = buildOnce(action, wallet, proofs);
+                return built.withInputTxs(inputTxs(built.cbor(), wallet));
             } catch (PayoutTxBuilder.BuildException refused) {
                 // An input or reference (above all the live anchor) can be spent between this read and evaluation.
                 if (attempt < STALE_READ_ATTEMPTS && String.valueOf(refused.getMessage()).contains("UTXO not found")) {
@@ -583,6 +600,35 @@ public final class ExitPlanner {
             case FORCED_RELEASE -> forcedRelease(action, wallet);
             case FORCED_BURN -> forcedBurn(action, wallet, proofs);
         };
+    }
+
+    /**
+     * The CBOR of each distinct transaction that created a body input of {@code cbor} not among the wallet's UTxOs,
+     * ordered by tx id. The page refuses to sign an input it cannot authenticate, so a source this L1 API does not
+     * serve ({@code txs/{h}/cbor}) refuses the build.
+     */
+    List<byte[]> inputTxs(byte[] cbor, Wallet wallet) {
+        Set<ResolvedOutput.Outpoint> own = new HashSet<>();
+        wallet.utxos().forEach(utxo -> own.add(utxo.outpoint()));
+        Transaction tx;
+        try {
+            tx = Transaction.deserialize(cbor);
+        } catch (Exception undecodable) {
+            throw new IllegalStateException("the built transaction does not decode", undecodable);
+        }
+        TreeMap<Hash32, ResolvedOutput.Outpoint> sources = new TreeMap<>();
+        for (TransactionInput input : tx.getBody().getInputs()) {
+            var outpoint = new ResolvedOutput.Outpoint(Hash32.ofHex(input.getTransactionId().toLowerCase(Locale.ROOT)),
+                    input.getIndex());
+            if (!own.contains(outpoint)) sources.putIfAbsent(outpoint.txId(), outpoint);
+        }
+        List<byte[]> served = new ArrayList<>();
+        sources.forEach((txId, outpoint) -> served.add(l1.transactionCbor(txId).orElseThrow(() ->
+                new UserExits.Refused("the L1 API did not serve the CBOR of transaction " + txId.hex()
+                        + " (txs/{h}/cbor), which created input " + Codec.outpoint(outpoint) + ": the page checks"
+                        + " every input the wallet did not report against the transaction that created it, so it"
+                        + " cannot review this build; configure an L1 API that serves txs/{h}/cbor"))));
+        return served;
     }
 
     /** The checked proofs under the root in use, or a refusal naming why no source covers it. */
@@ -1151,7 +1197,7 @@ public final class ExitPlanner {
                 : tx.getBody().getRequiredSigners().stream().map(byte[]::clone).toList();
         Long ttl = tx.getBody().getTtl() == 0 ? null : tx.getBody().getTtl();
         long from = tx.getBody().getValidityStartInterval();
-        return new Built(cbor, txId, fee, from, ttl == null ? 0 : ttl, signers, expected, summary);
+        return new Built(cbor, txId, fee, from, ttl == null ? 0 : ttl, signers, expected, summary, List.of());
     }
 
     static boolean pays(TransactionOutput out, Expected expected) {

@@ -49,6 +49,9 @@ final class TestChain {
         /** Address listings served. */
         final java.util.concurrent.atomic.AtomicInteger listings = new java.util.concurrent.atomic.AtomicInteger();
         boolean down;
+        /** Whether {@code txs/{h}/cbor} is served. */
+        boolean servesCbor = true;
+        final List<Hash32> cborRequests = new java.util.concurrent.CopyOnWriteArrayList<>();
 
         FakeL1(ExitAppFixtures.World world) {
             this.world = world;
@@ -108,9 +111,15 @@ final class TestChain {
             return Optional.of(new TxIo(List.of(seed), outputs));
         }
 
+        /**
+         * A stand-in for a creating transaction's CBOR ({@link #sourceCbor}): the world's outputs have no real
+         * creating transactions, and the builder passes these bytes through without reading them.
+         */
         @Override
         public Optional<byte[]> transactionCbor(Hash32 txId) {
-            return Optional.empty();
+            check();
+            cborRequests.add(txId);
+            return servesCbor ? Optional.of(sourceCbor(txId)) : Optional.empty();
         }
 
         @Override
@@ -124,6 +133,11 @@ final class TestChain {
         public Optional<Long> confirmedSlot(Hash32 txId) {
             return txId.bytes()[0] == 0 ? Optional.of(NOW_SLOT) : Optional.empty();
         }
+    }
+
+    /** The bytes {@link FakeL1} serves as the CBOR of transaction {@code txId}. */
+    static byte[] sourceCbor(Hash32 txId) {
+        return Codec.concat(ascii("source-of:"), txId.bytes());
     }
 
     /** A node serving the world's state as {@code state/proof} envelopes at any height asked. */
