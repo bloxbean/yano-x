@@ -301,7 +301,9 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         AdmissionResult structural = validate(message);
         if (structural.isAccepted() && IssuerCommandV1.TOPIC.equals(message.getTopic())) {
             try {
-                AssetAccounts.Store store = StagedStore.readOnly(committed);
+                // H2: a failed read of the committed state is the store's, never the command's: it escapes, so the
+                // engine keeps the message for a later block instead of evicting it.
+                AssetAccounts.Store store = StagedStore.guarded(StagedStore.readOnly(committed));
                 Optional<AssetControls.Authenticated> authenticated = controls.authenticate(message.getBody(), store,
                         0, false);
                 if (authenticated.isEmpty()) return AdmissionResult.reject("UNAUTHENTICATED");
@@ -312,6 +314,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                     return AdmissionResult.reject("REPLAYED");
                 }
                 return AdmissionResult.accept();
+            } catch (StagedStore.StoreFailure failure) {
+                throw failure.original();
             } catch (RuntimeException invalid) {
                 return AdmissionResult.reject("INVALID_ISSUER_COMMAND");
             }
@@ -320,7 +324,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             return structural;
         }
         try {
-            AssetAccounts.Store store = StagedStore.readOnly(committed);
+            // H2: a failed account or grant read escapes, so the message stays in the pool for a later block.
+            AssetAccounts.Store store = StagedStore.guarded(StagedStore.readOnly(committed));
             // Advisory only: the clock check happens again, against the block timestamp, in apply().
             WalletAuthorizer.Authorized authorized = authorize(PaymentsMessageV1.decode(message.getBody()), store,
                     Long.MAX_VALUE / 4, false);
@@ -329,6 +334,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 return AdmissionResult.reject("REPLAYED");
             }
             return AdmissionResult.accept();
+        } catch (StagedStore.StoreFailure failure) {
+            throw failure.original();
         } catch (WalletAuthException unauthenticated) {
             return AdmissionResult.reject("UNAUTHENTICATED");
         } catch (RuntimeException invalid) {
