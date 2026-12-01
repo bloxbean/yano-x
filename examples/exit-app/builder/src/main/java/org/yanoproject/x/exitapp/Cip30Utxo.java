@@ -42,7 +42,7 @@ public record Cip30Utxo(ResolvedOutput.Outpoint outpoint, byte[] address, BigInt
         byte[] bytes = Codec.hex(hex, 1, MAX_BYTES, "a CIP-30 UTxO");
         List<DataItem> items;
         try {
-            CborBounds.requireWithinInputSize(bytes);
+            CborBounds.requireWithin(bytes);
             items = new CborDecoder(new ByteArrayInputStream(bytes)).decode();
         } catch (Exception malformed) {
             throw new IllegalArgumentException("a CIP-30 UTxO is not CBOR");

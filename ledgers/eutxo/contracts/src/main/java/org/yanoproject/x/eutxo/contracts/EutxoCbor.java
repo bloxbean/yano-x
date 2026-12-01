@@ -495,7 +495,9 @@ final class EutxoCbor {
     private static DataItem item(byte[] bytes) {
         Objects.requireNonNull(bytes, "bytes");
         try {
-            CborBounds.requireWithinInputSize(bytes);
+            // Fixed-shape records: nesting stays within the default depth; a record list's item count grows with
+            // its records, so the input's length is the item budget. Well-formedness is the decoder's.
+            CborBounds.requireLengthsWithin(bytes, CborBounds.DEFAULT_MAX_DEPTH, Math.max(1, bytes.length));
             List<DataItem> items = new CborDecoder(new ByteArrayInputStream(bytes)).decode();
             if (items.size() != 1) {
                 throw new IllegalArgumentException("expected one canonical CBOR item");

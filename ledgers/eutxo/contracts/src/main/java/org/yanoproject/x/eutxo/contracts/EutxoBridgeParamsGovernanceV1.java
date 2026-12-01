@@ -83,7 +83,7 @@ public final class EutxoBridgeParamsGovernanceV1 {
                             + MAX_COMMAND_BYTES + " bytes");
         }
         try {
-            CborBounds.requireWithinInputSize(bytes);
+            CborBounds.requireWithin(bytes);
             List<DataItem> items = new CborDecoder(
                     new ByteArrayInputStream(bytes)).decode();
             if (items.size() != 1 || !(items.getFirst() instanceof Array array)
