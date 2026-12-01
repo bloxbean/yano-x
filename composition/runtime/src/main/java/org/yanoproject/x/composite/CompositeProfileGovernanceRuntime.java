@@ -458,9 +458,11 @@ final class CompositeProfileGovernanceRuntime {
             var product = catalog.componentProducts().get(oldDescriptor.generation());
             if (product == null || !product.product().retainsCustody()) continue;
             // Active from the transition height on and open-ended: a replacement starting later leaves a gap.
+            // Codex P3: and the replacement retains custody itself, so a later transition cannot retire it.
             boolean retained = target.components().stream().anyMatch(candidate ->
                     candidate.componentId().equals(oldDescriptor.componentId()) && candidate.untilHeight() == 0
-                            && candidate.fromHeight() <= activationHeight);
+                            && candidate.fromHeight() <= activationHeight
+                            && retainsCustody(candidate));
             if (!retained) {
                 throw new IllegalArgumentException("a component that retains custody cannot be retired: "
                         + oldDescriptor.componentId());
@@ -472,7 +474,12 @@ final class CompositeProfileGovernanceRuntime {
         validateTransitionQuota(target, activationHeight, drains);
     }
 
-    private List<Drain> transitionDrains(CompositeProfile base,
+    private boolean retainsCustody(ComponentDescriptor descriptor) {
+        var product = catalog.componentProducts().get(descriptor.generation());
+        return product != null && product.product().retainsCustody();
+    }
+
+        private List<Drain> transitionDrains(CompositeProfile base,
                                          CompositeProfile target,
                                          long activationHeight,
                                          List<Drain> existing) {

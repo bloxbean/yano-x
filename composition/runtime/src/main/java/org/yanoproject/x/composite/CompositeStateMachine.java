@@ -919,6 +919,22 @@ public final class CompositeStateMachine implements AppStateMachine {
      * ({@link AppStateMachine#requiredEffectsPerBlock}).
      */
     private static void requireCustodyRetained(CompositeProfileCatalog catalog) {
+        // Codex P3: custody belongs to the namespace, not to one generation. Once a generation of a component id
+        // retains custody, every later generation of that id does too, so no replacement can later be retired.
+        Map<String, Long> custodySince = new java.util.HashMap<>();
+        catalog.componentProducts().forEach((generation, product) -> {
+            if (product.product().retainsCustody()) {
+                custodySince.merge(generation.componentId(), generation.fromHeight(), Math::min);
+            }
+        });
+        catalog.componentProducts().forEach((generation, product) -> {
+            Long since = custodySince.get(generation.componentId());
+            if (since != null && generation.fromHeight() >= since && !product.product().retainsCustody()) {
+                throw new IllegalArgumentException("a component that retains custody keeps it in every later"
+                        + " generation: " + generation.componentId() + " " + generation.semanticVersion() + " at "
+                        + generation.fromHeight() + " does not");
+            }
+        });
         for (CompositeProfileCatalog.Entry entry : catalog.entries()) {
             for (int index = 0; index < entry.machines().size(); index++) {
                 ComponentDescriptor descriptor = entry.profile().components().get(index);
