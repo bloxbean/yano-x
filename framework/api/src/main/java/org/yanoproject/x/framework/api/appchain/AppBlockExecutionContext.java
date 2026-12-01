@@ -3,6 +3,7 @@ package org.yanoproject.x.framework.api.appchain;
 import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
 import org.yanoproject.x.framework.api.appchain.l1view.L1Observation;
 import org.yanoproject.x.framework.api.appchain.topics.TopicPayloadMessage;
+import org.yanoproject.x.framework.api.appchain.transition.AfterCommitEvents;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -28,12 +29,15 @@ public final class AppBlockExecutionContext {
     private final Map<Integer, SequencedL1Observation> l1ObservationsByIndex;
     /** Payload views (ADR app-layer/039 D7a) by original block index; {@link #block()} keeps the frames. */
     private final Map<Integer, AppMessage> payloadViews;
+    /** ADR-066 D8: the active profile's after-commit subscriptions for a composite component, or null. */
+    private final AfterCommitEvents.Subscription afterCommit;
 
     private AppBlockExecutionContext(
             AppBlock block,
             List<Integer> visibleMessageIndexes,
             List<SequencedL1Observation> l1Observations,
-            Map<Integer, AppMessage> payloadViews
+            Map<Integer, AppMessage> payloadViews,
+            AfterCommitEvents.Subscription afterCommit
     ) {
         // Only the full-view factory introduces a block. Routed views share
         // that already-snapshotted value and therefore cannot observe caller
@@ -64,6 +68,7 @@ public final class AppBlockExecutionContext {
         }
         this.l1ObservationsByIndex = Map.copyOf(indexed);
         this.payloadViews = Map.copyOf(payloadViews);
+        this.afterCommit = afterCommit;
     }
 
     /**
@@ -90,7 +95,7 @@ public final class AppBlockExecutionContext {
             observations.add(new SequencedL1Observation(
                     index, message.getMessageId(), observation));
         }
-        return new AppBlockExecutionContext(safeBlock, indexes, observations, Map.of());
+        return new AppBlockExecutionContext(safeBlock, indexes, observations, Map.of(), null);
     }
 
     /**
@@ -108,7 +113,7 @@ public final class AppBlockExecutionContext {
             }
             copy.put(index, view);
         });
-        return new AppBlockExecutionContext(block, visibleMessageIndexes, l1Observations, copy);
+        return new AppBlockExecutionContext(block, visibleMessageIndexes, l1Observations, copy, afterCommit);
     }
 
     public AppBlock block() {
@@ -149,7 +154,23 @@ public final class AppBlockExecutionContext {
                 .filter(observation -> Collections.binarySearch(
                         indexes, observation.originalMessageIndex()) >= 0)
                 .toList();
-        return new AppBlockExecutionContext(block, indexes, observations, payloadViews);
+        return new AppBlockExecutionContext(block, indexes, observations, payloadViews, null);
+    }
+
+    /**
+     * ADR-066 D8, framework item 7: the same view carrying the active profile's after-commit subscriptions for one
+     * composite component. Only a composite sets it, per block and per component, and only when some binding of the
+     * active profile subscribes to one of the component's after-commit events; a standalone machine never sees one.
+     * A routed view ({@link #routeToMessageIndexes}) starts without subscriptions.
+     */
+    public AppBlockExecutionContext withAfterCommitSubscription(AfterCommitEvents.Subscription subscription) {
+        return new AppBlockExecutionContext(block, visibleMessageIndexes, l1Observations, payloadViews,
+                Objects.requireNonNull(subscription, "subscription"));
+    }
+
+    /** The after-commit subscriptions of this component and block; empty outside a subscribing composite. */
+    public Optional<AfterCommitEvents.Subscription> afterCommitSubscription() {
+        return Optional.ofNullable(afterCommit);
     }
 
     public List<SequencedL1Observation> l1Observations() {

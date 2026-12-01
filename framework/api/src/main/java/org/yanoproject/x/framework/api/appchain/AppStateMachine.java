@@ -114,6 +114,15 @@ public interface AppStateMachine {
         return java.util.OptionalLong.empty();
     }
 
+    /**
+     * ADR-066 D8, framework item 6: whether this machine holds custody liabilities (balances owed to users) and may
+     * name a {@link #proofRetentionFloor}. A composite never retires such a component: an ADR-015 profile change that
+     * removes or ends it is refused, so its floor and its liabilities never leave the profile. False by default.
+     */
+    default boolean retainsCustody() {
+        return false;
+    }
+
     /** Immutable application/composition discovery data; never used as mutable health state. */
     default AppCapabilityManifest capabilityManifest() {
         return AppCapabilityManifest.application(id());
