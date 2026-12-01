@@ -139,6 +139,37 @@ class AssetControlsKycTest {
         assertThat(entry(ledger, alice, V1)).isPresent();
     }
 
+    /** R5: the verifier's CIP-8 address must be on the domain's network, as for issuer commands. */
+    @Test
+    void anAttestationSignedFromAnotherNetworkWritesNothing() {
+        Ledger ledger = funded(true, true);
+        byte[] mainnet = V1.address().clone();
+        mainnet[0] = 0x61;
+        TestWallet elsewhere = new TestWallet(V1.seed(), V1.publicKey(), mainnet,
+                org.yanoproject.x.walletauth.CardanoCredential.fromAddress(mainnet));
+        writesNothing(ledger, attest(elsewhere, body(V1, alice, 1, PaymentsHarness.T0, FAR)));
+        ledger.block(attest(V1, alice, 1, FAR));
+        assertThat(entry(ledger, alice, V1)).isPresent();
+    }
+
+    /**
+     * R5: in one block, an attestation that comes before the {@code SetKycPolicy} first listing its verifier writes
+     * nothing (the verifier is not yet known); after it, the attestation is stored.
+     */
+    @Test
+    void aVerifierIsKnownOnlyFromThePolicyCommandOnInBlockOrder() {
+        IssuerCommandV1.SetKycPolicy listing = new IssuerCommandV1.SetKycPolicy(new AssetControlsV1.KycPolicyV1(
+                true, false, List.of(V1.keyHash(), UNKNOWN.keyHash())));
+        Ledger before = funded(true, false);
+        before.block(attest(UNKNOWN, alice, 1, FAR), before.issuer(listing, before.nextCommand(), ADMIN1, ADMIN2));
+        assertThat(before.ledger.get(AssetPaymentsContract.kycVerifierKey(UNKNOWN.keyHash()))).isPresent();
+        assertThat(entry(before, alice, UNKNOWN)).isEmpty();
+        Ledger after = funded(true, false);
+        after.block(after.issuer(listing, after.nextCommand(), ADMIN1, ADMIN2), attest(UNKNOWN, alice, 1, FAR));
+        assertThat(entry(after, alice, UNKNOWN)).isPresent();
+        assertThat(transfer(after, alice, USDM, bob)).isEmpty();
+    }
+
     @Test
     void oneAttestationServesTwoAssetsThatTrustItsVerifier() {
         Ledger ledger = funded(true, false);
