@@ -1,6 +1,6 @@
 # ADR-066 — Asset controls in the payment ledger, and `asset-payments` as a composable machine
 
-- **Status:** Proposed (2026-12-02, r14). r2–r4 answer review rounds 1–3 (Fable approved r2 and
+- **Status:** Proposed (2026-12-03, r15). r2–r4 answer review rounds 1–3 (Fable approved r2 and
   r3); r5 records the maintainer's decisions on Q1–Q7; r6 aligns Part A with the BaFin CIP-113
   substandard and CMTAT; r7 answers review round 4; r8 records Fable's approval of r7; r9 folds in Codex round 5; Fable approved r9, and r10 adds its last two notes (revision history).
 - **Extends:** ADR-059 r26 (the asset gateway and the `asset-payments` ledger), ADR-061 r7 (CIP-113
@@ -537,6 +537,11 @@ Consequences: in a composite block, L1 observations, governance and issuer comma
 the block's intents, and a withdrawal reserved by an intent is flushed in the next block. This
 differs from the standalone order but is deterministic; a composite is a new chain, so no parity is
 claimed.
+
+**Escape hatch required in component mode.** A payments component's intents pass through rules,
+bindings and engine limits that can refuse a withdrawal, so a composite payments chain must configure
+the complete forced-withdrawal and exit-mode path (D1), whatever its vaults; genesis refuses a
+component without it.
 
 **Framework work this needs (Yano X only, no Yano host change, ADR-064):**
 
@@ -1077,3 +1082,5 @@ BaFin substandard and CMTAT:
 - r14 (2026-12-02, UI implementation feedback): issuer commands get their own expiry window,
   `controls.issuer-max-ttl-ms` (default 24 h, at most 7 days), so multi-signature collection across
   people fits (D3).
+- r15 (2026-12-03, M3 code review M1): a composite payments component always needs the escape hatch
+  (D8), since rules, bindings and limits can refuse its withdrawals.
