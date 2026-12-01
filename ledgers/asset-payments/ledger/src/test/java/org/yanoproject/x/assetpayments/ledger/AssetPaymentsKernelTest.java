@@ -330,6 +330,36 @@ class AssetPaymentsKernelTest {
         assertThat(same(overlay.state, ledger.ledger.state)).isTrue();
     }
 
+    /**
+     * Z5: an unexpected failure while deciding is counted once, when the facts are established; {@code decide} only
+     * returns the stored {@code INTENT_FAILED} decision, however often it is called.
+     */
+    @Test
+    void anUnexpectedFailureIsCountedOnceAndDecideHasNoSideEffect() {
+        Ledger ledger = funded(ControlsFixture.uncontrolled());
+        TransitionKernel<PaymentsMessageV1, AssetPaymentsKernel.Facts> kernel = kernel(ledger);
+        PaymentsMessageV1 message = decode(ledger.chain.owner(alice, ledger.transfer(alice, USDM, bob, 1)));
+        TransitionContext context = next(ledger);
+        View view = new View(ledger.ledger);
+        // An unreadable pruning-queue header makes writing the marker fail after the transfer itself succeeded.
+        view.put(AssetPaymentsContract.usedQueueMetaKey(), new byte[] {0x01});
+        AssetPaymentsKernel.Facts facts = kernel.facts(message, context, view);
+        assertThat(facts.decided().disposition()).isEqualTo(AssetPaymentsKernel.Disposition.FAILED);
+        assertThat(dropped(ledger)).isEqualTo(1);
+        TransitionDecision first = kernel.decide(message, context, facts);
+        TransitionDecision second = kernel.decide(message, context, facts);
+        assertThat(((TransitionDecision.Rejected) first).rejection().code())
+                .isEqualTo(AssetPaymentsKernel.INTENT_FAILED);
+        assertThat(second).isSameAs(first);
+        assertThat(dropped(ledger)).isEqualTo(1);
+    }
+
+    @SuppressWarnings("unchecked")
+    static long dropped(Ledger ledger) {
+        Map<String, Long> counters = (Map<String, Long>) ledger.ledger.machine.operationalStatus().get("counters");
+        return counters.getOrDefault("dropped.intent", 0L);
+    }
+
     /** A failure of the store is never a decision: the store's own exception escapes from the kernel. */
     @Test
     void aStoreFailureEscapesTheKernel() {
