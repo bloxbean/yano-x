@@ -1,5 +1,6 @@
 package org.yanoproject.x.assets.cardano.gateway;
 
+import org.yanoproject.x.proofs.cbor.CborBounds;
 import co.nstant.in.cbor.model.Array;
 import co.nstant.in.cbor.model.ByteString;
 import co.nstant.in.cbor.model.DataItem;
@@ -162,6 +163,7 @@ final class AssetCosignService implements BridgeDiffusionHandler {
 
     static byte[] decodeRequest(byte[] body) {
         try {
+            CborBounds.requireWithin(body);
             if (body == null || body.length > MAX_TX_BYTES + 16) return null;
             List<DataItem> items = ((Array) CborSerializationUtil.deserialize(body)).getDataItems();
             if (items.size() != 2 || ((UnsignedInteger) items.get(0)).getValue().intValueExact() != WIRE_VERSION) {
@@ -184,6 +186,7 @@ final class AssetCosignService implements BridgeDiffusionHandler {
 
     static byte[][] decodeSignature(byte[] body) {
         try {
+            CborBounds.requireWithin(body);
             if (body == null || body.length > 256) return null;
             List<DataItem> items = ((Array) CborSerializationUtil.deserialize(body)).getDataItems();
             if (items.size() != 3 || ((UnsignedInteger) items.get(0)).getValue().intValueExact() != WIRE_VERSION) {

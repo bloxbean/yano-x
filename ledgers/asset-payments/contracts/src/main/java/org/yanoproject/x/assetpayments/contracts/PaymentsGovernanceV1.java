@@ -34,6 +34,11 @@ import java.util.Optional;
  *                           {@code params_policy} with the reviewed delegate hashes (ADR-061 D6)
  *   [6, asset, ticker, decimals]
  *                           ASSET_REGISTER: list a native token as a lane of the open vault (ADR-065 D6)
+ *   [7, account_id(28), reason_hash(32)]
+ *                           ACCOUNT_HOLD: hold one account for every asset (ADR-066 D6)
+ *   [8, account_id(28)]     ACCOUNT_RESUME: lift an account hold (ADR-066 D6)
+ *   [9, vault_id, powers]   ASSET_CONTROLS_RELAX: clear issuer power bits of a controlled vault, never set one
+ *                           (ADR-066 D6)
  * </pre>
  * {@code ASSET_STATUS} never moves an asset into or out of {@code ISSUER_HOLD}: only {@code ASSET_HOLD} and
  * {@code ASSET_RESUME} do.
@@ -68,7 +73,7 @@ public final class PaymentsGovernanceV1 {
 
     /** One governed action. */
     public sealed interface Action permits AssetStatusChange, Pause, Resume, AssetHold, AssetResume, AssetRewire,
-            AssetRegister {
+            AssetRegister, AccountHold, AccountResume, AssetControlsRelax {
         int code();
     }
 
@@ -201,6 +206,80 @@ public final class PaymentsGovernanceV1 {
         }
     }
 
+    /** ADR-066 D6 {@code ACCOUNT_HOLD(account, reason)}: refuses the account's transfers and voluntary withdrawals. */
+    public record AccountHold(byte[] accountId, Hash32 reasonHash) implements Action {
+        public AccountHold {
+            accountId = AssetPaymentsContract.requireAccount(accountId).clone();
+            Objects.requireNonNull(reasonHash, "reason hash");
+        }
+
+        @Override
+        public byte[] accountId() {
+            return accountId.clone();
+        }
+
+        @Override
+        public int code() {
+            return 7;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof AccountHold that && Arrays.equals(accountId, that.accountId)
+                    && reasonHash.equals(that.reasonHash);
+        }
+
+        @Override
+        public int hashCode() {
+            return Arrays.hashCode(accountId) * 31 + reasonHash.hashCode();
+        }
+    }
+
+    /** ADR-066 D6 {@code ACCOUNT_RESUME(account)}. */
+    public record AccountResume(byte[] accountId) implements Action {
+        public AccountResume {
+            accountId = AssetPaymentsContract.requireAccount(accountId).clone();
+        }
+
+        @Override
+        public byte[] accountId() {
+            return accountId.clone();
+        }
+
+        @Override
+        public int code() {
+            return 8;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof AccountResume that && Arrays.equals(accountId, that.accountId);
+        }
+
+        @Override
+        public int hashCode() {
+            return Arrays.hashCode(accountId);
+        }
+    }
+
+    /**
+     * ADR-066 D6 {@code ASSET_CONTROLS_RELAX(vaultId, powers)}: clears the {@code powers} bits of the vault's current
+     * issuer controls; clearing {@code FREEZE} clears {@code FORCED_TRANSFER}. It never sets a bit.
+     */
+    public record AssetControlsRelax(Hash32 vaultId, int powers) implements Action {
+        public AssetControlsRelax {
+            Objects.requireNonNull(vaultId, "vault id");
+            if (powers < 1 || powers > AssetControlsV1.ALL_POWERS) {
+                throw new IllegalArgumentException("ASSET_CONTROLS_RELAX clears some of bits 0-3");
+            }
+        }
+
+        @Override
+        public int code() {
+            return 9;
+        }
+    }
+
     /** {@code ASSET_STATUS}: a lifecycle change of one registry entry. */
     public record AssetStatusChange(Hash32 vaultId, AssetStatus status) implements Action {
         public AssetStatusChange {
@@ -267,6 +346,15 @@ public final class PaymentsGovernanceV1 {
                     body.add(new co.nstant.in.cbor.model.UnicodeString(register.ticker()));
                     body.add(AssetCbor.uint(register.decimals()));
                 }
+                case AccountHold hold -> {
+                    body.add(AssetCbor.bstr(hold.accountId()));
+                    body.add(AssetCbor.bstr(hold.reasonHash().bytes()));
+                }
+                case AccountResume resume -> body.add(AssetCbor.bstr(resume.accountId()));
+                case AssetControlsRelax relax -> {
+                    body.add(AssetCbor.bstr(relax.vaultId().bytes()));
+                    body.add(AssetCbor.uint(relax.powers()));
+                }
                 case Pause ignored -> { }
                 case Resume ignored -> { }
             }
@@ -321,6 +409,23 @@ public final class PaymentsGovernanceV1 {
                     yield new AssetRegister(PaymentsBodies.asset(body.get(1)),
                             AssetCbor.text(body.get(2), AssetRegister.MAX_TICKER_BYTES),
                             AssetCbor.uintLong(body.get(3)));
+                }
+                case 7 -> {
+                    if (body.size() != 3) throw AssetCbor.malformed("ACCOUNT_HOLD takes an account and a reason");
+                    yield new AccountHold(AssetCbor.bytes(body.get(1), 28, 28),
+                            Hash32.of(AssetCbor.bytes(body.get(2), 32, 32)));
+                }
+                case 8 -> {
+                    if (body.size() != 2) throw AssetCbor.malformed("ACCOUNT_RESUME takes an account");
+                    yield new AccountResume(AssetCbor.bytes(body.get(1), 28, 28));
+                }
+                case 9 -> {
+                    if (body.size() != 3) throw AssetCbor.malformed("ASSET_CONTROLS_RELAX takes a vault and powers");
+                    long powers = AssetCbor.uintLong(body.get(2));
+                    if (powers < 1 || powers > AssetControlsV1.ALL_POWERS) {
+                        throw AssetCbor.malformed("ASSET_CONTROLS_RELAX powers");
+                    }
+                    yield new AssetControlsRelax(Hash32.of(AssetCbor.bytes(body.get(1), 32, 32)), (int) powers);
                 }
                 default -> throw AssetCbor.malformed("unknown governance action");
             };

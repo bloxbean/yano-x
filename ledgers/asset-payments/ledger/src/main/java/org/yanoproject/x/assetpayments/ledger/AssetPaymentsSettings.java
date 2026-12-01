@@ -1,6 +1,7 @@
 package org.yanoproject.x.assetpayments.ledger;
 
 import com.bloxbean.cardano.client.crypto.Blake2bUtil;
+import org.yanoproject.x.assetpayments.contracts.AssetControlsV1;
 import org.yanoproject.x.assetpayments.contracts.AssetPaymentsContract;
 import org.yanoproject.x.assetpayments.contracts.PaymentsRecords;
 import org.yanoproject.x.assets.contracts.AssetId;
@@ -78,7 +79,28 @@ import java.util.Set;
  * open-vault.*                                                           ADR-065: at most one open vault (below)
  * forced.*                                                               ADR-059 D8g: the forced-withdrawal inbox
  *                                                                         (below)
+ * vaults.N.controls.*                                                    ADR-066 D2: a CIP-113 vault's issuer
+ *                                                                         controls (below)
+ * controls.issuer-max-ttl-ms (86400000)                                  ADR-066 D3: the furthest an issuer
+ *                                                                         command's notAfterMs may lie past the block
+ *                                                                         time, at most 7 d; only with controls
  * </pre>
+ *
+ * <p><b>Issuer controls</b> (ADR-066 D1, D2). Absent, the vault's registry entry keeps its bytes. Present:
+ * <pre>
+ * vaults.N.controls.powers                                               required; comma-separated FREEZE,
+ *                                                                         FORCED_TRANSFER, PAUSE (KYC is M1b)
+ * vaults.N.controls.admin.threshold, vaults.N.controls.admin.keys         required; M-of-N, keys comma-separated
+ *                                                                         28-byte lowercase hex, M &lt;= N &lt;= 8
+ * vaults.N.controls.roles.&lt;role&gt;.threshold, .keys                         optional initial holders of freezer,
+ *                                                                         forced-transfer, pauser, kyc-manager;
+ *                                                                         absent means only the admin
+ * </pre>
+ * Genesis refuses controls on a native vault, on a CIP-113 substandard without a working Yano X adapter
+ * ({@link AssetPaymentsContract#CONTROLLABLE_SUBSTANDARDS}), on a chain without the escape hatch ({@code forced.*}
+ * and the exit-mode observer, ADR-059 D8g), {@code FORCED_TRANSFER} without {@code FREEZE}, a role holder for a power
+ * that is not declared, and, with {@code FORCED_TRANSFER}, an admin or {@code forced-transfer} holder whose threshold
+ * is below 2 ({@code THRESHOLD_TOO_LOW}, F25).
  *
  * <p><b>The forced-withdrawal inbox</b> (ADR-059 D8g R1-R5). Absent, nothing below exists and the settings digest is
  * unchanged (I55). Present:
@@ -129,7 +151,11 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                              long minAdaPayout, long payoutLovelaceCap, Settlement settlement,
                              long retireAfterWindDownMs, DatumBounds depositDatumBounds,
                              Optional<String> wiringObserverId, Optional<String> exitModeObserverId,
-                             Optional<OpenVault> openVault, Optional<Forced> forced) {
+                             Optional<OpenVault> openVault, Optional<Forced> forced, long issuerMaxTtlMs) {
+    /** ADR-066 D3 (r14): the issuer commands' expiry window, default 24 h, at most 7 d. */
+    static final long DEFAULT_ISSUER_MAX_TTL_MS = 24L * 3_600_000;
+    static final long MAX_ISSUER_MAX_TTL_MS = 7L * 24 * 3_600_000;
+
     /** ADR-059 D8g: the forced-withdrawal inbox the ledger records requests of, and its exit-mode timings. */
     record Forced(String observerId, long deadlineMs, long heartbeatTimeoutMs) {
         String topic() {
@@ -234,7 +260,11 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
             "cip113.exit-delegate-hash", "cip113.substandard", "cip113.substandard-version", "cip113.params-outpoint",
             "cip113.dispatcher", "cip113.issuance-logic", "cip113.transfer", "cip113.third-party",
             "cip113.transfer-delegate", "cip113.third-party-delegate", "cip113.unfracking-delegate",
-            "cip113.baseline-transfer-logic", "cip113.baseline-global-state", "cip113.issuance-logic-kind");
+            "cip113.baseline-transfer-logic", "cip113.baseline-global-state", "cip113.issuance-logic-kind",
+            "controls.powers", "controls.admin.threshold", "controls.admin.keys", "controls.roles.freezer.threshold",
+            "controls.roles.freezer.keys", "controls.roles.forced-transfer.threshold",
+            "controls.roles.forced-transfer.keys", "controls.roles.pauser.threshold", "controls.roles.pauser.keys",
+            "controls.roles.kyc-manager.threshold", "controls.roles.kyc-manager.keys");
 
     AssetPaymentsSettings {
         vaults = List.copyOf(vaults);
@@ -333,13 +363,14 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                 throw new IllegalArgumentException(prefix + "status is not a registry status", invalid);
             }
             Optional<PaymentsRecords.Cip113Custody> custody = custody(settings, prefix, asset);
+            Optional<AssetControlsV1> controls = controls(settings, prefix, custody);
             vaults.add(new PaymentsRecords.RegistryEntryV1(GatewayIds.vaultId(domainId, asset, 0), asset,
                     scriptHash, address, status,
                     bounded(optional(settings, prefix + "active-from-slot", "0"), 0, Long.MAX_VALUE,
                             prefix + "active-from-slot"),
                     0, optional(settings, prefix + "ticker", ""),
                     (int) bounded(optional(settings, prefix + "decimals", "0"), 0, 19, prefix + "decimals"),
-                    custody));
+                    custody, controls));
         }
         if (vaults.isEmpty()) throw new IllegalArgumentException(PREFIX + "vaults.0.* is required");
         // A gapped index (vaults.0, vaults.2) or a misspelt suffix would otherwise be silently ignored.
@@ -378,6 +409,12 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
             }
         }
         Optional<Forced> forced = forced(settings, minDepth, timing);
+        // ADR-066 D1: a refusal by a control must always be escapable, so controls need the configured escape hatch.
+        if (vaults.stream().anyMatch(vault -> vault.controls().isPresent())
+                && (forced.isEmpty() || exitModeId.isEmpty())) {
+            throw new IllegalArgumentException(PREFIX + "issuer controls need the escape hatch: forced.* and"
+                    + " exit-mode-observer-id (ADR-066 D1, ADR-059 D8g)");
+        }
         // FW2: the exit-mode thread script takes an inbox policy and the forced deadline, so a chain that runs the
         // thread (an exit-mode observer, which an open vault requires) runs the inbox and records its requests too.
         if ((!exitModeId.isEmpty() || openVault.isPresent()) && forced.isEmpty()) {
@@ -392,6 +429,13 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                 throw new IllegalArgumentException(PREFIX + "a forced inbox needs exit-mode-observer-id (ADR-059 D8g)");
             }
         }
+        boolean controlled = vaults.stream().anyMatch(vault -> vault.controls().isPresent());
+        if (!controlled && settings.containsKey("controls.issuer-max-ttl-ms")) {
+            throw new IllegalArgumentException(PREFIX + "controls.issuer-max-ttl-ms needs a vault with issuer"
+                    + " controls");
+        }
+        long issuerTtl = bounded(optional(settings, "controls.issuer-max-ttl-ms",
+                String.valueOf(DEFAULT_ISSUER_MAX_TTL_MS)), 1, MAX_ISSUER_MAX_TTL_MS, "controls.issuer-max-ttl-ms");
         List<String> ids = new ArrayList<>(List.of(observerId));
         if (!payoutId.isEmpty()) ids.add(payoutId);
         wiringId.ifPresent(ids::add);
@@ -408,7 +452,7 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                 profileId, profileVersion, domainId, observerId,
                 payoutId.isEmpty() ? Optional.empty() : Optional.of(payoutId), ttl, minDepth, exitDelay, vaults,
                 minAdaPayout, payoutLovelaceCap, settlement, retireAfter, datumBounds(all, observerId), wiringId,
-                exitModeId.isEmpty() ? Optional.empty() : Optional.of(exitModeId), openVault, forced);
+                exitModeId.isEmpty() ? Optional.empty() : Optional.of(exitModeId), openVault, forced, issuerTtl);
         parsed.checkObserver(all, observerId, OBSERVER_TYPE);
         wiringId.ifPresent(id -> parsed.checkObserver(all, id, WIRING_OBSERVER_TYPE));
         parsed.payoutObserverId.ifPresent(id -> parsed.checkObserver(all, id, PAYOUT_OBSERVER_TYPE));
@@ -514,6 +558,82 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                     case "key" -> 0b0010;
                     default -> throw new IllegalArgumentException(c + "issuance-logic-kind must be script or key");
                 }));
+    }
+
+    /**
+     * ADR-066 D1, D2: a vault's genesis issuer controls ({@code vaults.N.controls.*}), or empty when it declares none.
+     * The escape-hatch requirement is checked by the caller, which knows the whole genesis.
+     */
+    private static Optional<AssetControlsV1> controls(Map<String, String> settings, String prefix,
+                                                      Optional<PaymentsRecords.Cip113Custody> custody) {
+        String c = prefix + "controls.";
+        if (settings.keySet().stream().noneMatch(key -> key.startsWith(c))) return Optional.empty();
+        if (custody.isEmpty()) {
+            throw new IllegalArgumentException(PREFIX + c + "* is for CIP-113 vaults only (ADR-066 D1)");
+        }
+        String substandard = custody.get().substandard();
+        if (!AssetPaymentsContract.CONTROLLABLE_SUBSTANDARDS.contains(substandard)) {
+            throw new IllegalArgumentException(PREFIX + c + "* needs a substandard with a working Yano X adapter "
+                    + AssetPaymentsContract.CONTROLLABLE_SUBSTANDARDS + "; " + substandard + " has none (ADR-066 D1)");
+        }
+        int powers = 0;
+        for (String name : required(settings, c + "powers").split(",")) {
+            powers |= switch (name.trim()) {
+                case "FREEZE" -> AssetControlsV1.FREEZE;
+                case "FORCED_TRANSFER" -> AssetControlsV1.FORCED_TRANSFER;
+                case "PAUSE" -> AssetControlsV1.PAUSE;
+                case "KYC" -> throw new IllegalArgumentException(PREFIX + c + "powers: KYC (ADR-066 D6a) is not"
+                        + " supported before milestone M1b");
+                default -> throw new IllegalArgumentException(PREFIX + c + "powers lists FREEZE, FORCED_TRANSFER"
+                        + " and PAUSE");
+            };
+        }
+        if ((powers & AssetControlsV1.FORCED_TRANSFER) != 0 && (powers & AssetControlsV1.FREEZE) == 0) {
+            throw new IllegalArgumentException(PREFIX + c + "powers: FORCED_TRANSFER requires FREEZE (ADR-066 D2)");
+        }
+        AssetControlsV1.Authority admin = authority(settings, c + "admin.").orElseThrow(() ->
+                new IllegalArgumentException(PREFIX + c + "admin.threshold and admin.keys are required"));
+        AssetControlsV1.Roles roles = AssetControlsV1.Roles.NONE;
+        for (AssetControlsV1.Role role : AssetControlsV1.Role.values()) {
+            String r = c + "roles." + roleName(role) + ".";
+            Optional<AssetControlsV1.Authority> holder = authority(settings, r);
+            if (holder.isPresent() && (powers & role.power()) == 0) {
+                throw new IllegalArgumentException(PREFIX + r + "* holds a role whose power is not declared");
+            }
+            roles = roles.with(role, holder);
+        }
+        if (AssetControlsV1.thresholdTooLow(powers, admin, roles.forcedTransfer())) {
+            throw new IllegalArgumentException(PREFIX + c + "* THRESHOLD_TOO_LOW: with FORCED_TRANSFER the admin and"
+                    + " the forced-transfer holder need a threshold of at least "
+                    + AssetControlsV1.MIN_FORCED_TRANSFER_THRESHOLD + " (ADR-066 D2)");
+        }
+        return Optional.of(new AssetControlsV1(admin, powers, roles, Optional.empty()));
+    }
+
+    /** ADR-066 D2: the settings name of a role. */
+    static String roleName(AssetControlsV1.Role role) {
+        return switch (role) {
+            case FREEZER -> "freezer";
+            case FORCED_TRANSFER -> "forced-transfer";
+            case PAUSER -> "pauser";
+            case KYC_MANAGER -> "kyc-manager";
+        };
+    }
+
+    private static Optional<AssetControlsV1.Authority> authority(Map<String, String> settings, String prefix) {
+        String threshold = settings.get(prefix + "threshold");
+        String keys = settings.get(prefix + "keys");
+        if ((threshold == null || threshold.isBlank()) && (keys == null || keys.isBlank())) return Optional.empty();
+        List<byte[]> parsed = new ArrayList<>();
+        for (String key : required(settings, prefix + "keys").split(",")) {
+            parsed.add(hex(key.trim(), 28, prefix + "keys"));
+        }
+        try {
+            return Optional.of(new AssetControlsV1.Authority((int) bounded(required(settings, prefix + "threshold"),
+                    1, AssetControlsV1.MAX_KEYS, prefix + "threshold"), parsed));
+        } catch (IllegalArgumentException invalid) {
+            throw new IllegalArgumentException(PREFIX + prefix + "*: " + invalid.getMessage(), invalid);
+        }
     }
 
     /**
@@ -962,6 +1082,10 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
             }
         });
         for (PaymentsRecords.RegistryEntryV1 vault : vaults) fields.add("vault=" + HexFormat.of().formatHex(vault.encode()));
+        // ADR-066 D3 (r14): the issuer window joins the digest only on a chain with controls, so others keep theirs.
+        if (vaults.stream().anyMatch(vault -> vault.controls().isPresent())) {
+            fields.add("controls.issuer-max-ttl-ms=" + issuerMaxTtlMs);
+        }
         try {
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             try (DataOutputStream output = new DataOutputStream(bytes)) {

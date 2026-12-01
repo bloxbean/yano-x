@@ -55,6 +55,26 @@ import java.util.Set;
  * ap/open-vault-gate             OpenVaultGateV1     the open vault's shard bootstrap and the 059-D8b anchor gate
  * </pre>
  *
+ * <p><b>Asset controls (ADR-066)</b>. Only a chain whose genesis declares {@code AssetControlsV1} on a vault, or whose
+ * members decide an {@code ACCOUNT_HOLD}, writes these:
+ * <pre>
+ * ap/controls/&lt;VaultId&gt;                   AssetControlsV1   current admin, roles, powers and KYC policy (genesis)
+ * ap/frozen/&lt;VaultId&gt;/&lt;AccountId&gt;        IssuerFlagV1      D4: the account is frozen for the vault's asset
+ * ap/issuer-pause/&lt;VaultId&gt;               IssuerFlagV1      D5a: the issuer paused the asset's transfers
+ * ap/account-hold/&lt;AccountId&gt;             AccountHoldV1     D6: members hold the account for every asset
+ * ap/issuer-used/&lt;VaultId&gt;&lt;CommandId&gt;     [not_after_ms]    D3: single-use marker, pruned after expiry
+ * ap/issuer-used-queue/&lt;u64 be&gt;            QueuedCommand
+ * ap/issuer-used-queue-meta                  [head, tail]
+ * ap/issuer-receipt/&lt;VaultId&gt;&lt;CommandId&gt;  IssuerReceiptV1   D3: write-once, kept
+ * ap/forced-transfer-seq                     [next]            D5: the next forced-transfer sequence
+ * ap/forced-transfer/&lt;u64 be&gt;              ForcedTransferRecordV1
+ * ap/frozen-seq/&lt;VaultId&gt;                  [next]            the vault's next frozen-account index
+ * ap/frozen-index/&lt;VaultId&gt;/&lt;u64 be&gt;      account(28)       every account the vault ever froze, once each
+ * ap/frozen-indexed/&lt;VaultId&gt;/&lt;AccountId&gt; [sequence]        the account's index position; never deleted
+ * ap/issuer-receipt-seq/&lt;VaultId&gt;          [next]            the vault's next issuer-receipt index
+ * ap/issuer-receipt-index/&lt;VaultId&gt;/&lt;u64 be&gt; command_id(32) the vault's issuer receipts in decision order
+ * </pre>
+ *
  * <p>The used-intent queue is FIFO by insertion. Because every accepted intent expires within
  * {@code max-intent-ttl-ms} of its block, a marker becomes prunable at most
  * {@code max-intent-ttl-ms} plus the forward clock skew after the block that wrote it, even when an
@@ -232,6 +252,90 @@ public final class AssetPaymentsContract {
     /** ADR-065 D6: the open vault's committed shard bootstrap and anchor gate. */
     public static byte[] openVaultGateKey() {
         return concat(PREFIX, ascii("open-vault-gate"));
+    }
+
+    // ------------------------------------------------------------------ ADR-066 asset controls
+
+    /**
+     * ADR-066 D1: the CIP-113 substandards with a working Yano X adapter (deposits, settlement payouts and holder
+     * {@code Exit}s), the only ones whose vaults may declare issuer controls. Today that is the Yano X test
+     * substandard ({@code Cip113L1.TEST_SUBSTANDARD}).
+     */
+    public static final Set<String> CONTROLLABLE_SUBSTANDARDS = Set.of("yano-x-test");
+
+    public static byte[] controlsKey(Hash32 vaultId) {
+        return concat(PREFIX, ascii("controls/"), vaultId.bytes());
+    }
+
+    public static byte[] frozenKey(Hash32 vaultId, byte[] accountId) {
+        return concat(PREFIX, ascii("frozen/"), vaultId.bytes(), ascii("/"), requireAccount(accountId));
+    }
+
+    public static byte[] issuerPauseKey(Hash32 vaultId) {
+        return concat(PREFIX, ascii("issuer-pause/"), vaultId.bytes());
+    }
+
+    public static byte[] accountHoldKey(byte[] accountId) {
+        return concat(PREFIX, ascii("account-hold/"), requireAccount(accountId));
+    }
+
+    public static byte[] issuerUsedKey(Hash32 vaultId, Hash32 commandId) {
+        return concat(PREFIX, ascii("issuer-used/"), vaultId.bytes(), commandId.bytes());
+    }
+
+    public static byte[] issuerUsedQueueKey(long sequence) {
+        return concat(PREFIX, ascii("issuer-used-queue/"), u64(sequence));
+    }
+
+    public static byte[] issuerUsedQueueMetaKey() {
+        return concat(PREFIX, ascii("issuer-used-queue-meta"));
+    }
+
+    public static byte[] issuerReceiptKey(Hash32 vaultId, Hash32 commandId) {
+        return concat(PREFIX, ascii("issuer-receipt/"), vaultId.bytes(), commandId.bytes());
+    }
+
+    public static byte[] frozenSequenceKey(Hash32 vaultId) {
+        return concat(PREFIX, ascii("frozen-seq/"), vaultId.bytes());
+    }
+
+    public static byte[] frozenIndexKey(Hash32 vaultId, long sequence) {
+        return concat(PREFIX, ascii("frozen-index/"), vaultId.bytes(), ascii("/"), u64(sequence));
+    }
+
+    public static byte[] frozenIndexedKey(Hash32 vaultId, byte[] accountId) {
+        return concat(PREFIX, ascii("frozen-indexed/"), vaultId.bytes(), ascii("/"), requireAccount(accountId));
+    }
+
+    public static byte[] issuerReceiptSequenceKey(Hash32 vaultId) {
+        return concat(PREFIX, ascii("issuer-receipt-seq/"), vaultId.bytes());
+    }
+
+    public static byte[] issuerReceiptIndexKey(Hash32 vaultId, long sequence) {
+        return concat(PREFIX, ascii("issuer-receipt-index/"), vaultId.bytes(), ascii("/"), u64(sequence));
+    }
+
+    public static byte[] forcedTransferSequenceKey() {
+        return concat(PREFIX, ascii("forced-transfer-seq"));
+    }
+
+    public static byte[] forcedTransferKey(long sequence) {
+        return concat(PREFIX, ascii("forced-transfer/"), u64(sequence));
+    }
+
+    /**
+     * Whether a reserved claim joins a settlement queue (ADR-059 D7, D11; ADR-066 D4), the one rule the ledger and
+     * the domain API share. An ADA claim and a credit-only token claim queue when they pay at least
+     * {@code min-ada-payout}; below it they are the forced {@code ALL}s of ADR-066 D4, paid by {@code Exit} only. A
+     * token claim queues when its {@code vaultLovelace} reaches {@code settlement.min-queued-vault-lovelace}; below it
+     * a co-signed batch would need a fee-wallet supplement, so {@code Exit} pays it.
+     */
+    public static boolean queuedForSettlement(org.yanoproject.x.assets.contracts.AssetId asset,
+                                              java.math.BigInteger amount, java.math.BigInteger vaultLovelace,
+                                              long minAdaPayout, long minQueuedVaultLovelace) {
+        if (asset.isAda()) return amount.compareTo(java.math.BigInteger.valueOf(minAdaPayout)) >= 0;
+        if (amount.signum() == 0) return vaultLovelace.compareTo(java.math.BigInteger.valueOf(minAdaPayout)) >= 0;
+        return vaultLovelace.compareTo(java.math.BigInteger.valueOf(minQueuedVaultLovelace)) >= 0;
     }
 
     static byte[] u64(long value) {

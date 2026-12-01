@@ -1,5 +1,6 @@
 package org.yanoproject.x.exitapp;
 
+import org.yanoproject.x.proofs.cbor.CborBounds;
 import co.nstant.in.cbor.CborDecoder;
 import co.nstant.in.cbor.model.Array;
 import co.nstant.in.cbor.model.ByteString;
@@ -41,6 +42,7 @@ public record Cip30Utxo(ResolvedOutput.Outpoint outpoint, byte[] address, BigInt
         byte[] bytes = Codec.hex(hex, 1, MAX_BYTES, "a CIP-30 UTxO");
         List<DataItem> items;
         try {
+            CborBounds.requireWithin(bytes);
             items = new CborDecoder(new ByteArrayInputStream(bytes)).decode();
         } catch (Exception malformed) {
             throw new IllegalArgumentException("a CIP-30 UTxO is not CBOR");

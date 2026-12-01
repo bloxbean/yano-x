@@ -1,5 +1,6 @@
 package org.yanoproject.x.assetpayments.ledger;
 
+import org.yanoproject.x.proofs.cbor.CborBounds;
 import co.nstant.in.cbor.model.Array;
 import co.nstant.in.cbor.model.DataItem;
 import com.bloxbean.cardano.client.address.Address;
@@ -140,7 +141,9 @@ final class DepositTransactionBuilder {
                 throw new IllegalArgumentException("a UTxO must be CBOR hex of at most 16 KiB");
             }
             try {
-                DataItem item = CborSerializationUtil.deserialize(HEX.parseHex(hex.toLowerCase(java.util.Locale.ROOT)));
+                byte[] utxo = HEX.parseHex(hex.toLowerCase(java.util.Locale.ROOT));
+                CborBounds.requireWithinInputSize(utxo);
+                DataItem item = CborSerializationUtil.deserialize(utxo);
                 if (!(item instanceof Array pair) || pair.getDataItems().size() != 2
                         || !(pair.getDataItems().get(0) instanceof Array input)) {
                     throw new IllegalArgumentException("a UTxO is [transaction_input, transaction_output]");
