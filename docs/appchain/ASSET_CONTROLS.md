@@ -57,10 +57,12 @@ machines.asset-payments.vaults.1.controls.roles.pauser.keys=<key6>
 ```
 
 Powers are fixed at genesis: no command adds or widens one. The ledger cannot read L1 logic, so members also run a
-**listing check** before they admit such a genesis: the asset's registry node must permission its token-specific
-third-party logic to a designated key (061-D12 requirement 1). The `asset-settlement` reconciliation task runs this
+**listing check** before they admit such a genesis: the substandard's adapter must serve the asset's registry node,
+whose transfer hook must be a script, and the node must permission its token-specific third-party logic to a
+designated key (061-D12 requirement 1). The `asset-settlement` reconciliation task runs this
 check (`Cip113L1.controlsListingRefusal`) and logs an error naming the vault and the reason when a listing fails, for
-example `THIRD_PARTY_LOGIC_PERMISSIONLESS` or `NO_ADAPTER`. It is node-local and never consensus; the members' remedy
+example `THIRD_PARTY_LOGIC_PERMISSIONLESS`, `TRANSFER_HOOK_UNSUPPORTED` or `NO_ADAPTER`. The devnet drill runs the
+same check (`Cip113Devnet controls-listing`, part of `all`). It is node-local and never consensus; the members' remedy
 is `ASSET_CONTROLS_RELAX`.
 
 ## Issuer commands
@@ -92,7 +94,8 @@ Authority = [threshold, [+ key_hash(28)]]                    ; keys ascending
 **Order of checks.** A command that does not decode, names another domain or a vault without controls, has expired,
 lies further out than `max-intent-ttl-ms`, or misses its threshold writes **nothing**. A replay of the same
 `(vault_id, command_id)` writes nothing. Every other command consumes a single-use marker and writes one
-`IssuerReceiptV1`, applied or refused: `EXIT_MODE` once exit mode is recorded, `ISSUER_POWER_ABSENT` when the action's
+`IssuerReceiptV1`, applied or refused, which keeps the signed `reason_hash` of a freeze, a forced transfer, a pause
+or a resume: `EXIT_MODE` once exit mode is recorded, `ISSUER_POWER_ABSENT` when the action's
 power is not set (`RotateAdmin` needs any power), then the action's own checks. The asset's status (`ISSUER_HOLD`,
 `TRANSFERS_PAUSED`, ...) does not affect issuer commands.
 
@@ -124,7 +127,7 @@ that vault becomes inert.
 **Small balances.** A forced `ALL` whose amount or min-ADA credit is positive but below `min-ada-payout` is reserved
 anyway, for any account. Such a claim is never queued for a co-signed `Settle`; it is paid by the permissionless
 `Exit`, whose builder adds the missing lovelace from its funding inputs. An exact amount below the minimum, or `ALL` of
-an empty balance, is still `BELOW_MINIMUM`.
+an empty balance, is still `BELOW_MINIMUM`. The withdrawals route reports such a claim with lifecycle `EXIT_ONLY`.
 
 ## Members' governance
 
@@ -147,7 +150,7 @@ fact carries its state key and proof path.
 | Route | Answers |
 |---|---|
 | `GET vaults/{vault_id}/controls` | The declared and current controls: powers, the admin's and each role's M-of-N (`heldByAdmin` when unassigned), the issuer pause, the trust labels |
-| `GET accounts/{account_id}/controls` | The account's hold, and per controlled asset whether it is frozen or paused now (`canSend`, `canReceive`) |
+| `GET accounts/{account_id}/controls` | The account's hold, and per controlled asset whether it is frozen or paused now; `transfersEnabled`, `canSend` and `canReceive` combine the members' status, the issuer pause, the freeze and the hold |
 | `GET forced-transfers?account=&before=&limit=` | Forced-transfer records, newest first, for one account or all |
 | `GET issuer-receipts/{vault_id}/{command_id}` | An issuer command's receipt: outcome, reason and its plain-words text |
 | `GET refusal-codes` | The refusal codes in plain words |
