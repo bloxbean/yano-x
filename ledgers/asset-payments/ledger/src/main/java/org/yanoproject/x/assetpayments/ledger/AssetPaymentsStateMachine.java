@@ -45,6 +45,7 @@ import org.yanoproject.x.assets.contracts.SettlementRecords;
 import org.yanoproject.x.assets.contracts.internal.AssetCbor;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
+import org.yanoproject.x.framework.api.appchain.AppCapabilityManifest;
 import org.yanoproject.x.framework.api.appchain.AppChainInfo;
 import org.yanoproject.x.framework.api.appchain.AppChainMembershipEpoch;
 import org.yanoproject.x.framework.api.appchain.AppChainMembershipView;
@@ -260,6 +261,53 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     public String id() {
         return AssetPaymentsContract.STATE_MACHINE_ID;
     }
+
+    /**
+     * Every query path {@link #query} serves. A composite reaches a component's queries only through the scoped
+     * paths its capability manifest declares (ADR-066 D8 item 4), so this is the whole list.
+     */
+    static final List<String> QUERY_PATHS = List.of(
+            SettlementQueries.CLAIM, SettlementQueries.DOMAIN_STATUS, SettlementQueries.CLAIM_COUNT,
+            SettlementQueries.CLAIM_BY_SEQUENCE, SettlementQueries.DEPOSIT, SettlementQueries.REGISTRY,
+            SettlementQueries.VAULT_OUTPUT, SettlementQueries.VAULT_COUNTERS, SettlementQueries.VAULT_HOLD,
+            SettlementQueries.CIP113_WIRING,
+            OpenVaultQueries.LANES, OpenVaultQueries.HELD, OpenVaultQueries.LANE_FLOOR,
+            OpenVaultQueries.OPEN_VAULT_GATE, OpenVaultQueries.EXIT_MODE,
+            PaymentsGovernanceV1.STATUS_QUERY,
+            PaymentsViewQueries.INFO, PaymentsViewQueries.ACCOUNT, PaymentsViewQueries.RECEIPT,
+            PaymentsViewQueries.CLAIM, PaymentsViewQueries.CLAIMS_OF, PaymentsViewQueries.INTENT_CLAIM,
+            PaymentsViewQueries.FORCED,
+            ControlViews.CONTROLS, ControlViews.ACCOUNT_CONTROLS, ControlViews.ISSUER_RECEIPT,
+            ControlViews.FORCED_TRANSFERS, ControlViews.FROZEN_OF, ControlViews.ISSUER_RECEIPTS_OF,
+            ControlViews.CONTROLS_SETTINGS, ControlViews.KYC_STATUS, ControlViews.BLOCK_TIME, ControlViews.KYC_ENTRY,
+            ControlViews.KYC_VERIFIER, ControlViews.KYC_VERIFIERS,
+            OpenVaultViews.OPEN_VAULT_STATE, OpenVaultViews.DEPOSIT_ACTIONS, OpenVaultViews.HELD_ACTIONS,
+            OpenVaultViews.CREDIT_PROBE);
+
+    /**
+     * ADR-066 D8 item 4: the ledger as one component, with the topics it executes and the query subjects it serves.
+     * Its configuration id is the settings digest, which genesis writes into the domain record.
+     */
+    @Override
+    public AppCapabilityManifest capabilityManifest() {
+        List<String> topics = new ArrayList<>(List.of(AssetPaymentsContract.INTENT_TOPIC, PaymentsGovernanceV1.TOPIC,
+                IssuerCommandV1.TOPIC, KycAttestationV1.TOPIC, settings.depositTopic()));
+        settings.payoutTopic().ifPresent(topics::add);
+        settings.wiringTopic().ifPresent(topics::add);
+        settings.exitModeTopic().ifPresent(topics::add);
+        settings.forced().ifPresent(forced -> topics.add(forced.topic()));
+        settings.openVault().ifPresent(open -> {
+            topics.add(open.shardBootstrapTopic());
+            topics.add(open.anchorTopic());
+        });
+        return AppCapabilityManifest.builder(id(), MANIFEST_VERSION)
+                .component(new AppCapabilityManifest.Component(id(), MANIFEST_VERSION, settings.digest().hex(),
+                        "application/v1", topics, QUERY_PATHS, AppCapabilityManifest.Origin.INTRINSIC))
+                .build();
+    }
+
+    /** The application version the manifest names, and a composite's component version (unchanged from 1.0.0). */
+    static final String MANIFEST_VERSION = "1.0.0";
 
     @Override
     public void init(AppStateReader state, AppChainInfo info) {

@@ -1,6 +1,8 @@
 dependencies {
     implementation libs.cbor
     implementation libs.cardano.client.crypto
+    // ADR-059 V2, ADR-066 D8: a composite component's physical keys are CompositeCommitmentV1.componentKey's.
+    implementation project(':composition:contracts')
 
     testImplementation libs.junit.jupiter.api
     testRuntimeOnly libs.junit.jupiter.engine

@@ -15,6 +15,11 @@ dependencies {
     implementation(project(':capabilities:asset-gateway-contracts')) {
         transitive = false
     }
+    // ADR-066 D8: the composite component-key encoding the key layout uses, and the binding IR the domain API reads
+    // a payments component's ingress topic from.
+    implementation(project(':composition:contracts')) {
+        transitive = false
+    }
     compileOnly libs.yaci.core
     compileOnly libs.cardano.client.crypto
     compileOnly libs.cbor

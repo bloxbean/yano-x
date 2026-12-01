@@ -8,6 +8,7 @@ import org.yanoproject.x.assets.contracts.AssetId;
 import org.yanoproject.x.assets.contracts.EscapeHatchParameters;
 import org.yanoproject.x.assets.contracts.GatewayIds;
 import org.yanoproject.x.assets.contracts.Hash32;
+import org.yanoproject.x.assets.contracts.ProofKeyLayout;
 import org.yanoproject.x.walletauth.IntentEnvelopeV1;
 
 import java.io.ByteArrayOutputStream;
@@ -84,6 +85,14 @@ import java.util.Set;
  * controls.issuer-max-ttl-ms (86400000)                                  ADR-066 D3: the furthest an issuer
  *                                                                         command's notAfterMs may lie past the block
  *                                                                         time, at most 7 d; only with controls
+ * component-id                                                           ADR-066 D8: absent when asset-payments is
+ *                                                                         the chain's state machine; the component's
+ *                                                                         id when it is a component of a composite
+ *                                                                         chain, set by the composite. The scripts'
+ *                                                                         key prefixes are then the component's
+ *                                                                         physical ones ({@link ProofKeyLayout}), and
+ *                                                                         an id that makes any longer than 64 bytes
+ *                                                                         is refused
  * </pre>
  *
  * <p><b>Issuer controls</b> (ADR-066 D1, D2). Absent, the vault's registry entry keeps its bytes. Present:
@@ -155,7 +164,8 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                              long minAdaPayout, long payoutLovelaceCap, Settlement settlement,
                              long retireAfterWindDownMs, DatumBounds depositDatumBounds,
                              Optional<String> wiringObserverId, Optional<String> exitModeObserverId,
-                             Optional<OpenVault> openVault, Optional<Forced> forced, long issuerMaxTtlMs) {
+                             Optional<OpenVault> openVault, Optional<Forced> forced, long issuerMaxTtlMs,
+                             Optional<String> componentId) {
     /** ADR-066 D3 (r14): the issuer commands' expiry window, default 24 h, at most 7 d. */
     static final long DEFAULT_ISSUER_MAX_TTL_MS = 24L * 3_600_000;
     static final long MAX_ISSUER_MAX_TTL_MS = 7L * 24 * 3_600_000;
@@ -453,11 +463,14 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
         if (new HashSet<>(ids).size() != ids.size()) {
             throw new IllegalArgumentException(PREFIX + "the observer ids this ledger reads must be distinct");
         }
+        Optional<String> componentId = componentId(settings);
         AssetPaymentsSettings parsed = new AssetPaymentsSettings(chainId, networkId, magic, genesis, applicationId,
                 profileId, profileVersion, domainId, observerId,
                 payoutId.isEmpty() ? Optional.empty() : Optional.of(payoutId), ttl, minDepth, exitDelay, vaults,
                 minAdaPayout, payoutLovelaceCap, settlement, retireAfter, datumBounds(all, observerId), wiringId,
-                exitModeId.isEmpty() ? Optional.empty() : Optional.of(exitModeId), openVault, forced, issuerTtl);
+                exitModeId.isEmpty() ? Optional.empty() : Optional.of(exitModeId), openVault, forced, issuerTtl,
+                componentId);
+        checkExecutorLayout(all, componentId);
         parsed.checkObserver(all, observerId, OBSERVER_TYPE);
         wiringId.ifPresent(id -> parsed.checkObserver(all, id, WIRING_OBSERVER_TYPE));
         parsed.payoutObserverId.ifPresent(id -> parsed.checkObserver(all, id, PAYOUT_OBSERVER_TYPE));
@@ -487,6 +500,42 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
             parsed.checkExecutor(all, open);
         });
         return parsed;
+    }
+
+    /**
+     * ADR-066 D8 item 3: the component id of a payments component of a composite chain, or empty standalone. Every
+     * key parameter the scripts take is derived from it at genesis and must fit the scripts' 64-byte bound, so an id
+     * that makes any longer is refused here.
+     */
+    private static Optional<String> componentId(Map<String, String> settings) {
+        String id = settings.get("component-id");
+        if (id == null) return Optional.empty();
+        try {
+            return ProofKeyLayout.composite(id).componentId();
+        } catch (IllegalArgumentException invalid) {
+            throw new IllegalArgumentException(PREFIX + "component-id: " + invalid.getMessage(), invalid);
+        }
+    }
+
+    /** ADR-066 D8 item 3: where the scripts and every reader find this ledger's proved records. */
+    ProofKeyLayout layout() {
+        return ProofKeyLayout.of(componentId);
+    }
+
+    /**
+     * ADR-066 D8 item 3 (node startup): a node that settles derives the scripts' key prefixes and the ledger's query
+     * paths from its executor's {@code component-id}, so it must be this genesis' component id (both absent on a
+     * standalone chain).
+     */
+    private static void checkExecutorLayout(Map<String, String> all, Optional<String> componentId) {
+        if (all.keySet().stream().noneMatch(key -> key.startsWith(EXECUTOR))) return; // this node does not settle
+        String executor = trimmed(all.get(EXECUTOR + "component-id"));
+        if (!Optional.ofNullable(executor).equals(componentId)) {
+            throw new IllegalArgumentException(EXECUTOR + "component-id (" + (executor == null ? "absent" : executor)
+                    + ") differs from this genesis' " + PREFIX + "component-id ("
+                    + componentId.orElse("absent") + "): the executor derives the scripts' key prefixes from it"
+                    + " (ADR-066 D8)");
+        }
     }
 
     /**
@@ -988,9 +1037,9 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
     /**
      * ADR-059 D8g (FW1): on a node that settles, the executor derives the inbox and the exit-mode thread validator
      * from its own escape-hatch keys and refuses to start unless they are the pinned scripts; these must be this
-     * genesis' values (the inbox policy the forced observer watches, the deadline and heartbeat timeout R5 was checked
-     * on, the ledger's own forced key prefix and status key), so R5 and the key prefix hold for what the scripts
-     * enforce.
+     * genesis' values (the inbox policy the forced observer watches, and the deadline and heartbeat timeout R5 was
+     * checked on; the key prefixes follow from the component id, {@link #checkExecutorLayout}), so R5 and the key
+     * prefix hold for what the scripts enforce.
      */
     private static void checkForcedExecutor(Map<String, String> all, Forced forced) {
         if (all.keySet().stream().noneMatch(key -> key.startsWith(EXECUTOR))) return; // this node does not settle
@@ -999,14 +1048,9 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
         expected.put("forced-inbox.policy-id", watched == null ? "" : watched.toLowerCase(Locale.ROOT));
         expected.put("forced-deadline-ms", String.valueOf(forced.deadlineMs()));
         expected.put("heartbeat-timeout-ms", String.valueOf(forced.heartbeatTimeoutMs()));
-        expected.put("forced-key-prefix", new String(AssetPaymentsContract.forcedKeyPrefix(),
-                StandardCharsets.US_ASCII));
-        expected.put("domain-status-key", new String(AssetPaymentsContract.domainStatusKey(),
-                StandardCharsets.US_ASCII));
         Map<String, String> defaults = Map.of("forced-deadline-ms",
                 String.valueOf(EscapeHatchParameters.DEFAULT_TIMEOUT_MS), "heartbeat-timeout-ms",
-                String.valueOf(EscapeHatchParameters.DEFAULT_TIMEOUT_MS), "forced-key-prefix", "ap/forced/",
-                "domain-status-key", "ap/domain-status");
+                String.valueOf(EscapeHatchParameters.DEFAULT_TIMEOUT_MS));
         expected.forEach((key, value) -> {
             String actual = trimmed(all.get(EXECUTOR + key));
             if (actual == null) actual = defaults.get(key);
@@ -1093,6 +1137,8 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
         wiringObserverId.ifPresent(id -> fields.add("cip113.wiring-observer-id=" + id));
         // ADR-065 (I55): the freeze observer and the open vault join the digest only when configured.
         exitModeObserverId.ifPresent(id -> fields.add("exit-mode-observer-id=" + id));
+        // ADR-066 D8: a component's id decides its scripts' key prefixes; a standalone digest is unchanged.
+        componentId.ifPresent(id -> fields.add("component-id=" + id));
         // ADR-059 D8g (I55): the forced inbox joins the digest only when configured.
         forced.ifPresent(inbox -> {
             fields.add("forced.observer-id=" + inbox.observerId());
