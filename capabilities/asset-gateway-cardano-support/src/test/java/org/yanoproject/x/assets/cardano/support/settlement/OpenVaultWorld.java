@@ -80,6 +80,8 @@ final class OpenVaultWorld {
     private static final Map<String, Program> TEMPLATES = new HashMap<>();
 
     final OpenVaultBackend backend;
+    /** ADR-066 D8: where the ledger's proved records are, standalone or a composite component's. */
+    final ProofKeyLayout layout;
     final OpenVaultBackend.Scripts derived;
     final PlutusV3Script vaultScript;
     final PlutusV3Script delegateScript;
@@ -114,8 +116,17 @@ final class OpenVaultWorld {
     private int nextSeed = 0x90;
 
     OpenVaultWorld(OpenVaultBackend backend) {
+        this(backend, ProofKeyLayout.standalone());
+    }
+
+    /**
+     * The world of a ledger laid out as {@code layout}: the open vault, its delegate and the exit-mode thread applied
+     * with the layout's key parameters, and every record written at its physical key (ADR-066 D8).
+     */
+    OpenVaultWorld(OpenVaultBackend backend, ProofKeyLayout layout) {
         this.backend = backend;
-        PlutusData[] params = params();
+        this.layout = layout;
+        PlutusData[] params = params(layout);
         Program delegate = template(backend == OpenVaultBackend.AIKEN ? "OpenVaultExitDelegateAiken"
                 : "OpenVaultExitDelegate").applyParams(params);
         delegateScript = JulcScriptAdapter.fromProgram(delegate);
@@ -126,7 +137,7 @@ final class OpenVaultWorld {
                 : "OpenVaultValidator").applyParams(vaultParams);
         vaultScript = JulcScriptAdapter.fromProgram(vault);
         vaultHash = HexFormat.of().parseHex(JulcScriptAdapter.scriptHash(vault));
-        derived = backend.derive(parameters());
+        derived = backend.derive(parameters(layout));
         Program shardProgram = template("AssetShardValidator").applyParams(PlutusData.bytes(OPEN_SHARD_POLICY),
                 PlutusData.bytes(vaultHash));
         shardScript = JulcScriptAdapter.fromProgram(shardProgram);
@@ -136,8 +147,9 @@ final class OpenVaultWorld {
                 PayoutWorld.FINGERPRINT);
         pins = new OpenVaultPins(new VaultPins.Open(PayoutWorld.DOMAIN, delegateHash, backend), 0, vaultHash,
                 cat(new byte[] {0x70}, vaultHash), OPEN_SHARD_POLICY, shardHash, cat(new byte[] {0x70}, shardHash),
-                anchorPins, PayoutWorld.EXIT_POLICY, PayoutWorld.EXIT_HASH, PayoutWorld.CLAIM_PREFIX,
-                PayoutWorld.DEPOSIT_PREFIX, EXIT_PREFIX, PayoutWorld.STATUS_KEY, BigInteger.valueOf(FLOOR), 16, 8,
+                anchorPins, PayoutWorld.EXIT_POLICY, PayoutWorld.EXIT_HASH, layout.claimKeyPrefix(),
+                layout.depositKeyPrefix(), layout.exitKeyPrefix(), layout.domainStatusKey(), BigInteger.valueOf(FLOOR),
+                16, 8,
                 PayoutWorld.MAX_PAUSE, ShardBackend.JULC);
         laneA = pins.lane(LANE_A);
         laneB = pins.lane(LANE_B);
@@ -157,7 +169,7 @@ final class OpenVaultWorld {
             mirrors[shard] = new ShardMirror(shard);
             setShard(shard, PayoutWorld.outpoint(0x62, shard), mirrors[shard].root());
         }
-        state.put(PayoutWorld.STATUS_KEY, new DomainStatusV1(DomainStatusV1.Status.ACTIVE, 50, 0,
+        state.put(layout.domainStatusKey(), new DomainStatusV1(DomainStatusV1.Status.ACTIVE, 50, 0,
                 PayoutWorld.EXIT_DELAY).encode());
         anchor = add(anchorOutput(PayoutWorld.outpoint(0x63, 0), state.root(), anchorHeight));
         exitMode = add(new ResolvedOutput(PayoutWorld.outpoint(0x64, 0), cat(new byte[] {0x70}, PayoutWorld.EXIT_HASH),
@@ -166,7 +178,7 @@ final class OpenVaultWorld {
         vaultRef = add(reference(0, vaultHash, vaultScript));
         delegateRef = add(reference(1, delegateHash, delegateScript));
         shardRef = add(reference(2, shardHash, shardScript));
-        exitModeScript = JulcScriptAdapter.fromProgram(exitModeProgram());
+        exitModeScript = JulcScriptAdapter.fromProgram(exitModeProgram(layout));
         exitModeRef = add(reference(3, PayoutWorld.EXIT_HASH, exitModeScript));
         fee = add(new ResolvedOutput(PayoutWorld.outpoint(0x60, 0), PayoutWorld.FEE_ADDRESS,
                 BigInteger.valueOf(80_000_000), new TreeMap<>(), Optional.empty(), Optional.empty()));
@@ -174,6 +186,10 @@ final class OpenVaultWorld {
 
     /** The open vault's parameters as julc applies them (D3): the dedicated vault's without asset and ordinal. */
     static PlutusData[] params() {
+        return params(ProofKeyLayout.standalone());
+    }
+
+    static PlutusData[] params(ProofKeyLayout layout) {
         return new PlutusData[] {
                 PlutusData.bytes(PayoutWorld.DOMAIN.bytes()), PlutusData.integer(0),
                 PlutusData.bytes(PayoutWorld.ANCHOR_POLICY), PlutusData.bytes(PayoutWorld.ANCHOR_NAME),
@@ -181,19 +197,24 @@ final class OpenVaultWorld {
                 PlutusData.bytes(PayoutWorld.APPLICATION), PlutusData.bytes(PayoutWorld.PROFILE),
                 PlutusData.bytes(PayoutWorld.FINGERPRINT), PlutusData.bytes(OPEN_SHARD_POLICY),
                 PlutusData.bytes(PayoutWorld.EXIT_POLICY), PlutusData.bytes(PayoutWorld.EXIT_HASH),
-                PlutusData.bytes(PayoutWorld.CLAIM_PREFIX), PlutusData.bytes(PayoutWorld.DEPOSIT_PREFIX),
-                PlutusData.bytes(EXIT_PREFIX), PlutusData.bytes(PayoutWorld.STATUS_KEY), PlutusData.integer(16),
+                PlutusData.bytes(layout.claimKeyPrefix()), PlutusData.bytes(layout.depositKeyPrefix()),
+                PlutusData.bytes(layout.exitKeyPrefix()), PlutusData.bytes(layout.domainStatusKey()),
+                PlutusData.integer(16),
                 PlutusData.integer(8), PlutusData.integer(FLOOR), PlutusData.integer(6 * PayoutWorld.HOUR),
                 PlutusData.integer(30 * PayoutWorld.DAY), PlutusData.integer(PayoutWorld.MAX_PAUSE)};
     }
 
     /** The same parameters as the runtime's {@link OpenVaultBackend} takes them. */
     static OpenVaultBackend.Parameters parameters() {
+        return parameters(ProofKeyLayout.standalone());
+    }
+
+    static OpenVaultBackend.Parameters parameters(ProofKeyLayout layout) {
         return new OpenVaultBackend.Parameters(PayoutWorld.DOMAIN, 0, new VaultPins.Anchor(PayoutWorld.ANCHOR_POLICY,
                 PayoutWorld.ANCHOR_NAME, PayoutWorld.ANCHOR_HASH, PayoutWorld.GENESIS.bytes(), PayoutWorld.APPLICATION,
                 PayoutWorld.PROFILE, PayoutWorld.FINGERPRINT), OPEN_SHARD_POLICY, PayoutWorld.EXIT_POLICY,
-                PayoutWorld.EXIT_HASH, PayoutWorld.CLAIM_PREFIX, PayoutWorld.DEPOSIT_PREFIX, EXIT_PREFIX,
-                PayoutWorld.STATUS_KEY, 16, 8, BigInteger.valueOf(FLOOR), 6 * PayoutWorld.HOUR, 30 * PayoutWorld.DAY,
+                PayoutWorld.EXIT_HASH, layout.claimKeyPrefix(), layout.depositKeyPrefix(), layout.exitKeyPrefix(),
+                layout.domainStatusKey(), 16, 8, BigInteger.valueOf(FLOOR), 6 * PayoutWorld.HOUR, 30 * PayoutWorld.DAY,
                 PayoutWorld.MAX_PAUSE);
     }
 
@@ -214,7 +235,7 @@ final class OpenVaultWorld {
     }
 
     void anchor(List<ClaimLeafV1> claims, long height) {
-        for (ClaimLeafV1 leaf : claims) state.put(cat(PayoutWorld.CLAIM_PREFIX, leaf.claimId().bytes()), leaf.encode());
+        for (ClaimLeafV1 leaf : claims) state.put(cat(layout.claimKeyPrefix(), leaf.claimId().bytes()), leaf.encode());
         reanchor(height);
     }
 
@@ -232,20 +253,24 @@ final class OpenVaultWorld {
 
     /** The exit-mode thread validator applied with this world's parameters (D4 step 3.3), as a deployment does. */
     static Program exitModeProgram() {
+        return exitModeProgram(ProofKeyLayout.standalone());
+    }
+
+    static Program exitModeProgram(ProofKeyLayout layout) {
         return template("ExitModeThreadValidator").applyParams(PlutusData.bytes(PayoutWorld.EXIT_POLICY),
                 PlutusData.bytes(PayoutWorld.ANCHOR_POLICY), PlutusData.bytes(PayoutWorld.ANCHOR_NAME),
                 PlutusData.bytes(PayoutWorld.ANCHOR_HASH), PlutusData.bytes(PayoutWorld.GENESIS.bytes()),
                 PlutusData.bytes(PayoutWorld.APPLICATION), PlutusData.bytes(PayoutWorld.PROFILE),
                 PlutusData.bytes(PayoutWorld.FINGERPRINT), PlutusData.bytes(INBOX_POLICY),
                 PlutusData.integer(HEARTBEAT), PlutusData.integer(FORCED_DEADLINE),
-                PlutusData.integer(PayoutWorld.MAX_PAUSE), PlutusData.bytes(FORCED_PREFIX),
-                PlutusData.bytes(PayoutWorld.STATUS_KEY));
+                PlutusData.integer(PayoutWorld.MAX_PAUSE), PlutusData.bytes(layout.forcedKeyPrefix()),
+                PlutusData.bytes(layout.domainStatusKey()));
     }
 
     /** The exit-mode pins of this world, with the thread at {@code exitHash}. */
     EnterExitMode.Pins exitPins(byte[] exitHash) {
         return new EnterExitMode.Pins(PayoutWorld.EXIT_POLICY, exitHash, pins.anchor(), INBOX_POLICY, HEARTBEAT,
-                FORCED_DEADLINE, PayoutWorld.MAX_PAUSE, FORCED_PREFIX, PayoutWorld.STATUS_KEY, 0);
+                FORCED_DEADLINE, PayoutWorld.MAX_PAUSE, layout.forcedKeyPrefix(), layout.domainStatusKey(), 0);
     }
 
     /** An {@code EnterExitMode} context of the world's thread, referencing the thread validator. */
@@ -291,7 +316,7 @@ final class OpenVaultWorld {
 
     /** Writes {@code record} into the state, so proofs and the anchor can show it. */
     DepositRecordV1 put(DepositRecordV1 record) {
-        state.put(cat(PayoutWorld.DEPOSIT_PREFIX, record.depositId().bytes()), record.encode());
+        state.put(cat(layout.depositKeyPrefix(), record.depositId().bytes()), record.encode());
         return record;
     }
 

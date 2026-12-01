@@ -12,6 +12,7 @@ import org.yanoproject.x.assets.contracts.ExitLeafV1;
 import org.yanoproject.x.assets.contracts.GatewayIds;
 import org.yanoproject.x.assets.contracts.Hash32;
 import org.yanoproject.x.assets.contracts.ProgrammableDepositDatumV1;
+import org.yanoproject.x.assets.contracts.ProofKeyLayout;
 import org.yanoproject.x.assets.contracts.SettlementRecords.ClaimStatus;
 import org.yanoproject.x.assets.contracts.VaultOutputShape;
 
@@ -73,9 +74,31 @@ class ProgrammableUserExitsTest {
         for (ProgrammableBackend backend : ProgrammableBackend.values()) exitModeWaysOut(backend);
     }
 
+    /**
+     * ADR-066 D8 (Fable M9): a CIP-113 vault whose ledger is the composite component {@code payments}: its custody and
+     * exit delegate take the component's key parameters (their own scripts), and in exit mode the claim exit, the
+     * balance exit through the delegate and the refunds are proved at the component's physical keys and pass them.
+     */
+    @Test
+    void aCompositeComponentsProgrammableVaultHasEveryWayOutOnBothBackends() throws Exception {
+        ProofKeyLayout layout = ProofKeyLayout.composite("payments");
+        for (ProgrammableBackend backend : ProgrammableBackend.values()) {
+            ProgrammableWorld composite = world(backend, false, layout);
+            ProgrammableWorld standalone = world(backend, false);
+            assertThat(composite.custody.custodyHash()).isNotEqualTo(standalone.custody.custodyHash());
+            assertThat(composite.custody.exitDelegateHash()).isNotEqualTo(standalone.custody.exitDelegateHash());
+            exitModeWaysOut(composite);
+        }
+    }
+
     private static void exitModeWaysOut(ProgrammableBackend backend) throws Exception {
-        Scene scene = new Scene(world(backend, false));
+        exitModeWaysOut(world(backend, false));
+    }
+
+    private static void exitModeWaysOut(ProgrammableWorld built) throws Exception {
+        Scene scene = new Scene(built);
         ProgrammableWorld world = scene.world;
+        ProofKeyLayout layout = world.layout;
         ClaimLeafV1 reserved = scene.claim(6, 4);
         // An uncredited deposit holding the asset and a second registered policy (two hooks), and an unrecorded one
         // holding an unregistered token too (a TokenDoesNotExist proof).
@@ -89,9 +112,9 @@ class ProgrammableUserExitsTest {
         ExitLeafV1 leaf = new ExitLeafV1(HOLDER_KEY, world.vaultId(), BigInteger.valueOf(250),
                 BigInteger.valueOf(1_500_000));
         Map<byte[], byte[]> state = new LinkedHashMap<>();
-        state.put(claimKey(reserved), reserved.encode());
-        state.put(cat(PayoutWorld.DEPOSIT_PREFIX, record.depositId().bytes()), record.encode());
-        state.put(exitKey(world, HOLDER), leaf.encode());
+        state.put(cat(layout.claimKeyPrefix(), reserved.claimId().bytes()), reserved.encode());
+        state.put(cat(layout.depositKeyPrefix(), record.depositId().bytes()), record.encode());
+        state.put(cat(cat(layout.exitKeyPrefix(), world.vaultId().bytes()), HOLDER), leaf.encode());
         world.anchor(state, 1_001);
         world.enterExitMode();
         UserExits.Mode mode = UserExits.mode(world.exitMode);
@@ -109,7 +132,7 @@ class ProgrammableUserExitsTest {
         // balance-exit of the holder's leaf, signed by its holder key, paid to the holder's smart wallet.
         int shard = ProgrammableUserExits.balanceExitShard(world.pins(), HOLDER);
         PayoutTxBuilder.Built balance = ProgrammableUserExits.balanceExit(scene.payoutContext(shard, world.exitMode),
-                scene.cip113(), ProgrammableWorld.EXIT_PREFIX, HOLDER, HOLDER_KEY, world.keyWallet(HOLDER_KEY),
+                scene.cip113(), layout.exitKeyPrefix(), HOLDER, HOLDER_KEY, world.keyWallet(HOLDER_KEY),
                 scene.mirrors[shard], scene.proofs(), world.evaluator());
         scene.evaluate(balance.transaction(), balance.cbor(), balance.resolvedInputs());
         Hash32 escape = GatewayIds.escapeNullifier(world.vaultId(), HOLDER);
@@ -370,8 +393,13 @@ class ProgrammableUserExitsTest {
     // ------------------------------------------------------------------ fixtures
 
     private static ProgrammableWorld world(ProgrammableBackend backend, boolean refusingHook) throws Exception {
+        return world(backend, refusingHook, ProofKeyLayout.standalone());
+    }
+
+    private static ProgrammableWorld world(ProgrammableBackend backend, boolean refusingHook, ProofKeyLayout layout)
+            throws Exception {
         return new ProgrammableWorld(backend, backend == ProgrammableBackend.AIKEN ? ShardBackend.AIKEN
-                : ShardBackend.JULC, false, refusingHook);
+                : ShardBackend.JULC, false, refusingHook, layout);
     }
 
     /** The CIP-113 vault's L1: accepted custody at the smart wallet, its 16 shards, and the user's fee output. */

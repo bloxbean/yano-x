@@ -193,6 +193,47 @@ class CompositeBuildTest {
         assertThat(built.expected().orElseThrow().assets()).isEqualTo(deposit.assets());
     }
 
+    /**
+     * Fable M9: the snapshot path on a composite. A saved frozen snapshot of the component's physical keys, and no
+     * node, is enough for discovery to find the wallet's claim and its balance leaf ready, and the claim's Exit built
+     * from that snapshot passes the scripts.
+     */
+    @Test
+    void aSnapshotOfTheComponentsKeysAloneFindsAndBuildsTheWalletsExits() throws Exception {
+        ExitAppFixtures.Dedicated d = new ExitAppFixtures.Dedicated(TOKEN, LAYOUT);
+        ClaimLeafV1 claim = d.claim(6, 4);
+        byte[] holder = filled(28, 0x84);
+        byte[] account = WalletIdentity.paymentAccount(holder, 0);
+        byte[] exitKey = Codec.concat(LAYOUT.exitKeyPrefix(), d.pins().vaultId().bytes(), account);
+        d.put(exitKey, new ExitLeafV1(holder, d.pins().vaultId(), BigInteger.valueOf(700),
+                BigInteger.valueOf(1_500_000)).encode());
+        d.anchor(List.of(claim), 1_001);
+        d.enterExitMode();
+        byte[] claimKey = Codec.concat(LAYOUT.claimKeyPrefix(), claim.claimId().bytes());
+        Snapshot snapshot = Snapshot.parse(TestChain.snapshot(d, 1_001, "EXIT", List.of(claimKey, exitKey,
+                LAYOUT.domainStatusKey()), Map.of(claim.claimId().hex(), "vault:0")));
+        Proofs proofs = new Proofs(Optional.of(snapshot), Nodes.NONE);
+        ExitPlanner planner = planner(d, STAND_IN_INBOX, Deployment.EscapeScripts.NONE);
+
+        ObjectNode result = new Discovery(planner).discover(DiscoveryTest.wallet(holder), proofs);
+        assertThat(result.path("proofSource").path("snapshot").path("matches").asBoolean()).isTrue();
+        assertThat(DiscoveryTest.exits(result, "BALANCE_EXIT")).singleElement().satisfies(exit -> {
+            assertThat(exit.path("state").asText()).isEqualTo("READY");
+            assertThat(exit.path("action").path("holderAccountId").asText()).isEqualTo(Codec.hex(account));
+        });
+        WalletIdentity recipient = WalletIdentity.of(List.of(claim.recipient()), 0, List.of());
+        ObjectNode claims = new Discovery(planner).discover(recipient, proofs);
+        assertThat(DiscoveryTest.exits(claims, "EXIT_CLAIM")).singleElement().satisfies(exit -> {
+            assertThat(exit.path("state").asText()).isEqualTo("READY");
+            assertThat(exit.path("action").path("claimId").asText()).isEqualTo(claim.claimId().hex());
+        });
+
+        ExitPlanner.Built built = planner.build(action(ExitAction.Kind.EXIT_CLAIM).claimId(claim.claimId().hex())
+                .build(), TestChain.wallet(d), proofs);
+        assertEvaluated(built, 0);
+        assertThat(built.summary().path("mode").asText()).isEqualTo("EXIT");
+    }
+
     private static byte[] ascii(String value) {
         return value.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
     }
