@@ -921,7 +921,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 + "' is not selected (available: " + available + ")", null);
     }
 
-    private static AppStateMachine startupMarkedStateMachine(AppStateMachine delegate, String id) {
+    static AppStateMachine startupMarkedStateMachine(AppStateMachine delegate, String id) {
         return new AppStateMachine() {
             @Override
             public Optional<TransitionKernel<?, ?>> transitionKernel() {
@@ -969,6 +969,16 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             @Override
             public OptionalLong proofRetentionFloor(AppStateReader committedState) {
                 return delegate.proofRetentionFloor(committedState);
+            }
+
+            @Override
+            public boolean retainsCustody() {
+                return delegate.retainsCustody();
+            }
+
+            @Override
+            public int requiredEffectsPerBlock() {
+                return delegate.requiredEffectsPerBlock();
             }
 
             @Override
