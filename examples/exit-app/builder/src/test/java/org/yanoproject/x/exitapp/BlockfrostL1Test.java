@@ -27,6 +27,7 @@ class BlockfrostL1Test {
     static final String NATIVE = "22".repeat(28);
     static final String UNKNOWN = "33".repeat(28);
     static final String KEY = "44".repeat(28);
+    static final String MISSING = "cd".repeat(32);
     /** A Plutus script as Blockfrost's {@code scripts/{hash}/cbor} serves it: the flat program wrapped twice. */
     static final String CBOR = "55" + "54" + "0f".repeat(20);
     static final String NATIVE_JSON = "{\"type\":\"sig\",\"keyHash\":\"" + KEY + "\"}";
@@ -45,7 +46,8 @@ class BlockfrostL1Test {
                 "/api/v1/txs/" + TX + "/utxos", outputs,
                 "/api/v1/scripts/" + PLUTUS + "/cbor", "{\"cbor\":\"" + CBOR + "\"}",
                 "/api/v1/scripts/" + NATIVE + "/cbor", "{\"cbor\":null}",
-                "/api/v1/scripts/" + NATIVE + "/json", "{\"json\":" + NATIVE_JSON + "}");
+                "/api/v1/scripts/" + NATIVE + "/json", "{\"json\":" + NATIVE_JSON + "}",
+                "/api/v1/txs/" + TX + "/cbor", "{\"cbor\":\"84a0a0f5f6\"}");
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/", exchange -> {
             String path = exchange.getRequestURI().getPath();
@@ -106,5 +108,15 @@ class BlockfrostL1Test {
         byte[] singleWrapped = Codec.HEX.parseHex(CBOR.substring(2));
         assertThat(BlockfrostL1.plutusScriptRefSize(singleWrapped))
                 .isEqualTo(BlockfrostL1.plutusScriptRefSize(doubleWrapped)).isEqualTo(doubleWrapped.length + 2);
+    }
+
+    @Test
+    void aSourceTheApiDoesNotHaveDoesNotStopLaterSourcesBeingAsked() {
+        assertThat(l1.transactionCbor(Hash32.ofHex(MISSING))).isEmpty();
+        assertThat(l1.transactionCbor(Hash32.ofHex(TX))).hasValueSatisfying(
+                cbor -> assertThat(Codec.hex(cbor)).isEqualTo("84a0a0f5f6"));
+        assertThat(l1.transactionCbor(Hash32.ofHex(MISSING))).isEmpty();
+        assertThat(asked.get("/api/v1/txs/" + MISSING + "/cbor")).hasValue(2);
+        assertThat(asked.get("/api/v1/txs/" + TX + "/cbor")).hasValue(1);
     }
 }

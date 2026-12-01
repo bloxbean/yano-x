@@ -53,7 +53,6 @@ public final class BlockfrostL1 implements L1 {
     private final BFBackendService backend;
     private volatile ProtocolParams params;
     private volatile long paramsAt;
-    private volatile boolean cborServed = true;
     /** The script-reference size of each script resolved by hash (bounded; a full cache just stops adding). */
     private final Map<String, Integer> scriptSizes = new ConcurrentHashMap<>();
     static final int MAX_CACHED_SCRIPTS = 4_096;
@@ -169,13 +168,11 @@ public final class BlockfrostL1 implements L1 {
 
     @Override
     public Optional<byte[]> transactionCbor(Hash32 txId) {
-        if (!cborServed) return Optional.empty();
         try {
+            // A non-200 answer is about this transaction only (an API answers 404 for one it does not have yet):
+            // the next source is asked again.
             HttpResponse<String> response = get("txs/" + txId.hex() + "/cbor");
-            if (response.statusCode() != 200) {
-                cborServed = response.statusCode() != 404 && response.statusCode() != 405;
-                return Optional.empty();
-            }
+            if (response.statusCode() != 200) return Optional.empty();
             return Optional.of(Codec.HEX.parseHex(JSON.readTree(response.body()).path("cbor").asText()));
         } catch (RuntimeException | java.io.IOException unavailable) {
             return Optional.empty();
