@@ -42,7 +42,8 @@ class AssetSettlementEscapeHatchTest {
         config.put("forced-inbox.policy-id", HexFormat.of().formatHex(inbox));
         config.put("exit-mode.script-hash", HexFormat.of().formatHex(EscapeHatchScripts.exitModeHash(
                 parameters(config, inbox, H72))));
-        return config;
+        // ADR-066 D8 (Codex N3): the dedicated vault takes the exit-mode thread as a parameter too.
+        return DedicatedVaults.derive(config);
     }
 
     @Test
@@ -58,9 +59,15 @@ class AssetSettlementEscapeHatchTest {
         Map<String, String> component = derived();
         component.put("component-id", "payments");
         assertThatThrownBy(() -> AssetSettlementSettings.parse(component)).hasMessageContaining("inbox policy");
+        // Codex N17: a legacy prefix setting naming exactly the derived bytes is accepted; another is refused.
         Map<String, String> prefix = derived();
         prefix.put("forced-key-prefix", "ap/forced/");
-        assertThatThrownBy(() -> AssetSettlementSettings.parse(prefix)).hasMessageContaining("is not a setting")
+        assertThat(AssetSettlementSettings.parse(prefix)).isNotNull();
+        prefix.put("domain-status-key", HexFormat.of().formatHex(
+                "ap/domain-status".getBytes(StandardCharsets.US_ASCII)));
+        assertThat(AssetSettlementSettings.parse(prefix)).isNotNull();
+        prefix.put("forced-key-prefix", "ap/other/");
+        assertThatThrownBy(() -> AssetSettlementSettings.parse(prefix)).hasMessageContaining("differs")
                 .hasMessageContaining("component-id");
         Map<String, String> tooLong = derived();
         tooLong.put("component-id", "p" + "a".repeat(21));

@@ -2,6 +2,7 @@ package org.yanoproject.x.assets.cardano.gateway;
 
 import com.bloxbean.cardano.client.address.Address;
 import org.yanoproject.x.assets.cardano.support.VaultAddresses;
+import org.yanoproject.x.assets.cardano.support.settlement.DedicatedVaultScripts;
 import org.yanoproject.x.assets.cardano.support.settlement.AcceptTxBuilder;
 import org.yanoproject.x.assets.cardano.support.settlement.EscapeHatchScripts;
 import org.yanoproject.x.assets.cardano.support.settlement.OpenVaultBackend;
@@ -332,6 +333,17 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
                         throw new IllegalArgumentException(prefix + key + " needs " + prefix + "custody = cip113");
                     }
                 }
+                // ADR-066 D8 (Codex N3): the pinned dedicated vault must be the one its parameters and this key layout
+                // derive, as the exit app checks; a composite's vault has its own script hash.
+                try {
+                    DedicatedVaultScripts.requireDerived(new DedicatedVaultScripts.Parameters(
+                            vaults.domain().domainId(), vault.asset(), network, pinnedAnchor, vault.shardPolicyId(),
+                            exitPolicy, exitHash, claimPrefix, depositPrefix, exitPrefix, statusKey, maxSettle, maxExit,
+                            floor, EXIT_DELAY_FLOOR_MS, EXIT_DELAY_CEILING_MS, maxPause), vault.scriptHash());
+                } catch (IllegalArgumentException mismatch) {
+                    throw new IllegalArgumentException(prefix + mismatch.getMessage()
+                            + " (check component-id and the vault's parameters)", mismatch);
+                }
             }
             pins.add(new VaultPins(vault.vaultId(), vault.asset(), network, vault.scriptHash(),
                     L1Tx.addressBytes(vault.address()), vault.shardPolicyId(), vault.shardScriptHash(),
@@ -412,7 +424,10 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
                 stability, tasks, ttlFile, open, layout);
     }
 
-    /** The settings that named the key prefixes one by one before ADR-066 D8 derived them from the component id. */
+    /**
+     * The settings that named the key prefixes one by one before ADR-066 D8 derived them from the component id, in the
+     * order claim, deposit, exit, forced, status.
+     */
     static final List<String> REMOVED_PREFIX_KEYS = List.of("claim-key-prefix", "deposit-key-prefix",
             "exit-key-prefix", "forced-key-prefix", "domain-status-key");
 
@@ -422,19 +437,36 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
      * with the ledger and the scripts.
      */
     static ProofKeyLayout layout(Map<String, String> config) {
-        for (String key : REMOVED_PREFIX_KEYS) {
-            if (config.containsKey(key)) {
-                throw new IllegalArgumentException(key + " is not a setting: the key prefixes follow from component-id"
-                        + " (ADR-066 D8)");
+        String component = config.get("component-id");
+        ProofKeyLayout layout;
+        if (component == null) {
+            layout = ProofKeyLayout.standalone();
+        } else {
+            try {
+                layout = ProofKeyLayout.composite(component.trim());
+            } catch (IllegalArgumentException invalid) {
+                throw new IllegalArgumentException("component-id: " + invalid.getMessage(), invalid);
             }
         }
-        String component = config.get("component-id");
-        if (component == null) return ProofKeyLayout.standalone();
-        try {
-            return ProofKeyLayout.composite(component.trim());
-        } catch (IllegalArgumentException invalid) {
-            throw new IllegalArgumentException("component-id: " + invalid.getMessage(), invalid);
+        // Codex N17: an explicit legacy prefix that names exactly the derived bytes (as text or as hex) is accepted;
+        // only a value that disagrees with the ledger and the scripts is refused.
+        List<byte[]> derived = List.of(layout.claimKeyPrefix(), layout.depositKeyPrefix(), layout.exitKeyPrefix(),
+                layout.forcedKeyPrefix(), layout.domainStatusKey());
+        for (int index = 0; index < REMOVED_PREFIX_KEYS.size(); index++) {
+            String key = REMOVED_PREFIX_KEYS.get(index);
+            String value = config.get(key);
+            if (value == null) continue;
+            byte[] expected = derived.get(index);
+            String trimmed = value.trim();
+            boolean same = trimmed.equals(new String(expected, StandardCharsets.ISO_8859_1))
+                    && Arrays.equals(trimmed.getBytes(StandardCharsets.ISO_8859_1), expected)
+                    || trimmed.equalsIgnoreCase(HexFormat.of().formatHex(expected));
+            if (!same) {
+                throw new IllegalArgumentException(key + " differs from the key layout's derived value: the key"
+                        + " prefixes follow from component-id (ADR-066 D8)");
+            }
         }
+        return layout;
     }
 
     /**
