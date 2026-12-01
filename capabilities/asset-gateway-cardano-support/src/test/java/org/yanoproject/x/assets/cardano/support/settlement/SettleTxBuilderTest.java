@@ -317,6 +317,13 @@ class SettleTxBuilderTest {
         assertThatThrownBy(() -> PayoutTxBuilder.settle(world.context(12), claims, world.mirrors[12],
                 PayoutWorld.signers(2), broken)).isInstanceOf(PayoutTxBuilder.BuildException.class)
                 .isNotInstanceOf(PayoutTxBuilder.LimitExceeded.class);
+        // A failing script whose report names the budget it used has not run out of it.
+        com.bloxbean.cardano.client.api.TransactionEvaluator failed = (cbor, inputs) ->
+                com.bloxbean.cardano.client.api.model.Result.error("Script evaluation failed for Reward[2]:\n"
+                        + "FAIL: Error term encountered\n\n  Budget: CPU=96,100  Mem=700");
+        assertThatThrownBy(() -> PayoutTxBuilder.settle(world.context(12), claims, world.mirrors[12],
+                PayoutWorld.signers(2), failed)).isInstanceOf(PayoutTxBuilder.BuildException.class)
+                .isNotInstanceOf(PayoutTxBuilder.LimitExceeded.class);
     }
 
     /** Re-review N4 (B): needing more than max-vault-inputs is a limit; custody that cannot cover is not. */

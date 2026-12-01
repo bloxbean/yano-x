@@ -295,9 +295,15 @@ final class PaymentsHarness {
         machine.apply(context, writer(), effects);
     }
 
+    /** Keys whose read fails as an unavailable store would, to test that such failures propagate. */
+    java.util.function.Predicate<byte[]> failRead = key -> false;
+    /** What a failing read throws: an unavailable store, or (a store that reports) a bad argument. */
+    java.util.function.Supplier<RuntimeException> readFailure = () -> new IllegalStateException("store unavailable");
+
     AppStateWriter writer() {
         return new AppStateWriter() {
             @Override public Optional<byte[]> get(byte[] key) {
+                if (failRead.test(key)) throw readFailure.get();
                 return Optional.ofNullable(state.get(HexFormat.of().formatHex(key))).map(byte[]::clone);
             }
             @Override public byte[] stateRoot() { return new byte[32]; }

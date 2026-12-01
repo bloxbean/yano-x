@@ -94,7 +94,7 @@ class AssetAnchorHandoffGateSeamTest {
         CatalogPluginProviderRegistry registry = registry();
         assertThat(registry.names(MembershipHandoffGateProvider.class)).containsExactly(GATE_ID);
         assertThat(registry.names(L1ObserverProvider.class)).contains("asset-anchor-v1", "asset-vault-payout-v1",
-                "asset-shard-bootstrap-v1", "asset-vault-deposit-v1");
+                "asset-shard-bootstrap-v1", "asset-vault-deposit-v1", "asset-forced-withdrawal-v1");
 
         byte[] seed = new byte[32];
         Arrays.fill(seed, (byte) 0x47);

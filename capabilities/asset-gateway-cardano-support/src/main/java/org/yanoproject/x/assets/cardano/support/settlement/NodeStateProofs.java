@@ -99,6 +99,22 @@ public final class NodeStateProofs {
     }
 
     /**
+     * True when {@code proof} is exactly the inclusion proof of {@code key} at {@code height} under {@code root} and
+     * its folds reconstruct that root: the check a saved proof passes before it is written to a snapshot.
+     */
+    public static boolean proves(NativeProof proof, long height, byte[] root, byte[] key) {
+        if (proof.height() != height || !Arrays.equals(proof.stateRoot(), root) || !Arrays.equals(proof.key(), key)) {
+            return false;
+        }
+        try {
+            normalize(proof);
+            return true;
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
+    }
+
+    /**
      * The on-chain form of a native inclusion proof: the leaf's encoded suffix and the folds from the leaf up to the
      * root, as {@code MpfOnChainVerifier} reads them. The result must reconstruct {@code proof.stateRoot()}, or this
      * throws.

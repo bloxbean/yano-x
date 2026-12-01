@@ -5,6 +5,7 @@ import org.yanoproject.x.framework.api.appchain.state.StateCommitmentIdentity;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentProfiles;
 
 import java.util.Map;
+import java.util.OptionalLong;
 
 /**
  * Node-local, restart-required proof-retention policy. It never enters consensus identity.
@@ -13,6 +14,9 @@ import java.util.Map;
  * proof from the latest L1-stable anchor height onward:
  * {@code retainFrom = min(tip-derived retention, latest L1-stable anchor height)}. While no
  * anchor is L1-stable yet, nothing is pruned.</p>
+ *
+ * <p>The state machine's proof-retention floor ({@code AppStateMachine#proofRetentionFloor}) clamps every prune the
+ * same way, from committed state: proofs at or above it are never deleted. It is node-local too.</p>
  */
 record StateProofPruningSettings(boolean enabled, long retainHeights, long intervalSeconds,
                                  boolean l1StableAnchorFloor) {
@@ -73,6 +77,18 @@ record StateProofPruningSettings(boolean enabled, long retainHeights, long inter
             return 0;
         }
         return Math.min(requested, stableAnchorHeight);
+    }
+
+    /**
+     * {@code requested} clamped to the state machine's proof-retention floor: never above a positive {@code floor},
+     * and {@code 0} (prune nothing) for a floor at or below 0. Without a floor, or for a request that already prunes
+     * nothing, {@code requested} is unchanged.
+     */
+    static long clampToRetentionFloor(long requested, OptionalLong floor) {
+        if (requested <= 0 || floor.isEmpty()) {
+            return requested;
+        }
+        return floor.getAsLong() <= 0 ? 0 : Math.min(requested, floor.getAsLong());
     }
 
     private static long parsePositive(Map<String, String> settings, String key,

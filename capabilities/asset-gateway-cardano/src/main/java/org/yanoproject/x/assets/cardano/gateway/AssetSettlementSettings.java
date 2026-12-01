@@ -3,12 +3,14 @@ package org.yanoproject.x.assets.cardano.gateway;
 import com.bloxbean.cardano.client.address.Address;
 import org.yanoproject.x.assets.cardano.support.VaultAddresses;
 import org.yanoproject.x.assets.cardano.support.settlement.AcceptTxBuilder;
+import org.yanoproject.x.assets.cardano.support.settlement.EscapeHatchScripts;
 import org.yanoproject.x.assets.cardano.support.settlement.OpenVaultBackend;
 import org.yanoproject.x.assets.cardano.support.settlement.OpenVaultPins;
 import org.yanoproject.x.assets.cardano.support.settlement.ProgrammableBackend;
 import org.yanoproject.x.assets.cardano.support.settlement.ProgrammableVaultTxAssembler;
 import org.yanoproject.x.assets.cardano.support.settlement.ResolvedOutput;
 import org.yanoproject.x.assets.cardano.support.settlement.VaultPins;
+import org.yanoproject.x.assets.contracts.EscapeHatchParameters;
 import org.yanoproject.x.assets.contracts.Hash32;
 
 import java.math.BigInteger;
@@ -94,6 +96,11 @@ import static org.yanoproject.x.assets.cardano.gateway.SettingsValues.required;
  *                                    host listing's own bound (100000 in Yano 0.1.0-pre20) applies too
  * exit-key-prefix (ap/x/)           ASCII, the custody scripts' exit key prefix (a CIP-113 vault's and the open
  *                                   vault's parameter)
+ * forced-inbox.policy-id            ADR-059 D8g: the ForcedInboxValidator hash; with it the node derives the inbox
+ *                                   and the exit-mode thread validator at startup and refuses to start unless they are
+ *                                   this pin and exit-mode.script-hash (required on a chain with a forced inbox)
+ * heartbeat-timeout-ms, forced-deadline-ms (259200000 each), forced-key-prefix (ap/forced/),
+ * max-mint-window-ms (600000)       the thread's and the inbox's other parameters, as the scripts take them
  * </pre>
  *
  * <p><b>The open vault (ADR-065).</b> One executor scope serves every lane of the genesis open vault (D12); its lanes
@@ -201,6 +208,40 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
         }
     }
 
+    /** The forced-inbox keys (ADR-059 D8g): with {@code forced-inbox.policy-id}, the escape hatch is derived. */
+    static final String FORCED_INBOX = "forced-inbox.policy-id";
+
+    /**
+     * ADR-059 D8g (FW1): with {@code forced-inbox.policy-id} the node derives the forced inbox and the exit-mode thread
+     * validator from the domain, the pinned anchor, the exit-mode policy, {@code heartbeat-timeout-ms},
+     * {@code forced-deadline-ms}, {@code max-pause-ms}, {@code forced-key-prefix} (ap/forced/),
+     * {@code domain-status-key} and {@code max-mint-window-ms} (600000), and refuses to start unless they are the
+     * pinned inbox policy and {@code exit-mode.script-hash}: the timeouts and the key prefix the ledger validates are
+     * then the ones the scripts enforce. A chain with a forced inbox requires these keys on every node that settles
+     * (the payments ledger checks they equal its genesis values).
+     */
+    private static void requireEscapeHatch(Map<String, String> config, Hash32 domainId, VaultPins.Anchor anchor,
+                                           byte[] exitPolicy, byte[] exitHash, long maxPause, byte[] statusKey) {
+        String inbox = config.get(FORCED_INBOX);
+        if (inbox == null || inbox.isBlank()) {
+            for (String key : List.of("heartbeat-timeout-ms", "forced-deadline-ms", "forced-key-prefix",
+                    "max-mint-window-ms")) {
+                if (config.containsKey(key)) throw new IllegalArgumentException(key + " needs " + FORCED_INBOX);
+            }
+            return;
+        }
+        String fallback = String.valueOf(EscapeHatchParameters.DEFAULT_TIMEOUT_MS);
+        EscapeHatchScripts.Parameters parameters = new EscapeHatchScripts.Parameters(domainId, anchor, exitPolicy,
+                hex(inbox.trim(), 28, FORCED_INBOX),
+                bounded(optional(config, "heartbeat-timeout-ms", fallback), 0, Long.MAX_VALUE / 4,
+                        "heartbeat-timeout-ms"),
+                bounded(optional(config, "forced-deadline-ms", fallback), 0, Long.MAX_VALUE / 4, "forced-deadline-ms"),
+                maxPause, optional(config, "forced-key-prefix", "ap/forced/").getBytes(StandardCharsets.US_ASCII),
+                statusKey, bounded(optional(config, "max-mint-window-ms", "600000"), 1, 86_400_000L,
+                "max-mint-window-ms"));
+        EscapeHatchScripts.requireDerived(parameters, exitHash);
+    }
+
     static AssetSettlementSettings parse(Map<String, String> config) {
         Map<String, String> shardSettings = new LinkedHashMap<>();
         Map<String, String> anchorSettings = new LinkedHashMap<>();
@@ -243,6 +284,7 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
         byte[] statusKey = optional(config, "domain-status-key", "ap/domain-status").getBytes(StandardCharsets.US_ASCII);
         byte[] exitPrefix = optional(config, "exit-key-prefix", "ap/x/").getBytes(StandardCharsets.US_ASCII);
         VaultPins.Anchor pinnedAnchor = pinnedAnchor(anchor);
+        requireEscapeHatch(config, vaults.domain().domainId(), pinnedAnchor, exitPolicy, exitHash, maxPause, statusKey);
         List<VaultPins> pins = new ArrayList<>();
         Map<Hash32, ScriptRefs> refs = new LinkedHashMap<>();
         int network = vaults.domain().addressNetworkId();

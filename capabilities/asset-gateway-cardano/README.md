@@ -2,9 +2,30 @@
 
 This module is the runtime bundle `org.yanoproject.x.asset-gateway.cardano` of ADR-059. It contributes the gateway's
 L1 observers (`asset-vault-deposit-v1`, `asset-vault-payout-v1`, `asset-anchor-v1`, `asset-shard-bootstrap-v1`,
-`asset-exit-mode-v1`), the
+`asset-exit-mode-v1`, `asset-forced-withdrawal-v1`), the
 `asset-anchor-handoff-v1` membership-handoff gate, and the `asset-settlement` effect executor. The settlement
 builders and the members' body check live in the pure support library `asset-gateway-cardano-support`.
+
+## The forced-withdrawal observer
+
+`asset-forced-withdrawal-v1` (ADR-059 D8g R1, R4) takes the shared `domain.*` keys, `forced-inbox.policy-id` (the
+`ForcedInboxValidator` hash, which is both the request-token policy and the inbox's enterprise address on the domain
+network) and `min-stability-depth`. For every phase-2-valid transaction it reports each inbox output carrying exactly
+one request token (event ordinal = output index) with its decoded `ForcedWithdrawalV1` datum, or with no request when
+the datum is not well formed, so the ledger records `MALFORMED` rather than nothing; and each burned request token
+(event ordinal = output count + position among the burned names), which prunes the ledger's `forced/<requestId>`
+record. Claim schema `asset-forced-withdrawal-claim-v1` (`asset-gateway-settlement-v1.cddl`). The payments ledger
+reads it through `machines.asset-payments.forced.observer-id`.
+
+A node that settles also sets `effects.executors.asset-settlement.forced-inbox.policy-id`, `heartbeat-timeout-ms`,
+`forced-deadline-ms` (72 h each by default), `forced-key-prefix` (`ap/forced/`) and `max-mint-window-ms` (600000). At
+startup the executor derives the `ForcedInboxValidator` and the `ExitModeThreadValidator` from them (with the domain,
+the pinned anchor, `exit-mode.policy-id`, `max-pause-ms` and `domain-status-key`) and refuses to start unless they are
+the pinned inbox policy and `exit-mode.script-hash`; the payments ledger requires these keys to equal its genesis
+values on a chain with a forced inbox, so the timings it validates (D8g §8, R5) are the ones the scripts enforce.
+The user-side builders are `ForcedRequests` (request mint, recorded and exit-mode burns) in the support library. The
+requester alone funds and signs a request, from its key's enterprise address; a stake-key account funds it from the
+enterprise address whose payment credential is the stake key hash.
 
 ## The `asset-settlement` executor
 
@@ -99,6 +120,7 @@ for the vault's parameters must be the pinned `script-hash` and `exit-delegate-h
 - Members check a CIP-113 request whole with `ProgrammableBodyCheck` (`checkSettle`, `checkAccept`), and refuse a
   `Settle` while the asset is in `ISSUER_HOLD`.
 - The reconciliation counts only spendable custody (`VaultReconciliation.reconcileProgrammable`).
+- The user's ways out of a CIP-113 vault are built by `ProgrammableUserExits` (see "The user's trustless way out").
 - Not yet in this release: the proved CIP-113 `Accept`, the relayer's CIP-113 `Exit`, live reward-balance reads
   (the runtime withdraws zero, and a positive balance makes the transaction fail on L1 until it is rebuilt), and an
   adapter for any substandard other than the Yano X test substandard (`yano-x-test`).
@@ -276,23 +298,123 @@ the pinned exit-mode address that carries the pinned thread token.
 | `refund-released <tx#ix>` | `NORMAL` | The deposit's record is `UNCREDITED(RELEASED)` (after `RELEASE_DEPOSIT`) under the live anchor's root, so an anchor at or above the release height. | the deposit's refund key |
 | `exit-claim <claimId> <feeWallet>` | `NORMAL` | The claim is `RESERVED` and anchored (`reservedHeight <=` the live anchor's height). Its exit delay has elapsed (`reservedAtMs + exitDelayMs <=` the transaction's validity start, with the anchored status leaf's delay of 6 h to 30 d). The anchored domain status is `ACTIVE`, or the user claim is past `exitDelayMs + maxPauseMs`. Its nullifier is not on L1. The lane is resolved from the claim's vault id through the committed registry, so a credit-only (lovelace) lane withdrawal exits too. | anyone (the fee payer) |
 | `exit-claim <claimId> <feeWallet>` | `EXIT` | The claim is a `RESERVED` user withdrawal in the frozen root; no delay, no live anchor referenced. | anyone |
-| `balance-exit <lane> <user>` | `EXIT` | The account's exit leaf of the lane is in the frozen root, non-empty, its holder key is the signer, and its escape nullifier is not on L1. | the leaf's holder key |
+| `balance-exit <lane> <user> [holderAccountId]` | `EXIT` | The account's exit leaf of the lane is in the frozen root, non-empty, its holder key is the signer, and its escape nullifier is not on L1. The account defaults to the user's own; after an owner rotation, name the stable account id and sign with the new key. | the leaf's holder key |
+| `accept-proved <lane> <feeWallet>` | either | Up to 12 outstanding deposits of the lane whose records are `CREDITED` under the frozen root (`EXIT`, no anchor referenced) or the live anchor's root (`NORMAL`). They become lane custody, so a balance exit is not short of custody with the operators offline (ADR-059 D8f). The batch is halved on a transaction limit or short funding. | anyone (the fee payer) |
+| `consolidate <lane> <feeWallet> [maxInputs]` | `EXIT` | Two or more accepted custody outputs of the lane. It merges up to `maxInputs` (default 8) of the smallest into one continuation, with the open vault's `Consolidate`. `balance-exit` names it when the lane's custody needs more inputs than its cap. | anyone (the fee payer) |
 | `refund-uncredited <tx#ix>` | `EXIT` | The deposit's record is `UNCREDITED` in the frozen root (held, released, mixed, unlisted, malformed beneficiary). | the deposit's refund key |
 | `refund-absent <tx#ix>` | `EXIT` | The deposit has no record in the frozen root (a non-membership proof of its key). | the deposit's refund key |
+| `exit-claim <claimId> <feeWallet>` (dedicated vault) | `NORMAL`, `EXIT` | As for a lane: the claim's vault id names dedicated vault 0 or 1, whose own custody, shard and reference scripts are used (`DedicatedUserExits.exitClaim`). | anyone (the fee payer) |
+| `balance-exit <vaultIndex> <user> [holderAccountId]` | `EXIT` | The account's exit leaf of dedicated vault 0 or 1 (`ap/x/ ‖ vaultId ‖ holder`) is in the frozen root, non-empty, its holder key signs, and its escape id is not on L1; for the ADA vault the leaf's amount is lovelace. Output 0 pays it, output 1 is the continuation listing the escape id, and the vault's shard inserts it. | the leaf's holder key |
+| `accept-proved <vaultIndex> <feeWallet>` | either | As for a lane: the vault's deposits whose records (`DepositId` of the outpoint) are `CREDITED` merge into one `VaultContinuationV1([])`. | anyone (the fee payer) |
+| `consolidate <vaultIndex> <feeWallet> [maxInputs]` | `EXIT` | Two or more accepted custody outputs of the dedicated vault merge into one `VaultContinuationV1([])` (its `Consolidate`). | anyone (the fee payer) |
+| `refund-uncredited <tx#ix>`, `refund-absent <tx#ix>` (dedicated vault) | `EXIT` | The output sits at dedicated vault 0 or 1 with a three-field deposit datum; its record is `UNCREDITED` in, or absent from, the frozen root. It goes back whole, every token included, to the datum's refund address. | the deposit's refund key |
+| `enter-exit-mode stale <feeWallet>` | `NORMAL` | Trigger (a): the live anchor's `updatedAtMs + heartbeatTimeoutMs <=` the transaction's validity start. | anyone (the fee payer) |
+| `enter-exit-mode censored <tx#ix> <feeWallet>` | `NORMAL` | Trigger (b): the output is a forced request at the exact inbox address, with one inbox token (its name is the request id) and a well-formed `ForcedWithdrawalV1` datum. Its deadline `postedAtMs + forcedDeadlineMs` is at or before the validity start and at or before the live anchor's `updatedAtMs`. A node (or a snapshot at the live anchor) proves `forced/<requestId>` absent under the live anchor's root. | anyone |
+| `enter-exit-mode paused <feeWallet>` | `NORMAL` | Trigger (c): the domain status leaf proved under the live anchor's root is `PAUSED` or `HALTED`, and `sinceMs + maxPauseMs <=` the validity start. | anyone |
+| `frozen-snapshot <file> <user>[=<accountId>][,...] <lane\|vault:N\|request:tx#ix>...` | either | A node serves proofs at the frozen height (`EXIT`) or at the live anchor's height (`NORMAL`). | nobody (reads only) |
+| `shard-set <shard>` | either | The L1 node serves `txs/{hash}/utxos` with resolved inputs for every spend of the shard. | nobody (reads only) |
 
 Notes on these commands:
-- The `EXIT`-mode actions need the exit delegate's registered reward credential (bootstrap order, below).
-- They also need a node that still serves proofs at the frozen height.
-- `exit-claim` and `balance-exit` need the shard's nullifier set to be explained by the committed paid claims.
-  Otherwise they refuse: the set cannot be reconstructed yet.
+- The `EXIT`-mode actions of the open vault need the exit delegate's registered reward credential (bootstrap order,
+  below). A dedicated vault (`DedicatedUserExits`) runs every action in its own spend validator, which forbids
+  withdrawals, so it needs no reward account.
+- Every proof comes from `GW_PROOFS`: any node that still serves the needed height, or a `frozen-snapshot` file.
+- **Entering exit mode.** `EnterExitMode` (support module) spends the exit-mode thread with the trigger's redeemer and
+  continues it as `EXIT(frozenRoot, frozenHeight, frozenAtMs)` from the referenced live v2 anchor's root, height and
+  `updatedAtMs`. It needs no signature but the fee payer's and pays nobody. If the larger `EXIT` datum needs more
+  min-UTxO than the thread holds, the fee payer tops up the continuation, and that top-up stays in the terminal
+  thread. The `gw` command derives the applied thread
+  validator from the deployment, checks its hash against the pinned one and carries it in the witness set. A trigger
+  that does not hold yet is refused with the time it would hold from. Exit mode is terminal.
+- **Shard sets come from L1.** `exit-claim` and `balance-exit` rebuild the shard's paid-id set from L1 alone
+  (`ShardHistory`, ADR-059 D8g §7). They follow the shard thread from the live output back to its bootstrap through
+  the L1 node's `txs/{hash}/utxos`. The ids each spend inserted come from its shard redeemer when the indexer serves
+  the transaction CBOR (`GW_INDEXER`, a Blockfrost-compatible base with `txs/{hash}/cbor`; default `GW_L1`), and
+  otherwise from the spend's vault continuation, which the scripts require to list the same ids. A `SweepExit` leaves
+  no vault output, so its one id comes from output 0's `SweepPaidV1`. The walk follows at most `GW_SHARD_MAX_STEPS`
+  spends (default 100000, or `shard-set <shard> <maxSteps>`). It stops early at the last set the tool verified for
+  that shard (`$GW_DIR/shard-sets/`), but only if that output is still on the thread and its ids fold to its root. Each step must
+  reproduce that step's shard datum root, so any history that leaves out, adds or reorders an insert is refused,
+  whoever served it. This covers balance-exit escape nullifiers, which no claim record shows. Only when the L1 source
+  cannot show the history do the commands fall back to a node's committed paid claims.
+- **Proofs from a saved file.** `frozen-snapshot` saves, while some node still serves them, every proof the named users
+  need:
+  - the domain status leaf;
+  - always, in every vault of the deployment (the open vault and each dedicated vault), even with no target named:
+    - the claims reserved to the user's key, with their lanes;
+    - the record, or its absence, of each deposit refundable to the user's key;
+  - for each named dedicated vault (`vault:0`, `vault:1`): each holder's exit leaf, and the record of every deposit
+    at the vault address, for `accept-proved`;
+  - for each named open-vault lane: each holder's exit leaf in the lane, and the record of every outstanding deposit
+    of the lane, for `accept-proved`.
+  - The holder is the user's own account, or `=<accountId>` after an owner rotation. Claims are matched by network
+    and payment credential. `FrozenSnapshotPlan` (support module) names these keys.
+  - for each `request:<tx#ix>`, the record (or its absence) of that pending forced request, whose id is read from its
+    inbox token. Taken at the live anchor, it lets `enter-exit-mode censored` run from the file.
 
-**Planned (the next PR, not available yet).** Until these land, the exit-mode ways out depend on a node that still
-serves the frozen root and the shard sets:
-- an `EnterExitMode` builder and command for the three triggers (stale anchor, censored forced request, prolonged
-  pause), from L1 data and the anchor;
-- retaining frozen-root proofs once exit mode is recorded, or exporting a frozen-root snapshot file the commands can
-  read;
-- rebuilding each shard's nullifier set from the L1 history of its spends, without the node's index.
+  Each proof is fetched once, and that exact envelope is checked for its key, height and root and its inclusion or
+  absence. If any requested proof cannot be fetched or checked, nothing is written and an existing file is left
+  unchanged. The exit commands read the file with
+  `GW_PROOFS=file:<file>`. The file serves only the height it was saved at, and the scripts check every proof again.
+  In `EXIT` the file is at the frozen height. Taken in `NORMAL`, it is at the live anchor's height, and serves exit
+  mode only if that anchor is the one later frozen, so take it again after each anchor. With a snapshot,
+  `exit-claim` needs no node at all, for a lane or a dedicated vault. The claim leaf is the proof's value, and the
+  lane is checked by formula (`laneId(asset) == vaultId`, or the dedicated vault's id). A claim already paid is
+  refused by the L1 shard set.
+
+**Node retention.** Proof pruning is off by default. On every chain with an exit-mode thread, a node that enables
+proof pruning should also set `state.proof-pruning.l1-stable-anchor-floor=true`. A node that prunes keeps:
+- with `state.proof-pruning.l1-stable-anchor-floor=true`, every proof from the latest L1-stable anchor height on;
+- once the ledger has recorded exit mode, every proof from the frozen height on. This is the asset-payments ledger's
+  proof-retention floor, which is node-local and changes no identity. After the freeze the ledger refuses every
+  intent, so what is kept stays bounded.
+
+Proofs pruned before exit mode was recorded are gone; users then need another node or a saved snapshot. Two doctor
+warnings cover this:
+- at startup, asset-payments warns when proof pruning is on without the anchor floor on a chain with an exit-mode
+  observer;
+- in exit mode, the open vault's doctor warns when this node cannot serve the status leaf's proof at the frozen height.
+
+**CIP-113 vaults (ADR-061).** `ProgrammableUserExits` builds the same ways out for a vault whose custody is the
+vault smart wallet `base(Script(PLB), Script(h))`, with the same preconditions and refusals as `UserExits`. There is
+no `refund-released`: an uncredited CIP-113 deposit leaves in `NORMAL` only by a governed sweep.
+
+| Method | Mode | Script | Signed by |
+|---|---|---|---|
+| `exitClaim` | `NORMAL`, `EXIT` | `h`'s `Exit` | anyone (the fee payer) |
+| `acceptProved` | `NORMAL` (under the referenced live anchor), `EXIT` (under the frozen root, no anchor) | `h`'s `AcceptProved`: unaccepted deposits holding only the asset, each record `CREDITED` under its origin-keyed `DepositId`, merge into one `VaultContinuationV1([])` | anyone (the fee payer) |
+| `consolidate` | `EXIT` | `e`'s `Consolidate`: two or more accepted custody outputs merge into one `VaultContinuationV1([])` | anyone (the fee payer) |
+| `balanceExit` | `EXIT` | `e`'s `BalanceExit`; `h` withdraws with the action, `e` with `DelegatedActionV1(h, action)` | the leaf's holder key |
+| `refundUncredited` | `EXIT` | `e`'s `RefundUncredited` | the deposit's refund key |
+| `refundAbsent` | `EXIT` | `e`'s `RefundAbsent` | the deposit's refund key |
+
+`acceptProved` turns a credit that the operators never accepted into custody, and `consolidate` merges fragmented
+custody in batches, so a `balanceExit` (bounded in vault inputs) can always be backed without operators.
+
+Each one is a CIP-113 transfer (`TransferAct`) laid out by `ProgrammableVaultTxAssembler`, so beyond the proofs and
+the vault's own outputs it needs the user's own L1 view of:
+- the live protocol-params UTxO, authenticated by its `ProtocolParams` token, whose dispatcher must be in an approved
+  wiring tuple (saved with the user's proofs; a re-pointed dispatcher fails closed until the user accepts it, D10
+  rule 6);
+- the registry node of every policy in the spent vault outputs (the covering node of an unregistered one), and the
+  substandard adapter's hook redeemer and state of every registered policy;
+- the reference scripts it runs: PLB, the dispatcher, the transfer delegate, the hooks, `h`, `e` (for the
+  `EXIT`-only actions) and the shard;
+- the live reward balance of each withdrawn credential (each withdrawal takes it whole; it goes to the change).
+
+`balanceExit` also takes the domain's exit key prefix (`ap/x/`). A token payout goes to a key-owned smart wallet of
+the deployment (a lovelace-only one may go to a key address); a refund pays the deposit's exact value, every token
+included, to its datum's refund smart wallet. The `gw` commands do not drive a CIP-113 vault yet: the QA tool deploys
+none (`Cip113Devnet.java` runs the deposit, `Accept` and `Settle` drill only).
+
+**The issuer can block these ways out.** Every one runs the asset's transfer logic. While the issuer's substandard
+refuses the vault (a freeze or blacklist of the custody credential, or rewritten transfer logic), the builder's
+evaluation fails and nothing is built, so no holder of that asset can leave, by any path, until the issuer lifts it;
+the protocol upgrade authority can re-wire the deployment likewise. Exits of every other vault are unaffected. This is
+the `ISSUER_CONTROLLED` label (ADR-061 D11, D14): the escape hatch protects against operators, never against the
+issuer.
+
+**Not built yet.** Snapshot publication to external stores (D8g §7) is not part of this tool.
 
 ### Open vault bootstrap order
 

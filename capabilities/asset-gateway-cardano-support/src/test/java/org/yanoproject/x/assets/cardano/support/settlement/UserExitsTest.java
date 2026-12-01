@@ -16,6 +16,7 @@ import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Optional;
+import java.util.TreeMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -205,6 +206,214 @@ class UserExitsTest {
                 world.evaluator())).isInstanceOf(UserExits.Refused.class).hasMessageContaining("not of this deposit");
         assertThatThrownBy(() -> UserExits.refundUncredited(world.openContext(PP), held, key -> Optional.empty(),
                 world.evaluator())).isInstanceOf(UserExits.Refused.class).hasMessageContaining("refund-absent");
+    }
+
+    // ------------------------------------------------------------------ accept-proved
+
+    /**
+     * A permissionless proved Accept in exit mode turns a CREDITED but unaccepted deposit into lane custody, from the
+     * frozen root alone, so a balance exit that needs it is not short of custody with the operators offline.
+     */
+    @Test
+    void aProvedAcceptInExitModeBacksABalanceExitOnBothBackends() throws Exception {
+        for (OpenVaultBackend backend : OpenVaultBackend.values()) {
+            OpenVaultWorld world = new OpenVaultWorld(backend);
+            ResolvedOutput deposit = world.deposit(LANE_A, 500, 3_000_000);
+            world.put(world.record(deposit, 900, DepositRecordV1.Status.CREDITED, DepositAdmission.Reason.NONE));
+            ExitLeafV1 leaf = new ExitLeafV1(OpenVaultWorld.HOLDER_KEY, LANE_A_ID, BigInteger.valueOf(400),
+                    BigInteger.valueOf(1_500_000));
+            world.state.put(exitKey(HOLDER), leaf.encode());
+            world.reanchor(1_001);
+            world.enterExitMode();
+            StateProof.Source frozen = key -> Optional.of(world.state.proof(key));
+            // Lane A's only accepted custody is its floor top-up: the 400 must come from the deposit.
+            world.custody.removeIf(out -> out.quantityOf(LANE_A).signum() > 0);
+            AcceptTxBuilder.Context context = new AcceptTxBuilder.Context(world.laneA, null, world.exitMode,
+                    List.of(world.vaultRef), new PayoutTxBuilder.Funding(List.of(world.fee), PayoutWorld.FEE_ADDRESS),
+                    PayoutWorld.NOW_SLOT, PayoutWorld.NOW_SLOT + 600, PP);
+
+            AcceptTxBuilder.Built accept = UserExits.acceptProved(context, List.of(deposit), frozen,
+                    world.evaluator());
+
+            world.evaluate(accept.transaction(), accept.cbor(), accept.resolvedInputs());
+            assertThat(accept.requiredSigners()).isEmpty();
+            world.utxos.remove(deposit.outpoint());
+            world.custody.add(world.add(accept.continuation()));
+            int shard = UserExits.balanceExitShard(world.pins, LANE_A, HOLDER);
+            OpenVaultTxBuilder.Built balance = UserExits.balanceExit(world.openContext(PP), LANE_A, HOLDER,
+                    OpenVaultWorld.HOLDER_KEY, PayoutWorld.cat(new byte[] {0x60}, OpenVaultWorld.HOLDER_KEY),
+                    world.custody, world.shards[shard], world.mirrors[shard], frozen, 8, world.evaluator());
+            world.evaluate(balance.transaction(), balance.cbor(), balance.resolvedInputs());
+        }
+    }
+
+    @Test
+    void acceptProvedRefusesWhatItCannotProve() {
+        OpenVaultWorld world = new OpenVaultWorld(OpenVaultBackend.AIKEN);
+        ResolvedOutput uncredited = world.deposit(LANE_A, 500, 3_000_000);
+        ResolvedOutput otherLane = world.deposit(OpenVaultWorld.LANE_B, 5, 3_000_000);
+        world.reanchor(1_001);
+        world.enterExitMode();
+        StateProof.Source frozen = key -> Optional.empty();
+        AcceptTxBuilder.Context exit = new AcceptTxBuilder.Context(world.laneA, null, world.exitMode,
+                List.of(world.vaultRef), new PayoutTxBuilder.Funding(List.of(world.fee), PayoutWorld.FEE_ADDRESS),
+                PayoutWorld.NOW_SLOT, PayoutWorld.NOW_SLOT + 600, PP);
+        assertThatThrownBy(() -> UserExits.acceptProved(exit, List.of(uncredited), frozen, world.evaluator()))
+                .isInstanceOf(UserExits.Refused.class).hasMessageContaining("refund it instead");
+        assertThatThrownBy(() -> UserExits.acceptProved(exit, List.of(otherLane), frozen, world.evaluator()))
+                .isInstanceOf(UserExits.Refused.class).hasMessageContaining("not an unaccepted deposit");
+        assertThatThrownBy(() -> UserExits.acceptProved(world.acceptContext(world.laneA, PP), List.of(uncredited),
+                frozen, world.evaluator())).isInstanceOf(UserExits.Refused.class)
+                .hasMessageContaining("references no anchor");
+    }
+
+    // ------------------------------------------------------------------ consolidate (R6)
+
+    /**
+     * Fragmented lane custody: a balance exit needing more inputs than its cap is refused with a pointer to
+     * consolidate; the permissionless Consolidate merges the fragments, and the balance exit then fits.
+     */
+    @Test
+    void fragmentedCustodyIsConsolidatedThenExitedOnBothBackends() throws Exception {
+        for (OpenVaultBackend backend : OpenVaultBackend.values()) {
+            OpenVaultWorld world = new OpenVaultWorld(backend);
+            world.state.put(exitKey(HOLDER), new ExitLeafV1(OpenVaultWorld.HOLDER_KEY, LANE_A_ID,
+                    BigInteger.valueOf(250), BigInteger.valueOf(1_500_000)).encode());
+            world.reanchor(1_001);
+            world.enterExitMode();
+            world.custody.removeIf(out -> out.quantityOf(LANE_A).signum() > 0);
+            for (int i = 0; i < 6; i++) {
+                world.custody.add(world.add(new ResolvedOutput(PayoutWorld.outpoint(0x6f, i), world.pins.address(),
+                        BigInteger.valueOf(2_000_000), PayoutWorld.assets(LANE_A, 60),
+                        Optional.of(new LaneContinuationV1(LANE_A_ID, List.of()).encode()), Optional.empty())));
+            }
+            StateProof.Source frozen = key -> Optional.of(world.state.proof(key));
+            int shard = UserExits.balanceExitShard(world.pins, LANE_A, HOLDER);
+            byte[] recipient = PayoutWorld.cat(new byte[] {0x60}, OpenVaultWorld.HOLDER_KEY);
+            assertThatThrownBy(() -> UserExits.balanceExit(world.openContext(PP), LANE_A, HOLDER,
+                    OpenVaultWorld.HOLDER_KEY, recipient, world.custody, world.shards[shard], world.mirrors[shard],
+                    frozen, 2, world.evaluator())).isInstanceOf(UserExits.Refused.class)
+                    .hasMessageContaining("consolidate");
+
+            OpenVaultTxBuilder.Built merged = UserExits.consolidate(world.openContext(PP), LANE_A, world.custody, 6,
+                    world.evaluator());
+            world.evaluate(merged.transaction(), merged.cbor(), merged.resolvedInputs());
+            assertThat(merged.requiredSigners()).isEmpty();
+            var out = merged.transaction().getBody().getOutputs().getFirst();
+            world.custody.removeIf(old -> merged.resolvedInputs().stream()
+                    .anyMatch(in -> in.outpoint().equals(old.outpoint())));
+            world.custody.add(world.add(new ResolvedOutput(new ResolvedOutput.Outpoint(merged.txId(), 0),
+                    SettleBodyCheck.addressBytes(out), out.getValue().getCoin(),
+                    new TreeMap<>(SettleBodyCheck.assets(out)), Optional.of(OpenVaultWorld.datum(out)),
+                    Optional.empty())));
+
+            OpenVaultTxBuilder.Built balance = UserExits.balanceExit(world.openContext(PP), LANE_A, HOLDER,
+                    OpenVaultWorld.HOLDER_KEY, recipient, world.custody, world.shards[shard], world.mirrors[shard],
+                    frozen, 2, world.evaluator());
+            world.evaluate(balance.transaction(), balance.cbor(), balance.resolvedInputs());
+        }
+    }
+
+    /**
+     * Codex 4: Conway withdraws a reward account whole, so a delegated EXIT action must withdraw the exit delegate's
+     * full live balance (e.g. a returned governance deposit). With a positive balance each delegated action withdraws
+     * exactly it, balances with it in the change, and passes the scripts on both backends.
+     */
+    @Test
+    void delegatedExitActionsWithdrawTheDelegatesWholePositiveBalanceOnBothBackends() throws Exception {
+        BigInteger reward = BigInteger.valueOf(2_500_000);
+        for (OpenVaultBackend backend : OpenVaultBackend.values()) {
+            OpenVaultWorld world = new OpenVaultWorld(backend);
+            ResolvedOutput held = world.deposit(OpenVaultWorld.UNLISTED, 40, 3_000_000);
+            world.put(world.record(held, 900, DepositRecordV1.Status.UNCREDITED,
+                    DepositAdmission.Reason.PENDING_LISTING));
+            world.state.put(exitKey(HOLDER), new ExitLeafV1(OpenVaultWorld.HOLDER_KEY, LANE_A_ID,
+                    BigInteger.valueOf(250), BigInteger.valueOf(1_500_000)).encode());
+            world.reanchor(1_001);
+            world.enterExitMode();
+            StateProof.Source frozen = key -> Optional.of(world.state.proof(key));
+            int shard = UserExits.balanceExitShard(world.pins, LANE_A, HOLDER);
+            List<OpenVaultTxBuilder.Built> built = List.of(
+                    UserExits.balanceExit(world.openContext(PP, reward), LANE_A, HOLDER, OpenVaultWorld.HOLDER_KEY,
+                            PayoutWorld.cat(new byte[] {0x60}, OpenVaultWorld.HOLDER_KEY), world.custody,
+                            world.shards[shard], world.mirrors[shard], frozen, 8, world.evaluator()),
+                    UserExits.consolidate(world.openContext(PP, reward), LANE_A, world.custody, 8,
+                            world.evaluator()),
+                    UserExits.refundUncredited(world.openContext(PP, reward), held, frozen, world.evaluator()));
+            for (OpenVaultTxBuilder.Built tx : built) {
+                world.evaluate(tx.transaction(), tx.cbor(), tx.resolvedInputs());
+                assertThat(tx.transaction().getBody().getWithdrawals()).singleElement()
+                        .satisfies(withdrawal -> assertThat(withdrawal.getCoin()).isEqualTo(reward));
+            }
+        }
+    }
+
+    @Test
+    void consolidateRunsInExitModeOnlyAndNeedsTwoOutputs() {
+        OpenVaultWorld world = new OpenVaultWorld(OpenVaultBackend.AIKEN);
+        world.reanchor(1_001);
+        assertThatThrownBy(() -> UserExits.consolidate(world.openContext(PP), LANE_A, world.custody, 6,
+                world.evaluator())).isInstanceOf(UserExits.Refused.class).hasMessageContaining("exit mode");
+        world.enterExitMode();
+        assertThatThrownBy(() -> UserExits.consolidate(world.openContext(PP), LANE_A, world.custody, 1,
+                world.evaluator())).isInstanceOf(UserExits.Refused.class).hasMessageContaining("at least two");
+        List<ResolvedOutput> one = world.custody.stream().filter(out -> out.quantityOf(LANE_A).signum() > 0)
+                .toList();
+        assertThatThrownBy(() -> UserExits.consolidate(world.openContext(PP), OpenVaultWorld.LANE_B, one, 6,
+                world.evaluator())).isInstanceOf(UserExits.Refused.class).hasMessageContaining("fewer than two");
+    }
+
+    // ------------------------------------------------------------------ owner rotation, recipients, snapshot checks
+
+    /**
+     * Codex 7: after ROTATE_OWNER the exit leaf stays at the stable account id but names the new holder key; the
+     * holder id and the signing key are separate inputs, and only the proved leaf's holder key may sign.
+     */
+    @Test
+    void aRotatedOwnerExitsTheStableAccountsLeafWithTheNewKey() throws Exception {
+        OpenVaultWorld world = new OpenVaultWorld(OpenVaultBackend.JULC);
+        byte[] rotatedKey = PayoutWorld.filled(28, 0xd7);
+        world.state.put(exitKey(HOLDER), new ExitLeafV1(rotatedKey, LANE_A_ID, BigInteger.valueOf(250),
+                BigInteger.valueOf(1_500_000)).encode());
+        world.reanchor(1_001);
+        world.enterExitMode();
+        StateProof.Source frozen = key -> Optional.of(world.state.proof(key));
+        int shard = UserExits.balanceExitShard(world.pins, LANE_A, HOLDER);
+        byte[] recipient = PayoutWorld.cat(new byte[] {0x60}, rotatedKey);
+
+        OpenVaultTxBuilder.Built built = UserExits.balanceExit(world.openContext(PP), LANE_A, HOLDER, rotatedKey,
+                recipient, world.custody, world.shards[shard], world.mirrors[shard], frozen, 8, world.evaluator());
+        world.evaluate(built.transaction(), built.cbor(), built.resolvedInputs());
+        assertThat(built.requiredSigners()).singleElement().isEqualTo(rotatedKey);
+        assertThatThrownBy(() -> UserExits.balanceExit(world.openContext(PP), LANE_A, HOLDER,
+                OpenVaultWorld.HOLDER_KEY, recipient, world.custody, world.shards[shard], world.mirrors[shard],
+                frozen, 8, world.evaluator())).isInstanceOf(UserExits.Refused.class).hasMessageContaining("holder key");
+    }
+
+    /** Codex 8: a recipient pays a key by network and payment credential, whatever its stake part. */
+    @Test
+    void aRecipientPaysAKeyByNetworkAndPaymentCredential() {
+        byte[] key = PayoutWorld.filled(28, 0x41);
+        assertThat(UserExits.paysKey(PayoutWorld.cat(new byte[] {0x60}, key), key, 0)).isTrue();
+        assertThat(UserExits.paysKey(PayoutWorld.cat(new byte[] {0x00}, key, PayoutWorld.filled(28, 0x99)), key, 0))
+                .isTrue();
+        assertThat(UserExits.paysKey(PayoutWorld.cat(new byte[] {0x61}, key), key, 0)).isFalse();
+        assertThat(UserExits.paysKey(PayoutWorld.cat(new byte[] {0x70}, key), key, 0)).isFalse();
+        assertThat(UserExits.paysKey(PayoutWorld.cat(new byte[] {0x60}, PayoutWorld.filled(28, 0x42)), key, 0))
+                .isFalse();
+        assertThat(UserExits.paysKey(new byte[] {0x60}, key, 0)).isFalse();
+    }
+
+    /** Codex 5, 9: a saved absence proof must be of the exact key under the exact root. */
+    @Test
+    void anAbsenceProofIsCheckedForItsKeyAndRoot() {
+        OpenVaultWorld world = new OpenVaultWorld(OpenVaultBackend.JULC);
+        byte[] key = "ap/forced/missing".getBytes(StandardCharsets.US_ASCII);
+        var absence = world.state.absence(key);
+        assertThat(UserExits.provesAbsent(absence, key, world.state.root())).isTrue();
+        assertThat(UserExits.provesAbsent(absence, "ap/forced/other".getBytes(StandardCharsets.US_ASCII),
+                world.state.root())).isFalse();
+        assertThat(UserExits.provesAbsent(absence, key, PayoutWorld.filled(32, 1))).isFalse();
     }
 
     private static StateProof.Source anchored(OpenVaultWorld world) {

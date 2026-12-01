@@ -1,8 +1,9 @@
 # ADR-061 — Custody of CIP-113 programmable tokens in the asset gateway
 
-- **Status:** Proposed (2026-11-28, r5). Three decisions were taken by the maintainer before
+- **Status:** Accepted (2026-12-01, r7). Three decisions were taken by the maintainer before
   drafting (§1.3); the open questions are in §13. r2 to r4 answer three review rounds by Fable and
-  Codex; r5 aligns the text with the C1/C2 implementation and its review fixes (revision history).
+  Codex; r5 aligns the text with the C1/C2 implementation and its review fixes; r6 records the
+  user-side exits; r7 records acceptance (revision history).
 - **Extends:** ADR-059 r23, the Cardano asset gateway and its custody profile
   `anchored-claim-vault-v1` (PR #111).
 - **Issues:** [#110](https://github.com/bloxbean/yano-x/issues/110) (generic Cardano asset ingress
@@ -1064,8 +1065,30 @@ Reconciliation counts only spendable custody (D14(a)).
 - **Datum indexes** are exact unsigned 64-bit values through decoding, the claim and the
   `DepositId` hash.
 
-*Deferred (r5):* the proved CIP-113 `Accept` and the relayer's CIP-113 `Exit` (the SDK and
-third-party builders use the assembler directly); live reward-balance reads (the host offers no
+*User-side exits (r6).* `ProgrammableUserExits` (`asset-gateway-cardano-support`) builds the ways
+out a user submits without an operator or a member signature, from L1 outputs and state proofs that
+any node or a saved file serves, each laid out by the assembler as a `TransferAct`:
+
+| Method | Mode | Action | Signed by |
+|---|---|---|---|
+| `exitClaim` | `NORMAL`, `EXIT` | `h`'s `Exit` of one reserved claim (`ProgrammableSettlement.exit`) | the fee payer |
+| `acceptProved` | `NORMAL` (live anchor), `EXIT` (frozen root, no anchor) | `h`'s `AcceptProved`, keyed by the origin `DepositId` | the fee payer |
+| `consolidate` | `EXIT` | `e`'s `Consolidate` | the fee payer |
+| `balanceExit` | `EXIT` | `e`'s `BalanceExit` | the leaf's holder key |
+| `refundUncredited`, `refundAbsent` | `EXIT` | `e`'s refunds | the deposit's refund key |
+
+For the `EXIT`-only actions `h` withdraws with the action and `e` with
+`DelegatedActionV1(h, action)`. Each builder checks the preconditions `UserExits` checks for the open
+vault, refuses with a plain reason, and evaluates every script before returning. Besides the proofs,
+offline data must include the approved wiring tuple (the user's builder fails closed on a re-pointed
+dispatcher until the user accepts it, D10 rule 6), the live params UTxO, the registry nodes and hook
+data of the spent policies, the reference scripts, the live reward balance of each withdrawn
+credential (each withdrawal takes it whole, D10 rule 4), and, for `balanceExit`, the domain's exit key
+prefix. The QA tool's `gw` commands do not drive a CIP-113 vault yet.
+
+*Deferred (r5; r6):* *(r6: the proved `Accept` and `Exit` are built for users, above.)* The node's
+CIP-113 wiring of both: the relayer's CIP-113 `Exit`, and the acceptor's proved `Accept` fallback
+(the owner's co-signed `Accept` is built); live reward-balance reads (the host offers no
 reward-account read to an effect, so the runtime withdraws zero and a positive balance makes the
 transaction fail on L1 until it is rebuilt); an adapter for any substandard other than the Yano X
 test substandard; the `DepositId`-keyed `SWEEP_UNATTRIBUTED` reservation (059 has no governed sweep
@@ -1097,6 +1120,16 @@ issuer lifts the freeze later, the exit-mode spends work again, against the same
 
 **This is the stated limit.** The escape hatch protects against operators, never against the
 issuer. Every user surface says so (D14).
+
+*(r6)* **Known limits of the user-side exits (D10).**
+- **Exact-value refunds.** `RefundUncredited` and `RefundAbsent` pay the deposit's exact value, with
+  no lovelace top-up (unlike the open vault's V25 in ADR-065). If the minimum UTxO of the refund
+  output rises above the deposit's lovelace, the refund fails until a future script version allows a
+  top-up. ADR-059's dedicated vaults have the same limit (059-D8g §7).
+- **Beneficiary length.** A deposit whose datum fails only because its beneficiary is not 28 bytes is
+  not deposit-shaped here, so it has no exit-mode path; it leaves only by a governed sweep in
+  `NORMAL`. The open vault refunds such a deposit in `EXIT` (ADR-065 r8). This is a candidate for a
+  future script version.
 
 ### D12. Supported deployments and substandards (question i)
 
@@ -1207,6 +1240,10 @@ descriptor. It is shown on every 059-D18 surface next to the domain label. It st
 7. After a seizure the gateway pauses only the co-signed path. Proof exits continue, so the loss
    falls on the holders who exit last.
 8. Every asset under the same policy shares one freeze (D1).
+9. *(r6)* Every exit path runs the asset's transfer logic: `Exit`, `BalanceExit`, proved `Accept`,
+   `Consolidate` and both refunds. So the issuer, or the CIP-113 upgrade authority, can block every
+   exit of that asset, including the refund of a mixed deposit that holds it. A token that is not
+   registered in CIP-113 never blocks a refund.
 
 The substandard's own powers (D12 item 4) are listed with the issuer's name.
 
@@ -1772,3 +1809,16 @@ under the devnet's protocol version.
   - D14: `ASSET_HOLD`, `ASSET_RESUME` and `ASSET_REWIRE` run on the governed route.
   - §10 P4: finding 7's copy is the origin-valid `DEPOSIT`, `UNCREDITED(INELIGIBLE_ACTION)`, and the
     original output is `RECREATED`.
+- **r6** (2026-11-30): records the user-side CIP-113 exits built with ADR-059 M4a. The scripts are
+  unchanged.
+  - D10: `ProgrammableUserExits` (`exitClaim` in `NORMAL` and `EXIT`, `acceptProved`, `consolidate`,
+    `balanceExit`, `refundUncredited`, `refundAbsent`) and `ProgrammableSettlement.exit`; the offline
+    data a user needs, including the approved wiring tuple and the exit key prefix. The r5 deferred
+    list now keeps the node's CIP-113 `Exit` relaying and proved `Accept` fallback.
+  - D11: known limits: exact-value refunds with no lovelace top-up, so a min-UTxO rise can block a
+    refund until a future script version; no exit-mode path for a deposit whose only fault is the
+    beneficiary length.
+  - D14: label item 9: every exit path runs the asset's transfer logic, so the issuer or the
+    upgrade authority can block every exit of that asset, including refunds of mixed deposits
+    holding it; unregistered tokens never block a refund.
+- **r7** (2026-12-01): status Proposed → Accepted, by the maintainer. No design change.

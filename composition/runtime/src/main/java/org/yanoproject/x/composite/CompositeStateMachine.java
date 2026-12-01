@@ -41,6 +41,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.Optional;
 import java.util.Set;
 
@@ -468,6 +469,19 @@ public final class CompositeStateMachine implements AppStateMachine {
         }
         if (!workflowStatuses.isEmpty()) status.put("workflows", Map.copyOf(workflowStatuses));
         return Map.copyOf(status);
+    }
+
+    /** The lowest floor any component of the active profile names, each read through its own namespace. */
+    @Override
+    public OptionalLong proofRetentionFloor(AppStateReader committedState) {
+        OptionalLong lowest = OptionalLong.empty();
+        for (ComponentBinding component : runtimeForState(committedState).components()) {
+            OptionalLong floor = Objects.requireNonNull(component.product().proofRetentionFloor(
+                    NamespacedStateViews.reader(component.descriptor().componentId(), committedState)),
+                    "component proofRetentionFloor");
+            if (floor.isPresent() && (lowest.isEmpty() || floor.getAsLong() < lowest.getAsLong())) lowest = floor;
+        }
+        return lowest;
     }
 
     @Override

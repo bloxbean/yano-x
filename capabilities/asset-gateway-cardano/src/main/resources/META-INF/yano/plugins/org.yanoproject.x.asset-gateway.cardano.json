@@ -32,6 +32,11 @@
     },
     {
       "kind": "l1-observer",
+      "name": "asset-forced-withdrawal-v1",
+      "provider": "org.yanoproject.x.assets.cardano.gateway.AssetForcedWithdrawalObserverProvider"
+    },
+    {
+      "kind": "l1-observer",
       "name": "asset-cip113-wiring-v1",
       "provider": "org.yanoproject.x.assets.cardano.gateway.Cip113WiringObserverProvider"
     },

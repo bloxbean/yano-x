@@ -96,3 +96,19 @@ settlement_batch_v1 = [1, vault_id: hash32, shard_index: 0 .. 15,
 ;   asset-gateway/domain-status     empty             -> domain_status_v1 bytes, or empty
 ;   asset-gateway/claim-count       empty             -> [count: uint]
 ;   asset-gateway/claim-by-sequence [sequence: uint]  -> claim_id, or empty
+
+; ---------------------------------------------------------------------------
+; asset-forced-withdrawal-v1 (D8g R1, R4), schema "asset-forced-withdrawal-claim-v1".
+; kind 0: an output at the exact pinned inbox address carrying the request token request_id of
+; the pinned inbox policy; event ordinal = the output index. request is the decoded
+; ForcedWithdrawalV1 inline datum, or [] when it is not well formed (or the output does not carry
+; exactly that one token): the consumer records REJECTED(MALFORMED), never nothing.
+; kind 1: the transaction burns request token request_id; event ordinal = the transaction's output
+; count + the token's position among the burned names in ascending byte order; request is [].
+; ---------------------------------------------------------------------------
+forced_request = [account_id: bytes .size 28, vault_id: hash32,
+  amount: u64,                         ; 0 = ALL; an exact amount is 1 .. 2^64 - 1
+  recipient: raw_addr, requester_key_hash: bytes .size 28, posted_at_ms: uint]
+forced_withdrawal_observation_v1 = [1, kind: 0 / 1, domain_id: hash32, tx_id: hash32,
+  event_ordinal: index, slot: uint, block_hash: hash32, request_id: hash32,
+  request: [] / forced_request]        ; [] exactly for kind 1, or for a malformed request

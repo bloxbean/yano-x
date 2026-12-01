@@ -72,11 +72,15 @@ final class ProgrammableWorld {
     final ProgrammableVaultTxAssembler.Deployment deployment;
     final ProgrammableBackend.Parameters parameters;
     final ProgrammableBackend.Custody custody;
+    final ProgrammableBackend backend;
+    final ShardBackend shardBackend;
     final ShardBackend.ShardScript shard;
     final Cip113Wiring.ApprovedTuple tuple;
     final ResolvedOutput params;
     final List<ResolvedOutput> nodes;
     final PayoutWorld base = new PayoutWorld(PayoutWorld.TOKEN);
+    /** The exit-mode thread: the base world's {@code NORMAL} thread until {@link #enterExitMode}. */
+    ResolvedOutput exitMode = base.exitMode;
 
     ProgrammableWorld() throws Exception {
         this(ProgrammableBackend.JULC, ShardBackend.JULC, false);
@@ -84,6 +88,17 @@ final class ProgrammableWorld {
 
     /** {@code sharedHook}: both registered policies name the same hook credential. */
     ProgrammableWorld(ProgrammableBackend backend, ShardBackend shardBackend, boolean sharedHook) throws Exception {
+        this(backend, shardBackend, sharedHook, false);
+    }
+
+    /**
+     * {@code refusingHook}: the vault asset's transfer hook fails every transaction, as a substandard that froze the
+     * vault's credential would (ADR-061 D11).
+     */
+    ProgrammableWorld(ProgrammableBackend backend, ShardBackend shardBackend, boolean sharedHook,
+                      boolean refusingHook) throws Exception {
+        this.backend = backend;
+        this.shardBackend = shardBackend;
         String text = blueprint();
         Program protocolParams = applied(text, "protocol_params.protocol_params.mint", seed(0xd1));
         paramsPolicy = hash(protocolParams);
@@ -103,7 +118,7 @@ final class ProgrammableWorld {
                 PlutusData.bytes(transfer), PlutusData.bytes(thirdParty), PlutusData.bytes(new byte[28])));
         issuanceLogic = hash(applied(text, "issuance_logic.issuance_logic.withdraw", plbCredential,
                 PlutusData.bytes(registryPolicy), PlutusData.bytes(paramsPolicy), PlutusData.integer(BOUND)));
-        hookA = register(hook(1));
+        hookA = register(refusingHook ? refusing(1) : hook(1));
         hookB = sharedHook ? hookA : register(hook(2));
         deployment = new ProgrammableVaultTxAssembler.Deployment(plb, paramsPolicy, registryPolicy, 0, BOUND);
         parameters = new ProgrammableBackend.Parameters(PayoutWorld.DOMAIN, PayoutWorld.TOKEN, 0, 0,
@@ -204,8 +219,8 @@ final class ProgrammableWorld {
         return new VaultPins(vaultId(), PayoutWorld.TOKEN, 0, custody.custodyHash(), vaultWallet(),
                 PayoutWorld.SHARD_POLICY, shard.scriptHash(), shard.address(), b.anchor(), PayoutWorld.EXIT_POLICY,
                 PayoutWorld.EXIT_HASH, PayoutWorld.CLAIM_PREFIX, PayoutWorld.DEPOSIT_PREFIX, PayoutWorld.STATUS_KEY,
-                BigInteger.valueOf(PayoutWorld.FLOOR), 16, 8, PayoutWorld.MAX_PAUSE, ShardBackend.JULC,
-                Optional.of(new VaultPins.Programmable(deployment, custody.exitDelegateHash(), ProgrammableBackend.JULC,
+                BigInteger.valueOf(PayoutWorld.FLOOR), 16, 8, PayoutWorld.MAX_PAUSE, shardBackend,
+                Optional.of(new VaultPins.Programmable(deployment, custody.exitDelegateHash(), backend,
                         params.address(), nodes.getFirst().address(), List.of(), Cip113L1.TEST_SUBSTANDARD)));
     }
 
@@ -220,6 +235,25 @@ final class ProgrammableWorld {
 
     Hash32 vaultId() {
         return GatewayIds.vaultId(PayoutWorld.DOMAIN, PayoutWorld.TOKEN, 0);
+    }
+
+    // ------------------------------------------------------------------ the anchored state and exit mode
+
+    /** Writes {@code entries} into the anchored state and re-anchors it at {@code height}. */
+    void anchor(Map<byte[], byte[]> entries, long height) {
+        entries.forEach(base.state::put);
+        base.anchor(List.of(), height);
+        add(base.anchor);
+    }
+
+    /** Moves the exit-mode thread to {@code EXIT(root, height, ms)}, freezing the anchored state as it now is. */
+    void enterExitMode() {
+        utxos.remove(exitMode.outpoint());
+        com.bloxbean.cardano.client.plutus.spec.PlutusData exit = ConstrPlutusData.of(1,
+                BytesPlutusData.of(base.state.root()), BigIntPlutusData.of(base.anchorHeight),
+                BigIntPlutusData.of(PayoutWorld.NOW_MS - PayoutWorld.HOUR));
+        exitMode = add(new ResolvedOutput(outpoint(0x64, 1), exitMode.address(), exitMode.lovelace(),
+                new TreeMap<>(exitMode.assets()), Optional.of(serialize(exit)), Optional.empty()));
     }
 
     // ------------------------------------------------------------------ evaluation
@@ -265,6 +299,12 @@ final class ProgrammableWorld {
         byte[] single = HexFormat.of().parseHex(code.group(1));
         Program template = JulcScriptAdapter.toProgram(HexFormat.of().formatHex(FlatTemplates.cborBytes(single)));
         return template.applyParams(params);
+    }
+
+    /** A test transfer hook that always fails; {@code salt} names it. */
+    private static Program refusing(int salt) {
+        return Program.plutusV3(Term.lam("salt", Term.lam("ctx", Term.error())))
+                .applyParams(PlutusData.bytes(new byte[] {(byte) salt}));
     }
 
     /** A test transfer hook that always passes; {@code salt} names it. */
