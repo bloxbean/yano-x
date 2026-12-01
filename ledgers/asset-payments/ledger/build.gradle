@@ -39,6 +39,8 @@ dependencies {
     // ADR-066 D8: the composite domain API test commits a real canonical composite profile, and the payments
     // component runs inside a declarative composite.
     testImplementation project(':composition:runtime')
+    // ADR-066 D8 (Codex N2): the host's catalog facade around the installed payments plugin.
+    testImplementation project(':framework:host-adapter')
     // C2: the chain's settings go through the framework's config parser into the provider.
     testImplementation project(':framework:config')
     // The in-process ingress test drives real L1 block bytes through the deposit observer.

@@ -265,6 +265,12 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     }
 
     /**
+     * ADR-066 D8 (Codex N18): the after-commit queue header ({@code ~after/head}, canonical scalars), or empty when the
+     * ledger never queued an event, for the doctor's check of dropped events.
+     */
+    static final String AFTER_QUEUE = "asset-payments/after-queue";
+
+    /**
      * Every query path {@link #query} serves. A composite reaches a component's queries only through the scoped
      * paths its capability manifest declares (ADR-066 D8 item 4), so this is the whole list.
      */
@@ -284,7 +290,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             ControlViews.CONTROLS_SETTINGS, ControlViews.KYC_STATUS, ControlViews.BLOCK_TIME, ControlViews.KYC_ENTRY,
             ControlViews.KYC_VERIFIER, ControlViews.KYC_VERIFIERS,
             OpenVaultViews.OPEN_VAULT_STATE, OpenVaultViews.DEPOSIT_ACTIONS, OpenVaultViews.HELD_ACTIONS,
-            OpenVaultViews.CREDIT_PROBE);
+            OpenVaultViews.CREDIT_PROBE, AFTER_QUEUE);
 
     /**
      * ADR-066 D8 item 4: the ledger as one component, with the topics it executes and the query subjects it serves.
@@ -518,7 +524,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 context.l1ObservationAt(context.originalMessageIndex(visible))
                         .map(SequencedL1Observation::observation)
                         .ifPresent(observation -> recordGateFact(state, topic, observation, block));
-            } else if (AssetPaymentsContract.INTENT_TOPIC.equals(topic)) {
+            } else if (AssetPaymentsContract.INTENT_TOPIC.equals(topic) && settings.componentId().isEmpty()) {
+                // Codex N5: a composite component takes intents only through its ingress and the kernel.
                 processIntent(state, message, context.originalMessageIndex(visible), block);
             } else if (PaymentsGovernanceV1.TOPIC.equals(topic)) {
                 processGovernance(state, message, block);
@@ -898,32 +905,12 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         StagedStore staged = new StagedStore(StagedStore.guarded(state));
         DepositAdmission.Outcome outcome;
         try {
-            if (creditProgrammableDeposit(staged, observation, height)) {
-                commitDeposit(state, staged, emit);
-                return;
+            if (creditProgrammableDeposit(staged, observation, height)
+                    || creditOpenDeposit(staged, observation, height)) {
+                outcome = null; // these paths count their own outcomes
+            } else {
+                outcome = creditDedicated(staged, observation, height);
             }
-            if (creditOpenDeposit(staged, observation, height)) {
-                commitDeposit(state, staged, emit);
-                return;
-            }
-            byte[] anchor = observation.anchor() instanceof L1Observation.TransactionAnchor tx
-                    ? tx.transactionHash() : null;
-            long slot = observation.slot();
-            // ADR-065 D16: after the exit-mode freeze nothing is credited; deposits are recorded as paused.
-            boolean frozen = frozen(staged);
-            DepositAdmission admission = new DepositAdmission(AssetPaymentsContract.PREFIX,
-                    settings.depositObserverId(), vaultId -> registry(staged, vaultId)
-                    .filter(entry -> dedicatedIds.contains(entry.vaultId())).map(entry ->
-                    new DepositAdmission.VaultBinding(entry.vaultId(), entry.asset(),
-                            !frozen && entry.status().depositsEnabled() && slot >= entry.activeFromSlot())));
-            AssetAccounts accounts = new AssetAccounts(AssetPaymentsContract.PREFIX, staged);
-            outcome = admission.admit(staged, new DepositAdmission.ObservedDeposit(
-                    observation.observerId(), anchor, observation.eventOrdinal(), slot, observation.blockHash(),
-                    observation.claim()), height, candidate -> refuseCredit(staged, accounts, candidate));
-            outcome.credit().ifPresent(credit -> accounts.credit(credit.vaultId(), credit.beneficiary(),
-                    account(staged, credit.beneficiary()).orElseThrow().keyHash(), credit.amount(),
-                    credit.minAdaCredit()));
-            commitDeposit(state, staged, emit);
         } catch (StagedStore.StoreFailure failure) {
             throw failure.original();
         } catch (RuntimeException unexpected) {
@@ -931,7 +918,47 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             dropped("deposit", height, unexpected);
             return;
         }
-        observe("deposit", () -> diagnostics.count(depositKey(outcome)));
+        // ADR-066 D8 (Codex N6): the deposit and its after-commit events are one guarded write set; a store failure
+        // fails the block, and only an event's own unencodable content is recorded as dropped.
+        List<String> drops = new ArrayList<>();
+        try {
+            for (DepositRecordV1 record : depositRecords(staged, emit)) {
+                if (offer(staged, emit, AssetPaymentsKernel.DEPOSIT_RECORDED, () -> depositEvent(staged, record,
+                        emit))) {
+                    drops.add(AssetPaymentsKernel.DEPOSIT_RECORDED);
+                }
+            }
+            staged.commit();
+        } catch (StagedStore.StoreFailure failure) {
+            throw failure.original();
+        }
+        countDrops(drops);
+        if (outcome != null) {
+            DepositAdmission.Outcome counted = outcome;
+            observe("deposit", () -> diagnostics.count(depositKey(counted)));
+        }
+    }
+
+    /** A dedicated vault's deposit, admitted and credited in {@code staged}. */
+    private DepositAdmission.Outcome creditDedicated(StagedStore staged, L1Observation observation, long height) {
+        byte[] anchor = observation.anchor() instanceof L1Observation.TransactionAnchor tx
+                ? tx.transactionHash() : null;
+        long slot = observation.slot();
+        // ADR-065 D16: after the exit-mode freeze nothing is credited; deposits are recorded as paused.
+        boolean frozen = frozen(staged);
+        DepositAdmission admission = new DepositAdmission(AssetPaymentsContract.PREFIX,
+                settings.depositObserverId(), vaultId -> registry(staged, vaultId)
+                .filter(entry -> dedicatedIds.contains(entry.vaultId())).map(entry ->
+                new DepositAdmission.VaultBinding(entry.vaultId(), entry.asset(),
+                        !frozen && entry.status().depositsEnabled() && slot >= entry.activeFromSlot())));
+        AssetAccounts accounts = new AssetAccounts(AssetPaymentsContract.PREFIX, staged);
+        DepositAdmission.Outcome outcome = admission.admit(staged, new DepositAdmission.ObservedDeposit(
+                observation.observerId(), anchor, observation.eventOrdinal(), slot, observation.blockHash(),
+                observation.claim()), height, candidate -> refuseCredit(staged, accounts, candidate));
+        outcome.credit().ifPresent(credit -> accounts.credit(credit.vaultId(), credit.beneficiary(),
+                account(staged, credit.beneficiary()).orElseThrow().keyHash(), credit.amount(),
+                credit.minAdaCredit()));
+        return outcome;
     }
 
     /**
@@ -1193,7 +1220,6 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             result = confirmation.apply(staged, new PayoutConfirmation.ObservedPayout(
                     observation.observerId(), anchor, observation.eventOrdinal(), observation.slot(),
                     observation.blockHash(), observation.claim()), block.height(), block.timestamp());
-            staged.commit();
         } catch (StagedStore.StoreFailure failure) {
             throw failure.original();
         } catch (RuntimeException unexpected) {
@@ -1201,17 +1227,25 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             dropped("payout", block.height(), unexpected);
             return;
         }
-        if (emit != null && result.disposition() == PayoutConfirmation.Disposition.RECORDED) {
-            byte[] txId = observation.anchor() instanceof L1Observation.TransactionAnchor tx
-                    ? tx.transactionHash() : new byte[0];
-            List<ClaimLeafV1> paid = new ArrayList<>();
-            result.claims().stream().filter(claim -> claim.outcome() == PayoutConfirmation.Outcome.PAID)
-                    .forEach(claim -> claim.leaf().ifPresent(paid::add));
-            result.governed().forEach(governed -> paid.add(governed.leaf()));
-            for (ClaimLeafV1 leaf : paid) {
-                offer(state, emit, AssetPaymentsKernel.PAYOUT_CONFIRMED, () -> payoutEvent(state, leaf, txId, emit));
+        // ADR-066 D8 (Codex N6, N14): one event per claim result that newly became PAID, in the step's guarded write
+        // set.
+        List<String> drops = new ArrayList<>();
+        try {
+            if (emit != null && result.disposition() == PayoutConfirmation.Disposition.RECORDED) {
+                byte[] txId = observation.anchor() instanceof L1Observation.TransactionAnchor tx
+                        ? tx.transactionHash() : new byte[0];
+                for (ClaimLeafV1 leaf : newlyPaid(result)) {
+                    if (offer(staged, emit, AssetPaymentsKernel.PAYOUT_CONFIRMED,
+                            () -> payoutEvent(staged, leaf, txId, emit))) {
+                        drops.add(AssetPaymentsKernel.PAYOUT_CONFIRMED);
+                    }
+                }
             }
+            staged.commit();
+        } catch (StagedStore.StoreFailure failure) {
+            throw failure.original();
         }
+        countDrops(drops);
         observe("payout", () -> countPayout(result, block.timestamp()));
     }
 
@@ -1427,17 +1461,23 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         // A store failure escapes (the block is retried); only the observation's own errors are decided here.
         StagedStore staged = new StagedStore(StagedStore.guarded(state));
         String counted;
+        List<String> drops = new ArrayList<>();
         try {
             counted = forced(staged, observation, block);
+            // ADR-066 D8 (Codex N6): a request recorded by this step (not a duplicate, a burn or an ignored
+            // observation), its event in the same guarded write set.
+            if (emit != null && (counted.startsWith("rejected.") || counted.equals("reserved")
+                    || counted.equals("released"))) {
+                if (offer(staged, emit, AssetPaymentsKernel.FORCED_RECORDED,
+                        () -> forcedEvent(staged, observation, emit))) {
+                    drops.add(AssetPaymentsKernel.FORCED_RECORDED);
+                }
+            }
             staged.commit();
         } catch (StagedStore.StoreFailure failure) {
             throw failure.original();
         }
-        // ADR-066 D8: a request recorded by this step (not a duplicate, a burn or an ignored observation).
-        if (emit != null && (counted.startsWith("rejected.") || counted.equals("reserved")
-                || counted.equals("released"))) {
-            offer(state, emit, AssetPaymentsKernel.FORCED_RECORDED, () -> forcedEvent(state, observation, emit));
-        }
+        countDrops(drops);
         observe("forced", () -> diagnostics.count("forced." + counted));
     }
 
@@ -1882,21 +1922,41 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     }
 
     /**
-     * Offers one after-commit event once its step has committed. Building it never fails the step: an event that
-     * cannot be built is recorded as dropped, like one that does not fit the queue.
+     * Offers one after-commit event into its step's guarded write set. Building it never fails the step: an event
+     * whose content cannot be built or encoded is recorded as dropped, like one that does not fit the queue. A
+     * {@link StagedStore.StoreFailure} is never caught here; the caller rethrows it and the block fails.
+     *
+     * @return whether the subscribed event was dropped
      */
-    private void offer(AssetAccounts.Store state, Emit emit, String event,
-                       java.util.function.Supplier<Map<String, Object>> fields) {
-        if (emit == null || !emit.subscription().subscribes(event)) return;
+    private boolean offer(StagedStore staged, Emit emit, String event,
+                          java.util.function.Supplier<Map<String, Object>> fields) {
+        if (emit == null || !emit.subscription().subscribes(event)) return false;
         byte[] payload;
         try {
             payload = TransitionScalars.encode(fields.get());
         } catch (StagedStore.StoreFailure failure) {
-            throw failure.original();
+            throw failure;
         } catch (RuntimeException unbuildable) {
             payload = null;
         }
-        AfterCommitEvents.offer(afterStore(state), emit.subscription(), event, payload, emit.origin());
+        return AfterCommitEvents.offer(afterStore(staged), emit.subscription(), event, payload, emit.origin())
+                .isEmpty();
+    }
+
+    /**
+     * ADR-066 D8 (Codex N14): the claims a recorded payout newly made {@code PAID}, from its claim results only. A
+     * governed claim is also reported among {@code governed()}, for the counters; it fires once.
+     */
+    static List<ClaimLeafV1> newlyPaid(PayoutConfirmation.Result result) {
+        if (result.disposition() != PayoutConfirmation.Disposition.RECORDED) return List.of();
+        return result.claims().stream().filter(claim -> claim.outcome() == PayoutConfirmation.Outcome.PAID)
+                .flatMap(claim -> claim.leaf().stream()).toList();
+    }
+
+    /** Codex N18: dropped after-commit events are counted, and a doctor flags a non-zero count. */
+    private void countDrops(List<String> drops) {
+        if (drops.isEmpty()) return;
+        observe("after", () -> drops.forEach(event -> diagnostics.count("after.dropped." + event)));
     }
 
     private static AfterCommitEvents.Store afterStore(AssetAccounts.Store state) {
@@ -1907,8 +1967,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         };
     }
 
-    /** Commits a deposit step, then offers one {@code deposit.recorded} event per deposit record it wrote. */
-    private void commitDeposit(AssetAccounts.Store state, StagedStore staged, Emit emit) {
+    /** The deposit records a step wrote, for one {@code deposit.recorded} event each. */
+    private List<DepositRecordV1> depositRecords(StagedStore staged, Emit emit) {
         List<DepositRecordV1> recorded = new ArrayList<>();
         if (emit != null && emit.subscription().subscribes(AssetPaymentsKernel.DEPOSIT_RECORDED)) {
             for (StateMutation write : staged.mutations()) {
@@ -1916,15 +1976,14 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 try {
                     DepositRecordV1 record = DepositRecordV1.decode(write.value());
                     if (Arrays.equals(write.key(), depositRecordKey(record.depositId()))) recorded.add(record);
+                } catch (StagedStore.StoreFailure failure) {
+                    throw failure;
                 } catch (RuntimeException notARecord) {
                     // Another write of the step.
                 }
             }
         }
-        staged.commit();
-        for (DepositRecordV1 record : recorded) {
-            offer(state, emit, AssetPaymentsKernel.DEPOSIT_RECORDED, () -> depositEvent(state, record, emit));
-        }
+        return recorded;
     }
 
     private Map<String, Object> depositEvent(AssetAccounts.Store state, DepositRecordV1 record, Emit emit) {
@@ -2028,6 +2087,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 case OpenVaultQueries.OPEN_VAULT_GATE -> store.get(AssetPaymentsContract.openVaultGateKey())
                         .orElse(new byte[0]);
                 case OpenVaultQueries.EXIT_MODE -> store.get(AssetPaymentsContract.exitModeKey()).orElse(new byte[0]);
+                case AFTER_QUEUE -> store.get(AfterCommitEvents.headerKey()).orElse(new byte[0]);
                 case SettlementQueries.VAULT_COUNTERS -> {
                     Hash32 vaultId = Hash32.of(request);
                     if (registry(store, vaultId).isEmpty()) {

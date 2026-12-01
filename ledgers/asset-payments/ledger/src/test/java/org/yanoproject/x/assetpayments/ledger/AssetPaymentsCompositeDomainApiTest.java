@@ -63,7 +63,8 @@ class AssetPaymentsCompositeDomainApiTest {
     int nonce;
 
     static Map<String, String> settings() {
-        Map<String, String> settings = new LinkedHashMap<>(AssetPaymentsDomainApiTest.settings());
+        // A payments component always has the escape hatch (ADR-066 D8, Fable M1).
+        Map<String, String> settings = new LinkedHashMap<>(AssetPaymentsForcedWithdrawalTest.dedicated());
         settings.put("machines.asset-payments.component-id", COMPONENT);
         return settings;
     }

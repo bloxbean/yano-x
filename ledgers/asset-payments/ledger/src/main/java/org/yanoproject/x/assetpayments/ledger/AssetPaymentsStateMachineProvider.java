@@ -10,6 +10,7 @@ import org.yanoproject.x.framework.api.appchain.AppStateMachine;
 import org.yanoproject.x.framework.api.appchain.AppStateMachineContext;
 import org.yanoproject.x.framework.api.appchain.AppStateMachineProvider;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
@@ -61,7 +62,15 @@ public final class AssetPaymentsStateMachineProvider implements AppStateMachineP
      */
     static Map<String, String> settings(AppStateMachineContext context) {
         Map<String, String> expanded = AssetPaymentsSettings.expandComponentConfiguration(context.settings());
-        if (context.componentId().isEmpty()) return expanded;
+        if (context.componentId().isEmpty()) {
+            // Codex N4: only a composite gives the ledger a component id; a standalone chain configuring one would
+            // derive another chain's script parameters.
+            if (expanded.containsKey(COMPONENT_ID)) {
+                throw new IllegalArgumentException(COMPONENT_ID + " is set only by a composite for its payments"
+                        + " component; a standalone chain configures none (ADR-066 D8)");
+            }
+            return expanded;
+        }
         String id = context.componentId().get();
         if (id.length() > MAX_COMPONENT_ID) {
             throw new IllegalArgumentException("asset-payments component id '" + id + "' is longer than "
@@ -76,6 +85,26 @@ public final class AssetPaymentsStateMachineProvider implements AppStateMachineP
         Map<String, String> withId = new java.util.LinkedHashMap<>(expanded);
         withId.put(COMPONENT_ID, id);
         return withId;
+    }
+
+    /**
+     * ADR-066 D8 (Codex N5): a payments component owns every topic its own {@code apply} handles, so no observation,
+     * governance, issuer or KYC message can reach the binding workflow instead; and it never owns the standalone intent
+     * topic, whose intents a composite takes only through its ingress and the kernel.
+     */
+    static void checkOwnedTopics(AssetPaymentsSettings settings, AppStateMachineContext context) {
+        if (context.componentId().isEmpty()) return;
+        List<String> owned = context.componentOwnedTopics();
+        if (owned.contains(AssetPaymentsContract.INTENT_TOPIC)) {
+            throw new IllegalArgumentException("a payments component cannot own " + AssetPaymentsContract.INTENT_TOPIC
+                    + ": intents enter a composite through its ingress topic (ADR-066 D8)");
+        }
+        List<String> missing = settings.componentOwnedTopics().stream().filter(topic -> !owned.contains(topic))
+                .toList();
+        if (!missing.isEmpty()) {
+            throw new IllegalArgumentException("payments component " + context.componentId().get()
+                    + " must own the topics its ledger handles; missing " + missing + " (ADR-066 D8)");
+        }
     }
 
     @Override
@@ -94,6 +123,7 @@ public final class AssetPaymentsStateMachineProvider implements AppStateMachineP
         AssetPaymentsSettings settings = AssetPaymentsSettings.parse(context.chainId(), settings(context),
                 new AssetPaymentsSettings.FrameworkTiming(profile.l1StabilityDepth(), context.anchorMaxIntervalMs()));
         pruningWarning(settings, context.settings()).ifPresent(warning -> LOG.warn("{}", warning));
+        checkOwnedTopics(settings, context);
         if (profile.l1StabilityDepth() < settings.minStabilityDepth()) {
             throw new IllegalArgumentException("asset-payments requires l1.stability-depth >= "
                     + settings.minStabilityDepth());

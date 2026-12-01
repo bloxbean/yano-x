@@ -237,7 +237,7 @@ class AssetPaymentsCompositeTest {
 
     @Test
     void aBindingOnAPayoutFiresOnceForAClaimThatNewlyBecomesPaid() {
-        Map<String, String> settings = AssetPaymentsPayoutTest.settings();
+        Map<String, String> settings = chainSettings();
         Composite chain = new Composite(settings, l1Document(settings, List.of("~l1/" + OBSERVER,
                 "~l1/" + AssetPaymentsPayoutTest.PAYOUTS), AssetPaymentsKernel.PAYOUT_CONFIRMED, "claimId",
                 "amount", "recipient"));
@@ -304,6 +304,9 @@ class AssetPaymentsCompositeTest {
         AfterCommitEvents.Header header = chain.header();
         assertThat(header.overflow()).isEqualTo(1);
         assertThat(header.lastDroppedId()).isEqualTo(AfterCommitEvents.CAPACITY);
+        // Codex N18: the drop is counted in the ledger's diagnostics and reported by the workflow.
+        assertThat(chain.machine.operationalStatus().toString())
+                .contains("after.dropped." + AssetPaymentsKernel.DEPOSIT_RECORDED).contains("afterDropped=1");
         // The drain went on: 32 malformed fillers were final, rejected, and left the queue.
         assertThat(header.count()).isEqualTo(AfterCommitEvents.CAPACITY - 32);
     }
@@ -313,7 +316,7 @@ class AssetPaymentsCompositeTest {
         // One unit of block expression work and one derived command: every intent of the block is refused for
         // budget, while the component's own apply still records the deposit.
         Composite chain = new Composite(new BindingIrV1.Limits(8, 32, 1, 65536, 2, 8, 65536, 128, 16, 65536,
-                1048576, 1, 4, 32), false);
+                1048576, 1, 4, 32), false, false);
         AppMessage registration = chain.intent(register(alice));
         AppMessage[] observed = chain.l1(deposits.l1(output(USDM_ADDRESS, alice, lovelace(1_500_000),
                 token(USDM, 3))));
@@ -358,19 +361,23 @@ class AssetPaymentsCompositeTest {
 
     @Test
     void sixteenVaultsFitOneComponentConfiguration() {
-        Map<String, String> settings = new LinkedHashMap<>(PaymentsHarness.settings());
-        settings.keySet().removeIf(key -> key.startsWith("observers.") || key.contains(".vaults."));
+        Map<String, String> settings = new LinkedHashMap<>(chainSettings());
+        settings.keySet().removeIf(key -> key.contains(".vaults."));
         for (int index = 0; index < 16; index++) {
-            String v = "machines.asset-payments.vaults." + index + ".";
             byte[] hash = filled(28, 0x10 + index);
-            settings.put(v + "asset", index == 0 ? "lovelace" : POLICY + "." + String.format("%02x", index));
-            settings.put(v + "script-hash", hex(hash));
-            settings.put(v + "address", enterprise(hash));
-            settings.put(v + "ticker", "T" + index);
+            String asset = index == 0 ? "lovelace" : POLICY + "." + String.format("%02x", index);
+            for (String prefix : List.of("machines.asset-payments.", "observers." + OBSERVER + ".",
+                    "observers." + AssetPaymentsPayoutTest.PAYOUTS + ".")) {
+                String v = prefix + "vaults." + index + ".";
+                settings.put(v + "asset", asset);
+                settings.put(v + "script-hash", hex(hash));
+                settings.put(v + "address", enterprise(hash));
+            }
+            settings.put("machines.asset-payments.vaults." + index + ".ticker", "T" + index);
         }
         Map<String, Object> configuration = AssetPaymentsSettings.componentConfigurationOf(settings);
         assertThat(configuration).hasSizeLessThanOrEqualTo(64);
-        var component = paymentsComponent(configuration, List.of());
+        var component = paymentsComponent(configuration, List.of(), owned(settings));
         CompositeStateMachine machine = (CompositeStateMachine) new DeclarativeCompositeProvider().create(
                 new Context(settings, new BindingIrV1(List.of(component), List.of(), BindingIrV1.Limits.DEFAULT, 1),
                         null));
@@ -378,7 +385,7 @@ class AssetPaymentsCompositeTest {
         Map<String, String> expanded = AssetPaymentsSettings.expandComponentConfiguration(
                 DeclarativeCompositeProvider.childSettings(settings, "asset-payments", configuration));
         assertThat(expanded).containsEntry("machines.asset-payments.vaults.15.ticker", "T15")
-                .doesNotContainKey("machines.asset-payments.payout-observer-id");
+                .doesNotContainKey("machines.asset-payments.wiring-observer-id");
         assertThat(AssetPaymentsSettings.parse(CHAIN, expanded).vaults()).hasSize(16);
     }
 
@@ -419,30 +426,30 @@ class AssetPaymentsCompositeTest {
         String longId = "payments-component-ids";
         assertThat(longId).hasSize(22);
         BindingIrV1.Component component = paymentsComponent(
-                AssetPaymentsSettings.componentConfigurationOf(PaymentsHarness.settings()), List.of());
+                AssetPaymentsSettings.componentConfigurationOf(chainSettings()), List.of());
         BindingIrV1.Component renamed = new BindingIrV1.Component(longId, component.machineId(),
                 component.ingressTopic(), component.configuration(), 0, 1, List.of(), Map.of(),
                 component.ownedTopics());
-        assertThatThrownBy(() -> new DeclarativeCompositeProvider().create(new Context(PaymentsHarness.settings(),
+        assertThatThrownBy(() -> new DeclarativeCompositeProvider().create(new Context(chainSettings(),
                 new BindingIrV1(List.of(renamed), List.of(), BindingIrV1.Limits.DEFAULT, 1), null)))
                 .hasStackTraceContaining("longer than 21 characters");
     }
 
     @Test
     void onAChainWithEffectsAPaymentsComponentNeedsAnEffectQuota() {
-        Map<String, Object> configuration = AssetPaymentsSettings.componentConfigurationOf(PaymentsHarness.settings());
+        Map<String, Object> configuration = AssetPaymentsSettings.componentConfigurationOf(chainSettings());
         BindingIrV1.Component none = paymentsComponent(configuration, List.of());
         BindingIrV1.Component one = new BindingIrV1.Component(none.id(), none.machineId(), none.ingressTopic(),
                 none.configuration(), 1, 1, List.of(), Map.of(), none.ownedTopics());
-        Context withoutQuota = new Context(PaymentsHarness.settings(),
+        Context withoutQuota = new Context(chainSettings(),
                 new BindingIrV1(List.of(none), List.of(), BindingIrV1.Limits.DEFAULT, 1), null, profile(1, true));
         assertThatThrownBy(() -> new DeclarativeCompositeProvider().create(withoutQuota))
                 .hasMessageContaining("needs maxEffectsPerBlock >= 1");
-        Context withQuota = new Context(PaymentsHarness.settings(),
+        Context withQuota = new Context(chainSettings(),
                 new BindingIrV1(List.of(one), List.of(), BindingIrV1.Limits.DEFAULT, 1), null, profile(1, true));
         assertThat(new DeclarativeCompositeProvider().create(withQuota)).isInstanceOf(CompositeStateMachine.class);
         // Without effects the ledger emits none, so a zero quota is enough.
-        assertThat(new DeclarativeCompositeProvider().create(new Context(PaymentsHarness.settings(),
+        assertThat(new DeclarativeCompositeProvider().create(new Context(chainSettings(),
                 new BindingIrV1(List.of(none), List.of(), BindingIrV1.Limits.DEFAULT, 1), null)))
                 .isInstanceOf(CompositeStateMachine.class);
     }
@@ -521,20 +528,35 @@ class AssetPaymentsCompositeTest {
                 new BindingIrV1.Assignment("from", new BindingSourceV1.Field(from))));
     }
 
+    /**
+     * The chain settings of every composite here: the harness ledger with a payout observer and the escape hatch
+     * (forced inbox and exit-mode observer), which a payments component always needs (ADR-066 D8, Fable M1).
+     */
+    static Map<String, String> chainSettings() {
+        return AssetPaymentsForcedWithdrawalTest.dedicated();
+    }
+
+    /** The topics a payments component on these settings owns (Codex N5). */
+    static List<String> owned(Map<String, String> settings) {
+        return AssetPaymentsSettings.parse(CHAIN, settings).componentOwnedTopics();
+    }
+
     static BindingIrV1.Component paymentsComponent(Map<String, Object> configuration,
                                                    List<BindingIrV1.RuleAttachment> admission) {
+        return paymentsComponent(configuration, admission, owned(chainSettings()));
+    }
+
+    static BindingIrV1.Component paymentsComponent(Map<String, Object> configuration,
+                                                   List<BindingIrV1.RuleAttachment> admission, List<String> owned) {
         Map<String, BindingSourceV1.Literal> literals = new LinkedHashMap<>();
         configuration.forEach((key, value) -> literals.put(key, new BindingSourceV1.Literal(value)));
-        List<String> owned = new ArrayList<>(List.of("~l1/" + OBSERVER, PaymentsGovernanceV1.TOPIC,
-                IssuerCommandV1.TOPIC, KycAttestationV1.TOPIC));
         return new BindingIrV1.Component("payments", AssetPaymentsContract.STATE_MACHINE_ID, INGRESS, literals, 0, 1,
                 admission, Map.of(), owned.stream().sorted().toList());
     }
 
     static BindingIrV1 document(BindingIrV1.Limits limits, List<BindingIrV1.AdmissionRule> rules,
                                 List<BindingIrV1.Binding> bindings, List<BindingIrV1.RuleAttachment> admission) {
-        var payments = paymentsComponent(AssetPaymentsSettings.componentConfigurationOf(PaymentsHarness.settings()),
-                admission);
+        var payments = paymentsComponent(AssetPaymentsSettings.componentConfigurationOf(chainSettings()), admission);
         return new BindingIrV1(List.of(payments,
                 new BindingIrV1.Component("registry", "test-registry", "registry.command.v1", Map.of(), 0),
                 new BindingIrV1.Component("holder", "test-holder", "holder.command.v1", Map.of(), 0)),
@@ -573,8 +595,8 @@ class AssetPaymentsCompositeTest {
     /** A composite whose only binding marks the given L1-driven after-commit event in the registry. */
     static BindingIrV1 l1Document(Map<String, String> settings, List<String> observers, String event, String key,
                                   String amount, String from) {
-        List<String> owned = new ArrayList<>(observers);
-        owned.addAll(List.of(PaymentsGovernanceV1.TOPIC, IssuerCommandV1.TOPIC, KycAttestationV1.TOPIC));
+        List<String> owned = owned(settings);
+        assertThat(owned).containsAll(observers);
         Map<String, BindingSourceV1.Literal> literals = new LinkedHashMap<>();
         AssetPaymentsSettings.componentConfigurationOf(settings)
                 .forEach((name, value) -> literals.put(name, new BindingSourceV1.Literal(value)));
@@ -613,7 +635,7 @@ class AssetPaymentsCompositeTest {
         }
 
         Composite(BindingIrV1 document) {
-            this(PaymentsHarness.settings(), document);
+            this(chainSettings(), document);
         }
 
         Composite(Map<String, String> settings, BindingIrV1 document) {

@@ -34,28 +34,29 @@ class AssetPaymentsComponentLayoutTest {
         assertThat(standalone.layout().forcedKeyPrefix()).isEqualTo(AssetPaymentsContract.forcedKeyPrefix());
         assertThat(standalone.layout().domainStatusKey()).isEqualTo(AssetPaymentsContract.domainStatusKey());
         // I63: the settings digest (and so the domain record) has no component field.
-        Map<String, String> composite = new LinkedHashMap<>(PaymentsHarness.settings());
+        Map<String, String> composite = new LinkedHashMap<>(AssetPaymentsForcedWithdrawalTest.dedicated());
+        AssetPaymentsSettings withHatch = AssetPaymentsSettings.parse(CHAIN, composite);
         composite.put(M + "component-id", "payments");
         AssetPaymentsSettings component = AssetPaymentsSettings.parse(CHAIN, composite);
         assertThat(component.componentId()).contains("payments");
         assertThat(component.layout()).isEqualTo(ProofKeyLayout.composite("payments"));
-        assertThat(component.digest()).isNotEqualTo(standalone.digest());
+        assertThat(component.digest()).isNotEqualTo(withHatch.digest());
         composite.remove(M + "component-id");
-        assertThat(AssetPaymentsSettings.parse(CHAIN, composite).digest()).isEqualTo(standalone.digest());
+        assertThat(AssetPaymentsSettings.parse(CHAIN, composite).digest()).isEqualTo(withHatch.digest());
     }
 
     /** ADR-066 §10 M3: a 22-character component id makes the physical status key 65 bytes, and is refused. */
     @Test
     void genesisRefusesAComponentIdThatMakesAKeyParameterTooLong() {
-        Map<String, String> fits = new LinkedHashMap<>(PaymentsHarness.settings());
+        Map<String, String> fits = new LinkedHashMap<>(AssetPaymentsForcedWithdrawalTest.dedicated());
         fits.put(M + "component-id", "p" + "a".repeat(20));
         assertThat(AssetPaymentsSettings.parse(CHAIN, fits).layout().domainStatusKey()).hasSize(64);
-        Map<String, String> tooLong = new LinkedHashMap<>(PaymentsHarness.settings());
+        Map<String, String> tooLong = new LinkedHashMap<>(AssetPaymentsForcedWithdrawalTest.dedicated());
         tooLong.put(M + "component-id", "p" + "a".repeat(21));
         assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, tooLong))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining(M + "component-id")
                 .hasMessageContaining("65 bytes").hasMessageContaining("at most 64");
-        Map<String, String> invalid = new LinkedHashMap<>(PaymentsHarness.settings());
+        Map<String, String> invalid = new LinkedHashMap<>(AssetPaymentsForcedWithdrawalTest.dedicated());
         invalid.put(M + "component-id", "Payments");
         assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, invalid))
                 .hasMessageContaining(M + "component-id");
@@ -65,8 +66,9 @@ class AssetPaymentsComponentLayoutTest {
     @Test
     void aSettlingNodesExecutorNamesTheGenesisComponent() {
         String e = "effects.executors.asset-settlement.";
-        Map<String, String> settles = new LinkedHashMap<>(PaymentsHarness.settings());
+        Map<String, String> settles = new LinkedHashMap<>(AssetPaymentsForcedWithdrawalTest.dedicated());
         settles.put(e + "owner", "false");
+        settles.put(e + "forced-inbox.policy-id", "f1".repeat(28));
         assertThat(AssetPaymentsSettings.parse(CHAIN, settles).componentId()).isEmpty();
         Map<String, String> executorOnly = new LinkedHashMap<>(settles);
         executorOnly.put(e + "component-id", "payments");

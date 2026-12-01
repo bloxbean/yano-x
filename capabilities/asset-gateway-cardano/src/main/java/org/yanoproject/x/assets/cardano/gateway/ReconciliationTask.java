@@ -195,6 +195,7 @@ final class ReconciliationTask {
         // Q64: diagnostics only after the checked reports are published.
         if (openVault.isPresent()) doctor();
         controlsDoctor();
+        afterQueueDoctor();
         return String.join("; ", reports.stream().map(report -> "vault " + report.vaultId() + " "
                 + report.verdict() + persistence(report)).toList());
     }
@@ -447,6 +448,31 @@ final class ReconciliationTask {
         } catch (RuntimeException unavailable) {
             // The doctor reads only; an unavailable view is told by the reports.
         }
+    }
+
+    private String lastAfterQueue = "";
+
+    /**
+     * ADR-066 D8 (Codex N18): the doctor flags after-commit events the payments ledger dropped because its queue was
+     * full or an event could not be encoded; a binding never fired for them. Logged when the count changes.
+     */
+    private void afterQueueDoctor() {
+        try {
+            committed.afterQueueDrops().ifPresent(drops -> {
+                String line = afterQueueWarning(drops[0], drops[1]);
+                if (!line.equals(lastAfterQueue) && !line.isEmpty()) LOG.warn("{}", line);
+                lastAfterQueue = line;
+            });
+        } catch (RuntimeException unavailable) {
+            // The doctor reads only.
+        }
+    }
+
+    /** The doctor's line for a drop count, or empty when nothing was dropped. */
+    static String afterQueueWarning(long dropped, long lastDroppedId) {
+        return dropped == 0 ? "" : "asset-payments: " + dropped + " after-commit event(s) were dropped (last id "
+                + lastDroppedId + "): bindings on them never fired; drain the queue or raise afterEventsPerBlock"
+                + " (ADR-066 D8; node-local check, never consensus)";
     }
 
     private List<String> lastControls = List.of();

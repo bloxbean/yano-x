@@ -623,6 +623,12 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
             throw new IllegalArgumentException(PREFIX + "issuer controls need the escape hatch: forced.* and"
                     + " exit-mode-observer-id (ADR-066 D1, ADR-059 D8g)");
         }
+        // ADR-066 D8 (Fable M1): in a composite, admission rules and block limits can refuse a voluntary withdrawal,
+        // so a payments component always has the escape hatch.
+        if (settings.containsKey("component-id") && (forced.isEmpty() || exitModeId.isEmpty())) {
+            throw new IllegalArgumentException(PREFIX + "a composite payments component needs the escape hatch:"
+                    + " forced.* and exit-mode-observer-id (ADR-066 D8, ADR-059 D8g)");
+        }
         // FW2: the exit-mode thread script takes an inbox policy and the forced deadline, so a chain that runs the
         // thread (an exit-mode observer, which an open vault requires) runs the inbox and records its requests too.
         if ((!exitModeId.isEmpty() || openVault.isPresent()) && forced.isEmpty()) {
@@ -1301,6 +1307,27 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
     boolean isLane(PaymentsRecords.RegistryEntryV1 entry) {
         return openVault.isPresent() && !entry.asset().isAda()
                 && GatewayIds.laneId(domainId, entry.asset()).equals(entry.vaultId());
+    }
+
+    /**
+     * ADR-066 D8 (Codex N5): the topics a payments component's own {@code apply} handles, sorted: every configured
+     * observer's {@code ~l1/<id>}, the governance topic, issuer commands and KYC attestations. Never the intent
+     * topic, which enters a composite through the binding workflow.
+     */
+    List<String> componentOwnedTopics() {
+        java.util.TreeSet<String> topics = new java.util.TreeSet<>(List.of(depositTopic(),
+                org.yanoproject.x.assetpayments.contracts.PaymentsGovernanceV1.TOPIC,
+                org.yanoproject.x.assetpayments.contracts.IssuerCommandV1.TOPIC,
+                org.yanoproject.x.assetpayments.contracts.KycAttestationV1.TOPIC));
+        payoutTopic().ifPresent(topics::add);
+        wiringTopic().ifPresent(topics::add);
+        exitModeTopic().ifPresent(topics::add);
+        forced.ifPresent(inbox -> topics.add(inbox.topic()));
+        openVault.ifPresent(open -> {
+            topics.add(open.shardBootstrapTopic());
+            topics.add(open.anchorTopic());
+        });
+        return List.copyOf(topics);
     }
 
     /** The payout confirmation topic, or empty when no payout observer is configured. */
