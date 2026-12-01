@@ -42,6 +42,7 @@ import org.yanoproject.api.utxo.model.Utxo;
 import org.yanoproject.x.assets.cardano.support.settlement.GatewayPlutus;
 import org.yanoproject.x.assets.cardano.support.settlement.PayoutTxBuilder;
 import org.yanoproject.x.assets.cardano.support.settlement.ResolvedOutput;
+import org.yanoproject.x.assets.cardano.support.settlement.ShardMirror;
 import org.yanoproject.x.assets.contracts.AssetId;
 import org.yanoproject.x.assets.contracts.AssetValue;
 import org.yanoproject.x.assets.contracts.ClaimKind;
@@ -1105,18 +1106,241 @@ class AssetSettlementTasksTest {
         assertThat(trie.get(concat(CLAIM_PREFIX, eligible.claimId().bytes()))).isNull();
     }
 
+    // ------------------------------------------------------------------ exit mode (ADR-059 D8g §4, M4a)
+
+    /** The frozen height of {@link #freeze}: the anchored height it froze. */
+    long frozenHeight = -1;
+
+    /**
+     * Enters exit mode on L1 as {@code EnterExitMode} would: the exit-mode thread moves to
+     * {@code EXIT(trie root, anchorHeight, frozenAtMs)} and the live anchor leaves the L1 view, so nothing can
+     * reference it. The node keeps serving proofs at the frozen height (D8g §7).
+     */
+    void freeze() {
+        frozenHeight = anchorHeight;
+        var datum = ConstrPlutusData.of(1, BytesPlutusData.of(trie.getRootHash()), BigIntPlutusData.of(anchorHeight),
+                BigIntPlutusData.of(NOW - DAY));
+        synchronized (l1) {
+            l1.keySet().removeIf(key -> key.startsWith("64".repeat(32)) || key.startsWith("63".repeat(32)));
+        }
+        put(utxo("64".repeat(32), 1, enterprise(EXIT_HASH), 2_000_000, asset(EXIT_POLICY, "", 1), serialize(datum),
+                null));
+    }
+
+    /** The relayer of a non-owner member with {@code exit-relayer.enabled}, as {@link #product} builds it. */
+    ExitRelayTask relayerOf(Node node, Map<String, String> extra) throws Exception {
+        return ((AssetSettlementExecutorFactory.CosignOnly) product(node, false, true, extra)).relayer().orElseThrow();
+    }
+
+    /** The reference inputs of a submitted transaction, as {@code txHash#index}. */
+    static Set<String> references(byte[] cbor) {
+        Set<String> out = new HashSet<>();
+        var refs = tx(cbor).getBody().getReferenceInputs();
+        if (refs != null) refs.forEach(input -> out.add(input.getTransactionId() + "#" + input.getIndex()));
+        return out;
+    }
+
+    /**
+     * M4a: once the exit-mode thread is {@code EXIT}, the relayer pays a user withdrawal {@code RESERVED} in the frozen
+     * root although it was reserved an hour ago (no exit delay) and the frozen status leaf is {@code PAUSED} (no status
+     * check, I30), with no live anchor on L1: the claim and the status leaf are proved at exactly the frozen height,
+     * the exit-mode thread is the state reference, and the compiled vault validator accepts the transaction. It names
+     * no required signer and carries only the fee wallet's witness: the relayer never signs as a member. A claim
+     * reserved above the frozen height is not in the frozen root and is not relayed (its value is in the holder's exit
+     * leaf).
+     */
     @Test
-    void theRelayerRefusesInExitMode() throws Exception {
-        exitModeDatum = "d87a80";
+    void inExitModeTheRelayerPaysAReservedClaimFromTheFrozenRootWithNoDelayNoStatusAndNoAnchor() throws Exception {
+        seed();
+        trie.put(layout.domainStatusKey(), new DomainStatusV1(DomainStatusV1.Status.PAUSED, 50, NOW - HOUR, DAY)
+                .encode());
+        Node relayerNode = new Node(MEMBER_SEED);
+        ClaimLeafV1 young = reserve(3, 1, 900, NOW - HOUR, relayerNode);
+        reserve(4, 2, ANCHORED + 5, NOW - 2 * DAY, relayerNode); // above the frozen height
+        freeze();
+        ExitRelayTask relayer = relayerOf(relayerNode, Map.of());
+
+        String outcome = relayer.runOnce();
+
+        assertThat(outcome).as(outcome).startsWith("relayed 1 on shard 3").contains("exit mode, frozen height 1000")
+                .doesNotContain("shard 4");
+        assertThat(submitted).hasSize(1);
+        byte[] exit = submitted.getFirst();
+        assertPasses(exit);
+        assertThat(((ConstrPlutusData) leadRedeemer(exit)).getAlternative()).isEqualTo(GatewayPlutus.EXIT);
+        assertThat(paidBy(exit)).containsExactly(young.claimId());
+        Transaction tx = tx(exit);
+        assertThat(tx.getBody().getRequiredSigners()).isNullOrEmpty();
+        assertThat(tx.getWitnessSet().getVkeyWitnesses()).hasSize(1);
+        assertThat(references(exit)).contains("64".repeat(32) + "#1").noneMatch(ref -> ref.startsWith("63".repeat(32)));
+        assertThat(inputs(exit)).contains("6a".repeat(32) + "#0"); // the relayer's own fee wallet
+        assertThat(relayerNode.proofHeights).isNotEmpty().containsOnly(frozenHeight);
+        // Not relayed twice while its Exit is pending: its insert is in the mirror.
+        assertThat(relayer.runOnce()).isEqualTo("nothing to relay from the frozen root now: shards [3] wait for a"
+                + " pending payout");
+        assertThat(submitted).hasSize(1);
+    }
+
+    /**
+     * ADR-066 D8 on a composite chain: the relayer reads the payments component's scoped queries and proves the
+     * component's physical claim and status keys at the frozen height; the vault applied with the component's key
+     * parameters accepts the exit-mode {@code Exit}.
+     */
+    @Test
+    void inExitModeOnACompositeChainTheRelayerPaysFromTheComponentsFrozenKeys() throws Exception {
+        useLayout(ProofKeyLayout.composite("payments"));
         seed();
         Node relayerNode = new Node(MEMBER_SEED);
-        reserve(3, 1, 900, NOW - 2 * DAY, relayerNode);
-        anchor();
-        ExitRelayTask relayer = ((AssetSettlementExecutorFactory.CosignOnly) product(relayerNode, false, true))
-                .relayer().orElseThrow();
-        assertThat(relayer.runOnce()).isEqualTo(org.yanoproject.x.assets.cardano.support.settlement.ExitRelayer
-                .EXIT_MODE_REFUSAL);
+        ClaimLeafV1 claim = reserve(7, 3, 900, NOW - HOUR, relayerNode);
+        freeze();
+        ExitRelayTask relayer = relayerOf(relayerNode, Map.of());
+
+        String outcome = relayer.runOnce();
+
+        assertThat(outcome).as(outcome).startsWith("relayed 1 on shard 7");
+        assertThat(relayerNode.queried).isNotEmpty().allMatch(path -> path.startsWith("components/payments/"));
+        assertPasses(submitted.getFirst());
+        assertThat(paidBy(submitted.getFirst())).containsExactly(claim.claimId());
+        assertThat(trie.get(concat(CLAIM_PREFIX, claim.claimId().bytes()))).isNull();
+    }
+
+    /**
+     * Bounded per pass: at most one {@code Exit} per shard per vault per pass, of at most {@code maxExitBatch} claims;
+     * the shard's next batch chains on the landed output in a later pass, and no claim is paid twice.
+     */
+    @Test
+    void inExitModeAPassRelaysOneExitPerShardOfAtMostTheBatchCap() throws Exception {
+        useExitCap(2);
+        seed();
+        Node relayerNode = new Node(MEMBER_SEED);
+        List<Hash32> reserved = new ArrayList<>();
+        for (int i = 0; i < 3; i++) reserved.add(reserve(5, 10 + i, 900, NOW - DAY + i, relayerNode).claimId());
+        reserved.add(reserve(9, 20, 900, NOW - DAY, relayerNode).claimId());
+        freeze();
+        ExitRelayTask relayer = relayerOf(relayerNode, Map.of("max-exit-batch", "2"));
+
+        assertThat(relayer.runOnce()).startsWith("relayed 2 on shard 5");
+        List<Hash32> paid = new ArrayList<>();
+        for (int pass = 0; pass < 3 && submitted.size() > pass; pass++) {
+            byte[] exit = submitted.get(pass);
+            assertPasses(exit);
+            assertThat(paidBy(exit)).hasSizeLessThanOrEqualTo(2);
+            paid.addAll(paidBy(exit));
+            land(exit);
+            now += 5_000;
+            if (pass < 2) assertThat(relayer.runOnce()).startsWith("relayed 1 on shard");
+        }
+        assertThat(paid).containsExactlyInAnyOrderElementsOf(reserved);
+        assertNoDoubleSpend();
+    }
+
+    /**
+     * Idempotent across restarts: the relayed {@code Exit} lands, the node restarts before the payout observer confirms
+     * it, and the new relayer, which has lost its pending inserts, finds the claim still {@code RESERVED} in committed
+     * state but its nullifier in the live shard root: the confirmed mirror misses the root, so the shard waits and
+     * nothing is paid twice. Once committed state has the claim {@code PAID}, there is nothing to relay.
+     */
+    @Test
+    void inExitModeARestartedRelayerNeverPaysALandedClaimAgain() throws Exception {
+        seed();
+        Node relayerNode = new Node(MEMBER_SEED);
+        ClaimLeafV1 claim = reserve(3, 4, 900, NOW - HOUR, relayerNode);
+        freeze();
+        assertThat(relayerOf(relayerNode, Map.of()).runOnce()).startsWith("relayed 1 on shard 3");
+        byte[] exit = submitted.getFirst();
+        land(exit);
+        now += 5_000;
+
+        ExitRelayTask restarted = relayerOf(relayerNode, Map.of());
+        String outcome = restarted.runOnce();
+
+        assertThat(outcome).as(outcome).startsWith("nothing relayable in exit mode: shards [3] stopped");
+        assertThat(submitted).hasSize(1);
+        relayerNode.ledger.status.put(claim.claimId(), relayerNode.ledger.status.get(claim.claimId())
+                .resolve(SettlementRecords.ClaimStatus.PAID, Hash32.ofHex(TransactionUtil.getTxHash(exit)), 1_100));
+        assertThat(restarted.runOnce()).isEqualTo("no reserved claims");
+        assertThat(submitted).hasSize(1);
+    }
+
+    /**
+     * The known limit (D8h §6): a holder's {@code BalanceExit} put an escape id into shard 3, which no claim record
+     * lists, so the node's mirror misses that shard's live root and the relayer stops shard 3 and says so; the claims
+     * on other shards are still relayed.
+     */
+    @Test
+    void inExitModeAShardCarryingAnEscapeIdIsStoppedAndTheOthersRelay() throws Exception {
+        seed();
+        Hash32 escape = GatewayIds.escapeNullifier(VAULT, filled(28, 0xe1));
+        byte[] e = escape.bytes().clone();
+        e[31] = (byte) ((e[31] & 0xf0) | 3);
+        Hash32 onShard3 = Hash32.of(e);
+        put(utxo("62".repeat(32), 3, enterprise(shardHash), 2_000_000, asset(SHARD_POLICY, "03", 1),
+                serialize(ConstrPlutusData.of(0, BigIntPlutusData.of(1), BigIntPlutusData.of(3),
+                        BytesPlutusData.of(ShardMirror.of(3, List.of(onShard3)).root()))), null));
+        Node relayerNode = new Node(MEMBER_SEED);
+        reserve(3, 5, 900, NOW - HOUR, relayerNode);
+        freeze();
+        ExitRelayTask relayer = relayerOf(relayerNode, Map.of());
+        assertThat(relayer.runOnce()).startsWith("nothing relayable in exit mode: shards [3] stopped");
         assertThat(submitted).isEmpty();
+
+        ClaimLeafV1 other = reserve(6, 6, 900, NOW - HOUR, relayerNode);
+        freeze();
+        String outcome = relayer.runOnce();
+        assertThat(outcome).as(outcome).startsWith("relayed 1 on shard 6");
+        assertThat(paidBy(submitted.getFirst())).containsExactly(other.claimId());
+    }
+
+    /**
+     * No exit-mode rule reads the clock, so the window starts at the later of the wall clock and the applied L1 tip:
+     * an L1 whose slot time runs a day ahead of the wall clock (a devnet time advance) still includes the relayed Exit.
+     */
+    @Test
+    void inExitModeTheValidityWindowFollowsAnL1TipAheadOfTheWallClock() throws Exception {
+        seed();
+        Node relayerNode = new Node(MEMBER_SEED);
+        reserve(3, 7, 900, NOW - HOUR, relayerNode);
+        freeze();
+        ExitRelayTask relayer = relayerOf(relayerNode, Map.of());
+        long tip = now / 1_000 + 86_400;
+        frozenTipSlot = tip;
+
+        assertThat(relayer.runOnce()).startsWith("relayed 1 on shard 3");
+
+        var body = tx(submitted.getFirst()).getBody();
+        assertThat(body.getValidityStartInterval()).isEqualTo(tip - 60);
+        assertThat(body.getTtl()).isGreaterThan(tip);
+    }
+
+    /**
+     * M4a: in exit mode the acceptor submits the proved {@code Accept} of each deposit whose {@code CREDITED} record
+     * the frozen root holds, proved at the frozen height with no anchor referenced and no member signature, so credited
+     * value the operators never accepted becomes custody the holders' exits can spend; a non-owner relayer's delay does
+     * not apply. A deposit credited above the frozen height and an {@code UNCREDITED} one are left alone (the first is
+     * not in the frozen root; the second is refunded by its depositor).
+     */
+    @Test
+    void inExitModeCreditedDepositsAreAcceptedByProofUnderTheFrozenRoot() throws Exception {
+        seed();
+        Node relayerNode = new Node(MEMBER_SEED);
+        ResolvedOutput.Outpoint credited = deposit(0, 900, now / 1_000, DepositAdmission.Reason.NONE, relayerNode);
+        deposit(1, ANCHORED + 1, DepositAdmission.Reason.NONE, relayerNode);
+        deposit(2, 900, DepositAdmission.Reason.DEPOSITS_PAUSED, relayerNode);
+        freeze();
+        AssetSettlementExecutorFactory.CosignOnly product = (AssetSettlementExecutorFactory.CosignOnly) product(
+                relayerNode, false, true, Map.of("accept.relayer-delay-ms", "604800000"));
+
+        String outcome = product.acceptor().orElseThrow().runOnce();
+
+        assertThat(outcome).as(outcome).startsWith("accepted (proved, exit mode) 1 deposits");
+        byte[] accept = submitted.getFirst();
+        assertPasses(accept);
+        assertThat(inputs(accept)).contains(credited.toString()).hasSize(2);
+        assertThat(((ConstrPlutusData) leadRedeemer(accept)).getAlternative()).isEqualTo(GatewayPlutus.ACCEPT_PROVED);
+        assertThat(tx(accept).getBody().getRequiredSigners()).isNullOrEmpty();
+        assertThat(references(accept)).noneMatch(ref -> ref.startsWith("63".repeat(32)));
+        assertThat(relayerNode.proofHeights).isNotEmpty().containsOnly(frozenHeight);
+        assertThat(product.acceptor().orElseThrow().runOnce()).isEqualTo("nothing to accept");
     }
 
     /** Replaces the vault's accepted custody with outputs of these lovelace amounts, each with plenty of USDM. */

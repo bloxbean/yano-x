@@ -154,7 +154,20 @@ rebuilt. Payout custody is collected from every page of the vault address (up to
 picks the most useful inputs from all of it. When the free
 custody or the fee funding does not cover a batch, the relayer tries smaller ones and skips a claim that does not fit
 alone. A relaying non-owner also submits proved `Accept`s of deposits creditable for at least `accept.relayer-delay-ms`, so
-custody keeps flowing while the owner is down. The relayer refuses in exit mode, which is M4a.
+custody keeps flowing while the owner is down.
+
+In exit mode (ADR-059 D8g §4, M4a) the same relayer pays every user withdrawal `RESERVED` in the frozen root: it
+references no anchor, proves each claim and the status leaf at exactly the thread's frozen height and root (which a
+pruning node keeps once the ledger has recorded exit mode), and applies no exit delay and no status check. The batcher,
+on the owner and on a relaying non-owner alike, then submits only proved `Accept`s of deposits whose `CREDITED` record
+the frozen root holds, so credited value the operators never accepted becomes custody the holders' exits can spend.
+Both take their validity window from the later of the wall clock and the node's applied L1 tip, since no exit-mode rule
+reads the clock. A pass submits at most one `Exit` per shard and vault. Neither signs as a member. Refunds,
+`BalanceExit` and `Consolidate` stay with the users (`DedicatedUserExits`, `UserExits`, `ProgrammableUserExits`):
+the first two need the refund or holder key, and `Consolidate` pays no obligation and would invalidate the holders'
+in-flight exits. A CIP-113 vault is not relayed in either mode. Known limit: a `BalanceExit` inserts an escape id
+that committed state cannot enumerate, so the relayer stops a shard once one lands on it and says so; the claims left
+on that shard are paid by their holders' `exit-claim`, which rebuilds the shard from L1 (`ShardHistory`).
 
 On the owner, the `Settle` executor, the `Accept` batcher and the relayer share one assembly lock, one fee wallet and
 one set of pending-spend holds: none selects an output that another's pending transaction spends, and a payout never
