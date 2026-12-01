@@ -1,5 +1,6 @@
 package org.yanoproject.x.client;
 
+import org.yanoproject.x.proofs.cbor.CborBounds;
 import co.nstant.in.cbor.CborDecoder;
 import co.nstant.in.cbor.model.Array;
 import co.nstant.in.cbor.model.ByteString;
@@ -79,6 +80,7 @@ public final class MpfProofConverter {
 
         List<DataItem> decoded;
         try {
+            CborBounds.requireWithin(wire);
             decoded = new CborDecoder(
                     new ByteArrayInputStream(wire)).decode();
         } catch (Exception failure) {
@@ -207,6 +209,7 @@ public final class MpfProofConverter {
         byte[] path = MpfNormalizedProof.nibbles(pathHash);
         List<DataItem> decoded;
         try {
+            CborBounds.requireWithin(wire);
             decoded = new CborDecoder(new ByteArrayInputStream(wire)).decode();
         } catch (Exception failure) {
             throw new IllegalArgumentException("invalid MPF proof CBOR", failure);

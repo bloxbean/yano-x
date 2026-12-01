@@ -1,5 +1,6 @@
 package org.yanoproject.x.exitapp;
 
+import org.yanoproject.x.proofs.cbor.CborBounds;
 import com.bloxbean.cardano.client.api.TransactionEvaluator;
 import com.bloxbean.cardano.client.api.model.ProtocolParams;
 import com.bloxbean.cardano.client.transaction.spec.Transaction;
@@ -646,6 +647,7 @@ public final class ExitPlanner {
         wallet.utxos().forEach(utxo -> own.add(utxo.outpoint()));
         Transaction tx;
         try {
+            CborBounds.requireWithin(cbor);
             tx = Transaction.deserialize(cbor);
         } catch (Exception undecodable) {
             throw new IllegalStateException("the built transaction does not decode", undecodable);

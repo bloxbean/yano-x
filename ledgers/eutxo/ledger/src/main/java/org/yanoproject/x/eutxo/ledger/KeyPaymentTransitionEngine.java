@@ -1,5 +1,6 @@
 package org.yanoproject.x.eutxo.ledger;
 
+import org.yanoproject.x.proofs.cbor.CborBounds;
 import com.bloxbean.cardano.client.address.Address;
 import com.bloxbean.cardano.client.address.AddressProvider;
 import com.bloxbean.cardano.client.common.cbor.CborSerializationUtil;
@@ -173,6 +174,7 @@ class KeyPaymentTransitionEngine implements UtxoTransitionEngine {
         final String transactionId;
         EutxoL2Transaction l2Transaction = null;
         try {
+            CborBounds.requireWithin(transactionCbor);
             if (domainPolicy == null) {
                 transaction = Transaction.deserialize(transactionCbor);
                 transactionId = TransactionUtil.getTxHash(transactionCbor);
