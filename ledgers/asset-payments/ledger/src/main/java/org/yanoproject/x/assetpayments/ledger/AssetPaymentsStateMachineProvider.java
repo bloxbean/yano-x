@@ -10,6 +10,7 @@ import org.yanoproject.x.framework.api.appchain.AppStateMachine;
 import org.yanoproject.x.framework.api.appchain.AppStateMachineContext;
 import org.yanoproject.x.framework.api.appchain.AppStateMachineProvider;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
@@ -48,6 +49,64 @@ public final class AssetPaymentsStateMachineProvider implements AppStateMachineP
                 + " pruning off. Once exit mode is recorded, the frozen height is kept either way (D8g §7).");
     }
 
+    /** ADR-066 D8: the longest component id whose physical key parameters fit the scripts' 64-byte bound. */
+    static final int MAX_COMPONENT_ID = 21;
+    static final String COMPONENT_ID = AssetPaymentsSettings.PREFIX + "component-id";
+
+    /**
+     * ADR-066 D8: the settings the ledger is parsed from. As a composite component, the committed configuration is
+     * expanded ({@link AssetPaymentsSettings#expandComponentConfiguration}) and {@code component-id} is the id the
+     * composite gives it: a configured value that differs is refused, and so is an id longer than
+     * {@value #MAX_COMPONENT_ID} characters, whose key parameters could not fit the scripts. Standalone, the settings
+     * are used as they are.
+     */
+    static Map<String, String> settings(AppStateMachineContext context) {
+        Map<String, String> expanded = AssetPaymentsSettings.expandComponentConfiguration(context.settings());
+        if (context.componentId().isEmpty()) {
+            // Codex N4: only a composite gives the ledger a component id; a standalone chain configuring one would
+            // derive another chain's script parameters.
+            if (expanded.containsKey(COMPONENT_ID)) {
+                throw new IllegalArgumentException(COMPONENT_ID + " is set only by a composite for its payments"
+                        + " component; a standalone chain configures none (ADR-066 D8)");
+            }
+            return expanded;
+        }
+        String id = context.componentId().get();
+        if (id.length() > MAX_COMPONENT_ID) {
+            throw new IllegalArgumentException("asset-payments component id '" + id + "' is longer than "
+                    + MAX_COMPONENT_ID + " characters: its physical proof-key prefixes would exceed the scripts'"
+                    + " 64-byte parameter bound (ADR-066 D8)");
+        }
+        String configured = expanded.get(COMPONENT_ID);
+        if (configured != null && !configured.equals(id)) {
+            throw new IllegalArgumentException(COMPONENT_ID + " (" + configured + ") differs from the component id ("
+                    + id + ") the composite gives this ledger (ADR-066 D8)");
+        }
+        Map<String, String> withId = new java.util.LinkedHashMap<>(expanded);
+        withId.put(COMPONENT_ID, id);
+        return withId;
+    }
+
+    /**
+     * ADR-066 D8 (Codex N5): a payments component owns every topic its own {@code apply} handles, so no observation,
+     * governance, issuer or KYC message can reach the binding workflow instead; and it never owns the standalone intent
+     * topic, whose intents a composite takes only through its ingress and the kernel.
+     */
+    static void checkOwnedTopics(AssetPaymentsSettings settings, AppStateMachineContext context) {
+        if (context.componentId().isEmpty()) return;
+        List<String> owned = context.componentOwnedTopics();
+        if (owned.contains(AssetPaymentsContract.INTENT_TOPIC)) {
+            throw new IllegalArgumentException("a payments component cannot own " + AssetPaymentsContract.INTENT_TOPIC
+                    + ": intents enter a composite through its ingress topic (ADR-066 D8)");
+        }
+        List<String> missing = settings.componentOwnedTopics().stream().filter(topic -> !owned.contains(topic))
+                .toList();
+        if (!missing.isEmpty()) {
+            throw new IllegalArgumentException("payments component " + context.componentId().get()
+                    + " must own the topics its ledger handles; missing " + missing + " (ADR-066 D8)");
+        }
+    }
+
     @Override
     public AppStateMachine create() {
         throw new IllegalArgumentException("asset-payments requires its machines.asset-payments.* configuration");
@@ -59,9 +118,12 @@ public final class AssetPaymentsStateMachineProvider implements AppStateMachineP
                 new IllegalArgumentException("asset-payments requires the chain's consensus profile"));
         // ADR-059 D8g R5: the depth term on every node, the cadence term only where this node anchors (R8); the plugin
         // settings carry neither.
-        AssetPaymentsSettings settings = AssetPaymentsSettings.parse(context.chainId(), context.settings(),
+        // ADR-066 D8: a composite child's committed configuration is expanded for the parser, with the component id
+        // the composite gives it; standalone settings pass unchanged.
+        AssetPaymentsSettings settings = AssetPaymentsSettings.parse(context.chainId(), settings(context),
                 new AssetPaymentsSettings.FrameworkTiming(profile.l1StabilityDepth(), context.anchorMaxIntervalMs()));
         pruningWarning(settings, context.settings()).ifPresent(warning -> LOG.warn("{}", warning));
+        checkOwnedTopics(settings, context);
         if (profile.l1StabilityDepth() < settings.minStabilityDepth()) {
             throw new IllegalArgumentException("asset-payments requires l1.stability-depth >= "
                     + settings.minStabilityDepth());

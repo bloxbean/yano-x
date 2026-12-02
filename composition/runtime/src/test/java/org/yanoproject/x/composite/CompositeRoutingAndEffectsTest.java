@@ -195,7 +195,7 @@ class CompositeRoutingAndEffectsTest {
         assertThatThrownBy(() -> machine.apply(block(1,
                 message("greedy.v1", "emit"), message("later.v1", "emit")),
                 new MemoryState(1), new CapturingEmitter(1)))
-                .isInstanceOf(IllegalStateException.class)
+                .isInstanceOf(org.yanoproject.x.framework.api.appchain.effects.EffectLimitExceededException.class)
                 .hasMessageContaining("component effect quota exceeded: greedy");
     }
 

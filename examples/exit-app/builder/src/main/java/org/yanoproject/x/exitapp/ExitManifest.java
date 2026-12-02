@@ -30,7 +30,7 @@ import java.util.List;
  * @param anchor           the pinned anchor thread
  * @param exitMode         the pinned exit-mode thread and its timeouts (ADR-059 D8g §3, §8)
  * @param forcedInbox      the forced-withdrawal inbox (D8g R1)
- * @param keys             the ledger's record key prefixes
+ * @param keys             the ledger's record key prefixes, and its component id on a composite chain
  * @param profile          the custody profile shared by every vault
  * @param dedicatedVaults  the dedicated native vaults (ADA and token), each with its own shards
  * @param openVault        the ADR-065 open vault, or null
@@ -75,7 +75,12 @@ public record ExitManifest(String format, Integer networkId, Long networkMagic, 
                         long domainVersion, String commitmentProfile, String formatFingerprint, String domainId) {
     }
 
-    public record Anchor(String policyId, String assetName, String scriptHash) {
+    /**
+     * @param applicationId the application id the anchor datum carries (the chain's state machine id), when it is not
+     *                      {@code chain.applicationId}: {@code declarative-composite} on a composite chain
+     */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record Anchor(String policyId, String assetName, String scriptHash, String applicationId) {
     }
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -87,9 +92,19 @@ public record ExitManifest(String format, Integer networkId, Long networkMagic, 
     public record ForcedInbox(String policyId, String address, long maxMintWindowMs, String referenceScript) {
     }
 
-    /** The ledger's record key prefixes, hex. */
+    /**
+     * The ledger's record key prefixes, hex: the vault, inbox and exit-mode scripts' key parameters (ADR-059 V2).
+     * {@code componentId} is the payments component's id on a composite chain and absent on a standalone one; the
+     * prefixes are derived from it ({@code ProofKeyLayout}, ADR-066 D8), and {@link Deployment#of} checks them.
+     */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     public record Keys(String claimPrefix, String depositPrefix, String exitPrefix, String domainStatusKey,
-                       String forcedPrefix) {
+                       String forcedPrefix, String componentId) {
+        /** A standalone chain's keys. */
+        public Keys(String claimPrefix, String depositPrefix, String exitPrefix, String domainStatusKey,
+                    String forcedPrefix) {
+            this(claimPrefix, depositPrefix, exitPrefix, domainStatusKey, forcedPrefix, null);
+        }
     }
 
     public record Profile(int maxSettleBatch, int maxExitBatch, long exitDelayFloorMs, long exitDelayCeilingMs,

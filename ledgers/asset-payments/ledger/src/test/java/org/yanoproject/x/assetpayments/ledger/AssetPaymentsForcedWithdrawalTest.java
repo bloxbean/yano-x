@@ -737,9 +737,11 @@ class AssetPaymentsForcedWithdrawalTest {
         Map<String, String> deadline = new LinkedHashMap<>(settles);
         deadline.put(e + "forced-deadline-ms", String.valueOf(96L * 3_600_000));
         assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, deadline)).hasMessageContaining("differs");
-        Map<String, String> prefix = new LinkedHashMap<>(settles);
-        prefix.put(e + "forced-key-prefix", "ap/other/");
-        assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, prefix)).hasMessageContaining("differs");
+        // ADR-066 D8: the executor derives the key prefixes from its component-id, which must be this genesis'.
+        Map<String, String> component = new LinkedHashMap<>(settles);
+        component.put(e + "component-id", "payments");
+        assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, component)).hasMessageContaining("differs")
+                .hasMessageContaining("component-id");
         Map<String, String> heartbeat = new LinkedHashMap<>(settles);
         heartbeat.put(e + "heartbeat-timeout-ms", String.valueOf(48L * 3_600_000));
         assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, heartbeat)).hasMessageContaining("differs");

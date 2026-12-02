@@ -15,6 +15,11 @@ dependencies {
     implementation(project(':capabilities:asset-gateway-contracts')) {
         transitive = false
     }
+    // ADR-066 D8: the composite component-key encoding the key layout uses, and the binding IR the domain API reads
+    // a payments component's ingress topic from.
+    implementation(project(':composition:contracts')) {
+        transitive = false
+    }
     compileOnly libs.yaci.core
     compileOnly libs.cardano.client.crypto
     compileOnly libs.cbor
@@ -31,6 +36,11 @@ dependencies {
     testImplementation rootProject.ext.yanoModule('yano-runtime')
     // Yano's runtime no longer re-exports the X framework (ADR-064 D1).
     testImplementation project(':framework:core')
+    // ADR-066 D8: the composite domain API test commits a real canonical composite profile, and the payments
+    // component runs inside a declarative composite.
+    testImplementation project(':composition:runtime')
+    // ADR-066 D8 (Codex N2): the host's catalog facade around the installed payments plugin.
+    testImplementation project(':framework:host-adapter')
     // C2: the chain's settings go through the framework's config parser into the provider.
     testImplementation project(':framework:config')
     // The in-process ingress test drives real L1 block bytes through the deposit observer.

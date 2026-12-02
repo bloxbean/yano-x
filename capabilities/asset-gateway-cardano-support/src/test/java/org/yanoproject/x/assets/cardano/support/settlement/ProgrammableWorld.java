@@ -22,6 +22,7 @@ import org.yanoproject.x.assets.contracts.Cip113Wiring;
 import org.yanoproject.x.assets.contracts.Cip113WiringClaimV1;
 import org.yanoproject.x.assets.contracts.GatewayIds;
 import org.yanoproject.x.assets.contracts.Hash32;
+import org.yanoproject.x.assets.contracts.ProofKeyLayout;
 import org.yanoproject.x.assets.contracts.ProgrammableDepositDatumV1;
 
 import java.math.BigInteger;
@@ -53,7 +54,7 @@ final class ProgrammableWorld {
     static final Path BLUEPRINT = Path.of("../asset-gateway-onchain/src/test/resources/cip113/plutus.json");
     static final String BLUEPRINT_SHA256 = "b6c8cb096a15e02f1b9c719fb8c617b624c1aa7719f2258d45faa3e8f144e7b9";
     static final int BOUND = 1024;
-    static final byte[] EXIT_PREFIX = "ap/x/".getBytes(StandardCharsets.US_ASCII);
+    static final byte[] EXIT_PREFIX = ProofKeyLayout.standalone().exitKeyPrefix();
     static final AssetId ASSET_B = AssetId.of(filled(28, 0x7b), "EURM".getBytes(StandardCharsets.US_ASCII));
     static final AssetId UNREGISTERED = AssetId.of(filled(28, 0x7c), "JUNK".getBytes(StandardCharsets.US_ASCII));
 
@@ -78,9 +79,11 @@ final class ProgrammableWorld {
     final Cip113Wiring.ApprovedTuple tuple;
     final ResolvedOutput params;
     final List<ResolvedOutput> nodes;
-    final PayoutWorld base = new PayoutWorld(PayoutWorld.TOKEN);
+    /** ADR-066 D8: where the ledger's proved records are, standalone or a composite component's. */
+    final ProofKeyLayout layout;
+    final PayoutWorld base;
     /** The exit-mode thread: the base world's {@code NORMAL} thread until {@link #enterExitMode}. */
-    ResolvedOutput exitMode = base.exitMode;
+    ResolvedOutput exitMode;
 
     ProgrammableWorld() throws Exception {
         this(ProgrammableBackend.JULC, ShardBackend.JULC, false);
@@ -97,6 +100,15 @@ final class ProgrammableWorld {
      */
     ProgrammableWorld(ProgrammableBackend backend, ShardBackend shardBackend, boolean sharedHook,
                       boolean refusingHook) throws Exception {
+        this(backend, shardBackend, sharedHook, refusingHook, ProofKeyLayout.standalone());
+    }
+
+    /** The world of a ledger laid out as {@code layout}: the custody and its exit delegate take its key parameters. */
+    ProgrammableWorld(ProgrammableBackend backend, ShardBackend shardBackend, boolean sharedHook,
+                      boolean refusingHook, ProofKeyLayout layout) throws Exception {
+        this.layout = layout;
+        this.base = new PayoutWorld(PayoutWorld.TOKEN, ShardBackend.JULC, layout);
+        this.exitMode = base.exitMode;
         this.backend = backend;
         this.shardBackend = shardBackend;
         String text = blueprint();
@@ -123,7 +135,8 @@ final class ProgrammableWorld {
         deployment = new ProgrammableVaultTxAssembler.Deployment(plb, paramsPolicy, registryPolicy, 0, BOUND);
         parameters = new ProgrammableBackend.Parameters(PayoutWorld.DOMAIN, PayoutWorld.TOKEN, 0, 0,
                 base.pins.anchor(), PayoutWorld.SHARD_POLICY, PayoutWorld.EXIT_POLICY, PayoutWorld.EXIT_HASH,
-                PayoutWorld.CLAIM_PREFIX, PayoutWorld.DEPOSIT_PREFIX, EXIT_PREFIX, PayoutWorld.STATUS_KEY, 16, 8,
+                layout.claimKeyPrefix(), layout.depositKeyPrefix(), layout.exitKeyPrefix(), layout.domainStatusKey(),
+                16, 8,
                 BigInteger.valueOf(PayoutWorld.FLOOR), 6 * PayoutWorld.HOUR, 30 * PayoutWorld.DAY,
                 PayoutWorld.MAX_PAUSE, plb, BOUND);
         custody = backend.derive(parameters);
@@ -218,7 +231,7 @@ final class ProgrammableWorld {
         VaultPins b = base.pins;
         return new VaultPins(vaultId(), PayoutWorld.TOKEN, 0, custody.custodyHash(), vaultWallet(),
                 PayoutWorld.SHARD_POLICY, shard.scriptHash(), shard.address(), b.anchor(), PayoutWorld.EXIT_POLICY,
-                PayoutWorld.EXIT_HASH, PayoutWorld.CLAIM_PREFIX, PayoutWorld.DEPOSIT_PREFIX, PayoutWorld.STATUS_KEY,
+                PayoutWorld.EXIT_HASH, layout.claimKeyPrefix(), layout.depositKeyPrefix(), layout.domainStatusKey(),
                 BigInteger.valueOf(PayoutWorld.FLOOR), 16, 8, PayoutWorld.MAX_PAUSE, shardBackend,
                 Optional.of(new VaultPins.Programmable(deployment, custody.exitDelegateHash(), backend,
                         params.address(), nodes.getFirst().address(), List.of(), Cip113L1.TEST_SUBSTANDARD)));

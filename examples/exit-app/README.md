@@ -169,10 +169,10 @@ Byte values are lowercase hex. Addresses are bech32. Amounts are decimal strings
 | `networkId`, `networkMagic`, `chainId` | The L1 network and the app chain. |
 | `slotConfig` | `{zeroTimeMs, zeroSlot, slotLengthMs}`: the Shelley-era slot conversion. |
 | `chain` | `{genesisId, applicationId, domainProfile, domainVersion, commitmentProfile, formatFingerprint, domainId}`. The `domainId` must equal `GatewayIds.domainId(...)`. |
-| `anchor` | `{policyId, assetName, scriptHash}`: the pinned anchor thread. |
+| `anchor` | `{policyId, assetName, scriptHash, applicationId?}`: the pinned anchor thread. `applicationId` is the application id the anchor datum carries, which is the chain's state machine id; the scripts pin it. It defaults to `chain.applicationId`, which is right for a standalone `asset-payments` chain. A composite chain's anchor carries `declarative-composite`, so its manifest sets `applicationId` to that, while `chain.applicationId` stays `asset-payments` for the payments domain id. |
 | `exitMode` | `{policyId, scriptHash, address, heartbeatTimeoutMs, forcedDeadlineMs, maxPauseMs, referenceScript?}`. |
 | `forcedInbox` | `{policyId, address, maxMintWindowMs, referenceScript?}`. |
-| `keys` | `{claimPrefix, depositPrefix, exitPrefix, domainStatusKey, forcedPrefix}`. |
+| `keys` | `{claimPrefix, depositPrefix, exitPrefix, domainStatusKey, forcedPrefix, componentId?}`. `componentId` names the `asset-payments` component of a composite chain and is absent for a standalone ledger; every prefix must be the one derived for it (`ProofKeyLayout`, ADR-066 D8): the ledger's local `ap/...` keys standalone, the component's physical keys otherwise. The builder then reads the ledger through the component's scoped queries (`components/<id>/...`). |
 | `profile` | `{maxSettleBatch, maxExitBatch, exitDelayFloorMs, exitDelayCeilingMs, shardBackend}`. |
 | `dedicatedVaults[]` | `{index, unit, vaultId, scriptHash, address, continuationFloor, shard {policyId, scriptHash, address}, referenceScripts {vault, shard}}`. |
 | `openVault` | `{vaultId, backend, scriptHash, address, exitDelegateHash, continuationFloor, shard, referenceScripts {vault, shard, delegate}, lanes [{unit, laneId}]}` or absent. |

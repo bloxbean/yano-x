@@ -97,8 +97,9 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
             LOG.warn("{}", OpenVaultDoctor.DELEGATE_NOTE);
         }
         NodeL1View l1 = new NodeL1View(context.l1UtxoView());
+        // ADR-066 D8 item 4: on a composite chain the ledger's queries are its component's scoped paths.
         CommittedClaims committed = new CommittedClaims((path, request) -> {
-            AppQueryResult result = context.query(path, request);
+            AppQueryResult result = context.query(settings.layout().queryPath(path), request);
             return result == null ? null : result.payload();
         });
         byte[] memberKey = context.memberSigner().publicKey();

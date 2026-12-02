@@ -143,11 +143,19 @@ final class PaymentsHarness {
 
     static AppStateMachineContext context(Map<String, String> settings, Optional<AppChainConsensusProfile> profile,
                                           AppChainMembershipView membership) {
+        // ADR-066 D8: settings naming a component id stand for a composite's payments component, which the composite
+        // gives that id and the topics its ledger handles.
+        String component = settings.get("machines.asset-payments.component-id");
         return new AppStateMachineContext() {
             @Override public String chainId() { return CHAIN; }
             @Override public Map<String, String> settings() { return settings; }
             @Override public Optional<AppChainConsensusProfile> consensusProfile() { return profile; }
             @Override public Optional<AppChainMembershipView> membershipView() { return Optional.of(membership); }
+            @Override public Optional<String> componentId() { return Optional.ofNullable(component); }
+            @Override public List<String> componentOwnedTopics() {
+                return component == null ? List.of() : AssetPaymentsSettings.parse(CHAIN, settings)
+                        .componentOwnedTopics();
+            }
         };
     }
 
@@ -268,7 +276,10 @@ final class PaymentsHarness {
         machine = machine(settings, Optional.of(profile), membership);
         machine.init(writer(), null);
         this.effects = !effects ? null : emitter(emitted, () -> ordinal++, () -> ordinal);
-        if (Parity.ENABLED) {
+        componentMode = settings.containsKey("machines.asset-payments.component-id");
+        // A component's intents enter through the binding workflow, not its apply (ADR-066 D8), so the standalone
+        // reference is not its parity baseline.
+        if (Parity.ENABLED && !componentMode) {
             reference = LegacyAssetPaymentsStateMachine.create(context(settings, Optional.of(profile), membership));
             reference.init(writer(referenceState), null);
             referenceEffects = !effects ? null : emitter(referenceEmitted, () -> referenceOrdinal++,
@@ -521,7 +532,42 @@ final class PaymentsHarness {
                 AppBlockCodec.messagesRoot(appMessages), new byte[32], appMessages, sender, FinalityCert.empty());
         prevHash = AppBlockCodec.blockHash(block);
         AppBlockExecutionContext context = AppBlockExecutionContext.fromValidatedBlock(block);
-        run(context, appMessages, (target, writer, emitter) -> target.apply(context, writer, emitter));
+        run(context, appMessages, (target, writer, emitter) -> {
+            target.apply(context, writer, emitter);
+            if (componentMode) decideIntents(target, context, writer, emitter);
+        });
+    }
+
+    /** ADR-066 D8: a payments component's settings; its intents are decided by the kernel, as the workflow does. */
+    final boolean componentMode;
+
+    /** Runs each intent through the component kernel and commits an approved plan, as the binding workflow would. */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static void decideIntents(AppStateMachine target, AppBlockExecutionContext context, AppStateWriter writer,
+                                      AppEffectEmitter effects) {
+        var kernel = (org.yanoproject.x.framework.api.appchain.transition.TransitionKernel) target.transitionKernel()
+                .orElseThrow();
+        List<AppMessage> messages = context.messages();
+        for (int index = 0; index < messages.size(); index++) {
+            AppMessage message = messages.get(index);
+            if (!AssetPaymentsContract.INTENT_TOPIC.equals(message.getTopic())) continue;
+            Object command;
+            try {
+                command = kernel.codec().decode(message.getBody());
+            } catch (RuntimeException malformed) {
+                continue;
+            }
+            if (!kernel.admit(command).isAccepted()) continue;
+            var transition = org.yanoproject.x.framework.api.appchain.transition.TransitionContext.of(
+                    context.block(), context.originalMessageIndex(index), message);
+            Object facts = kernel.facts(command, transition, writer);
+            var decision = kernel.decide(command, transition, facts);
+            if (decision instanceof org.yanoproject.x.framework.api.appchain.transition.TransitionDecision.Approved
+                    approved) {
+                org.yanoproject.x.framework.api.appchain.transition.TransitionPlans.commit(approved.plan(), writer,
+                        effects != null ? effects : AppEffectEmitter.rejecting("effects are disabled"));
+            }
+        }
     }
 
     Optional<byte[]> get(byte[] key) {

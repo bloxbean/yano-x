@@ -55,6 +55,7 @@ import org.yanoproject.x.assets.contracts.DepositRecordV1;
 import org.yanoproject.x.assets.contracts.ExitLeafV1;
 import org.yanoproject.x.assets.contracts.GatewayIds;
 import org.yanoproject.x.assets.contracts.Hash32;
+import org.yanoproject.x.assets.contracts.ProofKeyLayout;
 import org.yanoproject.x.assets.contracts.SettlementQueries;
 import org.yanoproject.x.walletauth.CardanoCredential;
 import org.yanoproject.x.walletauth.IntentEnvelopeV1;
@@ -124,11 +125,16 @@ public final class GatewayDevnet {
     static final long FORCED_DEADLINE = 72 * HOUR;
     static final long MINT_WINDOW = 10 * 60_000L;
     static final long ANCHOR_MAX_WINDOW = 600_000L;
-    static final String CLAIM_PREFIX = "ap/claim/";
-    static final String DEPOSIT_PREFIX = "ap/deposit/";
-    static final String EXIT_PREFIX = "ap/x/";
-    static final String FORCED_PREFIX = "ap/forced/";
-    static final String STATUS_KEY = "ap/domain-status";
+    /** The standalone ledger's key prefixes ({@link ProofKeyLayout#standalone()}, ADR-066 D8). */
+    static final String CLAIM_PREFIX = text(ProofKeyLayout.standalone().claimKeyPrefix());
+    static final String DEPOSIT_PREFIX = text(ProofKeyLayout.standalone().depositKeyPrefix());
+    static final String EXIT_PREFIX = text(ProofKeyLayout.standalone().exitKeyPrefix());
+    static final String FORCED_PREFIX = text(ProofKeyLayout.standalone().forcedKeyPrefix());
+    static final String STATUS_KEY = text(ProofKeyLayout.standalone().domainStatusKey());
+
+    private static String text(byte[] ascii) {
+        return new String(ascii, StandardCharsets.US_ASCII);
+    }
     /** A 32-byte asset name: the longest a Cardano asset name can be (production-length vault parameter). */
     static final String TOKEN_NAME = "M4-DRILL-TOKEN-USDM-32-BYTE-NAME";
 
@@ -1197,7 +1203,6 @@ public final class GatewayDevnet {
         args.add(x + "forced-inbox.policy-id=" + need("inbox.policy-id"));
         args.add(x + "heartbeat-timeout-ms=" + HEARTBEAT);
         args.add(x + "forced-deadline-ms=" + FORCED_DEADLINE);
-        args.add(x + "forced-key-prefix=" + FORCED_PREFIX);
         args.add(x + "max-mint-window-ms=" + MINT_WINDOW);
         args.add(x + "max-pause-ms=" + MAX_PAUSE);
         escapeHatchArgs(args, m);
@@ -2285,12 +2290,15 @@ public final class GatewayDevnet {
         inbox.put("policyId", need("inbox.policy-id"));
         inbox.put("address", scriptAddress(need("inbox.policy-id")));
         inbox.put("maxMintWindowMs", MINT_WINDOW);
+        // ADR-066 D8: the ledger's one key layout; this tool deploys a standalone ledger (no componentId).
+        ProofKeyLayout layout = ProofKeyLayout.standalone();
         ObjectNode keys = m.putObject("keys");
-        keys.put("claimPrefix", HEX.formatHex(ascii(CLAIM_PREFIX)));
-        keys.put("depositPrefix", HEX.formatHex(ascii(DEPOSIT_PREFIX)));
-        keys.put("exitPrefix", HEX.formatHex(ascii(EXIT_PREFIX)));
-        keys.put("domainStatusKey", HEX.formatHex(ascii(STATUS_KEY)));
-        keys.put("forcedPrefix", HEX.formatHex(ascii(FORCED_PREFIX)));
+        keys.put("claimPrefix", HEX.formatHex(layout.claimKeyPrefix()));
+        keys.put("depositPrefix", HEX.formatHex(layout.depositKeyPrefix()));
+        keys.put("exitPrefix", HEX.formatHex(layout.exitKeyPrefix()));
+        keys.put("domainStatusKey", HEX.formatHex(layout.domainStatusKey()));
+        keys.put("forcedPrefix", HEX.formatHex(layout.forcedKeyPrefix()));
+        layout.componentId().ifPresent(id -> keys.put("componentId", id));
         ObjectNode profile = m.putObject("profile");
         profile.put("maxSettleBatch", 16);
         profile.put("maxExitBatch", 8);

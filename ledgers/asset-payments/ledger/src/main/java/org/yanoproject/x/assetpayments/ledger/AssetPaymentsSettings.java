@@ -8,6 +8,7 @@ import org.yanoproject.x.assets.contracts.AssetId;
 import org.yanoproject.x.assets.contracts.EscapeHatchParameters;
 import org.yanoproject.x.assets.contracts.GatewayIds;
 import org.yanoproject.x.assets.contracts.Hash32;
+import org.yanoproject.x.assets.contracts.ProofKeyLayout;
 import org.yanoproject.x.walletauth.IntentEnvelopeV1;
 
 import java.io.ByteArrayOutputStream;
@@ -17,6 +18,7 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
@@ -84,6 +86,14 @@ import java.util.Set;
  * controls.issuer-max-ttl-ms (86400000)                                  ADR-066 D3: the furthest an issuer
  *                                                                         command's notAfterMs may lie past the block
  *                                                                         time, at most 7 d; only with controls
+ * component-id                                                           ADR-066 D8: absent when asset-payments is
+ *                                                                         the chain's state machine; the component's
+ *                                                                         id when it is a component of a composite
+ *                                                                         chain, set by the composite. The scripts'
+ *                                                                         key prefixes are then the component's
+ *                                                                         physical ones ({@link ProofKeyLayout}), and
+ *                                                                         an id that makes any longer than 64 bytes
+ *                                                                         is refused
  * </pre>
  *
  * <p><b>Issuer controls</b> (ADR-066 D1, D2). Absent, the vault's registry entry keeps its bytes. Present:
@@ -155,7 +165,8 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                              long minAdaPayout, long payoutLovelaceCap, Settlement settlement,
                              long retireAfterWindDownMs, DatumBounds depositDatumBounds,
                              Optional<String> wiringObserverId, Optional<String> exitModeObserverId,
-                             Optional<OpenVault> openVault, Optional<Forced> forced, long issuerMaxTtlMs) {
+                             Optional<OpenVault> openVault, Optional<Forced> forced, long issuerMaxTtlMs,
+                             Optional<String> componentId) {
     /** ADR-066 D3 (r14): the issuer commands' expiry window, default 24 h, at most 7 d. */
     static final long DEFAULT_ISSUER_MAX_TTL_MS = 24L * 3_600_000;
     static final long MAX_ISSUER_MAX_TTL_MS = 7L * 24 * 3_600_000;
@@ -296,6 +307,199 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
         }
     }
 
+    // ------------------------------------------------------------------ component configuration (ADR-066 D8)
+
+    /** The component-configuration keys holding one bounded canonical list each. */
+    static final String VAULTS = "vaults";
+    static final String LANES = "open-vault.lanes";
+    private static final List<String> REQUIRED_INTEGERS = List.of("domain.address-network-id",
+            "domain.network-magic");
+    private static final List<String> REQUIRED_TEXT = List.of("domain.genesis-id", "deposit-observer-id");
+    /** Optional settings; the empty text means "not configured", so the parser applies its own default. */
+    private static final List<String> OPTIONAL_TEXT = List.of("domain.application-id", "domain.profile-id",
+            "domain.profile-version", "payout-observer-id", "exit-delay-ms", "max-intent-ttl-ms",
+            "min-stability-depth", "retire-after-wind-down-ms", "min-ada-payout", "payout-lovelace-cap",
+            "settlement.batch-size", "settlement.batch-wait-ms", "settlement.expiry-blocks",
+            "settlement.min-queued-vault-lovelace", "cip113.wiring-observer-id", "exit-mode-observer-id",
+            "forced.observer-id", "forced.deadline-ms", "forced.heartbeat-timeout-ms", "controls.issuer-max-ttl-ms",
+            "open-vault.script-hash", "open-vault.address", "open-vault.shard-policy", "open-vault.shard-address",
+            "open-vault.backend", "open-vault.max-lanes", "open-vault.continuation-floor",
+            "open-vault.coins-per-utxo-byte-bound", "open-vault.shard-bootstrap-observer-id",
+            "open-vault.anchor-observer-id");
+
+    /**
+     * ADR-066 D8, framework item 2: the configuration a payments component commits in its composite profile. Every
+     * {@code machines.asset-payments.*} setting is declared; the dedicated vaults ({@code vaults}) and the open
+     * vault's genesis lanes ({@code open-vault.lanes}) are each one bounded canonical encoding
+     * ({@link #encodeList}), because sixteen vaults with four keys each already fill the 64-entry configuration.
+     */
+    static org.yanoproject.x.framework.api.appchain.transition.ConfigurationDescriptor componentConfiguration() {
+        var integer = org.yanoproject.x.framework.api.appchain.transition.TransitionScalars.Type.INTEGER;
+        var text = org.yanoproject.x.framework.api.appchain.transition.TransitionScalars.Type.TEXT;
+        var bytes = org.yanoproject.x.framework.api.appchain.transition.TransitionScalars.Type.BYTES;
+        List<org.yanoproject.x.framework.api.appchain.transition.ConfigurationDescriptor.Setting> settings =
+                new ArrayList<>();
+        REQUIRED_INTEGERS.forEach(name -> settings.add(setting(name, integer, null)));
+        REQUIRED_TEXT.forEach(name -> settings.add(setting(name, text, null)));
+        settings.add(setting(VAULTS, bytes, null));
+        OPTIONAL_TEXT.forEach(name -> settings.add(setting(name, text, "")));
+        settings.add(setting(LANES, bytes, new byte[0]));
+        return new org.yanoproject.x.framework.api.appchain.transition.ConfigurationDescriptor(settings);
+    }
+
+    private static org.yanoproject.x.framework.api.appchain.transition.ConfigurationDescriptor.Setting setting(
+            String name, org.yanoproject.x.framework.api.appchain.transition.TransitionScalars.Type type,
+            Object fallback) {
+        return new org.yanoproject.x.framework.api.appchain.transition.ConfigurationDescriptor.Setting(name, type,
+                fallback);
+    }
+
+    /**
+     * The committed component configuration for these {@code machines.asset-payments.*} settings (prefix included):
+     * every declared key, the vaults and lanes as their canonical encodings, the empty text for an absent optional.
+     * Rejects a setting the component configuration does not declare.
+     */
+    static Map<String, Object> componentConfigurationOf(Map<String, String> standalone) {
+        Map<String, String> own = new LinkedHashMap<>();
+        standalone.forEach((key, value) -> {
+            if (key.startsWith(PREFIX)) own.put(key.substring(PREFIX.length()), value);
+        });
+        Map<String, Object> configuration = new LinkedHashMap<>();
+        for (String name : REQUIRED_INTEGERS) configuration.put(name, Long.parseLong(required(own, name)));
+        for (String name : REQUIRED_TEXT) configuration.put(name, required(own, name));
+        configuration.put(VAULTS, encodeList(indexed(own, "vaults.", VAULT_SETTINGS, AssetPaymentsContract.MAX_VAULTS),
+                AssetPaymentsContract.MAX_VAULTS));
+        for (String name : OPTIONAL_TEXT) configuration.put(name, own.getOrDefault(name, ""));
+        configuration.put(LANES, encodeList(indexed(own, "open-vault.lanes.", LANE_SETTINGS, MAX_LANE_ENTRIES),
+                MAX_LANE_ENTRIES));
+        for (String key : own.keySet()) {
+            boolean listed = key.startsWith("vaults.") || key.startsWith("open-vault.lanes.");
+            if (!listed && !configuration.containsKey(key)) {
+                throw new IllegalArgumentException("not a component setting: " + PREFIX + key);
+            }
+        }
+        return configuration;
+    }
+
+    /** The genesis lanes one encoding holds at most: the open vault's lane bound. */
+    static final int MAX_LANE_ENTRIES = AssetPaymentsContract.MAX_LANES;
+
+    /**
+     * ADR-066 D8, framework item 2: expands a composite child's committed configuration for {@link #parse}. A
+     * configuration with the {@code vaults} encoding is a component's: its lists become {@code vaults.N.*} and
+     * {@code open-vault.lanes.N.*}, and an empty optional is dropped. Standalone settings, which never carry the
+     * encoding, are returned unchanged. Every other (forwarded chain-level) setting is kept.
+     */
+    static Map<String, String> expandComponentConfiguration(Map<String, String> all) {
+        String encoded = all.get(PREFIX + VAULTS);
+        if (encoded == null) return all;
+        Map<String, String> expanded = new LinkedHashMap<>();
+        all.forEach((key, value) -> {
+            if (!key.startsWith(PREFIX)) {
+                expanded.put(key, value);
+                return;
+            }
+            String own = key.substring(PREFIX.length());
+            if (own.startsWith("vaults.") || own.startsWith("open-vault.lanes.")) {
+                throw new IllegalArgumentException(PREFIX + own + " cannot accompany the component's " + VAULTS);
+            }
+            if (own.equals(VAULTS) || own.equals(LANES) || value.isEmpty()) return;
+            expanded.put(key, value);
+        });
+        expand(expanded, PREFIX + "vaults.", decodeList(hexBytes(encoded), AssetPaymentsContract.MAX_VAULTS,
+                VAULT_SETTINGS));
+        String lanes = all.getOrDefault(PREFIX + LANES, "");
+        if (!lanes.isEmpty()) {
+            expand(expanded, PREFIX + "open-vault.lanes.", decodeList(hexBytes(lanes), MAX_LANE_ENTRIES,
+                    LANE_SETTINGS));
+        }
+        return expanded;
+    }
+
+    private static void expand(Map<String, String> target, String prefix, List<Map<String, String>> entries) {
+        for (int index = 0; index < entries.size(); index++) {
+            int position = index;
+            entries.get(index).forEach((key, value) -> target.put(prefix + position + "." + key, value));
+        }
+    }
+
+    private static byte[] hexBytes(String hex) {
+        try {
+            return HexFormat.of().parseHex(hex);
+        } catch (IllegalArgumentException invalid) {
+            throw new IllegalArgumentException("a component list must be hex bytes", invalid);
+        }
+    }
+
+    private static List<Map<String, String>> indexed(Map<String, String> own, String prefix, Set<String> keys,
+                                                     int maximum) {
+        List<Map<String, String>> entries = new ArrayList<>();
+        for (int index = 0; index <= maximum; index++) {
+            String entry = prefix + index + ".";
+            Map<String, String> values = new java.util.TreeMap<>();
+            own.forEach((key, value) -> {
+                if (key.startsWith(entry)) values.put(key.substring(entry.length()), value);
+            });
+            if (values.isEmpty()) break;
+            entries.add(values);
+        }
+        return entries;
+    }
+
+    /**
+     * One bounded canonical list of text maps: a CBOR array of at most {@code maximum} byte strings, each the canonical
+     * {@code TransitionScalars} encoding of one entry's text settings. An empty list is the empty byte string.
+     */
+    static byte[] encodeList(List<Map<String, String>> entries, int maximum) {
+        if (entries.size() > maximum) throw new IllegalArgumentException("component list exceeds " + maximum);
+        if (entries.isEmpty()) return new byte[0];
+        co.nstant.in.cbor.model.Array array = new co.nstant.in.cbor.model.Array();
+        for (Map<String, String> entry : entries) {
+            array.add(new co.nstant.in.cbor.model.ByteString(
+                    org.yanoproject.x.framework.api.appchain.transition.TransitionScalars.encode(entry)));
+        }
+        return com.bloxbean.cardano.yaci.core.util.CborSerializationUtil.serialize(array);
+    }
+
+    /** Decodes {@link #encodeList} strictly: canonical bytes, bounded, text values of declared keys only. */
+    static List<Map<String, String>> decodeList(byte[] encoded, int maximum, Set<String> keys) {
+        if (encoded.length == 0) return List.of();
+        List<Map<String, String>> entries = new ArrayList<>();
+        try {
+            List<co.nstant.in.cbor.model.DataItem> items;
+            try {
+                items = new co.nstant.in.cbor.CborDecoder(new java.io.ByteArrayInputStream(encoded)).decode();
+            } catch (co.nstant.in.cbor.CborException undecodable) {
+                throw new IllegalArgumentException("component list CBOR", undecodable);
+            }
+            if (items.size() != 1) throw new IllegalArgumentException("component list root");
+            co.nstant.in.cbor.model.DataItem item = items.getFirst();
+            if (!(item instanceof co.nstant.in.cbor.model.Array array) || array.getDataItems().size() > maximum) {
+                throw new IllegalArgumentException("component list shape");
+            }
+            for (co.nstant.in.cbor.model.DataItem element : array.getDataItems()) {
+                if (!(element instanceof co.nstant.in.cbor.model.ByteString bytes)) {
+                    throw new IllegalArgumentException("component list entry");
+                }
+                Map<String, String> entry = new java.util.TreeMap<>();
+                org.yanoproject.x.framework.api.appchain.transition.TransitionScalars.decode(bytes.getBytes())
+                        .forEach((key, value) -> {
+                            if (!(value instanceof String text) || !keys.contains(key)) {
+                                throw new IllegalArgumentException("component list setting " + key);
+                            }
+                            entry.put(key, text);
+                        });
+                entries.add(entry);
+            }
+        } catch (RuntimeException malformed) {
+            throw new IllegalArgumentException("malformed component list: " + malformed.getMessage(), malformed);
+        }
+        if (!Arrays.equals(encodeList(entries, maximum), encoded)) {
+            throw new IllegalArgumentException("component list is not canonical");
+        }
+        return entries;
+    }
+
     static AssetPaymentsSettings parse(String chainId, Map<String, String> all) {
         return parse(chainId, all, FrameworkTiming.DEFAULTS);
     }
@@ -420,6 +624,12 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
             throw new IllegalArgumentException(PREFIX + "issuer controls need the escape hatch: forced.* and"
                     + " exit-mode-observer-id (ADR-066 D1, ADR-059 D8g)");
         }
+        // ADR-066 D8 (Fable M1): in a composite, admission rules and block limits can refuse a voluntary withdrawal,
+        // so a payments component always has the escape hatch.
+        if (settings.containsKey("component-id") && (forced.isEmpty() || exitModeId.isEmpty())) {
+            throw new IllegalArgumentException(PREFIX + "a composite payments component needs the escape hatch:"
+                    + " forced.* and exit-mode-observer-id (ADR-066 D8, ADR-059 D8g)");
+        }
         // FW2: the exit-mode thread script takes an inbox policy and the forced deadline, so a chain that runs the
         // thread (an exit-mode observer, which an open vault requires) runs the inbox and records its requests too.
         if ((!exitModeId.isEmpty() || openVault.isPresent()) && forced.isEmpty()) {
@@ -453,11 +663,16 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
         if (new HashSet<>(ids).size() != ids.size()) {
             throw new IllegalArgumentException(PREFIX + "the observer ids this ledger reads must be distinct");
         }
+        Optional<String> componentId = componentId(settings);
         AssetPaymentsSettings parsed = new AssetPaymentsSettings(chainId, networkId, magic, genesis, applicationId,
                 profileId, profileVersion, domainId, observerId,
                 payoutId.isEmpty() ? Optional.empty() : Optional.of(payoutId), ttl, minDepth, exitDelay, vaults,
                 minAdaPayout, payoutLovelaceCap, settlement, retireAfter, datumBounds(all, observerId), wiringId,
-                exitModeId.isEmpty() ? Optional.empty() : Optional.of(exitModeId), openVault, forced, issuerTtl);
+                exitModeId.isEmpty() ? Optional.empty() : Optional.of(exitModeId), openVault, forced, issuerTtl,
+                componentId);
+        checkExecutorLayout(all, componentId);
+        checkExecutorVaults(all, chainId, domainId, vaults);
+        checkExecutorAnchorApplication(all, componentId);
         parsed.checkObserver(all, observerId, OBSERVER_TYPE);
         wiringId.ifPresent(id -> parsed.checkObserver(all, id, WIRING_OBSERVER_TYPE));
         parsed.payoutObserverId.ifPresent(id -> parsed.checkObserver(all, id, PAYOUT_OBSERVER_TYPE));
@@ -487,6 +702,119 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
             parsed.checkExecutor(all, open);
         });
         return parsed;
+    }
+
+    /**
+     * ADR-066 D8 item 3: the component id of a payments component of a composite chain, or empty standalone. Every
+     * key parameter the scripts take is derived from it at genesis and must fit the scripts' 64-byte bound, so an id
+     * that makes any longer is refused here.
+     */
+    private static Optional<String> componentId(Map<String, String> settings) {
+        String id = settings.get("component-id");
+        if (id == null) return Optional.empty();
+        try {
+            return ProofKeyLayout.composite(id).componentId();
+        } catch (IllegalArgumentException invalid) {
+            throw new IllegalArgumentException(PREFIX + "component-id: " + invalid.getMessage(), invalid);
+        }
+    }
+
+    /** ADR-066 D8 item 3: where the scripts and every reader find this ledger's proved records. */
+    ProofKeyLayout layout() {
+        return ProofKeyLayout.of(componentId);
+    }
+
+    /**
+     * ADR-066 D8 item 3 (node startup): a node that settles derives the scripts' key prefixes and the ledger's query
+     * paths from its executor's {@code component-id}, so it must be this genesis' component id (both absent on a
+     * standalone chain).
+     */
+    private static void checkExecutorLayout(Map<String, String> all, Optional<String> componentId) {
+        if (all.keySet().stream().noneMatch(key -> key.startsWith(EXECUTOR))) return; // this node does not settle
+        String executor = trimmed(all.get(EXECUTOR + "component-id"));
+        if (!Optional.ofNullable(executor).equals(componentId)) {
+            throw new IllegalArgumentException(EXECUTOR + "component-id (" + (executor == null ? "absent" : executor)
+                    + ") differs from this genesis' " + PREFIX + "component-id ("
+                    + componentId.orElse("absent") + "): the executor derives the scripts' key prefixes from it"
+                    + " (ADR-066 D8)");
+        }
+    }
+
+    /**
+     * ADR-066 D8 (Codex P1, node startup): a settling node's executor derives each dedicated vault from this
+     * release's validator, its parameters and the key layout, and refuses a pin that does not match. The registry
+     * this genesis installs (and the domain API advertises) must name exactly those vaults: each registry vault is
+     * matched to the executor's vault of the same domain and asset, and its script hash and address must be the
+     * executor's. The ledger itself carries too few of the scripts' parameters to derive them, so only a node that
+     * settles checks this; an executor without vaults is refused by the executor itself.
+     */
+    private static void checkExecutorVaults(Map<String, String> all, String chainId, Hash32 domainId,
+                                            List<PaymentsRecords.RegistryEntryV1> vaults) {
+        if (!all.containsKey(EXECUTOR + "vaults.0.asset")) return; // this node does not settle
+        String d = EXECUTOR + "domain.";
+        Hash32 executorDomain;
+        try {
+            executorDomain = GatewayIds.domainId(
+                    (int) bounded(trimmed(all.get(d + "address-network-id")), 0, 15, d + "address-network-id"),
+                    bounded(trimmed(all.get(d + "network-magic")), 0, 0xFFFF_FFFFL, d + "network-magic"),
+                    Optional.ofNullable(trimmed(all.get(d + "chain-id"))).orElse(chainId),
+                    Hash32.of(hex(trimmed(all.get(d + "genesis-id")), 32, d + "genesis-id")),
+                    Optional.ofNullable(trimmed(all.get(d + "application-id"))).orElse("asset-payments"),
+                    Optional.ofNullable(trimmed(all.get(d + "profile-id"))).orElse("anchored-claim-vault-v1"),
+                    bounded(Optional.ofNullable(trimmed(all.get(d + "profile-version"))).orElse("1"), 0,
+                            Long.MAX_VALUE, d + "profile-version"));
+        } catch (RuntimeException invalid) {
+            throw new IllegalArgumentException(d + "* does not name a domain: " + invalid.getMessage(), invalid);
+        }
+        if (!executorDomain.equals(domainId)) {
+            throw new IllegalArgumentException(d + "* names another domain than this genesis (ADR-066 D8)");
+        }
+        Map<AssetId, Integer> executor = new HashMap<>();
+        for (int index = 0; all.containsKey(EXECUTOR + "vaults." + index + ".asset"); index++) {
+            String field = EXECUTOR + "vaults." + index + ".asset";
+            String assetText = trimmed(all.get(field));
+            if (assetText == null) throw new IllegalArgumentException(field + " is required");
+            executor.put(asset(assetText, field), index);
+        }
+        for (PaymentsRecords.RegistryEntryV1 vault : vaults) {
+            Integer index = executor.get(vault.asset());
+            if (index == null) {
+                if (vault.custody().isPresent()) continue;
+                throw new IllegalArgumentException(EXECUTOR + "vaults has no vault of " + vault.asset() + ": a settling"
+                        + " node derives every dedicated vault this genesis registers (ADR-066 D8)");
+            }
+            String e = EXECUTOR + "vaults." + index + ".";
+            String hash = trimmed(all.get(e + "script-hash"));
+            if (hash == null || !hash.equalsIgnoreCase(HexFormat.of().formatHex(vault.scriptHash()))
+                    || !vault.vaultAddress().equals(trimmed(all.get(e + "address")))) {
+                throw new IllegalArgumentException(PREFIX + "the vault of " + vault.asset() + " differs from "
+                        + e + "script-hash/address, the vault this node derives from the validator and the key layout"
+                        + " (ADR-066 D8)");
+            }
+        }
+    }
+
+    /** The state machine id of a declarative composite chain, which its anchor datum carries. */
+    static final String COMPOSITE_APPLICATION_ID = "declarative-composite";
+
+    /**
+     * ADR-066 D8 (composite drill, node startup): the scripts a settling node derives pin the application id the
+     * anchor datum carries, which is the chain's state machine id, not this ledger's {@code domain.application-id}.
+     * With a different one, no anchor ever matches the scripts and settlement stalls on "no live anchor", so the
+     * executor's {@code anchor.application-id} must be the chain's pinned anchor application
+     * ({@code anchor-profile.pinned.application-id}, which the framework checks against the chain) when the chain
+     * pins one, and otherwise {@value #COMPOSITE_APPLICATION_ID} for a composite component.
+     */
+    private static void checkExecutorAnchorApplication(Map<String, String> all, Optional<String> componentId) {
+        String executor = trimmed(all.get(EXECUTOR + "anchor.application-id"));
+        if (executor == null) return; // this node does not settle, or its executor refuses the missing setting
+        String pinned = trimmed(all.get("anchor-profile.pinned.application-id"));
+        String expected = pinned != null ? pinned : componentId.isPresent() ? COMPOSITE_APPLICATION_ID : null;
+        if (expected != null && !expected.equals(executor)) {
+            throw new IllegalArgumentException(EXECUTOR + "anchor.application-id (" + executor + ") must be the"
+                    + " application id the chain's anchor carries (" + expected + ", the chain's state machine id):"
+                    + " the scripts pin it, and with another no anchor matches them (ADR-066 D8)");
+        }
     }
 
     /**
@@ -988,9 +1316,9 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
     /**
      * ADR-059 D8g (FW1): on a node that settles, the executor derives the inbox and the exit-mode thread validator
      * from its own escape-hatch keys and refuses to start unless they are the pinned scripts; these must be this
-     * genesis' values (the inbox policy the forced observer watches, the deadline and heartbeat timeout R5 was checked
-     * on, the ledger's own forced key prefix and status key), so R5 and the key prefix hold for what the scripts
-     * enforce.
+     * genesis' values (the inbox policy the forced observer watches, and the deadline and heartbeat timeout R5 was
+     * checked on; the key prefixes follow from the component id, {@link #checkExecutorLayout}), so R5 and the key
+     * prefix hold for what the scripts enforce.
      */
     private static void checkForcedExecutor(Map<String, String> all, Forced forced) {
         if (all.keySet().stream().noneMatch(key -> key.startsWith(EXECUTOR))) return; // this node does not settle
@@ -999,14 +1327,9 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
         expected.put("forced-inbox.policy-id", watched == null ? "" : watched.toLowerCase(Locale.ROOT));
         expected.put("forced-deadline-ms", String.valueOf(forced.deadlineMs()));
         expected.put("heartbeat-timeout-ms", String.valueOf(forced.heartbeatTimeoutMs()));
-        expected.put("forced-key-prefix", new String(AssetPaymentsContract.forcedKeyPrefix(),
-                StandardCharsets.US_ASCII));
-        expected.put("domain-status-key", new String(AssetPaymentsContract.domainStatusKey(),
-                StandardCharsets.US_ASCII));
         Map<String, String> defaults = Map.of("forced-deadline-ms",
                 String.valueOf(EscapeHatchParameters.DEFAULT_TIMEOUT_MS), "heartbeat-timeout-ms",
-                String.valueOf(EscapeHatchParameters.DEFAULT_TIMEOUT_MS), "forced-key-prefix", "ap/forced/",
-                "domain-status-key", "ap/domain-status");
+                String.valueOf(EscapeHatchParameters.DEFAULT_TIMEOUT_MS));
         expected.forEach((key, value) -> {
             String actual = trimmed(all.get(EXECUTOR + key));
             if (actual == null) actual = defaults.get(key);
@@ -1066,6 +1389,27 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                 && GatewayIds.laneId(domainId, entry.asset()).equals(entry.vaultId());
     }
 
+    /**
+     * ADR-066 D8 (Codex N5): the topics a payments component's own {@code apply} handles, sorted: every configured
+     * observer's {@code ~l1/<id>}, the governance topic, issuer commands and KYC attestations. Never the intent
+     * topic, which enters a composite through the binding workflow.
+     */
+    List<String> componentOwnedTopics() {
+        java.util.TreeSet<String> topics = new java.util.TreeSet<>(List.of(depositTopic(),
+                org.yanoproject.x.assetpayments.contracts.PaymentsGovernanceV1.TOPIC,
+                org.yanoproject.x.assetpayments.contracts.IssuerCommandV1.TOPIC,
+                org.yanoproject.x.assetpayments.contracts.KycAttestationV1.TOPIC));
+        payoutTopic().ifPresent(topics::add);
+        wiringTopic().ifPresent(topics::add);
+        exitModeTopic().ifPresent(topics::add);
+        forced.ifPresent(inbox -> topics.add(inbox.topic()));
+        openVault.ifPresent(open -> {
+            topics.add(open.shardBootstrapTopic());
+            topics.add(open.anchorTopic());
+        });
+        return List.copyOf(topics);
+    }
+
     /** The payout confirmation topic, or empty when no payout observer is configured. */
     Optional<String> payoutTopic() {
         return payoutObserverId.map(id -> "~l1/" + id);
@@ -1093,6 +1437,8 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
         wiringObserverId.ifPresent(id -> fields.add("cip113.wiring-observer-id=" + id));
         // ADR-065 (I55): the freeze observer and the open vault join the digest only when configured.
         exitModeObserverId.ifPresent(id -> fields.add("exit-mode-observer-id=" + id));
+        // ADR-066 D8: a component's id decides its scripts' key prefixes; a standalone digest is unchanged.
+        componentId.ifPresent(id -> fields.add("component-id=" + id));
         // ADR-059 D8g (I55): the forced inbox joins the digest only when configured.
         forced.ifPresent(inbox -> {
             fields.add("forced.observer-id=" + inbox.observerId());

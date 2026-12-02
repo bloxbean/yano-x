@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class CompositeProfileGovernanceTest {
     private static final String A = hex(1);
@@ -127,6 +128,97 @@ class CompositeProfileGovernanceTest {
         assertThat(epoch.proposalHash()).containsExactly(proposalHash);
     }
 
+    /** ADR-066 D8, framework item 6: a profile change that retires a component retaining custody never seals. */
+    @Test
+    void aProfileChangeThatRetiresACustodyComponentIsRefused() {
+        ComponentDescriptor custody = descriptor("vault", "1.0.0", 1, "vault.v1");
+        ComponentDescriptor other = descriptor("records", "1.0.0", 1, "records.v1");
+        RecordingComponent vault = new RecordingComponent(custody, true);
+        RecordingComponent records = new RecordingComponent(other);
+        CompositeProfile withVault = CompositeProfile.of("with-vault", "1", List.of(custody, other));
+        CompositeProfile withoutVault = CompositeProfile.of("without-vault", "2", List.of(other));
+        AppChainConsensusProfile limits = AppChainTestProfiles.fromSettings(Map.of(
+                "effects.enabled", "true", "effects.max-per-block", "4",
+                "effects.result-window-blocks", "3"));
+        CompositeProfileCatalog catalog = new CompositeProfileCatalog(List.of(
+                new CompositeProfileCatalog.Entry(withVault, List.of(vault, records), List.of()),
+                new CompositeProfileCatalog.Entry(withoutVault, List.of(records), List.of())), 4, 3);
+        CompositeStateMachine machine = CompositeStateMachine.create(context(limits), catalog, withVault.digest());
+        MemoryState state = new MemoryState();
+        apply(machine, state, 1);
+        byte[] proposalId = filled(9);
+        CompositeProfileGovernanceV1.Begin begin = new CompositeProfileGovernanceV1.Begin(
+                proposalId, withVault.digest(), membership().digest(), withoutVault.digest(),
+                withoutVault.canonicalBytes().length, 1, 8, 12);
+        apply(machine, state, 2, command(A, begin),
+                command(A, new CompositeProfileGovernanceV1.Chunk(proposalId, 0, withoutVault.canonicalBytes())));
+        apply(machine, state, 3, command(A, new CompositeProfileGovernanceV1.Seal(proposalId)));
+        assertThat(status(machine, state).proposal()).isNull();
+
+        // The same change without the custody flag seals.
+        RecordingComponent plain = new RecordingComponent(custody);
+        CompositeProfileCatalog plainCatalog = new CompositeProfileCatalog(List.of(
+                new CompositeProfileCatalog.Entry(withVault, List.of(plain, records), List.of()),
+                new CompositeProfileCatalog.Entry(withoutVault, List.of(records), List.of())), 4, 3);
+        CompositeStateMachine control = CompositeStateMachine.create(context(limits), plainCatalog,
+                withVault.digest());
+        MemoryState controlState = new MemoryState();
+        apply(control, controlState, 1);
+        apply(control, controlState, 2, command(A, begin),
+                command(A, new CompositeProfileGovernanceV1.Chunk(proposalId, 0, withoutVault.canonicalBytes())));
+        apply(control, controlState, 3, command(A, new CompositeProfileGovernanceV1.Seal(proposalId)));
+        assertThat(status(control, controlState).proposal()).isNotNull();
+
+        // Codex N9: a replacement generation of the custody component that starts after the switch leaves a gap.
+        ComponentDescriptor late = descriptor("vault", "2.0.0", 10, "vault.v2");
+        CompositeProfile gapped = CompositeProfile.of("gapped", "3", List.of(late, other));
+        CompositeProfileCatalog gapCatalog = new CompositeProfileCatalog(List.of(
+                new CompositeProfileCatalog.Entry(withVault, List.of(vault, records), List.of()),
+                new CompositeProfileCatalog.Entry(gapped, List.of(new RecordingComponent(late, true), records),
+                        List.of())), 4, 3);
+        CompositeStateMachine gap = CompositeStateMachine.create(context(limits), gapCatalog, withVault.digest());
+        MemoryState gapState = new MemoryState();
+        apply(gap, gapState, 1);
+        CompositeProfileGovernanceV1.Begin gapBegin = new CompositeProfileGovernanceV1.Begin(
+                proposalId, withVault.digest(), membership().digest(), gapped.digest(),
+                gapped.canonicalBytes().length, 1, 8, 12);
+        apply(gap, gapState, 2, command(A, gapBegin),
+                command(A, new CompositeProfileGovernanceV1.Chunk(proposalId, 0, gapped.canonicalBytes())));
+        apply(gap, gapState, 3, command(A, new CompositeProfileGovernanceV1.Seal(proposalId)));
+        assertThat(status(gap, gapState).proposal()).isNull();
+
+        // Codex P3: a same-id replacement that does not retain custody could be retired by a later transition, so
+        // a catalog with one is refused at construction; a custody-retaining replacement is accepted.
+        ComponentDescriptor next = descriptor("vault", "2.0.0", 8, "vault.v2");
+        CompositeProfile replaced = CompositeProfile.of("replaced", "4", List.of(next, other));
+        assertThatThrownBy(() -> CompositeStateMachine.create(context(limits), new CompositeProfileCatalog(List.of(
+                new CompositeProfileCatalog.Entry(withVault, List.of(vault, records), List.of()),
+                new CompositeProfileCatalog.Entry(replaced, List.of(new RecordingComponent(next), records),
+                        List.of())), 4, 3), withVault.digest()))
+                .hasMessageContaining("keeps it in every later generation: vault 2.0.0 at 8");
+        CompositeStateMachine kept = CompositeStateMachine.create(context(limits), new CompositeProfileCatalog(List.of(
+                new CompositeProfileCatalog.Entry(withVault, List.of(vault, records), List.of()),
+                new CompositeProfileCatalog.Entry(replaced, List.of(new RecordingComponent(next, true), records),
+                        List.of())), 4, 3), withVault.digest());
+        MemoryState keptState = new MemoryState();
+        apply(kept, keptState, 1);
+        CompositeProfileGovernanceV1.Begin keptBegin = new CompositeProfileGovernanceV1.Begin(
+                proposalId, withVault.digest(), membership().digest(), replaced.digest(),
+                replaced.canonicalBytes().length, 1, 8, 12);
+        apply(kept, keptState, 2, command(A, keptBegin),
+                command(A, new CompositeProfileGovernanceV1.Chunk(proposalId, 0, replaced.canonicalBytes())));
+        apply(kept, keptState, 3, command(A, new CompositeProfileGovernanceV1.Seal(proposalId)));
+        assertThat(status(kept, keptState).proposal()).isNotNull();
+
+        // A catalog profile that ends a custody component is refused at construction.
+        ComponentDescriptor ending = new ComponentDescriptor("vault", "1.0.0", "config", "records-state-v1", 1, 9,
+                List.of("vault.v1"), List.of("get"), 1);
+        CompositeProfile ended = CompositeProfile.of("ended", "1", List.of(ending));
+        assertThatThrownBy(() -> CompositeStateMachine.create(context(limits), new CompositeProfileCatalog(List.of(
+                new CompositeProfileCatalog.Entry(ended, List.of(new RecordingComponent(ending, true)), List.of())),
+                4, 3), ended.digest())).hasMessageContaining("retains custody");
+    }
+
     private static CompositeGovernanceStatusV1 status(
             CompositeStateMachine machine, MemoryState state) {
         return CompositeGovernanceStatusV1.decode(
@@ -205,10 +297,18 @@ class CompositeProfileGovernanceTest {
 
     private static final class RecordingComponent implements TestCompositeMachine {
         private final ComponentDescriptor descriptor;
+        private final boolean custody;
 
         private RecordingComponent(ComponentDescriptor descriptor) {
-            this.descriptor = descriptor;
+            this(descriptor, false);
         }
+
+        private RecordingComponent(ComponentDescriptor descriptor, boolean custody) {
+            this.descriptor = descriptor;
+            this.custody = custody;
+        }
+
+        @Override public boolean retainsCustody() { return custody; }
 
         @Override public ComponentDescriptor descriptor() { return descriptor; }
 

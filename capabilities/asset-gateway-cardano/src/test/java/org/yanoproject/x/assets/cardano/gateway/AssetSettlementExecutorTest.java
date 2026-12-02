@@ -81,11 +81,14 @@ class AssetSettlementExecutorTest {
     static final String CHAIN = "payments-1";
     static final String GENESIS = "6c".repeat(32);
     static final AssetId USDM = AssetId.ofHex("f0".repeat(28), "5553444d");
-    static final byte[] VAULT_HASH = filled(28, 0x02);
+    // ADR-066 D8 (Codex N3): the vault its pins derive, which a settling node checks at startup.
+    static final byte[] VAULT_HASH = DedicatedVaults.standalone();
     static final String SHARD_POLICY = "a2".repeat(28);
     static final byte[] SHARD_HASH = ShardBackend.JULC.derive(HexFormat.of().parseHex(SHARD_POLICY), VAULT_HASH, 0)
             .scriptHash();
-    static final byte[] ADA_SHARD_HASH = ShardBackend.JULC.derive(filled(28, 0xa3), filled(28, 0x03), 0)
+    static final byte[] ADA_VAULT_HASH = DedicatedVaults.hash(AssetId.ADA, "a3".repeat(28),
+            org.yanoproject.x.assets.contracts.ProofKeyLayout.standalone(), 16, 8, 2_000_000, 7 * DedicatedVaults.DAY);
+    static final byte[] ADA_SHARD_HASH = ShardBackend.JULC.derive(filled(28, 0xa3), ADA_VAULT_HASH, 0)
             .scriptHash();
     static final byte[] ANCHOR_HASH = filled(28, 0x21);
     static final String ANCHOR_POLICY = "c1".repeat(28);
@@ -202,6 +205,22 @@ class AssetSettlementExecutorTest {
         return List.of(new AssetAmount(policy, name, BigInteger.valueOf(quantity)));
     }
 
+    /** This world's vault and shard: the default vault, or one applied for a lower settle cap ({@link #useCap}). */
+    byte[] vaultHash = VAULT_HASH;
+    byte[] shardHash = SHARD_HASH;
+    int maxSettle = 16;
+
+    /**
+     * ADR-066 D8 (Codex N3): the settle cap is a vault script parameter, so a world whose executor caps batches lower
+     * runs a vault applied for that cap; call before {@link #seed}.
+     */
+    void useCap(int cap) {
+        maxSettle = cap;
+        vaultHash = DedicatedVaults.hash(org.yanoproject.x.assets.contracts.ProofKeyLayout.standalone(), cap, 8,
+                2_000_000, 7 * DedicatedVaults.DAY);
+        shardHash = ShardBackend.JULC.derive(HexFormat.of().parseHex(SHARD_POLICY), vaultHash, 0).scriptHash();
+    }
+
     /** The L1 world: accepted custody, shard 0..15 empty, the anchor at {@code anchorHeight}, the exit-mode thread. */
     void seed(long anchorHeight) {
         seed(anchorHeight, OWNER_SEED, MEMBER_SEED);
@@ -213,10 +232,10 @@ class AssetSettlementExecutorTest {
     }
 
     void seed(long anchorHeight, int threshold, byte[]... memberSeeds) {
-        put(utxo("61".repeat(32), 0, enterprise(VAULT_HASH), 50_000_000, asset("f0".repeat(28), "5553444d", 100_000),
+        put(utxo("61".repeat(32), 0, enterprise(vaultHash), 50_000_000, asset("f0".repeat(28), "5553444d", 100_000),
                 HexFormat.of().parseHex("d87a8180"), null));
         for (int shard = 0; shard < 16; shard++) {
-            put(utxo("62".repeat(32), shard, enterprise(SHARD_HASH), 2_000_000,
+            put(utxo("62".repeat(32), shard, enterprise(shardHash), 2_000_000,
                     asset(SHARD_POLICY, String.format("%02x", shard), 1),
                     serialize(ConstrPlutusData.of(0, BigIntPlutusData.of(1), BigIntPlutusData.of(shard),
                             BytesPlutusData.of(new byte[32]))), null));
@@ -239,8 +258,8 @@ class AssetSettlementExecutorTest {
                 HexFormat.of().parseHex("d87980"), null));
         String feeAddress = AddressProvider.getEntAddress(Credential.fromKey(Blake2bUtil.blake2bHash224(
                 publicKey(FEE_SEED))), Networks.testnet()).getAddress();
-        put(utxo("65".repeat(32), 0, feeAddress, 30_000_000, List.of(), null, HexFormat.of().formatHex(VAULT_HASH)));
-        put(utxo("65".repeat(32), 1, feeAddress, 30_000_000, List.of(), null, HexFormat.of().formatHex(SHARD_HASH)));
+        put(utxo("65".repeat(32), 0, feeAddress, 30_000_000, List.of(), null, HexFormat.of().formatHex(vaultHash)));
+        put(utxo("65".repeat(32), 1, feeAddress, 30_000_000, List.of(), null, HexFormat.of().formatHex(shardHash)));
         put(utxo("60".repeat(32), 0, feeAddress, 80_000_000, List.of(), null, null));
     }
 
@@ -399,11 +418,12 @@ class AssetSettlementExecutorTest {
         config.put("domain.chain-id", CHAIN);
         config.put("domain.genesis-id", GENESIS);
         config.put("vaults.0.asset", "f0".repeat(28) + ".5553444d");
-        config.put("vaults.0.script-hash", HexFormat.of().formatHex(VAULT_HASH));
-        config.put("vaults.0.address", enterprise(VAULT_HASH));
+        config.put("vaults.0.script-hash", HexFormat.of().formatHex(vaultHash));
+        config.put("vaults.0.address", enterprise(vaultHash));
         config.put("vaults.0.shard-policy-id", SHARD_POLICY);
-        config.put("vaults.0.shard-script-hash", HexFormat.of().formatHex(SHARD_HASH));
-        config.put("vaults.0.shard-address", enterprise(SHARD_HASH));
+        config.put("vaults.0.shard-script-hash", HexFormat.of().formatHex(shardHash));
+        config.put("vaults.0.shard-address", enterprise(shardHash));
+        if (maxSettle != 16) config.put("max-settle-batch", String.valueOf(maxSettle));
         config.put("vaults.0.script-ref", "65".repeat(32) + "#0");
         config.put("vaults.0.shard-script-ref", "65".repeat(32) + "#1");
         config.put("anchor.thread-policy-id", ANCHOR_POLICY);
@@ -704,11 +724,11 @@ class AssetSettlementExecutorTest {
     /** Review P1 (batch-size mismatch): the executor pays at most its cap and halves on a transaction limit. */
     @Test
     void theExecutorSplitsAtItsCapAndOnATransactionLimit() throws Exception {
+        useCap(2);
         seed(500);
         Node owner = new Node(OWNER_SEED);
         Node member = new Node(MEMBER_SEED);
         Map<String, String> capped = config(true);
-        capped.put("max-settle-batch", "2");
         AppEffectExecutor executor = executor(owner, capped);
         executor(member, false);
         List<ClaimLeafV1> claims = List.of(claim(9, 51, 400), claim(9, 52, 400), claim(9, 53, 400));
@@ -725,14 +745,22 @@ class AssetSettlementExecutorTest {
         owner.ledger.resolve(claims.get(0).claimId(), SettlementRecords.ClaimStatus.PAID, Hash32.of(txIdOf(ref)));
         owner.ledger.resolve(claims.get(1).claimId(), SettlementRecords.ClaimStatus.PAID, Hash32.of(txIdOf(ref)));
         assertThat(executor.execute(attempt(2, ref), effect)).isInstanceOf(EffectExecution.Confirmed.class);
+    }
 
-        // Three payouts exceed the per-transaction memory limit here (3M units per payout per redeemer): halved.
+    /** Review P1: three payouts exceed the per-transaction memory limit (3M units per payout per redeemer): halved. */
+    @Test
+    void theExecutorHalvesABatchOnATransactionLimit() throws Exception {
+        seed(500);
+        Node owner = new Node(OWNER_SEED);
+        Node member = new Node(MEMBER_SEED);
+        executor(member, false);
         AppEffectExecutor uncapped = executor(owner, true);
         List<ClaimLeafV1> others = List.of(claim(10, 54, 400), claim(10, 55, 400), claim(10, 56, 400));
         for (ClaimLeafV1 leaf : others) {
             owner.ledger.reserve(leaf);
             member.ledger.reserve(leaf);
         }
+        pump(owner, member);
         PendingEffect three = effect(new SettlementBatchV1(VAULT, 10, others.stream().map(ClaimLeafV1::claimId)
                 .toList()));
         assertThat(uncapped.execute(attempt(1, new byte[0]), three)).isInstanceOf(EffectExecution.Submitted.class);
@@ -889,11 +917,11 @@ class AssetSettlementExecutorTest {
     /** Re-review N6: the persisted reference names the claims the transaction pays, so a restart waits on those. */
     @Test
     void aRestartWaitsOnlyOnTheClaimsTheTransactionPays() throws Exception {
+        useCap(2);
         seed(500);
         Node owner = new Node(OWNER_SEED);
         Node member = new Node(MEMBER_SEED);
         Map<String, String> capped = config(true);
-        capped.put("max-settle-batch", "2");
         AppEffectExecutor executor = executor(owner, capped);
         executor(member, false);
         List<ClaimLeafV1> claims = List.of(claim(12, 81, 400), claim(12, 82, 400), claim(12, 83, 400));
@@ -1216,8 +1244,8 @@ class AssetSettlementExecutorTest {
         AppEffectExecutor executor = executor(owner, true);
         Map<String, String> twoVaults = config(false);
         twoVaults.put("vaults.1.asset", "lovelace");
-        twoVaults.put("vaults.1.script-hash", HexFormat.of().formatHex(filled(28, 0x03)));
-        twoVaults.put("vaults.1.address", enterprise(filled(28, 0x03)));
+        twoVaults.put("vaults.1.script-hash", HexFormat.of().formatHex(ADA_VAULT_HASH));
+        twoVaults.put("vaults.1.address", enterprise(ADA_VAULT_HASH));
         twoVaults.put("vaults.1.shard-policy-id", "a3".repeat(28));
         twoVaults.put("vaults.1.shard-script-hash", HexFormat.of().formatHex(ADA_SHARD_HASH));
         twoVaults.put("vaults.1.shard-address", enterprise(ADA_SHARD_HASH));
