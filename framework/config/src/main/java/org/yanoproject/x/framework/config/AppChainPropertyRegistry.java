@@ -53,6 +53,10 @@ public final class AppChainPropertyRegistry {
             dynamicFull("topics.", OWNER_CORE, "Topic registry genesis seed (ADR app-layer/039)"),
             dynamicFull(AppChainConfigParser.ANCHOR_PROFILE_PREFIX, OWNER_CORE,
                     "Chain-wide script-anchor profile: v2 and pinned identity (ADR-059)"),
+            dynamicFull(AppChainConfigParser.ANCHOR_PUBLICATION_PREFIX, OWNER_CORE,
+                    "This node's state publication for the anchor: node-local, never consensus (ADR-059)"),
+            dynamic(AppChainConfigParser.STATE_PUBLICATION_STORES_PREFIX, "extension/state-publication-stores",
+                    "State-publication store targets (ADR-059)"),
             dynamic("observers.", "extension/observers", "L1/external observers"),
             dynamic("transport.", "yano-core/transport", "App-message transport"),
             dynamicFull("effects.result.", "yano-core/effects",
@@ -491,6 +495,18 @@ public final class AppChainPropertyRegistry {
                 "Blocks between a registry change's finalization and its activation"));
         definitions.add(coreParsed(TopicChainSettings.GOVERNANCE_WINDOW_BLOCKS, PropertyType.LONG, "600", 1L,
                 null, Set.of(), "Blocks within which members' identical topic-governance commands are counted"));
+        definitions.add(nodePublication("anchor.publication.enabled", PropertyType.BOOLEAN, "false", null, null,
+                "State publication: the publish check on a co-signing member, publication on the leader (ADR-059)"));
+        definitions.add(nodePublication("anchor.publication.stores", PropertyType.STRING_LIST, null, null, null,
+                "Aliases of the state-publication-stores targets this node reads and writes"));
+        definitions.add(nodePublication("anchor.publication.min-retrievable", PropertyType.INTEGER, "2", 1L,
+                null, "Distinct store targets a change set must be read back from before co-signing"));
+        definitions.add(nodePublication("anchor.publication.mirror", PropertyType.BOOLEAN, "true", null, null,
+                "Upload and pin this node's own exports"));
+        definitions.add(nodePublication("anchor.publication.publish-timeout-ms", PropertyType.LONG, "600000", 1L,
+                null, "One publication attempt on the leader, in ms"));
+        definitions.add(nodePublication("anchor.publication.verify-timeout-ms", PropertyType.LONG, "600000", 1L,
+                null, "One member verification attempt, in ms"));
         definitions.sort(Comparator.comparing(AppChainPropertyDefinition::key));
         return List.copyOf(definitions);
     }
@@ -508,6 +524,21 @@ public final class AppChainPropertyRegistry {
                 APP_CHAIN_PREFIX + suffix, OWNER_CORE, type, defaultValue,
                 minimum, maximum, null, null, null, allowedValues, PropertyScope.CONSENSUS_SHARED,
                 ChangePolicy.NEW_CHAIN_REQUIRED, false, true,
+                ConstraintProvenance.RUNTIME_PARSER_TEST, ValidationCoverage.FULL, description);
+    }
+
+    /** A node-local state-publication setting (ADR-059 addition 12): never consensus, restart to change. */
+    private static AppChainPropertyDefinition nodePublication(
+            String suffix,
+            PropertyType type,
+            String defaultValue,
+            Long minimum,
+            Long maximum,
+            String description) {
+        return new AppChainPropertyDefinition(
+                APP_CHAIN_PREFIX + suffix, OWNER_CORE, type, defaultValue,
+                minimum, maximum, null, null, null, Set.of(), PropertyScope.NODE_LOCAL,
+                ChangePolicy.RESTART_REQUIRED, false, true,
                 ConstraintProvenance.RUNTIME_PARSER_TEST, ValidationCoverage.FULL, description);
     }
 

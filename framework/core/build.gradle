@@ -25,6 +25,10 @@ dependencies {
     implementation libs.jackson.databind
     compileOnly libs.netty
     testImplementation libs.netty
+    // Outcome-proof checks; keep the SDK-free test classpath the lean-runtime tests assert.
+    testImplementation(project(':framework:proof-verifier')) {
+        exclude group: 'com.bloxbean.cardano', module: 'cardano-client-plutus'
+    }
 }
 
 // Resolve the actual production closure, not just declared dependencies. This catches

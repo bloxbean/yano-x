@@ -23,7 +23,7 @@ final class FxBlockApplier {
 
     /** The committed block (state root filled in), its hash, and the kernel result. */
     record Applied(AppBlock block, byte[] blockHash, FxKernel.Result fx,
-                   ObservationKernel.Result observations) {
+                   ObservationKernel.Result observations, OutcomeKernel.Result outcomes) {
     }
 
     private FxBlockApplier() {
@@ -75,9 +75,10 @@ final class FxBlockApplier {
                     block.justification(), block.cert());
             store.stageFx(batch, block.height(), result.effects());
             store.stageObservations(batch, block.height(), result.observations());
+            store.stageOutcomes(batch, block.height(), result.outcomes());
             byte[] blockHash = AppBlockCodec.blockHash(applied);
             store.commitBlock(applied, blockHash, stateCommit, batch, List.of());
-            return new Applied(applied, blockHash, result.effects(), result.observations());
+            return new Applied(applied, blockHash, result.effects(), result.observations(), result.outcomes());
         } catch (Throwable failure) {
             if (failure instanceof Error error) {
                 throw error;

@@ -33,5 +33,17 @@ public interface CompositeWorkflow {
         return validate(routedMessage);
     }
 
+    /**
+     * Admission with the committed tip's timestamp and committed state (ADR-059 §7 framework addition 16). The
+     * context's reader is the whole composite's committed view; a workflow hands each component kernel only that
+     * component's namespace. Advisory, like every admission. The default ignores the context.
+     */
+    default AppStateMachine.AdmissionResult validateForBlock(
+            AppMessage routedMessage,
+            org.yanoproject.x.framework.api.appchain.AdmissionContext context
+    ) {
+        return validateForBlock(routedMessage, context.candidateHeight());
+    }
+
     void apply(AppBlockExecutionContext execution, CompositeWorkflowContext context);
 }

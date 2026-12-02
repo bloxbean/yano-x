@@ -9,6 +9,8 @@ import org.yanoproject.runtime.util.LifecycleFailures;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.MessageRef;
 import org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec;
+import org.yanoproject.x.framework.api.appchain.codec.CanonicalCborReader;
+import org.yanoproject.x.framework.api.appchain.codec.CanonicalCborWriter;
 import org.yanoproject.x.framework.api.appchain.effects.EffectOutcome;
 import org.yanoproject.x.framework.api.appchain.effects.EffectProof;
 import org.yanoproject.x.framework.api.appchain.effects.EffectProofLookup;
@@ -23,6 +25,11 @@ import org.yanoproject.x.framework.api.appchain.observation.ObservationRound;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationSubscription;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationSubscriptionStatus;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationTopics;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeKeys;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProof;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRootV1;
 import org.yanoproject.x.framework.api.appchain.state.AuthenticatedStateBackend;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentIdentity;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentProfiles;
@@ -33,11 +40,15 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
+import java.util.Set;
 import java.util.function.Consumer;
 
 /**
@@ -79,9 +90,14 @@ public final class AppLedgerStore implements AutoCloseable {
             "app_snapshot_builds_v1".getBytes(StandardCharsets.UTF_8);
     private static final byte[] CF_SNAPSHOT_LIFECYCLE =
             "app_snapshot_lifecycle_v1".getBytes(StandardCharsets.UTF_8);
+    /**
+     * Outcome records and their lookup index (ADR-059 addition 15): consensus-derived, committed atomically with the
+     * block, rebuildable by replay, never in any root.
+     */
+    private static final byte[] CF_OUTCOMES = "app_outcomes".getBytes(StandardCharsets.UTF_8);
     /** CCL's temporary MPF GC mark sets: {@code __vds_gc_marks_<digits>}, and 0.8.0-pre6's {@code marks_<nanoTime>}. */
     private static final List<String> CF_MPF_GC_MARKS_PREFIXES = List.of("__vds_gc_marks_", "marks_");
-    private static final int STANDARD_COLUMN_FAMILY_COUNT = 20;
+    private static final int STANDARD_COLUMN_FAMILY_COUNT = 21;
 
     private static final byte[] KEY_TIP_HEIGHT = "tip_height".getBytes(StandardCharsets.UTF_8);
     private static final byte[] KEY_TIP_HASH = "tip_hash".getBytes(StandardCharsets.UTF_8);
@@ -114,6 +130,7 @@ public final class AppLedgerStore implements AutoCloseable {
     private final ColumnFamilyHandle snapshotRootsCf;
     private final ColumnFamilyHandle snapshotBuildsCf;
     private final ColumnFamilyHandle snapshotLifecycleCf;
+    private final ColumnFamilyHandle outcomesCf;
     private final RocksDbNodeStore mpfNodeStore;
     private final SharedRocksDbJmtStore jmtStore;
     private final StateCommitmentIdentity stateCommitmentIdentity;
@@ -170,7 +187,8 @@ public final class AppLedgerStore implements AutoCloseable {
                     new ColumnFamilyDescriptor(CF_SNAPSHOT_BUILDS, defaultCfOptions),
                     new ColumnFamilyDescriptor(CF_SNAPSHOT_LIFECYCLE, defaultCfOptions),
                     new ColumnFamilyDescriptor(CF_OBSERVATIONS, defaultCfOptions),
-                    new ColumnFamilyDescriptor(CF_OBSERVATION_RUNTIME, defaultCfOptions)));
+                    new ColumnFamilyDescriptor(CF_OBSERVATION_RUNTIME, defaultCfOptions),
+                    new ColumnFamilyDescriptor(CF_OUTCOMES, defaultCfOptions)));
             for (byte[] staleMarks : staleMpfGcColumnFamilies(path)) {
                 descriptors.add(new ColumnFamilyDescriptor(staleMarks, defaultCfOptions));
             }
@@ -201,6 +219,7 @@ public final class AppLedgerStore implements AutoCloseable {
             this.snapshotLifecycleCf = cfHandles.get(17);
             this.observationsCf = cfHandles.get(18);
             this.observationRuntimeCf = cfHandles.get(19);
+            this.outcomesCf = cfHandles.get(20);
             dropStaleMpfGcColumnFamilies();
             this.stateBackend = StateCommitmentProfiles.MPF.id().equals(profileId)
                     ? new MpfAuthenticatedStateBackend(
@@ -1274,6 +1293,211 @@ public final class AppLedgerStore implements AutoCloseable {
                 return fxExpiredCount();
             }
         };
+    }
+
+    // ------------------------------------------------------------------
+    // Outcome records (ADR-059 addition 15), CF app_outcomes:
+    //   'r'+h(8BE)+ord(4BE)              → OutcomeRecordV1 bytes
+    //   'm'+h(8BE)                       → [count, root]
+    //   'i'+len(source)+source+lookupKey → [height, ordinal], the first record of that key
+    // Meta: outcome_prune_watermark = the highest height whose rows retention removed.
+    // ------------------------------------------------------------------
+
+    static final String OUTCOME_PRUNE_WATERMARK = "outcome_prune_watermark";
+
+    /**
+     * Stage one block's outcome rows into its commit batch. Reads only rows of the heights this block prunes, which
+     * nothing changes between apply and commit, and the index rows of this block's keys, to keep a key's first
+     * record.
+     */
+    void stageOutcomes(WriteBatch batch, long height, OutcomeKernel.Result outcomes) {
+        if (outcomes == null || outcomes.isEmpty()) {
+            return;
+        }
+        try {
+            Set<ByteBuffer> indexedThisBlock = new HashSet<>();
+            for (OutcomeRecordV1 record : outcomes.records()) {
+                batch.put(outcomesCf, outcomeRecordKey(record.height(), record.ordinal()), record.encode());
+                byte[] indexKey = outcomeIndexKey(record.source(), record.lookupKey());
+                if (indexedThisBlock.add(ByteBuffer.wrap(indexKey)) && db.get(outcomesCf, indexKey) == null) {
+                    batch.put(outcomesCf, indexKey, encodePosition(record.height(), record.ordinal()));
+                }
+            }
+            if (outcomes.root() != null) {
+                OutcomeRootV1 root = outcomes.root();
+                batch.put(outcomesCf, outcomeMetaKey(height), CanonicalCborWriter.encode(writer ->
+                        writer.writeArrayHeader(2).writeUint(root.count()).writeBytes(root.root())));
+            }
+            long watermark = -1;
+            for (long pruned : outcomes.prunedHeights()) {
+                for (OutcomeRecordV1 record : outcomeRecordsAt(pruned)) {
+                    byte[] indexKey = outcomeIndexKey(record.source(), record.lookupKey());
+                    byte[] position = db.get(outcomesCf, indexKey);
+                    if (position != null && Arrays.equals(position,
+                            encodePosition(record.height(), record.ordinal()))) {
+                        batch.delete(outcomesCf, indexKey);
+                    }
+                }
+                batch.deleteRange(outcomesCf, outcomeRecordKey(pruned, 0), outcomeRecordKey(pruned + 1, 0));
+                batch.delete(outcomesCf, outcomeMetaKey(pruned));
+                watermark = Math.max(watermark, pruned);
+            }
+            if (watermark >= 0 && watermark > outcomePruneWatermark()) {
+                batch.put(metaCf, OUTCOME_PRUNE_WATERMARK.getBytes(StandardCharsets.UTF_8), longBytes(watermark));
+            }
+        } catch (RocksDBException e) {
+            throw new RuntimeException("Failed to stage outcome rows at height " + height, e);
+        }
+    }
+
+    /** The highest height whose outcome rows retention removed, or 0. */
+    long outcomePruneWatermark() {
+        return metaLong(OUTCOME_PRUNE_WATERMARK, 0L);
+    }
+
+    /** The records committed at {@code height}, in ordinal order. */
+    List<OutcomeRecordV1> outcomeRecordsAt(long height) {
+        List<OutcomeRecordV1> records = new ArrayList<>();
+        byte[] prefix = ByteBuffer.allocate(9).put((byte) 'r').putLong(height).array();
+        try (RocksIterator iterator = db.newIterator(outcomesCf)) {
+            for (iterator.seek(prefix); iterator.isValid() && startsWith(iterator.key(), prefix);
+                    iterator.next()) {
+                records.add(OutcomeRecordV1.decode(iterator.value()));
+            }
+        }
+        return records;
+    }
+
+    /** The {@code (height, ordinal)} the index holds for a source and key. */
+    Optional<long[]> outcomeIndex(String source, byte[] lookupKey) {
+        try {
+            byte[] position = db.get(outcomesCf, outcomeIndexKey(source, lookupKey));
+            if (position == null) {
+                return Optional.empty();
+            }
+            CanonicalCborReader reader = CanonicalCborReader.of(position);
+            reader.expectArray(2);
+            long height = reader.readUint();
+            long ordinal = reader.readUint(OutcomeKeys.MAX_OUTCOMES_PER_BLOCK - 1L);
+            reader.requireEnd();
+            return Optional.of(new long[]{height, ordinal});
+        } catch (RocksDBException e) {
+            throw new RuntimeException("Failed to read the outcome index", e);
+        }
+    }
+
+    /**
+     * The composed proof of a record against the state root at {@code rootHeight} (ADR-059 D14, R13, R28). Without
+     * {@code recordHeight}/{@code ordinal}, the record is found through the lookup index; a miss is
+     * {@code NOT_INDEXED}. With them (a saved receipt), rows that retention removed are {@code PRUNED}. A leaf in the
+     * requested root's state whose rows are missing although retention kept them is an integrity failure, raised as
+     * an {@link IllegalStateException}, never reported as absence.
+     */
+    OutcomeProofLookup outcomeProof(String source, byte[] lookupKey, OptionalLong recordHeight,
+                                    OptionalInt recordOrdinal, long rootHeight) {
+        Objects.requireNonNull(source, "source");
+        Objects.requireNonNull(lookupKey, "lookupKey");
+        boolean explicit = recordHeight.isPresent();
+        long height;
+        int ordinal;
+        if (explicit) {
+            height = recordHeight.getAsLong();
+            ordinal = recordOrdinal.orElseThrow(() -> new IllegalArgumentException(
+                    "a record height needs its ordinal"));
+        } else {
+            Optional<long[]> position = outcomeIndex(source, lookupKey);
+            if (position.isEmpty()) {
+                return OutcomeProofLookup.of(OutcomeProofLookup.Status.NOT_INDEXED);
+            }
+            height = position.get()[0];
+            ordinal = (int) position.get()[1];
+        }
+        if (height < 1 || ordinal < 0) {
+            return OutcomeProofLookup.of(OutcomeProofLookup.Status.NOT_INDEXED);
+        }
+        if (rootHeight < height) {
+            return OutcomeProofLookup.of(OutcomeProofLookup.Status.NOT_IN_ROOT);
+        }
+        AppBlock rootBlock = block(rootHeight).orElseThrow(() -> new IllegalArgumentException(
+                "no committed block at height " + rootHeight));
+        byte[] stateKey = OutcomeKeys.rootKey(height);
+        Optional<byte[]> leafBytes = stateGetAtHeight(rootHeight, rootBlock.stateRoot(), stateKey);
+        Optional<byte[]> meta = outcomeMeta(height);
+        List<OutcomeRecordV1> records = meta.isPresent() ? outcomeRecordsAt(height) : List.of();
+        if (meta.isEmpty() || ordinal >= records.size()) {
+            if (height <= outcomePruneWatermark()) {
+                return OutcomeProofLookup.of(explicit ? OutcomeProofLookup.Status.PRUNED
+                        : OutcomeProofLookup.Status.NOT_INDEXED);
+            }
+            if (leafBytes.isPresent()) {
+                throw new IllegalStateException("outcome root leaf at height " + height
+                        + " exists without its side-store rows; rebuild app_outcomes by replay");
+            }
+            return OutcomeProofLookup.of(OutcomeProofLookup.Status.NOT_INDEXED);
+        }
+        OutcomeRecordV1 record = records.get(ordinal);
+        if (!record.source().equals(source) || !Arrays.equals(record.lookupKey(), lookupKey)) {
+            if (!explicit) {
+                throw new IllegalStateException("outcome index row for " + source
+                        + " points at another record at " + height + "/" + ordinal);
+            }
+            return OutcomeProofLookup.of(OutcomeProofLookup.Status.NOT_INDEXED);
+        }
+        CanonicalCborReader metaReader = CanonicalCborReader.of(meta.get());
+        metaReader.expectArray(2);
+        int count = (int) metaReader.readUint(OutcomeKeys.MAX_OUTCOMES_PER_BLOCK);
+        byte[] committedRoot = metaReader.readBytesExact(32);
+        metaReader.requireEnd();
+        List<byte[]> hashes = new ArrayList<>(records.size());
+        for (int i = 0; i < records.size(); i++) {
+            OutcomeRecordV1 each = records.get(i);
+            if (each.height() != height || each.ordinal() != i) {
+                throw new IllegalStateException("non-contiguous outcome records at height " + height);
+            }
+            hashes.add(each.hash());
+        }
+        if (count != records.size() || !Arrays.equals(OutcomeKeys.outcomesRoot(hashes), committedRoot)) {
+            throw new IllegalStateException("outcome records do not match their metadata at height " + height);
+        }
+        if (leafBytes.isEmpty()) {
+            throw new IllegalStateException("outcome rows at height " + height
+                    + " exist but the state root at " + rootHeight + " holds no leaf");
+        }
+        OutcomeRootV1 leaf = OutcomeRootV1.decode(leafBytes.get());
+        if (leaf.count() != count || !Arrays.equals(leaf.root(), committedRoot)) {
+            throw new IllegalStateException("outcome metadata does not match the state leaf at height " + height);
+        }
+        byte[] stateProof = stateProofWireAtHeight(rootHeight, rootBlock.stateRoot(), stateKey)
+                .orElseThrow(() -> new IllegalStateException("state proof unavailable at height " + rootHeight));
+        return OutcomeProofLookup.available(new OutcomeProof(record.encode(), count,
+                OutcomeKeys.outcomeProof(hashes, ordinal), leafBytes.get(), stateKey, rootHeight,
+                rootBlock.stateRoot(), stateProof));
+    }
+
+    private Optional<byte[]> outcomeMeta(long height) {
+        try {
+            return Optional.ofNullable(db.get(outcomesCf, outcomeMetaKey(height)));
+        } catch (RocksDBException e) {
+            throw new RuntimeException("Failed to read outcome metadata at height " + height, e);
+        }
+    }
+
+    private static byte[] outcomeRecordKey(long height, int ordinal) {
+        return ByteBuffer.allocate(13).put((byte) 'r').putLong(height).putInt(ordinal).array();
+    }
+
+    private static byte[] outcomeMetaKey(long height) {
+        return ByteBuffer.allocate(9).put((byte) 'm').putLong(height).array();
+    }
+
+    private static byte[] outcomeIndexKey(String source, byte[] lookupKey) {
+        byte[] id = source.getBytes(StandardCharsets.UTF_8);
+        return ByteBuffer.allocate(2 + id.length + lookupKey.length).put((byte) 'i').put((byte) id.length).put(id)
+                .put(lookupKey).array();
+    }
+
+    private static byte[] encodePosition(long height, int ordinal) {
+        return CanonicalCborWriter.encode(writer -> writer.writeArrayHeader(2).writeUint(height).writeUint(ordinal));
     }
 
     // ------------------------------------------------------------------

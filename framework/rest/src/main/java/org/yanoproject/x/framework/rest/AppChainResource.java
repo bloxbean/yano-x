@@ -63,6 +63,7 @@ import java.nio.charset.StandardCharsets;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -309,6 +310,18 @@ public class AppChainResource {
     public Response effectProof(@PathParam("height") long height,
                                 @PathParam("ordinal") int ordinal) {
         return singleChain().effectProof(height, ordinal);
+    }
+
+    @GET
+    @Operation(hidden = true)
+    @Path("outcomes/{source}/{lookupKeyHex}/proof")
+    public Response outcomeProof(@PathParam("source") String source,
+                                 @PathParam("lookupKeyHex") String lookupKeyHex,
+                                 @QueryParam("rootHeight") Long rootHeight,
+                                 @QueryParam("anchored") boolean anchored,
+                                 @QueryParam("recordHeight") Long recordHeight,
+                                 @QueryParam("ordinal") Integer ordinal) {
+        return singleChain().outcomeProof(source, lookupKeyHex, rootHeight, anchored, recordHeight, ordinal);
     }
 
     @GET
@@ -1093,6 +1106,127 @@ public class AppChainResource {
             result.put("stateRootHex", HexUtil.encodeHexString(proof.stateRoot()));
             result.put("stateProofWireHex", HexUtil.encodeHexString(proof.stateProofWire()));
             return Response.ok(result).build();
+        }
+
+        /**
+         * ADR-059 D14 outcome-proof contract: an outcome record, its Merkle path to the block's outcome root, the
+         * {@code ~ox/root/<height>} leaf and its state proof under the requested root: the latest committed one by
+         * default, {@code rootHeight}, or with {@code anchored=true} the latest L1-anchored one (with its anchor
+         * reference). {@code recordHeight} and {@code ordinal} come from a saved receipt.
+         *
+         * <p>404 {@code NOT_INDEXED}: no index row (every miss of a lookup by id alone; not an authenticated
+         * absence). 409 {@code NOT_IN_ROOT}: the requested root precedes the record. 410 {@code PRUNED}: only with
+         * a height and ordinal, retention removed the rows. 410 {@code STATE_PRUNED}: the requested root's proofs
+         * were pruned. 500 {@code INTEGRITY}: a leaf without its unpruned rows.</p>
+         */
+        @GET
+        @Path("outcomes/{source}/{lookupKeyHex}/proof")
+        public Response outcomeProof(@PathParam("source") String source,
+                                     @PathParam("lookupKeyHex") String lookupKeyHex,
+                                     @QueryParam("rootHeight") Long rootHeight,
+                                     @QueryParam("anchored") boolean anchored,
+                                     @QueryParam("recordHeight") Long recordHeight,
+                                     @QueryParam("ordinal") Integer ordinal) {
+            byte[] lookupKey;
+            try {
+                lookupKey = HexFormat.of().parseHex(lookupKeyHex);
+                org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1.requireSource(source);
+                org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1.requireLookupKey(lookupKey);
+            } catch (IllegalArgumentException invalid) {
+                return outcomeBadRequest(invalid.getMessage());
+            }
+            if ((recordHeight == null) != (ordinal == null)) {
+                return outcomeBadRequest("recordHeight and ordinal go together");
+            }
+            if (anchored && rootHeight != null) {
+                return outcomeBadRequest("use rootHeight or anchored, not both");
+            }
+            AppAnchorCommitment anchor = null;
+            long root;
+            if (anchored) {
+                anchor = gateway.latestAnchorCommitment().orElse(null);
+                if (anchor == null) {
+                    return Response.status(Response.Status.NOT_FOUND).entity(Map.of("code", "NO_ANCHOR",
+                            "error", "No L1-confirmed anchor yet")).build();
+                }
+                root = anchor.anchoredHeight();
+            } else {
+                root = rootHeight != null ? rootHeight : gateway.tipHeight();
+            }
+            if (root < 1 || root > gateway.tipHeight()) {
+                return outcomeBadRequest("no committed root at height " + root);
+            }
+            if (root < gateway.oldestProvableHeight()) {
+                return Response.status(Response.Status.GONE).entity(Map.of("code", "STATE_PRUNED",
+                        "rootHeight", root, "error", "State proofs at that root were pruned on this node"))
+                        .build();
+            }
+            org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup lookup;
+            try {
+                lookup = gateway.outcomeProof(source, lookupKey,
+                        recordHeight != null ? java.util.OptionalLong.of(recordHeight) : java.util.OptionalLong.empty(),
+                        ordinal != null ? java.util.OptionalInt.of(ordinal) : java.util.OptionalInt.empty(), root);
+            } catch (IllegalStateException integrity) {
+                return Response.status(Response.Status.INTERNAL_SERVER_ERROR).entity(Map.of("code", "INTEGRITY",
+                        "error", integrity.getMessage())).build();
+            }
+            switch (lookup.status()) {
+                case NOT_INDEXED -> {
+                    return Response.status(Response.Status.NOT_FOUND).entity(Map.of("code", "NOT_INDEXED",
+                            "error", "No outcome record of " + source + " is indexed under that key on this node"
+                                    + " (not an authenticated absence)")).build();
+                }
+                case NOT_IN_ROOT -> {
+                    return Response.status(Response.Status.CONFLICT).entity(Map.of("code", "NOT_IN_ROOT",
+                            "rootHeight", root, "error", "The requested root precedes the record")).build();
+                }
+                case PRUNED -> {
+                    return Response.status(Response.Status.GONE).entity(Map.of("code", "PRUNED",
+                            "error", "Retention removed this record's rows on this node")).build();
+                }
+                case AVAILABLE -> {
+                    var proof = lookup.proof();
+                    var record = org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1.decode(
+                            proof.record());
+                    Map<String, Object> result = new LinkedHashMap<>();
+                    result.put("version", 1);
+                    result.put("chainId", gateway.chainId());
+                    result.put("source", record.source());
+                    result.put("lookupKeyHex", HexUtil.encodeHexString(record.lookupKey()));
+                    result.put("height", record.height());
+                    result.put("ordinal", record.ordinal());
+                    result.put("recordCborHex", HexUtil.encodeHexString(proof.record()));
+                    result.put("count", proof.count());
+                    List<Map<String, String>> path = new ArrayList<>(proof.merklePath().size());
+                    for (var step : proof.merklePath()) {
+                        path.add(Map.of("side", step.side().name(),
+                                "siblingHashHex", HexUtil.encodeHexString(step.siblingHash())));
+                    }
+                    result.put("merklePath", path);
+                    result.put("outcomeRootCborHex", HexUtil.encodeHexString(proof.rootValue()));
+                    result.put("stateKeyHex", HexUtil.encodeHexString(proof.stateKey()));
+                    result.put("stateHeight", proof.stateHeight());
+                    result.put("stateRootHex", HexUtil.encodeHexString(proof.stateRoot()));
+                    result.put("stateProofWireHex", HexUtil.encodeHexString(proof.stateProofWire()));
+                    gateway.stateCommitmentIdentity().ifPresent(identity ->
+                            result.put("stateCommitmentProfile", identity.profile().id()));
+                    if (anchor != null) {
+                        Map<String, Object> reference = new LinkedHashMap<>();
+                        reference.put("anchoredHeight", anchor.anchoredHeight());
+                        reference.put("transactionHash", anchor.transactionHash());
+                        reference.put("l1Slot", anchor.l1Slot());
+                        reference.put("stateRootHex", HexUtil.encodeHexString(anchor.stateRoot()));
+                        result.put("anchor", reference);
+                    }
+                    return Response.ok(result).build();
+                }
+                default -> throw new IllegalStateException("unknown outcome lookup status " + lookup.status());
+            }
+        }
+
+        private static Response outcomeBadRequest(String message) {
+            return Response.status(Response.Status.BAD_REQUEST).entity(Map.of("code", "INVALID_OUTCOME_REQUEST",
+                    "error", message == null ? "invalid request" : message)).build();
         }
 
         /** Effect consensus/runtime gauges and cumulative totals. */

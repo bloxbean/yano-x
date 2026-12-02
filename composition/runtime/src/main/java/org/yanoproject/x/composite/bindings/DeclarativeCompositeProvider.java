@@ -251,5 +251,9 @@ public final class DeclarativeCompositeProvider implements AppStateMachineProvid
         }
         /** ADR-066 D8, framework item 2: this node's anchoring cadence, which a custody provider checks R5 on. */
         @Override public java.util.OptionalLong anchorMaxIntervalMs() { return parent.anchorMaxIntervalMs(); }
+        @Override public java.util.Optional<org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationSettings>
+        anchorPublication() {
+            return parent.anchorPublication();
+        }
     }
 }

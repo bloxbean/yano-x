@@ -570,6 +570,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             AtomicReference<StateCommitmentIdentity> stateIdentityRef =
                     new AtomicReference<>(provisionalStateIdentity);
             this.proofPruningSettings = StateProofPruningSettings.from(config);
+            var anchorPublication = AnchorPublicationConfig.from(config, protocolMagic);
             this.protocolMagic = protocolMagic;
             this.eventBus = eventBus;
             this.log = Objects.requireNonNull(log, "log");
@@ -601,6 +602,11 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                                 @Override
                                 public java.util.OptionalLong anchorMaxIntervalMs() {
                                     return config.anchorMaxIntervalMs();
+                                }
+                                @Override
+                                public Optional<org.yanoproject.x.framework.api.appchain.publication
+                                        .AnchorPublicationSettings> anchorPublication() {
+                                    return Optional.of(anchorPublication);
                                 }
                                 @Override
                                 public Optional<StateCommitmentIdentity> stateCommitmentIdentity() {
@@ -969,6 +975,22 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             @Override
             public OptionalLong proofRetentionFloor(AppStateReader committedState) {
                 return delegate.proofRetentionFloor(committedState);
+            }
+
+            @Override
+            public AdmissionResult validateForBlock(AppMessage message,
+                    org.yanoproject.x.framework.api.appchain.AdmissionContext context) {
+                return delegate.validateForBlock(message, context);
+            }
+
+            @Override
+            public OptionalLong outcomeRetentionMs(AppStateReader committed) {
+                return delegate.outcomeRetentionMs(committed);
+            }
+
+            @Override
+            public List<org.yanoproject.x.framework.api.appchain.publication.DisclosureRule> publicStatePrefixes() {
+                return delegate.publicStatePrefixes();
             }
 
             @Override
@@ -1893,8 +1915,12 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
         AppStateMachine.AdmissionResult result;
         try {
-            result = stateMachine.validateForBlock(verdict.machineMessage(), Math.addExact(snapshot.height(), 1L),
-                    context);
+            // ADR-059 addition 16: admission also sees the committed tip block's timestamp.
+            long tipTimestamp = snapshot.height() > 0
+                    ? currentLedger.block(snapshot.height()).map(AppBlock::timestamp).orElse(0L) : 0L;
+            result = stateMachine.validateForBlock(verdict.machineMessage(),
+                    new org.yanoproject.x.framework.api.appchain.AdmissionContext(
+                            Math.addExact(snapshot.height(), 1L), context, Math.max(0L, tipTimestamp)));
             if (result == null) {
                 throw new IllegalStateException("Invalid admission result");
             }
@@ -3329,6 +3355,20 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             AppLedgerStore currentLedger = ledger;
             return currentLedger != null
                     ? currentLedger.fxEffectProof(height, ordinal)
+                    : unavailable;
+        });
+    }
+
+    @Override
+    public org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup outcomeProof(
+            String source, byte[] lookupKey, java.util.OptionalLong recordHeight, java.util.OptionalInt ordinal,
+            long rootHeight) {
+        var unavailable = org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.of(
+                org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.Status.NOT_INDEXED);
+        return generationUseOr(unavailable, () -> {
+            AppLedgerStore currentLedger = ledger;
+            return currentLedger != null
+                    ? currentLedger.outcomeProof(source, lookupKey, recordHeight, ordinal, rootHeight)
                     : unavailable;
         });
     }

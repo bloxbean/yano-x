@@ -9,6 +9,7 @@ import org.yanoproject.x.composite.CompositeWorkflowContext;
 import org.yanoproject.x.composite.WorkflowDescriptor;
 import org.yanoproject.x.composite.contracts.BindingIrV1;
 import org.yanoproject.x.composite.contracts.BindingReceiptV1;
+import org.yanoproject.x.framework.api.appchain.AdmissionContext;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
 import org.yanoproject.x.framework.api.appchain.AppChainConsensusProfile;
@@ -143,6 +144,18 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
      * carries structured details (rule, deny code, deciding write) for REST callers (bloxbean/yano#153).
      */
     @Override public AdmissionResult validate(AppMessage source) {
+        return validate(source, null);
+    }
+
+    /**
+     * ADR-059 addition 16: the same admission, with the committed tip's timestamp and the source component's
+     * namespaced committed reader handed to its kernel ({@link TransitionKernel#admit(Object, AdmissionContext)}).
+     */
+    @Override public AdmissionResult validateForBlock(AppMessage source, AdmissionContext context) {
+        return validate(source, Objects.requireNonNull(context, "context"));
+    }
+
+    private AdmissionResult validate(AppMessage source, AdmissionContext admission) {
         String component = ingress.get(source.getTopic());
         if (component == null) return AdmissionResult.reject("UNKNOWN_BINDING_SOURCE");
         try {
@@ -161,14 +174,17 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
                 && !TopicRuleViews.acceptsTopicSchema(program.kernel(component).commands())) {
             return AdmissionResult.reject("TOPIC_SCHEMA_INCOMPATIBLE");
         }
-        return validateKernel(program.kernel(component), component, source);
+        AdmissionContext componentAdmission = admission == null ? null : admission.withCommittedState(
+                CompositeStateKeys.componentReader(component, admission.committedState()));
+        return validateKernel(program.kernel(component), component, source, componentAdmission);
     }
 
     /**
      * Decoding failures are bad input; failures in the stateless admission implementation are not. An accepted
      * command then passes the component's static rules, which may read its write view.
      */
-    private <C> AdmissionResult validateKernel(TransitionKernel<C, ?> kernel, String component, AppMessage source) {
+    private <C> AdmissionResult validateKernel(TransitionKernel<C, ?> kernel, String component, AppMessage source,
+                                               AdmissionContext admission) {
         byte[] body = source.getBody();
         var codec = kernel.codec();
         C command;
@@ -177,8 +193,9 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
         } catch (RuntimeException malformed) {
             return AdmissionResult.reject("MALFORMED_SOURCE_COMMAND");
         }
-        AdmissionResult admitted = Objects.requireNonNull(kernel.admit(command),
-                "kernel returned null stateless admission");
+        AdmissionResult admitted = Objects.requireNonNull(
+                admission == null ? kernel.admit(command) : kernel.admit(command, admission),
+                admission == null ? "kernel returned null stateless admission" : "kernel returned null admission");
         if (!admitted.isAccepted()) return admitted;
         return program.rules().advisory(component, source, program.ir().limits(), () -> kernel.ruleWrites(command));
     }

@@ -68,6 +68,12 @@ public final class CompositeStateKeys {
         return CompositeCommitmentV1.componentKey(componentId, localKey);
     }
 
+    /** A read-only view of one component's namespace over the composite's committed state. */
+    public static org.yanoproject.x.framework.api.appchain.AppStateReader componentReader(
+            String componentId, org.yanoproject.x.framework.api.appchain.AppStateReader committed) {
+        return NamespacedStateViews.reader(componentId, committed);
+    }
+
     public static byte[] governanceConfigKey() {
         return GOVERNANCE_CONFIG.clone();
     }

@@ -123,6 +123,13 @@ public final class DeclarativeRoleProviders {
         @Override public OptionalLong proofRetentionFloor(AppStateReader committedState) {
             return delegate.proofRetentionFloor(committedState);
         }
+        @Override public OptionalLong outcomeRetentionMs(AppStateReader committed) {
+            return delegate.outcomeRetentionMs(committed);
+        }
+        @Override public List<org.yanoproject.x.framework.api.appchain.publication.DisclosureRule>
+        publicStatePrefixes() {
+            return delegate.publicStatePrefixes();
+        }
         @Override public List<ProofSubjectProvider> proofSubjectProviders() { return delegate.proofSubjectProviders(); }
         @Override public byte[] query(String path, byte[] params, AppQueryContext context) {
             return delegate.query(path, params, context);

@@ -85,6 +85,17 @@ public final class FinalizedBlockMessageRootIndexedStateMachine implements AppSt
     @Override public OptionalLong proofRetentionFloor(AppStateReader committedState) {
         return delegate.proofRetentionFloor(committedState);
     }
+    @Override public AdmissionResult validateForBlock(
+            AppMessage message, org.yanoproject.x.framework.api.appchain.AdmissionContext context) {
+        return delegate.validateForBlock(message, context);
+    }
+    @Override public OptionalLong outcomeRetentionMs(AppStateReader committed) {
+        return delegate.outcomeRetentionMs(committed);
+    }
+    @Override public java.util.List<org.yanoproject.x.framework.api.appchain.publication.DisclosureRule>
+    publicStatePrefixes() {
+        return delegate.publicStatePrefixes();
+    }
     @Override public java.util.List<AuthenticatedSnapshotSeriesDescriptorV1> authenticatedSnapshotSeries() {
         return delegate.authenticatedSnapshotSeries();
     }

@@ -419,6 +419,10 @@ public final class AppLedgerKindBindings {
         @Override public AppStateMachine.AdmissionResult admit(C command, TransitionContext context) {
             return scope.call(() -> delegate.admit(command, context));
         }
+        @Override public AppStateMachine.AdmissionResult admit(C command,
+                org.yanoproject.x.framework.api.appchain.AdmissionContext context) {
+            return scope.call(() -> delegate.admit(command, context));
+        }
         @Override public F facts(C command, TransitionContext context, AppStateReader state) {
             return scope.call(() -> delegate.facts(command, context, state));
         }
@@ -709,6 +713,26 @@ public final class AppLedgerKindBindings {
         public OptionalLong proofRetentionFloor(AppStateReader committedState) {
             return Objects.requireNonNull(scope.call(() -> delegate.proofRetentionFloor(committedState)),
                     "AppStateMachine.proofRetentionFloor() must not return null");
+        }
+
+        @Override
+        public AdmissionResult validateForBlock(AppMessage message,
+                org.yanoproject.x.framework.api.appchain.AdmissionContext context) {
+            return scope.call(() -> delegate.validateForBlock(message, context));
+        }
+
+        @Override
+        public OptionalLong outcomeRetentionMs(AppStateReader committed) {
+            return Objects.requireNonNull(scope.call(() -> delegate.outcomeRetentionMs(committed)),
+                    "AppStateMachine.outcomeRetentionMs() must not return null");
+        }
+
+        @Override
+        public List<org.yanoproject.x.framework.api.appchain.publication.DisclosureRule> publicStatePrefixes() {
+            var values = Objects.requireNonNull(scope.call(delegate::publicStatePrefixes),
+                    "AppStateMachine.publicStatePrefixes() must not return null");
+            return List.copyOf(FacadeSupport.snapshotList(values, scope, 1024,
+                    "AppStateMachine must declare at most 1024 disclosure rules"));
         }
 
         /** ADR-066 D8 item 6: a composite never retires a component that retains custody. */

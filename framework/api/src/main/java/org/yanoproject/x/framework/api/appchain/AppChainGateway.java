@@ -413,6 +413,20 @@ public interface AppChainGateway {
     }
 
     /**
+     * ADR-059 §7 framework addition 15: the composed proof of an outcome record of {@code source} with
+     * {@code lookupKey}, against the state root at {@code rootHeight}. Without {@code recordHeight} and
+     * {@code ordinal}, the record is found through the node's lookup index; with them (a saved receipt), the node
+     * can tell rows that retention removed ({@code PRUNED}). An integrity failure is raised as an
+     * {@link IllegalStateException}. The default knows no outcomes.
+     */
+    default org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup outcomeProof(
+            String source, byte[] lookupKey, java.util.OptionalLong recordHeight, java.util.OptionalInt ordinal,
+            long rootHeight) {
+        return org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.of(
+                org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.Status.NOT_INDEXED);
+    }
+
+    /**
      * Effect consensus/runtime observability. Consensus open/expiry values are
      * present even without a local executor; runtime gauges then read zero.
      */
