@@ -578,7 +578,8 @@ final class AnchorPublicationGate implements AutoCloseable {
             overriddenSignatures.incrementAndGet();
             worker.requestBackfill();
             log.warn("App-chain '{}': signing anchor target {} under the publication override (read back from {}"
-                    + " store, override until {})", chainId, target.height(), served, overrideUntil());
+                    + " store, override until {} ms)", chainId, target.height(), served,
+                    overrideUntil().isPresent() ? overrideUntil().getAsLong() : "expired");
         }
         job.recorded = true;
         worker.record(job.export);
