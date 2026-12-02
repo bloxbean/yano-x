@@ -24,8 +24,8 @@ import { verifyMpfExclusion, verifyMpfInclusion } from './mpf';
 export const MAX_SAVED_PROOFS = 2_000;
 /** Outputs read per address; more makes the plan partial. */
 export const MAX_OUTPUTS_PER_ADDRESS = 1_000;
-/** Claims of the anchored index scanned per attempt; more makes the plan partial. */
-export const MAX_CLAIMS_SCANNED = 4_096;
+/** Claims of the anchored index scanned per attempt, newest first, as the exit app's claim scan; more is partial. */
+export const MAX_CLAIMS_SCANNED = 256;
 export const MAX_SAVED_BYTES = 4 * 1024 * 1024;
 
 /** One output at an address, as a Blockfrost-compatible L1 API lists it. */
@@ -93,6 +93,20 @@ export interface ForcedInbox {
   address: string;
   policyId: string;
 }
+
+/**
+ * Facts verified at an earlier root that cannot change, kept across anchors: a claim-index entry names one claim for
+ * good, a claim leaf never changes, and a PAID status is final. A claim whose leaf does not pay the holder, or whose
+ * status is final, is not read again.
+ */
+export interface ClaimCache {
+  /** Sequence → claim id. */
+  index: Map<string, string>;
+  /** Claims that do not pay the holder, or whose status is final: skipped. */
+  settled: Set<string>;
+}
+
+export const newClaimCache = (): ClaimCache => ({ index: new Map(), settled: new Set() });
 
 /** The reads proof saving needs; the payments API and an L1 reader in service, fakes in tests. */
 export interface SaveSources {
@@ -208,7 +222,8 @@ interface Planned {
  * when a proof fails to verify, or a read fails: nothing from this attempt is kept then, and the caller retries.
  */
 export async function buildSavedProofs(info: Info, holder: Holder, sources: SaveSources,
-                                       options: { inbox?: ForcedInbox | null; previous?: SavedProofs | null; maxProofs?: number } = {}):
+                                       options: { inbox?: ForcedInbox | null; previous?: SavedProofs | null;
+                                         maxProofs?: number; maxClaims?: number; claimCache?: ClaimCache } = {}):
   Promise<SavedProofs | null> {
   const target = await sources.target();
   if (!target) return null;
@@ -238,7 +253,9 @@ export async function buildSavedProofs(info: Info, holder: Holder, sources: Save
   const account = await sources.account(holder.accountId);
   const held = new Set<string>();
   for (const balance of account?.balances ?? []) {
-    plan({ keyHex: balance.proof.keyHex, what: `the exit leaf in ${balance.vaultId}`, essential: true });
+    // Derived here, never taken from the node.
+    plan({ keyHex: keyHex(LocalKeys.exitLeaf(balance.vaultId, holder.accountId), component),
+      what: `the exit leaf in ${balance.vaultId}`, essential: true });
     if (holds(balance)) held.add(balance.vaultId);
   }
   plan({ keyHex: keyHex(LocalKeys.domainStatus(), component), what: 'the domain status leaf', essential: true });
@@ -262,15 +279,22 @@ export async function buildSavedProofs(info: Info, holder: Holder, sources: Save
     if (item.kind !== 'array' || item.items[0]?.kind !== 'uint') throw new Error('the claim sequence is malformed');
     count = item.items[0].value;
   }
-  const scanned = count > BigInt(MAX_CLAIMS_SCANNED) ? BigInt(MAX_CLAIMS_SCANNED) : count;
+  const maxClaims = BigInt(options.maxClaims ?? MAX_CLAIMS_SCANNED);
+  const cache = options.claimCache ?? newClaimCache();
+  const scanned = count > maxClaims ? maxClaims : count;
   if (count > scanned) {
     complete = false;
-    notes.push(`only the newest ${MAX_CLAIMS_SCANNED} of ${count} claims were scanned`);
+    notes.push(`only the newest ${scanned} of ${count} claims were scanned`);
   }
   for (let i = count - 1n; i >= count - scanned; i--) {
-    const index = await fetchVerified(keyHex(LocalKeys.claimIndex(i), component), `claim index ${i}`);
-    if (index.presence !== 'PRESENT' || !index.valueHex || index.valueHex.length !== 64) continue;
-    const claimId = index.valueHex;
+    let claimId = cache.index.get(i.toString());
+    if (claimId === undefined) {
+      const index = await fetchVerified(keyHex(LocalKeys.claimIndex(i), component), `claim index ${i}`);
+      if (index.presence !== 'PRESENT' || !index.valueHex || index.valueHex.length !== 64) continue;
+      claimId = index.valueHex;
+      cache.index.set(i.toString(), claimId);
+    }
+    if (cache.settled.has(claimId)) continue;
     const leafKey = keyHex(LocalKeys.claimLeaf(claimId), component);
     const leaf = await fetchVerified(leafKey, `claim ${claimId}`);
     if (leaf.presence !== 'PRESENT' || !leaf.valueHex) continue;
@@ -281,11 +305,17 @@ export async function buildSavedProofs(info: Info, holder: Holder, sources: Save
       continue;
     }
     if (decoded.claimId !== claimId || !holder.keyHashes.some((key) => paysKey(decoded.recipient, key, networkId))) {
+      cache.settled.add(claimId);
       continue;
     }
     const statusKey = keyHex(LocalKeys.claimStatus(claimId), component);
     const status = await fetchVerified(statusKey, `claim ${claimId} status`);
-    if (status.presence !== 'PRESENT' || !status.valueHex || !claimReserved(status.valueHex, claimId)) continue;
+    if (status.presence !== 'PRESENT' || !status.valueHex) continue;
+    if (!claimReserved(status.valueHex, claimId)) {
+      // A status other than RESERVED (PAID, PAID_MISMATCH) is final.
+      cache.settled.add(claimId);
+      continue;
+    }
     const unit = unitOfVault(decoded.vaultId);
     proofs[leafKey] = leaf;
     proofs[statusKey] = status;
@@ -345,9 +375,10 @@ export async function buildSavedProofs(info: Info, holder: Holder, sources: Save
     notes.push(`${ordered.length - kept.length} proofs of other users' deposits beyond the ${cap}-proof cap were`
       + ' not saved');
   }
-  const out: Record<string, ProofEnvelope> = {};
-  const claims: Record<string, string> = {};
-  const requests: Record<string, string> = {};
+  // V-1: a same-root set only grows; a proof kept before (a spent output's deposit) stays.
+  const out: Record<string, ProofEnvelope> = { ...(previous?.proofs ?? {}) };
+  const claims: Record<string, string> = { ...(previous?.claims ?? {}) };
+  const requests: Record<string, string> = { ...(previous?.requests ?? {}) };
   for (const entry of kept) {
     const envelope = await fetchVerified(entry.keyHex, entry.what);
     out[entry.keyHex] = envelope;
@@ -468,21 +499,28 @@ export function supersedes(next: SavedProofs, current: SavedProofs | null): bool
 }
 
 /**
- * Keeps a set in its slot: a complete one replaces the last complete set (and clears a partial of no newer root); a
- * partial one goes to its own slot and never replaces a complete set. Throws when the browser does not keep it.
+ * Keeps a set in its slot when it supersedes what the slot holds: a complete one replaces the last complete set (and
+ * clears a partial of no newer root); a partial one goes to its own slot and never replaces a complete set. Returns
+ * false when the stored set is newer; throws when the browser does not keep it.
  */
-export function storeSavedProofs(saved: SavedProofs, accountId: string): void {
+export function storeSavedProofs(saved: SavedProofs, accountId: string): boolean {
+  const slot = saved.complete ? 'complete' : 'partial';
+  // A run that finishes late never overwrites a newer set (nor a frozen one).
+  const stored = load(storageKey(saved.chainId, accountId, slot));
+  const complete = load(storageKey(saved.chainId, accountId, 'complete'));
+  if (!supersedes(saved, stored) || (!saved.complete && complete?.frozen)) return false;
   const text = JSON.stringify(saved);
   if (text.length > MAX_SAVED_BYTES) {
     throw new Error(`the proofs take ${Math.ceil(text.length / 1024)} KiB, more than this browser keeps`);
   }
   const storage = globalThis.localStorage;
   if (!storage) throw new Error('this browser keeps no local storage');
-  storage.setItem(storageKey(saved.chainId, accountId, saved.complete ? 'complete' : 'partial'), text);
+  storage.setItem(storageKey(saved.chainId, accountId, slot), text);
   if (saved.complete) {
     const partial = load(storageKey(saved.chainId, accountId, 'partial'));
     if (partial && partial.height <= saved.height) storage.removeItem(storageKey(saved.chainId, accountId, 'partial'));
   }
+  return true;
 }
 
 export const savedFileName = (saved: SavedProofs): string =>

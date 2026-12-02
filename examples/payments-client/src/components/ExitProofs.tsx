@@ -3,7 +3,7 @@ import { Download, RefreshCw, ShieldCheck } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { errorMessage } from '../lib/errors';
 import { apiSources, buildSavedProofs, loadSavedProofs, savedFileName, saveTarget, savingEnabled, setSavingEnabled,
-  storeSavedProofs, supersedes, type SavedProofs } from '../lib/proofsave';
+  newClaimCache, storeSavedProofs, supersedes, type ClaimCache, type SavedProofs } from '../lib/proofsave';
 import { trustSummary } from '../lib/trust';
 import { usePayments } from '../state';
 import { Badge, Button } from '../ui';
@@ -26,8 +26,11 @@ export function ExitProofs() {
   const [error, setError] = useState<string | null>(null);
   const [kept, setKept] = useState<string | null>(null);
   const running = useRef<string | null>(null);
+  // Claim facts that cannot change (index entries, leaves, final statuses), kept across anchors for this account.
+  const claimCache = useRef<{ owner: string; cache: ClaimCache }>({ owner: '', cache: newClaimCache() });
   useEffect(() => {
     if (!chainId || !accountId) return;
+    claimCache.current = { owner: `${chainId}:${accountId}`, cache: newClaimCache() };
     const stored = loadSavedProofs(chainId, accountId);
     setComplete(stored.complete);
     setPartial(stored.partial);
@@ -48,7 +51,8 @@ export function ExitProofs() {
         ? { address: config.forcedInboxAddress, policyId: config.forcedInboxPolicyId } : null;
       const previous = complete && `${complete.height}:${complete.stateRoot}` === targetKey ? complete : partial;
       const next = await buildSavedProofs(info, { accountId: account.accountId, keyHashes },
-        apiSources(api, info, config?.l1ApiUrl || api.nodeUrl), { inbox, previous });
+        apiSources(api, info, config?.l1ApiUrl || api.nodeUrl),
+        { inbox, previous, claimCache: claimCache.current.cache });
       if (!next) return;
       setError(null);
       if (next.complete) {
@@ -60,6 +64,7 @@ export function ExitProofs() {
         setPartial(next);
       }
       try {
+        // false: a newer set is already kept (a late run); the one in memory is shown until the next poll.
         storeSavedProofs(next, account.accountId);
         setKept(null);
       } catch (failure) {
@@ -78,7 +83,8 @@ export function ExitProofs() {
   const shown = partial && (!complete || partial.height > complete.height) ? partial : complete;
   const count = shown ? Object.keys(shown.proofs).length : 0;
   return (
-    <div className="space-y-1.5 rounded-xl border border-line bg-surface-2 px-3 py-2.5 text-xs" data-testid="exit-proofs">
+    <div className="space-y-1.5 rounded-xl border border-line bg-surface-2 px-3 py-2.5 text-xs"
+      data-testid="exit-proofs">
       <div className="flex flex-wrap items-center gap-2">
         <ShieldCheck size={14} className="text-accent" />
         <span className="font-medium">Exit proofs</span>

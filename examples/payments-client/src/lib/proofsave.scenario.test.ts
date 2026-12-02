@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { WALLET_SCENARIO as W } from '../test/walletScenario';
 import type { AccountView, Info } from './api';
 import { dedicatedDepositKey, keyHex, LocalKeys, openDepositKey } from './keys';
-import { buildSavedProofs, MAX_SAVED_PROOFS, type ProofEnvelope, type SaveSources, type SavedProofs } from './proofsave';
+import { buildSavedProofs, MAX_CLAIMS_SCANNED, MAX_SAVED_PROOFS, newClaimCache, supersedes, type ProofEnvelope,
+  type SaveSources, type SavedProofs } from './proofsave';
 
 const S = W.scenario;
 
@@ -86,7 +87,8 @@ describe('wallet export of the exit app\'s scenario (E6, E7, E8, P5-1)', () => {
     // The reserved claim from the anchored claim index, with its unit; the forced request, recorded or absent.
     expect(saved.claims).toEqual(Object.fromEntries(Object.entries(S.reservedClaims).map(([id, c]) => [id, c.unit])));
     expect(Object.values(saved.requests)).toHaveLength(1);
-    expect(saved).toMatchObject({ version: 1, mode: 'ANCHORED', height: S.anchor.height, stateRoot: S.anchor.stateRoot });
+    expect(saved).toMatchObject({ version: 1, mode: 'ANCHORED', height: S.anchor.height,
+      stateRoot: S.anchor.stateRoot });
   });
 
   it('keeps the exit leaf of a listed zero balance, but saves no other user\'s deposit there', async () => {
@@ -147,6 +149,60 @@ describe('wallet export of the exit app\'s scenario (E6, E7, E8, P5-1)', () => {
       Number(otherIndex)).keyHex)) {
       expect(Object.keys(saved.proofs), key).toContain(key);
     }
+  });
+
+  it('keeps a spent output\'s proof and adds a new deposit at the same root (V-1)', async () => {
+    const address = S.openVault.address;
+    const [otherTx, otherIndex] = S.outpoints.otherCredited.split('#');
+    const [newTx, newIndex] = S.outpoints.holderUnrecorded.split('#');
+    const at = (key: string) => (out: { txId: string; index: number }) => `${out.txId}#${out.index}` === key;
+    const before = S.outputs[address].filter((out) => !at(S.outpoints.holderUnrecorded)(out));
+    const after = S.outputs[address].filter((out) => !at(S.outpoints.otherCredited)(out));
+    const listing = (outputs: typeof before) => sources({ outputsAt: async (a) => ({ outputs: a === address ? outputs
+      : S.outputs[a] ?? [], complete: true }) });
+    const first = (await buildSavedProofs(info, holder, listing(before), { inbox: S.forcedInbox }))!;
+    const spentKey = openDepositKey(S.domainId, [S.vaults[0].asset.unit], otherTx, Number(otherIndex)).keyHex;
+    const newKey = openDepositKey(S.domainId, [S.vaults[1].asset.unit], newTx, Number(newIndex)).keyHex;
+    expect(Object.keys(first.proofs)).toContain(spentKey);
+    expect(Object.keys(first.proofs)).not.toContain(newKey);
+    const second = (await buildSavedProofs(info, holder, listing(after), { inbox: S.forcedInbox, previous: first }))!;
+    expect(Object.keys(second.proofs)).toContain(spentKey);
+    expect(Object.keys(second.proofs)).toContain(newKey);
+    expect(second.claims).toEqual(first.claims);
+    expect(second.requests).toEqual(first.requests);
+    expect(supersedes(second, first)).toBe(true);
+  });
+
+  it('derives the exit-leaf key itself, whatever key the node names', async () => {
+    const lying = { ...account, balances: account.balances.map((b) => ({ ...b, proof: { ...b.proof,
+      keyHex: '00'.repeat(20) } })) } as AccountView;
+    const saved = (await buildSavedProofs(info, holder, sources({ account: async () => lying }),
+      { inbox: S.forcedInbox }))!;
+    for (const balance of S.balances) {
+      expect(Object.keys(saved.proofs)).toContain(keyHex(LocalKeys.exitLeaf(balance.vaultId, S.holder.accountId)));
+    }
+    expect(Object.keys(saved.proofs)).not.toContain('00'.repeat(20));
+  });
+
+  it('scans the newest 256 claims, and reuses verified claim-index facts across anchors', async () => {
+    expect(MAX_CLAIMS_SCANNED).toBe(256);
+    const cache = newClaimCache();
+    await buildSavedProofs(info, holder, sources(), { inbox: S.forcedInbox, claimCache: cache });
+    expect(cache.index.size).toBe(1);
+    const asked: string[] = [];
+    const saved = (await buildSavedProofs(info, holder, sources({}, asked), { inbox: S.forcedInbox,
+      claimCache: cache }))!;
+    expect(asked).not.toContain(keyHex(LocalKeys.claimIndex(0)));
+    expect(saved.claims).toEqual(Object.fromEntries(Object.entries(S.reservedClaims).map(([id, c]) => [id, c.unit])));
+    // A claim known not to pay the holder (or final) is not read again.
+    const settled = newClaimCache();
+    settled.index.set('0', Object.keys(S.reservedClaims)[0]);
+    settled.settled.add(Object.keys(S.reservedClaims)[0]);
+    const skipped: string[] = [];
+    const none = (await buildSavedProofs(info, holder, sources({}, skipped), { inbox: S.forcedInbox,
+      claimCache: settled }))!;
+    expect(none.claims).toEqual({});
+    expect(skipped).not.toContain(keyHex(LocalKeys.claimLeaf(Object.keys(S.reservedClaims)[0])));
   });
 
   it('notes that forced requests are not saved without the inbox', async () => {

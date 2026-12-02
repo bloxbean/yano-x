@@ -570,7 +570,7 @@ to the stored session keys.
 | `networkLabel` | | Display label only |
 | `maxDepositFeeLovelace` | | The highest deposit fee the client lets a wallet sign. The default is `2000000`. |
 | `exitAppUrl` | | Where a restricted holder learns to force a withdrawal or exit: the deployment's hosted exit app, or (empty) the exit app's README |
-| `l1ApiUrl` | | A Blockfrost-compatible L1 API: the outputs at each vault address for exit-proof saving (`addresses/{address}/utxos`), and the anchor transaction for "Verified on L1" (`txs/{hash}/utxos`). Empty uses `nodeUrl`, which is the operator's node: set an independent API to authenticate roots. |
+| `l1ApiUrl` | | A Blockfrost-compatible L1 API: the outputs at each vault address for exit-proof saving (`addresses/{address}/utxos`), and the anchor transaction for "Verified on L1" (`txs/{hash}/utxos`). Empty uses `nodeUrl`, which is the operator's node: set an independent API to authenticate roots. Pointing `l1ApiUrl` at the chain's own node makes that node the L1 source. |
 | `anchorThreadUnit` | | The anchor thread token (policy id and asset name, hex). Needed for "Verified on L1". |
 | `forcedInboxAddress`, `forcedInboxPolicyId` | | The forced-withdrawal inbox, so exit-proof saving includes the holder's pending forced requests. |
 

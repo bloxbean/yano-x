@@ -101,6 +101,16 @@ describe('exit proof saving: which set is kept (E9, E10, P5-7)', () => {
     expect(stored.partial).toBeNull();
   });
 
+  it('never lets a late, older run overwrite a newer stored set', () => {
+    expect(storeSavedProofs(saved(11, B, true), 'a')).toBe(true);
+    expect(storeSavedProofs(saved(10, A, true), 'a')).toBe(false);
+    expect(loadSavedProofs('c', 'a').complete?.height).toBe(11);
+    expect(storeSavedProofs(saved(11, B, true), 'a')).toBe(false);
+    expect(storeSavedProofs(saved(11, B, true, false, 3), 'a')).toBe(true);
+    storeSavedProofs(saved(12, A, true, true), 'a');
+    expect(storeSavedProofs(saved(13, B, false), 'a')).toBe(false);
+  });
+
   it('refuses a set larger than the browser keeps (the caller keeps it in memory and offers Export)', () => {
     expect(() => storeSavedProofs(saved(12, A, true, false, 6_000), 'a')).toThrow(/more than this browser keeps/);
   });
