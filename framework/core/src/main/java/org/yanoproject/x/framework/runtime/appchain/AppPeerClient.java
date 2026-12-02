@@ -25,6 +25,8 @@ import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongSupplier;
@@ -91,6 +93,9 @@ final class AppPeerClient implements AppPeerLink {
      * letting them overtake (ADR 008.1.1). Rebuilt from the replay cache on every negotiation.
      */
     private final Deque<AppMessage> unoffered = new ArrayDeque<>();
+    /** Whether {@link #unoffered} is non-empty; written under {@link #replayQueue}, read lock-free. */
+    private volatile boolean hasUnoffered;
+    private final AtomicBoolean retryScheduled = new AtomicBoolean();
     /** Bound of the agents this link creates; a test seam may lower it before the first connect. */
     int agentQueueLimit = AgentOffer.DEFAULT_AGENT_QUEUE_LIMIT;
 
@@ -265,9 +270,29 @@ final class AppPeerClient implements AppPeerLink {
         AppMessage head;
         while ((head = unoffered.peekFirst()) != null) {
             if (AgentOffer.offer(target, head, agentQueueLimit) == AgentOffer.Result.RETRY) {
-                return;
+                break;
             }
             unoffered.pollFirst();
+        }
+        hasUnoffered = !unoffered.isEmpty();
+    }
+
+    /**
+     * Called from the agent's listener, which runs while the event loop holds the agent's monitor: taking
+     * {@link #replayQueue} there would invert the submitters' order (queue, then agent) and deadlock. The
+     * retry therefore runs on another thread.
+     */
+    private void scheduleRetry(AppMsgSubmissionAgent target) {
+        if (!hasUnoffered || !retryScheduled.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            CompletableFuture.runAsync(() -> {
+                retryScheduled.set(false);
+                retryPending(target);
+            });
+        } catch (RejectedExecutionException rejected) {
+            retryScheduled.set(false); // the keep-alive tick and the next enqueue still retry
         }
     }
 
@@ -340,6 +365,7 @@ final class AppPeerClient implements AppPeerLink {
                         awaitingInitAckEpoch = -1;
                         connectionEpoch++;
                         unoffered.clear(); // the next negotiation re-offers the whole replay cache
+                        hasUnoffered = false;
                     }
                 }
             }
@@ -365,13 +391,13 @@ final class AppPeerClient implements AppPeerLink {
 
             @Override
             public void handleRequestMessageIds(MsgRequestMessageIds request) {
-                retryPending(newAgent); // the request acknowledged earlier ids, freeing queue space
+                scheduleRetry(newAgent); // the request acknowledged earlier ids, freeing queue space
                 newAgent.sendNextMessage();
             }
 
             @Override
             public void handleRequestMessages(MsgRequestMessages request) {
-                retryPending(newAgent);
+                scheduleRetry(newAgent);
                 newAgent.sendNextMessage();
             }
         });
@@ -529,6 +555,7 @@ final class AppPeerClient implements AppPeerLink {
             synchronized (replayQueue) {
                 replayQueue.clear();
                 unoffered.clear();
+                hasUnoffered = false;
             }
         }
         if (failure != null) {
