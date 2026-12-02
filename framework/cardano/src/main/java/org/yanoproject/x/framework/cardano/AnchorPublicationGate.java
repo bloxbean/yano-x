@@ -566,7 +566,8 @@ final class AnchorPublicationGate implements AutoCloseable {
                 // Before the first read-back finishes there is no count to report: 0 of N would read as an outage.
                 String reason;
                 if (job.readBackDone) {
-                    reason = job.running ? "read-back in progress (last: " + last + ")" : last;
+                    // A retry keeps the last count, so the standing reason (and its sinceMs) stays put while it runs.
+                    reason = last;
                 } else {
                     reason = job.running || job.lastError == null ? "read-back in progress"
                             : "read-back failed (" + job.lastError + ")";
