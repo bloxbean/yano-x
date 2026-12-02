@@ -119,13 +119,14 @@ class SharedAppTransport {
         return handle != null && handle.isUp();
     }
 
-    /** Enqueue for diffusion on the shared session; false when it is down. */
-    boolean enqueue(String endpointKey, AppMessage message) {
+    /** Enqueue for diffusion on the shared session; {@code RETRY} when it is down or its queue is full. */
+    AgentOffer.Result enqueue(String endpointKey, AppMessage message) {
         Handle handle = handles.get(endpointKey);
         if (handle == null || !handle.isUp()) {
-            return false;
+            return AgentOffer.Result.RETRY;
         }
-        return handle.manager().getAppMsgSubmissionAgent().enqueueMessage(message);
+        return AgentOffer.offer(handle.manager().getAppMsgSubmissionAgent(), message,
+                unionConfig.getMaxPendingMessages());
     }
 
     /**

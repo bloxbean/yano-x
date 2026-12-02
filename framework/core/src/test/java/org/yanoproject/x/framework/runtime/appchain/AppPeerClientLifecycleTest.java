@@ -22,7 +22,9 @@ import org.yanoproject.x.framework.api.appchain.AppChainConfig;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -264,6 +266,53 @@ class AppPeerClientLifecycleTest {
             assertThat(factory.appMsgAgent.getQueueSize()).isEqualTo(fit);
         } finally {
             client.shutdown();
+        }
+    }
+
+    /** ADR 008.1.1: a full agent queue delays newer messages; it never lets them overtake older ones. */
+    @Test
+    void fullAgentQueueKeepsLaterMessagesBehindEarlierOnes() throws Exception {
+        CapturingTransportFactory factory = new CapturingTransportFactory();
+        AppPeerClient client = client(factory, () -> { });
+        client.agentQueueLimit = 3;
+        try {
+            client.ensureConnected();
+            negotiate(factory);
+            for (int i = 1; i <= 5; i++) {
+                client.enqueue(message(i));
+            }
+            assertThat(queuedSeqs(factory.appMsgAgent)).containsExactly(1L, 2L, 3L);
+
+            acknowledge(factory.appMsgAgent, 2);       // the peer took two
+            client.enqueue(message(6));
+            assertThat(queuedSeqs(factory.appMsgAgent)).containsExactly(3L, 4L, 5L);
+
+            acknowledge(factory.appMsgAgent, 3);
+            client.keepAliveTick();                    // periodic retry of what was held back
+            assertThat(queuedSeqs(factory.appMsgAgent)).containsExactly(6L);
+        } finally {
+            client.shutdown();
+        }
+    }
+
+    /** The agent's ordinary lane, in arrival order. */
+    @SuppressWarnings("unchecked")
+    private static Map<Object, AppMessage> ordinaryLane(AppMsgSubmissionAgent agent) throws Exception {
+        var field = AppMsgSubmissionAgent.class.getDeclaredField("pendingOrdinary");
+        field.setAccessible(true);
+        return (Map<Object, AppMessage>) field.get(agent);
+    }
+
+    private static List<Long> queuedSeqs(AppMsgSubmissionAgent agent) throws Exception {
+        return ordinaryLane(agent).values().stream().map(AppMessage::getSenderSeq).toList();
+    }
+
+    /** Stands in for the peer acknowledging the oldest {@code count} ordinary messages. */
+    private static void acknowledge(AppMsgSubmissionAgent agent, int count) throws Exception {
+        Iterator<AppMessage> oldest = ordinaryLane(agent).values().iterator();
+        for (int i = 0; i < count; i++) {
+            oldest.next();
+            oldest.remove();
         }
     }
 

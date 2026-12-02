@@ -200,10 +200,19 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
      * Held while one {@link #senderSeq} value is taken, signed, pooled and put on every peer queue (ADR
      * 008.1.1 I1.2a), so the local pool and each gossip queue receive this node's messages in sender-seq order. Without
      * it a later seq could be pooled and finalized first, and the replay floor (I1.2) would then drop the
-     * earlier message after its submitter was given its id. Only in-memory work runs under it: one Ed25519
-     * signature, a pool insert and per-peer enqueues (no network I/O). Slow admission stays outside.
+     * earlier message after its submitter was given its id. Under it run one signature (local by contract,
+     * see {@link SignerProvider#sign}; a remote signer would put its I/O here), a pool insert, per-peer
+     * enqueues with no network I/O, and once per {@link #OWN_SEQ_RESERVATION} seqs one synced allocation-mark
+     * write. Slow admission stays outside.
      */
     private final ReentrantLock ownSequenceOrder = new ReentrantLock();
+    /** Own seqs are reserved durably in ranges of this size, so the hot path rarely writes. */
+    static final long OWN_SEQ_RESERVATION = 10_000;
+    /**
+     * Highest own seq covered by the durable allocation mark ({@link #ownSeqMarkKey()}); guarded by
+     * {@link #ownSequenceOrder}. A seq above it is never exposed before the mark is raised and synced.
+     */
+    private long ownSeqReservedThrough;
     private final AtomicLong observationDiffusionSeq = new AtomicLong(System.currentTimeMillis());
     private final Map<String, AppMessage> observationEnvelopeCache = new LinkedHashMap<>();
     private long observationEnvelopeBytes;
@@ -436,6 +445,16 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
 
         boolean inUseByCurrentThread() {
             return localUse.get() != null;
+        }
+
+        /**
+         * Whether the generation the current thread was admitted to (or, without an admission, the current
+         * one) still accepts work. A sealed generation answers false even though its admitted callers finish.
+         */
+        synchronized boolean liveForCurrentThread() {
+            UseDepth use = localUse.get();
+            return accepting && lifecycleState == LifecycleState.RUNNING
+                    && (use == null || use.generationToken == generationToken);
         }
 
         private void release(UseDepth use) {
@@ -816,6 +835,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             throw new IllegalStateException("App chain is not running");
         if (commandBody.length == 0 || commandBody.length > config.maxMessageBytes())
             throw new IllegalArgumentException("Governance command is outside the message limit");
+        commandBody = commandBody.clone(); // the caller's array can no longer change the pooled message
         requireOwnEnvelopeProfile(topic, commandBody);
         OwnEnvelope sequenced = sequenceOwn(topic, commandBody, expiresAt(config.defaultTtlSeconds()), true);
         if (sequenced.added() == AppMsgPool.AddResult.FULL) {
@@ -1654,7 +1674,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 HexUtil.encodeHexString(message.getSender()),
                 message.getSenderSeq(),
                 message.getExpiresAt(),
-                message.getBody(),
+                message.getBody().clone(), // listeners must not reach the pooled envelope's array
                 System.currentTimeMillis(),
                 source);
         recentMessages.addLast(received);
@@ -1737,7 +1757,16 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     private OwnEnvelope sequenceOwn(String topic, byte[] body, long expiresAt, boolean pooled) {
         ownSequenceOrder.lock();
         try {
-            AppMessage message = signEnvelope(topic, body, senderSeq.incrementAndGet(), expiresAt);
+            if (pooled && !generationUseGate.liveForCurrentThread()) {
+                // Admission ran while stop sealed this generation: its peer links may already be gone.
+                throw new IllegalStateException("App-chain '" + config.chainId()
+                        + "' is stopping or restarting; the message was not accepted — retry");
+            }
+            AppMessage message = signEnvelope(topic, body, nextOwnSeqLocked(), expiresAt);
+            if (message.isExpired(System.currentTimeMillis() / 1000)) {
+                throw new IllegalStateException("App message expired before it could be pooled "
+                        + "(admission outlasted its TTL); it was not accepted — retry");
+            }
             seenMessageIds.markSeen(message.getMessageIdHex(), expiresAt);
             AppMsgPool.AddResult added = pooled ? pool.add(message) : null;
             if (added == null || added == AppMsgPool.AddResult.ADDED) {
@@ -1750,18 +1779,45 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     }
 
     /**
-     * Durable generic result envelope with the normal positive member sequence. It takes a value of the shared
-     * {@link #senderSeq} counter outside {@link #ownSequenceOrder}: results and ticks are judged against their
-     * own replay domains ({@link AppLedgerStore#senderSeqDomain}), and each has one producer thread (the
-     * engine's proposal for results, the heartbeat for ticks), so their order against ordinary messages
-     * cannot strand anything.
+     * The next own seq; the caller holds {@link #ownSequenceOrder}. Crossing the reserved range first raises
+     * and syncs the durable allocation mark, so a restart (even after the clock moved back) never reuses a seq
+     * this node may have exposed. Nodes without a ledger keep the clock-seeded counter.
+     */
+    private long nextOwnSeqLocked() {
+        long seq = senderSeq.incrementAndGet();
+        if (seq > ownSeqReservedThrough) {
+            long through = Math.addExact(seq, OWN_SEQ_RESERVATION - 1);
+            AppLedgerStore currentLedger = ledger;
+            if (currentLedger != null) {
+                currentLedger.metaPutLongSync(ownSeqMarkKey(), through);
+            }
+            ownSeqReservedThrough = through;
+        }
+        return seq;
+    }
+
+    private String ownSeqMarkKey() {
+        return "own_seq_mark_" + signer.publicKeyHex();
+    }
+
+    /**
+     * Durable generic result envelope with the normal positive member sequence. Only the seq is taken under
+     * {@link #ownSequenceOrder}: results and ticks are judged against their own replay domains
+     * ({@link AppLedgerStore#senderSeqDomain}), and each has one producer thread (the engine's proposal for
+     * results, the heartbeat for ticks), so their order against ordinary messages cannot strand anything.
      */
     private AppMessage buildDurableGenericObservationInput(String topic, byte[] body) {
         if ((!ObservationTopics.RESULT.equals(topic) && !ObservationTopics.TICK.equals(topic))
                 || !validEnvelopeBodyProfile(topic, body)) {
             throw new IllegalArgumentException("Invalid generic observation result input");
         }
-        long sequence = senderSeq.incrementAndGet();
+        long sequence;
+        ownSequenceOrder.lock();
+        try {
+            sequence = nextOwnSeqLocked();
+        } finally {
+            ownSequenceOrder.unlock();
+        }
         long expiresAt = Long.MAX_VALUE;
         byte[] signedBody = AppMessage.signedBodyBytes(config.chainId(), topic,
                 signer.publicKey(), sequence, expiresAt, body);
@@ -1785,6 +1841,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
      * relay happens in the same ordered section. Observation diffusion has its own counter and no floor.
      */
     protected final AppMessage buildAndDiffuse(String topic, byte[] body, long ttlSeconds) {
+        body = body.clone();
         requireOwnEnvelopeProfile(topic, body);
         if (ObservationTopics.isDiffusionOnly(topic)) {
             AppMessage message = observationDiffusionEnvelope(topic, body, ttlSeconds);
@@ -1887,6 +1944,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         if (!running.get()) throw new IllegalStateException("App chain is not running");
         if (submissionsPaused.get()) throw new IllegalStateException("Submissions are paused (admin)");
         requireActiveMember();
+        body = Objects.requireNonNull(body, "body").clone();
         validatePrivilegedSystemMessageWithinGeneration(topic, body);
         requireOwnEnvelopeProfile(topic, body);
         OwnEnvelope sequenced = sequenceOwn(topic, body, expiresAt(config.defaultTtlSeconds()), true);
@@ -1926,6 +1984,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         if (submissionsPaused.get())
             throw new IllegalStateException("Submissions are paused (admin)");
         Objects.requireNonNull(body, "body");
+        body = body.clone(); // the caller's array can no longer change what is admitted, signed and pooled
         if (body.length == 0)
             throw new IllegalArgumentException("body must not be empty");
         if (body.length > config.maxMessageBytes())
@@ -3675,11 +3734,15 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 || record.result() != ResultPolicy.CHAIN) {
             return false;
         }
-        injectFxResult(new FxResultBody(
+        AppMsgPool.AddResult added = injectFxResult(new FxResultBody(
                 FxResultBody.BODY_VERSION,
                 height, ordinal,
                 EffectOutcome.CANCELLED,
                 truncateReason(reason), null));
+        if (added == AppMsgPool.AddResult.FULL) {
+            throw new PoolFullException("App-chain '" + config.chainId()
+                    + "' pending pool is full — the cancellation was not submitted; retry later");
+        }
         log.info("App-chain '{}' effect {}/{} CANCELLED by operator ({})",
                 config.chainId(), height, ordinal, reason);
         return true;
@@ -4850,6 +4913,16 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             senderSeq.updateAndGet(v -> Math.max(v, Math.max(
                     ledgerStore.observationSenderSeq(signer.publicKey(), ObservationTopics.RESULT),
                     ledgerStore.observationSenderSeq(signer.publicKey(), ObservationTopics.TICK))));
+            // ...and above every seq this signer may have exposed (ADR 008.1.1): the durable allocation mark
+            // covers a clock that moved back across a restart. Every value from here on is reserved anew.
+            senderSeq.updateAndGet(v -> Math.max(Math.max(v, System.currentTimeMillis()),
+                    ledgerStore.metaLong(ownSeqMarkKey(), 0L)));
+            ownSequenceOrder.lock();
+            try {
+                ownSeqReservedThrough = senderSeq.get();
+            } finally {
+                ownSequenceOrder.unlock();
+            }
             AppChainEngine chainEngine = new AppChainEngine(
                     config,
                     ledgerStore,
@@ -5242,19 +5315,20 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 : ref.length <= max ? ref : java.util.Arrays.copyOf(ref, max);
     }
 
-    /** Pool + relay a member-signed ~fx/result through its dedicated internal path. */
-    private void injectFxResult(FxResultBody body) {
+    /** Pool + relay a member-signed ~fx/result through its dedicated internal path; returns the pool outcome. */
+    private AppMsgPool.AddResult injectFxResult(FxResultBody body) {
         byte[] encoded = body.encode();
         requireOwnEnvelopeProfile(FxResultBody.TOPIC, encoded);
         OwnEnvelope sequenced = sequenceOwn(FxResultBody.TOPIC, encoded,
                 expiresAt(config.defaultTtlSeconds()), true);
         if (sequenced.added() == AppMsgPool.AddResult.FULL) {
             countDrop("pool_full");
-            return; // retried on a later injection tick
+            return sequenced.added(); // the injection tick retries; an operator cancel answers 429
         }
         if (sequenced.added() == AppMsgPool.AddResult.ADDED) {
             record(sequenced.message(), ReceivedAppMessage.Source.LOCAL);
         }
+        return sequenced.added();
     }
 
     /**
@@ -6122,6 +6196,10 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         // remain re-entrant and ledger/provider cleanup waits on this future.
         CompletableFuture<Void> generationQuiescent = generationUseGate.seal();
         running.set(false);
+        // Barrier (ADR 008.1.1): an ordered section already past its generation check finishes pooling and
+        // queueing to the live peer links before they shut down below; every later one sees the seal.
+        ownSequenceOrder.lock();
+        ownSequenceOrder.unlock();
         QueryLane retiringQueries = queryLane;
         queryLane = null;
         if (retiringQueries != null) {

@@ -90,10 +90,11 @@ consensus-enforced and never rejects — a finalized message that violates a
 business rule is a **deterministic no-op** on every member.
 
 A node numbers its own messages only after admission and pools and relays them
-in that order. If a slow admission could let seq N+1 be pooled before N, the
+in that order; each link to a peer keeps that order. If a slow admission could let seq N+1 be pooled before N, the
 proposer could finalize N+1 first and the replay floor would then drop N,
-although its submitter already had a 202 (ADR-008.1.1, I1.2a). Gossip
-between nodes is still best-effort: it can reorder or lose messages.
+although its submitter already had a 202 (ADR-008.1.1, I1.2a). Across nodes,
+gossip is still best-effort: with three or more members a receiver can see one
+sender's messages out of order, and a link can lose messages.
 
 The early application callback applies to local submissions on every sequenced
 machine, not inbound gossip or explicit diffusion-only mode. **202** is only a
