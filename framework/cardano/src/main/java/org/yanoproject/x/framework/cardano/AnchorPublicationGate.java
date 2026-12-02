@@ -3,11 +3,12 @@ package org.yanoproject.x.framework.cardano;
 import org.slf4j.Logger;
 import org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationSettings;
 import org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationStatus;
+import org.yanoproject.x.framework.cardano.StatePublicationWorker.Export;
+import org.yanoproject.x.framework.cardano.StatePublicationWorker.Point;
+import org.yanoproject.x.framework.publication.FormatLimitExceededException;
 import org.yanoproject.x.framework.publication.ObjectDigest;
 import org.yanoproject.x.framework.publication.PublicationFormat;
 import org.yanoproject.x.framework.publication.PublicationPointerV1;
-import org.yanoproject.x.framework.cardano.StatePublicationWorker.Export;
-import org.yanoproject.x.framework.cardano.StatePublicationWorker.Point;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -18,9 +19,11 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongFunction;
 import java.util.function.LongSupplier;
@@ -33,20 +36,22 @@ import java.util.function.LongSupplier;
  *
  * <p><b>Leader (D1, G1, trigger c).</b> One pinned target until its advance is L1-confirmed or abandoned after
  * {@code 2 × verify-timeout-ms}. The target is the machine's hint (the resume height) when it names one, else the tip,
- * capped at {@value #STEP_CAP_BYTES} bytes: when the change set to it is larger, the leader interpolates
- * {@code base + span × cap / size × 0.8}, measures that height once, and halves the distance to the base on a miss.
- * The leader anchors only a target it published and read back from {@code min-retrievable} stores; meanwhile, and
- * after a failed round, the anchor service sends pure heartbeats.</p>
+ * capped at {@value #STEP_CAP_BYTES} bytes: when the change set to it is larger (or passes the 4 GiB format limit),
+ * the leader interpolates {@code base + span × cap / size × 0.8}, measures that height once, and halves the distance
+ * to the base on a miss. The leader anchors only a target it published and read back from as many stores as the
+ * floor in force when it signs; meanwhile, and after a failed round, the anchor service sends pure heartbeats. Every
+ * job is bounded by {@code publish-timeout-ms} and cancelled on timeout or abandonment.</p>
  *
  * <p><b>Members (option B, D4).</b> A member compares the pointer with its own change set (hash, size, base and
  * CIDs): a mismatch is REFUSED ({@code PUBLICATION_MISMATCH}), recomputed every time. Then it reads the change set
- * from {@code min-retrievable} distinct stores, its own mirror included. Only VERIFIED is cached; a failed read stays
- * PENDING with a backoff from 30 s doubling to 5 min.</p>
+ * from distinct stores, its own mirror included. Only a successful read is cached, with the floor it met; a lower
+ * floor (the override) never turns an earlier failure into a signature without a fresh read. A failed read stays
+ * PENDING with a backoff from 30 s doubling to 5 min; each read is bounded by {@code verify-timeout-ms}.</p>
  *
- * <p><b>Attestation (G8).</b> The leader attaches a checkpoint attestation only after its own publication and read-back
- * of that checkpoint, only to change sets of at most 64 MiB that are not catch-up steps, only in the first two rounds
- * of a target, and gives the checkpoint up after three targets. A member signs field 7 only when it names its own
- * export; a member with no export and no way to make one records {@code NO_EXPORT} and does not sign.</p>
+ * <p><b>Attestation (G8).</b> Only after the leader's own publication and read-back of the checkpoint, only on change
+ * sets of at most 64 MiB that are not catch-up steps, only in the first two co-sign rounds of a target (every round
+ * counts, with or without field 7), and given up after three targets. An attestation counts only when the exact
+ * transaction that carried field 7 confirms.</p>
  *
  * <p><b>Override (design A.6).</b> A per-member, persisted, time-boxed (at most 24 h) floor of one store, never zero,
  * and only for a pointer that matches the member's own change set. Every overridden signature is logged.</p>
@@ -88,14 +93,18 @@ final class AnchorPublicationGate implements AutoCloseable {
         }
     }
 
-    /** A published target the leader may anchor. */
-    record Ready(Point base, Point target, Export export, boolean catchUp) {
+    /**
+     * A published target the leader may anchor.
+     *
+     * @param counted the distinct stores its read-back verified; the leader signs only while it meets the floor
+     */
+    record Ready(Point base, Point target, Export export, boolean catchUp, int counted) {
     }
 
     private final String chainId;
     private final StatePublicationWorker worker;
     private final AnchorPublicationSettings settings;
-    private final Executor executor;
+    private final ExecutorService executor;
     private final LongSupplier clock;
     private final LongFunction<byte[]> rootAt;
     private final Meta meta;
@@ -108,16 +117,20 @@ final class AnchorPublicationGate implements AutoCloseable {
     private volatile byte[] previousHash;
     private volatile byte[] previousTargetRoot;
     private volatile AttestationPlan attestation;
+    private volatile long roundsTargetHeight = -1;
+    private volatile int roundsOnTarget;
     private final AtomicLong publicationFailures = new AtomicLong();
-    /** Advances whose pointer carried field 7, by target height: confirmed means attested. */
-    private final Map<Long, Point> attestingByHeight = new ConcurrentHashMap<>();
+    /** Transactions whose pointer carried field 7, by transaction hash; and the transaction built per height. */
+    private final Map<String, Point> attestingTx = new ConcurrentHashMap<>();
+    private final Map<Long, String> attestingTxByHeight = new ConcurrentHashMap<>();
 
     // member
     private final Map<String, MemberJob> jobs = new ConcurrentHashMap<>();
-    private final Map<String, Boolean> verified = Collections.synchronizedMap(
+    /** Successful reads only: the change set key and hash, and how many distinct stores served it. */
+    private final Map<String, Integer> verified = Collections.synchronizedMap(
             new LinkedHashMap<>(16, 0.75f, true) {
                 @Override
-                protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+                protected boolean removeEldestEntry(Map.Entry<String, Integer> eldest) {
                     return size() > MAX_CACHED;
                 }
             });
@@ -128,13 +141,13 @@ final class AnchorPublicationGate implements AutoCloseable {
     private final AtomicLong overriddenSignatures = new AtomicLong();
 
     AnchorPublicationGate(String chainId, StatePublicationWorker worker, AnchorPublicationSettings settings,
-                          Executor executor, LongSupplier clock, LongFunction<byte[]> rootAt,
+                          ExecutorService executor, LongSupplier clock, LongFunction<byte[]> rootAt,
                           Meta meta, Logger log) {
         this(chainId, worker, settings, executor, clock, rootAt, meta, log, STEP_CAP_BYTES);
     }
 
     AnchorPublicationGate(String chainId, StatePublicationWorker worker, AnchorPublicationSettings settings,
-                          Executor executor, LongSupplier clock, LongFunction<byte[]> rootAt,
+                          ExecutorService executor, LongSupplier clock, LongFunction<byte[]> rootAt,
                           Meta meta, Logger log, long stepCapBytes) {
         this.chainId = Objects.requireNonNull(chainId, "chainId");
         this.worker = Objects.requireNonNull(worker, "worker");
@@ -154,35 +167,48 @@ final class AnchorPublicationGate implements AutoCloseable {
         return worker;
     }
 
+    /** How the step search measures a change set (tests replace it to model a backlog past 4 GiB). */
+    @FunctionalInterface
+    interface ChangeSetSizer {
+        long size(Point base, Point target) throws Exception;
+    }
+
+    private volatile ChangeSetSizer sizer;
+
+    void measureWith(ChangeSetSizer measuring) {
+        this.sizer = measuring;
+    }
+
     // ================================================================== leader
 
     /**
      * The leader's published target, or empty while none is ready. Pins a new target when none is pinned and
-     * {@code due}; keeps a pinned one until it is anchored or abandoned (D1); re-bases it when the spent anchor
-     * changed underneath (an L1 rollback of the base).
+     * {@code due}; keeps a pinned one until it is anchored or abandoned (D1); re-measures it when the spent anchor
+     * changed underneath (an L1 rollback of the base); cancels a job that overran {@code publish-timeout-ms}; and
+     * re-reads the stores when the floor rose since the read-back.
      */
     Optional<Ready> leaderTarget(Point spent, long anchoredHeight, long tip, boolean due, OptionalLong hint) {
         long now = clock.getAsLong();
         Pinned current = pinned;
         if (current != null) {
             if (anchoredHeight >= current.target.height()) {
-                pinned = null;
+                drop(current);
                 current = null;
             } else if (now - current.pinnedAt > 2 * settings.verifyTimeoutMs()) {
                 log.warn("App-chain '{}': pinned anchor target {} abandoned after 2 x verify-timeout-ms", chainId,
                         current.target.height());
-                pinned = null;
+                drop(current);
                 current = null;
             } else if (spent.height() != current.base.height() || !Arrays.equals(spent.root(),
                     current.base.root())) {
+                drop(current);
                 if (spent.height() < current.target.height()) {
-                    log.warn("App-chain '{}': the spent anchor moved; re-publishing target {} against the new base"
-                            + " {}", chainId, current.target.height(), spent.height());
-                    current = new Pinned(spent, current.target, current.catchUp, current.pinnedAt, true);
+                    log.warn("App-chain '{}': the spent anchor moved; re-measuring and re-publishing target {}"
+                            + " against the new base {}", chainId, current.target.height(), spent.height());
+                    current = new Pinned(spent, current.target, current.pinnedAt);
                     pinned = current;
                     start(current);
                 } else {
-                    pinned = null;
                     current = null;
                 }
             }
@@ -197,16 +223,31 @@ final class AnchorPublicationGate implements AutoCloseable {
             if (root == null) {
                 return Optional.empty();
             }
-            current = new Pinned(spent, new Point(goal, root), false, now, false);
+            current = new Pinned(spent, new Point(goal, root), now);
             pinned = current;
             lastRoundFailed = false;
             start(current);
-        } else if (current.state == State.FAILED && now >= current.nextAttemptAt) {
+        }
+        if (current.state == State.WORKING && now - current.startedAt > settings.publishTimeoutMs()) {
+            cancel(current, "it passed publish-timeout-ms");
+        }
+        if (current.state == State.READY && current.counted < effectiveMinRetrievable()) {
+            // The floor rose since the read-back (an override ended): read the stores again first (G1).
+            current.state = State.FAILED;
+            current.nextAttemptAt = now;
+        }
+        if (current.state == State.FAILED && now >= current.nextAttemptAt) {
             start(current);
         }
         Pinned ready = pinned;
-        return ready != null && ready.state == State.READY
-                ? Optional.of(new Ready(ready.base, ready.target, ready.export, ready.catchUp)) : Optional.empty();
+        return ready != null && ready.state == State.READY && ready.counted >= effectiveMinRetrievable()
+                ? Optional.of(new Ready(ready.base, ready.target, ready.export, ready.catchUp, ready.counted))
+                : Optional.empty();
+    }
+
+    /** G1: true while {@code ready}'s read-back meets the floor in force now; checked before every signature. */
+    boolean floorHolds(Ready ready) {
+        return ready.counted() >= effectiveMinRetrievable();
     }
 
     /** The pinned target, for status and tests. */
@@ -221,8 +262,32 @@ final class AnchorPublicationGate implements AutoCloseable {
                 return;
             }
             job.state = State.WORKING;
+            job.startedAt = clock.getAsLong();
+            try {
+                job.future = executor.submit(() -> runLeaderJob(job));
+            } catch (RuntimeException rejected) {
+                job.state = State.FAILED;
+                job.nextAttemptAt = clock.getAsLong() + backoff(++job.failures);
+            }
         }
-        executor.execute(() -> runLeaderJob(job));
+    }
+
+    private void drop(Pinned job) {
+        if (pinned == job) {
+            pinned = null;
+        }
+        Future<?> future = job.future;
+        if (future != null) {
+            future.cancel(true);
+        }
+    }
+
+    private void cancel(Pinned job, String reason) {
+        Future<?> future = job.future;
+        if (future != null) {
+            future.cancel(true);
+        }
+        failed(job, reason);
     }
 
     private void runLeaderJob(Pinned job) {
@@ -233,8 +298,7 @@ final class AnchorPublicationGate implements AutoCloseable {
                 job.target = target;
                 job.sized = true;
             }
-            Export export = job.export != null && job.export.base().height() == job.base.height()
-                    ? job.export : worker.exportChangeSet(job.base, job.target);
+            Export export = worker.exportChangeSet(job.base, job.target);
             if (export.digest().size() > PublicationFormat.MAX_OBJECT_BYTES) {
                 throw new IllegalStateException("the change set exceeds the 4 GiB format limit");
             }
@@ -242,19 +306,27 @@ final class AnchorPublicationGate implements AutoCloseable {
             if (worker.checkpointRoot(job.base.height(), job.target.height())) {
                 worker.leaseCheckpoint(job.target.height(), job.target.root());
             }
-            StatePublicationWorker.Readback readback = worker.publish(export, true);
+            StatePublicationWorker.Readback readback = worker.publish(export, true, settings.minRetrievable(),
+                    settings.publishTimeoutMs());
+            if (Thread.currentThread().isInterrupted() || job.state != State.WORKING) {
+                return;
+            }
             int required = effectiveMinRetrievable();
             if (readback.counted() >= required) {
                 worker.record(export);
-                job.state = State.READY;
+                job.counted = readback.counted();
                 job.failures = 0;
+                job.state = State.READY;
                 log.info("App-chain '{}': change set {}..{} ({} bytes) published and read back from {} stores",
                         chainId, job.base.height(), job.target.height(), export.digest().size(), readback.counted());
             } else {
-                failed(job, "read back from " + readback.counted() + " of " + required + " required stores");
+                failed(job, "read back from " + readback.counted() + " of " + required + " required stores"
+                        + unreadable(readback));
             }
         } catch (Exception failure) {
-            failed(job, failure.getClass().getSimpleName());
+            if (job.state == State.WORKING) {
+                failed(job, failure.getClass().getSimpleName());
+            }
         }
     }
 
@@ -268,13 +340,18 @@ final class AnchorPublicationGate implements AutoCloseable {
                 job.target.height(), reason);
     }
 
+    private static String unreadable(StatePublicationWorker.Readback readback) {
+        return readback.unreadable().isEmpty() ? "" : " (unreadable: " + String.join(", ", readback.unreadable())
+                + ")";
+    }
+
     /**
      * G1: the highest-fitting target is not needed, only one that fits. Interpolates once from the size of the change
-     * set to the goal, measures that height, and halves the distance to the base on a miss; a single block is the
-     * floor (bounded by the 4 GiB format limit).
+     * set to the goal, measures that height, and halves the distance to the base on a miss; a measurement past the
+     * 4 GiB format limit is a miss too. A single block is the floor.
      */
-    Point stepTarget(Point base, Point goal) {
-        long size = worker.changeSetSize(base, goal);
+    Point stepTarget(Point base, Point goal) throws Exception {
+        long size = measure(base, goal);
         if (size <= stepCapBytes) {
             return goal;
         }
@@ -282,12 +359,22 @@ final class AnchorPublicationGate implements AutoCloseable {
         long height = base.height() + Math.max(1, (long) (span * ((double) stepCapBytes / size) * 0.8));
         while (true) {
             Point candidate = point(height);
-            if (height == base.height() + 1 || worker.changeSetSize(base, candidate) <= stepCapBytes) {
-                log.warn("App-chain '{}': the change set to {} is {} bytes, over the step cap; catching up to {} first",
-                        chainId, goal.height(), size, height);
+            if (height == base.height() + 1 || measure(base, candidate) <= stepCapBytes) {
+                log.warn("App-chain '{}': the change set to {} is over the step cap; catching up to {} first",
+                        chainId, goal.height(), height);
                 return candidate;
             }
             height = base.height() + Math.max(1, (height - base.height()) / 2);
+        }
+    }
+
+    /** The change set's size, or {@code Long.MAX_VALUE} when it would pass the 4 GiB format limit. */
+    private long measure(Point base, Point target) throws Exception {
+        try {
+            ChangeSetSizer measuring = sizer;
+            return measuring != null ? measuring.size(base, target) : worker.changeSetSize(base, target);
+        } catch (FormatLimitExceededException oversized) {
+            return Long.MAX_VALUE;
         }
     }
 
@@ -300,9 +387,9 @@ final class AnchorPublicationGate implements AutoCloseable {
     }
 
     /**
-     * The pointer of one co-sign round for {@code ready}. Field 7 follows G8: only a checkpoint the leader published
-     * and read back, only for a change set of at most 64 MiB that is not a catch-up step, only in the first two rounds
-     * of a target, and at most three targets per checkpoint.
+     * The pointer of one co-sign round for {@code ready}. Every call is a round on the pinned target. Field 7 follows
+     * G8: only a checkpoint the leader published and read back, only for a change set of at most 64 MiB that is not a
+     * catch-up step, only in the first two rounds of a target, and at most three targets per checkpoint.
      */
     PublicationPointerV1 pointerForRound(Ready ready) {
         PublicationPointerV1 pointer = PublicationPointerV1.of(ready.export().digest(), ready.base().root(),
@@ -312,6 +399,12 @@ final class AnchorPublicationGate implements AutoCloseable {
         if (previous != null && previousRoot != null && Arrays.equals(previousRoot, ready.base().root())) {
             pointer = pointer.withPreviousHash(previous);
         }
+        long targetHeight = ready.target().height();
+        if (roundsTargetHeight != targetHeight) {
+            roundsTargetHeight = targetHeight;
+            roundsOnTarget = 0;
+        }
+        int round = ++roundsOnTarget;
         Optional<StatePublicationWorker.Checkpoint> checkpoint = worker.newestReadyCheckpoint();
         if (checkpoint.isEmpty()) {
             return pointer;
@@ -321,14 +414,13 @@ final class AnchorPublicationGate implements AutoCloseable {
             plan = new AttestationPlan(checkpoint.get().root(), checkpoint.get().height());
             attestation = plan;
         }
-        if (plan.givenUp || ready.catchUp()
+        if (plan.givenUp || ready.catchUp() || round > ATTESTATION_ROUNDS_PER_TARGET
                 || ready.export().digest().size() > ATTESTATION_MAX_CHANGE_SET_BYTES) {
             return pointer;
         }
-        if (plan.targetHeight != ready.target().height()) {
-            plan.targetHeight = ready.target().height();
+        if (plan.targetHeight != targetHeight) {
+            plan.targetHeight = targetHeight;
             plan.targets++;
-            plan.rounds = 0;
             if (plan.targets > ATTESTATION_MAX_TARGETS) {
                 plan.givenUp = true;
                 log.warn("App-chain '{}': checkpoint at height {} was not attested within {} targets; given up, the"
@@ -336,15 +428,34 @@ final class AnchorPublicationGate implements AutoCloseable {
                 return pointer;
             }
         }
-        if (plan.rounds >= ATTESTATION_ROUNDS_PER_TARGET) {
-            return pointer;
-        }
-        plan.rounds++;
-        attestingByHeight.put(ready.target().height(), new Point(plan.height, plan.root));
         return pointer.withAttestation(PublicationPointerV1.Attestation.of(checkpoint.get().manifest()));
     }
 
-    /** A target round ended below threshold: the next due anchor may be a heartbeat. */
+    /**
+     * A round's transaction was built (leader) or signed (member) with {@code pointer}: field 7 binds the attestation
+     * to exactly this transaction; a round without it clears any earlier binding at that height (P4-1).
+     */
+    void roundBound(long targetHeight, String txHash, PublicationPointerV1 pointer) {
+        String previous = attestingTxByHeight.remove(targetHeight);
+        if (previous != null) {
+            attestingTx.remove(previous);
+        }
+        Optional<PublicationPointerV1.Attestation> attested = pointer.attestation();
+        if (attested.isEmpty()) {
+            return;
+        }
+        Long height = checkpointHeights.get(HEX.formatHex(attested.get().root()));
+        AttestationPlan plan = attestation;
+        if (height == null && plan != null && Arrays.equals(plan.root, attested.get().root())) {
+            height = plan.height;
+        }
+        if (height != null) {
+            attestingTx.put(txHash, new Point(height, attested.get().root()));
+            attestingTxByHeight.put(targetHeight, txHash);
+        }
+    }
+
+    /** A target round ended without a submission: the next due anchor may be a heartbeat. */
     void roundFailed() {
         lastRoundFailed = true;
     }
@@ -377,9 +488,11 @@ final class AnchorPublicationGate implements AutoCloseable {
     Check check(Point spent, Point target, PublicationPointerV1 pointer) {
         String key = worker.identity().namespaceHex() + ":" + spent.hex() + "-" + target.hex();
         MemberJob job = jobs.computeIfAbsent(key, ignored -> new MemberJob(spent, target));
+        long now = clock.getAsLong();
+        expireIfOverdue(job, now);
         if (job.export == null) {
-            if (clock.getAsLong() >= job.nextAttemptAt) {
-                runMember(job);
+            if (!job.running && now >= job.nextAttemptAt) {
+                runMember(job, effectiveMinRetrievable());
             }
             if (job.export == null) {
                 return Check.pending("own change set " + (job.running ? "being exported" : "not exported yet"));
@@ -402,61 +515,87 @@ final class AnchorPublicationGate implements AutoCloseable {
             }
         }
         String verifiedKey = key + ":" + HEX.formatHex(own.contentHash());
-        boolean overridden = false;
-        if (!verified.containsKey(verifiedKey)) {
-            int required = effectiveMinRetrievable();
-            if (job.lastCounted < required) {
-                if (!job.running && clock.getAsLong() >= job.nextAttemptAt) {
-                    runMember(job);
-                }
-                if (job.lastCounted < required) {
-                    return Check.pending("read back from " + job.lastCounted + " of " + required + " stores");
-                }
+        int floor = effectiveMinRetrievable();
+        Integer served = verified.get(verifiedKey);
+        if (served == null || served < floor) {
+            // Only a successful read at this floor authorizes a signature: a fresh read, never a stale failure (G2).
+            if (!job.running && now >= job.nextAttemptAt) {
+                runMember(job, floor);
             }
-            overridden = job.lastCounted < settings.minRetrievable();
-            if (!overridden) {
-                verified.put(verifiedKey, Boolean.TRUE);
+            served = verified.get(verifiedKey);
+            if (served == null || served < floor) {
+                return Check.pending("read back from " + job.lastCounted + " of " + floor + " stores"
+                        + (job.lastUnreadable.isEmpty() ? "" : " (unreadable: " + String.join(", ",
+                        job.lastUnreadable) + ")"));
             }
         }
-        if (overridden) {
+        if (served < settings.minRetrievable()) {
             overriddenSignatures.incrementAndGet();
             worker.requestBackfill();
             log.warn("App-chain '{}': signing anchor target {} under the publication override (read back from {}"
-                    + " store, override until {})", chainId, target.height(), job.lastCounted, overrideUntil());
+                    + " store, override until {})", chainId, target.height(), served, overrideUntil());
         }
+        job.recorded = true;
         worker.record(job.export);
         return Check.sign();
     }
 
-    private void runMember(MemberJob job) {
+    private void expireIfOverdue(MemberJob job, long now) {
+        Future<?> future = job.future;
+        if (job.running && future != null && now - job.startedAt > settings.verifyTimeoutMs()) {
+            future.cancel(true);
+            job.running = false;
+            job.failures++;
+            job.nextAttemptAt = now + backoff(job.failures);
+            log.warn("App-chain '{}': verification of {}..{} passed verify-timeout-ms and was cancelled", chainId,
+                    job.base.height(), job.target.height());
+        }
+    }
+
+    private void runMember(MemberJob job, int floor) {
         synchronized (job) {
             if (job.running) {
                 return;
             }
             job.running = true;
-        }
-        executor.execute(() -> {
+            job.startedAt = clock.getAsLong();
+            String vkeyPrefix = worker.identity().namespaceHex() + ":" + job.base.hex() + "-" + job.target.hex()
+                    + ":";
             try {
-                if (job.export == null) {
-                    job.export = worker.exportChangeSet(job.base, job.target);
-                }
-                StatePublicationWorker.Readback readback = worker.publish(job.export, settings.mirror());
-                job.lastCounted = readback.counted();
-                if (readback.counted() < effectiveMinRetrievable()) {
-                    job.failures++;
-                    job.nextAttemptAt = clock.getAsLong() + backoff(job.failures);
-                } else {
-                    job.failures = 0;
-                }
-            } catch (Exception failure) {
-                job.failures++;
-                job.nextAttemptAt = clock.getAsLong() + backoff(job.failures);
-                log.warn("App-chain '{}': own change set {}..{} unavailable (errorType={})", chainId,
-                        job.base.height(), job.target.height(), failure.getClass().getSimpleName());
-            } finally {
+                job.future = executor.submit(() -> {
+                    try {
+                        if (job.export == null) {
+                            job.export = worker.exportChangeSet(job.base, job.target);
+                        }
+                        StatePublicationWorker.Readback readback = worker.publish(job.export, settings.mirror(),
+                                settings.minRetrievable(), settings.verifyTimeoutMs());
+                        if (Thread.currentThread().isInterrupted()) {
+                            return;
+                        }
+                        job.lastCounted = readback.counted();
+                        job.lastUnreadable = Set.copyOf(readback.unreadable());
+                        if (readback.counted() >= floor) {
+                            verified.put(vkeyPrefix + HEX.formatHex(job.export.digest().contentHash()),
+                                    readback.counted());
+                            job.failures = 0;
+                        } else {
+                            job.failures++;
+                            job.nextAttemptAt = clock.getAsLong() + backoff(job.failures);
+                        }
+                    } catch (Exception failure) {
+                        job.failures++;
+                        job.nextAttemptAt = clock.getAsLong() + backoff(job.failures);
+                        log.warn("App-chain '{}': own change set {}..{} unavailable (errorType={})", chainId,
+                                job.base.height(), job.target.height(), failure.getClass().getSimpleName());
+                    } finally {
+                        job.running = false;
+                    }
+                });
+            } catch (RuntimeException rejected) {
                 job.running = false;
+                job.nextAttemptAt = clock.getAsLong() + backoff(++job.failures);
             }
-        });
+        }
     }
 
     private Check checkAttestation(PublicationPointerV1.Attestation attestation) {
@@ -466,17 +605,12 @@ final class AnchorPublicationGate implements AutoCloseable {
             return noExport("no lease or record of the attested checkpoint " + HEX.formatHex(root));
         }
         return switch (own.get().state()) {
-            case READY -> PublicationPointerV1.Attestation.of(own.get().manifest()).equals(attestation)
-                    ? Check.sign()
-                    : refused("PUBLICATION_MISMATCH: the attested checkpoint manifest differs from this member's"
-                    + " own export");
+            case READY -> matchesOwn(own.get(), attestation);
             case LEASED -> {
                 worker.exportCheckpointNow(root);
                 Optional<StatePublicationWorker.Checkpoint> now = worker.checkpoint(root);
                 if (now.isPresent() && now.get().state() == StatePublicationWorker.Checkpoint.State.READY) {
-                    yield PublicationPointerV1.Attestation.of(now.get().manifest()).equals(attestation)
-                            ? Check.sign() : refused("PUBLICATION_MISMATCH: the attested checkpoint manifest"
-                            + " differs from this member's own export");
+                    yield matchesOwn(now.get(), attestation);
                 }
                 yield Check.pending("own checkpoint export started");
             }
@@ -484,6 +618,12 @@ final class AnchorPublicationGate implements AutoCloseable {
             case FAILED -> noExport("this member cannot export the attested checkpoint at height "
                     + own.get().height());
         };
+    }
+
+    private Check matchesOwn(StatePublicationWorker.Checkpoint own, PublicationPointerV1.Attestation attestation) {
+        return PublicationPointerV1.Attestation.of(own.manifest()).equals(attestation) ? Check.sign()
+                : refused("PUBLICATION_MISMATCH: the attested checkpoint manifest differs from this member's own"
+                + " export");
     }
 
     private Check refused(String reason) {
@@ -501,31 +641,50 @@ final class AnchorPublicationGate implements AutoCloseable {
 
     // ================================================================== confirmations, override, status
 
-    /** An advance to {@code height} with {@code root} is L1-confirmed (leader or follower). */
-    void anchored(long height, byte[] root) {
-        Point checkpoint = attestingByHeight.remove(height);
+    /**
+     * An advance from {@code fromHeight - 1} to {@code height} with {@code root} is confirmed on L1 by {@code txHash}
+     * (leader or follower). It becomes a backfill obligation (G7), confirms the checkpoint it produced (G6), and
+     * attests a checkpoint only if that exact transaction carried field 7 (P4-1).
+     */
+    void anchored(long fromHeight, long height, byte[] root, String txHash, long l1Slot) {
+        worker.anchored(height, root, l1Slot);
+        long baseHeight = Math.max(0, fromHeight - 1);
+        byte[] baseRoot = baseHeight == 0 ? new byte[32] : rootAt.apply(baseHeight);
+        if (baseRoot != null && height > baseHeight) {
+            worker.confirmedAdvance(new Point(baseHeight, baseRoot), new Point(height, root));
+        }
+        Point checkpoint = txHash == null ? null : attestingTx.remove(txHash);
         if (checkpoint != null) {
-            worker.checkpointAttested(checkpoint.height(), checkpoint.root());
+            worker.attestationConfirmed(checkpoint, txHash, height, l1Slot);
             AttestationPlan plan = attestation;
             if (plan != null && Arrays.equals(plan.root, checkpoint.root())) {
                 attestation = null;
             }
         }
-        attestingByHeight.keySet().removeIf(pending -> pending <= height);
+        attestingTxByHeight.keySet().removeIf(pending -> pending <= height);
         Pinned current = pinned;
         if (current != null && current.export != null && current.target.height() == height) {
             previousHash = current.export.digest().contentHash();
             previousTargetRoot = current.target.root();
         }
-        jobs.values().removeIf(job -> job.target.height() <= height);
+        jobs.values().removeIf(job -> {
+            if (job.target.height() > height) {
+                return false;
+            }
+            Future<?> future = job.future;
+            if (future != null) {
+                future.cancel(true);
+            }
+            if (!job.recorded && job.export != null) {
+                worker.discard(job.export); // P4-3
+            }
+            return true;
+        });
     }
 
-    /** A member signed an advance whose pointer carried field 7: its confirmation attests the checkpoint. */
-    void signedAttestation(long targetHeight, PublicationPointerV1.Attestation attested) {
-        Long height = checkpointHeights.get(HEX.formatHex(attested.root()));
-        if (height != null) {
-            attestingByHeight.put(targetHeight, new Point(height, attested.root()));
-        }
+    /** An L1 rollback to {@code slot}. */
+    void onL1Rollback(long slot) {
+        worker.onL1Rollback(slot);
     }
 
     int effectiveMinRetrievable() {
@@ -548,6 +707,12 @@ final class AnchorPublicationGate implements AutoCloseable {
         }
         meta.put(Map.of(META_OVERRIDE_UNTIL, untilMs),
                 Map.of(META_OVERRIDE_REASON, reason.trim().getBytes(StandardCharsets.UTF_8)));
+        // A lower floor is checked with fresh reads at once, never with an earlier failure.
+        jobs.values().forEach(job -> job.nextAttemptAt = 0);
+        Pinned current = pinned;
+        if (current != null && current.state == State.FAILED) {
+            current.nextAttemptAt = 0;
+        }
         worker.requestBackfill();
         log.warn("App-chain '{}': publication override set until {}: min-retrievable is 1 for this member"
                 + " (reason: {})", chainId, untilMs, reason.trim());
@@ -601,10 +766,24 @@ final class AnchorPublicationGate implements AutoCloseable {
         worker.tick(stableAnchoredHeight);
     }
 
+    /** Cancels every job and waits (bounded) for its executor, then closes the worker (which waits for exports). */
     @Override
     public void close() {
-        if (executor instanceof ExecutorService service) {
-            service.shutdownNow();
+        Pinned current = pinned;
+        if (current != null) {
+            drop(current);
+        }
+        jobs.values().forEach(job -> {
+            Future<?> future = job.future;
+            if (future != null) {
+                future.cancel(true);
+            }
+        });
+        executor.shutdownNow();
+        try {
+            executor.awaitTermination(5, TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
         }
         worker.close();
     }
@@ -629,13 +808,15 @@ final class AnchorPublicationGate implements AutoCloseable {
         volatile State state = State.NEW;
         volatile int failures;
         volatile long nextAttemptAt;
+        volatile long startedAt;
+        volatile int counted;
+        volatile Future<?> future;
 
-        Pinned(Point base, Point target, boolean catchUp, long pinnedAt, boolean sized) {
+        /** A new pin, or a re-measured one after a base rollback: the step search runs again (G3). */
+        Pinned(Point base, Point target, long pinnedAt) {
             this.base = base;
             this.target = target;
-            this.catchUp = catchUp;
             this.pinnedAt = pinnedAt;
-            this.sized = sized;
         }
     }
 
@@ -644,9 +825,13 @@ final class AnchorPublicationGate implements AutoCloseable {
         final Point target;
         volatile Export export;
         volatile boolean running;
+        volatile boolean recorded;
         volatile int lastCounted;
+        volatile Set<String> lastUnreadable = Set.of();
         volatile int failures;
         volatile long nextAttemptAt;
+        volatile long startedAt;
+        volatile Future<?> future;
 
         MemberJob(Point base, Point target) {
             this.base = base;
@@ -659,7 +844,6 @@ final class AnchorPublicationGate implements AutoCloseable {
         final long height;
         long targetHeight = -1;
         int targets;
-        int rounds;
         boolean givenUp;
 
         AttestationPlan(byte[] root, long height) {
