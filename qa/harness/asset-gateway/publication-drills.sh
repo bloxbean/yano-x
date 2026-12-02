@@ -148,9 +148,12 @@ claim_is() { gw claim "$1" 2>/dev/null | jq -e --arg s "$2" '.status == $s' >/de
 # P2: traffic past two checkpoint boundaries (K = 1000): transfers every 250 ms, one block each.
 pub_traffic() { # [target height, default TRAFFIC_TO or 2 K + 200]
   local want=${1:-${TRAFFIC_TO:-$(( 2 * GW_DA_K + 200 ))}} h
-  note "P2: transfers until the committed height passes $want (two checkpoint boundaries at K = $GW_DA_K)"
+  note "P2: transfers until the committed height passes $want (checkpoint boundaries every K = $GW_DA_K)"
   while h=$(committed_height); [ "$h" -lt "$want" ]; do
+    # Two paced streams: one block each per 250 ms block interval at most, so the height climbs about twice as fast.
+    gw transfer-many user1 user2 1 1 200 250 >/dev/null 2>&1 &
     gw transfer-many user3 user4 1 1 $(( (want - h) < 400 ? (want - h) + 20 : 400 )) 250 2>/dev/null | tail -1 >> "$RUN/traffic.jsonl"
+    wait
     note "    height $(committed_height), anchor $(anchor_view a)"
   done
   pass "committed height $(committed_height)"
@@ -667,5 +670,170 @@ pub_exit_accept() {
     [ "$ok" = 1 ] && pass "user6's CREDITED deposit accepted by proof in exit mode from published data, operators offline: ${out%% *} $(l1_tx "${out%% *}")" \
       || fail "proved Accept: $out $(cut -c1-300 "$RUN/build-last.json")"
   else fail "no READY accept for user6's deposit"; fi
+  exit_app_stop
+}
+
+# ------------------------------------------------------------------ criterion 13: leader handovers (F7, F9)
+# The anchor leader is the node named by ANCHOR_NODE (m4-lib.sh; default a, `none` for no leader). A stays the app-block
+# proposer throughout; every node shares the anchor fee wallet (the standby's wallet is admitted by every member).
+
+leader_of() { # prints the node whose status says leader
+  local n; for n in a b c; do running $n || continue
+    curl -s "http://localhost:$(http_port $n)/api/v1/app-chain/status" | jq -e '.anchor.leader == true' >/dev/null && echo $n
+  done
+}
+
+advance_by() { # <node> <timeout>: traffic until the anchored height moves and <node>'s log shows its own round
+  local h0; h0=$(anchored_height)
+  gw transfer-many user3 user4 1 1 8 250 >/dev/null 2>&1
+  until_true "$2" anchored_at_least $(( h0 + 1 )) || return 1
+  grep -q 'Script-anchor co-sign round started' "$RUN/node-$1.log"
+}
+
+handover_check() { # <label> <leader>: anchoring, publication, backfill and attestation state after a handover
+  local out
+  note "    [$1] leader $(leader_of | tr '\n' ' ') anchor $(anchor_view "$2")"
+  note "      $2 pub $(pubst "$2" | jq -c '{storeUp, targetHeight, targetState, lastPublishedMs, backfillPending, independentStoreLagging, backfillCutoffHeight, attestedCheckpointHeight, publicationFailures, publicationMismatches}')"
+  out=$(pubgw verify 2>/dev/null)
+  note "      verify: $(echo "$out" | jq -c '{targetHeight, verified, matchesL1Datum, checkpointRoot: (.checkpointRoot // "" | .[0:16]), changeSetsApplied}')"
+  echo "$out" | jq -e '.verified' >/dev/null
+}
+
+# F7 planned: A -> B, by the runbook (A stops anchoring and restarts; then B starts anchoring).
+pub_handover_planned() {
+  local h0
+  note "F7 (criterion 13): planned handover A -> B"
+  note "    1. no membership handoff pending on A: $(curl -s "$A/app-chain/status" | jq -c '.anchor | {pendingHandoffMembers}')"
+  note "    2. B healthy: $(pubst b | jq -c '{storeUp, lastPendingReason}')"
+  h0=$(anchored_height)
+  ANCHOR_NODE=none start_node_fresh a
+  until_true 120 bash -c "[ \"\$(curl -s http://localhost:$HTTP_B/api/v1/app-chain/status | jq .anchor.lastAnchoredHeight)\" -ge $h0 ]"
+  note "    3. A restarted with anchor.enabled=false; A leader? $(curl -s "$A/app-chain/status" | jq -c '.anchor.leader')"
+  ANCHOR_NODE=b start_node_fresh b
+  note "    4. B restarted with anchor.enabled=true: leader $(leader_of | tr '\n' ' ')"
+  advance_by b 600 && pass "B anchors as leader: anchored $h0 -> $(anchored_height); $(grep 'published and read back' "$RUN/node-b.log" | tail -1 | cut -c120-260)" \
+    || fail "no advance from B"
+  until_true 300 bash -c "[ \"\$(curl -s http://localhost:$HTTP_B/api/v1/app-chain/status | jq '.anchor.stableAnchoredHeight // 0')\" -gt $h0 ]" \
+    && pass "5. B's advance is L1-stable: stableAnchoredHeight $(curl -s "http://localhost:$HTTP_B/api/v1/app-chain/status" | jq .anchor.stableAnchoredHeight)" \
+    || fail "B's advance not stable"
+  handover_check "after planned handover" b && pass "publication, backfill and the attested checkpoint hold after the handover" \
+    || fail "verify after the planned handover"
+}
+
+start_node_fresh() { # <node>: stop and start one node with the current ANCHOR_NODE (and GW_PUB_STORES_<N> etc.)
+  stop_node "$1"; start_node "$1" app; wait_ready "$(http_port "$1")" 180; wait_synced "$1" 600
+}
+
+# F7 unplanned: the leader B is killed; A is promoted (U1-U6); B comes back fenced (anchor.enabled=false).
+pub_handover_unplanned() {
+  local h0 pid
+  note "F7 (criterion 13): unplanned handover: the leader B is killed (kill -9) and A is promoted"
+  h0=$(anchored_height)
+  pid=$(cat "$RUN/node-b.pid"); kill -9 "$pid"; sleep 2
+  kill -0 "$pid" 2>/dev/null && fail "B still runs" || note "    U1/U2: B (pid $pid) is down; it restarts only with anchor.enabled=false"
+  ANCHOR_NODE=a start_node_fresh a
+  note "    U3: A promoted: leader $(leader_of | tr '\n' ' ')"
+  advance_by a 600 && pass "A anchors after B's loss (B and its signature gone; A and C sign): anchored $h0 -> $(anchored_height)" \
+    || fail "no advance after the unplanned handover"
+  ANCHOR_NODE=a start_node_fresh b
+  note "    U6: B back as a member: leader flag on B $(curl -s "http://localhost:$HTTP_B/api/v1/app-chain/status" | jq -c .anchor.leader)"
+  handover_check "after unplanned handover" a && pass "publication, backfill and the attested checkpoint hold after the unplanned handover" \
+    || fail "verify after the unplanned handover"
+}
+
+# F9: the standby C becomes leader writing only to stores x and y, which the members do not read; members mirror
+# nothing (anchor.publication.mirror=false), so they cannot find the change set; then C's stores are corrected.
+pub_handover_stores() {
+  local h0 i misplaced="x=file:$RUN/stores/x,y=file:$RUN/stores/y"
+  note "F9 (criterion 13): planned handover A -> C, C writing to stores x and y that A and B do not read (mirror off)"
+  mkdir -p "$RUN/stores/x" "$RUN/stores/y"
+  h0=$(anchored_height)
+  ANCHOR_NODE=c EXTRA_APP_ARGS="-Dyano.app-chain.anchor.publication.mirror=false" start_node_fresh a
+  ANCHOR_NODE=c EXTRA_APP_ARGS="-Dyano.app-chain.anchor.publication.mirror=false" start_node_fresh b
+  ANCHOR_NODE=c GW_PUB_STORES_C=$misplaced start_node_fresh c
+  note "    leader $(leader_of | tr '\n' ' '); C's stores $(pubst c | jq -c .storeUp)"
+  gw transfer-many user3 user4 1 1 8 250 >/dev/null 2>&1
+  for i in 1 2 3 4; do sleep 45; pub_sample "C misconfigured +$((i * 45)) s"; note "      c pub $(pubst c | jq -c '{storeUp, targetHeight, targetState, lastPublishedMs}')"; done
+  [ "$(anchored_height)" = "$h0" ] && pass "misconfigured standby: no advance; members PENDING: B $(pubst b | jq -c .lastPendingReason)" \
+    || fail "advanced although the members cannot read C's stores (anchored $(anchored_height))"
+  note "    x holds $(store_objects "$RUN/stores/x"); a holds the newest? $(ls "$RUN"/stores/a/v1/*/cs | wc -l | tr -d ' ') change sets"
+  note "    corrected: C restarts writing to a, b and k"
+  ANCHOR_NODE=c start_node_fresh c
+  advance_by c 900 && pass "corrected standby: C anchors, anchored $h0 -> $(anchored_height)" || fail "no advance after correcting C"
+  handover_check "C leader, corrected" c || fail "verify with C as leader"
+  note "    handover back C -> A (members mirror again)"
+  ANCHOR_NODE=a start_node_fresh c
+  ANCHOR_NODE=a start_node_fresh b
+  ANCHOR_NODE=a start_node_fresh a
+  h0=$(anchored_height)
+  advance_by a 900 && pass "back to A: anchored $h0 -> $(anchored_height)" || fail "no advance after the handover back"
+  handover_check "A leader again" a && pass "publication, backfill and attestation consistent after F9 and the handover back" \
+    || fail "verify after the handover back"
+}
+
+# ------------------------------------------------------------------ criterion 12: forced burn, trigger (b) in an outage
+
+inbox_index() { # <tx>: the output index of the forced request at the inbox
+  curl -s "$L/txs/$1/utxos" | jq -r --arg p "$(grep '^inbox.policy-id=' "$GW_DIR/deploy.properties" | cut -d= -f2)" \
+    '[.outputs[] | select([.amount[] | .unit | startswith($p)] | any)][0].output_index'
+}
+forced_found() { gw forced-status "$1" 2>/dev/null | jq -e '.found == true' >/dev/null; }
+
+# P10: a forced request of user1 is recorded and anchored; with every operator stopped, user1 burns it (taking back the
+# request's lovelace) through the exit app from published data.
+pub_forced_burn() {
+  local out r tx d a ok
+  note "P10: a forced burn from published data (NORMAL mode, every operator stopped)"
+  out=$(gw forced-withdraw user1 1 1000000 submit 2>&1 | grep -v SLF4J); note "    $(echo "$out" | head -1 | cut -c1-300)"
+  r=$(echo "$out" | head -1 | jq -r .requestId); tx=$(submitted_tx "$out"); echo "$r $tx" > "$RUN/forced-burn.request"
+  until_true 300 forced_found "$r" && pass "forced/$r recorded: $(gw forced-status "$r" 2>/dev/null | jq -c .record | cut -c1-200)" \
+    || { fail "request not recorded"; return 1; }
+  gw transfer-many user3 user4 1 1 4 250 >/dev/null 2>&1; anchored_now; note "    anchored: $(anchor_view a)"
+  gw exit-manifest "$RUN/exit-manifest.json" >/dev/null 2>&1
+  stop_members a b c
+  exit_app_start --published "file:$RUN/stores/a"
+  d=$(discover user1); echo "$d" > "$RUN/discover-user1-burn.json"
+  note "    user1: $(echo "$d" | jq -c '{mode, height, proofSource, exits: [.exits[]? | select(.kind == "FORCED_BURN") | {id: .id[0:28], state, reason, amount: .amount.lovelace}]}' | cut -c1-600)"
+  a=$(exit_of "$d" ".kind == \"FORCED_BURN\" and .state == \"READY\" and .id == \"FORCED_BURN:$r\"")
+  if [ -n "$a" ]; then
+    out=$(exit_build_submit user1 "$a") && ok=1 || ok=0; note "    burn: $out"
+    [ "$ok" = 1 ] && pass "user1's forced request burned from published data, operators offline: ${out%% *} $(l1_tx "${out%% *}")" \
+      || fail "forced burn: $out"
+  else fail "no READY forced burn for $r"; fi
+  exit_app_stop
+  start_members a b c
+}
+
+# P11: trigger (b) under heartbeats during a store outage: stores a and k fail, user2's forced request is recorded but
+# its root cannot be anchored (heartbeats only); a day later anyone enters exit mode with it, and user3 exits from the
+# surviving store b alone.
+pub_trigger_b() {
+  local out r tx idx d a ok u0
+  note "P11: trigger (b) under heartbeats during a store outage, then a BalanceExit from published data"
+  start_members a b c
+  store_down a; kubo_stop
+  out=$(gw forced-withdraw user2 1 1000000 submit 2>&1 | grep -v SLF4J); note "    $(echo "$out" | head -1 | cut -c1-300)"
+  r=$(echo "$out" | head -1 | jq -r .requestId); tx=$(submitted_tx "$out"); idx=$(inbox_index "$tx")
+  echo "$r $tx#$idx" > "$RUN/trigger-b.request"
+  until_true 300 forced_found "$r" && pass "forced/$r recorded in committed state at height $(committed_height)" || fail "not recorded"
+  u0=$(anchor_updated)
+  note "    anchored height stays $(anchored_height) (no store quorum); L1 time advances 24 h + 10 min with every member running"
+  advance 87000
+  until_true 600 bash -c "[ \$(curl -s $A/app-chain/status | jq -r '.anchor.anchorUpdatedAtMs // 0') -gt $u0 ]" \
+    && pass "heartbeats continue across the day: anchorUpdatedAtMs $u0 -> $(anchor_updated), anchored height $(anchored_height), rootAgeMs $(curl -s "$A/app-chain/status" | jq .anchor.rootAgeMs)" \
+    || fail "no heartbeat after the advance"
+  note "    status: $(pubst a | jq -c '{storeUp, targetState, publicationFailures}')"
+  enter censored "$tx#$idx" || return 1
+  fee_topup
+  stop_members a b c
+  exit_app_start --published "file:$RUN/stores/b"
+  d=$(discover user3); echo "$d" > "$RUN/discover-user3-trigger-b.json"
+  note "    user3: $(echo "$d" | jq -c '{mode, height, proofSource, exits: [.exits[]? | {kind, state, reason, amount: .amount.quantity}]}' | cut -c1-700)"
+  a=$(exit_of "$d" '.kind == "BALANCE_EXIT" and .state == "READY"')
+  if [ -n "$a" ]; then
+    out=$(exit_build_submit user3 "$a") && ok=1 || ok=0; note "    BalanceExit: $out"
+    [ "$ok" = 1 ] && pass "user3's BalanceExit after trigger (b), from store b alone, operators offline: ${out%% *} $(l1_tx "${out%% *}")" \
+      || fail "BalanceExit after trigger (b): $out"
+  else fail "no READY balance exit for user3"; fi
   exit_app_stop
 }
