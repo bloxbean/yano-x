@@ -107,7 +107,14 @@ class PublishedDataCompletenessTest {
         }
     }
 
-    /** One RESERVED and one PAID claim, each with its status, and the claim sequence and index the ledger keeps. */
+    /** The newest claims a node scan reads; the fixture's reserved claim lies past them (Codex D10). */
+    static final int SCAN_LIMIT = 4;
+
+    /**
+     * One RESERVED and one PAID claim, each with its status, and the claim sequence and index the ledger keeps. The
+     * reserved claim is the oldest, past the newest {@link #SCAN_LIMIT} entries: index entries 2.. name claims of
+     * other wallets that published data no longer holds.
+     */
     static List<ClaimLeafV1> claims(ExitAppFixtures.Dedicated d) {
         ClaimLeafV1 reserved = d.claim(5, 1);
         ClaimLeafV1 paid = d.claim(6, 2);
@@ -119,9 +126,13 @@ class PublishedDataCompletenessTest {
         d.put(layout.physicalKey(keys.claimStatusKey(paid.claimId())), SettlementRecords.ClaimStatusV1
                 .reserved(paid.claimId(), 900).resolve(SettlementRecords.ClaimStatus.PAID,
                         Hash32.of(filled(32, 0x7a)), 950).encode());
-        d.put(layout.physicalKey(AssetPaymentsContract.claimSequenceKey()), PaymentsRecords.encodeU64s(2));
+        long total = SCAN_LIMIT + 4;
+        d.put(layout.physicalKey(AssetPaymentsContract.claimSequenceKey()), PaymentsRecords.encodeU64s(total));
         d.put(layout.physicalKey(AssetPaymentsContract.claimIndexKey(0)), reserved.claimId().bytes());
         d.put(layout.physicalKey(AssetPaymentsContract.claimIndexKey(1)), paid.claimId().bytes());
+        for (long i = 2; i < total; i++) {
+            d.put(layout.physicalKey(AssetPaymentsContract.claimIndexKey(i)), filled(32, 0x40 + (int) i));
+        }
         d.anchor(List.of(reserved, paid), 1_001);
         return List.of(reserved, paid);
     }
@@ -130,8 +141,10 @@ class PublishedDataCompletenessTest {
         List<ClaimLeafV1> claims = claims(d);
         ClaimLeafV1 reserved = claims.get(0);
         ClaimLeafV1 paid = claims.get(1);
-        ExitPlanner planner = TestChain.planner(TestChain.deployment(TestChain.dedicatedManifest(d),
-                Deployment.EscapeScripts.NONE), new TestChain.FakeL1(d));
+        ExitPlanner planner = new ExitPlanner(TestChain.deployment(TestChain.dedicatedManifest(d),
+                Deployment.EscapeScripts.NONE), new TestChain.FakeL1(d), () -> NOW_MS + 30_000,
+                new ExitPlanner.Settings(ExitPlanner.Settings.DEFAULT.shardMaxSteps(), SCAN_LIMIT,
+                        ExitPlanner.Settings.DEFAULT.fundingTarget(), ExitPlanner.Settings.DEFAULT.maxFundingInputs()));
         PublishedNodes published = new PublishedNodes(d);
         WalletIdentity wallet = WalletIdentity.of(List.of(reserved.recipient(), paid.recipient()), 0, List.of());
 
@@ -139,10 +152,10 @@ class PublishedDataCompletenessTest {
 
         assertThat(DiscoveryTest.exits(result, "EXIT_CLAIM")).extracting(exit -> exit.path("action")
                 .path("claimId").asText()).containsExactly(reserved.claimId().hex());
-        // The listing came from published data: the claim sequence, index, leaves and statuses.
+        // The listing came from published data, the whole index paged: the claim sequence, index, leaves and statuses.
         ProofKeyLayout layout = d.layout();
         assertThat(published.reads).contains(Codec.hex(layout.physicalKey(AssetPaymentsContract.claimSequenceKey())),
-                Codec.hex(layout.physicalKey(AssetPaymentsContract.claimIndexKey(1))),
+                Codec.hex(layout.physicalKey(AssetPaymentsContract.claimIndexKey(0))),
                 Codec.hex(Codec.concat(layout.claimKeyPrefix(), paid.claimId().bytes())));
     }
 

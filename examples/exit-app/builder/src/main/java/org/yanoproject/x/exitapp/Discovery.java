@@ -502,15 +502,25 @@ public final class Discovery {
     }
 
     /**
-     * The node's RESERVED claims paying a wallet key: the newest committed claims, then each account's own (every
-     * page, following {@code nextBefore}, up to {@value #MAX_WITHDRAWAL_PAGES} pages).
+     * The node's RESERVED claims paying a wallet key: each account's own (every page, following {@code nextBefore},
+     * up to {@value #MAX_WITHDRAWAL_PAGES} pages), then the committed claims, newest first. With the account listing
+     * the scan reads the newest {@code claimScanLimit} claims; without it (published data, which has no domain API:
+     * ADR-059 D8g §7) it pages through the whole disclosed claim index, since nothing else can find an older claim.
      */
     private void nodeClaims(Context c, Map<Hash32, ClaimCandidate> candidates) {
         Nodes nodes = c.proofs.nodes();
+        boolean listed = false;
+        for (byte[] account : c.wallet.accountIds()) {
+            try {
+                listed |= accountClaims(c, candidates, account);
+            } catch (RuntimeException unavailable) {
+                // One account's listing failing hides no other source.
+            }
+        }
         try {
             long total = nodes.query(SettlementQueries.CLAIM_COUNT, new byte[0]).map(SettlementQueries::decodeCount)
                     .orElse(0L);
-            long first = Math.max(0, total - planner.settings().claimScanLimit());
+            long first = listed ? Math.max(0, total - planner.settings().claimScanLimit()) : 0;
             for (long i = total - 1; i >= first; i--) {
                 Optional<byte[]> id = nodes.query(SettlementQueries.CLAIM_BY_SEQUENCE,
                         SettlementQueries.encodeSequence(i));
@@ -520,21 +530,17 @@ public final class Discovery {
         } catch (RuntimeException unavailable) {
             // The node's claims only find candidates; the accounts' own and the snapshot's are still read.
         }
-        for (byte[] account : c.wallet.accountIds()) {
-            try {
-                accountClaims(c, candidates, account);
-            } catch (RuntimeException unavailable) {
-                // As above: one account's listing failing hides no other source.
-            }
-        }
     }
 
-    private void accountClaims(Context c, Map<Hash32, ClaimCandidate> candidates, byte[] account) {
+    /** Follows one account's withdrawal pages; true when the node's account listing answered at all. */
+    private boolean accountClaims(Context c, Map<Hash32, ClaimCandidate> candidates, byte[] account) {
         long before = 0;
+        boolean answered = false;
         for (int page = 0; page < MAX_WITHDRAWAL_PAGES; page++) {
             Optional<JsonNode> answer = c.proofs.nodes().plugin("accounts/" + Codec.hex(account)
                     + "/withdrawals?limit=64" + (before > 0 ? "&before=" + before : ""));
-            if (answer.isEmpty()) return;
+            if (answer.isEmpty()) return answered;
+            answered = true;
             for (JsonNode w : answer.get().path("withdrawals")) {
                 String status = w.path("status").asText();
                 String id = w.path("claimId").asText("");
@@ -542,9 +548,12 @@ public final class Discovery {
                 considerNodeClaim(c, candidates, Hash32.ofHex(id));
             }
             JsonNode next = answer.get().path("nextBefore");
-            if (!next.isIntegralNumber() || next.asLong() <= 0 || (before > 0 && next.asLong() >= before)) return;
+            if (!next.isIntegralNumber() || next.asLong() <= 0 || (before > 0 && next.asLong() >= before)) {
+                return true;
+            }
             before = next.asLong();
         }
+        return answered;
     }
 
     private void considerNodeClaim(Context c, Map<Hash32, ClaimCandidate> candidates, Hash32 id) {
