@@ -1,4 +1,4 @@
-# The data-availability drills (ADR-059 M4a criteria 12, 15 and 16)
+# The data-availability drills (ADR-059 M4a criteria 12 to 16)
 
 `devkit-exit-mode-demo.sh` runs these drills with `KIND=published` and `KIND=retention`; the drill steps live in
 `publication-drills.sh`. They run on the same private Yano devnet L1 as the exit-mode drills
