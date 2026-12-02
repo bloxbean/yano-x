@@ -225,11 +225,11 @@ class LocalSubmissionOrderTest {
         }
 
         @Override
-        boolean enqueue(String endpointKey, AppMessage message) {
+        AgentOffer.Result enqueue(String endpointKey, AppMessage message) {
             synchronized (enqueued) {
                 enqueued.add(message);
             }
-            return true;
+            return AgentOffer.Result.ACCEPTED;
         }
 
         @Override
