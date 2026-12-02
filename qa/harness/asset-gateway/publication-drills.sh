@@ -520,6 +520,12 @@ pub_exit_mode() {
   advance 87000
   enter stale || return 1
   fee_topup
+  pub_exit_published
+}
+
+# P8: in exit mode, with every operator stopped, a holder exits through the exit app from published data alone.
+pub_exit_published() {
+  local d a out
   exit_app_start --published "file:$RUN/stores/a"
   note "    status: $(curl -s "$XA/status" | jq -c '{mode, frozenHeight, frozenRoot}')"
   d=$(discover user5); echo "$d" > "$RUN/discover-user5-exit.json"
@@ -531,7 +537,9 @@ pub_exit_mode() {
       || fail "BalanceExit through the exit app: $out"
   else fail "no READY balance exit for user5"; fi
   exit_app_stop
-  out=$(gw publication verify "${CLEANUP_STORES[@]}" 2>/dev/null); note "    verify in exit mode: $(echo "$out" | jq -c 'del(.stores)')"
+  # Every node is offline, so K comes from the flag (the domain API's trust view is not there to read).
+  out=$(gw publication verify --checkpoint-interval "$GW_DA_K" "${CLEANUP_STORES[@]}" 2>/dev/null)
+  note "    verify in exit mode: $(echo "$out" | jq -c 'del(.stores)')"
   echo "$out" | jq -e '.verified and .matchesFrozenRoot' >/dev/null && pass "gw publication verify rebuilds the frozen root" || fail "frozen-root verify"
   out=$(gw publication cleanup --keep-checkpoints 2 --min-retrievable 2 --yes "${CLEANUP_STORES[@]}" 2>/dev/null)
   echo "$out" | jq -e '.refused | test("exit mode")' >/dev/null && pass "cleanup refuses in exit mode: $(echo "$out" | jq -r .refused)" || fail "cleanup in exit mode: $out"
@@ -617,4 +625,20 @@ pub_f5() {
   pub_sample "members' stores back"
   stop_members b c; static_stop
   start_members b c
+}
+
+# P9: in exit mode, user6's CREDITED deposit (never accepted: the owner was stopped) is accepted by proof through the
+# exit app from published data, every operator offline.
+pub_exit_accept() {
+  local d a out
+  exit_app_start --published "file:$RUN/stores/b"
+  d=$(discover user6); echo "$d" > "$RUN/discover-user6-exit.json"
+  note "    user6: $(echo "$d" | jq -c '{mode, height, exits: [.exits[]? | {kind, state, reason}]}' | cut -c1-500)"
+  a=$(exit_of "$d" '.kind == "ACCEPT_PROVED" and .state == "READY"')
+  if [ -n "$a" ]; then
+    out=$(exit_build_submit user6 "$a"); note "    proved Accept: $out"
+    [[ "$out" != *FAILED* ]] && pass "user6's CREDITED deposit accepted by proof in exit mode from published data, operators offline: ${out%% *} $(l1_tx "${out%% *}")" \
+      || fail "proved Accept: $out $(cut -c1-300 "$RUN/build-last.json")"
+  else fail "no READY accept for user6's deposit"; fi
+  exit_app_stop
 }

@@ -6325,6 +6325,8 @@ public final class GatewayDevnet {
      * itself: it finds the transaction's block through the upstream ({@code txs/{hash}}), fetches that block from the
      * node over node-to-node block fetch, and returns the transaction's metadata as Blockfrost rows (one per label,
      * each with its CBOR in {@code metadata}; a single label's row carries the whole metadata map, byte for byte).
+     * It also adds the transaction's reference inputs to {@code txs/{hash}/utxos} ({@code reference: true}), which a
+     * Yano node leaves out and the exit app reads to find the anchor output a freeze referenced.
      * The publication readers ({@code gw publication}, the exit app's {@code --published}) verify every object
      * against the pointer they read here, and the rebuilt root against the anchor datum, so this source is trusted
      * no further than L1 itself.
@@ -6335,6 +6337,7 @@ public final class GatewayDevnet {
         L1Blocks blocks = new L1Blocks(n2n.substring(0, n2n.lastIndexOf(':')),
                 Integer.parseInt(n2n.substring(n2n.lastIndexOf(':') + 1)));
         Pattern metadata = Pattern.compile("txs/([0-9a-f]{64})/metadata/cbor");
+        Pattern txUtxos = Pattern.compile("txs/([0-9a-f]{64})/utxos");
         com.sun.net.httpserver.HttpServer server = com.sun.net.httpserver.HttpServer.create(
                 new java.net.InetSocketAddress("127.0.0.1", port), 64);
         server.setExecutor(java.util.concurrent.Executors.newFixedThreadPool(16));
@@ -6346,10 +6349,13 @@ public final class GatewayDevnet {
                 String path = exchange.getRequestURI().getRawPath();
                 String rest = path.startsWith(prefix) ? path.substring(prefix.length()) : path.replaceFirst("^/", "");
                 Matcher match = metadata.matcher(rest);
-                if (exchange.getRequestMethod().equals("GET") && match.matches()) {
-                    Optional<byte[]> rows = blocks.metadataRows(base, match.group(1));
-                    status = rows.isPresent() ? 200 : 404;
-                    body = rows.orElse("{\"status_code\":404,\"error\":\"Not Found\"}".getBytes(
+                Matcher utxoMatch = txUtxos.matcher(rest);
+                boolean get = exchange.getRequestMethod().equals("GET");
+                if (get && (match.matches() || utxoMatch.matches())) {
+                    Optional<byte[]> answer = match.matches() ? blocks.metadataRows(base, match.group(1))
+                            : blocks.utxosWithReferences(base, utxoMatch.group(1));
+                    status = answer.isPresent() ? 200 : 404;
+                    body = answer.orElse("{\"status_code\":404,\"error\":\"Not Found\"}".getBytes(
                             StandardCharsets.UTF_8));
                 } else {
                     String query = exchange.getRequestURI().getRawQuery();
@@ -6502,7 +6508,8 @@ public final class GatewayDevnet {
     static final class L1Blocks {
         private final String host;
         private final int port;
-        private final Map<String, byte[]> rowsByTx = new java.util.concurrent.ConcurrentHashMap<>();
+        private final Map<String, com.bloxbean.cardano.yaci.helper.model.Transaction> txs =
+                new java.util.concurrent.ConcurrentHashMap<>();
         private com.bloxbean.cardano.yaci.helper.BlockRangeSync sync;
         private volatile java.util.concurrent.CompletableFuture<
                 List<com.bloxbean.cardano.yaci.helper.model.Transaction>> pending;
@@ -6514,7 +6521,51 @@ public final class GatewayDevnet {
 
         /** The Blockfrost metadata rows of {@code txHash}; empty when the upstream does not know the transaction. */
         Optional<byte[]> metadataRows(String base, String txHash) throws Exception {
-            byte[] cached = rowsByTx.get(txHash);
+            Optional<com.bloxbean.cardano.yaci.helper.model.Transaction> found = transaction(base, txHash);
+            if (found.isEmpty()) return Optional.empty();
+            var aux = found.get().getAuxData();
+            String hex = aux == null ? null : aux.getMetadataCbor();
+            return Optional.of(JSON.writeValueAsBytes(hex == null || hex.isEmpty() ? JSON.createArrayNode()
+                    : GatewayDevnet.metadataRows(HEX.parseHex(hex))));
+        }
+
+        /**
+         * The upstream's {@code txs/{h}/utxos} with the transaction's reference inputs added as Blockfrost lists them
+         * ({@code reference: true}, each resolved from the output its transaction made); a Yano node lists only the
+         * spent inputs. Empty when the upstream does not know the transaction.
+         */
+        Optional<byte[]> utxosWithReferences(String base, String txHash) throws Exception {
+            HttpResponse<String> utxos = HTTP.send(HttpRequest.newBuilder(URI.create(base + "txs/" + txHash
+                    + "/utxos")).GET().timeout(Duration.ofSeconds(30)).build(), HttpResponse.BodyHandlers.ofString());
+            if (utxos.statusCode() != 200) return Optional.empty();
+            ObjectNode out = (ObjectNode) JSON.readTree(utxos.body());
+            Optional<com.bloxbean.cardano.yaci.helper.model.Transaction> found = transaction(base, txHash);
+            Map<String, com.bloxbean.cardano.yaci.core.model.TransactionInput> references = new TreeMap<>();
+            if (found.isPresent() && found.get().getBody().getReferenceInputs() != null) {
+                for (var reference : found.get().getBody().getReferenceInputs()) {
+                    references.put(reference.getTransactionId() + "#" + reference.getIndex(), reference);
+                }
+            }
+            ArrayNode inputs = out.withArray("inputs");
+            for (var reference : references.values()) {
+                JsonNode made = JSON.readTree(get(base + "txs/" + reference.getTransactionId() + "/utxos"));
+                for (JsonNode output : made.path("outputs")) {
+                    if (output.path("output_index").asInt(-1) != reference.getIndex()) continue;
+                    ObjectNode input = output.deepCopy();
+                    input.put("tx_hash", reference.getTransactionId());
+                    input.put("output_index", reference.getIndex());
+                    input.put("collateral", false);
+                    input.put("reference", true);
+                    inputs.add(input);
+                }
+            }
+            return Optional.of(JSON.writeValueAsBytes(out));
+        }
+
+        /** The transaction from its block, fetched over node-to-node; empty when the upstream does not know it. */
+        private Optional<com.bloxbean.cardano.yaci.helper.model.Transaction> transaction(String base, String txHash)
+                throws Exception {
+            var cached = txs.get(txHash);
             if (cached != null) return Optional.of(cached);
             HttpResponse<String> tx = HTTP.send(HttpRequest.newBuilder(URI.create(base + "txs/" + txHash)).GET()
                     .timeout(Duration.ofSeconds(30)).build(), HttpResponse.BodyHandlers.ofString());
@@ -6530,12 +6581,8 @@ public final class GatewayDevnet {
                 if (candidate.getTxHash().equals(txHash)) found = candidate;
             }
             if (found == null) throw new IllegalStateException("block " + block + " does not hold " + txHash);
-            var aux = found.getAuxData();
-            String hex = aux == null ? null : aux.getMetadataCbor();
-            byte[] out = JSON.writeValueAsBytes(hex == null || hex.isEmpty() ? JSON.createArrayNode()
-                    : GatewayDevnet.metadataRows(HEX.parseHex(hex)));
-            rowsByTx.put(txHash, out);
-            return Optional.of(out);
+            txs.put(txHash, found);
+            return Optional.of(found);
         }
 
         private synchronized List<com.bloxbean.cardano.yaci.helper.model.Transaction> fetch(long slot, String hash)
