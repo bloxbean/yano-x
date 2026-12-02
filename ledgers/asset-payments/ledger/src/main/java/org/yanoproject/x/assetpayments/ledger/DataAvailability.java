@@ -218,6 +218,7 @@ record DataAvailability(Mode mode, long checkpointIntervalBlocks, long receiptRe
             case PUBLISHED -> {
                 boolean mainnet = settings.addressNetworkId() == MAINNET_NETWORK_ID;
                 if (node.coSigning()) {
+                    checkNetwork(node, mainnet, modeSetting);
                     checkPublishedCoSigner(node, mainnet, modeSetting);
                     if (floorMissing) {
                         throw new IllegalArgumentException("asset-payments (" + modeSetting + "=published): this"
@@ -233,7 +234,11 @@ record DataAvailability(Mode mode, long checkpointIntervalBlocks, long receiptRe
                 }
                 // The store texts are about this node's own targets: a node without any (a follower) adds none.
                 if (!node.coSigning() && node.stores().isEmpty()) break;
-                if (node.stores().size() == node.minRetrievable()) {
+                long distinct = node.stores().stream()
+                        .filter(store -> !mainnet || !AnchorPublicationSettings.Store.FILE.equals(store.type()))
+                        .map(AnchorPublicationSettings.Store::targetId).distinct().count();
+                if (distinct == node.minRetrievable()) {
+                    // Counted as reads count: distinct target ids (and no file target on a mainnet domain).
                     warnings.add("asset-payments: " + AnchorPublicationSettings.property(
                             AnchorPublicationSettings.STORES) + " names exactly "
                             + AnchorPublicationSettings.property(AnchorPublicationSettings.MIN_RETRIEVABLE) + " ("
@@ -289,6 +294,25 @@ record DataAvailability(Mode mode, long checkpointIntervalBlocks, long receiptRe
             throw new IllegalArgumentException("asset-payments (" + modeSetting + "=" + mode.wire() + "): this"
                     + " chain publishes no state, so a co-signing node must not check publication: set "
                     + AnchorPublicationSettings.property(AnchorPublicationSettings.ENABLED) + "=false");
+        }
+    }
+
+    /** The protocol magic of Cardano mainnet. */
+    static final long MAINNET_PROTOCOL_MAGIC = 764_824_073L;
+
+    /**
+     * G12: one mainnet policy. The node's signing and backfill read mainnet from the L1 it follows; the domain pins its
+     * network id. A co-signer where the two disagree refuses to start, so startup, signing and backfill agree.
+     */
+    private static void checkNetwork(AnchorPublicationSettings node, boolean mainnetDomain, String modeSetting) {
+        if (node.l1NetworkMagic().isEmpty()) return;
+        boolean mainnetL1 = node.l1NetworkMagic().getAsLong() == MAINNET_PROTOCOL_MAGIC;
+        if (mainnetL1 != mainnetDomain) {
+            throw new IllegalArgumentException("asset-payments (" + modeSetting + "=published): the domain's network"
+                    + " (" + AssetPaymentsSettings.PREFIX + "domain.address-network-id=" + (mainnetDomain ? 1 : 0)
+                    + ") and the L1 this node follows (protocol magic " + node.l1NetworkMagic().getAsLong()
+                    + ") disagree on mainnet: fix " + AssetPaymentsSettings.PREFIX + "domain.address-network-id, or"
+                    + " run this node on the domain's network");
         }
     }
 
