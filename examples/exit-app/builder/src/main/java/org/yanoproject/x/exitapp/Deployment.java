@@ -89,6 +89,9 @@ public final class Deployment {
     private final Optional<ResolvedOutput.Outpoint> exitModeRef;
     private final Optional<ResolvedOutput.Outpoint> inboxRef;
     private final EscapeScripts scripts;
+    private final DataAvailabilityMode dataAvailability;
+    private final List<String> dataAvailabilityNotices;
+    private final long checkpointIntervalBlocks;
 
     private Deployment(ExitManifest manifest, Checks checks, EscapeScripts scripts) {
         this.manifest = manifest;
@@ -120,6 +123,21 @@ public final class Deployment {
         byte[] commitment = ascii(checks, "chain.commitmentProfile", chain.commitmentProfile());
         ascii(checks, "chain.domainProfile", chain.domainProfile());
         Hash32 pinnedDomain = checks.get("chain.domainId", () -> hash32(chain.domainId(), "domain id"));
+        DataAvailabilityMode da = checks.get("dataAvailability.mode",
+                () -> DataAvailabilityMode.of(manifest.dataAvailability()));
+        dataAvailability = da == null ? DataAvailabilityMode.UNSTATED : da;
+        Long interval = manifest.dataAvailability() == null ? null
+                : manifest.dataAvailability().checkpointIntervalBlocks();
+        checks.require(interval == null || interval >= DataAvailabilityMode.MIN_CHECKPOINT_INTERVAL_BLOCKS,
+                "dataAvailability.checkpointIntervalBlocks", "is at least "
+                        + DataAvailabilityMode.MIN_CHECKPOINT_INTERVAL_BLOCKS);
+        checkpointIntervalBlocks = interval == null ? DataAvailabilityMode.DEFAULT_CHECKPOINT_INTERVAL_BLOCKS
+                : interval;
+        List<String> notices = manifest.dataAvailability() == null ? null : manifest.dataAvailability().notices();
+        checks.require(notices == null || (notices.size() <= 8 && notices.stream().allMatch(notice -> notice != null
+                && !notice.isBlank() && notice.length() <= 200)), "dataAvailability.notices",
+                "is at most 8 non-empty texts of at most 200 characters");
+        dataAvailabilityNotices = notices == null ? List.of() : List.copyOf(notices);
         checks.end();
         domainId = GatewayIds.domainId(networkId, magic, chainId, genesis,
                 chain.applicationId(), chain.domainProfile(), chain.domainVersion());
@@ -348,6 +366,21 @@ public final class Deployment {
 
     public int networkId() {
         return networkId;
+    }
+
+    /** The data-availability mode the manifest states (ADR-059 D8g §7); {@code UNSTATED} when it states none. */
+    /** The store notices the manifest states for the data-availability field (empty when none). */
+    public List<String> dataAvailabilityNotices() {
+        return dataAvailabilityNotices;
+    }
+
+    public DataAvailabilityMode dataAvailability() {
+        return dataAvailability;
+    }
+
+    /** {@code K}, the checkpoint interval of published data: the manifest's, else the genesis default. */
+    public long checkpointIntervalBlocks() {
+        return checkpointIntervalBlocks;
     }
 
     public ExitManifest.TimeConfig time() {

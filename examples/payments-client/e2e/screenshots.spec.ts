@@ -167,8 +167,9 @@ test.describe.serial('screenshots', () => {
     await expect(page.getByTestId('stream-mode').first()).toHaveText('Live');
     // Every visible row has settled on its outcome.
     await expect(page.getByTestId('latest-transactions').locator('.skeleton')).toHaveCount(0);
-    await txs.first().getByTestId('proof-verify').click();
-    await expect(txs.first().getByTestId('proof-verdict')).toHaveText('Verified');
+    // A receipt's outcome proof (ADR-059 D14) or a deposit record's state proof.
+    await txs.first().locator('[data-testid="proof-verify"], [data-testid="receipt-verify"]').click();
+    await expect(txs.first().locator('[data-testid="proof-verdict"], [data-testid="receipt-verdict"]')).toHaveText(/^Verified/);
     await shot(page, 'explorer-overview');
 
     // The block of the newest session payment (an E2E run leaves one), else the newest block.
@@ -180,8 +181,8 @@ test.describe.serial('screenshots', () => {
 
     await page.getByTestId('block-transactions').getByTestId('tx-kind').first().click();
     await expect(page.getByTestId('tx-facts')).toBeVisible();
-    await page.getByTestId('record-panel').getByTestId('proof-verify').click();
-    await expect(page.getByTestId('record-panel').getByTestId('proof-verdict')).toContainText('verified at height');
+    await page.getByTestId('record-panel').locator('[data-testid="proof-verify"], [data-testid="receipt-verify"]').click();
+    await expect(page.getByTestId('record-panel').locator('[data-testid="proof-verdict"], [data-testid="receipt-verdict"]')).toContainText(/verified/i);
     await page.getByTestId('raw-body').locator('summary').click();
     await shot(page, 'explorer-tx', true);
 

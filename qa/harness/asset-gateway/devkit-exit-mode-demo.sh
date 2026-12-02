@@ -203,7 +203,9 @@ until_true() { # <timeout_s> <command...>
   return 1
 }
 
-receipt_applied() { gwn a receipt "$1" 2>/dev/null | jq -e '.verified == true and .outcome == "ACCEPTED"' >/dev/null; }
+# The intent applied: its receipt's proof is valid under the root the node names. A fresh receipt is newer than the
+# latest anchor, so it is not L1-matched yet (.verified); anchoring is checked separately.
+receipt_applied() { gwn a receipt "$1" 2>/dev/null | jq -e '.proofValid == true and .outcome == "ACCEPTED"' >/dev/null; }
 
 committed_height() { st a | jq -r '.tipHeight // 0'; }
 

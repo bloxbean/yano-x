@@ -51,6 +51,8 @@ dependencies {
     // The in-process settlement test builds a Settle with the support library's builder and body check.
     testImplementation project(':capabilities:asset-gateway-cardano-support')
     testImplementation libs.cardano.client.mpf
+    // ADR-059 D14 (r28): the receipt-proof vectors the web client shares are checked with the Java verifier.
+    testImplementation project(':framework:proof-verifier')
     testImplementation libs.yaci.core
     testImplementation libs.cardano.client.address
     testImplementation libs.cardano.client.common

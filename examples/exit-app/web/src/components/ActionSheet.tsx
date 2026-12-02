@@ -8,6 +8,7 @@ import { formatAda, formatTime, formatValue, shortHex, summaryText } from '../li
 import { collateralCap, LIMITS } from '../lib/txcheck';
 import { Badge, Button, ErrorBox, Facts, Modal, Spinner } from '../ui';
 import { TRUST_LABEL } from './DeploymentPanel';
+import { dataAvailabilityOf } from '../lib/trust';
 
 type Phase =
   | { step: 'building' }
@@ -186,7 +187,7 @@ function Review({ prepared, options }: { prepared: Prepared; options: FlowOption
           ['You sign with', body.requiredSigners.length ? body.requiredSigners.map((s) => `${shortHex(s)} (${signer(s)})`)
             .join(', ') : 'only the keys of your inputs'],
           ['Transaction id', report.txId ?? '—'],
-          ['Trust', TRUST_LABEL]
+          ['Trust', `${TRUST_LABEL} · data availability ${dataAvailabilityOf(options.manifest).label}`]
         ]} />
       )}
       {summary && <p className="break-words text-xs text-muted" data-testid="builder-summary">Builder's summary (not

@@ -5,6 +5,7 @@
  */
 import { parseBlock, parseBlockPage, parseMessage, parseTip, type Block, type BlockPage, type ChainMessage,
   type Tip } from './chain';
+import type { OutcomeProofView } from './outcomes';
 import { proofPath, type Fact, type NativeProof } from './proof';
 import type { Guidance } from './recovery';
 
@@ -359,6 +360,10 @@ export interface Info {
   /** ADR-065: the open vault, or null/absent when the chain shows none. */
   openVault?: OpenVaultView | null;
   exitMode?: ExitModeView;
+  /** ADR-066 D8: the payments component id on a composite chain (the receipts' outcome source). */
+  componentId?: string;
+  /** D18: the trust label and data-availability field (absent on an older node). */
+  trust?: TrustView;
 }
 
 export interface Balance extends Omit<VaultView, 'address' | 'depositsEnabled' | 'transfersEnabled'> {
@@ -407,13 +412,55 @@ export interface WithdrawalView {
   proofs: ProofRef[];
 }
 
+/**
+ * payments/receipts/{intentId} (ADR-059 D14, r28): the one entry point for receipts. Found: the receipt view, the
+ * outcome proof and the root it is proved under (the latest L1-anchored one, else the committed one). Missing:
+ * {@code status=NOT_INDEXED}, which is not an authenticated absence, and whether the intent's single-use marker is
+ * in state. Every field is node data until {@code checkReceipt} verifies the proof.
+ */
 export interface ReceiptView {
+  chainId?: string;
   intentId: string;
-  committed: Committed;
+  /** The outcome source the node used; the client checks it against this chain's own. */
+  source?: string;
+  status?: 'AVAILABLE' | 'NOT_INDEXED' | string;
   found: boolean;
-  proof: ProofRef;
-  receipt?: { accountId: string; action: string; amount: string; outcome: string; reason: string; height: number };
+  proofPath?: string;
+  committed: Committed;
+  /** NOT_INDEXED only: whether the single-use marker is in state at {@code committed}. */
+  used?: boolean;
+  message?: string;
+  root?: { kind: 'anchored' | 'committed'; label: string; height: number; stateRoot: string;
+    anchor?: { anchoredHeight: number; transactionHash: string; l1Slot: number; stateRoot: string } };
+  receipt?: { accountId: string; action: string; asset?: AssetView | null; amount: string; outcome: string;
+    reason: string; height: number };
+  proof?: OutcomeProofView & { height: number; ordinal: number };
   withdrawals?: WithdrawalView[];
+}
+
+/** app-chain/chains/{id}/anchor/commitment: the latest anchor the node observed and confirmed on L1. */
+export interface AnchorCommitment {
+  chainId: string;
+  mode: string;
+  anchoredHeight: number;
+  stateRoot: string;
+  blockHash: string;
+  transactionHash: string;
+  l1Slot: number;
+}
+
+/** D18 (ADR-059 D8g §9, r28): the trust label and its data-availability field. */
+export interface TrustView {
+  label: string;
+  dataAvailability?: {
+    mode: string;
+    /** PUBLISHED, MEMBER_RETENTION or OPERATORS_ONLY. */
+    label: string;
+    meaning: string;
+    notices: string[];
+    checkpointIntervalBlocks?: number;
+    receiptsRetention?: string;
+  };
 }
 
 export interface AddressView {
@@ -507,6 +554,28 @@ export class PaymentsApi {
   message = async (messageId: string): Promise<ChainMessage> => {
     if (!/^[0-9a-f]{64}$/.test(messageId)) throw new Error('a message id is 32 bytes of hex');
     return parseMessage(await this.chainGet(`messages/${messageId}`));
+  };
+  /**
+   * The latest anchor this node observed and confirmed on L1 (node-reported: this client does not read L1), or null
+   * when there is none yet.
+   */
+  anchorCommitment = async (): Promise<AnchorCommitment | null> => {
+    try {
+      const body = await this.chainGet('anchor/commitment') as Partial<AnchorCommitment>;
+      if (!Number.isSafeInteger(body.anchoredHeight) || typeof body.stateRoot !== 'string'
+        || !/^[0-9a-f]{64}$/.test(body.stateRoot)) throw new Error('the node\'s anchor commitment is malformed');
+      return body as AnchorCommitment;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return null;
+      throw error;
+    }
+  };
+  /** The native state proof envelope of {@code keyHex} at {@code height}, unverified. */
+  stateProof = async (keyHex: string, height: number): Promise<Record<string, unknown>> => {
+    if (!/^([0-9a-f]{2})+$/.test(keyHex) || !Number.isSafeInteger(height) || height < 0) {
+      throw new Error('not a provable key');
+    }
+    return await this.chainGet(`state/proof/${keyHex}?height=${height}`) as Record<string, unknown>;
   };
   /** The SSE stream of finalized messages from now on (EventSource cannot send the API key header). */
   streamUrl = (): string => `${this.chainBase}stream`;

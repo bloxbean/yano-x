@@ -125,6 +125,37 @@ operator (R3 never runs). A node that settles must watch the pinned inbox (FW1),
    its deadline long past and the anchor fresh.
 6. **Drill 6.** Trigger (c) enters exit mode.
 
+## Published state (`gw publication`, ADR-059 D8g §7)
+
+On a chain in `published` mode, `gw publication` reads the label-7015 pointers of the anchor thread on L1 (through
+`GW_INDEXER`, a Blockfrost-compatible API that serves `txs/{h}/cbor` or `txs/{h}/metadata/cbor`; the Yano node's own
+`/api/v1/` serves neither) and checks every published object against them. Stores are `--store file:<dir>`,
+`--store http(s)://<read-base-url>/` or `--store ipfs:<gatewayUrl>`, repeatable, or `GW_PUBLICATION_STORES`.
+
+- `gw publication verify [<dir>] --store ...` rebuilds the live anchor's root (in exit mode, the frozen root) from
+  the newest attested checkpoint that verifies plus the change sets after it, and prints `matchesL1Datum`
+  (and `matchesFrozenRoot`); it exits 1 when the rebuild does not verify. Each object is served by the first store
+  whose bytes match L1, so a damaged mirror is skipped. `K` is read from the domain API's trust view, else
+  `--checkpoint-interval`. The rebuild keeps its trie nodes and disclosed entries in scratch files under `GW_DIR`.
+- `gw publication fetch <dir> --store ...` copies every change set and attested checkpoint L1 names into `<dir>`
+  (file-store layout), each checked against L1 before it is written, then verifies the same target from `<dir>`
+  alone, and exits 1 when that does not verify.
+- `gw publication cleanup --keep-checkpoints 2 --min-retrievable 2 --store file:<dir> ...` is a dry run that prints
+  what it would keep and delete; `--yes` deletes. It refuses in exit mode, with fewer than two kept checkpoints, when a
+  kept checkpoint does not verify from `--min-retrievable` distinct stores, or when the newest kept one's attestation
+  has been L1-stable (past the deployment's stability depth) for less than 7 days (L1 time).
+  - Stores are counted by canonical identity: a file store by its real path (a symlink or `./` names the same
+    store), a remote one by its normalized URL.
+  - It deletes only checkpoints older than the oldest kept one and change sets whose root precedes it, never an
+    object the retained history still needs (a transition that recurs after the oldest kept checkpoint is one file),
+    and only from `file:` stores.
+  - With `--yes` it reads the exit-mode thread on L1 again right before deleting and every 8 deletions, and stops
+    (`stopped`) on any change.
+- `gw publication self-test` checks these rules offline: on a synthetic thread, and on a synthetic published chain
+  with real objects in scratch file stores (a damaged first mirror, store aliases, a recurring transition, the
+  stability rule, exit mode during cleanup, a real deletion, fetch, and a restore through an in-process IPFS gateway
+  alone).
+
 ## The record of the run (2026-12-02)
 
 Distribution built from this branch (Yano `0.1.0-pre20-9370f5a-SNAPSHOT`). Evidence: `RUN/drill.log` of each chain,

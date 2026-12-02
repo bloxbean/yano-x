@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
-import { contextOf, decodeMessage, depositOutcome, receiptOutcome } from '../../lib/explorer';
+import { contextOf, decodeMessage, depositOutcome } from '../../lib/explorer';
 import {
-  DEPOSIT_ID, DEPOSIT_MESSAGE, DEPOSIT_RECORD, LIVE_ACCOUNT, WITHDRAW_INTENT_ID, WITHDRAW_MESSAGE, WITHDRAW_RECEIPT
+  DEPOSIT_ID, DEPOSIT_MESSAGE, DEPOSIT_RECORD, LIVE_ACCOUNT, WITHDRAW_MESSAGE
 } from '../../test/explorer-fixtures';
 import { ADA } from '../../test/fixtures';
 import { TxRow } from './TxRow';
@@ -23,7 +23,7 @@ describe('an explorer transaction row', () => {
   it('shows a withdrawal: kind, parties, amount, outcome, position and age, with links built from checked ids', () => {
     const tx = decodeMessage(WITHDRAW_MESSAGE, CTX);
     const row = renderRow(<TxRow tx={tx} vaults={[VAULT]} now={NOW} timestamp={1_795_878_203_197}
-      outcome={receiptOutcome(WITHDRAW_INTENT_ID, 10, WITHDRAW_RECEIPT)} verify={<button type="button">Verify</button>} />);
+      outcome={{ state: 'accepted', text: 'Accepted at height 10.' }} verify={<button type="button">Verify</button>} />);
     expect(within(row).getByTestId('tx-kind').textContent).toBe('Withdraw');
     expect(within(row).getByTestId('tx-kind').getAttribute('href')).toBe(`#/explorer/tx/${WITHDRAW_MESSAGE.messageId}`);
     expect(within(row).getByTestId('tx-position').textContent).toBe('#10·0');

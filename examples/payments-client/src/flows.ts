@@ -24,6 +24,10 @@ import { accountIdBech32, ownerAddress, parseAccountId, parseAddress, parseRecip
 import { bodyFromJson, credentialFromAddress, encodeEnvelope, INTENT_TOPIC, intentId, ownerMessage, PAYMENT_KEY,
   sessionMessage, type Action, type Authorizer, type Credential, type IntentDomain } from './lib/intents';
 import { proofMismatch, type Fact } from './lib/proof';
+import { checkReceipt, receiptSource, STANDALONE_SOURCE, type ReceiptCheck } from './lib/receipts';
+
+/** A receipt whose outcome proof verified here. */
+export type VerifiedReceipt = Extract<ReceiptCheck, { ok: true }>;
 import { recipientFields, recipientProblem, resolveRecipient, type ResolvedRecipient } from './lib/recipient';
 import { deleteSession, generateSessionKey, isStale, listSessions, MAX_SESSION_VALIDITY_MS, saveSession,
   signWithSession, type StoredSession } from './lib/session';
@@ -674,17 +678,26 @@ export async function findDeposit(api: PaymentsApi, info: Info, scopes: string[]
   return { kind: 'miss', committed };
 }
 
+/** A receipts route answer, with its verified receipt when found (ADR-059 D14). */
+export type ReceiptRead = ReceiptView & { verified?: VerifiedReceipt };
+
 /**
- * An intent's receipt as its node reports it, accepted as this intent's own: the view and (when found) its receipt
- * name this intent id and action. Proofs are checked on demand ({@link verifyFact}).
+ * An intent's receipt (ADR-059 D14): the answer must name this intent, and a found receipt counts only once its
+ * outcome proof verifies in this browser for this chain's receipt {@code source} and this intent id; its outcome and
+ * action are the verified ReceiptV1 body's, which must name this action. A proof that does not verify is an error
+ * (the intent shows as unavailable with the reason), never a receipt.
  */
-export async function readReceipt(api: PaymentsApi, intentId: string, action?: string): Promise<ReceiptView> {
+export async function readReceipt(api: PaymentsApi, intentId: string, action?: string,
+                                  source: string = STANDALONE_SOURCE): Promise<ReceiptRead> {
   const view = await api.receipt(intentId);
   if (view.intentId !== intentId) throw new Error('the node answered with another intent\'s receipt');
-  if (view.found && action !== undefined && view.receipt?.action !== action) {
+  if (!view.found) return view;
+  const check = checkReceipt(intentId, source, view);
+  if (!check.ok) throw new Error(`the receipt does not verify: ${check.text}`);
+  if (action !== undefined && check.receipt.action !== action) {
     throw new Error('the node\'s receipt is for another action');
   }
-  return view;
+  return { ...view, verified: check };
 }
 
 /** The node's deposit verdict for one target: its instructions, or a refusal naming why. */
@@ -778,7 +791,12 @@ export async function loadSessions(api: PaymentsApi, info: Info, accountId: stri
     let receiptHeight: number | undefined;
     if (!committed.has(session.grantId) && session.notAfterMs > Date.now()) {
       // The grant id is the AUTHORIZE_SESSION intent id: its receipt says whether that intent was decided.
-      receiptHeight = await api.receipt(session.grantId).then((receipt) => receipt.receipt?.height, () => undefined);
+      // Only a verified receipt deletes a local key (ADR-059 D14).
+      receiptHeight = await readReceipt(api, session.grantId, undefined, receiptSource(info))
+        .then((receipt) => {
+          const height = receipt.verified?.receipt.height;
+          return height === undefined ? undefined : Number(height);
+        }, () => undefined);
     }
     if (isStale(session, committed, sessions.committed.height, receiptHeight, Date.now(), info.maxIntentTtlMs)) {
       await deleteSession(session.id);

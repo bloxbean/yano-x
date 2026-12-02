@@ -163,11 +163,30 @@ Everything the explorer shows comes from the node and is untrusted:
 - **Verified only by a proof.** An outcome counts as verified only after its
   **Verify** check passes. The outcome is read from the receipt or deposit record
   *value* that the state proof covers, not from the view's JSON (a view whose
-  JSON disagrees with its value is shown as **Inconsistent**). The record's key
-  is derived from the message itself (`ap/receipt/` plus the intent id computed
-  from the signed envelope, `ap/deposit/` plus the claim's deposit id), so a
-  node can't prove some other record in its place. Verify then runs the same
-  proof check as the wallet view, at the view's height and root.
+  JSON disagrees with its value is shown as **Inconsistent**). A deposit
+  record's key is derived from the message itself (`ap/deposit/` plus the
+  claim's deposit id), so a node can't prove some other record in its place.
+- **Receipts are outcome records (ADR-059 D14, r28).** The ledger keeps no
+  `ap/receipt/` state. A receipt comes only from `receipts/{intentId}` with an
+  outcome proof (the record, its Merkle path to the block's outcome root, and a
+  state proof of `~ox/root/<height>`), which this client verifies itself
+  (`lib/outcomes.ts`, `lib/mpf.ts`, byte for byte the Java verifier through
+  shared vectors), for this chain's receipt source (the payments component id on
+  a composite chain) and the intent id computed from the signed envelope. The
+  outcome shown is the verified `ReceiptV1` body's, bound to the message's block:
+  a receipt of an earlier block marks the message a **Replay** that changed
+  nothing.
+- **A valid proof is not an authenticated root.** The badge says **Verified on
+  L1** only when the client resolved the anchor transaction itself through
+  `l1ApiUrl` (the output carrying `anchorThreadUnit` whose datum names this
+  chain, height and root). Otherwise it says **Proof valid — root reported by
+  node**; a root that was never anchored is also labelled "committed, not
+  anchored". `NOT_INDEXED` is "historical outcome unavailable" (never "not
+  executed"), with whether the single-use marker is in state; `PRUNED`,
+  `STATE_PRUNED`, `NO_ROOT` and `INTEGRITY` are explained. **Save proof**
+  downloads the record and its proof captured with that verdict (public data
+  only); it verifies later against its own anchor, which is re-resolved on L1
+  when `l1ApiUrl` is set.
 - **Bounded decoding.** The decoder reads only the ledger's own forms, refuses a
   body over 64 KiB or nested deeper than 8 levels, and never throws: anything
   else becomes an unknown message. Node responses are checked field by field
@@ -188,7 +207,7 @@ All under `/api/v1`, chain-scoped:
 | `GET app-chain/chains/{chain}/messages/{messageId}` | Transaction pages and search |
 | `GET app-chain/chains/{chain}/stream` | The live transaction list (SSE `app-message` events), with polling as the fallback |
 | `GET …/payments/info` | Vaults (tickers, decimals) and the deposit observer's topic |
-| `GET …/payments/receipts/{intentId}` | Intent outcomes |
+| `GET …/payments/receipts/{intentId}` | Intent outcomes, with their outcome proofs |
 | `GET …/payments/vaults/{vaultId}/deposits/{txId}/{index}` | Deposit outcomes |
 | `GET …/payments/accounts/{accountId}` and `…/withdrawals` | The account page |
 | `GET …/payments/addresses/{addressHex}` | Address search |
@@ -413,7 +432,7 @@ pinned to the committed height the answer was read at.
 | `GET accounts/{accountId}/sessions` | Grants with key, actions, limits, used and remaining amounts, expiry |
 | `GET accounts/{accountId}/withdrawals?before=&limit=` | The account's claims, newest first: amount, recipient, `RESERVED` / `SETTLING` / `EXIT_ONLY` / `PAID` / `PAID_MISMATCH`, L1 payout tx id |
 | `GET addresses/{addressHex}` | Credential kind, key hash and the account id it owns |
-| `GET receipts/{intentId}` | Receipt (outcome, reason, height) or `found: false`; for an accepted withdrawal, its claim |
+| `GET receipts/{intentId}` | Receipt with its outcome proof and root (anchored, else committed), or `found: false` with `status: NOT_INDEXED` and `used`; for an accepted withdrawal, its claim |
 | `GET withdrawals/{claimId}` | One claim and its lifecycle |
 | `GET vaults/{vaultId}/deposit-instructions?address=&account=` | Vault address and exact inline datum. Refused while the beneficiary is unregistered. |
 | `GET assets/{unit}/deposit-instructions?address=&account=` | The same for any asset (`lovelace`, or policy id and asset name in hex): its dedicated vault, its lane, or the open vault for an unlisted token, with `resolution`, `held` and `warnings` |
@@ -551,6 +570,31 @@ to the stored session keys.
 | `networkLabel` | | Display label only |
 | `maxDepositFeeLovelace` | | The highest deposit fee the client lets a wallet sign. The default is `2000000`. |
 | `exitAppUrl` | | Where a restricted holder learns to force a withdrawal or exit: the deployment's hosted exit app, or (empty) the exit app's README |
+| `l1ApiUrl` | | A Blockfrost-compatible L1 API: the outputs at each vault address for exit-proof saving (`addresses/{address}/utxos`), and the anchor transaction for "Verified on L1" (`txs/{hash}/utxos`). Empty uses `nodeUrl`, which is the operator's node: set an independent API to authenticate roots. Pointing `l1ApiUrl` at the chain's own node makes that node the L1 source. |
+| `anchorThreadUnit` | | The anchor thread token (policy id and asset name, hex). Needed for "Verified on L1". |
+| `forcedInboxAddress`, `forcedInboxPolicyId` | | The forced-withdrawal inbox, so exit-proof saving includes the holder's pending forced requests. |
+
+### Exit proofs (ADR-059 D8g §7)
+
+Any connected wallet, registered or not, keeps the proofs its exits need (on
+by default, **Turn off** on the dashboard), at each anchored root the node
+reports, and in exit mode at the frozen root, kept for good:
+
+- first the essential set: the exit leaf of every listed vault, the domain
+  status leaf, the reserved claims paying the wallet's keys (found through the
+  anchored claim index, each step proved), the deposits refundable to its keys
+  and its pending forced requests;
+- then, within 2,000 proofs, every other deposit-shaped output at each vault or
+  lane where it holds value (another depositor's credited output may have to be
+  accepted by proof before a balance exit).
+
+Keys are derived in the client (`lib/keys.ts`, checked against the Java
+derivations). Each proof is checked against the root before anything is kept.
+A plan that could not be finished (outputs truncated, the claim scan bounded,
+the cap reached) is shown **saved in part** and never replaces the last
+complete set; **Retry** collects again at the same root. **Export** writes the
+exit app's snapshot format (`mode: ANCHORED`). When the browser cannot keep a
+set, it stays in memory and the panel says to export it.
 
 ### Devnet with Yaci DevKit
 
