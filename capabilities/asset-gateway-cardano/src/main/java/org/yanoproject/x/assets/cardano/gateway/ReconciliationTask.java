@@ -196,6 +196,7 @@ final class ReconciliationTask {
         if (openVault.isPresent()) doctor();
         controlsDoctor();
         afterQueueDoctor();
+        inboxDoctor();
         return String.join("; ", reports.stream().map(report -> "vault " + report.vaultId() + " "
                 + report.verdict() + persistence(report)).toList());
     }
@@ -463,6 +464,34 @@ final class ReconciliationTask {
                 if (!line.equals(lastAfterQueue) && !line.isEmpty()) LOG.warn("{}", line);
                 lastAfterQueue = line;
             });
+        } catch (RuntimeException unavailable) {
+            // The doctor reads only.
+        }
+    }
+
+    private volatile ForcedInboxGuard inboxGuard;
+    private List<ForcedInboxGuard.Orphan> lastOrphans = List.of();
+
+    /** ADR-059 R5 / I24: the doctor also checks the forced inbox for requests the ledger never recorded. */
+    void useInboxGuard(ForcedInboxGuard guard) {
+        this.inboxGuard = guard;
+    }
+
+    /** The orphans the last pass found (logged loudly whenever the set changes). */
+    List<ForcedInboxGuard.Orphan> inboxOrphans() {
+        return lastOrphans;
+    }
+
+    private void inboxDoctor() {
+        ForcedInboxGuard guard = inboxGuard;
+        if (guard == null) return;
+        try {
+            ForcedInboxGuard.Scan scan = guard.scan();
+            if (scan.unknown().isPresent()) return;
+            if (!scan.orphans().equals(lastOrphans) && !scan.orphans().isEmpty()) {
+                LOG.error("{}", guard.describe(scan.orphans()));
+            }
+            lastOrphans = scan.orphans();
         } catch (RuntimeException unavailable) {
             // The doctor reads only.
         }

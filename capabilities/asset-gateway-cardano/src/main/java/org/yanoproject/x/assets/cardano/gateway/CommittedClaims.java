@@ -242,8 +242,8 @@ final class CommittedClaims implements SettleBodyCheck.Committed, AcceptBodyChec
 
     /**
      * ADR-065 D6 gates 2 and 3: which of the open vault's shard bootstrap and anchor bootstrap the ledger has recorded
-     * ({@code ap/open-vault-gate}, {@code [1, shard_bootstrap_tx, anchor_bootstrap_tx, height, anchor_advance_tx]}, each
-     * transaction empty until recorded); empty when the read fails or does not decode.
+     * ({@code ap/open-vault-gate}, {@code [1, shard_bootstrap_tx, anchor_bootstrap_tx, height, anchor_advance_tx]},
+     * each transaction empty until recorded); empty when the read fails or does not decode.
      */
     Optional<Gate> openVaultGate() {
         Optional<byte[]> answer = payload(OPEN_VAULT_GATE, new byte[0]);
@@ -376,6 +376,21 @@ final class CommittedClaims implements SettleBodyCheck.Committed, AcceptBodyChec
             }
         }
         return Optional.of(paid);
+    }
+
+    /** The payments ledger's view of one forced-request record ({@code forced/<requestId>}). */
+    static final String FORCED = "asset-payments/forced";
+
+    /**
+     * Whether committed state holds the {@code forced/<requestId>} record (ADR-059 R3), through the ledger's scoped
+     * view (a composite component's physical key); empty when the query fails or answers something that is not the
+     * view's {@code [bstr]}.
+     */
+    Optional<Boolean> forcedRecorded(Hash32 requestId) {
+        return payload(FORCED, requestId.bytes()).flatMap(bytes -> {
+            if (bytes.length < 2 || (bytes[0] & 0xff) != 0x81 || (bytes[1] & 0xe0) != 0x40) return Optional.empty();
+            return Optional.of((bytes[1] & 0xff) != 0x40);
+        });
     }
 
     private Optional<byte[]> payload(String path, byte[] request) {

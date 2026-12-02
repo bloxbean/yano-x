@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicReference;
@@ -165,7 +166,7 @@ final class ExitRelayTask {
         List<ExitRelayer.Candidate> reserved = index.get().reserved(pins.vaultId());
         if (reserved.isEmpty()) return "no reserved claims";
         Shards shards = shards(pins, reserved, index.get());
-        long slot = node.settings().slots().slotAt(node.clock().getAsLong());
+        long slot = NodeL1View.buildSlot(node.settings().slots(), node.clock().getAsLong(), node.l1());
         long validFrom = Math.max(0, slot - 60);
         List<ExitRelayer.Batch> batches = ExitRelayer.plan(shards.relayable(), pins, exitMode,
                 anchor.get().datum().height(), anchoredStatus.get(), node.timeOf(validFrom), shards.mirrors()::get);
@@ -181,6 +182,11 @@ final class ExitRelayTask {
      */
     private String relayFrozen(VaultPins pins, Supplier<Optional<CommittedClaims.Index>> claims,
                                ResolvedOutput exitMode, UserExits.Mode mode) throws Exception {
+        // No exit-mode rule reads the clock: the window starts at the later of the wall clock and the applied L1 tip,
+        // and waits while the tip cannot be read (Codex R3: a slot-0 window would expire at once, and its TTL could
+        // overwrite a persisted one). It starts at the selected slot itself (D9; Codex R4).
+        OptionalLong tip = node.l1().appliedTipSlot();
+        if (tip.isEmpty()) return "waiting: the applied L1 tip cannot be read, so no exit-mode window can be chosen";
         StateProof.Source frozen = NodeStateProofs.at(mode.frozenHeight(), mode.frozenRoot(), node.proofs());
         if (frozen.inclusion(pins.domainStatusKey()).isEmpty()) {
             // The node keeps every proof from the frozen height on once the ledger records exit mode (D8g §7); proofs
@@ -205,10 +211,8 @@ final class ExitRelayTask {
                     : "nothing to relay from the frozen root now: shards " + shards.waiting() + " wait for a pending"
                     + " payout";
         }
-        // No exit-mode rule reads the clock: the window starts at the later of the wall clock and the applied L1 tip.
-        long slot = Math.max(node.settings().slots().slotAt(node.clock().getAsLong()),
-                node.l1().appliedTipSlot().orElse(0));
-        long validFrom = Math.max(0, slot - 60);
+        long slot = Math.max(node.settings().slots().slotAt(node.clock().getAsLong()), tip.getAsLong());
+        long validFrom = slot;
         return submit(pins, batches, shards, exitMode, exitMode, validFrom, slot,
                 (context, batch, mirror) -> ExitRelayer.buildFrozen(context, batch, frozen, mirror, node.evaluator()),
                 " (exit mode, frozen height " + mode.frozenHeight() + ")");
@@ -311,6 +315,10 @@ final class ExitRelayTask {
             used.add(batch.shardIndex());
             relayed.add("relayed " + built.get().claimIds().size() + " on shard " + batch.shardIndex() + " in "
                     + built.get().txId() + note);
+        }
+        // Codex R5: a stopped shard is reported whatever else the pass did.
+        if (!shards.stopped().isEmpty()) {
+            relayed.add("shards " + shards.stopped() + " stopped: their mirrors miss the live root");
         }
         return String.join(", ", relayed);
     }

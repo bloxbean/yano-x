@@ -41,6 +41,7 @@ import org.yanoproject.api.utxo.model.Outpoint;
 import org.yanoproject.api.utxo.model.Utxo;
 import org.yanoproject.x.assets.cardano.support.settlement.GatewayPlutus;
 import org.yanoproject.x.assets.cardano.support.settlement.PayoutTxBuilder;
+import org.yanoproject.x.assets.cardano.support.settlement.AcceptTxBuilder;
 import org.yanoproject.x.assets.cardano.support.settlement.ResolvedOutput;
 import org.yanoproject.x.assets.cardano.support.settlement.ShardMirror;
 import org.yanoproject.x.assets.contracts.AssetId;
@@ -99,6 +100,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * ADR-059 M4 part 2 stage 3a at runtime, through the real factory, over an L1 whose vault and shard scripts are the
@@ -445,6 +447,8 @@ class AssetSettlementTasksTest {
         org.yanoproject.x.assets.contracts.AssetAccounts.VaultCounters counters =
                 org.yanoproject.x.assets.contracts.AssetAccounts.VaultCounters.ZERO;
         long height = 1_000;
+        /** The forced requests whose {@code forced/<requestId>} record is committed. */
+        final Set<Hash32> forcedRecords = new HashSet<>();
         /** A consumer that does not serve the exit-mode flag (O18), or whose flag query is busy (Q47). */
         boolean exitModeUnserved;
         boolean exitModeBusy;
@@ -467,6 +471,15 @@ class AssetSettlementTasksTest {
                 case SettlementQueries.DEPOSIT -> Optional.ofNullable(deposits.get(Hash32.of(request)))
                         .map(DepositRecordV1::encode).orElse(new byte[0]);
                 // The payments ledger answers the exit-mode flag on every chain (empty until the freeze).
+                case CommittedClaims.FORCED -> {
+                    byte[] record = forcedRecords.contains(Hash32.of(request)) ? new byte[] {(byte) 0x85, 0x01}
+                            : new byte[0];
+                    byte[] out = new byte[2 + record.length];
+                    out[0] = (byte) 0x81;
+                    out[1] = (byte) (0x40 | record.length);
+                    System.arraycopy(record, 0, out, 2, record.length);
+                    yield out;
+                }
                 case CommittedClaims.EXIT_MODE -> {
                     if (exitModeUnserved) {
                         throw new org.yanoproject.x.framework.api.appchain.AppQueryException(
@@ -1287,7 +1300,9 @@ class AssetSettlementTasksTest {
         ClaimLeafV1 other = reserve(6, 6, 900, NOW - HOUR, relayerNode);
         freeze();
         String outcome = relayer.runOnce();
-        assertThat(outcome).as(outcome).startsWith("relayed 1 on shard 6");
+        // Codex R5: the stopped shard is reported beside the relay.
+        assertThat(outcome).as(outcome).startsWith("relayed 1 on shard 6")
+                .endsWith("shards [3] stopped: their mirrors miss the live root");
         assertThat(paidBy(submitted.getFirst())).containsExactly(other.claimId());
     }
 
@@ -1301,15 +1316,43 @@ class AssetSettlementTasksTest {
         Node relayerNode = new Node(MEMBER_SEED);
         reserve(3, 7, 900, NOW - HOUR, relayerNode);
         freeze();
+        long first = now / 1_000 + 86_400;
+        frozenTipSlot = first; // the node starts while L1 time runs a day ahead of its wall clock
         ExitRelayTask relayer = relayerOf(relayerNode, Map.of());
-        long tip = now / 1_000 + 86_400;
+        // Codex R1: with no TTL file the grace runs past the first tip read plus the longest window (600 slots), not
+        // past the wall clock's start slot, which an L1 a day ahead has long passed.
+        assertThat(relayer.runOnce()).isEqualTo(OwnerAssembly.WARMING_UP);
+        long tip = first + 601;
         frozenTipSlot = tip;
 
         assertThat(relayer.runOnce()).startsWith("relayed 1 on shard 3");
 
+        // Codex R4: the window is [selected slot, selected slot + validity-window-slots].
         var body = tx(submitted.getFirst()).getBody();
-        assertThat(body.getValidityStartInterval()).isEqualTo(tip - 60);
-        assertThat(body.getTtl()).isGreaterThan(tip);
+        assertThat(body.getValidityStartInterval()).isEqualTo(tip);
+        assertThat(body.getTtl()).isEqualTo(tip + 600);
+    }
+
+    /**
+     * Codex R3: after the grace, a view whose applied tip cannot be read defers exit-mode assembly instead of choosing
+     * a slot-0 window that has already expired (and whose TTL could overwrite a persisted one); so does the acceptor.
+     */
+    @Test
+    void inExitModeAnUnreadableTipDefersAssembly() throws Exception {
+        seed();
+        Node relayerNode = new Node(MEMBER_SEED);
+        freeze();
+        AssetSettlementExecutorFactory.CosignOnly product = (AssetSettlementExecutorFactory.CosignOnly) product(
+                relayerNode, false, true);
+        ExitRelayTask relayer = product.relayer().orElseThrow();
+        assertThat(relayer.runOnce()).isEqualTo("no reserved claims"); // past the grace
+        reserve(3, 8, 900, NOW - HOUR, relayerNode);
+        deposit(0, 900, DepositAdmission.Reason.NONE, relayerNode);
+        storeDisabled = true;
+
+        assertThat(relayer.runOnce()).startsWith("waiting: the applied L1 tip cannot be read");
+        assertThat(product.acceptor().orElseThrow().runOnce()).startsWith("waiting: the applied L1 tip cannot");
+        assertThat(submitted).isEmpty();
     }
 
     /**
@@ -1341,6 +1384,92 @@ class AssetSettlementTasksTest {
         assertThat(references(accept)).noneMatch(ref -> ref.startsWith("63".repeat(32)));
         assertThat(relayerNode.proofHeights).isNotEmpty().containsOnly(frozenHeight);
         assertThat(product.acceptor().orElseThrow().runOnce()).isEqualTo("nothing to accept");
+    }
+
+    // ------------------------------------------------------------------ the forced inbox guard (R5 / I24)
+
+    static final byte[] INBOX_HASH = filled(28, 0x51);
+
+    /** An output at the forced inbox carrying request {@code requestId}, created at L1 time {@code atMs}. */
+    void inboxRequest(int index, Hash32 requestId, long atMs) {
+        Utxo base = utxo("6e".repeat(32), index, enterprise(INBOX_HASH), 1_800_000,
+                asset(HexFormat.of().formatHex(INBOX_HASH), requestId.hex(), 1), null, null);
+        put(new Utxo(base.outpoint(), base.address(), base.lovelace(), base.assets(), null, null, null, null, false,
+                atMs / 1_000, 10, "bb".repeat(32)));
+    }
+
+    /** The guard as the factory builds it on {@code node}, its settings parsed without the inbox (no derivation). */
+    Optional<ForcedInboxGuard> guard(Node node) throws Exception {
+        Map<String, String> config = config(false, false);
+        AssetSettlementSettings settings = AssetSettlementSettings.parse(config);
+        NodeL1View l1 = new NodeL1View(node.l1UtxoView());
+        CommittedClaims committed = new CommittedClaims((path, request) ->
+                node.query(settings.layout().queryPath(path), request).payload());
+        Map<String, String> withInbox = new LinkedHashMap<>(config);
+        withInbox.put(AssetSettlementSettings.FORCED_INBOX, HexFormat.of().formatHex(INBOX_HASH));
+        return AssetSettlementExecutorFactory.inboxGuard(withInbox, settings, node, l1, committed);
+    }
+
+    /**
+     * M4a E1: a request minted before the chain followed L1 is never recorded, and after the deadline anyone could end
+     * the domain with it. Before the chain's first anchor the node refuses to start: anchoring never begins on such a
+     * domain. A recorded request, and one still within the stability window plus the margin, do not refuse.
+     */
+    @Test
+    void anUnrecordedOldInboxRequestRefusesTheStartBeforeTheFirstAnchor() throws Exception {
+        seed();
+        Node node = new Node(MEMBER_SEED);
+        Hash32 recorded = Hash32.of(filled(32, 0x71));
+        Hash32 young = Hash32.of(filled(32, 0x72));
+        node.ledger.forcedRecords.add(recorded);
+        inboxRequest(0, recorded, NOW - 2 * HOUR);
+        inboxRequest(1, young, NOW - 60_000);
+        assertThat(guard(node)).isPresent(); // no live anchor, but nothing orphaned
+
+        Hash32 orphan = Hash32.of(filled(32, 0x73));
+        inboxRequest(2, orphan, NOW - 2 * HOUR);
+        assertThatThrownBy(() -> guard(node)).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(orphan.hex()).hasMessageContaining("R5/I24")
+                .hasMessageContaining("redo the launch ceremony with fresh seed outpoints");
+    }
+
+    /**
+     * After launch an orphan would refuse every node and leave the requests still in flight unrecorded, so the check is
+     * a loud alert instead: the node starts, and the reconciliation doctor names the orphan in every pass.
+     */
+    @Test
+    void afterLaunchAnOrphanIsAnAlertAndTheReconciliationDoctorNamesIt() throws Exception {
+        seed();
+        anchor();
+        Node node = new Node(MEMBER_SEED);
+        Hash32 orphan = Hash32.of(filled(32, 0x74));
+        inboxRequest(0, orphan, NOW - 2 * HOUR);
+        ForcedInboxGuard guard = guard(node).orElseThrow();
+
+        assertThat(guard.scan().orphans()).extracting(ForcedInboxGuard.Orphan::requestId).containsExactly(orphan);
+        ReconciliationTask doctor = new ReconciliationTask(new NodeL1View(node.l1UtxoView()),
+                new CommittedClaims((path, request) -> node.query(path, request).payload()),
+                AssetSettlementSettings.parse(config(false, false)).pins(), Optional.empty(), () -> now);
+        doctor.useInboxGuard(guard);
+        doctor.runOnce();
+        assertThat(doctor.inboxOrphans()).extracting(ForcedInboxGuard.Orphan::requestId).containsExactly(orphan);
+        node.ledger.forcedRecords.add(orphan);
+        doctor.runOnce();
+        assertThat(doctor.inboxOrphans()).isEmpty();
+    }
+
+    /** ADR-066 D8: on a composite chain the record is read through the component's scoped view. */
+    @Test
+    void onACompositeChainTheInboxGuardReadsTheComponentsRecords() throws Exception {
+        useLayout(ProofKeyLayout.composite("payments"));
+        seed();
+        Node node = new Node(MEMBER_SEED);
+        Hash32 recorded = Hash32.of(filled(32, 0x75));
+        node.ledger.forcedRecords.add(recorded);
+        inboxRequest(0, recorded, NOW - 2 * HOUR);
+
+        assertThat(guard(node).orElseThrow().scan().orphans()).isEmpty();
+        assertThat(node.queried).contains("components/payments/" + CommittedClaims.FORCED);
     }
 
     /** Replaces the vault's accepted custody with outputs of these lovelace amounts, each with plenty of USDM. */
@@ -2126,16 +2255,48 @@ class AssetSettlementTasksTest {
             if (batch.size() > 2) throw new PayoutTxBuilder.FundingShort("funding does not cover the fee");
             throw new PayoutTxBuilder.BuildException("stopped at " + batch.size());
         });
-        assertThat(tried).containsExactly(8, 4, 2);
-        assertThat(funded.failure()).isEqualTo("stopped at 2");
+        // A batch that fails for its own reason is retried one deposit at a time (Codex R2).
+        assertThat(tried).containsExactly(8, 4, 2, 1, 1, 1, 1, 1, 1, 1, 1);
+        assertThat(funded.failure()).isEqualTo("stopped at 1");
 
         tried.clear();
         DepositAcceptor.Attempt limited = DepositAcceptor.build(deposits, 8, batch -> {
             tried.add(batch.size());
             throw new PayoutTxBuilder.LimitExceeded("too large");
         });
-        assertThat(tried).containsExactly(8, 4, 2, 1);
+        assertThat(tried).containsExactly(8, 4, 2, 1, 1, 1, 1, 1, 1, 1, 1);
         assertThat(limited.failure()).isEqualTo("too large");
+
+        // Short funding is no deposit's fault: the singleton walk stops at once.
+        tried.clear();
+        DepositAcceptor.Attempt unfunded = DepositAcceptor.build(deposits, 8, batch -> {
+            tried.add(batch.size());
+            throw new PayoutTxBuilder.FundingShort("no funds");
+        });
+        assertThat(tried).containsExactly(8, 4, 2, 1);
+        assertThat(unfunded.failure()).isEqualTo("no funds");
+    }
+
+    /**
+     * Codex R2: one deposit that can never be accepted (below the continuation minimum after a min-UTxO rise) no longer
+     * starves the rest: after the first singleton fails for its own reason, the next candidate of the window is built,
+     * and still only one Accept results.
+     */
+    @Test
+    void anUnbuildableDepositDoesNotStarveTheNextOne() {
+        List<ResolvedOutput> deposits = Collections.nCopies(3, null);
+        AcceptTxBuilder.Built ok = new AcceptTxBuilder.Built(new Transaction(), new byte[0], Hash32.of(new byte[32]),
+                List.of(), List.of(), List.of(), BigInteger.ZERO, List.of());
+        List<Integer> tried = new ArrayList<>();
+        DepositAcceptor.Attempt attempt = DepositAcceptor.build(deposits, 3, batch -> {
+            tried.add(batch.size());
+            if (tried.size() <= 3) {
+                throw new PayoutTxBuilder.BuildException("the continuation is below its minimum");
+            }
+            return ok;
+        });
+        assertThat(tried).containsExactly(3, 1, 1, 1);
+        assertThat(attempt.built()).isSameAs(ok);
     }
 
     /** Fable P3-3 (r22): a StackOverflowError of one pass is logged like any failure; the timer keeps running. */
