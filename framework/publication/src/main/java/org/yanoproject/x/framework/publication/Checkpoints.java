@@ -13,7 +13,6 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
-import java.util.function.Consumer;
 
 /**
  * Writer and strict reader of checkpoints: a {@link CheckpointManifest} plus its parts,
@@ -24,12 +23,6 @@ import java.util.function.Consumer;
  * manifest.</p>
  */
 public final class Checkpoints {
-
-    /** A re-iterable, path-ordered source of entries (a trie walk). Each pass must yield the same entries. */
-    @FunctionalInterface
-    public interface EntrySource {
-        void forEach(Consumer<StateEntry> action);
-    }
 
     /** Where part bytes go. The writer closes each stream it opens. */
     @FunctionalInterface
@@ -42,12 +35,12 @@ public final class Checkpoints {
 
     /** Writes every part of a checkpoint of {@code entries} and returns its manifest. */
     public static CheckpointManifest write(PublicationIdentity identity, byte[] stateRoot,
-                                           DisclosureRules disclosure, EntrySource entries, PartSink sink) {
+                                           DisclosureRules disclosure, StateEntrySource entries, PartSink sink) {
         return write(identity, stateRoot, disclosure, entries, sink, PublicationFormat.PART_TARGET_BYTES);
     }
 
     static CheckpointManifest write(PublicationIdentity identity, byte[] stateRoot, DisclosureRules disclosure,
-                                    EntrySource entries, PartSink sink, long partTargetBytes) {
+                                    StateEntrySource entries, PartSink sink, long partTargetBytes) {
         Objects.requireNonNull(identity, "identity");
         Objects.requireNonNull(disclosure, "disclosure");
         Objects.requireNonNull(sink, "sink");

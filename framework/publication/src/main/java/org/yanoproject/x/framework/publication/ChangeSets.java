@@ -33,6 +33,12 @@ public final class ChangeSets {
      * {@code header.entryCount()} entries.
      */
     public static ObjectDigest write(OutputStream out, ChangeSetHeader header, Iterable<? extends StateEntry> entries) {
+        Objects.requireNonNull(entries, "entries");
+        return write(out, header, (StateEntrySource) entries::forEach);
+    }
+
+    /** {@link #write(OutputStream, ChangeSetHeader, Iterable)} over a streaming source, iterated once. */
+    public static ObjectDigest write(OutputStream out, ChangeSetHeader header, StateEntrySource entries) {
         Objects.requireNonNull(header, "header");
         ObjectDigest.Digester digester = new ObjectDigest.Digester(Objects.requireNonNull(out, "out"));
         CanonicalCborWriter writer = new CanonicalCborWriter(digester);
@@ -44,9 +50,9 @@ public final class ChangeSets {
         writer.writeUint(header.entryCount());
         writer.writeArrayHeader(header.entryCount());
         EntryOrder order = new EntryOrder(header.disclosure(), true);
-        long written = 0;
-        for (StateEntry entry : entries) {
-            if (++written > header.entryCount()) {
+        long[] written = {0};
+        entries.forEach(entry -> {
+            if (++written[0] > header.entryCount()) {
                 throw new IllegalArgumentException("more entries than the header's count");
             }
             order.check(entry);
@@ -54,8 +60,8 @@ public final class ChangeSets {
             if (digester.size() > PublicationFormat.MAX_OBJECT_BYTES) {
                 throw new IllegalArgumentException("change set exceeds the 4 GiB format limit");
             }
-        }
-        if (written != header.entryCount()) {
+        });
+        if (written[0] != header.entryCount()) {
             throw new IllegalArgumentException("fewer entries than the header's count");
         }
         return digester.digest();

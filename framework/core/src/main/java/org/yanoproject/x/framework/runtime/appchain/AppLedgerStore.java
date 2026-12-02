@@ -246,6 +246,19 @@ public final class AppLedgerStore implements AutoCloseable {
         return stateBackend;
     }
 
+    /**
+     * The exporter of this ledger's published state (ADR-059 addition 14): change sets, checkpoints and export
+     * leases. Only the MPF profile publishes state.
+     *
+     * @throws UnsupportedOperationException on another state commitment profile
+     */
+    public StateExporter stateExporter() {
+        if (!(stateBackend instanceof MpfAuthenticatedStateBackend mpf)) {
+            throw new UnsupportedOperationException("state publication needs the mpf-blake2b256-v1 profile");
+        }
+        return new StateExporter(this, mpf);
+    }
+
     byte[] snapshotNode(byte[] key) {
         return get(snapshotNodesCf, key, "read authenticated snapshot node");
     }

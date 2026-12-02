@@ -6,7 +6,8 @@ description = 'Published app-chain state: formats, disclosure rules, CIDs, the p
 // the MPF library's runtime path) supplies the streaming blake2b-256 digest.
 dependencies {
     api project(':framework:api')
-    api libs.cardano.client.mpf
+    // The MPF library's optional PlutusData formatter is for Cardano adapters only, as in framework/core.
+    api(libs.cardano.client.mpf) { exclude group: 'com.bloxbean.cardano', module: 'cardano-client-plutus' }
     implementation libs.cardano.client.crypto
     implementation libs.bouncycastle.bcprov
 
