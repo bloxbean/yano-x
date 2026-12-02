@@ -159,6 +159,8 @@ final class StatePublicationWorker implements AutoCloseable {
     private final Map<String, Long> verifiedAt = new ConcurrentHashMap<>();
     /** Checkpoint roots already found retrievable from min-retrievable stores. */
     private final Set<String> retrievableCheckpoints = ConcurrentHashMap.newKeySet();
+    /** Manifests fetched from a store for checkpoints this node did not export itself. */
+    private final Map<String, CheckpointManifest> fetchedManifests = new ConcurrentHashMap<>();
     private final AtomicLong lastBackfillAt = new AtomicLong(Long.MIN_VALUE / 2);
     private volatile Future<?> backfillRun;
     private volatile long backfillStartedAt;
@@ -643,9 +645,6 @@ final class StatePublicationWorker implements AutoCloseable {
      * to {@value #REVALIDATE_BUDGET_BYTES} bytes a run. Moves the cutoff, then recomputes the flags.
      */
     void backfill() {
-        independentBlocksCutoff = false;
-        repairCheckpointParts();
-        moveCutoff();
         List<Obligation> entries;
         synchronized (this) {
             entries = List.copyOf(obligations.values());
@@ -714,11 +713,15 @@ final class StatePublicationWorker implements AutoCloseable {
         if (revalidate) {
             lastRevalidationAt = now;
         }
+        // F-1: change sets first, so a large checkpoint can never starve them; then the checkpoint work.
+        independentBlocksCutoff = false;
+        repairCheckpointParts();
+        moveCutoff();
+        lagging = lagging || independentBlocksCutoff;
         if (pending != backfillPending || lagging != independentLagging) {
             log.warn("App-chain '{}': publication backfill pending={}, independent store lagging={}", chainId,
                     pending, lagging);
         }
-        lagging = lagging || independentBlocksCutoff;
         backfillPending = pending;
         independentLagging = lagging;
     }
@@ -839,9 +842,17 @@ final class StatePublicationWorker implements AutoCloseable {
         return true;
     }
 
+    /**
+     * F-1: an object already read back correctly on a target counts as served without another read, until that
+     * target fails or {@link #requestBackfill} asks, as in the obligation loop.
+     */
+    private boolean served(PublicationStores.Target target, String key, ObjectDigest digest) {
+        return verifiedAt.getOrDefault(key + "|" + target.alias(), 0L) > 0 || readsBack(target, key, digest);
+    }
+
     private boolean serves(PublicationStores.Target target, String key, ObjectDigest digest, Path source,
                            boolean writes) {
-        if (readsBack(target, key, digest)) {
+        if (served(target, key, digest)) {
             return true;
         }
         return writes && source != null && Files.isRegularFile(source) && target.store().canWrite()
@@ -854,11 +865,11 @@ final class StatePublicationWorker implements AutoCloseable {
             if (!target.config().independent()) {
                 continue;
             }
-            if (!readsBack(target, PublicationKeys.manifest(identity, checkpoint.root()), manifest.digest())) {
+            if (!served(target, PublicationKeys.manifest(identity, checkpoint.root()), manifest.digest())) {
                 return false;
             }
             for (int i = 0; i < manifest.parts().size(); i++) {
-                if (!readsBack(target, PublicationKeys.part(identity, checkpoint.root(), i),
+                if (!served(target, PublicationKeys.part(identity, checkpoint.root(), i),
                         manifest.parts().get(i).digest())) {
                     return false;
                 }
@@ -873,8 +884,44 @@ final class StatePublicationWorker implements AutoCloseable {
             return true;
         }
         String manifestKey = PublicationKeys.manifest(identity, checkpoint.root());
-        CheckpointManifest manifest = null;
+        CheckpointManifest manifest = knownManifest(checkpoint, manifestKey);
         Set<String> serving = new HashSet<>();
+        if (manifest != null) {
+            for (PublicationStores.Target target : stores.targets()) {
+                boolean parts = served(target, manifestKey, manifest.digest());
+                for (int i = 0; parts && i < manifest.parts().size(); i++) {
+                    parts = served(target, PublicationKeys.part(identity, checkpoint.root(), i),
+                            manifest.parts().get(i).digest());
+                }
+                if (parts && (!mainnet || !target.file())) {
+                    serving.add(target.targetId());
+                }
+            }
+        }
+        if (serving.size() >= minRetrievable && manifest != null && independentsServe(checkpoint, manifest)) {
+            retrievableCheckpoints.add(id);
+            return true;
+        }
+        if (serving.size() >= minRetrievable) {
+            // Retrievable, but an independent store cannot rebuild from it yet: the cutoff stays (V-1).
+            independentBlocksCutoff = true;
+        }
+        return false;
+    }
+
+    /**
+     * The checkpoint's manifest: this node's own export when it has one, else the first one a store serves for that
+     * root (remembered; every target is then checked against its digest).
+     */
+    private CheckpointManifest knownManifest(Point checkpoint, String manifestKey) {
+        CheckpointJob job = checkpoints.get(checkpoint.hex());
+        if (job != null && job.manifest != null) {
+            return job.manifest;
+        }
+        CheckpointManifest remembered = fetchedManifests.get(checkpoint.hex());
+        if (remembered != null) {
+            return remembered;
+        }
         for (PublicationStores.Target target : stores.targets()) {
             try {
                 Optional<InputStream> opened = target.store().open(manifestKey, Optional.empty(),
@@ -887,33 +934,15 @@ final class StatePublicationWorker implements AutoCloseable {
                     bytes = in.readNBytes(PublicationFormat.MAX_MANIFEST_BYTES + 1);
                 }
                 CheckpointManifest decoded = CheckpointManifest.decode(bytes);
-                if (!Arrays.equals(decoded.stateRoot(), checkpoint.root())) {
-                    continue;
-                }
-                boolean parts = true;
-                for (int i = 0; parts && i < decoded.parts().size(); i++) {
-                    parts = readsBack(target, PublicationKeys.part(identity, checkpoint.root(), i),
-                            decoded.parts().get(i).digest());
-                }
-                if (parts && (manifest == null || manifest.equals(decoded))) {
-                    manifest = decoded;
-                    if (!mainnet || !target.file()) {
-                        serving.add(target.targetId());
-                    }
+                if (Arrays.equals(decoded.stateRoot(), checkpoint.root())) {
+                    fetchedManifests.put(checkpoint.hex(), decoded);
+                    return decoded;
                 }
             } catch (IOException | RuntimeException unreadable) {
-                // not from this target
+                // try the next target
             }
         }
-        if (serving.size() >= minRetrievable && manifest != null && independentsServe(checkpoint, manifest)) {
-            retrievableCheckpoints.add(id);
-            return true;
-        }
-        if (serving.size() >= minRetrievable) {
-            // Retrievable, but an independent store cannot rebuild from it yet: the cutoff stays (V-1).
-            independentBlocksCutoff = true;
-        }
-        return false;
+        return null;
     }
 
     private Path reexport(Obligation entry) {
