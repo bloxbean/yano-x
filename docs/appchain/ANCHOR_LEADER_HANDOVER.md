@@ -99,9 +99,11 @@ distinct stores. When too few stores answer:
   backlog at 200M payments a month takes about 5 steps.
 
 Members whose stores are down see the same: they answer PENDING (no signature) and retry with a backoff from 30 s to
-5 min, each read bounded by `verify-timeout-ms`. The PENDING reason, logged at DEBUG, names the store aliases the
-member could not read, for example `read back from 1 of 2 stores (unreadable: b)`. A member never signs bytes it has
-not read back, and never refuses bytes that match its own.
+5 min, each read bounded by `verify-timeout-ms`. The PENDING reason names the store aliases the member could not
+read, for example `read back from 1 of 2 stores (unreadable: b)`; before the member's first read-back finishes it is
+`read-back in progress`. The member logs it at INFO whenever it changes and shows it in its own status as
+`anchor.publication.lastPendingReason`, with `lastPendingTargetHeight` and `lastPendingSinceMs`, until its next
+signature or refusal. A member never signs bytes it has not read back, and never refuses bytes that match its own.
 
 **Act on the outage, in this order:** fix the store; or relocate (O1 below); or, if neither is possible in time,
 coordinate the override.
@@ -252,7 +254,7 @@ The `anchor` object appears on the leader, and on a member once it has adopted t
 | Fee wallet | Not exposed; watch the wallet's balance on L1. |
 | Anchor floor off on a pruning member | A startup failure in `member-retention` and on `published` co-signers. |
 | Publication failing | `anchor.publication.publicationFailures` (a count), `targetHeight` and `targetState` (`NEW`, `WORKING`, `READY` or `FAILED`), and the log line above. |
-| Member verification pending | `anchor.cosignPending` on the leader during a round (signatures collected / signers); on a member, the DEBUG log's PENDING reason names the unreadable stores. |
+| Member verification pending | `anchor.cosignPending` on the leader during a round (signatures collected / signers); on a member, `anchor.publication.lastPendingReason` (and the INFO log) names the unreadable stores, with `lastPendingSinceMs`. |
 | `PUBLICATION_MISMATCH` | `anchor.publication.publicationMismatches` (a count), `lastPublicationRefusal`, and `lastCosignRefusalKind: publication` on members. Page on any increase. |
 | Store unreachable | `anchor.publication.storeUp.<alias>`: `false` when the last read-back from that store did not return the expected bytes. `cidMismatch` lists IPFS aliases whose Kubo reported another CID. |
 | Store count equals `min-retrievable` | A startup warning only, counted by distinct `target-id`. A store without a read endpoint is a separate startup warning. |
