@@ -614,17 +614,14 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
         }
         // Receipt encoding is part of approval, never a fallible operation after component commits.
         // No broad catch surrounds commit: remaining failures are infrastructure/invariant failures.
+        // ADR-059 §7 framework addition 15, ADR-066 D7 (r16): only an approved cascade commits, plan by plan, and each
+        // plan's outcome records are emitted with its writes, in plan order, under its component's id (the workflow's
+        // view is unscoped, so it is scoped once per plan). A rejected cascade commits and emits nothing.
         if (failure == null) {
             for (Planned plan : plans) {
                 ComponentGeneration generation = generations.get(plan.step.component);
-                TransitionPlans.commit(plan.plan, context.state(generation), context.effects(generation));
-            }
-            // ADR-059 §7 framework addition 15, ADR-066 D7 (r16): once the whole cascade has committed, each plan's
-            // outcome records are emitted in plan order under its component's id. A rejected cascade commits nothing
-            // and so emits nothing.
-            for (Planned plan : plans) {
-                if (plan.plan.outcomes().isEmpty()) continue;
-                TransitionPlans.emitOutcomes(plan.plan, execution.withOutcomeSource(plan.step.component).outcomes());
+                TransitionPlans.commit(plan.plan, context.state(generation), context.effects(generation),
+                        execution.withOutcomeSource(plan.step.component).outcomes());
             }
         }
         context.workflowState().put(WORK_KEY, ByteBuffer.allocate(4).putInt(work.derived).array());

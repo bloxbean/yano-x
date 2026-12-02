@@ -159,10 +159,12 @@ class AssetPaymentsKernelTest {
         assertThat(plan.consumptions()).anyMatch(write -> java.util.Arrays.equals(write.key(),
                 AssetPaymentsContract.usedKey(intentId(transfer))));
         assertThat(plan.effects()).isEmpty();
+        java.util.List<byte[]> emitted = new java.util.ArrayList<>();
         TransitionPlans.commit(plan, view, new AppEffectEmitter() {
             @Override public EffectId emit(EffectIntent intent) { throw new AssertionError("no effect"); }
             @Override public long pendingCount() { return 0; }
-        });
+        }, (key, body) -> emitted.add(body));
+        assertThat(emitted).singleElement().isEqualTo(plan.outcomes().getFirst().body());
         ledger.block(message);
         assertThat(ledger.chain.reason(transfer)).isEmpty();
         assertThat(ledger.ledger.blockOutcomes).singleElement().satisfies(record ->
@@ -336,7 +338,7 @@ class AssetPaymentsKernelTest {
             TransitionPlans.commit(plan, overlay, new AppEffectEmitter() {
                 @Override public EffectId emit(EffectIntent effect) { throw new AssertionError("no effect"); }
                 @Override public long pendingCount() { return 0; }
-            });
+            }, (key, body) -> { });
         }
         ledger.block(one, two);
         assertThat(ledger.chain.reason(first)).isEmpty();
