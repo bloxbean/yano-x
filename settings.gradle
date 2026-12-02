@@ -61,6 +61,7 @@ def yanoXModules = [
         ':connectors:kafka': 'connectors/kafka',
         ':connectors:objectstore-s3': 'connectors/objectstore-s3',
         ':connectors:ipfs': 'connectors/ipfs',
+        ':connectors:publication-file': 'connectors/publication-file',
         ':connectors:effects-cardano': 'connectors/effects-cardano',
         ':ledgers:eutxo:contracts': 'ledgers/eutxo/contracts',
         ':ledgers:eutxo:ledger': 'ledgers/eutxo/ledger',
