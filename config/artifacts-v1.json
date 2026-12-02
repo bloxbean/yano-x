@@ -541,6 +541,14 @@
       "bundleArtifactId": null
     },
     {
+      "modulePath": ":framework:publication",
+      "directory": "framework/publication",
+      "artifactId": "yano-x-appchain-publication",
+      "publicationType": "library",
+      "pluginBundleId": null,
+      "bundleArtifactId": null
+    },
+    {
       "modulePath": ":framework:rest",
       "directory": "framework/rest",
       "artifactId": "yano-x-appchain-rest",
