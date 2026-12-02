@@ -341,8 +341,17 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             throw new IllegalStateException(
                     "asset-payments settings differ from the domain and registry this chain was created with");
         }
-        // ADR-059 D8g §7 (r28), framework addition 12: the per-mode refusals, now that co-signing is known.
-        startupCheck.get().warnings().forEach(warning -> LOG.warn("{}", warning));
+        // ADR-059 D8g §7 (r28), framework addition 12: the per-mode refusals, now that co-signing is known. The host
+        // logs a failed activation by error type only, so a refusal's reason (it names the setting to change and
+        // carries no secret) is logged here before the startup fails.
+        DataAvailability.Startup startup;
+        try {
+            startup = startupCheck.get();
+        } catch (IllegalArgumentException refused) {
+            LOG.error("asset-payments refuses to start: {}", refused.getMessage());
+            throw refused;
+        }
+        startup.warnings().forEach(warning -> LOG.warn("{}", warning));
     }
 
     // ------------------------------------------------------------------ admission (advisory)
