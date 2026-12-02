@@ -404,6 +404,15 @@ public final class ExitAppFixtures {
         return BigInteger.valueOf(value);
     }
 
+    /** Every key and value of a dedicated world's state, for publishing it as a change set (ADR-059 D8g §7). */
+    public static List<byte[][]> entries(Dedicated world) {
+        List<byte[][]> out = new java.util.ArrayList<>();
+        for (MpfTrie.Entry entry : trie(world.w.state).getAllEntries()) {
+            out.add(new byte[][] {entry.getKey(), entry.getValue()});
+        }
+        return out;
+    }
+
     private static MpfTrie trie(PayoutWorld.StateTrie state) {
         try {
             Field field = PayoutWorld.StateTrie.class.getDeclaredField("trie");

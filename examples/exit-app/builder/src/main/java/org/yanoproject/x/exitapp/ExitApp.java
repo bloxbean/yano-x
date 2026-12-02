@@ -28,6 +28,11 @@ import java.util.Optional;
  *   --ui &lt;true|false&gt;       EXIT_APP_UI             serve the bundled web UI at /, default true
  *   --ui-config &lt;file&gt;      EXIT_APP_UI_CONFIG      an exit-app.json served in place of the bundled one (for
  *                                                     a manifestPin or another fee cap); optional
+ *   --published auto|file:&lt;dir&gt; EXIT_APP_PUBLISHED  rebuild the root in use from L1 and published data
+ *                                                     (ADR-059 D8g §7): file:&lt;dir&gt; reads a local file store,
+ *                                                     auto the stores the L1 pointers name; optional
+ *   --published-store &lt;url&gt;  EXIT_APP_PUBLISHED_STORES   an HTTP base URL of published objects; repeatable
+ *   --published-gateway &lt;url&gt; EXIT_APP_PUBLISHED_GATEWAYS an IPFS gateway for objects named by CID; repeatable
  * </pre>
  * The service holds no key, signs nothing and accepts no private key. It refuses to start when the manifest is not
  * valid, when a pinned script does not re-derive from its parameters, or when the manifest's slot conversion
@@ -39,12 +44,14 @@ public final class ExitApp {
 
     /** The parsed configuration. The project id is never logged. */
     record Config(Path manifest, String l1, Optional<String> projectId, List<String> nodes, int port, String bind,
-                  int concurrency, int shardMaxSteps, int claimScanLimit, boolean ui, Optional<Path> uiConfig) {
+                  int concurrency, int shardMaxSteps, int claimScanLimit, boolean ui, Optional<Path> uiConfig,
+                  Optional<String> published, List<String> publishedStores, List<String> publishedGateways) {
         @Override
         public String toString() {
             return "Config[manifest=" + manifest + ", l1=" + l1 + ", projectId=" + (projectId.isPresent() ? "set"
                     : "unset") + ", nodes=" + nodes + ", port=" + port
-                    + ", bind=" + bind + ", ui=" + ui + uiConfig.map(c -> " (config " + c + ")").orElse("") + "]";
+                    + ", bind=" + bind + ", ui=" + ui + uiConfig.map(c -> " (config " + c + ")").orElse("")
+                    + published.map(p -> ", published=" + p).orElse("") + "]";
         }
     }
 
@@ -58,7 +65,9 @@ public final class ExitApp {
         } catch (IllegalArgumentException usage) {
             System.err.println(usage.getMessage());
             System.err.println("usage: exit-app-builder --manifest <file> --l1 <url> [--l1-project-id <id>]"
-                    + " [--node <url>]... [--ui true|false] [--ui-config <file>] [--port 8787] [--bind 127.0.0.1]");
+                    + " [--node <url>]... [--published auto|file:<dir>] [--published-store <url>]..."
+                    + " [--published-gateway <url>]... [--ui true|false] [--ui-config <file>] [--port 8787]"
+                    + " [--bind 127.0.0.1]");
             System.exit(2);
             return;
         }
@@ -77,16 +86,25 @@ public final class ExitApp {
         checkTime(deployment, l1.tip());
         l1.probe(deployment.exitPins().threadAddress(), deployment.open().map(open -> Codec.scriptReward(
                 open.pins().open().exitDelegateHash(), deployment.networkId())));
-        Nodes nodes = config.nodes().isEmpty() ? Nodes.NONE : new Nodes.Http(config.nodes(), manifest.chainId(),
+        Nodes http = config.nodes().isEmpty() ? Nodes.NONE : new Nodes.Http(config.nodes(), manifest.chainId(),
                 deployment.layout());
         ExitPlanner planner = new ExitPlanner(deployment, l1, System::currentTimeMillis, new ExitPlanner.Settings(
                 config.shardMaxSteps(), config.claimScanLimit(), ExitPlanner.Settings.DEFAULT.fundingTarget(),
                 ExitPlanner.Settings.DEFAULT.maxFundingInputs()));
         probeSources(planner, deployment);
+        LOG.info("data availability: {} ({})", deployment.dataAvailability().label(),
+                deployment.dataAvailability().meaning());
+        Optional<PublishedState> published = config.published().map(spec -> new PublishedState(planner,
+                PublishedStores.parse(spec, config.publishedStores(), config.publishedGateways()),
+                Path.of(System.getProperty("java.io.tmpdir"), "exit-app-published"),
+                AnchorThreadWalk.DEFAULT_MAX_STEPS));
+        published.ifPresent(state -> probePublished(state, deployment));
+        Nodes nodes = published.<Nodes>map(state -> Nodes.firstOf(state, http)).orElse(http);
         String version = Optional.ofNullable(ExitApp.class.getPackage().getImplementationVersion()).orElse("dev");
         Optional<WebUi> ui = config.ui() ? WebUi.bundled(config.uiConfig()) : Optional.empty();
         if (config.ui() && ui.isEmpty()) LOG.warn("this jar was built without the web UI; serving the API only");
-        ApiServer server = new ApiServer(planner, nodes, version, config.concurrency(), ui);
+        ApiServer server = new ApiServer(planner, nodes, version, config.concurrency(), ui,
+                new ApiServer.Sources(http.configured(), published));
         int port = server.start(config.bind(), config.port());
         LOG.info("exit-app builder {} for chain {} listening on http://{}:{}/api/ ({} node(s))", version,
                 manifest.chainId(), config.bind(), port, config.nodes().size());
@@ -119,6 +137,24 @@ public final class ExitApp {
         return served;
     }
 
+    /**
+     * Rebuilds the root in use from published data once at startup and logs the outcome. A failure does not stop the
+     * builder (a store may come back, or a snapshot may be uploaded): each request reports it plainly.
+     */
+    static void probePublished(PublishedState published, Deployment deployment) {
+        LOG.info("published data: reading {}", published.stores().describe());
+        if (deployment.dataAvailability() != DataAvailabilityMode.PUBLISHED) {
+            LOG.warn("published data: the manifest states data availability {}, not PUBLISHED; this chain may publish"
+                    + " nothing", deployment.dataAvailability().label());
+        }
+        try {
+            PublishedState.Rebuilt rebuilt = published.current();
+            LOG.info("published data: serves height {} (root {})", rebuilt.height(), Codec.hex(rebuilt.root()));
+        } catch (RuntimeException unavailable) {
+            LOG.warn("published data: not available yet: {}", unavailable.getMessage());
+        }
+    }
+
     /** Refuses to start when the manifest's slot conversion is off the L1 tip by more than a few slots (B3). */
     static void checkTime(Deployment deployment, L1.Tip tip) {
         ExitManifest.TimeConfig time = deployment.time();
@@ -146,7 +182,12 @@ public final class ExitApp {
         int scan = integer(env.getOrDefault("EXIT_APP_CLAIM_SCAN_LIMIT", "256"), "claim-scan-limit");
         String ui = env.getOrDefault("EXIT_APP_UI", "true");
         String uiConfig = env.get("EXIT_APP_UI_CONFIG");
+        String published = env.get("EXIT_APP_PUBLISHED");
+        List<String> stores = list(env.get("EXIT_APP_PUBLISHED_STORES"));
+        List<String> gateways = list(env.get("EXIT_APP_PUBLISHED_GATEWAYS"));
         boolean flagNodes = false;
+        boolean flagStores = false;
+        boolean flagGateways = false;
         for (int i = 0; i < args.length; i++) {
             String flag = args[i];
             if (i + 1 >= args.length) throw new IllegalArgumentException(flag + " needs a value");
@@ -167,6 +208,17 @@ public final class ExitApp {
                 case "--claim-scan-limit" -> scan = integer(value, "claim-scan-limit");
                 case "--ui" -> ui = value;
                 case "--ui-config" -> uiConfig = value;
+                case "--published" -> published = value;
+                case "--published-store" -> {
+                    if (!flagStores) stores.clear();
+                    flagStores = true;
+                    stores.add(value);
+                }
+                case "--published-gateway" -> {
+                    if (!flagGateways) gateways.clear();
+                    flagGateways = true;
+                    gateways.add(value);
+                }
                 default -> throw new IllegalArgumentException("unknown flag " + flag);
             }
         }
@@ -181,9 +233,26 @@ public final class ExitApp {
             throw new IllegalArgumentException("port, concurrency, shard-max-steps or claim-scan-limit out of range");
         }
         if (!ui.equals("true") && !ui.equals("false")) throw new IllegalArgumentException("--ui is true or false");
+        Optional<String> publishedSpec = Optional.ofNullable(published).map(String::trim).filter(p -> !p.isEmpty());
+        if (publishedSpec.isPresent() && !publishedSpec.get().equals("auto")
+                && !publishedSpec.get().startsWith("file:")) {
+            throw new IllegalArgumentException("--published is auto or file:<dir>");
+        }
+        if (publishedSpec.isEmpty() && (!stores.isEmpty() || !gateways.isEmpty())) {
+            throw new IllegalArgumentException("--published-store and --published-gateway need --published");
+        }
         return new Config(Path.of(manifest), l1, Optional.ofNullable(projectId).filter(p -> !p.isBlank()),
                 List.copyOf(nodes), port, bind, concurrency, steps, scan, ui.equals("true"),
-                Optional.ofNullable(uiConfig).filter(c -> !c.isBlank()).map(Path::of));
+                Optional.ofNullable(uiConfig).filter(c -> !c.isBlank()).map(Path::of), publishedSpec,
+                List.copyOf(stores), List.copyOf(gateways));
+    }
+
+    private static List<String> list(String value) {
+        List<String> out = new ArrayList<>();
+        if (value != null && !value.isBlank()) {
+            Arrays.stream(value.split(",")).map(String::trim).filter(v -> !v.isEmpty()).forEach(out::add);
+        }
+        return out;
     }
 
     private static int integer(String value, String what) {

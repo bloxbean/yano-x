@@ -2,12 +2,17 @@ import { Landmark, ShieldCheck, Snowflake } from 'lucide-react';
 import { triggersOf, type ManifestResponse, type StatusResponse } from '../lib/api';
 import type { Deployment } from '../lib/deployment';
 import { formatDuration, formatTime } from '../lib/format';
+import { dataAvailabilityOf, proofSourcesText } from '../lib/trust';
 import { Badge, Card, ErrorBox, Facts, Skeleton } from '../ui';
 
 export const TRUST_LABEL = 'FEDERATED_COSIGNED_WITH_ESCAPE_HATCH';
 
-/** The trust label (ADR-059 D8g §9) and what it means, in plain words. */
-export function TrustPanel() {
+/**
+ * The trust label (ADR-059 D8g §9) and what it means, in plain words, with its data-availability field (r28): read
+ * from the pinned manifest, once the builder has served it.
+ */
+export function TrustPanel({ manifest }: { manifest?: ManifestResponse | null }) {
+  const da = manifest ? dataAvailabilityOf(manifest) : null;
   return (
     <Card className="p-4" data-testid="trust">
       <div className="flex items-start gap-3">
@@ -17,9 +22,20 @@ export function TrustPanel() {
           <p className="text-muted">
             A group of operators co-signs the ledger's state and anchors it on Cardano. You trust them to keep running
             and to anchor honestly. If they stop, censor you or disappear, the escape hatch lets you take your funds
-            out on Cardano with the last anchored state, using only L1 and a saved snapshot. This page and its builder
-            hold no keys: the page checks every transaction itself before your wallet signs it.
+            out on Cardano with the last anchored state, using only L1 and saved or published data. This page and its
+            builder hold no keys: the page checks every transaction itself before your wallet signs it.
           </p>
+          {da && (
+            <div className="space-y-0.5 pt-1" data-testid="data-availability" data-label={da.label}>
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="text-faint">Data availability</span>
+                <Badge tone={da.label === 'PUBLISHED' ? 'accent' : da.label === 'INVALID' ? 'rose' : 'amber'}>
+                  {da.label}</Badge>
+              </div>
+              <p className="text-xs text-muted">{da.meaning}</p>
+              <p className="text-xs text-faint" data-testid="proof-sources">{proofSourcesText(manifest!)}</p>
+            </div>
+          )}
         </div>
       </div>
     </Card>

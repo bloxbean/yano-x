@@ -65,6 +65,11 @@ describe('the exit app', () => {
     expect((await screen.findByTestId('mode-banner')).getAttribute('data-mode')).toBe('NORMAL');
     expect(screen.getByTestId('deployment').textContent).toMatch(/exit-demo/);
     expect(screen.getByTestId('trust').textContent).toMatch(/FEDERATED_COSIGNED_WITH_ESCAPE_HATCH/);
+    // ADR-059 D8g §9 (r28): the data-availability field, from the pinned manifest, and this builder's proof sources.
+    const da = await screen.findByTestId('data-availability');
+    expect(da.getAttribute('data-label')).toBe('PUBLISHED');
+    expect(da.textContent).toMatch(/every operator gone/);
+    expect(screen.getByTestId('proof-sources').textContent).toMatch(/published data rebuilt from L1/);
     expect(screen.getByTestId('triggers').textContent).toMatch(/stale anchor/);
   });
 

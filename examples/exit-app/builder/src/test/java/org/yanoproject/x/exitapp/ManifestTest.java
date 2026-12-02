@@ -110,6 +110,26 @@ class ManifestTest {
         refused(m -> obj(m, "openVault").put("backend", "plutarch"), "openVault.backend", "aiken or julc");
         refused(m -> obj(m, "openVault").put("vaultId", "00".repeat(32)), "openVault.vaultId", "OpenVaultId");
         refused(m -> obj(m, "keys").put("exitPrefix", ""), "keys.exitPrefix", "bytes");
+        refused(m -> m.putObject("dataAvailability").put("mode", "full"), "dataAvailability.mode",
+                "published, member-retention or none");
+        refused(m -> m.putObject("dataAvailability").put("mode", "published").put("checkpointIntervalBlocks", 999),
+                "dataAvailability.checkpointIntervalBlocks", "at least 1000");
+    }
+
+    /** ADR-059 D8g §7 (r28): the optional data-availability mode and the checkpoint interval of published data. */
+    @Test
+    void theDataAvailabilityModeIsOptionalAndDefaultsTheCheckpointInterval() throws Exception {
+        assertThat(Deployment.of(parse(example()), Deployment.EscapeScripts.NONE).dataAvailability())
+                .isEqualTo(DataAvailabilityMode.UNSTATED);
+        ObjectNode stated = example();
+        stated.putObject("dataAvailability").put("mode", "member-retention");
+        Deployment deployment = Deployment.of(parse(stated), Deployment.EscapeScripts.NONE);
+        assertThat(deployment.dataAvailability().label()).isEqualTo("MEMBER_RETENTION");
+        assertThat(deployment.checkpointIntervalBlocks()).isEqualTo(86_400);
+        stated.putObject("dataAvailability").put("mode", "none").put("checkpointIntervalBlocks", 5_000);
+        Deployment none = Deployment.of(parse(stated), Deployment.EscapeScripts.NONE);
+        assertThat(none.dataAvailability().label()).isEqualTo("OPERATORS_ONLY");
+        assertThat(none.checkpointIntervalBlocks()).isEqualTo(5_000);
     }
 
     @Test

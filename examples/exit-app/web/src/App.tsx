@@ -131,7 +131,7 @@ function Main({ config, onBuilderUrl }: { config: AppConfig; onBuilderUrl: (url:
 
       <BuilderSetting config={config} onChange={onBuilderUrl} />
       <BuilderWarnings config={config} />
-      <TrustPanel />
+      <TrustPanel manifest={pinMismatch ? null : manifest.data} />
 
       {manifest.error ? <ErrorBox data-testid="manifest-error">Cannot load the deployment from the builder:{' '}
         {errorText(manifest.error)}</ErrorBox>
