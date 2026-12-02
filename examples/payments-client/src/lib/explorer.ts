@@ -26,7 +26,7 @@ import { fromHex, toHex } from './hex';
 import { ACTIONS, INTENT_TAG, INTENT_TOPIC, intentId as computeIntentId, type IntentDomain } from './intents';
 import type { ReceiptView } from './api';
 import type { Fact } from './proof';
-import { checkReceipt, notIndexedText, type ReceiptCheck } from './receipts';
+import { checkReceipt, notIndexedText, type VerifiedCheck } from './receipts';
 
 /** Deeper than any form above (the session limits are three levels down). */
 export const MAX_DEPTH = 8;
@@ -753,7 +753,11 @@ export function decodeDepositValue(valueHex: string): DepositValue {
   };
 }
 
-export type OutcomeState = 'accepted' | 'rejected' | 'credited' | 'uncredited' | 'none' | 'pending' | 'inconsistent';
+export type OutcomeState = 'accepted' | 'rejected' | 'credited' | 'uncredited' | 'none' | 'pending' | 'inconsistent'
+  /** ADR-059 D14: the historical outcome is not indexed on this node (never "not executed"). */
+  | 'unknown'
+  /** ADR-059 D14: this message repeats an intent decided in an earlier block; it changed nothing. */
+  | 'replayed';
 
 export interface Outcome {
   state: OutcomeState;
@@ -763,8 +767,10 @@ export interface Outcome {
   text: string;
   /** The state fact a Verify check proves: the record's key and value at the view's height and root. */
   fact?: Fact;
+  /** NOT_INDEXED: whether the intent's single-use marker is in state (it was decided). */
+  used?: boolean;
   /** An intent's receipt (ADR-059 D14): an outcome record whose proof verified in this browser. */
-  receipt?: { intentId: string; source: string; view: ReceiptView; check: Extract<ReceiptCheck, { ok: true }> };
+  receipt?: { intentId: string; source: string; view: ReceiptView; check: VerifiedCheck };
 }
 
 interface RecordView {
@@ -805,11 +811,23 @@ export function receiptOutcome(intentId: string, txHeight: number, raw: unknown,
     }
     return view.committed.height < txHeight
       ? { state: 'pending', text: `The node's view (height ${view.committed.height}) is behind this block.` }
-      : { state: 'none', code: 'NOT_INDEXED', text: notIndexedText(view) };
+      : { state: 'unknown', code: 'NOT_INDEXED', text: notIndexedText(view), used: view.used };
   }
   const check = checkReceipt(intentId, source, view);
   if (!check.ok) return { state: 'inconsistent', text: `The receipt does not verify: ${check.text}.` };
   const receipt = { intentId, source, view, check };
+  // E14: the receipt binds to the message's block. A receipt of an earlier block is the intent's first decision:
+  // this copy was a replay and changed nothing. A later one cannot be this message's.
+  const decided = check.receipt.height;
+  if (decided < BigInt(txHeight)) {
+    return { state: 'replayed', code: 'REPLAY', text: `A replay: this intent was already decided at height ${decided}`
+      + ` (${check.receipt.outcome === 'ACCEPTED' ? 'accepted' : `rejected, ${check.receipt.reason}`}); this copy`
+      + ' changed nothing.', receipt };
+  }
+  if (decided > BigInt(txHeight)) {
+    return { state: 'inconsistent', text: `The receipt was decided at height ${decided}, after this message's block`
+      + ` ${txHeight}.` };
+  }
   if (check.receipt.outcome === 'ACCEPTED') {
     return { state: 'accepted', text: `Accepted at height ${check.receipt.height}.`, receipt };
   }

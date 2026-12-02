@@ -46,10 +46,10 @@ export function OutcomeBadge({ tx, outcome, error }: { tx: DecodedTx; outcome?: 
   const label = tx.issuer && (outcome.state === 'accepted' || outcome.state === 'rejected')
     ? (outcome.state === 'accepted' ? 'Command applied' : 'Command refused') : {
     accepted: 'Accepted', rejected: 'Rejected', credited: 'Credited', uncredited: 'Uncredited', none: 'No receipt',
-    pending: 'Pending', inconsistent: 'Inconsistent',
+    pending: 'Pending', inconsistent: 'Inconsistent', unknown: 'Outcome unavailable', replayed: 'Replay',
   }[outcome.state];
   const tone = ({ accepted: 'accent', credited: 'lime', rejected: 'rose', inconsistent: 'rose', uncredited: 'amber',
-    none: 'default', pending: 'default' } as const)[outcome.state];
+    none: 'default', pending: 'default', unknown: 'amber', replayed: 'default' } as const)[outcome.state];
   return (
     <span className="flex min-w-0 flex-wrap items-center gap-1">
       <Badge tone={tone} title={outcome.text} data-testid="outcome">

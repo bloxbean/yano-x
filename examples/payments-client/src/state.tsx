@@ -109,7 +109,9 @@ export type IntentState =
   | { state: 'pending' }
   | { state: 'expired' }
   | { state: 'unavailable'; reason?: string }
-  | { state: 'accepted' | 'rejected'; reason: string; height: number; receipt: ReceiptRead };
+  | { state: 'accepted' | 'rejected'; reason: string; height: bigint; receipt: ReceiptRead }
+  /** No receipt is indexed although the intent's single-use marker is in state: decided, outcome unavailable here. */
+  | { state: 'unknown' };
 
 /**
  * An intent's state from its receipt read ({@link receiptQuery}): final from its own receipt; unavailable while the
@@ -125,6 +127,8 @@ export function intentState(item: IntentActivity, read: { data?: ReceiptRead; is
       height: verified.height, receipt };
   }
   if (read.isError) return { state: 'unavailable', reason: read.error ? receiptErrorText(read.error) : undefined };
+  // E15: a decided intent (its marker in state) whose receipt is not indexed is unknown here, never "not executed".
+  if (receipt && !receipt.found && receipt.used === true) return { state: 'unknown' };
   const deadline = item.notAfterMs + EXPIRY_GRACE_MS;
   return receipt && now > deadline && (read.dataUpdatedAt ?? 0) > deadline ? { state: 'expired' }
     : { state: 'pending' };

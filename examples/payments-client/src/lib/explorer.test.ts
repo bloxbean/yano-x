@@ -220,6 +220,14 @@ describe('outcomes bound to the message', () => {
   const rejected = RV.receipts.find((e) => e.receipt.outcome === 'REJECTED')!;
   const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
+  it('binds the receipt to the message\'s block: an earlier decision is a replay, a later one inconsistent (E14)', () => {
+    const height = accepted.receipt.height;
+    expect(receiptOutcome(accepted.intentId, height + 3, accepted.response, RV.source))
+      .toMatchObject({ state: 'replayed', code: 'REPLAY' });
+    expect(receiptOutcome(accepted.intentId, height + 3, accepted.response, RV.source).text).toMatch(/changed nothing/);
+    expect(receiptOutcome(accepted.intentId, height - 1, accepted.response, RV.source).state).toBe('inconsistent');
+  });
+
   it('reads an accepted receipt from its verified outcome record', () => {
     const outcome = receiptOutcome(accepted.intentId, accepted.receipt.height, accepted.response, RV.source);
     expect(outcome.state).toBe('accepted');
@@ -253,7 +261,8 @@ describe('outcomes bound to the message', () => {
     const height = absent.committed.height;
     expect(receiptOutcome(absent.intentId, height + 1, absent, RV.source).state).toBe('pending');
     const none = receiptOutcome(absent.intentId, height, absent, RV.source);
-    expect(none).toMatchObject({ state: 'none', code: 'NOT_INDEXED' });
+    // E15: an unindexed outcome is unavailable here, never "no receipt" or "not executed".
+    expect(none).toMatchObject({ state: 'unknown', code: 'NOT_INDEXED', used: false });
     expect(none.text).toMatch(/not proof that none exists/);
     expect(receiptOutcome(absent.intentId, height, { ...absent, status: 'PRUNED' }, RV.source).state)
       .toBe('inconsistent');

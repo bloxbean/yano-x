@@ -162,7 +162,8 @@ export function useDecoded(messages: ChainMessage[]): DecodedTx[] {
   return useMemo(() => messages.map((message) => decodeMessage(message, ctx)), [messages, ctx]);
 }
 
-const TERMINAL = new Set(['accepted', 'rejected', 'credited', 'uncredited', 'none', 'inconsistent']);
+const TERMINAL = new Set(['accepted', 'rejected', 'credited', 'uncredited', 'none', 'inconsistent', 'unknown',
+  'replayed']);
 
 /**
  * The outcome of a decoded message: an intent's receipt or a deposit's record, polled while the node's view is

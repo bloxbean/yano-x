@@ -80,7 +80,8 @@ function IntentCard({ item }: { item: IntentActivity }) {
         ? 'active' : 'failed' },
   ];
   const outcome = state.state === 'accepted' ? 'ACCEPTED' : state.state === 'rejected' ? `REJECTED ${state.reason}`
-    : state.state === 'expired' ? 'EXPIRED' : state.state === 'unavailable' ? 'UNAVAILABLE' : 'PENDING';
+    : state.state === 'expired' ? 'EXPIRED' : state.state === 'unavailable' ? 'UNAVAILABLE'
+      : state.state === 'unknown' ? 'OUTCOME UNAVAILABLE' : 'PENDING';
   const summary = item.fields.find(([label]) => ['Send', 'Withdraw', 'Limit', 'Revoke grant', 'Owner (payment key)',
     'Owner (stake key)', 'Deposit'].includes(label));
   return (
@@ -95,7 +96,7 @@ function IntentCard({ item }: { item: IntentActivity }) {
             <span className="font-mono" title={item.intentId}>{short(item.intentId, 6)}</span></div>
         </div>
         <Badge tone={state.state === 'accepted' ? 'accent' : state.state === 'pending' ? 'default'
-          : state.state === 'unavailable' ? 'amber' : 'rose'}>
+          : state.state === 'unavailable' || state.state === 'unknown' ? 'amber' : 'rose'}>
           {state.state === 'pending' && <LiveDot tone="amber" />}
           <span data-testid="outcome">{outcome}</span>
         </Badge>
@@ -111,8 +112,13 @@ function IntentCard({ item }: { item: IntentActivity }) {
             ?? 'the receipt could not be read.'} Still checking.</p>
         )}
         {state.state === 'expired' && (
-          <p className="text-xs text-rose" data-testid="outcome-detail">Not executed before it expired (refused at
-            admission or never sequenced).</p>
+          <p className="text-xs text-rose" data-testid="outcome-detail">No receipt is indexed on this node and the
+            intent has expired. Most likely it was refused at admission or never sequenced; this node cannot prove
+            that it never executed.</p>
+        )}
+        {state.state === 'unknown' && (
+          <p className="text-xs text-amber" data-testid="outcome-detail">Decided (its single-use marker is in state),
+            but its outcome is not indexed on this node: historical outcome unavailable here.</p>
         )}
         {state.state === 'accepted' && item.action === 'RELEASE_DEPOSIT' && item.deposit && (
           <RefundHint deposit={item.deposit} />

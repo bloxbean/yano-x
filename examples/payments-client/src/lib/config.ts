@@ -28,6 +28,14 @@ export interface ClientConfig {
    * uses the node's own (nodeUrl: a Yano node serves /addresses/{address}/utxos).
    */
   l1ApiUrl: string;
+  /**
+   * The anchor thread token (policy id ‖ asset name, hex). With it, receipts and saved proofs resolve their anchored
+   * root on L1 through l1ApiUrl and show "Verified on L1"; without it they show "Proof valid — root reported by node".
+   */
+  anchorThreadUnit: string;
+  /** The forced-withdrawal inbox (bech32 address and policy id), for saving pending forced-request proofs. */
+  forcedInboxAddress: string;
+  forcedInboxPolicyId: string;
 }
 
 const DEFAULTS: ClientConfig = {
@@ -39,7 +47,10 @@ const DEFAULTS: ClientConfig = {
   networkLabel: '',
   maxDepositFeeLovelace: '2000000',
   exitAppUrl: 'https://github.com/bloxbean/yano-x/blob/main/examples/exit-app/README.md',
-  l1ApiUrl: ''
+  l1ApiUrl: '',
+  anchorThreadUnit: '',
+  forcedInboxAddress: '',
+  forcedInboxPolicyId: ''
 };
 
 /**

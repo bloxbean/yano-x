@@ -793,7 +793,10 @@ export async function loadSessions(api: PaymentsApi, info: Info, accountId: stri
       // The grant id is the AUTHORIZE_SESSION intent id: its receipt says whether that intent was decided.
       // Only a verified receipt deletes a local key (ADR-059 D14).
       receiptHeight = await readReceipt(api, session.grantId, undefined, receiptSource(info))
-        .then((receipt) => receipt.verified?.receipt.height, () => undefined);
+        .then((receipt) => {
+          const height = receipt.verified?.receipt.height;
+          return height === undefined ? undefined : Number(height);
+        }, () => undefined);
     }
     if (isStale(session, committed, sessions.committed.height, receiptHeight, Date.now(), info.maxIntentTtlMs)) {
       await deleteSession(session.id);
