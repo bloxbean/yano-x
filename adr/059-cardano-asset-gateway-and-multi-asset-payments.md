@@ -1474,10 +1474,15 @@ Exit mode is terminal in v1 (Q17).
     It may then delete only older checkpoints, and change sets older than the oldest kept checkpoint.
 - **Publish before anchoring (r9, Codex r7 F5; mechanism r28, `published` only).**
   - **Sign request v2** (`framework/cardano`) is `[2, body, policyId, scriptHash, auxData / null]`. It replaces
-    v1. A member refuses unless all of the following hold:
-    - `blake2b-256(auxData)` equals the body's `auxiliary_data_hash`;
-    - the auxiliary data holds exactly label 7015, with no other label and no script, and a well-formed pointer;
-    - a pure heartbeat carries no auxiliary data at all.
+    v1. What a member requires depends on the advance and on its own node (G15):
+    - **Publication enabled on this node, and the advance is not a pure heartbeat:** the pointer is required.
+      `auxData` is present, `blake2b-256(auxData)` equals the body's `auxiliary_data_hash`, and the auxiliary data
+      holds exactly label 7015, with no other label and no script, and a well-formed pointer.
+    - **Otherwise** (publication off on this node, in any mode): `auxData` is null and the body has no
+      `auxiliary_data_hash`.
+    - **A pure heartbeat**, in every mode: no auxiliary data at all.
+
+    A member refuses any request outside its case.
   - **The check.** Before a member co-signs an advance that is not a pure heartbeat, it computes its own change
     set by diffing its own tries at `base-root` and the new root. It reads the change set from at least
     `min-retrievable` (at least 2) of its read endpoints, its own mirror included, each matching its own bytes.
@@ -1490,7 +1495,8 @@ Exit mode is terminal in v1 (Q17).
     After three targets without success, the checkpoint is given up and the next one supersedes it.
     - A member signs an attestation only if the manifest matches its own export.
     - A member with no export and no way to make one records the local reason `NO_EXPORT` and does not sign. No
-      reply message is sent, and the leader counts that as an immediately failed attestation round.
+      reply message is sent, so the leader sees only the round's timeout; it counts that round as a failed
+      attestation round, and the two-round bound is unchanged.
     - So an unattestable checkpoint delays anchoring by at most two rounds per target, over at most three
       targets.
   - **Failures.** A failed read only defers the signature, with backoff. A mismatch is refused.
@@ -1512,7 +1518,9 @@ Exit mode is terminal in v1 (Q17).
     - The status change alone does not make a small change set: a change set holds every change since the
       anchored root.
     - So when the anchored status is `PAUSED` and the committed status is `ACTIVE`, the leader's next target is
-      the resume height, the smallest advance that clears the pause, before catching up further.
+      the resume height, the smallest advance that clears the pause, before catching up further. The resume
+      height yields to the 1 GiB step cap: when the change set to it is larger, the leader catches up in capped
+      steps toward it first.
     - A paging alert, "anchored status PAUSED while committed ACTIVE", runs on every member (§11).
   - **Alerts.** Root age, the time since the last non-heartbeat advance, is a mandatory paging alert on every
     member.
@@ -2247,8 +2255,8 @@ follow-up work, because it requires the machine to expose a `TransitionKernel`.
 - An intent that is unauthenticated, expired or replayed writes nothing. It is dropped at
   `validate` or skipped in `apply`, so a receipt can never be overwritten or pre-poisoned.
 - `used/` entries are pruned deterministically once `notAfter + maxForwardSkewMs` has passed. The
-  pruning is bounded per block. *(superseded in r28: the bound is `max(64, 2 × the block's message count)`,
-  below)*
+  pruning is bounded per block. *(superseded in r28: the bound is `max(64, 2 × the block's total message
+  count)`, below)*
 - Receipts are kept. Each tenfold growth adds less than one MPF level, since a level is 16-way,
   and that depth feeds the `Exit` budget (Q15). *(superseded in r28: receipts leave the state)*
 
@@ -2294,8 +2302,9 @@ outcome and the balance effect. A message-inclusion proof would not: it proves i
     markers that workflows create, and the component's sweep, which runs before the workflow, still has enough.
   - The queue is FIFO by insertion and stops at its first unexpired entry. A marker written at block time `t`
     becomes removable no later than `t + maxIntentTtlMs + maxForwardSkewMs`.
-  - With this budget the sweep never falls behind that point. So state holds at most the markers written in the
-    last `maxIntentTtlMs + maxForwardSkewMs`, plus one block's worth.
+  - With this budget each block can remove at least twice the markers it writes, so at the supported rate the
+    expired backlog does not grow, and state holds about the markers written in the last
+    `maxIntentTtlMs + maxForwardSkewMs`, plus one block's worth. A burst above the budget only delays removals.
   - Issuer markers follow the same rule.
   - This bounds state size only. A slower sweep keeps markers longer, which never weakens replay safety.
 - **Retention.** `receipts.retention` (genesis, always in the settings digest) is `forever` (the default) or a
@@ -3496,3 +3505,11 @@ names "a direct ZeroJ validity proof" as the selected long-term settlement direc
     - receipts marked superseded in D14, the outcome-proof contract, the named migrations;
     - the compatibility notes (sign request v1 replaced, `ledgerFormat` 4, digest fixtures);
     - sixteen framework additions.
+  - **Fixes to the r28 text** (Fable G15, G16), with the M4a P1/P2 implementation:
+    - sign request v2 has three cases: publication enabled on the node and a non-heartbeat advance require the
+      pointer; otherwise `auxData` is null and the body has no `auxiliary_data_hash`; a pure heartbeat never
+      carries auxiliary data;
+    - the resume-height target of trigger (c) yields to the 1 GiB step cap;
+    - `NO_EXPORT`: the leader sees only the round's timeout; the two-round bound is unchanged;
+    - the marker sweep claim is softened to what the budget guarantees at the supported rate;
+    - ADR-066 D7 sizes the component's sweep by the block's total message count.

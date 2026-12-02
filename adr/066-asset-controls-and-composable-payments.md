@@ -534,7 +534,7 @@ addition 15).
   `authorize` returns, is before that timestamp.
 - Components report their retention through `outcomeRetentionMs`, a genesis constant. The framework prunes
   `~ox/` once per block on the outer machine; components never prune it. Marker pruning stays in the component's
-  own `apply`, sized to `max(64, 2 × intents in the block)`.
+  own `apply`, sized to `max(64, 2 × the block's total message count)`.
 - **I63 stays as it is**: the historical gate for the D7 kernel extraction (M2), byte parity against the machine
   before D7. The r28 change is checked by its own comparison, run on the same fixtures before and after r28,
   standalone and composite (`AssetPaymentsKernelParityTest`, `Parity`). It compares:
