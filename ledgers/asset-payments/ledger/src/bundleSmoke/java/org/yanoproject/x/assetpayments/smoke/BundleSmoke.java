@@ -55,18 +55,24 @@ public final class BundleSmoke {
     }
 
     static final String CHAIN = "payments-1", GENESIS = "6c".repeat(32), POLICY = "f0".repeat(28);
+    /**
+     * The USDM vault's script hash: the dedicated vault the executor's parameters derive (ADR-066 D8, Codex N3), so
+     * the observers, the ledger and the executor all pin the vault a settling node accepts.
+     */
+    static String vault;
 
     public static void main(String[] args) throws Exception {
         ClassLoader host = BundleSmoke.class.getClassLoader();
         URLClassLoader gateway = new URLClassLoader(new URL[] {new File(args[0]).toURI().toURL()}, host);
         URLClassLoader payments = new URLClassLoader(new URL[] {new File(args[1]).toURI().toURL()}, host);
 
-        byte[] usdmHash = fill(28, 2);
+        vault = vaultHash(gateway);
+        byte[] usdmHash = hex(vault);
         String usdmVault = AddressProvider.getEntAddress(Credential.fromScript(usdmHash), Networks.testnet()).getAddress();
         Map<String, String> observerSettings = new TreeMap<>(Map.of(
                 "domain.address-network-id", "0", "domain.network-magic", "42", "domain.chain-id", CHAIN,
                 "domain.genesis-id", GENESIS, "vaults.0.asset", POLICY + ".5553444d",
-                "vaults.0.script-hash", "02".repeat(28), "vaults.0.address", usdmVault));
+                "vaults.0.script-hash", vault, "vaults.0.address", usdmVault));
         L1ObserverProvider observerProvider = only(ServiceLoader.load(L1ObserverProvider.class, gateway),
                 p -> p.type().equals("asset-vault-deposit-v1"));
         if (observerProvider.getClass().getClassLoader() != gateway) throw new AssertionError("observer not from bundle");
@@ -93,7 +99,7 @@ public final class BundleSmoke {
         String m = "machines.asset-payments.";
         settings.putAll(Map.of(m + "domain.address-network-id", "0", m + "domain.network-magic", "42",
                 m + "domain.genesis-id", GENESIS, m + "deposit-observer-id", "deposits", m + "min-stability-depth", "1",
-                m + "vaults.0.asset", POLICY + ".5553444d", m + "vaults.0.script-hash", "02".repeat(28),
+                m + "vaults.0.asset", POLICY + ".5553444d", m + "vaults.0.script-hash", vault,
                 m + "vaults.0.address", usdmVault));
         observerSettings.forEach((k, v) -> settings.put("observers.deposits." + k, v));
         settings.put("observers.deposits.type", "asset-vault-deposit-v1");
@@ -154,7 +160,7 @@ public final class BundleSmoke {
                            Map<String, String> ledgerSettings, AppChainConsensusProfile profile, String usdmVault)
             throws Exception {
         String shardPolicy = "a2".repeat(28);
-        String shardHash = shardHash(gateway, shardPolicy, "02".repeat(28));
+        String shardHash = shardHash(gateway, shardPolicy, vault);
         String shardAddress = AddressProvider.getEntAddress(Credential.fromScript(HexFormat.of().parseHex(shardHash)),
                 Networks.testnet()).getAddress();
         Map<String, String> payoutSettings = new TreeMap<>(observerSettings);
@@ -279,7 +285,7 @@ public final class BundleSmoke {
         if (factory.getClass().getClassLoader() != gateway) throw new AssertionError("executor not from bundle");
         if (!factory.create(CHAIN, Map.of()).isEmpty()) throw new AssertionError("config-only creation must decline");
         Map<String, String> config = new TreeMap<>(observerSettings);
-        String shardHash = shardHash(gateway, "a2".repeat(28), "02".repeat(28));
+        String shardHash = shardHash(gateway, "a2".repeat(28), vault);
         config.put("vaults.0.shard-policy-id", "a2".repeat(28));
         config.put("vaults.0.shard-script-hash", shardHash);
         config.put("vaults.0.shard-address", AddressProvider.getEntAddress(Credential.fromScript(
@@ -414,6 +420,43 @@ public final class BundleSmoke {
      * The julc shard hash of a vault, derived by the bundle's own {@code ShardBackend} from the shard template it
      * carries (ADR-059 r23): the observers and the executor refuse a shard pin that is not this derivation.
      */
+    /**
+     * The dedicated USDM vault the executor's settings below derive, through the bundle's own derivation: the
+     * standalone key layout, the anchor and exit-mode pins, shard policy a2.., the default batch caps and pause, and
+     * the 2 ADA continuation floor.
+     */
+    static String vaultHash(ClassLoader gateway) {
+        try {
+            String contracts = "org.yanoproject.x.assets.contracts.";
+            String support = "org.yanoproject.x.assets.cardano.support.settlement.";
+            Class<?> hash32 = gateway.loadClass(contracts + "Hash32");
+            Object domain = gateway.loadClass(contracts + "GatewayIds").getMethod("domainId", int.class, long.class,
+                    String.class, hash32, String.class, String.class, long.class).invoke(null, 0, 42L, CHAIN,
+                    hash32.getMethod("ofHex", String.class).invoke(null, GENESIS), "asset-payments",
+                    "anchored-claim-vault-v1", 1L);
+            Object asset = gateway.loadClass(contracts + "AssetId").getMethod("of", byte[].class, byte[].class)
+                    .invoke(null, hex(POLICY), hex("5553444d"));
+            Object anchor = gateway.loadClass(support + "VaultPins$Anchor").getConstructors()[0].newInstance(
+                    fill(28, 0xc1), new byte[0], fill(28, 0x21), hex(GENESIS),
+                    "asset-payments".getBytes(StandardCharsets.US_ASCII),
+                    "mpf-blake2b256-v1".getBytes(StandardCharsets.US_ASCII), fill(32, 0xfa));
+            Class<?> layoutClass = gateway.loadClass(contracts + "ProofKeyLayout");
+            Object layout = layoutClass.getMethod("standalone").invoke(null);
+            List<byte[]> keys = new ArrayList<>();
+            for (String key : List.of("claimKeyPrefix", "depositKeyPrefix", "exitKeyPrefix", "domainStatusKey")) {
+                keys.add((byte[]) layoutClass.getMethod(key).invoke(layout));
+            }
+            Class<?> parameters = gateway.loadClass(support + "DedicatedVaultScripts$Parameters");
+            Object p = parameters.getConstructors()[0].newInstance(domain, asset, 0, anchor, fill(28, 0xa2),
+                    fill(28, 0xd1), fill(28, 0x31), keys.get(0), keys.get(1), keys.get(2), keys.get(3), 16, 8,
+                    BigInteger.valueOf(2_000_000), 6 * 3_600_000L, 30 * 86_400_000L, 604_800_000L);
+            return HexFormat.of().formatHex((byte[]) gateway.loadClass(support + "DedicatedVaultScripts")
+                    .getMethod("scriptHash", parameters).invoke(null, p));
+        } catch (ReflectiveOperationException failure) {
+            throw new AssertionError("the bundle's dedicated vault derivation did not load", failure);
+        }
+    }
+
     static String shardHash(ClassLoader gateway, String shardPolicyHex, String vaultHashHex) {
         try {
             Class<?> backend = gateway.loadClass("org.yanoproject.x.assets.cardano.support.settlement.ShardBackend");
