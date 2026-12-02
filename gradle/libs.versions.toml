@@ -3,6 +3,10 @@ cel = "0.14.0"
 yaci = "0.5.0-pre18-gossip-31cf9ff-SNAPSHOT"
 cardano-client-lib = "0.8.0-pre8"
 julc="0.1.0-pre22"
+# The asset-gateway validators (capabilities/asset-gateway-onchain) stay on the julc that produced their committed
+# blueprints: julc 0.1.0-pre22 rejects constructor tags that the Aiken backends accept, which would break the
+# julc/Aiken verdict parity those validators require. Moving them is a separate, reviewed change.
+gateway-onchain-julc="0.1.0-pre20"
 zeroj = "0.1.0-pre13"
 bouncycastle = "1.84"
 aws-sdk = "2.48.0"

@@ -5,16 +5,16 @@ plugins {
 description = 'Julc-authored Cardano validators for the ADR-059 asset gateway (anchored-claim-vault-v1)'
 
 dependencies {
-    compileOnly "org.julclang:julc-stdlib:${libs.versions.julc.get()}"
-    compileOnly "org.julclang:julc-ledger-api:${libs.versions.julc.get()}"
+    compileOnly "org.julclang:julc-stdlib:${libs.versions.gateway.onchain.julc.get()}"
+    compileOnly "org.julclang:julc-ledger-api:${libs.versions.gateway.onchain.julc.get()}"
     compileOnly project(':sdk:proof-onchain')
 
-    testImplementation "org.julclang:julc-stdlib:${libs.versions.julc.get()}"
-    testImplementation "org.julclang:julc-ledger-api:${libs.versions.julc.get()}"
-    testImplementation "org.julclang:julc-testkit:${libs.versions.julc.get()}"
-    testImplementation "org.julclang:julc-compiler:${libs.versions.julc.get()}"
-    testImplementation "org.julclang:julc-vm-java:${libs.versions.julc.get()}"
-    testImplementation "org.julclang:julc-cardano-client-lib:${libs.versions.julc.get()}"
+    testImplementation "org.julclang:julc-stdlib:${libs.versions.gateway.onchain.julc.get()}"
+    testImplementation "org.julclang:julc-ledger-api:${libs.versions.gateway.onchain.julc.get()}"
+    testImplementation "org.julclang:julc-testkit:${libs.versions.gateway.onchain.julc.get()}"
+    testImplementation "org.julclang:julc-compiler:${libs.versions.gateway.onchain.julc.get()}"
+    testImplementation "org.julclang:julc-vm-java:${libs.versions.gateway.onchain.julc.get()}"
+    testImplementation "org.julclang:julc-cardano-client-lib:${libs.versions.gateway.onchain.julc.get()}"
     testImplementation project(':sdk:proof-onchain')
     testImplementation project(':sdk:client')
     testImplementation project(':capabilities:asset-gateway-contracts')
