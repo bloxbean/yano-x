@@ -3363,6 +3363,12 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         });
     }
 
+    /** ADR-059 addition 12: the settings the state machine sees, co-signing as wired now. */
+    @Override
+    public Optional<AnchorPublicationSettings> anchorPublication() {
+        return Optional.of(AnchorPublicationConfig.from(config, protocolMagic, scriptCoSigning()));
+    }
+
     @Override
     public OutcomeProofLookup outcomeProof(
             String source, byte[] lookupKey, OptionalLong recordHeight, OptionalInt ordinal,

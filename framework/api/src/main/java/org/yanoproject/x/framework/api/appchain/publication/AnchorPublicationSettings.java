@@ -11,12 +11,14 @@ import java.util.OptionalLong;
  * handed to a state machine through
  * {@link AppStateMachineContext#anchorPublication()}.
  *
- * <p>They are node configuration, never consensus: a machine may only validate against them at construction, for
- * example refusing to start a co-signing node without publication in a {@code published} chain. Every refusal must
- * name the exact setting to change; {@link #property(String)} gives its full name.</p>
+ * <p>They are node configuration, never consensus: a machine may only validate against them, from its
+ * {@code init} on, for example refusing to start a co-signing node without publication in a {@code published} chain.
+ * {@link #coSigning()} is known only from {@code init} on: the runtime decides it when it wires the node's L1
+ * access, after the machine is constructed, so a check made at construction would see every node as not co-signing.
+ * Every refusal must name the exact setting to change; {@link #property(String)} gives its full name.</p>
  *
- * @param coSigning       this node verifies and co-signs script-anchor advances (a member of a chain whose anchor
- *                        is a script anchor)
+ * @param coSigning       this node runs the script-anchor co-sign verifier: every member with L1 access, whatever
+ *                        its follower settings; known from {@code init} on
  * @param anchoring       this node leads anchoring ({@code anchor.enabled=true})
  * @param enabled         {@value #ENABLED}: the publish check on a member, publication on the leader
  * @param minRetrievable  {@value #MIN_RETRIEVABLE}: distinct stores a change set must be read back from

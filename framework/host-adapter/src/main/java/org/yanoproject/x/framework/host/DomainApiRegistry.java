@@ -731,20 +731,35 @@ public final class DomainApiRegistry implements DomainApiGateway, AutoCloseable 
                 return gateway.query(path, params);
             }
 
-            /** ADR-059 addition 15: the gateway's outcome proof against its latest committed root. */
+            /** ADR-059 addition 15: the gateway's outcome proof against the given root, else its latest. */
             @Override
             public org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup outcomeProof(
                     String chainId, String source, byte[] lookupKey, java.util.OptionalLong recordHeight,
-                    java.util.OptionalInt ordinal) {
-                AppChainGateway gateway = appChains.byId(chainId).orElseThrow(() ->
-                        new AppQueryException(AppQueryException.Code.UNAVAILABLE,
-                                "App chain is not hosted"));
-                long tip = gateway.tipHeight();
-                if (tip < 1) {
+                    java.util.OptionalInt ordinal, java.util.OptionalLong rootHeight) {
+                AppChainGateway gateway = hosted(chainId);
+                long root = rootHeight.isPresent() ? rootHeight.getAsLong() : gateway.tipHeight();
+                if (root < 1) {
                     return org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.of(
-                            org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.Status.NOT_INDEXED);
+                            org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.Status.NO_ROOT);
                 }
-                return gateway.outcomeProof(source, lookupKey, recordHeight, ordinal, tip);
+                return gateway.outcomeProof(source, lookupKey, recordHeight, ordinal, root);
+            }
+
+            @Override
+            public java.util.Optional<org.yanoproject.x.framework.api.appchain.AppAnchorCommitment> latestAnchor(
+                    String chainId) {
+                return hosted(chainId).latestAnchorCommitment();
+            }
+
+            @Override
+            public java.util.Optional<org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationSettings>
+            anchorPublication(String chainId) {
+                return hosted(chainId).anchorPublication();
+            }
+
+            private AppChainGateway hosted(String chainId) {
+                return appChains.byId(chainId).orElseThrow(() ->
+                        new AppQueryException(AppQueryException.Code.UNAVAILABLE, "App chain is not hosted"));
             }
         };
     }
@@ -945,6 +960,7 @@ public final class DomainApiRegistry implements DomainApiGateway, AutoCloseable 
             case RESULT_TOO_LARGE -> "Domain API response exceeds the host size limit";
             case UNAVAILABLE -> "Domain API service is unavailable";
             case FAILED -> "Domain API handler failed";
+            case INTEGRITY -> "Committed records failed an integrity check on this node";
         };
         return new DomainApiException(failure.code(), message, failure);
     }

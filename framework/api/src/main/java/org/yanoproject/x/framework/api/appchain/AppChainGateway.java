@@ -430,6 +430,16 @@ public interface AppChainGateway {
     }
 
     /**
+     * ADR-059 §7 framework addition 12: this node's publication and proof-pruning settings for the chain, as its
+     * state machine sees them from {@code init} on (whether it co-signs is known once L1 access is wired). Node-local,
+     * never consensus. Empty by default.
+     */
+    default Optional<org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationSettings>
+    anchorPublication() {
+        return Optional.empty();
+    }
+
+    /**
      * Effect consensus/runtime observability. Consensus open/expiry values are
      * present even without a local executor; runtime gauges then read zero.
      */
