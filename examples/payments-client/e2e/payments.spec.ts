@@ -206,8 +206,9 @@ test.describe.serial('asset-payments reference client on a DevKit devnet', () =>
     // The balance proof at the view's committed height verifies and binds the shown value; so does a receipt's.
     await firstBalance(page).getByTestId('proof-verify').click();
     await expect(firstBalance(page).getByTestId('proof-verdict')).toContainText('verified at height');
-    await latest(page).getByTestId('proof-verify').click();
-    await expect(latest(page).getByTestId('proof-verdict')).toContainText('verified at height');
+    // A receipt is an outcome record whose proof the browser checks (ADR-059 D14).
+    await latest(page).getByTestId('receipt-verify').click();
+    await expect(latest(page).getByTestId('receipt-verdict')).toContainText('Verified in this browser');
   });
 
   test('a wallet without signData is refused with a clear message', async ({ page }) => {
