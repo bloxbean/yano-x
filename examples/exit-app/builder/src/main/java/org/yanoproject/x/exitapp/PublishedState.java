@@ -10,6 +10,9 @@ import org.yanoproject.x.assetpayments.contracts.AssetPaymentsContract;
 import org.yanoproject.x.assetpayments.contracts.PaymentsRecords;
 import org.yanoproject.x.assets.cardano.support.settlement.ResolvedOutput;
 import org.yanoproject.x.assets.cardano.support.settlement.UserExits;
+import org.yanoproject.x.assets.contracts.AnchorObservationV1;
+import org.yanoproject.x.assets.contracts.AssetId;
+import org.yanoproject.x.assets.contracts.GatewayDatums;
 import org.yanoproject.x.assets.contracts.Hash32;
 import org.yanoproject.x.assets.contracts.PayoutConfirmation;
 import org.yanoproject.x.assets.contracts.ProofKeyLayout;
@@ -23,7 +26,9 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.math.BigInteger;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Map;
@@ -57,9 +62,14 @@ public final class PublishedState implements Nodes {
     /** How long a failed rebuild of one root is reported before it is tried again. */
     static final long FAILURE_TTL_MS = 30_000;
 
-    /** One rebuilt state. */
-    record Rebuilt(long height, byte[] root, PrehashedTrie trie, Index disclosed, Optional<byte[]> checkpointRoot,
-                   int changeSetsApplied) {
+    /** One rebuilt state; {@code dir} holds its scratch-backed stores, when it has any. */
+    record Rebuilt(long height, byte[] root, PrehashedTrie trie, Lookup disclosed, Optional<byte[]> checkpointRoot,
+                   int changeSetsApplied, Optional<Path> dir) {
+    }
+
+    /** The disclosed entries, looked up by original key. */
+    interface Lookup extends DisclosedValues {
+        Optional<byte[]> get(byte[] key);
     }
 
     private record Target(long height, byte[] root, ResolvedOutput newest) {
@@ -69,6 +79,9 @@ public final class PublishedState implements Nodes {
     private final PublishedStores stores;
     private final Path scratch;
     private final int maxSteps;
+    private final boolean onDisk;
+    /** What the last rebuild found, published for readers that must not wait behind a rebuild (Fable P5-10). */
+    private volatile ObjectNode statusSnapshot;
     private Rebuilt state;
     private Target target;
     private long targetAtMs;
@@ -76,15 +89,30 @@ public final class PublishedState implements Nodes {
     private Target failed;
     private long failedAtMs;
 
+    /** A rebuild held in memory (fixtures and small states). */
     PublishedState(ExitPlanner planner, PublishedStores stores, Path scratch, int maxSteps) {
+        this(planner, stores, scratch, maxSteps, false);
+    }
+
+    /**
+     * @param onDisk keep the rebuilt trie's nodes and the disclosed index in files under {@code scratch} (Codex E22),
+     *               as the service does; in memory otherwise
+     */
+    PublishedState(ExitPlanner planner, PublishedStores stores, Path scratch, int maxSteps, boolean onDisk) {
         this.planner = planner;
         this.stores = stores;
         this.scratch = scratch;
         this.maxSteps = maxSteps;
+        this.onDisk = onDisk;
+        publishStatus();
     }
 
     public PublishedStores stores() {
         return stores;
+    }
+
+    ExitPlanner planner() {
+        return planner;
     }
 
     @Override
@@ -156,8 +184,15 @@ public final class PublishedState implements Nodes {
         return Optional.empty();
     }
 
-    /** What the last rebuild found, for the manifest answer and logs. */
-    public synchronized ObjectNode status() {
+    /**
+     * What the last rebuild found, for the manifest answer and logs. Never waits for a rebuild in progress: it reads
+     * an immutable snapshot published after each rebuild or failure (Fable P5-10).
+     */
+    public ObjectNode status() {
+        return statusSnapshot.deepCopy();
+    }
+
+    private void publishStatus() {
         ObjectNode out = JSON.createObjectNode();
         out.put("stores", stores.describe());
         if (state != null) {
@@ -167,7 +202,7 @@ public final class PublishedState implements Nodes {
             out.put("changeSetsApplied", state.changeSetsApplied());
         }
         if (failure != null) out.put("lastFailure", failure);
-        return out;
+        statusSnapshot = out;
     }
 
     /** The state at the root in use, rebuilt once per root. */
@@ -179,8 +214,11 @@ public final class PublishedState implements Nodes {
             throw new UserExits.Refused("published data: " + failure);
         }
         try {
+            Rebuilt previous = state;
             state = rebuild(now);
             failure = null;
+            publishStatus();
+            if (previous != null) previous.dir().ifPresent(DiskStores::remove);
             LOG.info("published data: rebuilt height {} (root {}) from {}{} change set(s)", state.height(),
                     Codec.hex(state.root()), state.checkpointRoot().map(root -> "the checkpoint at root "
                             + Codec.hex(root) + " and ").orElse("the empty trie and "), state.changeSetsApplied());
@@ -189,6 +227,7 @@ public final class PublishedState implements Nodes {
             failure = unusable.getMessage() == null ? unusable.toString() : unusable.getMessage();
             failed = now;
             failedAtMs = planner.now();
+            publishStatus();
             LOG.warn("published data: cannot rebuild height {} (root {}): {}", now.height(), Codec.hex(now.root()),
                     failure);
             throw new UserExits.Refused("published data: " + failure);
@@ -199,11 +238,47 @@ public final class PublishedState implements Nodes {
         long now = planner.now();
         if (target != null && now - targetAtMs < TARGET_TTL_MS) return target;
         ExitPlanner.ChainView view = planner.chain();
-        ExitPlanner.LiveAnchor live = view.anchor().orElseThrow(() -> new UserExits.Refused("published data: no"
-                + " live anchor output on L1 to walk the anchor thread back from"));
-        target = new Target(view.height(), view.root(), live.output());
+        if (view.exit()) {
+            target = new Target(view.height(), view.root(), frozenAnchor(view));
+        } else {
+            ExitPlanner.LiveAnchor live = view.anchor().orElseThrow(() -> new UserExits.Refused("published data: no"
+                    + " live anchor output on L1 to walk the anchor thread back from"));
+            target = new Target(view.height(), view.root(), live.output());
+        }
         targetAtMs = now;
         return target;
+    }
+
+    /**
+     * In exit mode, the anchor output the freeze ({@code EnterExitMode}) transaction referenced, which must carry
+     * the frozen height and root (Codex E11). The walk starts there: the live anchor may have moved on, or be gone.
+     */
+    private ResolvedOutput frozenAnchor(ExitPlanner.ChainView view) {
+        ResolvedOutput.Outpoint thread = view.thread().outpoint();
+        List<ResolvedOutput> references = planner.l1().referenceInputs(thread.txId()).orElseThrow(() ->
+                new UserExits.Refused("published data: the L1 API does not show the reference inputs of the freeze"
+                        + " transaction " + thread.txIdHex() + " (txs/{hash}/utxos), where the frozen anchor is"));
+        Deployment deployment = planner.deployment();
+        AssetId token = deployment.anchorToken();
+        for (ResolvedOutput reference : references) {
+            if (!reference.sameAddress(deployment.anchorAddress())
+                    || !reference.quantityOf(token).equals(BigInteger.ONE) || reference.inlineDatum().isEmpty()) {
+                continue;
+            }
+            Optional<AnchorObservationV1.Anchored> anchored = GatewayDatums.acceptedAnchorV2(
+                    reference.inlineDatum().get(), deployment.anchor().genesisId(),
+                    deployment.anchor().applicationId(), deployment.anchor().commitmentProfile(),
+                    deployment.anchor().formatFingerprint());
+            if (anchored.isPresent() && anchored.get().height() == view.height()
+                    && Arrays.equals(anchored.get().stateRoot().bytes(), view.root())) {
+                return reference;
+            }
+            throw new UserExits.Refused("published data: the anchor the freeze transaction " + thread.txIdHex()
+                    + " referenced is not at the frozen height " + view.height() + " and root "
+                    + Codec.hex(view.root()));
+        }
+        throw new UserExits.Refused("published data: the freeze transaction " + thread.txIdHex()
+                + " references no anchor output of this chain");
     }
 
     private Rebuilt rebuild(Target target) {
@@ -220,17 +295,32 @@ public final class PublishedState implements Nodes {
         } catch (IOException e) {
             throw new UserExits.Refused("cannot create a scratch directory for published data: " + e.getMessage());
         }
+        Path stateDir = null;
         try {
-            Index disclosed = new Index();
+            stores.expect(identity);
+            Lookup disclosed;
+            com.bloxbean.cardano.vds.core.api.NodeStore nodes;
+            if (onDisk) {
+                stateDir = Files.createTempDirectory(scratch, "state-");
+                disclosed = new DiskStores.Disclosed(stateDir.resolve("disclosed"));
+                nodes = new DiskStores.Nodes(stateDir.resolve("nodes"));
+            } else {
+                disclosed = new Index();
+                nodes = new PrehashedTrie.MemoryNodeStore();
+            }
             RebuildClient client = new RebuildClient(identity, deployment.checkpointIntervalBlocks(), stores, dir);
             AnchorThreadWalk walk = new AnchorThreadWalk(planner.l1(), deployment, target.newest(), target.height(),
-                    target.root(), maxSteps, stores::advertise);
-            RebuildClient.Rebuilt rebuilt = client.rebuild(walk, target.root(), new PrehashedTrie.MemoryNodeStore(),
-                    disclosed);
-            return new Rebuilt(target.height(), target.root(), rebuilt.trie(), disclosed, rebuilt.checkpointRoot(),
-                    rebuilt.changeSetsApplied());
+                    target.root(), maxSteps, stores::seen);
+            RebuildClient.Rebuilt rebuilt = client.rebuild(walk, target.root(), nodes, disclosed);
+            Rebuilt out = new Rebuilt(target.height(), target.root(), rebuilt.trie(), disclosed,
+                    rebuilt.checkpointRoot(), rebuilt.changeSetsApplied(), Optional.ofNullable(stateDir));
+            stateDir = null;
+            return out;
+        } catch (IOException e) {
+            throw new UserExits.Refused("cannot create a scratch directory for published data: " + e.getMessage());
         } finally {
             delete(dir);
+            if (stateDir != null) DiskStores.remove(stateDir);
         }
     }
 
@@ -247,7 +337,7 @@ public final class PublishedState implements Nodes {
     }
 
     /** The disclosed entries by path, looked up by original key. */
-    static final class Index implements DisclosedValues {
+    static final class Index implements Lookup {
         private final Map<String, DisclosedValues.Entry> byPath = new HashMap<>();
 
         @Override
@@ -265,7 +355,8 @@ public final class PublishedState implements Nodes {
             byPath.clear();
         }
 
-        Optional<byte[]> get(byte[] key) {
+        @Override
+        public Optional<byte[]> get(byte[] key) {
             DisclosedValues.Entry entry = byPath.get(Codec.hex(Blake2bUtil.blake2bHash256(key)));
             return entry != null && Arrays.equals(entry.key(), key) ? Optional.of(entry.value()) : Optional.empty();
         }

@@ -114,6 +114,8 @@ class ManifestTest {
                 "published, member-retention or none");
         refused(m -> m.putObject("dataAvailability").put("mode", "published").put("checkpointIntervalBlocks", 999),
                 "dataAvailability.checkpointIntervalBlocks", "at least 1000");
+        refused(m -> m.putObject("dataAvailability").put("mode", "published").putArray("notices").add(""),
+                "dataAvailability.notices", "at most 8 non-empty texts");
     }
 
     /** ADR-059 D8g §7 (r28): the optional data-availability mode and the checkpoint interval of published data. */
@@ -130,6 +132,11 @@ class ManifestTest {
         Deployment none = Deployment.of(parse(stated), Deployment.EscapeScripts.NONE);
         assertThat(none.dataAvailability().label()).isEqualTo("OPERATORS_ONLY");
         assertThat(none.checkpointIntervalBlocks()).isEqualTo(5_000);
+        assertThat(none.dataAvailabilityNotices()).isEmpty();
+        stated.putObject("dataAvailability").put("mode", "published").putArray("notices")
+                .add("local files only (demo)").add("no independent store declared");
+        assertThat(Deployment.of(parse(stated), Deployment.EscapeScripts.NONE).dataAvailabilityNotices())
+                .containsExactly("local files only (demo)", "no independent store declared");
     }
 
     @Test

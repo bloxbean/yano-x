@@ -356,6 +356,7 @@ public final class ApiServer {
         availability.put("label", da.label());
         availability.put("meaning", da.meaning());
         availability.put("checkpointIntervalBlocks", deployment.checkpointIntervalBlocks());
+        deployment.dataAvailabilityNotices().forEach(availability.withArray("notices")::add);
         ObjectNode proofSources = out.putObject("proofSources");
         proofSources.put("snapshot", true);
         proofSources.put("nodes", sources.nodes());

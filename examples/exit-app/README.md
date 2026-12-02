@@ -116,6 +116,7 @@ Every flag can also be set through an environment variable:
 | `--published auto\|file:<dir>` | `EXIT_APP_PUBLISHED` | Rebuild the root in use from L1 and published data ([below](#published-data-published-mode)). `file:<dir>` reads a local `file` store directory; `auto` reads the stores the L1 pointers name. Optional. |
 | `--published-store <url>` | `EXIT_APP_PUBLISHED_STORES` (comma-separated) | An HTTP base URL serving published objects under their keys (`GET <url><key>`), such as an S3 bucket's public endpoint or a mirror. Repeatable; needs `--published`. |
 | `--published-gateway <url>` | `EXIT_APP_PUBLISHED_GATEWAYS` (comma-separated) | An IPFS gateway for objects named by CID (`GET <url>ipfs/<cid>`). Repeatable; needs `--published`. |
+| `--published-url-policy public-https\|any` | `EXIT_APP_PUBLISHED_URL_POLICY` | Which URLs that L1 pointers name `auto` fetches: https to public hosts only (default), or any. |
 
 At startup the builder:
 
@@ -145,19 +146,35 @@ periodically a checkpoint, is published to stores that outlive the operators. Wi
 rebuilds the state at the root in use (the live anchor's, or in exit mode the frozen root) from L1 and those
 objects alone, and serves discovery and every exit from it, with no node:
 
-1. It walks the anchor thread back on L1 from the live anchor output. Each advance's transaction carries a pointer
-   under metadata label 7015 (the change set's hash, size, CIDs and base root, and sometimes a checkpoint
-   attestation). It stops at the newest attested checkpoint it can verify, or at the height-0 bootstrap.
+1. It walks the anchor thread back on L1 from the live anchor output, or in exit mode from the anchor output the
+   freeze (`EnterExitMode`) transaction referenced, which must carry the frozen height and root; no live anchor is
+   needed then. Each advance's transaction carries a pointer under metadata label 7015 (the change set's hash, size,
+   CIDs and base root, and sometimes a checkpoint attestation). It stops at the newest attested checkpoint it can
+   verify, or at the height-0 bootstrap.
 2. It fetches the checkpoint and change sets from the stores and checks their bytes against the hashes on L1, so a
-   store can only be unavailable, never wrong.
+   store can only be unavailable, never wrong. Every mirror is its own candidate: each is downloaded and checked in
+   turn, so a damaged first mirror never hides a good second one.
 3. It replays them and requires the rebuilt root to equal the root on L1. Proofs then come from the rebuilt trie,
    byte-identical to a node's, and are checked again against the L1 root like any other.
 
 Only the disclosed state is public (claims, deposits, exit leaves, accounts, the registry); nothing an exit needs is
 redacted. The rebuild runs once per root, at startup and when the root in use changes; a failure is logged and each
-request reports it plainly. The checkpoint interval comes from the manifest's
-`dataAvailability.checkpointIntervalBlocks` (default 86,400, the genesis default). The L1 API must serve
-`txs/{h}/cbor` (the pointers) and `txs/{h}/utxos` (the anchor outputs each advance spent).
+request reports it plainly. The status in `/api/manifest` never waits behind a rebuild. The trie and the disclosed
+index are kept in files under the JVM's temporary directory (`exit-app-published/`), so the builder's memory does
+not grow with the state. The checkpoint interval comes from the manifest's
+`dataAvailability.checkpointIntervalBlocks` (default 86,400, the genesis default).
+
+**The L1 API (`--l1`) must be a Blockfrost-compatible API that serves transaction CBOR**: `txs/{hash}/cbor` for the
+pointers (or at least `txs/{hash}/metadata/cbor`, the fallback the builder reads when the CBOR route is missing) and
+`txs/{hash}/utxos` for the anchor outputs each advance spent and the freeze's reference inputs. A Yano node's
+`/api/v1/` serves neither CBOR route. Use Blockfrost, or a Yaci Store with transaction CBOR saving on, for example:
+
+```bash
+--l1 https://cardano-preprod.blockfrost.io/api/v0/ --l1-project-id <your project id>
+--l1 http://localhost:8080/api/v1/        # Yaci Store with store.transaction.cbor-enabled=true
+```
+
+At startup the builder logs which route it reads pointers from, or names the missing one.
 
 A local proof of concept needs no extra setup: point the builder at the `file` store directory the nodes publish
 to (the ledger's `file` store plugin, or a copy of it):
@@ -169,7 +186,11 @@ java -jar examples/exit-app/builder/build/libs/yano-x-exit-app-builder-*-all.jar
 ```
 
 Against real stores, use `--published auto` (the base URLs the pointers advertise) and add your own copies with
-`--published-store` and `--published-gateway`. Proof sources are tried in this order: the uploaded snapshot, the
+`--published-store` and `--published-gateway`. **`auto` fetches URLs that the L1 pointers name**, which anyone who
+can get an advance anchored chose. By default (`--published-url-policy public-https`) the builder fetches such a URL
+only over https from a host whose every address is public (no loopback, private, link-local, unique-local or carrier
+NAT address, checked at each fetch) and follows no redirect from it; `--published-url-policy any` lifts that for a
+private deployment. Your own `--published-store` and `--published-gateway` URLs are not restricted. Proof sources are tried in this order: the uploaded snapshot, the
 published data, then the configured nodes, so a user's saved proofs stay a source in every mode.
 
 ### Writing a manifest
@@ -217,7 +238,7 @@ Byte values are lowercase hex. Addresses are bech32. Amounts are decimal strings
 | `profile` | `{maxSettleBatch, maxExitBatch, exitDelayFloorMs, exitDelayCeilingMs, shardBackend}`. |
 | `dedicatedVaults[]` | `{index, unit, vaultId, scriptHash, address, continuationFloor, shard {policyId, scriptHash, address}, referenceScripts {vault, shard}}`. |
 | `openVault` | `{vaultId, backend, scriptHash, address, exitDelegateHash, continuationFloor, shard, referenceScripts {vault, shard, delegate}, lanes [{unit, laneId}]}` or absent. |
-| `dataAvailability` | `{mode, checkpointIntervalBlocks?}`, optional: the chain's genesis `data-availability.mode` (`published`, `member-retention` or `none`) and its checkpoint interval (default 86,400, at least 1,000). The trust label shows it; without it the page shows `UNSTATED`. |
+| `dataAvailability` | `{mode, checkpointIntervalBlocks?, notices?}`, optional: the chain's genesis `data-availability.mode` (`published`, `member-retention` or `none`), its checkpoint interval (default 86,400, at least 1,000), and the store notices of the chain's trust label (`info.trust.dataAvailability.notices`, such as `local files only (demo)` and `no independent store declared`; at most 8). The trust label shows the mode and the notices in plain words, and a file-only demo is never described as surviving the operators; without the field the page shows `UNSTATED`. |
 | `cip113Vaults[]` | `{index, unit, vaultId, ordinal, backend, scriptHash (h), exitDelegateHash (e), address (the smart wallet), continuationFloor, maxInlineDatumBytes, shard, referenceScripts {vault, shard, delegate?}, deployment {plbHash, paramsPolicy, registryNodePolicy, paramsUtxoAt, registryUtxosAt, substandard, referenceScripts [], hookScriptHashes []}, approvedTuples [{dispatcher, issuanceLogic, transfer, thirdParty, keys, transferDelegate, thirdPartyDelegate, unfrackingDelegate}]}`. |
 
 Naming rule: a script address a user transaction may pay is under a key ending in `address`. L1 locations that the
@@ -244,7 +265,7 @@ Errors have the form `{"error": {"code", "message"}}`:
 
 | Method, path | Body | Returns |
 |---|---|---|
-| `GET /api/manifest` | – | The manifest's fields, plus `builderVersion`, `trustLabel`, `dataAvailabilityLabel {mode, label, meaning, checkpointIntervalBlocks}`, `proofSources {snapshot, nodes, published, publishedStatus?}`, `l1 {networkId, tipSlot, tipTimeMs}`, `nodes`, `vaults [{kind, index?, unit, vaultId}]` (one entry per dedicated vault, open-vault lane and CIP-113 vault), `programmableLogicBaseScriptHash` (null without CIP-113), and `allowLists {scriptOutputAddresses, smartWalletPaymentScriptHashes, forcedInboxPolicyId, forcedInboxAddress, exitModeThreadAddress, withdrawalScriptHashes}`. The addresses are hex. |
+| `GET /api/manifest` | – | The manifest's fields, plus `builderVersion`, `trustLabel`, `dataAvailabilityLabel {mode, label, meaning, checkpointIntervalBlocks, notices?}`, `proofSources {snapshot, nodes, published, publishedStatus?}`, `l1 {networkId, tipSlot, tipTimeMs}`, `nodes`, `vaults [{kind, index?, unit, vaultId}]` (one entry per dedicated vault, open-vault lane and CIP-113 vault), `programmableLogicBaseScriptHash` (null without CIP-113), and `allowLists {scriptOutputAddresses, smartWalletPaymentScriptHashes, forcedInboxPolicyId, forcedInboxAddress, exitModeThreadAddress, withdrawalScriptHashes}`. The addresses are hex. |
 | `GET /api/status` | – | `{mode, frozenHeight?, frozenRoot?, frozenAtMs?, anchor {height, root, postedAtMs, outpoint} \| null, exitModeTriggers, nowMs}`. In `NORMAL`, `exitModeTriggers` is `[{name: stale\|censored\|paused, satisfied, readyAtMs?, reason?}]`. Each evaluated pending forced request gets its own `censored` entry, which also carries `request` (the outpoint), `requestId`, `deadlineMs` and `recorded`. If more requests are pending than are evaluated, one more `censored` entry carries their count in `unevaluated` and has no `request`. In `EXIT`, `exitModeTriggers` is null. One request at a time computes the status. The builder serves the result for 10 s after the computation completes; while a refresh runs, other requests get the last completed status at once. |
 | `POST /api/discover` | `{addresses: [hex], accountIds?: [hex], claimIds?: [hex], snapshot?: {...}}` | `{mode, height, root, proofSource, accounts, exits}`. Each exit is `{id, kind, vault, amount, detail?, state: READY\|NOT_YET\|BLOCKED, readyAtMs?, reason?, signer, action}`. See **Amounts** below. `accountIds` and `claimIds` take at most 16 entries each: 28-byte and 32-byte hex. |
 | `POST /api/build` | `{action, wallet: {utxos: [CIP-30 UTxO CBOR hex], changeAddress: hex}, snapshot?}` | `{unsignedTxCborHex, txId, fee, validFromSlot, ttlSlot, requiredSigners: [hex], expected: {payTo, value: {lovelace, assets: [{unit, quantity}]}} \| null, summary, inputTxs: [hex]}`. `inputTxs` is the CBOR of each distinct transaction that created a body input not in `wallet.utxos`, ordered by tx id (empty when every input is the wallet's). Each comes from the L1 API's `txs/{h}/cbor`; one the API does not serve is left out, and the page then warns that it could not verify that input. |

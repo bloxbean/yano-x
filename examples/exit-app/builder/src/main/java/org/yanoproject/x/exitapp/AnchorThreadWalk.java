@@ -16,7 +16,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Optional;
-import java.util.function.Consumer;
+import java.util.function.BiConsumer;
 
 /**
  * The anchor thread read from L1 alone, newest first, for {@link RebuildClient} (ADR-059 D8g §7, design §3.4 step 2):
@@ -38,16 +38,17 @@ final class AnchorThreadWalk implements RebuildClient.AnchorThread {
     private final long targetHeight;
     private final byte[] targetRoot;
     private final int maxSteps;
-    private final Consumer<PublicationPointerV1> seen;
+    private final BiConsumer<byte[], PublicationPointerV1> seen;
 
     /**
      * @param newest       the live anchor output, where the walk starts
      * @param targetHeight the height of the root to rebuild (the live anchor's, or in exit mode the frozen height)
      * @param targetRoot   that root; newer steps are skipped until the walk reaches it
-     * @param seen         told of every pointer read, before its objects are fetched (for advisory base URLs)
+     * @param seen         told of every pointer read with the root its advance produced, before its objects are
+     *                     fetched (for the stores' expected bytes and advisory base URLs)
      */
     AnchorThreadWalk(L1 l1, Deployment deployment, ResolvedOutput newest, long targetHeight, byte[] targetRoot,
-                     int maxSteps, Consumer<PublicationPointerV1> seen) {
+                     int maxSteps, BiConsumer<byte[], PublicationPointerV1> seen) {
         this.l1 = l1;
         this.deployment = deployment;
         this.newest = newest;
@@ -116,7 +117,7 @@ final class AnchorThreadWalk implements RebuildClient.AnchorThread {
                     }
                     Optional<PublicationPointerV1> pointer = bootstrap ? Optional.empty()
                             : pointer(output.outpoint());
-                    pointer.ifPresent(seen);
+                    pointer.ifPresent(found -> seen.accept(anchored.stateRoot().bytes(), found));
                     return new RebuildClient.AnchorStep(anchored.height(), anchored.stateRoot().bytes(), pointer);
                 }
             }
@@ -148,19 +149,46 @@ final class AnchorThreadWalk implements RebuildClient.AnchorThread {
 
     /**
      * The pointer of the transaction that produced {@code outpoint}: the auxiliary data's label 7015, read from the
-     * transaction's bytes (element 3), never re-encoded. None for a transaction without auxiliary data, or whose
-     * auxiliary data is not exactly a pointer (the rebuild then refuses if it needed one).
+     * transaction's bytes (element 3, {@code txs/{hash}/cbor}), never re-encoded; when the API does not serve those
+     * bytes, from its metadata rows ({@code txs/{hash}/metadata/cbor}). None for a transaction without auxiliary
+     * data, or whose auxiliary data is not exactly a pointer (the rebuild then refuses if it needed one).
      */
     private Optional<PublicationPointerV1> pointer(ResolvedOutput.Outpoint outpoint) {
-        byte[] tx = l1.transactionCbor(outpoint.txId()).orElseThrow(() -> new UserExits.Refused("the L1 API does"
-                + " not serve the bytes of anchor transaction " + outpoint.txIdHex() + " (txs/{hash}/cbor), which"
-                + " a rebuild from published data reads its pointer from"));
-        Optional<byte[]> aux = auxiliaryData(tx);
-        if (aux.isEmpty()) return Optional.empty();
-        try {
-            return Optional.of(PublicationPointerV1.decodeAuxiliaryData(aux.get()));
-        } catch (RuntimeException notAPointer) {
+        Optional<byte[]> tx = l1.transactionCbor(outpoint.txId());
+        if (tx.isPresent()) {
+            Optional<byte[]> aux = auxiliaryData(tx.get());
+            if (aux.isEmpty()) return Optional.empty();
+            try {
+                return Optional.of(PublicationPointerV1.decodeAuxiliaryData(aux.get()));
+            } catch (RuntimeException notAPointer) {
+                return Optional.empty();
+            }
+        }
+        List<L1.Metadatum> rows = l1.transactionMetadata(outpoint.txId()).orElseThrow(() -> new UserExits.Refused(
+                "the L1 API serves neither the bytes (txs/{hash}/cbor) nor the metadata (txs/{hash}/metadata/cbor) of"
+                        + " anchor transaction " + outpoint.txIdHex() + ", which a rebuild from published data reads"
+                        + " its pointer from: use a Blockfrost-compatible API that serves one of them"));
+        return pointerOfMetadata(rows);
+    }
+
+    /**
+     * The pointer in metadata rows: exactly one row, label 7015 (an advance carries no other label), whose CBOR is
+     * the wrapped auxiliary data {@code {7015: pointer}} or the pointer metadatum itself, each decoded strictly.
+     * Anything else is no pointer.
+     */
+    static Optional<PublicationPointerV1> pointerOfMetadata(List<L1.Metadatum> rows) {
+        if (rows.size() != 1 || !rows.getFirst().label().equals(String.valueOf(PublicationPointerV1.LABEL))) {
             return Optional.empty();
+        }
+        byte[] cbor = rows.getFirst().cbor();
+        try {
+            return Optional.of(PublicationPointerV1.decodeAuxiliaryData(cbor));
+        } catch (RuntimeException notWrapped) {
+            try {
+                return Optional.of(PublicationPointerV1.decode(cbor));
+            } catch (RuntimeException notAPointer) {
+                return Optional.empty();
+            }
         }
     }
 

@@ -179,9 +179,16 @@ public record ExitManifest(String format, Integer networkId, Long networkMagic, 
      * @param mode                     {@code published}, {@code member-retention} or {@code none}
      * @param checkpointIntervalBlocks {@code K}, the checkpoint interval of published data; optional, 86,400 when
      *                                 absent (the genesis default)
+     * @param notices                  optional: the store notices of the trust label's data-availability field, as the
+     *                                 chain's {@code info.trust.dataAvailability.notices} states them (for example
+     *                                 {@code local files only (demo)}, {@code no independent store declared}); at most
+     *                                 8, each at most 200 characters
      */
     @JsonInclude(JsonInclude.Include.NON_NULL)
-    public record DataAvailability(String mode, Long checkpointIntervalBlocks) {
+    public record DataAvailability(String mode, Long checkpointIntervalBlocks, List<String> notices) {
+        public DataAvailability(String mode, Long checkpointIntervalBlocks) {
+            this(mode, checkpointIntervalBlocks, null);
+        }
     }
 
     public static ExitManifest read(Path file) throws IOException {

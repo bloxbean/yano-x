@@ -7,8 +7,9 @@ package org.yanoproject.x.exitapp;
  * every exit path are the same in all modes.
  */
 public enum DataAvailabilityMode {
-    PUBLISHED("published", "PUBLISHED", "Exits work with every operator gone: anyone rebuilds the state at the"
-            + " frozen root from L1 and the data published to independent stores."),
+    PUBLISHED("published", "PUBLISHED", "Anyone can rebuild the state at the frozen root from L1 and the published"
+            + " data, so exits work with every operator gone for as long as a store keeps that data: only a store"
+            + " run independently of the operators outlives them."),
     MEMBER_RETENTION("member-retention", "MEMBER_RETENTION", "Exits work while one member organization survives"
             + " and serves proofs, or with the user's own saved proofs for the frozen root."),
     NONE("none", "OPERATORS_ONLY", "Exits need an operator's proofs, or the user's own saved proofs for the"

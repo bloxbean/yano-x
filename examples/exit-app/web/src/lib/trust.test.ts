@@ -12,6 +12,21 @@ describe('the data-availability field (ADR-059 D8g §9, r28)', () => {
     expect(dataAvailabilityOf({ dataAvailability: { mode: 'toString' } }).label).toBe('INVALID');
   });
 
+  it('shows the store notices and never promises independent stores for a file-only demo (P5-5)', () => {
+    const demo = dataAvailabilityOf({ dataAvailability: { mode: 'published', notices: ['local files only (demo)',
+      'no independent store declared'] } });
+    expect(demo.label).toBe('PUBLISHED');
+    expect(demo.meaning).not.toMatch(/independent stores/);
+    expect(demo.meaning).toMatch(/does not outlive the operators/);
+    expect(demo.notices).toHaveLength(2);
+    expect(demo.notices[0]).toMatch(/^Local files only \(demo\)/);
+    expect(demo.notices[1]).toMatch(/^No independent store declared/);
+    const plain = dataAvailabilityOf({ dataAvailability: { mode: 'published' } });
+    expect(plain.meaning).toMatch(/only a store run independently of the operators outlives them/);
+    expect(plain.notices).toEqual([]);
+    expect(dataAvailabilityOf({ dataAvailability: { mode: 'published', notices: 'x' } }).notices).toEqual([]);
+  });
+
   it('never takes the label from the builder\'s unpinned description', () => {
     const served = { dataAvailability: { mode: 'none' }, dataAvailabilityLabel: { label: 'PUBLISHED' } };
     expect(dataAvailabilityOf(served).label).toBe('OPERATORS_ONLY');

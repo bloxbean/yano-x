@@ -29,6 +29,12 @@ abstract class ForwardingL1 implements L1 {
     }
     @Override public Optional<TxIo> transaction(Hash32 txId) { return delegate.transaction(txId); }
     @Override public Optional<byte[]> transactionCbor(Hash32 txId) { return delegate.transactionCbor(txId); }
+    @Override public Optional<List<Metadatum>> transactionMetadata(Hash32 txId) {
+        return delegate.transactionMetadata(txId);
+    }
+    @Override public Optional<List<ResolvedOutput>> referenceInputs(Hash32 txId) {
+        return delegate.referenceInputs(txId);
+    }
     @Override public Hash32 submit(byte[] signedCbor) { return delegate.submit(signedCbor); }
     @Override public Optional<Long> confirmedSlot(Hash32 txId) { return delegate.confirmedSlot(txId); }
 }

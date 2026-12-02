@@ -33,6 +33,8 @@ import java.util.Optional;
  *                                                     auto the stores the L1 pointers name; optional
  *   --published-store &lt;url&gt;  EXIT_APP_PUBLISHED_STORES   an HTTP base URL of published objects; repeatable
  *   --published-gateway &lt;url&gt; EXIT_APP_PUBLISHED_GATEWAYS an IPFS gateway for objects named by CID; repeatable
+ *   --published-url-policy public-https|any  EXIT_APP_PUBLISHED_URL_POLICY  which URLs the L1 pointers name
+ *                                                     are fetched (auto): https to public hosts only (default), or any
  * </pre>
  * The service holds no key, signs nothing and accepts no private key. It refuses to start when the manifest is not
  * valid, when a pinned script does not re-derive from its parameters, or when the manifest's slot conversion
@@ -45,7 +47,8 @@ public final class ExitApp {
     /** The parsed configuration. The project id is never logged. */
     record Config(Path manifest, String l1, Optional<String> projectId, List<String> nodes, int port, String bind,
                   int concurrency, int shardMaxSteps, int claimScanLimit, boolean ui, Optional<Path> uiConfig,
-                  Optional<String> published, List<String> publishedStores, List<String> publishedGateways) {
+                  Optional<String> published, List<String> publishedStores, List<String> publishedGateways,
+                  PublishedStores.UrlPolicy publishedUrlPolicy) {
         @Override
         public String toString() {
             return "Config[manifest=" + manifest + ", l1=" + l1 + ", projectId=" + (projectId.isPresent() ? "set"
@@ -66,7 +69,7 @@ public final class ExitApp {
             System.err.println(usage.getMessage());
             System.err.println("usage: exit-app-builder --manifest <file> --l1 <url> [--l1-project-id <id>]"
                     + " [--node <url>]... [--published auto|file:<dir>] [--published-store <url>]..."
-                    + " [--published-gateway <url>]... [--ui true|false] [--ui-config <file>] [--port 8787]"
+                    + " [--published-gateway <url>]... [--published-url-policy public-https|any] [--ui true|false] [--ui-config <file>] [--port 8787]"
                     + " [--bind 127.0.0.1]");
             System.exit(2);
             return;
@@ -94,10 +97,12 @@ public final class ExitApp {
         probeSources(planner, deployment);
         LOG.info("data availability: {} ({})", deployment.dataAvailability().label(),
                 deployment.dataAvailability().meaning());
+        Path scratch = Path.of(System.getProperty("java.io.tmpdir"), "exit-app-published");
+        // Production rebuilds keep the trie and the disclosed index in files under scratch (Codex E22).
         Optional<PublishedState> published = config.published().map(spec -> new PublishedState(planner,
-                PublishedStores.parse(spec, config.publishedStores(), config.publishedGateways()),
-                Path.of(System.getProperty("java.io.tmpdir"), "exit-app-published"),
-                AnchorThreadWalk.DEFAULT_MAX_STEPS));
+                PublishedStores.parse(spec, config.publishedStores(), config.publishedGateways(),
+                        config.publishedUrlPolicy(), scratch.resolve("objects")), scratch,
+                AnchorThreadWalk.DEFAULT_MAX_STEPS, true));
         published.ifPresent(state -> probePublished(state, deployment));
         Nodes nodes = published.<Nodes>map(state -> Nodes.firstOf(state, http)).orElse(http);
         String version = Optional.ofNullable(ExitApp.class.getPackage().getImplementationVersion()).orElse("dev");
@@ -143,6 +148,8 @@ public final class ExitApp {
      */
     static void probePublished(PublishedState published, Deployment deployment) {
         LOG.info("published data: reading {}", published.stores().describe());
+        probePointerRoutes(published.planner(), deployment).ifPresent(missing -> LOG.warn("published data: {}",
+                missing));
         if (deployment.dataAvailability() != DataAvailabilityMode.PUBLISHED) {
             LOG.warn("published data: the manifest states data availability {}, not PUBLISHED; this chain may publish"
                     + " nothing", deployment.dataAvailability().label());
@@ -153,6 +160,34 @@ public final class ExitApp {
         } catch (RuntimeException unavailable) {
             LOG.warn("published data: not available yet: {}", unavailable.getMessage());
         }
+    }
+
+    /**
+     * Which route the L1 API lacks for reading anchor pointers (Fable P5-4): {@code txs/{hash}/cbor}, else the
+     * fallback {@code txs/{hash}/metadata/cbor}, probed on the live anchor's transaction. Empty when one is served (or
+     * there is nothing to probe).
+     */
+    static Optional<String> probePointerRoutes(ExitPlanner planner, Deployment deployment) {
+        Optional<ResolvedOutput> anchor;
+        try {
+            anchor = planner.liveAnchor().map(ExitPlanner.LiveAnchor::output);
+        } catch (RuntimeException unavailable) {
+            anchor = Optional.empty();
+        }
+        if (anchor.isEmpty()) return Optional.empty();
+        var txId = anchor.get().outpoint().txId();
+        if (planner.l1().transactionCbor(txId).isPresent()) {
+            LOG.info("published data: anchor pointers are read from transaction bytes (txs/{hash}/cbor)");
+            return Optional.empty();
+        }
+        if (planner.l1().transactionMetadata(txId).isPresent()) {
+            LOG.info("published data: the L1 API does not serve txs/{hash}/cbor; anchor pointers are read from"
+                    + " txs/{hash}/metadata/cbor");
+            return Optional.empty();
+        }
+        return Optional.of("the L1 API (--l1) serves neither txs/{hash}/cbor nor txs/{hash}/metadata/cbor, so anchor"
+                + " pointers cannot be read: use a Blockfrost-compatible API that serves transaction CBOR (Blockfrost,"
+                + " or Yaci Store with CBOR saving on)");
     }
 
     /** Refuses to start when the manifest's slot conversion is off the L1 tip by more than a few slots (B3). */
@@ -185,6 +220,7 @@ public final class ExitApp {
         String published = env.get("EXIT_APP_PUBLISHED");
         List<String> stores = list(env.get("EXIT_APP_PUBLISHED_STORES"));
         List<String> gateways = list(env.get("EXIT_APP_PUBLISHED_GATEWAYS"));
+        String urlPolicy = env.getOrDefault("EXIT_APP_PUBLISHED_URL_POLICY", "public-https");
         boolean flagNodes = false;
         boolean flagStores = false;
         boolean flagGateways = false;
@@ -209,6 +245,7 @@ public final class ExitApp {
                 case "--ui" -> ui = value;
                 case "--ui-config" -> uiConfig = value;
                 case "--published" -> published = value;
+                case "--published-url-policy" -> urlPolicy = value;
                 case "--published-store" -> {
                     if (!flagStores) stores.clear();
                     flagStores = true;
@@ -244,7 +281,7 @@ public final class ExitApp {
         return new Config(Path.of(manifest), l1, Optional.ofNullable(projectId).filter(p -> !p.isBlank()),
                 List.copyOf(nodes), port, bind, concurrency, steps, scan, ui.equals("true"),
                 Optional.ofNullable(uiConfig).filter(c -> !c.isBlank()).map(Path::of), publishedSpec,
-                List.copyOf(stores), List.copyOf(gateways));
+                List.copyOf(stores), List.copyOf(gateways), PublishedStores.UrlPolicy.of(urlPolicy.trim()));
     }
 
     private static List<String> list(String value) {

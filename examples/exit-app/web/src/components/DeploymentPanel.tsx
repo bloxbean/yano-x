@@ -33,6 +33,11 @@ export function TrustPanel({ manifest }: { manifest?: ManifestResponse | null })
                   {da.label}</Badge>
               </div>
               <p className="text-xs text-muted">{da.meaning}</p>
+              {da.notices.length > 0 && (
+                <ul className="list-disc space-y-0.5 pl-5 text-xs text-amber" data-testid="data-availability-notices">
+                  {da.notices.map((notice) => <li key={notice}>{notice}</li>)}
+                </ul>
+              )}
               <p className="text-xs text-faint" data-testid="proof-sources">{proofSourcesText(manifest!)}</p>
             </div>
           )}
