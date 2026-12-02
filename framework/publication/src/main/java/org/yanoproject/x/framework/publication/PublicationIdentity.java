@@ -4,6 +4,7 @@ import com.bloxbean.cardano.client.crypto.Blake2bUtil;
 import org.yanoproject.x.framework.api.appchain.codec.CanonicalCborReader;
 import org.yanoproject.x.framework.api.appchain.codec.CanonicalCborWriter;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.Objects;
@@ -73,7 +74,7 @@ public record PublicationIdentity(String chainId, byte[] chainGenesisId, String 
 
     private static void requireText(String value, String field) {
         Objects.requireNonNull(value, field);
-        int bytes = value.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+        int bytes = value.getBytes(StandardCharsets.UTF_8).length;
         if (value.isEmpty() || bytes > MAX_TEXT_BYTES || value.indexOf('\0') >= 0) {
             throw new IllegalArgumentException(field + " must be 1.." + MAX_TEXT_BYTES + " UTF-8 bytes without NUL");
         }

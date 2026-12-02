@@ -57,8 +57,8 @@ public record PublicationPointerV1(byte[] contentHash, long size, List<byte[]> c
         public Attestation {
             root = hash32(root, "root");
             manifestHash = hash32(manifestHash, "manifestHash");
-            if (manifestSize < 1) {
-                throw new IllegalArgumentException("manifest size must be positive");
+            if (manifestSize < 1 || manifestSize > PublicationFormat.MAX_MANIFEST_BYTES) {
+                throw new IllegalArgumentException("manifest size must be 1.." + PublicationFormat.MAX_MANIFEST_BYTES);
             }
             manifestCid = cid(manifestCid);
         }

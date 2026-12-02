@@ -48,7 +48,7 @@ public final class Checkpoints {
         // Pass 1: cut.
         List<Cut> cuts = new ArrayList<>();
         ChangeSets.EntryOrder order = new ChangeSets.EntryOrder(disclosure, false);
-        long[] partBytes = {0};
+        long[] entryBytes = {0};
         Cut[] open = {null};
         entries.forEach(entry -> {
             order.check(entry);
@@ -57,11 +57,13 @@ public final class Checkpoints {
             }
             open[0].count++;
             open[0].last = entry.path();
-            partBytes[0] += entry.encode().length;
-            if (partBytes[0] >= partTargetBytes) {
+            entryBytes[0] += entry.encode().length;
+            // The cut counts the whole encoded part: its headers and its entries array head included.
+            long partBytes = partPrefixBytes(root, cuts.size()) + uintHeadBytes(open[0].count) + entryBytes[0];
+            if (partBytes >= partTargetBytes) {
                 cuts.add(open[0]);
                 open[0] = null;
-                partBytes[0] = 0;
+                entryBytes[0] = 0;
             }
         });
         if (open[0] != null) {
@@ -75,6 +77,22 @@ public final class Checkpoints {
         PartWriter[] writer = {null};
         int[] partIndex = {-1};
         long[] seen = {0};
+        try {
+            writeParts(entries, cuts, sink, root, refs, writer, partIndex, seen);
+        } finally {
+            if (writer[0] != null) {
+                writer[0].abandon();
+            }
+        }
+        if (refs.size() != cuts.size()) {
+            throw new IllegalStateException("checkpoint entries changed between passes");
+        }
+        return new CheckpointManifest(identity, root, disclosure, seen[0], refs);
+    }
+
+    private static void writeParts(StateEntrySource entries, List<Cut> cuts, PartSink sink, byte[] root,
+                                   List<CheckpointManifest.PartRef> refs, PartWriter[] writer, int[] partIndex,
+                                   long[] seen) {
         entries.forEach(entry -> {
             if (writer[0] == null) {
                 partIndex[0]++;
@@ -96,10 +114,21 @@ public final class Checkpoints {
                 writer[0] = null;
             }
         });
-        if (writer[0] != null || refs.size() != cuts.size()) {
+        if (writer[0] != null) {
             throw new IllegalStateException("checkpoint entries changed between passes");
         }
-        return new CheckpointManifest(identity, root, disclosure, seen[0], refs);
+    }
+
+    /** Bytes of a part before its entries array head: {@code [tag, version, [root, index], ...}. */
+    static long partPrefixBytes(byte[] root, int index) {
+        return CanonicalCborWriter.encode(writer -> writer.writeArrayHeader(4)
+                .writeText(PublicationFormat.CHECKPOINT_PART_TAG).writeUint(PublicationFormat.VERSION)
+                .writeArrayHeader(2).writeBytes(root).writeUint(index)).length;
+    }
+
+    /** Bytes of a CBOR head carrying {@code argument}. */
+    static int uintHeadBytes(long argument) {
+        return argument < 24 ? 1 : argument <= 0xffL ? 2 : argument <= 0xffffL ? 3 : argument <= 0xffff_ffffL ? 5 : 9;
     }
 
     /** Opens a strict reader of one part; the header must name {@code stateRoot} and {@code index}. */
@@ -116,6 +145,7 @@ public final class Checkpoints {
         private long remaining;
         private long entryBytes;
         private long lastEntryBytes;
+        private long headerBytes;
 
         private PartReader(CanonicalCborReader cbor, CheckpointManifest manifest, int index) {
             this.cbor = cbor;
@@ -135,6 +165,7 @@ public final class Checkpoints {
             if (count != ref.entryCount()) {
                 throw new IllegalArgumentException("checkpoint part entry count differs from its manifest");
             }
+            this.headerBytes = cbor.position();
             byte[] previous = index == 0 ? null : manifest.parts().get(index - 1).lastPath();
             this.order = new ChangeSets.EntryOrder(manifest.disclosure(), false, previous);
             this.remaining = count;
@@ -170,7 +201,8 @@ public final class Checkpoints {
 
         /**
          * After the last entry: true when this part was cut where {@link #write} cuts it, at the first entry
-         * boundary at or past the part target ({@code last} is true for the checkpoint's last part).
+         * boundary where the whole encoded part, headers included, reaches the part target ({@code last} is true for
+         * the checkpoint's last part).
          */
         public boolean canonicalCut(boolean last) {
             return canonicalCut(last, PublicationFormat.PART_TARGET_BYTES);
@@ -180,8 +212,12 @@ public final class Checkpoints {
             if (remaining != 0) {
                 throw new IllegalStateException("the part is not fully read");
             }
-            boolean belowBeforeLast = entryBytes - lastEntryBytes < partTargetBytes;
-            return last ? belowBeforeLast : belowBeforeLast && entryBytes >= partTargetBytes;
+            long count = ref.entryCount();
+            long total = headerBytes + entryBytes;
+            long beforeLast = headerBytes - uintHeadBytes(count) + uintHeadBytes(count - 1)
+                    + entryBytes - lastEntryBytes;
+            boolean belowBeforeLast = beforeLast < partTargetBytes;
+            return last ? belowBeforeLast : belowBeforeLast && total >= partTargetBytes;
         }
     }
 
@@ -211,9 +247,14 @@ public final class Checkpoints {
             this.digester = new ObjectDigest.Digester(stream);
             this.writer = new CanonicalCborWriter(digester);
             this.count = count;
-            writer.writeArrayHeader(4).writeText(PublicationFormat.CHECKPOINT_PART_TAG)
-                    .writeUint(PublicationFormat.VERSION).writeArrayHeader(2).writeBytes(root).writeUint(index)
-                    .writeArrayHeader(count);
+            try {
+                writer.writeArrayHeader(4).writeText(PublicationFormat.CHECKPOINT_PART_TAG)
+                        .writeUint(PublicationFormat.VERSION).writeArrayHeader(2).writeBytes(root).writeUint(index)
+                        .writeArrayHeader(count);
+            } catch (RuntimeException failure) {
+                abandon();
+                throw failure;
+            }
         }
 
         void write(StateEntry entry) {
@@ -226,6 +267,15 @@ public final class Checkpoints {
 
         boolean complete() {
             return written == count;
+        }
+
+        /** Closes the stream of a part that failed mid-way; the caller sees the original failure. */
+        void abandon() {
+            try {
+                stream.close();
+            } catch (IOException | RuntimeException ignored) {
+                // the export already failed
+            }
         }
 
         ObjectDigest finish() {

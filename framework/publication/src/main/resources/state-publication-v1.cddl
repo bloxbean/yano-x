@@ -30,7 +30,9 @@ prefix-rule = [
   local-prefix: bstr .size (1..64)              ; matched against the component-local (or physical) key
 ]
 
-full-entry = [0, key: bstr .size (1..1024), value: bstr]
+full-entry = [0, key: bstr .size (1..1024), value: bstr .size (0..16777216)]
+; Disclosed entries are bounded: a key of at most 1 KiB and a value of at most 16 MiB. A machine must keep every
+; entry its disclosure rules match within these bounds; the exporter refuses, naming the key, any that is not.
 redacted-entry = [1, path: bstr .size 32, value-hash: bstr .size 32]   ; value-hash = blake2b-256(value)
 delete-entry = [2, path: bstr .size 32]
 
@@ -72,8 +74,8 @@ state-checkpoint-part-v1 = [
   entries: [+ checkpoint-entry]                  ; strictly ascending by path
 ]
 checkpoint-entry = full-entry / redacted-entry
-; Part cut: a part closes right after the entry that brings the sum of its encoded entry sizes to at least
-; 1 GiB (2^30 bytes); the last part holds the rest.
+; Part cut: a part closes right after the entry that brings the whole encoded part (its tag, version, header and
+; entries array head included) to at least 1 GiB (2^30 bytes); the last part holds the rest.
 
 ; ----------------------------------------------------------------------------------------------------------------
 ; Pointer: transaction metadata label 7015 of every non-heartbeat advance. A Cardano metadatum, so no null.
@@ -91,7 +93,7 @@ publication-pointer-v1 = {
 checkpoint-attestation = [
   root: bstr .size 32,
   manifest-hash: bstr .size 32,
-  manifest-size: uint,
+  manifest-size: uint .le 16777216,
   manifest-cid: bstr .size (1..64)
 ]
 ; An advance's auxiliary data is exactly the metadata map {7015: publication-pointer-v1}; a pure heartbeat carries

@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Test;
 import java.io.ByteArrayInputStream;
 import java.util.HexFormat;
 import java.util.Random;
+import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -83,6 +84,17 @@ class CanonicalCborTest {
     }
 
     @Test
+    void trailingBytesPastAnExhaustedBudgetAreRefused() {
+        byte[] encoded = HEX.parseHex("4201020304");
+        CanonicalCborReader reader = new CanonicalCborReader(new ByteArrayInputStream(encoded), 3);
+        reader.readBytes(2, 2);
+        assertThatThrownBy(reader::requireEnd).hasMessageContaining("trailing");
+        CanonicalCborReader exact = new CanonicalCborReader(new ByteArrayInputStream(HEX.parseHex("420102")), 3);
+        exact.readBytes(2, 2);
+        exact.requireEnd();
+    }
+
+    @Test
     void reportsItsLogicalPosition() {
         CanonicalCborReader reader = CanonicalCborReader.of(HEX.parseHex("8201420102"));
         reader.expectArray(2);
@@ -101,7 +113,7 @@ class CanonicalCborTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
-    private static String hex(java.util.function.Consumer<CanonicalCborWriter> body) {
+    private static String hex(Consumer<CanonicalCborWriter> body) {
         return HEX.formatHex(CanonicalCborWriter.encode(body));
     }
 }

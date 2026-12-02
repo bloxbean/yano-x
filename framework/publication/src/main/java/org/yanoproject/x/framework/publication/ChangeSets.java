@@ -3,6 +3,7 @@ package org.yanoproject.x.framework.publication;
 import org.yanoproject.x.framework.api.appchain.codec.CanonicalCborReader;
 import org.yanoproject.x.framework.api.appchain.codec.CanonicalCborWriter;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -81,7 +82,7 @@ public final class ChangeSets {
 
     /** Decodes a whole change set held in memory. */
     public static Decoded decode(byte[] encoded) {
-        Reader reader = read(new java.io.ByteArrayInputStream(encoded), encoded.length);
+        Reader reader = read(new ByteArrayInputStream(encoded), encoded.length);
         List<StateEntry> entries = new ArrayList<>();
         reader.forEachRemaining(entries::add);
         return new Decoded(reader.header(), List.copyOf(entries));

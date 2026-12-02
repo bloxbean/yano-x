@@ -149,9 +149,7 @@ public final class CanonicalCborReader {
         if (bufferPosition < bufferLimit) {
             throw malformed("trailing bytes after the last item");
         }
-        if (consumed >= maxBytes) {
-            return;
-        }
+        // Probe the stream even when the budget is spent: bytes past the budget are trailing data too.
         try {
             if (in.read() != -1) {
                 throw malformed("trailing bytes after the last item");

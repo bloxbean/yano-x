@@ -7,6 +7,7 @@ import java.io.OutputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 
@@ -107,7 +108,7 @@ public final class UnixFsCid extends OutputStream {
     }
 
     private void flushChunk() {
-        byte[] data = java.util.Arrays.copyOf(chunk, filled);
+        byte[] data = Arrays.copyOf(chunk, filled);
         leaves.add(new Node(cidOf(RAW, data), filled, filled));
         filled = 0;
     }

@@ -28,8 +28,10 @@ import java.util.Optional;
  *   <li>Walk back from the target anchor along the thread: each non-heartbeat advance's label-7015 pointer names
  *       its change set's hash, size, CIDs and base root; repeat from the advance that produced the base root. Note
  *       every checkpoint attestation on the way.</li>
- *   <li>Stop at the first root with an attested checkpoint whose manifest and parts verify, or else at the
- *       bootstrap's empty trie.</li>
+ *   <li>Stop at the first root that is a checkpoint root by the height rule ({@code floor(n / K) > floor(s / K)}
+ *       for the advance from height {@code s} to {@code n}), is attested by a later pointer, and whose manifest and
+ *       every part verify, with the parts loaded into their own trie reproducing the root. Any failure falls back to
+ *       an older checkpoint, or to the bootstrap's empty trie.</li>
  *   <li>Check every object's <b>bytes</b> against L1: change sets against their pointer's hash, the manifest
  *       against its attestation, parts against the manifest. These checks prove what is disclosed, because a
  *       redacted entry has the same root as its full form.</li>
@@ -38,7 +40,8 @@ import java.util.Optional;
  *   <li>Then, separately, load the checkpoint (or the empty trie) into a {@link PrehashedTrie}, apply the change
  *       sets oldest first checking each base and resulting root, and compare the final root with the target.</li>
  * </ol>
- * The rebuilt trie then serves any inclusion or absence proof, byte-identical to a node's.
+ * The rebuilt trie then serves any inclusion or absence proof, byte-identical to a node's, and the caller's
+ * {@link DisclosedValues} holds every disclosed key and value of the rebuilt state.
  */
 public final class RebuildClient {
 
@@ -73,7 +76,7 @@ public final class RebuildClient {
     }
 
     /**
-     * The rebuilt state.
+     * The rebuilt state. The disclosed keys and values are in the {@link DisclosedValues} the caller passed.
      *
      * @param trie             the trie at the target root, ready to serve proofs
      * @param root             the target root
@@ -85,16 +88,23 @@ public final class RebuildClient {
     }
 
     private final PublicationIdentity identity;
+    private final long checkpointIntervalBlocks;
     private final PublishedObjects objects;
     private final Path scratch;
 
     /**
-     * @param identity the chain identity the target anchor datum carries
-     * @param objects  the stores
-     * @param scratch  a directory for downloaded objects, which are verified before they are parsed
+     * @param identity                 the chain identity the target anchor datum carries
+     * @param checkpointIntervalBlocks the chain's genesis {@code checkpoint-interval-blocks} ({@code K})
+     * @param objects                  the stores
+     * @param scratch                  a directory for downloaded objects, which are verified before they are parsed
      */
-    public RebuildClient(PublicationIdentity identity, PublishedObjects objects, Path scratch) {
+    public RebuildClient(PublicationIdentity identity, long checkpointIntervalBlocks, PublishedObjects objects,
+                         Path scratch) {
         this.identity = Objects.requireNonNull(identity, "identity");
+        if (checkpointIntervalBlocks < 1) {
+            throw new IllegalArgumentException("the checkpoint interval must be positive");
+        }
+        this.checkpointIntervalBlocks = checkpointIntervalBlocks;
         this.objects = Objects.requireNonNull(objects, "objects");
         this.scratch = Objects.requireNonNull(scratch, "scratch");
     }
@@ -106,10 +116,12 @@ public final class RebuildClient {
      * @param expectedRoot the root the result must equal: the anchor datum's {@code stateRoot}, or in exit mode the
      *                     {@code frozenRoot}
      * @param store        the node store the trie is built in (memory, or a temporary database for large states)
+     * @param disclosed    where the disclosed entries go; cleared first, and cleared again if the rebuild fails
      */
-    public Rebuilt rebuild(AnchorThread thread, byte[] expectedRoot, NodeStore store) {
+    public Rebuilt rebuild(AnchorThread thread, byte[] expectedRoot, NodeStore store, DisclosedValues disclosed) {
         Objects.requireNonNull(thread, "thread");
         Objects.requireNonNull(store, "store");
+        Objects.requireNonNull(disclosed, "disclosed");
         Iterator<AnchorStep> steps = thread.walkBack();
         if (!steps.hasNext()) {
             throw new PublicationException("the anchor thread is empty");
@@ -122,55 +134,75 @@ public final class RebuildClient {
         Map<String, PublicationPointerV1.Attestation> attestations = new LinkedHashMap<>();
         byte[] wanted = target.stateRoot();
         AnchorStep current = target;
-        Optional<CheckpointLoad> checkpoint = Optional.empty();
-        while (!isZero(wanted)) {
-            PublicationPointerV1.Attestation attestation = attestations.get(hex(wanted));
-            if (attestation != null) {
-                checkpoint = tryCheckpoint(wanted, attestation);
-                if (checkpoint.isPresent()) {
-                    break;
+        VerifiedCheckpoint checkpoint = null;
+        try {
+            while (!isZero(wanted)) {
+                // Skip heartbeats down to the advance that produced `wanted`.
+                while (current.pointer().isEmpty() && Arrays.equals(current.stateRoot(), wanted)) {
+                    current = next(steps, wanted);
                 }
+                if (current.pointer().isEmpty() || !Arrays.equals(current.stateRoot(), wanted)) {
+                    throw new PublicationException("no published advance produced root " + hex(wanted));
+                }
+                AnchorStep producer = current;
+                PublicationPointerV1 pointer = producer.pointer().get();
+                // The next older anchor output is the one the advance spent: it holds the base root.
+                AnchorStep spent = next(steps, pointer.baseRoot());
+                if (!Arrays.equals(spent.stateRoot(), pointer.baseRoot())) {
+                    throw new PublicationException("the anchor an advance spends does not hold its base root");
+                }
+                if (spent.height() >= producer.height()) {
+                    throw new PublicationException("an advance does not raise the anchored height");
+                }
+                if (isZero(pointer.baseRoot()) && (spent.height() != 0 || spent.pointer().isPresent())) {
+                    throw new PublicationException("a zero base must be the bootstrap anchor at height 0");
+                }
+                PublicationPointerV1.Attestation attestation = attestations.get(hex(wanted));
+                if (attestation != null && checkpointRoot(spent.height(), producer.height())) {
+                    checkpoint = tryCheckpoint(wanted, attestation, store);
+                    if (checkpoint != null) {
+                        break;
+                    }
+                }
+                plan.push(new PlannedChangeSet(pointer.baseRoot(), wanted, pointer));
+                // Only a later advance's pointer attests a checkpoint: record this one for older roots.
+                pointer.attestation().ifPresent(value -> attestations.putIfAbsent(hex(value.root()), value));
+                wanted = pointer.baseRoot();
+                current = spent;
             }
-            // Skip heartbeats down to the advance that produced `wanted`.
-            while (current.pointer().isEmpty() && Arrays.equals(current.stateRoot(), wanted)) {
-                current = next(steps, wanted);
-            }
-            if (current.pointer().isEmpty() || !Arrays.equals(current.stateRoot(), wanted)) {
-                throw new PublicationException("no published advance produced root " + hex(wanted));
-            }
-            PublicationPointerV1 pointer = current.pointer().get();
-            pointer.attestation().ifPresent(value -> attestations.putIfAbsent(hex(value.root()), value));
-            plan.push(new PlannedChangeSet(pointer.baseRoot(), wanted, pointer));
-            wanted = pointer.baseRoot();
-            if (isZero(wanted)) {
-                break;
-            }
-            // The next older anchor output is the one the advance spent: it holds the base root.
-            current = next(steps, wanted);
-            if (!Arrays.equals(current.stateRoot(), wanted)) {
-                throw new PublicationException("the anchor an advance spends does not hold its base root");
-            }
-        }
 
-        PrehashedTrie trie = new PrehashedTrie(store);
-        Optional<byte[]> checkpointRoot = Optional.empty();
-        if (checkpoint.isPresent()) {
-            checkpoint.get().loadInto(trie);
-            checkpointRoot = Optional.of(checkpoint.get().manifest.stateRoot());
-            if (!Arrays.equals(trie.rootHash(), checkpointRoot.get())) {
-                throw new PublicationException("the checkpoint does not rebuild its root");
+            disclosed.clear();
+            PrehashedTrie trie;
+            Optional<byte[]> checkpointRoot = Optional.empty();
+            if (checkpoint != null) {
+                trie = checkpoint.trie;
+                checkpoint.disclose(disclosed);
+                checkpointRoot = Optional.of(checkpoint.manifest.stateRoot());
+            } else {
+                trie = new PrehashedTrie(store);
+            }
+            int applied = 0;
+            while (!plan.isEmpty()) {
+                applyChangeSet(trie, plan.pop(), disclosed);
+                applied++;
+            }
+            if (!Arrays.equals(trie.rootHash(), expectedRoot)) {
+                throw new PublicationException("the rebuilt root differs from the expected root");
+            }
+            return new Rebuilt(trie, expectedRoot.clone(), checkpointRoot, applied);
+        } catch (RuntimeException failure) {
+            disclosed.clear();
+            throw failure;
+        } finally {
+            if (checkpoint != null) {
+                checkpoint.deleteFiles();
             }
         }
-        int applied = 0;
-        while (!plan.isEmpty()) {
-            PlannedChangeSet next = plan.pop();
-            applyChangeSet(trie, next);
-            applied++;
-        }
-        if (!Arrays.equals(trie.rootHash(), expectedRoot)) {
-            throw new PublicationException("the rebuilt root differs from the expected root");
-        }
-        return new Rebuilt(trie, expectedRoot.clone(), checkpointRoot, applied);
+    }
+
+    /** The height rule: the advance from {@code spent} to {@code produced} makes a checkpoint root. */
+    private boolean checkpointRoot(long spent, long produced) {
+        return produced / checkpointIntervalBlocks > spent / checkpointIntervalBlocks;
     }
 
     private static AnchorStep next(Iterator<AnchorStep> steps, byte[] wanted) {
@@ -180,7 +212,7 @@ public final class RebuildClient {
         return steps.next();
     }
 
-    private void applyChangeSet(PrehashedTrie trie, PlannedChangeSet planned) {
+    private void applyChangeSet(PrehashedTrie trie, PlannedChangeSet planned, DisclosedValues disclosed) {
         if (!Arrays.equals(trie.rootHash(), planned.baseRoot)) {
             throw new PublicationException("a change set's base differs from the current root");
         }
@@ -193,7 +225,15 @@ public final class RebuildClient {
                     || !Arrays.equals(header.stateRoot(), planned.stateRoot)) {
                 throw new PublicationException("a change set's header differs from L1");
             }
-            reader.forEachRemaining(trie::apply);
+            while (reader.hasNext()) {
+                StateEntry entry = reader.next();
+                trie.apply(entry);
+                if (entry instanceof StateEntry.Full full) {
+                    disclosed.put(full.path(), full.key(), full.value());
+                } else {
+                    disclosed.remove(entry.path());
+                }
+            }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         } catch (IllegalArgumentException malformed) {
@@ -206,53 +246,79 @@ public final class RebuildClient {
         }
     }
 
-    private Optional<CheckpointLoad> tryCheckpoint(byte[] root, PublicationPointerV1.Attestation attestation) {
-        Path manifestFile = null;
+    /**
+     * Fetches and verifies the attested manifest and every part, loads the parts into a trie of their own and
+     * checks its root; null on any failure, so the walk continues to an older checkpoint or the empty trie.
+     */
+    private VerifiedCheckpoint tryCheckpoint(byte[] root, PublicationPointerV1.Attestation attestation,
+                                             NodeStore store) {
+        List<Path> parts = new ArrayList<>();
         try {
-            manifestFile = fetch(PublicationKeys.manifest(identity, root), List.of(attestation.manifestCid()),
-                    attestation.manifestSize(), attestation.manifestHash());
-            CheckpointManifest manifest = CheckpointManifest.decode(Files.readAllBytes(manifestFile));
-            if (!manifest.identity().equals(identity) || !Arrays.equals(manifest.stateRoot(), root)) {
-                return Optional.empty();
-            }
-            return Optional.of(new CheckpointLoad(manifest));
-        } catch (PublicationException | IllegalArgumentException | IOException unusable) {
-            return Optional.empty();
-        } finally {
-            if (manifestFile != null) {
+            Path manifestFile = fetch(PublicationKeys.manifest(identity, root),
+                    List.of(attestation.manifestCid()), attestation.manifestSize(), attestation.manifestHash());
+            CheckpointManifest manifest;
+            try {
+                manifest = CheckpointManifest.decode(Files.readAllBytes(manifestFile));
+            } finally {
                 delete(manifestFile);
             }
-        }
-    }
-
-    private final class CheckpointLoad {
-        private final CheckpointManifest manifest;
-
-        private CheckpointLoad(CheckpointManifest manifest) {
-            this.manifest = manifest;
-        }
-
-        void loadInto(PrehashedTrie trie) {
-            List<CheckpointManifest.PartRef> parts = manifest.parts();
-            for (int index = 0; index < parts.size(); index++) {
-                CheckpointManifest.PartRef ref = parts.get(index);
-                Path file = fetch(PublicationKeys.part(identity, manifest.stateRoot(), index), List.of(ref.cid()),
-                        ref.size(), ref.contentHash());
+            if (!manifest.identity().equals(identity) || !Arrays.equals(manifest.stateRoot(), root)) {
+                return null;
+            }
+            PrehashedTrie trie = new PrehashedTrie(store);
+            for (int index = 0; index < manifest.parts().size(); index++) {
+                CheckpointManifest.PartRef ref = manifest.parts().get(index);
+                Path file = fetch(PublicationKeys.part(identity, root, index), List.of(ref.cid()), ref.size(),
+                        ref.contentHash());
+                parts.add(file);
                 try (InputStream in = Files.newInputStream(file)) {
                     Checkpoints.PartReader reader = Checkpoints.readPart(in, ref.size(), manifest, index);
                     reader.forEachRemaining(trie::load);
-                    if (!reader.canonicalCut(index == parts.size() - 1)) {
+                    if (!reader.canonicalCut(index == manifest.parts().size() - 1)) {
                         throw new PublicationException("checkpoint part " + index + " is not cut canonically");
+                    }
+                }
+            }
+            if (!Arrays.equals(trie.rootHash(), root)) {
+                throw new PublicationException("the checkpoint does not rebuild its root");
+            }
+            return new VerifiedCheckpoint(manifest, trie, parts);
+        } catch (PublicationException | IllegalArgumentException | IOException | UncheckedIOException unusable) {
+            parts.forEach(RebuildClient::delete);
+            return null;
+        }
+    }
+
+    /** A checkpoint whose bytes and root verified, with its part files kept until its entries are disclosed. */
+    private static final class VerifiedCheckpoint {
+        private final CheckpointManifest manifest;
+        private final PrehashedTrie trie;
+        private final List<Path> parts;
+
+        private VerifiedCheckpoint(CheckpointManifest manifest, PrehashedTrie trie, List<Path> parts) {
+            this.manifest = manifest;
+            this.trie = trie;
+            this.parts = parts;
+        }
+
+        void disclose(DisclosedValues disclosed) {
+            for (int index = 0; index < parts.size(); index++) {
+                CheckpointManifest.PartRef ref = manifest.parts().get(index);
+                try (InputStream in = Files.newInputStream(parts.get(index))) {
+                    Checkpoints.PartReader reader = Checkpoints.readPart(in, ref.size(), manifest, index);
+                    while (reader.hasNext()) {
+                        if (reader.next() instanceof StateEntry.Full full) {
+                            disclosed.put(full.path(), full.key(), full.value());
+                        }
                     }
                 } catch (IOException e) {
                     throw new UncheckedIOException(e);
-                } catch (IllegalArgumentException malformed) {
-                    throw new PublicationException("checkpoint part " + index + " is malformed: "
-                            + malformed.getMessage(), malformed);
-                } finally {
-                    delete(file);
                 }
             }
+        }
+
+        void deleteFiles() {
+            parts.forEach(RebuildClient::delete);
         }
     }
 

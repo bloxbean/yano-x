@@ -5,9 +5,7 @@ import com.bloxbean.cardano.vds.core.api.NodeStore;
 import com.bloxbean.cardano.vds.core.nibbles.Nibbles;
 import org.yanoproject.x.framework.api.appchain.codec.CanonicalCborReader;
 
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.List;
 import java.util.Objects;
 import java.util.function.Consumer;
 
@@ -58,10 +56,24 @@ final class MpfTrieWalker {
         if (left == null && right == null || left != null && left.sameAs(right)) {
             return;
         }
-        Node leftNode = left == null ? null : load(left.hash);
-        Node rightNode = right == null ? null : load(right.hash);
-        if (leftNode == null || rightNode == null || leftNode.leaf() || rightNode.leaf()) {
-            merge(collect(left, prefix), collect(right, prefix), action);
+        if (left == null) {
+            collect(right, prefix, entry -> action.accept(new Change(entry.path, null, entry)));
+            return;
+        }
+        if (right == null) {
+            collect(left, prefix, entry -> action.accept(new Change(entry.path, entry, null)));
+            return;
+        }
+        Node leftNode = load(left.hash);
+        Node rightNode = load(right.hash);
+        if (leftNode.leaf()) {
+            Entry single = entry(concat(prefix, tail(leftNode, left)), leftNode);
+            mergeOne(single, true, right, prefix, action);
+            return;
+        }
+        if (rightNode.leaf()) {
+            Entry single = entry(concat(prefix, tail(rightNode, right)), rightNode);
+            mergeOne(single, false, left, prefix, action);
             return;
         }
         for (int nibble = 0; nibble < 16; nibble++) {
@@ -73,32 +85,41 @@ final class MpfTrieWalker {
         }
     }
 
-    private static void merge(List<Entry> before, List<Entry> after, Consumer<Change> action) {
-        int i = 0;
-        int j = 0;
-        while (i < before.size() || j < after.size()) {
-            int order = i == before.size() ? 1 : j == after.size() ? -1
-                    : Arrays.compareUnsigned(before.get(i).path, after.get(j).path);
-            if (order < 0) {
-                action.accept(new Change(before.get(i).path, before.get(i++), null));
-            } else if (order > 0) {
-                action.accept(new Change(after.get(j).path, null, after.get(j++)));
-            } else {
-                Entry old = before.get(i++);
-                Entry now = after.get(j++);
-                if (!Arrays.equals(old.value, now.value)) {
-                    action.accept(new Change(now.path, old, now));
+    /**
+     * Diffs one leaf against a subtree by streaming the subtree in path order with the single entry as an ordered
+     * cursor of one, so no side is ever held in memory.
+     */
+    private void mergeOne(Entry single, boolean singleIsBefore, Ref subtree, int[] prefix,
+                          Consumer<Change> action) {
+        boolean[] pending = {true};
+        collect(subtree, prefix, entry -> {
+            if (pending[0]) {
+                int order = Arrays.compareUnsigned(single.path, entry.path);
+                if (order < 0) {
+                    action.accept(oneSided(single, singleIsBefore));
+                    pending[0] = false;
+                } else if (order == 0) {
+                    pending[0] = false;
+                    if (!Arrays.equals(single.value, entry.value)) {
+                        action.accept(singleIsBefore ? new Change(entry.path, single, entry)
+                                : new Change(entry.path, entry, single));
+                    }
+                    return;
                 }
             }
+            action.accept(oneSided(entry, !singleIsBefore));
+        });
+        if (pending[0]) {
+            action.accept(oneSided(single, singleIsBefore));
         }
     }
 
-    private List<Entry> collect(Ref ref, int[] prefix) {
-        List<Entry> entries = new ArrayList<>();
-        if (ref != null) {
-            collect(ref, prefix, entries::add);
-        }
-        return entries;
+    private static Change oneSided(Entry entry, boolean before) {
+        return before ? new Change(entry.path, entry, null) : new Change(entry.path, null, entry);
+    }
+
+    private static int[] tail(Node leaf, Ref ref) {
+        return Arrays.copyOfRange(leaf.hp, ref.offset, leaf.hp.length);
     }
 
     private void collect(Ref ref, int[] prefix, Consumer<Entry> action) {
