@@ -494,7 +494,12 @@ exit_build_submit() { # <user> <action json>: build through the exit app, sign a
   signed=$(gw sign-tx "$1" "$(echo "$built" | jq -r .unsignedTxCborHex)" 2>/dev/null | jq -r .signedTxCborHex)
   tx=$(curl -s -X POST "$XA/submit" -H 'Content-Type: application/json' -d "$(jq -nc --arg s "$signed" '{signedTxCborHex: $s}')" | jq -r '.txId // empty')
   [ -n "$tx" ] || { echo "SUBMIT-FAILED"; return 1; }
-  for _ in $(seq 1 30); do curl -s "$XA/tx/$tx" | jq -e .confirmed >/dev/null && break; sleep 2; done
+  local confirmed=false
+  for _ in $(seq 1 30); do
+    curl -s "$XA/tx/$tx" | jq -e '.confirmed == true' >/dev/null && { confirmed=true; break; }
+    sleep 2
+  done
+  [ "$confirmed" = true ] || { echo "UNCONFIRMED $tx"; return 1; }
   echo "$tx $(echo "$built" | jq -c '{fee, summary}' | cut -c1-300)"
 }
 
@@ -505,7 +510,7 @@ exit_of() { # <discovery json> <jq filter on one exit>: the first matching exit'
 # P6: NORMAL-mode exits from published data with every node API offline: the RESERVED claim's Exit (past its exit
 # delay after the 7-day advance) and a proved Accept of a deposit the stopped owner never accepted.
 pub_normal_exits() {
-  local d a out
+  local d a out ok
   note "P6: NORMAL-mode exits from L1 and published data alone"
   stop_node c
   gw deposit user6 1 5000000 2000000 2>/dev/null | tail -1 > "$RUN/deposit-user6.json"
@@ -521,22 +526,22 @@ pub_normal_exits() {
   note "    user2: $(echo "$d" | jq -c '{mode, height, proofSource, exits: [.exits[]? | {id: .id[0:28], kind, state, reason}]}' | cut -c1-700)"
   a=$(exit_of "$d" ".id == \"EXIT_CLAIM:$(cat "$RUN/claim-reserved")\" and .state == \"READY\"")
   if [ -n "$a" ]; then
-    out=$(exit_build_submit user2 "$a"); note "    claim Exit: $out"
-    [[ "$out" != *FAILED* ]] && pass "the RESERVED claim's Exit built from published data, nodes offline: ${out%% *}" || fail "claim Exit: $out"
+    out=$(exit_build_submit user2 "$a") && ok=1 || ok=0; note "    claim Exit: $out"
+    [ "$ok" = 1 ] && pass "the RESERVED claim's Exit built from published data, nodes offline: ${out%% *}" || fail "claim Exit: $out"
   else fail "no READY exit for the RESERVED claim"; fi
   d=$(discover user6); echo "$d" > "$RUN/discover-user6-normal.json"
   note "    user6: $(echo "$d" | jq -c '{exits: [.exits[]? | {id: .id[0:28], kind, state, reason}]}' | cut -c1-700)"
   a=$(exit_of "$d" '.kind == "ACCEPT_PROVED" and .state == "READY"')
   if [ -n "$a" ]; then
-    out=$(exit_build_submit user6 "$a"); note "    proved Accept: $out"
-    [[ "$out" != *FAILED* ]] && pass "proved Accept of user6's CREDITED deposit from published data, nodes offline: ${out%% *}" || fail "proved Accept: $out"
+    out=$(exit_build_submit user6 "$a") && ok=1 || ok=0; note "    proved Accept: $out"
+    [ "$ok" = 1 ] && pass "proved Accept of user6's CREDITED deposit from published data, nodes offline: ${out%% *}" || fail "proved Accept: $out"
   else fail "no READY accept for user6's deposit"; fi
   exit_app_stop
 }
 
 # P7: drill 6: every operator stops; exit mode; a holder exits from published data alone through the exit app.
 pub_exit_mode() {
-  local d a out
+  local d a out ok
   note "P7: every operator stopped; L1 time advances 24 h + 10 min; a third party enters exit mode"
   stop_members a b c
   advance 87000
@@ -547,15 +552,15 @@ pub_exit_mode() {
 
 # P8: in exit mode, with every operator stopped, a holder exits through the exit app from published data alone.
 pub_exit_published() {
-  local d a out
+  local d a out ok
   exit_app_start --published "file:$RUN/stores/a"
   note "    status: $(curl -s "$XA/status" | jq -c '{mode, frozenHeight, frozenRoot}')"
   d=$(discover user5); echo "$d" > "$RUN/discover-user5-exit.json"
   note "    user5: $(echo "$d" | jq -c '{mode, height, root: .root[0:16], proofSource, exits: [.exits[]? | {kind, vault, amount, state, reason}]}' | cut -c1-800)"
   a=$(exit_of "$d" '.kind == "BALANCE_EXIT" and .state == "READY"')
   if [ -n "$a" ]; then
-    out=$(exit_build_submit user5 "$a"); note "    BalanceExit: $out"
-    [[ "$out" != *FAILED* ]] && pass "user5's BalanceExit in exit mode, built from published data with every operator offline: ${out%% *} $(l1_tx "${out%% *}")" \
+    out=$(exit_build_submit user5 "$a") && ok=1 || ok=0; note "    BalanceExit: $out"
+    [ "$ok" = 1 ] && pass "user5's BalanceExit in exit mode, built from published data with every operator offline: ${out%% *} $(l1_tx "${out%% *}")" \
       || fail "BalanceExit through the exit app: $out"
   else fail "no READY balance exit for user5"; fi
   exit_app_stop
@@ -652,14 +657,14 @@ pub_f5() {
 # P9: in exit mode, user6's CREDITED deposit (never accepted: the owner was stopped) is accepted by proof through the
 # exit app from published data, every operator offline.
 pub_exit_accept() {
-  local d a out
+  local d a out ok
   exit_app_start --published "file:$RUN/stores/b"
   d=$(discover user6); echo "$d" > "$RUN/discover-user6-exit.json"
   note "    user6: $(echo "$d" | jq -c '{mode, height, exits: [.exits[]? | {kind, state, reason}]}' | cut -c1-500)"
   a=$(exit_of "$d" '.kind == "ACCEPT_PROVED" and .state == "READY"')
   if [ -n "$a" ]; then
-    out=$(exit_build_submit user6 "$a"); note "    proved Accept: $out"
-    [[ "$out" != *FAILED* ]] && pass "user6's CREDITED deposit accepted by proof in exit mode from published data, operators offline: ${out%% *} $(l1_tx "${out%% *}")" \
+    out=$(exit_build_submit user6 "$a") && ok=1 || ok=0; note "    proved Accept: $out"
+    [ "$ok" = 1 ] && pass "user6's CREDITED deposit accepted by proof in exit mode from published data, operators offline: ${out%% *} $(l1_tx "${out%% *}")" \
       || fail "proved Accept: $out $(cut -c1-300 "$RUN/build-last.json")"
   else fail "no READY accept for user6's deposit"; fi
   exit_app_stop
