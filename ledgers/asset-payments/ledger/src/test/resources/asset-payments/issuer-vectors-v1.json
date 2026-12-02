@@ -357,6 +357,17 @@
           "height" : 3,
           "proofPath" : "app-chain/chains/payments-1/state/proof/61702f657869742d6d6f6465?height=3"
         }
+      },
+      "trust" : {
+        "label" : "FEDERATED_COSIGNED_WITH_ESCAPE_HATCH",
+        "dataAvailability" : {
+          "mode" : "member-retention",
+          "label" : "MEMBER_RETENTION",
+          "meaning" : "Exits work while one member organization survives and serves proofs, or with the user's own saved proofs for the frozen root.",
+          "notices" : [ ],
+          "checkpointIntervalBlocks" : 86400,
+          "receiptsRetention" : "forever"
+        }
       }
     },
     "vaultControls" : {

@@ -149,7 +149,13 @@ class AssetPaymentsKernelTest {
         // The decision wrote nothing to its view.
         assertThat(same(view.state, ledger.ledger.state)).isTrue();
         var plan = ((TransitionDecision.Approved) decision).plan();
-        assertThat(plan.receipts()).hasSize(1);
+        // ADR-059 r28: the receipt is the plan's one outcome record, never a state write.
+        assertThat(plan.receipts()).isEmpty();
+        assertThat(plan.outcomes()).singleElement().satisfies(outcome -> {
+            assertThat(outcome.lookupKey()).isEqualTo(intentId(transfer).bytes());
+            assertThat(PaymentsRecords.ReceiptV1.decode(outcome.body()).outcome())
+                    .isEqualTo(PaymentsRecords.Outcome.ACCEPTED);
+        });
         assertThat(plan.consumptions()).anyMatch(write -> java.util.Arrays.equals(write.key(),
                 AssetPaymentsContract.usedKey(intentId(transfer))));
         assertThat(plan.effects()).isEmpty();
@@ -159,6 +165,8 @@ class AssetPaymentsKernelTest {
         });
         ledger.block(message);
         assertThat(ledger.chain.reason(transfer)).isEmpty();
+        assertThat(ledger.ledger.blockOutcomes).singleElement().satisfies(record ->
+                assertThat(record.body()).isEqualTo(plan.outcomes().getFirst().body()));
         assertThat(view.state.keySet()).isEqualTo(ledger.ledger.state.keySet());
         view.state.forEach((key, value) -> assertThat(value).as(key).isEqualTo(ledger.ledger.state.get(key)));
         Map<String, Object> values = kernel.ruleFactValues(decode(message), context, facts);

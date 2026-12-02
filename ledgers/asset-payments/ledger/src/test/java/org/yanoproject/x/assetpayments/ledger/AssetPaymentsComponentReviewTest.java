@@ -105,8 +105,15 @@ class AssetPaymentsComponentReviewTest {
         Memory componentState = new Memory();
         Memory standaloneState = new Memory();
         AppBlockExecutionContext block = block(1, message(AssetPaymentsContract.INTENT_TOPIC, register));
-        component.apply(block, componentState, AppEffectEmitter.rejecting("unused"));
-        standalone.apply(block, standaloneState, AppEffectEmitter.rejecting("unused"));
+        var componentOutcomes = new org.yanoproject.x.framework.api.appchain.outcomes.OutcomeBuffer(1);
+        var standaloneOutcomes = new org.yanoproject.x.framework.api.appchain.outcomes.OutcomeBuffer(1);
+        component.apply(block.withOutcomes(componentOutcomes, "payments"), componentState,
+                AppEffectEmitter.rejecting("unused"));
+        standalone.apply(block.withOutcomes(standaloneOutcomes, standalone.id()), standaloneState,
+                AppEffectEmitter.rejecting("unused"));
+        // ADR-059 r28: the standalone ledger emits the receipt; the component's own apply emits nothing.
+        assertThat(standaloneOutcomes.records()).hasSize(1);
+        assertThat(componentOutcomes.records()).isEmpty();
         assertThat(standaloneState.get(AssetPaymentsContract.accountKey(alice.accountId()))).isPresent();
         assertThat(componentState.get(AssetPaymentsContract.accountKey(alice.accountId()))).isEmpty();
     }

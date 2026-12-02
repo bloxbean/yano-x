@@ -43,6 +43,7 @@ import org.yanoproject.x.assets.contracts.SettlementBatchV1;
 import org.yanoproject.x.assets.contracts.SettlementQueries;
 import org.yanoproject.x.assets.contracts.SettlementRecords;
 import org.yanoproject.x.assets.contracts.internal.AssetCbor;
+import org.yanoproject.x.framework.api.appchain.AdmissionContext;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
 import org.yanoproject.x.framework.api.appchain.AppCapabilityManifest;
@@ -62,6 +63,9 @@ import org.yanoproject.x.framework.api.appchain.effects.EffectResult;
 import org.yanoproject.x.framework.api.appchain.effects.FinalityGate;
 import org.yanoproject.x.framework.api.appchain.effects.ResultPolicy;
 import org.yanoproject.x.framework.api.appchain.l1view.L1Observation;
+import org.yanoproject.x.framework.api.appchain.outcomes.AppOutcomeEmitter;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeKeys;
+import org.yanoproject.x.framework.api.appchain.publication.DisclosureRule;
 import org.yanoproject.x.framework.api.appchain.transition.AfterCommitEvents;
 import org.yanoproject.x.framework.api.appchain.transition.StateMutation;
 import org.yanoproject.x.framework.api.appchain.transition.TransitionScalars;
@@ -131,7 +135,8 @@ import java.util.Set;
  * {@link StagedStore} that is committed only on success, so a rejection leaves no partial writes,
  * and nothing that a user or L1 sends can make {@code apply} throw (I2). An intent that does not
  * authenticate, has expired, or was already used writes nothing; an authenticated, unused intent
- * writes {@code used/<IntentId>} and exactly one receipt, accepted or rejected (D14).
+ * writes {@code used/<IntentId>} and emits exactly one receipt, accepted or rejected, as an outcome record once its
+ * writes are final (D14, r28: receipts are outcomes, not state).
  *
  * <p><b>Open vault</b> (ADR-065). With an open vault in the genesis, the ledger also admits
  * {@code OpenDepositClaimV1} observations ({@link DepositAdmission#admitOpen}), lists lanes by the governed
@@ -165,8 +170,12 @@ import java.util.Set;
  * {@link #transitionKernel()} exposes for a composite component. This machine's {@code apply} keeps its structure:
  * genesis and marker pruning at block start; L1 observations, governance, issuer commands and attestations in block
  * order; each intent through the kernel's decision; the settlement flush at block end. It commits an approved plan
- * and, for a business refusal, writes the marker and the {@code REJECTED} receipt the kernel describes, so its state,
- * receipts and effects are those of the machine before D7 (I63).
+ * and, for a business refusal, writes the marker the kernel describes; then it emits the plan's {@code ACCEPTED} or
+ * the refusal's {@code REJECTED} receipt as an outcome record (ADR-059 r28).
+ *
+ * <p><b>Data availability</b> (ADR-059 D8g §7, r28). {@link #publicStatePrefixes()} names the state a
+ * {@code published} chain discloses ({@link AssetPaymentsContract#PUBLIC_STATE_PREFIXES});
+ * {@link #outcomeRetentionMs} declares {@code receipts.retention}, a genesis constant that exit mode never pauses.
  *
  * <p><b>Diagnostics</b> (D15a). {@link #operationalStatus()} reports node-local counts of what this node executed
  * (deposits credited, uncredited or unattributed by reason, payouts paid, no-op or mismatched by reason, intents by
@@ -194,9 +203,11 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     /** ADR-066 D7: the intents' kernel as the standalone driver runs it, and as a composite component runs it. */
     private final AssetPaymentsKernel intents;
     private final AssetPaymentsKernel componentKernel;
+    /** ADR-059 D8g §9: the trust label's data-availability field as this node shows it. */
+    private final DataAvailability.Label label;
 
     AssetPaymentsStateMachine(AssetPaymentsSettings settings, long maxForwardSkewMs, boolean batching, int batchCap,
-                              AppChainMembershipView membership) {
+                              AppChainMembershipView membership, DataAvailability.Label label) {
         if (settings.openVault().isPresent() && membership == null) {
             // ADR-065 D6: the anchor gate compares the advance with the membership epoch; without a membership view
             // it could never open, so an open-vault genesis refuses to start rather than never credit.
@@ -219,7 +230,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             throw new IllegalArgumentException("the settlement batch cap is 1..settlement.batch-size");
         }
         this.batchCap = batchCap;
-        this.views = new PaymentsViewQueries(settings);
+        this.label = java.util.Objects.requireNonNull(label, "label");
+        this.views = new PaymentsViewQueries(settings, label);
         this.governance = new PaymentsGovernance(membership, AssetPaymentsContract.domainStatusKey(),
                 settings.retireAfterWindDownMs(), policy -> settings.cip113ParamsPolicy()
                 .filter(pinned -> Arrays.equals(pinned, policy)).map(this::wiring), Optional.of(settings));
@@ -282,7 +294,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             OpenVaultQueries.LANES, OpenVaultQueries.HELD, OpenVaultQueries.LANE_FLOOR,
             OpenVaultQueries.OPEN_VAULT_GATE, OpenVaultQueries.EXIT_MODE,
             PaymentsGovernanceV1.STATUS_QUERY,
-            PaymentsViewQueries.INFO, PaymentsViewQueries.ACCOUNT, PaymentsViewQueries.RECEIPT,
+            PaymentsViewQueries.INFO, PaymentsViewQueries.ACCOUNT, PaymentsViewQueries.INTENT_USED,
+            PaymentsViewQueries.DATA_AVAILABILITY,
             PaymentsViewQueries.CLAIM, PaymentsViewQueries.CLAIMS_OF, PaymentsViewQueries.INTENT_CLAIM,
             PaymentsViewQueries.FORCED,
             ControlViews.CONTROLS, ControlViews.ACCOUNT_CONTROLS, ControlViews.ISSUER_RECEIPT,
@@ -391,8 +404,21 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         }
     }
 
+    /** Admission without the tip's timestamp: no expiry is judged here (it is in {@code apply}). */
     @Override
     public AdmissionResult validateForBlock(AppMessage message, long candidateHeight, AppStateReader committed) {
+        return validateForBlock(message, new AdmissionContext(candidateHeight, committed, 0));
+    }
+
+    /**
+     * Advisory admission against committed state and the committed tip's timestamp (ADR-059 §7 framework addition
+     * 16). An intent is refused {@code EXPIRED} only when the tip's timestamp is past its {@code notAfterMs}; the TTL
+     * cap stays in {@code apply}, against the block's own timestamp, so a fresh intent on an idle chain whose tip is
+     * days old is still admitted.
+     */
+    @Override
+    public AdmissionResult validateForBlock(AppMessage message, AdmissionContext admission) {
+        AppStateReader committed = admission.committedState();
         AdmissionResult structural = validate(message);
         if (structural.isAccepted() && KycAttestationV1.TOPIC.equals(message.getTopic())) {
             try {
@@ -430,24 +456,13 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         if (!structural.isAccepted() || !AssetPaymentsContract.INTENT_TOPIC.equals(message.getTopic())) {
             return structural;
         }
+        PaymentsMessageV1 decoded;
         try {
-            // H2: a failed account or grant read escapes, so the message stays in the pool for a later block.
-            AssetAccounts.Store store = StagedStore.guarded(StagedStore.readOnly(committed));
-            // Advisory only: the clock check happens again, against the block timestamp, in apply().
-            WalletAuthorizer.Authorized authorized = intents.authorize(PaymentsMessageV1.decode(message.getBody()),
-                    store, Long.MAX_VALUE / 4, false);
-            if (store.get(AssetPaymentsContract.usedKey(authorized.intentId())).isPresent()
-                    || store.get(AssetPaymentsContract.receiptKey(authorized.intentId())).isPresent()) {
-                return AdmissionResult.reject("REPLAYED");
-            }
-            return AdmissionResult.accept();
-        } catch (StagedStore.StoreFailure failure) {
-            throw failure.original();
-        } catch (WalletAuthException unauthenticated) {
-            return AdmissionResult.reject("UNAUTHENTICATED");
+            decoded = PaymentsMessageV1.decode(message.getBody());
         } catch (RuntimeException invalid) {
             return AdmissionResult.reject("INVALID_INTENT");
         }
+        return intents.admitIntent(decoded, admission);
     }
 
     /**
@@ -493,8 +508,11 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         diagnostics.begin(block.height());
         AssetAccounts.Store state = StagedStore.over(writer);
         ensureGenesis(state, block);
-        pruneUsedIntents(state, block.timestamp());
-        pruneUsedIssuerCommands(state, block.timestamp());
+        // ADR-059 D14 (r28): the sweep budget comes from the full block, which a component's routed view keeps, so
+        // markers that workflows create later in this block are covered too.
+        int pruneBudget = AssetPaymentsContract.pruneBudget(block.messages().size());
+        pruneUsedIntents(state, block.timestamp(), pruneBudget);
+        pruneUsedIssuerCommands(state, block.timestamp(), pruneBudget);
         List<AppMessage> messages = context.messages();
         // ADR-066 D8: only a composite component with a subscribing binding ever receives a subscription.
         AfterCommitEvents.Subscription after = context.afterCommitSubscription().orElse(null);
@@ -526,7 +544,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                         .ifPresent(observation -> recordGateFact(state, topic, observation, block));
             } else if (AssetPaymentsContract.INTENT_TOPIC.equals(topic) && settings.componentId().isEmpty()) {
                 // Codex N5: a composite component takes intents only through its ingress and the kernel.
-                processIntent(state, message, context.originalMessageIndex(visible), block);
+                processIntent(state, message, context.originalMessageIndex(visible), block, context.outcomes());
             } else if (PaymentsGovernanceV1.TOPIC.equals(topic)) {
                 processGovernance(state, message, block);
             } else if (IssuerCommandV1.TOPIC.equals(topic)) {
@@ -651,8 +669,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     }
 
     /**
-     * Deletes up to {@link AssetPaymentsContract#MAX_PRUNE_PER_BLOCK} expired single-use markers,
-     * oldest first.
+     * Deletes up to {@code budget} ({@link AssetPaymentsContract#pruneBudget}) expired single-use markers, oldest
+     * first.
      *
      * <p>The queue is FIFO by insertion, not ordered by expiry: the state offers only point reads, so
      * an expiry-ordered queue would need its own persisted index. A marker with a short
@@ -660,16 +678,21 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
      * bounded time. Every intent is accepted only with {@code notAfterMs <= blockTime + maxIntentTtlMs}
      * ({@link WalletAuthorizer}) and block timestamps never decrease, so every entry ahead of a marker
      * written at block time {@code t} expires by {@code t + maxIntentTtlMs + maxForwardSkewMs}. A marker
-     * is thus prunable no later than that (at {@code MAX_PRUNE_PER_BLOCK} per block): at most
-     * {@code maxIntentTtlMs} longer than an expiry-ordered queue would keep it. Keeping a marker longer
-     * is safe, since it only rejects replays of an intent that has expired anyway.
+     * is thus prunable no later than that: at most {@code maxIntentTtlMs} longer than an expiry-ordered
+     * queue would keep it. Keeping a marker longer is safe, since it only rejects replays of an intent
+     * that has expired anyway.
+     *
+     * <p>The marker alone makes an intent single-use (ADR-059 D14, r28): an intent is accepted only in a block
+     * whose timestamp is at most its {@code notAfterMs}; its marker is deleted only in a block whose timestamp is
+     * past {@code notAfterMs + maxForwardSkewMs}; block timestamps never decrease, so every later block refuses the
+     * intent as expired.
      */
-    private void pruneUsedIntents(AssetAccounts.Store state, long blockTimeMs) {
+    private void pruneUsedIntents(AssetAccounts.Store state, long blockTimeMs, int budget) {
         long[] meta = state.get(AssetPaymentsContract.usedQueueMetaKey())
                 .map(bytes -> PaymentsRecords.decodeU64s(bytes, 2)).orElse(new long[] {0, 0});
         long head = meta[0];
         int pruned = 0;
-        while (head < meta[1] && pruned < AssetPaymentsContract.MAX_PRUNE_PER_BLOCK) {
+        while (head < meta[1] && pruned < budget) {
             byte[] queueKey = AssetPaymentsContract.usedQueueKey(head);
             PaymentsRecords.QueuedIntent queued = state.get(queueKey).map(PaymentsRecords.QueuedIntent::decode)
                     .orElseThrow(() -> new IllegalStateException("used-intent queue entry missing"));
@@ -688,16 +711,17 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
 
     /**
      * ADR-066 D3: the issuer commands' single-use markers, pruned exactly as the intents' ({@link #pruneUsedIntents}):
-     * FIFO, after {@code notAfterMs} plus the forward skew, at most {@link AssetPaymentsContract#MAX_PRUNE_PER_BLOCK}
-     * per block. Their receipts are kept, so a replay stays refused after its marker is gone.
+     * FIFO, after {@code notAfterMs} plus the forward skew, at most {@code budget} per block (the same
+     * {@link AssetPaymentsContract#pruneBudget}). Their receipts are kept, so a replay stays refused after its
+     * marker is gone.
      */
-    private void pruneUsedIssuerCommands(AssetAccounts.Store state, long blockTimeMs) {
+    private void pruneUsedIssuerCommands(AssetAccounts.Store state, long blockTimeMs, int budget) {
         Optional<byte[]> stored = state.get(AssetPaymentsContract.issuerUsedQueueMetaKey());
         if (stored.isEmpty()) return;
         long[] meta = PaymentsRecords.decodeU64s(stored.get(), 2);
         long head = meta[0];
         int pruned = 0;
-        while (head < meta[1] && pruned < AssetPaymentsContract.MAX_PRUNE_PER_BLOCK) {
+        while (head < meta[1] && pruned < budget) {
             byte[] queueKey = AssetPaymentsContract.issuerUsedQueueKey(head);
             ControlRecords.QueuedCommand queued = state.get(queueKey).map(ControlRecords.QueuedCommand::decode)
                     .orElseThrow(() -> new IllegalStateException("issuer-command queue entry missing"));
@@ -1296,13 +1320,19 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     /**
      * ADR-066 D7: the standalone driver of {@link AssetPaymentsKernel}. Every intent runs through the kernel's
      * decision, as before D7: an approved plan is committed whole; a business refusal of an authenticated, unused
-     * intent writes its single-use marker and its {@code REJECTED} receipt (with the asset and amount it is about);
-     * an intent that does not authenticate, has expired, is malformed or was already used writes nothing (D14). All of
-     * one intent's writes are committed together in key order. A store failure escapes (the block is retried): no
-     * node drops or half-writes an intent another applies.
+     * intent writes its single-use marker; an intent that does not authenticate, has expired, is malformed or was
+     * already used writes nothing (D14). All of one intent's writes are committed together in key order. A store
+     * failure escapes (the block is retried): no node drops or half-writes an intent another applies.
+     *
+     * <p>ADR-059 D14 (r28): the receipt, {@code ACCEPTED} from the plan or {@code REJECTED} with the asset and amount
+     * the refusal is about, is emitted as an outcome record only after the intent's writes are merged into the block's
+     * writer, never from the staged store a deterministic fault may still drop. An emission failure (past the
+     * per-block outcome cap) is not the intent's: it fails the block.
      */
-    private void processIntent(AssetAccounts.Store state, AppMessage message, int originalIndex, AppBlock block) {
+    private void processIntent(AssetAccounts.Store state, AppMessage message, int originalIndex, AppBlock block,
+                               AppOutcomeEmitter outcomes) {
         String counted;
+        List<TransitionPlan.Outcome> receipts;
         try {
             PaymentsMessageV1 decoded;
             try {
@@ -1325,14 +1355,14 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                     all.addAll(plan.receipts());
                     yield all;
                 }
-                case REFUSED -> intents.refusal(decided, view, block.height());
+                case REFUSED -> intents.refusal(decided, view);
                 case UNAUTHENTICATED -> {
                     diagnostics.count("intents.unauthenticated");
                     yield null; // unauthenticated or expired: nothing is written (D14)
                 }
                 case REPLAYED -> {
                     diagnostics.count("intents.replayed");
-                    yield null; // replayed: skipped, so a receipt is never overwritten
+                    yield null; // replayed: skipped, so no second receipt is ever emitted
                 }
                 case FAILED -> {
                     dropped("intent", block.height(), decided.failure().orElseThrow());
@@ -1349,6 +1379,9 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 }
             }
             staged.commit();
+            receipts = decided.disposition() == AssetPaymentsKernel.Disposition.ACCEPTED
+                    ? ((TransitionDecision.Approved) decided.decision()).plan().outcomes()
+                    : List.of(intents.refusalReceipt(decided, block.height()));
             String action = decided.authorized().orElseThrow().envelope().action();
             counted = decided.disposition() == AssetPaymentsKernel.Disposition.ACCEPTED ? "intents.accepted." + action
                     : "intents.rejected." + decided.code();
@@ -1359,6 +1392,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             dropped("intent", block.height(), unexpected);
             return;
         }
+        for (TransitionPlan.Outcome receipt : receipts) outcomes.emit(receipt.lookupKey(), receipt.body());
         observe("intent", () -> diagnostics.count(counted));
     }
 
@@ -2029,6 +2063,34 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     private static void origin(Map<String, Object> fields, Emit emit) {
         fields.put("originHeight", emit.origin().height());
         fields.put("originIndex", (long) emit.origin().index());
+    }
+
+    /**
+     * ADR-059 D14 (r28): how long receipts are kept, {@code receipts.retention}: {@link OutcomeKeys#FOREVER} or the
+     * retention in milliseconds. A genesis constant, never empty, and never changed by exit mode: no exit reads
+     * receipts, and framework addition 10 keeps every proof from the frozen height on.
+     */
+    @Override
+    public OptionalLong outcomeRetentionMs(AppStateReader committed) {
+        return OptionalLong.of(settings.dataAvailability().receiptRetentionMs());
+    }
+
+    /**
+     * ADR-059 D8g §7 (r28), framework addition 13: the state a {@code published} chain discloses in full, exactly
+     * what exits need without operators ({@link AssetPaymentsContract#PUBLIC_STATE_PREFIXES}). A composite scopes
+     * them to this component's id.
+     */
+    @Override
+    public List<DisclosureRule> publicStatePrefixes() {
+        return PUBLIC_STATE_RULES;
+    }
+
+    static final List<DisclosureRule> PUBLIC_STATE_RULES = AssetPaymentsContract.PUBLIC_STATE_PREFIXES.stream()
+            .map(DisclosureRule::prefix).toList();
+
+    /** ADR-059 D8g §9: the trust label's data-availability field as this node shows it. */
+    DataAvailability.Label dataAvailabilityLabel() {
+        return label;
     }
 
     @Override

@@ -126,6 +126,13 @@ class AssetPaymentsDomainApiTest {
                 return new AppQueryResult(chainId, AssetPaymentsContract.STATE_MACHINE_ID, height,
                         filled(32, 0x3c), rewrite.apply(path, ledger.query(path, params)));
             }
+
+            @Override
+            public org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup outcomeProof(
+                    String chainId, String source, byte[] lookupKey, java.util.OptionalLong recordHeight,
+                    java.util.OptionalInt ordinal) {
+                return ledger.outcomeProof(source, lookupKey, recordHeight, ordinal);
+            }
         };
         L1TransactionBuilderService l1 = new L1TransactionBuilderService() {
             @Override public long tipSlot() {
@@ -445,14 +452,36 @@ class AssetPaymentsDomainApiTest {
         assertThat(receipt.path("found").asBoolean()).isTrue();
         assertThat(receipt.path("receipt").path("outcome").asText()).isEqualTo("ACCEPTED");
         assertThat(receipt.path("receipt").path("amount").asText()).isEqualTo("4000000");
-        assertThat(receipt.path("proof").path("keyHex").asText())
-                .isEqualTo(HEX.formatHex(AssetPaymentsContract.receiptKey(intentId(transfer))));
-        assertThat(receipt.path("proof").path("proofPath").asText()).isEqualTo("app-chain/chains/" + CHAIN
-                + "/state/proof/" + HEX.formatHex(AssetPaymentsContract.receiptKey(intentId(transfer)))
-                + "?height=" + ledger.height);
+        // ADR-059 D14 (r28): an outcome record of the ledger, with its proof, and the route that proves it under the
+        // latest L1-anchored root; no ap/receipt/ key exists.
+        assertThat(receipt.path("status").asText()).isEqualTo("AVAILABLE");
+        assertThat(receipt.path("source").asText()).isEqualTo(AssetPaymentsContract.STATE_MACHINE_ID);
+        assertThat(receipt.path("proof").path("height").asLong()).isEqualTo(ledger.height - 1);
+        assertThat(receipt.path("proof").path("stateKeyHex").asText()).isEqualTo(HEX.formatHex(
+                org.yanoproject.x.framework.api.appchain.outcomes.OutcomeKeys.rootKey(ledger.height - 1)));
+        var record = org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1.decode(
+                HEX.parseHex(receipt.path("proof").path("recordCborHex").asText()));
+        assertThat(record.lookupKey()).isEqualTo(intentId(transfer).bytes());
+        assertThat(PaymentsRecords.ReceiptV1.decode(record.body()).intentId()).isEqualTo(intentId(transfer));
+        assertThat(receipt.path("proofPath").asText()).isEqualTo("app-chain/chains/" + CHAIN + "/outcomes/"
+                + AssetPaymentsContract.STATE_MACHINE_ID + "/" + intentId(transfer).hex() + "/proof?anchored=true");
+        assertThat(ledger.get(AssetPaymentsContract.receiptKey(intentId(transfer)))).isEmpty();
         JsonNode absent = get(AssetPaymentsDomainApi.RECEIPT, "receipts/x", Map.of("intent_id", "ab".repeat(32)));
         assertThat(absent.path("found").asBoolean()).isFalse();
-        assertThat(absent.path("proof").path("valueHex").isNull()).isTrue();
+        assertThat(absent.path("status").asText()).isEqualTo("NOT_INDEXED");
+        assertThat(absent.path("used").asBoolean()).isFalse();
+        assertThat(absent.has("proof")).isFalse();
+        // PRUNED only with a saved receipt's height and ordinal; an id-only lookup stays NOT_INDEXED.
+        long saved = receipt.path("proof").path("height").asLong();
+        ledger.prunedOutcomeHeights.add(saved);
+        assertThat(call(AssetPaymentsDomainApi.RECEIPT, DomainHttpMethod.GET, "receipts/x",
+                Map.of("intent_id", intentId(transfer).hex()), Map.of("height", List.of(String.valueOf(saved)),
+                        "ordinal", List.of("0")), null, 410).path("error").asText()).isEqualTo("PRUNED");
+        JsonNode idOnly = get(AssetPaymentsDomainApi.RECEIPT, "receipts/x", Map.of("intent_id",
+                intentId(transfer).hex()));
+        assertThat(idOnly.path("status").asText()).isEqualTo("NOT_INDEXED");
+        assertThat(idOnly.path("used").asBoolean()).isTrue();
+        ledger.prunedOutcomeHeights.clear();
 
         JsonNode sessions = get(AssetPaymentsDomainApi.SESSIONS, "accounts/x/sessions",
                 Map.of("account_id", HEX.formatHex(alice.accountId())));
@@ -1417,9 +1446,11 @@ class AssetPaymentsDomainApiTest {
 
     @Test
     void aDedicatedOnlyInfoPayloadIsByteForByteWhatItWasBeforeTheOpenVault() throws Exception {
-        // The INFO view bytes of this chain at e122cb507 (before ADR-065 OV4), after its first block.
+        // The INFO view bytes of this chain after its first block: unchanged in shape since e122cb507 (before ADR-065
+        // OV4); re-pinned at ADR-059 r28, whose settings digest (inside the domain record) always carries the
+        // data-availability settings.
         String baseline = new String(java.nio.file.Files.readAllBytes(java.nio.file.Path.of(
-                "src/test/resources/asset-payments/info-dedicated-only-e122cb507.hex"))).strip();
+                "src/test/resources/asset-payments/info-dedicated-only-r28.hex"))).strip();
         ledger.block(T0);
         assertThat(HEX.formatHex(ledger.query(PaymentsViewQueries.INFO, new byte[0]))).isEqualTo(baseline);
     }

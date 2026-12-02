@@ -31,6 +31,8 @@ import org.yanoproject.x.framework.api.appchain.l1view.L1ObserverProvider;
 import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoff;
 import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoffGate;
 import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoffGateProvider;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeBuffer;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -142,17 +144,21 @@ public final class BundleSmoke {
         AppMessage intentMessage = message("asset-payments.intents", intent, 1);
         if (!machine.validate(intentMessage).isAccepted()) throw new AssertionError("intent not admitted");
 
-        apply(machine, writer, t0, 1, intentMessage);
+        List<OutcomeRecordV1> emitted = apply(machine, writer, t0, 1, intentMessage);
         apply(machine, writer, t0 + 1_000, 2, message("~l1/deposits", observations.getFirst().encode(), 2));
         String leafPrefix = HexFormat.of().formatHex("ap/x/".getBytes(StandardCharsets.US_ASCII));
         long leaves = state.keySet().stream().filter(k -> k.startsWith(leafPrefix)).count();
+        if (leaves != 1) throw new AssertionError("expected one credited leaf: " + leaves);
+        // ADR-059 D14 (r28): the receipt is an outcome record keyed by the intent id; no ap/receipt/ leaf exists.
         String receiptPrefix = HexFormat.of().formatHex("ap/receipt/".getBytes(StandardCharsets.US_ASCII));
-        long receipts = state.keySet().stream().filter(k -> k.startsWith(receiptPrefix)).count();
-        if (leaves != 1 || receipts != 1) throw new AssertionError("expected one credited leaf and one receipt: " + leaves + "/" + receipts);
+        long legacy = state.keySet().stream().filter(k -> k.startsWith(receiptPrefix)).count();
+        if (legacy != 0) throw new AssertionError("expected no ap/receipt/ leaf: " + legacy);
+        checkReceipt(emitted, account);
         settlement(gateway, payments, observerSettings, settings, profile, usdmVault);
         executor(gateway, observerSettings);
         System.out.println("bundle smoke OK: observer " + observerProvider.getClass().getName() + ", machine "
-                + machine.getClass().getName() + ", " + state.size() + " state keys, 1 receipt, 1 credited leaf");
+                + machine.getClass().getName() + ", " + state.size()
+                + " state keys, 1 receipt outcome, 1 credited leaf");
     }
 
     /** The M4 contributions: payout, anchor and shard-bootstrap observers and the handoff gate. */
@@ -375,11 +381,34 @@ public final class BundleSmoke {
         return Amount.builder().unit("lovelace").quantity(BigInteger.valueOf(quantity)).build();
     }
 
-    static void apply(AppStateMachine machine, AppStateWriter writer, long time, long height, AppMessage... messages) {
+    /** Applies one block as the runtime does, with an outcome buffer, and returns the records it emitted. */
+    static List<OutcomeRecordV1> apply(AppStateMachine machine, AppStateWriter writer, long time, long height,
+                                       AppMessage... messages) {
         List<AppMessage> list = List.of(messages);
         AppBlock block = new AppBlock(AppBlock.BLOCK_VERSION, CHAIN, height, AppBlock.GENESIS_PREV_HASH, 0, new byte[0],
                 time, AppBlockCodec.messagesRoot(list), new byte[32], list, new byte[32], FinalityCert.empty());
-        machine.apply(AppBlockExecutionContext.fromValidatedBlock(block), writer, null);
+        OutcomeBuffer buffer = new OutcomeBuffer(height);
+        machine.apply(AppBlockExecutionContext.fromValidatedBlock(block).withOutcomes(buffer, machine.id()), writer,
+                null);
+        return buffer.records();
+    }
+
+    /**
+     * The one receipt of the register intent, read with host types only: {@code ReceiptV1 = [1, intent_id, account_id,
+     * action, asset, amount, outcome, reason, height]} under the intent id, outcome 0 (ACCEPTED).
+     */
+    static void checkReceipt(List<OutcomeRecordV1> emitted, byte[] account) throws Exception {
+        if (emitted.size() != 1) throw new AssertionError("expected one receipt outcome, got " + emitted.size());
+        OutcomeRecordV1 record = emitted.getFirst();
+        List<co.nstant.in.cbor.model.DataItem> items = ((Array) new co.nstant.in.cbor.CborDecoder(
+                new java.io.ByteArrayInputStream(record.body())).decode().getFirst()).getDataItems();
+        if (!record.source().equals("asset-payments") || items.size() != 9
+                || !Arrays.equals(((ByteString) items.get(1)).getBytes(), record.lookupKey())
+                || !Arrays.equals(((ByteString) items.get(2)).getBytes(), account)
+                || !((UnicodeString) items.get(3)).getString().equals("REGISTER_ACCOUNT")
+                || ((UnsignedInteger) items.get(6)).getValue().signum() != 0) {
+            throw new AssertionError("the emitted receipt is not the register intent's ACCEPTED receipt");
+        }
     }
 
     static AppMessage message(String topic, byte[] body, long seq) {

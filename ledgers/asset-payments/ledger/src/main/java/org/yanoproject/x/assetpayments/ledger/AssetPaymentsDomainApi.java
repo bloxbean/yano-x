@@ -37,6 +37,10 @@ import org.yanoproject.x.assets.contracts.VaultOutputShape;
 import org.yanoproject.x.assets.contracts.internal.AssetCbor;
 import org.yanoproject.x.framework.api.appchain.AppQueryException;
 import org.yanoproject.x.framework.api.appchain.AppQueryResult;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeKeys;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProof;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1;
 import org.yanoproject.x.framework.api.plugin.domain.DomainApi;
 import org.yanoproject.x.framework.api.plugin.domain.DomainApiAccess;
 import org.yanoproject.x.framework.api.plugin.domain.DomainApiContext;
@@ -65,8 +69,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
+import java.util.OptionalInt;
 import java.util.OptionalLong;
+import java.util.Set;
 
 /**
  * The payments domain API of {@code asset-payments} (#109 §7, ADR-059 D9/D13/D14): asset discovery, deposit
@@ -235,7 +240,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
                 case SESSIONS -> sessions(info.get(), accountId(request));
                 case WITHDRAWALS -> withdrawals(info.get(), accountId(request), request.queryParameters());
                 case ADDRESS -> address(info.get(), request.pathParameters().get("address"));
-                case RECEIPT -> receipt(info.get(), hash(request, "intent_id"));
+                case RECEIPT -> receipt(info.get(), hash(request, "intent_id"), request.queryParameters());
                 case WITHDRAWAL -> withdrawal(info.get(), hash(request, "claim_id"));
                 case FORCED -> forced(info.get(), hash(request, "request_id"));
                 case DEPOSIT_INSTRUCTIONS -> depositInstructions(info.get(), hash(request, "vault_id"),
@@ -337,8 +342,32 @@ final class AssetPaymentsDomainApi implements DomainApi {
         out.put("vaults", vaults);
         out.put("openVault", open.view());
         out.put("exitMode", open.exitModeView());
+        out.put("trust", trust(chain));
         return ok(out);
     }
+
+    /**
+     * D18 (ADR-059 D8g §9, r28): the trust label and its data-availability field: the mode, what it guarantees without
+     * operators, the genesis settings behind it, and the notices this node's own publication targets add.
+     */
+    private Map<String, Object> trust(Chain chain) {
+        PaymentsViewQueries.DataAvailabilityView da = PaymentsViewQueries.DataAvailabilityView.decode(
+                at(chain, PaymentsViewQueries.DATA_AVAILABILITY, new byte[0]).payload());
+        Map<String, Object> field = new LinkedHashMap<>();
+        field.put("mode", da.mode());
+        field.put("label", da.label());
+        field.put("meaning", DataAvailability.Mode.of(da.mode()).meaning());
+        field.put("notices", da.notices());
+        field.put("checkpointIntervalBlocks", da.checkpointIntervalBlocks());
+        field.put("receiptsRetention", da.receiptsRetention());
+        Map<String, Object> trust = new LinkedHashMap<>();
+        trust.put("label", TRUST_LABEL);
+        trust.put("dataAvailability", field);
+        return trust;
+    }
+
+    /** The reference profile's trust label (D18). */
+    static final String TRUST_LABEL = PaymentsRecords.TrustLabel.FEDERATED_COSIGNED_WITH_ESCAPE_HATCH.name();
 
     private DomainApiResponse account(Chain chain, byte[] accountId) {
         // Read at INFO's committed point, so every balance's vault or lane is one INFO lists.
@@ -527,17 +556,81 @@ final class AssetPaymentsDomainApi implements DomainApi {
         return ok(out);
     }
 
-    private DomainApiResponse receipt(Chain chain, Hash32 intentId) {
-        AppQueryResult result = query(chain, PaymentsViewQueries.RECEIPT, intentId.bytes());
-        Optional<byte[]> bytes = PaymentsViewQueries.decodeSingle(result.payload());
+    /**
+     * ADR-059 D14 (r28): an intent's receipt, an outcome record found through the node's outcome index (source: the
+     * ledger's machine id, or its component id on a composite chain), with its composed proof against the latest
+     * committed root and the framework route ({@code proofPath}) that proves it under the latest L1-anchored root.
+     *
+     * <ul>
+     *   <li>found: the verified-shape {@code ReceiptV1} view, the record and its proof fields;</li>
+     *   <li>no index row: {@code found=false}, {@code status=NOT_INDEXED}, which is not an authenticated absence
+     *       (outcome roots cannot prove that a receipt never existed), and whether the intent's single-use marker is
+     *       still in state ({@code used});</li>
+     *   <li>{@code height} and {@code ordinal} (from a saved receipt) whose rows retention removed: 410
+     *       {@code PRUNED}; a saved proof still verifies against its own anchor;</li>
+     *   <li>a leaf whose unpruned rows are missing, or a record that is not this intent's receipt: 500
+     *       {@code INTEGRITY}.</li>
+     * </ul>
+     */
+    private DomainApiResponse receipt(Chain chain, Hash32 intentId, Map<String, List<String>> query) {
+        Optional<String> height = single(query, "height");
+        Optional<String> ordinal = single(query, "ordinal");
+        if (height.isPresent() != ordinal.isPresent()) {
+            throw new BadRequest("INVALID_RECORD_POSITION", "height and ordinal go together");
+        }
+        OptionalLong recordHeight = height.map(value -> OptionalLong.of(parseLong(value, "height", 1,
+                Long.MAX_VALUE))).orElse(OptionalLong.empty());
+        OptionalInt recordOrdinal = ordinal.map(value -> OptionalInt.of((int) parseLong(value, "ordinal", 0,
+                OutcomeKeys.MAX_OUTCOMES_PER_BLOCK - 1))).orElse(OptionalInt.empty());
+        String source = receiptSource(chain);
+        OutcomeProofLookup lookup;
+        try {
+            lookup = context.queryService().outcomeProof(chain.id(), source, intentId.bytes(), recordHeight,
+                    recordOrdinal);
+        } catch (IllegalStateException integrity) {
+            return error(500, "INTEGRITY", integrity.getMessage());
+        }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("chainId", chain.id());
         out.put("intentId", intentId.hex());
-        out.put("committed", committed(result));
-        out.put("found", bytes.isPresent());
-        out.put("proof", proof(result, chain, AssetPaymentsContract.receiptKey(intentId), bytes.orElse(null)));
-        if (bytes.isEmpty()) return ok(out);
-        ReceiptV1 receipt = ReceiptV1.decode(bytes.get());
+        out.put("source", source);
+        out.put("status", lookup.status().name());
+        out.put("found", lookup.status() == OutcomeProofLookup.Status.AVAILABLE);
+        out.put("proofPath", receiptProofPath(chain, source, intentId, recordHeight, recordOrdinal));
+        switch (lookup.status()) {
+            case NOT_INDEXED -> {
+                AppQueryResult used = query(chain, PaymentsViewQueries.INTENT_USED, intentId.bytes());
+                out.put("committed", committed(used));
+                out.put("used", PaymentsViewQueries.decodeSingle(used.payload()).isPresent());
+                out.put("message", "no receipt of this intent is indexed on this node; this is not an authenticated"
+                        + " absence");
+                return ok(out);
+            }
+            case PRUNED -> {
+                return error(410, "PRUNED", "retention removed this receipt's rows on this node; a saved proof still"
+                        + " verifies against its own anchor");
+            }
+            case NOT_IN_ROOT -> {
+                return error(409, "NOT_IN_ROOT", "the committed root precedes this receipt");
+            }
+            case AVAILABLE -> {
+                // the proof follows below
+            }
+        }
+        OutcomeProof proof = lookup.proof();
+        OutcomeRecordV1 record;
+        ReceiptV1 receipt;
+        try {
+            record = OutcomeRecordV1.decode(proof.record());
+            receipt = ReceiptV1.decode(record.body());
+        } catch (RuntimeException malformed) {
+            return error(500, "INTEGRITY", "the indexed record is not a receipt: " + malformed.getMessage());
+        }
+        if (!record.source().equals(source) || !Arrays.equals(record.lookupKey(), intentId.bytes())
+                || !receipt.intentId().equals(intentId)) {
+            return error(500, "INTEGRITY", "the indexed record is not this intent's receipt");
+        }
+        out.put("committed", Map.of("height", proof.stateHeight(), "stateRoot", HEX.formatHex(proof.stateRoot())));
         Map<String, Object> view = new LinkedHashMap<>();
         view.put("accountId", HEX.formatHex(receipt.accountId()));
         view.put("action", receipt.action());
@@ -547,11 +640,48 @@ final class AssetPaymentsDomainApi implements DomainApi {
         view.put("reason", receipt.reason());
         view.put("height", receipt.height());
         out.put("receipt", view);
+        out.put("proof", outcomeProofView(proof, record));
         if (AssetPaymentsContract.REQUEST_WITHDRAWAL.equals(receipt.action())
                 && receipt.outcome() == PaymentsRecords.Outcome.ACCEPTED) {
             out.put("withdrawals", claimOf(chain, intentId));
         }
         return ok(out);
+    }
+
+    /** The receipts' outcome source on this chain: the ledger's machine id, or its component id (ADR-066 D8). */
+    static String receiptSource(Chain chain) {
+        return chain.layout().componentId().orElse(AssetPaymentsContract.STATE_MACHINE_ID);
+    }
+
+    /** The framework route that proves a receipt under the latest L1-anchored root (ADR-059 D14). */
+    private static String receiptProofPath(Chain chain, String source, Hash32 intentId, OptionalLong recordHeight,
+                                           OptionalInt ordinal) {
+        String path = "app-chain/chains/" + encode(chain.id()) + "/outcomes/" + encode(source) + "/" + intentId.hex()
+                + "/proof?anchored=true";
+        if (recordHeight.isPresent()) {
+            path += "&recordHeight=" + recordHeight.getAsLong() + "&ordinal=" + ordinal.getAsInt();
+        }
+        return path;
+    }
+
+    /** The outcome-proof contract's fields (ADR-059 D14), as the framework route names them. */
+    private static Map<String, Object> outcomeProofView(OutcomeProof proof, OutcomeRecordV1 record) {
+        Map<String, Object> view = new LinkedHashMap<>();
+        view.put("height", record.height());
+        view.put("ordinal", record.ordinal());
+        view.put("recordCborHex", HEX.formatHex(proof.record()));
+        view.put("count", proof.count());
+        List<Map<String, String>> path = new ArrayList<>(proof.merklePath().size());
+        for (var step : proof.merklePath()) {
+            path.add(Map.of("side", step.side().name(), "siblingHashHex", HEX.formatHex(step.siblingHash())));
+        }
+        view.put("merklePath", path);
+        view.put("outcomeRootCborHex", HEX.formatHex(proof.rootValue()));
+        view.put("stateKeyHex", HEX.formatHex(proof.stateKey()));
+        view.put("stateHeight", proof.stateHeight());
+        view.put("stateRootHex", HEX.formatHex(proof.stateRoot()));
+        view.put("stateProofWireHex", HEX.formatHex(proof.stateProofWire()));
+        return view;
     }
 
     private DomainApiResponse withdrawal(Chain chain, Hash32 claimId) {
@@ -1109,9 +1239,10 @@ final class AssetPaymentsDomainApi implements DomainApi {
         if (!actions(chain).contains(action)) {
             return error(422, "UNSUPPORTED_ACTION", "this ledger does not execute " + action);
         }
-        AppQueryResult receipt = query(chain, PaymentsViewQueries.RECEIPT, authorized.intentId().bytes());
-        if (PaymentsViewQueries.decodeSingle(receipt.payload()).isPresent()) {
-            return error(409, "ALREADY_USED", "this intent already has a receipt");
+        // ADR-059 D14 (r28): the single-use marker refuses a replay until the intent has expired anyway.
+        AppQueryResult used = query(chain, PaymentsViewQueries.INTENT_USED, authorized.intentId().bytes());
+        if (PaymentsViewQueries.decodeSingle(used.payload()).isPresent()) {
+            return error(409, "ALREADY_USED", "this intent was already used");
         }
         IntentEnvelopeV1 envelope = authorized.envelope();
         if (depositAction) {

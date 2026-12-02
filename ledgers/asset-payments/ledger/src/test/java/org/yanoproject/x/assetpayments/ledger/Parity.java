@@ -88,6 +88,35 @@ final class Parity {
         }
     }
 
+    /** ADR-059 r28: a key under the retired {@code ap/receipt/} prefix, which only the reference still writes. */
+    static boolean isLegacyReceipt(byte[] key) {
+        byte[] prefix = "ap/receipt/".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        return key.length == prefix.length + 32 && Arrays.equals(key, 0, prefix.length, prefix, 0, prefix.length);
+    }
+
+    /**
+     * ADR-059 r28 (ADR-066 D7 r16): the machine emits, in order, exactly the receipts the reference wrote into state:
+     * one record per receipt, keyed by the intent id that ends the reference's key, with the same {@code ReceiptV1}
+     * bytes. The machine's state holds no {@code ap/receipt/} key.
+     */
+    static void sameReceipts(long height,
+                             List<org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1> emitted,
+                             List<byte[][]> referenceWrites) {
+        if (emitted.size() != referenceWrites.size()) {
+            throw new AssertionError("r28: " + emitted.size() + " receipts emitted at height " + height
+                    + ", the reference wrote " + referenceWrites.size());
+        }
+        for (int i = 0; i < emitted.size(); i++) {
+            var record = emitted.get(i);
+            byte[] key = referenceWrites.get(i)[0];
+            byte[] intentId = Arrays.copyOfRange(key, key.length - 32, key.length);
+            if (record.height() != height || record.ordinal() != i || !Arrays.equals(record.lookupKey(), intentId)
+                    || !Arrays.equals(record.body(), referenceWrites.get(i)[1])) {
+                throw new AssertionError("r28: receipt " + i + " differs at height " + height);
+            }
+        }
+    }
+
     static void sameEffects(long height, List<Map.Entry<EffectId, EffectIntent>> actual,
                             List<Map.Entry<EffectId, EffectIntent>> expected) {
         if (actual.size() != expected.size()) {

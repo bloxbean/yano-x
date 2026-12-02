@@ -225,7 +225,8 @@ final class LegacyAssetPaymentsStateMachine implements AppStateMachine {
             throw new IllegalArgumentException("the settlement batch cap is 1..settlement.batch-size");
         }
         this.batchCap = batchCap;
-        this.views = new PaymentsViewQueries(settings);
+        this.views = new PaymentsViewQueries(settings,
+                new DataAvailability.Label(settings.dataAvailability().mode(), List.of()));
         this.governance = new PaymentsGovernance(membership, AssetPaymentsContract.domainStatusKey(),
                 settings.retireAfterWindDownMs(), policy -> settings.cip113ParamsPolicy()
                 .filter(pinned -> Arrays.equals(pinned, policy)).map(this::wiring), Optional.of(settings));
@@ -433,6 +434,9 @@ final class LegacyAssetPaymentsStateMachine implements AppStateMachine {
         diagnostics.begin(block.height());
         AssetAccounts.Store state = StagedStore.over(writer);
         ensureGenesis(state, block);
+        // ADR-059 r28, applied to this frozen reference so the r28 comparison isolates the receipts: the marker sweep's
+        // budget is max(64, 2 x the block's message count). It bounds state size only, never replay safety.
+        sweepBudget = AssetPaymentsContract.pruneBudget(block.messages().size());
         pruneUsedIntents(state, block.timestamp());
         pruneUsedIssuerCommands(state, block.timestamp());
         List<AppMessage> messages = context.messages();
@@ -599,12 +603,14 @@ final class LegacyAssetPaymentsStateMachine implements AppStateMachine {
      * {@code maxIntentTtlMs} longer than an expiry-ordered queue would keep it. Keeping a marker longer
      * is safe, since it only rejects replays of an intent that has expired anyway.
      */
+    private int sweepBudget = AssetPaymentsContract.MAX_PRUNE_PER_BLOCK;
+
     private void pruneUsedIntents(AssetAccounts.Store state, long blockTimeMs) {
         long[] meta = state.get(AssetPaymentsContract.usedQueueMetaKey())
                 .map(bytes -> PaymentsRecords.decodeU64s(bytes, 2)).orElse(new long[] {0, 0});
         long head = meta[0];
         int pruned = 0;
-        while (head < meta[1] && pruned < AssetPaymentsContract.MAX_PRUNE_PER_BLOCK) {
+        while (head < meta[1] && pruned < sweepBudget) {
             byte[] queueKey = AssetPaymentsContract.usedQueueKey(head);
             PaymentsRecords.QueuedIntent queued = state.get(queueKey).map(PaymentsRecords.QueuedIntent::decode)
                     .orElseThrow(() -> new IllegalStateException("used-intent queue entry missing"));
@@ -632,7 +638,7 @@ final class LegacyAssetPaymentsStateMachine implements AppStateMachine {
         long[] meta = PaymentsRecords.decodeU64s(stored.get(), 2);
         long head = meta[0];
         int pruned = 0;
-        while (head < meta[1] && pruned < AssetPaymentsContract.MAX_PRUNE_PER_BLOCK) {
+        while (head < meta[1] && pruned < sweepBudget) {
             byte[] queueKey = AssetPaymentsContract.issuerUsedQueueKey(head);
             ControlRecords.QueuedCommand queued = state.get(queueKey).map(ControlRecords.QueuedCommand::decode)
                     .orElseThrow(() -> new IllegalStateException("issuer-command queue entry missing"));

@@ -17,6 +17,7 @@ import org.yanoproject.x.assets.contracts.ExitLeafV1;
 import org.yanoproject.x.assets.contracts.GatewayIds;
 import org.yanoproject.x.assets.contracts.Hash32;
 import org.yanoproject.x.assets.contracts.Quantities;
+import org.yanoproject.x.framework.api.appchain.AdmissionContext;
 import org.yanoproject.x.framework.api.appchain.AppStateMachine.AdmissionResult;
 import org.yanoproject.x.framework.api.appchain.AppStateReader;
 import org.yanoproject.x.framework.api.appchain.codec.MessageCodec;
@@ -52,7 +53,8 @@ import java.util.Optional;
  * ADR-066 D7: the payments kernel. It decides one user intent ({@code Owner}, {@code Session} or {@code Rotation}
  * envelope of {@link PaymentsMessageV1}) into a {@link TransitionDecision}; nothing else of the ledger is a kernel
  * command. The standalone {@link AssetPaymentsStateMachine} runs every intent through the same decision, so a chain
- * configured with {@code state-machine=asset-payments} keeps its state roots, receipts and effects (I63).
+ * configured with {@code state-machine=asset-payments} keeps its state roots, receipts and effects (I63; ADR-059 r28
+ * moved receipts from state to outcome records, checked by its own parity comparison).
  *
  * <p><b>Facts.</b> {@link #facts} authenticates the intent against the component view it is given (the owner's
  * CIP-8 signature, the session key's signature with its grant, or both signatures of an owner rotation; expiry
@@ -61,10 +63,12 @@ import java.util.Optional;
  * the command, the context and the facts.
  *
  * <p><b>Decision.</b> An authenticated, unused intent that passes every business check is {@code Approved} with one
- * plan: its writes as mutations, its single-use marker as the only consumption, and the {@code ACCEPTED} receipt. Every
- * business refusal, the ADR-066 freeze, hold, pause and KYC refusals among them, is {@code Rejected(code)}; the
- * receipt's asset and amount ({@code Result.about}) ride beside it in {@link Decided}, and the standalone driver writes
- * the marker and the {@code REJECTED} receipt exactly as before. In a composite a rejection rejects the cascade and
+ * plan: its writes as mutations, its single-use marker as the only consumption, and the {@code ACCEPTED} receipt as the
+ * plan's one outcome record ({@link TransitionPlan#outcomes()}, ADR-059 r28: never a state write). Every business
+ * refusal, the ADR-066 freeze, hold, pause and KYC refusals among them, is {@code Rejected(code)}; the receipt's asset
+ * and amount ({@code Result.about}) ride beside it in {@link Decided}, and the standalone driver writes the marker and
+ * emits the {@code REJECTED} receipt. Replay protection rests on the single-use marker alone. In a composite a
+ * rejection rejects the cascade and
  * consumes nothing, so the intent stays submittable until its {@code notAfterMs}. An intent that does not
  * authenticate or was already used is rejected and writes nothing in either mode.
  *
@@ -136,6 +140,44 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
         }
     }
 
+    /**
+     * ADR-059 §7 framework addition 16, on a composite's ingress: the stateless checks, then the intent's admission
+     * against this component's committed view and the committed tip's timestamp ({@link #admitIntent}).
+     */
+    @Override
+    public AdmissionResult admit(PaymentsMessageV1 command, AdmissionContext context) {
+        AdmissionResult stateless = admit(command);
+        return stateless.isAccepted() ? admitIntent(command, context) : stateless;
+    }
+
+    /**
+     * Advisory admission of one intent (D14, r28), standalone and on a composite's ingress: authenticated against the
+     * committed view (signatures, owner and grant, without the clock), then refused {@code EXPIRED} only when the
+     * committed tip's timestamp is past the {@code notAfterMs} of the envelope that authentication returned, and
+     * {@code REPLAYED} while its single-use marker exists. The TTL cap is not checked here: on an idle chain the tip
+     * is old, so it would refuse every fresh intent; {@code apply} checks it against the block's timestamp. A failed
+     * read of the committed state escapes, so the message stays in the pool for a later block.
+     */
+    AdmissionResult admitIntent(PaymentsMessageV1 message, AdmissionContext admission) {
+        try {
+            AssetAccounts.Store store = StagedStore.guarded(StagedStore.readOnly(admission.committedState()));
+            WalletAuthorizer.Authorized authorized = authorize(message, store, Long.MAX_VALUE / 4, false);
+            if (admission.tipTimestampMs() > authorized.envelope().notAfterMs()) {
+                return AdmissionResult.reject("EXPIRED");
+            }
+            if (store.get(AssetPaymentsContract.usedKey(authorized.intentId())).isPresent()) {
+                return AdmissionResult.reject("REPLAYED");
+            }
+            return AdmissionResult.accept();
+        } catch (StagedStore.StoreFailure failure) {
+            throw failure.original();
+        } catch (WalletAuthException unauthenticated) {
+            return AdmissionResult.reject("UNAUTHENTICATED");
+        } catch (RuntimeException invalid) {
+            return AdmissionResult.reject("INVALID_INTENT");
+        }
+    }
+
     // ------------------------------------------------------------------ facts
 
     /**
@@ -198,13 +240,13 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
 
     /** How an intent was decided, for the standalone driver and its diagnostics. */
     enum Disposition {
-        /** Approved: the plan holds every write, the marker and the {@code ACCEPTED} receipt. */
+        /** Approved: the plan holds every write, the marker and the {@code ACCEPTED} receipt outcome. */
         ACCEPTED,
-        /** A business refusal of an authenticated, unused intent: standalone, it consumes and writes a receipt. */
+        /** A business refusal of an authenticated, unused intent: standalone, it consumes and emits a receipt. */
         REFUSED,
         /** Not authenticated, expired or malformed: nothing is written. */
         UNAUTHENTICATED,
-        /** Already used: nothing is written, so a receipt is never overwritten. */
+        /** Already used (its marker exists): nothing is written and no second receipt is emitted. */
         REPLAYED,
         /** An unexpected failure while deciding: nothing is written. */
         FAILED
@@ -240,14 +282,14 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
      * Decides one authenticated intent at {@code context}'s height and block time against {@code state}; a
      * {@link StagedStore.StoreFailure} escapes. An approved plan consumes only the intent's single-use marker
      * ({@code used/<IntentId>}): the pruning queue's entry and metadata are ordinary mutations, so two intents in one
-     * composite cascade never conflict over the shared queue keys.
+     * composite cascade never conflict over the shared queue keys. The replay check reads only that marker (ADR-059
+     * D14, r28): a marker is deleted only once every later block refuses the intent as expired.
      */
     private Decided decideIntent(TransitionContext context, WalletAuthorizer.Authorized authorized,
                                  AssetAccounts.Store state) {
         Optional<WalletAuthorizer.Authorized> verified = Optional.of(authorized);
         Hash32 intentId = authorized.intentId();
-        if (state.get(AssetPaymentsContract.usedKey(intentId)).isPresent()
-                || state.get(AssetPaymentsContract.receiptKey(intentId)).isPresent()) {
+        if (state.get(AssetPaymentsContract.usedKey(intentId)).isPresent()) {
             return Decided.nothing(Disposition.REPLAYED, "REPLAYED", verified);
         }
         IntentEnvelopeV1 envelope = authorized.envelope();
@@ -273,9 +315,9 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
             }
             byte[] receipt = new ReceiptV1(intentId, envelope.accountId(), envelope.action(), result.asset(),
                     result.amount(), PaymentsRecords.Outcome.ACCEPTED, "", context.height()).encode();
-            TransitionPlan plan = new TransitionPlan(mutations, List.of(), consumptions,
-                    List.of(StateMutation.put(AssetPaymentsContract.receiptKey(intentId), receipt)),
-                    componentMode ? intentEvents(authorized, action, result) : List.of());
+            TransitionPlan plan = new TransitionPlan(mutations, List.of(), consumptions, List.of(),
+                    componentMode ? intentEvents(authorized, action, result) : List.of(),
+                    List.of(new TransitionPlan.Outcome(intentId.bytes(), receipt)));
             return new Decided(TransitionDecision.approve(plan), Disposition.ACCEPTED, verified, result.asset(),
                     result.amount(), Optional.empty());
         } catch (StagedStore.StoreFailure failure) {
@@ -288,19 +330,28 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
     }
 
     /**
-     * The standalone record of a business refusal (059-D14 "Receipts"): the single-use marker and the
-     * {@code REJECTED} receipt with the refusal's asset and amount, as writes over {@code state}.
+     * The standalone record of a business refusal (059-D14 "Receipts"): the single-use marker, as writes over
+     * {@code state}. Its receipt is {@link #refusalReceipt}, emitted once these writes are final.
      */
-    List<StateMutation> refusal(Decided decided, AssetAccounts.Store state, long height) {
+    List<StateMutation> refusal(Decided decided, AssetAccounts.Store state) {
+        if (decided.disposition() != Disposition.REFUSED) throw new IllegalArgumentException("not a refusal");
+        WalletAuthorizer.Authorized authorized = decided.authorized().orElseThrow();
+        StagedStore staged = new StagedStore(state);
+        markUsed(staged, authorized.intentId(), authorized.envelope().notAfterMs());
+        return staged.mutations();
+    }
+
+    /**
+     * The {@code REJECTED} receipt of a standalone business refusal, with the asset and amount it is about, as the
+     * outcome record the driver emits under the intent id (ADR-059 D14, r28).
+     */
+    TransitionPlan.Outcome refusalReceipt(Decided decided, long height) {
         if (decided.disposition() != Disposition.REFUSED) throw new IllegalArgumentException("not a refusal");
         WalletAuthorizer.Authorized authorized = decided.authorized().orElseThrow();
         IntentEnvelopeV1 envelope = authorized.envelope();
-        StagedStore staged = new StagedStore(state);
-        markUsed(staged, authorized.intentId(), envelope.notAfterMs());
-        staged.put(AssetPaymentsContract.receiptKey(authorized.intentId()), new ReceiptV1(authorized.intentId(),
+        return new TransitionPlan.Outcome(authorized.intentId().bytes(), new ReceiptV1(authorized.intentId(),
                 envelope.accountId(), envelope.action(), decided.asset(), decided.amount(),
                 PaymentsRecords.Outcome.REJECTED, decided.code(), height).encode());
-        return staged.mutations();
     }
 
     // ------------------------------------------------------------------ the intents (D13, D14)
