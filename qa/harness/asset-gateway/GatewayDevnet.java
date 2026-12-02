@@ -125,21 +125,55 @@ public final class GatewayDevnet {
     static final long FORCED_DEADLINE = 72 * HOUR;
     static final long MINT_WINDOW = 10 * 60_000L;
     static final long ANCHOR_MAX_WINDOW = 600_000L;
-    /** The standalone ledger's key prefixes ({@link ProofKeyLayout#standalone()}, ADR-066 D8). */
-    static final String CLAIM_PREFIX = text(ProofKeyLayout.standalone().claimKeyPrefix());
-    static final String DEPOSIT_PREFIX = text(ProofKeyLayout.standalone().depositKeyPrefix());
-    static final String EXIT_PREFIX = text(ProofKeyLayout.standalone().exitKeyPrefix());
-    static final String FORCED_PREFIX = text(ProofKeyLayout.standalone().forcedKeyPrefix());
-    static final String STATUS_KEY = text(ProofKeyLayout.standalone().domainStatusKey());
+    /**
+     * The deployment's one key layout (ADR-066 D8, {@link ProofKeyLayout}): standalone, or the payments component's
+     * of a composite deployment ({@code component-id} in the deployment record, {@code GW_COMPOSITE} at derive). Every
+     * script parameter, physical state key and ledger query path of this tool comes from it.
+     */
+    static ProofKeyLayout layout() {
+        String id = state.getProperty("component-id");
+        return id == null ? ProofKeyLayout.standalone() : ProofKeyLayout.composite(id);
+    }
 
-    private static String text(byte[] ascii) {
-        return new String(ascii, StandardCharsets.US_ASCII);
+    static byte[] claimPrefix() {
+        return layout().claimKeyPrefix();
+    }
+
+    static byte[] depositPrefix() {
+        return layout().depositKeyPrefix();
+    }
+
+    static byte[] exitPrefix() {
+        return layout().exitKeyPrefix();
+    }
+
+    static byte[] forcedPrefix() {
+        return layout().forcedKeyPrefix();
+    }
+
+    static byte[] statusKey() {
+        return layout().domainStatusKey();
+    }
+
+    static boolean composite() {
+        return layout().isComposite();
+    }
+
+    /**
+     * The application id the chain's anchor datum carries, which the anchor, vault, inbox and exit-mode scripts pin:
+     * the chain's state machine id, {@code asset-payments} standalone and {@code declarative-composite} on a composite
+     * chain. The payments domain id keeps the ledger's own application id ({@link #APPLICATION}) either way.
+     */
+    static String anchorApplication() {
+        return composite() ? "declarative-composite" : APPLICATION;
     }
     /** A 32-byte asset name: the longest a Cardano asset name can be (production-length vault parameter). */
     static final String TOKEN_NAME = "M4-DRILL-TOKEN-USDM-32-BYTE-NAME";
 
     /** Fixed public devnet wallets: name -> seed byte (32 x that byte). */
     static final Map<String, Integer> WALLETS = new LinkedHashMap<>();
+    /** The ADR-066 controls drill's wallets, added to {@link #WALLETS} only for a CIP-113 deployment. */
+    static final Map<String, Integer> CONTROL_WALLETS = new LinkedHashMap<>();
 
     static {
         WALLETS.put("hub", 0x31);
@@ -160,6 +194,23 @@ public final class GatewayDevnet {
         WALLETS.put("memberB", 0x02);
         WALLETS.put("memberC", 0x05);
         for (int i = 1; i <= 12; i++) WALLETS.put("user" + i, 0x40 + i);
+        // ADR-066 controls drill: the CIP-113 deployment's keys, the issuer admin and role holders, a KYC verifier.
+        // Registered only for a CIP-113 deployment (GW_CIP113_VAULT=1, or one already derived), so the other demos'
+        // `wallets` listings are unchanged.
+        CONTROL_WALLETS.put("cissuer", 0x50);
+        CONTROL_WALLETS.put("cparams", 0x51);
+        CONTROL_WALLETS.put("creg", 0x52);
+        CONTROL_WALLETS.put("shardseed3", 0x53);
+        CONTROL_WALLETS.put("admin1", 0x54);
+        CONTROL_WALLETS.put("admin2", 0x55);
+        CONTROL_WALLETS.put("admin3", 0x56);
+        CONTROL_WALLETS.put("admin4", 0x57);
+        CONTROL_WALLETS.put("admin5", 0x58);
+        CONTROL_WALLETS.put("enforcer1", 0x59);
+        CONTROL_WALLETS.put("enforcer2", 0x5a);
+        CONTROL_WALLETS.put("freezer", 0x5b);
+        CONTROL_WALLETS.put("verifier", 0x5c);
+        CONTROL_WALLETS.put("verifier2", 0x5d);
     }
 
     static Path dir;
@@ -210,7 +261,18 @@ public final class GatewayDevnet {
                               forced-status <requestId> | forced-burn <requestId> [feeWallet] [submit]
                     the exit app (examples/exit-app):
                               exit-manifest <file>   (the deployment's yano-x-exit-manifest/v1; no secrets;
-                                              GW_CIP113_MANIFEST names CIP-113 vault entries to include)""");
+                                              GW_CIP113_MANIFEST names CIP-113 vault entries to include)
+                    ADR-066 controls demo (GW_CIP113_VAULT=1 at distribute and derive; DEVKIT_CONTROLS_DEMO.md):
+                              cip-deploy | cip-boot-shards | cip-floor-topup <lovelace>
+                              cip-deposit <user> <qty> [lovelace] | cip-listing | cip-tokens <user> | cip-smart <wallet>
+                              (vault index 2 is the CIP-113 vault: transfer, withdraw ... smart, forced-withdraw 2,
+                              payout smart:<wallet>)
+                              cose <wallet> <payloadHex>   (CIP-30 signData of an issuer body or a KYC attestation)
+                              issuer-raw <bodyHex> <wallet>... | kyc-raw <bodyHex> <wallet>   (submit without the
+                                              domain API's pre-check)
+                              gov hold <user|account> <reasonHex> | resume <user|account> | relax <vault> <powers>
+                                  <appBase>...   (members' governance) | gov-history <count>
+                              test-key <wallet>   (a fixed devnet key as the live UI specs' injected test wallet)""");
             return;
         }
         dir = Path.of(Objects.requireNonNull(System.getenv("GW_DIR"), "GW_DIR"));
@@ -221,20 +283,46 @@ public final class GatewayDevnet {
                 state.load(reader);
             }
         }
+        if (cip113Requested()) WALLETS.putAll(CONTROL_WALLETS);
         String[] rest = Arrays.copyOfRange(args, 1, args.length);
         Properties before = (Properties) state.clone();
         try {
             run(args[0], rest);
         } finally {
             // Only a command that changed the deployment rewrites it, so concurrent readers never see a partial file.
-            if (!state.equals(before)) {
-                Path temporary = dir.resolve("deploy.properties.tmp");
-                try (Writer writer = Files.newBufferedWriter(temporary)) {
-                    state.store(writer, "ADR-059 M4 devnet deployment");
+            if (!state.equals(before)) store(file, before);
+        }
+    }
+
+    /**
+     * Writes this command's changes to the deployment record under an exclusive lock: the file is re-read, only the
+     * keys this command added, changed or removed are applied, and it is replaced atomically. Concurrent commands
+     * (deposits by several users at once) then never lose each other's keys or collide on the temporary file.
+     */
+    static void store(Path file, Properties before) throws IOException {
+        Path lock = dir.resolve("deploy.properties.lock");
+        try (java.nio.channels.FileChannel channel = java.nio.channels.FileChannel.open(lock,
+                java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE);
+             java.nio.channels.FileLock ignored = channel.lock()) {
+            Properties current = new Properties();
+            if (Files.exists(file)) {
+                try (Reader reader = Files.newBufferedReader(file)) {
+                    current.load(reader);
                 }
-                Files.move(temporary, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                        java.nio.file.StandardCopyOption.ATOMIC_MOVE);
             }
+            for (String key : before.stringPropertyNames()) {
+                if (!state.containsKey(key)) current.remove(key);
+            }
+            for (String key : state.stringPropertyNames()) {
+                String value = state.getProperty(key);
+                if (!value.equals(before.getProperty(key))) current.setProperty(key, value);
+            }
+            Path temporary = Files.createTempFile(dir, "deploy.properties.", ".tmp");
+            try (Writer writer = Files.newBufferedWriter(temporary)) {
+                current.store(writer, "ADR-059 M4 devnet deployment");
+            }
+            Files.move(temporary, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE);
         }
     }
 
@@ -247,6 +335,8 @@ public final class GatewayDevnet {
             case "distribute" -> distribute(rest[0]);
             case "derive" -> derive(rest[0], Long.parseLong(rest[1]), rest[2]);
             case "args" -> nodeArgs(rest[0]);
+            case "composite-doc" -> compositeDoc(Path.of(rest[0]), Path.of(rest[1]));
+            case "sign-tx" -> signTx(rest[0], HEX.parseHex(rest[1]));
             case "mint-token" -> mintToken(Long.parseLong(rest[0]));
             case "send-token" -> sendToken(Long.parseLong(rest[0]), Arrays.copyOfRange(rest, 1, rest.length));
             case "publish-refs" -> publishRefs();
@@ -320,6 +410,32 @@ public final class GatewayDevnet {
                     + Hash32.ofHex(rest[0]).hex()));
             case "forced-burn" -> refusing(() -> forcedBurn(rest));
             case "exit-manifest" -> exitManifest(Path.of(rest[0]));
+            case "cip-deploy" -> cipDeploy();
+            case "cip-boot-shards" -> cipBootShards();
+            case "cip-floor-topup" -> cipFloorTopUp(Long.parseLong(rest[0]));
+            case "cip-deposit" -> cipDeposit(rest[0], new BigInteger(rest[1]),
+                    rest.length > 2 ? Long.parseLong(rest[2]) : 2_500_000L);
+            case "cip-listing" -> cipListing();
+            case "cip-smart" -> System.out.println(new Address(smartWallet(rest[0])).toBech32());
+            case "cip-tokens" -> cipTokens(rest[0]);
+            case "cose" -> cose(rest[0], HEX.parseHex(rest[1]));
+            case "gov" -> gov(rest);
+            case "test-key" -> System.out.println("{\"seed\":\"" + HEX.formatHex(seed(rest[0])) + "\",\"publicKey\":\""
+                    + HEX.formatHex(pub(rest[0])) + "\",\"keyHash\":\"" + HEX.formatHex(keyHash(rest[0]))
+                    + "\",\"address\":\"" + HEX.formatHex(rawAddress(rest[0])) + "\"}");
+            case "issuer-raw" -> issuerRaw(rest[0], Arrays.copyOfRange(rest, 1, rest.length));
+            case "kyc-raw" -> kycRaw(rest[0], rest[1]);
+            case "gov-history" -> {
+                for (long q = 0; q < Long.parseLong(rest[0]); q++) {
+                    Optional<byte[]> bytes = entry(AssetPaymentsContract.governanceHistoryKey(q));
+                    if (bytes.isEmpty()) continue;
+                    PaymentsGovernanceV1.DecisionV1 d = PaymentsGovernanceV1.DecisionV1.decode(bytes.get());
+                    System.out.println("{\"sequence\":" + d.sequence() + ",\"command\":\"" + HEX.formatHex(d.command())
+                            + "\",\"height\":" + d.height() + ",\"approvers\":" + d.approvers().size() + ",\"from\":"
+                            + d.from() + ",\"to\":" + d.to() + ",\"outcome\":\"" + d.outcome() + "\",\"reason\":\""
+                            + d.reason() + "\"}");
+                }
+            }
             default -> throw new IllegalArgumentException("unknown command " + command);
         }
     }
@@ -332,11 +448,20 @@ public final class GatewayDevnet {
      */
     static final int KEYSET = Integer.decode(System.getenv().getOrDefault("GW_KEYSET", "0")) & 0xff;
 
+    /**
+     * {@code GW_SEED_SALT} (a hex byte, default 0: none): XORed into the last byte of every wallet's seed. The
+     * controls demo sets it, so its wallets differ from every deployment of repeated-byte seeds on a shared DevKit.
+     */
+    static final int SEED_SALT = Integer.parseInt(System.getenv().getOrDefault("GW_SEED_SALT", "0"), 16) & 0xff;
+
     static byte[] seed(String name) {
         Integer fill = WALLETS.get(name);
         if (fill == null) throw new IllegalArgumentException("unknown wallet " + name);
         byte[] seed = new byte[32];
         Arrays.fill(seed, (byte) (fill ^ KEYSET));
+        // GW_SEED_SALT: no seed of this deployment is then a repeated byte, so it shares no key with any deployment
+        // of repeated-byte seeds on the same L1, whatever their GW_KEYSET.
+        seed[31] ^= (byte) SEED_SALT;
         return seed;
     }
 
@@ -465,6 +590,12 @@ public final class GatewayDevnet {
 
     /** One real L1 transaction from the faucet-funded hub UTxO to every drill wallet, so every node sees them. */
     static void distribute(String hubOutpoint) throws Exception {
+        String recorded = state.getProperty("tx.distribute");
+        if (recorded != null) {
+            // A recorded distribution is never resubmitted (it spent the hub UTxO): reconcile it and its seeds.
+            reconcileDistribution(recorded);
+            return;
+        }
         String[] parts = hubOutpoint.split("#");
         Utxo hub = utxo(parts[0], Integer.parseInt(parts[1]));
         List<String[]> plan = new ArrayList<>();
@@ -475,6 +606,13 @@ public final class GatewayDevnet {
         plan.add(new String[] {"shardseed0", "60"});
         plan.add(new String[] {"shardseed1", "60"});
         plan.add(new String[] {"issuer", "100"});
+        if (cip113Requested()) {
+            // ADR-066 controls demo: the CIP-113 deployment's keys and its vault's one-shot shard seed.
+            plan.add(new String[] {"cissuer", "100"});
+            plan.add(new String[] {"cparams", "20"});
+            plan.add(new String[] {"creg", "20"});
+            plan.add(new String[] {"shardseed3", "60"});
+        }
         plan.add(new String[] {"refs", "250"});
         plan.add(new String[] {"refs", "250"});
         plan.add(new String[] {"floor", "50"});
@@ -494,8 +632,34 @@ public final class GatewayDevnet {
         for (String[] entry : plan) tx.payToAddress(walletAddress(entry[0]), Amount.ada(Long.parseLong(entry[1])));
         String hash = submit("distribute", builder().compose(tx).mergeOutputs(false)
                 .withSigner(SignerProviders.signerFrom(secret("hub"))));
+        recordSeeds(hash);
+    }
+
+    /**
+     * Resumes a distribution whose transaction is recorded but whose seed outpoints may not be (a command that failed
+     * after submitting): waits for the transaction on L1, recovers its outputs from L1 when they were not recorded,
+     * and records the seeds.
+     */
+    static void reconcileDistribution(String hash) throws Exception {
+        if (!waitTx(hash, 90)) {
+            throw new IllegalStateException("the recorded distribute transaction " + hash + " is not on L1 yet; it"
+                    + " may still be in a mempool: retry later, or reset the deployment");
+        }
+        if (state.getProperty("txout.distribute.0") == null) {
+            JsonNode tx = JSON.readTree(get(l1() + "txs/" + hash + "/utxos"));
+            for (JsonNode output : tx.path("outputs")) {
+                state.setProperty("txout.distribute." + output.path("output_index").asInt(),
+                        output.path("address").asText());
+            }
+        }
+        recordSeeds(hash);
+        System.out.println("distribute reconciled tx=" + hash);
+    }
+
+    static void recordSeeds(String hash) {
         // The one-shot seeds: the first output of each seed wallet.
         List<String> seeds = new ArrayList<>(List.of("exitseed", "shardseed0", "shardseed1", "anchor"));
+        if (cip113Requested()) seeds.add("shardseed3");
         if (openVaultRequested()) seeds.add("shardseed2");
         for (String name : seeds) {
             for (int i = 0; ; i++) {
@@ -571,6 +735,7 @@ public final class GatewayDevnet {
     }
 
     static AssetId asset(int vault) {
+        if (vault == 2) return ctoken();
         return vault == 0 ? AssetId.ADA : AssetId.of(HEX.parseHex(need("token.policy")), ascii(TOKEN_NAME));
     }
 
@@ -581,6 +746,12 @@ public final class GatewayDevnet {
     static void derive(String chainId, long genesisTimeMs, String backend) throws Exception {
         if (chainId.getBytes(StandardCharsets.UTF_8).length > 32) throw new IllegalArgumentException("chain id > 32");
         state.setProperty("chain-id", chainId);
+        // ADR-066 D8: GW_COMPOSITE=<componentId> deploys the ledger as that component of a declarative composite; every
+        // script below then takes the component's key layout (ProofKeyLayout refuses an id longer than 21 characters).
+        String component = System.getenv("GW_COMPOSITE");
+        if (component != null && !component.isBlank()) {
+            state.setProperty("component-id", ProofKeyLayout.composite(component.trim()).componentId().orElseThrow());
+        }
         state.setProperty("chain-genesis-id", System.getenv().getOrDefault("GW_CHAIN_GENESIS", GENID));
         state.setProperty("genesis-time-ms", Long.toString(genesisTimeMs));
         state.setProperty("shard-backend", backend);
@@ -603,7 +774,7 @@ public final class GatewayDevnet {
         state.setProperty("anchor.asset-name", HEX.formatHex(anchorName));
         PlutusData[] anchor = {PlutusData.bytes(HEX.parseHex(anchorPolicyId)), PlutusData.bytes(anchorName),
                 PlutusData.bytes(HEX.parseHex(anchorHash)), PlutusData.bytes(HEX.parseHex(chainGenesis())),
-                PlutusData.bytes(ascii(APPLICATION)), PlutusData.bytes(ascii(COMMITMENT_PROFILE)),
+                PlutusData.bytes(ascii(anchorApplication())), PlutusData.bytes(ascii(COMMITMENT_PROFILE)),
                 PlutusData.bytes(HEX.parseHex(FPRINT))};
         // Native token: a single-key native script of the issuer.
         ScriptPubkey policy = new ScriptPubkey(HEX.formatHex(keyHash("issuer")));
@@ -617,15 +788,15 @@ public final class GatewayDevnet {
         String exitPolicyId = hash(exitPolicy);
         List<PlutusData> inboxParams = new ArrayList<>(List.of(PlutusData.bytes(domain.bytes())));
         inboxParams.addAll(List.of(anchor));
-        inboxParams.addAll(List.of(PlutusData.bytes(HEX.parseHex(exitPolicyId)), PlutusData.bytes(ascii(FORCED_PREFIX)),
+        inboxParams.addAll(List.of(PlutusData.bytes(HEX.parseHex(exitPolicyId)), PlutusData.bytes(forcedPrefix()),
                 PlutusData.integer(MINT_WINDOW)));
         Program inbox = gateway("ForcedInboxValidator", inboxParams.toArray(PlutusData[]::new));
         String inboxPolicy = hash(inbox);
         List<PlutusData> exitParams = new ArrayList<>(List.of(PlutusData.bytes(HEX.parseHex(exitPolicyId))));
         exitParams.addAll(List.of(anchor));
         exitParams.addAll(List.of(PlutusData.bytes(HEX.parseHex(inboxPolicy)), PlutusData.integer(HEARTBEAT),
-                PlutusData.integer(FORCED_DEADLINE), PlutusData.integer(MAX_PAUSE), PlutusData.bytes(ascii(FORCED_PREFIX)),
-                PlutusData.bytes(ascii(STATUS_KEY))));
+                PlutusData.integer(FORCED_DEADLINE), PlutusData.integer(MAX_PAUSE), PlutusData.bytes(forcedPrefix()),
+                PlutusData.bytes(statusKey())));
         Program exitValidator = gateway("ExitModeThreadValidator", exitParams.toArray(PlutusData[]::new));
         String exitHash = hash(exitValidator);
         state.setProperty("exit.policy-id", exitPolicyId);
@@ -664,7 +835,553 @@ public final class GatewayDevnet {
         System.out.println("anchor policy=" + anchorPolicyId + " script=" + anchorHash);
         System.out.println("exit-mode policy=" + exitPolicyId + " script=" + exitHash + " inbox=" + inboxPolicy);
         if (openVaultRequested()) deriveOpenVault(shardBackend);
+        if (cip113Requested()) deriveCip113();
     }
+
+    // ------------------------------------------------------------------ ADR-066 controls drill: the CIP-113 vault
+
+    static final String CTOKEN_NAME = "CUSD";
+    static final int CBOUND = 1024;
+    static final Map<String, PlutusV3Script> CSCRIPTS = new LinkedHashMap<>();
+
+    record CWorld(byte[] plb, byte[] dispatcher, byte[] transfer, byte[] thirdParty, byte[] hook,
+                  org.yanoproject.x.assets.cardano.support.settlement.ProgrammableBackend.Custody custody,
+                  ShardBackend.ShardScript shard,
+                  org.yanoproject.x.assets.cardano.support.settlement.ProgrammableVaultTxAssembler.Deployment
+                          deployment,
+                  org.yanoproject.x.assets.contracts.Cip113Wiring.ApprovedTuple tuple, AssetId token, Hash32 vaultId) {
+    }
+
+    /** {@code GW_CIP113_VAULT=1}: the deployment adds the controlled CIP-113 vault (persisted by {@code derive}). */
+    static boolean cip113Requested() {
+        return "1".equals(System.getenv("GW_CIP113_VAULT")) || cip113Vault();
+    }
+
+    static boolean cip113Vault() {
+        return state.getProperty("cvault.script-hash") != null;
+    }
+
+    static ScriptPubkey keyPolicy(String wallet) {
+        return new ScriptPubkey(HEX.formatHex(keyHash(wallet)));
+    }
+
+    static byte[] keyPolicyId(String wallet) {
+        try {
+            return HEX.parseHex(keyPolicy(wallet).getPolicyId());
+        } catch (Exception failure) {
+            throw new IllegalStateException(failure);
+        }
+    }
+
+    static AssetId ctoken() {
+        return AssetId.of(keyPolicyId("cissuer"), ascii(CTOKEN_NAME));
+    }
+
+    static String ctokenUnit() {
+        return HEX.formatHex(keyPolicyId("cissuer")) + HEX.formatHex(ascii(CTOKEN_NAME));
+    }
+
+    /** The key smart wallet of {@code wallet} under the drill deployment's PLB: where its CUSD lives on L1. */
+    static byte[] smartWallet(String wallet) {
+        return org.yanoproject.x.assets.cardano.support.settlement.ProgrammableBackend.keySmartWallet(
+                HEX.parseHex(need("cvault.plb")), keyHash(wallet), NETWORK_ID);
+    }
+
+    static String blueprint() throws Exception {
+        Path file = Path.of(System.getenv().getOrDefault("GW_CIP113_BLUEPRINT",
+                "capabilities/asset-gateway-onchain/src/test/resources/cip113/plutus.json"));
+        byte[] bytes = Files.readAllBytes(file);
+        String sha = HEX.formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes));
+        if (!sha.equals("b6c8cb096a15e02f1b9c719fb8c617b624c1aa7719f2258d45faa3e8f144e7b9")) {
+            throw new IllegalStateException("not the pinned CIP-113 blueprint");
+        }
+        return new String(bytes, StandardCharsets.UTF_8);
+    }
+
+    static Program applied(String text, String title, PlutusData... params) {
+        int at = text.indexOf("\"title\": \"" + title + "\"");
+        Matcher code = Pattern.compile("\"compiledCode\"\\s*:\\s*\"([0-9a-f]+)\"").matcher(text);
+        if (at < 0 || !code.find(at)) throw new IllegalArgumentException(title);
+        byte[] single = HEX.parseHex(code.group(1));
+        byte[] head = single.length < 256 ? new byte[] {0x58, (byte) single.length}
+                : new byte[] {0x59, (byte) (single.length >> 8), (byte) single.length};
+        return JulcScriptAdapter.toProgram(HEX.formatHex(head) + code.group(1)).applyParams(params);
+    }
+
+    static byte[] cregister(Program program) {
+        byte[] hash = HEX.parseHex(JulcScriptAdapter.scriptHash(program));
+        CSCRIPTS.put(HEX.formatHex(hash), JulcScriptAdapter.fromProgram(program));
+        return hash;
+    }
+
+    static byte[] cborBytes(byte[] value) {
+        int n = value.length;
+        byte[] head = n < 24 ? new byte[] {(byte) (0x40 | n)} : n < 256 ? new byte[] {0x58, (byte) n}
+                : new byte[] {0x59, (byte) (n >> 8), (byte) n};
+        byte[] out = Arrays.copyOf(head, head.length + n);
+        System.arraycopy(value, 0, out, head.length, n);
+        return out;
+    }
+
+    /** The exact flat program as a reference script, without re-encoding it. */
+    static PlutusV3Script flatRef(byte[] flat) {
+        return PlutusV3Script.builder().type("PlutusScriptV3").cborHex(HEX.formatHex(cborBytes(cborBytes(flat))))
+                .build();
+    }
+
+    static CWorld cworld() throws Exception {
+        String text = blueprint();
+        byte[] params = keyPolicyId("cparams");
+        byte[] registry = keyPolicyId("creg");
+        byte[] plb = cregister(applied(text, "programmable_logic_base.programmable_logic_base.spend",
+                PlutusData.bytes(params)));
+        PlutusData cred = PlutusData.constr(1, PlutusData.bytes(plb));
+        byte[] transfer = cregister(applied(text, "transfer.transfer.withdraw", cred, PlutusData.bytes(registry),
+                PlutusData.integer(CBOUND)));
+        byte[] thirdParty = cregister(applied(text, "third_party.third_party.withdraw", cred,
+                PlutusData.bytes(registry), PlutusData.integer(CBOUND)));
+        byte[] dispatcher = cregister(applied(text,
+                "programmable_logic_global.programmable_logic_global.withdraw", PlutusData.bytes(transfer),
+                PlutusData.bytes(thirdParty), PlutusData.bytes(new byte[28])));
+        // The token's transfer hook: always succeeds; salted with this deployment's own value (the params policy, which
+        // the salted cparams key makes unique), so a second demo on the same DevKit registers a different credential.
+        // A deployment derived before the salt existed keeps its recorded (legacy) salt.
+        String salt = state.getProperty("cvault.hook-salt", state.getProperty("cvault.hook") != null
+                ? "ctl-drill-hook" : "ctl-drill-hook-" + HEX.formatHex(params));
+        state.setProperty("cvault.hook-salt", salt);
+        byte[] hook = cregister(Program.plutusV3(org.julclang.core.Term.lam("salt", org.julclang.core.Term.lam("ctx",
+                org.julclang.core.Term.const_(org.julclang.core.Constant.unit()))))
+                .applyParams(PlutusData.bytes(ascii(salt))));
+        AssetId token = ctoken();
+        byte[] shardPolicy = HEX.parseHex(need("cvault.shard-policy-id"));
+        var parameters = new org.yanoproject.x.assets.cardano.support.settlement.ProgrammableBackend.Parameters(
+                domain(), token, 0, NETWORK_ID, anchorPins(), shardPolicy, HEX.parseHex(need("exit.policy-id")),
+                HEX.parseHex(need("exit.script-hash")), claimPrefix(), depositPrefix(),
+                exitPrefix(), statusKey(), 16, 8, BigInteger.valueOf(FLOOR), EXIT_DELAY_FLOOR,
+                EXIT_DELAY_CEILING, MAX_PAUSE, plb, CBOUND);
+        var custody = org.yanoproject.x.assets.cardano.support.settlement.ProgrammableBackend.JULC.derive(parameters);
+        CSCRIPTS.put(HEX.formatHex(custody.custodyHash()), flatRef(custody.custodyFlat()));
+        CSCRIPTS.put(HEX.formatHex(custody.exitDelegateHash()), flatRef(custody.exitDelegateFlat()));
+        ShardBackend.ShardScript shard = ShardBackend.parse(need("shard-backend")).deriveProgrammable(shardPolicy,
+                custody.custodyHash(), NETWORK_ID);
+        CSCRIPTS.put(HEX.formatHex(shard.scriptHash()), flatRef(shard.flat()));
+        byte[] issuance = new byte[28];
+        Arrays.fill(issuance, (byte) 0xd1);
+        var fields = new org.yanoproject.x.assets.contracts.Cip113WiringClaimV1.Fields(dispatcher, issuance, transfer,
+                thirdParty);
+        return new CWorld(plb, dispatcher, transfer, thirdParty, hook, custody, shard,
+                new org.yanoproject.x.assets.cardano.support.settlement.ProgrammableVaultTxAssembler.Deployment(plb,
+                        params, registry, NETWORK_ID, CBOUND),
+                new org.yanoproject.x.assets.contracts.Cip113Wiring.ApprovedTuple(fields, transfer, thirdParty,
+                        new byte[28]), token, GatewayIds.vaultId(domain(), token, 0));
+    }
+
+    /** Part of {@code derive}: the CIP-113 vault's one-shot shard policy, then its custody h, e and shard. */
+    static void deriveCip113() throws Exception {
+        String seed = need("seed.shardseed3");
+        state.setProperty("cvault.shard-policy-id", hash(gateway("AssetShardThreadPolicy", seedTx(seed),
+                seedIndex(seed))));
+        CWorld w = cworld();
+        String p = "cvault.";
+        state.setProperty(p + "asset", w.token().toString());
+        state.setProperty(p + "unit", ctokenUnit());
+        state.setProperty(p + "vault-id", w.vaultId().hex());
+        state.setProperty(p + "script-hash", HEX.formatHex(w.custody().custodyHash()));
+        state.setProperty(p + "exit-delegate-hash", HEX.formatHex(w.custody().exitDelegateHash()));
+        state.setProperty(p + "address", new Address(w.custody().smartWallet()).toBech32());
+        state.setProperty(p + "shard-script-hash", HEX.formatHex(w.shard().scriptHash()));
+        state.setProperty(p + "shard-address", new Address(w.shard().address()).toBech32());
+        state.setProperty(p + "plb", HEX.formatHex(w.plb()));
+        state.setProperty(p + "params-policy", HEX.formatHex(w.deployment().paramsPolicy()));
+        state.setProperty(p + "registry-policy", HEX.formatHex(w.deployment().registryNodePolicy()));
+        state.setProperty(p + "dispatcher", HEX.formatHex(w.dispatcher()));
+        state.setProperty(p + "transfer", HEX.formatHex(w.transfer()));
+        state.setProperty(p + "third-party", HEX.formatHex(w.thirdParty()));
+        state.setProperty(p + "hook", HEX.formatHex(w.hook()));
+        state.setProperty(p + "issuance", HEX.formatHex(w.tuple().fields().issuanceLogic()));
+        state.setProperty(p + "store-address", walletAddress("creg"));
+        System.out.println("cip113 vault " + w.vaultId().hex() + " h=" + need(p + "script-hash") + " e="
+                + need(p + "exit-delegate-hash") + " address=" + need(p + "address") + " shard="
+                + need(p + "shard-script-hash"));
+    }
+
+    /**
+     * {@code cip-deploy}: the deployment on L1 (reference scripts, the stake registrations of the withdraw-zero
+     * scripts, then one transaction with the params UTxO, the registry origin and the controlled token's node, and the
+     * CUSD mint to user1-user6's smart wallets). The token's node permissions its third-party logic to the
+     * {@code cissuer} key (ADR-066 D1, the controlled variant).
+     */
+    static void cipDeploy() throws Exception {
+        CWorld w = cworld();
+        Map<String, byte[]> refs = new LinkedHashMap<>();
+        refs.put("plb", w.plb());
+        refs.put("dispatcher", w.dispatcher());
+        refs.put("transfer", w.transfer());
+        refs.put("hook", w.hook());
+        refs.put("h", w.custody().custodyHash());
+        refs.put("e", w.custody().exitDelegateHash());
+        refs.put("shard", w.shard().scriptHash());
+        for (Map.Entry<String, byte[]> ref : refs.entrySet()) {
+            if (state.containsKey("ref.c." + ref.getKey())) continue;
+            PlutusV3Script script = CSCRIPTS.get(HEX.formatHex(ref.getValue()));
+            int bytes = HEX.parseHex(script.getCborHex()).length;
+            Tx tx = new Tx().payToAddress(walletAddress("refstore"), List.of(Amount.lovelace(BigInteger.valueOf(
+                    (bytes + 400L) * 4_310L + 1_000_000L))), script).from(walletAddress("hub"));
+            String hash = submit("ref-c-" + ref.getKey(), builder().compose(tx).mergeOutputs(false)
+                    .additionalSignersCount(1).withSigner(SignerProviders.signerFrom(secret("hub"))));
+            state.setProperty("ref.c." + ref.getKey(), hash + "#0");
+        }
+        if (!state.containsKey("cvault.registered")) {
+            Tx tx = new Tx().from(walletAddress("hub"));
+            for (byte[] hash : List.of(w.dispatcher(), w.transfer(), w.hook(), w.custody().custodyHash(),
+                    w.custody().exitDelegateHash())) {
+                tx.registerStakeAddress(AddressProvider.getRewardAddress(Credential.fromScript(hash),
+                        Networks.testnet()).toBech32());
+            }
+            state.setProperty("cvault.registered", submit("cip-register", builder().compose(tx)
+                    .additionalSignersCount(1).withSigner(SignerProviders.signerFrom(secret("hub")))));
+        }
+        if (!state.containsKey("cvault.fixtures")) {
+            byte[] tokenPolicy = w.token().policyId();
+            ConstrPlutusData none = ConstrPlutusData.of(0, com.bloxbean.cardano.client.plutus.spec.BytesPlutusData.of(
+                    new byte[0]));
+            ConstrPlutusData paramsDatum = ConstrPlutusData.of(0, scriptCredential(w.dispatcher()),
+                    scriptCredential(w.tuple().fields().issuanceLogic()), scriptCredential(w.transfer()),
+                    scriptCredential(w.thirdParty()), scriptCredential(filled(28, 0xc9)), ConstrPlutusData.of(1));
+            ConstrPlutusData origin = ConstrPlutusData.of(0, bytesData(new byte[0]), bytesData(tokenPolicy), none,
+                    none, none, none, bytesData(new byte[0]));
+            // ADR-066 D1: the controlled variant permissions the token's third-party logic to the issuer's key.
+            ConstrPlutusData thirdPartyLogic = ConstrPlutusData.of(0, bytesData(keyHash("cissuer")));
+            ConstrPlutusData node = ConstrPlutusData.of(0, bytesData(tokenPolicy), bytesData(filled(30, 0xff)), none,
+                    scriptCredential(w.hook()), thirdPartyLogic, none, bytesData(new byte[0]));
+            String store = walletAddress("creg");
+            Tx tx = new Tx()
+                    .mintAssets(keyPolicy("cparams"), assetOf(protocolParamsName(), 1))
+                    .mintAssets(keyPolicy("creg"), List.of(assetOf(new byte[0], 1), assetOf(tokenPolicy, 1)))
+                    .mintAssets(keyPolicy("cissuer"), assetOf(ascii(CTOKEN_NAME), 6_000_000_000L))
+                    .payToContract(store, List.of(Amount.ada(3), Amount.asset(HEX.formatHex(keyPolicyId("cparams"))
+                            + HEX.formatHex(protocolParamsName()), BigInteger.ONE)), paramsDatum)
+                    .payToContract(store, List.of(Amount.ada(3), Amount.asset(HEX.formatHex(keyPolicyId("creg")),
+                            BigInteger.ONE)), origin)
+                    .payToContract(store, List.of(Amount.ada(3), Amount.asset(HEX.formatHex(keyPolicyId("creg"))
+                            + HEX.formatHex(tokenPolicy), BigInteger.ONE)), node);
+            for (int u = 1; u <= 6; u++) {
+                tx.payToAddress(new Address(smartWallet("user" + u)).toBech32(), List.of(Amount.ada(5),
+                        Amount.asset(ctokenUnit(), BigInteger.valueOf(1_000_000_000L))));
+            }
+            tx.from(walletAddress("hub"));
+            String hash = submit("cip-fixtures", builder().compose(tx).mergeOutputs(false).additionalSignersCount(4)
+                    .withSigner(SignerProviders.signerFrom(secret("hub")))
+                    .withSigner(SignerProviders.signerFrom(secret("cparams")))
+                    .withSigner(SignerProviders.signerFrom(secret("creg")))
+                    .withSigner(SignerProviders.signerFrom(secret("cissuer"))));
+            state.setProperty("cvault.fixtures", hash);
+        }
+    }
+
+    static byte[] protocolParamsName() {
+        return org.yanoproject.x.assets.cardano.support.settlement.ProgrammableVaultTxAssembler.PROTOCOL_PARAMS_NAME;
+    }
+
+    static ConstrPlutusData scriptCredential(byte[] hash) {
+        return ConstrPlutusData.of(1, bytesData(hash));
+    }
+
+    static com.bloxbean.cardano.client.plutus.spec.BytesPlutusData bytesData(byte[] value) {
+        return com.bloxbean.cardano.client.plutus.spec.BytesPlutusData.of(value);
+    }
+
+    static Asset assetOf(byte[] name, long quantity) {
+        return Asset.builder().name("0x" + HEX.formatHex(name)).value(BigInteger.valueOf(quantity)).build();
+    }
+
+    static byte[] filled(int length, int value) {
+        byte[] out = new byte[length];
+        Arrays.fill(out, (byte) value);
+        return out;
+    }
+
+    /** The CIP-113 vault's 16 shards under its one-shot policy, at the programmable shard address. */
+    static void cipBootShards() throws Exception {
+        String seed = need("seed.shardseed3");
+        String[] parts = seed.split("#");
+        Program program = gateway("AssetShardThreadPolicy", seedTx(seed), seedIndex(seed));
+        PlutusV3Script policy = JulcScriptAdapter.fromProgram(program);
+        String policyId = hash(program);
+        if (!policyId.equals(need("cvault.shard-policy-id"))) throw new IllegalStateException("policy drift");
+        List<Asset> tokens = new ArrayList<>();
+        for (int i = 0; i < 16; i++) tokens.add(assetOf(new byte[] {(byte) i}, 1));
+        ScriptTx tx = new ScriptTx().collectFrom(utxo(parts[0], Integer.parseInt(parts[1])))
+                .mintAsset(policy, tokens, BigIntPlutusData.of(0));
+        for (int i = 0; i < 16; i++) {
+            tx.payToContract(need("cvault.shard-address"), List.of(Amount.ada(2),
+                    Amount.asset(policyId + HEX.formatHex(new byte[] {(byte) i}), 1)),
+                    GatewayPlutus.shardDatum(i, new byte[32]));
+        }
+        tx.withChangeAddress(walletAddress("shardseed3"), (com.bloxbean.cardano.client.plutus.spec.PlutusData) null);
+        submit("cip-boot-shards", builder().compose(tx).feePayer(walletAddress("shardseed3"))
+                .collateralPayer(walletAddress("shardseed3")).mergeOutputs(false)
+                .withSigner(SignerProviders.signerFrom(secret("shardseed3"))));
+    }
+
+    /** A FloorTopUpV1 (lovelace only) at the CIP-113 vault's smart wallet. */
+    static void cipFloorTopUp(long lovelace) throws Exception {
+        Tx tx = new Tx().payToContract(need("cvault.address"), Amount.lovelace(BigInteger.valueOf(lovelace)),
+                ConstrPlutusData.of(2)).from(walletAddress("floor"));
+        submit("cip-floor-" + System.currentTimeMillis(), builder().compose(tx)
+                .withSigner(SignerProviders.signerFrom(secret("floor"))));
+    }
+
+    static List<ResolvedOutput> cipRefs(String... names) throws Exception {
+        List<ResolvedOutput> refs = new ArrayList<>();
+        for (String name : names) refs.add(output(need("ref.c." + name)));
+        return refs;
+    }
+
+    /** The builder's L1 view of the deployment: the live params UTxO and the registry at the store address. */
+    static List<ResolvedOutput> cipStore() throws Exception {
+        return outputs(need("cvault.store-address"));
+    }
+
+    static org.yanoproject.x.assets.cardano.support.settlement.ProgrammableVaultTxAssembler.L1 cipL1(
+            List<ResolvedOutput> store, CWorld w) {
+        return org.yanoproject.x.assets.cardano.support.settlement.Cip113L1.l1(store,
+                w.deployment().registryNodePolicy(), outpoint -> {
+                    try {
+                        return Optional.of(output(outpoint.txIdHex() + "#" + outpoint.index()));
+                    } catch (Exception missing) {
+                        return Optional.empty();
+                    }
+                });
+    }
+
+    /**
+     * {@code cip-deposit <user> <qty> [lovelace]}: a ProgrammableDepositBuilder deposit of CUSD from the user's smart
+     * wallet to the vault, credited to the user's account, funded and signed by the user's own key.
+     */
+    static void cipDeposit(String user, BigInteger quantity, long lovelace) throws Exception {
+        CWorld w = cworld();
+        List<ResolvedOutput> store = cipStore();
+        ResolvedOutput params = org.yanoproject.x.assets.cardano.support.settlement.Cip113L1.params(store,
+                w.deployment().paramsPolicy()).orElseThrow(() -> new IllegalStateException("no live params UTxO"));
+        var wiring = org.yanoproject.x.assets.cardano.support.settlement.ProgrammableVaultTxAssembler.LiveWiring.of(
+                w.deployment(), params, List.of(w.tuple()));
+        List<ResolvedOutput> mine = outputs(new Address(smartWallet(user)).toBech32()).stream()
+                .filter(out -> out.quantityOf(w.token()).signum() > 0).toList();
+        if (mine.isEmpty()) throw new IllegalStateException(user + " holds no CUSD in its smart wallet");
+        var backend = new BFBackendService(l1(), "yano-devnet");
+        var pp = backend.getEpochService().getProtocolParameters().getValue();
+        Window win = window();
+        var request = new org.yanoproject.x.assets.cardano.support.settlement.ProgrammableDepositBuilder.Request(mine,
+                keyHash(user), w.custody().smartWallet(), w.token(), quantity, BigInteger.valueOf(lovelace),
+                accountId(user), keyHash(user), userFunding(user), cipRefs("plb", "dispatcher", "transfer", "hook"),
+                win.validFrom(), win.ttl());
+        var built = org.yanoproject.x.assets.cardano.support.settlement.ProgrammableDepositBuilder.build(
+                w.deployment(), wiring, cipL1(store, w),
+                org.yanoproject.x.assets.cardano.support.settlement.Cip113L1.adapter(
+                        org.yanoproject.x.assets.cardano.support.settlement.Cip113L1.TEST_SUBSTANDARD,
+                        w.token().policyId()), hash -> BigInteger.ZERO, w.vaultId(), request, pp, evaluator(backend));
+        Transaction tx = built.assembled().transaction();
+        byte[] cbor = tx.serialize();
+        String txId = TransactionUtil.getTxHash(cbor);
+        signAndSubmit("cip-deposit", cbor, Hash32.ofHex(txId), user, true);
+        System.out.println("{\"tx\":\"" + txId + "\",\"depositId\":\"" + built.depositId().hex() + "\"}");
+    }
+
+    /** {@code cip-listing}: the ADR-066 listing check, as the member doctor runs it, on the live registry node. */
+    static void cipListing() throws Exception {
+        CWorld w = cworld();
+        List<ResolvedOutput> store = cipStore();
+        ResolvedOutput node = store.stream().filter(out ->
+                org.yanoproject.x.assets.cardano.support.settlement.Cip113L1.registryNode(out,
+                        w.deployment().registryNodePolicy()).filter(found -> Arrays.equals(found.key(),
+                        w.token().policyId())).isPresent()).findFirst()
+                .orElseThrow(() -> new IllegalStateException("the token's registry node is not live"));
+        Optional<String> refusal = org.yanoproject.x.assets.cardano.support.settlement.Cip113L1.controlsListingRefusal(
+                org.yanoproject.x.assets.cardano.support.settlement.Cip113L1.TEST_SUBSTANDARD, w.token().policyId(),
+                node, w.deployment().registryNodePolicy(), List.of());
+        System.out.println("{\"controlsListing\":\"" + refusal.orElse("PASS") + "\",\"node\":\""
+                + node.outpoint() + "\",\"thirdPartyLogicKey\":\"" + HEX.formatHex(keyHash("cissuer")) + "\"}");
+    }
+
+    static void cipTokens(String user) throws Exception {
+        BigInteger total = BigInteger.ZERO;
+        for (ResolvedOutput out : outputs(new Address(smartWallet(user)).toBech32())) {
+            total = total.add(out.quantityOf(ctoken()));
+        }
+        System.out.println("{\"user\":\"" + user + "\",\"smartWallet\":\"" + new Address(smartWallet(user)).toBech32()
+                + "\",\"cusd\":\"" + total + "\"}");
+    }
+
+    /** {@code cose <wallet> <payloadHex>}: a CIP-30 signData by the wallet's key (enterprise address header). */
+    static void cose(String wallet, byte[] payload) {
+        byte[][] cose = signData(wallet, payload);
+        System.out.println("{\"keyHash\":\"" + HEX.formatHex(keyHash(wallet)) + "\",\"coseSign1Hex\":\""
+                + HEX.formatHex(cose[0]) + "\",\"coseKeyHex\":\"" + HEX.formatHex(cose[1]) + "\"}");
+    }
+
+    /**
+     * {@code gov <hold <user|accountHex> <reasonHex> | resume <user|accountHex> | relax <vaultIndex> <powers>>
+     * <appBase>...}: a members' threshold governance command, signed by each named node's member key.
+     */
+    static void gov(String[] args) throws Exception {
+        JsonNode status = JSON.readTree(get(plugin() + "payments-governance"));
+        long sequence = status.path("sequence").asLong();
+        PaymentsGovernanceV1.Action action;
+        int next;
+        switch (args[0]) {
+            case "hold" -> {
+                action = new PaymentsGovernanceV1.AccountHold(accountOf(args[1]), Hash32.ofHex(args[2]));
+                next = 3;
+            }
+            case "resume" -> {
+                action = new PaymentsGovernanceV1.AccountResume(accountOf(args[1]));
+                next = 2;
+            }
+            case "relax" -> {
+                action = new PaymentsGovernanceV1.AssetControlsRelax(vaultId(Integer.parseInt(args[1])),
+                        Integer.parseInt(args[2]));
+                next = 3;
+            }
+            default -> throw new IllegalArgumentException("hold | resume | relax");
+        }
+        byte[] command = new PaymentsGovernanceV1.Command(sequence, action).encode();
+        System.out.println("{\"sequence\":" + sequence + ",\"commandHex\":\"" + HEX.formatHex(command) + "\"}");
+        for (int i = next; i < args.length; i++) {
+            String base = args[i].endsWith("/") ? args[i] : args[i] + "/";
+            String url = base.replace("/app-chain/", "/plugins/org.yanoproject.x.asset-payments/chains/"
+                    + need("chain-id") + "/") + "payments-governance/commands";
+            System.out.println(post(url, command, "application/octet-stream"));
+        }
+    }
+
+    static byte[] accountOf(String userOrHex) {
+        return WALLETS.containsKey(userOrHex) ? accountId(userOrHex) : HEX.parseHex(userOrHex);
+    }
+
+    /**
+     * The CIP-113 vault (index 2) in the ledger with its ADR-066 controls, the deposit, payout, shard-bootstrap and
+     * wiring observers, and the executor.
+     */
+    static void cip113Args(List<String> args, String m, String x) {
+        String c = "cvault.";
+        String key = "vaults.2.";
+        String depth = need("stability-depth");
+        args.add(m + key + "asset=" + need(c + "asset"));
+        args.add(m + key + "script-hash=" + need(c + "script-hash"));
+        args.add(m + key + "address=" + need(c + "address"));
+        args.add(m + key + "ticker=CUSD");
+        args.add(m + key + "decimals=6");
+        args.add(m + key + "custody=cip113");
+        String p = m + key + "cip113.";
+        args.add(p + "bootstrap-tx=" + need("cvault.fixtures"));
+        args.add(p + "params-policy=" + need(c + "params-policy"));
+        args.add(p + "plb-hash=" + need(c + "plb"));
+        args.add(p + "registry-node-policy=" + need(c + "registry-policy"));
+        args.add(p + "exit-delegate-hash=" + need(c + "exit-delegate-hash"));
+        args.add(p + "substandard=yano-x-test");
+        args.add(p + "params-outpoint=" + need("cvault.fixtures") + "#0");
+        args.add(p + "dispatcher=" + need(c + "dispatcher"));
+        args.add(p + "issuance-logic=" + need(c + "issuance"));
+        args.add(p + "transfer=" + need(c + "transfer"));
+        args.add(p + "third-party=" + need(c + "third-party"));
+        args.add(p + "transfer-delegate=" + need(c + "transfer"));
+        args.add(p + "third-party-delegate=" + need(c + "third-party"));
+        args.add(p + "baseline-transfer-logic=" + need(c + "hook"));
+        args.add(m + "cip113.wiring-observer-id=awiring");
+        // ADR-066: FREEZE, FORCED_TRANSFER, PAUSE and KYC; a 2-of-3 admin; forcedTransfer 2-of-2; one verifier.
+        String k = m + key + "controls.";
+        args.add(k + "powers=FREEZE,FORCED_TRANSFER,PAUSE,KYC");
+        args.add(k + "admin.threshold=2");
+        args.add(k + "admin.keys=" + sortedKeys("admin1", "admin2", "admin3"));
+        args.add(k + "roles.forced-transfer.threshold=2");
+        args.add(k + "roles.forced-transfer.keys=" + sortedKeys("enforcer1", "enforcer2"));
+        args.add(k + "kyc.require-sender=false");
+        args.add(k + "kyc.require-receiver=false");
+        args.add(k + "kyc.verifiers=" + sortedKeys("verifier"));
+        for (String observer : List.of("deposits", "payouts", "shardboot")) {
+            String o = "-Dyano.app-chain.observers." + observer + "." + key;
+            args.add(o + "asset=" + need(c + "asset"));
+            args.add(o + "script-hash=" + need(c + "script-hash"));
+            args.add(o + "address=" + need(c + "address"));
+            args.add(o + "custody=cip113");
+            args.add(o + "cip113.plb-hash=" + need(c + "plb"));
+            args.add(o + "cip113.exit-delegate-hash=" + need(c + "exit-delegate-hash"));
+            if (observer.equals("deposits")) {
+                args.add(o + "cip113.params-policy=" + need(c + "params-policy"));
+            } else {
+                args.add(o + "shard-policy-id=" + need(c + "shard-policy-id"));
+                args.add(o + "shard-script-hash=" + need(c + "shard-script-hash"));
+                args.add(o + "shard-address=" + need(c + "shard-address"));
+            }
+        }
+        String wiring = "-Dyano.app-chain.observers.awiring.";
+        args.add(wiring + "type=asset-cip113-wiring-v1");
+        args.add(wiring + "params-policy=" + need(c + "params-policy"));
+        args.add(wiring + "domain.address-network-id=" + NETWORK_ID);
+        args.add(wiring + "domain.network-magic=" + NETWORK_MAGIC);
+        args.add(wiring + "domain.chain-id=" + need("chain-id"));
+        args.add(wiring + "domain.genesis-id=" + chainGenesis());
+        args.add(wiring + "min-stability-depth=" + depth);
+        String e = x + key;
+        args.add(e + "asset=" + need(c + "asset"));
+        args.add(e + "script-hash=" + need(c + "script-hash"));
+        args.add(e + "address=" + need(c + "address"));
+        args.add(e + "custody=cip113");
+        args.add(e + "cip113.plb-hash=" + need(c + "plb"));
+        args.add(e + "cip113.exit-delegate-hash=" + need(c + "exit-delegate-hash"));
+        args.add(e + "shard-policy-id=" + need(c + "shard-policy-id"));
+        args.add(e + "shard-script-hash=" + need(c + "shard-script-hash"));
+        args.add(e + "shard-address=" + need(c + "shard-address"));
+        args.add(e + "script-ref=" + need("ref.c.h"));
+        args.add(e + "shard-script-ref=" + need("ref.c.shard"));
+        args.add(e + "cip113.params-policy=" + need(c + "params-policy"));
+        args.add(e + "cip113.registry-node-policy=" + need(c + "registry-policy"));
+        args.add(e + "cip113.params-address=" + need(c + "store-address"));
+        args.add(e + "cip113.registry-address=" + need(c + "store-address"));
+        args.add(e + "cip113.reference-scripts=" + need("ref.c.plb") + "," + need("ref.c.dispatcher") + ","
+                + need("ref.c.transfer") + "," + need("ref.c.hook"));
+        args.add(e + "cip113.substandard=yano-x-test");
+    }
+
+
+    /**
+     * {@code issuer-raw <bodyHex> <wallet>...}: signs the issuer body with each wallet, assembles IssuerCommandV1
+     * without the domain API's pre-check, and submits it on asset-payments.issuer (to show what the ledger itself
+     * does with a command the pre-check would refuse).
+     */
+    static void issuerRaw(String bodyHex, String[] wallets) throws Exception {
+        byte[] body = HEX.parseHex(bodyHex);
+        List<org.yanoproject.x.assetpayments.contracts.IssuerCommandV1.Signature> signatures = new ArrayList<>();
+        for (String wallet : wallets) {
+            byte[][] cose = signData(wallet, body);
+            signatures.add(org.yanoproject.x.assetpayments.contracts.IssuerCommandV1.signature(cose[0], cose[1]));
+        }
+        byte[] message = org.yanoproject.x.assetpayments.contracts.IssuerCommandV1.assemble(
+                org.yanoproject.x.assetpayments.contracts.IssuerCommandV1.Body.decode(body), signatures).encode();
+        ObjectNode request = JSON.createObjectNode();
+        request.put("topic", "asset-payments.issuer");
+        request.put("bodyHex", HEX.formatHex(message));
+        System.out.println(post(app() + "messages", JSON.writeValueAsBytes(request), "application/json"));
+    }
+
+    /** {@code kyc-raw <bodyHex> <wallet>}: the verifier's signed attestation, submitted without the pre-check. */
+    static void kycRaw(String bodyHex, String wallet) throws Exception {
+        byte[] body = HEX.parseHex(bodyHex);
+        byte[][] cose = signData(wallet, body);
+        byte[] message = org.yanoproject.x.assetpayments.contracts.KycAttestationV1.assemble(
+                org.yanoproject.x.assetpayments.contracts.KycAttestationV1.Body.decode(body), cose[0], cose[1])
+                .encode();
+        ObjectNode request = JSON.createObjectNode();
+        request.put("topic", org.yanoproject.x.assetpayments.contracts.KycAttestationV1.TOPIC);
+        request.put("bodyHex", HEX.formatHex(message));
+        System.out.println(post(app() + "messages", JSON.writeValueAsBytes(request), "application/json"));
+    }
+
+    static String sortedKeys(String... wallets) {
+        return String.join(",", Arrays.stream(wallets).map(w -> HEX.formatHex(keyHash(w))).sorted().toList());
+    }
+
 
     // ------------------------------------------------------------------ the ADR-065 open vault
 
@@ -679,7 +1396,7 @@ public final class GatewayDevnet {
 
     static VaultPins.Anchor anchorPins() {
         return new VaultPins.Anchor(HEX.parseHex(need("anchor.policy-id")), HEX.parseHex(need("anchor.asset-name")),
-                HEX.parseHex(need("anchor.script-hash")), HEX.parseHex(chainGenesis()), ascii(APPLICATION),
+                HEX.parseHex(need("anchor.script-hash")), HEX.parseHex(chainGenesis()), ascii(anchorApplication()),
                 ascii(COMMITMENT_PROFILE), HEX.parseHex(FPRINT));
     }
 
@@ -687,8 +1404,8 @@ public final class GatewayDevnet {
     static OpenVaultBackend.Parameters openParameters() {
         return new OpenVaultBackend.Parameters(domain(), NETWORK_ID, anchorPins(),
                 HEX.parseHex(need("open.shard-policy-id")), HEX.parseHex(need("exit.policy-id")),
-                HEX.parseHex(need("exit.script-hash")), ascii(CLAIM_PREFIX), ascii(DEPOSIT_PREFIX), ascii(EXIT_PREFIX),
-                ascii(STATUS_KEY), 16, 8, BigInteger.valueOf(Long.parseLong(need("open.continuation-floor"))),
+                HEX.parseHex(need("exit.script-hash")), claimPrefix(), depositPrefix(), exitPrefix(),
+                statusKey(), 16, 8, BigInteger.valueOf(Long.parseLong(need("open.continuation-floor"))),
                 EXIT_DELAY_FLOOR, EXIT_DELAY_CEILING, MAX_PAUSE);
     }
 
@@ -754,7 +1471,7 @@ public final class GatewayDevnet {
                 new Address(need("open.address")).getBytes(), HEX.parseHex(need("open.shard-policy-id")),
                 HEX.parseHex(need("open.shard-script-hash")), new Address(need("open.shard-address")).getBytes(),
                 anchorPins(), HEX.parseHex(need("exit.policy-id")), HEX.parseHex(need("exit.script-hash")),
-                ascii(CLAIM_PREFIX), ascii(DEPOSIT_PREFIX), ascii(EXIT_PREFIX), ascii(STATUS_KEY),
+                claimPrefix(), depositPrefix(), exitPrefix(), statusKey(),
                 BigInteger.valueOf(Long.parseLong(need("open.continuation-floor"))), 16, 8, MAX_PAUSE,
                 ShardBackend.parse(need("shard-backend")));
     }
@@ -1002,7 +1719,7 @@ public final class GatewayDevnet {
             AssetId thread = AssetId.of(HEX.parseHex(need("anchor.policy-id")), HEX.parseHex(need("anchor.asset-name")));
             if (!out.quantityOf(thread).equals(BigInteger.ONE) || out.inlineDatum().isEmpty()) continue;
             var datum = org.yanoproject.x.assets.contracts.GatewayDatums.acceptedAnchorV2(out.inlineDatum().get(),
-                    genesis, ascii(APPLICATION), ascii(COMMITMENT_PROFILE), HEX.parseHex(FPRINT));
+                    genesis, ascii(anchorApplication()), ascii(COMMITMENT_PROFILE), HEX.parseHex(FPRINT));
             if (datum.isPresent()) {
                 anchorOut = out;
                 anchored = datum.get();
@@ -1052,9 +1769,9 @@ public final class GatewayDevnet {
                 PlutusData.integer(NETWORK_ID)));
         params.addAll(List.of(anchor));
         params.addAll(List.of(PlutusData.bytes(HEX.parseHex(shardPolicyId)), PlutusData.bytes(HEX.parseHex(exitPolicyId)),
-                PlutusData.bytes(HEX.parseHex(exitHash)), PlutusData.bytes(ascii(CLAIM_PREFIX)),
-                PlutusData.bytes(ascii(DEPOSIT_PREFIX)), PlutusData.bytes(ascii(EXIT_PREFIX)),
-                PlutusData.bytes(ascii(STATUS_KEY)), PlutusData.integer(16), PlutusData.integer(8),
+                PlutusData.bytes(HEX.parseHex(exitHash)), PlutusData.bytes(claimPrefix()),
+                PlutusData.bytes(depositPrefix()), PlutusData.bytes(exitPrefix()),
+                PlutusData.bytes(statusKey()), PlutusData.integer(16), PlutusData.integer(8),
                 PlutusData.integer(FLOOR), PlutusData.integer(EXIT_DELAY_FLOOR), PlutusData.integer(EXIT_DELAY_CEILING),
                 PlutusData.integer(MAX_PAUSE)));
         return params.toArray(PlutusData[]::new);
@@ -1065,7 +1782,7 @@ public final class GatewayDevnet {
         PlutusData[] anchor = {PlutusData.bytes(HEX.parseHex(need("anchor.policy-id"))), PlutusData.bytes(anchorName),
                 PlutusData.bytes(HEX.parseHex(need("anchor.script-hash"))),
                 PlutusData.bytes(HEX.parseHex(chainGenesis())),
-                PlutusData.bytes(ascii(APPLICATION)), PlutusData.bytes(ascii(COMMITMENT_PROFILE)),
+                PlutusData.bytes(ascii(anchorApplication())), PlutusData.bytes(ascii(COMMITMENT_PROFILE)),
                 PlutusData.bytes(HEX.parseHex(FPRINT))};
         Program vault = gateway("AssetVaultValidator", vaultParams(domain(), asset(v), anchor,
                 need("vault." + v + ".shard-policy-id"), need("exit.policy-id"), need("exit.script-hash")));
@@ -1118,7 +1835,168 @@ public final class GatewayDevnet {
 
     // ------------------------------------------------------------------ node settings
 
-    static void nodeArgs(String node) {
+    static void nodeArgs(String node) throws IOException {
+        List<String> args = standaloneArgs(node);
+        if (composite()) args = compositeArgs(args);
+        args.forEach(System.out::println);
+    }
+
+    static final String LEDGER_ARG = "-Dyano.app-chain.machines.asset-payments.";
+
+    /**
+     * ADR-066 D8: a composite deployment's node settings. The ledger's {@code machines.asset-payments.*} settings are
+     * not node settings there: they are the payments component's committed configuration inside the compiled binding
+     * IR ({@code composite-doc}, then {@code yano.sh appchain bindings compile} into {@code $GW_DIR/composite.ir}).
+     * Observers and the executor stay chain-level settings, which the composite forwards to the component; the
+     * executor names the component. Without an open vault no component owns {@code ~l1/shardboot}, so that observer
+     * is left out.
+     */
+    static List<String> compositeArgs(List<String> standalone) throws IOException {
+        Path ir = dir.resolve("composite.ir");
+        if (!Files.exists(ir)) {
+            throw new IllegalStateException(ir + " is missing: run composite-doc and compile it"
+                    + " (DEVKIT_COMPOSITE_DEMO.md)");
+        }
+        List<String> args = new ArrayList<>();
+        args.add("-Dyano.app-chain.state-machine=declarative-composite");
+        args.add("-Dyano.app-chain.machines.composite.binding-ir=" + Files.readString(ir).trim());
+        for (String arg : standalone) {
+            if (arg.startsWith("-Dyano.app-chain.state-machine=") || arg.startsWith(LEDGER_ARG)) continue;
+            if (!openVault() && arg.startsWith("-Dyano.app-chain.observers.shardboot.")) continue;
+            args.add(arg);
+        }
+        args.add("-Dyano.app-chain.effects.executors.asset-settlement.component-id=" + need("component-id"));
+        return args;
+    }
+
+    /**
+     * {@code composite-doc <yaml> <context.json>}: the composite document of a composite deployment (the payments
+     * component with the ledger's settings as its committed configuration, its owned topics, and the KYC-tier rule;
+     * a {@code kv-registry} test registry; an {@code ordered-log} of deposit marks; a source binding from
+     * {@code transfer.accepted} to a registry write and an after-commit binding on {@code deposit.recorded}), and the
+     * explicit context the compiler checks it against.
+     */
+    static void compositeDoc(Path yaml, Path context) throws Exception {
+        String id = need("component-id");
+        Map<String, String> ledger = new TreeMap<>();
+        Map<String, String> chainLevel = new TreeMap<>();
+        for (String arg : standaloneArgs("a")) {
+            String setting = arg.substring("-Dyano.app-chain.".length());
+            String key = setting.substring(0, setting.indexOf('='));
+            String value = setting.substring(setting.indexOf('=') + 1);
+            if (key.startsWith("machines.asset-payments.")) ledger.put(key, value);
+            else if (key.startsWith("observers.") && !(key.startsWith("observers.shardboot.") && !openVault())
+                    || key.startsWith("effects.executors.")) chainLevel.put(key, value);
+        }
+        chainLevel.put("effects.executors.asset-settlement.component-id", id);
+        // The ledger's own projection of its settings into the component configuration (package-private).
+        var method = Class.forName("org.yanoproject.x.assetpayments.ledger.AssetPaymentsSettings")
+                .getDeclaredMethod("componentConfigurationOf", Map.class);
+        method.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> configuration = (Map<String, Object>) method.invoke(null, ledger);
+        StringBuilder config = new StringBuilder();
+        for (Map.Entry<String, Object> entry : new TreeMap<>(configuration).entrySet()) {
+            Object value = entry.getValue();
+            String yamlValue = value instanceof byte[] bytes ? "{bytesHex: \"" + HEX.formatHex(bytes) + "\"}"
+                    : value instanceof Long number ? number.toString() : JSON.writeValueAsString(value.toString());
+            config.append("        ").append(entry.getKey()).append(": ").append(yamlValue).append('\n');
+        }
+        String owned = "[~l1/deposits, ~l1/payouts, ~l1/exitmode, ~l1/forced, ~governance/asset-payments,"
+                + " asset-payments.issuer, asset-payments.kyc]";
+        String document = """
+                # ADR-066 M3 composite drill (generated by GatewayDevnet composite-doc; QA only).
+                composite:
+                  components:
+                    - id: %1$s
+                      machine: asset-payments
+                      topic: %1$s.command.v1
+                      maxEffectsPerBlock: 4
+                      ownedTopics: %2$s
+                      admission:
+                        - rule: kyc-tier
+                      config:
+                %3$s    - {id: registry, machine: kv-registry, topic: registry.v1}
+                    - {id: marks, machine: ordered-log, topic: marks.v1}
+                  rules:
+                    # D8's KYC-tier rule over a test registry: a transfer needs the sender's holder record, and may move
+                    # at most 10 base units (10 USDM micro-units x 1,000,000) per byte of that record's value.
+                    - id: kyc-tier
+                      deny: TIER_LIMIT_EXCEEDED
+                      reads:
+                        holder: {component: registry, key: {fact: account}}
+                      require:
+                        - expr: 'facts.action != "TRANSFER" || (reads.holder.present
+                                 && facts.amount <= reads.holder.valueLength * 10000000)'
+                  bindings:
+                    # A source binding: each accepted transfer writes its recipient under the intent id.
+                    - id: transfer-record
+                      from: {component: %1$s, event: asset-payments.transfer.accepted.v1}
+                      to:
+                        component: registry
+                        command: put
+                        map:
+                          key: {field: intentId}
+                          value: {field: to}
+                    # An after-commit binding: each recorded deposit appends its id, once, after the deposit commits.
+                    - id: deposit-mark
+                      from: {component: %1$s, event: asset-payments.deposit.recorded.v1}
+                      to: {component: marks, command: append, rawBody: depositId}
+                """.formatted(id, owned, config);
+        Files.writeString(yaml, document);
+        ObjectNode ctx = JSON.createObjectNode();
+        ctx.put("chainId", need("chain-id"));
+        ObjectNode settings = ctx.putObject("settings");
+        settings.put("state.commitment-profile", COMMITMENT_PROFILE);
+        settings.put("state.format-fingerprint", FPRINT);
+        settings.put("state.genesis-id", GENID);
+        chainLevel.forEach(settings::put);
+        ObjectNode consensus = ctx.putObject("consensusProfile");
+        consensus.put("schemaVersion", 2);
+        consensus.put("maxMessageBytes", 65536);
+        consensus.put("maxBlockMessages", 100);
+        consensus.put("maxBlockBytes", 1048576);
+        consensus.put("l1StabilityDepth", Integer.parseInt(need("stability-depth")));
+        consensus.put("epochStabilityDepth", Integer.parseInt(need("stability-depth")));
+        consensus.put("blockMaxForwardSkewMs", 5000);
+        consensus.put("enforceSenderSeq", false);
+        consensus.put("effectsEnabled", true);
+        consensus.put("effectsMaxPerBlock", 256);
+        consensus.put("effectsMaxPayloadBytes", 16384);
+        consensus.put("effectsMaxExpiryBlocks", 100000);
+        consensus.put("effectsResultWindowBlocks", 100000);
+        consensus.put("effectsDefaultGate", "APP_FINAL");
+        consensus.put("effectsOutcomeCommitment", "PER_EFFECT");
+        consensus.put("effectsStrictReservedPrefix", true);
+        consensus.putArray("effectResultSigners");
+        ObjectNode membership = ctx.putObject("membership");
+        membership.put("fromHeight", 0);
+        ArrayNode members = membership.putArray("members");
+        for (String m : List.of("memberA", "memberB", "memberC")) members.add(HEX.formatHex(pub(m)));
+        membership.put("threshold", 2);
+        Files.writeString(context, JSON.writerWithDefaultPrettyPrinter().writeValueAsString(ctx));
+        System.out.println("{\"document\":" + JSON.writeValueAsString(yaml.toString()) + ",\"context\":"
+                + JSON.writeValueAsString(context.toString()) + ",\"componentId\":\"" + id + "\",\"configEntries\":"
+                + configuration.size() + "}");
+    }
+
+    /**
+     * {@code sign-tx <wallet> <unsignedTxCborHex>}: the transaction with one witness of the wallet's key over its body
+     * hash, printed as {@code {txId, signedTxCborHex}}; nothing is submitted (for an unsigned transaction an exit-app
+     * builder returned, which a CIP-30 wallet would sign).
+     */
+    static void signTx(String wallet, byte[] cbor) throws Exception {
+        Transaction tx = Transaction.deserialize(cbor);
+        String txId = TransactionUtil.getTxHash(cbor);
+        byte[] signature = com.bloxbean.cardano.client.crypto.config.CryptoConfiguration.INSTANCE.getSigningProvider()
+                .sign(HEX.parseHex(txId), seed(wallet));
+        tx.getWitnessSet().setVkeyWitnesses(List.of(
+                new com.bloxbean.cardano.client.transaction.spec.VkeyWitness(pub(wallet), signature)));
+        System.out.println("{\"txId\":\"" + txId + "\",\"signedTxCborHex\":\"" + HEX.formatHex(tx.serialize())
+                + "\"}");
+    }
+
+    static List<String> standaloneArgs(String node) {
         List<String> args = new ArrayList<>();
         String m = "-Dyano.app-chain.machines.asset-payments.";
         args.add("-Dyano.app-chain.state-machine=asset-payments");
@@ -1183,7 +2061,7 @@ public final class GatewayDevnet {
         args.add(x + "anchor.thread-asset-name=" + need("anchor.asset-name"));
         args.add(x + "anchor.script-hash=" + need("anchor.script-hash"));
         args.add(x + "anchor.genesis-id=" + chainGenesis());
-        args.add(x + "anchor.application-id=" + APPLICATION);
+        args.add(x + "anchor.application-id=" + anchorApplication());
         args.add(x + "anchor.commitment-profile=" + COMMITMENT_PROFILE);
         args.add(x + "anchor.format-fingerprint=" + FPRINT);
         args.add(x + "exit-mode.policy-id=" + need("exit.policy-id"));
@@ -1207,6 +2085,11 @@ public final class GatewayDevnet {
         args.add(x + "max-pause-ms=" + MAX_PAUSE);
         escapeHatchArgs(args, m);
         if (openVault()) openVaultArgs(args, m, x);
+        if (cip113Vault()) {
+            cip113Args(args, m, x);
+            // The member doctor's listing check runs with each reconciliation pass (ADR-066 D1).
+            args.add(x + "reconciliation.interval-ms=60000");
+        }
         switch (node) {
             case "c" -> {
                 args.add(x + "owner=true");
@@ -1224,7 +2107,7 @@ public final class GatewayDevnet {
             }
             default -> args.add(x + "owner=false");
         }
-        args.forEach(System.out::println);
+        return args;
     }
 
     /**
@@ -1279,7 +2162,7 @@ public final class GatewayDevnet {
         anchor.put("thread-asset-name", need("anchor.asset-name"));
         anchor.put("script-hash", need("anchor.script-hash"));
         anchor.put("genesis-id", chainGenesis());
-        anchor.put("application-id", APPLICATION);
+        anchor.put("application-id", anchorApplication());
         anchor.put("commitment-profile", COMMITMENT_PROFILE);
         anchor.put("format-fingerprint", FPRINT);
         String a = "-Dyano.app-chain.observers.anchor.";
@@ -1439,6 +2322,15 @@ public final class GatewayDevnet {
         return new byte[][] {sign1, key};
     }
 
+    /**
+     * Where intents go: the standalone ledger's intent topic, or the payments component's ingress topic on a composite
+     * chain (the compiler's default {@code <componentId>.command.v1}, which composite-doc writes), so that the
+     * kernel and the component's admission rules see them (ADR-066 D8).
+     */
+    static String intentTopic() {
+        return composite() ? need("component-id") + ".command.v1" : AssetPaymentsContract.INTENT_TOPIC;
+    }
+
     static ObjectNode submitIntent(String user, String action, byte[] body) throws Exception {
         byte[] nonce = new byte[16];
         new SecureRandom().nextBytes(nonce);
@@ -1448,7 +2340,7 @@ public final class GatewayDevnet {
         byte[] message = new PaymentsMessageV1.Owner(cose[0], cose[1]).encode();
         Hash32 intentId = GatewayIds.intentId(envelope.encode());
         ObjectNode request = JSON.createObjectNode();
-        request.put("topic", AssetPaymentsContract.INTENT_TOPIC);
+        request.put("topic", intentTopic());
         request.put("bodyHex", HEX.formatHex(message));
         String response = post(app() + "messages", JSON.writeValueAsBytes(request), "application/json");
         ObjectNode out = JSON.createObjectNode();
@@ -1463,7 +2355,9 @@ public final class GatewayDevnet {
         int v = Integer.parseInt(args[1]);
         String recipientWallet = args.length > 4 ? args[4] : user;
         boolean base = args.length > 5 && args[5].equals("base");
-        byte[] recipient = base ? new Address(baseAddress(recipientWallet)).getBytes() : rawAddress(recipientWallet);
+        boolean smart = args.length > 5 && args[5].equals("smart");
+        byte[] recipient = smart ? smartWallet(recipientWallet)
+                : base ? new Address(baseAddress(recipientWallet)).getBytes() : rawAddress(recipientWallet);
         byte[] body = new PaymentsBodies.RequestWithdrawal(vaultId(v), recipient, new BigInteger(args[2]),
                 new BigInteger(args[3])).encode();
         System.out.println(submitIntent(user, AssetPaymentsContract.REQUEST_WITHDRAWAL, body).toString());
@@ -1556,7 +2450,7 @@ public final class GatewayDevnet {
         for (var out : outputs(scriptAddress(need("anchor.script-hash")))) {
             if (!out.quantityOf(pins.anchorToken()).equals(BigInteger.ONE) || out.inlineDatum().isEmpty()) continue;
             var datum = org.yanoproject.x.assets.contracts.GatewayDatums.acceptedAnchorV2(out.inlineDatum().get(),
-                    genesis, ascii(APPLICATION), ascii(COMMITMENT_PROFILE), HEX.parseHex(FPRINT));
+                    genesis, ascii(anchorApplication()), ascii(COMMITMENT_PROFILE), HEX.parseHex(FPRINT));
             if (datum.isPresent()) {
                 anchorOut = out;
                 anchored = datum.get();
@@ -1567,7 +2461,7 @@ public final class GatewayDevnet {
         byte[] root = anchored.stateRoot().bytes();
         var proofs = org.yanoproject.x.assets.cardano.support.settlement.NodeStateProofs.at(height, root,
                 (h, key) -> restProof(h, key));
-        var statusProof = proofs.inclusion(ascii(STATUS_KEY)).orElseThrow(() -> new IllegalStateException("no status"));
+        var statusProof = proofs.inclusion(statusKey()).orElseThrow(() -> new IllegalStateException("no status"));
         var status = org.yanoproject.x.assets.contracts.DomainStatusV1.decode(statusProof.value());
         var exitMode = outputs(need("exit.address")).stream()
                 .filter(out -> out.quantityOf(pins.exitModeToken()).equals(BigInteger.ONE)).findFirst().orElseThrow();
@@ -1655,7 +2549,7 @@ public final class GatewayDevnet {
         for (var out : outputs(scriptAddress(need("anchor.script-hash")))) {
             if (!out.quantityOf(thread).equals(BigInteger.ONE) || out.inlineDatum().isEmpty()) continue;
             var datum = org.yanoproject.x.assets.contracts.GatewayDatums.acceptedAnchorV2(out.inlineDatum().get(),
-                    genesis, ascii(APPLICATION), ascii(COMMITMENT_PROFILE), HEX.parseHex(FPRINT));
+                    genesis, ascii(anchorApplication()), ascii(COMMITMENT_PROFILE), HEX.parseHex(FPRINT));
             if (datum.isPresent()) live = new LiveAnchor(out, datum.get());
         }
         if (live == null) throw new UserExits.Refused("no live anchor of this chain on L1");
@@ -2016,7 +2910,7 @@ public final class GatewayDevnet {
         Optional<Snapshot> snapshot = snapshotSource();
         if (snapshot.isPresent()) {
             String unit = snapshot.get().claims().get(claimId.hex());
-            JsonNode proof = snapshot.get().proofs().get(HEX.formatHex(concat(ascii(CLAIM_PREFIX), claimId.bytes())));
+            JsonNode proof = snapshot.get().proofs().get(HEX.formatHex(concat(claimPrefix(), claimId.bytes())));
             if (unit == null || proof == null) {
                 throw new UserExits.Refused("the snapshot holds no reserved claim " + claimId.hex());
             }
@@ -2047,7 +2941,7 @@ public final class GatewayDevnet {
 
     static ForcedRequests.Pins forcedPins() {
         return new ForcedRequests.Pins(HEX.parseHex(need("inbox.policy-id")), NETWORK_ID, MINT_WINDOW,
-                ascii(FORCED_PREFIX), anchorPins(), HEX.parseHex(need("exit.policy-id")));
+                forcedPrefix(), anchorPins(), HEX.parseHex(need("exit.policy-id")));
     }
 
     /** The applied forced inbox, derived as {@code derive} does and checked against the pinned policy. */
@@ -2055,7 +2949,7 @@ public final class GatewayDevnet {
         List<PlutusData> params = new ArrayList<>(List.of(PlutusData.bytes(domain().bytes())));
         params.addAll(List.of(anchorParams()));
         params.addAll(List.of(PlutusData.bytes(HEX.parseHex(need("exit.policy-id"))),
-                PlutusData.bytes(ascii(FORCED_PREFIX)), PlutusData.integer(MINT_WINDOW)));
+                PlutusData.bytes(forcedPrefix()), PlutusData.integer(MINT_WINDOW)));
         Program program = gateway("ForcedInboxValidator", params.toArray(PlutusData[]::new));
         if (!hash(program).equals(need("inbox.policy-id"))) throw new IllegalStateException("forced inbox drift");
         return JulcScriptAdapter.fromProgram(program);
@@ -2090,7 +2984,8 @@ public final class GatewayDevnet {
                 : accountId(holder);
         // Only the deployment's dedicated vault indexes are indexes; anything else (a lane named "42" included) is a
         // lane token name or unit.
-        Hash32 vault = rest[1].equals("0") || rest[1].equals("1") ? vaultId(Integer.parseInt(rest[1]))
+        Hash32 vault = rest[1].equals("0") || rest[1].equals("1") || rest[1].equals("2") && cip113Vault()
+                ? vaultId(Integer.parseInt(rest[1]))
                 : laneId(unit(tokenUnit(rest[1])));
         Optional<BigInteger> amount = rest[2].equalsIgnoreCase("ALL") ? Optional.empty()
                 : Optional.of(new BigInteger(rest[2]));
@@ -2100,12 +2995,15 @@ public final class GatewayDevnet {
         String payout = named > 4 ? rest[4] : requester;
         var backend = new BFBackendService(l1(), "yano-devnet");
         var pp = backend.getEpochService().getProtocolParameters().getValue();
+        // "smart:<wallet>" pays that wallet's key smart wallet of the CIP-113 deployment (a CIP-113 token's payout).
+        byte[] payTo = payout.startsWith("smart:") ? smartWallet(payout.substring(6)) : rawAddress(payout);
+        if (payout.startsWith("smart:")) payout = payout.substring(6);
         var minted = ForcedRequests.mint(forcedContext(userFunding(requester), pp),
-                ForcedRequests.Request.withdrawal(account, vault, amount, rawAddress(payout), keyHash(requester)),
+                ForcedRequests.Request.withdrawal(account, vault, amount, payTo, keyHash(requester)),
                 evaluator(backend));
         System.out.println("{\"requestId\":\"" + minted.requestId().hex() + "\",\"request\":\""
                 + minted.request().outpoint() + "\",\"accountId\":\"" + HEX.formatHex(account) + "\",\"vaultId\":\""
-                + vault.hex() + "\",\"requester\":\"" + requester + "\",\"payTo\":\"" + walletAddress(payout)
+                + vault.hex() + "\",\"requester\":\"" + requester + "\",\"payTo\":\"" + new Address(payTo).toBech32()
                 + "\",\"payToWallet\":\"" + payout + "\"}");
         signAndSubmit("forced-withdraw", minted.cbor(), minted.txId(), requester, submit);
     }
@@ -2179,15 +3077,15 @@ public final class GatewayDevnet {
                 PlutusData.bytes(HEX.parseHex(need("anchor.asset-name"))),
                 PlutusData.bytes(HEX.parseHex(need("anchor.script-hash"))),
                 PlutusData.bytes(HEX.parseHex(chainGenesis())),
-                PlutusData.bytes(ascii(APPLICATION)), PlutusData.bytes(ascii(COMMITMENT_PROFILE)),
+                PlutusData.bytes(ascii(anchorApplication())), PlutusData.bytes(ascii(COMMITMENT_PROFILE)),
                 PlutusData.bytes(HEX.parseHex(FPRINT))};
     }
 
     static org.yanoproject.x.assets.cardano.support.settlement.EnterExitMode.Pins exitPins() {
         return new org.yanoproject.x.assets.cardano.support.settlement.EnterExitMode.Pins(
                 HEX.parseHex(need("exit.policy-id")), HEX.parseHex(need("exit.script-hash")), anchorPins(),
-                HEX.parseHex(need("inbox.policy-id")), HEARTBEAT, FORCED_DEADLINE, MAX_PAUSE, ascii(FORCED_PREFIX),
-                ascii(STATUS_KEY), NETWORK_ID);
+                HEX.parseHex(need("inbox.policy-id")), HEARTBEAT, FORCED_DEADLINE, MAX_PAUSE, forcedPrefix(),
+                statusKey(), NETWORK_ID);
     }
 
     /** The applied exit-mode thread validator, derived as {@code derive} does and checked against the pinned hash. */
@@ -2196,7 +3094,7 @@ public final class GatewayDevnet {
         params.addAll(List.of(anchorParams()));
         params.addAll(List.of(PlutusData.bytes(HEX.parseHex(need("inbox.policy-id"))), PlutusData.integer(HEARTBEAT),
                 PlutusData.integer(FORCED_DEADLINE), PlutusData.integer(MAX_PAUSE),
-                PlutusData.bytes(ascii(FORCED_PREFIX)), PlutusData.bytes(ascii(STATUS_KEY))));
+                PlutusData.bytes(forcedPrefix()), PlutusData.bytes(statusKey())));
         Program program = gateway("ExitModeThreadValidator", params.toArray(PlutusData[]::new));
         if (!hash(program).equals(need("exit.script-hash"))) throw new IllegalStateException("exit-mode script drift");
         return JulcScriptAdapter.fromProgram(program);
@@ -2223,7 +3121,7 @@ public final class GatewayDevnet {
                 case "stale" -> new org.yanoproject.x.assets.cardano.support.settlement.EnterExitMode.StaleAnchor();
                 case "paused" -> new org.yanoproject.x.assets.cardano.support.settlement.EnterExitMode.ProlongedPause(
                         org.yanoproject.x.assets.cardano.support.settlement.NodeStateProofs.at(height, root,
-                                GatewayDevnet::restProof).inclusion(ascii(STATUS_KEY)));
+                                GatewayDevnet::restProof).inclusion(statusKey()));
                 case "censored" -> {
                     ResolvedOutput request = output(rest[1]);
                     Hash32 requestId = org.yanoproject.x.assets.cardano.support.settlement.EnterExitMode.requestId(
@@ -2279,6 +3177,10 @@ public final class GatewayDevnet {
         anchor.put("policyId", need("anchor.policy-id"));
         anchor.put("assetName", need("anchor.asset-name"));
         anchor.put("scriptHash", need("anchor.script-hash"));
+        // A composite chain's anchor datum carries declarative-composite, not the payments application id of
+        // chain.applicationId (the domain id's). The exit app reads it as anchor.applicationId; an exit app without
+        // that field refuses this manifest (FAIL_ON_UNKNOWN_PROPERTIES) and could not have matched the anchor anyway.
+        if (composite()) anchor.put("applicationId", anchorApplication());
         ObjectNode exit = m.putObject("exitMode");
         exit.put("policyId", need("exit.policy-id"));
         exit.put("scriptHash", need("exit.script-hash"));
@@ -2290,8 +3192,8 @@ public final class GatewayDevnet {
         inbox.put("policyId", need("inbox.policy-id"));
         inbox.put("address", scriptAddress(need("inbox.policy-id")));
         inbox.put("maxMintWindowMs", MINT_WINDOW);
-        // ADR-066 D8: the ledger's one key layout; this tool deploys a standalone ledger (no componentId).
-        ProofKeyLayout layout = ProofKeyLayout.standalone();
+        // ADR-066 D8: the ledger's one key layout, with its componentId on a composite deployment.
+        ProofKeyLayout layout = layout();
         ObjectNode keys = m.putObject("keys");
         keys.put("claimPrefix", HEX.formatHex(layout.claimKeyPrefix()));
         keys.put("depositPrefix", HEX.formatHex(layout.depositKeyPrefix()));
@@ -2483,7 +3385,7 @@ public final class GatewayDevnet {
             counts[present ? 0 : 1]++;
             return present;
         };
-        if (!save.save(ascii(STATUS_KEY), "the domain status leaf")) {
+        if (!save.save(statusKey(), "the domain status leaf")) {
             throw new UserExits.Refused("the domain status leaf is absent at height " + height + ": not this chain");
         }
         List<String> lanes = new ArrayList<>();
@@ -2544,7 +3446,7 @@ public final class GatewayDevnet {
         // a named vault's exit leaves and the record of every deposit at its address.
         for (int v : deployed) {
             for (var planned : org.yanoproject.x.assets.cardano.support.settlement.FrozenSnapshotPlan.dedicated(
-                    vaultPins(v), ascii(EXIT_PREFIX), holders, reserved, outputs(need("vault." + v + ".address")),
+                    vaultPins(v), exitPrefix(), holders, reserved, outputs(need("vault." + v + ".address")),
                     vaults.contains(v))) {
                 if (save.save(planned.key(), planned.what()) && planned.claim().isPresent()) {
                     claims.put(planned.claim().get().claimId().hex(), "vault:" + v);
@@ -2910,7 +3812,7 @@ public final class GatewayDevnet {
                     .filter(out -> PayoutTxBuilder.accepted(out, pins)).toList();
             var context = new PayoutTxBuilder.Context(pins, custody, shardInput, exitMode, exitMode, dedicatedRefs(v),
                     userFunding(user), w.validFrom(), w.ttl(), pp, Math.max(1, custody.size()));
-            var built = DedicatedUserExits.balanceExit(context, ascii(EXIT_PREFIX), holder, keyHash(user),
+            var built = DedicatedUserExits.balanceExit(context, exitPrefix(), holder, keyHash(user),
                     rawAddress(user), dedicatedShardMirror(v, shard, shardInput), UserExits.frozenProofs(mode,
                             GatewayDevnet::restProof), evaluator(backend));
             signAndSubmit("balance-exit", built.cbor(), built.txId(), user, submit);
@@ -2958,13 +3860,13 @@ public final class GatewayDevnet {
         String p = "vault." + v + ".";
         var anchor = new org.yanoproject.x.assets.cardano.support.settlement.VaultPins.Anchor(
                 HEX.parseHex(need("anchor.policy-id")), HEX.parseHex(need("anchor.asset-name")),
-                HEX.parseHex(need("anchor.script-hash")), HEX.parseHex(chainGenesis()), ascii(APPLICATION),
+                HEX.parseHex(need("anchor.script-hash")), HEX.parseHex(chainGenesis()), ascii(anchorApplication()),
                 ascii(COMMITMENT_PROFILE), HEX.parseHex(FPRINT));
         return new org.yanoproject.x.assets.cardano.support.settlement.VaultPins(vaultId(v), asset(v), NETWORK_ID,
                 HEX.parseHex(need(p + "script-hash")), new Address(need(p + "address")).getBytes(),
                 HEX.parseHex(need(p + "shard-policy-id")), HEX.parseHex(need(p + "shard-script-hash")),
                 new Address(need(p + "shard-address")).getBytes(), anchor, HEX.parseHex(need("exit.policy-id")),
-                HEX.parseHex(need("exit.script-hash")), ascii(CLAIM_PREFIX), ascii(DEPOSIT_PREFIX), ascii(STATUS_KEY),
+                HEX.parseHex(need("exit.script-hash")), claimPrefix(), depositPrefix(), statusKey(),
                 BigInteger.valueOf(FLOOR), 16, 8, MAX_PAUSE, ShardBackend.parse(need("shard-backend")));
     }
 
@@ -3080,8 +3982,9 @@ public final class GatewayDevnet {
     // ------------------------------------------------------------------ committed records
 
     static Optional<byte[]> entry(byte[] key) throws Exception {
+        // A ledger-local key, stored at its physical key on a composite chain.
         HttpResponse<String> response = HTTP.send(HttpRequest.newBuilder(URI.create(app() + "state/entry/"
-                + HEX.formatHex(key))).GET().build(), HttpResponse.BodyHandlers.ofString());
+                + HEX.formatHex(layout().physicalKey(key)))).GET().build(), HttpResponse.BodyHandlers.ofString());
         if (response.statusCode() == 404) return Optional.empty();
         JsonNode node = JSON.readTree(response.body());
         for (String field : List.of("valueHex", "value")) {
@@ -3096,7 +3999,8 @@ public final class GatewayDevnet {
     static byte[] query(String path, byte[] params) throws Exception {
         ObjectNode request = JSON.createObjectNode();
         request.put("paramsHex", HEX.formatHex(params));
-        JsonNode node = JSON.readTree(post(app() + "chains/" + need("chain-id") + "/query/" + path,
+        // The ledger's query path, scoped to the payments component on a composite chain.
+        JsonNode node = JSON.readTree(post(app() + "chains/" + need("chain-id") + "/query/" + layout().queryPath(path),
                 JSON.writeValueAsBytes(request),
                 "application/json"));
         for (String field : List.of("payloadHex", "resultHex", "valueHex")) {

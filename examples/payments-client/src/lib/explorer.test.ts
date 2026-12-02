@@ -5,10 +5,12 @@ import {
   DEPOSIT_ID, DEPOSIT_MESSAGE, DEPOSIT_RECORD, LIVE_ACCOUNT, LIVE_ADA_VAULT, MEMBER, WITHDRAW_INTENT_ID,
   WITHDRAW_MESSAGE, WITHDRAW_RECEIPT
 } from '../test/explorer-fixtures';
-import { encode, type CborValue } from './cbor';
+import { ISSUER_VECTORS } from '../test/issuerVectors';
+import { encode, readAll, type CborValue } from './cbor';
 import { MAX_BODY_BYTES, parseMessage, type ChainMessage } from './chain';
 import {
-  contextOf, decodeDepositValue, decodeMessage, depositKeyHex, depositOutcome, GOVERNANCE_TOPIC, involves, receiptKeyHex,
+  contextOf, decodeDepositValue, decodeForcedTransferValue, decodeIssuerReceiptValue, decodeMessage, depositKeyHex,
+  depositOutcome, GOVERNANCE_TOPIC, involves, ISSUER_TOPIC, KYC_TOPIC, issuerReceiptKeyHex, issuerReceiptOutcome, receiptKeyHex,
   receiptOutcome, type DecodedTx
 } from './explorer';
 import { fromHex, toHex } from './hex';
@@ -251,5 +253,140 @@ describe('outcomes bound to the message', () => {
     expect(depositOutcome('ee'.repeat(32), 1, DEPOSIT_RECORD).state).toBe('inconsistent');
     expect(depositOutcome(DEPOSIT_ID, 1, { ...DEPOSIT_RECORD, deposit: { ...DEPOSIT_RECORD.deposit, status: 'CREDITED' } })
       .state).toBe('inconsistent');
+  });
+});
+
+// ------------------------------------------------------------------ ADR-066 issuer commands and controls records
+
+const issuerVectors = ISSUER_VECTORS;
+
+describe('decoding issuer commands (ADR-066 D3), from the Java contracts\' vectors', () => {
+  const v = issuerVectors;
+  it('decodes the signed FreezeAccount message with its signers and the frozen account', () => {
+    const tx = decode(msg(ISSUER_TOPIC, v.signed.message));
+    expect(tx.kind).toBe('issuer');
+    expect(tx.error).toBeUndefined();
+    expect(tx.issuer).toMatchObject({ action: 'FREEZE_ACCOUNT', vaultId: v.vaultId, commandId: v.commandId,
+      domainId: v.domainId, account: '11'.repeat(28), reasonHash: v.reasonHash, notAfterMs: BigInt(v.notAfterMs),
+      signers: [v.wallets[0].keyHash, v.wallets[1].keyHash] });
+    expect(involves(tx, '11'.repeat(28))).toBe(true);
+    expect(rowView(tx, []).extra).toMatch(/^freeze for vault/);
+  });
+
+  it('decodes every action body: a forced transfer moves from → to, a role, a rotation, a pause', () => {
+    const body = (name: keyof typeof v.bodies) => {
+      const signed = v.signed.message;
+      // Splice the body vector into the signed message's envelope: [body, signatures].
+      const head = signed.slice(0, 2);
+      const rest = signed.slice(2 + v.signed.body.length);
+      return decode(msg(ISSUER_TOPIC, head + v.bodies[name] + rest));
+    };
+    const forced = body('FORCED_TRANSFER');
+    expect(forced).toMatchObject({ kind: 'forced-transfer', from: '11'.repeat(28), to: '22'.repeat(28),
+      amount: (1n << 64n) - 1n, vaultId: v.vaultId });
+    expect(involves(forced, '22'.repeat(28))).toBe(true);
+    expect(body('SET_ROLE').issuer).toMatchObject({ action: 'SET_ROLE', role: 'FORCED_TRANSFER',
+      holder: { threshold: 2, keys: v.authority.keys } });
+    expect(body('SET_ROLE_CLEAR').issuer).toMatchObject({ role: 'PAUSER', holder: null });
+    expect(body('ROTATE_ADMIN').issuer?.newAdmin).toEqual({ threshold: 2, keys: v.authority.keys });
+    expect(body('PAUSE_TRANSFERS').issuer).toMatchObject({ paused: true, reasonHash: v.reasonHash });
+    expect(body('RESUME_TRANSFERS').issuer?.paused).toBe(false);
+    expect(body('UNFREEZE_ACCOUNT').issuer).toMatchObject({ action: 'UNFREEZE_ACCOUNT', account: '11'.repeat(28) });
+  });
+
+  it('reports a malformed issuer command as unknown, with the reason', () => {
+    const tx = decode(msg(ISSUER_TOPIC, toHex(encode([1, 2]))));
+    expect(tx.kind).toBe('unknown');
+    expect(tx.error).toBeTruthy();
+  });
+
+  it('binds an issuer receipt to its command and reads the outcome from the proven value', () => {
+    const view = (valueHex: string | null, key = issuerReceiptKeyHex(v.vaultId, v.commandId), found = !!valueHex) => ({
+      committed: { height: 50, stateRoot: '3c'.repeat(32) }, found,
+      proof: { keyHex: key, valueHex, height: 50, proofPath: '' } });
+    expect(decodeIssuerReceiptValue(v.issuerReceipt)).toMatchObject({ action: 'FORCED_TRANSFER', outcome: 'REJECTED',
+      reasonHash: v.reasonHash, reason: 'RECIPIENT_FROZEN', height: 43 });
+    expect(decodeIssuerReceiptValue(v.issuerReceiptAccepted)).toMatchObject({ action: 'SET_ROLE', reasonHash: null,
+      outcome: 'ACCEPTED', height: 44 });
+    const rejected = issuerReceiptOutcome(v.vaultId, v.commandId, 40, view(v.issuerReceipt));
+    expect(rejected).toMatchObject({ state: 'rejected', code: 'RECIPIENT_FROZEN' });
+    expect(rejected.text).toMatch(/frozen the recipient/);
+    expect(issuerReceiptOutcome(v.vaultId, v.commandId, 40, view(v.issuerReceiptAccepted)).state).toBe('accepted');
+    expect(issuerReceiptOutcome(v.vaultId, v.commandId, 40, view(null)).state).toBe('none');
+    expect(issuerReceiptOutcome(v.vaultId, v.commandId, 60, view(null)).state).toBe('pending');
+    expect(issuerReceiptOutcome(v.vaultId, v.commandId, 40, view(v.issuerReceipt, receiptKeyHex('00'.repeat(32))))
+      .state).toBe('inconsistent');
+    expect(issuerReceiptOutcome('00'.repeat(32), v.commandId, 40, view(v.issuerReceipt,
+      issuerReceiptKeyHex('00'.repeat(32), v.commandId))).state).toBe('inconsistent');
+  });
+
+  it('decodes a ForcedTransferRecordV1', () => {
+    expect(decodeForcedTransferValue(v.forcedTransferRecord)).toEqual({ vaultId: v.vaultId, commandId: v.commandId,
+      from: '11'.repeat(28), to: '22'.repeat(28), amount: 25n, reasonHash: v.reasonHash, height: 42 });
+  });
+
+  it('decodes the issuer\'s SET_KYC_POLICY and shows governance actions of up to six fields', () => {
+    const head = v.signed.message.slice(0, 2);
+    const rest = v.signed.message.slice(2 + v.signed.body.length);
+    expect(decode(msg(ISSUER_TOPIC, head + v.bodies.SET_KYC_POLICY + rest)).issuer?.action).toBe('SET_KYC_POLICY');
+    // ASSET_REWIRE: [5, params_policy, [tx_id, index], transfer, third_party, unfracking].
+    const rewire = decode(msg(GOVERNANCE_TOPIC, encode([1, 9, [5, fromHex('aa'.repeat(28)),
+      [fromHex('bb'.repeat(32)), 0], fromHex('cc'.repeat(28)), fromHex('dd'.repeat(28)), fromHex('ee'.repeat(28))]])));
+    expect(rewire.error).toBeUndefined();
+    expect(rewire.governance).toMatchObject({ command: 'OTHER', code: 5 });
+    const register = decode(msg(GOVERNANCE_TOPIC, encode([1, 10, [6, [fromHex('aa'.repeat(28)), fromHex('4e')],
+      'NEWT', 2]])));
+    expect(register.governance).toMatchObject({ command: 'OTHER', code: 6 });
+  });
+
+  it('decodes the members\' account hold, resume and controls relaxation (governance 7-9)', () => {
+    const hold = decode(msg(GOVERNANCE_TOPIC, encode([1, 4, [7, fromHex('11'.repeat(28)), fromHex('5e'.repeat(32))]])));
+    expect(hold.governance).toMatchObject({ command: 'ACCOUNT_HOLD', accountId: '11'.repeat(28), sequence: 4n });
+    expect(involves(hold, '11'.repeat(28))).toBe(true);
+    expect(decode(msg(GOVERNANCE_TOPIC, encode([1, 5, [8, fromHex('11'.repeat(28))]]))).governance?.command)
+      .toBe('ACCOUNT_RESUME');
+    const relax = decode(msg(GOVERNANCE_TOPIC, encode([1, 6, [9, fromHex(v.vaultId), 2]])));
+    expect(relax.governance).toMatchObject({ command: 'ASSET_CONTROLS_RELAX', powers: ['FORCED_TRANSFER'] });
+    expect(rowView(relax, []).to?.text).toMatch(/remove FORCED_TRANSFER/);
+  });
+});
+
+describe('decoding KYC attestations (ADR-066 D6a), from the Java vector', () => {
+  const v = issuerVectors;
+
+  it('decodes the signed KycAttestationV1: account, verifier, seq, dates and claims hash', () => {
+    const tx = decode(msg(KYC_TOPIC, v.kyc.message));
+    expect(tx.kind).toBe('kyc');
+    expect(tx.error).toBeUndefined();
+    expect(tx.kyc).toMatchObject({ domainId: v.domainId, account: '11'.repeat(28), verifier: v.wallets[2].keyHash,
+      seq: 7n, issuedAtMs: 1_764_000_000_000n, expiresAtMs: 1_800_000_000_000n, claimsHash: 'c1'.repeat(32),
+      revocation: false, signerAddress: v.wallets[2].address });
+    expect(involves(tx, '11'.repeat(28))).toBe(true);
+    const row = rowView(tx, []);
+    expect(row.title).toBe('KYC attestation');
+    expect(row.extra).toBe('seq 7, until 2027-01-15');
+  });
+
+  it('applies KycAttestationV1\'s bounds: longs for seq and times, 1-4,096-byte COSE parts (X2)', () => {
+    const message = readAll(fromHex(v.kyc.message));
+    if (message.kind !== 'array') throw new Error('vector');
+    const value = (item: (typeof message.items)[number]) => (item.kind === 'uint' ? item.value
+      : (item as { value: Uint8Array }).value);
+    const with_ = (index: number, replacement: CborValue) => toHex(encode(message.items.map((item, i) =>
+      (i === index ? replacement : value(item)))));
+    expect(decode(msg(KYC_TOPIC, with_(3, (1n << 63n) - 1n))).kind).toBe('kyc');
+    expect(decode(msg(KYC_TOPIC, with_(3, 1n << 63n))).error).toMatch(/seq is above 2\^63-1/);
+    expect(decode(msg(KYC_TOPIC, with_(5, 1n << 63n))).error).toMatch(/expiresAtMs is above/);
+    expect(decode(msg(KYC_TOPIC, with_(8, new Uint8Array(0)))).error).toMatch(/COSE_Key is 1 to 4,096 bytes/);
+    expect(decode(msg(KYC_TOPIC, with_(8, new Uint8Array(4_097)))).error).toMatch(/COSE_Key is 1 to 4,096 bytes/);
+  });
+
+  it('flags a revocation, and a signature over other bytes than the attestation', () => {
+    // The revocation body's seven elements with the attestation's signature: the payload is not this body.
+    const spliced = `89${v.kyc.revocationBody.slice(2)}${v.kyc.message.slice(v.kyc.body.length)}`;
+    const tx = decode(msg(KYC_TOPIC, spliced));
+    expect(tx.kyc?.revocation).toBe(true);
+    expect(tx.error).toMatch(/covers other bytes/);
+    expect(rowView(tx, []).title).toBe('KYC revocation');
   });
 });

@@ -12,12 +12,13 @@ import {
   type DepositSubmitted, type FlowContext, type ReviewRequest, type Submitted
 } from './flows';
 import {
-  discoverChain, PaymentsApi, type AccountView, type Committed, type DepositRecordView, type Info, type ReceiptView
+  discoverChain, PaymentsApi, scanForcedTransfers, type AccountView, type Committed, type DepositRecordView,
+  type Info, type ReceiptView
 } from './lib/api';
 import type { Guidance } from './lib/recovery';
 import { loadConfig, loadScript, type ClientConfig } from './lib/config';
 import { factOf } from './lib/display';
-import { describeCode, errorMessage } from './lib/errors';
+import { describeCode, errorMessage, setNodeRefusals } from './lib/errors';
 import { credentialFromAddress, type Credential } from './lib/intents';
 import type { Fact } from './lib/proof';
 import { ed25519Supported } from './lib/session';
@@ -196,6 +197,43 @@ export function useSessions(enabled: boolean) {
   });
 }
 
+/** ADR-066 D9: the account's hold and, per controlled asset, its freeze and the issuer pause (polled). */
+export function useAccountControls(accountId: string | undefined) {
+  const { api } = usePayments();
+  return useQuery({
+    queryKey: ['account-controls', api?.chainId, accountId],
+    queryFn: () => api!.accountControls(accountId!),
+    enabled: !!api && !!accountId,
+    refetchInterval: 5_000,
+    refetchIntervalInBackground: true,
+    retry: 1,
+  });
+}
+
+/** ADR-066 D6a: the account's KYC per controlled asset (polled; a node without the route answers 404). */
+export function useAccountKyc(accountId: string | undefined) {
+  const { api } = usePayments();
+  return useQuery({
+    queryKey: ['account-kyc', api?.chainId, accountId],
+    queryFn: () => api!.accountKyc(accountId!),
+    enabled: !!api && !!accountId,
+    refetchInterval: 15_000,
+    retry: 1,
+  });
+}
+
+/** ADR-066 D5: the forced transfers that moved this account's balance, newest first (one page). */
+export function useForcedTransfers(accountId: string | undefined, start = 0) {
+  const { api } = usePayments();
+  return useQuery({
+    queryKey: ['forced-transfers', api?.chainId, accountId, start],
+    queryFn: () => scanForcedTransfers((before) => api!.forcedTransfers(accountId, before), 20, 8, start),
+    enabled: !!api && !!accountId,
+    refetchInterval: start === 0 ? 10_000 : false,
+    retry: 1,
+  });
+}
+
 const TERMINAL_CLAIM = new Set(['PAID', 'PAID_MISMATCH']);
 
 /** The account's withdrawals: polled quickly while any claim is not yet paid. */
@@ -212,7 +250,10 @@ export function useWithdrawals(enabled: boolean) {
 }
 
 function invalidateAccount(queries: QueryClient): void {
-  for (const key of ['account', 'sessions', 'withdrawals', 'info']) void queries.invalidateQueries({ queryKey: [key] });
+  for (const key of ['account', 'sessions', 'withdrawals', 'info', 'account-controls', 'account-kyc',
+    'forced-transfers']) {
+    void queries.invalidateQueries({ queryKey: [key] });
+  }
 }
 
 export function PaymentsProvider({ children }: { children: ReactNode }) {
@@ -238,6 +279,10 @@ export function PaymentsProvider({ children }: { children: ReactNode }) {
     retry: 1,
   });
   const info = infoQuery.data;
+  // The node's plain words for refusal codes; the client's own table stays the fallback.
+  const refusals = useQuery({ queryKey: ['refusal-codes', api?.chainId], queryFn: () => api!.refusalCodes(),
+    enabled: !!api, staleTime: Infinity, retry: false });
+  useEffect(() => setNodeRefusals(refusals.data?.refusals), [refusals.data]);
   const bootError = chain.error || (!info && infoQuery.error)
     ? `Cannot reach an asset-payments chain at ${config.data?.nodeUrl}: ${errorMessage(chain.error ?? infoQuery.error)}`
     : null;

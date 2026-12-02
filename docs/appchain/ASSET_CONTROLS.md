@@ -68,6 +68,9 @@ example `THIRD_PARTY_LOGIC_PERMISSIONLESS`, `TRANSFER_HOOK_UNSUPPORTED` or `NO_A
 same check (`Cip113Devnet controls-listing`, part of `all`). It is node-local and never consensus; the members' remedy
 is `ASSET_CONTROLS_RELAX`.
 
+`qa/harness/asset-gateway/DEVKIT_CONTROLS_DEMO.md` runs the whole M1 and M1b drill on a three-node Yaci DevKit chain
+with a controlled CIP-113 vault, step by step with each expected result.
+
 ## Issuer commands
 
 An issuer command is the body of an ordinary message on `asset-payments.issuer`, in the strict contract CBOR subset.
