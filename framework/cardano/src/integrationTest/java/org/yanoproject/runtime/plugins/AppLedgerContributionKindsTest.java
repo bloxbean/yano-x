@@ -21,7 +21,10 @@ class AppLedgerContributionKindsTest {
         assertThat(kinds.keySet()).containsExactlyInAnyOrder("node-plugin", "utxo-index-contributor", "health",
                 "metrics", "app-state-machine", "authenticated-map-validator", "sequencer-mode", "membership-handoff-gate", "l1-observer",
                 "l1-epoch-observer", "observation-provider", "signer-provider", "effect-executor",
-                "finalized-sink", "domain-api", "local-read-model");
+                "finalized-sink", "state-publication-store", "domain-api", "local-read-model");
+
+        expect(kinds, "state-publication-store", API + "appchain.publication.StatePublicationStoreFactory", true,
+                PluginTrustTier.PRIVILEGED_LOCAL, "", Set.of());
 
         expect(kinds, "app-state-machine", API + "appchain.AppStateMachineProvider", false,
                 PluginTrustTier.CONSENSUS, "", Set.of("ordered-log"));

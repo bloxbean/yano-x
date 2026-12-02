@@ -1471,6 +1471,43 @@ public class AppChainResource {
         }
 
         /**
+         * ADR-059 design A.6: this member's time-boxed publication override, {@code {untilMs, reason}}, at most 24 h
+         * ahead. It lowers this member's {@code min-retrievable} to 1, never 0, for pointers that match its own change
+         * set; a new call replaces the old one. Coordinated through the leader handover runbook.
+         */
+        @POST
+        @Path("admin/anchor/publication-override")
+        public Response setPublicationOverride(Map<String, Object> request) {
+            Object until = request == null ? null : request.get("untilMs");
+            Object reason = request == null ? null : request.get("reason");
+            if (!(until instanceof Number untilMs) || !(reason instanceof String text)) {
+                throw jsonError(Response.Status.BAD_REQUEST, "body must be {\"untilMs\": <epoch ms>, \"reason\":"
+                        + " <text>}");
+            }
+            try {
+                gateway.setPublicationOverride(untilMs.longValue(), text);
+            } catch (UnsupportedOperationException e) {
+                throw jsonError(Response.Status.CONFLICT, e.getMessage());
+            } catch (IllegalArgumentException e) {
+                throw jsonError(Response.Status.BAD_REQUEST, e.getMessage());
+            }
+            return Response.ok(Map.of("chainId", gateway.chainId(), "overrideUntilMs", untilMs.longValue()))
+                    .build();
+        }
+
+        /** Ends this member's publication override (design A.6). */
+        @DELETE
+        @Path("admin/anchor/publication-override")
+        public Response clearPublicationOverride() {
+            try {
+                boolean wasActive = gateway.clearPublicationOverride();
+                return Response.ok(Map.of("chainId", gateway.chainId(), "overrideWasActive", wasActive)).build();
+            } catch (UnsupportedOperationException e) {
+                throw jsonError(Response.Status.CONFLICT, e.getMessage());
+            }
+        }
+
+        /**
          * Operator re-baseline of L1 delivery (app-layer ADR-038, D7a). Refused with 409 while a terminal
          * quarantine is persisted.
          */

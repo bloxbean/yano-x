@@ -30,6 +30,8 @@ import org.yanoproject.x.framework.api.appchain.l1view.L1EpochObserver;
 import org.yanoproject.x.framework.api.appchain.l1view.L1EpochStateProvider;
 import org.yanoproject.x.framework.api.appchain.l1view.L1Observation;
 import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoff;
+import org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationSettings;
+import org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationStatus;
 import org.yanoproject.x.framework.api.appchain.signer.SignerProvider;
 import org.yanoproject.x.framework.api.appchain.state.StateProofEnvelope;
 import org.yanoproject.x.framework.cardano.api.effects.AppChainEffectContext;
@@ -38,8 +40,14 @@ import org.yanoproject.x.framework.cardano.api.events.AppChainAnchoredEvent;
 import org.yanoproject.x.framework.runtime.appchain.AppChainEngine;
 import org.yanoproject.x.framework.runtime.appchain.AppLedgerRuntime;
 import org.yanoproject.x.framework.runtime.appchain.AppLedgerStore;
+import org.yanoproject.x.framework.runtime.appchain.StateExporter;
+import org.yanoproject.x.framework.publication.DisclosureRules;
+import org.yanoproject.x.framework.publication.PublicationIdentity;
 
+import java.nio.file.Path;
 import java.util.*;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -1356,6 +1364,7 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
             // Co-signing resolves every body input locally: a filtered UTxO store must admit
             // the anchor thread and the leader's wallet (review P2-1).
             createdScriptService.checkUtxoViewFilter(utxoViewFilter);
+            wirePublication(createdScriptService, ledgerStore);
             this.scriptAnchorService = createdScriptService;
         } else if (anchorProfile.pinned() != null && txSubmitter != null && utxoStateSupplier != null) {
             throw new IllegalStateException("App-chain '" + config.chainId()
@@ -1366,6 +1375,102 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
                     + MembershipHandoff.SETTING + "=true requires a running script anchor, which "
                     + "could not be started");
         }
+    }
+
+    /**
+     * ADR-059 §7 framework addition 14: with {@code anchor.publication.enabled=true}, the co-sign verifier (and the
+     * leader) run the publish-before-anchoring gate over this node's own stores. Every refusal names the setting to
+     * change.
+     */
+    private void wirePublication(ScriptAnchorService service, AppLedgerStore ledgerStore) {
+        AnchorPublicationSettings settings = anchorPublication().orElseThrow();
+        if (!settings.enabled()) {
+            return;
+        }
+        String enabled = AnchorPublicationSettings.property(AnchorPublicationSettings.ENABLED);
+        if (settings.stores().isEmpty()) {
+            throw new IllegalStateException("App-chain '" + config.chainId() + "': " + enabled + "=true needs"
+                    + " stores: name them in " + AnchorPublicationSettings.property(AnchorPublicationSettings.STORES));
+        }
+        StateExporter exporter;
+        try {
+            exporter = ledgerStore.stateExporter();
+        } catch (UnsupportedOperationException notMpf) {
+            throw new IllegalStateException("App-chain '" + config.chainId() + "': " + enabled + "=true needs the"
+                    + " mpf-blake2b256-v1 state commitment profile; set " + enabled + "=false");
+        }
+        var identity = ledgerStore.stateCommitmentIdentity();
+        PublicationIdentity publicationIdentity = new PublicationIdentity(config.chainId(), identity.genesisId(),
+                config.stateMachineId(), identity.profile().id(), identity.profile().formatFingerprint());
+        PublicationStores stores = PublicationStores.open(config.chainId(), settings, config.pluginSettings(),
+                pluginProviders);
+        String name = config.chainId();
+        ExecutorService changeSets = Executors.newSingleThreadExecutor(Thread.ofPlatform().daemon()
+                .name("appchain-publication-" + name).factory());
+        ExecutorService checkpoints = Executors.newSingleThreadExecutor(Thread.ofPlatform().daemon()
+                .name("appchain-checkpoint-" + name).factory());
+        try {
+            StatePublicationWorker worker = new StatePublicationWorker(name, publicationIdentity,
+                    DisclosureRules.of(publicationDisclosureRules()),
+                    publicationCheckpointIntervalBlocks().orElse(0L), exporter, stores,
+                    protocolMagic == MAINNET_PROTOCOL_MAGIC, settings.minRetrievable(),
+                    Path.of(ledgerDirectory() + "-publication"), checkpoints, System::currentTimeMillis, log);
+            AnchorPublicationGate gate = new AnchorPublicationGate(name, worker, settings, changeSets,
+                    System::currentTimeMillis, height -> ledgerStore.block(height).map(AppBlock::stateRoot)
+                    .orElse(null), new AnchorPublicationGate.Meta() {
+                        @Override
+                        public long getLong(String key, long fallback) {
+                            return ledgerStore.metaLong(key, fallback);
+                        }
+
+                        @Override
+                        public byte[] getBytes(String key) {
+                            return ledgerStore.metaBytes(key);
+                        }
+
+                        @Override
+                        public void put(Map<String, Long> longs, Map<String, byte[]> bytes) {
+                            ledgerStore.metaPutAll(longs, bytes);
+                        }
+                    }, log);
+            service.wirePublication(gate, this::stableAnchoredHeight, this::anchorTargetHint);
+            log.info("App-chain '{}': state publication on ({} stores, min-retrievable {})", name,
+                    stores.targets().size(), settings.minRetrievable());
+        } catch (RuntimeException failure) {
+            changeSets.shutdownNow();
+            checkpoints.shutdownNow();
+            stores.close();
+            throw failure;
+        }
+    }
+
+    private static final long MAINNET_PROTOCOL_MAGIC = 764_824_073L;
+
+    @Override
+    protected Optional<AnchorPublicationStatus> anchorPublicationStatusWithinGeneration() {
+        ScriptAnchorService current = scriptAnchorService;
+        AnchorPublicationGate gate = current == null ? null : current.publication();
+        return gate == null ? Optional.empty() : Optional.of(gate.status());
+    }
+
+    @Override
+    protected void setPublicationOverrideWithinGeneration(long untilMs, String reason) {
+        requirePublicationGate().setOverride(untilMs, reason);
+    }
+
+    @Override
+    protected boolean clearPublicationOverrideWithinGeneration() {
+        return requirePublicationGate().clearOverride();
+    }
+
+    private AnchorPublicationGate requirePublicationGate() {
+        ScriptAnchorService current = scriptAnchorService;
+        AnchorPublicationGate gate = current == null ? null : current.publication();
+        if (gate == null) {
+            throw new UnsupportedOperationException("App-chain '" + config.chainId() + "' runs no state-publication"
+                    + " check (" + AnchorPublicationSettings.property(AnchorPublicationSettings.ENABLED) + ")");
+        }
+        return gate;
     }
 
     /**
@@ -1536,6 +1641,10 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
 
     @Override
     protected void clearIntegrationReferences() {
+        ScriptAnchorService retiring = scriptAnchorService;
+        if (retiring != null) {
+            retiring.close();
+        }
         anchorService = null;
         scriptAnchorService = null;
         observationService = null;
