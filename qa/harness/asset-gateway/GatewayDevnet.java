@@ -3409,23 +3409,87 @@ public final class GatewayDevnet {
             }
         }
         m.set("cip113Vaults", cip113Vaults(indexes));
-        // ADR-059 D8g §7 (r28): the genesis data-availability mode and checkpoint interval, defaults included, so the
-        // exit app states the mode and can rebuild published data with the right K.
-        Map<String, String> settings = new TreeMap<>();
-        for (String arg : standaloneArgs("a")) {
-            String setting = arg.substring("-Dyano.app-chain.".length());
-            int equals = setting.indexOf('=');
-            if (equals > 0) settings.put(setting.substring(0, equals), setting.substring(equals + 1));
-        }
-        ObjectNode da = m.putObject("dataAvailability");
-        da.put("mode", settings.getOrDefault("machines.asset-payments.data-availability.mode", "member-retention"));
-        da.put("checkpointIntervalBlocks", Long.parseLong(settings.getOrDefault(
-                "machines.asset-payments.data-availability.checkpoint-interval-blocks", "86400")));
+        // ADR-059 D8g §7 (r28): the chain's data-availability mode and checkpoint interval, so the exit app states the
+        // mode and rebuilds published data with the right K.
+        DaField da = exitManifestDataAvailability();
+        ObjectNode daNode = m.putObject("dataAvailability");
+        daNode.put("mode", da.mode());
+        daNode.put("checkpointIntervalBlocks", da.checkpointIntervalBlocks());
         Path temporary = file.resolveSibling(file.getFileName() + ".tmp");
         Files.writeString(temporary, JSON.writerWithDefaultPrettyPrinter().writeValueAsString(m) + "\n");
         Files.move(temporary, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
                 java.nio.file.StandardCopyOption.ATOMIC_MOVE);
-        System.out.println("{\"file\":" + JSON.writeValueAsString(file.toString()) + "}");
+        ObjectNode printed = JSON.createObjectNode();
+        printed.put("file", file.toString());
+        printed.put("dataAvailabilityMode", da.mode());
+        printed.put("checkpointIntervalBlocks", da.checkpointIntervalBlocks());
+        printed.put("dataAvailabilitySource", da.source());
+        ArrayNode notices = printed.putArray("notices");
+        da.notices().forEach(notices::add);
+        System.out.println(printed);
+    }
+
+    /** The data-availability field of the exit manifest, where it came from, and the node's notices. */
+    record DaField(String mode, long checkpointIntervalBlocks, String source, List<String> notices) {
+    }
+
+    /**
+     * The chain's data-availability mode and {@code K} for the exit manifest (ADR-059 D8g §7): {@code GW_DA_MODE} and
+     * {@code GW_CHECKPOINT_INTERVAL} override; else the payments domain API's {@code info.trust.dataAvailability}
+     * (the route resolves the payments component on a composite chain); else, with a note on stderr, the genesis
+     * settings this tool passes the members (defaults included). The node's notices are printed, not written: the
+     * manifest format has no field for them.
+     */
+    static DaField exitManifestDataAvailability() {
+        String mode = null;
+        Long k = null;
+        String source = null;
+        List<String> notices = new ArrayList<>();
+        try {
+            JsonNode da = JSON.readTree(get(plugin() + "payments/info")).path("trust").path("dataAvailability");
+            if (da.path("mode").isTextual()) {
+                mode = da.path("mode").asText();
+                if (da.path("checkpointIntervalBlocks").canConvertToLong()) k = da.path("checkpointIntervalBlocks").asLong();
+                for (JsonNode notice : da.path("notices")) notices.add(notice.asText());
+                source = "payments/info";
+            }
+        } catch (Exception offline) {
+            // The node is down: the genesis settings below.
+        }
+        if (mode == null || k == null) {
+            Map<String, String> settings = new TreeMap<>();
+            for (String arg : standaloneArgs("a")) {
+                String setting = arg.substring("-Dyano.app-chain.".length());
+                int equals = setting.indexOf('=');
+                if (equals > 0) settings.put(setting.substring(0, equals), setting.substring(equals + 1));
+            }
+            if (mode == null) {
+                mode = settings.getOrDefault("machines.asset-payments.data-availability.mode", "member-retention");
+            }
+            if (k == null) {
+                k = Long.parseLong(settings.getOrDefault(
+                        "machines.asset-payments.data-availability.checkpoint-interval-blocks", "86400"));
+            }
+            source = "genesis settings";
+            System.err.println("exit-manifest: the node's payments/info does not answer with a data-availability"
+                    + " field; using this deployment's genesis settings (mode " + mode + ", K " + k + ")");
+        }
+        String overrideMode = System.getenv("GW_DA_MODE");
+        String overrideK = System.getenv("GW_CHECKPOINT_INTERVAL");
+        if (overrideMode != null && !overrideMode.isBlank()) {
+            mode = overrideMode.trim();
+            source = "GW_DA_MODE";
+        }
+        if (overrideK != null && !overrideK.isBlank()) {
+            k = Long.parseLong(overrideK.trim());
+            source = source + "+GW_CHECKPOINT_INTERVAL";
+        }
+        if (!List.of("published", "member-retention", "none").contains(mode)) {
+            throw new IllegalArgumentException("data-availability mode is published, member-retention or none, got "
+                    + mode);
+        }
+        if (k < 1_000) throw new IllegalArgumentException("the checkpoint interval is at least 1,000 blocks");
+        return new DaField(mode, k, source, List.copyOf(notices));
     }
 
     /**
@@ -4398,8 +4462,13 @@ public final class GatewayDevnet {
      * <p>The root it is verified under: when the route names the L1-anchored root and the proof's state height is the
      * live anchor's height on L1, the anchor datum's root, read from L1 ({@code rootL1Matched: true}, {@code root:
      * "anchored"}). Otherwise the root the node names, and the output says so: {@code root: "committed"}, with
-     * {@code nodeSaysAnchored: true} when the node called it anchored but L1 did not confirm that height. Prints the
-     * top-level {@code outcome} (scripts wait on {@code .verified == true and .outcome == "ACCEPTED"}).
+     * {@code nodeSaysAnchored: true} when the node called it anchored but L1 did not confirm that height.
+     *
+     * <p>Two fields, never conflated: {@code proofValid} is the proof's consistency under the root used (which may be
+     * the node's), and {@code verified} is true only when the root was also matched on L1 ({@code verified ==
+     * rootL1Matched}). Prints the top-level {@code outcome} from the verified record whenever {@code proofValid};
+     * scripts that wait for an intent to apply (usually newer than the latest anchor) check
+     * {@code .proofValid == true and .outcome == "ACCEPTED"}, and an anchoring check uses {@code .verified == true}.</p>
      */
     static String receipt(Hash32 intentId) throws Exception {
         JsonNode view = JSON.readTree(get(plugin() + "payments/receipts/" + intentId.hex()));
@@ -4414,7 +4483,9 @@ public final class GatewayDevnet {
             return out.toString();
         }
         if (!source.equals(view.path("source").asText())) {
+            out.put("proofValid", false);
             out.put("verified", false);
+            out.put("rootL1Matched", false);
             out.put("reason", "the route names source '" + view.path("source").asText() + "', this deployment's"
                     + " receipts are '" + source + "'");
             return out.toString();
@@ -4452,7 +4523,8 @@ public final class GatewayDevnet {
                 org.yanoproject.x.framework.proof.OutcomeProofVerifier.Expected.of(source, intentId.bytes()), trusted,
                 COMMITMENT_PROFILE);
         boolean matched = fromL1 && result.valid();
-        out.put("verified", result.valid());
+        out.put("proofValid", result.valid());
+        out.put("verified", matched);
         out.put("rootL1Matched", matched);
         out.put("root", matched ? "anchored" : "committed");
         out.put("nodeSaysAnchored", nodeSaysAnchored);
@@ -4465,6 +4537,7 @@ public final class GatewayDevnet {
         // The outcome shown is the verified record's, never the route's view.
         PaymentsRecords.ReceiptV1 receipt = PaymentsRecords.ReceiptV1.decode(result.record().orElseThrow().body());
         if (!receipt.intentId().equals(intentId)) {
+            out.put("proofValid", false);
             out.put("verified", false);
             out.put("rootL1Matched", false);
             out.put("root", "committed");

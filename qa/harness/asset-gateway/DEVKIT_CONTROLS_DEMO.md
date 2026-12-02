@@ -146,8 +146,8 @@ Node C's log then shows `accepted (co-signed) N deposits`, the CIP-113 `Accept`.
 
 Transfers use `gw transfer <from> <to> 2 <amount>`. Withdrawals use `gw withdraw <user> 2 <amount> 2000000 <user>
 smart`, which pays the user's smart wallet. Read the outcomes with `gw receipt <intentId>`: it verifies the receipt's
-outcome proof, and prints `rootL1Matched: true` (with `root: "anchored"`) only when the proof's root is the live L1
-anchor's.
+outcome proof: `proofValid` says the proof is consistent under the root it used, and `verified` (equal to
+`rootL1Matched`, with `root: "anchored"`) is true only when that root is also the live L1 anchor's.
 
 ### M1: issuer controls
 
