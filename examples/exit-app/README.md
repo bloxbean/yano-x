@@ -176,13 +176,15 @@ pointers (or at least `txs/{hash}/metadata/cbor`, the fallback the builder reads
 
 At startup the builder logs which route it reads pointers from, or names the missing one.
 
-A local proof of concept needs no extra setup: point the builder at the `file` store directory the nodes publish
-to (the ledger's `file` store plugin, or a copy of it):
+For a local proof of concept, point the builder at the `file` store directory the nodes publish to (the ledger's
+`file` store plugin, or a copy of it), and at an L1 API that serves transaction CBOR, such as a Yaci Store with
+CBOR saving on (a Yano node's `/api/v1/` does not serve the pointers):
 
 ```bash
 java -jar examples/exit-app/builder/build/libs/yano-x-exit-app-builder-*-all.jar \
-  --manifest exit-manifest.json --l1 http://localhost:7497/api/v1/ \
+  --manifest exit-manifest.json --l1 http://localhost:8080/api/v1/ \
   --published file:/path/to/publication-store
+# --l1: a Yaci Store with store.transaction.cbor-enabled=true
 ```
 
 Against real stores, use `--published auto` (the base URLs the pointers advertise) and add your own copies with
