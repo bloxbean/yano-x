@@ -2,8 +2,10 @@ package org.yanoproject.x.assetpayments.ledger;
 
 import org.junit.jupiter.api.Test;
 import org.yanoproject.x.assetpayments.contracts.AssetPaymentsContract;
+import org.yanoproject.x.assets.contracts.DomainStatusV1;
 import org.yanoproject.x.assets.contracts.Hash32;
 import org.yanoproject.x.framework.api.appchain.AppStateMachine;
+import org.yanoproject.x.framework.api.appchain.AppStateReader;
 import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeKeys;
 import org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationSettings;
 import org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationSettings.Store;
@@ -296,6 +298,63 @@ class AssetPaymentsDataAvailabilityTest {
         assertThatThrownBy(() -> check(settings, node(true, true, true, 2, stores, false, false),
                 OptionalLong.of(8 * 3_600_000L))).hasMessageContaining("anchor.max-interval-minutes")
                 .hasMessageContaining("yano.app-chain.anchor.publication.publish-timeout-ms");
+    }
+
+    /** G12: startup, signing and backfill share one mainnet policy; a co-signer where they disagree refuses. */
+    @Test
+    void aCoSignerWhoseL1DisagreesWithTheDomainNetworkRefusesToStart() {
+        List<Store> stores = List.of(s3("a", true), s3("b", false), s3("c", false));
+        AnchorPublicationSettings onMainnet = new AnchorPublicationSettings(true, false, true, 2, stores, true,
+                600_000, 600_000, false, false, OptionalLong.of(DataAvailability.MAINNET_PROTOCOL_MAGIC));
+        assertThatThrownBy(() -> check(escapeHatch("published"), onMainnet))
+                .hasMessageContaining("domain.address-network-id=0").hasMessageContaining("disagree on mainnet");
+        Map<String, String> mainnet = escapeHatch("published");
+        mainnet.replaceAll((key, value) -> key.endsWith("domain.address-network-id") ? "1" : value);
+        assertThat(check(mainnet, onMainnet).warnings()).isEmpty();
+        AnchorPublicationSettings onTestnet = new AnchorPublicationSettings(true, false, true, 2, stores, true,
+                600_000, 600_000, false, false, OptionalLong.of(42));
+        assertThatThrownBy(() -> check(mainnet, onTestnet)).hasMessageContaining("disagree on mainnet");
+    }
+
+    /** The one-outage warning counts distinct target ids, as reads do: two aliases of one target count once. */
+    @Test
+    void theStoreCountWarningCountsDistinctTargets() {
+        Store first = new Store("a", "s3", "bucket-1", false);
+        Store alias = new Store("a2", "s3", "bucket-1", true);
+        Store second = new Store("b", "s3", "bucket-2", false);
+        assertThat(check(escapeHatch("published"), node(true, false, true, 2, List.of(first, alias, second), false,
+                false)).warnings()).anyMatch(warning -> warning.contains("names exactly"));
+    }
+
+    /** Trigger (c): the hint is the resume height only while the anchored status is PAUSED and the tip ACTIVE. */
+    @Test
+    void theTargetHintNamesTheResumeHeightOnlyForAnAnchoredPause() {
+        AppStateMachine machine = PaymentsHarness.machine(escapeHatch("published"));
+        byte[] key = AssetPaymentsContract.domainStatusKey();
+        AppStateReader paused = reader(key, new DomainStatusV1(DomainStatusV1.Status.PAUSED, 3, 0, 0).encode());
+        AppStateReader active = reader(key, new DomainStatusV1(DomainStatusV1.Status.ACTIVE, 9, 0, 0).encode());
+        AppStateReader activeEarlier = reader(key, new DomainStatusV1(DomainStatusV1.Status.ACTIVE, 0, 0, 0)
+                .encode());
+        assertThat(machine.anchorTargetHint(active, paused, 5)).hasValue(9);
+        assertThat(machine.anchorTargetHint(active, activeEarlier, 5)).as("paused and resumed after the anchor")
+                .isEmpty();
+        assertThat(machine.anchorTargetHint(paused, paused, 5)).isEmpty();
+        assertThat(PaymentsHarness.machine(escapeHatch("member-retention")).anchorTargetHint(active, paused, 5))
+                .isEmpty();
+    }
+
+    private static AppStateReader reader(byte[] key, byte[] value) {
+        return new AppStateReader() {
+            @Override
+            public Optional<byte[]> get(byte[] requested) {
+                return Arrays.equals(requested, key) ? Optional.of(value.clone()) : Optional.empty();
+            }
+
+            @Override
+            public byte[] stateRoot() {
+                return new byte[32];
+            }
+        };
     }
 
     // ------------------------------------------------------------------ the trust label (D8g §9, D18)

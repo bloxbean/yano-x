@@ -263,6 +263,16 @@ public final class AppLedgerKindBindings {
         }
 
         @Override
+        public boolean canRead() {
+            return scope.call(delegate::canRead);
+        }
+
+        @Override
+        public String readEndpointSetting() {
+            return scope.call(delegate::readEndpointSetting);
+        }
+
+        @Override
         public PutResult put(String key, Path file, byte[] contentHash, long size, byte[] cid)
                 throws IOException {
             StatePublicationStore.requireKey(key);
@@ -819,8 +829,10 @@ public final class AppLedgerKindBindings {
         }
 
         @Override
-        public OptionalLong anchorTargetHint(AppStateReader committedState, long anchoredHeight) {
-            return Objects.requireNonNull(scope.call(() -> delegate.anchorTargetHint(committedState, anchoredHeight)),
+        public OptionalLong anchorTargetHint(AppStateReader committedState, AppStateReader anchoredState,
+                                             long anchoredHeight) {
+            return Objects.requireNonNull(scope.call(() -> delegate.anchorTargetHint(committedState, anchoredState,
+                            anchoredHeight)),
                     "AppStateMachine.anchorTargetHint() must not return null");
         }
 

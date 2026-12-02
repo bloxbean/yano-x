@@ -77,6 +77,15 @@ class S3PublicationStoreTest {
                 "access-key-file", dir.resolve("absent").toString(), "secret-key-file", "x"));
         assertThatThrownBy(() -> factory.create(target(missingKey)))
                 .hasMessageContaining("access-key-file").hasMessageNotContaining(dir.toString());
+        // G10: credentials never travel over plain HTTP off loopback, whatever allow-insecure-http says.
+        Path access = dir.resolve("a-key");
+        Path secret = dir.resolve("s-key");
+        Files.writeString(access, "AKIDEXAMPLE");
+        Files.writeString(secret, SECRET);
+        assertThatThrownBy(() -> factory.create(target(Map.of("endpoint", "http://minio.example.com:9000",
+                "bucket", "b", "access-key-file", access.toString(), "secret-key-file", secret.toString(),
+                "allow-insecure-http", "true"))))
+                .hasMessageContaining("endpoint receives credentials: use https").hasMessageNotContaining(SECRET);
         try (StatePublicationStore readOnly = factory.create(target(Map.of("read-base-url",
                 "http://127.0.0.1:1/pub")))) {
             assertThat(readOnly.canWrite()).isFalse();

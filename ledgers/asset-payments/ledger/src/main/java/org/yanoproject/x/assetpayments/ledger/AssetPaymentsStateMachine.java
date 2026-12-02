@@ -2107,21 +2107,25 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     }
 
     /**
-     * ADR-059 D8g §7, trigger (c): in {@code published}, a committed {@code ACTIVE} status recorded above the anchored
-     * height is a resume (or a first activation) that the anchor may not show yet. Its height is the smallest advance
-     * that clears an anchored {@code PAUSED}, so the leader anchors it before catching up further, within its step cap.
+     * ADR-059 D8g §7, trigger (c): in {@code published}, when the anchored status is {@code PAUSED} and the committed
+     * status is {@code ACTIVE}, the resume height (the committed record's {@code sinceHeight}) is the smallest advance
+     * that clears the pause, so the leader anchors it first, within its step cap. Every member pages on the same
+     * condition.
      */
     @Override
-    public OptionalLong anchorTargetHint(AppStateReader committedState, long anchoredHeight) {
+    public OptionalLong anchorTargetHint(AppStateReader committedState, AppStateReader anchoredState,
+                                         long anchoredHeight) {
         if (settings.dataAvailability().mode() != DataAvailability.Mode.PUBLISHED || anchoredHeight < 1) {
             return OptionalLong.empty();
         }
-        Optional<byte[]> recorded = committedState.get(AssetPaymentsContract.domainStatusKey());
-        if (recorded.isEmpty()) return OptionalLong.empty();
         try {
-            DomainStatusV1 status = DomainStatusV1.decode(recorded.get());
-            return status.status() == DomainStatusV1.Status.ACTIVE && status.sinceHeight() > anchoredHeight
-                    ? OptionalLong.of(status.sinceHeight()) : OptionalLong.empty();
+            Optional<byte[]> committed = committedState.get(AssetPaymentsContract.domainStatusKey());
+            Optional<byte[]> anchored = anchoredState.get(AssetPaymentsContract.domainStatusKey());
+            if (committed.isEmpty() || anchored.isEmpty()) return OptionalLong.empty();
+            DomainStatusV1 now = DomainStatusV1.decode(committed.get());
+            DomainStatusV1 then = DomainStatusV1.decode(anchored.get());
+            return now.status() == DomainStatusV1.Status.ACTIVE && then.status() == DomainStatusV1.Status.PAUSED
+                    && now.sinceHeight() > anchoredHeight ? OptionalLong.of(now.sinceHeight()) : OptionalLong.empty();
         } catch (RuntimeException malformed) {
             return OptionalLong.empty();
         }

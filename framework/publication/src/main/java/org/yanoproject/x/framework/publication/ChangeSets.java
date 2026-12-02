@@ -59,7 +59,7 @@ public final class ChangeSets {
             order.check(entry);
             entry.write(writer);
             if (digester.size() > PublicationFormat.MAX_OBJECT_BYTES) {
-                throw new IllegalArgumentException("change set exceeds the 4 GiB format limit");
+                throw new FormatLimitExceededException("change set exceeds the 4 GiB format limit");
             }
         });
         if (written[0] != header.entryCount()) {

@@ -15,11 +15,14 @@ import org.yanoproject.x.framework.cardano.PublicationTestStores.Backing;
 import org.yanoproject.x.framework.cardano.StatePublicationWorker.Point;
 import org.yanoproject.x.framework.publication.ChangeSets;
 import org.yanoproject.x.framework.publication.DisclosureRules;
+import org.yanoproject.x.framework.publication.FormatLimitExceededException;
 import org.yanoproject.x.framework.publication.ObjectDigest;
 import org.yanoproject.x.framework.publication.PublicationIdentity;
+import org.yanoproject.x.framework.publication.PublicationKeys;
 import org.yanoproject.x.framework.publication.PublicationPointerV1;
 import org.yanoproject.x.framework.runtime.appchain.PublishedStateChain;
 
+import java.io.ByteArrayOutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -29,42 +32,49 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Random;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import java.io.ByteArrayOutputStream;
 
 /**
  * ADR-059 D8g §7 and design §5: every branch of the publish-before-anchoring gate, over real MPF tries. Jobs run on
- * the calling thread, so each call shows its outcome at once; the clock is the test's.
+ * the calling thread ({@link DirectExecutorService}), so each call shows its outcome at once; the clock is the test's.
+ * The last tests use the production executors (one virtual thread per job).
  */
 class AnchorPublicationGateTest {
-    private static final Logger LOG = LoggerFactory.getLogger(AnchorPublicationGateTest.class);
-    private static final String CHAIN = "gate-chain";
-    private static final byte[] GENESIS = new byte[32];
-    private static final List<String> PREFIXES = List.of("ap/claim/", "ap/used/");
-    private static final DisclosureRules RULES = DisclosureRules.of(List.of(DisclosureRule.prefix("ap/claim/")));
-    private static final Point EMPTY = new Point(0, new byte[32]);
+    static final Logger LOG = LoggerFactory.getLogger(AnchorPublicationGateTest.class);
+    static final String CHAIN = "gate-chain";
+    static final byte[] GENESIS = new byte[32];
+    static final List<String> PREFIXES = List.of("ap/claim/", "ap/used/");
+    static final DisclosureRules RULES = DisclosureRules.of(List.of(DisclosureRule.prefix("ap/claim/")));
+    static final Point EMPTY = new Point(0, new byte[32]);
 
     @TempDir
     Path dir;
 
-    private final AtomicLong clock = new AtomicLong(1_000_000);
-    private final List<AutoCloseable> closing = new ArrayList<>();
-    private final Backing a = new Backing(false);
-    private final Backing b = new Backing(false);
-    private final Backing c = new Backing(false);
-    private PublishedStateChain leaderChain;
-    private PublishedStateChain memberChain;
+    final AtomicLong clock = new AtomicLong(1_000_000);
+    final List<AutoCloseable> closing = new ArrayList<>();
+    final Backing a = new Backing(false);
+    final Backing b = new Backing(false);
+    final Backing c = new Backing(false);
+    PublishedStateChain leaderChain;
+    PublishedStateChain memberChain;
 
     @BeforeEach
     void chains() {
         leaderChain = chain("leader");
         memberChain = chain("member");
         for (int i = 0; i < 6; i++) {
-            Random same = new Random(40 + i);
-            leaderChain.randomBlock(same, 30, PREFIXES);
+            leaderChain.randomBlock(new Random(40 + i), 30, PREFIXES);
             memberChain.randomBlock(new Random(40 + i), 30, PREFIXES);
         }
     }
@@ -76,37 +86,29 @@ class AnchorPublicationGateTest {
         }
     }
 
-    // ------------------------------------------------------------------ member (option B, D4)
+    // ------------------------------------------------------------------ member (option B, D4, G2)
 
     @Test
     void aMemberSignsOnlyBytesItReadBackFromMinRetrievableStoresAndCachesOnlyVerified() throws Exception {
-        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 0, List.of(target("a", a),
-                target("b", b)));
-        Ready ready = publish(leader, 4);
-        PublicationPointerV1 pointer = leader.pointerForRound(ready);
+        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 0, ab());
+        PublicationPointerV1 pointer = leader.pointerForRound(publish(leader, 4));
         assertThat(a.objects).hasSize(1);
         assertThat(b.objects).hasSize(1);
-
-        AnchorPublicationGate member = gate(memberChain, "member", settings(2), 0, List.of(target("a", a),
-                target("b", b)));
+        AnchorPublicationGate member = gate(memberChain, "member", settings(2), 0, ab());
         assertThat(member.check(EMPTY, point(memberChain, 4), pointer).verdict()).isEqualTo(Verdict.SIGN);
-        // The verdict is cached: an outage afterwards changes nothing for the verified bytes.
         a.down.set(true);
         assertThat(member.check(EMPTY, point(memberChain, 4), pointer).verdict()).isEqualTo(Verdict.SIGN);
     }
 
     @Test
-    void aReadFailureStaysPendingWithBackoffAndIsNeverCached() throws Exception {
-        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 0, List.of(target("a", a),
-                target("b", b)));
+    void aReadFailureStaysPendingWithBackoffNamesTheUnreadableStoresAndIsNeverCached() throws Exception {
+        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 0, ab());
         PublicationPointerV1 pointer = leader.pointerForRound(publish(leader, 3));
         b.down.set(true);
-        AnchorPublicationGate member = gate(memberChain, "member", settings(2), 0, List.of(target("a", a),
-                target("b", b)));
+        AnchorPublicationGate member = gate(memberChain, "member", settings(2), 0, ab());
         Check first = member.check(EMPTY, point(memberChain, 3), pointer);
         assertThat(first.verdict()).isEqualTo(Verdict.PENDING);
-        assertThat(first.reason()).contains("1 of 2");
-        // The store is back, but the backoff (30 s) has not elapsed: still pending, no new read.
+        assertThat(first.reason()).contains("1 of 2").contains("unreadable: b");
         b.down.set(false);
         assertThat(member.check(EMPTY, point(memberChain, 3), pointer).verdict()).isEqualTo(Verdict.PENDING);
         clock.addAndGet(AnchorPublicationGate.BACKOFF_MIN_MS);
@@ -116,22 +118,40 @@ class AnchorPublicationGateTest {
         assertThat(AnchorPublicationGate.backoff(9)).isEqualTo(300_000);
     }
 
+    /** G2: lowering the floor never turns an earlier failed read into a signature; a fresh read decides. */
+    @Test
+    void anOverrideAfterAFailedReadRequiresAFreshRead() throws Exception {
+        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 0, ab());
+        PublicationPointerV1 pointer = leader.pointerForRound(publish(leader, 3));
+        b.down.set(true);
+        AnchorPublicationGate member = gate(memberChain, "member", settings(2), 0, ab());
+        assertThat(member.check(EMPTY, point(memberChain, 3), pointer).reason()).contains("1 of 2");
+        a.down.set(true); // the one store that served it is gone too
+        member.setOverride(clock.get() + 3_600_000, "b down");
+        Check stale = member.check(EMPTY, point(memberChain, 3), pointer);
+        assertThat(stale.verdict()).isEqualTo(Verdict.PENDING);
+        assertThat(stale.reason()).contains("0 of 1");
+        a.down.set(false);
+        clock.addAndGet(AnchorPublicationGate.BACKOFF_MAX_MS);
+        assertThat(member.check(EMPTY, point(memberChain, 3), pointer).verdict()).isEqualTo(Verdict.SIGN);
+        // A success at floor 1 does not authorize floor 2 once the override ends.
+        member.clearOverride();
+        clock.addAndGet(AnchorPublicationGate.BACKOFF_MAX_MS);
+        assertThat(member.check(EMPTY, point(memberChain, 3), pointer).verdict()).isEqualTo(Verdict.PENDING);
+    }
+
     @Test
     void aPointerNamingOtherBytesIsRefusedEveryTime() throws Exception {
-        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 0, List.of(target("a", a),
-                target("b", b)));
+        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 0, ab());
         PublicationPointerV1 honest = leader.pointerForRound(publish(leader, 4));
-        AnchorPublicationGate member = gate(memberChain, "member", settings(2), 0, List.of(target("a", a),
-                target("b", b)));
+        AnchorPublicationGate member = gate(memberChain, "member", settings(2), 0, ab());
         PublicationPointerV1 wrongHash = PublicationPointerV1.of(new ObjectDigest(new byte[32], honest.size(),
                 new byte[] {1}), EMPTY.root(), false);
         Check refused = member.check(EMPTY, point(memberChain, 4), wrongHash);
         assertThat(refused.verdict()).isEqualTo(Verdict.REFUSED);
         assertThat(refused.reason()).contains("PUBLICATION_MISMATCH");
-        // Not cached: the honest pointer is still signed, and the wrong one is still refused afterwards.
         assertThat(member.check(EMPTY, point(memberChain, 4), honest).verdict()).isEqualTo(Verdict.SIGN);
         assertThat(member.check(EMPTY, point(memberChain, 4), wrongHash).verdict()).isEqualTo(Verdict.REFUSED);
-        // A CID that is not the member's in-house CID of its own bytes is refused too.
         PublicationPointerV1 wrongCid = new PublicationPointerV1(honest.contentHash(), honest.size(),
                 List.of(new byte[] {1, 2, 3}), List.of(), honest.baseRoot(), Optional.empty(), Optional.empty());
         assertThat(member.check(EMPTY, point(memberChain, 4), wrongCid).verdict()).isEqualTo(Verdict.REFUSED);
@@ -142,10 +162,9 @@ class AnchorPublicationGateTest {
     void aKuboCidMismatchMakesOnlyThatIpfsTargetUnavailable() throws Exception {
         Backing kubo = new Backing(true);
         kubo.reportedCid = "bafkreiwrongwrongwrongwrongwrongwrongwrongwrongwrongwrongwr";
-        List<PublicationStores.Target> three = List.of(target("a", a), target("b", b), target("k", kubo));
-        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 0, three);
-        Ready ready = publish(leader, 4);
-        PublicationPointerV1 pointer = leader.pointerForRound(ready);
+        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 0, List.of(target("a", a),
+                target("b", b), target("k", kubo)));
+        PublicationPointerV1 pointer = leader.pointerForRound(publish(leader, 4));
         assertThat(pointer.cids()).hasSize(1);
         assertThat(leader.statusMap().get("cidMismatch")).isEqualTo(List.of("k"));
         AnchorPublicationGate member = gate(memberChain, "member", settings(2), 0, List.of(target("a", a),
@@ -155,12 +174,10 @@ class AnchorPublicationGateTest {
 
     @Test
     void theOverrideLowersTheFloorToOneNeverZeroAndOnlyForMatchingBytes() throws Exception {
-        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 0, List.of(target("a", a),
-                target("b", b)));
+        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 0, ab());
         PublicationPointerV1 pointer = leader.pointerForRound(publish(leader, 5));
         b.down.set(true);
-        AnchorPublicationGate member = gate(memberChain, "member", settings(2), 0, List.of(target("a", a),
-                target("b", b)));
+        AnchorPublicationGate member = gate(memberChain, "member", settings(2), 0, ab());
         assertThat(member.check(EMPTY, point(memberChain, 5), pointer).verdict()).isEqualTo(Verdict.PENDING);
         assertThatThrownBy(() -> member.setOverride(clock.get() + AnchorPublicationGate.OVERRIDE_MAX_MS + 1, "x"))
                 .hasMessageContaining("24 hours");
@@ -168,88 +185,118 @@ class AnchorPublicationGateTest {
         assertThatThrownBy(() -> member.setOverride(clock.get() + 60_000, " ")).hasMessageContaining("reason");
         member.setOverride(clock.get() + 3_600_000, "store b outage, incident 7");
         assertThat(member.effectiveMinRetrievable()).isEqualTo(1);
-        clock.addAndGet(AnchorPublicationGate.BACKOFF_MIN_MS);
         assertThat(member.check(EMPTY, point(memberChain, 5), pointer).verdict()).isEqualTo(Verdict.SIGN);
         assertThat(member.statusMap()).containsEntry("overriddenSignatures", 1L).containsEntry("overrideActive", true);
-        // Still only for this member's own bytes.
         PublicationPointerV1 other = PublicationPointerV1.of(new ObjectDigest(new byte[32], 1, new byte[] {1}),
                 EMPTY.root(), false);
         assertThat(member.check(EMPTY, point(memberChain, 5), other).verdict()).isEqualTo(Verdict.REFUSED);
-        // With zero stores up, the override never signs.
         a.down.set(true);
-        AnchorPublicationGate fresh = gate(memberChain, "member-2", settings(2), 0, List.of(target("a", a),
-                target("b", b)));
+        AnchorPublicationGate fresh = gate(memberChain, "member-2", settings(2), 0, ab());
         fresh.setOverride(clock.get() + 3_600_000, "both down");
         assertThat(fresh.check(EMPTY, point(memberChain, 5), pointer).verdict()).isEqualTo(Verdict.PENDING);
-        // It expires by itself.
         clock.addAndGet(3_600_001);
         assertThat(member.effectiveMinRetrievable()).isEqualTo(2);
         assertThat(member.clearOverride()).isFalse();
     }
 
-    // ------------------------------------------------------------------ leader (D1, G1)
+    // ------------------------------------------------------------------ leader (D1, G1, G3)
+
+    /** G1: an expired or cleared override stops the leader signing a target read back from one store. */
+    @Test
+    void theLeaderRechecksTheFloorBeforeEverySignature() throws Exception {
+        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 0, ab());
+        leader.setOverride(clock.get() + 3_600_000, "b down");
+        b.down.set(true);
+        Ready ready = publish(leader, 4);
+        assertThat(ready.counted()).isEqualTo(1);
+        assertThat(leader.floorHolds(ready)).isTrue();
+        leader.clearOverride();
+        assertThat(leader.floorHolds(ready)).isFalse();
+        assertThat(leader.leaderTarget(EMPTY, 0, 4, true, OptionalLong.empty())).isEmpty();
+        b.down.set(false);
+        clock.addAndGet(AnchorPublicationGate.BACKOFF_MIN_MS);
+        assertThat(leader.leaderTarget(EMPTY, 0, 4, true, OptionalLong.empty()))
+                .hasValueSatisfying(again -> assertThat(again.counted()).isEqualTo(2));
+    }
 
     @Test
     void d1TheLeaderKeepsItsPinnedTargetWhileMembersVerifyAndAbandonsItOnlyAfterTwiceTheVerifyTimeout()
             throws Exception {
         AnchorPublicationSettings settings = settings(2);
-        AnchorPublicationGate leader = gate(leaderChain, "leader", settings, 0, List.of(target("a", a),
-                target("b", b)));
-        Ready first = publish(leader, 4);
-        // The tip moves on (publish interval shorter than the members' verify time): the target stays pinned.
+        AnchorPublicationGate leader = gate(leaderChain, "leader", settings, 0, ab());
+        publish(leader, 4);
         for (long tip = 5; tip <= 6; tip++) {
             clock.addAndGet(settings.verifyTimeoutMs() / 2);
             assertThat(leader.leaderTarget(EMPTY, 0, tip, true, OptionalLong.empty()))
                     .hasValueSatisfying(ready -> assertThat(ready.target().height()).isEqualTo(4));
         }
-        // Confirmed on L1: the next target is computed only now, from the new base.
-        Point anchored = point(leaderChain, 4);
-        assertThat(leader.leaderTarget(anchored, 4, 6, true, OptionalLong.empty()))
+        assertThat(leader.leaderTarget(point(leaderChain, 4), 4, 6, true, OptionalLong.empty()))
                 .hasValueSatisfying(ready -> {
                     assertThat(ready.base().height()).isEqualTo(4);
                     assertThat(ready.target().height()).isEqualTo(6);
                 });
-        // Not confirmed within 2 x verify-timeout: abandoned, and re-pinned at the tip.
-        AnchorPublicationGate other = gate(leaderChain, "leader-2", settings, 0, List.of(target("a", a),
-                target("b", b)));
+        AnchorPublicationGate other = gate(leaderChain, "leader-2", settings, 0, ab());
         assertThat(other.leaderTarget(EMPTY, 0, 3, true, OptionalLong.empty())).isPresent();
         clock.addAndGet(2 * settings.verifyTimeoutMs() + 1);
         assertThat(other.leaderTarget(EMPTY, 0, 6, true, OptionalLong.empty()))
                 .hasValueSatisfying(ready -> assertThat(ready.target().height()).isEqualTo(6));
-        assertThat(first.target().height()).isEqualTo(4);
     }
 
     @Test
     void g1TheLeaderCatchesUpInStepsUnderTheCapAndTheHintComesFirst() throws Exception {
         long whole = changeSetBytes(leaderChain, EMPTY, point(leaderChain, 6));
         long cap = whole / 3;
-        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 0, List.of(target("a", a),
-                target("b", b)), cap);
+        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 0, ab(), cap);
         Point base = EMPTY;
-        long anchored = 0;
         int steps = 0;
-        while (anchored < 6) {
-            Ready ready = leader.leaderTarget(base, anchored, 6, true, OptionalLong.empty()).orElseThrow();
+        while (base.height() < 6) {
+            Ready ready = leader.leaderTarget(base, base.height(), 6, true, OptionalLong.empty()).orElseThrow();
             assertThat(ready.export().digest().size()).isLessThanOrEqualTo(Math.max(cap,
                     changeSetBytes(leaderChain, base, point(leaderChain, base.height() + 1))));
             assertThat(ready.target().height()).isGreaterThan(base.height());
             base = ready.target();
-            anchored = base.height();
             steps++;
         }
         assertThat(steps).isGreaterThan(1);
-        // Trigger (c): the hint (a resume height) is anchored before the tip.
-        AnchorPublicationGate hinted = gate(leaderChain, "hinted", settings(2), 0, List.of(target("a", a),
-                target("b", b)));
+        AnchorPublicationGate hinted = gate(leaderChain, "hinted", settings(2), 0, ab());
         assertThat(hinted.leaderTarget(point(leaderChain, 2), 2, 6, true, OptionalLong.of(3)))
                 .hasValueSatisfying(ready -> assertThat(ready.target().height()).isEqualTo(3));
+    }
+
+    /** G3: a measurement past the 4 GiB format limit shrinks the step; a base rollback re-measures. */
+    @Test
+    void anOversizedBacklogShrinksTheStepAndARolledBackBaseIsRemeasured() throws Exception {
+        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 0, ab());
+        leader.measureWith((base, target) -> {
+            if (target.height() - base.height() > 2) {
+                throw new FormatLimitExceededException("change set exceeds the 4 GiB format limit");
+            }
+            return 1;
+        });
+        Ready first = leader.leaderTarget(EMPTY, 0, 6, true, OptionalLong.empty()).orElseThrow();
+        assertThat(first.target().height()).isLessThanOrEqualTo(2);
+        assertThat(first.catchUp()).isTrue();
+        assertThat(leader.statusMap()).containsEntry("publicationFailures", 0L);
+
+        AnchorPublicationGate rebased = gate(leaderChain, "rebased", settings(2), 0, ab());
+        Ready pinned = rebased.leaderTarget(point(leaderChain, 1), 1, 6, true, OptionalLong.empty()).orElseThrow();
+        assertThat(pinned.target().height()).isEqualTo(6);
+        rebased.measureWith((base, target) -> {
+            if (target.height() - base.height() > 1) {
+                throw new FormatLimitExceededException("change set exceeds the 4 GiB format limit");
+            }
+            return 1;
+        });
+        // The base advance rolled back to height 0: the pinned target is measured again from the restored base.
+        Ready again = rebased.leaderTarget(EMPTY, 0, 6, true, OptionalLong.empty()).orElseThrow();
+        assertThat(again.base().height()).isZero();
+        assertThat(again.target().height()).isEqualTo(1);
     }
 
     @Test
     void aPublicationOutageLeavesNoTargetReadyAndRetriesWithBackoff() throws Exception {
         a.down.set(true);
-        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 0, List.of(target("a", a),
-                target("b", b)));
+        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 0, ab());
         assertThat(leader.leaderTarget(EMPTY, 0, 4, true, OptionalLong.empty())).isEmpty();
         assertThat(leader.statusMap()).containsEntry("targetState", "FAILED").containsEntry("publicationFailures",
                 1L);
@@ -259,89 +306,122 @@ class AnchorPublicationGateTest {
         assertThat(leader.leaderTarget(EMPTY, 0, 4, true, OptionalLong.empty())).isPresent();
     }
 
-    // ------------------------------------------------------------------ checkpoints and attestation (G8)
+    /** G16: publication reads first and writes only to targets that lack the object. */
+    @Test
+    void publicationWritesOnlyToTargetsThatLackTheObject() throws Exception {
+        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 0, ab());
+        publish(leader, 4);
+        assertThat(a.puts.get() + b.puts.get()).isEqualTo(2);
+        b.objects.clear();
+        AnchorPublicationGate again = gate(leaderChain, "again", settings(2), 0, ab());
+        publish(again, 4);
+        assertThat(a.puts.get()).isEqualTo(1);
+        assertThat(b.puts.get()).isEqualTo(2);
+    }
+
+    // ------------------------------------------------------------------ checkpoints and attestation (G8, G14, P4-1)
 
     @Test
     void g8FieldSevenOnlyInTheFirstTwoRoundsOfAtMostThreeTargetsAndNeverOnACatchUpStep() throws Exception {
-        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 2, List.of(target("a", a),
-                target("b", b)));
-        // The advance 0 -> 2 crosses the interval (K = 2): its root is a checkpoint root, leased when built.
-        Ready toTwo = publish(leader, 2);
-        leader.tick(2); // the advance is L1-stable: export, publish, read back
-        assertThat(leader.worker().newestReadyCheckpoint()).isPresent();
-        leader.anchored(2, toTwo.target().root());
-        Point two = point(leaderChain, 2);
+        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 2, ab());
+        Point two = readyCheckpoint(leader, 2);
         Ready next = leader.leaderTarget(two, 2, 3, true, OptionalLong.empty()).orElseThrow();
+        PublicationPointerV1 first = leader.pointerForRound(next);
+        assertThat(first.attestation()).isPresent();
+        leader.roundBound(3, "aa".repeat(32), first);
         assertThat(leader.pointerForRound(next).attestation()).isPresent();
-        assertThat(leader.pointerForRound(next).attestation()).isPresent();
-        assertThat(leader.pointerForRound(next).attestation()).isEmpty(); // a third round: omitted
+        PublicationPointerV1 third = leader.pointerForRound(next);
+        assertThat(third.attestation()).isEmpty();
+        // P4-1: the round without field 7 replaces the binding; its confirmation attests nothing.
+        leader.roundBound(3, "cc".repeat(32), third);
+        leader.anchored(3, 3, point(leaderChain, 3).root(), "cc".repeat(32), 300);
+        assertThat(leader.worker().statusMap()).doesNotContainKey("attestedCheckpointHeight");
         // Two more targets may try; the fourth gives up (the next checkpoint supersedes it).
         for (long height = 4; height <= 6; height++) {
-            Ready later = new Ready(two, point(leaderChain, height), next.export(), false);
+            Ready later = new Ready(two, point(leaderChain, height), next.export(), false, 2);
             boolean attached = leader.pointerForRound(later).attestation().isPresent();
             assertThat(attached).as("target " + height).isEqualTo(height < 6);
         }
-        // A catch-up step never carries it.
-        AnchorPublicationGate fresh = gate(leaderChain, "fresh", settings(2), 2, List.of(target("a", a),
-                target("b", b)));
-        publish(fresh, 2);
-        fresh.tick(2);
-        Ready catchUp = new Ready(two, point(leaderChain, 3), next.export(), true);
+        AnchorPublicationGate fresh = gate(leaderChain, "fresh", settings(2), 2, ab());
+        readyCheckpoint(fresh, 2);
+        Ready catchUp = new Ready(two, point(leaderChain, 3), next.export(), true, 2);
         assertThat(fresh.pointerForRound(catchUp).attestation()).isEmpty();
+    }
+
+    /** P4-1: only the exact transaction that carried field 7 attests, when it confirms. */
+    @Test
+    void anAttestationIsBoundToTheTransactionThatCarriedIt() throws Exception {
+        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 2, ab());
+        Point two = readyCheckpoint(leader, 2);
+        Ready next = leader.leaderTarget(two, 2, 3, true, OptionalLong.empty()).orElseThrow();
+        PublicationPointerV1 attested = leader.pointerForRound(next);
+        leader.roundBound(3, "aa".repeat(32), attested);
+        // Another transaction at that height confirms (a rebuilt round): no attestation.
+        leader.anchored(3, 3, point(leaderChain, 3).root(), "bb".repeat(32), 300);
+        assertThat(leader.worker().statusMap()).doesNotContainKey("attestedCheckpointHeight");
+        AnchorPublicationGate other = gate(leaderChain, "other", settings(2), 2, ab());
+        readyCheckpoint(other, 2);
+        PublicationPointerV1 bound = other.pointerForRound(next);
+        other.roundBound(3, "aa".repeat(32), bound);
+        other.anchored(3, 3, point(leaderChain, 3).root(), "aa".repeat(32), 300);
+        assertThat(other.worker().statusMap()).containsEntry("attestedCheckpointHeight", 2L);
+    }
+
+    /** G14: rounds count by spend, so a checkpoint ready only at round 3 waits for the next target. */
+    @Test
+    void attestationRoundsCountEveryRoundOnTheTarget() throws Exception {
+        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 2, ab());
+        Ready toTwo = publish(leader, 2);
+        Point two = toTwo.target();
+        Ready next = leader.leaderTarget(two, 2, 3, true, OptionalLong.empty()).orElseThrow();
+        assertThat(leader.pointerForRound(next).attestation()).isEmpty(); // round 1: not ready yet
+        assertThat(leader.pointerForRound(next).attestation()).isEmpty(); // round 2
+        leader.anchored(1, 2, two.root(), "21".repeat(32), 200);
+        leader.tick(2); // now ready
+        assertThat(leader.worker().newestReadyCheckpoint()).isPresent();
+        assertThat(leader.pointerForRound(next).attestation()).as("round 3").isEmpty();
+        Ready later = new Ready(two, point(leaderChain, 4), next.export(), false, 2);
+        assertThat(leader.pointerForRound(later).attestation()).isPresent();
     }
 
     @Test
     void aMemberSignsAnAttestationOfItsOwnExportRefusesAnotherAndHasNoExportForAnUnknownCheckpoint()
             throws Exception {
-        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 2, List.of(target("a", a),
-                target("b", b)));
-        Ready toTwo = publish(leader, 2);
-        leader.tick(2);
-        leader.anchored(2, toTwo.target().root());
-        Point two = point(leaderChain, 2);
+        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 2, ab());
+        Point two = readyCheckpoint(leader, 2);
         Ready next = leader.leaderTarget(two, 2, 3, true, OptionalLong.empty()).orElseThrow();
         PublicationPointerV1 attested = leader.pointerForRound(next);
         assertThat(attested.attestation()).isPresent();
-
-        AnchorPublicationGate member = gate(memberChain, "member", settings(2), 2, List.of(target("a", a),
-                target("b", b)));
-        // Without a lease (a restart lost it): NO_EXPORT, no signature.
+        AnchorPublicationGate member = gate(memberChain, "member", settings(2), 2, ab());
         assertThat(member.check(two, point(memberChain, 3), attested).verdict()).isEqualTo(Verdict.NO_EXPORT);
-        // With the lease taken when verifyAdvance passed: its own export is made on demand and matches.
         member.advanceVerified(0, point(memberChain, 2));
         assertThat(member.check(two, point(memberChain, 3), attested).verdict()).isEqualTo(Verdict.SIGN);
-        // A different manifest is refused.
         PublicationPointerV1.Attestation forged = new PublicationPointerV1.Attestation(two.root(), new byte[32], 9,
                 new byte[] {1});
         PublicationPointerV1 bad = PublicationPointerV1.of(next.export().digest(), two.root(), false)
                 .withAttestation(forged);
         assertThat(member.check(two, point(memberChain, 3), bad).verdict()).isEqualTo(Verdict.REFUSED);
-        // The confirmed advance attests the checkpoint on the member too.
-        member.signedAttestation(3, attested.attestation().get());
-        member.anchored(3, point(memberChain, 3).root());
+        member.roundBound(3, "dd".repeat(32), attested);
+        member.anchored(3, 3, point(memberChain, 3).root(), "dd".repeat(32), 300);
         assertThat(member.worker().statusMap()).containsEntry("attestedCheckpointHeight", 2L);
     }
 
     @Test
     void g8AnUnattestableCheckpointDelaysAnchoringByAtMostTheBoundedRounds() throws Exception {
-        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 2, List.of(target("a", a),
-                target("b", b)));
-        publish(leader, 2);
-        leader.tick(2);
-        Point two = point(leaderChain, 2);
+        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 2, ab());
+        Point two = readyCheckpoint(leader, 2);
         int roundsWithFieldSeven = 0;
         int rounds = 0;
-        // Every member answers NO_EXPORT, so each round carrying field 7 fails; rounds without it succeed at once.
         for (long target = 3; target <= 6; target++) {
             Ready ready = new Ready(two, point(leaderChain, target), leader.worker().exportChangeSet(two,
-                    point(leaderChain, target)), false);
+                    point(leaderChain, target)), false, 2);
             while (true) {
                 rounds++;
                 if (leader.pointerForRound(ready).attestation().isPresent()) {
                     roundsWithFieldSeven++;
-                    continue; // a failed round
+                    continue; // NO_EXPORT everywhere: a failed round
                 }
-                break; // anchored without field 7
+                break;
             }
         }
         assertThat(roundsWithFieldSeven).isEqualTo(AnchorPublicationGate.ATTESTATION_ROUNDS_PER_TARGET
@@ -349,13 +429,24 @@ class AnchorPublicationGateTest {
         assertThat(rounds - 4).isEqualTo(roundsWithFieldSeven);
     }
 
-    // ------------------------------------------------------------------ backfill (G6) and the reduced label (R16)
+    /** G6: an abandoned target's unconfirmed checkpoint lease is dropped once a later advance confirms. */
+    @Test
+    void anAbandonedTargetsCheckpointIsNeverExported() throws Exception {
+        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 2, ab());
+        publish(leader, 2); // leases the checkpoint at 2, never confirmed
+        assertThat(leader.worker().checkpoint(point(leaderChain, 2).root())).isPresent();
+        leader.anchored(1, 3, point(leaderChain, 3).root(), "33".repeat(32), 300);
+        leader.tick(3);
+        assertThat(leader.worker().checkpoint(point(leaderChain, 2).root())).isEmpty();
+        assertThat(leader.worker().newestReadyCheckpoint()).isEmpty();
+    }
+
+    // ------------------------------------------------------------------ backfill (G6, G7, G8, G13, G16, P4-3, R16)
 
     @Test
     void backfillRepublishesEveryRecordedChangeSetAndClearsTheReducedGuarantee() throws Exception {
-        PublicationStores.Target independent = PublicationTestStores.target("c", c, true);
         AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 0, List.of(target("a", a),
-                target("b", b), independent));
+                target("b", b), PublicationTestStores.target("c", c, true)));
         c.down.set(true);
         Ready ready = publish(leader, 4);
         assertThat(c.objects).isEmpty();
@@ -366,18 +457,11 @@ class AnchorPublicationGateTest {
         leader.worker().backfill();
         assertThat(c.objects).containsKey(ready.export().key());
         assertThat(leader.status().independentStoreLagging()).isFalse();
-        // An attested checkpoint above it ends its backfill duty.
-        leader.worker().checkpointAttested(5, point(leaderChain, 5).root());
-        c.objects.clear();
-        leader.worker().backfill();
-        assertThat(c.objects).isEmpty();
-        assertThat(leader.status().independentStoreLagging()).isFalse();
     }
 
     @Test
     void backfillAfterAnOverrideRestoresMinRetrievable() throws Exception {
-        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 0, List.of(target("a", a),
-                target("b", b)));
+        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 0, ab());
         leader.setOverride(clock.get() + 3_600_000, "b down");
         b.down.set(true);
         Ready ready = publish(leader, 3);
@@ -391,49 +475,305 @@ class AnchorPublicationGateTest {
         assertThat(leader.status().backfillPending()).isFalse();
     }
 
+    /** G16: an object read back correctly is not read again until a failure or requestBackfill. */
+    @Test
+    void backfillReadsOnlyOutstandingWork() throws Exception {
+        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 0, ab());
+        publish(leader, 4);
+        leader.worker().backfill();
+        int reads = a.reads.get() + b.reads.get();
+        leader.worker().backfill();
+        assertThat(a.reads.get() + b.reads.get()).isEqualTo(reads);
+        leader.worker().requestBackfill();
+        leader.worker().backfill();
+        assertThat(a.reads.get() + b.reads.get()).isEqualTo(reads + 2);
+    }
+
+    /** G7: an anchored advance this node never signed or saw is an obligation, from L1. */
+    @Test
+    void backfillCoversAnchoredAdvancesThisNodeNeverSaw() throws Exception {
+        AnchorPublicationGate member = gate(memberChain, "member", settings(2), 0, ab());
+        member.anchored(1, 4, point(memberChain, 4).root(), "44".repeat(32), 100);
+        String key = PublicationKeys.changeSet(identity(memberChain), EMPTY.root(), point(memberChain, 4).root());
+        assertThat(member.worker().obligationKeys()).contains(key);
+        a.down.set(true);
+        b.down.set(true);
+        member.worker().backfill();
+        assertThat(member.status().backfillPending()).as("a missing anchored change set is never healthy").isTrue();
+        a.down.set(false);
+        b.down.set(false);
+        member.worker().requestBackfill();
+        member.worker().backfill();
+        assertThat(a.objects).containsKey(key);
+        assertThat(b.objects).containsKey(key);
+        assertThat(member.status().backfillPending()).isFalse();
+    }
+
+    /** G8: after a restart the local spool comes first; a corrupt spool is replaced only by verified bytes. */
+    @Test
+    void aRestartedWorkerBackfillsFromItsSpoolAndReplacesACorruptCopyOnlyWithVerifiedBytes() throws Exception {
+        AnchorPublicationGate first = gate(leaderChain, "leader", settings(2), 0, ab());
+        Ready ready = publish(first, 4);
+        first.close();
+        closing.remove(first);
+        leaderChain.block(List.of("p:ap/claim/x=1"));
+        leaderChain.pruneBefore(leaderChain.height()); // height 4 is no longer retained: no re-export
+        a.objects.clear();
+        b.objects.clear();
+        AnchorPublicationGate restarted = gate(leaderChain, "leader", settings(2), 0, ab());
+        restarted.worker().backfill();
+        assertThat(a.objects).containsKey(ready.export().key());
+        assertThat(b.objects).containsKey(ready.export().key());
+
+        Path spooled = dir.resolve("spool-leader").resolve(ready.export().key().replace('/', '_'));
+        Files.write(spooled, new byte[] {1, 2, 3});
+        a.objects.clear();
+        restarted.worker().requestBackfill();
+        restarted.worker().backfill();
+        assertThat(a.objects).containsKey(ready.export().key());
+        assertThat(ObjectDigest.of(Files.readAllBytes(spooled)).sameBytes(ready.export().digest())).isTrue();
+    }
+
+    /** G13: an IPFS mirror recovers only with the expected CID pinned; mirror=false followers never write. */
+    @Test
+    void anIpfsMirrorRecoversOnlyWithTheExpectedPinAndANonMirrorNeverWrites() throws Exception {
+        Backing kubo = new Backing(true);
+        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 0, List.of(target("a", a),
+                target("b", b), PublicationTestStores.target("k", kubo, true)));
+        publish(leader, 4);
+        kubo.pinnedCid = "bafkreilostlostlostlostlostlostlostlostlostlostlostlostlo";
+        leader.worker().requestBackfill();
+        leader.worker().backfill();
+        assertThat(leader.status().independentStoreLagging()).isTrue();
+        kubo.pinnedCid = null;
+        leader.worker().requestBackfill();
+        leader.worker().backfill();
+        assertThat(leader.status().independentStoreLagging()).isFalse();
+
+        AnchorPublicationGate follower = gate(memberChain, "follower", settings(2), 0, ab());
+        follower.worker().role(false, false);
+        follower.anchored(1, 5, point(memberChain, 5).root(), "55".repeat(32), 100);
+        int puts = a.puts.get() + b.puts.get();
+        follower.worker().backfill();
+        assertThat(a.puts.get() + b.puts.get()).isEqualTo(puts);
+    }
+
+    /** G6: the cutoff moves only for a stable, retrievable attested checkpoint, and returns on a rollback. */
+    @Test
+    void theBackfillCutoffFollowsCanonicalStableRetrievableAttestations() throws Exception {
+        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 2, ab());
+        Point two = readyCheckpoint(leader, 2);
+        Ready next = leader.leaderTarget(two, 2, 3, true, OptionalLong.empty()).orElseThrow();
+        PublicationPointerV1 attested = leader.pointerForRound(next);
+        leader.roundBound(3, "ab".repeat(32), attested);
+        leader.anchored(3, 3, point(leaderChain, 3).root(), "ab".repeat(32), 300);
+        String firstKey = PublicationKeys.changeSet(identity(leaderChain), EMPTY.root(), two.root());
+        leader.tick(2);
+        leader.worker().backfill();
+        assertThat(leader.worker().backfillCutoff()).as("the attesting advance is not L1-stable yet").isZero();
+        leader.tick(3);
+        leader.worker().backfill();
+        assertThat(leader.worker().backfillCutoff()).isEqualTo(2);
+        assertThat(leader.worker().obligationKeys()).doesNotContain(firstKey);
+        assertThat(dir.resolve("spool-leader").resolve(firstKey.replace('/', '_'))).doesNotExist();
+        leader.onL1Rollback(250);
+        assertThat(leader.worker().backfillCutoff()).isZero();
+        assertThat(leader.worker().statusMap()).doesNotContainKey("attestedCheckpointHeight");
+        assertThat(Files.readString(dir.resolve("spool-leader").resolve("attested.idx"))).isBlank();
+    }
+
+    /** P4-3: unrecorded member exports, checkpoint parts and stray files leave the spool. */
+    @Test
+    void theSpoolIsCleaned() throws Exception {
+        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 2, ab());
+        readyCheckpoint(leader, 2);
+        try (Stream<Path> files = Files.list(dir.resolve("spool-leader"))) {
+            assertThat(files.map(path -> path.getFileName().toString())).noneMatch(name -> name.contains("-part-"))
+                    .anyMatch(name -> name.endsWith("-manifest"));
+        }
+        AnchorPublicationGate member = gate(memberChain, "member", settings(2), 0, ab());
+        PublicationPointerV1 wrong = PublicationPointerV1.of(new ObjectDigest(new byte[32], 1, new byte[] {1}),
+                EMPTY.root(), false);
+        assertThat(member.check(EMPTY, point(memberChain, 4), wrong).verdict()).isEqualTo(Verdict.REFUSED);
+        Path memberSpool = dir.resolve("spool-member");
+        String key = PublicationKeys.changeSet(identity(memberChain), EMPTY.root(), point(memberChain, 4).root());
+        assertThat(memberSpool.resolve(key.replace('/', '_'))).exists();
+        member.anchored(5, 5, point(memberChain, 5).root(), "55".repeat(32), 100);
+        assertThat(memberSpool.resolve(key.replace('/', '_'))).doesNotExist();
+        Files.writeString(memberSpool.resolve("stray.part"), "x");
+        member.close();
+        closing.remove(member);
+        gate(memberChain, "member", settings(2), 0, ab());
+        assertThat(memberSpool.resolve("stray.part")).doesNotExist();
+    }
+
+    // ------------------------------------------------------------------ production executors (G4, G9, G18)
+
+    /** G4: a hung store call is cancelled at publish-timeout-ms; the target fails with backoff. */
+    @Test
+    void aHungStoreIsCancelledAtThePublishTimeout() throws Exception {
+        CountDownLatch release = new CountDownLatch(1);
+        a.entered = new CountDownLatch(1);
+        a.block = release;
+        try {
+            AnchorPublicationGate leader = productionGate(leaderChain, "hung", timeouts(500));
+            assertThat(leader.leaderTarget(EMPTY, 0, 4, true, OptionalLong.empty())).isEmpty();
+            assertThat(a.entered.await(10, TimeUnit.SECONDS)).isTrue();
+            awaitState(leader, "FAILED");
+            awaitTrue(() -> a.interrupts.get() > 0);
+        } finally {
+            release.countDown();
+        }
+    }
+
+    /** G4/G18: an abandoned job stuck in uninterruptible I/O never blocks the next one. */
+    @Test
+    void anAbandonedStuckJobNeverBlocksTheNextOne() throws Exception {
+        CountDownLatch release = new CountDownLatch(1);
+        AnchorPublicationSettings slow = timeouts(60_000);
+        for (Backing backing : List.of(a, b)) {
+            backing.entered = new CountDownLatch(1);
+            backing.uninterruptible = true;
+            backing.block = release;
+        }
+        try {
+            AnchorPublicationGate leader = productionGate(leaderChain, "stuck", slow);
+            assertThat(leader.leaderTarget(EMPTY, 0, 3, true, OptionalLong.empty())).isEmpty();
+            assertThat(a.entered.await(10, TimeUnit.SECONDS)).isTrue();
+            a.block = null;
+            b.block = null;
+            clock.addAndGet(2 * slow.verifyTimeoutMs() + 1);
+            awaitTrue(() -> leader.leaderTarget(EMPTY, 0, 6, true, OptionalLong.empty()).isPresent());
+            assertThat(leader.leaderTarget(EMPTY, 0, 6, true, OptionalLong.empty()).orElseThrow().target()
+                    .height()).isEqualTo(6);
+            assertThat(release.getCount()).as("the abandoned job is still stuck").isEqualTo(1);
+        } finally {
+            release.countDown();
+        }
+    }
+
+    /** G9: closing stops running exports and waits for them, so the ledger never closes under one. */
+    @Test
+    void closeWaitsForRunningExports() throws Exception {
+        for (int i = 0; i < 20; i++) {
+            leaderChain.randomBlock(new Random(500 + i), 200, PREFIXES);
+        }
+        AnchorPublicationGate leader = productionGate(leaderChain, "stopping", timeouts(600_000));
+        StatePublicationWorker worker = leader.worker();
+        Point tip = point(leaderChain, leaderChain.height());
+        CountDownLatch started = new CountDownLatch(1);
+        AtomicReference<Throwable> ended = new AtomicReference<>();
+        Thread exporter = Thread.ofPlatform().start(() -> {
+            try {
+                while (true) {
+                    started.countDown();
+                    worker.changeSetSize(EMPTY, tip);
+                }
+            } catch (Throwable stop) {
+                ended.set(stop);
+            }
+        });
+        assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+        exporter.interrupt(); // what shutdownNow does to a job thread
+        leader.close();
+        closing.remove(leader);
+        assertThat(worker.quiescent()).isTrue();
+        exporter.join(10_000);
+        assertThat(ended.get()).isInstanceOf(CancellationException.class);
+        assertThatThrownBy(() -> worker.changeSetSize(EMPTY, tip))
+                .isInstanceOf(CancellationException.class);
+    }
+
+    AnchorPublicationSettings timeouts(long publishTimeoutMs) {
+        return new AnchorPublicationSettings(true, false, true, 2, List.of(), true, publishTimeoutMs, 600_000,
+                false, false, OptionalLong.empty());
+    }
+
+    AnchorPublicationGate productionGate(PublishedStateChain chain, String name, AnchorPublicationSettings settings)
+            throws Exception {
+        return gate(chain, name, settings, 0, ab(), AnchorPublicationGate.STEP_CAP_BYTES,
+                Executors.newVirtualThreadPerTaskExecutor(), Executors.newVirtualThreadPerTaskExecutor(),
+                Executors.newVirtualThreadPerTaskExecutor());
+    }
+
+    static void awaitState(AnchorPublicationGate gate, String state) throws InterruptedException {
+        awaitTrue(() -> state.equals(gate.statusMap().get("targetState")));
+    }
+
+    static void awaitTrue(BooleanSupplier condition) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+        while (!condition.getAsBoolean()) {
+            assertThat(System.nanoTime() < deadline).as("condition within 15 s").isTrue();
+            Thread.sleep(20);
+        }
+    }
+
     // ------------------------------------------------------------------ helpers
 
-    private Ready publish(AnchorPublicationGate leader, long height) {
+    /** Publishes 0 -> {@code height} (a checkpoint root), confirms it on L1 and makes it stable: READY. */
+    Point readyCheckpoint(AnchorPublicationGate gate, long height) throws Exception {
+        Ready ready = publish(gate, height);
+        gate.anchored(1, height, ready.target().root(), "0" + height + "0".repeat(62), 100);
+        gate.tick(height);
+        assertThat(gate.worker().newestReadyCheckpoint()).isPresent();
+        return ready.target();
+    }
+
+    Ready publish(AnchorPublicationGate leader, long height) {
         return leader.leaderTarget(EMPTY, 0, height, true, OptionalLong.empty()).orElseThrow();
     }
 
-    private PublishedStateChain chain(String name) {
+    List<PublicationStores.Target> ab() {
+        return List.of(target("a", a), target("b", b));
+    }
+
+    PublishedStateChain chain(String name) {
         PublishedStateChain chain = new PublishedStateChain(CHAIN, dir.resolve(name), GENESIS);
         closing.add(chain);
         return chain;
     }
 
-    private static Point point(PublishedStateChain chain, long height) {
+    static Point point(PublishedStateChain chain, long height) {
         return new Point(height, chain.root(height));
     }
 
-    private PublicationStores.Target target(String alias, Backing backing) {
+    PublicationStores.Target target(String alias, Backing backing) {
         return PublicationTestStores.target(alias, backing, false);
     }
 
-    private AnchorPublicationSettings settings(int minRetrievable) {
+    AnchorPublicationSettings settings(int minRetrievable) {
         return new AnchorPublicationSettings(true, false, true, minRetrievable, List.of(), true, 600_000, 600_000,
                 false, false, OptionalLong.empty());
     }
 
-    private AnchorPublicationGate gate(PublishedStateChain chain, String name, AnchorPublicationSettings settings,
-                                       long checkpointInterval, List<PublicationStores.Target> targets)
-            throws Exception {
+    static PublicationIdentity identity(PublishedStateChain chain) {
+        return new PublicationIdentity(CHAIN, GENESIS, "writer", "mpf-blake2b256-v1",
+                chain.store().stateCommitmentIdentity().profile().formatFingerprint());
+    }
+
+    AnchorPublicationGate gate(PublishedStateChain chain, String name, AnchorPublicationSettings settings,
+                               long checkpointInterval, List<PublicationStores.Target> targets) throws Exception {
         return gate(chain, name, settings, checkpointInterval, targets, AnchorPublicationGate.STEP_CAP_BYTES);
     }
 
-    private AnchorPublicationGate gate(PublishedStateChain chain, String name, AnchorPublicationSettings settings,
-                                       long checkpointInterval, List<PublicationStores.Target> targets, long cap)
+    AnchorPublicationGate gate(PublishedStateChain chain, String name, AnchorPublicationSettings settings,
+                               long checkpointInterval, List<PublicationStores.Target> targets, long cap)
             throws Exception {
-        PublicationIdentity identity = new PublicationIdentity(CHAIN, GENESIS, "writer", "mpf-blake2b256-v1",
-                chain.store().stateCommitmentIdentity().profile().formatFingerprint());
+        return gate(chain, name, settings, checkpointInterval, targets, cap, new DirectExecutorService(),
+                new DirectExecutorService(), new DirectExecutorService());
+    }
+
+    AnchorPublicationGate gate(PublishedStateChain chain, String name, AnchorPublicationSettings settings,
+                               long checkpointInterval, List<PublicationStores.Target> targets, long cap,
+                               ExecutorService jobs, ExecutorService background, ExecutorService io)
+            throws Exception {
         Path spool = Files.createDirectories(dir.resolve("spool-" + name));
-        StatePublicationWorker worker = new StatePublicationWorker(CHAIN, identity, RULES, checkpointInterval,
+        StatePublicationWorker worker = new StatePublicationWorker(CHAIN, identity(chain), RULES, checkpointInterval,
                 chain.store().stateExporter(), new PublicationStores(targets), false, settings.minRetrievable(),
-                spool, Runnable::run, clock::get, LOG);
+                spool, background, io, clock::get, settings.publishTimeoutMs(), LOG);
         Map<String, Long> longs = new HashMap<>();
         Map<String, byte[]> bytes = new HashMap<>();
-        AnchorPublicationGate gate = new AnchorPublicationGate(CHAIN, worker, settings, Runnable::run, clock::get,
+        AnchorPublicationGate gate = new AnchorPublicationGate(CHAIN, worker, settings, jobs, clock::get,
                 height -> chain.store().block(height).map(block -> block.stateRoot()).orElse(null),
                 new AnchorPublicationGate.Meta() {
                     @Override
@@ -456,12 +796,10 @@ class AnchorPublicationGateTest {
         return gate;
     }
 
-    private static long changeSetBytes(PublishedStateChain chain, Point base, Point target) {
-        PublicationIdentity identity = new PublicationIdentity(CHAIN, GENESIS, "writer", "mpf-blake2b256-v1",
-                chain.store().stateCommitmentIdentity().profile().formatFingerprint());
+    static long changeSetBytes(PublishedStateChain chain, Point base, Point target) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        chain.store().stateExporter().writeChangeSet(identity, RULES, base.height(), base.root(), target.height(),
-                target.root(), out);
+        chain.store().stateExporter().writeChangeSet(identity(chain), RULES, base.height(), base.root(),
+                target.height(), target.root(), out);
         assertThat(ChangeSets.decode(out.toByteArray()).entries()).isNotNull();
         return out.size();
     }

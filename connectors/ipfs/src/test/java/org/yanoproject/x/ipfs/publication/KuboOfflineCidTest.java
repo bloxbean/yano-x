@@ -7,11 +7,13 @@ import org.yanoproject.x.framework.api.appchain.publication.StatePublicationStor
 import org.yanoproject.x.framework.api.appchain.publication.StoreTarget;
 import org.yanoproject.x.framework.publication.UnixFsCid;
 
+import java.io.BufferedOutputStream;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -110,6 +112,50 @@ class KuboOfflineCidTest {
                 }
             }
         }
+    }
+
+    /**
+     * G18: the library's golden boundary vectors (the pattern {@code i mod 251}), streamed through the real store and
+     * Kubo; Kubo's reported CID must be the golden one. Objects above 200 MiB run only with
+     * {@code -Dyano.publication.cid.large=true}.
+     */
+    @Test
+    void kuboReportsTheGoldenBoundaryCids() throws Exception {
+        Path vectors = Path.of("../../framework/publication/src/test/resources/unixfs-cid-vectors.txt");
+        assumeTrue(Files.isRegularFile(vectors), "no golden vector file");
+        boolean large = "true".equals(System.getProperty("yano.publication.cid.large"));
+        byte[] block = new byte[251 * 4096];
+        for (int i = 0; i < block.length; i++) {
+            block[i] = (byte) (i % 251);
+        }
+        int checked = 0;
+        try (StatePublicationStore store = new IpfsPublicationStoreFactory().create(new StoreTarget("c", "ipfs", "k",
+                "ipfs/k", false, Map.of("api-url", "http://127.0.0.1:" + apiPort)))) {
+            for (String line : Files.readAllLines(vectors)) {
+                if (line.isBlank() || line.startsWith("#")) {
+                    continue;
+                }
+                String[] fields = line.trim().split("\\s+");
+                long size = Long.parseLong(fields[0]);
+                if (size > 200L * 1024 * 1024 && !large) {
+                    continue;
+                }
+                Path file = Files.createTempFile(repo, "golden", ".bin");
+                try (OutputStream out = new BufferedOutputStream(Files.newOutputStream(file))) {
+                    for (long written = 0; written < size; ) {
+                        int length = (int) Math.min(block.length, size - written);
+                        out.write(block, 0, length);
+                        written += length;
+                    }
+                }
+                StatePublicationStore.PutResult result = store.put("v1/ns/cs/golden-" + size + ".ysnap", file,
+                        new byte[32], size, new byte[36]);
+                assertThat(result.reportedCid()).as("size " + size).contains(fields[1]);
+                Files.delete(file);
+                checked++;
+            }
+        }
+        assertThat(checked).isGreaterThanOrEqualTo(6);
     }
 
     private static void run(Path binary, String... arguments) throws Exception {

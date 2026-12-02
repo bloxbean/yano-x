@@ -101,6 +101,9 @@ class ScriptAnchorPublicationTest {
     private final AtomicLong l1Slot = new AtomicLong(500);
     private final AtomicLong now = new AtomicLong(ZERO_TIME_MS + 500_000);
     private final AtomicLong stable = new AtomicLong();
+    private final AtomicLong roundClock = new AtomicLong(1_000_000);
+    /** The machine's anchor target hint every node sees (trigger c, and the PAUSED-while-ACTIVE page). */
+    private volatile java.util.function.LongFunction<OptionalLong> hint = anchored -> OptionalLong.empty();
     private final L1View l1 = new L1View();
     private final List<AutoCloseable> closing = new ArrayList<>();
     private final List<AppMessageSigner> signers = List.of(signer("11".repeat(32)), signer("22".repeat(32)),
@@ -183,6 +186,18 @@ class ScriptAnchorPublicationTest {
         assertThat(heartbeat.getBody().getAuxiliaryDataHash()).isNull();
         assertThat(heartbeat.getWitnessSet().getVkeyWitnesses()).hasSize(4);
         confirm(heartbeat, 5_000);
+        // Root age (D8g §1, P4-7): a heartbeat refreshes updatedAtMs, never the root's age.
+        long rootAdvance = datum(second).updatedAtMs();
+        for (ScriptAnchorService node : nodes) {
+            assertThat(node.status()).containsEntry("lastRootAdvanceL1Ms", rootAdvance)
+                    .containsEntry("anchoredPausedWhileCommittedActive", false);
+            assertThat((Long) node.status().get("rootAgeMs")).isGreaterThanOrEqualTo(now.get() - rootAdvance);
+        }
+        hint = anchored -> OptionalLong.of(anchored + 1);
+        for (ScriptAnchorService node : nodes) {
+            assertThat(node.status()).containsEntry("anchoredPausedWhileCommittedActive", true);
+        }
+        hint = anchored -> OptionalLong.empty();
 
         // Recovery: the stores are back; after the backoff the leader publishes and anchors its target.
         outage(false);
@@ -215,6 +230,48 @@ class ScriptAnchorPublicationTest {
             assertThat(rebuilt.checkpointRoot()).contains(chains.get(0).root(4));
             assertThat(rebuilt.changeSetsApplied()).isEqualTo(2);
         }
+    }
+
+    /** P4-5: a failing publication path falls through to the heartbeat. */
+    @Test
+    void aPublicationFailureNeverSuppressesAHeartbeat() throws Exception {
+        cluster(true);
+        blocks(1, 4);
+        bootstrap();
+        confirm(advance(), 200);
+        blocks(5, 6);
+        hint = anchored -> {
+            throw new IllegalStateException("the machine's hint failed");
+        };
+        now.addAndGet(61 * 60_000L);
+        l1Slot.set(5_000);
+        int before = submitted.size();
+        nodes.get(0).tick();
+        assertThat(submitted).hasSize(before + 1);
+        Transaction heartbeat = Transaction.deserialize(submitted.getLast());
+        assertThat(datum(heartbeat).height()).isEqualTo(4);
+        assertThat(heartbeat.getAuxiliaryData()).isNull();
+    }
+
+    /** G11: a submission that never confirms re-plans through the gate: a due heartbeat goes first. */
+    @Test
+    void aSubmissionTimeoutRePlansThroughTheGate() throws Exception {
+        cluster(true);
+        blocks(1, 4);
+        bootstrap();
+        confirm(advance(), 200);
+        blocks(5, 6);
+        Transaction lost = advance();
+        assertThat(datum(lost).height()).isEqualTo(6);
+        roundClock.addAndGet(121_000);
+        // The anchor is due by L1 time (the pin itself is far from its 2 x verify-timeout expiry).
+        l1Slot.set(5_000);
+        int before = submitted.size();
+        nodes.get(0).tick();
+        assertThat(submitted).hasSize(before + 1);
+        Transaction retry = Transaction.deserialize(submitted.getLast());
+        assertThat(datum(retry).height()).as("a heartbeat after the failed target round").isEqualTo(4);
+        assertThat(retry.getAuxiliaryData()).isNull();
     }
 
     @Test
@@ -320,8 +377,9 @@ class ScriptAnchorPublicationTest {
             service.wireCanonicalHashAtSlot(ScriptAnchorPublicationTest::l1Hash);
             service.wireAnchorProfile(V2);
             service.setWallClock(now::get);
+            service.setRoundClock(roundClock::get);
             if (publication) {
-                service.wirePublication(gate(chain, "node-" + i), stable::get, anchored -> OptionalLong.empty());
+                service.wirePublication(gate(chain, "node-" + i), stable::get, anchored -> hint.apply(anchored));
             }
             nodes.add(service);
         }
@@ -341,11 +399,11 @@ class ScriptAnchorPublicationTest {
                 .toList());
         StatePublicationWorker worker = new StatePublicationWorker(CHAIN_ID, identity(chain), RULES, K,
                 chain.store().stateExporter(), stores, false, 2, Files.createDirectories(dir.resolve("spool-" + name)),
-                Runnable::run, now::get, LOG);
+                new DirectExecutorService(), new DirectExecutorService(), now::get, settings.publishTimeoutMs(), LOG);
         worker.role(name.equals("node-0"), true); // node 0 leads; the members mirror
         Map<String, Long> longs = new HashMap<>();
         Map<String, byte[]> bytes = new HashMap<>();
-        return new AnchorPublicationGate(CHAIN_ID, worker, settings, Runnable::run, now::get,
+        return new AnchorPublicationGate(CHAIN_ID, worker, settings, new DirectExecutorService(), now::get,
                 height -> chain.store().block(height).map(AppBlock::stateRoot).orElse(null),
                 new AnchorPublicationGate.Meta() {
                     @Override

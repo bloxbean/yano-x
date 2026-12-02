@@ -551,11 +551,13 @@ public final class CompositeStateMachine implements AppStateMachine {
 
     /** ADR-059 D8g §7 (trigger c): the lowest hint any component names, each read through its own namespace. */
     @Override
-    public OptionalLong anchorTargetHint(AppStateReader committedState, long anchoredHeight) {
+    public OptionalLong anchorTargetHint(AppStateReader committedState, AppStateReader anchoredState,
+                                         long anchoredHeight) {
         OptionalLong lowest = OptionalLong.empty();
         for (ComponentBinding component : runtimeForState(committedState).components()) {
             OptionalLong hint = Objects.requireNonNull(component.product().anchorTargetHint(
                     NamespacedStateViews.reader(component.descriptor().componentId(), committedState),
+                    NamespacedStateViews.reader(component.descriptor().componentId(), anchoredState),
                     anchoredHeight), "component anchorTargetHint");
             if (hint.isPresent() && hint.getAsLong() > anchoredHeight
                     && (lowest.isEmpty() || hint.getAsLong() < lowest.getAsLong())) {

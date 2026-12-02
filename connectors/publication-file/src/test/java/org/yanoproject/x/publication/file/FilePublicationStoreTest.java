@@ -116,6 +116,27 @@ class FilePublicationStoreTest {
         }
     }
 
+    /** G17: a symbolic link planted on a key's path never steers a write or a read outside the store. */
+    @Test
+    void aSymlinkedParentIsRefusedForPutAndOpen() throws Exception {
+        Path root = dir.resolve("linked");
+        Path outside = Files.createDirectories(dir.resolve("outside"));
+        try (StatePublicationStore store = store(root)) {
+            String namespace = KEY.substring(0, KEY.indexOf("/cs/"));
+            Files.createDirectories(root.resolve(namespace));
+            Files.createSymbolicLink(root.resolve(namespace).resolve("cs"), outside);
+            Path source = source("link", "bytes");
+            assertThatThrownBy(() -> store.put(KEY, source, HASH, 5, CID))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("symbolic link");
+            Files.writeString(outside.resolve(KEY.substring(KEY.lastIndexOf('/') + 1)), "planted");
+            assertThatThrownBy(() -> store.open(KEY, Optional.empty(), 100))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("symbolic link");
+            try (Stream<Path> files = Files.list(outside)) {
+                assertThat(files.count()).isEqualTo(1);
+            }
+        }
+    }
+
     @Test
     void readBaseUrlServesTheDirectoryOverHttp() throws Exception {
         Path root = dir.resolve("served");

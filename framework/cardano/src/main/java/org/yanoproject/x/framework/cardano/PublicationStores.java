@@ -1,5 +1,6 @@
 package org.yanoproject.x.framework.cardano;
 
+import org.slf4j.Logger;
 import org.yanoproject.runtime.plugins.PluginProviderRegistry;
 import org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationSettings;
 import org.yanoproject.x.framework.api.appchain.publication.StatePublicationStore;
@@ -54,7 +55,7 @@ final class PublicationStores implements AutoCloseable {
      * @param pluginSettings the chain's settings, where {@code state-publication-stores.<type>.targets.<alias>.*} live
      */
     static PublicationStores open(String chainId, AnchorPublicationSettings settings,
-                                  Map<String, String> pluginSettings, PluginProviderRegistry registry) {
+                                  Map<String, String> pluginSettings, PluginProviderRegistry registry, Logger log) {
         Objects.requireNonNull(registry, "registry");
         List<Target> created = new ArrayList<>();
         try {
@@ -69,6 +70,17 @@ final class PublicationStores implements AutoCloseable {
                                 + AnchorPublicationSettings.property(AnchorPublicationSettings.STORES)));
                 created.add(new Target(store, factory.create(new StoreTarget(chainId, store.type(), store.alias(),
                         store.targetId(), store.independent(), fields(pluginSettings, store)))));
+            }
+            for (Target target : created) {
+                if (!target.store().canRead()) {
+                    // A target without a read endpoint never counts toward min-retrievable.
+                    log.warn("App-chain '{}': publication store '{}' has no read endpoint, so it never counts toward"
+                            + " {}: set {} (for s3, the URL where the deterministic keys resolve, prefix included)",
+                            chainId, target.alias(),
+                            AnchorPublicationSettings.property(AnchorPublicationSettings.MIN_RETRIEVABLE),
+                            AnchorPublicationSettings.storeProperty(target.config(),
+                                    target.store().readEndpointSetting()));
+                }
             }
             return new PublicationStores(created);
         } catch (RuntimeException failure) {

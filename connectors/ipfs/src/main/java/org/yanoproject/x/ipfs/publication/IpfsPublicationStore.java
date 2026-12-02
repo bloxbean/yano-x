@@ -6,6 +6,7 @@ import org.yanoproject.x.framework.api.appchain.publication.StoreTarget;
 import java.io.ByteArrayInputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.io.InputStream;
 import java.io.SequenceInputStream;
 import java.io.UncheckedIOException;
@@ -32,7 +33,8 @@ final class IpfsPublicationStore implements StatePublicationStore {
     /** The fixed {@code add} parameters; they must match the in-house CID computation exactly. */
     static final String ADD_QUERY = "cid-version=1&raw-leaves=true&chunker=size-1048576&hash=sha2-256&pin=true"
             + "&quieter=true&progress=false";
-    private static final Duration TIMEOUT = Duration.ofMinutes(10);
+    private static final Duration PIN_TIMEOUT = Duration.ofMinutes(2);
+    private static final Pattern PINS = Pattern.compile("\"Pins\"\\s*:\\s*\\[\\s*\"([a-z2-7]{8,128})\"");
     private static final Pattern HASH = Pattern.compile("\"Hash\"\\s*:\\s*\"([a-z2-7]{8,128})\"");
     private static final char[] BASE32 = "abcdefghijklmnopqrstuvwxyz234567".toCharArray();
     private static final int MAX_RPC_RESPONSE = 1 << 20;
@@ -58,6 +60,12 @@ final class IpfsPublicationStore implements StatePublicationStore {
                     + target.property("gateway-url") + " (reads)");
         }
         String bearer = target.setting("bearer-token-file").map(file -> token(target, file)).orElse(null);
+        if (bearer != null && (api == null || !"https".equalsIgnoreCase(api.getScheme()))) {
+            // As for the IPFS effect connector: a bearer token is never sent over plain HTTP, loopback included,
+            // and allow-insecure-http does not apply.
+            throw new IllegalArgumentException(target.property("bearer-token-file") + " is set, so "
+                    + target.property("api-url") + " must use https");
+        }
         return new IpfsPublicationStore(api, gateway, bearer);
     }
 
@@ -116,6 +124,21 @@ final class IpfsPublicationStore implements StatePublicationStore {
     }
 
     @Override
+    public boolean canRead() {
+        return gateway != null;
+    }
+
+    @Override
+    public String readEndpointSetting() {
+        return "gateway-url";
+    }
+
+    /** Calls scale with the object: one minute plus one millisecond per KiB. */
+    static Duration timeoutFor(long bytes) {
+        return Duration.ofMillis(60_000 + Math.min(bytes, Long.MAX_VALUE / 2) / 1024);
+    }
+
+    @Override
     public PutResult put(String key, Path file, byte[] contentHash, long size, byte[] cid) throws IOException {
         StatePublicationStore.requireKey(key);
         if (api == null) {
@@ -135,7 +158,7 @@ final class IpfsPublicationStore implements StatePublicationStore {
                         throw new UncheckedIOException(unreadable);
                     }
                 }), head.length + size + tail.length);
-        String added = rpc("add?" + ADD_QUERY, body, "multipart/form-data; boundary=" + boundary);
+        String added = rpc("add?" + ADD_QUERY, body, "multipart/form-data; boundary=" + boundary, timeoutFor(size));
         Matcher matcher = HASH.matcher(added);
         String reported = null;
         while (matcher.find()) {
@@ -144,7 +167,7 @@ final class IpfsPublicationStore implements StatePublicationStore {
         if (reported == null) {
             throw new IOException("Kubo add answered without a CID");
         }
-        rpc("pin/add?recursive=true&arg=" + reported, HttpRequest.BodyPublishers.noBody(), null);
+        rpc("pin/add?recursive=true&arg=" + reported, HttpRequest.BodyPublishers.noBody(), null, timeoutFor(size));
         return new PutResult(PutResult.Outcome.CREATED, Optional.of(reported));
     }
 
@@ -154,12 +177,16 @@ final class IpfsPublicationStore implements StatePublicationStore {
             return Optional.empty();
         }
         String text = text(cid);
-        rpc("pin/add?recursive=true&arg=" + text, HttpRequest.BodyPublishers.noBody(), null);
-        return Optional.of(text);
+        String pinned = rpc("pin/add?recursive=true&arg=" + text, HttpRequest.BodyPublishers.noBody(), null,
+                PIN_TIMEOUT);
+        Matcher matcher = PINS.matcher(pinned);
+        // The CID Kubo reports as pinned; a caller compares it with the expected one before declaring a recovery.
+        return matcher.find() ? Optional.of(matcher.group(1)) : Optional.empty();
     }
 
-    private String rpc(String path, HttpRequest.BodyPublisher body, String contentType) throws IOException {
-        HttpRequest.Builder request = HttpRequest.newBuilder(api.resolve("api/v0/" + path)).timeout(TIMEOUT)
+    private String rpc(String path, HttpRequest.BodyPublisher body, String contentType, Duration timeout)
+            throws IOException {
+        HttpRequest.Builder request = HttpRequest.newBuilder(api.resolve("api/v0/" + path)).timeout(timeout)
                 .POST(body);
         if (contentType != null) {
             request.header("Content-Type", contentType);
@@ -196,7 +223,7 @@ final class IpfsPublicationStore implements StatePublicationStore {
             return Optional.empty();
         }
         HttpRequest request = HttpRequest.newBuilder(gateway.resolve("ipfs/" + text(cid.get())))
-                .timeout(Duration.ofMinutes(2)).GET().build();
+                .timeout(timeoutFor(0)).GET().build();
         HttpResponse<InputStream> response = send(request);
         if (response.statusCode() == 404) {
             response.body().close();
@@ -206,7 +233,7 @@ final class IpfsPublicationStore implements StatePublicationStore {
             response.body().close();
             throw new IOException("the ipfs gateway answered HTTP " + response.statusCode());
         }
-        return Optional.of(bounded(response.body(), maxBytes));
+        return Optional.of(bounded(response.body(), maxBytes, System.nanoTime() + timeoutFor(maxBytes).toNanos()));
     }
 
     /** The text form of a binary CIDv1: multibase base32, lowercase, unpadded. */
@@ -228,12 +255,22 @@ final class IpfsPublicationStore implements StatePublicationStore {
         return text.toString();
     }
 
-    private static InputStream bounded(InputStream in, long limit) {
+    private static InputStream bounded(InputStream in, long limit, long deadlineNanos) {
         return new FilterInputStream(in) {
             private long read;
 
+            private void check() throws IOException {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new InterruptedIOException("the read was cancelled");
+                }
+                if (System.nanoTime() - deadlineNanos > 0) {
+                    throw new InterruptedIOException("the read passed its deadline");
+                }
+            }
+
             @Override
             public int read() throws IOException {
+                check();
                 int value = super.read();
                 if (value >= 0 && ++read > limit) {
                     throw new IOException("the object exceeds the expected " + limit + " bytes");
@@ -243,6 +280,7 @@ final class IpfsPublicationStore implements StatePublicationStore {
 
             @Override
             public int read(byte[] buffer, int offset, int length) throws IOException {
+                check();
                 int n = super.read(buffer, offset, length);
                 if (n > 0 && (read += n) > limit) {
                     throw new IOException("the object exceeds the expected " + limit + " bytes");

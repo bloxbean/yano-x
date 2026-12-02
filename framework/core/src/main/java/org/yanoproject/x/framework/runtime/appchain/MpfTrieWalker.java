@@ -7,6 +7,7 @@ import org.yanoproject.x.framework.api.appchain.codec.CanonicalCborReader;
 
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.concurrent.CancellationException;
 import java.util.function.Consumer;
 
 /**
@@ -164,6 +165,10 @@ final class MpfTrieWalker {
     }
 
     private Node load(byte[] hash) {
+        // ADR-059 addition 14: an export is cooperatively cancellable, so shutdown never closes the store under it.
+        if (Thread.currentThread().isInterrupted()) {
+            throw new CancellationException("state export cancelled");
+        }
         byte[] bytes = store.get(hash);
         if (bytes == null) {
             throw new IllegalStateException("MPF node missing from the store; its root was pruned");

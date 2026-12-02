@@ -1349,6 +1349,7 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
                 scriptService.setCompletionGate(this::l1Reconciled);
                 scriptService.wireAnchorProfile(anchorProfile);
                 scriptService.wireMembershipHandoff(membershipHandoff, this::pendingMembershipHandoff);
+                scriptService.wireAnchorTargetHint(this::anchorTargetHint);
                 createdScriptService = scriptService;
             } catch (Exception e) {
                 log.warn("Script-anchor service unavailable (errorType={})",
@@ -1403,18 +1404,23 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
         PublicationIdentity publicationIdentity = new PublicationIdentity(config.chainId(), identity.genesisId(),
                 config.stateMachineId(), identity.profile().id(), identity.profile().formatFingerprint());
         PublicationStores stores = PublicationStores.open(config.chainId(), settings, config.pluginSettings(),
-                pluginProviders);
+                pluginProviders, log);
         String name = config.chainId();
-        ExecutorService changeSets = Executors.newSingleThreadExecutor(Thread.ofPlatform().daemon()
-                .name("appchain-publication-" + name).factory());
-        ExecutorService checkpoints = Executors.newSingleThreadExecutor(Thread.ofPlatform().daemon()
-                .name("appchain-checkpoint-" + name).factory());
+        // Every job runs on its own virtual thread, so one stuck store call never blocks the next job; each is
+        // bounded by publish-timeout-ms / verify-timeout-ms and cancelled by interrupt.
+        ExecutorService changeSets = Executors.newThreadPerTaskExecutor(Thread.ofVirtual()
+                .name("appchain-publication-" + name + "-", 0).factory());
+        ExecutorService checkpoints = Executors.newThreadPerTaskExecutor(Thread.ofVirtual()
+                .name("appchain-checkpoint-" + name + "-", 0).factory());
+        ExecutorService storeIo = Executors.newThreadPerTaskExecutor(Thread.ofVirtual()
+                .name("appchain-store-io-" + name + "-", 0).factory());
         try {
             StatePublicationWorker worker = new StatePublicationWorker(name, publicationIdentity,
                     DisclosureRules.of(publicationDisclosureRules()),
                     publicationCheckpointIntervalBlocks().orElse(0L), exporter, stores,
                     protocolMagic == MAINNET_PROTOCOL_MAGIC, settings.minRetrievable(),
-                    Path.of(ledgerDirectory() + "-publication"), checkpoints, System::currentTimeMillis, log);
+                    Path.of(ledgerDirectory() + "-publication"), checkpoints, storeIo, System::currentTimeMillis,
+                    settings.publishTimeoutMs(), log);
             AnchorPublicationGate gate = new AnchorPublicationGate(name, worker, settings, changeSets,
                     System::currentTimeMillis, height -> ledgerStore.block(height).map(AppBlock::stateRoot)
                     .orElse(null), new AnchorPublicationGate.Meta() {
@@ -1441,6 +1447,7 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
         } catch (RuntimeException failure) {
             changeSets.shutdownNow();
             checkpoints.shutdownNow();
+            storeIo.shutdownNow();
             stores.close();
             throw failure;
         }
