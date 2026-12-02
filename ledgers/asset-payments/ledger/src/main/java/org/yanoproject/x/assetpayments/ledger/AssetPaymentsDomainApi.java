@@ -35,6 +35,7 @@ import org.yanoproject.x.assets.contracts.SettlementQueries;
 import org.yanoproject.x.assets.contracts.SettlementRecords;
 import org.yanoproject.x.assets.contracts.VaultOutputShape;
 import org.yanoproject.x.assets.contracts.internal.AssetCbor;
+import org.yanoproject.x.framework.api.appchain.AppAnchorCommitment;
 import org.yanoproject.x.framework.api.appchain.AppQueryException;
 import org.yanoproject.x.framework.api.appchain.AppQueryResult;
 import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeKeys;
@@ -357,7 +358,10 @@ final class AssetPaymentsDomainApi implements DomainApi {
         field.put("mode", da.mode());
         field.put("label", da.label());
         field.put("meaning", DataAvailability.Mode.of(da.mode()).meaning());
-        field.put("notices", da.notices());
+        // D7: the committed view is genesis-derived; what this node's own stores add is node-local. TODO(P4): pass
+        // the publication worker's backfill status for the reduced-guarantee text.
+        field.put("notices", DataAvailability.notices(DataAvailability.Mode.of(da.mode()),
+                context.queryService().anchorPublication(chain.id()), false));
         field.put("checkpointIntervalBlocks", da.checkpointIntervalBlocks());
         field.put("receiptsRetention", da.receiptsRetention());
         Map<String, Object> trust = new LinkedHashMap<>();
@@ -557,19 +561,22 @@ final class AssetPaymentsDomainApi implements DomainApi {
     }
 
     /**
-     * ADR-059 D14 (r28): an intent's receipt, an outcome record found through the node's outcome index (source: the
-     * ledger's machine id, or its component id on a composite chain), with its composed proof against the latest
-     * committed root and the framework route ({@code proofPath}) that proves it under the latest L1-anchored root.
+     * ADR-059 D14 (r28): an intent's receipt, the one entry point for receipts (the ledger's state holds none). It is
+     * an outcome record found through the node's outcome index (source: the ledger's machine id, or its component id
+     * on a composite chain), with its composed proof:
      *
      * <ul>
-     *   <li>found: the verified-shape {@code ReceiptV1} view, the record and its proof fields;</li>
+     *   <li>by default against the latest L1-anchored root, with the anchor reference ({@code root.kind=anchored});
+     *       when the chain has no anchor yet, or the receipt is newer than the latest anchor, against the committed
+     *       root of this response, labelled {@code committed, not anchored};</li>
      *   <li>no index row: {@code found=false}, {@code status=NOT_INDEXED}, which is not an authenticated absence
      *       (outcome roots cannot prove that a receipt never existed), and whether the intent's single-use marker is
-     *       still in state ({@code used});</li>
+     *       still in state ({@code used}), read at the same committed point;</li>
      *   <li>{@code height} and {@code ordinal} (from a saved receipt) whose rows retention removed: 410
-     *       {@code PRUNED}; a saved proof still verifies against its own anchor;</li>
-     *   <li>a leaf whose unpruned rows are missing, or a record that is not this intent's receipt: 500
-     *       {@code INTEGRITY}.</li>
+     *       {@code PRUNED}; a saved proof still verifies against its own anchor. 410 {@code STATE_PRUNED} when the
+     *       root's proofs were pruned here, 409 {@code NO_ROOT} when this node has no block at the root;</li>
+     *   <li>a leaf whose unpruned rows are missing, or a record that is not this intent's receipt: the
+     *       {@code INTEGRITY} failure, which the host maps to 500.</li>
      * </ul>
      */
     private DomainApiResponse receipt(Chain chain, Hash32 intentId, Map<String, List<String>> query) {
@@ -583,12 +590,16 @@ final class AssetPaymentsDomainApi implements DomainApi {
         OptionalInt recordOrdinal = ordinal.map(value -> OptionalInt.of((int) parseLong(value, "ordinal", 0,
                 OutcomeKeys.MAX_OUTCOMES_PER_BLOCK - 1))).orElse(OptionalInt.empty());
         String source = receiptSource(chain);
-        OutcomeProofLookup lookup;
-        try {
-            lookup = context.queryService().outcomeProof(chain.id(), source, intentId.bytes(), recordHeight,
-                    recordOrdinal);
-        } catch (IllegalStateException integrity) {
-            return error(500, "INTEGRITY", integrity.getMessage());
+        long committed = chain.result().committedHeight();
+        // P3-2: the latest anchored root by default, never one past this response's committed point.
+        Optional<AppAnchorCommitment> anchor = context.queryService().latestAnchor(chain.id())
+                .filter(found -> found.anchoredHeight() >= 1 && found.anchoredHeight() <= committed);
+        OutcomeProofLookup lookup = lookup(chain, source, intentId, recordHeight, recordOrdinal,
+                anchor.map(AppAnchorCommitment::anchoredHeight).orElse(committed));
+        if (anchor.isPresent() && lookup.status() == OutcomeProofLookup.Status.NOT_IN_ROOT) {
+            // Newer than the latest anchor: prove it under this response's committed root instead.
+            anchor = Optional.empty();
+            lookup = lookup(chain, source, intentId, recordHeight, recordOrdinal, committed);
         }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("chainId", chain.id());
@@ -597,40 +608,66 @@ final class AssetPaymentsDomainApi implements DomainApi {
         out.put("status", lookup.status().name());
         out.put("found", lookup.status() == OutcomeProofLookup.Status.AVAILABLE);
         out.put("proofPath", receiptProofPath(chain, source, intentId, recordHeight, recordOrdinal));
-        switch (lookup.status()) {
+        Optional<AppAnchorCommitment> root = anchor;
+        return switch (lookup.status()) {
+            case AVAILABLE -> available(chain, intentId, source, lookup.proof(), root, out);
             case NOT_INDEXED -> {
-                AppQueryResult used = query(chain, PaymentsViewQueries.INTENT_USED, intentId.bytes());
+                // D8: the marker is read at this response's committed point; a later block re-reads the route.
+                AppQueryResult used = at(chain, PaymentsViewQueries.INTENT_USED, intentId.bytes());
                 out.put("committed", committed(used));
                 out.put("used", PaymentsViewQueries.decodeSingle(used.payload()).isPresent());
                 out.put("message", "no receipt of this intent is indexed on this node; this is not an authenticated"
                         + " absence");
-                return ok(out);
+                yield ok(out);
             }
-            case PRUNED -> {
-                return error(410, "PRUNED", "retention removed this receipt's rows on this node; a saved proof still"
-                        + " verifies against its own anchor");
-            }
-            case NOT_IN_ROOT -> {
-                return error(409, "NOT_IN_ROOT", "the committed root precedes this receipt");
-            }
-            case AVAILABLE -> {
-                // the proof follows below
-            }
+            case PRUNED -> error(410, "PRUNED", "retention removed this receipt's rows on this node; a saved proof"
+                    + " still verifies against its own anchor");
+            case STATE_PRUNED -> error(410, "STATE_PRUNED", "the proofs of the requested root were pruned on this"
+                    + " node");
+            case NOT_IN_ROOT -> error(409, "NOT_IN_ROOT", "the requested root precedes this receipt");
+            case NO_ROOT -> error(409, "NO_ROOT", "this node has no committed block at the requested root");
+        };
+    }
+
+    private OutcomeProofLookup lookup(Chain chain, String source, Hash32 intentId, OptionalLong recordHeight,
+                                      OptionalInt ordinal, long rootHeight) {
+        try {
+            return context.queryService().outcomeProof(chain.id(), source, intentId.bytes(), recordHeight, ordinal,
+                    OptionalLong.of(rootHeight));
+        } catch (IllegalStateException integrity) {
+            throw integrity(integrity.getMessage(), integrity);
         }
-        OutcomeProof proof = lookup.proof();
+    }
+
+    private DomainApiResponse available(Chain chain, Hash32 intentId, String source, OutcomeProof proof,
+                                        Optional<AppAnchorCommitment> anchor, Map<String, Object> out) {
         OutcomeRecordV1 record;
         ReceiptV1 receipt;
         try {
             record = OutcomeRecordV1.decode(proof.record());
             receipt = ReceiptV1.decode(record.body());
         } catch (RuntimeException malformed) {
-            return error(500, "INTEGRITY", "the indexed record is not a receipt: " + malformed.getMessage());
+            throw integrity("the indexed record is not a receipt: " + malformed.getMessage(), malformed);
         }
         if (!record.source().equals(source) || !Arrays.equals(record.lookupKey(), intentId.bytes())
                 || !receipt.intentId().equals(intentId)) {
-            return error(500, "INTEGRITY", "the indexed record is not this intent's receipt");
+            throw integrity("the indexed record is not this intent's receipt", null);
         }
         out.put("committed", Map.of("height", proof.stateHeight(), "stateRoot", HEX.formatHex(proof.stateRoot())));
+        Map<String, Object> rootView = new LinkedHashMap<>();
+        rootView.put("kind", anchor.isPresent() ? "anchored" : "committed");
+        rootView.put("label", anchor.isPresent() ? "anchored on L1" : "committed, not anchored");
+        rootView.put("height", proof.stateHeight());
+        rootView.put("stateRoot", HEX.formatHex(proof.stateRoot()));
+        anchor.ifPresent(found -> {
+            Map<String, Object> reference = new LinkedHashMap<>();
+            reference.put("anchoredHeight", found.anchoredHeight());
+            reference.put("transactionHash", found.transactionHash());
+            reference.put("l1Slot", found.l1Slot());
+            reference.put("stateRoot", HEX.formatHex(found.stateRoot()));
+            rootView.put("anchor", reference);
+        });
+        out.put("root", rootView);
         Map<String, Object> view = new LinkedHashMap<>();
         view.put("accountId", HEX.formatHex(receipt.accountId()));
         view.put("action", receipt.action());
@@ -646,6 +683,12 @@ final class AssetPaymentsDomainApi implements DomainApi {
             out.put("withdrawals", claimOf(chain, intentId));
         }
         return ok(out);
+    }
+
+    /** A node integrity fault: typed, so the host answers 500 {@code INTEGRITY} (DomainApiResponse refuses 500). */
+    private static DomainApiException integrity(String message, Throwable cause) {
+        return new DomainApiException(DomainApiException.Code.INTEGRITY,
+                message == null ? "outcome integrity failure" : message, cause);
     }
 
     /** The receipts' outcome source on this chain: the ledger's machine id, or its component id (ADR-066 D8). */

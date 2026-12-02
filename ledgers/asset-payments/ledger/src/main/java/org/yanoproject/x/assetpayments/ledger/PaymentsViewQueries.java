@@ -42,8 +42,9 @@ import java.util.Set;
  * asset-payments/account    account_id(28)            -> [account_record / h'', [* [vault_id, exit_leaf / h'']],
  *                                                           [* [grant, [* [vault_id, used_u64]]]]]
  * asset-payments/intent-used intent_id(32)            -> [used_marker / h'']   (until the marker is pruned)
- * asset-payments/data-availability h''               -> [mode, label, checkpoint_interval_blocks, receipts_retention,
- *                                                           [* notice]]   (ADR-059 D8g §9; notices are node-local)
+ * asset-payments/data-availability h''               -> [mode, label, checkpoint_interval_blocks, receipts_retention]
+ *                                                           (ADR-059 D8g §9: genesis-derived only, so every member
+ *                                                           answers alike; node-local notices are the domain API's)
  * asset-payments/intent-claim intent_id(32)           -> [claim_id / h'']   (accepted withdrawals only)
  * asset-payments/claim      claim_id(32)              -> [claim_leaf / h'', claim_status / h'', in_open_batch]
  * asset-payments/claims-of  [account_id, before, limit] -> [[* [sequence, claim_leaf, claim_status, in_open_batch]],
@@ -82,15 +83,13 @@ final class PaymentsViewQueries {
     static final int MAX_VIEW_VAULTS = AssetPaymentsContract.MAX_VAULTS + AssetPaymentsContract.MAX_LANES;
 
     private final AssetPaymentsSettings settings;
-    private final DataAvailability.Label label;
 
     private final OpenVaultViews openVault;
     /** ADR-066 D9: the asset-control views. */
     private final ControlViews controls;
 
-    PaymentsViewQueries(AssetPaymentsSettings settings, DataAvailability.Label label) {
+    PaymentsViewQueries(AssetPaymentsSettings settings) {
         this.settings = settings;
-        this.label = label;
         this.openVault = new OpenVaultViews(settings);
         this.controls = new ControlViews(settings);
     }
@@ -135,8 +134,8 @@ final class PaymentsViewQueries {
 
     private byte[] dataAvailability() {
         DataAvailability da = settings.dataAvailability();
-        return new DataAvailabilityView(da.mode().wire(), label.mode().label(), da.checkpointIntervalBlocks(),
-                da.retentionText(), label.notices()).encode();
+        return new DataAvailabilityView(da.mode().wire(), da.mode().label(), da.checkpointIntervalBlocks(),
+                da.retentionText()).encode();
     }
 
     private byte[] account(AssetAccounts.Store state, byte[] accountId) {
@@ -384,36 +383,23 @@ final class PaymentsViewQueries {
     }
 
     /**
-     * ADR-059 D8g §9, D18 (r28): the data-availability field of the trust label. {@code mode} and the settings are
-     * genesis constants; {@code notices} ("no independent store declared", "local files only (demo)", the reduced
-     * guarantee) describe this node's own publication targets.
+     * ADR-059 D8g §9, D18 (r28): the data-availability field of the trust label, from genesis settings only, so the
+     * committed query is deterministic. The notices about this node's own stores are added by the domain API.
      */
-    record DataAvailabilityView(String mode, String label, long checkpointIntervalBlocks, String receiptsRetention,
-                                List<String> notices) {
-        DataAvailabilityView {
-            notices = List.copyOf(notices);
-        }
-
+    record DataAvailabilityView(String mode, String label, long checkpointIntervalBlocks, String receiptsRetention) {
         byte[] encode() {
             Array out = new Array();
             out.add(new UnicodeString(mode));
             out.add(new UnicodeString(label));
             out.add(AssetCbor.uint(checkpointIntervalBlocks));
             out.add(new UnicodeString(receiptsRetention));
-            Array texts = new Array();
-            notices.forEach(notice -> texts.add(new UnicodeString(notice)));
-            out.add(texts);
             return AssetCbor.encode(out);
         }
 
         static DataAvailabilityView decode(byte[] payload) {
-            List<DataItem> items = AssetCbor.decodeArray(payload, 5).getDataItems();
-            List<String> notices = new ArrayList<>();
-            for (DataItem item : AssetCbor.array(items.get(4), 0, 8).getDataItems()) {
-                notices.add(AssetCbor.text(item, 256));
-            }
+            List<DataItem> items = AssetCbor.decodeArray(payload, 4).getDataItems();
             return new DataAvailabilityView(AssetCbor.text(items.get(0), 32), AssetCbor.text(items.get(1), 32),
-                    AssetCbor.uintLong(items.get(2)), AssetCbor.text(items.get(3), 16), notices);
+                    AssetCbor.uintLong(items.get(2)), AssetCbor.text(items.get(3), 24));
         }
     }
 

@@ -43,10 +43,9 @@ record DataAvailability(Mode mode, long checkpointIntervalBlocks, long receiptRe
     static final String FOREVER = "forever";
     static final long DEFAULT_CHECKPOINT_INTERVAL_BLOCKS = 86_400;
     static final long MIN_CHECKPOINT_INTERVAL_BLOCKS = 1_000;
-    static final long MAX_CHECKPOINT_INTERVAL_BLOCKS = 1_000_000_000L;
     static final long MIN_RETENTION_DAYS = 365;
-    /** About 273 years: longer than any chain's life, and far from overflowing milliseconds. */
-    static final long MAX_RETENTION_DAYS = 100_000;
+    /** The most days whose milliseconds a {@code long} holds; only this representation bound applies. */
+    static final long MAX_RETENTION_DAYS = Long.MAX_VALUE / 86_400_000L;
     static final long DAY_MS = 86_400_000L;
     /** The Cardano mainnet address network id; a domain pinned to it is a mainnet domain (D8g §7). */
     static final int MAINNET_NETWORK_ID = 1;
@@ -115,10 +114,9 @@ record DataAvailability(Mode mode, long checkpointIntervalBlocks, long receiptRe
 
     DataAvailability {
         if (mode == null) throw new IllegalArgumentException("data-availability mode");
-        if (checkpointIntervalBlocks < MIN_CHECKPOINT_INTERVAL_BLOCKS
-                || checkpointIntervalBlocks > MAX_CHECKPOINT_INTERVAL_BLOCKS) {
-            throw new IllegalArgumentException(AssetPaymentsSettings.PREFIX + CHECKPOINT_INTERVAL + " must be "
-                    + MIN_CHECKPOINT_INTERVAL_BLOCKS + ".." + MAX_CHECKPOINT_INTERVAL_BLOCKS + " blocks");
+        if (checkpointIntervalBlocks < MIN_CHECKPOINT_INTERVAL_BLOCKS) {
+            throw new IllegalArgumentException(AssetPaymentsSettings.PREFIX + CHECKPOINT_INTERVAL
+                    + " must be at least " + MIN_CHECKPOINT_INTERVAL_BLOCKS + " blocks");
         }
         if (receiptRetentionMs != OutcomeKeys.FOREVER && (receiptRetentionMs % DAY_MS != 0
                 || receiptRetentionMs / DAY_MS < MIN_RETENTION_DAYS
@@ -153,9 +151,17 @@ record DataAvailability(Mode mode, long checkpointIntervalBlocks, long receiptRe
         if (FOREVER.equals(value)) return OutcomeKeys.FOREVER;
         String refusal = AssetPaymentsSettings.PREFIX + RECEIPTS_RETENTION + " must be forever, or a whole number of"
                 + " days of at least " + MIN_RETENTION_DAYS + " (such as 365), got '" + value + "'";
-        if (!value.matches("[0-9]{1,9}")) throw new IllegalArgumentException(refusal);
-        long days = Long.parseLong(value);
-        if (days < MIN_RETENTION_DAYS || days > MAX_RETENTION_DAYS) throw new IllegalArgumentException(refusal);
+        if (!value.matches("[0-9]+")) throw new IllegalArgumentException(refusal);
+        long days;
+        try {
+            days = Long.parseLong(value);
+        } catch (NumberFormatException beyondLong) {
+            throw new IllegalArgumentException(refusal + ": too large", beyondLong);
+        }
+        if (days < MIN_RETENTION_DAYS) throw new IllegalArgumentException(refusal);
+        if (days > MAX_RETENTION_DAYS) {
+            throw new IllegalArgumentException(refusal + ": more days than milliseconds can count; use forever");
+        }
         return days * DAY_MS;
     }
 
@@ -177,22 +183,28 @@ record DataAvailability(Mode mode, long checkpointIntervalBlocks, long receiptRe
 
     // ------------------------------------------------------------------ node startup (framework addition 12)
 
-    /**
-     * What the node startup check found: the warnings to log, and the trust-label notices this node's own
-     * configuration adds (node-local, never consensus).
-     */
-    record Startup(List<String> warnings, List<String> notices) {
+    /** What the node startup check found besides refusals: the warnings to log (node-local, never consensus). */
+    record Startup(List<String> warnings) {
         Startup {
             warnings = List.copyOf(warnings);
-            notices = List.copyOf(notices);
         }
     }
 
     /**
+     * Until P4 wires the publication gate (the change-set check before a co-signature, framework addition 14), a
+     * co-signing node of a {@code published} chain would sign advances whose data nobody checked, so it refuses to
+     * start. TODO(P4): remove this guard when the v2 publication verifier is wired into the co-sign path.
+     */
+    static final boolean PUBLICATION_GATE_WIRED = false;
+    static final String PUBLICATION_GATE_MISSING = "published mode needs the publication gate (P4)";
+
+    /**
      * ADR-059 D8g §7 (r28) startup checks, per mode, against this node's publication and proof-pruning settings.
      * A refusal is an {@link IllegalArgumentException} that names the exact setting to change; every other finding is
-     * a warning. Without the runtime's settings (a context built outside it), pruning is read from the chain's
-     * settings and the node counts as neither co-signing nor anchoring, so only warnings result.
+     * a warning. Run from the machine's {@code init}: whether the node co-signs is known only from then on (every
+     * member whose script-anchor co-sign verifier is wired co-signs, whatever its follower settings). Without the
+     * runtime's settings (a context built outside it), pruning is read from the chain's settings and the node counts
+     * as neither co-signing nor anchoring, so only warnings result.
      *
      * @param settings            the parsed genesis settings
      * @param publication         this node's publication settings, when the runtime supplies them
@@ -205,7 +217,6 @@ record DataAvailability(Mode mode, long checkpointIntervalBlocks, long receiptRe
         DataAvailability da = settings.dataAvailability();
         String modeSetting = AnchorPublicationSettings.property(chainKey(MODE));
         List<String> warnings = new ArrayList<>();
-        List<String> notices = new ArrayList<>();
         boolean member = node.coSigning() || node.anchoring();
         boolean floorMissing = node.proofPruning() && !node.anchorFloor();
         String floor = AnchorPublicationSettings.property(AnchorPublicationSettings.ANCHOR_FLOOR);
@@ -220,10 +231,18 @@ record DataAvailability(Mode mode, long checkpointIntervalBlocks, long receiptRe
                                 + " co-signing node prunes proofs, but its change-set check needs the trie at the"
                                 + " spent anchor's root: set " + floor + "=true, or " + pruning + "=false");
                     }
+                    if (node.anchoring()) checkTiming(settings, node, anchorMaxIntervalMs, modeSetting);
+                    if (!PUBLICATION_GATE_WIRED) {
+                        throw new IllegalArgumentException("asset-payments (" + modeSetting + "=published): "
+                                + PUBLICATION_GATE_MISSING + "; until then run this chain with " + modeSetting
+                                + "=member-retention");
+                    }
                 } else if (floorMissing && settings.exitModeTopic().isPresent()) {
                     warnings.add(pruningWarning(floor, pruning));
                 }
-                if (node.anchoring()) checkTiming(settings, node, anchorMaxIntervalMs, modeSetting);
+                if (node.anchoring() && !node.coSigning()) {
+                    checkTiming(settings, node, anchorMaxIntervalMs, modeSetting);
+                }
                 // The store texts are about this node's own targets: a node without any (a follower) adds none.
                 if (!node.coSigning() && node.stores().isEmpty()) break;
                 if (node.stores().size() == node.minRetrievable()) {
@@ -234,12 +253,10 @@ record DataAvailability(Mode mode, long checkpointIntervalBlocks, long receiptRe
                             + " store");
                 }
                 if (node.fileOnly()) {
-                    notices.add(FILE_ONLY);
                     warnings.add("asset-payments: every publication store of this node is a local file store,"
                             + " which is for demos only (" + FILE_ONLY + ")");
                 }
                 if (!node.anyIndependent()) {
-                    notices.add(NO_INDEPENDENT_STORE);
                     warnings.add("asset-payments: no publication store of this node is declared independent of"
                             + " the members (" + NO_INDEPENDENT_STORE + "); production needs one: set "
                             + AnchorPublicationSettings.property(AnchorPublicationSettings.STORE_TARGETS
@@ -271,7 +288,7 @@ record DataAvailability(Mode mode, long checkpointIntervalBlocks, long receiptRe
                 }
             }
         }
-        return new Startup(warnings, notices);
+        return new Startup(warnings);
     }
 
     /**
@@ -373,21 +390,21 @@ record DataAvailability(Mode mode, long checkpointIntervalBlocks, long receiptRe
     // ------------------------------------------------------------------ the trust label's field (D8g §9, D18)
 
     /**
-     * The trust label's data-availability field as this node shows it: the mode's label value and meaning, and the
-     * notices this node's configuration adds in {@code published}. The label stays
-     * {@code FEDERATED_COSIGNED_WITH_ESCAPE_HATCH}; this field says how far its escape hatch works without operators.
+     * The notices this node's own publication targets add to the trust label's data-availability field (D8g §7,
+     * D18): node-local, so the domain API adds them to the genesis-derived field, never a committed query. Only in
+     * {@code published}, and only for a node with its own targets (a co-signer, or any node that names stores).
+     *
+     * @param backfillPending an independent store lacks a change set since the latest attested checkpoint (from the
+     *                        publication worker, P4): the guarantee is reduced until backfill completes
      */
-    record Label(Mode mode, List<String> notices) {
-        Label {
-            notices = List.copyOf(notices);
-        }
-
-        /** The field with the reduced-guarantee text added, while an independent store awaits backfill. */
-        Label reduced() {
-            if (notices.contains(REDUCED)) return this;
-            List<String> more = new ArrayList<>(notices);
-            more.add(REDUCED);
-            return new Label(mode, more);
-        }
+    static List<String> notices(Mode mode, Optional<AnchorPublicationSettings> publication, boolean backfillPending) {
+        if (mode != Mode.PUBLISHED || publication.isEmpty()) return List.of();
+        AnchorPublicationSettings node = publication.get();
+        if (!node.coSigning() && node.stores().isEmpty()) return List.of();
+        List<String> notices = new ArrayList<>();
+        if (node.fileOnly()) notices.add(FILE_ONLY);
+        if (!node.anyIndependent()) notices.add(NO_INDEPENDENT_STORE);
+        if (backfillPending) notices.add(REDUCED);
+        return List.copyOf(notices);
     }
 }

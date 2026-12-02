@@ -88,6 +88,23 @@ class AssetPaymentsDataAvailabilityTest {
                 .hasMessageContaining("unknown setting " + M + "receipts.keep");
     }
 
+    /** D13: only the specified minima apply, plus the representation bound of milliseconds. */
+    @Test
+    void largeValuesAreAcceptedUpToWhatMillisecondsCanCount() {
+        assertThat(parse(with(PaymentsHarness.settings(), "data-availability.checkpoint-interval-blocks",
+                String.valueOf(Long.MAX_VALUE))).dataAvailability().checkpointIntervalBlocks())
+                .isEqualTo(Long.MAX_VALUE);
+        long maxDays = Long.MAX_VALUE / DAY;
+        assertThat(parse(with(PaymentsHarness.settings(), "receipts.retention", String.valueOf(maxDays)))
+                .dataAvailability().receiptRetentionMs()).isEqualTo(maxDays * DAY);
+        assertThat(parse(with(PaymentsHarness.settings(), "receipts.retention", "1000000")).dataAvailability()
+                .retentionText()).isEqualTo("1000000");
+        assertThatThrownBy(() -> parse(with(PaymentsHarness.settings(), "receipts.retention",
+                String.valueOf(maxDays + 1)))).hasMessageContaining("use forever");
+        assertThatThrownBy(() -> parse(with(PaymentsHarness.settings(), "receipts.retention",
+                "99999999999999999999"))).hasMessageContaining(M + "receipts.retention");
+    }
+
     @Test
     void aComponentConfigurationCarriesTheSettings() {
         Map<String, String> standalone = with(PaymentsHarness.settings(), "data-availability.mode", "none",
@@ -226,17 +243,28 @@ class AssetPaymentsDataAvailabilityTest {
                 .hasMessageContaining("yano.app-chain.anchor.publication.stores names 1 distinct");
         assertThatThrownBy(() -> check(settings, node(true, false, true, 2, two, true, false)))
                 .hasMessageContaining("yano.app-chain.state.proof-pruning.l1-stable-anchor-floor=true");
-        DataAvailability.Startup ok = check(settings, node(true, false, true, 2,
-                List.of(s3("a", true), s3("b", false), s3("c", false)), true, true));
-        assertThat(ok.warnings()).isEmpty();
-        assertThat(ok.notices()).isEmpty();
+        // D1: a co-signer configured right still refuses to start until P4 wires the publication gate.
+        assertThatThrownBy(() -> check(settings, node(true, false, true, 2,
+                List.of(s3("a", true), s3("b", false), s3("c", false)), true, true)))
+                .hasMessageContaining(DataAvailability.PUBLICATION_GATE_MISSING)
+                .hasMessageContaining("data-availability.mode=member-retention");
+        // A follower of a published chain starts.
+        assertThat(check(settings, node(false, false, false, 2, List.of(), false, false)).warnings()).isEmpty();
     }
 
     @Test
     void publishedOnATestNetworkWarnsAndLabelsADemoSetup() {
-        DataAvailability.Startup demo = check(escapeHatch("published"), node(true, false, true, 2,
-                List.of(file("one"), file("two")), false, false));
-        assertThat(demo.notices()).containsExactly(DataAvailability.FILE_ONLY, DataAvailability.NO_INDEPENDENT_STORE);
+        AnchorPublicationSettings files = node(false, false, true, 2, List.of(file("one"), file("two")), false,
+                false);
+        DataAvailability.Startup demo = check(escapeHatch("published"), files);
+        assertThat(DataAvailability.notices(DataAvailability.Mode.PUBLISHED, Optional.of(files), false))
+                .containsExactly(DataAvailability.FILE_ONLY, DataAvailability.NO_INDEPENDENT_STORE);
+        assertThat(DataAvailability.notices(DataAvailability.Mode.PUBLISHED, Optional.of(files), true))
+                .endsWith(DataAvailability.REDUCED);
+        assertThat(DataAvailability.notices(DataAvailability.Mode.MEMBER_RETENTION, Optional.of(files), true))
+                .isEmpty();
+        assertThat(DataAvailability.notices(DataAvailability.Mode.PUBLISHED, Optional.of(node(false, false, false,
+                2, List.of(), false, false)), false)).isEmpty();
         assertThat(demo.warnings()).hasSize(3).anyMatch(warning -> warning.contains("exactly"))
                 .anyMatch(warning -> warning.contains("demos only"))
                 .anyMatch(warning -> warning.contains(".independent=true"));
@@ -252,8 +280,8 @@ class AssetPaymentsDataAvailabilityTest {
                 .hasMessageContaining(".independent=true");
         assertThatThrownBy(() -> check(mainnet, node(true, false, true, 2, List.of(s3("a", true), file("f")),
                 false, false))).hasMessageContaining("1 distinct non-file store targets");
-        assertThat(check(mainnet, node(true, false, true, 2, List.of(s3("a", true), s3("b", false)), false, false))
-                .notices()).isEmpty();
+        assertThatThrownBy(() -> check(mainnet, node(true, false, true, 2, List.of(s3("a", true), s3("b", false)),
+                false, false))).hasMessageContaining(DataAvailability.PUBLICATION_GATE_MISSING);
     }
 
     @Test
@@ -261,8 +289,8 @@ class AssetPaymentsDataAvailabilityTest {
         Map<String, String> settings = escapeHatch("published");
         List<Store> stores = List.of(s3("a", true), s3("b", false), s3("c", false));
         // The default 72 h timeouts leave 7.2 h for the cadence and the two timeouts.
-        assertThat(check(settings, node(true, true, true, 2, stores, false, false), OptionalLong.of(3_600_000))
-                .warnings()).isEmpty();
+        assertThatThrownBy(() -> check(settings, node(true, true, true, 2, stores, false, false),
+                OptionalLong.of(3_600_000))).hasMessageContaining(DataAvailability.PUBLICATION_GATE_MISSING);
         assertThatThrownBy(() -> check(settings, node(true, true, true, 2, stores, false, false),
                 OptionalLong.of(8 * 3_600_000L))).hasMessageContaining("anchor.max-interval-minutes")
                 .hasMessageContaining("yano.app-chain.anchor.publication.publish-timeout-ms");
@@ -271,15 +299,12 @@ class AssetPaymentsDataAvailabilityTest {
     // ------------------------------------------------------------------ the trust label (D8g §9, D18)
 
     @Test
-    void theDataAvailabilityViewCarriesTheLabelAndThisNodesNotices() {
+    void theDataAvailabilityViewIsGenesisDerivedOnly() {
         PaymentsHarness harness = new PaymentsHarness(PaymentsHarness.settings());
         var view = PaymentsViewQueries.DataAvailabilityView.decode(harness.query(
                 PaymentsViewQueries.DATA_AVAILABILITY, new byte[0]));
         assertThat(view).isEqualTo(new PaymentsViewQueries.DataAvailabilityView("member-retention",
-                "MEMBER_RETENTION", 86_400, "forever", List.of()));
-        assertThat(new DataAvailability.Label(DataAvailability.Mode.PUBLISHED,
-                List.of(DataAvailability.NO_INDEPENDENT_STORE)).reduced().notices())
-                .containsExactly(DataAvailability.NO_INDEPENDENT_STORE, DataAvailability.REDUCED);
+                "MEMBER_RETENTION", 86_400, "forever"));
         assertThat(DataAvailability.Mode.NONE.label()).isEqualTo("OPERATORS_ONLY");
         assertThat(DataAvailability.Mode.PUBLISHED.meaning()).contains("every operator gone");
     }

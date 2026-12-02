@@ -597,10 +597,9 @@ final class PaymentsHarness {
             var decision = kernel.decide(command, transition, facts);
             if (decision instanceof org.yanoproject.x.framework.api.appchain.transition.TransitionDecision.Approved
                     approved) {
+                // As the binding workflow does: the plan's writes, then its outcomes under the component id.
                 org.yanoproject.x.framework.api.appchain.transition.TransitionPlans.commit(approved.plan(), writer,
-                        effects != null ? effects : AppEffectEmitter.rejecting("effects are disabled"));
-                // As the binding workflow does once the cascade commits: the plan's outcomes, under the component id.
-                org.yanoproject.x.framework.api.appchain.transition.TransitionPlans.emitOutcomes(approved.plan(),
+                        effects != null ? effects : AppEffectEmitter.rejecting("effects are disabled"),
                         context.withOutcomeSource(componentId).outcomes());
             }
         }
@@ -649,11 +648,17 @@ final class PaymentsHarness {
 
     /**
      * ADR-059 addition 15, as a node's outcome index answers it: the record of {@code source} and {@code lookupKey}
-     * (or at {@code recordHeight} and {@code ordinal}), with its Merkle path and root leaf, under the latest height.
-     * The harness keeps no trie, so the outer state proof is a stand-in.
+     * (or at {@code recordHeight} and {@code ordinal}), with its Merkle path and root leaf, under the root at
+     * {@code rootHeight} (the latest when empty). The harness keeps no trie, so the outer state proof is a stand-in.
      */
     org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup outcomeProof(
-            String source, byte[] lookupKey, java.util.OptionalLong recordHeight, java.util.OptionalInt ordinal) {
+            String source, byte[] lookupKey, java.util.OptionalLong recordHeight, java.util.OptionalInt ordinal,
+            java.util.OptionalLong rootHeight) {
+        long rootAt = rootHeight.orElse(height);
+        if (rootAt < 1 || rootAt > height) {
+            return org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.of(
+                    org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.Status.NO_ROOT);
+        }
         Optional<OutcomeRecordV1> found;
         if (recordHeight.isPresent()) {
             if (prunedOutcomeHeights.contains(recordHeight.getAsLong())) {
@@ -672,6 +677,10 @@ final class PaymentsHarness {
                     org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.Status.NOT_INDEXED);
         }
         OutcomeRecordV1 record = found.get();
+        if (record.height() > rootAt) {
+            return org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.of(
+                    org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.Status.NOT_IN_ROOT);
+        }
         List<byte[]> hashes = outcomes.stream().filter(other -> other.height() == record.height())
                 .map(OutcomeRecordV1::hash).toList();
         var root = new org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRootV1(
@@ -682,7 +691,7 @@ final class PaymentsHarness {
                         org.yanoproject.x.framework.api.appchain.outcomes.OutcomeKeys.outcomeProof(hashes,
                                 record.ordinal()), root.encode(),
                         org.yanoproject.x.framework.api.appchain.outcomes.OutcomeKeys.rootKey(record.height()),
-                        height, filled(32, 0x3c), new byte[] {0}));
+                        rootAt, filled(32, 0x3c), new byte[] {0}));
     }
 
     /** ADR-059 D14 (r28): the intent's receipt, the outcome record emitted under its intent id. */

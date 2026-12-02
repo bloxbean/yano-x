@@ -225,8 +225,7 @@ final class LegacyAssetPaymentsStateMachine implements AppStateMachine {
             throw new IllegalArgumentException("the settlement batch cap is 1..settlement.batch-size");
         }
         this.batchCap = batchCap;
-        this.views = new PaymentsViewQueries(settings,
-                new DataAvailability.Label(settings.dataAvailability().mode(), List.of()));
+        this.views = new PaymentsViewQueries(settings);
         this.governance = new PaymentsGovernance(membership, AssetPaymentsContract.domainStatusKey(),
                 settings.retireAfterWindDownMs(), policy -> settings.cip113ParamsPolicy()
                 .filter(pinned -> Arrays.equals(pinned, policy)).map(this::wiring), Optional.of(settings));

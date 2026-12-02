@@ -109,6 +109,44 @@ class AssetPaymentsReplayAndSweepTest {
                 .isEqualTo("REPLAYED");
     }
 
+    /**
+     * D12: the order of admission's refusals. Authentication comes first, so a bad signature on an expired envelope
+     * is refused as unauthenticated; expiry comes before the marker, so a signed, expired intent whose marker still
+     * exists is refused as expired.
+     */
+    @Test
+    void admissionAuthenticatesFirstThenJudgesExpiryThenTheMarker() {
+        PaymentsHarness ledger = new PaymentsHarness();
+        long notAfter = T0 + 20_000;
+        IntentEnvelopeV1 envelope = register(notAfter);
+        PaymentsMessageV1.Owner signed = owner(alice, envelope);
+        byte[] badSignature = signed.coseSign1();
+        badSignature[badSignature.length - 1] ^= 1;
+        PaymentsMessageV1.Owner forged = new PaymentsMessageV1.Owner(badSignature, signed.coseKey());
+        // The standalone ledger verifies an owner's COSE signature structurally, before any clock or state.
+        assertThat(admit(ledger, appMessage(forged, 1), notAfter + 1).reason()).isEqualTo("INVALID_INTENT");
+        ledger.block(T0, intent(signed));
+        assertThat(ledger.get(AssetPaymentsContract.usedKey(intentId(envelope)))).isPresent();
+        assertThat(admit(ledger, appMessage(signed, 2), notAfter).reason()).isEqualTo("REPLAYED");
+        assertThat(admit(ledger, appMessage(signed, 2), notAfter + 1).reason()).isEqualTo("EXPIRED");
+        assertThat(admit(ledger, appMessage(forged, 3), notAfter + 1).reason()).isEqualTo("INVALID_INTENT");
+
+        // A composite's component kernel: the same order, the signature refused as unauthenticated.
+        Map<String, String> settings = new LinkedHashMap<>(AssetPaymentsForcedWithdrawalTest.dedicated());
+        settings.put("machines.asset-payments.component-id", "payments");
+        PaymentsHarness component = new PaymentsHarness(settings);
+        component.block(T0, intent(signed));
+        @SuppressWarnings("unchecked")
+        TransitionKernel<PaymentsMessageV1, ?> kernel = (TransitionKernel<PaymentsMessageV1, ?>)
+                component.machine.transitionKernel().orElseThrow();
+        AdmissionContext late = new AdmissionContext(2, component.writer(), notAfter + 1);
+        assertThat(component.get(AssetPaymentsContract.usedKey(intentId(envelope)))).isPresent();
+        assertThat(kernel.admit(forged, late).reason()).isEqualTo("UNAUTHENTICATED");
+        assertThat(kernel.admit(signed, late).reason()).isEqualTo("EXPIRED");
+        assertThat(kernel.admit(signed, new AdmissionContext(2, component.writer(), notAfter)).reason())
+                .isEqualTo("REPLAYED");
+    }
+
     // ------------------------------------------------------------------ replay without receipts in state
 
     @Test

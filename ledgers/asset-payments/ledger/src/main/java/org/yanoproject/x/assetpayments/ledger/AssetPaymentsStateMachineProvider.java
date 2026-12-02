@@ -1,7 +1,5 @@
 package org.yanoproject.x.assetpayments.ledger;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.yanoproject.x.assetpayments.contracts.AssetPaymentsContract;
 import org.yanoproject.x.assets.contracts.SettlementBatchV1;
 import org.yanoproject.x.framework.api.appchain.AppChainConsensusProfile;
@@ -29,17 +27,14 @@ public final class AssetPaymentsStateMachineProvider implements AppStateMachineP
         return AssetPaymentsContract.STATE_MACHINE_ID;
     }
 
-    private static final Logger LOG = LoggerFactory.getLogger(AssetPaymentsStateMachineProvider.class);
-
     /**
      * ADR-059 D8g §7 (r28): the data-availability startup checks against this node's publication and proof-pruning
-     * settings (node-local, never consensus). A refusal names the exact setting to change; warnings are logged.
+     * settings (node-local, never consensus), read when the machine's {@code init} runs: the context reports whether
+     * this node co-signs only from then on. A refusal names the exact setting to change.
      */
     static DataAvailability.Startup dataAvailability(AssetPaymentsSettings settings, AppStateMachineContext context) {
-        DataAvailability.Startup startup = DataAvailability.check(settings, context.anchorPublication(),
-                context.settings(), context.anchorMaxIntervalMs());
-        startup.warnings().forEach(warning -> LOG.warn("{}", warning));
-        return startup;
+        return DataAvailability.check(settings, context.anchorPublication(), context.settings(),
+                context.anchorMaxIntervalMs());
     }
 
     /** ADR-066 D8: the longest component id whose physical key parameters fit the scripts' 64-byte bound. */
@@ -115,8 +110,7 @@ public final class AssetPaymentsStateMachineProvider implements AppStateMachineP
         // the composite gives it; standalone settings pass unchanged.
         AssetPaymentsSettings settings = AssetPaymentsSettings.parse(context.chainId(), settings(context),
                 new AssetPaymentsSettings.FrameworkTiming(profile.l1StabilityDepth(), context.anchorMaxIntervalMs()));
-        DataAvailability.Label label = new DataAvailability.Label(settings.dataAvailability().mode(),
-                dataAvailability(settings, context).notices());
+        java.util.function.Supplier<DataAvailability.Startup> startupCheck = () -> dataAvailability(settings, context);
         checkOwnedTopics(settings, context);
         if (profile.l1StabilityDepth() < settings.minStabilityDepth()) {
             throw new IllegalArgumentException("asset-payments requires l1.stability-depth >= "
@@ -128,7 +122,7 @@ public final class AssetPaymentsStateMachineProvider implements AppStateMachineP
         AppChainMembershipView membership = context.membershipView().orElse(null);
         if (!profile.effectsEnabled()) {
             return new AssetPaymentsStateMachine(settings, profile.blockMaxForwardSkewMs(), false,
-                    settings.settlement().batchSize(), membership, label);
+                    settings.settlement().batchSize(), membership, startupCheck);
         }
         AssetPaymentsSettings.Settlement settlement = settings.settlement();
         int payloadCap = SettlementBatchV1.maxClaimsWithin(profile.effectsMaxPayloadBytes());
@@ -143,6 +137,6 @@ public final class AssetPaymentsStateMachineProvider implements AppStateMachineP
                     + settlement.expiryBlocks() + ") exceeds the chain's effect expiry window (" + expiryWindow + ")");
         }
         return new AssetPaymentsStateMachine(settings, profile.blockMaxForwardSkewMs(), true,
-                Math.min(settlement.batchSize(), payloadCap), membership, label);
+                Math.min(settlement.batchSize(), payloadCap), membership, startupCheck);
     }
 }

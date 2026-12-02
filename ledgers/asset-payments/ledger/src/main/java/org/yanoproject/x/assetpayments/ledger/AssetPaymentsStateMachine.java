@@ -203,11 +203,15 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     /** ADR-066 D7: the intents' kernel as the standalone driver runs it, and as a composite component runs it. */
     private final AssetPaymentsKernel intents;
     private final AssetPaymentsKernel componentKernel;
-    /** ADR-059 D8g §9: the trust label's data-availability field as this node shows it. */
-    private final DataAvailability.Label label;
+    /**
+     * ADR-059 D8g §7 (r28): this node's data-availability startup check, run from {@link #init}: whether the node
+     * co-signs is known only once the runtime has wired its L1 access, after construction.
+     */
+    private final java.util.function.Supplier<DataAvailability.Startup> startupCheck;
 
     AssetPaymentsStateMachine(AssetPaymentsSettings settings, long maxForwardSkewMs, boolean batching, int batchCap,
-                              AppChainMembershipView membership, DataAvailability.Label label) {
+                              AppChainMembershipView membership,
+                              java.util.function.Supplier<DataAvailability.Startup> startupCheck) {
         if (settings.openVault().isPresent() && membership == null) {
             // ADR-065 D6: the anchor gate compares the advance with the membership epoch; without a membership view
             // it could never open, so an open-vault genesis refuses to start rather than never credit.
@@ -230,8 +234,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             throw new IllegalArgumentException("the settlement batch cap is 1..settlement.batch-size");
         }
         this.batchCap = batchCap;
-        this.label = java.util.Objects.requireNonNull(label, "label");
-        this.views = new PaymentsViewQueries(settings, label);
+        this.startupCheck = java.util.Objects.requireNonNull(startupCheck, "startupCheck");
+        this.views = new PaymentsViewQueries(settings);
         this.governance = new PaymentsGovernance(membership, AssetPaymentsContract.domainStatusKey(),
                 settings.retireAfterWindDownMs(), policy -> settings.cip113ParamsPolicy()
                 .filter(pinned -> Arrays.equals(pinned, policy)).map(this::wiring), Optional.of(settings));
@@ -337,6 +341,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             throw new IllegalStateException(
                     "asset-payments settings differ from the domain and registry this chain was created with");
         }
+        // ADR-059 D8g §7 (r28), framework addition 12: the per-mode refusals, now that co-signing is known.
+        startupCheck.get().warnings().forEach(warning -> LOG.warn("{}", warning));
     }
 
     // ------------------------------------------------------------------ admission (advisory)
@@ -1378,10 +1384,11 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                     staged.delete(write.key());
                 }
             }
-            staged.commit();
+            // P3-3: the receipt is built before the writes merge, so a failure building it drops the intent whole.
             receipts = decided.disposition() == AssetPaymentsKernel.Disposition.ACCEPTED
                     ? ((TransitionDecision.Approved) decided.decision()).plan().outcomes()
                     : List.of(intents.refusalReceipt(decided, block.height()));
+            staged.commit();
             String action = decided.authorized().orElseThrow().envelope().action();
             counted = decided.disposition() == AssetPaymentsKernel.Disposition.ACCEPTED ? "intents.accepted." + action
                     : "intents.rejected." + decided.code();
@@ -2087,11 +2094,6 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
 
     static final List<DisclosureRule> PUBLIC_STATE_RULES = AssetPaymentsContract.PUBLIC_STATE_PREFIXES.stream()
             .map(DisclosureRule::prefix).toList();
-
-    /** ADR-059 D8g §9: the trust label's data-availability field as this node shows it. */
-    DataAvailability.Label dataAvailabilityLabel() {
-        return label;
-    }
 
     @Override
     public OptionalLong proofRetentionFloor(AppStateReader committedState) {
