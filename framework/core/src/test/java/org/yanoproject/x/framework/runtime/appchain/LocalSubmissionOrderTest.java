@@ -2,7 +2,9 @@ package org.yanoproject.x.framework.runtime.appchain;
 
 import com.bloxbean.cardano.client.crypto.KeyGenUtil;
 import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
+import com.bloxbean.cardano.yaci.core.protocol.appmsg.n2n.AppMsgSubmissionConfig;
 import com.bloxbean.cardano.yaci.events.impl.SimpleEventBus;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -16,6 +18,7 @@ import org.yanoproject.x.framework.api.appchain.AppChainConfig;
 import org.yanoproject.x.framework.api.appchain.AppLedgerOperatingProfile;
 import org.yanoproject.x.framework.api.appchain.AppStateMachine;
 import org.yanoproject.x.framework.api.appchain.AppStateWriter;
+import org.yanoproject.x.framework.api.appchain.ReceivedAppMessage;
 import org.yanoproject.x.framework.api.appchain.effects.AppEffectEmitter;
 import org.yanoproject.x.framework.api.appchain.proof.ProofSubjectProvider;
 import org.yanoproject.x.framework.api.appchain.transition.TransitionKernel;
@@ -31,13 +34,16 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * A node pools and relays its own messages in sender-seq order (ADR 008.1.1 I1.2a). Local admission runs for an
@@ -45,87 +51,213 @@ import static org.assertj.core.api.Assertions.assertThat;
  * finalized first, and the replay floor (I1.2) then dropped the earlier message whose submitter already had
  * its id: the DevKit throughput pilot's "dropped: stale sender-seq" for payments answered 202.
  */
-@Timeout(120)
+@Timeout(180)
 class LocalSubmissionOrderTest {
     private static final int THREADS = 16;
     private static final int PER_THREAD = 40;
+    private static final String TOPIC = "orders";
 
     @TempDir
     Path directory;
 
+    @AfterEach
+    void clearHook() {
+        SlowAdmissionLog.hook = message -> { };
+    }
+
     @Test
     void everyAcceptedSubmissionIsFinalizedDespiteUnevenAdmission() throws Exception {
-        byte[] seed = seed(73);
-        String self = publicKeyHex(seed);
-        AppChainConfig config = baseConfig("seq-order-finalized", seed)
-                .memberKeysHex(Set.of(self))
-                .proposerKeyHex(self)
-                .threshold(1)
-                .build();
-        SlowAdmissionLog machine = new SlowAdmissionLog();
-        SimpleEventBus events = new SimpleEventBus();
-        AppLedgerRuntime runtime = new AppLedgerRuntime(config, 424242, events, machine,
-                directory.resolve("finalized").toString(), PluginProviderRegistry.empty(),
-                LoggerFactory.getLogger(getClass()));
-        try {
-            runtime.start();
-            List<String> accepted = submitConcurrently(runtime);
+        try (Fixture fixture = proposer("seq-order-finalized", 73)) {
+            List<String> accepted = submitConcurrently(fixture.runtime);
             assertThat(accepted).hasSize(THREADS * PER_THREAD);
 
-            List<String> missing = awaitFinalized(runtime, accepted);
+            List<String> missing = awaitFinalized(fixture.runtime, accepted);
             assertThat(missing).as("accepted submissions never finalized (dropped as stale sender-seq)").isEmpty();
 
             // The finalized history carries this sender's seqs strictly increasing, in block order.
             List<Long> finalizedSeqs = new ArrayList<>();
-            for (long height = 1; height <= runtime.tipHeight(); height++) {
-                AppBlock block = runtime.block(height).orElseThrow();
+            for (long height = 1; height <= fixture.runtime.tipHeight(); height++) {
+                AppBlock block = fixture.runtime.block(height).orElseThrow();
                 for (AppMessage message : block.messages()) {
-                    finalizedSeqs.add(message.getSenderSeq());
+                    if (TOPIC.equals(message.getTopic())) {
+                        finalizedSeqs.add(message.getSenderSeq());
+                    }
                 }
             }
             assertThat(finalizedSeqs).hasSize(accepted.size()).isSorted().doesNotHaveDuplicates();
-        } finally {
-            runtime.close();
-            events.close();
+        }
+    }
+
+    /**
+     * The race itself, deterministically: A is held inside admission while B is admitted, pooled and finalized.
+     * Released, A must still finalize, so its seq must be above B's. It also fails if admission were serialized,
+     * since B could then not pass A.
+     */
+    @Test
+    void messageHeldInAdmissionIsNumberedAfterOneThatOvertookIt() throws Exception {
+        try (Fixture fixture = proposer("seq-order-race", 76)) {
+            byte[] bodyA = {'A'};
+            CountDownLatch aInAdmission = new CountDownLatch(1);
+            CountDownLatch releaseA = new CountDownLatch(1);
+            SlowAdmissionLog.hook = message -> {
+                if (Arrays.equals(message.getBody(), bodyA)) {
+                    aInAdmission.countDown();
+                    await(releaseA);
+                }
+            };
+            CompletableFuture<String> a = CompletableFuture.supplyAsync(() -> submitAsSubmitter(fixture, bodyA));
+            assertThat(aInAdmission.await(10, TimeUnit.SECONDS)).isTrue();
+
+            SlowAdmissionLog.SUBMITTER.set(true);
+            try {
+                String b = fixture.runtime.submit(TOPIC, new byte[] {'B'});
+                assertThat(awaitFinalized(fixture.runtime, List.of(b))).isEmpty();
+                assertThat(a).isNotDone();
+                releaseA.countDown();
+                String idA = a.get(10, TimeUnit.SECONDS);
+                assertThat(awaitFinalized(fixture.runtime, List.of(idA))).as("A finalized after B").isEmpty();
+                assertThat(finalizedSeq(fixture.runtime, b)).isLessThan(finalizedSeq(fixture.runtime, idA));
+            } finally {
+                SlowAdmissionLog.SUBMITTER.remove();
+                releaseA.countDown();
+            }
         }
     }
 
     @Test
     void poolAndPeerQueueReceiveOwnMessagesInSeqOrderUnderContention() throws Exception {
-        byte[] seed = seed(74);
-        String self = publicKeyHex(seed);
-        String other = publicKeyHex(seed(75));
-        // Another member proposes, so nothing leaves the pool: its order is what this node would propose.
-        AppChainConfig config = baseConfig("seq-order-pool", seed)
-                .memberKeysHex(Set.of(self, other))
-                .proposerKeyHex(other)
-                .threshold(2)
-                .peers(List.of(new AppChainConfig.AppPeer("apphost", 13337)))
-                .build();
-        SlowAdmissionLog machine = new SlowAdmissionLog();
-        SimpleEventBus events = new SimpleEventBus();
-        RecordingTransport transport = new RecordingTransport();
-        AppLedgerRuntime runtime = new AppLedgerRuntime(config, 424242, events, machine,
-                directory.resolve("pool").toString(), PluginProviderRegistry.empty(),
-                LoggerFactory.getLogger(getClass()));
-        try {
-            runtime.wireSharedTransport(transport, Set.of("apphost:13337"));
-            runtime.start();
-            List<String> accepted = submitConcurrently(runtime);
+        try (Fixture fixture = follower("seq-order-pool", 74)) {
+            List<String> accepted = submitConcurrently(fixture.runtime);
 
-            List<AppMessage> pooled = runtime.pendingMessagesForTesting();
+            List<AppMessage> pooled = fixture.runtime.pendingMessagesForTesting();
             assertThat(ids(pooled)).containsExactlyInAnyOrderElementsOf(accepted);
             assertThat(seqs(pooled)).as("pool order is sender-seq order").isSorted().doesNotHaveDuplicates();
 
+            // The peer queue also carries this follower's consensus traffic; compare the submissions only.
             List<AppMessage> relayed;
-            synchronized (transport.enqueued) {
-                relayed = List.copyOf(transport.enqueued);
+            synchronized (fixture.transport.enqueued) {
+                relayed = fixture.transport.enqueued.stream().filter(m -> TOPIC.equals(m.getTopic())).toList();
             }
             assertThat(ids(relayed)).as("peer queue order is pool order").isEqualTo(ids(pooled));
-        } finally {
-            runtime.close();
-            events.close();
         }
+    }
+
+    @Test
+    void submissionAdmittedAcrossStopIsRefusedAndNothingIsPooled() throws Exception {
+        try (Fixture fixture = follower("seq-order-stop", 77)) {
+            CountDownLatch inAdmission = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            SlowAdmissionLog.hook = message -> {
+                inAdmission.countDown();
+                await(release);
+            };
+            CompletableFuture<String> held = CompletableFuture.supplyAsync(
+                    () -> submitAsSubmitter(fixture, new byte[] {1}));
+            assertThat(inAdmission.await(10, TimeUnit.SECONDS)).isTrue();
+            SlowAdmissionLog.hook = message -> { };
+            CompletableFuture<Void> stop = CompletableFuture.runAsync(fixture.runtime::stop);
+            awaitSealed(fixture.runtime);
+            release.countDown();
+
+            assertThatThrownBy(() -> held.get(10, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("stopping or restarting");
+            stop.get(10, TimeUnit.SECONDS);
+            assertThat(fixture.runtime.pendingMessagesForTesting()).isEmpty();
+            synchronized (fixture.transport.enqueued) {
+                assertThat(fixture.transport.enqueued).noneMatch(m -> TOPIC.equals(m.getTopic()));
+            }
+        }
+    }
+
+    @Test
+    void messageThatExpiresDuringAdmissionIsRefusedAndNotPooled() throws Exception {
+        try (Fixture fixture = follower("seq-order-expiry", 78, builder -> builder.defaultTtlSeconds(1))) {
+            SlowAdmissionLog.hook = message -> sleep(2_100);
+            SlowAdmissionLog.SUBMITTER.set(true);
+            try {
+                assertThatThrownBy(() -> fixture.runtime.submit(TOPIC, new byte[] {1}))
+                        .isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("expired before it could be pooled");
+            } finally {
+                SlowAdmissionLog.SUBMITTER.remove();
+            }
+            assertThat(fixture.runtime.pendingMessagesForTesting()).isEmpty();
+        }
+    }
+
+    @Test
+    void callerArrayChangesCannotReachThePooledMessageOrItsEvent() throws Exception {
+        try (Fixture fixture = follower("seq-order-body", 79)) {
+            byte[] body = {1, 2, 3};
+            SlowAdmissionLog.hook = message -> body[0] = 9; // the caller changes its array mid-submission
+            SlowAdmissionLog.SUBMITTER.set(true);
+            String id;
+            try {
+                id = fixture.runtime.submit(TOPIC, body);
+            } finally {
+                SlowAdmissionLog.SUBMITTER.remove();
+            }
+            body[1] = 9;
+            AppMessage pooled = fixture.runtime.pendingMessagesForTesting().getFirst();
+            assertThat(pooled.getMessageIdHex()).isEqualTo(id);
+            assertThat(pooled.getBody()).containsExactly(1, 2, 3);
+            assertThat(pooled.hasValidMessageId()).isTrue();
+
+            ReceivedAppMessage recorded = fixture.runtime.recentMessages(10).stream()
+                    .filter(m -> m.messageIdHex().equals(id)).findFirst().orElseThrow();
+            recorded.body()[2] = 9;
+            assertThat(pooled.getBody()).containsExactly(1, 2, 3);
+        }
+    }
+
+    /** ADR 008.1.1: a seq above every previously reserved one even when the clock is far behind it. */
+    @Test
+    void restartNumbersAboveTheDurableAllocationMark() throws Exception {
+        byte[] seed = seed(80);
+        String markKey = "own_seq_mark_" + publicKeyHex(seed);
+        String storage = directory.resolve("mark").toString();
+        String ledgerPath = storage + "/seq-order-mark"; // the runtime keeps each chain under its id
+        long first;
+        try (Fixture fixture = follower("seq-order-mark", 80, builder -> { }, storage)) {
+            first = seqOf(fixture.runtime, fixture.runtime.submit(TOPIC, new byte[] {1}));
+        }
+        long future = System.currentTimeMillis() + 1_000_000_000_000L; // a clock that later moved far back
+        try (AppLedgerStore store = AppLedgerTestFixtures.openStore(ledgerPath, LoggerFactory.getLogger(getClass()),
+                TestStateCommitments.MPF)) {
+            // One reserved range covers the first seq (a consensus message may have opened it).
+            assertThat(store.metaLong(markKey, 0L)).isBetween(first, first + AppLedgerRuntime.OWN_SEQ_RESERVATION - 1);
+            store.metaPutLongSync(markKey, future);
+        }
+        try (Fixture fixture = follower("seq-order-mark", 80, builder -> { }, storage)) {
+            long next = seqOf(fixture.runtime, fixture.runtime.submit(TOPIC, new byte[] {2}));
+            assertThat(next).isEqualTo(future + 1);
+        }
+        try (AppLedgerStore store = AppLedgerTestFixtures.openStore(ledgerPath, LoggerFactory.getLogger(getClass()),
+                TestStateCommitments.MPF)) {
+            assertThat(store.metaLong(markKey, 0L)).isEqualTo(future + AppLedgerRuntime.OWN_SEQ_RESERVATION);
+        }
+    }
+
+    private static String submitAsSubmitter(Fixture fixture, byte[] body) {
+        SlowAdmissionLog.SUBMITTER.set(true);
+        try {
+            return fixture.runtime.submit(TOPIC, body);
+        } finally {
+            SlowAdmissionLog.SUBMITTER.remove();
+        }
+    }
+
+    private static long seqOf(AppLedgerRuntime runtime, String id) {
+        return runtime.pendingMessagesForTesting().stream().filter(m -> m.getMessageIdHex().equals(id))
+                .findFirst().orElseThrow().getSenderSeq();
+    }
+
+    private static long finalizedSeq(AppLedgerRuntime runtime, String id) {
+        AppBlock block = runtime.block(runtime.messageHeight(HexFormat.of().parseHex(id)).orElseThrow())
+                .orElseThrow();
+        return block.messages().stream().filter(m -> m.getMessageIdHex().equals(id)).findFirst().orElseThrow()
+                .getSenderSeq();
     }
 
     private static List<String> submitConcurrently(AppLedgerRuntime runtime) throws Exception {
@@ -144,7 +276,7 @@ class LocalSubmissionOrderTest {
                         // Uneven admission: most messages are quick, some wait up to 12 ms.
                         SlowAdmissionLog.DELAY_MS.set(random.nextInt(4) == 0 ? 2 + random.nextInt(11) : 0);
                         byte[] body = ByteBuffer.allocate(8).putInt(index).putInt(sequence).array();
-                        ids.add(runtime.submit("orders", body));
+                        ids.add(runtime.submit(TOPIC, body));
                     }
                     return ids;
                 }));
@@ -160,24 +292,33 @@ class LocalSubmissionOrderTest {
         }
     }
 
+    /** Polls until every id is finalized or the deadline passes; returns the ids still missing. */
     private static List<String> awaitFinalized(AppLedgerRuntime runtime, List<String> ids)
             throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
         List<String> missing = new ArrayList<>(ids);
-        long lastTip = -1;
-        long idleSince = System.nanoTime();
-        while (!missing.isEmpty() && System.nanoTime() < deadline) {
+        while (true) {
             missing.removeIf(id -> runtime.messageHeight(HexFormat.of().parseHex(id)).isPresent());
-            long tip = runtime.tipHeight();
-            if (tip != lastTip) {
-                lastTip = tip;
-                idleSince = System.nanoTime();
-            } else if (System.nanoTime() - idleSince > TimeUnit.SECONDS.toNanos(3)) {
-                break; // nothing left to propose: the rest was dropped
+            if (missing.isEmpty() || System.nanoTime() >= deadline) {
+                return missing;
             }
             Thread.sleep(20);
         }
-        return missing;
+    }
+
+    /** Stop has sealed the generation once a new submission is refused before its own checks run. */
+    private static void awaitSealed(AppLedgerRuntime runtime) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (System.nanoTime() < deadline) {
+            try {
+                runtime.submit(TOPIC, new byte[0]); // never accepted: an empty body is refused when running
+            } catch (IllegalStateException sealed) {
+                return;
+            } catch (IllegalArgumentException stillRunning) {
+                Thread.sleep(5);
+            }
+        }
+        throw new AssertionError("stop did not seal the generation");
     }
 
     private static List<String> ids(List<AppMessage> messages) {
@@ -186,6 +327,56 @@ class LocalSubmissionOrderTest {
 
     private static List<Long> seqs(List<AppMessage> messages) {
         return messages.stream().map(AppMessage::getSenderSeq).toList();
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            if (!latch.await(30, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("latch not released");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(interrupted);
+        }
+    }
+
+    private static void sleep(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(interrupted);
+        }
+    }
+
+    /** A single member that proposes: accepted messages finalize. */
+    private Fixture proposer(String chainId, int fill) {
+        byte[] seed = seed(fill);
+        String self = publicKeyHex(seed);
+        AppChainConfig config = baseConfig(chainId, seed).memberKeysHex(Set.of(self)).proposerKeyHex(self)
+                .threshold(1).build();
+        return new Fixture(config, directory.resolve(chainId).toString(), null);
+    }
+
+    private Fixture follower(String chainId, int fill) {
+        return follower(chainId, fill, builder -> { });
+    }
+
+    private Fixture follower(String chainId, int fill, Consumer<AppChainConfig.Builder> customize) {
+        return follower(chainId, fill, customize, directory.resolve(chainId).toString());
+    }
+
+    /** Another member proposes, so nothing leaves the pool: its order is what this node would propose. */
+    private static Fixture follower(String chainId, int fill, Consumer<AppChainConfig.Builder> customize,
+                                    String storage) {
+        byte[] seed = seed(fill);
+        AppChainConfig.Builder builder = baseConfig(chainId, seed)
+                .memberKeysHex(Set.of(publicKeyHex(seed), publicKeyHex(seed(fill + 100))))
+                .proposerKeyHex(publicKeyHex(seed(fill + 100)))
+                .threshold(2)
+                .peers(List.of(new AppChainConfig.AppPeer("apphost", 13337)));
+        customize.accept(builder);
+        return new Fixture(builder.build(), storage, new RecordingTransport(chainId));
     }
 
     private static AppChainConfig.Builder baseConfig(String chainId, byte[] seed) {
@@ -209,13 +400,38 @@ class LocalSubmissionOrderTest {
         return HexFormat.of().formatHex(KeyGenUtil.getPublicKeyFromPrivateKey(seed));
     }
 
+    /** A started runtime over {@link SlowAdmissionLog}, with a recording peer for a follower. */
+    private static final class Fixture implements AutoCloseable {
+        final AppLedgerRuntime runtime;
+        final RecordingTransport transport;
+        private final SimpleEventBus events = new SimpleEventBus();
+
+        Fixture(AppChainConfig config, String storage, RecordingTransport transport) {
+            this.transport = transport;
+            this.runtime = new AppLedgerRuntime(config, 424242, events, new SlowAdmissionLog(), storage,
+                    PluginProviderRegistry.empty(), LoggerFactory.getLogger(LocalSubmissionOrderTest.class));
+            if (transport != null) {
+                runtime.wireSharedTransport(transport, Set.of("apphost:13337"));
+            }
+            runtime.start();
+        }
+
+        @Override
+        public void close() {
+            try {
+                runtime.close();
+            } finally {
+                events.close();
+            }
+        }
+    }
+
     /** Thread-safe peer session that records the order messages are put on it. */
     private static final class RecordingTransport extends SharedAppTransport {
         final List<AppMessage> enqueued = new ArrayList<>();
 
-        RecordingTransport() {
-            super(com.bloxbean.cardano.yaci.core.protocol.appmsg.n2n.AppMsgSubmissionConfig.builder()
-                    .chainIds(Set.of("seq-order-pool")).build(),
+        RecordingTransport(String chainId) {
+            super(AppMsgSubmissionConfig.builder().chainIds(Set.of(chainId)).build(),
                     Set.of("apphost:13337"), LoggerFactory.getLogger("recording-transport"));
         }
 
@@ -243,6 +459,7 @@ class LocalSubmissionOrderTest {
     private static final class SlowAdmissionLog implements AppStateMachine {
         static final ThreadLocal<Boolean> SUBMITTER = ThreadLocal.withInitial(() -> false);
         static final ThreadLocal<Integer> DELAY_MS = ThreadLocal.withInitial(() -> 0);
+        static volatile Consumer<AppMessage> hook = message -> { };
         private final OrderedLogStateMachine delegate = new OrderedLogStateMachine();
 
         @Override
@@ -259,13 +476,11 @@ class LocalSubmissionOrderTest {
 
         @Override
         public AdmissionResult validateForBlock(AppMessage message, AdmissionContext context) {
-            if (SUBMITTER.get() && DELAY_MS.get() > 0) {
-                try {
-                    Thread.sleep(DELAY_MS.get());
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                    throw new IllegalStateException(interrupted);
+            if (SUBMITTER.get()) {
+                if (DELAY_MS.get() > 0) {
+                    sleep(DELAY_MS.get());
                 }
+                hook.accept(message);
             }
             return delegate.validateForBlock(message, context);
         }
