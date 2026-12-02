@@ -222,12 +222,12 @@ final class DepositAcceptor {
 
     /**
      * EXIT mode: the proved {@code Accept} of deposits whose {@code CREDITED} record is in the frozen root, proved at
-     * exactly the frozen height and root, with no anchor referenced. No exit-mode rule reads the clock, so the window
-     * starts at the later of the wall clock and the applied L1 tip.
+     * exactly the frozen height and root, with no anchor referenced. The window starts at the applied L1 tip and ends
+     * one window past the later of the wall clock and that tip.
      */
     private String acceptFrozen(VaultPins pins, ResolvedOutput exitMode, UserExits.Mode mode) throws Exception {
         if (pins.cip113()) return "exit mode: a proved CIP-113 Accept is not built by this release";
-        // Codex R3: wait while the tip cannot be read (the window starts at the selected slot itself, R4).
+        // Codex R3: wait while the tip cannot be read; the window starts at the applied tip (as the relayer's).
         java.util.OptionalLong tip = node.l1().appliedTipSlot();
         if (tip.isEmpty()) return "waiting: the applied L1 tip cannot be read, so no exit-mode window can be chosen";
         StateProof.Source frozen = NodeStateProofs.at(mode.frozenHeight(), mode.frozenRoot(), node.proofs());
@@ -246,7 +246,7 @@ final class DepositAcceptor {
         if (funding.isEmpty()) return "no fee wallet funds";
         long slot = Math.max(node.settings().slots().slotAt(node.clock().getAsLong()), tip.getAsLong());
         AcceptTxBuilder.Context context = new AcceptTxBuilder.Context(pins, null, exitMode, List.of(vaultRef.get()),
-                new PayoutTxBuilder.Funding(funding, wallet.address()), slot,
+                new PayoutTxBuilder.Funding(funding, wallet.address()), tip.getAsLong(),
                 slot + node.settings().validityWindowSlots(), pp);
         Attempt proved = build(deposits, node.settings().tasks().acceptProvedBatch(),
                 batch -> UserExits.acceptProved(context, batch, frozen, node.evaluator()));

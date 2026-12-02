@@ -197,12 +197,14 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
         ForcedInboxGuard guard = new ForcedInboxGuard(HexFormat.of().parseHex(inbox.trim()),
                 settings.vaults().domain().addressNetworkId(), context.l1UtxoView(), l1, committed, settings.slots(),
                 settings.stabilityWindow().toMillis());
-        ForcedInboxGuard.Scan scan = guard.scan();
+        boolean launched = !settings.pins().isEmpty() && l1.anchor(settings.pins().getFirst())
+                .filter(anchored -> anchored.datum().height() >= 1).isPresent();
+        // Before launch any unrecorded request is an orphan (L1 delivery has no baseline yet); after it, only one
+        // unrecorded past the stability window plus the margin.
+        ForcedInboxGuard.Scan scan = guard.scan(!launched);
         if (scan.unknown().isPresent()) {
             LOG.warn("forced inbox check deferred to the reconciliation passes: {}", scan.unknown().get());
         } else if (!scan.orphans().isEmpty()) {
-            boolean launched = !settings.pins().isEmpty() && l1.anchor(settings.pins().getFirst())
-                    .filter(anchored -> anchored.datum().height() >= 1).isPresent();
             if (!launched) throw new IllegalStateException(guard.refusal(scan.orphans()));
             LOG.error("{}; the chain is past launch, so this node runs: alert only", guard.describe(scan.orphans()));
         }

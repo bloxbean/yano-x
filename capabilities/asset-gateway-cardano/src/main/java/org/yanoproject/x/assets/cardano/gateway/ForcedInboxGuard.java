@@ -26,9 +26,10 @@ import java.util.function.Supplier;
  * mode by trigger (b) with it, ending a new domain. No script change can close this; the nodes refuse it instead.
  *
  * <p>An <b>orphan</b> is an output at the exact inbox address carrying a token of the inbox policy (a 32-byte name,
- * the request id) whose committed record is absent although the output is older than the stability window plus a
- * margin: a healthy chain records every request within its stability depth. The committed record is read through the
- * ledger's scoped query, so a composite component's physical key is used when {@code component-id} is set.
+ * the request id) whose committed record is absent: before launch whatever its age, after launch once the output is
+ * older than the stability window plus a margin (a healthy chain records every request within its stability depth).
+ * The committed record is read through the ledger's scoped query, so a composite component's physical key is used
+ * when {@code component-id} is set.
  *
  * <p>The settlement executor runs {@link #scan} at startup on every node that settles or anchors. Before the chain has
  * any live anchor (its launch), an orphan refuses the start: anchoring must not begin on a domain anyone can end. The
@@ -81,8 +82,13 @@ final class ForcedInboxGuard {
         return inboxAddress;
     }
 
-    /** The orphans at the inbox now, judged against the node's applied L1 tip. */
-    Scan scan() {
+    /**
+     * The orphans at the inbox now, judged against the node's applied L1 tip. Before launch ({@code anyAge}) every
+     * unrecorded request is one, whatever its age: L1 delivery has no baseline yet, so even a young request is never
+     * observed. After launch only a request unrecorded past the stability window plus the margin is, since a younger
+     * one may still be on its way to the ledger.
+     */
+    Scan scan(boolean anyAge) {
         OptionalLong tip = l1.appliedTipSlot();
         if (tip.isEmpty()) return Scan.unknown("the applied L1 tip cannot be read");
         UtxoState state = view.get();
@@ -94,7 +100,7 @@ final class ForcedInboxGuard {
             for (int page = 1; page <= NodeL1View.MAX_PAGES; page++) {
                 List<Utxo> utxos = state.getUtxosByAddress(inboxAddress, page, NodeL1View.PAGE);
                 for (Utxo utxo : utxos) {
-                    if (slots.timeOf(utxo.slot()) + minAgeMs > tipMs) continue; // still within its recording time
+                    if (!anyAge && slots.timeOf(utxo.slot()) + minAgeMs > tipMs) continue; // may still be recorded
                     for (AssetAmount asset : utxo.assets() == null ? List.<AssetAmount>of() : utxo.assets()) {
                         Optional<Hash32> requestId = requestId(asset, policy);
                         if (requestId.isEmpty()) continue;

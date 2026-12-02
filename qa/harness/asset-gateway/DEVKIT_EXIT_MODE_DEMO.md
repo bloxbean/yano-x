@@ -30,6 +30,9 @@ threshold is 2 of 3.
 | `censored` | (b) censored request | 2, 11 | ADA, USDM (dedicated) | 7544–7547 | 13844–13847 | `0xa0` |
 | `paused` | (c) prolonged pause | 3, 6 | ADA, USDM (dedicated) | 7548–7551 | 13848–13851 | `0xb0` |
 
+On this time-advanced L1 the members bound co-signed `Settle` and `Accept` bodies by their wall clock, which
+the L1 has left behind, so after an advance only the proved paths (proved `Accept`, `Exit`, the user's exits) work.
+
 Settings on every chain: 1 s L1 slots and one-hour epochs; the anchor advances every app block with a 2-minute
 validity window; `yano.utxo.rollbackWindow=5000000`, so spent outputs stay readable across the advanced days (the
 L1-only shard rebuild resolves every shard spend back to its bootstrap).
@@ -41,9 +44,9 @@ starts at a node's tip with no backfill, so a request minted before the chain fo
 after `forcedDeadlineMs` anyone can end the domain with it by trigger (b) (ADR-059 R5, I24). Derive and publish the
 domain parameters only once the nodes follow L1 (here phase 0 derives them on a private L1 and nothing outside the
 script knows them until the chain follows L1 in phase 1).
-Every node that settles or anchors refuses to start, before the chain's first anchor, while the inbox holds a request
-older than the stability window plus 10 minutes with no committed record; after launch it logs the same finding as
-an error at startup and in every reconciliation pass. If it fires at launch, redo the ceremony with fresh seed
+Every node that settles or anchors refuses to start, before the chain's first anchor, while the inbox holds any
+request with no committed record; after launch, a request unrecorded past the stability window plus 10 minutes is
+an error at startup and in every reconciliation pass's outcome. If it fires at launch, redo the ceremony with fresh seed
 outpoints, which give a new inbox policy.
 
 ## Fee wallets before a mass exit

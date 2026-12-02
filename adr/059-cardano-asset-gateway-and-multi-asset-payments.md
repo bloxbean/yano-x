@@ -1227,10 +1227,10 @@ colluding threshold that fabricates a root. §13a covers that case and the later
 
   *(r27)* **Known limit, guarded by the nodes.** A request minted before the chain's first L1 baseline is
   never observed (delivery starts at the tip, with no backfill), so I24 fails for it and trigger (b) can use
-  it after the deadline. Nodes that settle or anchor refuse to start before the first anchor while such an
-  unrecorded request is older than the stability window plus a margin, and alert after launch; the launch
-  ceremony publishes no domain parameters before the nodes follow L1, and is redone with fresh seeds if the
-  check fires.
+  it after the deadline. Nodes that settle or anchor refuse to start before the first anchor while the inbox
+  holds any request without a committed record; after launch, a request unrecorded past the stability window
+  plus a margin is an alert in every reconciliation pass. The launch ceremony publishes no domain parameters
+  before the nodes follow L1, and is redone with fresh seeds if the check fires.
 
   *(r25)* **Where it is checked.** The genesis settings are `machines.asset-payments.forced.*`:
   `observer-id`, `deadline-ms` and `heartbeat-timeout-ms`. Each timing defaults to 72 h and must lie
@@ -1663,8 +1663,9 @@ the member set, as `anchor.ak` and `SettlementVaultValidator` do:
    mode the relayer pays every user claim `RESERVED` in the frozen root: it references no anchor,
    proves each claim and the status leaf at exactly the frozen height and root (which the node
    retains, D8g §7), and applies no delay and no status check (D8g §4, I30); governed claims are never
-   paid (I22). Its validity window starts at the later of the wall clock and the node's applied L1
-   tip. The node's batcher, in exit mode, submits only proved `Accept`s of deposits `CREDITED` in the
+   paid (I22). Its validity window starts at the node's applied L1 tip and ends one window past the
+   later of the wall clock and that tip. The node's batcher, in exit mode, submits only proved
+   `Accept`s of deposits `CREDITED` in the
    frozen root. Refunds, `BalanceExit` and `Consolidate` stay user-side: the first two need the refund
    or holder key, and `Consolidate` pays no obligation and would invalidate the holders' in-flight
    exits (§4). *Known limit:* a `BalanceExit` inserts an escape id that committed state cannot
@@ -3120,7 +3121,8 @@ names "a direct ZeroJ validity proof" as the selected long-term settlement direc
 - **r26** (2026-12-01): status Proposed → Accepted, by the maintainer. M4a stays in progress: the
   items D8g §7 lists as not built and the exit-mode drills (1)–(11) remain. No design change.
 - **r27** (2026-12-02): records the M4a exit-mode relaying and the exit-mode drills. No design change.
-  - D9 step 3: the relayer in exit mode (frozen-root claims, no anchor, no delay), the batcher's
+  - D9 step 3: the relayer in exit mode (frozen-root claims, no anchor, no delay, a window starting at
+    the applied L1 tip), the batcher's
     proved `Accept` in exit mode, what stays user-side, and the escape-id limit of the node's mirror.
   - D8g §7 and §8 (M4a): relaying built; drills (1)–(11) passed on a time-advanced devnet L1, with the
     measured `BalanceExit` budget and mass-exit throughput.
@@ -3128,8 +3130,8 @@ names "a direct ZeroJ validity proof" as the selected long-term settlement direc
     policy follows from the domain parameters before the chain exists, and the mint references no anchor, so
     a request minted before the chain's first L1 baseline is never recorded (I24 fails for it) and, after
     `forcedDeadlineMs`, anyone can enter exit mode with it by trigger (b). No script changes. Every node that
-    settles or anchors refuses to start while the chain has no live anchor and the inbox holds a request
-    older than the stability window plus a margin with no committed `forced/<requestId>` record (read through
-    the scoped view, so a composite's physical key); after launch the same check is a loud alert at startup
-    and in every reconciliation pass. Launch rule: do not publish domain parameters before the nodes follow
+    settles or anchors refuses to start while the chain has no live anchor and the inbox holds any request
+    with no committed `forced/<requestId>` record (read through the scoped view, so a composite's physical
+    key); after launch a request unrecorded past the stability window plus a margin is a loud alert at
+    startup and in every reconciliation pass's outcome. Launch rule: do not publish domain parameters before the nodes follow
     L1; if the check fires, redo the ceremony with fresh seed outpoints (a new inbox policy).

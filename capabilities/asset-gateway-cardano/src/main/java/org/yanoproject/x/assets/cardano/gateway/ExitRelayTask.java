@@ -45,8 +45,8 @@ import java.util.function.Supplier;
  *   <li><b>{@code EXIT}</b> (M4a, D8g §4): reference no anchor; prove each claim and the status leaf at exactly the
  *       thread's frozen height and root, which the node retains once the ledger has recorded exit mode (D8g §7,
  *       framework addition 10); relay every user withdrawal {@code RESERVED} at or below the frozen height, with no
- *       exit delay and no status check (I30). The validity window starts at the later of the wall clock and the
- *       node's applied L1 tip, since no exit-mode rule reads the wall clock.</li>
+ *       exit delay and no status check (I30). The validity window starts at the node's applied L1 tip and ends one
+ *       window past the later of the wall clock and that tip.</li>
  * </ul>
  * Then, in both: the vault's {@code RESERVED} claims come from committed state; they are planned by shard, dropping any
  * whose nullifier the shard mirror (confirmed payouts plus this node's pending ones) already holds, and stopping a
@@ -182,9 +182,10 @@ final class ExitRelayTask {
      */
     private String relayFrozen(VaultPins pins, Supplier<Optional<CommittedClaims.Index>> claims,
                                ResolvedOutput exitMode, UserExits.Mode mode) throws Exception {
-        // No exit-mode rule reads the clock: the window starts at the later of the wall clock and the applied L1 tip,
-        // and waits while the tip cannot be read (Codex R3: a slot-0 window would expire at once, and its TTL could
-        // overwrite a persisted one). It starts at the selected slot itself (D9; Codex R4).
+        // No exit-mode rule reads the clock. The window starts at the applied L1 tip, which the next block's slot is
+        // past (the wall clock usually runs ahead of the last block, and a later lower bound would not be valid yet),
+        // and ends one window past the later of the wall clock and the tip. Assembly waits while the tip cannot be
+        // read (Codex R3: a slot-0 window would expire at once, and its TTL could overwrite a persisted one).
         OptionalLong tip = node.l1().appliedTipSlot();
         if (tip.isEmpty()) return "waiting: the applied L1 tip cannot be read, so no exit-mode window can be chosen";
         StateProof.Source frozen = NodeStateProofs.at(mode.frozenHeight(), mode.frozenRoot(), node.proofs());
@@ -212,7 +213,7 @@ final class ExitRelayTask {
                     + " payout";
         }
         long slot = Math.max(node.settings().slots().slotAt(node.clock().getAsLong()), tip.getAsLong());
-        long validFrom = slot;
+        long validFrom = tip.getAsLong();
         return submit(pins, batches, shards, exitMode, exitMode, validFrom, slot,
                 (context, batch, mirror) -> ExitRelayer.buildFrozen(context, batch, frozen, mirror, node.evaluator()),
                 " (exit mode, frozen height " + mode.frozenHeight() + ")");

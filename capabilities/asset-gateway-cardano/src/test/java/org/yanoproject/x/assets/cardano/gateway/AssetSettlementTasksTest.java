@@ -1334,6 +1334,37 @@ class AssetSettlementTasksTest {
     }
 
     /**
+     * Fable N1: on a real L1 the wall clock runs ahead of the last block, and a lower bound past the tip is not valid
+     * yet; the exit-mode window starts at the applied tip and ends one window past the wall clock's slot, for the
+     * relayer and the acceptor alike.
+     */
+    @Test
+    void inExitModeTheWindowStartsAtTheAppliedTipWhenTheWallClockIsAhead() throws Exception {
+        seed();
+        Node relayerNode = new Node(MEMBER_SEED);
+        reserve(3, 9, 900, NOW - HOUR, relayerNode);
+        deposit(0, 900, DepositAdmission.Reason.NONE, relayerNode);
+        for (int i = 1; i <= 3; i++) {
+            put(utxo("6a".repeat(32), i, keyAddress(RELAYER_FEE_SEED), 80_000_000, List.of(), null, null));
+        }
+        freeze();
+        AssetSettlementExecutorFactory.CosignOnly product = (AssetSettlementExecutorFactory.CosignOnly) product(
+                relayerNode, false, true);
+        long wall = now / 1_000;
+        long tip = wall - 30;
+        frozenTipSlot = tip;
+
+        assertThat(product.relayer().orElseThrow().runOnce()).startsWith("relayed 1 on shard 3");
+        assertThat(product.acceptor().orElseThrow().runOnce()).startsWith("accepted (proved, exit mode) 1 deposits");
+
+        assertThat(submitted).hasSize(2).allSatisfy(cbor -> {
+            var body = tx(cbor).getBody();
+            assertThat(body.getValidityStartInterval()).isEqualTo(tip);
+            assertThat(body.getTtl()).isEqualTo(wall + 600);
+        });
+    }
+
+    /**
      * Codex R3: after the grace, a view whose applied tip cannot be read defers exit-mode assembly instead of choosing
      * a slot-0 window that has already expired (and whose TTL could overwrite a persisted one); so does the acceptor.
      */
@@ -1412,50 +1443,61 @@ class AssetSettlementTasksTest {
 
     /**
      * M4a E1: a request minted before the chain followed L1 is never recorded, and after the deadline anyone could end
-     * the domain with it. Before the chain's first anchor the node refuses to start: anchoring never begins on such a
-     * domain. A recorded request, and one still within the stability window plus the margin, do not refuse.
+     * the domain with it. Before the chain's first anchor the node refuses to start on any unrecorded request, however
+     * young (Fable N2: L1 delivery has no baseline yet, so even a young one is never observed): anchoring never begins
+     * on such a domain. A recorded request does not refuse.
      */
     @Test
-    void anUnrecordedOldInboxRequestRefusesTheStartBeforeTheFirstAnchor() throws Exception {
+    void anyUnrecordedInboxRequestRefusesTheStartBeforeTheFirstAnchor() throws Exception {
         seed();
         Node node = new Node(MEMBER_SEED);
         Hash32 recorded = Hash32.of(filled(32, 0x71));
-        Hash32 young = Hash32.of(filled(32, 0x72));
         node.ledger.forcedRecords.add(recorded);
         inboxRequest(0, recorded, NOW - 2 * HOUR);
-        inboxRequest(1, young, NOW - 60_000);
         assertThat(guard(node)).isPresent(); // no live anchor, but nothing orphaned
 
-        Hash32 orphan = Hash32.of(filled(32, 0x73));
-        inboxRequest(2, orphan, NOW - 2 * HOUR);
+        Hash32 young = Hash32.of(filled(32, 0x72));
+        inboxRequest(1, young, NOW - 60_000);
         assertThatThrownBy(() -> guard(node)).isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining(orphan.hex()).hasMessageContaining("R5/I24")
+                .hasMessageContaining(young.hex()).hasMessageContaining("R5/I24")
                 .hasMessageContaining("redo the launch ceremony with fresh seed outpoints");
+
+        Hash32 old = Hash32.of(filled(32, 0x73));
+        inboxRequest(2, old, NOW - 2 * HOUR);
+        assertThatThrownBy(() -> guard(node)).hasMessageContaining(old.hex()).hasMessageContaining(young.hex());
     }
 
     /**
      * After launch an orphan would refuse every node and leave the requests still in flight unrecorded, so the check is
-     * a loud alert instead: the node starts, and the reconciliation doctor names the orphan in every pass.
+     * a loud alert instead: the node starts, and every reconciliation pass names the orphan in its outcome (Fable N3).
+     * A request still within the stability window plus the margin is not one yet; an undecided scan says so.
      */
     @Test
-    void afterLaunchAnOrphanIsAnAlertAndTheReconciliationDoctorNamesIt() throws Exception {
+    void afterLaunchAnOrphanIsAnAlertInEveryReconciliationOutcome() throws Exception {
         seed();
         anchor();
         Node node = new Node(MEMBER_SEED);
         Hash32 orphan = Hash32.of(filled(32, 0x74));
+        Hash32 young = Hash32.of(filled(32, 0x76));
         inboxRequest(0, orphan, NOW - 2 * HOUR);
+        inboxRequest(1, young, NOW - 60_000);
         ForcedInboxGuard guard = guard(node).orElseThrow();
 
-        assertThat(guard.scan().orphans()).extracting(ForcedInboxGuard.Orphan::requestId).containsExactly(orphan);
+        assertThat(guard.scan(false).orphans()).extracting(ForcedInboxGuard.Orphan::requestId).containsExactly(orphan);
         ReconciliationTask doctor = new ReconciliationTask(new NodeL1View(node.l1UtxoView()),
                 new CommittedClaims((path, request) -> node.query(path, request).payload()),
                 AssetSettlementSettings.parse(config(false, false)).pins(), Optional.empty(), () -> now);
         doctor.useInboxGuard(guard);
-        doctor.runOnce();
+        String outcome = doctor.runOnce();
+        assertThat(outcome).contains("never recorded").contains(orphan.hex()).doesNotContain(young.hex());
         assertThat(doctor.inboxOrphans()).extracting(ForcedInboxGuard.Orphan::requestId).containsExactly(orphan);
+        assertThat(doctor.runOnce()).contains(orphan.hex()); // every pass, not only when it changes
+
         node.ledger.forcedRecords.add(orphan);
-        doctor.runOnce();
+        assertThat(doctor.runOnce()).doesNotContain("never recorded");
         assertThat(doctor.inboxOrphans()).isEmpty();
+        storeDisabled = true;
+        assertThat(doctor.runOnce()).contains("forced inbox check undecided: the applied L1 tip cannot be read");
     }
 
     /** ADR-066 D8: on a composite chain the record is read through the component's scoped view. */
@@ -1468,7 +1510,7 @@ class AssetSettlementTasksTest {
         node.ledger.forcedRecords.add(recorded);
         inboxRequest(0, recorded, NOW - 2 * HOUR);
 
-        assertThat(guard(node).orElseThrow().scan().orphans()).isEmpty();
+        assertThat(guard(node).orElseThrow().scan(true).orphans()).isEmpty();
         assertThat(node.queried).contains("components/payments/" + CommittedClaims.FORCED);
     }
 

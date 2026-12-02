@@ -161,8 +161,9 @@ references no anchor, proves each claim and the status leaf at exactly the threa
 pruning node keeps once the ledger has recorded exit mode), and applies no exit delay and no status check. The batcher,
 on the owner and on a relaying non-owner alike, then submits only proved `Accept`s of deposits whose `CREDITED` record
 the frozen root holds, so credited value the operators never accepted becomes custody the holders' exits can spend.
-Both take their validity window from the later of the wall clock and the node's applied L1 tip, since no exit-mode rule
-reads the clock. A pass submits at most one `Exit` per shard and vault. Neither signs as a member. Refunds,
+Their validity window starts at the node's applied L1 tip (a later lower bound, such as the wall clock, which usually
+runs ahead of the last block, would not be valid yet) and ends one validity window past the later of the wall clock
+and that tip; while the tip cannot be read they wait. A pass submits at most one `Exit` per shard and vault. Neither signs as a member. Refunds,
 `BalanceExit` and `Consolidate` stay with the users (`DedicatedUserExits`, `UserExits`, `ProgrammableUserExits`):
 the first two need the refund or holder key, and `Consolidate` pays no obligation and would invalidate the holders'
 in-flight exits. A CIP-113 vault is not relayed in either mode. Known limit: a `BalanceExit` inserts an escape id
@@ -176,11 +177,14 @@ until L1 passes its TTL, so a wallet of a few outputs builds one transaction per
 **The forced inbox at launch (ADR-059 R5, I24).** L1 delivery starts at a node's tip with no backfill, the inbox
 policy follows from the domain parameters, and a request needs no anchor to mint. A request minted before the chain
 follows L1 is therefore never recorded, and after `forced-deadline-ms` anyone can enter exit mode with it (trigger b).
-A node that settles or anchors (any node with this executor and `forced-inbox.policy-id`) scans the inbox at startup:
-a request older than `stability-window-ms` plus 10 minutes with no committed `forced/<requestId>` record (read
-through the ledger's scoped view on a composite chain) refuses the start while the chain has no live anchor, and is
-logged as an error once it has one; every reconciliation pass repeats the check. Do not publish domain parameters
-before the nodes follow L1; if the check fires at launch, redo the ceremony with fresh seed outpoints.
+A node that settles or anchors (any node with this executor and `forced-inbox.policy-id`) scans the inbox at startup.
+While the chain has no live anchor, any request with no committed `forced/<requestId>` record (read through the
+ledger's scoped view on a composite chain) refuses the start, whatever its age. Once the chain has an anchor, a
+request still unrecorded `stability-window-ms` plus 10 minutes after its output is logged as an error at startup, and
+every reconciliation pass repeats the check and appends the finding (or that the scan could not decide) to its
+outcome, which the task status shows; this needs a non-zero `reconciliation.interval-ms` (the default is 300000). Do
+not publish domain parameters before the nodes follow L1; if the check fires at launch, redo the ceremony with fresh
+seed outpoints.
 
 On the owner, the `Settle` executor, the `Accept` batcher and the relayer share one assembly lock, one fee wallet and
 one set of pending-spend holds: none selects an output that another's pending transaction spends, and a payout never
