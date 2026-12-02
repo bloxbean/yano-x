@@ -4357,17 +4357,65 @@ public final class GatewayDevnet {
         throw new IllegalStateException("unexpected query response: " + node);
     }
 
+    /**
+     * {@code receipt <intentId>} (ADR-059 D14, r28): the receipt from the payments route {@code receipts/{intentId}},
+     * an outcome record with its composed proof. The proof is verified here: the record's source and intent id, its
+     * Merkle path, and the state proof of {@code ~ox/root/<h>} under the root the route names. When that root is
+     * the L1-anchored one, it must also be the live anchor datum's root on L1. Prints the top-level {@code outcome}
+     * (scripts wait on {@code .outcome == "ACCEPTED"}), with {@code verified} and the root it was proved under.
+     */
     static String receipt(Hash32 intentId) throws Exception {
-        Optional<byte[]> bytes = entry(AssetPaymentsContract.receiptKey(intentId));
-        if (bytes.isEmpty()) return "{\"intentId\":\"" + intentId.hex() + "\",\"receipt\":null}";
-        PaymentsRecords.ReceiptV1 receipt = PaymentsRecords.ReceiptV1.decode(bytes.get());
+        JsonNode view = JSON.readTree(get(plugin() + "payments/receipts/" + intentId.hex()));
         ObjectNode out = JSON.createObjectNode();
         out.put("intentId", intentId.hex());
+        if (!view.path("found").asBoolean(false)) {
+            out.putNull("receipt");
+            out.put("status", view.path("status").asText(view.path("error").asText("UNKNOWN")));
+            if (view.has("used")) out.put("used", view.path("used").asBoolean());
+            return out.toString();
+        }
+        JsonNode proofView = view.path("proof");
+        List<org.yanoproject.x.framework.api.appchain.effects.EffectProofStep> path = new ArrayList<>();
+        for (JsonNode step : proofView.path("merklePath")) {
+            path.add(new org.yanoproject.x.framework.api.appchain.effects.EffectProofStep(
+                    org.yanoproject.x.framework.api.appchain.effects.EffectProofSide.valueOf(
+                            step.path("side").asText()), HEX.parseHex(step.path("siblingHashHex").asText())));
+        }
+        var proof = new org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProof(
+                HEX.parseHex(proofView.path("recordCborHex").asText()), proofView.path("count").asInt(), path,
+                HEX.parseHex(proofView.path("outcomeRootCborHex").asText()),
+                HEX.parseHex(proofView.path("stateKeyHex").asText()), proofView.path("stateHeight").asLong(),
+                HEX.parseHex(proofView.path("stateRootHex").asText()),
+                HEX.parseHex(proofView.path("stateProofWireHex").asText()));
+        byte[] trusted = proof.stateRoot();
+        String rootKind = view.path("root").path("kind").asText("committed");
+        if (rootKind.equals("anchored")) {
+            // The anchored root must be the one on L1, not only the one the node names.
+            var anchored = liveAnchor().anchored();
+            if (anchored.height() == proof.stateHeight()) trusted = anchored.stateRoot().bytes();
+        }
+        var result = org.yanoproject.x.framework.proof.OutcomeProofVerifier.verifyFor(proof,
+                org.yanoproject.x.framework.proof.OutcomeProofVerifier.Expected.of(view.path("source").asText(),
+                        intentId.bytes()), trusted, COMMITMENT_PROFILE);
+        out.put("verified", result.valid());
+        if (!result.valid()) {
+            out.put("reason", result.reason());
+            return out.toString();
+        }
+        // The outcome shown is the verified record's, never the route's view.
+        PaymentsRecords.ReceiptV1 receipt = PaymentsRecords.ReceiptV1.decode(result.record().orElseThrow().body());
+        if (!receipt.intentId().equals(intentId)) {
+            out.put("verified", false);
+            out.put("reason", "the verified record is another intent's receipt");
+            return out.toString();
+        }
         out.put("action", receipt.action());
         out.put("outcome", receipt.outcome().name());
         out.put("reason", receipt.reason());
         out.put("amount", receipt.amount().toString());
         out.put("height", receipt.height());
+        out.put("root", rootKind);
+        out.put("rootHeight", proof.stateHeight());
         return out.toString();
     }
 

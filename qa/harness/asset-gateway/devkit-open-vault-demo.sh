@@ -215,7 +215,7 @@ record_on_all() { # <depositId> <jq predicate>
   record_on a "$1" "$2" && record_on b "$1" "$2" && record_on c "$1" "$2"
 }
 
-receipt_applied() { gwn a receipt "$1" 2>/dev/null | jq -e '.outcome == "ACCEPTED"' >/dev/null; }
+receipt_applied() { gwn a receipt "$1" 2>/dev/null | jq -e '.verified == true and .outcome == "ACCEPTED"' >/dev/null; }
 
 lane_listed() { api a info | jq -e --arg l "$1" '[.. | objects | select(.laneId? == $l or .vaultId? == $l)] | length > 0' >/dev/null; }
 

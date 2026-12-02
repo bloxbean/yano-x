@@ -203,7 +203,7 @@ until_true() { # <timeout_s> <command...>
   return 1
 }
 
-receipt_applied() { gwn a receipt "$1" 2>/dev/null | jq -e '.outcome == "ACCEPTED"' >/dev/null; }
+receipt_applied() { gwn a receipt "$1" 2>/dev/null | jq -e '.verified == true and .outcome == "ACCEPTED"' >/dev/null; }
 
 committed_height() { st a | jq -r '.tipHeight // 0'; }
 
