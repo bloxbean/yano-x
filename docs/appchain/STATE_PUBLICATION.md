@@ -12,9 +12,9 @@ For running the anchor leader, store outages and the override, see the
 [anchor leader handover runbook](ANCHOR_LEADER_HANDOVER.md).
 
 Yano is pre-release. `published` mode has passed unit, integration and self-test gates and live devnet drills with
-`file` stores and a local Kubo ([`DEVKIT_PUBLICATION_DEMO.md`](../../qa/harness/asset-gateway/DEVKIT_PUBLICATION_DEMO.md));
-a few drills and the network gate against the pinned RustFS and Kubo 0.42.0 images are still open (ADR-059 §8, M4a
-criteria 12–14).
+`file` stores, local Kubo, and the pinned RustFS 1.0.0-beta.9 and Kubo 0.42.0 images
+([`DEVKIT_PUBLICATION_DEMO.md`](../../qa/harness/asset-gateway/DEVKIT_PUBLICATION_DEMO.md)); a few drills of ADR-059
+§8, M4a criteria 12 and 13, are still open.
 
 ## At a glance
 

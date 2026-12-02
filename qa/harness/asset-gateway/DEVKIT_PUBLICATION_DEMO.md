@@ -98,7 +98,7 @@ Each step appends PASS/FAIL lines to `RUN/drill.log`. `stop` keeps the state (an
 |---|---|---|
 | (12) `published` drills | **Partial.** Passed: publication with byte-identical exports, co-signing, attested checkpoints, `gw publication verify`; offline discovery; NORMAL-mode claim `Exit`, proved `Accept` and forced burn from published data with every node API offline; trigger (b) under heartbeats during a store outage, then `BalanceExit` from the surviving store; two of three stores riding through one outage; the override at one store, then backfill; cleanup, then a restore through IPFS alone; exits in exit mode from published data; standalone and composite. Not drilled live: the stepwise catch-up past the 1 GiB step cap, slow verification with a pinned target (beyond the pinned targets anchored after each outage), an unattestable checkpoint. The mainnet refusal without an independent store cannot be reached on a devnet: the domain's mainnet network id and the devnet L1's magic 42 disagree, so G12 refuses first (now logged with its reason). | Round 2, rounds 1 |
 | (13) leader handovers | **Partial.** Passed: planned (A → B), unplanned (B killed, A promoted, B fenced), and a standby writing to stores the members do not read (F9). Not drilled: a handover during a pending membership handoff (below). | Round 2 |
-| (14) network gate | **Not run.** The coordinator relayed the maintainer's permission to pull the two pinned images, but this session's permission system refused `docker pull`, so nothing was pulled. | — |
+| (14) network gate | **Passed** against the pinned RustFS 1.0.0-beta.9 and Kubo 0.42.0 images (below). | Round 2, `xm-gate-1` |
 | (15) `member-retention` | **Passed.** | Round 1, `xm-retention-1` |
 | (16) receipts | **Passed.** | Round 1, `xm-retention-1` |
 
@@ -141,6 +141,32 @@ Bootstrap `b6a9df59…`; checkpoint 1031 attested (`cecef361…`).
 | (12) forced burn from published data | PASS | user1's forced request `c1b1baca…` recorded `RESERVED` at 1214 and anchored (1217); every operator stopped; the exit app lists `FORCED_BURN` `READY` (1,814,510 lovelace) and builds the burn `34954666…`, path `RECORDED`: the request's lovelace back to user1. |
 | (12) NORMAL-mode claim `Exit` and proved `Accept` | PASS | 7 h of L1 time later, every node offline: the `Exit` of `RESERVED` claim (`77c3600c…`) and the proved `Accept` of user6's deposit (`9bf1769e…`) from published data. |
 | (12) trigger (b) under heartbeats during a store outage, then `BalanceExit` | PASS | Stores `a` and `k` down; user2's forced request `ae6c6221…` recorded in committed state at 1224, anchored height stays 1222. 24 h 10 min of L1 time with every member running: heartbeats keep the anchor fresh (`anchorUpdatedAtMs` 1796229760000 → 1796316838000, `rootAgeMs` 86,960,000). `EnterExitMode(censored)` `870c6358…` freezes the published root 1222 (`bab6ad22…`). Every operator stopped: the exit app, reading store `b` alone, rebuilds the frozen root (checkpoint plus 7 change sets) and builds user3's `BalanceExit` `5734df81…`. |
+
+### The network gate, criterion (14): chain `xm-gate-1`
+
+Images (pulled and started by the coordinator; this run only stopped and started them for the outage step):
+`rustfs/rustfs:1.0.0-beta.9@sha256:f75d0bca6ca322c4e59f7125f73dd9ab709b22f71396a42c95bce7f74c99e53b` (container
+`m4a-rustfs`, S3 API `127.0.0.1:19100`) and
+`ipfs/kubo:v0.42.0@sha256:8907cb0cc1ad5798f6bb1bb1341a800990c268e021cedfa317e8aa1a33864214` (container `m4a-kubo`,
+`daemon --offline`, RPC `127.0.0.1:15101`, gateway `127.0.0.1:18181`). ZIP built at `2db69a3e7` (sha256
+`ce1ec6eb…3c2f174c`).
+
+**Setup.** Bucket `yano-publication` created with the AWS SDK of the S3 connector's bundle (`S3Setup.java` in the
+evidence), path-style, credentials read from the coordinator's files and never printed; a bucket policy grants
+anonymous `s3:GetObject` on `yano-publication/*` only, so `read-base-url=http://127.0.0.1:19100/yano-publication/`
+serves the published keys anonymously, as an exit app or auditor reads them. Stores: `r` (s3 on RustFS, credential
+files, `independent=true`), `k` (ipfs on Kubo 0.42.0, `independent=true`) and `a` (file); `min-retrievable` 2; K = 1000.
+`KUBO_EXTERNAL=1` keeps the harness away from a Kubo it did not start.
+
+| Step | Result | Evidence |
+|---|---|---|
+| Publish, verify, co-sign | PASS | Bootstrap `d6a68543…`. Every node reports `storeUp {r, k, a}` all true; 0 failed writes to `r` or `k` on any node; B and C 22 witnesses each, 0 refusals. |
+| Checkpoint attested, parts present | PASS | Checkpoint 1028 attested by `8e444c0f…`; its manifest (537 B) and part 0 (404,101 B) are in RustFS byte for byte. |
+| Rebuild from each store alone | PASS | From RustFS alone (anonymous reads), from Kubo 0.42.0's gateway alone (by the CIDs L1 names) and from `a` alone: height 1221 from checkpoint `5b39522c…` plus 3 change sets, `matchesL1Datum`, 42 disclosed entries. |
+| CID golden vectors | PASS | Streamed through the real ipfs store (`add?cid-version=1&raw-leaves=true&chunker=size-1048576&hash=sha2-256&pin=true`, POST): 0 B, 1 B, 1 MiB, 1 MiB+1, 174 MiB (182,452,224 B), 174 MiB+1 and 1 GiB+1. Kubo 0.42.0 and Kubo 0.9.1 (a local offline daemon, same program) each report exactly the golden CID, which equals the in-house CID, for every size; every object up to 174 MiB+1 reads back through each gateway byte for byte. Adds of 1 GiB+1: 7.2 s on 0.42.0, 3.6 s on 0.9.1. No fallback to Kubo-reported CIDs is needed. |
+| POST-only RPC | PASS | On both versions `GET /api/v0/{version,add,pin/add}` answers 405 and `POST /api/v0/version` 200. |
+| Outage of RustFS, recovery | PASS | `docker stop m4a-rustfs`: anchoring continues on `k` and `a` (1263 → 1271), `storeUp.r` false. After `docker start`: the store is up, backfill done, and RustFS alone rebuilds 1284 (7 change sets after the checkpoint, including those written during the outage). The outage was short enough that the leader's backfill pass had not yet flagged the independent store as lagging. |
+| Outage of Kubo, recovery | PASS | `docker stop m4a-kubo`: 1284 → 1294 on `r` and `a`; `independentStoreLagging` true and the trust label shows the reduced-guarantee notice. After `docker start`: backfill done, the notice cleared, and RustFS, Kubo and `a` each alone rebuild 1312 (10 change sets). B and C: 28 witnesses each, 0 refusals. |
 
 ### Mainnet refusal (criterion 12)
 
@@ -243,11 +269,6 @@ Harness defects found by the runs and fixed in the harness commits: Kubo was sto
 
 ### What remains
 
-- **The network gate (ADR-059 §8 (14)):** the `published` drill against the pinned RustFS
-  (`rustfs/rustfs:1.0.0-beta.9@sha256:f75d0bca…`) and Kubo 0.42.0 (`ipfs/kubo:v0.42.0@sha256:8907cb0c…`) images,
-  with the CID golden vectors checked against both Kubo versions. The pull was refused by the session's permission
-  system, so it did not run. The in-house CIDs match the local Kubo 0.9.1 (`KuboOfflineCidTest` with
-  `-Dyano.ipfs.binary`, and every IPFS-only rebuild above); `s3` was not exercised.
 - **Not drilled live:** the stepwise catch-up past the 1 GiB step cap (F13); slow verification with a pinned target
   (F6, beyond the targets pinned across each outage); an unattestable checkpoint delaying anchoring; a handover during
   a pending membership handoff (F8, above).
