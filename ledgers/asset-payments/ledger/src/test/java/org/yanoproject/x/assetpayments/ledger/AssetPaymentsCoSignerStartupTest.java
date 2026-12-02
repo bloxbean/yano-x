@@ -96,7 +96,7 @@ class AssetPaymentsCoSignerStartupTest {
     }
 
     @Test
-    void aCoSignerOfAPublishedChainIsRefusedUntilThePublicationGateExists() {
+    void aCoSignerOfAPublishedChainWithoutThePublicationCheckIsRefused() {
         Map<String, String> settings = new LinkedHashMap<>(PaymentsHarness.settings());
         settings.put("machines.asset-payments.data-availability.mode", "published");
         AppChainSubsystem member = member(settings);

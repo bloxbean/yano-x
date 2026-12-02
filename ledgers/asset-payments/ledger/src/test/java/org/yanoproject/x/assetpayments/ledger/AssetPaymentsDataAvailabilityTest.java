@@ -243,11 +243,12 @@ class AssetPaymentsDataAvailabilityTest {
                 .hasMessageContaining("yano.app-chain.anchor.publication.stores names 1 distinct");
         assertThatThrownBy(() -> check(settings, node(true, false, true, 2, two, true, false)))
                 .hasMessageContaining("yano.app-chain.state.proof-pruning.l1-stable-anchor-floor=true");
-        // D1: a co-signer configured right still refuses to start until P4 wires the publication gate.
-        assertThatThrownBy(() -> check(settings, node(true, false, true, 2,
-                List.of(s3("a", true), s3("b", false), s3("c", false)), true, true)))
-                .hasMessageContaining(DataAvailability.PUBLICATION_GATE_MISSING)
-                .hasMessageContaining("data-availability.mode=member-retention");
+        // P4 wired the publication gate: a co-signer configured right starts, with no warning.
+        assertThat(check(settings, node(true, false, true, 2,
+                List.of(s3("a", true), s3("b", false), s3("c", false)), true, true)).warnings()).isEmpty();
+        // Two stores with two required start too, with the one-outage warning.
+        assertThat(check(settings, node(true, false, true, 2, two, false, false)).warnings())
+                .singleElement().asString().contains("exactly");
         // A follower of a published chain starts.
         assertThat(check(settings, node(false, false, false, 2, List.of(), false, false)).warnings()).isEmpty();
     }
@@ -280,8 +281,9 @@ class AssetPaymentsDataAvailabilityTest {
                 .hasMessageContaining(".independent=true");
         assertThatThrownBy(() -> check(mainnet, node(true, false, true, 2, List.of(s3("a", true), file("f")),
                 false, false))).hasMessageContaining("1 distinct non-file store targets");
-        assertThatThrownBy(() -> check(mainnet, node(true, false, true, 2, List.of(s3("a", true), s3("b", false)),
-                false, false))).hasMessageContaining(DataAvailability.PUBLICATION_GATE_MISSING);
+        // With an independent store and two counted targets, a mainnet co-signer starts.
+        assertThat(check(mainnet, node(true, false, true, 2, List.of(s3("a", true), s3("b", false), s3("c", false)),
+                false, false)).warnings()).isEmpty();
     }
 
     @Test
@@ -289,8 +291,8 @@ class AssetPaymentsDataAvailabilityTest {
         Map<String, String> settings = escapeHatch("published");
         List<Store> stores = List.of(s3("a", true), s3("b", false), s3("c", false));
         // The default 72 h timeouts leave 7.2 h for the cadence and the two timeouts.
-        assertThatThrownBy(() -> check(settings, node(true, true, true, 2, stores, false, false),
-                OptionalLong.of(3_600_000))).hasMessageContaining(DataAvailability.PUBLICATION_GATE_MISSING);
+        assertThat(check(settings, node(true, true, true, 2, stores, false, false),
+                OptionalLong.of(3_600_000)).warnings()).isEmpty();
         assertThatThrownBy(() -> check(settings, node(true, true, true, 2, stores, false, false),
                 OptionalLong.of(8 * 3_600_000L))).hasMessageContaining("anchor.max-interval-minutes")
                 .hasMessageContaining("yano.app-chain.anchor.publication.publish-timeout-ms");

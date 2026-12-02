@@ -2095,6 +2095,38 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     static final List<DisclosureRule> PUBLIC_STATE_RULES = AssetPaymentsContract.PUBLIC_STATE_PREFIXES.stream()
             .map(DisclosureRule::prefix).toList();
 
+    /**
+     * ADR-059 D8g §7: in {@code published}, the genesis {@code checkpoint-interval-blocks} fixes the checkpoint roots
+     * of the publication worker; other modes publish nothing.
+     */
+    @Override
+    public OptionalLong publicationCheckpointIntervalBlocks() {
+        DataAvailability da = settings.dataAvailability();
+        return da.mode() == DataAvailability.Mode.PUBLISHED
+                ? OptionalLong.of(da.checkpointIntervalBlocks()) : OptionalLong.empty();
+    }
+
+    /**
+     * ADR-059 D8g §7, trigger (c): in {@code published}, a committed {@code ACTIVE} status recorded above the anchored
+     * height is a resume (or a first activation) that the anchor may not show yet. Its height is the smallest advance
+     * that clears an anchored {@code PAUSED}, so the leader anchors it before catching up further, within its step cap.
+     */
+    @Override
+    public OptionalLong anchorTargetHint(AppStateReader committedState, long anchoredHeight) {
+        if (settings.dataAvailability().mode() != DataAvailability.Mode.PUBLISHED || anchoredHeight < 1) {
+            return OptionalLong.empty();
+        }
+        Optional<byte[]> recorded = committedState.get(AssetPaymentsContract.domainStatusKey());
+        if (recorded.isEmpty()) return OptionalLong.empty();
+        try {
+            DomainStatusV1 status = DomainStatusV1.decode(recorded.get());
+            return status.status() == DomainStatusV1.Status.ACTIVE && status.sinceHeight() > anchoredHeight
+                    ? OptionalLong.of(status.sinceHeight()) : OptionalLong.empty();
+        } catch (RuntimeException malformed) {
+            return OptionalLong.empty();
+        }
+    }
+
     @Override
     public OptionalLong proofRetentionFloor(AppStateReader committedState) {
         Optional<byte[]> recorded = committedState.get(AssetPaymentsContract.exitModeKey());

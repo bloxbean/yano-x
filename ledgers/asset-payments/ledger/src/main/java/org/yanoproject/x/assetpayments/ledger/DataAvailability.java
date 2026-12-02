@@ -107,7 +107,8 @@ record DataAvailability(Mode mode, long checkpointIntervalBlocks, long receiptRe
     /**
      * The reduced-guarantee text: an independent store lacks a change set since the latest attested checkpoint (for
      * example after the override), so the guarantee is reduced until backfill completes. The publication worker
-     * (framework addition 14) reports that state; this ledger only names the text.
+     * (framework addition 14) reports that state through the domain query service; this ledger only names the
+     * text.
      */
     static final String REDUCED = "reduced guarantee: an independent store lacks recent change sets until backfill"
             + " completes";
@@ -191,14 +192,6 @@ record DataAvailability(Mode mode, long checkpointIntervalBlocks, long receiptRe
     }
 
     /**
-     * Until P4 wires the publication gate (the change-set check before a co-signature, framework addition 14), a
-     * co-signing node of a {@code published} chain would sign advances whose data nobody checked, so it refuses to
-     * start. TODO(P4): remove this guard when the v2 publication verifier is wired into the co-sign path.
-     */
-    static final boolean PUBLICATION_GATE_WIRED = false;
-    static final String PUBLICATION_GATE_MISSING = "published mode needs the publication gate (P4)";
-
-    /**
      * ADR-059 D8g §7 (r28) startup checks, per mode, against this node's publication and proof-pruning settings.
      * A refusal is an {@link IllegalArgumentException} that names the exact setting to change; every other finding is
      * a warning. Run from the machine's {@code init}: whether the node co-signs is known only from then on (every
@@ -232,11 +225,6 @@ record DataAvailability(Mode mode, long checkpointIntervalBlocks, long receiptRe
                                 + " spent anchor's root: set " + floor + "=true, or " + pruning + "=false");
                     }
                     if (node.anchoring()) checkTiming(settings, node, anchorMaxIntervalMs, modeSetting);
-                    if (!PUBLICATION_GATE_WIRED) {
-                        throw new IllegalArgumentException("asset-payments (" + modeSetting + "=published): "
-                                + PUBLICATION_GATE_MISSING + "; until then run this chain with " + modeSetting
-                                + "=member-retention");
-                    }
                 } else if (floorMissing && settings.exitModeTopic().isPresent()) {
                     warnings.add(pruningWarning(floor, pruning));
                 }
@@ -395,7 +383,7 @@ record DataAvailability(Mode mode, long checkpointIntervalBlocks, long receiptRe
      * {@code published}, and only for a node with its own targets (a co-signer, or any node that names stores).
      *
      * @param backfillPending an independent store lacks a change set since the latest attested checkpoint (from the
-     *                        publication worker, P4): the guarantee is reduced until backfill completes
+     *                        publication worker): the guarantee is reduced until backfill completes
      */
     static List<String> notices(Mode mode, Optional<AnchorPublicationSettings> publication, boolean backfillPending) {
         if (mode != Mode.PUBLISHED || publication.isEmpty()) return List.of();

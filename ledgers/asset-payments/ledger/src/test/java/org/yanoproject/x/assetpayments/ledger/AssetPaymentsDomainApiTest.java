@@ -112,6 +112,7 @@ class AssetPaymentsDomainApiTest {
     org.yanoproject.x.framework.api.appchain.AppAnchorCommitment anchor;
     /** This node's publication settings the query service reports, or null. */
     org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationSettings publication;
+    org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationStatus publicationStatus;
 
     /** Points the API at a fresh ledger with these settings. */
     void useLedger(Map<String, String> settings) {
@@ -152,6 +153,12 @@ class AssetPaymentsDomainApiTest {
             public Optional<org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationSettings>
             anchorPublication(String chainId) {
                 return Optional.ofNullable(publication);
+            }
+
+            @Override
+            public Optional<org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationStatus>
+            anchorPublicationStatus(String chainId) {
+                return Optional.ofNullable(publicationStatus);
             }
         };
         L1TransactionBuilderService l1 = new L1TransactionBuilderService() {
@@ -1475,8 +1482,9 @@ class AssetPaymentsDomainApiTest {
         assertThat(unanchored.path("root").path("label").asText()).isEqualTo("committed, not anchored");
         assertThat(unanchored.path("proof").path("stateHeight").asLong()).isEqualTo(2);
 
+        // The harness proves every root as 0x3c..; the anchor's root must be the proof's root (Fable N-1).
         anchor = new org.yanoproject.x.framework.api.appchain.AppAnchorCommitment(CHAIN, "script", 1,
-                filled(32, 0x11), filled(32, 0x12), "ab".repeat(32), 4_242);
+                filled(32, 0x3c), filled(32, 0x12), "ab".repeat(32), 4_242);
         JsonNode anchored = get(AssetPaymentsDomainApi.RECEIPT, "receipts/x", Map.of("intent_id", first.hex()));
         assertThat(anchored.path("root").path("kind").asText()).isEqualTo("anchored");
         assertThat(anchored.path("root").path("anchor").path("anchoredHeight").asLong()).isEqualTo(1);
@@ -1495,6 +1503,21 @@ class AssetPaymentsDomainApiTest {
                 filled(32, 0x11), filled(32, 0x12), "cd".repeat(32), 4_243);
         assertThat(get(AssetPaymentsDomainApi.RECEIPT, "receipts/x", Map.of("intent_id", first.hex()))
                 .path("root").path("kind").asText()).isEqualTo("committed");
+    }
+
+    /** Fable N-1: a proof under another root than the chosen anchor's is an integrity failure, never "anchored". */
+    @Test
+    void aProofWhoseRootDiffersFromTheChosenAnchorIsAnIntegrityFailure() {
+        ledger.block(T0, register(alice));
+        ledger.block(T0 + 1_000);
+        Hash32 first = intentIdOfLatestRegistration();
+        anchor = new org.yanoproject.x.framework.api.appchain.AppAnchorCommitment(CHAIN, "script", 1,
+                filled(32, 0x11), filled(32, 0x12), "ab".repeat(32), 4_242);
+        assertThatThrownBy(() -> get(AssetPaymentsDomainApi.RECEIPT, "receipts/x", Map.of("intent_id",
+                first.hex()))).isInstanceOfSatisfying(
+                org.yanoproject.x.framework.api.plugin.domain.DomainApiException.class,
+                failure -> assertThat(failure.code()).isEqualTo(
+                        org.yanoproject.x.framework.api.plugin.domain.DomainApiException.Code.INTEGRITY));
     }
 
     /** D5: an integrity fault is typed, so the host answers 500 INTEGRITY (a response may not carry 500). */
@@ -1525,6 +1548,12 @@ class AssetPaymentsDomainApiTest {
         assertThat(field.path("label").asText()).isEqualTo("PUBLISHED");
         assertThat(texts(field.path("notices"))).containsExactly(DataAvailability.FILE_ONLY,
                 DataAvailability.NO_INDEPENDENT_STORE);
+        // R16/G12: while the worker reports an independent store lagging, the label shows the reduced guarantee.
+        publicationStatus = new org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationStatus(true,
+                true, java.util.OptionalLong.empty());
+        assertThat(texts(get(AssetPaymentsDomainApi.INFO, "info", Map.of()).path("trust").path("dataAvailability")
+                .path("notices"))).endsWith(DataAvailability.REDUCED);
+        publicationStatus = null;
         // The committed view itself carries no node-local text.
         assertThat(PaymentsViewQueries.DataAvailabilityView.decode(ledger.query(
                 PaymentsViewQueries.DATA_AVAILABILITY, new byte[0]))).isEqualTo(

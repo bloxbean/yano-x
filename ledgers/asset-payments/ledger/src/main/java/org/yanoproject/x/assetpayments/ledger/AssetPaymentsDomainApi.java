@@ -42,6 +42,7 @@ import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeKeys;
 import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProof;
 import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup;
 import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1;
+import org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationStatus;
 import org.yanoproject.x.framework.api.plugin.domain.DomainApi;
 import org.yanoproject.x.framework.api.plugin.domain.DomainApiAccess;
 import org.yanoproject.x.framework.api.plugin.domain.DomainApiContext;
@@ -358,10 +359,12 @@ final class AssetPaymentsDomainApi implements DomainApi {
         field.put("mode", da.mode());
         field.put("label", da.label());
         field.put("meaning", DataAvailability.Mode.of(da.mode()).meaning());
-        // D7: the committed view is genesis-derived; what this node's own stores add is node-local. TODO(P4): pass
-        // the publication worker's backfill status for the reduced-guarantee text.
+        // D7: the committed view is genesis-derived; what this node's own stores add is node-local, including the
+        // publication worker's backfill state (an independent store lagging reduces the guarantee, G12).
+        boolean lagging = context.queryService().anchorPublicationStatus(chain.id())
+                .map(AnchorPublicationStatus::independentStoreLagging).orElse(false);
         field.put("notices", DataAvailability.notices(DataAvailability.Mode.of(da.mode()),
-                context.queryService().anchorPublication(chain.id()), false));
+                context.queryService().anchorPublication(chain.id()), lagging));
         field.put("checkpointIntervalBlocks", da.checkpointIntervalBlocks());
         field.put("receiptsRetention", da.receiptsRetention());
         Map<String, Object> trust = new LinkedHashMap<>();
@@ -652,6 +655,10 @@ final class AssetPaymentsDomainApi implements DomainApi {
         if (!record.source().equals(source) || !Arrays.equals(record.lookupKey(), intentId.bytes())
                 || !receipt.intentId().equals(intentId)) {
             throw integrity("the indexed record is not this intent's receipt", null);
+        }
+        if (anchor.isPresent() && !Arrays.equals(proof.stateRoot(), anchor.get().stateRoot())) {
+            // Fable N-1: never label a proof "anchored" under a root other than the chosen anchor's.
+            throw integrity("the proof's root differs from the chosen anchor's state root", null);
         }
         out.put("committed", Map.of("height", proof.stateHeight(), "stateRoot", HEX.formatHex(proof.stateRoot())));
         Map<String, Object> rootView = new LinkedHashMap<>();
