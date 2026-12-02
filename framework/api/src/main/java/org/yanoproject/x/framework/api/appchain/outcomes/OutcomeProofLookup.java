@@ -27,7 +27,11 @@ public record OutcomeProofLookup(Status status, OutcomeProof proof) {
          */
         PRUNED,
         /** The record exists, but the requested state root precedes its block, so it cannot hold its leaf. */
-        NOT_IN_ROOT
+        NOT_IN_ROOT,
+        /** No committed block at the requested root height. */
+        NO_ROOT,
+        /** The requested root's state proofs were pruned on this node, before or during the read. */
+        STATE_PRUNED
     }
 
     public OutcomeProofLookup {

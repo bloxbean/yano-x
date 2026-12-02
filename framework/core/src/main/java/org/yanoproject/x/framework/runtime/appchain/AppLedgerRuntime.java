@@ -21,9 +21,7 @@ import org.yanoproject.runtime.kernel.Subsystem;
 import org.yanoproject.runtime.kernel.SubsystemHealth;
 import org.yanoproject.runtime.plugins.PluginProviderRegistry;
 import org.yanoproject.runtime.util.LifecycleFailures;
-import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoff;
-import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoffGate;
-import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoffGateProvider;
+import org.yanoproject.x.framework.api.appchain.AdmissionContext;
 import org.yanoproject.x.framework.api.appchain.AppAnchorCommitment;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
@@ -70,18 +68,24 @@ import org.yanoproject.x.framework.api.appchain.effects.ResultPolicy;
 import org.yanoproject.x.framework.api.appchain.evidence.EvidenceBundle;
 import org.yanoproject.x.framework.api.appchain.evidence.MessageInclusionProof;
 import org.yanoproject.x.framework.api.appchain.l1view.BridgeDiffusionHandler;
+import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoff;
+import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoffGate;
+import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoffGateProvider;
 import org.yanoproject.x.framework.api.appchain.observation.AppObservationEmitter;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationHashes;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationProfileV1;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationResult;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationTick;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationTopics;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup;
 import org.yanoproject.x.framework.api.appchain.proof.MessageProofPackageV1;
 import org.yanoproject.x.framework.api.appchain.proof.ProofLabVocabulary;
 import org.yanoproject.x.framework.api.appchain.proof.ProofSubjectDescriptorV1;
 import org.yanoproject.x.framework.api.appchain.proof.ProofSubjectProvider;
 import org.yanoproject.x.framework.api.appchain.proof.ProofSubjectRegistry;
 import org.yanoproject.x.framework.api.appchain.proof.TypedProofResultV1;
+import org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationSettings;
+import org.yanoproject.x.framework.api.appchain.publication.DisclosureRule;
 import org.yanoproject.x.framework.api.appchain.sequencer.SequencerContext;
 import org.yanoproject.x.framework.api.appchain.sequencer.SequencerMode;
 import org.yanoproject.x.framework.api.appchain.sequencer.SequencerModeProvider;
@@ -123,6 +127,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -570,7 +576,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             AtomicReference<StateCommitmentIdentity> stateIdentityRef =
                     new AtomicReference<>(provisionalStateIdentity);
             this.proofPruningSettings = StateProofPruningSettings.from(config);
-            var anchorPublication = AnchorPublicationConfig.from(config, protocolMagic);
+            AnchorPublicationConfig.from(config, protocolMagic, false); // fail fast on a malformed setting
             this.protocolMagic = protocolMagic;
             this.eventBus = eventBus;
             this.log = Objects.requireNonNull(log, "log");
@@ -604,9 +610,10 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                                     return config.anchorMaxIntervalMs();
                                 }
                                 @Override
-                                public Optional<org.yanoproject.x.framework.api.appchain.publication
-                                        .AnchorPublicationSettings> anchorPublication() {
-                                    return Optional.of(anchorPublication);
+                                public Optional<AnchorPublicationSettings> anchorPublication() {
+                                    // co-signing is known once L1 is wired: read it at call time (from init on)
+                                    return Optional.of(AnchorPublicationConfig.from(config, protocolMagic,
+                                            scriptCoSigning()));
                                 }
                                 @Override
                                 public Optional<StateCommitmentIdentity> stateCommitmentIdentity() {
@@ -979,7 +986,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
 
             @Override
             public AdmissionResult validateForBlock(AppMessage message,
-                    org.yanoproject.x.framework.api.appchain.AdmissionContext context) {
+                    AdmissionContext context) {
                 return delegate.validateForBlock(message, context);
             }
 
@@ -989,7 +996,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             }
 
             @Override
-            public List<org.yanoproject.x.framework.api.appchain.publication.DisclosureRule> publicStatePrefixes() {
+            public List<DisclosureRule> publicStatePrefixes() {
                 return delegate.publicStatePrefixes();
             }
 
@@ -1916,11 +1923,8 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         AppStateMachine.AdmissionResult result;
         try {
             // ADR-059 addition 16: admission also sees the committed tip block's timestamp.
-            long tipTimestamp = snapshot.height() > 0
-                    ? currentLedger.block(snapshot.height()).map(AppBlock::timestamp).orElse(0L) : 0L;
             result = stateMachine.validateForBlock(verdict.machineMessage(),
-                    new org.yanoproject.x.framework.api.appchain.AdmissionContext(
-                            Math.addExact(snapshot.height(), 1L), context, Math.max(0L, tipTimestamp)));
+                    new AdmissionContext(Math.addExact(snapshot.height(), 1L), context, snapshot.tipTimestampMs()));
             if (result == null) {
                 throw new IllegalStateException("Invalid admission result");
             }
@@ -3360,11 +3364,11 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     }
 
     @Override
-    public org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup outcomeProof(
-            String source, byte[] lookupKey, java.util.OptionalLong recordHeight, java.util.OptionalInt ordinal,
+    public OutcomeProofLookup outcomeProof(
+            String source, byte[] lookupKey, OptionalLong recordHeight, OptionalInt ordinal,
             long rootHeight) {
-        var unavailable = org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.of(
-                org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.Status.NOT_INDEXED);
+        var unavailable = OutcomeProofLookup.of(
+                OutcomeProofLookup.Status.NOT_INDEXED);
         return generationUseOr(unavailable, () -> {
             AppLedgerStore currentLedger = ledger;
             return currentLedger != null
@@ -6360,6 +6364,14 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 chainEngine.configuredConsensusContextDigest(height, observerProfileDigest));
     }
     protected void createAnchorServices(AppLedgerStore ledgerStore) { }
+
+    /**
+     * True when this node runs the script-anchor co-sign verifier: the same decision that wires it
+     * ({@code AppChainSubsystem}). Known once L1 access is wired, so a machine reads it from {@code init} on.
+     */
+    protected boolean scriptCoSigning() {
+        return false;
+    }
     protected void startIntegrationInputs(long generationToken, AppLedgerStore ledgerStore) { }
     protected void scheduleIntegration(ScheduledExecutorService exec) { }
     protected void appendIntegrationStatus(Map<String, Object> status) { }

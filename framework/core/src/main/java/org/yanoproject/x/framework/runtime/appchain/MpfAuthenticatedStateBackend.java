@@ -328,9 +328,17 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
             return height;
         }
 
-        /** True while pruning still honors the lease. */
+        /**
+         * True while pruning still honors the lease: not closed, and the committed tip not past its deadline. Expiry
+         * is visible from the tip at once, before any prune drops the lease.
+         */
         boolean active() {
-            return !expired && leases.contains(this);
+            return !expired && leases.contains(this) && ledger.tipHeight() <= expiresAfterTip;
+        }
+
+        /** The last committed tip at which the lease still holds. */
+        long expiresAfterTip() {
+            return expiresAfterTip;
         }
 
         @Override

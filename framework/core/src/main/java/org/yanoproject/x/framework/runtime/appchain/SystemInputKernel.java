@@ -9,6 +9,7 @@ import org.yanoproject.x.framework.api.appchain.observation.ObservationTopics;
 import org.yanoproject.x.framework.api.appchain.topics.TopicCommandRules;
 
 import java.util.Objects;
+import java.util.OptionalLong;
 
 /**
  * Single deterministic framework pipeline shared by production and
@@ -17,9 +18,8 @@ import java.util.Objects;
  */
 final class SystemInputKernel {
     record Result(FxKernel.Result effects, ObservationKernel.Result observations, OutcomeKernel.Result outcomes) {
-        /** A result of a block whose outcome step produced nothing. */
-        Result(FxKernel.Result effects, ObservationKernel.Result observations) {
-            this(effects, observations, null);
+        Result {
+            Objects.requireNonNull(outcomes, "outcomes");
         }
     }
 
@@ -89,11 +89,13 @@ final class SystemInputKernel {
                 }
             }
         });
+        // ADR-059 addition 15: the retention is read from the parent state, before any write of this kernel.
+        OptionalLong retention = outcomes.retention(machine, state);
         consensusProfileGuard.apply(height, state);
         observationProfileGuard.apply(height, state);
         AppBlockExecutionContext topicContext = topics != null ? topics.beforeMachine(context, state) : context;
         // ADR-059 addition 15: its own step around the machine, on the effects-enabled and -disabled paths alike.
-        OutcomeKernel.Block outcomeBlock = outcomes.begin(machine, topicContext, state);
+        OutcomeKernel.Block outcomeBlock = outcomes.begin(machine, topicContext, state, retention);
         AppBlockExecutionContext machineContext = outcomeBlock.context();
         FxKernel.Result effectResult;
         ObservationKernel.Result observationResult;

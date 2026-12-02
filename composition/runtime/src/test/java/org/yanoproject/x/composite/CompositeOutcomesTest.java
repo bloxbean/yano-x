@@ -1,6 +1,7 @@
 package org.yanoproject.x.composite;
 
 import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
+import org.assertj.core.groups.Tuple;
 import org.junit.jupiter.api.Test;
 import org.yanoproject.x.composite.contracts.AggregateQueryLimitsV1;
 import org.yanoproject.x.framework.api.appchain.AdmissionContext;
@@ -20,6 +21,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -54,8 +56,8 @@ class CompositeOutcomesTest {
                 new MemoryState(), AppEffectEmitter.rejecting("unused"));
         assertThat(buffer.records()).extracting(OutcomeRecordV1::source, record -> new String(record.lookupKey(),
                 StandardCharsets.UTF_8)).containsExactly(
-                org.assertj.core.groups.Tuple.tuple("payments", "p-1"),
-                org.assertj.core.groups.Tuple.tuple("escrow", "e-1"));
+                Tuple.tuple("payments", "p-1"),
+                Tuple.tuple("escrow", "e-1"));
     }
 
     @Test
@@ -148,13 +150,13 @@ class CompositeOutcomesTest {
 
         @Override
         public Optional<byte[]> get(byte[] key) {
-            return Optional.ofNullable(values.get(java.util.HexFormat.of().formatHex(key))).map(byte[]::clone);
+            return Optional.ofNullable(values.get(HexFormat.of().formatHex(key))).map(byte[]::clone);
         }
 
         @Override public byte[] stateRoot() { return new byte[32]; }
         @Override public void put(byte[] key, byte[] value) {
-            values.put(java.util.HexFormat.of().formatHex(key), value.clone());
+            values.put(HexFormat.of().formatHex(key), value.clone());
         }
-        @Override public void delete(byte[] key) { values.remove(java.util.HexFormat.of().formatHex(key)); }
+        @Override public void delete(byte[] key) { values.remove(HexFormat.of().formatHex(key)); }
     }
 }

@@ -1506,7 +1506,8 @@ Exit mode is terminal in v1 (Q17).
   - **The cost.** Publication latency adds to anchoring and, because `Settle` pays only claims at or below the
     anchored height (V12), to withdrawal latency. A publication outage halts new withdrawals.
   - **Policy.** The check is node-local co-sign policy. `asset-payments` refuses to start a co-signing node
-    without it in `published` mode (§7 framework addition 12).
+    without it in `published` mode (§7 framework addition 12). Outside `published`, a co-signing node refuses to start with
+    `anchor.publication.enabled=true`, so a node never runs a check its chain's mode does not define.
 - *(r28)* **Stall safety (`published`).**
   - **Trigger (a).** After the first advance, pure heartbeats bypass the check. The leader sends one whenever the
     anchor is due and no newer target is published, even while its tip is ahead, and after a failed round. So a
@@ -2282,10 +2283,14 @@ outcome and the balance effect. A message-inclusion proof would not: it proves i
   verified `ReceiptV1` body, after checking that its inner intent id is the one requested. A saved proof
   verifies against its own anchor; binding it to another root needs a fresh outer state proof. This replaces
   the typed state proof of `receipt/<IntentId>`.
-- **Lookups.**
+- **Lookups.** The route is `GET /app-chain/chains/{chainId}/outcomes/{source}/{lookupKeyHex}/proof`, with
+  `rootHeight=<h>` or `anchored=true` choosing the state root (the latest committed one by default), and
+  `recordHeight` with `ordinal` for a saved receipt. The node classifies every answer; the route only maps it.
   - A lookup by intent id alone that finds no index row is `NOT_INDEXED`. That is not an authenticated absence.
   - `PRUNED` applies only to a request that carries a height and an ordinal (from a saved receipt) whose rows
     retention has removed.
+  - `PRUNED` needs an in-range ordinal whose leaf the requested root still holds.
+  - A requested root whose state proofs this node pruned, before or during the read, is `STATE_PRUNED`.
   - A leaf whose rows are missing although retention has not pruned them is an integrity error.
 - **Replay protection rests on the single-use marker alone.** A marker is deleted only in a block whose
   timestamp is past the intent's `notAfterMs` plus the forward skew. Block timestamps never decrease, so every

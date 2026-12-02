@@ -6,6 +6,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
@@ -118,6 +119,101 @@ public final class ListCommitment {
             return stepIndex == path.size() && Arrays.equals(bindCount(count, value), expectedRoot);
         } catch (RuntimeException e) {
             return false;
+        }
+    }
+
+    /**
+     * A streaming builder of the root and of one leaf's path, for lists too large to hold: it keeps one pending
+     * node per tree level, so memory is logarithmic in {@code count}. Add exactly {@code count} leaf hashes in order.
+     */
+    public Streaming streaming(int count, int index) {
+        return new Streaming(count, index);
+    }
+
+    /** See {@link #streaming(int, int)}. Not thread-safe. */
+    public final class Streaming {
+        private final int count;
+        private final int index;
+        private final List<byte[]> pending = new ArrayList<>();
+        private final List<EffectProofStep> path = new ArrayList<>();
+        private final List<Integer> widths = new ArrayList<>();
+        private int added;
+        private byte[] top;
+
+        private Streaming(int count, int index) {
+            if (count < 1 || count > maxLeaves || index < 0 || index >= count) {
+                throw new IllegalArgumentException("invalid streaming list commitment");
+            }
+            this.count = count;
+            this.index = index;
+            for (int width = count; ; width = width / 2 + width % 2) {
+                widths.add(width);
+                pending.add(null);
+                if (width == 1) {
+                    break;
+                }
+            }
+            path.addAll(Collections.nCopies(widths.size() - 1, null));
+        }
+
+        /** Adds the next leaf hash. */
+        public void add(byte[] leafHash) {
+            if (leafHash == null || leafHash.length != 32) {
+                throw new IllegalArgumentException("leaf hashes must be 32 bytes");
+            }
+            if (added >= count) {
+                throw new IllegalStateException("more leaves than the declared count");
+            }
+            push(0, added++, leafHash.clone());
+        }
+
+        private void push(int level, int position, byte[] node) {
+            int width = widths.get(level);
+            if (width == 1) {
+                top = node;
+                return;
+            }
+            int target = index >>> level;
+            if (position == width - 1 && (width & 1) == 1) {
+                if (position == target) {
+                    path.set(level, new EffectProofStep(EffectProofSide.PASS_THROUGH, new byte[0]));
+                }
+                push(level + 1, position / 2, node);
+                return;
+            }
+            if ((position & 1) == 0) {
+                pending.set(level, node);
+                if (position + 1 == target) {
+                    path.set(level, new EffectProofStep(EffectProofSide.LEFT, node));
+                }
+                return;
+            }
+            byte[] left = pending.get(level);
+            pending.set(level, null);
+            if (position == target) {
+                path.set(level, new EffectProofStep(EffectProofSide.LEFT, left));
+            } else if (position - 1 == target) {
+                path.set(level, new EffectProofStep(EffectProofSide.RIGHT, node));
+            }
+            push(level + 1, position / 2, hashPair(left, node));
+        }
+
+        /** The bound root, once every leaf is added. */
+        public byte[] root() {
+            requireComplete();
+            return bindCount(count, top);
+        }
+
+        /** The path of the leaf at {@code index}, once every leaf is added. */
+        public List<EffectProofStep> path() {
+            requireComplete();
+            return List.copyOf(path);
+        }
+
+        private void requireComplete() {
+            if (added != count) {
+                throw new IllegalStateException("added " + added + " of " + count + " leaves");
+            }
         }
     }
 

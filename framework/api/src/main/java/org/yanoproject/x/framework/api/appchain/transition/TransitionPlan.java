@@ -1,8 +1,11 @@
 package org.yanoproject.x.framework.api.appchain.transition;
 
 import org.yanoproject.x.framework.api.appchain.effects.EffectIntent;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeKeys;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
@@ -91,15 +94,15 @@ public record TransitionPlan(
     /**
      * One outcome record a plan reports, emitted with the committing component's source.
      *
-     * @param lookupKey the record's lookup key, 0..64 bytes
+     * @param lookupKey the record's lookup key, 1..64 bytes
      * @param body      the record body, at most 16 KiB
      */
     public record Outcome(byte[] lookupKey, byte[] body) {
         public Outcome {
-            lookupKey = org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1
+            lookupKey = OutcomeRecordV1
                     .requireLookupKey(lookupKey).clone();
             Objects.requireNonNull(body, "body");
-            if (body.length > org.yanoproject.x.framework.api.appchain.outcomes.OutcomeKeys.MAX_BODY_BYTES) {
+            if (body.length > OutcomeKeys.MAX_BODY_BYTES) {
                 throw new IllegalArgumentException("outcome body exceeds 16 KiB");
             }
             body = body.clone();
@@ -109,12 +112,12 @@ public record TransitionPlan(
         @Override public byte[] body() { return body.clone(); }
 
         @Override public boolean equals(Object other) {
-            return other instanceof Outcome that && java.util.Arrays.equals(lookupKey, that.lookupKey)
-                    && java.util.Arrays.equals(body, that.body);
+            return other instanceof Outcome that && Arrays.equals(lookupKey, that.lookupKey)
+                    && Arrays.equals(body, that.body);
         }
 
         @Override public int hashCode() {
-            return 31 * java.util.Arrays.hashCode(lookupKey) + java.util.Arrays.hashCode(body);
+            return 31 * Arrays.hashCode(lookupKey) + Arrays.hashCode(body);
         }
     }
 

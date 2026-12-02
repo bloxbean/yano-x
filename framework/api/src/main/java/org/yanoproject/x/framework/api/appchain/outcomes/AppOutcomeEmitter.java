@@ -1,10 +1,12 @@
 package org.yanoproject.x.framework.api.appchain.outcomes;
 
+import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
+
 import java.util.Objects;
 
 /**
  * Emits outcome records during a deterministic transition (ADR-059 §7 framework addition 15), reached through
- * {@link org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext#outcomes()}.
+ * {@link AppBlockExecutionContext#outcomes()}.
  *
  * <p>An outcome is a fact about the block's result that clients need to prove later, such as a payment receipt,
  * but that need not stay in state. The framework commits each block's records under one {@code ~ox/root/<height>}
@@ -23,7 +25,7 @@ public interface AppOutcomeEmitter {
      * Emits one record. Its ordinal is its emission order in the block.
      *
      * @param lookupKey the key a client looks the record up by, unique per source (for example an intent id);
-     *                  0..{@value OutcomeKeys#MAX_LOOKUP_KEY_BYTES} bytes. When a source emits a key twice, the
+     *                  1..{@value OutcomeKeys#MAX_LOOKUP_KEY_BYTES} bytes. When a source emits a key twice, the
      *                  lookup index keeps the first record.
      * @param body      the record body, at most {@value OutcomeKeys#MAX_BODY_BYTES} bytes
      * @throws IllegalArgumentException for a key or body out of bounds, or past

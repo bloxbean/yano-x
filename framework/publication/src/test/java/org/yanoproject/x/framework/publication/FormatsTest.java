@@ -9,14 +9,18 @@ import org.yanoproject.x.framework.api.appchain.publication.DisclosureRule;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
 import java.util.TreeMap;
+import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -32,7 +36,7 @@ class FormatsTest {
         // [0, null, h'61'] < [0, null, h'62'] < [0, "payments", h'61'] by encoding: f6 sorts after 68 ("payments")?
         List<byte[]> encodings = rules.rules().stream().map(DisclosureRules::encode).toList();
         for (int i = 1; i < encodings.size(); i++) {
-            assertThat(java.util.Arrays.compareUnsigned(encodings.get(i - 1), encodings.get(i))).isNegative();
+            assertThat(Arrays.compareUnsigned(encodings.get(i - 1), encodings.get(i))).isNegative();
         }
         assertThatThrownBy(() -> DisclosureRules.of(List.of(DisclosureRule.prefix("a"), DisclosureRule.prefix("a"))))
                 .hasMessageContaining("duplicate");
@@ -102,7 +106,7 @@ class FormatsTest {
         byte[] root = TestStates.filled(7);
         byte[] valid = ChangeSets.encode(TestStates.header(root, root, RULES, 2), List.of(a, b));
         // trailing byte
-        byte[] trailing = java.util.Arrays.copyOf(valid, valid.length + 1);
+        byte[] trailing = Arrays.copyOf(valid, valid.length + 1);
         assertThatThrownBy(() -> ChangeSets.decode(trailing)).isInstanceOf(IllegalArgumentException.class);
         // unsorted entries, written by hand
         byte[] unsorted = rawChangeSet(RULES, 2, w -> { b.write(w); a.write(w); });
@@ -206,6 +210,59 @@ class FormatsTest {
     }
 
     @Test
+    void partsAreCutOnTheirWholeEncodedSizeHeadersIncluded() throws Exception {
+        List<StateEntry> entries = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            byte[] path = TestStates.filled(i + 1);
+            entries.add(new StateEntry.Redacted(path, TestStates.filled(99)));
+        }
+        byte[] root = TestStates.filled(50);
+        long entry = entries.getFirst().encode().length;
+        // The first entry alone stays under the target; with the part's headers it reaches it.
+        long target = Checkpoints.partPrefixBytes(root, 0) + Checkpoints.uintHeadBytes(1) + entry;
+        assertThat(entry).isLessThan(target);
+        Map<Integer, byte[]> parts = new HashMap<>();
+        CheckpointManifest manifest = Checkpoints.write(TestStates.IDENTITY, root, DisclosureRules.none(),
+                entries::forEach, index -> sink(parts, index), target);
+        assertThat(manifest.parts().getFirst().entryCount()).isEqualTo(1);
+        assertThat(parts.get(0).length).isEqualTo(target);
+        for (int i = 0; i < parts.size(); i++) {
+            Checkpoints.PartReader reader = Checkpoints.readPart(new ByteArrayInputStream(parts.get(i)),
+                    parts.get(i).length, manifest, i);
+            reader.forEachRemaining(each -> { });
+            assertThat(reader.canonicalCut(i == parts.size() - 1, target)).as("part " + i).isTrue();
+            // Counting entries alone, the first part would be cut too early.
+            if (i == 0) {
+                assertThat(reader.canonicalCut(false, target + 1)).isFalse();
+            }
+        }
+    }
+
+    @Test
+    void aSinkThatFailsMidPartHasItsStreamClosed() {
+        List<StateEntry> entries = TestStates.checkpointEntries(TestStates.random(new Random(2), 50), RULES);
+        boolean[] closed = {false};
+        Checkpoints.PartSink failing = index -> new OutputStream() {
+            private int written;
+
+            @Override
+            public void write(int b) throws IOException {
+                if (++written > 200) {
+                    throw new IOException("disk full");
+                }
+            }
+
+            @Override
+            public void close() {
+                closed[0] = true;
+            }
+        };
+        assertThatThrownBy(() -> Checkpoints.write(TestStates.IDENTITY, TestStates.filled(1), RULES,
+                entries::forEach, failing)).hasRootCauseMessage("disk full");
+        assertThat(closed[0]).isTrue();
+    }
+
+    @Test
     void pointerRoundTripsAndRefusesNonCanonicalForms() {
         ObjectDigest digest = ObjectDigest.of(new byte[]{1, 2, 3});
         PublicationPointerV1 pointer = PublicationPointerV1.of(digest, TestStates.filled(5), true)
@@ -255,12 +312,12 @@ class FormatsTest {
     }
 
     private static byte[] rawChangeSet(DisclosureRules rules, long count,
-                                       java.util.function.Consumer<CanonicalCborWriter> entries) {
+                                       Consumer<CanonicalCborWriter> entries) {
         return rawChangeSet(rules, count, count, entries);
     }
 
     private static byte[] rawChangeSet(DisclosureRules rules, long count, long arrayCount,
-                                       java.util.function.Consumer<CanonicalCborWriter> entries) {
+                                       Consumer<CanonicalCborWriter> entries) {
         byte[] root = TestStates.filled(7);
         return CanonicalCborWriter.encode(w -> {
             w.writeArrayHeader(4).writeText(PublicationFormat.CHANGE_SET_TAG).writeUint(1).writeArrayHeader(5);

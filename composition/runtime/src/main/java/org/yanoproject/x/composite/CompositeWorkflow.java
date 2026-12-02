@@ -1,6 +1,7 @@
 package org.yanoproject.x.composite;
 
 import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
+import org.yanoproject.x.framework.api.appchain.AdmissionContext;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
 import org.yanoproject.x.framework.api.appchain.AppStateMachine;
 
@@ -40,7 +41,7 @@ public interface CompositeWorkflow {
      */
     default AppStateMachine.AdmissionResult validateForBlock(
             AppMessage routedMessage,
-            org.yanoproject.x.framework.api.appchain.AdmissionContext context
+            AdmissionContext context
     ) {
         return validateForBlock(routedMessage, context.candidateHeight());
     }

@@ -52,14 +52,18 @@ class AppChainOutcomeResourceTest {
     }
 
     @Test
-    void refusesInvalidRequestsAndPrunedRoots() {
+    void refusesInvalidRequestsAndMapsTheStoresRootStatuses() {
         AppChainGateway gateway = gateway();
         var resource = new AppChainResource.ChainScopedResource(gateway);
         assertThat(code(resource.outcomeProof("payments", "zz", null, false, null, null))).isEqualTo(400);
+        assertThat(code(resource.outcomeProof("payments", "", null, false, null, null))).isEqualTo(400);
         assertThat(code(resource.outcomeProof("payments", "01", null, false, 3L, null))).isEqualTo(400);
         assertThat(code(resource.outcomeProof("payments", "01", 5L, true, null, null))).isEqualTo(400);
+        when(gateway.outcomeProof(eq("payments"), any(), any(), any(), eq(99L)))
+                .thenReturn(OutcomeProofLookup.of(OutcomeProofLookup.Status.NO_ROOT));
         assertThat(code(resource.outcomeProof("payments", "01", 99L, false, null, null))).isEqualTo(400);
-        when(gateway.oldestProvableHeight()).thenReturn(8L);
+        when(gateway.outcomeProof(eq("payments"), any(), any(), any(), eq(5L)))
+                .thenReturn(OutcomeProofLookup.of(OutcomeProofLookup.Status.STATE_PRUNED));
         Response pruned = resource.outcomeProof("payments", "01", 5L, false, null, null);
         assertThat(code(pruned)).isEqualTo(410);
         assertThat(((Map<?, ?>) pruned.getEntity()).get("code")).isEqualTo("STATE_PRUNED");

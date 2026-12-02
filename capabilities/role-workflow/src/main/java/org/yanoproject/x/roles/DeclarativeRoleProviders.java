@@ -13,6 +13,7 @@ import org.yanoproject.x.framework.api.appchain.AppStateWriter;
 import org.yanoproject.x.framework.api.appchain.codec.MessageCodec;
 import org.yanoproject.x.framework.api.appchain.effects.AppEffectEmitter;
 import org.yanoproject.x.framework.api.appchain.proof.ProofSubjectProvider;
+import org.yanoproject.x.framework.api.appchain.publication.DisclosureRule;
 import org.yanoproject.x.framework.api.appchain.transition.CommandDescriptor;
 import org.yanoproject.x.framework.api.appchain.transition.ConfigurationDescriptor;
 import org.yanoproject.x.framework.api.appchain.transition.EventDescriptor;
@@ -126,7 +127,7 @@ public final class DeclarativeRoleProviders {
         @Override public OptionalLong outcomeRetentionMs(AppStateReader committed) {
             return delegate.outcomeRetentionMs(committed);
         }
-        @Override public List<org.yanoproject.x.framework.api.appchain.publication.DisclosureRule>
+        @Override public List<DisclosureRule>
         publicStatePrefixes() {
             return delegate.publicStatePrefixes();
         }

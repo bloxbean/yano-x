@@ -1,41 +1,6 @@
 package org.yanoproject.x.framework.rest;
 
-import org.yanoproject.x.framework.api.appchain.AppAnchorCommitment;
-import org.yanoproject.x.framework.api.appchain.AppBlock;
-import org.yanoproject.x.framework.api.appchain.AppQueryException;
-import org.yanoproject.x.framework.api.appchain.FinalityCert;
-import org.yanoproject.x.framework.api.appchain.effects.EffectProofLookup;
-import org.yanoproject.x.framework.api.appchain.effects.FxKeys;
-import org.yanoproject.x.framework.api.appchain.evidence.EvidenceBundleCodec;
-import org.yanoproject.x.framework.api.appchain.proof.ProofSubjectProvider;
-import org.yanoproject.x.framework.api.appchain.snapshot.AuthenticatedSnapshotDisputedException;
-import org.yanoproject.x.framework.api.appchain.snapshot.AuthenticatedSnapshotProofBundleCodec;
-import org.yanoproject.x.framework.api.appchain.snapshot.SnapshotCanonicalCodec;
-import org.yanoproject.x.framework.api.appchain.snapshot.SnapshotDescriptorV1;
-
-
 import com.bloxbean.cardano.yaci.core.util.HexUtil;
-import org.yanoproject.x.framework.api.appchain.AppCapabilityManifest;
-import org.yanoproject.x.framework.api.appchain.AppBlockHeader;
-import org.yanoproject.x.framework.api.appchain.AppChainGateway;
-import org.yanoproject.x.framework.api.appchain.AppChainGateways;
-import org.yanoproject.x.framework.api.appchain.AppQueryPath;
-import org.yanoproject.x.framework.api.appchain.AppSubmissionRejectedException;
-import org.yanoproject.x.framework.api.appchain.MembershipChangeRejectedException;
-import org.yanoproject.x.framework.api.appchain.ReceivedAppMessage;
-import org.yanoproject.x.framework.api.appchain.PoolFullException;
-import org.yanoproject.x.framework.api.appchain.observation.ObservationReport;
-import org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec;
-import org.yanoproject.x.framework.api.appchain.state.StateCommitmentIdentity;
-import org.yanoproject.x.framework.api.appchain.state.StateCommitmentImplementations;
-import org.yanoproject.x.framework.api.appchain.state.StateIntegrityReport;
-import org.yanoproject.x.framework.api.appchain.state.StateProof;
-import org.yanoproject.x.framework.api.appchain.state.StateProofEnvelope;
-import org.yanoproject.x.framework.config.AppChainPropertyKeys;
-import org.yanoproject.api.plugin.PluginCatalogView;
-import org.yanoproject.app.spi.ApiKeys;
-import org.yanoproject.x.framework.proof.AppChainProofVerifier;
-import org.yanoproject.x.framework.proof.TopicPolicyProofVerifier;
 import com.fasterxml.jackson.annotation.JsonAnySetter;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.core.JsonParser;
@@ -53,15 +18,50 @@ import jakarta.ws.rs.core.Response;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.eclipse.microprofile.openapi.annotations.Operation;
 import org.eclipse.microprofile.openapi.annotations.extensions.Extension;
-
+import org.yanoproject.api.plugin.PluginCatalogView;
+import org.yanoproject.app.spi.ApiKeys;
+import org.yanoproject.x.framework.api.appchain.AppAnchorCommitment;
+import org.yanoproject.x.framework.api.appchain.AppBlock;
+import org.yanoproject.x.framework.api.appchain.AppBlockHeader;
+import org.yanoproject.x.framework.api.appchain.AppCapabilityManifest;
+import org.yanoproject.x.framework.api.appchain.AppChainGateway;
+import org.yanoproject.x.framework.api.appchain.AppChainGateways;
+import org.yanoproject.x.framework.api.appchain.AppQueryException;
+import org.yanoproject.x.framework.api.appchain.AppQueryPath;
+import org.yanoproject.x.framework.api.appchain.AppSubmissionRejectedException;
+import org.yanoproject.x.framework.api.appchain.FinalityCert;
+import org.yanoproject.x.framework.api.appchain.MembershipChangeRejectedException;
+import org.yanoproject.x.framework.api.appchain.PoolFullException;
+import org.yanoproject.x.framework.api.appchain.ReceivedAppMessage;
+import org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec;
+import org.yanoproject.x.framework.api.appchain.effects.EffectProofLookup;
+import org.yanoproject.x.framework.api.appchain.effects.FxKeys;
+import org.yanoproject.x.framework.api.appchain.evidence.EvidenceBundleCodec;
+import org.yanoproject.x.framework.api.appchain.observation.ObservationReport;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1;
+import org.yanoproject.x.framework.api.appchain.proof.ProofSubjectProvider;
+import org.yanoproject.x.framework.api.appchain.snapshot.AuthenticatedSnapshotDisputedException;
+import org.yanoproject.x.framework.api.appchain.snapshot.AuthenticatedSnapshotProofBundleCodec;
+import org.yanoproject.x.framework.api.appchain.snapshot.SnapshotCanonicalCodec;
+import org.yanoproject.x.framework.api.appchain.snapshot.SnapshotDescriptorV1;
+import org.yanoproject.x.framework.api.appchain.state.StateCommitmentIdentity;
+import org.yanoproject.x.framework.api.appchain.state.StateCommitmentImplementations;
+import org.yanoproject.x.framework.api.appchain.state.StateIntegrityReport;
+import org.yanoproject.x.framework.api.appchain.state.StateProof;
+import org.yanoproject.x.framework.api.appchain.state.StateProofEnvelope;
+import org.yanoproject.x.framework.api.appchain.topics.TopicNames;
+import org.yanoproject.x.framework.api.appchain.topics.TopicPolicyProof;
 import org.yanoproject.x.framework.api.appchain.topics.TopicState;
 import org.yanoproject.x.framework.api.appchain.topics.TopicWire;
 import org.yanoproject.x.framework.api.appchain.topics.TopicWireCodec;
-import org.yanoproject.x.framework.api.appchain.topics.TopicNames;
-import org.yanoproject.x.framework.api.appchain.topics.TopicPolicyProof;
-import java.nio.charset.StandardCharsets;
+import org.yanoproject.x.framework.config.AppChainPropertyKeys;
+import org.yanoproject.x.framework.proof.AppChainProofVerifier;
+import org.yanoproject.x.framework.proof.TopicPolicyProofVerifier;
+
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
@@ -69,6 +69,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.regex.Pattern;
 
 /**
@@ -1130,8 +1132,8 @@ public class AppChainResource {
             byte[] lookupKey;
             try {
                 lookupKey = HexFormat.of().parseHex(lookupKeyHex);
-                org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1.requireSource(source);
-                org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1.requireLookupKey(lookupKey);
+                OutcomeRecordV1.requireSource(source);
+                OutcomeRecordV1.requireLookupKey(lookupKey);
             } catch (IllegalArgumentException invalid) {
                 return outcomeBadRequest(invalid.getMessage());
             }
@@ -1153,19 +1155,11 @@ public class AppChainResource {
             } else {
                 root = rootHeight != null ? rootHeight : gateway.tipHeight();
             }
-            if (root < 1 || root > gateway.tipHeight()) {
-                return outcomeBadRequest("no committed root at height " + root);
-            }
-            if (root < gateway.oldestProvableHeight()) {
-                return Response.status(Response.Status.GONE).entity(Map.of("code", "STATE_PRUNED",
-                        "rootHeight", root, "error", "State proofs at that root were pruned on this node"))
-                        .build();
-            }
-            org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup lookup;
+            OutcomeProofLookup lookup;
             try {
                 lookup = gateway.outcomeProof(source, lookupKey,
-                        recordHeight != null ? java.util.OptionalLong.of(recordHeight) : java.util.OptionalLong.empty(),
-                        ordinal != null ? java.util.OptionalInt.of(ordinal) : java.util.OptionalInt.empty(), root);
+                        recordHeight != null ? OptionalLong.of(recordHeight) : OptionalLong.empty(),
+                        ordinal != null ? OptionalInt.of(ordinal) : OptionalInt.empty(), root);
             } catch (IllegalStateException integrity) {
                 return Response.status(Response.Status.INTERNAL_SERVER_ERROR).entity(Map.of("code", "INTEGRITY",
                         "error", integrity.getMessage())).build();
@@ -1184,9 +1178,17 @@ public class AppChainResource {
                     return Response.status(Response.Status.GONE).entity(Map.of("code", "PRUNED",
                             "error", "Retention removed this record's rows on this node")).build();
                 }
+                case STATE_PRUNED -> {
+                    return Response.status(Response.Status.GONE).entity(Map.of("code", "STATE_PRUNED",
+                            "rootHeight", root, "error", "State proofs at that root were pruned on this node"))
+                            .build();
+                }
+                case NO_ROOT -> {
+                    return outcomeBadRequest("no committed root at height " + root);
+                }
                 case AVAILABLE -> {
                     var proof = lookup.proof();
-                    var record = org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1.decode(
+                    var record = OutcomeRecordV1.decode(
                             proof.record());
                     Map<String, Object> result = new LinkedHashMap<>();
                     result.put("version", 1);
@@ -1220,8 +1222,8 @@ public class AppChainResource {
                     }
                     return Response.ok(result).build();
                 }
-                default -> throw new IllegalStateException("unknown outcome lookup status " + lookup.status());
             }
+            throw new IllegalStateException("unknown outcome lookup status " + lookup.status());
         }
 
         private static Response outcomeBadRequest(String message) {

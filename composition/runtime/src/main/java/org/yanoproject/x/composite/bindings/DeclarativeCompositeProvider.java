@@ -17,6 +17,7 @@ import org.yanoproject.x.framework.api.appchain.AppStateMachineContext;
 import org.yanoproject.x.framework.api.appchain.AppStateMachineProvider;
 import org.yanoproject.x.framework.api.appchain.authmap.AuthenticatedMapValidatorResolver;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationProfileV1;
+import org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationSettings;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentIdentity;
 import org.yanoproject.x.framework.api.appchain.transition.TransitionKernel;
 import org.yanoproject.x.framework.api.appchain.transition.TransitionScalars;
@@ -251,7 +252,7 @@ public final class DeclarativeCompositeProvider implements AppStateMachineProvid
         }
         /** ADR-066 D8, framework item 2: this node's anchoring cadence, which a custody provider checks R5 on. */
         @Override public java.util.OptionalLong anchorMaxIntervalMs() { return parent.anchorMaxIntervalMs(); }
-        @Override public java.util.Optional<org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationSettings>
+        @Override public Optional<AnchorPublicationSettings>
         anchorPublication() {
             return parent.anchorPublication();
         }

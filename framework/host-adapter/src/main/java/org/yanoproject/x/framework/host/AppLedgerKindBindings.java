@@ -5,6 +5,7 @@ import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
 import org.yanoproject.api.plugin.spi.ContributionKindBinding;
 import org.yanoproject.api.plugin.spi.FacadeSupport;
 import org.yanoproject.api.plugin.spi.PluginCallbackScope;
+import org.yanoproject.x.framework.api.appchain.AdmissionContext;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
 import org.yanoproject.x.framework.api.appchain.AppCapabilityManifest;
@@ -32,6 +33,9 @@ import org.yanoproject.x.framework.api.appchain.l1view.L1Observation;
 import org.yanoproject.x.framework.api.appchain.l1view.L1Observer;
 import org.yanoproject.x.framework.api.appchain.l1view.L1ObserverConsensusIdentity;
 import org.yanoproject.x.framework.api.appchain.l1view.L1ObserverProvider;
+import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoff;
+import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoffGate;
+import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoffGateProvider;
 import org.yanoproject.x.framework.api.appchain.observation.AppObservationEmitter;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationCandidate;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationProvider;
@@ -40,12 +44,10 @@ import org.yanoproject.x.framework.api.appchain.observation.ObservationRequest;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationResult;
 import org.yanoproject.x.framework.api.appchain.proof.ProofSubjectDescriptorV1;
 import org.yanoproject.x.framework.api.appchain.proof.ProofSubjectProvider;
+import org.yanoproject.x.framework.api.appchain.publication.DisclosureRule;
 import org.yanoproject.x.framework.api.appchain.sequencer.SequencerContext;
-import org.yanoproject.x.framework.api.appchain.sequencer.SequencerMode;
 import org.yanoproject.x.framework.api.appchain.sequencer.SequencerMode.ProposalEligibility;
-import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoff;
-import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoffGate;
-import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoffGateProvider;
+import org.yanoproject.x.framework.api.appchain.sequencer.SequencerMode;
 import org.yanoproject.x.framework.api.appchain.sequencer.SequencerModeProvider;
 import org.yanoproject.x.framework.api.appchain.signer.SignerProvider;
 import org.yanoproject.x.framework.api.appchain.signer.SignerProviderFactory;
@@ -83,8 +85,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.OptionalLong;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -420,7 +422,7 @@ public final class AppLedgerKindBindings {
             return scope.call(() -> delegate.admit(command, context));
         }
         @Override public AppStateMachine.AdmissionResult admit(C command,
-                org.yanoproject.x.framework.api.appchain.AdmissionContext context) {
+                AdmissionContext context) {
             return scope.call(() -> delegate.admit(command, context));
         }
         @Override public F facts(C command, TransitionContext context, AppStateReader state) {
@@ -717,7 +719,7 @@ public final class AppLedgerKindBindings {
 
         @Override
         public AdmissionResult validateForBlock(AppMessage message,
-                org.yanoproject.x.framework.api.appchain.AdmissionContext context) {
+                AdmissionContext context) {
             return scope.call(() -> delegate.validateForBlock(message, context));
         }
 
@@ -728,7 +730,7 @@ public final class AppLedgerKindBindings {
         }
 
         @Override
-        public List<org.yanoproject.x.framework.api.appchain.publication.DisclosureRule> publicStatePrefixes() {
+        public List<DisclosureRule> publicStatePrefixes() {
             var values = Objects.requireNonNull(scope.call(delegate::publicStatePrefixes),
                     "AppStateMachine.publicStatePrefixes() must not return null");
             return List.copyOf(FacadeSupport.snapshotList(values, scope, 1024,

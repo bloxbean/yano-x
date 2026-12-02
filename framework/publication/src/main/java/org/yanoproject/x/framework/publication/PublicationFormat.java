@@ -19,15 +19,16 @@ public final class PublicationFormat {
     public static final long MAX_OBJECT_BYTES = 4L * 1024 * 1024 * 1024;
 
     /**
-     * Checkpoint part cut: a part closes right after the entry that brings its encoded entry bytes to at least this
-     * many bytes; the last part holds the rest. Deterministic, so every exporter cuts at the same entries.
+     * Checkpoint part cut: a part closes right after the entry that brings the whole encoded part, its headers
+     * included, to at least this many bytes; the last part holds the rest. Deterministic, so every exporter cuts at
+     * the same entries.
      */
     public static final long PART_TARGET_BYTES = 1024L * 1024 * 1024;
 
-    /** Largest full-entry key, in bytes. */
+    /** Largest full-entry key, in bytes: a disclosed key must fit it, or the export is refused. */
     public static final int MAX_KEY_BYTES = 1024;
 
-    /** Largest full-entry value our decode bounds accept, in bytes. */
+    /** Largest full-entry value, in bytes: a disclosed value must fit it, or the export is refused. */
     public static final int MAX_VALUE_BYTES = 16 * 1024 * 1024;
 
     /** Largest checkpoint manifest our decode bounds accept, in bytes. */

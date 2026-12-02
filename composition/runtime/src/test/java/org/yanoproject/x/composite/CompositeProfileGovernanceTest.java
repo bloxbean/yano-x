@@ -2,7 +2,6 @@ package org.yanoproject.x.composite;
 
 import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
 import org.junit.jupiter.api.Test;
-import org.yanoproject.x.testkit.AppChainTestProfiles;
 import org.yanoproject.x.composite.contracts.CompositeCommitmentV1;
 import org.yanoproject.x.composite.contracts.CompositeGovernanceStatusV1;
 import org.yanoproject.x.composite.contracts.CompositeProfileEpochV1;
@@ -13,9 +12,13 @@ import org.yanoproject.x.framework.api.appchain.AppChainConsensusProfile;
 import org.yanoproject.x.framework.api.appchain.AppChainMembershipEpoch;
 import org.yanoproject.x.framework.api.appchain.AppQueryContext;
 import org.yanoproject.x.framework.api.appchain.AppStateMachineContext;
+import org.yanoproject.x.framework.api.appchain.AppStateReader;
 import org.yanoproject.x.framework.api.appchain.AppStateWriter;
 import org.yanoproject.x.framework.api.appchain.FinalityCert;
 import org.yanoproject.x.framework.api.appchain.effects.AppEffectEmitter;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeBuffer;
+import org.yanoproject.x.framework.api.appchain.publication.DisclosureRule;
+import org.yanoproject.x.testkit.AppChainTestProfiles;
 
 import java.nio.ByteBuffer;
 import java.util.Arrays;
@@ -24,6 +27,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -219,6 +223,119 @@ class CompositeProfileGovernanceTest {
                 4, 3), ended.digest())).hasMessageContaining("retains custody");
     }
 
+    /**
+     * ADR-059 additions 13 and 15: retention and disclosure are genesis-pinned. An activation that keeps them goes
+     * through with outcomes outstanding on both sides of the boundary; one that changes either never seals, and a
+     * dormant catalog entry never contributes.
+     */
+    @Test
+    void outcomeRetentionAndDisclosureArePinnedAtGenesis() {
+        long year = 365L * 86_400_000L;
+        List<DisclosureRule> rules =
+                List.of(DisclosureRule.prefix("claim/"));
+        ComponentDescriptor oldDescriptor = descriptor("records", "1.0.0", 1, "records.v1");
+        ComponentDescriptor nextDescriptor = descriptor("records", "2.0.0", 8, "records.v2");
+        OutcomeComponent old = new OutcomeComponent(oldDescriptor, OptionalLong.of(year), rules);
+        OutcomeComponent same = new OutcomeComponent(nextDescriptor, OptionalLong.of(year), rules);
+        OutcomeComponent longer = new OutcomeComponent(nextDescriptor, OptionalLong.of(2 * year), rules);
+        OutcomeComponent wider = new OutcomeComponent(nextDescriptor, OptionalLong.of(year),
+                List.of(DisclosureRule.prefix("c")));
+        CompositeProfile oldProfile = CompositeProfile.of("records-direct", "1", List.of(oldDescriptor));
+        CompositeProfile nextProfile = CompositeProfile.of("records-gated", "2", List.of(nextDescriptor));
+        AppChainConsensusProfile limits = AppChainTestProfiles.fromSettings(Map.of(
+                "effects.enabled", "true", "effects.max-per-block", "4",
+                "effects.result-window-blocks", "3"));
+
+        for (OutcomeComponent refused : List.of(longer, wider)) {
+            CompositeStateMachine machine = CompositeStateMachine.create(context(limits),
+                    new CompositeProfileCatalog(List.of(
+                            new CompositeProfileCatalog.Entry(oldProfile, List.of(old), List.of()),
+                            new CompositeProfileCatalog.Entry(nextProfile, List.of(refused), List.of())), 4, 3),
+                    oldProfile.digest());
+            MemoryState state = new MemoryState();
+            apply(machine, state, 1);
+            assertThat(machine.outcomeRetentionMs(state)).as("a dormant entry never contributes").hasValue(year);
+            assertThat(machine.publicStatePrefixes()).containsExactly(rules.getFirst().inComponent("records"));
+            byte[] proposalId = filled(9);
+            CompositeProfileGovernanceV1.Begin begin = new CompositeProfileGovernanceV1.Begin(
+                    proposalId, oldProfile.digest(), membership().digest(), nextProfile.digest(),
+                    nextProfile.canonicalBytes().length, 1, 8, 12);
+            apply(machine, state, 2, command(A, begin),
+                    command(A, new CompositeProfileGovernanceV1.Chunk(proposalId, 0, nextProfile.canonicalBytes())));
+            apply(machine, state, 3, command(A, new CompositeProfileGovernanceV1.Seal(proposalId)));
+            assertThat(status(machine, state).proposal()).as("refused at seal").isNull();
+        }
+
+        CompositeStateMachine machine = CompositeStateMachine.create(context(limits),
+                new CompositeProfileCatalog(List.of(
+                        new CompositeProfileCatalog.Entry(oldProfile, List.of(old), List.of()),
+                        new CompositeProfileCatalog.Entry(nextProfile, List.of(same), List.of())), 4, 3),
+                oldProfile.digest());
+        MemoryState state = new MemoryState();
+        apply(machine, state, 1);
+        byte[] proposalId = filled(9);
+        CompositeProfileGovernanceV1.Begin begin = new CompositeProfileGovernanceV1.Begin(
+                proposalId, oldProfile.digest(), membership().digest(), nextProfile.digest(),
+                nextProfile.canonicalBytes().length, 1, 8, 12);
+        apply(machine, state, 2, command(A, begin),
+                command(A, new CompositeProfileGovernanceV1.Chunk(proposalId, 0, nextProfile.canonicalBytes())));
+        apply(machine, state, 3, command(A, new CompositeProfileGovernanceV1.Seal(proposalId)));
+        byte[] proposalHash = CompositeProfileGovernanceV1.proposalHash("chain", begin);
+        apply(machine, state, 4,
+                command(A, new CompositeProfileGovernanceV1.Approve(proposalHash)),
+                command(B, new CompositeProfileGovernanceV1.Approve(proposalHash)),
+                command(A, new CompositeProfileGovernanceV1.Ready(proposalHash, nextProfile.digest())),
+                command(B, new CompositeProfileGovernanceV1.Ready(proposalHash, nextProfile.digest())),
+                command(C, new CompositeProfileGovernanceV1.Ready(proposalHash, nextProfile.digest())));
+        var before = applyWithOutcomes(machine, state, 7, business(A, "records.v1", new byte[]{7}));
+        var after = applyWithOutcomes(machine, state, 8, business(A, "records.v2", new byte[]{8}));
+        assertThat(machine.query("composite/active-profile-v1", new byte[0], state))
+                .containsExactly(nextProfile.canonicalBytes());
+        assertThat(before.records()).singleElement().satisfies(record -> assertThat(record.source())
+                .isEqualTo("records"));
+        assertThat(after.records()).singleElement().satisfies(record -> assertThat(record.lookupKey())
+                .containsExactly(8));
+        assertThat(machine.outcomeRetentionMs(state)).as("unchanged across the activation").hasValue(year);
+        assertThat(machine.publicStatePrefixes()).containsExactly(rules.getFirst().inComponent("records"));
+    }
+
+    private static OutcomeBuffer applyWithOutcomes(
+            CompositeStateMachine machine, MemoryState state, long height, AppMessage... messages) {
+        state.height = height;
+        var buffer = new OutcomeBuffer(height);
+        machine.apply(block(height, List.of(messages)).withOutcomes(buffer, machine.id()), state,
+                AppEffectEmitter.rejecting("unused"));
+        return buffer;
+    }
+
+    private static final class OutcomeComponent implements TestCompositeMachine {
+        private final ComponentDescriptor descriptor;
+        private final OptionalLong retention;
+        private final List<DisclosureRule> rules;
+
+        private OutcomeComponent(ComponentDescriptor descriptor, OptionalLong retention,
+                                 List<DisclosureRule> rules) {
+            this.descriptor = descriptor;
+            this.retention = retention;
+            this.rules = rules;
+        }
+
+        @Override public ComponentDescriptor descriptor() { return descriptor; }
+        @Override public OptionalLong outcomeRetentionMs(
+                AppStateReader committed) { return retention; }
+        @Override public List<DisclosureRule>
+        publicStatePrefixes() { return rules; }
+
+        @Override
+        public void apply(AppBlockExecutionContext execution, AppStateWriter state,
+                          AppEffectEmitter effects) {
+            for (AppMessage message : execution.messages()) {
+                state.put(VALUE_KEY, message.getBody());
+                execution.outcomes().emit(message.getBody(), message.getBody());
+            }
+        }
+    }
+
     private static CompositeGovernanceStatusV1 status(
             CompositeStateMachine machine, MemoryState state) {
         return CompositeGovernanceStatusV1.decode(
@@ -314,7 +431,7 @@ class CompositeProfileGovernanceTest {
 
         @Override
         public void apply(AppBlockExecutionContext execution, AppStateWriter state,
-                          org.yanoproject.x.framework.api.appchain.effects.AppEffectEmitter effects) {
+                          AppEffectEmitter effects) {
             AppBlock block = execution.block();
             for (AppMessage message : execution.messages()) state.put(VALUE_KEY, message.getBody());
         }

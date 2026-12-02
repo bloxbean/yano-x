@@ -6,6 +6,7 @@ import com.bloxbean.cardano.yaci.core.util.HexUtil;
 import org.rocksdb.WriteBatch;
 import org.slf4j.Logger;
 import org.yanoproject.runtime.util.LifecycleFailures;
+import org.yanoproject.x.framework.api.appchain.AdmissionContext;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
 import org.yanoproject.x.framework.api.appchain.AppChainConfig;
@@ -1002,9 +1003,7 @@ public final class AppChainEngine implements AutoCloseable {
         String generation = generationId();
         Set<String> statementsInBlock = new HashSet<>();
         // ADR-059 addition 16: proposal selection admits against the parent block's timestamp.
-        long parentHeight = ledger.tipHeight();
-        long parentTimestamp = parentHeight > 0
-                ? Math.max(0L, ledger.block(parentHeight).map(AppBlock::timestamp).orElse(0L)) : 0L;
+        long parentTimestamp = ledger.tipTimestamp();
         candidates.removeIf(m -> {
             TopicRegistryKernel.Verdict verdict = TopicRegistryKernel.judge(m, config.chainId(), generation,
                     blockTime, parentTopics, statementsInBlock);
@@ -1022,7 +1021,7 @@ public final class AppChainEngine implements AutoCloseable {
             }
             TopicWriteRules.Result write = verdict.write();
             AppStateMachine.AdmissionResult result = stateMachine.validateForBlock(
-                    verdict.machineMessage(), new org.yanoproject.x.framework.api.appchain.AdmissionContext(
+                    verdict.machineMessage(), new AdmissionContext(
                             candidateHeight, new CommittedStateReader(), parentTimestamp));
             if (!result.isAccepted()) {
                 // Admission reasons are plugin-controlled free text. Do not

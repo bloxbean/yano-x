@@ -1,5 +1,8 @@
 package org.yanoproject.x.framework.runtime.appchain;
 
+import com.bloxbean.cardano.client.crypto.Blake2bUtil;
+import com.bloxbean.cardano.vds.core.api.NodeStore;
+import com.bloxbean.cardano.vds.core.nibbles.Nibbles;
 import com.bloxbean.cardano.vds.mpf.MpfTrie;
 import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
 import org.junit.jupiter.api.Test;
@@ -12,12 +15,14 @@ import org.yanoproject.x.framework.api.appchain.AppStateMachine;
 import org.yanoproject.x.framework.api.appchain.AppStateWriter;
 import org.yanoproject.x.framework.api.appchain.FinalityCert;
 import org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec;
+import org.yanoproject.x.framework.api.appchain.codec.CanonicalCborWriter;
 import org.yanoproject.x.framework.api.appchain.effects.AppEffectEmitter;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationProfileV1;
 import org.yanoproject.x.framework.api.appchain.publication.DisclosureRule;
 import org.yanoproject.x.framework.publication.ChangeSets;
 import org.yanoproject.x.framework.publication.CheckpointManifest;
 import org.yanoproject.x.framework.publication.Checkpoints;
+import org.yanoproject.x.framework.publication.DisclosedValues;
 import org.yanoproject.x.framework.publication.DisclosureRules;
 import org.yanoproject.x.framework.publication.ObjectDigest;
 import org.yanoproject.x.framework.publication.PrehashedTrie;
@@ -35,6 +40,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -62,7 +68,7 @@ class StateExporterTest {
                 List<String> walked = new ArrayList<>();
                 walker.entries(root, entry -> walked.add(hex(entry.path()) + "=" + hex(entry.value())));
                 List<String> expected = new MpfTrie(chain.store.mpfNodeStore(), root).getAllEntries().stream()
-                        .map(entry -> hex(com.bloxbean.cardano.client.crypto.Blake2bUtil
+                        .map(entry -> hex(Blake2bUtil
                                 .blake2bHash256(entry.getKey())) + "=" + hex(entry.getValue()))
                         .sorted().toList();
                 assertThat(walked).isSorted().isEqualTo(expected);
@@ -97,10 +103,8 @@ class StateExporterTest {
             assertThat(b).isEqualTo(a);
             Map<Integer, byte[]> partsA = new HashMap<>();
             Map<Integer, byte[]> partsB = new HashMap<>();
-            CheckpointManifest manifestA = first.store.stateExporter().writeCheckpoint(IDENTITY, RULES, 8,
-                    first.root(8), index -> sink(partsA, index));
-            CheckpointManifest manifestB = second.store.stateExporter().writeCheckpoint(IDENTITY, RULES, 8,
-                    second.root(8), index -> sink(partsB, index));
+            CheckpointManifest manifestA = checkpoint(first.store.stateExporter(), 8, first.root(8), partsA);
+            CheckpointManifest manifestB = checkpoint(second.store.stateExporter(), 8, second.root(8), partsB);
             assertThat(manifestB.encode()).isEqualTo(manifestA.encode());
             assertThat(partsB.get(0)).isEqualTo(partsA.get(0));
             assertThat(ChangeSets.decode(a).entries()).anyMatch(entry -> entry instanceof StateEntry.Full)
@@ -126,8 +130,7 @@ class StateExporterTest {
                 PublicationPointerV1 pointer = PublicationPointerV1.of(ObjectDigest.of(bytes), base, false);
                 if (anchor == 5) {
                     Map<Integer, byte[]> parts = new HashMap<>();
-                    checkpoint = exporter.writeCheckpoint(IDENTITY, RULES, 3, chain.root(3),
-                            index -> sink(parts, index));
+                    checkpoint = checkpoint(exporter, 3, chain.root(3), parts);
                     parts.forEach((index, part) -> store.put(PublicationKeys.part(IDENTITY, chain.root(3), index),
                             part));
                     store.put(PublicationKeys.manifest(IDENTITY, chain.root(3)), checkpoint.encode());
@@ -136,14 +139,17 @@ class StateExporterTest {
                 thread.add(new RebuildClient.AnchorStep(anchor, chain.root(anchor), Optional.of(pointer)));
                 previous = anchor;
             }
-            RebuildClient client = new RebuildClient(IDENTITY, new RebuildClient.PublishedObjects() {
+            RebuildClient client = new RebuildClient(IDENTITY, 2, new RebuildClient.PublishedObjects() {
                 @Override
                 public Optional<InputStream> open(String key) {
                     return Optional.ofNullable(store.get(key)).map(ByteArrayInputStream::new);
                 }
             }, dir);
+            DisclosedValues.InMemory disclosed = DisclosedValues.inMemory();
             RebuildClient.Rebuilt rebuilt = client.rebuild(() -> thread.reversed().iterator(), chain.root(9),
-                    new PrehashedTrie.MemoryNodeStore());
+                    new PrehashedTrie.MemoryNodeStore(), disclosed);
+            assertThat(disclosed.get(bytes("ap/claim/0")).orElseThrow())
+                    .isEqualTo(chain.store.stateGet(bytes("ap/claim/0")).orElseThrow());
             assertThat(rebuilt.checkpointRoot()).isPresent();
             assertThat(rebuilt.changeSetsApplied()).isEqualTo(2);
             byte[] claim = bytes("ap/claim/0");
@@ -205,6 +211,105 @@ class StateExporterTest {
         }
     }
 
+    @Test
+    void theBootstrapDiffStreamsInsteadOfHoldingTheState(@TempDir Path dir) {
+        try (Chain chain = new Chain(dir)) {
+            for (int b = 0; b < 6; b++) {
+                List<String> bodies = new ArrayList<>();
+                for (int i = 0; i < 500; i++) {
+                    bodies.add("p:ap/used/" + b + "-" + i + "=" + i);
+                }
+                chain.block(bodies);
+            }
+            int[] loads = {0};
+            int[] loadsAtFirstChange = {-1};
+            NodeStore nodes = chain.store.mpfNodeStore();
+            MpfTrieWalker walker = new MpfTrieWalker(new NodeStore() {
+                @Override public byte[] get(byte[] key) { loads[0]++; return nodes.get(key); }
+                @Override public void put(byte[] key, byte[] value) { throw new UnsupportedOperationException(); }
+                @Override public void delete(byte[] key) { throw new UnsupportedOperationException(); }
+            });
+            long[] changes = {0};
+            walker.diff(ZERO, chain.root(6), change -> {
+                if (loadsAtFirstChange[0] < 0) {
+                    loadsAtFirstChange[0] = loads[0];
+                }
+                changes[0]++;
+            });
+            assertThat(changes[0]).isGreaterThan(3_000);
+            // A bounded-memory walk emits its first change after one root-to-leaf path, not the whole state.
+            assertThat(loadsAtFirstChange[0]).isLessThan(16).isLessThan(loads[0] / 100);
+        }
+    }
+
+    @Test
+    void manyKeysWithSmallAndLargeValuesExportAndRebuildExactly(@TempDir Path dir) {
+        try (Chain chain = new Chain(dir)) {
+            Random random = new Random(12);
+            for (int b = 0; b < 4; b++) {
+                List<String> bodies = new ArrayList<>();
+                for (int i = 0; i < 800; i++) {
+                    int size = random.nextBoolean() ? 24 : 256 + random.nextInt(800);
+                    String key = (random.nextInt(3) == 0 ? "ap/claim/" : "ap/used/") + random.nextInt(3_000);
+                    bodies.add("p:" + key + "=" + "v".repeat(size));
+                }
+                chain.block(bodies);
+            }
+            StateExporter exporter = chain.store.stateExporter();
+            PrehashedTrie trie = PrehashedTrie.inMemory();
+            loadCheckpoint(exporter, 2, chain.root(2), trie);
+            ChangeSets.decode(changeSet(exporter, 2, chain.root(2), 4, chain.root(4))).entries()
+                    .forEach(trie::apply);
+            assertThat(trie.rootHash()).isEqualTo(chain.root(4));
+        }
+    }
+
+    @Test
+    void anOversizeDisclosedKeyIsRefusedByName(@TempDir Path dir) {
+        try (Chain chain = new Chain(dir)) {
+            String key = "ap/claim/" + "k".repeat(1_100);
+            chain.block(List.of("p:" + key + "=1"));
+            assertThatThrownBy(() -> changeSet(chain.store.stateExporter(), 0, ZERO, 1, chain.root(1)))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining(hex(bytes(key))).hasMessageContaining("1024");
+        }
+    }
+
+    @Test
+    void aKeylessLeafFailsTheExportClosed(@TempDir Path dir) {
+        try (Chain chain = new Chain(dir)) {
+            // A single leaf persisted without its key: [hp, value].
+            int[] nibbles = Nibbles.toNibbles(new byte[32]);
+            byte[] node = CanonicalCborWriter.encode(w -> w
+                    .writeArrayHeader(2)
+                    .writeBytes(Nibbles.packHP(true, nibbles))
+                    .writeBytes(new byte[]{1}));
+            byte[] fakeRoot = new byte[32];
+            fakeRoot[0] = 7;
+            chain.store.mpfNodeStore().put(fakeRoot, node);
+            MpfTrieWalker walker = new MpfTrieWalker(chain.store.mpfNodeStore());
+            assertThatThrownBy(() -> walker.entries(fakeRoot, entry -> StateExporter.published(entry, RULES)))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("keyless");
+        }
+    }
+
+    @Test
+    void leaseExpiryIsVisibleFromTheTipBeforeAnyPrune(@TempDir Path dir) {
+        try (Chain chain = new Chain(dir)) {
+            chain.randomBlocks(new Random(9), 3);
+            StateExporter exporter = chain.store.stateExporter();
+            StateExporter.Lease lease = exporter.lease(2, 2);
+            assertThat(lease.expiresAfterTip()).isEqualTo(5);
+            chain.randomBlocks(new Random(10), 2);
+            assertThat(lease.active()).isTrue();
+            chain.randomBlocks(new Random(11), 1);
+            assertThat(lease.active()).as("the tip passed the deadline").isFalse();
+            assertThatThrownBy(() -> exporter.writeCheckpoint(IDENTITY, RULES, lease, chain.root(2),
+                    index -> sink(new HashMap<>(), index))).hasMessageContaining("no longer active");
+            lease.close();
+        }
+    }
+
     private static byte[] changeSet(StateExporter exporter, long base, byte[] baseRoot, long target,
                                     byte[] targetRoot) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -215,13 +320,19 @@ class StateExporterTest {
 
     private static void loadCheckpoint(StateExporter exporter, long height, byte[] root, PrehashedTrie trie) {
         Map<Integer, byte[]> parts = new HashMap<>();
-        CheckpointManifest manifest = exporter.writeCheckpoint(IDENTITY, RULES, height, root,
-                index -> sink(parts, index));
+        CheckpointManifest manifest = checkpoint(exporter, height, root, parts);
         for (int i = 0; i < manifest.parts().size(); i++) {
             Checkpoints.readPart(new ByteArrayInputStream(parts.get(i)), parts.get(i).length, manifest, i)
                     .forEachRemaining(trie::load);
         }
         assertThat(trie.rootHash()).isEqualTo(root);
+    }
+
+    private static CheckpointManifest checkpoint(StateExporter exporter, long height, byte[] root,
+                                                 Map<Integer, byte[]> parts) {
+        try (StateExporter.Lease lease = exporter.lease(height, 100)) {
+            return exporter.writeCheckpoint(IDENTITY, RULES, lease, root, index -> sink(parts, index));
+        }
     }
 
     private static ByteArrayOutputStream sink(Map<Integer, byte[]> parts, int index) {
@@ -238,7 +349,7 @@ class StateExporterTest {
     }
 
     private static String hex(byte[] value) {
-        return java.util.HexFormat.of().formatHex(value);
+        return HexFormat.of().formatHex(value);
     }
 
     /** Bodies {@code p:<key>=<value>} put and {@code d:<key>} delete. */

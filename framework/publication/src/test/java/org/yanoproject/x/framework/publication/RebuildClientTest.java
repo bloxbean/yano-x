@@ -14,6 +14,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -25,6 +26,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Option A: checkpoint plus change sets, checked against L1, reproduce the anchored root. */
 class RebuildClientTest {
+    /** Advances are 10 blocks apart, so the advance from 10 to 20 makes a checkpoint root. */
+    private static final long K = 15;
     private static final DisclosureRules RULES = DisclosureRules.of(List.of(DisclosureRule.prefix("ap/claim/")));
 
     @TempDir
@@ -71,8 +74,9 @@ class RebuildClientTest {
     @Test
     void rebuildsFromTheAttestedCheckpointAndServesNodeIdenticalProofs() {
         TreeMap<ByteBuffer, byte[][]> target = states.getLast();
+        DisclosedValues.InMemory disclosed = DisclosedValues.inMemory();
         RebuildClient.Rebuilt rebuilt = client().rebuild(this::newestFirst, TestStates.normalRoot(target),
-                new PrehashedTrie.MemoryNodeStore());
+                new PrehashedTrie.MemoryNodeStore(), disclosed);
         assertThat(rebuilt.checkpointRoot()).hasValueSatisfying(root ->
                 assertThat(root).isEqualTo(TestStates.normalRoot(states.get(2))));
         assertThat(rebuilt.changeSetsApplied()).isEqualTo(3);
@@ -82,6 +86,84 @@ class RebuildClientTest {
         byte[][] someEntry = target.lastEntry().getValue();
         assertThat(rebuilt.trie().proofWireForKey(someEntry[0])).contains(normal.getProofWire(someEntry[0])
                 .orElseThrow());
+        assertDiscoverable(disclosed, target);
+    }
+
+    @Test
+    void exitDiscoveryReadsTheDisclosedStateAloneAfterReplacementsAndDeletes() {
+        // From the empty trie: every change set's puts, replacements and deletes reach the store.
+        byKey.keySet().removeIf(key -> key.endsWith("manifest.ysnap"));
+        byCid.clear();
+        DisclosedValues.InMemory disclosed = DisclosedValues.inMemory();
+        disclosed.put(TestStates.filled(9), "stale".getBytes(), new byte[]{1}); // cleared by the rebuild
+        client().rebuild(this::newestFirst, TestStates.normalRoot(states.getLast()),
+                new PrehashedTrie.MemoryNodeStore(), disclosed);
+        assertDiscoverable(disclosed, states.getLast());
+        assertThat(disclosed.size()).isEqualTo(claims(states.getLast()).size());
+    }
+
+    @Test
+    void aMissingOrCorruptPartFallsBackToChangeSets() {
+        byte[] checkpointRoot = TestStates.normalRoot(states.get(2));
+        String part = PublicationKeys.part(TestStates.IDENTITY, checkpointRoot, 0);
+        byte[] original = byKey.get(part);
+        byCid.clear();
+        byKey.remove(part);
+        RebuildClient.Rebuilt missing = client().rebuild(this::newestFirst, TestStates.normalRoot(states.getLast()),
+                new PrehashedTrie.MemoryNodeStore(), DisclosedValues.inMemory());
+        assertThat(missing.checkpointRoot()).isEmpty();
+        assertThat(missing.changeSetsApplied()).isEqualTo(5);
+
+        byte[] corrupt = original.clone();
+        corrupt[corrupt.length - 1] ^= 1;
+        byKey.put(part, corrupt);
+        DisclosedValues.InMemory disclosed = DisclosedValues.inMemory();
+        RebuildClient.Rebuilt corrupted = client().rebuild(this::newestFirst,
+                TestStates.normalRoot(states.getLast()), new PrehashedTrie.MemoryNodeStore(), disclosed);
+        assertThat(corrupted.checkpointRoot()).isEmpty();
+        assertDiscoverable(disclosed, states.getLast());
+    }
+
+    @Test
+    void anAttestationOfARootOutsideTheHeightRuleIsNotUsed() {
+        RebuildClient.Rebuilt rebuilt = new RebuildClient(TestStates.IDENTITY, 100, objects(), scratch).rebuild(
+                this::newestFirst, TestStates.normalRoot(states.getLast()), new PrehashedTrie.MemoryNodeStore(),
+                DisclosedValues.inMemory());
+        assertThat(rebuilt.checkpointRoot()).isEmpty();
+        assertThat(rebuilt.changeSetsApplied()).isEqualTo(5);
+    }
+
+    @Test
+    void aZeroBaseMustSpendTheBootstrapAnchor() {
+        // A thread whose oldest output is not the height-0 bootstrap (no checkpoint, so the walk reaches it).
+        byKey.keySet().removeIf(key -> key.endsWith("manifest.ysnap"));
+        byCid.clear();
+        thread.set(0, new RebuildClient.AnchorStep(3, new byte[32], Optional.empty()));
+        assertThatThrownBy(() -> client().rebuild(this::newestFirst, TestStates.normalRoot(states.getLast()),
+                new PrehashedTrie.MemoryNodeStore(), DisclosedValues.inMemory()))
+                .isInstanceOf(PublicationException.class).hasMessageContaining("bootstrap");
+        thread.remove(0);
+        assertThatThrownBy(() -> client().rebuild(this::newestFirst, TestStates.normalRoot(states.getLast()),
+                new PrehashedTrie.MemoryNodeStore(), DisclosedValues.inMemory()))
+                .isInstanceOf(PublicationException.class);
+    }
+
+    @Test
+    void anAttestationNamingAnOversizeManifestIsRefused() {
+        assertThatThrownBy(() -> new PublicationPointerV1.Attestation(TestStates.filled(1), TestStates.filled(2),
+                PublicationFormat.MAX_MANIFEST_BYTES + 1L, new byte[]{1})).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static List<String> claims(TreeMap<ByteBuffer, byte[][]> state) {
+        return state.values().stream().filter(kv -> new String(kv[0]).startsWith("ap/claim/"))
+                .map(kv -> new String(kv[0]) + "=" + HexFormat.of().formatHex(kv[1])).sorted().toList();
+    }
+
+    private static void assertDiscoverable(DisclosedValues.InMemory disclosed, TreeMap<ByteBuffer, byte[][]> state) {
+        assertThat(disclosed.withKeyPrefix("ap/claim/".getBytes()).stream()
+                .map(entry -> new String(entry.key()) + "=" + HexFormat.of().formatHex(entry.value())).sorted()
+                .toList()).isEqualTo(claims(state));
+        assertThat(disclosed.withKeyPrefix("ap/used/".getBytes())).as("redacted entries stay hidden").isEmpty();
     }
 
     @Test
@@ -89,7 +171,8 @@ class RebuildClientTest {
         byKey.keySet().removeIf(key -> key.endsWith("manifest.ysnap"));
         byCid.clear();
         RebuildClient.Rebuilt rebuilt = client().rebuild(this::newestFirst,
-                TestStates.normalRoot(states.getLast()), new PrehashedTrie.MemoryNodeStore());
+                TestStates.normalRoot(states.getLast()), new PrehashedTrie.MemoryNodeStore(),
+                DisclosedValues.inMemory());
         assertThat(rebuilt.checkpointRoot()).isEmpty();
         assertThat(rebuilt.changeSetsApplied()).isEqualTo(5);
     }
@@ -98,7 +181,8 @@ class RebuildClientTest {
     void restoresThroughCidsAlone() {
         byKey.clear();
         RebuildClient.Rebuilt rebuilt = client().rebuild(this::newestFirst,
-                TestStates.normalRoot(states.getLast()), new PrehashedTrie.MemoryNodeStore());
+                TestStates.normalRoot(states.getLast()), new PrehashedTrie.MemoryNodeStore(),
+                DisclosedValues.inMemory());
         assertThat(rebuilt.checkpointRoot()).isPresent();
     }
 
@@ -115,23 +199,26 @@ class RebuildClientTest {
         byKey.put(key, forged);
         byCid.clear();
         assertThatThrownBy(() -> client().rebuild(this::newestFirst, TestStates.normalRoot(target),
-                new PrehashedTrie.MemoryNodeStore())).isInstanceOf(PublicationException.class)
+                new PrehashedTrie.MemoryNodeStore(), DisclosedValues.inMemory()))
+                .isInstanceOf(PublicationException.class)
                 .hasMessageContaining("bytes L1 names");
     }
 
     @Test
     void refusesAnotherRootOrAnotherIdentity() {
         assertThatThrownBy(() -> client().rebuild(this::newestFirst, TestStates.filled(9),
-                new PrehashedTrie.MemoryNodeStore())).isInstanceOf(PublicationException.class);
+                new PrehashedTrie.MemoryNodeStore(), DisclosedValues.inMemory()))
+                .isInstanceOf(PublicationException.class);
         PublicationIdentity other = new PublicationIdentity("chain-b", TestStates.filled(1), "asset-payments",
                 "mpf-blake2b256-v1", TestStates.filled(2));
-        assertThatThrownBy(() -> new RebuildClient(other, objects(), scratch).rebuild(this::newestFirst,
-                TestStates.normalRoot(states.getLast()), new PrehashedTrie.MemoryNodeStore()))
+        assertThatThrownBy(() -> new RebuildClient(other, K, objects(), scratch).rebuild(this::newestFirst,
+                TestStates.normalRoot(states.getLast()), new PrehashedTrie.MemoryNodeStore(),
+                DisclosedValues.inMemory()))
                 .isInstanceOf(PublicationException.class);
     }
 
     private RebuildClient client() {
-        return new RebuildClient(TestStates.IDENTITY, objects(), scratch);
+        return new RebuildClient(TestStates.IDENTITY, K, objects(), scratch);
     }
 
     private RebuildClient.PublishedObjects objects() {
@@ -148,7 +235,7 @@ class RebuildClientTest {
         };
     }
 
-    private java.util.Iterator<RebuildClient.AnchorStep> newestFirst() {
+    private Iterator<RebuildClient.AnchorStep> newestFirst() {
         return thread.reversed().iterator();
     }
 

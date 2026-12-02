@@ -1,6 +1,7 @@
 package org.yanoproject.x.framework.api.appchain.transition;
 
 import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
+import org.yanoproject.x.framework.api.appchain.AdmissionContext;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
 import org.yanoproject.x.framework.api.appchain.AppCapabilityIds;
 import org.yanoproject.x.framework.api.appchain.AppCapabilityManifest;
@@ -14,14 +15,16 @@ import org.yanoproject.x.framework.api.appchain.effects.EffectResult;
 import org.yanoproject.x.framework.api.appchain.observation.AppObservationEmitter;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationResult;
 import org.yanoproject.x.framework.api.appchain.proof.ProofSubjectProvider;
+import org.yanoproject.x.framework.api.appchain.publication.DisclosureRule;
 import org.yanoproject.x.framework.api.appchain.snapshot.AuthenticatedSnapshotSeriesDescriptorV1;
 
 import java.security.MessageDigest;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.OptionalLong;
 import java.util.Optional;
+import java.util.OptionalLong;
 
 /** Generic same-transaction decorator for the optional finalized-message state index. */
 public final class FinalizedMessageIndexedStateMachine implements AppStateMachine {
@@ -89,13 +92,13 @@ public final class FinalizedMessageIndexedStateMachine implements AppStateMachin
         return delegate.proofRetentionFloor(committedState);
     }
     @Override public AdmissionResult validateForBlock(
-            AppMessage message, org.yanoproject.x.framework.api.appchain.AdmissionContext context) {
+            AppMessage message, AdmissionContext context) {
         return delegate.validateForBlock(message, context);
     }
     @Override public OptionalLong outcomeRetentionMs(AppStateReader committed) {
         return delegate.outcomeRetentionMs(committed);
     }
-    @Override public java.util.List<org.yanoproject.x.framework.api.appchain.publication.DisclosureRule>
+    @Override public List<DisclosureRule>
     publicStatePrefixes() {
         return delegate.publicStatePrefixes();
     }

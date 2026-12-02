@@ -8,11 +8,13 @@ import org.yanoproject.x.framework.publication.CheckpointManifest;
 import org.yanoproject.x.framework.publication.Checkpoints;
 import org.yanoproject.x.framework.publication.DisclosureRules;
 import org.yanoproject.x.framework.publication.ObjectDigest;
+import org.yanoproject.x.framework.publication.PublicationFormat;
 import org.yanoproject.x.framework.publication.PublicationIdentity;
 import org.yanoproject.x.framework.publication.StateEntry;
 
 import java.io.OutputStream;
 import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.Objects;
 import java.util.function.Consumer;
 
@@ -23,13 +25,13 @@ import java.util.function.Consumer;
  *
  * <p>An export reads the committed MPF node graph without a lock. It holds export leases on the heights it reads,
  * which proof pruning honors under its write lock; the bootstrap's zero root is the synthetic empty trie and needs no
- * lease. A caller that must keep a height for longer (a checkpoint exported after the advance is L1-stable) takes its
- * own {@link #lease}.</p>
+ * lease. A checkpoint, exported after its advance is L1-stable, runs under the {@link #lease} its caller took when the
+ * advance was built or verified.</p>
  *
  * <p>Only the MPF state commitment profile publishes state.</p>
  */
 public final class StateExporter {
-    /** Internal leases cover one export; this bounds them if a caller never returns. */
+    /** Change-set exports lease their own heights for the export alone; this bounds a lease never closed. */
     private static final long EXPORT_LEASE_BLOCKS = 1_000_000;
     private static final byte[] ZERO_ROOT = new byte[32];
 
@@ -48,8 +50,11 @@ public final class StateExporter {
         /** The height whose state the lease keeps. */
         long height();
 
-        /** True while pruning still honors it; false once closed or expired. */
+        /** True while pruning still honors it; false once closed, or once the committed tip passes its deadline. */
         boolean active();
+
+        /** The last committed tip at which the lease still holds. */
+        long expiresAfterTip();
 
         @Override
         void close();
@@ -66,6 +71,7 @@ public final class StateExporter {
         return new Lease() {
             @Override public long height() { return lease.height(); }
             @Override public boolean active() { return lease.active(); }
+            @Override public long expiresAfterTip() { return lease.expiresAfterTip(); }
             @Override public void close() { lease.close(); }
         };
     }
@@ -106,21 +112,27 @@ public final class StateExporter {
     }
 
     /**
-     * Writes the checkpoint at {@code height}: its parts through {@code parts}, and returns its manifest.
+     * Writes the checkpoint at the height {@code lease} holds: its parts through {@code parts}, and returns its
+     * manifest. The export runs under the caller's lease and its deadline (for a checkpoint, about two checkpoint
+     * intervals from when the advance was built or verified), never a lease of its own.
      *
-     * @throws IllegalStateException when the height is no longer retained, its root differs, or a leaf is keyless
+     * @throws IllegalStateException when the lease is no longer active, the root differs, or a disclosed entry is
+     *                               keyless or out of bounds
      */
-    public CheckpointManifest writeCheckpoint(PublicationIdentity identity, DisclosureRules rules, long height,
+    public CheckpointManifest writeCheckpoint(PublicationIdentity identity, DisclosureRules rules, Lease lease,
                                               byte[] root, Checkpoints.PartSink parts) {
         Objects.requireNonNull(identity, "identity");
         Objects.requireNonNull(rules, "rules");
-        try (Lease lease = lease(height, EXPORT_LEASE_BLOCKS)) {
-            requireRoot(height, root);
-            CheckpointManifest manifest = Checkpoints.write(identity, root, rules,
-                    action -> walker.entries(root, entry -> action.accept(published(entry, rules))), parts);
-            requireActive(lease, null);
-            return manifest;
+        Objects.requireNonNull(lease, "lease");
+        if (!lease.active()) {
+            throw new IllegalStateException("the checkpoint lease at height " + lease.height()
+                    + " is no longer active");
         }
+        requireRoot(lease.height(), root);
+        CheckpointManifest manifest = Checkpoints.write(identity, root, rules,
+                action -> walker.entries(root, entry -> action.accept(published(entry, rules))), parts);
+        requireActive(lease, null);
+        return manifest;
     }
 
     private void changes(byte[] base, byte[] target, DisclosureRules rules, Consumer<? super StateEntry> sink) {
@@ -129,14 +141,24 @@ public final class StateExporter {
                 : published(change.after(), rules)));
     }
 
-    private static StateEntry published(MpfTrieWalker.Entry entry, DisclosureRules rules) {
+    static StateEntry published(MpfTrieWalker.Entry entry, DisclosureRules rules) {
         if (entry.key() == null) {
             // Without the key nothing can say whether the entry is disclosed: fail closed.
-            throw new IllegalStateException("keyless MPF leaf; the export cannot apply the disclosure rules");
+            throw new IllegalStateException("keyless MPF leaf at path " + HexFormat.of().formatHex(entry.path())
+                    + "; the export cannot apply the disclosure rules");
         }
-        return rules.discloses(entry.key())
-                ? new StateEntry.Full(entry.key(), entry.value())
-                : new StateEntry.Redacted(entry.path(), Blake2bUtil.blake2bHash256(entry.value()));
+        if (!rules.discloses(entry.key())) {
+            return new StateEntry.Redacted(entry.path(), Blake2bUtil.blake2bHash256(entry.value()));
+        }
+        if (entry.key().length > PublicationFormat.MAX_KEY_BYTES) {
+            throw new IllegalStateException("disclosed key " + HexFormat.of().formatHex(entry.key()) + " is "
+                    + entry.key().length + " bytes; the limit is " + PublicationFormat.MAX_KEY_BYTES);
+        }
+        if (entry.value().length > PublicationFormat.MAX_VALUE_BYTES) {
+            throw new IllegalStateException("disclosed value of key " + HexFormat.of().formatHex(entry.key())
+                    + " is " + entry.value().length + " bytes; the limit is " + PublicationFormat.MAX_VALUE_BYTES);
+        }
+        return new StateEntry.Full(entry.key(), entry.value());
     }
 
     private void requireRoot(long height, byte[] expected) {

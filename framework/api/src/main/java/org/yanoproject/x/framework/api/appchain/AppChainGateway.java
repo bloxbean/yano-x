@@ -6,6 +6,7 @@ import org.yanoproject.x.framework.api.appchain.effects.EffectView;
 import org.yanoproject.x.framework.api.appchain.effects.PendingEffect;
 import org.yanoproject.x.framework.api.appchain.evidence.EvidenceBundle;
 import org.yanoproject.x.framework.api.appchain.evidence.MessageInclusionProof;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup;
 import org.yanoproject.x.framework.api.appchain.proof.MessageProofPackageV1;
 import org.yanoproject.x.framework.api.appchain.proof.ProofSubjectDescriptorV1;
 import org.yanoproject.x.framework.api.appchain.proof.ProofSubjectProvider;
@@ -27,6 +28,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.function.Function;
 
 /**
@@ -419,11 +422,11 @@ public interface AppChainGateway {
      * can tell rows that retention removed ({@code PRUNED}). An integrity failure is raised as an
      * {@link IllegalStateException}. The default knows no outcomes.
      */
-    default org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup outcomeProof(
-            String source, byte[] lookupKey, java.util.OptionalLong recordHeight, java.util.OptionalInt ordinal,
+    default OutcomeProofLookup outcomeProof(
+            String source, byte[] lookupKey, OptionalLong recordHeight, OptionalInt ordinal,
             long rootHeight) {
-        return org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.of(
-                org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.Status.NOT_INDEXED);
+        return OutcomeProofLookup.of(
+                OutcomeProofLookup.Status.NOT_INDEXED);
     }
 
     /**

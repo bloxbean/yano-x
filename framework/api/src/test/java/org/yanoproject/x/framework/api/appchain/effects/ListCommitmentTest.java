@@ -53,6 +53,21 @@ class ListCommitmentTest {
     }
 
     @Test
+    void theStreamingBuilderMatchesTheListForEveryShape() {
+        Random random = new Random(17);
+        for (int count = 1; count <= 70; count++) {
+            List<byte[]> leaves = leaves(random, count);
+            for (int index = 0; index < count; index++) {
+                ListCommitment.Streaming streaming = OutcomeKeys.streamingProof(count, index);
+                leaves.forEach(streaming::add);
+                assertThat(streaming.root()).isEqualTo(OutcomeKeys.outcomesRoot(leaves));
+                assertThat(streaming.path()).usingRecursiveFieldByFieldElementComparator()
+                        .isEqualTo(OutcomeKeys.outcomeProof(leaves, index));
+            }
+        }
+    }
+
+    @Test
     void emptyListCommitsToZeros() {
         assertThat(OutcomeKeys.outcomesRoot(List.of())).isEqualTo(new byte[32]);
     }
