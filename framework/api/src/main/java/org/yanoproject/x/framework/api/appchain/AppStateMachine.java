@@ -76,6 +76,12 @@ public interface AppStateMachine {
      * activation height. Local admission is advisory: a subsequent candidate
      * may see different state. Implementations must be side-effect free and
      * safe for concurrent invocation, and must not retain the supplied reader.
+     * <p>
+     * On local submission the envelope is provisional: its chain, topic,
+     * sender, expiry and body are final, but its message id, sender-seq and
+     * signature are placeholders, because the seq is assigned only after
+     * admission (ADR 008.1.1 I1.2a). Admission must not depend on them; proposal
+     * selection passes the signed envelope.
      */
     default AdmissionResult validateForBlock(
             AppMessage message,
