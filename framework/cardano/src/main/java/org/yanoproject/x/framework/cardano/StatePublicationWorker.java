@@ -315,8 +315,9 @@ final class StatePublicationWorker implements AutoCloseable {
      * Reads {@code export} back from every store, in parallel, and, when {@code write} (the leader publishes; a
      * member mirrors), writes it only to targets that lack it. Only distinct targets whose bytes hash and size-match
      * count; an IPFS target whose Kubo reports a different CID is unavailable for this object. Returns as soon as
-     * {@code quorum} targets count (0: wait for every target), and within {@code timeoutMs}; slower targets are
-     * cancelled.
+     * {@code quorum} targets count (0: wait for every target), and within {@code timeoutMs}. Targets still running
+     * when the quorum is reached are left to finish (each call is bounded by its store), so a slower store still gets
+     * its copy and its status; targets still running at the deadline are cancelled.
      */
     Readback publish(Export export, boolean write, int quorum, long deadlineMs) {
         List<PublicationStores.Target> targets = stores.targets();
@@ -330,6 +331,7 @@ final class StatePublicationWorker implements AutoCloseable {
         Set<String> unreadable = new LinkedHashSet<>();
         Set<String> counted = new LinkedHashSet<>();
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(deadlineMs);
+        boolean quorumReached = false;
         try {
             for (int done = 0; done < targets.size(); done++) {
                 long remaining = deadline - System.nanoTime();
@@ -355,6 +357,7 @@ final class StatePublicationWorker implements AutoCloseable {
                     case UNREADABLE -> unreadable.add(outcome.target().alias());
                 }
                 if (quorum > 0 && counted.size() >= quorum) {
+                    quorumReached = true;
                     break;
                 }
             }
@@ -363,7 +366,9 @@ final class StatePublicationWorker implements AutoCloseable {
             Thread.currentThread().interrupt();
             throw new CancellationException("publication cancelled");
         }
-        futures.forEach(future -> future.cancel(true));
+        if (!quorumReached) {
+            futures.forEach(future -> future.cancel(true));
+        }
         for (PublicationStores.Target target : targets) {
             if (!matching.contains(target.alias()) && !cidMismatch.contains(target.alias())
                     && !unreadable.contains(target.alias()) && quorum <= 0) {

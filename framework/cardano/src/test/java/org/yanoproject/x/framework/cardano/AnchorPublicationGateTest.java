@@ -118,6 +118,29 @@ class AnchorPublicationGateTest {
         assertThat(AnchorPublicationGate.backoff(9)).isEqualTo(300_000);
     }
 
+    /** The standing PENDING reason, naming the unreadable stores, is in the status until the next signature. */
+    @Test
+    void theStatusShowsTheLatestPendingReasonUntilTheMemberSigns() throws Exception {
+        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 0, ab());
+        PublicationPointerV1 pointer = leader.pointerForRound(publish(leader, 3));
+        b.down.set(true);
+        AnchorPublicationGate member = gate(memberChain, "member", settings(2), 0, ab());
+        assertThat(member.statusMap()).doesNotContainKey("lastPendingReason");
+        long since = clock.get();
+        member.check(EMPTY, point(memberChain, 3), pointer);
+        clock.addAndGet(1_000);
+        member.check(EMPTY, point(memberChain, 3), pointer);
+        assertThat(member.statusMap())
+                .containsEntry("lastPendingReason", "read back from 1 of 2 stores (unreadable: b)")
+                .containsEntry("lastPendingTargetHeight", 3L)
+                .containsEntry("lastPendingSinceMs", since);
+        b.down.set(false);
+        clock.addAndGet(AnchorPublicationGate.BACKOFF_MIN_MS);
+        assertThat(member.check(EMPTY, point(memberChain, 3), pointer).verdict()).isEqualTo(Verdict.SIGN);
+        assertThat(member.statusMap()).doesNotContainKey("lastPendingReason")
+                .doesNotContainKey("lastPendingSinceMs");
+    }
+
     /** G2: lowering the floor never turns an earlier failed read into a signature; a fresh read decides. */
     @Test
     void anOverrideAfterAFailedReadRequiresAFreshRead() throws Exception {
@@ -621,6 +644,33 @@ class AnchorPublicationGateTest {
             assertThat(a.entered.await(10, TimeUnit.SECONDS)).isTrue();
             awaitState(leader, "FAILED");
             awaitTrue(() -> a.interrupts.get() > 0);
+        } finally {
+            release.countDown();
+        }
+    }
+
+    /**
+     * Found on the published devnet drill: once min-retrievable fast stores counted, the leader cancelled the slower
+     * third store's write (a Kubo add) in flight, so that store logged a failed write and showed down on every
+     * advance, and got its copy only from backfill. The quorum ends the wait, not the other writes.
+     */
+    @Test
+    void reachingTheQuorumDoesNotCancelASlowerStoresWrite() throws Exception {
+        CountDownLatch release = new CountDownLatch(1);
+        c.entered = new CountDownLatch(1);
+        c.block = release;
+        try {
+            AnchorPublicationGate leader = gate(leaderChain, "slow-third", timeouts(600_000), 0,
+                    List.of(target("a", a), target("b", b), target("c", c)), AnchorPublicationGate.STEP_CAP_BYTES,
+                    Executors.newVirtualThreadPerTaskExecutor(), Executors.newVirtualThreadPerTaskExecutor(),
+                    Executors.newVirtualThreadPerTaskExecutor());
+            assertThat(leader.leaderTarget(EMPTY, 0, 4, true, OptionalLong.empty())).isEmpty();
+            awaitState(leader, "READY");
+            assertThat(c.entered.await(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(c.interrupts.get()).as("the slow write is left to finish").isZero();
+            release.countDown();
+            awaitTrue(() -> c.objects.size() == 1);
+            awaitTrue(() -> Map.of("a", true, "b", true, "c", true).equals(leader.statusMap().get("storeUp")));
         } finally {
             release.countDown();
         }

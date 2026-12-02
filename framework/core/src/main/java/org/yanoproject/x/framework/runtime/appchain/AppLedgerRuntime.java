@@ -4785,6 +4785,13 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             chainEngine.setOnBlockFinalized(this::onBlockFinalized);
             chainEngine.setL1RefSupplier(this::stableL1Ref);
             chainEngine.setL1RefValidator(this::checkL1Ref);
+            OptionalLong clockOffset = DevnetClockOffset.from(config.pluginSettings(), protocolMagic);
+            if (clockOffset.isPresent()) {
+                chainEngine.setWallClock(DevnetClockOffset.clock(clockOffset.getAsLong(), System::currentTimeMillis));
+                log.warn("App-chain '{}': devnet test clock offset {} ms on app-block timestamps"
+                        + " (yano.app-chain.{}); every member must run the same offset", config.chainId(),
+                        clockOffset.getAsLong(), DevnetClockOffset.SETTING);
+            }
             if (observationSettings.profile().enabled()) {
                 ledgerStore.verifyObservationIndexes();
                 ObservationProviders providers = ObservationProviders.from(

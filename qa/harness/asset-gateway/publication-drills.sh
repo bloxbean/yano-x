@@ -1,0 +1,666 @@
+#!/bin/bash
+# ADR-059 M4a data-availability drills (criteria 12, 15, 16; QA only; every key is a fixed public devnet key).
+# Sourced by devkit-exit-mode-demo.sh for KIND=published and KIND=retention; see DEVKIT_PUBLICATION_DEMO.md.
+#
+#   published  data-availability.mode=published, K = 1000, stores a and b (file, $RUN/stores/a|b) and k (IPFS: a
+#              local offline Kubo, KUBO=<binary>, API :7590, gateway :7591), min-retrievable 2. HTTP L/A/B/C
+#              7570-7573, N2N 13870-13873, L1 metadata proxy :7580.
+#   retention  data-availability.mode=member-retention, receipts.retention=365. HTTP 7575-7578, N2N 13875-13878, L1
+#              metadata proxy :7581.
+#
+# A Yano node's REST API serves neither txs/{h}/cbor nor txs/{h}/metadata/cbor, so the label-7015 pointers are read
+# through `gw l1-proxy`, which forwards to L and answers txs/{h}/metadata/cbor from the block, fetched from L over
+# node-to-node (GW_INDEXER and the exit app's --l1 point at it).
+
+case $KIND in
+  published)
+    PROXY_PORT=${PROXY_PORT:-7580}
+    KUBO_API=${KUBO_API:-7590}; KUBO_GW=${KUBO_GW:-7591}
+    export GW_DA_MODE=published GW_DA_K=${GW_DA_K:-1000}
+    export GW_PUB_STORES=${GW_PUB_STORES:-a=file:$RUN/stores/a,b=file:$RUN/stores/b,k=ipfs:http://127.0.0.1:$KUBO_API|http://127.0.0.1:$KUBO_GW/;independent=true}
+    export GW_PUB_MIN_RETRIEVABLE=${GW_PUB_MIN_RETRIEVABLE:-2}
+    export GW_PUBLICATION_STORES=${GW_PUBLICATION_STORES:-file:$RUN/stores/a,file:$RUN/stores/b}
+    ;;
+  retention)
+    PROXY_PORT=${PROXY_PORT:-7581}
+    export GW_DA_MODE=member-retention GW_RECEIPTS_RETENTION=${GW_RECEIPTS_RETENTION:-365}
+    ;;
+esac
+export GW_INDEXER=http://127.0.0.1:$PROXY_PORT/api/v1/
+KUBO=${KUBO:-/Applications/IPFS Desktop.app/Contents/Resources/app.asar.unpacked/node_modules/go-ipfs/go-ipfs/ipfs}
+mkdir -p "$RUN/stores/a" "$RUN/stores/b"
+
+# App blocks every 250 ms, so the K = 1000 checkpoints come within minutes of steady traffic.
+kind_app_args() {
+  echo "-Dyano.app-chain.block.interval-ms=${BLOCK_MS:-250}"
+  echo "${EXTRA_APP_ARGS:-}" | tr ' ' '\n' | grep -v '^$'
+}
+
+# GW_COMPOSITE=<component id>: the payments ledger as a component of a declarative composite (ADR-066), compiled by
+# the distribution's CLI right after derive, as devkit-composite-demo.sh does; the data-availability settings become
+# the component's committed configuration.
+kind_after_derive() {
+  [ -n "${GW_COMPOSITE:-}" ] || return 0
+  gw composite-doc "$RUN/composite.yaml" "$RUN/composite-context.json" || return 1
+  (cd "$DIST" && ./yano.sh appchain bindings compile "$RUN/composite.yaml" --plugins-directory "$DIST/plugins" \
+    --context "$RUN/composite-context.json") > "$GW_DIR/composite.ir.tmp" 2> "$RUN/composite-compile.log" \
+    || { cat "$RUN/composite-compile.log" >&2; return 1; }
+  grep -Eo '^[0-9a-f]{64,}$' "$GW_DIR/composite.ir.tmp" | tail -1 > "$GW_DIR/composite.ir"
+  rm -f "$GW_DIR/composite.ir.tmp"
+  [ -s "$GW_DIR/composite.ir" ] || { echo "the compiler printed no IR (see $RUN/composite-compile.log)" >&2; return 1; }
+  log "compiled the composite: component $GW_COMPOSITE, $(wc -c < "$GW_DIR/composite.ir") hex characters of binding IR"
+}
+
+# L1 time advances ADVANCE_S seconds (the NORMAL-mode exits need the 6 h exit delay behind them).
+pub_advance() {
+  note "L1 time advances ${ADVANCE_S:?} s"
+  advance "$ADVANCE_S"
+  until_true 300 anchor_fresh && note "    anchor after the advance: $(anchor_view a)"
+}
+
+kind_services() {
+  if ! { pid=$(cat "$RUN/proxy.pid" 2>/dev/null) && kill -0 "$pid" 2>/dev/null; }; then
+    "$GW" l1-proxy "$PROXY_PORT" "http://localhost:$HTTP_L/api/v1/" "localhost:$N2N_L" >> "$RUN/proxy.log" 2>&1 &
+    echo $! > "$RUN/proxy.pid"; log "L1 metadata proxy on :$PROXY_PORT (pid $!)"
+  fi
+  [ "$KIND" = published ] && kubo_start
+  return 0
+}
+
+kind_stop() {
+  local pid
+  pid=$(cat "$RUN/proxy.pid" 2>/dev/null) && kill "$pid" 2>/dev/null
+  [ "$KIND" = published ] && kubo_stop
+  return 0
+}
+
+kubo() { IPFS_PATH=$RUN/kubo "$KUBO" "$@"; }
+
+kubo_start() { # a fresh offline Kubo repository of this run only; never the user's IPFS Desktop repository
+  kubo_pid >/dev/null && return 0
+  if [ ! -f "$RUN/kubo/config" ]; then
+    kubo init --profile=test --empty-repo >/dev/null || return 1
+    kubo config Addresses.API "/ip4/127.0.0.1/tcp/$KUBO_API" && kubo config Addresses.Gateway "/ip4/127.0.0.1/tcp/$KUBO_GW"
+  fi
+  IPFS_PATH=$RUN/kubo "$KUBO" daemon --offline >> "$RUN/kubo.log" 2>&1 &
+  for _ in $(seq 1 30); do curl -s -X POST "http://127.0.0.1:$KUBO_API/api/v0/version" >/dev/null && break; sleep 1; done
+  log "Kubo $(kubo version 2>/dev/null) offline: API :$KUBO_API gateway :$KUBO_GW (pid $(kubo_pid))"
+}
+
+kubo_pid() { # the daemon listening on this run's API port (ours only: the port is this run's)
+  lsof -nP -iTCP:"$KUBO_API" -sTCP:LISTEN -t 2>/dev/null | head -1 | grep .
+}
+
+kubo_stop() {
+  local pid; pid=$(kubo_pid) || return 0
+  kill "$pid" 2>/dev/null; for _ in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+  log "Kubo stopped ($pid)"
+}
+
+# ------------------------------------------------------------------ shared helpers
+
+pubst() { # <node>: that node's anchor.publication status
+  curl -s "http://localhost:$(http_port "$1")/api/v1/app-chain/status" | jq -c '.anchor.publication // {}'
+}
+
+anchor_view() { # <node>: height, anchor, root age
+  curl -s "http://localhost:$(http_port "$1")/api/v1/app-chain/status" | jq -c '{tip: .tipHeight,
+    anchored: .anchor.lastAnchoredHeight, count: .anchor.anchoredCount, lastRootAdvanceL1Ms: .anchor.lastRootAdvanceL1Ms,
+    rootAgeMs: .anchor.rootAgeMs, pausedWhileActive: .anchor.anchoredPausedWhileCommittedActive}'
+}
+
+trust_da() { api "$1" info | jq -c '.trust.dataAvailability'; }
+
+store_objects() { # <dir>: change sets, manifests and parts in a file store
+  echo "cs=$(find "$1" -path '*/cs/*' -name '*.ysnap' 2>/dev/null | wc -l | tr -d ' ')" \
+    "manifests=$(find "$1" -name 'manifest.ysnap' 2>/dev/null | wc -l | tr -d ' ')" \
+    "parts=$(find "$1" -name 'part-*.ysnap' 2>/dev/null | wc -l | tr -d ' ')"
+}
+
+pubgw() { GW_PUBLICATION_STORES=${PUB_READ:-$GW_PUBLICATION_STORES} gw publication "$@"; }
+
+# ------------------------------------------------------------------ KIND=published: criterion 12, F1-F5, cleanup
+
+# P1: accounts, deposits, a PAID claim and a RESERVED one (0.5 ADA of vault lovelace: never batched).
+pub_prepare() {
+  note "P1: register ${#users[@]} accounts; deposits; one claim PAID, one left RESERVED"
+  for u in "${users[@]}"; do gw register "$u" 2>/dev/null | jq -r .intentId; done > "$RUN/register.ids"
+  until_true 120 receipt_applied "$(tail -1 "$RUN/register.ids")" && pass "accounts registered" || fail "registration"
+  for u in user1 user2 user3 user4 user5 user6; do
+    gw deposit $u 1 20000000 2000000 2>/dev/null | tail -1; done > "$RUN/deposits-usdm.jsonl"
+  for u in user1 user2 user3; do gw deposit $u 0 30000000 2>/dev/null | tail -1; done > "$RUN/deposits-ada.jsonl"
+  until_true 600 no_unaccepted vault:1 && until_true 300 no_unaccepted vault:0 \
+    && pass "deposits accepted: vault:0 $(custody_summary vault:0) vault:1 $(custody_summary vault:1)" || fail "deposits"
+  gw withdraw user1 1 3000000 1500000 2>/dev/null | jq -r .intentId > "$RUN/paid.id"
+  until_true 120 receipt_applied "$(cat "$RUN/paid.id")"
+  claims_json | jq -r '[.[] | select(.status == "RESERVED")] | last | .claimId' > "$RUN/claim-paid"
+  gw withdraw user2 1 1000000 500000 2>/dev/null | jq -r .intentId > "$RUN/reserved.id"
+  until_true 120 receipt_applied "$(cat "$RUN/reserved.id")"
+  claims_json | jq -r --arg p "$(cat "$RUN/claim-paid")" '[.[] | select(.status == "RESERVED" and .claimId != $p)] | last | .claimId' \
+    > "$RUN/claim-reserved"
+  until_true 600 claim_is "$(cat "$RUN/claim-paid")" PAID && pass "claim $(cat "$RUN/claim-paid") PAID: $(gw claim "$(cat "$RUN/claim-paid")" 2>/dev/null | jq -c '{status, resolvedTx}')" \
+    || fail "claim not PAID: $(gw claim "$(cat "$RUN/claim-paid")" 2>/dev/null)"
+  note "    claim left RESERVED (never batched): $(gw claim "$(cat "$RUN/claim-reserved")" 2>/dev/null | jq -c '{claimId, status, vaultLovelace}')"
+}
+
+claim_is() { gw claim "$1" 2>/dev/null | jq -e --arg s "$2" '.status == $s' >/dev/null; }
+
+# P2: traffic past two checkpoint boundaries (K = 1000): transfers every 250 ms, one block each.
+pub_traffic() { # [target height, default TRAFFIC_TO or 2 K + 200]
+  local want=${1:-${TRAFFIC_TO:-$(( 2 * GW_DA_K + 200 ))}} h
+  note "P2: transfers until the committed height passes $want (two checkpoint boundaries at K = $GW_DA_K)"
+  while h=$(committed_height); [ "$h" -lt "$want" ]; do
+    gw transfer-many user3 user4 1 1 $(( (want - h) < 400 ? (want - h) + 20 : 400 )) 250 2>/dev/null | tail -1 >> "$RUN/traffic.jsonl"
+    note "    height $(committed_height), anchor $(anchor_view a)"
+  done
+  pass "committed height $(committed_height)"
+}
+
+# ------------------------------------------------------------------ KIND=retention: criteria 15 and 16
+
+EXPORT_JS=${EXPORT_JS:-$(dirname "$GW")/export.mjs}
+
+key_hash() { gw wallets 2>/dev/null | awk -v w="$1" '$1 == w { sub("keyhash=", "", $3); print $3 }'; }
+
+wallet_export() { # <user> <file> [node]: the payments client's proof saving for that wallet, against a node
+  node "$EXPORT_JS" "http://localhost:$(http_port "${3:-a}")/api/v1" "$CHAIN" "$L/" "$(gw account-id "$1")" \
+    "$(key_hash "$1")" "$2"
+}
+
+# R1: accounts and deposits; a payment whose receipt is proved under the L1 anchor (criterion 16, first half).
+ret_prepare() {
+  note "R1: register ${#users[@]} accounts ($stranger stays unregistered); USDM deposits by user1 and user3; ADA by user3"
+  for u in "${users[@]}"; do gw register "$u" 2>/dev/null | jq -r .intentId; done > "$RUN/register.ids"
+  until_true 120 receipt_applied "$(tail -1 "$RUN/register.ids")" && pass "accounts registered" || fail "registration"
+  gw deposit user1 1 10000000 2000000 2>/dev/null | tail -1 > "$RUN/deposit-user1.json"
+  gw deposit user3 1 10000000 2000000 2>/dev/null | tail -1 > "$RUN/deposit-user3.json"
+  gw deposit user3 0 30000000 2>/dev/null | tail -1 > "$RUN/deposit-user3-ada.json"
+  until_true 600 no_unaccepted vault:1 && until_true 300 no_unaccepted vault:0 \
+    && pass "deposits accepted: vault:1 $(custody_summary vault:1) vault:0 $(custody_summary vault:0)" || fail "deposits"
+  note "R2: criterion 16: a payment's receipt, proved under the L1-anchored root"
+  gw transfer user3 user4 1 1000000 2>/dev/null | jq -r .intentId > "$RUN/payment.id"
+  until_true 120 receipt_applied "$(cat "$RUN/payment.id")"; anchored_now
+  local r; r=$(gwn a receipt "$(cat "$RUN/payment.id")" 2>/dev/null); echo "$r" > "$RUN/payment-receipt.json"
+  note "    $(echo "$r" | jq -c '{verified, proofValid, rootL1Matched, outcome, height, anchoredHeight, anchorTx}' 2>/dev/null)"
+  echo "$r" | jq -e '.proofValid == true and .rootL1Matched == true' >/dev/null \
+    && pass "receipt of $(cat "$RUN/payment.id"): proofValid and rootL1Matched" || fail "receipt not L1-matched: $(echo "$r" | cut -c1-400)"
+}
+
+# R3-R6: criterion 15. user2's deposit stays CREDITED but unaccepted (the owner C is stopped) and user2 and user3 pay
+# user1, so user1's balance exceeds the accepted custody: user1's BalanceExit needs user2's output accepted by proof
+# first. user1 saves its proofs with the payments client's own code; then every operator stops and exit mode starts.
+ret_exit() {
+  note "R3: owner C stops; user2's deposit stays CREDITED (unaccepted); user2 and user3 pay user1; $stranger's deposit is UNCREDITED"
+  stop_node c
+  gw deposit user2 1 10000000 2000000 2>/dev/null | tail -1 > "$RUN/deposit-user2.json"
+  gw deposit "$stranger" 1 2500000 2000000 2>/dev/null | tail -1 > "$RUN/deposit-stranger.json"
+  until_true 180 deposit_is 1 "$(jq -r .tx < "$RUN/deposit-user2.json")" CREDITED \
+    && pass "user2's deposit $(jq -r .tx < "$RUN/deposit-user2.json")#0 CREDITED, unaccepted" || fail "user2 deposit not CREDITED"
+  until_true 180 deposit_is 1 "$(jq -r .tx < "$RUN/deposit-stranger.json")" UNCREDITED \
+    && pass "$stranger's deposit $(jq -r .tx < "$RUN/deposit-stranger.json")#0 UNCREDITED" || fail "stranger deposit"
+  gw transfer user2 user1 1 10000000 2>/dev/null | jq -r .intentId > "$RUN/pay1.id"
+  gw transfer user3 user1 1 9000000 2>/dev/null | jq -r .intentId > "$RUN/pay2.id"
+  until_true 120 receipt_applied "$(cat "$RUN/pay2.id")" && until_true 120 receipt_applied "$(cat "$RUN/pay1.id")" \
+    || fail "transfers"
+  anchored_now && pass "anchored at $(anchor_datum)" || fail "anchor"
+  note "    balances: user1 USDM $(gw balance user1 1 2>/dev/null) user2 $(gw balance user2 1 2>/dev/null) user4 $(gw balance user4 1 2>/dev/null)"
+  note "    vault:1 custody $(custody_summary vault:1)"
+  note "R4: B stops (no quorum, no new block or anchor); the payments client saves user1's, user3's and $stranger's proofs from A"
+  stop_node b
+  local u out
+  for u in user1 user3 "$stranger"; do
+    out=$(wallet_export "$u" "$RUN/export-$u.json" a 2>&1); note "    $u: $(echo "$out" | tail -1 | cut -c1-400)"
+  done
+  note "    user1's set holds user2's deposit record: $(jq --arg t "$(jq -r .tx < "$RUN/deposit-user2.json")" \
+    '[.proofs | to_entries[] | select(.value.presence == "PRESENT" and ((.value.valueHex // "") | contains($t)))] | length' "$RUN/export-user1.json") entries naming its tx"
+  note "    live anchor: $(anchor_datum)"
+  note "R5: every operator stops; L1 time advances 24 h + 10 min; a third party enters exit mode"
+  stop_members a
+  for n in a b c; do curl -s -m 2 "http://localhost:$(http_port $n)/api/v1/app-chain/status" >/dev/null && fail "node $n answers"; done
+  advance 87000
+  enter stale || return 1
+  note "    frozen: $(frozen); user1's saved set: height $(jq .height "$RUN/export-user1.json") root $(jq -r .stateRoot "$RUN/export-user1.json")"
+  fee_topup; fund "$L" "$(gw address "$stranger")" 20 >/dev/null
+}
+
+# R6: one member organization (A) serves proofs: user3 exits its ADA balance; then A stops too, and user1 and the
+# stranger leave with their saved sets alone.
+ret_exits() {
+  local out
+  note "R6: only A runs (one member organization): user3's ADA balance exits with A's proofs"
+  start_members a
+  out=$(gw balance-exit 0 user3 submit 2>&1 | grep -v SLF4J); note "$(echo "$out" | tail -2 | cut -c1-400)"
+  [ -n "$(submitted_tx "$out")" ] && pass "user3's ADA balance exit with A's proofs: $(submitted_tx "$out")" || fail "user3 ADA exit"
+  stop_members a
+  for n in a b c; do curl -s -m 2 "http://localhost:$(http_port $n)/api/v1/app-chain/status" >/dev/null && fail "node $n answers"; done
+  pass "A, B and C are offline"
+  note "R7: user1 with its saved set only: the BalanceExit needs more custody than is accepted"
+  local saved="GW_PROOFS=file:$RUN/export-user1.json GW_APP=http://localhost:9/api/v1/app-chain/"
+  out=$(env $saved "$GW" balance-exit 1 user1 2>&1 | grep -v SLF4J | tail -1); note "    before accepting: $(echo "$out" | cut -c1-300)"
+  out=$(env $saved "$GW" accept-proved 1 user1 submit 2>&1 | grep -v SLF4J); note "$(echo "$out" | tail -2 | cut -c1-400)"
+  [ -n "$(submitted_tx "$out")" ] && pass "user2's CREDITED output accepted by proof from user1's saved set: $(submitted_tx "$out")" \
+    || fail "accept-proved from the saved set"
+  sleep 5
+  out=$(env $saved "$GW" balance-exit 1 user1 submit 2>&1 | grep -v SLF4J); note "$(echo "$out" | tail -2 | cut -c1-400)"
+  [ -n "$(submitted_tx "$out")" ] && pass "user1's BalanceExit from its saved set, operators offline: $(submitted_tx "$out") $(l1_tx "$(submitted_tx "$out")")" \
+    || fail "user1's balance exit from the saved set"
+  note "R8: $stranger refunds its UNCREDITED deposit with its saved set only (R12)"
+  out=$(GW_PROOFS=file:$RUN/export-$stranger.json GW_APP=http://localhost:9/api/v1/app-chain/ "$GW" refund-uncredited \
+    "$(jq -r .tx < "$RUN/deposit-stranger.json")#0" submit 2>&1 | grep -v SLF4J); note "$(echo "$out" | tail -2 | cut -c1-400)"
+  [ -n "$(submitted_tx "$out")" ] && pass "$stranger's deposit refunded from its saved set: $(submitted_tx "$out")" || fail "refund from the saved set"
+}
+
+spool() { echo "$RUN/$1/appchain/$CHAIN-publication"; }
+
+same_bytes() { # <dir1> <dir2>: every .ysnap present in both has the same bytes; prints "<common> <differing>"
+  local common=0 differ=0 f rel
+  while read -r f; do
+    rel=${f#"$1"/}
+    [ -f "$2/$rel" ] || continue
+    common=$((common + 1)); cmp -s "$f" "$2/$rel" || differ=$((differ + 1))
+  done < <(find "$1" -name '*.ysnap' -type f)
+  echo "$common $differ"
+}
+
+# P3: criterion 12 on the running chain.
+pub_verify() {
+  local out tx n
+  note "P3: criterion 12: published, byte-identical, co-signed, pointed to on L1, attested, rebuilt"
+  note "    leader publication status: $(pubst a | jq -c 'del(.checkpoints)')"
+  note "    stores: a $(store_objects "$RUN/stores/a"); b $(store_objects "$RUN/stores/b")"
+  read -r n out <<< "$(same_bytes "$RUN/stores/a" "$RUN/stores/b")"
+  [ "$n" -gt 0 ] && [ "$out" = 0 ] && [ -z "$(diff -rq "$RUN/stores/a" "$RUN/stores/b")" ] \
+    && pass "stores a and b hold the same $n objects, byte for byte" || fail "stores a and b differ ($n common, $out differ)"
+  for m in b c; do
+    read -r n out <<< "$(same_bytes "$(spool a)" "$(spool $m)")"
+    [ "$n" -gt 0 ] && [ "$out" = 0 ] && pass "member $m's own exports equal the leader's: $n common objects, 0 differ" \
+      || fail "member $m's exports differ from the leader's ($n common, $out differ)"
+    read -r n out <<< "$(same_bytes "$(spool $m)" "$RUN/stores/a")"
+    note "    member $m's spool vs store a: $n common, $out differ"
+  done
+  for m in b c; do
+    note "    member $m: $(grep -c 'witness sent' "$RUN/node-$m.log") witnesses sent; $(grep -c 'publication check pending' "$RUN/node-$m.log") pending answers; $(grep -c 'co-sign refused' "$RUN/node-$m.log") refusals"
+  done
+  tx=$(curl -s "$A/app-chain/status" | jq -r .anchor.lastAnchorTx)
+  note "    pointer of the latest anchor tx: $(gw pointer "$tx" 2>/dev/null)"
+  note "    checkpoints: $(pubst a | jq -c '{checkpoints, attestedCheckpointHeight}')"
+  out=$(pubgw verify 2>/dev/null); echo "$out" > "$RUN/verify-files.json"
+  note "    $(echo "$out" | jq -c 'del(.stores)')"
+  echo "$out" | jq -e '.verified and .matchesL1Datum and .checkpointRoot != null' >/dev/null \
+    && pass "gw publication verify (stores a, b): rebuilt from attested checkpoint $(echo "$out" | jq -r .checkpointRoot | cut -c1-16)… plus $(echo "$out" | jq .changeSetsApplied) change sets; matchesL1Datum" \
+    || fail "gw publication verify: $(echo "$out" | jq -c . | cut -c1-300)"
+  out=$(GW_PUBLICATION_STORES=ipfs:http://127.0.0.1:$KUBO_GW/ gw publication verify 2>/dev/null); echo "$out" > "$RUN/verify-ipfs.json"
+  echo "$out" | jq -e '.verified and .matchesL1Datum' >/dev/null \
+    && pass "gw publication verify through the IPFS gateway alone (the CIDs L1 names): $(echo "$out" | jq -c '{targetHeight, checkpointRoot, changeSetsApplied, disclosedEntries}')" \
+    || fail "IPFS-only verify: $(echo "$out" | jq -c . | cut -c1-300)"
+}
+
+EXIT_APP_JAR=${EXIT_APP_JAR:-$(dirname "$GW")/exit-app.jar}
+EXIT_PORT=${EXIT_PORT:-7586}
+XA=http://127.0.0.1:$EXIT_PORT/api
+
+exit_app_start() { # [extra flags...]: the exit app builder, API only, on L1 (through the metadata proxy) and published data
+  exit_app_stop
+  [ -f "$RUN/exit-manifest.json" ] || { echo "no exit manifest" >&2; return 1; }
+  java -jar "$EXIT_APP_JAR" --manifest "$RUN/exit-manifest.json" --l1 "$GW_INDEXER" --port "$EXIT_PORT" --ui false \
+    "$@" >> "$RUN/exit-app.log" 2>&1 &
+  echo $! > "$RUN/exit-app.pid"
+  for _ in $(seq 1 60); do curl -s "$XA/manifest" >/dev/null && break; sleep 1; done
+  for _ in $(seq 1 120); do
+    curl -s "$XA/manifest" | jq -e '.proofSources.publishedStatus.height != null' >/dev/null && break
+    sleep 2
+  done
+  note "    exit app on :$EXIT_PORT: $(curl -s "$XA/manifest" | jq -c '{proofSources, dataAvailabilityLabel}' | cut -c1-600)"
+}
+
+exit_app_stop() { local pid; pid=$(cat "$RUN/exit-app.pid" 2>/dev/null) && kill "$pid" 2>/dev/null; sleep 1; return 0; }
+
+discover() { # <user>: the exit app's discovery for that wallet
+  local w; w=$(gw cip30-wallet "$1" 2>/dev/null)
+  curl -s -X POST "$XA/discover" -H 'Content-Type: application/json' \
+    -d "$(jq -nc --arg a "$(echo "$w" | jq -r .changeAddress)" --arg id "$(gw account-id "$1")" '{addresses: [$a], accountIds: [$id]}')"
+}
+
+# P4: offline discovery from published data alone (every node API offline, NORMAL mode).
+pub_discover() {
+  note "P4: discovery from L1 and published data alone, every operator stopped (NORMAL mode)"
+  gw exit-manifest "$RUN/exit-manifest.json" >/dev/null 2>&1 || fail "exit manifest"
+  stop_members a b c
+  for n in a b c; do curl -s -m 2 "http://localhost:$(http_port $n)/api/v1/app-chain/status" >/dev/null && fail "node $n answers"; done
+  exit_app_start --published "file:$RUN/stores/a"
+  local d1 d2 paid reserved
+  paid=$(cat "$RUN/claim-paid"); reserved=$(cat "$RUN/claim-reserved")
+  d2=$(discover user2); echo "$d2" > "$RUN/discover-user2.json"; note "    user2: $(echo "$d2" | jq -c '{mode, height, proofSource, exits: [.exits[]? | {id: .id[0:28], kind, amount, state, reason}]}' | cut -c1-900)"
+  d1=$(discover user1); echo "$d1" > "$RUN/discover-user1.json"; note "    user1: $(echo "$d1" | jq -c '{mode, height, proofSource, exits: [.exits[]? | {id: .id[0:28], kind, amount, state}]}' | cut -c1-900)"
+  echo "$d2" | jq -e --arg c "EXIT_CLAIM:$reserved" '[.exits[]? | select(.id == $c)] | length == 1' >/dev/null \
+    && pass "the RESERVED claim ${reserved:0:16}… is listed from published data (proof source $(echo "$d2" | jq -r .proofSource))" \
+    || fail "RESERVED claim not listed: $(echo "$d2" | cut -c1-300)"
+  echo "$d1" | jq -e --arg c "EXIT_CLAIM:$paid" '[.exits[]? | select(.id == $c)] | length == 0' >/dev/null \
+    && pass "the PAID claim ${paid:0:16}… is not listed" || fail "PAID claim listed"
+  exit_app_stop
+  start_members a b c
+}
+
+# ------------------------------------------------------------------ F1-F5 and the override
+
+store_down() { chmod 000 "$RUN/stores/$1"; }
+store_up() { chmod 755 "$RUN/stores/$1"; }
+
+override() { # <node> <set|clear> [minutes]
+  local url="http://localhost:$(http_port "$1")/api/v1/app-chain/chains/$CHAIN/admin/anchor/publication-override"
+  if [ "$2" = set ]; then
+    curl -s -X POST "$url" -H 'Content-Type: application/json' -H "X-API-Key: $APIKEY" \
+      -d "$(jq -nc --argjson u $(( ($(date +%s) + ${3:-60} * 60) * 1000 )) '{untilMs: $u, reason: "F4 drill: stores a and k down"}')"
+  else
+    curl -s -X DELETE "$url" -H "X-API-Key: $APIKEY"
+  fi
+}
+
+pub_sample() { # <label>: one line of evidence per node
+  local n
+  note "    [$1] $(date -u +%T) A $(anchor_view a)"
+  note "      A pub $(pubst a | jq -c '{storeUp, targetHeight, targetState, publicationFailures, backfillPending, independentStoreLagging, effectiveMinRetrievable, overrideActive, overriddenSignatures, lastPendingReason}')"
+  for n in b c; do
+    running $n || continue
+    note "      $n pub $(pubst $n | jq -c '{storeUp, effectiveMinRetrievable, overrideActive, overriddenSignatures, lastPendingReason, lastPendingTargetHeight, lastPendingSinceMs}')"
+  done
+}
+
+anchored_height() { curl -s "$A/app-chain/status" | jq -r '.anchor.lastAnchoredHeight // 0'; }
+anchor_updated() { curl -s "$A/app-chain/status" | jq -r '.anchor.anchorUpdatedAtMs // 0'; }
+
+# F1: stores a and k fail (two of three; two required); traffic and a withdrawal continue.
+pub_f1() {
+  local h0 u0 i
+  note "F1: stores a (made unreadable) and k (Kubo stopped) fail; b stays: two of three stores down, two required"
+  store_down a; kubo_stop
+  h0=$(anchored_height); u0=$(anchor_updated)
+  gw withdraw user4 1 2000000 1500000 2>/dev/null | jq -r .intentId > "$RUN/f1-withdraw.id"
+  gw transfer-many user3 user4 1 1 40 250 >/dev/null 2>&1
+  until_true 60 receipt_applied "$(cat "$RUN/f1-withdraw.id")"
+  claims_json | jq -r --arg old "$(cat "$RUN/claim-reserved")" \
+    '[.[] | select(.status == "RESERVED" and .claimId != $old)] | max_by(.reservedHeight) | .claimId' > "$RUN/f1-claim"
+  note "    anchored height $h0 at the outage; withdrawal claim $(cat "$RUN/f1-claim" | cut -c1-16)… reserved at committed height $(committed_height)"
+  for i in 1 2 3 4 5 6 7 8; do sleep 40; pub_sample "outage +$((i * 40)) s"; done
+  [ "$(anchored_height)" = "$h0" ] && pass "no non-heartbeat advance during the outage (anchored height stays $h0)" || fail "the anchored height moved"
+  [ "$(anchor_updated)" -gt "$u0" ] && pass "heartbeats continue: anchorUpdatedAtMs $u0 -> $(anchor_updated)" || fail "no heartbeat"
+  [ "$(curl -s "$A/app-chain/status" | jq '.anchor.rootAgeMs // 0')" -gt 120000 ] && pass "rootAgeMs grows: $(curl -s "$A/app-chain/status" | jq .anchor.rootAgeMs)" || fail "root age"
+  claim_is "$(cat "$RUN/f1-claim")" RESERVED && pass "the new withdrawal waits (RESERVED above the anchored height)" || fail "withdrawal not waiting"
+}
+
+# F2: the stores return; the pinned target is verified within one backoff and anchored.
+pub_f2() {
+  local t0 h0 i
+  note "F2: store a and Kubo come back"
+  h0=$(anchored_height); store_up a; kubo_start; t0=$(date +%s)
+  for i in $(seq 1 60); do [ "$(anchored_height)" -gt "$h0" ] && break; sleep 5; done
+  pub_sample "recovered"
+  [ "$(anchored_height)" -gt "$h0" ] && pass "the target anchored $(( $(date +%s) - t0 )) s after recovery (height $h0 -> $(anchored_height)); backoff is 30 s doubling to 5 min" \
+    || fail "no advance after recovery"
+  until_true 600 claim_is "$(cat "$RUN/f1-claim")" PAID && pass "the waiting withdrawal is PAID once its height is anchored: $(gw claim "$(cat "$RUN/f1-claim")" 2>/dev/null | jq -c '{status, resolvedTx}')" \
+    || fail "withdrawal not paid after recovery"
+}
+
+# F3: only Kubo fails: two of three stores ride through.
+pub_f3() {
+  local h0
+  note "F3: Kubo alone stops (stores a and b up): no stall"
+  kubo_stop; h0=$(anchored_height)
+  gw transfer-many user3 user4 1 1 40 250 >/dev/null 2>&1
+  until_true 240 anchored_at_least $(( h0 + 1 )) && pass "anchored $h0 -> $(anchored_height) with k down" || fail "stalled with one of three stores down"
+  pub_sample "k down"
+  kubo_start
+}
+
+# F4: the override during an outage, then backfill.
+pub_override() {
+  local h0 i
+  note "F4: stores a and k fail again; the override sets a floor of 1 on the leader A, then on member B"
+  store_down a; kubo_stop; h0=$(anchored_height)
+  gw transfer-many user3 user4 1 1 40 250 >/dev/null 2>&1
+  sleep 30
+  note "    override on A: $(override a set 60)"
+  gw transfer-many user3 user4 1 1 8 250 >/dev/null 2>&1
+  for i in 1 2 3; do sleep 30; pub_sample "override on A only +$((i * 30)) s"; done
+  [ "$(anchored_height)" = "$h0" ] && pass "with only the leader overriding, members B and C do not sign (PENDING): $(pubst b | jq -r .lastPendingReason)" \
+    || note "    anchored height moved to $(anchored_height)"
+  note "    override on B: $(override b set 60)"
+  until_true 300 anchored_at_least $(( h0 + 1 )) && pass "anchored $h0 -> $(anchored_height) from one store under the override (A and B sign)" \
+    || fail "no advance under the override"
+  pub_sample "anchored under the override"
+  note "    trust label on A: $(trust_da a)"
+  trust_da a | jq -e '[.notices[]? | test("reduced guarantee")] | any' >/dev/null && pass "A's trust label shows the reduced guarantee" \
+    || fail "no reduced-guarantee notice: $(trust_da a)"
+  note "F4 recovery: store a and Kubo return; the overrides end"
+  store_up a; kubo_start
+  note "    clear A: $(override a clear) B: $(override b clear)"
+  for i in $(seq 1 40); do
+    pubst a | jq -e '.backfillPending == false and .independentStoreLagging == false' >/dev/null && break; sleep 15
+  done
+  pub_sample "after backfill"
+  note "    trust label on A: $(trust_da a)"
+  pubst a | jq -e '.backfillPending == false and .independentStoreLagging == false' >/dev/null \
+    && ! trust_da a | jq -e '[.notices[]? | test("reduced guarantee")] | any' >/dev/null \
+    && pass "backfill restored the stores; the reduced-guarantee notice is gone" || fail "backfill did not complete"
+  local out; out=$(GW_PUBLICATION_STORES=ipfs:http://127.0.0.1:$KUBO_GW/ gw publication verify 2>/dev/null)
+  echo "$out" | jq -e .verified >/dev/null && pass "the IPFS store alone rebuilds the anchored root after backfill: $(echo "$out" | jq -c '{targetHeight, changeSetsApplied}')" \
+    || fail "IPFS-only verify after backfill: $(echo "$out" | jq -c . | cut -c1-300)"
+}
+
+# ------------------------------------------------------------------ cleanup, IPFS-only restore, exits
+
+CLEANUP_STORES=(--store "file:$RUN/stores/a" --store "file:$RUN/stores/b")
+
+# P5: cleanup (dry run, the 7-day rule, --yes) and a restore through IPFS alone (criterion 12's last item; R4).
+pub_cleanup() {
+  local out
+  note "P5: gw publication cleanup --keep-checkpoints 2 --min-retrievable 2 on the file stores"
+  out=$(gw publication cleanup --keep-checkpoints 2 --min-retrievable 2 "${CLEANUP_STORES[@]}" 2>/dev/null)
+  echo "$out" > "$RUN/cleanup-dry-1.json"; note "    dry run, before 7 days: $(echo "$out" | jq -c . | cut -c1-1200)"
+  echo "$out" | jq -e '.refused // "" | test("7 days|stable")' >/dev/null \
+    && pass "refused before the newest kept checkpoint has been L1-stable for 7 days: $(echo "$out" | jq -r .refused | cut -c1-200)" \
+    || fail "the 7-day rule did not refuse"
+  note "    L1 time advances 7 days (the drill does not let anyone enter exit mode; the leader heartbeats on)"
+  advance 605000
+  until_true 300 anchor_fresh && note "    anchor after the advance: $(anchor_view a)"
+  out=$(gw publication cleanup --keep-checkpoints 2 --min-retrievable 2 "${CLEANUP_STORES[@]}" 2>/dev/null)
+  echo "$out" > "$RUN/cleanup-dry-2.json"; note "    dry run: $(echo "$out" | jq -c '{refused, kept: .kept, delete: (.delete | length), newestKeptStableAtMs, sample: (.delete[0:3])}' 2>/dev/null | cut -c1-1200)"
+  [ -z "$(echo "$out" | jq -r '.refused // empty')" ] && pass "the dry run lists what it keeps and deletes ($RUN/cleanup-dry-2.json)" \
+    || fail "dry run refused: $(echo "$out" | jq -r .refused)"
+  note "    stores before: a $(store_objects "$RUN/stores/a"); b $(store_objects "$RUN/stores/b")"
+  out=$(gw publication cleanup --keep-checkpoints 2 --min-retrievable 2 --yes "${CLEANUP_STORES[@]}" 2>/dev/null)
+  echo "$out" > "$RUN/cleanup-yes.json"; note "    --yes: $(echo "$out" | jq -c 'del(.kept) | del(.checks)' | cut -c1-800)"
+  note "    stores after: a $(store_objects "$RUN/stores/a"); b $(store_objects "$RUN/stores/b")"
+  out=$(pubgw verify 2>/dev/null); note "    verify from the cleaned file stores: $(echo "$out" | jq -c 'del(.stores)')"
+  echo "$out" | jq -e .verified >/dev/null && pass "the cleaned stores still rebuild the anchored root (from a kept checkpoint)" || fail "verify after cleanup"
+  rm -rf "$RUN/restore-ipfs"
+  out=$(gw publication fetch "$RUN/restore-ipfs" --store "ipfs:http://127.0.0.1:$KUBO_GW/" 2>/dev/null)
+  echo "$out" > "$RUN/restore-ipfs.json"
+  note "    IPFS-only restore: copied $(echo "$out" | jq '.copied | length'), missing $(echo "$out" | jq '.missing | length'); verify $(echo "$out" | jq -c '.verify | del(.stores)')"
+  echo "$out" | jq -e '.verify.verified' >/dev/null && pass "after cleanup, a restore through IPFS alone rebuilds the anchored root" || fail "IPFS-only restore"
+}
+
+anchor_fresh() { # the anchor's updatedAtMs is within 10 minutes of L1 time
+  [ $(( $(l1_time_ms) - $(anchor_updated) )) -lt 600000 ]
+}
+
+exit_build_submit() { # <user> <action json>: build through the exit app, sign as the user, submit; prints the tx id
+  local w body built signed tx
+  w=$(gw cip30-wallet "$1" 2>/dev/null)
+  body=$(jq -nc --argjson a "$2" --argjson w "$w" '{action: $a, wallet: $w}')
+  built=$(curl -s -X POST "$XA/build" -H 'Content-Type: application/json' -d "$body")
+  echo "$built" > "$RUN/build-last.json"
+  if ! echo "$built" | jq -e .unsignedTxCborHex >/dev/null 2>&1; then echo "BUILD-FAILED $(echo "$built" | cut -c1-300)"; return 1; fi
+  signed=$(gw sign-tx "$1" "$(echo "$built" | jq -r .unsignedTxCborHex)" 2>/dev/null | jq -r .signedTxCborHex)
+  tx=$(curl -s -X POST "$XA/submit" -H 'Content-Type: application/json' -d "$(jq -nc --arg s "$signed" '{signedTxCborHex: $s}')" | jq -r '.txId // empty')
+  [ -n "$tx" ] || { echo "SUBMIT-FAILED"; return 1; }
+  for _ in $(seq 1 30); do curl -s "$XA/tx/$tx" | jq -e .confirmed >/dev/null && break; sleep 2; done
+  echo "$tx $(echo "$built" | jq -c '{fee, summary}' | cut -c1-300)"
+}
+
+exit_of() { # <discovery json> <jq filter on one exit>: the first matching exit's action
+  echo "$1" | jq -c "[.exits[]? | select($2)][0].action // empty"
+}
+
+# P6: NORMAL-mode exits from published data with every node API offline: the RESERVED claim's Exit (past its exit
+# delay after the 7-day advance) and a proved Accept of a deposit the stopped owner never accepted.
+pub_normal_exits() {
+  local d a out
+  note "P6: NORMAL-mode exits from L1 and published data alone"
+  stop_node c
+  gw deposit user6 1 5000000 2000000 2>/dev/null | tail -1 > "$RUN/deposit-user6.json"
+  until_true 180 deposit_is 1 "$(jq -r .tx < "$RUN/deposit-user6.json")" CREDITED && pass "user6's deposit CREDITED, unaccepted (owner stopped)" || fail "user6 deposit"
+  gw transfer-many user3 user4 1 1 4 250 >/dev/null 2>&1
+  anchored_now && note "    anchored: $(anchor_view a)"
+  gw exit-manifest "$RUN/exit-manifest.json" >/dev/null 2>&1
+  stop_members a b
+  for n in a b c; do curl -s -m 2 "http://localhost:$(http_port $n)/api/v1/app-chain/status" >/dev/null && fail "node $n answers"; done
+  fund "$L" "$(gw address user2)" 20 >/dev/null; fund "$L" "$(gw address user6)" 20 >/dev/null; sleep 3
+  exit_app_start --published "file:$RUN/stores/b" --published-gateway "http://127.0.0.1:$KUBO_GW/"
+  d=$(discover user2); echo "$d" > "$RUN/discover-user2-normal.json"
+  note "    user2: $(echo "$d" | jq -c '{mode, height, proofSource, exits: [.exits[]? | {id: .id[0:28], kind, state, reason}]}' | cut -c1-700)"
+  a=$(exit_of "$d" ".id == \"EXIT_CLAIM:$(cat "$RUN/claim-reserved")\" and .state == \"READY\"")
+  if [ -n "$a" ]; then
+    out=$(exit_build_submit user2 "$a"); note "    claim Exit: $out"
+    [[ "$out" != *FAILED* ]] && pass "the RESERVED claim's Exit built from published data, nodes offline: ${out%% *}" || fail "claim Exit: $out"
+  else fail "no READY exit for the RESERVED claim"; fi
+  d=$(discover user6); echo "$d" > "$RUN/discover-user6-normal.json"
+  note "    user6: $(echo "$d" | jq -c '{exits: [.exits[]? | {id: .id[0:28], kind, state, reason}]}' | cut -c1-700)"
+  a=$(exit_of "$d" '.kind == "ACCEPT_PROVED" and .state == "READY"')
+  if [ -n "$a" ]; then
+    out=$(exit_build_submit user6 "$a"); note "    proved Accept: $out"
+    [[ "$out" != *FAILED* ]] && pass "proved Accept of user6's CREDITED deposit from published data, nodes offline: ${out%% *}" || fail "proved Accept: $out"
+  else fail "no READY accept for user6's deposit"; fi
+  exit_app_stop
+}
+
+# P7: drill 6: every operator stops; exit mode; a holder exits from published data alone through the exit app.
+pub_exit_mode() {
+  local d a out
+  note "P7: every operator stopped; L1 time advances 24 h + 10 min; a third party enters exit mode"
+  stop_members a b c
+  advance 87000
+  enter stale || return 1
+  fee_topup
+  pub_exit_published
+}
+
+# P8: in exit mode, with every operator stopped, a holder exits through the exit app from published data alone.
+pub_exit_published() {
+  local d a out
+  exit_app_start --published "file:$RUN/stores/a"
+  note "    status: $(curl -s "$XA/status" | jq -c '{mode, frozenHeight, frozenRoot}')"
+  d=$(discover user5); echo "$d" > "$RUN/discover-user5-exit.json"
+  note "    user5: $(echo "$d" | jq -c '{mode, height, root: .root[0:16], proofSource, exits: [.exits[]? | {kind, vault, amount, state, reason}]}' | cut -c1-800)"
+  a=$(exit_of "$d" '.kind == "BALANCE_EXIT" and .state == "READY"')
+  if [ -n "$a" ]; then
+    out=$(exit_build_submit user5 "$a"); note "    BalanceExit: $out"
+    [[ "$out" != *FAILED* ]] && pass "user5's BalanceExit in exit mode, built from published data with every operator offline: ${out%% *} $(l1_tx "${out%% *}")" \
+      || fail "BalanceExit through the exit app: $out"
+  else fail "no READY balance exit for user5"; fi
+  exit_app_stop
+  # Every node is offline, so K comes from the flag (the domain API's trust view is not there to read).
+  out=$(gw publication verify --checkpoint-interval "$GW_DA_K" "${CLEANUP_STORES[@]}" 2>/dev/null)
+  note "    verify in exit mode: $(echo "$out" | jq -c 'del(.stores)')"
+  echo "$out" | jq -e '.verified and .matchesFrozenRoot' >/dev/null && pass "gw publication verify rebuilds the frozen root" || fail "frozen-root verify"
+  out=$(gw publication cleanup --keep-checkpoints 2 --min-retrievable 2 --yes "${CLEANUP_STORES[@]}" 2>/dev/null)
+  echo "$out" | jq -e '.refused | test("exit mode")' >/dev/null && pass "cleanup refuses in exit mode: $(echo "$out" | jq -r .refused)" || fail "cleanup in exit mode: $out"
+}
+
+# R9: criterion 16, second half: receipt retention (365 days) pruned by app-block time. The members run the devnet
+# clock offset (yano.app-chain.consensus.devnet-clock-offset-ms, the same on all three), so the next block lands a year and a day
+# later; the chain is in exit mode, where pruning continues (G9) and exit proofs stay served from the frozen height.
+OX_ROOT_HEX=7e6f782f726f6f742f # "~ox/root/"
+
+ox_root_key() { printf '%s%016x' "$OX_ROOT_HEX" "$1"; }
+
+state_proof() { # <node> <keyHex> [height]
+  curl -s "http://localhost:$(http_port "$1")/api/v1/app-chain/chains/$CHAIN/state/proof/$2${3:+?height=$3}"
+}
+
+receipt_route() { # <node> <intentId> [height ordinal]
+  local q=""; [ -n "${3:-}" ] && q="?height=$3&ordinal=$4"
+  curl -s -w '\n%{http_code}' "http://localhost:$(http_port "$1")/api/v1/plugins/$BUNDLE/chains/$CHAIN/payments/receipts/$2$q"
+}
+
+ret_prune() {
+  local id h r code tip frozen offset=$(( 366 * 86400000 ))
+  id=$(cat "$RUN/payment.id"); h=$(jq -r .height < "$RUN/payment-receipt.json")
+  note "R9: criterion 16: receipt retention 365 days, app-block time moved a year and a day (devnet clock offset)"
+  start_members a b c
+  until_true 300 ledger_frozen && pass "the ledger recorded the freeze: $(api a info | jq -c '.exitMode | {frozen, frozenHeight}')" || fail "freeze not recorded"
+  frozen=$(api a info | jq -r .exitMode.frozenHeight)
+  r=$(receipt_route a "$id"); echo "$r" | sed "\$d" > "$RUN/receipt-before.json"
+  note "    before: $(echo "$r" | sed "\$d" | jq -c '{found, status, height: .proof.height, ordinal: .proof.ordinal, stateHeight: .proof.stateHeight}') HTTP $(echo "$r" | tail -1)"
+  note "    ~ox/root/$h at the tip: $(state_proof a "$(ox_root_key "$h")" | jq -c '{presence, committedHeight}')"
+  stop_members a b c
+  EXTRA_APP_ARGS="-Dyano.app-chain.consensus.devnet-clock-offset-ms=$offset" start_members a b c
+  grep -h 'devnet test clock offset' "$RUN/node-a.log" | tail -1 | cut -c1-220 | sed 's/^/    /' | tee -a "$EVIDENCE"
+  tip=$(committed_height)
+  note "    an L1 event makes the next block: user4's USDM balance exit with A's proofs"
+  local out; out=$(gw balance-exit 1 user4 submit 2>&1 | grep -v SLF4J); note "$(echo "$out" | tail -1 | cut -c1-300)"
+  until_true 300 bash -c "[ \$(curl -s $A/app-chain/status | jq -r .tipHeight) -gt $tip ]" || fail "no new block"
+  note "    tip block: $(curl -s "$A/app-chain/blocks/$(committed_height)" | jq -c '{height, timestamp}' 2>/dev/null) (wall clock $(( $(date +%s) * 1000 )))"
+  r=$(receipt_route a "$id"); code=$(echo "$r" | tail -1)
+  note "    id-only lookup: $(echo "$r" | sed "\$d" | jq -c '{found, status, used}') HTTP $code"
+  echo "$r" | sed "\$d" | jq -e '.status == "NOT_INDEXED"' >/dev/null && pass "the pruned receipt answers NOT_INDEXED by id (not an authenticated absence)" || fail "id lookup after pruning: $r"
+  r=$(receipt_route a "$id" "$h" 0); code=$(echo "$r" | tail -1)
+  note "    lookup by its saved height $h and ordinal 0: $(echo "$r" | sed "\$d" | jq -c .) HTTP $code"
+  [ "$code" = 410 ] && echo "$r" | sed "\$d" | jq -e '.error == "PRUNED" or .status == "PRUNED"' >/dev/null \
+    && pass "with the saved height and ordinal: 410 PRUNED" || fail "PRUNED lookup: $r"
+  note "    ~ox/root/$h at the tip: $(state_proof a "$(ox_root_key "$h")" | jq -c '{presence, committedHeight}'); at the frozen height $frozen: $(state_proof a "$(ox_root_key "$h")" "$frozen" | jq -c '{presence, committedHeight}')"
+  state_proof a "$(ox_root_key "$h")" | jq -e '.presence == "ABSENT"' >/dev/null && pass "the outcome leaf of height $h is pruned at the tip" || fail "leaf not pruned"
+  state_proof a "$(ox_root_key "$h")" "$frozen" | jq -e '.presence == "PRESENT"' >/dev/null \
+    && pass "the frozen height still proves it (exit proofs stay served from the frozen height)" || fail "frozen-height proof"
+}
+
+# F5 (D4): the members read the stores over HTTP (read-only file targets on a local static server) and lose them; the
+# leader, which reads the directories, does not.
+STATIC_PORT=${STATIC_PORT:-7587}
+
+static_start() {
+  python3 -m http.server "$STATIC_PORT" --bind 127.0.0.1 --directory "$RUN/stores" >> "$RUN/static.log" 2>&1 &
+  echo $! > "$RUN/static.pid"; sleep 1
+}
+static_stop() { local pid; pid=$(cat "$RUN/static.pid" 2>/dev/null) && kill "$pid" 2>/dev/null; sleep 1; }
+
+pub_f5() {
+  local h0 u0 t0 i via
+  note "F5 (D4): members B and C read stores a and b only over HTTP (:$STATIC_PORT); the leader reads the directories"
+  via="a=file-url:http://127.0.0.1:$STATIC_PORT/a/,b=file-url:http://127.0.0.1:$STATIC_PORT/b/"
+  static_start
+  stop_members b c
+  GW_PUB_STORES_B=$via GW_PUB_STORES_C=$via start_members b c
+  h0=$(anchored_height)
+  gw transfer-many user3 user4 1 1 8 250 >/dev/null 2>&1
+  until_true 400 anchored_at_least $(( h0 + 1 )) && pass "members verify over HTTP: anchored $h0 -> $(anchored_height)" || fail "no advance with HTTP readers"
+  note "    the static server stops: members cannot reach the stores"
+  static_stop; h0=$(anchored_height); u0=$(anchor_updated)
+  gw transfer-many user3 user4 1 1 8 250 >/dev/null 2>&1
+  for i in 1 2 3 4 5 6 7 8 9; do sleep 40; pub_sample "members cut off +$((i * 40)) s"; done
+  [ "$(anchored_height)" = "$h0" ] && pass "no advance while the members cannot read: $(pubst b | jq -c '{lastPendingReason, lastPendingSinceMs}')" || fail "advanced without member reads"
+  [ "$(anchor_updated)" -gt "$u0" ] && pass "heartbeats continue: anchorUpdatedAtMs $u0 -> $(anchor_updated)" || fail "no heartbeat while members are cut off"
+  note "    member B's pending log (INFO when the reason changes): $(grep 'publication check pending' "$RUN/node-b.log" | tail -3 | cut -c1-40,90-260 | tr '\n' '|')"
+  static_start; t0=$(date +%s)
+  until_true 600 anchored_at_least $(( h0 + 1 )) && pass "signed after recovery: anchored $h0 -> $(anchored_height), $(( $(date +%s) - t0 )) s after the stores came back (backoff 30 s doubling to 5 min)" \
+    || fail "no advance after the members' stores came back"
+  pub_sample "members' stores back"
+  stop_members b c; static_stop
+  start_members b c
+}
+
+# P9: in exit mode, user6's CREDITED deposit (never accepted: the owner was stopped) is accepted by proof through the
+# exit app from published data, every operator offline.
+pub_exit_accept() {
+  local d a out
+  exit_app_start --published "file:$RUN/stores/b"
+  d=$(discover user6); echo "$d" > "$RUN/discover-user6-exit.json"
+  note "    user6: $(echo "$d" | jq -c '{mode, height, exits: [.exits[]? | {kind, state, reason}]}' | cut -c1-500)"
+  a=$(exit_of "$d" '.kind == "ACCEPT_PROVED" and .state == "READY"')
+  if [ -n "$a" ]; then
+    out=$(exit_build_submit user6 "$a"); note "    proved Accept: $out"
+    [[ "$out" != *FAILED* ]] && pass "user6's CREDITED deposit accepted by proof in exit mode from published data, operators offline: ${out%% *} $(l1_tx "${out%% *}")" \
+      || fail "proved Accept: $out $(cut -c1-300 "$RUN/build-last.json")"
+  else fail "no READY accept for user6's deposit"; fi
+  exit_app_stop
+}
