@@ -68,8 +68,11 @@ submit (REST / SDK / gossip)
      epoch, message-id integrity
   → transport limits: size (chain max-message-bytes), TTL cap
   → local sequenced submission: validateForBlock(next height, committed snapshot)
+     on a provisional envelope (final topic/body/expiry; no seq or signature yet)
                                  ← declared application rejection = 400
-  → pool (backpressure: full pool = 429 + counted gossip drops)
+  → in one short ordered step: take the next own sender-seq, sign, pool
+     (backpressure: full pool = 429 + counted gossip drops), queue to every
+     app peer — so own messages are pooled and gossiped in sender-seq order
   → gossip to app peers (dedup by message-id)
   → proposer selects into a block  (applies the follower checks at the
      candidate height; drops: finalized dupes, invalid/expired/non-member,
@@ -85,6 +88,12 @@ Two distinct rejection tiers exist by design (§8.2): *admission* keeps junk
 out of blocks (node-local, fast, can be re-tried), while *apply* is
 consensus-enforced and never rejects — a finalized message that violates a
 business rule is a **deterministic no-op** on every member.
+
+A node numbers its own messages only after admission and pools and relays them
+in that order. If a slow admission could let seq N+1 be pooled before N, the
+proposer could finalize N+1 first and the replay floor would then drop N,
+although its submitter already had a 202 (ADR-008.1.1, I1.2a). Gossip
+between nodes is still best-effort: it can reorder or lose messages.
 
 The early application callback applies to local submissions on every sequenced
 machine, not inbound gossip or explicit diffusion-only mode. **202** is only a
