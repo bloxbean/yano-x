@@ -307,7 +307,9 @@ final class AnchorPublicationGate implements AutoCloseable {
                 job.target = target;
                 job.sized = true;
             }
+            long exportStart = System.nanoTime();
             Export export = worker.exportChangeSet(job.base, job.target);
+            long exportMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - exportStart);
             if (export.digest().size() > PublicationFormat.MAX_OBJECT_BYTES) {
                 throw new IllegalStateException("the change set exceeds the 4 GiB format limit");
             }
@@ -315,8 +317,10 @@ final class AnchorPublicationGate implements AutoCloseable {
             if (worker.checkpointRoot(job.base.height(), job.target.height())) {
                 worker.leaseCheckpoint(job.target.height(), job.target.root());
             }
+            long publishStart = System.nanoTime();
             StatePublicationWorker.Readback readback = worker.publish(export, true, effectiveMinRetrievable(),
                     remaining(job.startedAt, settings.publishTimeoutMs()));
+            long publishMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - publishStart);
             if (Thread.currentThread().isInterrupted() || job.state != State.WORKING) {
                 return;
             }
@@ -326,8 +330,9 @@ final class AnchorPublicationGate implements AutoCloseable {
                 job.counted = readback.counted();
                 job.failures = 0;
                 job.state = State.READY;
-                log.info("App-chain '{}': change set {}..{} ({} bytes) published and read back from {} stores",
-                        chainId, job.base.height(), job.target.height(), export.digest().size(), readback.counted());
+                log.info("App-chain '{}': change set {}..{} ({} bytes) published and read back from {} stores"
+                        + " (export {} ms, write and read-back {} ms)", chainId, job.base.height(),
+                        job.target.height(), export.digest().size(), readback.counted(), exportMs, publishMs);
             } else {
                 failed(job, "read back from " + readback.counted() + " of " + required + " required stores"
                         + unreadable(readback));
@@ -612,11 +617,15 @@ final class AnchorPublicationGate implements AutoCloseable {
             try {
                 job.future = executor.submit(() -> {
                     try {
+                        long exportStart = System.nanoTime();
                         if (job.export == null) {
                             job.export = worker.exportChangeSet(job.base, job.target);
                         }
+                        long exportMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - exportStart);
+                        long readStart = System.nanoTime();
                         StatePublicationWorker.Readback readback = worker.publish(job.export, settings.mirror(),
                                 effectiveMinRetrievable(), remaining(job.startedAt, settings.verifyTimeoutMs()));
+                        long readMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - readStart);
                         if (Thread.currentThread().isInterrupted()) {
                             return;
                         }
@@ -627,6 +636,10 @@ final class AnchorPublicationGate implements AutoCloseable {
                             verified.put(vkeyPrefix + HEX.formatHex(job.export.digest().contentHash()),
                                     readback.counted());
                             job.failures = 0;
+                            log.info("App-chain '{}': own change set {}..{} ({} bytes) read back from {} stores"
+                                    + " (export {} ms, read-back {} ms)", chainId, job.base.height(),
+                                    job.target.height(), job.export.digest().size(), readback.counted(), exportMs,
+                                    readMs);
                         } else {
                             job.failures++;
                             job.nextAttemptAt = clock.getAsLong() + backoff(job.failures);

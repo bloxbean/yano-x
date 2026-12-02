@@ -1213,6 +1213,7 @@ final class StatePublicationWorker implements AutoCloseable {
 
         private void run() {
             Map<Integer, Path> parts = new LinkedHashMap<>();
+            long started = System.nanoTime();
             try {
                 String rootHex = HEX.formatHex(root);
                 CheckpointManifest written = exporting(() -> exporter.writeCheckpoint(identity, rules, lease, root,
@@ -1244,8 +1245,10 @@ final class StatePublicationWorker implements AutoCloseable {
                 }
                 state = Checkpoint.State.READY;
                 lease.close();
-                log.info("App-chain '{}': checkpoint at height {} exported{} ({} parts)", chainId, height,
-                        leads ? ", published and read back" : "", refs.size());
+                log.info("App-chain '{}': checkpoint at height {} exported{} ({} parts, {} entries, {} bytes, {} ms)",
+                        chainId, height, leads ? ", published and read back" : "", refs.size(), written.entryCount(),
+                        refs.stream().mapToLong(CheckpointManifest.PartRef::size).sum(),
+                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
             } catch (IOException | RuntimeException failure) {
                 fail("its export failed (" + failure.getClass().getSimpleName() + ")");
             } finally {
