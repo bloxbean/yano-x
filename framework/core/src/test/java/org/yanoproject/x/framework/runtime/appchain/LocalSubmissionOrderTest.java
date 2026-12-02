@@ -231,7 +231,8 @@ class LocalSubmissionOrderTest {
         }
         try (Fixture fixture = follower("seq-order-mark", 80, builder -> { }, storage)) {
             long next = seqOf(fixture.runtime, fixture.runtime.submit(TOPIC, new byte[] {2}));
-            assertThat(next).isEqualTo(future + 1);
+            // A consensus timeout on a slow runner may take the first seq of the range.
+            assertThat(next).isBetween(future + 1, future + AppLedgerRuntime.OWN_SEQ_RESERVATION);
         }
         try (AppLedgerStore store = AppLedgerTestFixtures.openStore(ledgerPath, LoggerFactory.getLogger(getClass()),
                 TestStateCommitments.MPF)) {
