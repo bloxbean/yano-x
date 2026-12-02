@@ -1,147 +1,107 @@
-import { describe, expect, it } from 'vitest';
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it } from 'vitest';
 import { RECEIPT_VECTORS as V } from '../test/receiptVectors';
-import type { AccountView, Info, WithdrawalView } from './api';
-import { buildSavedProofs, depositShaped, envelopeMismatch, exitProofPlan, type ProofEnvelope, type SaveSources,
-  type VaultOutput } from './proofsave';
+import { encode } from './cbor';
+import { fromHex, toHex } from './hex';
+import { claimReserved, decodeClaimLeaf, depositShaped, envelopeMismatch, holds, loadSavedProofs, namesKey, paysKey,
+  storeSavedProofs, supersedes, type ProofEnvelope, type SavedProofs } from './proofsave';
 
 const present = V.mpf.cases.filter((c) => c.valid && c.valueHex !== null);
 const absent = V.mpf.cases.filter((c) => c.valid && c.valueHex === null);
 const HOLDER = 'ab'.repeat(28);
-const OTHER = 'cd'.repeat(28);
-const VAULT = '11'.repeat(32);
-const SECOND = '22'.repeat(32);
-const LANE = '33'.repeat(32);
-const TOKEN = `${'44'.repeat(28)}4e455754`;
-
-/** A Constr 0 deposit datum [beneficiary, refund key, nonce], definite form. */
-const deposit = (key: string) => `d8799f581c${key}581c${key}4100ff`;
-
-const info = {
-  chainId: 'payments-1', committed: { height: V.rootHeight, stateRoot: V.trustedRoot },
-  vaults: [
-    { vaultId: VAULT, kind: 'DEDICATED', address: 'addr_vault', asset: { unit: 'lovelace' } },
-    { vaultId: SECOND, kind: 'DEDICATED', address: 'addr_second', asset: { unit: 'lovelace' } },
-    { vaultId: LANE, kind: 'LANE', address: 'addr_open', asset: { unit: TOKEN } },
-  ],
-  openVault: { openVaultId: '55'.repeat(32), address: 'addr_open' },
-} as unknown as Info;
-
-function account(keys: string[], lanes: string[] = [VAULT]): AccountView {
-  return { accountId: HOLDER, committed: info.committed, registered: true,
-    balances: lanes.map((vaultId, i) => ({ vaultId, proof: { keyHex: keys[i], valueHex: null, height: 1,
-      proofPath: '' } })) } as unknown as AccountView;
-}
-
-function claim(keys: string[], status = 'RESERVED'): WithdrawalView {
-  return { claimId: '66'.repeat(32), vaultId: VAULT, status, asset: { unit: 'lovelace' },
-    proofs: keys.map((keyHex) => ({ keyHex, valueHex: null, height: 1, proofPath: '' })) } as unknown as WithdrawalView;
-}
-
-const outputs = new Map<string, VaultOutput[]>([
-  [VAULT, [
-    { txId: '01'.repeat(32), index: 0, datumHex: deposit(OTHER), units: [] },
-    { txId: '02'.repeat(32), index: 1, datumHex: 'd87a9f80ff', units: [] },
-  ]],
-  [SECOND, [
-    { txId: '03'.repeat(32), index: 0, datumHex: deposit(HOLDER), units: [] },
-    { txId: '04'.repeat(32), index: 0, datumHex: deposit(OTHER), units: [] },
-  ]],
-  ['open', [
-    { txId: '05'.repeat(32), index: 2, datumHex: deposit(OTHER), units: [TOKEN] },
-    { txId: '06'.repeat(32), index: 0, datumHex: deposit(OTHER), units: [] },
-  ]],
-]);
 
 function envelope(c: (typeof V.mpf.cases)[number]): ProofEnvelope {
   return { key: c.keyHex, presence: c.valueHex === null ? 'ABSENT' : 'PRESENT', valueHex: c.valueHex,
-    committedHeight: V.rootHeight, stateRoot: c.rootHex, proofWireHex: c.wireHex, profile: 'mpf-blake2b256-v1' };
+    committedHeight: V.rootHeight, stateRoot: c.rootHex, proofWireHex: c.wireHex };
 }
 
-function sources(overrides: Partial<SaveSources> = {}): SaveSources {
-  const byKey = new Map(V.mpf.cases.filter((c) => c.valid).map((c) => [c.keyHex, envelope(c)]));
-  let nextAbsent = 0;
-  const depositKeys = new Map<string, string>();
-  return {
-    anchor: async () => ({ height: V.rootHeight, stateRoot: V.trustedRoot, transactionHash: V.anchorTx, l1Slot: 9 }),
-    account: async () => account([present[0].keyHex], [VAULT]),
-    withdrawals: async () => [claim([present[1].keyHex, present[2].keyHex])],
-    depositKey: async (scope, txId, index) => {
-      const id = `${scope}${txId}${index}`;
-      if (!depositKeys.has(id)) depositKeys.set(id, absent[nextAbsent++].keyHex);
-      return depositKeys.get(id)!;
-    },
-    outputsAt: async (address) => {
-      const entry = [...outputs.entries()].find(([key]) => (key === 'open' ? 'addr_open'
-        : info.vaults.find((v) => v.vaultId === key)?.address) === address);
-      return entry ? entry[1] : [];
-    },
-    proof: async (keyHex) => {
-      const found = byKey.get(keyHex);
-      if (!found) throw new Error(`no proof of ${keyHex}`);
-      return found;
-    },
-    now: () => 1_700_000_000_000,
-    ...overrides,
-  };
+function saved(height: number, root: string, complete: boolean, frozen = false, keys = 1): SavedProofs {
+  const proofs: Record<string, ProofEnvelope> = {};
+  for (let i = 0; i < keys; i++) proofs[`0${i}`] = envelope(present[0]);
+  return { version: 1, mode: 'ANCHORED', height, stateRoot: root, proofs, claims: {}, requests: {},
+    source: 'payments-client', chainId: 'c', accountIds: ['a'], frozen, complete, anchor: {}, savedAtMs: 0, notes: [] };
 }
 
-describe('exit proof saving (ADR-059 D8g §7, design §2.1)', () => {
-  it('recognises deposit-shaped datums (Plutus constructor 0)', () => {
-    expect(depositShaped(deposit(HOLDER))).toBe(true);
+afterEach(() => localStorage.clear());
+
+describe('exit proof saving: the pure rules', () => {
+  it('recognises deposit-shaped datums (Plutus constructor 0) and datums naming the holder', () => {
+    expect(depositShaped(`d8799f581c${HOLDER}ff`)).toBe(true);
     expect(depositShaped('d87980')).toBe(true);
-    expect(depositShaped('d8668200 80'.replace(' ', ''))).toBe(true);
+    expect(depositShaped('d866820080')).toBe(true);
     expect(depositShaped('d87a80')).toBe(false);
-    expect(depositShaped('d8668201 80'.replace(' ', ''))).toBe(false);
+    expect(depositShaped('d866820180')).toBe(false);
     expect(depositShaped(null)).toBe(false);
     expect(depositShaped('zz')).toBe(false);
+    expect(namesKey(`d8799f581c${HOLDER}ff`, [HOLDER])).toBe(true);
+    expect(namesKey(`d8799f581c${'cd'.repeat(28)}ff`, [HOLDER])).toBe(false);
   });
 
-  it('names exit leaves, reserved claims, every deposit at a held vault and deposits refundable to the holder', () => {
-    const plan = exitProofPlan({ info, accounts: [account(['aa', 'bb'], [VAULT, LANE])], keyHashes: [HOLDER],
-      reserved: [claim(['c1', 'c2']), claim(['d1'], 'PAID')], outputs });
-    expect(plan.keys.map((k) => k.keyHex)).toEqual(['aa', 'bb', 'c1', 'c2']);
-    expect(plan.keys[2].claim).toEqual({ claimId: '66'.repeat(32), unit: 'lovelace' });
-    const deposits = plan.deposits.map((d) => `${d.scope.slice(0, 2)}:${d.txId.slice(0, 2)}`);
-    // VAULT is held: another user's deposit too (R17), not the continuation. SECOND is not held: only the holder's
-    // own refundable deposit (R12). The open vault: the held lane's deposit, not another token's.
-    expect(deposits).toEqual(['11:01', '22:03', '55:05']);
-  });
-
-  it('saves only proofs that verify under the anchor, in the exit app\'s snapshot format', async () => {
-    const saved = await buildSavedProofs(info, [HOLDER], [HOLDER], sources());
-    expect(saved).not.toBeNull();
-    expect(saved!).toMatchObject({ version: 1, mode: 'ANCHORED', height: V.rootHeight, stateRoot: V.trustedRoot,
-      source: 'payments-client', requests: {} });
-    for (const [key, envelope] of Object.entries(saved!.proofs)) {
-      expect(envelope.key).toBe(key);
-      expect(['PRESENT', 'ABSENT']).toContain(envelope.presence);
+  it('treats a vault as held only while one of its amounts is non-zero (P5-1)', () => {
+    expect(holds({ available: '0', minAdaCredit: '0', reserved: '0', reservedMinAda: '0' })).toBe(false);
+    for (const field of ['available', 'minAdaCredit', 'reserved', 'reservedMinAda']) {
+      expect(holds({ available: '0', minAdaCredit: '0', reserved: '0', reservedMinAda: '0', [field]: '1' }), field)
+        .toBe(true);
     }
-    // The held vault's other-user deposit and the holder's refundable deposit elsewhere, both unrecorded here.
-    expect(Object.values(saved!.proofs).filter((e) => e.presence === 'ABSENT').length).toBe(2);
-    expect(Object.values(saved!.proofs).filter((e) => e.presence === 'PRESENT').length).toBe(3);
-    expect(saved!.claims).toEqual({ ['66'.repeat(32)]: 'lovelace' });
-    expect(JSON.stringify(saved)).not.toMatch(/seed|privateKey|signingKey|apiKey/i);
   });
 
-  it('saves nothing when one proof fails, and nothing before the first anchor', async () => {
-    const tampered = sources({ proof: async (keyHex) => {
-      const c = V.mpf.cases.find((entry) => entry.valid && entry.keyHex === keyHex)!;
-      return { ...envelope(c), proofWireHex: c.wireHex.slice(0, -2) };
-    } });
-    await expect(buildSavedProofs(info, [HOLDER], [HOLDER], tampered)).rejects.toThrow(/nothing was saved/);
-    expect(await buildSavedProofs(info, [HOLDER], [HOLDER], sources({ anchor: async () => null }))).toBeNull();
+  it('matches claims to the holder\'s key as UserExits.paysKey does, and reads their status', () => {
+    const enterprise = fromHex(`60${HOLDER}`);
+    expect(paysKey(enterprise, HOLDER, 0)).toBe(true);
+    expect(paysKey(enterprise, HOLDER, 1)).toBe(false);
+    expect(paysKey(fromHex(`70${HOLDER}`), HOLDER, 0)).toBe(false);
+    expect(paysKey(fromHex(`00${HOLDER}${'11'.repeat(28)}`), HOLDER, 0)).toBe(true);
+    const id = '66'.repeat(32);
+    const leaf = toHex(encode([1, fromHex(id), fromHex('77'.repeat(32)), 0, [5], 0, enterprise, 9, 10]));
+    expect(decodeClaimLeaf(leaf)).toMatchObject({ claimId: id, vaultId: '77'.repeat(32) });
+    expect(claimReserved(toHex(encode([1, fromHex(id), 0, 9, new Uint8Array(0), 0])), id)).toBe(true);
+    expect(claimReserved(toHex(encode([1, fromHex(id), 1, 9, fromHex('aa'.repeat(32)), 11])), id)).toBe(false);
+    expect(claimReserved(toHex(encode([1, fromHex('67'.repeat(32)), 0, 9, new Uint8Array(0), 0])), id)).toBe(false);
   });
 
-  it('binds each envelope to its key, the anchored height and root', () => {
-    const anchor = { height: V.rootHeight, stateRoot: V.trustedRoot };
+  it('binds each envelope to its key, the target height and root, bounded before decoding (E21)', () => {
+    const target = { height: V.rootHeight, stateRoot: V.trustedRoot };
     const good = envelope(present[0]);
-    expect(envelopeMismatch(good, present[0].keyHex, anchor)).toBeNull();
-    expect(envelopeMismatch(good, present[1].keyHex, anchor)).toMatch(/another key/);
-    expect(envelopeMismatch({ ...good, committedHeight: 1 }, good.key, anchor)).toMatch(/height/);
-    expect(envelopeMismatch({ ...good, stateRoot: '00'.repeat(32) }, good.key, anchor)).toMatch(/another root/);
-    expect(envelopeMismatch({ ...good, presence: 'ABSENT' }, good.key, anchor)).toMatch(/absence proof fails/);
-    expect(envelopeMismatch(envelope(absent[0]), absent[0].keyHex, anchor)).toBeNull();
-    expect(envelopeMismatch({ ...envelope(absent[0]), presence: 'PRESENT', valueHex: '01' }, absent[0].keyHex, anchor))
-      .toMatch(/inclusion proof fails/);
+    expect(envelopeMismatch(good, present[0].keyHex, target)).toBeNull();
+    expect(envelopeMismatch(good, present[1].keyHex, target)).toMatch(/another key/);
+    expect(envelopeMismatch({ ...good, committedHeight: 1 }, good.key, target)).toMatch(/height/);
+    expect(envelopeMismatch({ ...good, stateRoot: '00'.repeat(32) }, good.key, target)).toMatch(/another root/);
+    expect(envelopeMismatch({ ...good, presence: 'ABSENT' }, good.key, target)).toMatch(/absence proof fails/);
+    expect(envelopeMismatch(envelope(absent[0]), absent[0].keyHex, target)).toBeNull();
+    expect(envelopeMismatch({ ...good, proofWireHex: 'ab'.repeat(1024 * 1024 + 1) }, good.key, target))
+      .toMatch(/malformed/);
+    expect(envelopeMismatch({ ...good, valueHex: 'XY' }, good.key, target)).toMatch(/malformed/);
+  });
+});
+
+describe('exit proof saving: which set is kept (E9, E10, P5-7)', () => {
+  const A = 'aa'.repeat(32);
+  const B = 'bb'.repeat(32);
+
+  it('compares height and root, and never replaces a frozen set', () => {
+    expect(supersedes(saved(10, A, true), null)).toBe(true);
+    expect(supersedes(saved(11, B, true), saved(10, A, true))).toBe(true);
+    expect(supersedes(saved(10, B, true), saved(10, A, true))).toBe(true);
+    expect(supersedes(saved(10, A, true), saved(10, A, true))).toBe(false);
+    expect(supersedes(saved(10, A, true, false, 2), saved(10, A, true))).toBe(true);
+    expect(supersedes(saved(9, B, true), saved(10, A, true))).toBe(false);
+    expect(supersedes(saved(20, B, true), saved(10, A, true, true))).toBe(false);
+    expect(supersedes(saved(10, A, true, true, 2), saved(10, A, true, true))).toBe(true);
+  });
+
+  it('keeps a partial set apart: it never replaces the last complete one, and a complete one clears it', () => {
+    storeSavedProofs(saved(10, A, true), 'a');
+    storeSavedProofs(saved(11, B, false), 'a');
+    let stored = loadSavedProofs('c', 'a');
+    expect(stored.complete?.height).toBe(10);
+    expect(stored.partial?.height).toBe(11);
+    storeSavedProofs(saved(11, B, true), 'a');
+    stored = loadSavedProofs('c', 'a');
+    expect(stored.complete?.height).toBe(11);
+    expect(stored.partial).toBeNull();
+  });
+
+  it('refuses a set larger than the browser keeps (the caller keeps it in memory and offers Export)', () => {
+    expect(() => storeSavedProofs(saved(12, A, true, false, 6_000), 'a')).toThrow(/more than this browser keeps/);
   });
 });

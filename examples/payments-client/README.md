@@ -173,13 +173,20 @@ Everything the explorer shows comes from the node and is untrusted:
   (`lib/outcomes.ts`, `lib/mpf.ts`, byte for byte the Java verifier through
   shared vectors), for this chain's receipt source (the payments component id on
   a composite chain) and the intent id computed from the signed envelope. The
-  outcome shown is the verified `ReceiptV1` body's. The root is labelled
-  **anchored** (the node's L1 anchor reference; this client does not read L1,
-  says so, and links the anchor transaction) or **committed, not anchored**.
-  `NOT_INDEXED` is not an authenticated absence; `PRUNED`, `STATE_PRUNED`,
-  `NO_ROOT` and `INTEGRITY` are explained. **Save proof** downloads the record
-  and its proof as JSON (public data only), which verifies later against its
-  own anchor.
+  outcome shown is the verified `ReceiptV1` body's, bound to the message's block:
+  a receipt of an earlier block marks the message a **Replay** that changed
+  nothing.
+- **A valid proof is not an authenticated root.** The badge says **Verified on
+  L1** only when the client resolved the anchor transaction itself through
+  `l1ApiUrl` (the output carrying `anchorThreadUnit` whose datum names this
+  chain, height and root). Otherwise it says **Proof valid — root reported by
+  node**; a root that was never anchored is also labelled "committed, not
+  anchored". `NOT_INDEXED` is "historical outcome unavailable" (never "not
+  executed"), with whether the single-use marker is in state; `PRUNED`,
+  `STATE_PRUNED`, `NO_ROOT` and `INTEGRITY` are explained. **Save proof**
+  downloads the record and its proof captured with that verdict (public data
+  only); it verifies later against its own anchor, which is re-resolved on L1
+  when `l1ApiUrl` is set.
 - **Bounded decoding.** The decoder reads only the ledger's own forms, refuses a
   body over 64 KiB or nested deeper than 8 levels, and never throws: anything
   else becomes an unknown message. Node responses are checked field by field
@@ -563,21 +570,31 @@ to the stored session keys.
 | `networkLabel` | | Display label only |
 | `maxDepositFeeLovelace` | | The highest deposit fee the client lets a wallet sign. The default is `2000000`. |
 | `exitAppUrl` | | Where a restricted holder learns to force a withdrawal or exit: the deployment's hosted exit app, or (empty) the exit app's README |
-| `l1ApiUrl` | | A Blockfrost-compatible L1 API for exit-proof saving (the outputs at each vault address). Empty uses `nodeUrl` (a Yano node serves `addresses/{address}/utxos`). |
+| `l1ApiUrl` | | A Blockfrost-compatible L1 API: the outputs at each vault address for exit-proof saving (`addresses/{address}/utxos`), and the anchor transaction for "Verified on L1" (`txs/{hash}/utxos`). Empty uses `nodeUrl`, which is the operator's node: set an independent API to authenticate roots. |
+| `anchorThreadUnit` | | The anchor thread token (policy id and asset name, hex). Needed for "Verified on L1". |
+| `forcedInboxAddress`, `forcedInboxPolicyId` | | The forced-withdrawal inbox, so exit-proof saving includes the holder's pending forced requests. |
 
 ### Exit proofs (ADR-059 D8g §7)
 
-After each anchor the node reports as L1-confirmed, the client saves in the
-browser (on by default, **Turn off** under the balances) the proofs the
-account's exits need: its exit leaves, the reserved claims paying it, and the
-record or verified absence of every deposit-shaped output at each vault where it
-holds a balance (other users' credited deposits included, which a balance exit
-may first accept by proof) and of every deposit refundable to its key. Each
-proof is checked against the anchored root before anything is kept; one failure
-keeps nothing. **Export** writes the exit app's snapshot format (`mode:
-ANCHORED`), which the exit app takes as a proof source. On a chain whose trust
-label is not `PUBLISHED`, these files are what exits rely on once no member
-serves proofs: keep them.
+Any connected wallet, registered or not, keeps the proofs its exits need (on
+by default, **Turn off** on the dashboard), at each anchored root the node
+reports, and in exit mode at the frozen root, kept for good:
+
+- first the essential set: the exit leaf of every listed vault, the domain
+  status leaf, the reserved claims paying the wallet's keys (found through the
+  anchored claim index, each step proved), the deposits refundable to its keys
+  and its pending forced requests;
+- then, within 2,000 proofs, every other deposit-shaped output at each vault or
+  lane where it holds value (another depositor's credited output may have to be
+  accepted by proof before a balance exit).
+
+Keys are derived in the client (`lib/keys.ts`, checked against the Java
+derivations). Each proof is checked against the root before anything is kept.
+A plan that could not be finished (outputs truncated, the claim scan bounded,
+the cap reached) is shown **saved in part** and never replaces the last
+complete set; **Retry** collects again at the same root. **Export** writes the
+exit app's snapshot format (`mode: ANCHORED`). When the browser cannot keep a
+set, it stays in memory and the panel says to export it.
 
 ### Devnet with Yaci DevKit
 

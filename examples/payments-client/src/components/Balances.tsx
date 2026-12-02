@@ -6,7 +6,6 @@ import { assetIdText, factOf, listingBadge, listingText, inputTicker, vaultLabel
 import { Badge, Button, Card, EmptyState, Skeleton } from '../ui';
 import { ProofCheck } from './common';
 import { ControlLabels, IssuerControls, KycLine, RestrictionBadges, RestrictionNotice } from './Controls';
-import { ExitProofs } from './ExitProofs';
 
 /**
  * One asset's balance: available, reserved for withdrawals, and the min-ADA credit, with its proof; for a controlled
@@ -109,7 +108,6 @@ export function Balances({ view, vaults, loading, onDeposit, controls, kyc }: {
           <Button className="mt-3" onClick={onDeposit}><ArrowDownToLine size={15} /> Deposit</Button>
         </EmptyState>
       )}
-      {view && view.balances.length > 0 && <ExitProofs />}
       {view && view.balances.length > 0 && (
         <p className="flex items-start gap-1.5 text-[11px] text-faint">
           <InfoIcon size={12} className="mt-0.5 shrink-0" />

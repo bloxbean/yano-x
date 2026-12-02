@@ -25,6 +25,7 @@ import { WithdrawFlow } from './flows/WithdrawFlow';
 import { LedgerPanel } from './Ledger';
 import { SessionsPanel } from './Sessions';
 import { WithdrawalsPanel } from './Withdrawals';
+import { ExitProofs } from './ExitProofs';
 
 type Sheet = 'deposit' | 'send' | 'withdraw' | 'session' | 'payreq' | null;
 type Tab = 'sessions' | 'withdrawals' | 'ledger';
@@ -71,6 +72,8 @@ export function Dashboard({ info }: { info: Info }) {
         <div className="space-y-6">
           {view.isLoading && <Card className="space-y-3 p-5"><Skeleton className="h-6 w-48" /><Skeleton className="h-16 w-full" /></Card>}
           {view.data && !registered && <Onboarding />}
+          {/* E19: any connected wallet, registered or not, keeps its exit proofs (a refund-only holder too). */}
+          <ExitProofs />
           {view.data && registered && !owned && (
             <div role="alert" data-testid="not-owner"
               className="flex gap-2 rounded-2xl border border-rose/30 bg-rose/10 px-4 py-3 text-sm text-rose">
