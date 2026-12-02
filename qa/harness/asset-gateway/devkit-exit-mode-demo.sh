@@ -60,6 +60,7 @@ export GW_L1=$L/
 kind_services() { :; }
 kind_stop() { :; }
 kind_app_args() { :; }
+kind_after_derive() { :; }
 case $KIND in published|retention) source "$HERE/publication-drills.sh" ;; esac
 
 if [ "${1:-}" = reset ]; then
@@ -167,6 +168,7 @@ deploy() {
   GW_CHAIN_GENESIS=$CHAIN_GENESIS GW_SLOT_MS=$SLOT_MS GW_VALIDITY_SLOTS=120 gw derive "$CHAIN" "$T" julc || exit 1
   gw publish-refs || exit 1
   if [ "$KIND" = stale ]; then gw publish-open-refs || exit 1; gw register-delegate || exit 1; fi
+  kind_after_derive || exit 1
   for w in c:ownerfee b:relayfee; do
     kh=$(gw wallets | awk -v w="${w#*:}" '$1 == w { print substr($3, 9, 8) }')
     echo 0 > "$GW_DIR/node-${w%%:*}-pending-ttl.$CHAIN.$kh"

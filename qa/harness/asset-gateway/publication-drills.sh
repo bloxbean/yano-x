@@ -36,6 +36,28 @@ kind_app_args() {
   echo "${EXTRA_APP_ARGS:-}" | tr ' ' '\n' | grep -v '^$'
 }
 
+# GW_COMPOSITE=<component id>: the payments ledger as a component of a declarative composite (ADR-066), compiled by
+# the distribution's CLI right after derive, as devkit-composite-demo.sh does; the data-availability settings become
+# the component's committed configuration.
+kind_after_derive() {
+  [ -n "${GW_COMPOSITE:-}" ] || return 0
+  gw composite-doc "$RUN/composite.yaml" "$RUN/composite-context.json" || return 1
+  (cd "$DIST" && ./yano.sh appchain bindings compile "$RUN/composite.yaml" --plugins-directory "$DIST/plugins" \
+    --context "$RUN/composite-context.json") > "$GW_DIR/composite.ir.tmp" 2> "$RUN/composite-compile.log" \
+    || { cat "$RUN/composite-compile.log" >&2; return 1; }
+  grep -Eo '^[0-9a-f]{64,}$' "$GW_DIR/composite.ir.tmp" | tail -1 > "$GW_DIR/composite.ir"
+  rm -f "$GW_DIR/composite.ir.tmp"
+  [ -s "$GW_DIR/composite.ir" ] || { echo "the compiler printed no IR (see $RUN/composite-compile.log)" >&2; return 1; }
+  log "compiled the composite: component $GW_COMPOSITE, $(wc -c < "$GW_DIR/composite.ir") hex characters of binding IR"
+}
+
+# L1 time advances ADVANCE_S seconds (the NORMAL-mode exits need the 6 h exit delay behind them).
+pub_advance() {
+  note "L1 time advances ${ADVANCE_S:?} s"
+  advance "$ADVANCE_S"
+  until_true 300 anchor_fresh && note "    anchor after the advance: $(anchor_view a)"
+}
+
 kind_services() {
   if ! { pid=$(cat "$RUN/proxy.pid" 2>/dev/null) && kill -0 "$pid" 2>/dev/null; }; then
     "$GW" l1-proxy "$PROXY_PORT" "http://localhost:$HTTP_L/api/v1/" "localhost:$N2N_L" >> "$RUN/proxy.log" 2>&1 &
@@ -124,8 +146,8 @@ pub_prepare() {
 claim_is() { gw claim "$1" 2>/dev/null | jq -e --arg s "$2" '.status == $s' >/dev/null; }
 
 # P2: traffic past two checkpoint boundaries (K = 1000): transfers every 250 ms, one block each.
-pub_traffic() { # [target height, default 2 K + 200]
-  local want=${1:-$(( 2 * GW_DA_K + 200 ))} h
+pub_traffic() { # [target height, default TRAFFIC_TO or 2 K + 200]
+  local want=${1:-${TRAFFIC_TO:-$(( 2 * GW_DA_K + 200 ))}} h
   note "P2: transfers until the committed height passes $want (two checkpoint boundaries at K = $GW_DA_K)"
   while h=$(committed_height); [ "$h" -lt "$want" ]; do
     gw transfer-many user3 user4 1 1 $(( (want - h) < 400 ? (want - h) + 20 : 400 )) 250 2>/dev/null | tail -1 >> "$RUN/traffic.jsonl"

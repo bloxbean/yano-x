@@ -1,0 +1,180 @@
+# The data-availability drills (ADR-059 M4a criteria 12, 15 and 16)
+
+`devkit-exit-mode-demo.sh` runs these drills with `KIND=published` and `KIND=retention`; the drill steps live in
+`publication-drills.sh`. They run on the same private Yano devnet L1 as the exit-mode drills
+([`DEVKIT_EXIT_MODE_DEMO.md`](DEVKIT_EXIT_MODE_DEMO.md)), whose time advances on request: exit mode needs the 24 h
+heartbeat timeout, and store cleanup needs its 7-day stability rule. They are for QA only, and every key is a fixed,
+public devnet key. DevKit is not used.
+
+| Kind | Mode | HTTP L/A/B/C | N2N L/A/B/C | Keyset | L1 metadata proxy | Other services |
+|---|---|---|---|---|---|---|
+| `published` | `published`, K = 1000 | 7570–7573 | 13870–13873 | `0xc0` | 7580 | Kubo 7590 (API) / 7591 (gateway); static HTTP 7587 (F5); exit app 7586 |
+| `retention` | `member-retention`, receipts 365 days | 7575–7578 | 13875–13878 | `0xd0` | 7581 | — |
+
+As in the exit-mode harness, **L** produces the L1, **A** proposes and anchors, **B** relays exits and **C** owns
+settlement; the threshold is 2 of 3. App blocks are 250 ms apart, so the K = 1000 checkpoints come within minutes of
+steady traffic.
+
+## What the harness adds
+
+- **Chain settings from the environment** (`gw args`, applied by `start_node`):
+  - `GW_DA_MODE`, `GW_DA_K`, `GW_RECEIPTS_RETENTION`: the ledger's genesis settings
+    (`machines.asset-payments.data-availability.*`, `receipts.retention`), identical on every member;
+  - `GW_PUB_STORES` (or `GW_PUB_STORES_<NODE>` for one node): comma-separated store targets, `alias=file:<dir>`,
+    `alias=file-url:<readBaseUrl>` (a read-only file target over HTTP) or `alias=ipfs:<apiUrl>|<gatewayUrl>`, each
+    with optional `;<field>=<value>` target fields such as `independent=true`. They turn on
+    `anchor.publication.enabled` with `anchor.publication.stores`; `GW_PUB_MIN_RETRIEVABLE` (default 2);
+  - `EXTRA_APP_ARGS`: more `-D` settings for the next node start (the receipt drill's clock offset).
+- **The published kind's stores:** `a` and `b` are `file` stores under `RUN/stores`, and `k` is an IPFS store on a
+  local Kubo 0.9.1 started `--offline` in a fresh repository under `RUN/kubo` (`KUBO=<binary>`; the default is the
+  binary inside IPFS Desktop, run with its own `IPFS_PATH`, never the user's repository), declared
+  `independent=true`. `min-retrievable` is 2.
+- **An L1 metadata source for a Yano devnet.** A Yano node's `/api/v1/` serves neither `txs/{h}/cbor` nor
+  `txs/{h}/metadata/cbor`, which `gw publication` and the exit app's `--published` read the label-7015 pointers from
+  (Yaci Store on DevKit serves `metadata/cbor`, but this L1 is not DevKit). `gw l1-proxy <port> <L's /api/v1/>
+  <L's N2N>` forwards every request to L unchanged and answers `GET txs/{h}/metadata/cbor` itself: it finds the
+  block through `txs/{h}`, fetches that block from L over node-to-node block fetch, and returns the transaction's
+  metadata as Blockfrost rows (a single label's row carries the whole metadata map byte for byte). The readers check
+  every object against the pointer they read and the rebuilt root against the anchor datum, so the proxy is trusted
+  no further than L1. `GW_INDEXER` and the exit app's `--l1` point at it. `gw publication self-test` covers its rows.
+- `gw pointer <tx>` decodes a transaction's pointer; `gw transfer-many` paces transfers (one block each);
+  `gw cip30-wallet <user>` is the exit app's build-request wallet, so the exit app is driven headless through its API
+  (`/api/discover`, `/api/build`, `gw sign-tx`, `/api/submit`); the exit app builder runs as
+  `examples/exit-app/builder` `shadowJar` with `--ui false` (built with `-x bundleWeb -x buildWeb -x npmCi`).
+- **`wallet-export/`**: `export.ts` runs the payments client's own proof saving (`buildSavedProofs` over
+  `apiSources`, the code behind the "Exit proofs" panel and its Export button) headless and writes the same file;
+  `build-export.sh` bundles it with the rolldown an installed payments client already has (offline).
+- **A devnet clock offset for receipt retention.** Pruning follows app-block timestamps, and advancing L1 time does
+  not move them. `yano.app-chain.consensus.devnet-clock-offset-ms` (framework, test-only) moves the clock the engine
+  stamps and skew-checks blocks with; it is refused unless the L1 protocol magic is the devnet's 42, and every
+  member must run the same offset.
+
+## Run it
+
+```bash
+./gradlew :distribution:jvm:yanoXJvmDistZip -PskipSigning=true -x test
+mkdir -p /tmp/pub-dist && unzip -q distribution/jvm/build/distributions/yano-x-jvm-*.zip -d /tmp/pub-dist
+export DIST=$(ls -d /tmp/pub-dist/yano-x-jvm-*)
+./gradlew :examples:exit-app-builder:shadowJar -x bundleWeb -x buildWeb -x npmCi
+OUT=/tmp/pub-tool qa/harness/asset-gateway/build-tool.sh          # GW=/tmp/pub-tool/gw
+cp examples/exit-app/builder/build/libs/yano-x-exit-app-builder-*-all.jar /tmp/pub-tool/exit-app.jar
+(cd examples/payments-client && npm ci) && OUT=/tmp/pub-tool qa/harness/asset-gateway/wallet-export/build-export.sh
+export GW=/tmp/pub-tool/gw
+H=qa/harness/asset-gateway
+KIND=published RUN=/tmp/pub-published $H/devkit-exit-mode-demo.sh start
+for s in pub_prepare pub_traffic pub_verify pub_f1 pub_f2 pub_f3 pub_override pub_f5 pub_discover \
+         pub_cleanup pub_exit_mode pub_exit_accept; do
+  KIND=published RUN=/tmp/pub-published $H/devkit-exit-mode-demo.sh step $s
+done
+# NORMAL-mode exits from published data, on a composite (ADR-066) published chain whose relayer B is off, so the
+# reserved claim is still there for the user's own Exit once 6 h of L1 time have passed:
+export CHAIN=xm-published-2 GW_KEYSET=0xe0 GW_COMPOSITE=payments GW_B_RELAYS=false
+KIND=published RUN=/tmp/pub-composite $H/devkit-exit-mode-demo.sh start
+KIND=published RUN=/tmp/pub-composite $H/devkit-exit-mode-demo.sh step pub_prepare
+TRAFFIC_TO=1150 KIND=published RUN=/tmp/pub-composite $H/devkit-exit-mode-demo.sh step pub_traffic
+for s in pub_verify pub_advance pub_normal_exits pub_exit_mode; do   # pub_advance: ADVANCE_S=25200
+  ADVANCE_S=25200 KIND=published RUN=/tmp/pub-composite $H/devkit-exit-mode-demo.sh step $s
+done
+unset CHAIN GW_KEYSET GW_COMPOSITE GW_B_RELAYS
+KIND=retention RUN=/tmp/pub-retention $H/devkit-exit-mode-demo.sh start
+for s in ret_prepare ret_exit ret_exits ret_prune; do
+  KIND=retention RUN=/tmp/pub-retention $H/devkit-exit-mode-demo.sh step $s
+done
+```
+
+`GW_COMPOSITE=<component id>` compiles the composite with the distribution's `yano.sh appchain bindings compile`
+right after the deployment's scripts are published, as `devkit-composite-demo.sh` does. A pub_traffic step needs a
+checkpoint attested before verify: traffic until `anchor.publication.attestedCheckpointHeight` is set.
+
+Each step appends PASS/FAIL lines to `RUN/drill.log`. `stop` keeps the state (and stops Kubo and the proxy);
+`reset` deletes `RUN`.
+
+## The record of the run (2026-12-02)
+
+Distribution and tools built from `feat/m4a-drills` (Yano `0.1.0-pre20-9370f5a-SNAPSHOT`): the fixes listed under
+**Bugs found** were in place for every PASS below except where a line says otherwise. Evidence: each run's
+`RUN/drill.log` (PASS/FAIL lines with the samples), `RUN/node-*.log`, and the JSON files named below. Lines in a
+`drill.log` marked "void" or "aborted" record a harness mistake that was fixed before the step was rerun.
+
+### `published`, chain `xm-published-1` (standalone)
+
+K = 1000; stores `a`, `b` (file) and `k` (IPFS, Kubo 0.9.1 offline, `independent=true`); `min-retrievable` 2.
+Anchor bootstrap `2f492b57…`.
+
+| Drill | Result | Evidence |
+|---|---|---|
+| 12: published and byte-identical | PASS | 37 change sets, 2 checkpoint manifests and 2 parts in each of `a` and `b`, byte for byte the same (41 common objects at P3); members B and C's own exports equal the leader's (each member's signature also requires its own export's hash to equal the pointer's). The leader logs `change set 0..1 (1498 bytes) published and read back from 2 stores`. |
+| 12: members verify and co-sign; pointer on L1 | PASS | B and C each sent 36 witnesses with 0 refusals (37 PENDING answers while their own export ran). The first advance `5c298b3b…` carries `{contentHash cd9b4684…, size 1498, cid 01551220 0f7bb16c…, baseRoot 00…00}` under label 7015, read through `gw l1-proxy` (`gw pointer`). |
+| 12: checkpoint attested on L1 | PASS | Checkpoints at heights 1071 and 2031, attested by `50229fa3…` and `79035b2e…`; the latter's pointer carries `attestation {root d529da3d…, manifestHash fe31bee9…, size 542, cid 01551220 e9ff315d…}`. |
+| 12: `gw publication verify` | PASS | From stores `a`, `b`: target 2164, rebuilt from attested checkpoint `d529da3d…` (height 2031) plus 2 change sets, `matchesL1Datum`, 42 disclosed entries. From the IPFS gateway alone (by the CIDs L1 names): target 2210, 3 change sets, `matchesL1Datum`. |
+| 12: offline discovery | PASS | Every operator stopped (NORMAL mode). The exit app (no node, `--published file:stores/a`) rebuilt height 2433 from checkpoint `d529da3d…` and 22 change sets; for user2 it lists the `RESERVED` claim `89ad20d8…` (`NOT_YET`: exit delay), and for user1 it does not list the `PAID` claim `8353f82f…` (paid in `9255505c…`). |
+| 12: disclosed set covers exits | PASS | In exit mode, with every operator stopped, the exit app built from published data alone: user5's `BalanceExit` `93b9f3f3…` (17,997,600 USDM; one vault input) and user6's proved `Accept` `a9250646…` of a `CREDITED` deposit the stopped owner never accepted. The NORMAL-mode claim `Exit` and proved `Accept` are on `xm-published-2` below (on this chain the relayer B paid the never-batched claim once its exit delay passed, and the exit app's first proved `Accept` hit the wall-clock bug below). |
+| F1: two of three stores down, two required | PASS | Store `a` unreadable (`chmod 000`) and Kubo stopped. Over 320 s: anchored height stays 2321 (no non-heartbeat advance; the leader's target 2354 `FAILED`, `read back from 1 of 2 required stores (unreadable: a, k)`); heartbeats continue (`anchorUpdatedAtMs` 1796198154000 → 1796198394000); `rootAgeMs` reaches 234,869; user4's withdrawal claim `c7c7802d…` stays `RESERVED` above the anchored height; `backfillPending` and `independentStoreLagging` true. |
+| F2: recovery | PASS | The pinned target 2354 anchored 156 s after the stores returned (the leader's publication backoff had reached its 5-minute cap during the outage); the waiting claim was then `PAID` (`486c9f31…`). |
+| F3: one of three down | PASS | Kubo alone stopped: anchored 2361 → 2385, `storeUp.k` false. |
+| F4: the override, then backfill | PASS | Same outage. Override on the leader A only: members B and C answer PENDING, and their status shows `lastPendingReason: "read back from 1 of 2 stores (unreadable: k, a)"` with `lastPendingTargetHeight` 2389. Override on B too: 2387 → 2389 anchored from store `b` alone (`ddf1ee44…`, pointer size 1489), B's `overriddenSignatures` 2 and its WARN `signing anchor target 2389 under the publication override`; C stays PENDING. A's trust label: `reduced guarantee: an independent store lacks recent change sets until backfill completes`. After recovery and `DELETE` of both overrides, backfill ran: `backfillPending` and `independentStoreLagging` false, the notice is gone, and the IPFS store alone rebuilds the anchored root (19 change sets after the checkpoint). |
+| F5 (D4): members cannot read, the leader can | PASS | B and C restarted reading `a` and `b` only through a local static HTTP server (read-only `file` targets with `read-base-url`); they verify (2424 → 2426), and B logs the demo warning `every publication store of this node is a local file store`. Server stopped: B answers PENDING, `lastPendingReason: "read back from 0 of 2 stores (unreadable: b, a)"`, retried with backoff, while the leader's `storeUp` stays all true; no advance. Heartbeat `7877e7c1…` (height 2426) was co-signed by B while B still answered PENDING for target 2433. Server back: target 2433 anchored (`d1816518…`) 242 s later, B's reads served at 16:16:56. The drill's first 240-s window ended before the anchor was due in L1 time, so its heartbeat line printed FAIL; the window is now 360 s. The cached-VERIFIED half of D4 is covered by `AnchorPublicationGateTest` (a member that verified signs again with a store down). |
+| 13 (task's): cleanup and IPFS-only restore | PASS | Dry run before 7 days refused: `the newest kept checkpoint (height 2031) has been L1-stable for 0 h, less than 7 days`. L1 time advanced 605,000 s (the leader kept heartbeating; nobody entered exit mode). Dry run: keeps 2031 and 1071, lists 40 objects; `--yes` deleted 20 change sets from each file store (57 → 37); the cleaned stores still rebuild the anchored root from checkpoint 2031 (23 change sets). `gw publication fetch` from the IPFS gateway alone copied 61 objects, 0 missing, and verified the anchored root. In exit mode: `cleanup refuses: the domain is in exit mode (on L1)`. |
+| 6: exit with published data | PASS | Every operator stopped; L1 time advanced 24 h + 10 min; `EnterExitMode(stale)` `45d3566b…`, frozen height 2439, root `fe0d1b7b…`. The exit app (`--published file:stores/a`, no node) rebuilt the frozen root from checkpoint `d529da3d…` and 24 change sets and built user5's `BalanceExit` `93b9f3f3…`, signed by user5 and submitted through its API. `gw publication verify --checkpoint-interval 1000`: `matchesL1Datum` and `matchesFrozenRoot`. |
+| 12: forced burn, trigger (b) during an outage, 1 GiB step cap, slow verification, unattestable checkpoint, handovers (13) | SKIPPED | Not in this run. The unit and integration suites cover the gate rules (G1 step cap, D1, G8); the network-free live drills above do not. |
+| 12: mainnet domain without an independent store | NOT CONCLUSIVE | A member restarted with `address-network-id=1` refused to start (`PLUGIN_ACTIVATION_FAILED` from `asset-payments`) both without and with an independent target: the devnet deployment (testnet addresses, magic 42) cannot form a valid mainnet domain, and the refusal reason is not logged. `AssetPaymentsCoSignerStartupTest` covers the rule. |
+
+### `published`, chain `xm-published-2` (composite, relayer B off)
+
+The payments ledger as component `payments` of a declarative composite (`GW_COMPOSITE=payments`; the node reports
+state machine `declarative-composite`, and the payments trust view reports `published`, K = 1000). Same stores and
+`min-retrievable`. Anchor bootstrap `905bfe54…`.
+
+| Drill | Result | Evidence |
+|---|---|---|
+| 12 on a composite | PASS | Stores `a` and `b` hold the same 22 objects; B and C sent 19 witnesses each, 0 refusals; checkpoint 1064 attested by `a2922d59…`; `gw publication verify` from `a`, `b` and from the IPFS gateway alone rebuild height 1118 from checkpoint `80abd1f5…` (`matchesL1Datum`). |
+| 12: NORMAL-mode claim `Exit` and proved `Accept` from published data, every node offline | PASS | L1 time advanced 7 h (past the 6 h exit delay). Owner C stopped, user6 deposited (`CREDITED`), then A and B stopped. The exit app (no node; `--published file:stores/b` and the IPFS gateway) rebuilt height 1163 from checkpoint `80abd1f5…` and 3 change sets and built, for user2, the `Exit` of `RESERVED` claim `169a5aa0…` (`a619dc5d…`, NORMAL mode) and, for user6, the proved `Accept` of its own deposit (`0de7e975…`); both on L1 (blocks 1072 and 1076). |
+| 6 on a composite | PASS | 24 h 10 min advanced; `EnterExitMode(stale)` `5367f9d1…`, frozen height 1163; the exit app built user5's `BalanceExit` `705d5fd3…` (20,000,000 USDM) from published data; `gw publication verify` matches the frozen root; cleanup refuses in exit mode. |
+
+### `retention`, chain `xm-retention-1` (standalone)
+
+`member-retention`, `receipts.retention=365`.
+
+| Drill | Result | Evidence |
+|---|---|---|
+| 16: receipt proved under the L1 anchor | PASS | user3's transfer `e168ecc4…` (height 19): `gw receipt` → `proofValid`, `rootL1Matched`, `verified`. |
+| 15: one member organization serves proofs | PASS | Exit mode by trigger (a) (`54d71e15…`, frozen height 23, root `0b7a863d…`) after every operator stopped and 24 h 10 min of L1 time. With only A running, user3's ADA `BalanceExit` `23c9a3bc…` from A's proofs. |
+| 15: saved proofs only, Accept then BalanceExit | PASS | Before the freeze, owner C stopped: user2's deposit `4de71253…#0` stayed `CREDITED`, and user2 (10 USDM) and user3 (9 USDM) paid user1, so user1's 29 USDM exceeded the vault's 20 USDM of accepted custody. B stopped (no quorum), and the payments client's own proof saving (`wallet-export`, `buildSavedProofs`) saved user1's set at the anchored height 23, which became the frozen height: 5 proofs, including user2's deposit record. With A, B and C stopped: `balance-exit` before accepting is refused (`the vault's accepted custody does not cover this balance`); `accept-proved` from user1's saved set accepted user2's output (`d5f1a0f6…`); `balance-exit` from the saved set paid 29,000,000 USDM (`5bc7a919…`, three vault inputs, user2's among them). |
+| 15: deposit refund from saved proofs (R12) | PASS | user12 (never registered) deposited 2.5 USDM → `UNCREDITED`; its saved set (2 proofs) refunded it with every operator stopped (`7131bcc4…`). |
+| 16: retention pruning by app-block time | PASS | A, B and C restarted with `consensus.devnet-clock-offset-ms=31622400000` (366 days). The next block (height 26) is stamped 1827820315687, a year and a day ahead of the wall clock, and pruned the year-old leaves in exit mode (G9). user3's receipt: by id `found: false, status: NOT_INDEXED`; by its saved height 19 and ordinal 0, HTTP 410 `PRUNED` ("a saved proof still verifies against its own anchor"). `~ox/root/19` is `ABSENT` at the tip and still `PRESENT` at the frozen height 23. A `forever` chain keeps no queue: `~ox/queue-meta` is absent on `xm-published-1` and present on `xm-retention-1`. |
+
+### Bugs found and fixed
+
+| Commit | Found by | Fix |
+|---|---|---|
+| `fix(cardano): reaching min-retrievable stops the wait, not a slower store's write` | The leader logged `publication write to store 'k' failed` on every advance and showed `storeUp.k=false` with Kubo healthy | Once the fast `file` stores counted toward `min-retrievable`, `StatePublicationWorker.publish` cancelled the Kubo `add` in flight, so the third store (here the independent one) got its copy only from backfill and mirrors, and a false store-unreachable alert stood on every advance. The quorum now ends the wait only; the deadline still cancels. Test: `AnchorPublicationGateTest.reachingTheQuorumDoesNotCancelASlowerStoresWrite`. After the fix, `storeUp.k` stays true and no write fails. |
+| `fix(exit-app): judge time by the L1 tip where it is ahead of this machine's clock` | P6 on the time-advanced L1: the exit app's proved `Accept` was refused by L1 | The builder took "now" for validity windows, exit delays and trigger readiness from the wall clock, so its window ended 600,000 slots before the L1 tip. It now uses the L1 tip's time where that is ahead (a machine clock behind L1 fails the same way). Test: `L1ClockTest`. |
+| `feat(cardano): the anchor status shows a member's standing publication-check PENDING reason` (requested) | The PENDING reason naming unreadable stores was DEBUG-only | `anchor.publication.lastPendingReason`, `lastPendingTargetHeight`, `lastPendingSinceMs`; INFO log when the reason changes; cleared by the next SIGN or REFUSED. Test: `theStatusShowsTheLatestPendingReasonUntilTheMemberSigns`. Used in F4 and F5. |
+| `feat(framework): a devnet-only app-block clock offset…` and `fix(framework): the devnet clock offset is consensus.devnet-clock-offset-ms` | Drill F12 needs app-block time past a year | Added `yano.app-chain.consensus.devnet-clock-offset-ms` (design §10.3 names `devnet.clock-offset-ms`, but the runtime forwards only known namespaces, so the first run had no effect). Test: `DevnetClockOffsetTest`. |
+
+Harness defects found by the runs and fixed in the harness commits: Kubo was stopped through its wrapper's pid
+(now by its listening port), F1 picked the wrong claim, and the exit app's jar was replaced under a running builder.
+
+### Observations (not changed)
+
+- The exit app's `POST /api/discover` reports `proofSource: {nodes: true}` when its proofs come from published data
+  with no node configured (`PublishedState` is a `Nodes` source); `/api/manifest` reports the sources correctly
+  (`nodes: false, published: true`), and the page reads the manifest.
+- The override WARN prints `override until OptionalLong[…]`.
+- `gw publication verify` falls back to K = 86,400 when no node answers the trust view; pass
+  `--checkpoint-interval` when every node is offline (it then still rebuilds, from the bootstrap, if the change sets
+  are there).
+- A Yano node's `txs/{h}/utxos` lists no reference inputs and `/api/v1/` serves no transaction CBOR or metadata;
+  `gw l1-proxy` fills both for the drills (Yaci Store on DevKit serves `txs/{h}/metadata/cbor`).
+
+### What remains
+
+- **The network gate (ADR-059 §8 (14)):** the `published` drill against the pinned RustFS and Kubo 0.42.0 images,
+  with the CID golden vectors checked against both pinned Kubo versions. It pulls images, so it needs the
+  maintainer's permission. Here the in-house CIDs matched the local Kubo 0.9.1 (`KuboOfflineCidTest` with
+  `-Dyano.ipfs.binary`, and every IPFS-only rebuild above), and `s3` was not exercised.
+- **Not drilled live:** a forced burn from published data; trigger (b) under heartbeats during a store outage, then
+  `BalanceExit`; the stepwise catch-up past the 1 GiB step cap (F13); slow verification with a pinned target (F6,
+  beyond the pinned targets that F2 and F5 anchored after their outages); an unattestable checkpoint delaying
+  anchoring; the planned and unplanned leader handovers, with a pending membership handoff and with the standby
+  writing to other stores (criterion 13, F7–F9); the mainnet refusal (see above).
