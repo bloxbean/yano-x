@@ -7,7 +7,7 @@ import { formatUnits } from '../../lib/amounts';
 import { addressToBech32 } from '../../lib/bech32';
 import { short, vaultLabel } from '../../lib/display';
 import {
-  decodeDepositValue, decodeIssuerReceiptValue, decodeReceiptValue, decodeMessage, KIND_LABELS, type DecodedTx, type Outcome
+  decodeDepositValue, decodeIssuerReceiptValue, decodeMessage, KIND_LABELS, type DecodedTx, type Outcome
 } from '../../lib/explorer';
 import { fromHex } from '../../lib/hex';
 import { credentialFromAddress } from '../../lib/intents';
@@ -16,6 +16,7 @@ import { blockHref } from '../../route';
 import { usePayments } from '../../state';
 import { Badge, Copy, EmptyState, ErrorBox, Facts, Mono, Skeleton } from '../../ui';
 import { ProofCheck, Stepper } from '../common';
+import { ReceiptProof } from '../ReceiptProof';
 import { AccountId, OwnerAddress, ownerLabel, useNetworkId } from '../ids';
 import { lifecycleBadge, lifecycleNote, lifecycleSteps } from '../Withdrawals';
 import { Panel } from './Explorer';
@@ -245,11 +246,6 @@ function RecordPanel({ tx, outcome, raw, error }: { tx: DecodedTx; outcome?: Out
         rows = [['Outcome', value.outcome], ['Reason', value.reason || '—'], ['Action', value.action],
           ['Command id', <Mono className="break-all text-[11px]">{value.commandId}</Mono>],
           ['Decided at height', String(value.height)]];
-      } else if (tx.intentId) {
-        const value = decodeReceiptValue(valueHex);
-        rows = [['Outcome', value.outcome], ['Reason', value.reason || '—'], ['Action', value.action],
-          ['Account', <AccountLink id={value.accountId} networkId={networkId} />], ['Amount', `${value.amount} base units`],
-          ['Executed at height', String(value.height)]];
       } else {
         const value = decodeDepositValue(valueHex);
         const vault = info?.vaults.find((entry) => entry.vaultId === tx.vaultId);
@@ -261,10 +257,17 @@ function RecordPanel({ tx, outcome, raw, error }: { tx: DecodedTx; outcome?: Out
       rows = [];
     }
   }
+  const verified = outcome?.receipt?.check.receipt;
+  if (verified) {
+    rows = [['Outcome', verified.outcome], ['Reason', verified.reason || '—'], ['Action', verified.action],
+      ['Account', <AccountLink id={verified.accountId} networkId={networkId} />],
+      ['Amount', `${verified.amount} base units`], ['Executed at height', String(verified.height)]];
+  }
   const claims = Array.isArray(receipt?.withdrawals) ? receipt.withdrawals : [];
   return (
     <Panel title={tx.issuer ? 'Issuer receipt' : tx.intentId ? 'Receipt' : 'Deposit record'} icon={<ReceiptText size={17} className="text-accent" />}
-      data-testid="record-panel" aside={<span className="text-[11px] text-faint">state record, as reported by the node</span>}>
+      data-testid="record-panel" aside={<span className="text-[11px] text-faint">{tx.intentId && !tx.issuer ? 'outcome record, verified here'
+        : 'state record, as reported by the node'}</span>}>
       <div className="space-y-3 p-4">
         <div className="flex flex-wrap items-center gap-2">
           <OutcomeBadge tx={tx} outcome={outcome} error={error} />
@@ -272,6 +275,15 @@ function RecordPanel({ tx, outcome, raw, error }: { tx: DecodedTx; outcome?: Out
             ? 'text-rose' : 'text-muted')} data-testid="record-text">{outcome.text}</span>}
         </div>
         {rows.length > 0 && <Facts rows={rows} data-testid="record-facts" />}
+        {outcome?.receipt && (
+          <div className="space-y-1">
+            <ReceiptProof intentId={outcome.receipt.intentId} source={outcome.receipt.source}
+              view={outcome.receipt.view} />
+            <p className="text-[11px] text-faint">The values above are decoded from the receipt record whose outcome
+              proof verified in this browser, for this chain's receipt source and the intent id derived here from the
+              message, so the proof cannot be for another one.</p>
+          </div>
+        )}
         {outcome?.fact && (
           <div className="space-y-1">
             <ProofCheck fact={outcome.fact} label={tx.issuer ? 'Verify issuer receipt' : tx.intentId ? 'Verify receipt'

@@ -1,6 +1,7 @@
 /**
  * Explorer fixtures captured from a DevKit devnet chain (payments-devkit-1, e2e/devkit-node.sh): an L1 deposit
- * observation, an owner-signed withdrawal, and the receipt and deposit record views the domain API returned for them.
+ * observation, an owner-signed withdrawal, and the deposit record view the domain API returned for it. Receipts are
+ * outcome records since ADR-059 r28: their fixtures are the shared vectors (receiptVectors.ts).
  */
 import type { ChainMessage } from '../lib/chain';
 
@@ -28,6 +29,5 @@ export const WITHDRAW_MESSAGE = message(10, 0, 'dc38b6caa4d9ce005346360264e05180
 export const WITHDRAW_INTENT_ID = '0604fd66e38e226d7598581343339f989c0ed6b57ad69e80eb1e09cb076d2910';
 export const DEPOSIT_ID = '0629e8076c56c4afc61622d512cb42f53c3c6b92d54a5e6be4b8e29a2c8294a6';
 
-export const WITHDRAW_RECEIPT = {"chainId": "payments-devkit-1", "intentId": "0604fd66e38e226d7598581343339f989c0ed6b57ad69e80eb1e09cb076d2910", "committed": {"stateRoot": "2804921c0d5afb6ca74e3ab93ac12eb92af90a30f9d8116818c492a095b68e55", "height": 10}, "found": true, "proof": {"keyHex": "61702f726563656970742f0604fd66e38e226d7598581343339f989c0ed6b57ad69e80eb1e09cb076d2910", "valueHex": "890158200604fd66e38e226d7598581343339f989c0ed6b57ad69e80eb1e09cb076d2910581cb9e031e9e7d3b9f59ae65f06806088f9a71dd66626c116b8ead072e672524551554553545f5749544844524157414c8240401a3b9aca0000600a", "height": 10, "proofPath": "app-chain/chains/payments-devkit-1/state/proof/61702f726563656970742f0604fd66e38e226d7598581343339f989c0ed6b57ad69e80eb1e09cb076d2910?height=10"}, "receipt": {"accountId": "b9e031e9e7d3b9f59ae65f06806088f9a71dd66626c116b8ead072e6", "action": "REQUEST_WITHDRAWAL", "asset": {"policyId": "", "assetName": "", "unit": "lovelace", "ada": true}, "amount": "1000000000", "outcome": "ACCEPTED", "reason": "", "height": 10}};
 
 export const DEPOSIT_RECORD = {"chainId": "payments-devkit-1", "depositId": "0629e8076c56c4afc61622d512cb42f53c3c6b92d54a5e6be4b8e29a2c8294a6", "committed": {"stateRoot": "2804921c0d5afb6ca74e3ab93ac12eb92af90a30f9d8116818c492a095b68e55", "height": 10}, "found": true, "proof": {"keyHex": "61702f6465706f7369742f0629e8076c56c4afc61622d512cb42f53c3c6b92d54a5e6be4b8e29a2c8294a6", "valueHex": "910158200629e8076c56c4afc61622d512cb42f53c3c6b92d54a5e6be4b8e29a2c8294a6582005599f61be9ad060edb28e3064d144a319a1b28f03191d58ef3a8620e0a5016658203f9db60cb6b5b4d9c0f9d0f45956844d1b3ba30e5718ecee84056ec92e200d050019d08c01000109581cb9e031e9e7d3b9f59ae65f06806088f9a71dd66626c116b8ead072e61a017d78401a017d784000582017e60b30e2dca0970917bcff0591b70e58d5a5739e8b2f42677dd5687d8771360000", "height": 10, "proofPath": "app-chain/chains/payments-devkit-1/state/proof/61702f6465706f7369742f0629e8076c56c4afc61622d512cb42f53c3c6b92d54a5e6be4b8e29a2c8294a6?height=10"}, "deposit": {"status": "UNCREDITED", "reason": "UNKNOWN_BENEFICIARY", "shape": "DEPOSIT", "beneficiary": "b9e031e9e7d3b9f59ae65f06806088f9a71dd66626c116b8ead072e6", "slot": 53388, "height": 1, "registeredQuantity": "25000000", "lovelace": "25000000", "creditedAmount": "0", "creditedLovelace": "0"}};

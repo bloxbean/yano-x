@@ -4,11 +4,13 @@ import clsx from 'clsx';
 import { ArrowDownToLine, ArrowUpFromLine, History, KeyRound, PackageCheck, Send, Undo2, UserPlus, XCircle } from 'lucide-react';
 import { short } from '../lib/display';
 import { describeCode } from '../lib/errors';
+import { receiptSource } from '../lib/receipts';
 import { intentState, receiptQuery, useForcedTransfers, usePayments, type Activity, type IntentActivity }
   from '../state';
 import { ForcedTransfers } from './Controls';
 import { Badge, Card, EmptyState, LiveDot } from '../ui';
-import { ProofCheck, Stepper, type Step } from './common';
+import { Stepper, type Step } from './common';
+import { ReceiptProof } from './ReceiptProof';
 import { DepositTracker } from './flows/DepositFlow';
 import { RefundHint } from './HeldDeposits';
 
@@ -63,8 +65,9 @@ function ActivityCard({ item }: { item: Activity }) {
 }
 
 function IntentCard({ item }: { item: IntentActivity }) {
-  const { api, now } = usePayments();
-  const receipt = useQuery({ ...receiptQuery(api!, item), enabled: !!api });
+  const { api, now, info } = usePayments();
+  const source = receiptSource(info);
+  const receipt = useQuery({ ...receiptQuery(api!, item, source), enabled: !!api });
   const state = intentState(item, receipt, now);
   const Icon = ICONS[item.action] ?? Send;
   const session = item.fields.some(([label]) => label === 'Signed by');
@@ -104,8 +107,8 @@ function IntentCard({ item }: { item: IntentActivity }) {
           <p className="text-xs text-rose" data-testid="outcome-detail">{describeCode(state.reason) ?? 'The ledger rejected it.'}</p>
         )}
         {state.state === 'unavailable' && (
-          <p className="text-xs text-amber" data-testid="outcome-detail">Unavailable: the receipt could not be read.
-            Still checking.</p>
+          <p className="text-xs text-amber" data-testid="outcome-detail">Unavailable: {state.reason
+            ?? 'the receipt could not be read.'} Still checking.</p>
         )}
         {state.state === 'expired' && (
           <p className="text-xs text-rose" data-testid="outcome-detail">Not executed before it expired (refused at
@@ -114,7 +117,7 @@ function IntentCard({ item }: { item: IntentActivity }) {
         {state.state === 'accepted' && item.action === 'RELEASE_DEPOSIT' && item.deposit && (
           <RefundHint deposit={item.deposit} />
         )}
-        {final && <ProofCheck fact={state.fact} label="Verify receipt" />}
+        {final && <ReceiptProof intentId={item.intentId} source={source} view={state.receipt} />}
       </div>
     </Card>
   );

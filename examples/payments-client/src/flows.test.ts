@@ -7,7 +7,7 @@ import {
 import { ControlsRefusal, statusRefusal, transferRefusal, withdrawalRefusal } from './lib/controls';
 import { ISSUER_VECTORS } from './test/issuerVectors';
 import { describeCode, errorMessage } from './lib/errors';
-import { receiptKeyHex } from './lib/explorer';
+import { RECEIPT_VECTORS as RV } from './test/receiptVectors';
 import { depositQuery, EXPIRY_GRACE_MS, intentState, receiptQuery } from './state';
 import { ApiError, type AccountControlsView, type AccountKycView, type AssetControlStatus, type AssetInstructions, type DepositLookup,
   type PaymentsApi } from './lib/api';
@@ -349,25 +349,30 @@ describe('held deposits (ADR-065 D8, D9, D13)', () => {
     expect(ctx.review).not.toHaveBeenCalled();
   });
 
-  it('accepts a claim\'s receipt only as its own intent id and action, on an honest node whose proof route fails '
-    + '(W63)', async () => {
-    const intent = '5a'.repeat(32);
-    const receipt = { accountId: ACCOUNT.accountId, action: 'CLAIM_DEPOSIT', amount: '0', outcome: 'ACCEPTED',
-      reason: '', height: 9 };
-    const view = (extra: Record<string, unknown> = {}) => ({ intentId: intent, found: true, receipt,
-      committed: { height: 9, stateRoot: '3c'.repeat(32) },
-      proof: { keyHex: receiptKeyHex(intent), valueHex: 'ab', height: 9, proofPath: '' }, ...extra });
+  it('accepts a receipt only as its own intent id and action, once its outcome proof verifies here, on an honest node'
+    + ' whose proof route fails (W63, ADR-059 D14)', async () => {
+    const entry = RV.receipts[0];
+    const intent = entry.intentId;
+    const action = entry.receipt.action;
+    const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
     const node = (answer: unknown) => ({ receipt: vi.fn(async () => answer),
       proof: vi.fn(async () => { throw new Error('proof route down'); }) });
-    const honest = node(view());
-    expect((await readReceipt(honest as unknown as PaymentsApi, intent, 'CLAIM_DEPOSIT')).receipt?.outcome)
-      .toBe('ACCEPTED');
+    const honest = node(entry.response);
+    const read = await readReceipt(honest as unknown as PaymentsApi, intent, action);
+    expect(read.verified?.receipt.outcome).toBe('ACCEPTED');
     expect(honest.proof).not.toHaveBeenCalled();
-    expect((await readReceipt(node(view({ found: false, receipt: undefined })) as unknown as PaymentsApi, intent,
-      'CLAIM_DEPOSIT')).found).toBe(false);
-    for (const other of [view({ intentId: '5b'.repeat(32) }), view({ receipt: { ...receipt, action: 'TRANSFER' } })]) {
-      await expect(readReceipt(node(other) as unknown as PaymentsApi, intent, 'CLAIM_DEPOSIT')).rejects.toThrow();
+    expect((await readReceipt(node({ ...RV.notIndexed, intentId: intent }) as unknown as PaymentsApi, intent, action))
+      .found).toBe(false);
+    const tampered = clone(entry.response);
+    tampered.proof!.stateProofWireHex = tampered.proof!.stateProofWireHex.slice(0, -2);
+    const composite = clone(entry.response);
+    composite.source = 'payments';
+    for (const other of [{ ...entry.response, intentId: '5b'.repeat(32) }, tampered, composite]) {
+      await expect(readReceipt(node(other) as unknown as PaymentsApi, intent, action)).rejects.toThrow();
     }
+    await expect(readReceipt(honest as unknown as PaymentsApi, intent, 'TRANSFER')).rejects.toThrow(/another action/);
+    // The expected source is the chain's, never the answer's.
+    await expect(readReceipt(honest as unknown as PaymentsApi, intent, action, 'payments')).rejects.toThrow();
   });
 
   it('states reasons as facts: no claim, release or refund advice in a reason\'s text (W64)', () => {
@@ -494,8 +499,7 @@ describe('held deposits (ADR-065 D8, D9, D13)', () => {
 describe('intent state from its receipt read (A29)', () => {
   const item = { intentId: '5a'.repeat(32), action: 'CLAIM_DEPOSIT' as const, title: 't', fields: [],
     notAfterMs: 1_000, kind: 'intent' as const, id: 'i', createdAtMs: 0 };
-  const absence = { intentId: item.intentId, committed: { height: 9, stateRoot: '3c'.repeat(32) }, found: false,
-    proof: { keyHex: receiptKeyHex(item.intentId), valueHex: null, height: 9, proofPath: '' } };
+  const absence = { ...RV.notIndexed, intentId: item.intentId };
   const late = 1_000 + EXPIRY_GRACE_MS + 1;
 
   it('is expired only on an absence read after expiry and grace; a failed read is unavailable', () => {
@@ -519,14 +523,11 @@ describe('an honest node whose proof route is down', () => {
     const api = { chainId: 'c', proof: down, deposit: vi.fn(async () => ({ found: true,
       depositId: HELD_NEWT.depositId, deposit: HELD_NEWT.deposit, proof: HELD_NEWT.proof, recovery: HELD_NEWT.recovery,
       scope: { vaultId: NEWT_LANE_ID, kind: 'LANE' }, committed: OPEN_INFO.committed })),
-    receipt: vi.fn(async (id: string) => ({ intentId: id, found: true, committed: OPEN_INFO.committed,
-      proof: { keyHex: receiptKeyHex(id), valueHex: 'ab', height: 7, proofPath: '' },
-      receipt: { accountId: ACCOUNT.accountId, action: 'CLAIM_DEPOSIT', amount: '0', outcome: 'ACCEPTED', reason: '',
-        height: 7 } })) } as unknown as PaymentsApi;
+    receipt: vi.fn(async () => RV.receipts[0].response) } as unknown as PaymentsApi;
     const tracked = await depositQuery(api, OPEN_INFO, item).queryFn();
     expect(tracked.found).toBe(true);
     expect(tracked.deposit?.reason).toBe('PENDING_LISTING');
-    const intent = { intentId: '5a'.repeat(32), action: 'CLAIM_DEPOSIT' as const, title: 't', fields: [],
+    const intent = { intentId: RV.receipts[0].intentId, action: 'REGISTER_ACCOUNT' as const, title: 't', fields: [],
       notAfterMs: 0, kind: 'intent' as const, id: 'i', createdAtMs: 0 };
     const receipt = await receiptQuery(api, intent).queryFn();
     expect(intentState(intent, { data: receipt }, 1).state).toBe('accepted');

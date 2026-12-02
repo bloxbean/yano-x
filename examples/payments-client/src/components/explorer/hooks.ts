@@ -11,6 +11,7 @@ import {
   contextOf, decodeMessage, depositOutcome, issuerReceiptOutcome, receiptOutcome, type DecodeContext, type DecodedTx,
   type Outcome
 } from '../../lib/explorer';
+import { receiptSource } from '../../lib/receipts';
 import { usePayments } from '../../state';
 
 export type StreamMode = 'connecting' | 'live' | 'polling';
@@ -168,7 +169,8 @@ const TERMINAL = new Set(['accepted', 'rejected', 'credited', 'uncredited', 'non
  * behind the message's block. Undefined while loading, and for messages that have no ledger record to check.
  */
 export function useOutcome(tx: DecodedTx): { outcome?: Outcome; error?: boolean; raw?: unknown } {
-  const { api } = usePayments();
+  const { api, info } = usePayments();
+  const source = receiptSource(info);
   const intent = !!api && !!tx.intentId;
   const deposit = !!api && tx.kind === 'deposit' && !!tx.depositId && !!tx.vaultId && !!tx.l1TxId
     && tx.outputIndex !== undefined;
@@ -178,7 +180,7 @@ export function useOutcome(tx: DecodedTx): { outcome?: Outcome; error?: boolean;
     queryFn: () => api!.receipt(tx.intentId!),
     enabled: intent,
     refetchInterval: (query) => intent && query.state.data ? refetch(receiptOutcome(tx.intentId!, tx.height,
-      query.state.data)) : false,
+      query.state.data, source)) : false,
   });
   const record = useQuery({
     queryKey: ['x-deposit', api?.chainId, tx.vaultId, tx.l1TxId, tx.outputIndex],
@@ -200,7 +202,7 @@ export function useOutcome(tx: DecodedTx): { outcome?: Outcome; error?: boolean;
       issued.data) : undefined, error: issued.isError, raw: issued.data };
   }
   if (intent) {
-    return { outcome: receipt.data ? receiptOutcome(tx.intentId!, tx.height, receipt.data) : undefined,
+    return { outcome: receipt.data ? receiptOutcome(tx.intentId!, tx.height, receipt.data, source) : undefined,
       error: receipt.isError, raw: receipt.data };
   }
   if (deposit) {

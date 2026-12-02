@@ -15,7 +15,8 @@
  *
  * Every input is node data. A body is decoded only up to MAX_BODY_BYTES and MAX_DEPTH, every error is caught, and
  * a message that does not decode is an "unknown message" with its topic and size. Nothing decoded here is verified:
- * only a state proof of the receipt or deposit record makes an outcome verified, and the explorer says so.
+ * a receipt's outcome proof (verified here, ADR-059 D14) or a deposit record's state proof makes an outcome
+ * verified, and the explorer says so.
  */
 import { encode, readAll, type Item } from './cbor';
 import { MAX_BODY_BYTES, type ChainMessage } from './chain';
@@ -23,7 +24,9 @@ import { parseCoseSign1 } from './cose';
 import { describeCode } from './errors';
 import { fromHex, toHex } from './hex';
 import { ACTIONS, INTENT_TAG, INTENT_TOPIC, intentId as computeIntentId, type IntentDomain } from './intents';
+import type { ReceiptView } from './api';
 import type { Fact } from './proof';
+import { checkReceipt, notIndexedText, type ReceiptCheck } from './receipts';
 
 /** Deeper than any form above (the session limits are three levels down). */
 export const MAX_DEPTH = 8;
@@ -652,7 +655,6 @@ export function involves(tx: DecodedTx, accountId: string): boolean {
 // ------------------------------------------------------------------ outcomes bound to the message
 
 const ascii = new TextEncoder();
-export const receiptKeyHex = (intentId: string): string => toHex(ascii.encode('ap/receipt/')) + intentId;
 export const depositKeyHex = (depositId: string): string => toHex(ascii.encode('ap/deposit/')) + depositId;
 export const issuerReceiptKeyHex = (vaultId: string, commandId: string): string =>
   toHex(ascii.encode('ap/issuer-receipt/')) + vaultId + commandId;
@@ -705,34 +707,6 @@ export function decodeForcedTransferValue(valueHex: string): ForcedTransferValue
     vaultId: toHex(bytes(items[1], 'vault id', 32)), commandId: toHex(bytes(items[2], 'command id', 32)),
     from: toHex(bytes(items[3], 'from', 28)), to: toHex(bytes(items[4], 'to', 28)), amount: uint(items[5], 'amount'),
     reasonHash: toHex(bytes(items[6], 'reason hash', 32)), height: small(items[7], 'height'),
-  };
-}
-
-export interface ReceiptValue {
-  intentId: string;
-  accountId: string;
-  action: string;
-  amount: bigint;
-  outcome: 'ACCEPTED' | 'REJECTED';
-  reason: string;
-  height: number;
-}
-
-/** ReceiptV1 [1, intent_id, account_id, action, asset / [], amount, outcome, reason, height] from its state value. */
-export function decodeReceiptValue(valueHex: string): ReceiptValue {
-  const items = array(readBounded(fromHex(valueHex)), 9, 9, 'the receipt record is malformed');
-  if (uint(items[0], 'receipt version') !== 1n) fail('unknown receipt version');
-  array(items[4], 0, 2, 'receipt asset');
-  const outcome = small(items[6], 'receipt outcome');
-  if (outcome > 1) fail('receipt outcome');
-  return {
-    intentId: toHex(bytes(items[1], 'receipt intent id', 32)),
-    accountId: toHex(bytes(items[2], 'receipt account', 28)),
-    action: text(items[3], 'receipt action'),
-    amount: uint(items[5], 'receipt amount'),
-    outcome: outcome === 0 ? 'ACCEPTED' : 'REJECTED',
-    reason: text(items[7], 'receipt reason'),
-    height: small(items[8], 'receipt height'),
   };
 }
 
@@ -789,6 +763,8 @@ export interface Outcome {
   text: string;
   /** The state fact a Verify check proves: the record's key and value at the view's height and root. */
   fact?: Fact;
+  /** An intent's receipt (ADR-059 D14): an outcome record whose proof verified in this browser. */
+  receipt?: { intentId: string; source: string; view: ReceiptView; check: Extract<ReceiptCheck, { ok: true }> };
 }
 
 interface RecordView {
@@ -810,36 +786,35 @@ function wellFormed(view: unknown): view is RecordView {
 }
 
 /**
- * The outcome of an intent from its receipt view. The view must be for this intent's receipt key, and the outcome is
- * read from the record value the proof covers (not the view's JSON), whose intent id must be this one. A JSON outcome
- * that disagrees with the value is reported as inconsistent.
+ * The outcome of an intent from its receipts route answer (ADR-059 D14, r28). The answer must be for this intent, and
+ * a found receipt counts only once its outcome proof verifies here, for this chain's receipt {@code source} and this
+ * intent id, under the root the answer names; the outcome is read from the verified ReceiptV1 body, whose inner
+ * intent id must be this one. A JSON outcome that disagrees with the verified body is reported as inconsistent.
+ * NOT_INDEXED is not an authenticated absence, and says so.
  */
-export function receiptOutcome(intentId: string, txHeight: number, raw: unknown): Outcome {
-  if (!wellFormed(raw)) return { state: 'inconsistent', text: 'The node returned a malformed receipt view.' };
-  const view = raw as RecordView & { receipt?: { outcome?: unknown; reason?: unknown } };
-  if (view.proof.keyHex !== receiptKeyHex(intentId)) {
-    return { state: 'inconsistent', text: 'The node returned the receipt of another intent.' };
+export function receiptOutcome(intentId: string, txHeight: number, raw: unknown, source: string): Outcome {
+  const view = raw as ReceiptView | undefined;
+  if (!view || typeof view !== 'object' || typeof view.found !== 'boolean' || !view.committed
+    || !Number.isSafeInteger(view.committed.height)) {
+    return { state: 'inconsistent', text: 'The node returned a malformed receipt answer.' };
   }
-  const fact = factOfView(view);
-  if (!view.found || view.proof.valueHex === null) {
-    if (view.found) return { state: 'inconsistent', text: 'The receipt view has no record value.', fact };
+  if (view.intentId !== intentId) return { state: 'inconsistent', text: 'The node returned the receipt of another intent.' };
+  if (!view.found) {
+    if (view.status !== undefined && view.status !== 'NOT_INDEXED') {
+      return { state: 'inconsistent', text: `The receipt answer says not found with status ${String(view.status)}.` };
+    }
     return view.committed.height < txHeight
       ? { state: 'pending', text: `The node's view (height ${view.committed.height}) is behind this block.` }
-      : { state: 'none', text: 'No receipt: the ledger did not execute this intent (unauthenticated or replayed).', fact };
+      : { state: 'none', code: 'NOT_INDEXED', text: notIndexedText(view) };
   }
-  let value: ReceiptValue;
-  try {
-    value = decodeReceiptValue(view.proof.valueHex);
-  } catch (error) {
-    return { state: 'inconsistent', text: `The receipt record does not decode: ${(error as Error).message}.`, fact };
+  const check = checkReceipt(intentId, source, view);
+  if (!check.ok) return { state: 'inconsistent', text: `The receipt does not verify: ${check.text}.` };
+  const receipt = { intentId, source, view, check };
+  if (check.receipt.outcome === 'ACCEPTED') {
+    return { state: 'accepted', text: `Accepted at height ${check.receipt.height}.`, receipt };
   }
-  if (value.intentId !== intentId) return { state: 'inconsistent', text: 'The receipt record names another intent.', fact };
-  if (view.receipt && (view.receipt.outcome !== value.outcome || (view.receipt.reason ?? '') !== value.reason)) {
-    return { state: 'inconsistent', text: 'The receipt view disagrees with its own record value.', fact };
-  }
-  if (value.outcome === 'ACCEPTED') return { state: 'accepted', text: `Accepted at height ${value.height}.`, fact };
-  return { state: 'rejected', code: value.reason,
-    text: describeCode(value.reason) ?? 'The ledger rejected it.', fact };
+  return { state: 'rejected', code: check.receipt.reason, text: describeCode(check.receipt.reason)
+    ?? 'The ledger rejected it.', receipt };
 }
 
 /**

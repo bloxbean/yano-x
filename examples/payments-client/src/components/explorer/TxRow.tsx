@@ -13,6 +13,7 @@ import { accountHref, blockHref, txHref } from '../../route';
 import { usePayments } from '../../state';
 import { Badge, LiveDot, Skeleton } from '../../ui';
 import { ProofCheck } from '../common';
+import { ReceiptProof } from '../ReceiptProof';
 import { useOutcome } from './hooks';
 
 export const KIND_ICONS: Record<TxKind, LucideIcon> = {
@@ -151,7 +152,9 @@ export function LiveTxRow({ tx, timestamp, fresh }: { tx: DecodedTx; timestamp?:
   return (
     <TxRow tx={tx} vaults={info?.vaults ?? []} outcome={outcome} outcomeError={error} timestamp={timestamp} now={now}
       explorerTxUrl={config?.explorerTxUrl} networkId={info?.intentDomain.addressNetworkId ?? 0}
-      fresh={fresh} verify={outcome?.fact ? <ProofCheck fact={outcome.fact} label="Verify" compact /> : null} />
+      fresh={fresh} verify={outcome?.fact ? <ProofCheck fact={outcome.fact} label="Verify" compact />
+        : outcome?.receipt ? <ReceiptProof intentId={outcome.receipt.intentId} source={outcome.receipt.source}
+          view={outcome.receipt.view} compact /> : null} />
   );
 }
 
