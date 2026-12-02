@@ -2188,9 +2188,11 @@ public final class GatewayDevnet {
      *       at least 1000) and {@code GW_RECEIPTS_RETENTION} ({@code forever} or days): ledger settings, identical
      *       on every member (in a composite they become the payments component's configuration);</li>
      *   <li>{@code GW_PUB_STORES} (or {@code GW_PUB_STORES_<NODE>} for one node): comma-separated targets
-     *       {@code alias=file:<dir>}, {@code alias=file-url:<readBaseUrl>} (a read-only file target read over HTTP)
-     *       or {@code alias=ipfs:<apiUrl>|<gatewayUrl>}, each optionally followed by {@code ;<field>=<value>}
-     *       target fields ({@code target-id}, {@code independent}); and {@code anchor.publication.enabled=true}
+     *       {@code alias=file:<dir>}, {@code alias=file-url:<readBaseUrl>} (a read-only file target read over HTTP),
+     *       {@code alias=s3:<endpoint>|<bucket>|<readBaseUrl>} (path-style; credentials through
+     *       {@code ;access-key-file=…;secret-key-file=…}) or {@code alias=ipfs:<apiUrl>|<gatewayUrl>}, each optionally
+     *       followed by {@code ;<field>=<value>} target fields ({@code target-id}, {@code independent}); and
+     *       {@code anchor.publication.enabled=true}
      *       with them;</li>
      *   <li>{@code GW_PUB_MIN_RETRIEVABLE} (default 2) and {@code GW_PUB_NODES} (the nodes that enable publication,
      *       default {@code abc}).</li>
@@ -2223,6 +2225,12 @@ public final class GatewayDevnet {
             } else if (spec.startsWith("file-url:")) {
                 type = "file";
                 args.add(s + "file.targets." + alias + ".read-base-url=" + spec.substring("file-url:".length()));
+            } else if (spec.startsWith("s3:")) {
+                type = "s3";
+                String[] parts3 = spec.substring("s3:".length()).split("\\|");
+                args.add(s + "s3.targets." + alias + ".endpoint=" + parts3[0]);
+                args.add(s + "s3.targets." + alias + ".bucket=" + parts3[1]);
+                args.add(s + "s3.targets." + alias + ".read-base-url=" + parts3[2]);
             } else if (spec.startsWith("ipfs:")) {
                 type = "ipfs";
                 String[] urls = spec.substring("ipfs:".length()).split("\\|");

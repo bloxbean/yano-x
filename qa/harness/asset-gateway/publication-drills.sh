@@ -77,6 +77,7 @@ kind_stop() {
 kubo() { IPFS_PATH=$RUN/kubo "$KUBO" "$@"; }
 
 kubo_start() { # a fresh offline Kubo repository of this run only; never the user's IPFS Desktop repository
+  [ -n "${KUBO_EXTERNAL:-}" ] && return 0 # a Kubo this harness did not start (the network gate's container)
   kubo_pid >/dev/null && return 0
   if [ ! -f "$RUN/kubo/config" ]; then
     kubo init --profile=test --empty-repo >/dev/null || return 1
@@ -92,6 +93,7 @@ kubo_pid() { # the daemon listening on this run's API port (ours only: the port 
 }
 
 kubo_stop() {
+  [ -n "${KUBO_EXTERNAL:-}" ] && return 0 # never signal a process this harness did not start
   local pid; pid=$(kubo_pid) || return 0
   kill "$pid" 2>/dev/null; for _ in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
   log "Kubo stopped ($pid)"
@@ -837,3 +839,74 @@ pub_trigger_b() {
   else fail "no READY balance exit for user3"; fi
   exit_app_stop
 }
+
+# ------------------------------------------------------------------ criterion 14: the network gate
+# Stores r (s3 on a RustFS container) and k (ipfs on a Kubo 0.42.0 container), both independent=true, plus a (file).
+# GATE_S3_READ is r's anonymous read base, GATE_IPFS_GW the Kubo gateway; the containers are not this harness's: it
+# stops and starts them (docker stop/start) only for the outage step, and never signals their processes otherwise.
+
+gate_verify_each() { # [label]: a rebuild of the anchored root from each store alone, and the store status on every node
+  local spec out n
+  note "    store status: A $(pubst a | jq -c .storeUp) B $(pubst b | jq -c .storeUp) C $(pubst c | jq -c .storeUp)"
+  for spec in "$GATE_S3_READ" "ipfs:$GATE_IPFS_GW" "file:$RUN/stores/a"; do
+    out=$(gw publication verify --store "$spec" 2>/dev/null)
+    note "    ${1:-} from $spec alone: $(echo "$out" | jq -c '{targetHeight, verified, matchesL1Datum, checkpointRoot: (.checkpointRoot // "none" | .[0:16]), changeSetsApplied, disclosedEntries, reason}')"
+    echo "$out" | jq -e '.verified and .checkpointRoot != null' >/dev/null \
+      && pass "${1:-} rebuild from $spec alone, from the attested checkpoint" || fail "${1:-} rebuild from $spec alone"
+  done
+  for n in b c; do
+    note "    member $n: $(grep -c 'witness sent' "$RUN/node-$n.log") witnesses, $(grep -c 'co-sign refused' "$RUN/node-$n.log") refusals"
+  done
+}
+
+gate_parts() { # the attested checkpoints' manifests and parts, read from RustFS by key and from Kubo by CID
+  local root key cid size ok=0 total=0 m
+  for m in $(find "$RUN/stores/a" -name manifest.ysnap); do
+    root=$(basename "$(dirname "$m")")
+    for key in $(cd "$RUN/stores/a" && find . -path "*cp/$root/*" -name '*.ysnap' | sed 's#^\./##'); do
+      total=$((total + 1))
+      size=$(wc -c < "$RUN/stores/a/$key" | tr -d ' ')
+      if [ "$(curl -s "$GATE_S3_READ$key" | shasum -a 256 | cut -c1-64)" = "$(shasum -a 256 < "$RUN/stores/a/$key" | cut -c1-64)" ]; then
+        ok=$((ok + 1)); note "      RustFS has $key ($size bytes, same bytes)"
+      else note "      RustFS lacks $key"; fi
+    done
+  done
+  [ "$total" -gt 0 ] && [ "$ok" = "$total" ] && pass "every attested checkpoint object ($total: manifests and parts) is in RustFS, byte for byte" \
+    || fail "checkpoint objects in RustFS: $ok of $total"
+}
+
+gate_publish() { # G1: publish, verify and co-sign from these stores; a checkpoint attested
+  note "G1 (criterion 14): stores r (RustFS 1.0.0-beta.9, s3), k (Kubo 0.42.0, ipfs), a (file); min-retrievable 2"
+  note "    leader publication status: $(pubst a | jq -c 'del(.checkpoints)')"
+  note "    checkpoints: $(pubst a | jq -c '{checkpoints, attestedCheckpointHeight}')"
+  note "    latest pointer: $(gw pointer "$(curl -s "$A/app-chain/status" | jq -r .anchor.lastAnchorTx)" 2>/dev/null)"
+  grep -h "write to store '[rk]' failed" "$RUN"/node-*.log | wc -l | xargs -I{} note "    failed writes to r or k on any node: {}"
+  gate_parts
+  gate_verify_each "G1"
+}
+
+gate_outage() { # <container> <alias>: one outage of that store, anchoring rides through on the other two, then recovery
+  local c=$1 alias=$2 h0 out
+  note "G2 (criterion 14): outage of $alias ($c)"
+  docker stop "$c" >/dev/null && note "    docker stop $c"
+  h0=$(anchored_height)
+  gw transfer-many user3 user4 1 1 12 250 >/dev/null 2>&1
+  until_true 300 anchored_at_least $(( h0 + 1 )) && pass "$alias down: anchoring continues on the other two stores ($h0 -> $(anchored_height))" \
+    || fail "stalled with $alias down"
+  gw transfer-many user3 user4 1 1 12 250 >/dev/null 2>&1; anchored_now
+  note "    during: A $(pubst a | jq -c '{storeUp, backfillPending, independentStoreLagging}') label $(trust_da a | jq -c .notices)"
+  docker start "$c" >/dev/null && note "    docker start $c"
+  until_true 120 gate_probe "$alias"
+  until_true 900 bash -c "curl -s $A/app-chain/status | jq -e '.anchor.publication | .backfillPending == false and .independentStoreLagging == false and .storeUp.$alias == true' >/dev/null" \
+    && pass "$alias recovered: backfill done, $(pubst a | jq -c '{storeUp, backfillPending, independentStoreLagging}')" \
+    || fail "$alias not recovered: $(pubst a | jq -c .)"
+  gw transfer-many user3 user4 1 1 8 250 >/dev/null 2>&1; anchored_now
+  gate_verify_each "after the $alias outage"
+}
+
+gate_probe() { # <alias>: the store answers HTTP again (any 2xx-4xx)
+  local url; [ "$1" = r ] && url=${GATE_S3_READ}probe || url=${GATE_IPFS_GW}ipfs/bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku
+  curl -s -m 3 -o /dev/null -w '%{http_code}' "$url" | grep -q '^[2-4]'
+}
+gate_outage_r() { gate_outage "${GATE_RUSTFS:-m4a-rustfs}" r; }
+gate_outage_k() { gate_outage "${GATE_KUBO:-m4a-kubo}" k; }
