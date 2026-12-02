@@ -10,6 +10,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.LongSupplier;
 
 /**
  * The exit app's builder service. Flags (each with an environment fallback):
@@ -192,13 +193,23 @@ public final class ExitApp {
     }
 
     /** Refuses to start when the manifest's slot conversion is off the L1 tip by more than a few slots (B3). */
+    static void checkTime(Deployment deployment, L1.Tip tip) {
+        ExitManifest.TimeConfig time = deployment.time();
+        long expected = time.slotToMs(tip.slot());
+        long skew = Math.abs(expected - tip.timeMs());
+        if (skew > MAX_SLOT_SKEW * time.slotLengthMs() + 1_000) {
+            throw new IllegalStateException("the manifest's slot conversion puts L1 slot " + tip.slot() + " at "
+                    + expected + " ms, but the L1 tip's time is " + tip.timeMs() + " ms: wrong network or slotConfig");
+        }
+    }
+
     /**
      * "Now" for discovery and validity windows: the wall clock, or the L1 tip's time where that is ahead (this
      * machine's clock running behind L1, or a devnet whose L1 time was advanced), so a build's validity window always
      * covers the L1 tip and the exit delays and triggers are judged in L1 time as the scripts judge them. The tip is
      * read at most once per {@code refreshMs}; a failed read keeps the last one.
      */
-    static java.util.function.LongSupplier l1Clock(L1 l1, java.util.function.LongSupplier wall, long refreshMs) {
+    static LongSupplier l1Clock(L1 l1, LongSupplier wall, long refreshMs) {
         long[] last = {Long.MIN_VALUE, Long.MIN_VALUE}; // read at (wall ms), tip time ms
         return () -> {
             long now = wall.getAsLong();
@@ -214,16 +225,6 @@ public final class ExitApp {
                 return Math.max(now, last[1]);
             }
         };
-    }
-
-    static void checkTime(Deployment deployment, L1.Tip tip) {
-        ExitManifest.TimeConfig time = deployment.time();
-        long expected = time.slotToMs(tip.slot());
-        long skew = Math.abs(expected - tip.timeMs());
-        if (skew > MAX_SLOT_SKEW * time.slotLengthMs() + 1_000) {
-            throw new IllegalStateException("the manifest's slot conversion puts L1 slot " + tip.slot() + " at "
-                    + expected + " ms, but the L1 tip's time is " + tip.timeMs() + " ms: wrong network or slotConfig");
-        }
     }
 
     static Config parse(String[] args, Map<String, String> env) {
