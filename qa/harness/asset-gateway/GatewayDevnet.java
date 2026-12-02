@@ -57,6 +57,16 @@ import org.yanoproject.x.assets.contracts.GatewayIds;
 import org.yanoproject.x.assets.contracts.Hash32;
 import org.yanoproject.x.assets.contracts.ProofKeyLayout;
 import org.yanoproject.x.assets.contracts.SettlementQueries;
+import org.yanoproject.x.framework.publication.CheckpointManifest;
+import org.yanoproject.x.framework.publication.Checkpoints;
+import org.yanoproject.x.framework.publication.DisclosedValues;
+import org.yanoproject.x.framework.publication.ObjectDigest;
+import org.yanoproject.x.framework.publication.PrehashedTrie;
+import org.yanoproject.x.framework.publication.PublicationIdentity;
+import org.yanoproject.x.framework.publication.PublicationKeys;
+import org.yanoproject.x.framework.publication.PublicationPointerV1;
+import org.yanoproject.x.framework.publication.RebuildClient;
+import org.yanoproject.x.framework.publication.UnixFsCid;
 import org.yanoproject.x.walletauth.CardanoCredential;
 import org.yanoproject.x.walletauth.IntentEnvelopeV1;
 import org.yanoproject.x.walletauth.WalletAuthorizer;
@@ -242,7 +252,8 @@ public final class GatewayDevnet {
                               deposit <user> <vault> <qty> [lovelace] | register <user>
                               withdraw <user> <vault> <amount> <vaultLovelace> [recipientWallet] [base]
                               transfer <fromUser> <toUser> <vault> <amount>
-                              receipt <intentId> | claims | claim <claimId> | balance <user> <vault>
+                              receipt <intentId>   (verified outcome proof; rootL1Matched when proved under the L1
+                                              anchor's root) | claims | claim <claimId> | balance <user> <vault>
                               deposit-record <vault> <tx> <idx> | wait-tx <tx> [timeoutS] | utxos <address>
                               address <wallet|vault:N|shard:N|exit> | vault-sizes [publish]
                               third-party-exit <vault> [submit]   (a proof Exit built from public data only)
@@ -275,6 +286,14 @@ public final class GatewayDevnet {
                                               [requesterWallet] [payoutWallet] [submit]
                               forced-release <deposit tx#index> [requesterWallet] [submit]
                               forced-status <requestId> | forced-burn <requestId> [feeWallet] [submit]
+                    published state (ADR-059 D8g §7; pointers from GW_INDEXER txs/{h}/cbor or metadata; stores
+                    --store file:<dir> | http(s)://<base>/ | ipfs:<gatewayUrl>, repeatable, or GW_PUBLICATION_STORES):
+                              publication verify [<dir>] [--store ...] [--checkpoint-interval K]   (rebuild the anchored
+                                              or frozen root from L1 pointers and the stores)
+                              publication fetch <dir> --store ...   (copy every object L1 names, checked, then verify)
+                              publication cleanup [--keep-checkpoints 2] [--min-retrievable 2] [--yes] --store ...
+                                              (dry run unless --yes; deletes from file stores only; never in exit mode)
+                              publication self-test   (the walk and cleanup rules on a synthetic thread)
                     the exit app (examples/exit-app):
                               exit-manifest <file>   (the deployment's yano-x-exit-manifest/v1; no secrets;
                                               GW_CIP113_MANIFEST names CIP-113 vault entries to include)
@@ -436,6 +455,7 @@ public final class GatewayDevnet {
                     + Hash32.ofHex(rest[0]).hex()));
             case "forced-burn" -> refusing(() -> forcedBurn(rest));
             case "exit-manifest" -> exitManifest(Path.of(rest[0]));
+            case "publication" -> publication(rest);
             case "cip-deploy" -> cipDeploy();
             case "cip-boot-shards" -> cipBootShards();
             case "cip-floor-topup" -> cipFloorTopUp(Long.parseLong(rest[0]));
@@ -3389,6 +3409,18 @@ public final class GatewayDevnet {
             }
         }
         m.set("cip113Vaults", cip113Vaults(indexes));
+        // ADR-059 D8g §7 (r28): the genesis data-availability mode and checkpoint interval, defaults included, so the
+        // exit app states the mode and can rebuild published data with the right K.
+        Map<String, String> settings = new TreeMap<>();
+        for (String arg : standaloneArgs("a")) {
+            String setting = arg.substring("-Dyano.app-chain.".length());
+            int equals = setting.indexOf('=');
+            if (equals > 0) settings.put(setting.substring(0, equals), setting.substring(equals + 1));
+        }
+        ObjectNode da = m.putObject("dataAvailability");
+        da.put("mode", settings.getOrDefault("machines.asset-payments.data-availability.mode", "member-retention"));
+        da.put("checkpointIntervalBlocks", Long.parseLong(settings.getOrDefault(
+                "machines.asset-payments.data-availability.checkpoint-interval-blocks", "86400")));
         Path temporary = file.resolveSibling(file.getFileName() + ".tmp");
         Files.writeString(temporary, JSON.writerWithDefaultPrettyPrinter().writeValueAsString(m) + "\n");
         Files.move(temporary, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
@@ -4359,19 +4391,32 @@ public final class GatewayDevnet {
 
     /**
      * {@code receipt <intentId>} (ADR-059 D14, r28): the receipt from the payments route {@code receipts/{intentId}},
-     * an outcome record with its composed proof. The proof is verified here: the record's source and intent id, its
-     * Merkle path, and the state proof of {@code ~ox/root/<h>} under the root the route names. When that root is
-     * the L1-anchored one, it must also be the live anchor datum's root on L1. Prints the top-level {@code outcome}
-     * (scripts wait on {@code .outcome == "ACCEPTED"}), with {@code verified} and the root it was proved under.
+     * an outcome record with its composed proof. The proof is verified here: the record's source (this deployment's,
+     * from its key layout: the payments component id on a composite chain, else {@code asset-payments}; never the
+     * route's), the intent id, its Merkle path, and the state proof of {@code ~ox/root/<h>}.
+     *
+     * <p>The root it is verified under: when the route names the L1-anchored root and the proof's state height is the
+     * live anchor's height on L1, the anchor datum's root, read from L1 ({@code rootL1Matched: true}, {@code root:
+     * "anchored"}). Otherwise the root the node names, and the output says so: {@code root: "committed"}, with
+     * {@code nodeSaysAnchored: true} when the node called it anchored but L1 did not confirm that height. Prints the
+     * top-level {@code outcome} (scripts wait on {@code .verified == true and .outcome == "ACCEPTED"}).
      */
     static String receipt(Hash32 intentId) throws Exception {
         JsonNode view = JSON.readTree(get(plugin() + "payments/receipts/" + intentId.hex()));
         ObjectNode out = JSON.createObjectNode();
         out.put("intentId", intentId.hex());
+        String source = receiptSource();
+        out.put("source", source);
         if (!view.path("found").asBoolean(false)) {
             out.putNull("receipt");
             out.put("status", view.path("status").asText(view.path("error").asText("UNKNOWN")));
             if (view.has("used")) out.put("used", view.path("used").asBoolean());
+            return out.toString();
+        }
+        if (!source.equals(view.path("source").asText())) {
+            out.put("verified", false);
+            out.put("reason", "the route names source '" + view.path("source").asText() + "', this deployment's"
+                    + " receipts are '" + source + "'");
             return out.toString();
         }
         JsonNode proofView = view.path("proof");
@@ -4387,17 +4432,32 @@ public final class GatewayDevnet {
                 HEX.parseHex(proofView.path("stateKeyHex").asText()), proofView.path("stateHeight").asLong(),
                 HEX.parseHex(proofView.path("stateRootHex").asText()),
                 HEX.parseHex(proofView.path("stateProofWireHex").asText()));
+        boolean nodeSaysAnchored = view.path("root").path("kind").asText("committed").equals("anchored");
         byte[] trusted = proof.stateRoot();
-        String rootKind = view.path("root").path("kind").asText("committed");
-        if (rootKind.equals("anchored")) {
+        boolean fromL1 = false;
+        if (nodeSaysAnchored) {
             // The anchored root must be the one on L1, not only the one the node names.
             var anchored = liveAnchor().anchored();
-            if (anchored.height() == proof.stateHeight()) trusted = anchored.stateRoot().bytes();
+            out.put("l1AnchorHeight", anchored.height());
+            if (anchored.height() == proof.stateHeight()) {
+                trusted = anchored.stateRoot().bytes();
+                fromL1 = true;
+            } else {
+                out.put("l1Note", "the node names the anchored root at height " + proof.stateHeight() + ", but the"
+                        + " live L1 anchor is at height " + anchored.height()
+                        + ": verified under the node's root only");
+            }
         }
         var result = org.yanoproject.x.framework.proof.OutcomeProofVerifier.verifyFor(proof,
-                org.yanoproject.x.framework.proof.OutcomeProofVerifier.Expected.of(view.path("source").asText(),
-                        intentId.bytes()), trusted, COMMITMENT_PROFILE);
+                org.yanoproject.x.framework.proof.OutcomeProofVerifier.Expected.of(source, intentId.bytes()), trusted,
+                COMMITMENT_PROFILE);
+        boolean matched = fromL1 && result.valid();
         out.put("verified", result.valid());
+        out.put("rootL1Matched", matched);
+        out.put("root", matched ? "anchored" : "committed");
+        out.put("nodeSaysAnchored", nodeSaysAnchored);
+        out.put("rootHeight", proof.stateHeight());
+        out.put("stateRoot", HEX.formatHex(trusted));
         if (!result.valid()) {
             out.put("reason", result.reason());
             return out.toString();
@@ -4406,6 +4466,8 @@ public final class GatewayDevnet {
         PaymentsRecords.ReceiptV1 receipt = PaymentsRecords.ReceiptV1.decode(result.record().orElseThrow().body());
         if (!receipt.intentId().equals(intentId)) {
             out.put("verified", false);
+            out.put("rootL1Matched", false);
+            out.put("root", "committed");
             out.put("reason", "the verified record is another intent's receipt");
             return out.toString();
         }
@@ -4414,9 +4476,12 @@ public final class GatewayDevnet {
         out.put("reason", receipt.reason());
         out.put("amount", receipt.amount().toString());
         out.put("height", receipt.height());
-        out.put("root", rootKind);
-        out.put("rootHeight", proof.stateHeight());
         return out.toString();
+    }
+
+    /** The receipts' outcome source of this deployment: the payments component id, else the ledger's machine id. */
+    static String receiptSource() {
+        return Optional.ofNullable(state.getProperty("component-id")).orElse(AssetPaymentsContract.STATE_MACHINE_ID);
     }
 
     static ObjectNode claimJson(Hash32 claimId) throws Exception {
@@ -4494,6 +4559,895 @@ public final class GatewayDevnet {
             out.put("creditedLovelace", r.creditedLovelace().toString());
         });
         return out.toString();
+    }
+
+    // ------------------------------------------------------------------ published state (ADR-059 D8g §7, r28)
+
+    /**
+     * {@code publication fetch|verify|cleanup|self-test} (ADR-059 D8g §7, design §3.4-§3.5): the published change
+     * sets and checkpoints of a {@code published} chain, located through the label-7015 pointers on the L1 anchor
+     * thread and checked against L1 byte for byte. Stores: {@code --store file:<dir>}, {@code --store http(s)://<base>/}
+     * (GET base + key), {@code --store ipfs:<gatewayUrl>} (GET gateway/ipfs/&lt;cid&gt;), repeatable; default
+     * {@code GW_PUBLICATION_STORES} (comma-separated). The pointers come from the transaction CBOR
+     * ({@code txs/{h}/cbor}) or metadata ({@code txs/{h}/metadata/cbor}) of {@code GW_INDEXER} (default {@code GW_L1}).
+     */
+    static void publication(String[] args) throws Exception {
+        if (args.length == 0) throw new IllegalArgumentException("publication fetch|verify|cleanup|self-test");
+        Map<String, String> flags = new LinkedHashMap<>();
+        List<String> stores = new ArrayList<>();
+        List<String> positional = new ArrayList<>();
+        for (int i = 1; i < args.length; i++) {
+            String arg = args[i];
+            switch (arg) {
+                case "--yes" -> flags.put("yes", "true");
+                case "--store" -> stores.add(args[++i]);
+                case "--keep-checkpoints", "--min-retrievable", "--checkpoint-interval" -> flags.put(arg, args[++i]);
+                default -> {
+                    if (arg.startsWith("--")) throw new IllegalArgumentException("unknown flag " + arg);
+                    positional.add(arg);
+                }
+            }
+        }
+        if (args[0].equals("self-test")) {
+            publicationSelfTest();
+            return;
+        }
+        if (stores.isEmpty()) {
+            for (String spec : System.getenv().getOrDefault("GW_PUBLICATION_STORES", "").split(",")) {
+                if (!spec.isBlank()) stores.add(spec.trim());
+            }
+        }
+        switch (args[0]) {
+            case "fetch" -> {
+                if (positional.isEmpty()) throw new IllegalArgumentException("publication fetch <dir> --store ...");
+                publicationFetch(Path.of(positional.getFirst()), pubStores(stores), flags);
+            }
+            case "verify" -> {
+                if (!positional.isEmpty()) stores.addFirst("file:" + positional.getFirst());
+                System.out.println(JSON.writerWithDefaultPrettyPrinter().writeValueAsString(
+                        publicationVerify(pubStores(stores), flags)));
+            }
+            case "cleanup" -> System.out.println(JSON.writerWithDefaultPrettyPrinter().writeValueAsString(
+                    publicationCleanup(pubStores(stores), flags)));
+            default -> throw new IllegalArgumentException("publication fetch|verify|cleanup|self-test");
+        }
+    }
+
+    /** One anchor output on the thread, newest first: the tx that made it, its datum's height and root, its pointer. */
+    record Advance(long height, byte[] root, Optional<PublicationPointerV1> pointer, String txHash, long blockTimeMs) {
+    }
+
+    /**
+     * A checkpoint attested on L1: its root, the height of the advance that produced it, the attestation, and the L1
+     * time and tx of the earliest advance that attested it.
+     */
+    record Attested(byte[] root, long height, PublicationPointerV1.Attestation attestation, long attestedAtMs,
+                    String attestTx) {
+    }
+
+    /** A change set named by a pointer: from {@code baseRoot} to {@code root}, produced at {@code height}. */
+    record ChangeSetRef(byte[] baseRoot, byte[] root, long height, PublicationPointerV1 pointer) {
+    }
+
+    /** A store this tool reads (and, for {@code file:}, deletes from). */
+    interface PubStore {
+        String spec();
+
+        String type();
+
+        /** The object at {@code key}, or under one of {@code cids}; empty when this store does not have it. */
+        Optional<InputStream> open(String key, List<byte[]> cids) throws IOException;
+
+        default boolean deletes() {
+            return false;
+        }
+
+        /** Deletes {@code key}; true when something was deleted. */
+        default boolean delete(String key) throws IOException {
+            throw new UnsupportedOperationException("deleting from " + type() + " stores is not supported yet");
+        }
+    }
+
+    static List<PubStore> pubStores(List<String> specs) {
+        if (specs.isEmpty()) {
+            throw new IllegalArgumentException("name at least one store: --store file:<dir> | http(s)://<base>/ |"
+                    + " ipfs:<gatewayUrl> (or GW_PUBLICATION_STORES)");
+        }
+        List<PubStore> out = new ArrayList<>();
+        for (String spec : specs) out.add(pubStore(spec));
+        return out;
+    }
+
+    static PubStore pubStore(String spec) {
+        if (spec.startsWith("file:")) {
+            Path root = Path.of(spec.substring("file:".length()));
+            return new PubStore() {
+                @Override public String spec() { return spec; }
+                @Override public String type() { return "file"; }
+                @Override public Optional<InputStream> open(String key, List<byte[]> cids) throws IOException {
+                    Path file = root.resolve(key).normalize();
+                    if (!file.startsWith(root.normalize())) throw new IOException("key escapes the store: " + key);
+                    return Files.isRegularFile(file) ? Optional.of(Files.newInputStream(file)) : Optional.empty();
+                }
+                @Override public boolean deletes() { return true; }
+                @Override public boolean delete(String key) throws IOException {
+                    Path file = root.resolve(key).normalize();
+                    if (!file.startsWith(root.normalize())) throw new IOException("key escapes the store: " + key);
+                    return Files.deleteIfExists(file);
+                }
+            };
+        }
+        if (spec.startsWith("http://") || spec.startsWith("https://")) {
+            String base = spec.endsWith("/") ? spec : spec + "/";
+            return new PubStore() {
+                @Override public String spec() { return spec; }
+                @Override public String type() { return "http"; }
+                @Override public Optional<InputStream> open(String key, List<byte[]> cids) throws IOException {
+                    return httpStream(base + key);
+                }
+            };
+        }
+        if (spec.startsWith("ipfs:")) {
+            String gateway = spec.substring("ipfs:".length());
+            String base = (gateway.endsWith("/") ? gateway : gateway + "/") + "ipfs/";
+            return new PubStore() {
+                @Override public String spec() { return spec; }
+                @Override public String type() { return "ipfs"; }
+                @Override public Optional<InputStream> open(String key, List<byte[]> cids) throws IOException {
+                    for (byte[] cid : cids) {
+                        Optional<InputStream> found = httpStream(base + UnixFsCid.toText(cid));
+                        if (found.isPresent()) return found;
+                    }
+                    return Optional.empty();
+                }
+            };
+        }
+        if (spec.startsWith("s3:")) {
+            throw new IllegalArgumentException("s3 stores: read them through their HTTP read URL (--store"
+                    + " https://<bucket-endpoint>/); deleting from s3 stores is not supported yet");
+        }
+        throw new IllegalArgumentException("unknown store " + spec + ": file:<dir>, http(s)://<base>/ or"
+                + " ipfs:<gatewayUrl>");
+    }
+
+    static Optional<InputStream> httpStream(String url) throws IOException {
+        try {
+            HttpResponse<InputStream> response = HTTP.send(HttpRequest.newBuilder(URI.create(url))
+                    .timeout(Duration.ofMinutes(10)).GET().build(), HttpResponse.BodyHandlers.ofInputStream());
+            if (response.statusCode() == 200) return Optional.of(response.body());
+            response.body().close();
+            return Optional.empty();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("interrupted", interrupted);
+        }
+    }
+
+    /**
+     * Downloads {@code key} (or one of {@code cids}) from {@code store} into a scratch file and returns it only when
+     * its blake2b-256 and size are the ones L1 names; the caller deletes the file.
+     */
+    static Optional<Path> fetchVerified(PubStore store, String key, List<byte[]> cids, long size, byte[] hash,
+                                        Path scratch) {
+        Path file = null;
+        try {
+            Optional<InputStream> opened = store.open(key, cids);
+            if (opened.isEmpty()) return Optional.empty();
+            file = Files.createTempFile(scratch, "object-", ".ysnap");
+            ObjectDigest digest;
+            try (InputStream in = opened.get(); java.io.OutputStream out = Files.newOutputStream(file)) {
+                ObjectDigest.Digester digester = new ObjectDigest.Digester(out);
+                byte[] buffer = new byte[64 * 1024];
+                int read;
+                while ((read = in.read(buffer)) > 0) {
+                    if (digester.size() + read > size) return deleteAndEmpty(file);
+                    digester.write(buffer, 0, read);
+                }
+                digest = digester.digest();
+            }
+            if (digest.size() == size && Arrays.equals(digest.contentHash(), hash)) return Optional.of(file);
+            return deleteAndEmpty(file);
+        } catch (IOException | RuntimeException unavailable) {
+            if (file != null) deleteAndEmpty(file);
+            return Optional.empty();
+        }
+    }
+
+    static Optional<Path> deleteAndEmpty(Path file) {
+        try {
+            Files.deleteIfExists(file);
+        } catch (IOException ignored) {
+            // a scratch file
+        }
+        return Optional.empty();
+    }
+
+    /** The publication identity this deployment's anchor datum carries. */
+    static PublicationIdentity publicationIdentity() {
+        return new PublicationIdentity(need("chain-id"), HEX.parseHex(chainGenesis()), anchorApplication(),
+                COMMITMENT_PROFILE, HEX.parseHex(FPRINT));
+    }
+
+    /**
+     * {@code K}, the chain's genesis {@code checkpoint-interval-blocks}: the flag, else the domain API's trust view
+     * ({@code info.trust.dataAvailability.checkpointIntervalBlocks}), else the default 86,400.
+     */
+    static long checkpointInterval(Map<String, String> flags) {
+        if (flags.containsKey("--checkpoint-interval")) return Long.parseLong(flags.get("--checkpoint-interval"));
+        try {
+            JsonNode k = JSON.readTree(get(plugin() + "payments/info")).path("trust").path("dataAvailability")
+                    .path("checkpointIntervalBlocks");
+            if (k.canConvertToLong() && k.asLong() >= 1) return k.asLong();
+        } catch (Exception offline) {
+            // The node is down: the flag or the default.
+        }
+        return 86_400;
+    }
+
+    /** The most anchor outputs one walk follows back. */
+    static final int MAX_THREAD_STEPS = 1_000_000;
+
+    /**
+     * The anchor thread on L1, newest first, from the live anchor back to the height-0 bootstrap: each output's
+     * accepted v2 datum, and the pointer (label 7015) of the transaction that created it.
+     */
+    static List<Advance> anchorThread() throws Exception {
+        LiveAnchor live = liveAnchor();
+        AssetId thread = AssetId.of(HEX.parseHex(need("anchor.policy-id")), HEX.parseHex(need("anchor.asset-name")));
+        byte[] genesis = HEX.parseHex(chainGenesis());
+        List<Advance> out = new ArrayList<>();
+        ResolvedOutput current = live.output();
+        var datum = live.anchored();
+        for (int i = 0; i < MAX_THREAD_STEPS; i++) {
+            String tx = current.outpoint().txIdHex();
+            out.add(new Advance(datum.height(), datum.stateRoot().bytes(), pointerOf(tx), tx, blockTimeMs(tx)));
+            if (datum.height() == 0) return out;
+            JsonNode utxos = JSON.readTree(get(l1() + "txs/" + tx + "/utxos"));
+            ResolvedOutput previous = null;
+            for (JsonNode input : utxos.path("inputs")) {
+                ResolvedOutput in = resolved(input);
+                if (in.quantityOf(thread).equals(BigInteger.ONE) && in.inlineDatum().isPresent()) previous = in;
+            }
+            if (previous == null) {
+                throw new IllegalStateException("the anchor thread ends at tx " + tx + " (height " + datum.height()
+                        + ") before a height-0 bootstrap");
+            }
+            datum = org.yanoproject.x.assets.contracts.GatewayDatums.acceptedAnchorV2(previous.inlineDatum().get(),
+                    genesis, ascii(anchorApplication()), ascii(COMMITMENT_PROFILE), HEX.parseHex(FPRINT))
+                    .orElseThrow(() -> new IllegalStateException("an older anchor output on the thread has no"
+                            + " accepted v2 datum"));
+            current = previous;
+        }
+        throw new IllegalStateException("the anchor thread is longer than " + MAX_THREAD_STEPS + " outputs");
+    }
+
+    /** A transaction's L1 block time in ms ({@code txs/{h}} {@code block_time}, seconds in Blockfrost's form). */
+    static long blockTimeMs(String txHash) throws Exception {
+        long time = JSON.readTree(get(l1() + "txs/" + txHash)).path("block_time").asLong(-1);
+        if (time < 0) throw new IllegalStateException("the L1 node does not report the block time of " + txHash);
+        return time < 100_000_000_000L ? time * 1_000 : time;
+    }
+
+    /** The L1 tip's time in ms ({@code blocks/latest}): the 7-day rule's clock, so a devnet's L1 time counts. */
+    static long l1TipTimeMs() throws Exception {
+        long time = JSON.readTree(get(l1() + "blocks/latest")).path("time").asLong(-1);
+        if (time < 0) throw new IllegalStateException("the L1 node does not report its tip's time");
+        return time < 100_000_000_000L ? time * 1_000 : time;
+    }
+
+    /**
+     * The label-7015 pointer of a transaction: from its CBOR ({@code txs/{h}/cbor}; the auxiliary data must hold
+     * exactly the pointer), else from its metadata ({@code txs/{h}/metadata/cbor}); empty when it carries none.
+     */
+    static Optional<PublicationPointerV1> pointerOf(String txHash) throws Exception {
+        String base = System.getenv().getOrDefault("GW_INDEXER", l1());
+        base = base.endsWith("/") ? base : base + "/";
+        HttpResponse<String> cbor = HTTP.send(HttpRequest.newBuilder(URI.create(base + "txs/" + txHash + "/cbor"))
+                .GET().build(), HttpResponse.BodyHandlers.ofString());
+        if (cbor.statusCode() == 200) {
+            Optional<byte[]> aux = auxiliaryData(HEX.parseHex(JSON.readTree(cbor.body()).path("cbor").asText()));
+            if (aux.isEmpty()) return Optional.empty();
+            try {
+                return Optional.of(PublicationPointerV1.decodeAuxiliaryData(aux.get()));
+            } catch (IllegalArgumentException notAPointer) {
+                System.err.println("tx " + txHash + ": its auxiliary data is not exactly a publication pointer ("
+                        + notAPointer.getMessage() + "); read as no pointer");
+                return Optional.empty();
+            }
+        }
+        HttpResponse<String> metadata = HTTP.send(HttpRequest.newBuilder(URI.create(base + "txs/" + txHash
+                + "/metadata/cbor")).GET().build(), HttpResponse.BodyHandlers.ofString());
+        if (metadata.statusCode() == 404 && cbor.statusCode() == 404) {
+            // Blockfrost answers 404 for a transaction without metadata only when the tx route itself exists.
+            throw new IllegalStateException("the L1 API at " + base + " serves neither txs/{h}/cbor nor"
+                    + " txs/{h}/metadata/cbor for " + txHash + ": set GW_INDEXER to a Blockfrost-compatible API that"
+                    + " does (Blockfrost, or Yaci Store with transaction CBOR saved)");
+        }
+        if (metadata.statusCode() != 200) {
+            throw new IllegalStateException("the L1 API's metadata of " + txHash + ": HTTP " + metadata.statusCode());
+        }
+        for (JsonNode entry : JSON.readTree(metadata.body())) {
+            if (!entry.path("label").asText().equals(Long.toString(PublicationPointerV1.LABEL))) continue;
+            String hex = entry.hasNonNull("metadata") ? entry.path("metadata").asText()
+                    : entry.path("cbor_metadata").asText();
+            if (hex.startsWith("\\x")) hex = hex.substring(2);
+            return Optional.of(PublicationPointerV1.decode(HEX.parseHex(hex)));
+        }
+        return Optional.empty();
+    }
+
+    /** The raw auxiliary data of a transaction's CBOR, by span; empty when it is absent or null. */
+    static Optional<byte[]> auxiliaryData(byte[] tx) {
+        int initial = tx[0] & 0xff;
+        if (initial >>> 5 != 4) throw new IllegalArgumentException("a transaction is a CBOR array");
+        int count;
+        int position;
+        if ((initial & 0x1f) == 31) {
+            count = -1;
+            position = 1;
+        } else {
+            long[] head = cborHead(tx, 0);
+            count = (int) head[0];
+            position = (int) head[1];
+        }
+        List<int[]> spans = new ArrayList<>();
+        while (count < 0 ? (tx[position] & 0xff) != 0xff : spans.size() < count) {
+            int end = cborEnd(tx, position);
+            spans.add(new int[] {position, end});
+            position = end;
+        }
+        int index = spans.size() >= 4 ? 3 : 2;
+        if (spans.size() <= index) return Optional.empty();
+        int[] span = spans.get(index);
+        if ((tx[span[0]] & 0xff) == 0xf6) return Optional.empty();
+        return Optional.of(Arrays.copyOfRange(tx, span[0], span[1]));
+    }
+
+    /** {@code [argument, offset after the head]} of the definite head at {@code offset}. */
+    static long[] cborHead(byte[] bytes, int offset) {
+        int info = bytes[offset] & 0x1f;
+        int position = offset + 1;
+        if (info < 24) return new long[] {info, position};
+        if (info > 27) throw new IllegalArgumentException("unsupported CBOR head");
+        int size = 1 << (info - 24);
+        long value = 0;
+        for (int i = 0; i < size; i++) value = (value << 8) | (bytes[position + i] & 0xff);
+        return new long[] {value, position + size};
+    }
+
+    /** The offset just past the CBOR item at {@code offset} (definite and indefinite lengths). */
+    static int cborEnd(byte[] bytes, int offset) {
+        int initial = bytes[offset] & 0xff;
+        int major = initial >>> 5;
+        if ((initial & 0x1f) == 31) {
+            if (major < 2 || major > 5) throw new IllegalArgumentException("invalid indefinite CBOR item");
+            int position = offset + 1;
+            while ((bytes[position] & 0xff) != 0xff) position = cborEnd(bytes, position);
+            return position + 1;
+        }
+        long[] head = cborHead(bytes, offset);
+        int position = (int) head[1];
+        return switch (major) {
+            case 0, 1, 7 -> position;
+            case 2, 3 -> Math.toIntExact(position + head[0]);
+            case 4, 5 -> {
+                long items = major == 5 ? 2 * head[0] : head[0];
+                for (long i = 0; i < items; i++) position = cborEnd(bytes, position);
+                yield position;
+            }
+            default -> cborEnd(bytes, position); // a tag
+        };
+    }
+
+    /** The checkpoint height rule (design §3.3): the advance from {@code spent} to {@code produced} makes one. */
+    static boolean checkpointRoot(long spent, long produced, long k) {
+        return produced / k > spent / k;
+    }
+
+    /** Every change set the thread's pointers name, newest first. */
+    static List<ChangeSetRef> changeSets(List<Advance> thread) {
+        List<ChangeSetRef> out = new ArrayList<>();
+        for (Advance advance : thread) {
+            advance.pointer().ifPresent(pointer -> out.add(new ChangeSetRef(pointer.baseRoot(), advance.root(),
+                    advance.height(), pointer)));
+        }
+        return out;
+    }
+
+    /**
+     * The attested checkpoints of the thread (newest first): roots that a later advance's pointer attests and that
+     * are checkpoint roots by the height rule, each with the L1 time of its earliest attestation.
+     */
+    static List<Attested> attested(List<Advance> thread, long k) {
+        Map<String, Attested> byRoot = new LinkedHashMap<>();
+        for (int i = 0; i < thread.size(); i++) {
+            Advance attesting = thread.get(i);
+            if (attesting.pointer().isEmpty() || attesting.pointer().get().attestation().isEmpty()) continue;
+            PublicationPointerV1.Attestation attestation = attesting.pointer().get().attestation().get();
+            // The advance that produced the attested root: older than the attesting one, with a pointer.
+            for (int j = i + 1; j + 1 < thread.size(); j++) {
+                Advance producer = thread.get(j);
+                if (producer.pointer().isEmpty() || !Arrays.equals(producer.root(), attestation.root())) continue;
+                if (checkpointRoot(thread.get(j + 1).height(), producer.height(), k)) {
+                    // Iterating newest first, a later write is an older (earlier) attestation.
+                    byRoot.put(HEX.formatHex(producer.root()), new Attested(producer.root(), producer.height(),
+                            attestation, attesting.blockTimeMs(), attesting.txHash()));
+                }
+                break;
+            }
+        }
+        List<Attested> out = new ArrayList<>(byRoot.values());
+        out.sort((a, b) -> Long.compare(b.height(), a.height()));
+        return out;
+    }
+
+    /** Seven days: how long the newest kept checkpoint must have been L1-stable before cleanup deletes anything. */
+    static final long CLEANUP_STABLE_MS = 7 * DAY;
+
+    /**
+     * What cleanup may delete (design §3.5), or why it refuses: never in exit mode; {@code keep >= 2};
+     * {@code minRetrievable >= 1}; the newest {@code keep} attested checkpoints exist, each verified from at least
+     * {@code minRetrievable} distinct stores; the newest kept attested at least seven days ago on L1. Then only the
+     * checkpoints at roots older than the oldest kept one, and the change sets whose root precedes it.
+     *
+     * @param verifiedStores per checkpoint root (hex), how many distinct stores served it verified
+     */
+    record CleanupPlan(List<Attested> kept, List<byte[]> deleteCheckpointRoots, List<ChangeSetRef> deleteChangeSets,
+                       String refusal) {
+    }
+
+    static CleanupPlan cleanupPlan(List<Advance> thread, List<Attested> attested, int keep, int minRetrievable,
+                                   Map<String, Integer> verifiedStores, long nowMs, boolean exitMode) {
+        if (exitMode) return refused("the domain is in exit mode (on L1): cleanup never runs in exit mode");
+        if (keep < 2) return refused("--keep-checkpoints must be at least 2");
+        if (minRetrievable < 1) return refused("--min-retrievable must be at least 1");
+        if (attested.size() < keep) {
+            return refused("only " + attested.size() + " attested checkpoint(s) on L1, fewer than the " + keep
+                    + " to keep: nothing older to delete");
+        }
+        List<Attested> kept = attested.subList(0, keep);
+        for (Attested checkpoint : kept) {
+            int served = verifiedStores.getOrDefault(HEX.formatHex(checkpoint.root()), 0);
+            if (served < minRetrievable) {
+                return new CleanupPlan(kept, List.of(), List.of(), "the kept checkpoint at height "
+                        + checkpoint.height() + " verified from " + served + " store(s), fewer than --min-retrievable "
+                        + minRetrievable);
+            }
+        }
+        Attested newest = kept.getFirst();
+        if (nowMs - newest.attestedAtMs() < CLEANUP_STABLE_MS) {
+            return new CleanupPlan(kept, List.of(), List.of(), "the newest kept checkpoint (height " + newest.height()
+                    + ") was attested on L1 " + (nowMs - newest.attestedAtMs()) / HOUR + " h ago, less than 7 days");
+        }
+        long floor = kept.getLast().height();
+        Set<String> keptRoots = new HashSet<>();
+        kept.forEach(checkpoint -> keptRoots.add(HEX.formatHex(checkpoint.root())));
+        Map<String, byte[]> roots = new LinkedHashMap<>();
+        for (Advance advance : thread) {
+            String hex = HEX.formatHex(advance.root());
+            if (advance.height() < floor && !isZero(advance.root()) && !keptRoots.contains(hex)) {
+                roots.putIfAbsent(hex, advance.root());
+            }
+        }
+        List<ChangeSetRef> sets = new ArrayList<>();
+        for (ChangeSetRef set : changeSets(thread)) {
+            if (set.height() < floor && !keptRoots.contains(HEX.formatHex(set.root()))) sets.add(set);
+        }
+        return new CleanupPlan(kept, List.copyOf(roots.values()), sets, null);
+    }
+
+    static CleanupPlan refused(String reason) {
+        return new CleanupPlan(List.of(), List.of(), List.of(), reason);
+    }
+
+    static boolean isZero(byte[] root) {
+        for (byte value : root) if (value != 0) return false;
+        return true;
+    }
+
+    /**
+     * Verifies one attested checkpoint from one store alone: the manifest's bytes against the attestation, its
+     * identity and root, every part's bytes against the manifest, and the parts' trie root. Null when it verifies,
+     * else the reason.
+     */
+    static String verifyCheckpoint(PubStore store, PublicationIdentity identity, Attested checkpoint, Path scratch) {
+        PublicationPointerV1.Attestation attestation = checkpoint.attestation();
+        Optional<Path> manifestFile = fetchVerified(store, PublicationKeys.manifest(identity, checkpoint.root()),
+                List.of(attestation.manifestCid()), attestation.manifestSize(), attestation.manifestHash(), scratch);
+        if (manifestFile.isEmpty()) return "the manifest is missing or its bytes differ from the L1 attestation";
+        CheckpointManifest manifest;
+        try {
+            manifest = CheckpointManifest.decode(Files.readAllBytes(manifestFile.get()));
+        } catch (IOException | RuntimeException malformed) {
+            return "the manifest does not decode: " + malformed.getMessage();
+        } finally {
+            deleteAndEmpty(manifestFile.get());
+        }
+        if (!manifest.identity().equals(identity) || !Arrays.equals(manifest.stateRoot(), checkpoint.root())) {
+            return "the manifest names another chain or root";
+        }
+        PrehashedTrie trie = new PrehashedTrie(new PrehashedTrie.MemoryNodeStore());
+        for (int index = 0; index < manifest.parts().size(); index++) {
+            CheckpointManifest.PartRef ref = manifest.parts().get(index);
+            Optional<Path> part = fetchVerified(store, PublicationKeys.part(identity, checkpoint.root(), index),
+                    List.of(ref.cid()), ref.size(), ref.contentHash(), scratch);
+            if (part.isEmpty()) return "part " + index + " is missing or its bytes differ from the manifest";
+            try (InputStream in = Files.newInputStream(part.get())) {
+                Checkpoints.PartReader reader = Checkpoints.readPart(in, ref.size(), manifest, index);
+                reader.forEachRemaining(trie::load);
+                if (!reader.canonicalCut(index == manifest.parts().size() - 1)) {
+                    return "part " + index + " is not cut canonically";
+                }
+            } catch (IOException | RuntimeException malformed) {
+                return "part " + index + " does not load: " + malformed.getMessage();
+            } finally {
+                deleteAndEmpty(part.get());
+            }
+        }
+        return Arrays.equals(trie.rootHash(), checkpoint.root()) ? null
+                : "the parts do not rebuild the checkpoint root";
+    }
+
+    /** Where verify starts: the live anchor, or in exit mode the newest thread output at the frozen root. */
+    record Target(List<Advance> thread, byte[] root, Optional<byte[]> frozenRoot, boolean exit) {
+    }
+
+    static Target publicationTarget() throws Exception {
+        List<Advance> thread = anchorThread();
+        UserExits.Mode mode = UserExits.mode(exitModeThread());
+        if (!mode.exit()) return new Target(thread, thread.getFirst().root(), Optional.empty(), false);
+        for (int i = 0; i < thread.size(); i++) {
+            Advance advance = thread.get(i);
+            if (advance.height() == mode.frozenHeight() && Arrays.equals(advance.root(), mode.frozenRoot())) {
+                return new Target(thread.subList(i, thread.size()), advance.root(), Optional.of(mode.frozenRoot()),
+                        true);
+            }
+        }
+        throw new IllegalStateException("no anchor output on the thread holds the frozen root at height "
+                + mode.frozenHeight());
+    }
+
+    /**
+     * The stores as the rebuild client reads them: an object L1 names is served from the first store whose bytes
+     * match L1 (a part's expectation is learnt from its verified manifest); anything else from the first that has it.
+     */
+    static RebuildClient.PublishedObjects verifiedObjects(List<PubStore> stores, PublicationIdentity identity,
+                                                         List<Advance> thread, Path scratch) {
+        Map<String, Object[]> expected = new java.util.concurrent.ConcurrentHashMap<>();
+        for (ChangeSetRef set : changeSets(thread)) {
+            expected.put(PublicationKeys.changeSet(identity, set.baseRoot(), set.root()), new Object[] {
+                    set.pointer().size(), set.pointer().contentHash(), set.pointer().cids()});
+        }
+        for (Advance advance : thread) {
+            advance.pointer().flatMap(PublicationPointerV1::attestation).ifPresent(a -> expected.put(
+                    PublicationKeys.manifest(identity, a.root()), new Object[] {a.manifestSize(), a.manifestHash(),
+                            List.of(a.manifestCid()), a.root()}));
+        }
+        return new RebuildClient.PublishedObjects() {
+            @Override
+            public Optional<InputStream> open(String key) throws IOException {
+                Object[] want = expected.get(key);
+                for (PubStore store : stores) {
+                    if (want == null) {
+                        Optional<InputStream> any = store.open(key, List.of());
+                        if (any.isPresent()) return any;
+                        continue;
+                    }
+                    @SuppressWarnings("unchecked")
+                    List<byte[]> cids = (List<byte[]>) want[2];
+                    Optional<Path> file = fetchVerified(store, key, cids, (Long) want[0], (byte[]) want[1], scratch);
+                    if (file.isEmpty()) continue;
+                    if (want.length == 4) learnParts(file.get(), (byte[]) want[3]);
+                    Path verified = file.get();
+                    return Optional.of(new java.io.FilterInputStream(Files.newInputStream(verified)) {
+                        @Override public void close() throws IOException {
+                            super.close();
+                            Files.deleteIfExists(verified);
+                        }
+                    });
+                }
+                return Optional.empty();
+            }
+
+            private void learnParts(Path manifestFile, byte[] root) {
+                try {
+                    CheckpointManifest manifest = CheckpointManifest.decode(Files.readAllBytes(manifestFile));
+                    for (int i = 0; i < manifest.parts().size(); i++) {
+                        CheckpointManifest.PartRef ref = manifest.parts().get(i);
+                        expected.put(PublicationKeys.part(identity, root, i), new Object[] {ref.size(),
+                                ref.contentHash(), List.of(ref.cid())});
+                    }
+                } catch (IOException | RuntimeException malformed) {
+                    // The rebuild client refuses the manifest itself.
+                }
+            }
+        };
+    }
+
+    static ObjectNode publicationVerify(List<PubStore> stores, Map<String, String> flags) throws Exception {
+        PublicationIdentity identity = publicationIdentity();
+        long k = checkpointInterval(flags);
+        Target target = publicationTarget();
+        Path scratch = Files.createTempDirectory(dir, "publication-");
+        ObjectNode out = JSON.createObjectNode();
+        Advance newest = target.thread().getFirst();
+        out.put("mode", target.exit() ? "EXIT" : "NORMAL");
+        out.put("targetHeight", newest.height());
+        out.put("targetRoot", HEX.formatHex(target.root()));
+        out.put("checkpointIntervalBlocks", k);
+        ArrayNode storeList = out.putArray("stores");
+        stores.forEach(store -> storeList.add(store.spec()));
+        try {
+            DisclosedValues.InMemory disclosed = DisclosedValues.inMemory();
+            RebuildClient client = new RebuildClient(identity, k, verifiedObjects(stores, identity, target.thread(),
+                    scratch), scratch);
+            RebuildClient.Rebuilt rebuilt = client.rebuild(() -> target.thread().stream().map(advance ->
+                    new RebuildClient.AnchorStep(advance.height(), advance.root(), advance.pointer())).iterator(),
+                    target.root(), new PrehashedTrie.MemoryNodeStore(), disclosed);
+            out.put("verified", true);
+            out.put("rebuiltRoot", HEX.formatHex(rebuilt.trie().rootHash()));
+            out.put("matchesL1Datum", Arrays.equals(rebuilt.trie().rootHash(), newest.root()));
+            target.frozenRoot().ifPresent(frozen -> out.put("matchesFrozenRoot",
+                    Arrays.equals(rebuilt.trie().rootHash(), frozen)));
+            if (rebuilt.checkpointRoot().isPresent()) {
+                out.put("checkpointRoot", HEX.formatHex(rebuilt.checkpointRoot().get()));
+            } else {
+                out.putNull("checkpointRoot");
+            }
+            out.put("changeSetsApplied", rebuilt.changeSetsApplied());
+            out.put("disclosedEntries", disclosed.size());
+        } catch (RuntimeException failed) {
+            out.put("verified", false);
+            out.put("reason", String.valueOf(failed.getMessage()));
+        } finally {
+            deleteTree(scratch);
+        }
+        return out;
+    }
+
+    /**
+     * {@code publication fetch <dir>}: copies every object the thread's pointers name (change sets, and each attested
+     * checkpoint's manifest and parts) from the stores into {@code <dir>} in the file-store layout, each checked
+     * against L1 before it is written, then verifies {@code <dir>} alone.
+     */
+    static void publicationFetch(Path into, List<PubStore> stores, Map<String, String> flags) throws Exception {
+        PublicationIdentity identity = publicationIdentity();
+        long k = checkpointInterval(flags);
+        List<Advance> thread = anchorThread();
+        Path scratch = Files.createTempDirectory(dir, "publication-");
+        ObjectNode out = JSON.createObjectNode();
+        ArrayNode copied = out.putArray("copied");
+        ArrayNode missing = out.putArray("missing");
+        try {
+            for (ChangeSetRef set : changeSets(thread)) {
+                copyVerified(stores, PublicationKeys.changeSet(identity, set.baseRoot(), set.root()),
+                        set.pointer().cids(), set.pointer().size(), set.pointer().contentHash(), into, scratch, copied,
+                        missing);
+            }
+            for (Attested checkpoint : attested(thread, k)) {
+                PublicationPointerV1.Attestation a = checkpoint.attestation();
+                String manifestKey = PublicationKeys.manifest(identity, checkpoint.root());
+                if (!copyVerified(stores, manifestKey, List.of(a.manifestCid()), a.manifestSize(), a.manifestHash(),
+                        into, scratch, copied, missing)) {
+                    continue;
+                }
+                CheckpointManifest manifest = CheckpointManifest.decode(Files.readAllBytes(into.resolve(manifestKey)));
+                for (int i = 0; i < manifest.parts().size(); i++) {
+                    CheckpointManifest.PartRef ref = manifest.parts().get(i);
+                    copyVerified(stores, PublicationKeys.part(identity, checkpoint.root(), i), List.of(ref.cid()),
+                            ref.size(), ref.contentHash(), into, scratch, copied, missing);
+                }
+            }
+        } finally {
+            deleteTree(scratch);
+        }
+        out.set("verify", publicationVerify(List.of(pubStore("file:" + into.toAbsolutePath())), flags));
+        System.out.println(JSON.writerWithDefaultPrettyPrinter().writeValueAsString(out));
+    }
+
+    static boolean copyVerified(List<PubStore> stores, String key, List<byte[]> cids, long size, byte[] hash, Path into,
+                                Path scratch, ArrayNode copied, ArrayNode missing) throws IOException {
+        Path target = into.resolve(key);
+        if (Files.isRegularFile(target)) {
+            ObjectDigest existing;
+            try (InputStream in = Files.newInputStream(target)) {
+                existing = ObjectDigest.of(in, size);
+            } catch (IllegalArgumentException larger) {
+                existing = null;
+            }
+            if (existing != null && existing.size() == size && Arrays.equals(existing.contentHash(), hash)) {
+                return true;
+            }
+        }
+        for (PubStore store : stores) {
+            Optional<Path> file = fetchVerified(store, key, cids, size, hash, scratch);
+            if (file.isEmpty()) continue;
+            Files.createDirectories(target.getParent());
+            Files.move(file.get(), target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            copied.add(key + " <- " + store.spec());
+            return true;
+        }
+        missing.add(key);
+        return false;
+    }
+
+    /**
+     * {@code publication cleanup --keep-checkpoints n [--min-retrievable m] [--yes] --store ...} (design §3.5): an
+     * offline operator tool, dry run unless {@code --yes}. It deletes only from {@code file:} stores.
+     */
+    static ObjectNode publicationCleanup(List<PubStore> stores, Map<String, String> flags) throws Exception {
+        int keep = Integer.parseInt(flags.getOrDefault("--keep-checkpoints", "2"));
+        int minRetrievable = Integer.parseInt(flags.getOrDefault("--min-retrievable", "2"));
+        boolean yes = flags.containsKey("yes");
+        ObjectNode out = JSON.createObjectNode();
+        out.put("dryRun", !yes);
+        out.put("keepCheckpoints", keep);
+        out.put("minRetrievable", minRetrievable);
+        boolean exit = UserExits.mode(exitModeThread()).exit();
+        if (exit) {
+            out.put("refused", "the domain is in exit mode (on L1): cleanup never runs in exit mode");
+            return out;
+        }
+        PublicationIdentity identity = publicationIdentity();
+        long k = checkpointInterval(flags);
+        List<Advance> thread = anchorThread();
+        List<Attested> attested = attested(thread, k);
+        Path scratch = Files.createTempDirectory(dir, "publication-");
+        Map<String, Integer> served = new LinkedHashMap<>();
+        ArrayNode checks = out.putArray("checkpoints");
+        try {
+            for (Attested checkpoint : attested.subList(0, Math.min(Math.max(keep, 0), attested.size()))) {
+                ObjectNode check = checks.addObject();
+                check.put("height", checkpoint.height());
+                check.put("root", HEX.formatHex(checkpoint.root()));
+                check.put("attestedAtMs", checkpoint.attestedAtMs());
+                check.put("attestTx", checkpoint.attestTx());
+                ObjectNode perStore = check.putObject("stores");
+                Set<String> distinct = new HashSet<>();
+                for (PubStore store : stores) {
+                    String reason = verifyCheckpoint(store, identity, checkpoint, scratch);
+                    perStore.put(store.spec(), reason == null ? "verified" : reason);
+                    if (reason == null) distinct.add(store.spec());
+                }
+                served.put(HEX.formatHex(checkpoint.root()), distinct.size());
+            }
+        } finally {
+            deleteTree(scratch);
+        }
+        CleanupPlan plan = cleanupPlan(thread, attested, keep, minRetrievable, served, l1TipTimeMs(), false);
+        if (plan.refusal() != null) {
+            out.put("refused", plan.refusal());
+            return out;
+        }
+        ArrayNode kept = out.putArray("kept");
+        plan.kept().forEach(checkpoint -> kept.addObject().put("height", checkpoint.height())
+                .put("root", HEX.formatHex(checkpoint.root())));
+        List<String> keys = new ArrayList<>();
+        for (byte[] root : plan.deleteCheckpointRoots()) {
+            keys.add(PublicationKeys.manifest(identity, root));
+            String prefix = PublicationKeys.manifest(identity, root).replace("manifest.ysnap", "");
+            for (PubStore store : stores) {
+                if (!store.type().equals("file")) continue;
+                Path partDir = Path.of(store.spec().substring("file:".length())).resolve(prefix);
+                if (!Files.isDirectory(partDir)) continue;
+                try (var files = Files.list(partDir)) {
+                    files.map(file -> file.getFileName().toString()).filter(name -> name.matches("part-[0-9]+\\.ysnap"))
+                            .sorted().forEach(name -> {
+                                if (!keys.contains(prefix + name)) keys.add(prefix + name);
+                            });
+                }
+            }
+        }
+        for (ChangeSetRef set : plan.deleteChangeSets()) {
+            keys.add(PublicationKeys.changeSet(identity, set.baseRoot(), set.root()));
+        }
+        ArrayNode delete = out.putArray("delete");
+        keys.forEach(delete::add);
+        ArrayNode notes = out.putArray("notes");
+        for (PubStore store : stores) {
+            if (!store.deletes()) notes.add("deleting from " + store.type() + " stores is not supported yet ("
+                    + store.spec() + "): nothing is deleted there");
+        }
+        if (yes) {
+            ArrayNode deleted = out.putArray("deleted");
+            for (PubStore store : stores) {
+                if (!store.deletes()) continue;
+                for (String key : keys) {
+                    if (store.delete(key)) deleted.add(store.spec() + " " + key);
+                }
+            }
+        }
+        return out;
+    }
+
+    static void deleteTree(Path root) {
+        try (var walk = Files.walk(root)) {
+            walk.sorted(java.util.Comparator.reverseOrder()).forEach(GatewayDevnet::deleteAndEmpty);
+        } catch (IOException ignored) {
+            // scratch only
+        }
+    }
+
+    /**
+     * {@code publication self-test}: the pure rules on a synthetic thread (no L1, no store): the auxiliary-data span,
+     * the checkpoint height rule, attestation, and each cleanup refusal and the deletion set.
+     */
+    static void publicationSelfTest() {
+        int checks = 0;
+        byte[] z = new byte[32];
+        byte[][] r = new byte[8][];
+        for (int i = 0; i < r.length; i++) {
+            r[i] = new byte[32];
+            Arrays.fill(r[i], (byte) (0x10 + i));
+        }
+        byte[] cid = {0x01, 0x55, 0x12, 0x20};
+        java.util.function.BiFunction<byte[], PublicationPointerV1.Attestation, PublicationPointerV1> pointer =
+                (base, attestation) -> new PublicationPointerV1(r[7], 10, List.of(), List.of(), base,
+                        Optional.empty(), Optional.ofNullable(attestation));
+        java.util.function.Function<byte[], PublicationPointerV1.Attestation> attest = root ->
+                new PublicationPointerV1.Attestation(root, r[6], 100, cid);
+        long day = DAY;
+        // Newest first: heartbeat 3400, G 3400 (attests F), F 3300 (cp), E 2500 (attests D), D 2200 (cp),
+        // C 1500 (attests B), B 1100 (cp), A 600, bootstrap 0.
+        List<Advance> thread = List.of(
+                new Advance(3400, r[6], Optional.empty(), "hb", 30 * day),
+                new Advance(3400, r[6], Optional.of(pointer.apply(r[5], attest.apply(r[5]))), "g", 20 * day),
+                new Advance(3300, r[5], Optional.of(pointer.apply(r[4], null)), "f", 19 * day),
+                new Advance(2500, r[4], Optional.of(pointer.apply(r[3], attest.apply(r[3]))), "e", 10 * day),
+                new Advance(2200, r[3], Optional.of(pointer.apply(r[2], null)), "d", 9 * day),
+                new Advance(1500, r[2], Optional.of(pointer.apply(r[1], attest.apply(r[1]))), "c", 5 * day),
+                new Advance(1100, r[1], Optional.of(pointer.apply(r[0], null)), "b", 4 * day),
+                new Advance(600, r[0], Optional.of(pointer.apply(z, null)), "a", 3 * day),
+                new Advance(0, z, Optional.empty(), "boot", 0));
+        List<Attested> attested = attested(thread, 1000);
+        check(attested.size() == 3 && attested.get(0).height() == 3300 && attested.get(1).height() == 2200
+                && attested.get(2).height() == 1100 && attested.get(0).attestedAtMs() == 20 * day, "attested");
+        checks++;
+        check(checkpointRoot(999, 1000, 1000) && !checkpointRoot(1000, 1999, 1000), "height rule");
+        checks++;
+        // A root that is not a checkpoint root by the height rule is not counted even when attested.
+        check(attested(thread, 100_000).isEmpty(), "unattestable under another K");
+        checks++;
+        Map<String, Integer> all = new LinkedHashMap<>();
+        attested.forEach(a -> all.put(HEX.formatHex(a.root()), 2));
+        long now = 28 * day;
+        check(cleanupPlan(thread, attested, 2, 2, all, now, true).refusal().contains("exit mode"), "exit mode");
+        check(cleanupPlan(thread, attested, 1, 2, all, now, false).refusal().contains("at least 2"), "n >= 2");
+        check(cleanupPlan(thread, attested, 4, 2, all, now, false).refusal().contains("fewer than"), "too few");
+        Map<String, Integer> oneStore = new LinkedHashMap<>(all);
+        oneStore.put(HEX.formatHex(r[3]), 1);
+        check(cleanupPlan(thread, attested, 2, 2, oneStore, now, false).refusal().contains("min-retrievable"),
+                "min-retrievable");
+        check(cleanupPlan(thread, attested, 2, 2, all, 26 * day, false).refusal().contains("7 days"), "7 days");
+        checks += 5;
+        CleanupPlan plan = cleanupPlan(thread, attested, 2, 2, all, now, false);
+        check(plan.refusal() == null && plan.kept().size() == 2, "plan");
+        List<String> roots = plan.deleteCheckpointRoots().stream().map(HEX::formatHex).toList();
+        check(roots.equals(List.of(HEX.formatHex(r[2]), HEX.formatHex(r[1]), HEX.formatHex(r[0]))), "deleted roots "
+                + roots);
+        List<Long> sets = plan.deleteChangeSets().stream().map(ChangeSetRef::height).toList();
+        check(sets.equals(List.of(1500L, 1100L, 600L)), "deleted change sets " + sets);
+        CleanupPlan three = cleanupPlan(thread, attested, 3, 2, all, now, false);
+        check(three.deleteCheckpointRoots().size() == 1 && three.deleteChangeSets().size() == 1
+                && three.deleteChangeSets().getFirst().height() == 600, "keep 3");
+        checks += 4;
+        // The auxiliary-data span of a transaction [body, witnesses, true, aux].
+        PublicationPointerV1 p = pointer.apply(r[4], attest.apply(r[4]));
+        byte[] aux = p.encodeAuxiliaryData();
+        byte[] tx = cat(new byte[] {(byte) 0x84, (byte) 0xa0, (byte) 0xa0, (byte) 0xf5}, aux);
+        check(Arrays.equals(auxiliaryData(tx).orElseThrow(), aux)
+                && PublicationPointerV1.decodeAuxiliaryData(auxiliaryData(tx).orElseThrow()).equals(p), "aux span");
+        check(auxiliaryData(new byte[] {(byte) 0x84, (byte) 0xa0, (byte) 0xa0, (byte) 0xf5, (byte) 0xf6}).isEmpty(),
+                "null aux");
+        byte[] indefinite = cat(new byte[] {(byte) 0x9f, (byte) 0xa0, (byte) 0xa0, (byte) 0xf5}, aux,
+                new byte[] {(byte) 0xff});
+        check(Arrays.equals(auxiliaryData(indefinite).orElseThrow(), aux), "indefinite tx");
+        checks += 3;
+        System.out.println("{\"selfTest\":\"ok\",\"checks\":" + checks + "}");
+    }
+
+    static void check(boolean condition, String what) {
+        if (!condition) throw new IllegalStateException("self-test failed: " + what);
     }
 
     // ------------------------------------------------------------------ helpers

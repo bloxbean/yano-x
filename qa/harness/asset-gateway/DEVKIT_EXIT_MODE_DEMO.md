@@ -125,6 +125,25 @@ operator (R3 never runs). A node that settles must watch the pinned inbox (FW1),
    its deadline long past and the anchor fresh.
 6. **Drill 6.** Trigger (c) enters exit mode.
 
+## Published state (`gw publication`, ADR-059 D8g §7)
+
+On a chain in `published` mode, `gw publication` reads the label-7015 pointers of the anchor thread on L1 (through
+`GW_INDEXER`, a Blockfrost-compatible API that serves `txs/{h}/cbor` or `txs/{h}/metadata/cbor`; the Yano node's own
+`/api/v1/` serves neither) and checks every published object against them. Stores are `--store file:<dir>`,
+`--store http(s)://<read-base-url>/` or `--store ipfs:<gatewayUrl>`, repeatable, or `GW_PUBLICATION_STORES`.
+
+- `gw publication verify [<dir>] --store ...` rebuilds the live anchor's root (in exit mode, the frozen root) from
+  the newest attested checkpoint that verifies plus the change sets after it, and prints `matchesL1Datum`
+  (and `matchesFrozenRoot`). `K` is read from the domain API's trust view, else `--checkpoint-interval`.
+- `gw publication fetch <dir> --store ...` copies every change set and attested checkpoint L1 names into `<dir>`
+  (file-store layout), each checked against L1 before it is written, then verifies `<dir>` alone.
+- `gw publication cleanup --keep-checkpoints 2 --min-retrievable 2 --store file:<dir> ...` is a dry run that prints
+  what it would keep and delete; `--yes` deletes. It refuses in exit mode, with fewer than two kept checkpoints, when a
+  kept checkpoint does not verify from `--min-retrievable` stores, or when the newest kept one was attested on L1 less
+  than 7 days ago (L1 time). It deletes only checkpoints older than the oldest kept one and change sets whose root
+  precedes it, and only from `file:` stores.
+- `gw publication self-test` checks these rules on a synthetic thread, offline.
+
 ## The record of the run (2026-12-02)
 
 Distribution built from this branch (Yano `0.1.0-pre20-9370f5a-SNAPSHOT`). Evidence: `RUN/drill.log` of each chain,
