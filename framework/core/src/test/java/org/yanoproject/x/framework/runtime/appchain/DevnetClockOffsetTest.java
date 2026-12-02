@@ -34,6 +34,9 @@ class DevnetClockOffsetTest {
             assertThatThrownBy(() -> DevnetClockOffset.from(Map.of(DevnetClockOffset.SETTING, "1000"), magic))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("devnet test setting");
         }
+        assertThatThrownBy(() -> DevnetClockOffset.from(Map.of(DevnetClockOffset.SETTING, "1000",
+                "consensus.operating-profile", "standalone-v1"), DevnetClockOffset.DEVNET_PROTOCOL_MAGIC))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("standalone operating profile");
         assertThatThrownBy(() -> DevnetClockOffset.from(Map.of(DevnetClockOffset.SETTING, "a year"), 42L))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("whole number");
     }
