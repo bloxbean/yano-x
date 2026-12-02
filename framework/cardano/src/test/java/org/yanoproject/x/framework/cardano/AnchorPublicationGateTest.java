@@ -754,6 +754,27 @@ class AnchorPublicationGateTest {
         assertThat(leader.status().independentStoreLagging()).isFalse();
     }
 
+    /** F-1: while an independent store lacks a checkpoint, backfill does not re-read it from healthy stores. */
+    @Test
+    void aWaitingCheckpointIsNotReReadFromHealthyStores() throws Exception {
+        AnchorPublicationGate leader = gate(leaderChain, "no-reread", settings(2), 2, List.of(target("a", a),
+                target("b", b), PublicationTestStores.target("c", c, true)));
+        c.down.set(true);
+        Point two = readyCheckpoint(leader, 2);
+        Ready next = leader.leaderTarget(two, 2, 3, true, OptionalLong.empty()).orElseThrow();
+        PublicationPointerV1 attested = leader.pointerForRound(next);
+        leader.roundBound(3, "f1".repeat(32), attested, two);
+        leader.anchored(3, 3, point(leaderChain, 3).root(), "f1".repeat(32), 300);
+        leader.tick(3);
+        leader.worker().backfill();
+        assertThat(leader.status().independentStoreLagging()).isTrue();
+        int reads = a.reads.get() + b.reads.get();
+        leader.worker().backfill();
+        assertThat(a.reads.get() + b.reads.get()).as("no re-read of the checkpoint or change sets").isEqualTo(reads);
+        assertThat(leader.worker().backfillCutoff()).isZero();
+        assertThat(leader.status().independentStoreLagging()).isTrue();
+    }
+
     /** V-2: a new object's first (clean) miss never sends every other object back to re-checking. */
     @Test
     void aNewExportDoesNotTriggerAFullReread() throws Exception {
