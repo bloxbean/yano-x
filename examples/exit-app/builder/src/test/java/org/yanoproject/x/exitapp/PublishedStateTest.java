@@ -154,6 +154,9 @@ class PublishedStateTest {
 
         assertThat(DiscoveryTest.exits(result, "EXIT_CLAIM")).extracting(exit -> exit.path("action")
                 .path("claimId").asText()).containsExactly(reserved.claimId().hex());
+        // The proofs came from the published data, not from a node (P7 drill observation).
+        assertThat(result.path("proofSource").path("nodes").asBoolean()).isFalse();
+        assertThat(result.path("proofSource").path("published").asBoolean()).isTrue();
         PublishedState.Rebuilt rebuilt = state.current();
         assertThat(rebuilt.height()).isEqualTo(1_001);
         assertThat(rebuilt.root()).isEqualTo(d.root());

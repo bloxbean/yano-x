@@ -120,6 +120,17 @@ public final class PublishedState implements Nodes {
         return true;
     }
 
+    /** The published data is not a node: discovery reports it as {@code proofSource.published}. */
+    @Override
+    public boolean nodesConfigured() {
+        return false;
+    }
+
+    @Override
+    public boolean published() {
+        return true;
+    }
+
     @Override
     public synchronized Optional<JsonNode> proof(long height, byte[] key) {
         Rebuilt rebuilt = current();

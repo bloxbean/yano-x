@@ -47,7 +47,18 @@ public interface Nodes {
         }
     };
 
+    /** Whether this source answers at all: a configured node, or the published data. */
     boolean configured();
+
+    /** Whether app-chain nodes ({@code --node}) answer through this source, as discovery reports them. */
+    default boolean nodesConfigured() {
+        return configured();
+    }
+
+    /** Whether the published data ({@code --published}) answers through this source. */
+    default boolean published() {
+        return false;
+    }
 
     /**
      * A node's proof envelope of {@code key} at {@code height}, exactly as its chain-scoped
@@ -74,6 +85,16 @@ public interface Nodes {
             @Override
             public boolean configured() {
                 return primary.configured() || fallback.configured();
+            }
+
+            @Override
+            public boolean nodesConfigured() {
+                return primary.nodesConfigured() || fallback.nodesConfigured();
+            }
+
+            @Override
+            public boolean published() {
+                return primary.published() || fallback.published();
             }
 
             @Override

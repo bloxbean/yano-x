@@ -256,7 +256,8 @@ public final class Discovery {
             out.put("root", Codec.hex(root));
         }
         ObjectNode source = out.putObject("proofSource");
-        source.put("nodes", proofs.nodes().configured());
+        source.put("nodes", proofs.nodes().nodesConfigured());
+        source.put("published", proofs.nodes().published());
         if (proofs.snapshot().isPresent()) {
             ObjectNode snap = source.putObject("snapshot");
             snap.put("height", proofs.snapshot().get().height());
