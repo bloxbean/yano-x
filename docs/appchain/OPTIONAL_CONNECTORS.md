@@ -88,6 +88,25 @@ The `ipfs.pin` executor pins an already known CID. It does not add document
 bytes, derive a CID, expose a gateway, or promise permanent replication. See
 the [IPFS guide](../../connectors/ipfs/README.md).
 
+## State-publication stores
+
+A payments ledger in `published` data-availability mode (ADR-059 D8g §7) publishes each anchor advance's state
+change before the members co-sign it. The stores are plugins of contribution kind `state-publication-store`, one type
+per bundle:
+
+| Type | Bundle | Use |
+|---|---|---|
+| `s3` | `org.yanoproject.x.objectstore.s3` (`:connectors:objectstore-s3:shadowJar`) | S3-compatible buckets: AWS S3, MinIO, RustFS |
+| `ipfs` | `org.yanoproject.x.ipfs` (`:connectors:ipfs:shadowJar`) | Kubo add and pin, gateway reads. Optional. |
+| `file` | `org.yanoproject.x.publication.file` (`:connectors:publication-file:shadowJar`) | A local directory, for demos and tests only. It never counts as independent, and on a mainnet domain never counts toward `min-retrievable`. |
+
+The three bundles ship in the `plugins/` directory of the Yano X JVM distribution
+(`config/jvm-distribution-v1.json`). A store type is selected by the node-local settings
+`yano.app-chain.state-publication-stores.<type>.targets.<alias>.*` and named in `anchor.publication.stores`; a type
+whose plugin is missing refuses startup. This is separate from the `object.put` and `ipfs.pin` effect executors of
+the same bundles: a store needs no effect configuration. Store credentials are read from files named in the settings.
+See [State publication and data availability](STATE_PUBLICATION.md#stores) for every setting.
+
 ## Cardano payments
 
 The `cardano.payment` executor controls material funds and therefore has a
