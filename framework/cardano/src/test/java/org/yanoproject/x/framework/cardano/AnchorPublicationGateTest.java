@@ -141,6 +141,31 @@ class AnchorPublicationGateTest {
                 .doesNotContainKey("lastPendingSinceMs");
     }
 
+    /** P7-6: while the first read-back runs there is no count yet, so the reason says so instead of "0 of 2". */
+    @Test
+    void whileTheFirstReadBackRunsTheReasonIsReadBackInProgress() throws Exception {
+        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 0, ab());
+        PublicationPointerV1 pointer = leader.pointerForRound(publish(leader, 3));
+        CountDownLatch release = new CountDownLatch(1);
+        b.entered = new CountDownLatch(1);
+        b.block = release;
+        try {
+            AnchorPublicationGate member = gate(memberChain, "member", settings(2), 0, ab(),
+                    AnchorPublicationGate.STEP_CAP_BYTES, Executors.newVirtualThreadPerTaskExecutor(),
+                    Executors.newVirtualThreadPerTaskExecutor(), Executors.newVirtualThreadPerTaskExecutor());
+            member.check(EMPTY, point(memberChain, 3), pointer);
+            assertThat(b.entered.await(10, TimeUnit.SECONDS)).isTrue();
+            Check running = member.check(EMPTY, point(memberChain, 3), pointer);
+            assertThat(running.verdict()).isEqualTo(Verdict.PENDING);
+            assertThat(running.reason()).isEqualTo("read-back in progress");
+            b.block = null;
+            release.countDown();
+            awaitTrue(() -> member.check(EMPTY, point(memberChain, 3), pointer).verdict() == Verdict.SIGN);
+        } finally {
+            release.countDown();
+        }
+    }
+
     /** G2: lowering the floor never turns an earlier failed read into a signature; a fresh read decides. */
     @Test
     void anOverrideAfterAFailedReadRequiresAFreshRead() throws Exception {

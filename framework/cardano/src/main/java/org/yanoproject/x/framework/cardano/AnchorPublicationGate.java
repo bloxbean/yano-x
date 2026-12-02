@@ -560,9 +560,18 @@ final class AnchorPublicationGate implements AutoCloseable {
             }
             served = verified.get(verifiedKey);
             if (served == null || served < floor) {
-                return Check.pending("read back from " + job.lastCounted + " of " + floor + " stores"
+                String last = "read back from " + job.lastCounted + " of " + floor + " stores"
                         + (job.lastUnreadable.isEmpty() ? "" : " (unreadable: " + String.join(", ",
-                        job.lastUnreadable) + ")"));
+                        job.lastUnreadable) + ")");
+                // Before the first read-back finishes there is no count to report: 0 of N would read as an outage.
+                String reason;
+                if (job.readBackDone) {
+                    reason = job.running ? "read-back in progress (last: " + last + ")" : last;
+                } else {
+                    reason = job.running || job.lastError == null ? "read-back in progress"
+                            : "read-back failed (" + job.lastError + ")";
+                }
+                return Check.pending(reason);
             }
         }
         if (served < settings.minRetrievable()) {
@@ -581,6 +590,7 @@ final class AnchorPublicationGate implements AutoCloseable {
         if (job.running && future != null && now - job.startedAt > settings.verifyTimeoutMs()) {
             future.cancel(true);
             job.running = false;
+            job.lastError = "passed verify-timeout-ms";
             job.failures++;
             job.nextAttemptAt = now + backoff(job.failures);
             log.warn("App-chain '{}': verification of {}..{} passed verify-timeout-ms and was cancelled", chainId,
@@ -610,6 +620,7 @@ final class AnchorPublicationGate implements AutoCloseable {
                         }
                         job.lastCounted = readback.counted();
                         job.lastUnreadable = Set.copyOf(readback.unreadable());
+                        job.readBackDone = true;
                         if (readback.counted() >= floor) {
                             verified.put(vkeyPrefix + HEX.formatHex(job.export.digest().contentHash()),
                                     readback.counted());
@@ -621,6 +632,7 @@ final class AnchorPublicationGate implements AutoCloseable {
                     } catch (Exception failure) {
                         job.failures++;
                         job.nextAttemptAt = clock.getAsLong() + backoff(job.failures);
+                        job.lastError = failure.getClass().getSimpleName();
                         log.warn("App-chain '{}': own change set {}..{} unavailable (errorType={})", chainId,
                                 job.base.height(), job.target.height(), failure.getClass().getSimpleName());
                     } finally {
@@ -883,6 +895,10 @@ final class AnchorPublicationGate implements AutoCloseable {
         volatile boolean recorded;
         volatile int lastCounted;
         volatile Set<String> lastUnreadable = Set.of();
+        /** Whether a read-back of this job has finished: until then there is no count to report. */
+        volatile boolean readBackDone;
+        /** Why the latest attempt ended without a read-back, when it did. */
+        volatile String lastError;
         volatile int failures;
         volatile long nextAttemptAt;
         volatile long startedAt;
