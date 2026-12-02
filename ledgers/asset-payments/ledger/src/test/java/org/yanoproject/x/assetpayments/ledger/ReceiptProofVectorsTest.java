@@ -29,6 +29,7 @@ import org.yanoproject.x.framework.api.plugin.domain.DomainQueryService;
 import org.yanoproject.x.framework.api.plugin.domain.L1TransactionBuilderService;
 import org.yanoproject.x.framework.api.plugin.domain.LocalReadModelQueryService;
 import org.yanoproject.x.framework.api.plugin.domain.PrivilegedSystemMessageService;
+import org.yanoproject.x.framework.proof.AppChainProofVerifier;
 import org.yanoproject.x.framework.proof.OutcomeProofVerifier;
 import org.yanoproject.x.walletauth.IntentEnvelopeV1;
 import org.yanoproject.x.walletauth.WalletAuthorizer;
@@ -376,7 +377,57 @@ class ReceiptProofVectorsTest {
         saved.put("reason", "");
 
         out.set("innerMismatch", innerMismatch(world));
+        out.set("mpf", mpf(world));
         return out;
+    }
+
+    /**
+     * Native MPF inclusion and absence proofs of the same trie with {@link AppChainProofVerifier}'s verdicts: the
+     * proofs a wallet saves for exits (exit leaves, claims, deposit records and absences).
+     */
+    static ObjectNode mpf(World world) {
+        ObjectNode out = JSON.createObjectNode();
+        out.put("root", HEX.formatHex(world.root));
+        ArrayNode cases = out.putArray("cases");
+        List<String> present = new ArrayList<>(world.ledger.state.keySet()).subList(0, 6);
+        for (String keyHex : present) {
+            byte[] key = HEX.parseHex(keyHex);
+            byte[] value = world.ledger.state.get(keyHex);
+            byte[] wire = world.trie.getProofWire(key).orElseThrow();
+            addMpf(cases, "present " + keyHex.substring(0, 12), world.root, key, value, wire);
+            addMpf(cases, "present as absent " + keyHex.substring(0, 12), world.root, key, null, wire);
+            addMpf(cases, "present, other value", world.root, key, new byte[] {1, 2, 3}, wire);
+        }
+        for (int i = 0; i < 24; i++) {
+            byte[] key = ("absent/" + i).getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            byte[] wire = world.trie.getProofWire(key).orElseThrow();
+            addMpf(cases, "absent " + i, world.root, key, null, wire);
+            addMpf(cases, "absent as present " + i, world.root, key, new byte[] {9}, wire);
+            if (i < 6) {
+                byte[] bad = wire.clone();
+                bad[bad.length - 1 - i] ^= 0x01;
+                addMpf(cases, "absent, flipped " + i, world.root, key, null, bad);
+                addMpf(cases, "absent, other root " + i, flip(world.root), key, null, wire);
+            }
+        }
+        return out;
+    }
+
+    static byte[] flip(byte[] bytes) {
+        byte[] out = bytes.clone();
+        out[0] ^= 0x01;
+        return out;
+    }
+
+    static void addMpf(ArrayNode cases, String name, byte[] root, byte[] key, byte[] value, byte[] wire) {
+        ObjectNode entry = cases.addObject();
+        entry.put("name", name);
+        entry.put("rootHex", HEX.formatHex(root));
+        entry.put("keyHex", HEX.formatHex(key));
+        if (value == null) entry.putNull("valueHex"); else entry.put("valueHex", HEX.formatHex(value));
+        entry.put("wireHex", HEX.formatHex(wire));
+        entry.put("valid", value == null ? AppChainProofVerifier.verifyMpfExclusion(root, key, wire)
+                : AppChainProofVerifier.verifyMpfInclusion(root, key, value, wire));
     }
 
     record Mutation(Consumer<ObjectNode> change, ObjectNode expected, String trustedRoot) {
