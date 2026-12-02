@@ -107,8 +107,9 @@ public final class FinalizedMessageIndexedStateMachine implements AppStateMachin
         return delegate.publicationCheckpointIntervalBlocks();
     }
 
-    @Override public OptionalLong anchorTargetHint(AppStateReader committedState, long anchoredHeight) {
-        return delegate.anchorTargetHint(committedState, anchoredHeight);
+    @Override public OptionalLong anchorTargetHint(AppStateReader committedState, AppStateReader anchoredState,
+                                                   long anchoredHeight) {
+        return delegate.anchorTargetHint(committedState, anchoredState, anchoredHeight);
     }
     @Override public java.util.List<AuthenticatedSnapshotSeriesDescriptorV1> authenticatedSnapshotSeries() {
         return delegate.authenticatedSnapshotSeries();

@@ -178,10 +178,13 @@ public interface AppStateMachine {
      * cap, so a hint never makes an advance larger. For example, a ledger whose anchored status is paused while its
      * committed status is active names the resume height, the smallest advance that clears the pause.
      *
-     * <p>Node-local: it never enters consensus. It must read committed state only through {@code committedState},
-     * cheaply and without side effects, and must not block or call back into the node.</p>
+     * <p>Node-local: it never enters consensus. It must read state only through {@code committedState} (the tip) and
+     * {@code anchoredState} (the state at {@code anchoredHeight}), cheaply and without side effects, and must not block
+     * or call back into the node. A non-empty hint also drives the mandatory page "anchored PAUSED while committed
+     * ACTIVE" ({@code anchor.anchoredPausedWhileCommittedActive}) on every member.</p>
      */
-    default OptionalLong anchorTargetHint(AppStateReader committedState, long anchoredHeight) {
+    default OptionalLong anchorTargetHint(AppStateReader committedState, AppStateReader anchoredState,
+                                          long anchoredHeight) {
         return OptionalLong.empty();
     }
 

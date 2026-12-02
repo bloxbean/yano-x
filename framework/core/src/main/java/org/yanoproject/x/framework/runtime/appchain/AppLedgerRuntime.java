@@ -1006,8 +1006,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             }
 
             @Override
-            public OptionalLong anchorTargetHint(AppStateReader committedState, long anchoredHeight) {
-                return delegate.anchorTargetHint(committedState, anchoredHeight);
+            public OptionalLong anchorTargetHint(AppStateReader committedState, AppStateReader anchoredState,
+                                                 long anchoredHeight) {
+                return delegate.anchorTargetHint(committedState, anchoredState, anchoredHeight);
             }
 
             @Override
@@ -3433,7 +3434,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
 
     /**
      * ADR-059 D8g §7 (trigger c): the outer machine's preferred next anchor height above {@code anchoredHeight},
-     * read from committed state; empty for none or when it cannot be read.
+     * read from committed state and the state at {@code anchoredHeight}; empty for none or when it cannot be read.
      */
     protected final OptionalLong anchorTargetHint(long anchoredHeight) {
         AppLedgerStore currentLedger = ledger;
@@ -3441,11 +3442,19 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             return OptionalLong.empty();
         }
         AppLedgerStore.CommittedStateSnapshot snapshot = currentLedger.captureCommittedState();
-        ExpiringQueryContext context = new ExpiringQueryContext(
+        if (anchoredHeight < 1 || anchoredHeight > snapshot.height()) {
+            return OptionalLong.empty();
+        }
+        byte[] anchoredRoot = currentLedger.block(anchoredHeight).map(AppBlock::stateRoot).orElse(null);
+        if (anchoredRoot == null) {
+            return OptionalLong.empty();
+        }
+        ExpiringQueryContext committed = new ExpiringQueryContext(
                 currentLedger, snapshot.height(), snapshot.stateRoot(), null);
+        ExpiringQueryContext anchored = new ExpiringQueryContext(currentLedger, anchoredHeight, anchoredRoot, null);
         try {
-            OptionalLong hint = Objects.requireNonNull(stateMachine.anchorTargetHint(context, anchoredHeight),
-                    "AppStateMachine.anchorTargetHint returned null");
+            OptionalLong hint = Objects.requireNonNull(stateMachine.anchorTargetHint(committed, anchored,
+                    anchoredHeight), "AppStateMachine.anchorTargetHint returned null");
             return hint.isPresent() && hint.getAsLong() > anchoredHeight && hint.getAsLong() <= snapshot.height()
                     ? hint : OptionalLong.empty();
         } catch (RuntimeException failure) {
@@ -3453,7 +3462,8 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                     failure.getClass().getName());
             return OptionalLong.empty();
         } finally {
-            context.expire();
+            committed.expire();
+            anchored.expire();
         }
     }
 
