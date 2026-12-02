@@ -410,11 +410,21 @@ final class PaymentsHarness {
                 expected = thrown;
             }
             parityBlocks++;
+            // ADR-059 r28: the machine's marker sweep budget is max(64, 2 x the block's messages); the frozen
+            // reference keeps 64. Only in a block of more than 32 messages can the machine delete more expired markers
+            // at block start; there the comparison sets the marker writes aside and checks the difference explicitly.
+            boolean widerSweep = AssetPaymentsContract.pruneBudget(context.block().messages().size())
+                    > AssetPaymentsContract.MAX_PRUNE_PER_BLOCK;
             Parity.sameOutcome(height, failure, expected);
-            Parity.sameWrites(height, trace, referenceTrace);
+            Parity.sameWrites(height, widerSweep ? Parity.withoutMarkers(trace) : trace,
+                    widerSweep ? Parity.withoutMarkers(referenceTrace) : referenceTrace);
             if (failure == null) {
                 Parity.sameReceipts(height, buffer.records(), referenceReceipts);
-                Parity.sameState(height, state, referenceState);
+                if (widerSweep) {
+                    Parity.sameStateAfterWiderSweep(height, context.block().timestamp(), state, referenceState);
+                } else {
+                    Parity.sameState(height, state, referenceState);
+                }
                 Parity.sameEffects(height, emitted.subList(emittedBefore, emitted.size()), referenceEmitted);
                 if (!machine.operationalStatus().equals(reference.operationalStatus())) {
                     throw new AssertionError("I63: diagnostics differ at height " + height + ": "
