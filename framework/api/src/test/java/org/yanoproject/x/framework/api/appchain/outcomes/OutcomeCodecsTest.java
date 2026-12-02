@@ -1,9 +1,11 @@
 package org.yanoproject.x.framework.api.appchain.outcomes;
 
+import org.assertj.core.groups.Tuple;
 import org.junit.jupiter.api.Test;
 import org.yanoproject.x.framework.api.appchain.codec.CanonicalCborWriter;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.Random;
 
@@ -25,7 +27,7 @@ class OutcomeCodecsTest {
     void recordsRoundTripRandomly() {
         Random random = new Random(1);
         for (int i = 0; i < 500; i++) {
-            byte[] key = new byte[random.nextInt(65)];
+            byte[] key = new byte[1 + random.nextInt(64)];
             byte[] body = new byte[random.nextInt(300)];
             random.nextBytes(key);
             random.nextBytes(body);
@@ -37,8 +39,8 @@ class OutcomeCodecsTest {
 
     @Test
     void recordDecodeRefusesNonCanonicalAndOutOfBounds() {
-        byte[] valid = new OutcomeRecordV1(7, 1, "s", new byte[0], new byte[0]).encode();
-        byte[] trailing = java.util.Arrays.copyOf(valid, valid.length + 1);
+        byte[] valid = new OutcomeRecordV1(7, 1, "s", new byte[]{1}, new byte[0]).encode();
+        byte[] trailing = Arrays.copyOf(valid, valid.length + 1);
         assertThatThrownBy(() -> OutcomeRecordV1.decode(trailing)).isInstanceOf(IllegalArgumentException.class);
         // height 7 as a two-byte head
         byte[] nonMinimal = HEX.parseHex("85180701617340" + "40");
@@ -47,14 +49,17 @@ class OutcomeCodecsTest {
                 .writeText("s").writeBytes(new byte[65]).writeBytes(new byte[0]));
         assertThatThrownBy(() -> OutcomeRecordV1.decode(longKey)).isInstanceOf(IllegalArgumentException.class);
         byte[] zeroHeight = CanonicalCborWriter.encode(w -> w.writeArrayHeader(5).writeUint(0).writeUint(0)
-                .writeText("s").writeBytes(new byte[0]).writeBytes(new byte[0]));
+                .writeText("s").writeBytes(new byte[]{1}).writeBytes(new byte[0]));
         assertThatThrownBy(() -> OutcomeRecordV1.decode(zeroHeight)).isInstanceOf(IllegalArgumentException.class);
+        byte[] emptyKey = CanonicalCborWriter.encode(w -> w.writeArrayHeader(5).writeUint(1).writeUint(0)
+                .writeText("s").writeBytes(new byte[0]).writeBytes(new byte[0]));
+        assertThatThrownBy(() -> OutcomeRecordV1.decode(emptyKey)).isInstanceOf(IllegalArgumentException.class);
         byte[] fourFields = CanonicalCborWriter.encode(w -> w.writeArrayHeader(4).writeUint(1).writeUint(0)
                 .writeText("s").writeBytes(new byte[0]));
         assertThatThrownBy(() -> OutcomeRecordV1.decode(fourFields)).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new OutcomeRecordV1(1, 0, "s", new byte[0],
+        assertThatThrownBy(() -> new OutcomeRecordV1(1, 0, "s", new byte[]{1},
                 new byte[OutcomeKeys.MAX_BODY_BYTES + 1])).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new OutcomeRecordV1(1, 0, "x".repeat(129), new byte[0], new byte[0]))
+        assertThatThrownBy(() -> new OutcomeRecordV1(1, 0, "x".repeat(129), new byte[]{1}, new byte[0]))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -79,16 +84,21 @@ class OutcomeCodecsTest {
         assertThat(OutcomeKeys.heightOfRootKey(OutcomeKeys.rootKey(42)).getAsLong()).isEqualTo(42);
         assertThat(OutcomeKeys.heightOfRootKey(OutcomeKeys.queueKey(42))).isEmpty();
         assertThat(OutcomeKeys.isReserved(OutcomeKeys.queueMetaKey())).isTrue();
+        byte[] prefix = OutcomeKeys.reservedPrefix();
+        prefix[0] = 0;
+        assertThat(OutcomeKeys.reservedPrefix()).as("a defensive copy").startsWith((byte) '~');
     }
 
     @Test
     void bufferStampsSourceAndOrdinalAndEnforcesBounds() {
         OutcomeBuffer buffer = new OutcomeBuffer(5);
         buffer.emitter("a").emit(new byte[]{1}, new byte[]{2});
-        buffer.emitter("b").emit(new byte[0], new byte[0]);
+        buffer.emitter("b").emit(new byte[]{2}, new byte[0]);
+        assertThatThrownBy(() -> buffer.emitter("b").emit(new byte[0], new byte[0]))
+                .as("an empty key could never be looked up").isInstanceOf(IllegalArgumentException.class);
         assertThat(buffer.records()).extracting(OutcomeRecordV1::source, OutcomeRecordV1::ordinal,
                 OutcomeRecordV1::height).containsExactly(
-                org.assertj.core.groups.Tuple.tuple("a", 0, 5L), org.assertj.core.groups.Tuple.tuple("b", 1, 5L));
+                Tuple.tuple("a", 0, 5L), Tuple.tuple("b", 1, 5L));
         assertThatThrownBy(() -> buffer.emitter("a").emit(new byte[65], new byte[0]))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> buffer.emitter("")).isInstanceOf(IllegalArgumentException.class);

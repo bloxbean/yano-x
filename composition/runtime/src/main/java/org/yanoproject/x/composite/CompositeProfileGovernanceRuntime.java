@@ -9,6 +9,7 @@ import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppChainMembershipEpoch;
 import org.yanoproject.x.framework.api.appchain.AppChainMembershipView;
 import org.yanoproject.x.framework.api.appchain.AppQueryException;
+import org.yanoproject.x.framework.api.appchain.AppStateMachine;
 import org.yanoproject.x.framework.api.appchain.AppStateReader;
 import org.yanoproject.x.framework.api.appchain.AppStateWriter;
 import org.yanoproject.x.framework.api.appchain.codec.internal.CborStructurePreflight;
@@ -29,6 +30,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 
 /** Deterministic authenticated state protocol for ADR-015 profile epochs. */
 final class CompositeProfileGovernanceRuntime {
@@ -467,6 +469,22 @@ final class CompositeProfileGovernanceRuntime {
                 throw new IllegalArgumentException("a component that retains custody cannot be retired: "
                         + oldDescriptor.componentId());
             }
+        }
+        // ADR-059 additions 13 and 15: the outcome retention and the disclosure set are genesis-pinned.
+        Function<ComponentDescriptor, AppStateMachine> products = descriptor -> {
+                    var product = catalog.componentProducts().get(descriptor.generation());
+                    if (product == null) {
+                        throw new IllegalArgumentException("component product is absent: " + descriptor.generation());
+                    }
+                    return product.product();
+                };
+        if (!CompositeOutcomePins.retention(base.components(), products, state)
+                .equals(CompositeOutcomePins.retention(target.components(), products, state))) {
+            throw new IllegalArgumentException("an activation must keep the genesis outcome retention");
+        }
+        if (!CompositeOutcomePins.disclosure(base.components(), products)
+                .equals(CompositeOutcomePins.disclosure(target.components(), products))) {
+            throw new IllegalArgumentException("an activation must keep the genesis disclosure rules");
         }
         target.validateGovernedEffectBudget(frameworkMaxEffects, config.resultDrainBlocks());
         List<Drain> drains = transitionDrains(base, target, activationHeight,

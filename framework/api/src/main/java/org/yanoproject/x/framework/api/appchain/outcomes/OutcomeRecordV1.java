@@ -15,7 +15,7 @@ import java.util.Objects;
  * @param height    the block that emitted it
  * @param ordinal   its emission order in that block, from 0
  * @param source    the emitting machine id, or the component id inside a composite
- * @param lookupKey the emitter's key, unique per source (for example an intent id), 0..64 bytes
+ * @param lookupKey the emitter's key, unique per source (for example an intent id), 1..64 bytes
  * @param body      the emitter's opaque record body, at most 16 KiB
  */
 public record OutcomeRecordV1(long height, int ordinal, String source, byte[] lookupKey, byte[] body) {
@@ -73,7 +73,7 @@ public record OutcomeRecordV1(long height, int ordinal, String source, byte[] lo
         long height = reader.readUint();
         int ordinal = (int) reader.readUint(OutcomeKeys.MAX_OUTCOMES_PER_BLOCK - 1L);
         String source = reader.readText(1, OutcomeKeys.MAX_SOURCE_BYTES);
-        byte[] lookupKey = reader.readBytes(0, OutcomeKeys.MAX_LOOKUP_KEY_BYTES);
+        byte[] lookupKey = reader.readBytes(1, OutcomeKeys.MAX_LOOKUP_KEY_BYTES);
         byte[] body = reader.readBytes(0, OutcomeKeys.MAX_BODY_BYTES);
         reader.requireEnd();
         return new OutcomeRecordV1(height, ordinal, source, lookupKey, body);
@@ -91,12 +91,12 @@ public record OutcomeRecordV1(long height, int ordinal, String source, byte[] lo
         return source;
     }
 
-    /** Validates a lookup key: 0..64 bytes. */
+    /** Validates a lookup key: 1..64 bytes (an empty key could never be looked up). */
     public static byte[] requireLookupKey(byte[] lookupKey) {
         Objects.requireNonNull(lookupKey, "lookupKey");
-        if (lookupKey.length > OutcomeKeys.MAX_LOOKUP_KEY_BYTES) {
-            throw new IllegalArgumentException("outcome lookup key of " + lookupKey.length + " bytes exceeds "
-                    + OutcomeKeys.MAX_LOOKUP_KEY_BYTES);
+        if (lookupKey.length < 1 || lookupKey.length > OutcomeKeys.MAX_LOOKUP_KEY_BYTES) {
+            throw new IllegalArgumentException("outcome lookup key must be 1.." + OutcomeKeys.MAX_LOOKUP_KEY_BYTES
+                    + " bytes, got " + lookupKey.length);
         }
         return lookupKey;
     }

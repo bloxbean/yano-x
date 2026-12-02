@@ -13,6 +13,7 @@ import org.yanoproject.x.framework.api.appchain.AppStateReader;
 import org.yanoproject.x.framework.api.appchain.AppStateWriter;
 import org.yanoproject.x.framework.api.appchain.FinalityCert;
 import org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec;
+import org.yanoproject.x.framework.api.appchain.codec.CanonicalCborReader;
 import org.yanoproject.x.framework.api.appchain.effects.AppEffectEmitter;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationProfileV1;
 import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeKeys;
@@ -138,8 +139,13 @@ class OutcomeCommitmentTest {
             assertThat(chain.store.outcomeIndex("emitter", bytes("k0"))).isEmpty();
             assertThat(chain.store.outcomeIndex("emitter", bytes("k65")).orElseThrow()[0]).isEqualTo(66);
             long tip = chain.height;
+            // The tip's root no longer holds that leaf: PRUNED is only for a root that still holds it.
             assertThat(chain.store.outcomeProof("emitter", bytes("k3"), OptionalLong.of(4), OptionalInt.of(0), tip)
+                    .status()).isEqualTo(OutcomeProofLookup.Status.NOT_INDEXED);
+            assertThat(chain.store.outcomeProof("emitter", bytes("k3"), OptionalLong.of(4), OptionalInt.of(0), 71)
                     .status()).isEqualTo(OutcomeProofLookup.Status.PRUNED);
+            assertThat(chain.store.outcomeProof("emitter", bytes("k3"), OptionalLong.of(4), OptionalInt.of(5), 71)
+                    .status()).as("an ordinal outside the block").isEqualTo(OutcomeProofLookup.Status.NOT_INDEXED);
             assertThat(chain.store.outcomeProof("emitter", bytes("k3"), OptionalLong.empty(), OptionalInt.empty(),
                     tip).status()).isEqualTo(OutcomeProofLookup.Status.NOT_INDEXED);
             chain.block(T0 + 365 * DAY + 200);
@@ -172,9 +178,78 @@ class OutcomeCommitmentTest {
             chain.blockWithoutOutcomeRows(T0, "o:lost");
             assertThatThrownBy(() -> chain.store.outcomeProof("emitter", bytes("lost"), OptionalLong.of(1),
                     OptionalInt.of(0), 1)).isInstanceOf(IllegalStateException.class)
-                    .hasMessageContaining("without its side-store rows");
+                    .hasMessageContaining("without its side-store");
             assertThat(chain.store.outcomeProof("emitter", bytes("lost"), OptionalLong.empty(), OptionalInt.empty(),
                     1).status()).isEqualTo(OutcomeProofLookup.Status.NOT_INDEXED);
+        }
+    }
+
+    @Test
+    void outOfRangeAndPrunedRootsAreClassifiedInTheStore(@TempDir Path dir) {
+        try (Pipeline chain = new Pipeline(dir, OptionalLong.empty(), Map.of())) {
+            chain.block(T0, "o:a");
+            chain.block(T0 + 1);
+            chain.block(T0 + 2);
+            assertThat(chain.store.outcomeProof("emitter", bytes("a"), OptionalLong.empty(), OptionalInt.empty(), 9)
+                    .status()).isEqualTo(OutcomeProofLookup.Status.NO_ROOT);
+            assertThat(chain.store.outcomeProof("emitter", bytes("a"), OptionalLong.empty(), OptionalInt.empty(), 0)
+                    .status()).isEqualTo(OutcomeProofLookup.Status.NO_ROOT);
+            assertThat(chain.store.outcomeProof("emitter", bytes("a"), OptionalLong.of(7), OptionalInt.of(0), 3)
+                    .status()).as("a saved height past the tip").isEqualTo(OutcomeProofLookup.Status.NOT_INDEXED);
+            chain.store.pruneStateProofsBefore(3);
+            assertThat(chain.store.outcomeProof("emitter", bytes("a"), OptionalLong.empty(), OptionalInt.empty(), 2)
+                    .status()).isEqualTo(OutcomeProofLookup.Status.STATE_PRUNED);
+            assertThat(chain.store.outcomeProof("emitter", bytes("a"), OptionalLong.empty(), OptionalInt.empty(), 3)
+                    .status()).isEqualTo(OutcomeProofLookup.Status.AVAILABLE);
+        }
+    }
+
+    @Test
+    void theEffectsOnlyApplierRunsTheSharedOutcomeStep(@TempDir Path dir) {
+        try (AppLedgerStore store = new AppLedgerStore(dir.toString(),
+                LoggerFactory.getLogger(OutcomeCommitmentTest.class))) {
+            FxKernel kernel = new FxKernel(EffectsSettings.fromSettings(Map.of()));
+            Pipeline shape = new Pipeline(dir.resolve("shape"), OptionalLong.empty(), Map.of());
+            AppBlock block = shape.next(T0, "o:legacy");
+            shape.close();
+            FxBlockApplier.Applied applied = FxBlockApplier.applyAndCommit(store, kernel,
+                    new Emitter(OptionalLong.empty()), block);
+            assertThat(applied.outcomes().records()).hasSize(1);
+            assertThat(store.stateGet(OutcomeKeys.rootKey(1))).isPresent();
+            assertThat(store.outcomeIndex("emitter", bytes("legacy"))).isPresent();
+        }
+    }
+
+    @Test
+    void retentionIsReadThroughAReadOnlyViewOfTheParentState(@TempDir Path dir) {
+        AppStateReader[] seen = new AppStateReader[1];
+        try (Pipeline chain = new Pipeline(dir, new Emitter(OptionalLong.empty()) {
+            @Override
+            public OptionalLong outcomeRetentionMs(AppStateReader committed) {
+                seen[0] = committed;
+                return OptionalLong.empty();
+            }
+        })) {
+            chain.block(T0, "w:a");
+            byte[] parentRoot = chain.store.block(1).orElseThrow().stateRoot();
+            chain.block(T0 + 1, "w:b");
+            assertThat(seen[0]).isNotInstanceOf(AppStateWriter.class);
+            assertThat(seen[0].stateRoot()).isEqualTo(parentRoot);
+            assertThat(seen[0].committedHeight()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void theCommittedSnapshotCarriesTheTipTimestampAcrossRestart(@TempDir Path dir) {
+        try (Pipeline chain = new Pipeline(dir, OptionalLong.empty(), Map.of())) {
+            assertThat(chain.store.captureCommittedState().tipTimestampMs()).isZero();
+            chain.block(T0 + 42);
+            assertThat(chain.store.captureCommittedState().tipTimestampMs()).isEqualTo(T0 + 42);
+            assertThat(chain.store.tipTimestamp()).isEqualTo(T0 + 42);
+        }
+        try (AppLedgerStore reopened = new AppLedgerStore(dir.toString(),
+                LoggerFactory.getLogger(OutcomeCommitmentTest.class))) {
+            assertThat(reopened.captureCommittedState().tipTimestampMs()).isEqualTo(T0 + 42);
         }
     }
 
@@ -199,7 +274,7 @@ class OutcomeCommitmentTest {
 
     private static List<Long> meta(Pipeline chain) {
         byte[] bytes = chain.store.stateGet(OutcomeKeys.queueMetaKey()).orElseThrow();
-        var reader = org.yanoproject.x.framework.api.appchain.codec.CanonicalCborReader.of(bytes);
+        var reader = CanonicalCborReader.of(bytes);
         reader.expectArray(2);
         return List.of(reader.readUint(), reader.readUint());
     }
@@ -212,7 +287,7 @@ class OutcomeCommitmentTest {
      * Bodies: {@code o:<key>} emits an outcome keyed {@code key}; {@code w:<key>} writes state; {@code x:<key>}
      * writes the raw key (to probe the reserved keyspace).
      */
-    static final class Emitter implements AppStateMachine {
+    static class Emitter implements AppStateMachine {
         private final OptionalLong retention;
 
         Emitter(OptionalLong retention) {
@@ -247,8 +322,16 @@ class OutcomeCommitmentTest {
         long sequence;
 
         Pipeline(Path dir, OptionalLong retention, Map<String, String> settings) {
+            this(dir, new Emitter(retention), settings);
+        }
+
+        Pipeline(Path dir, AppStateMachine machine) {
+            this(dir, machine, Map.of());
+        }
+
+        Pipeline(Path dir, AppStateMachine machine, Map<String, String> settings) {
             this.store = new AppLedgerStore(dir.toString(), LoggerFactory.getLogger(OutcomeCommitmentTest.class));
-            this.machine = new Emitter(retention);
+            this.machine = machine;
             String member = "11".repeat(32);
             Map<String, String> all = new LinkedHashMap<>(settings);
             AppChainConfig config = AppChainConfig.builder(CHAIN)
@@ -278,7 +361,8 @@ class OutcomeCommitmentTest {
             new StateCommitmentGuard(store.stateCommitmentIdentity()).apply(block.height(), candidate);
             kernel.apply(machine, AppBlockExecutionContext.fromValidatedBlock(block), candidate, store.fxReader(),
                     store.observationReader());
-            try (StagedStateCommit staged = (StagedStateCommit) candidate.prepare(); WriteBatch batch = new WriteBatch()) {
+            try (StagedStateCommit staged = (StagedStateCommit) candidate.prepare();
+                 WriteBatch batch = new WriteBatch()) {
                 AppBlock applied = new AppBlock(block.version(), block.chainId(), block.height(),
                         block.consensusContextDigest(), block.view(), block.prevHash(), block.l1Slot(),
                         block.l1BlockHash(), block.timestamp(), block.messagesRoot(), staged.stateRoot(),
@@ -289,7 +373,7 @@ class OutcomeCommitmentTest {
             }
         }
 
-        private AppBlock next(long timestamp, String... bodies) {
+        AppBlock next(long timestamp, String... bodies) {
             height++;
             List<AppMessage> messages = new ArrayList<>();
             for (String body : bodies) {

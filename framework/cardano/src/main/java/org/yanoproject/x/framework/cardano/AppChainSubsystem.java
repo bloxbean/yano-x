@@ -29,13 +29,13 @@ import org.yanoproject.x.framework.api.appchain.l1view.BridgeDiffusionHandler;
 import org.yanoproject.x.framework.api.appchain.l1view.L1EpochObserver;
 import org.yanoproject.x.framework.api.appchain.l1view.L1EpochStateProvider;
 import org.yanoproject.x.framework.api.appchain.l1view.L1Observation;
+import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoff;
 import org.yanoproject.x.framework.api.appchain.signer.SignerProvider;
 import org.yanoproject.x.framework.api.appchain.state.StateProofEnvelope;
 import org.yanoproject.x.framework.cardano.api.effects.AppChainEffectContext;
 import org.yanoproject.x.framework.cardano.api.effects.AppEffectExecutorFactory;
 import org.yanoproject.x.framework.cardano.api.events.AppChainAnchoredEvent;
 import org.yanoproject.x.framework.runtime.appchain.AppChainEngine;
-import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoff;
 import org.yanoproject.x.framework.runtime.appchain.AppLedgerRuntime;
 import org.yanoproject.x.framework.runtime.appchain.AppLedgerStore;
 
@@ -194,6 +194,15 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
         this.anchorProtocolParamsSupplier = supplier;
     }
 
+
+    /**
+     * Every ledger member with L1 access runs the script-anchor co-sign verifier (008.4); the single decision
+     * that wires it here and that {@code AnchorPublicationSettings.coSigning()} reports (ADR-059 addition 12).
+     */
+    @Override
+    protected boolean scriptCoSigning() {
+        return txSubmitter != null && utxoStateSupplier != null;
+    }
 
     public void wireL1(java.util.function.Function<byte[], String> txSubmitter,
                        java.util.function.Supplier<org.yanoproject.api.utxo.UtxoState> utxoStateSupplier) {
@@ -1285,7 +1294,7 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
         // verifier (zero follower config — sign requests are verified
         // against this node's own ledger + L1 view); the node with
         // anchor.enabled + anchor.mode=script leads bootstrap/advances.
-        if (txSubmitter != null && utxoStateSupplier != null) {
+        if (scriptCoSigning()) {
             boolean scriptLeader = config.anchoringEnabled() && anchorScriptMode;
             try {
                 var scriptConfig = config.anchor() != null && config.anchor().script() != null

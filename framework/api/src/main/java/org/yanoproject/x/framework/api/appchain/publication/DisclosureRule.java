@@ -1,5 +1,7 @@
 package org.yanoproject.x.framework.api.appchain.publication;
 
+import org.yanoproject.x.framework.api.appchain.AppStateMachine;
+
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HexFormat;
@@ -10,7 +12,7 @@ import java.util.regex.Pattern;
  * One disclosure rule of published state (ADR-059 D8g §7, §7 framework addition 13): an entry whose key matches a
  * rule is published in full, {@code [0, key, value]}; every other entry is redacted to {@code [1, path, valueHash]}.
  * A state machine names its rules through
- * {@link org.yanoproject.x.framework.api.appchain.AppStateMachine#publicStatePrefixes()}; they are fixed by code and
+ * {@link AppStateMachine#publicStatePrefixes()}; they are fixed by code and
  * genesis.
  *
  * <p>Every rule starts with a {@code kind}. Version 1 defines one kind, {@link #KIND_PREFIX}: the entry's key, in

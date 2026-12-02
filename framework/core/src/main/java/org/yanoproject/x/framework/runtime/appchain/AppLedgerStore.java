@@ -16,6 +16,7 @@ import org.yanoproject.x.framework.api.appchain.effects.EffectProof;
 import org.yanoproject.x.framework.api.appchain.effects.EffectProofLookup;
 import org.yanoproject.x.framework.api.appchain.effects.EffectRecord;
 import org.yanoproject.x.framework.api.appchain.effects.FxKeys;
+import org.yanoproject.x.framework.api.appchain.effects.ListCommitment;
 import org.yanoproject.x.framework.api.appchain.effects.ResultPolicy;
 import org.yanoproject.x.framework.api.appchain.evidence.MessageInclusionProof;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationAnchorType;
@@ -33,6 +34,7 @@ import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRootV1;
 import org.yanoproject.x.framework.api.appchain.state.AuthenticatedStateBackend;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentIdentity;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentProfiles;
+import org.yanoproject.x.framework.api.appchain.state.StateProof;
 import org.yanoproject.x.framework.api.appchain.state.StateProofEnvelope;
 
 import java.io.File;
@@ -101,6 +103,8 @@ public final class AppLedgerStore implements AutoCloseable {
 
     private static final byte[] KEY_TIP_HEIGHT = "tip_height".getBytes(StandardCharsets.UTF_8);
     private static final byte[] KEY_TIP_HASH = "tip_hash".getBytes(StandardCharsets.UTF_8);
+    /** The committed tip block's timestamp (ADR-059 addition 16), written with the tip, backfilled on open. */
+    private static final byte[] KEY_TIP_TIMESTAMP = "tip_timestamp".getBytes(StandardCharsets.UTF_8);
     private static final byte[] KEY_STATE_ROOT = "state_root".getBytes(StandardCharsets.UTF_8);
     private static final byte[] KEY_STATE_PROFILE =
             "state_commitment_profile".getBytes(StandardCharsets.UTF_8);
@@ -229,6 +233,7 @@ public final class AppLedgerStore implements AutoCloseable {
             stateCommitFaults.at(
                     StateCommitFaultInjector.FaultPoint.BEFORE_RESTART_VERIFICATION);
             verifyRetainedStateIdentity();
+            backfillTipTimestamp();
             stateCommitFaults.at(
                     StateCommitFaultInjector.FaultPoint.AFTER_RESTART_VERIFICATION);
             log.info("App ledger opened at {} (tip height: {})", path, tipHeight());
@@ -648,12 +653,32 @@ public final class AppLedgerStore implements AutoCloseable {
      * nodes are immutable, so query reads can subsequently remain fixed to the
      * captured root while new blocks commit.
      */
+    /** The committed tip block's timestamp, 0 before the first block; one meta read. */
+    long tipTimestamp() {
+        byte[] value = getMeta(KEY_TIP_TIMESTAMP);
+        return value != null ? ByteBuffer.wrap(value).getLong() : 0L;
+    }
+
+    /** Ledgers committed before the tip timestamp was kept get it once, from the tip block, on open. */
+    private void backfillTipTimestamp() {
+        long tip = tipHeight();
+        if (tip > 0 && getMeta(KEY_TIP_TIMESTAMP) == null) {
+            AppBlock block = block(tip).orElseThrow(() -> new IllegalStateException(
+                    "Committed app-chain tip block is unavailable at height " + tip));
+            try (WriteOptions options = new WriteOptions().setSync(true)) {
+                db.put(metaCf, options, KEY_TIP_TIMESTAMP, longBytes(Math.max(0L, block.timestamp())));
+            } catch (RocksDBException e) {
+                throw new RuntimeException("Failed to record the committed tip timestamp", e);
+            }
+        }
+    }
+
     CommittedStateSnapshot captureCommittedState() {
         Snapshot snapshot = db.getSnapshot();
         try (ReadOptions readOptions = new ReadOptions().setSnapshot(snapshot)) {
             byte[] heightBytes = db.get(metaCf, readOptions, KEY_TIP_HEIGHT);
             if (heightBytes == null) {
-                return new CommittedStateSnapshot(0L, new byte[32]);
+                return new CommittedStateSnapshot(0L, new byte[32], 0L);
             }
             if (heightBytes.length != Long.BYTES) {
                 throw new IllegalStateException("Committed app-chain height is malformed");
@@ -677,7 +702,11 @@ public final class AppLedgerStore implements AutoCloseable {
                 throw new IllegalStateException(
                         "Committed app-chain tip block and state root disagree at height " + height);
             }
-            return new CommittedStateSnapshot(height, block.stateRoot());
+            byte[] timestamp = db.get(metaCf, readOptions, KEY_TIP_TIMESTAMP);
+            if (timestamp == null || timestamp.length != Long.BYTES) {
+                throw new IllegalStateException("Committed app-chain tip timestamp is missing at height " + height);
+            }
+            return new CommittedStateSnapshot(height, block.stateRoot(), ByteBuffer.wrap(timestamp).getLong());
         } catch (RocksDBException e) {
             throw new RuntimeException("Failed to capture committed app-chain state", e);
         } finally {
@@ -685,9 +714,12 @@ public final class AppLedgerStore implements AutoCloseable {
         }
     }
 
-    record CommittedStateSnapshot(long height, byte[] stateRoot) {
+    /**
+     * @param tipTimestampMs the committed tip block's timestamp, 0 before the first block
+     */
+    record CommittedStateSnapshot(long height, byte[] stateRoot, long tipTimestampMs) {
         CommittedStateSnapshot {
-            if (height < 0 || stateRoot == null || stateRoot.length != 32) {
+            if (height < 0 || stateRoot == null || stateRoot.length != 32 || tipTimestampMs < 0) {
                 throw new IllegalArgumentException("Invalid committed app-chain state snapshot");
             }
             stateRoot = stateRoot.clone();
@@ -1153,6 +1185,7 @@ public final class AppLedgerStore implements AutoCloseable {
             batch.put(blocksCf, heightKey(block.height()), AppBlockCodec.serialize(block));
             batch.put(metaCf, KEY_TIP_HEIGHT, longBytes(block.height()));
             batch.put(metaCf, KEY_TIP_HASH, blockHash);
+            batch.put(metaCf, KEY_TIP_TIMESTAMP, longBytes(Math.max(0L, block.timestamp())));
             batch.put(metaCf, KEY_STATE_ROOT, newStateRoot);
             byte[] heightBytes = longBytes(block.height());
             int index = 0;
@@ -1343,13 +1376,19 @@ public final class AppLedgerStore implements AutoCloseable {
             }
             long watermark = -1;
             for (long pruned : outcomes.prunedHeights()) {
-                for (OutcomeRecordV1 record : outcomeRecordsAt(pruned)) {
-                    byte[] indexKey = outcomeIndexKey(record.source(), record.lookupKey());
-                    byte[] position = db.get(outcomesCf, indexKey);
-                    if (position != null && Arrays.equals(position,
-                            encodePosition(record.height(), record.ordinal()))) {
-                        batch.delete(outcomesCf, indexKey);
+                // Stream the pruned height's rows: an i/ row goes only if it still points at this record.
+                byte[] prefix = ByteBuffer.allocate(9).put((byte) 'r').putLong(pruned).array();
+                try (RocksIterator rows = db.newIterator(outcomesCf)) {
+                    for (rows.seek(prefix); rows.isValid() && startsWith(rows.key(), prefix); rows.next()) {
+                        OutcomeRecordV1 record = OutcomeRecordV1.decode(rows.value());
+                        byte[] indexKey = outcomeIndexKey(record.source(), record.lookupKey());
+                        byte[] position = db.get(outcomesCf, indexKey);
+                        if (position != null && Arrays.equals(position,
+                                encodePosition(record.height(), record.ordinal()))) {
+                            batch.delete(outcomesCf, indexKey);
+                        }
                     }
+                    rows.status();
                 }
                 batch.deleteRange(outcomesCf, outcomeRecordKey(pruned, 0), outcomeRecordKey(pruned + 1, 0));
                 batch.delete(outcomesCf, outcomeMetaKey(pruned));
@@ -1400,16 +1439,32 @@ public final class AppLedgerStore implements AutoCloseable {
     }
 
     /**
-     * The composed proof of a record against the state root at {@code rootHeight} (ADR-059 D14, R13, R28). Without
-     * {@code recordHeight}/{@code ordinal}, the record is found through the lookup index; a miss is
-     * {@code NOT_INDEXED}. With them (a saved receipt), rows that retention removed are {@code PRUNED}. A leaf in the
-     * requested root's state whose rows are missing although retention kept them is an integrity failure, raised as
-     * an {@link IllegalStateException}, never reported as absence.
+     * The composed proof of a record against the state root at {@code rootHeight} (ADR-059 D14, R13, R28). The
+     * store classifies every outcome; the REST route only maps it:
+     * <ul>
+     *   <li>{@code NO_ROOT}: no committed block at {@code rootHeight}; {@code STATE_PRUNED}: its proofs are gone,
+     *       including when they go mid-read;</li>
+     *   <li>{@code NOT_INDEXED}: no index row for an id-only lookup, a height or ordinal outside the block, a leaf the
+     *       requested root does not hold, or a saved position that names another record;</li>
+     *   <li>{@code NOT_IN_ROOT}: the requested root precedes the record;</li>
+     *   <li>{@code PRUNED}: only for a saved height and in-range ordinal whose leaf the requested root still holds,
+     *       when retention removed the rows.</li>
+     * </ul>
+     * The authenticated leaf and its count are read first, with the leaf's proof in one backend operation. A
+     * missing row that the leaf says must exist, and that retention did not remove, is an integrity failure, raised
+     * as an {@link IllegalStateException}. The proof keeps only the requested record and the hashes on its path.
      */
     OutcomeProofLookup outcomeProof(String source, byte[] lookupKey, OptionalLong recordHeight,
                                     OptionalInt recordOrdinal, long rootHeight) {
         Objects.requireNonNull(source, "source");
         Objects.requireNonNull(lookupKey, "lookupKey");
+        long tip = tipHeight();
+        if (rootHeight < 1 || rootHeight > tip) {
+            return OutcomeProofLookup.of(OutcomeProofLookup.Status.NO_ROOT);
+        }
+        if (rootHeight < stateBackend.oldestProvableHeight()) {
+            return OutcomeProofLookup.of(OutcomeProofLookup.Status.STATE_PRUNED);
+        }
         boolean explicit = recordHeight.isPresent();
         long height;
         int ordinal;
@@ -1425,30 +1480,69 @@ public final class AppLedgerStore implements AutoCloseable {
             height = position.get()[0];
             ordinal = (int) position.get()[1];
         }
-        if (height < 1 || ordinal < 0) {
+        if (height < 1 || height > tip || ordinal < 0) {
             return OutcomeProofLookup.of(OutcomeProofLookup.Status.NOT_INDEXED);
         }
         if (rootHeight < height) {
             return OutcomeProofLookup.of(OutcomeProofLookup.Status.NOT_IN_ROOT);
         }
-        AppBlock rootBlock = block(rootHeight).orElseThrow(() -> new IllegalArgumentException(
-                "no committed block at height " + rootHeight));
+        // The authenticated leaf and its proof, read together.
         byte[] stateKey = OutcomeKeys.rootKey(height);
-        Optional<byte[]> leafBytes = stateGetAtHeight(rootHeight, rootBlock.stateRoot(), stateKey);
-        Optional<byte[]> meta = outcomeMeta(height);
-        List<OutcomeRecordV1> records = meta.isPresent() ? outcomeRecordsAt(height) : List.of();
-        if (meta.isEmpty() || ordinal >= records.size()) {
-            if (height <= outcomePruneWatermark()) {
-                return OutcomeProofLookup.of(explicit ? OutcomeProofLookup.Status.PRUNED
-                        : OutcomeProofLookup.Status.NOT_INDEXED);
-            }
-            if (leafBytes.isPresent()) {
-                throw new IllegalStateException("outcome root leaf at height " + height
-                        + " exists without its side-store rows; rebuild app_outcomes by replay");
+        Optional<StateProof> leafProof = stateBackend.prove(rootHeight, stateKey);
+        if (leafProof.isEmpty()) {
+            return OutcomeProofLookup.of(OutcomeProofLookup.Status.STATE_PRUNED);
+        }
+        StateProof proven = leafProof.get();
+        if (proven.value() == null) {
+            if (!explicit) {
+                throw new IllegalStateException("outcome index row for " + source + " points at height " + height
+                        + ", whose leaf the root at " + rootHeight + " does not hold");
             }
             return OutcomeProofLookup.of(OutcomeProofLookup.Status.NOT_INDEXED);
         }
-        OutcomeRecordV1 record = records.get(ordinal);
+        OutcomeRootV1 leaf = OutcomeRootV1.decode(proven.value());
+        if (ordinal >= leaf.count()) {
+            return OutcomeProofLookup.of(OutcomeProofLookup.Status.NOT_INDEXED);
+        }
+        Optional<byte[]> meta = outcomeMeta(height);
+        if (meta.isEmpty()) {
+            return missingRows(height, explicit, "metadata");
+        }
+        CanonicalCborReader metaReader = CanonicalCborReader.of(meta.get());
+        metaReader.expectArray(2);
+        int count = (int) metaReader.readUint(OutcomeKeys.MAX_OUTCOMES_PER_BLOCK);
+        byte[] committedRoot = metaReader.readBytesExact(32);
+        metaReader.requireEnd();
+        if (count != leaf.count() || !Arrays.equals(committedRoot, leaf.root())) {
+            throw new IllegalStateException("outcome metadata does not match the state leaf at height " + height);
+        }
+        // Stream the block's rows: keep only the requested record and the path's hashes.
+        ListCommitment.Streaming path = OutcomeKeys.streamingProof(count, ordinal);
+        OutcomeRecordV1 record = null;
+        int seen = 0;
+        byte[] prefix = ByteBuffer.allocate(9).put((byte) 'r').putLong(height).array();
+        try (RocksIterator rows = db.newIterator(outcomesCf)) {
+            for (rows.seek(prefix); rows.isValid() && startsWith(rows.key(), prefix); rows.next()) {
+                OutcomeRecordV1 each = OutcomeRecordV1.decode(rows.value());
+                if (each.height() != height || each.ordinal() != seen || seen >= count) {
+                    throw new IllegalStateException("non-contiguous outcome records at height " + height);
+                }
+                path.add(each.hash());
+                if (seen == ordinal) {
+                    record = each;
+                }
+                seen++;
+            }
+            rows.status();
+        } catch (RocksDBException e) {
+            throw new RuntimeException("Failed to read outcome records at height " + height, e);
+        }
+        if (seen != count) {
+            return missingRows(height, explicit, "records");
+        }
+        if (!Arrays.equals(path.root(), committedRoot)) {
+            throw new IllegalStateException("outcome records do not match their metadata at height " + height);
+        }
         if (!record.source().equals(source) || !Arrays.equals(record.lookupKey(), lookupKey)) {
             if (!explicit) {
                 throw new IllegalStateException("outcome index row for " + source
@@ -1456,35 +1550,18 @@ public final class AppLedgerStore implements AutoCloseable {
             }
             return OutcomeProofLookup.of(OutcomeProofLookup.Status.NOT_INDEXED);
         }
-        CanonicalCborReader metaReader = CanonicalCborReader.of(meta.get());
-        metaReader.expectArray(2);
-        int count = (int) metaReader.readUint(OutcomeKeys.MAX_OUTCOMES_PER_BLOCK);
-        byte[] committedRoot = metaReader.readBytesExact(32);
-        metaReader.requireEnd();
-        List<byte[]> hashes = new ArrayList<>(records.size());
-        for (int i = 0; i < records.size(); i++) {
-            OutcomeRecordV1 each = records.get(i);
-            if (each.height() != height || each.ordinal() != i) {
-                throw new IllegalStateException("non-contiguous outcome records at height " + height);
-            }
-            hashes.add(each.hash());
+        return OutcomeProofLookup.available(new OutcomeProof(record.encode(), count, path.path(), proven.value(),
+                stateKey, rootHeight, proven.snapshot().stateRoot(), proven.nativeProof()));
+    }
+
+    /** Rows the leaf says exist are missing: retention removed them, or the side store is damaged. */
+    private OutcomeProofLookup missingRows(long height, boolean explicit, String what) {
+        if (height <= outcomePruneWatermark()) {
+            return OutcomeProofLookup.of(explicit ? OutcomeProofLookup.Status.PRUNED
+                    : OutcomeProofLookup.Status.NOT_INDEXED);
         }
-        if (count != records.size() || !Arrays.equals(OutcomeKeys.outcomesRoot(hashes), committedRoot)) {
-            throw new IllegalStateException("outcome records do not match their metadata at height " + height);
-        }
-        if (leafBytes.isEmpty()) {
-            throw new IllegalStateException("outcome rows at height " + height
-                    + " exist but the state root at " + rootHeight + " holds no leaf");
-        }
-        OutcomeRootV1 leaf = OutcomeRootV1.decode(leafBytes.get());
-        if (leaf.count() != count || !Arrays.equals(leaf.root(), committedRoot)) {
-            throw new IllegalStateException("outcome metadata does not match the state leaf at height " + height);
-        }
-        byte[] stateProof = stateProofWireAtHeight(rootHeight, rootBlock.stateRoot(), stateKey)
-                .orElseThrow(() -> new IllegalStateException("state proof unavailable at height " + rootHeight));
-        return OutcomeProofLookup.available(new OutcomeProof(record.encode(), count,
-                OutcomeKeys.outcomeProof(hashes, ordinal), leafBytes.get(), stateKey, rootHeight,
-                rootBlock.stateRoot(), stateProof));
+        throw new IllegalStateException("outcome root leaf at height " + height + " exists without its side-store "
+                + what + "; rebuild app_outcomes by replay");
     }
 
     private Optional<byte[]> outcomeMeta(long height) {

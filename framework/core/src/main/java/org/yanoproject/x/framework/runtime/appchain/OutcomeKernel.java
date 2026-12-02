@@ -3,6 +3,7 @@ package org.yanoproject.x.framework.runtime.appchain;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
 import org.yanoproject.x.framework.api.appchain.AppStateMachine;
+import org.yanoproject.x.framework.api.appchain.AppStateReader;
 import org.yanoproject.x.framework.api.appchain.AppStateWriter;
 import org.yanoproject.x.framework.api.appchain.codec.CanonicalCborReader;
 import org.yanoproject.x.framework.api.appchain.codec.CanonicalCborWriter;
@@ -14,6 +15,7 @@ import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRootV1;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.OptionalLong;
 
 /**
@@ -23,7 +25,8 @@ import java.util.OptionalLong;
  * effects.
  *
  * <ol>
- *   <li>{@link #begin}: reads the outer machine's {@code outcomeRetentionMs} from committed state and, when it is
+ *   <li>{@link #retention} reads the outer machine's {@code outcomeRetentionMs} from the parent state before any of
+ *       the block's writes; {@link #begin}, when it is
  *       finite, prunes at most {@value OutcomeKeys#MAX_PRUNED_PER_BLOCK} expired root leaves from the head of the
  *       expiry queue; then attaches the block's {@link OutcomeBuffer} to the execution context, with the machine id
  *       as the records' source.</li>
@@ -103,20 +106,52 @@ final class OutcomeKernel {
     }
 
     /**
-     * Starts a block: prunes expired leaves (when the retention is finite) and attaches the block's outcome buffer.
-     * Writes made here bypass the reserved-prefix guard, which refuses {@code ~ox/} to the machine.
+     * The outer machine's declared retention, read before any write of the block through a read-only view of the
+     * parent state, so the machine can neither write nor see this block's framework writes.
      */
-    Block begin(AppStateMachine machine, AppBlockExecutionContext context, AppStateWriter state) {
-        AppBlock block = context.block();
-        OptionalLong declared = Objects.requireNonNull(machine.outcomeRetentionMs(state),
+    OptionalLong retention(AppStateMachine machine, AppStateReader parent) {
+        AppStateReader view = readOnly(parent);
+        OptionalLong declared = Objects.requireNonNull(machine.outcomeRetentionMs(view),
                 "AppStateMachine.outcomeRetentionMs returned null");
         if (declared.isPresent() && declared.getAsLong() <= 0) {
             throw new IllegalStateException("outcome retention must be positive, got " + declared.getAsLong());
         }
+        return declared;
+    }
+
+    /**
+     * Starts a block: prunes expired leaves (when {@code declared} is finite) and attaches the block's outcome
+     * buffer. Writes made here bypass the reserved-prefix guard, which refuses {@code ~ox/} to the machine.
+     */
+    Block begin(AppStateMachine machine, AppBlockExecutionContext context, AppStateWriter state,
+                OptionalLong declared) {
+        AppBlock block = context.block();
         boolean finite = declared.isPresent() && declared.getAsLong() != OutcomeKeys.FOREVER;
         List<Long> pruned = finite ? prune(state, declared.getAsLong(), block.timestamp()) : List.of();
         OutcomeBuffer buffer = new OutcomeBuffer(block.height());
         return new Block(block, buffer, context.withOutcomes(buffer, machine.id()), finite, pruned);
+    }
+
+    /** A view that only reads, with the root and height fixed when it is made. */
+    private static AppStateReader readOnly(AppStateReader state) {
+        byte[] root = state.stateRoot();
+        long height = state.committedHeight();
+        return new AppStateReader() {
+            @Override
+            public Optional<byte[]> get(byte[] key) {
+                return state.get(key);
+            }
+
+            @Override
+            public byte[] stateRoot() {
+                return root.clone();
+            }
+
+            @Override
+            public long committedHeight() {
+                return height;
+            }
+        };
     }
 
     private static List<Long> prune(AppStateWriter state, long retentionMs, long blockTimeMs) {

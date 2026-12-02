@@ -1,5 +1,7 @@
 package org.yanoproject.x.framework.api.appchain.publication;
 
+import org.yanoproject.x.framework.api.appchain.AppStateMachineContext;
+
 import java.util.List;
 import java.util.Objects;
 import java.util.OptionalLong;
@@ -7,7 +9,7 @@ import java.util.OptionalLong;
 /**
  * This node's state-publication and proof-pruning settings for one chain (ADR-059 §7 framework addition 12),
  * handed to a state machine through
- * {@link org.yanoproject.x.framework.api.appchain.AppStateMachineContext#anchorPublication()}.
+ * {@link AppStateMachineContext#anchorPublication()}.
  *
  * <p>They are node configuration, never consensus: a machine may only validate against them at construction, for
  * example refusing to start a co-signing node without publication in a {@code published} chain. Every refusal must

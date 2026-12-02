@@ -2,6 +2,7 @@ package org.yanoproject.x.framework.api.appchain;
 
 import org.yanoproject.x.framework.api.appchain.authmap.AuthenticatedMapValidatorResolver;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationProfileV1;
+import org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationSettings;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentIdentity;
 
 import java.util.Map;
@@ -65,9 +66,9 @@ public interface AppStateMachineContext {
      * ADR-059 §7 framework addition 12: this node's state-publication and proof-pruning settings for the chain,
      * empty when the context is built outside the runtime. Node configuration, like
      * {@link #anchorMaxIntervalMs()}: a machine may only validate against it, and a refusal must print the exact
-     * setting to change ({@link org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationSettings#property}).
+     * setting to change ({@link AnchorPublicationSettings#property}).
      */
-    default Optional<org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationSettings>
+    default Optional<AnchorPublicationSettings>
     anchorPublication() {
         return Optional.empty();
     }

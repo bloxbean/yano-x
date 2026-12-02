@@ -1,5 +1,6 @@
 package org.yanoproject.x.framework.api.appchain.transition;
 
+import org.yanoproject.x.framework.api.appchain.AdmissionContext;
 import org.yanoproject.x.framework.api.appchain.AppStateMachine.AdmissionResult;
 import org.yanoproject.x.framework.api.appchain.AppStateReader;
 import org.yanoproject.x.framework.api.appchain.codec.MessageCodec;
@@ -48,7 +49,7 @@ public interface TransitionKernel<C, F> extends TransitionCapability<C, F> {
      * @param context the admission context, whose state is this component's committed view
      * @return a non-null admission result
      */
-    default AdmissionResult admit(C command, org.yanoproject.x.framework.api.appchain.AdmissionContext context) {
+    default AdmissionResult admit(C command, AdmissionContext context) {
         return admit(command);
     }
 

@@ -9,6 +9,7 @@ import org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec;
 import org.yanoproject.x.framework.api.appchain.state.CandidateState;
 
 import java.util.List;
+import java.util.OptionalLong;
 
 /**
  * Apply-and-commit one block through the FxKernel pipeline against a ledger —
@@ -32,10 +33,14 @@ final class FxBlockApplier {
     /** Mirrors AppChainEngine.applyBlock + stageFx + commitBlock in one immediate step. */
     static Applied applyAndCommit(AppLedgerStore store, FxKernel kernel,
                                   AppStateMachine machine, AppBlock block) {
-        return applyAndCommit(store, (candidateMachine, context, state, fxReader,
-                                      observationReader) -> new SystemInputKernel.Result(
-                kernel.apply(candidateMachine, context, state, fxReader),
-                ObservationKernel.Result.NONE), machine, block);
+        // The effects-only pipeline still runs the shared outcome step (ADR-059 addition 15).
+        OutcomeKernel outcomes = new OutcomeKernel();
+        return applyAndCommit(store, (candidateMachine, context, state, fxReader, observationReader) -> {
+            OptionalLong retention = outcomes.retention(candidateMachine, state);
+            OutcomeKernel.Block outcomeBlock = outcomes.begin(candidateMachine, context, state, retention);
+            FxKernel.Result effects = kernel.apply(candidateMachine, outcomeBlock.context(), state, fxReader);
+            return new SystemInputKernel.Result(effects, ObservationKernel.Result.NONE, outcomeBlock.finish(state));
+        }, machine, block);
     }
 
     static Applied applyAndCommit(AppLedgerStore store, SystemInputKernel kernel,

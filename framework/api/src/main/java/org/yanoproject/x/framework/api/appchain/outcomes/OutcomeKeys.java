@@ -1,5 +1,6 @@
 package org.yanoproject.x.framework.api.appchain.outcomes;
 
+import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
 import org.yanoproject.x.framework.api.appchain.effects.EffectProofStep;
 import org.yanoproject.x.framework.api.appchain.effects.ListCommitment;
 
@@ -13,7 +14,7 @@ import java.util.OptionalLong;
  * Reserved outcome-commitment trie keys, limits and the outcome-list merkleizer (ADR-059 §7 framework addition 15).
  *
  * <p>A state machine emits outcome records during {@code apply} through
- * {@link org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext#outcomes()}. For a block with at least one
+ * {@link AppBlockExecutionContext#outcomes()}. For a block with at least one
  * record, the framework writes {@code ~ox/root/<height 8BE>} → {@link OutcomeRootV1}. The record bodies stay out of
  * the trie, in a side store. A record is proved by its Merkle path to the block's list root, plus a state proof of
  * the root leaf under any later state root that still holds it.</p>
@@ -23,8 +24,7 @@ import java.util.OptionalLong;
  */
 public final class OutcomeKeys {
 
-    /** Reserved trie-key prefix {@code "~ox/"} (bytes 7E 6F 78 2F). */
-    public static final byte[] RESERVED_PREFIX = "~ox/".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] RESERVED_PREFIX = "~ox/".getBytes(StandardCharsets.UTF_8);
 
     /** Consensus cap on records per block, as for effects. */
     public static final int MAX_OUTCOMES_PER_BLOCK = 1_048_576;
@@ -50,6 +50,11 @@ public final class OutcomeKeys {
     private static final ListCommitment LIST = new ListCommitment("yano:ox:list-root:v1", MAX_OUTCOMES_PER_BLOCK);
 
     private OutcomeKeys() {
+    }
+
+    /** The reserved trie-key prefix {@code "~ox/"} (bytes 7E 6F 78 2F), as a fresh copy. */
+    public static byte[] reservedPrefix() {
+        return RESERVED_PREFIX.clone();
     }
 
     /** {@code ~ox/root/<height 8BE>} → {@link OutcomeRootV1}, written only for a block with outcomes. */
@@ -103,6 +108,14 @@ public final class OutcomeKeys {
     /** The Merkle path of the record at {@code ordinal}. */
     public static List<EffectProofStep> outcomeProof(List<byte[]> recordHashes, int ordinal) {
         return LIST.proof(recordHashes, ordinal);
+    }
+
+    /**
+     * A streaming root and path builder over a block's {@code count} record hashes, for the record at
+     * {@code ordinal}: it holds one node per tree level instead of every hash.
+     */
+    public static ListCommitment.Streaming streamingProof(int count, int ordinal) {
+        return LIST.streaming(count, ordinal);
     }
 
     /** True when the record hash at {@code ordinal} of {@code count} folds through {@code path} to {@code root}. */

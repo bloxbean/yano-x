@@ -17,15 +17,15 @@ import static org.yanoproject.x.framework.api.appchain.publication.AnchorPublica
  * consensus. Every refusal names the exact property to change.
  */
 final class AnchorPublicationConfig {
-    private static final String PINNED_SCRIPT_HASH = "anchor-profile.pinned.script-hash";
-
     private AnchorPublicationConfig() {
     }
 
-    static AnchorPublicationSettings from(AppChainConfig config, long protocolMagic) {
+    /**
+     * @param coSigning whether this node runs the script-anchor co-sign verifier, as the subsystem that wires it
+     *                  decides
+     */
+    static AnchorPublicationSettings from(AppChainConfig config, long protocolMagic, boolean coSigning) {
         Map<String, String> settings = config.pluginSettings();
-        boolean scriptMode = config.anchor() != null && config.anchor().scriptMode();
-        boolean coSigning = scriptMode || !settings.getOrDefault(PINNED_SCRIPT_HASH, "").isBlank();
         boolean enabled = bool(settings, AnchorPublicationSettings.ENABLED, false);
         int minRetrievable = (int) positive(settings, AnchorPublicationSettings.MIN_RETRIEVABLE,
                 AnchorPublicationSettings.DEFAULT_MIN_RETRIEVABLE, Integer.MAX_VALUE);
