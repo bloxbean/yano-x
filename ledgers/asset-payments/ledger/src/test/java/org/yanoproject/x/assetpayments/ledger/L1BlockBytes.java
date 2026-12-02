@@ -1,6 +1,5 @@
 package org.yanoproject.x.assetpayments.ledger;
 
-import co.nstant.in.cbor.CborEncoder;
 import co.nstant.in.cbor.model.Array;
 import co.nstant.in.cbor.model.ByteString;
 import co.nstant.in.cbor.model.DataItem;
@@ -10,7 +9,6 @@ import com.bloxbean.cardano.yaci.core.model.Block;
 import com.bloxbean.cardano.yaci.core.model.serializers.BlockSerializer;
 import org.yanoproject.x.assets.contracts.AssetId;
 
-import java.io.ByteArrayOutputStream;
 import java.math.BigInteger;
 import java.util.List;
 import java.util.TreeMap;
@@ -151,9 +149,9 @@ final class L1BlockBytes {
 
     private static byte[] encode(DataItem item) {
         try {
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            new CborEncoder(out).nonCanonical().encode(item);
-            return out.toByteArray();
+            // CCL's own encoder, so items CCL 0.8.0-pre8 decoded (indefinite-length Plutus lists among them) are
+            // written back as they were read.
+            return com.bloxbean.cardano.client.common.cbor.CborSerializationUtil.serialize(item, false);
         } catch (Exception failure) {
             throw new IllegalStateException(failure);
         }
