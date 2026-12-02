@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Summarises one devkit-throughput-pilot.sh run directory (RUN) as JSON: the load steps, resources per 1k payments
 over each sustained run, deposit and withdrawal latencies (with the anchor stages from node A's log), the anchor
-cadence, and, for a published chain, the publication costs. Usage: throughput-pilot-report.py <RUN>"""
+cadence, and, for a published chain, the publication costs. Usage: throughput-pilot-report.py <RUN>
+For wan-cluster-pilot.sh runs set PILOT_NODES (sampled nodes and generators), PILOT_MEMBERS (the members whose
+verification lines count) and PILOT_STORES (the store directories under RUN/stores); the defaults are the
+three-member DevKit pilot's. Its drop counters and stale sender-seq counts per step are reported when present."""
 import glob
 import json
 import os
@@ -11,6 +14,9 @@ from datetime import datetime
 
 RUN = sys.argv[1]
 OUT = os.path.join(RUN, "pilot")
+NODES = os.environ.get("PILOT_NODES", "a b c gen").split()
+MEMBERS = os.environ.get("PILOT_MEMBERS", "b c").split()
+STORES = os.environ.get("PILOT_STORES", "a b").split()
 
 
 def lines(path):
@@ -96,7 +102,7 @@ if os.path.exists(os.path.join(OUT, "resources.tsv")):
 
 def resources(start_ms, end_ms, payments):
     out = {}
-    for node in ("a", "b", "c", "gen"):
+    for node in NODES:
         rows = [r for r in samples if r[1] == node and start_ms / 1000 - 10 <= int(r[0]) <= end_ms / 1000 + 10]
         if len(rows) < 2:
             continue
@@ -105,7 +111,7 @@ def resources(start_ms, end_ms, payments):
         wall = int(last[0]) - int(first[0])
         entry = {"cpuSeconds": round(cpu, 1), "avgCores": round(cpu / max(1, wall), 2),
                  "rssMaxMB": round(max(int(r[4]) for r in rows) / 1024)}
-        if node != "gen" and len(f := rows[0]) >= 7:
+        if not node.startswith("gen") and len(f := rows[0]) >= 7:
             heaps = [int(re.sub(r"\D", "", r[5])) // 1024 for r in rows if len(r) > 5 and re.sub(r"\D", "", r[5])]
             disks = [int(r[6]) for r in rows if len(r) > 6 and r[6].isdigit()]
             if heaps:
@@ -171,7 +177,7 @@ leader = grep(os.path.join(RUN, "node-a.log"), r"change set (\d+)\.\.(\d+) \((\d
                                                 r"from (\d+) stores \(export (\d+) ms, write and read-back (\d+) ms\)")
 if leader:
     members = []
-    for node in ("b", "c"):
+    for node in MEMBERS:
         members += [(node, t, m) for t, m in grep(os.path.join(RUN, f"node-{node}.log"),
                     r"own change set (\d+)\.\.(\d+) \((\d+) bytes\) read back from (\d+) stores \(export (\d+) ms, "
                     r"read-back (\d+) ms\)")]
@@ -208,7 +214,45 @@ if leader:
         "checkpointsAttested": [int(m.group(1)) for _, m in attested],
         "storeBytes": {s: sum(os.path.getsize(p) for p in glob.glob(os.path.join(RUN, "stores", s, "**", "*.ysnap"),
                                                                        recursive=True))
-                       for s in ("a", "b")},
+                       for s in STORES},
     }
+
+# ---------------------------------------------------------------- drops (wan-cluster-pilot.sh: per step, per node)
+stale = {}
+if os.path.exists(os.path.join(OUT, "stale-seq.tsv")):
+    for row in open(os.path.join(OUT, "stale-seq.tsv")):
+        f = row.rstrip("\n").split("\t")
+        if len(f) == 3 and f[2].isdigit():
+            stale[(f[0], f[1])] = int(f[2])
+
+
+def counters(label, node):
+    out = {}
+    path = os.path.join(OUT, f"metrics-{label}-{node}.tsv")
+    if not os.path.exists(path):
+        return out
+    for row in open(path):
+        m = re.match(r"\S+\t(yano_appchain_\w+)(\{[^}]*\})?\s+([0-9.eE+-]+)", row)
+        if m:
+            reason = re.search(r'reason="([^"]+)"', m.group(2) or "")
+            key = m.group(1) + (":" + reason.group(1) if reason else "")
+            out[key] = out.get(key, 0) + float(m.group(3))
+    return out
+
+
+drop_steps = []
+for label in sorted({k[0][:-len("-before")] for k in stale if k[0].endswith("-before")}):
+    entry = {"label": label, "staleSenderSeq": {}, "dropped": {}}
+    for node in [n for n in NODES if not n.startswith("gen")]:
+        if (label + "-after", node) in stale and (label + "-before", node) in stale:
+            entry["staleSenderSeq"][node] = stale[(label + "-after", node)] - stale[(label + "-before", node)]
+        before, after = counters(label + "-before", node), counters(label + "-after", node)
+        delta = {k: round(v - before.get(k, 0)) for k, v in after.items()
+                 if k.startswith("yano_appchain_messages_dropped_total") and v - before.get(k, 0) > 0}
+        if delta:
+            entry["dropped"][node] = delta
+    drop_steps.append(entry)
+if drop_steps:
+    report["drops"] = drop_steps
 
 print(json.dumps(report, indent=1))

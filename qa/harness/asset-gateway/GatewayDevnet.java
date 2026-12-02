@@ -218,6 +218,9 @@ public final class GatewayDevnet {
         WALLETS.put("memberA", 0x01);
         WALLETS.put("memberB", 0x02);
         WALLETS.put("memberC", 0x05);
+        // The WAN cluster pilot's fourth and fifth members (wan-cluster-pilot.sh); unused by the three-member demos.
+        WALLETS.put("memberD", 0x06);
+        WALLETS.put("memberE", 0x07);
         for (int i = 1; i <= 12; i++) WALLETS.put("user" + i, 0x40 + i);
         // GW_USERS (12 to 64) adds user13 and up, for the exit-mode drill's mass exit (ADR-059 M4a drill 9).
         for (int i = 13; i <= USERS; i++) WALLETS.put("user" + i, 0x60 + i - 13);
@@ -6739,9 +6742,12 @@ public final class GatewayDevnet {
                     Path out = Path.of(args[6]);
                     BigInteger amount = BigInteger.ONE;
                     AssetId[] assets = {asset(0), asset(1)};
-                    for (int i = 0; i < Math.max(senders, recipients); i++) account(i);
+                    // GW_TP_SENDER_OFFSET: this generator's senders are offset..offset+senders-1, so two generators
+                    // (one per site, wan-cluster-pilot.sh) never share a sender.
+                    int offset = Integer.parseInt(System.getenv().getOrDefault("GW_TP_SENDER_OFFSET", "0"));
+                    for (int i = 0; i < Math.max(offset + senders, recipients); i++) account(i);
                     System.out.println(drive(rate, 0, seconds * 1000, i -> {
-                        int sender = i % senders;
+                        int sender = offset + i % senders;
                         // A recipient other than the sender, spread over the recipients (a fixed stride).
                         int recipient = (int) ((sender + 1 + (long) (i / senders) * 7919) % recipients);
                         if (recipient == sender) recipient = (recipient + 1) % recipients;
