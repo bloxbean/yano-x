@@ -75,6 +75,21 @@ class IpfsPublicationStoreTest {
                 .hasMessageContaining("allow-insecure-http=true");
     }
 
+    /** G10: a bearer token is never sent over plain HTTP, loopback and allow-insecure-http included. */
+    @Test
+    void aBearerTokenRequiresHttps() throws Exception {
+        Path token = dir.resolve("token");
+        Files.writeString(token, "secret-token-value");
+        IpfsPublicationStoreFactory factory = new IpfsPublicationStoreFactory();
+        for (String api : List.of("http://127.0.0.1:5001", "http://kubo.example.com:5001")) {
+            assertThatThrownBy(() -> factory.create(new StoreTarget("c", "ipfs", "k", "ipfs/k", false, Map.of(
+                    "api-url", api, "bearer-token-file", token.toString(), "allow-insecure-http", "true"))))
+                    .hasMessageContaining("api-url must use https").hasMessageNotContaining("secret-token-value");
+        }
+        factory.create(new StoreTarget("c", "ipfs", "k", "ipfs/k", false, Map.of("api-url",
+                "https://kubo.example.com", "bearer-token-file", token.toString()))).close();
+    }
+
     private StatePublicationStore store(HttpServer kubo) {
         String origin = "http://127.0.0.1:" + kubo.getAddress().getPort();
         return new IpfsPublicationStoreFactory().create(new StoreTarget("c", "ipfs", "k", "ipfs/k", false,

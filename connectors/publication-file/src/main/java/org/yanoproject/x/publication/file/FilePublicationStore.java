@@ -14,6 +14,7 @@ import java.net.http.HttpResponse;
 import java.nio.channels.FileChannel;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -94,11 +95,12 @@ final class FilePublicationStore implements StatePublicationStore {
             throw new IOException("this file store target is read-only");
         }
         Path target = resolve(key);
-        if (Files.exists(target)) {
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
             return existing(target, file);
         }
         Path parent = target.getParent();
         Files.createDirectories(parent);
+        noSymlinks(target);
         Path temporary = parent.resolve(".tmp-" + UUID.randomUUID() + ".part");
         try {
             Files.copy(file, temporary, StandardCopyOption.REPLACE_EXISTING);
@@ -123,8 +125,11 @@ final class FilePublicationStore implements StatePublicationStore {
     private static void link(Path temporary, Path target) throws IOException {
         try {
             Files.createLink(target, temporary);
-        } catch (UnsupportedOperationException noHardLinks) {
-            // A rename without REPLACE_EXISTING refuses an existing target.
+        } catch (FileAlreadyExistsException exists) {
+            throw exists;
+        } catch (IOException | UnsupportedOperationException noHardLinks) {
+            // No hard links here (or not on this file system): a rename without REPLACE_EXISTING refuses an
+            // existing target.
             Files.move(temporary, target);
         }
     }
@@ -172,7 +177,9 @@ final class FilePublicationStore implements StatePublicationStore {
             return openHttp(key, maxBytes);
         }
         try {
-            return Optional.of(new BoundedInputStream(Files.newInputStream(resolve(key)), maxBytes));
+            Path target = resolve(key);
+            return Optional.of(new BoundedInputStream(Files.newInputStream(target, LinkOption.NOFOLLOW_LINKS),
+                    maxBytes));
         } catch (NoSuchFileException absent) {
             return Optional.empty();
         }
@@ -195,7 +202,8 @@ final class FilePublicationStore implements StatePublicationStore {
             response.body().close();
             throw new IOException("the read endpoint answered HTTP " + response.statusCode());
         }
-        return Optional.of(new BoundedInputStream(response.body(), maxBytes));
+        return Optional.of(new BoundedInputStream(response.body(), maxBytes,
+                BoundedInputStream.deadlineFor(maxBytes)));
     }
 
     private Path resolve(String key) {
@@ -207,7 +215,22 @@ final class FilePublicationStore implements StatePublicationStore {
         if (!resolved.startsWith(directory)) {
             throw new IllegalArgumentException("invalid publication object key");
         }
+        noSymlinks(resolved);
         return resolved;
+    }
+
+    /**
+     * Refuses a key whose path below the store directory passes through a symbolic link, so no link planted in a
+     * shared directory can steer a read or a write elsewhere.
+     */
+    private void noSymlinks(Path resolved) {
+        Path current = directory;
+        for (Path part : directory.relativize(resolved)) {
+            current = current.resolve(part);
+            if (Files.isSymbolicLink(current)) {
+                throw new IllegalArgumentException("a publication object key passes through a symbolic link");
+            }
+        }
     }
 
     @Override

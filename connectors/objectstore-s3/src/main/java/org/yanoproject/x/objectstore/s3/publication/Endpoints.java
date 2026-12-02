@@ -22,6 +22,14 @@ final class Endpoints {
     }
 
     static URI url(StoreTarget target, String field, boolean directory) {
+        return url(target, field, directory, false);
+    }
+
+    /**
+     * @param credentialed signed requests with credentials go to this URL: plain HTTP is then allowed only to a
+     *                     loopback host (the local demo store), and {@code allow-insecure-http} never applies
+     */
+    static URI url(StoreTarget target, String field, boolean directory, boolean credentialed) {
         String value = target.require(field);
         try {
             URI uri = new URI(directory && !value.endsWith("/") ? value + "/" : value);
@@ -29,6 +37,10 @@ final class Endpoints {
             if (!scheme.equals("http") && !scheme.equals("https") || uri.getHost() == null
                     || uri.getRawUserInfo() != null || uri.getRawQuery() != null || uri.getRawFragment() != null) {
                 throw new URISyntaxException(field, "not a plain http(s) URL");
+            }
+            if (scheme.equals("http") && !loopback(uri.getHost()) && credentialed) {
+                throw new IllegalArgumentException(target.property(field) + " receives credentials: use https"
+                        + " (plain HTTP only to a loopback host; allow-insecure-http does not apply)");
             }
             if (scheme.equals("http") && !loopback(uri.getHost())
                     && !"true".equalsIgnoreCase(target.setting("allow-insecure-http").orElse("false"))) {

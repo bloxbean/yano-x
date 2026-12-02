@@ -24,6 +24,19 @@ public interface StatePublicationStore extends AutoCloseable {
     boolean canWrite();
 
     /**
+     * True when this target has a read endpoint. A target without one can never count toward
+     * {@code min-retrievable}; the node warns at startup and names the setting to add.
+     */
+    default boolean canRead() {
+        return true;
+    }
+
+    /** The setting that gives this target its read endpoint, for the startup warning. */
+    default String readEndpointSetting() {
+        return "read-base-url";
+    }
+
+    /**
      * Writes {@code file} under {@code key}, create-only and idempotent: when the key already holds the same bytes the
      * call succeeds with {@link PutResult.Outcome#ALREADY_PRESENT}; when it holds different bytes it fails.
      *

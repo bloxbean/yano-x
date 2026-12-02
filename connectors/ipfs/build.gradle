@@ -37,7 +37,8 @@ tasks.withType(Test).configureEach {
             'yano.ipfs.integration.endpoint',
             'yano.ipfs.integration.run-id',
             'yano.ipfs.integration.phase',
-            'yano.ipfs.binary'
+            'yano.ipfs.binary',
+            'yano.publication.cid.large'
     ].each { key ->
         def value = System.getProperty(key)
         if (value != null) {

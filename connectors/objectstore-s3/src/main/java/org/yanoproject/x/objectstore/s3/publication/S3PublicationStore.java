@@ -21,6 +21,7 @@ import software.amazon.awssdk.services.s3.model.S3Exception;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -35,7 +36,8 @@ import java.util.Optional;
 
 /** One {@code s3} target. Never logs or echoes an endpoint credential. */
 final class S3PublicationStore implements StatePublicationStore {
-    private static final Duration TIMEOUT = Duration.ofMinutes(10);
+    /** A stalled socket read fails after this long; whole calls are bounded per object ({@link #timeoutFor}). */
+    private static final Duration SOCKET_TIMEOUT = Duration.ofSeconds(60);
 
     private final S3Client client;
     private final String bucket;
@@ -63,7 +65,7 @@ final class S3PublicationStore implements StatePublicationStore {
             prefix = prefix + "/";
         }
         if (writes) {
-            URI endpoint = Endpoints.url(target, "endpoint", false);
+            URI endpoint = Endpoints.url(target, "endpoint", false, true);
             bucket = target.require("bucket");
             String access = Endpoints.secretFile(target, "access-key-file");
             String secret = Endpoints.secretFile(target, "secret-key-file");
@@ -74,11 +76,10 @@ final class S3PublicationStore implements StatePublicationStore {
                     .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create(access, secret)))
                     .httpClientBuilder(UrlConnectionHttpClient.builder()
                             .connectionTimeout(Duration.ofSeconds(30))
-                            .socketTimeout(TIMEOUT)
+                            .socketTimeout(SOCKET_TIMEOUT)
                             .proxyConfiguration(ProxyConfiguration.builder().useSystemPropertyValues(false)
                                     .useEnvironmentVariablesValues(false).build()))
-                    .overrideConfiguration(override -> override.retryStrategy(RetryMode.STANDARD)
-                            .apiCallTimeout(TIMEOUT))
+                    .overrideConfiguration(override -> override.retryStrategy(RetryMode.STANDARD))
                     // The SHA-256 checksum is computed here and sent as a header, never as a streamed trailer.
                     .requestChecksumCalculation(RequestChecksumCalculation.WHEN_REQUIRED)
                     .responseChecksumValidation(ResponseChecksumValidation.WHEN_REQUIRED)
@@ -101,6 +102,16 @@ final class S3PublicationStore implements StatePublicationStore {
     }
 
     @Override
+    public boolean canRead() {
+        return readBase != null;
+    }
+
+    /** Store calls scale with the object: one minute plus one millisecond per KiB, so a 1 GiB put has 18 minutes. */
+    static Duration timeoutFor(long bytes) {
+        return Duration.ofMillis(60_000 + Math.min(bytes, Long.MAX_VALUE / 2) / 1024);
+    }
+
+    @Override
     public PutResult put(String key, Path file, byte[] contentHash, long size, byte[] cid) throws IOException {
         StatePublicationStore.requireKey(key);
         if (client == null) {
@@ -112,6 +123,7 @@ final class S3PublicationStore implements StatePublicationStore {
                 .checksumSHA256(Base64.getEncoder().encodeToString(sha256))
                 .contentLength(size)
                 .contentType("application/cbor")
+                .overrideConfiguration(override -> override.apiCallTimeout(timeoutFor(size)))
                 .build();
         try {
             client.putObject(request, RequestBody.fromFile(file));
@@ -119,7 +131,7 @@ final class S3PublicationStore implements StatePublicationStore {
         } catch (S3Exception failure) {
             int status = failure.statusCode();
             if (status == 412 || status == 409) {
-                return existing(key, sha256);
+                return existing(key, sha256, size);
             }
             throw new IOException("the s3 store refused the write (HTTP " + status + ")");
         } catch (SdkException failure) {
@@ -127,8 +139,10 @@ final class S3PublicationStore implements StatePublicationStore {
         }
     }
 
-    private PutResult existing(String key, byte[] sha256) throws IOException {
-        try (InputStream in = client.getObject(GetObjectRequest.builder().bucket(bucket).key(prefix + key).build())) {
+    private PutResult existing(String key, byte[] sha256, long size) throws IOException {
+        GetObjectRequest get = GetObjectRequest.builder().bucket(bucket).key(prefix + key).overrideConfiguration(
+                override -> override.apiCallTimeout(timeoutFor(size))).build();
+        try (InputStream in = bounded(client.getObject(get), size + 1, deadline(size))) {
             if (MessageDigest.isEqual(sha256(in), sha256)) {
                 return PutResult.alreadyPresent();
             }
@@ -144,7 +158,7 @@ final class S3PublicationStore implements StatePublicationStore {
         if (readBase == null) {
             return Optional.empty();
         }
-        HttpRequest request = HttpRequest.newBuilder(readBase.resolve(key)).timeout(TIMEOUT).GET().build();
+        HttpRequest request = HttpRequest.newBuilder(readBase.resolve(key)).timeout(timeoutFor(0)).GET().build();
         HttpResponse<InputStream> response;
         try {
             response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
@@ -161,15 +175,21 @@ final class S3PublicationStore implements StatePublicationStore {
             response.body().close();
             throw new IOException("the read endpoint answered HTTP " + response.statusCode());
         }
-        return Optional.of(bounded(response.body(), maxBytes));
+        return Optional.of(bounded(response.body(), maxBytes, deadline(maxBytes)));
     }
 
-    static InputStream bounded(InputStream in, long limit) {
+    private static long deadline(long bytes) {
+        return System.nanoTime() + timeoutFor(bytes).toNanos();
+    }
+
+    /** At most {@code limit} bytes, read before the deadline and not after the reading thread is interrupted. */
+    static InputStream bounded(InputStream in, long limit, long deadlineNanos) {
         return new FilterInputStream(in) {
             private long read;
 
             @Override
             public int read() throws IOException {
+                check();
                 int value = super.read();
                 if (value >= 0 && ++read > limit) {
                     throw new IOException("the object exceeds the expected " + limit + " bytes");
@@ -179,11 +199,21 @@ final class S3PublicationStore implements StatePublicationStore {
 
             @Override
             public int read(byte[] buffer, int offset, int length) throws IOException {
+                check();
                 int n = super.read(buffer, offset, length);
                 if (n > 0 && (read += n) > limit) {
                     throw new IOException("the object exceeds the expected " + limit + " bytes");
                 }
                 return n;
+            }
+
+            private void check() throws IOException {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new InterruptedIOException("the read was cancelled");
+                }
+                if (System.nanoTime() - deadlineNanos > 0) {
+                    throw new InterruptedIOException("the read passed its deadline");
+                }
             }
         };
     }
