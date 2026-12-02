@@ -5,7 +5,8 @@ import java.util.OptionalLong;
 import java.util.function.LongSupplier;
 
 /**
- * A test-only offset of the app-block clock, {@code yano.app-chain.devnet.clock-offset-ms} (ADR-059 M4a drill F12):
+ * A test-only offset of the app-block clock, {@code yano.app-chain.consensus.devnet-clock-offset-ms} (ADR-059 M4a drill
+ * F12; under {@code consensus.}, a namespace the runtime forwards, beside {@code consensus.round-timeout-ms}):
  * receipt retention prunes by app-block timestamps, and advancing a devnet's L1 time does not move them, so a drill
  * sets the same offset on every member and the next proposed block lands past the expiry. The proposer stamps blocks,
  * and every member checks their skew, with the offset clock, so members whose offsets differ reject each other's
@@ -13,7 +14,7 @@ import java.util.function.LongSupplier;
  * identity or consensus settings, and once blocks carry offset timestamps every member must keep the offset.
  */
 final class DevnetClockOffset {
-    static final String SETTING = "devnet.clock-offset-ms";
+    static final String SETTING = "consensus.devnet-clock-offset-ms";
     /** The protocol magic of a Yano devnet and of Yaci DevKit; no public Cardano network uses it. */
     static final long DEVNET_PROTOCOL_MAGIC = 42;
 
