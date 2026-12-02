@@ -115,7 +115,11 @@ public final class RebuildClient {
      * @param thread       the anchor thread
      * @param expectedRoot the root the result must equal: the anchor datum's {@code stateRoot}, or in exit mode the
      *                     {@code frozenRoot}
-     * @param store        the node store the trie is built in (memory, or a temporary database for large states)
+     * @param store        the node store the trie is built in (memory, or a temporary database for large states).
+     *                     Nodes are content-addressed and never deleted here: a checkpoint that is rejected after
+     *                     loading, and the fallback to an earlier one, leave their nodes behind in the store. They
+     *                     never change a result, but they take space, so for large states pass a temporary store and
+     *                     discard it after the rebuild.
      * @param disclosed    where the disclosed entries go; cleared first, and cleared again if the rebuild fails
      */
     public Rebuilt rebuild(AnchorThread thread, byte[] expectedRoot, NodeStore store, DisclosedValues disclosed) {

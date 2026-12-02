@@ -172,6 +172,13 @@ public final class CompositeStateMachine implements AppStateMachine {
         for (CompositeProfileCatalog.Entry entry : catalog.entries()) {
             List<ComponentBinding> bindings = new ArrayList<>(entry.machines().size());
             for (int index = 0; index < entry.machines().size(); index++) {
+                if (entry.machines().get(index) instanceof CompositeStateMachine) {
+                    // Fable F-2 (ADR-059 M4a): one composite level owns the outcome buffer, the retention and the
+                    // disclosure rules; a nested composite would re-scope its components' records and rules.
+                    throw new IllegalArgumentException("composite component "
+                            + entry.profile().components().get(index).componentId()
+                            + " is itself a composite state machine: nesting composites is not supported");
+                }
                 ComponentBinding binding = new ComponentBinding(
                         entry.profile().components().get(index), entry.machines().get(index));
                 bindings.add(binding);

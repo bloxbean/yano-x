@@ -184,6 +184,31 @@ class OutcomeCommitmentTest {
         }
     }
 
+    /**
+     * Codex D6 (P3 review): below the prune watermark, a saved position that never named a record (an outcome-free
+     * height, or an ordinal past the block's count) is NOT_INDEXED, never PRUNED and never an integrity error.
+     */
+    @Test
+    void anOutcomeFreeHeightOrAnOutOfRangeOrdinalBelowTheWatermarkIsNotIndexed(@TempDir Path dir) {
+        try (Pipeline chain = new Pipeline(dir, OptionalLong.of(365 * DAY), Map.of())) {
+            chain.block(T0, "o:a");
+            chain.block(T0 + 1);
+            chain.block(T0 + 2, "o:c");
+            chain.block(T0 + 365 * DAY + 100);
+            assertThat(chain.store.outcomePruneWatermark()).isEqualTo(3);
+            for (long root : new long[] {3, chain.height}) {
+                assertThat(chain.store.outcomeProof("emitter", bytes("b"), OptionalLong.of(2), OptionalInt.of(0),
+                        root).status()).as("outcome-free height 2 under root %d", root)
+                        .isEqualTo(OutcomeProofLookup.Status.NOT_INDEXED);
+            }
+            assertThat(chain.store.outcomeProof("emitter", bytes("c"), OptionalLong.of(3), OptionalInt.of(7), 3)
+                    .status()).as("an ordinal past the count").isEqualTo(OutcomeProofLookup.Status.NOT_INDEXED);
+            // The real record at that position is PRUNED, as the root still holds its leaf.
+            assertThat(chain.store.outcomeProof("emitter", bytes("c"), OptionalLong.of(3), OptionalInt.of(0), 3)
+                    .status()).isEqualTo(OutcomeProofLookup.Status.PRUNED);
+        }
+    }
+
     @Test
     void outOfRangeAndPrunedRootsAreClassifiedInTheStore(@TempDir Path dir) {
         try (Pipeline chain = new Pipeline(dir, OptionalLong.empty(), Map.of())) {

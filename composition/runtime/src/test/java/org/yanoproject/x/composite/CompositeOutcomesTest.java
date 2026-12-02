@@ -45,6 +45,19 @@ class CompositeOutcomesTest {
         assertThat(machine(silent).outcomeRetentionMs(state)).isEmpty();
     }
 
+    /** Fable F-2: a composite as a component is refused when the composite is built. */
+    @Test
+    void aCompositeComponentIsRefusedAtConstruction() {
+        CompositeStateMachine inner = machine(new Component("payments", "pay.v1", OptionalLong.empty(), List.of()));
+        Component outer = new Component("nested", "nested.v1", OptionalLong.empty(), List.of());
+        CompositeProfile profile = new CompositeProfile(1, "nesting-test", "1", List.of(outer.descriptor()),
+                List.of(), List.of(), AggregateQueryLimitsV1.DEFAULT);
+        assertThatThrownBy(() -> CompositeStateMachine.forTest(profile, List.of(inner), List.of(), 1))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("composite component nested is itself a composite state machine")
+                .hasMessageContaining("nesting composites is not supported");
+    }
+
     @Test
     void componentOutcomesCarryTheComponentIdAsTheirSource() {
         Component payments = new Component("payments", "pay.v1", OptionalLong.empty(), List.of());
