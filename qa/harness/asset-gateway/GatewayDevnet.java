@@ -5940,6 +5940,18 @@ public final class GatewayDevnet {
         check(refuses(() -> pointerFromMetadata(JSON.readTree("[{\"label\":\"7015\",\"metadata\":\""
                 + metadatum + "00\"}]"))), "metadata: trailing bytes");
         checks += 5;
+        // The devnet L1 proxy's rows (gw l1-proxy): a pointer read back through them, another label beside it refused.
+        check(pointerFromMetadata(metadataRows(aux)).orElseThrow().equals(p), "l1-proxy rows: the pointer");
+        java.io.ByteArrayOutputStream two = new java.io.ByteArrayOutputStream();
+        co.nstant.in.cbor.model.Map twoLabels = new co.nstant.in.cbor.model.Map();
+        twoLabels.put(new co.nstant.in.cbor.model.UnsignedInteger(674), new co.nstant.in.cbor.model.Map());
+        twoLabels.put(new co.nstant.in.cbor.model.UnsignedInteger(7015), co.nstant.in.cbor.CborDecoder.decode(
+                p.encode()).getFirst());
+        new co.nstant.in.cbor.CborEncoder(two).encode(twoLabels);
+        ArrayNode twoRows = metadataRows(two.toByteArray());
+        check(twoRows.size() == 2 && refuses(() -> pointerFromMetadata(twoRows)), "l1-proxy rows: two labels");
+        check(refuses(() -> metadataRows(new byte[] {(byte) 0x80})), "l1-proxy rows: not a map");
+        checks += 3;
         check(normalizedUrl("HTTPS://Store.Example:443/a//b").equals(normalizedUrl("https://store.example/a/b/"))
                 && !normalizedUrl("https://store.example:8443/a").equals(normalizedUrl("https://store.example/a")),
                 "normalized URLs");
@@ -6461,6 +6473,31 @@ public final class GatewayDevnet {
         System.out.println(out);
     }
 
+    /**
+     * Blockfrost's {@code txs/{h}/metadata/cbor} rows of a transaction metadata map: one row per label; a single
+     * label's row carries the whole map byte for byte (the readers accept {@code {7015: pointer}} or the metadatum),
+     * several labels' rows each carry their value re-encoded.
+     */
+    static ArrayNode metadataRows(byte[] map) throws Exception {
+        List<co.nstant.in.cbor.model.DataItem> items = co.nstant.in.cbor.CborDecoder.decode(map);
+        if (items.size() != 1 || !(items.getFirst() instanceof co.nstant.in.cbor.model.Map labels)) {
+            throw new IllegalStateException("the transaction metadata is not one map");
+        }
+        ArrayNode rows = JSON.createArrayNode();
+        for (co.nstant.in.cbor.model.DataItem label : labels.getKeys()) {
+            ObjectNode row = rows.addObject();
+            row.put("label", label.toString());
+            if (labels.getKeys().size() == 1) {
+                row.put("metadata", HEX.formatHex(map));
+            } else {
+                ByteArrayOutputStream value = new ByteArrayOutputStream();
+                new co.nstant.in.cbor.CborEncoder(value).encode(labels.get(label));
+                row.put("metadata", HEX.formatHex(value.toByteArray()));
+            }
+        }
+        return rows;
+    }
+
     /** Blocks fetched over node-to-node block fetch, one at a time, on one connection (reopened when it drops). */
     static final class L1Blocks {
         private final String host;
@@ -6493,28 +6530,10 @@ public final class GatewayDevnet {
                 if (candidate.getTxHash().equals(txHash)) found = candidate;
             }
             if (found == null) throw new IllegalStateException("block " + block + " does not hold " + txHash);
-            ArrayNode rows = JSON.createArrayNode();
             var aux = found.getAuxData();
             String hex = aux == null ? null : aux.getMetadataCbor();
-            if (hex != null && !hex.isEmpty()) {
-                byte[] map = HEX.parseHex(hex);
-                List<co.nstant.in.cbor.model.DataItem> items = co.nstant.in.cbor.CborDecoder.decode(map);
-                if (items.size() != 1 || !(items.getFirst() instanceof co.nstant.in.cbor.model.Map labels)) {
-                    throw new IllegalStateException("the metadata of " + txHash + " is not one map");
-                }
-                for (co.nstant.in.cbor.model.DataItem label : labels.getKeys()) {
-                    ObjectNode row = rows.addObject();
-                    row.put("label", label.toString());
-                    if (labels.getKeys().size() == 1) {
-                        row.put("metadata", HEX.formatHex(map));
-                    } else {
-                        ByteArrayOutputStream value = new ByteArrayOutputStream();
-                        new co.nstant.in.cbor.CborEncoder(value).encode(labels.get(label));
-                        row.put("metadata", HEX.formatHex(value.toByteArray()));
-                    }
-                }
-            }
-            byte[] out = JSON.writeValueAsBytes(rows);
+            byte[] out = JSON.writeValueAsBytes(hex == null || hex.isEmpty() ? JSON.createArrayNode()
+                    : GatewayDevnet.metadataRows(HEX.parseHex(hex)));
             rowsByTx.put(txHash, out);
             return Optional.of(out);
         }

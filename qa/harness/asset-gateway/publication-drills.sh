@@ -285,7 +285,7 @@ exit_app_start() { # [extra flags...]: the exit app builder, API only, on L1 (th
   echo $! > "$RUN/exit-app.pid"
   for _ in $(seq 1 60); do curl -s "$XA/manifest" >/dev/null && break; sleep 1; done
   for _ in $(seq 1 120); do
-    curl -s "$XA/manifest" | jq -e '.proofSources.publishedStatus // "" | tostring | test("READY|ready|rebuilt|ok"; "i")' >/dev/null && break
+    curl -s "$XA/manifest" | jq -e '.proofSources.publishedStatus.height != null' >/dev/null && break
     sleep 2
   done
   note "    exit app on :$EXIT_PORT: $(curl -s "$XA/manifest" | jq -c '{proofSources, dataAvailabilityLabel}' | cut -c1-600)"
@@ -308,12 +308,12 @@ pub_discover() {
   exit_app_start --published "file:$RUN/stores/a"
   local d1 d2 paid reserved
   paid=$(cat "$RUN/claim-paid"); reserved=$(cat "$RUN/claim-reserved")
-  d2=$(discover user2); echo "$d2" > "$RUN/discover-user2.json"; note "    user2: $(echo "$d2" | jq -c '{mode, height, proofSource, exits: [.exits[]? | {id: .id[0:16], kind, amount, state, reason}]}' | cut -c1-900)"
-  d1=$(discover user1); echo "$d1" > "$RUN/discover-user1.json"; note "    user1: $(echo "$d1" | jq -c '{mode, height, proofSource, exits: [.exits[]? | {id: .id[0:16], kind, amount, state}]}' | cut -c1-900)"
-  echo "$d2" | jq -e --arg c "$reserved" '[.exits[]? | select(.id == $c)] | length == 1' >/dev/null \
+  d2=$(discover user2); echo "$d2" > "$RUN/discover-user2.json"; note "    user2: $(echo "$d2" | jq -c '{mode, height, proofSource, exits: [.exits[]? | {id: .id[0:28], kind, amount, state, reason}]}' | cut -c1-900)"
+  d1=$(discover user1); echo "$d1" > "$RUN/discover-user1.json"; note "    user1: $(echo "$d1" | jq -c '{mode, height, proofSource, exits: [.exits[]? | {id: .id[0:28], kind, amount, state}]}' | cut -c1-900)"
+  echo "$d2" | jq -e --arg c "EXIT_CLAIM:$reserved" '[.exits[]? | select(.id == $c)] | length == 1' >/dev/null \
     && pass "the RESERVED claim ${reserved:0:16}… is listed from published data (proof source $(echo "$d2" | jq -r .proofSource))" \
     || fail "RESERVED claim not listed: $(echo "$d2" | cut -c1-300)"
-  echo "$d1" | jq -e --arg c "$paid" '[.exits[]? | select(.id == $c)] | length == 0' >/dev/null \
+  echo "$d1" | jq -e --arg c "EXIT_CLAIM:$paid" '[.exits[]? | select(.id == $c)] | length == 0' >/dev/null \
     && pass "the PAID claim ${paid:0:16}… is not listed" || fail "PAID claim listed"
   exit_app_stop
   start_members a b c
@@ -442,7 +442,7 @@ pub_cleanup() {
   advance 605000
   until_true 300 anchor_fresh && note "    anchor after the advance: $(anchor_view a)"
   out=$(gw publication cleanup --keep-checkpoints 2 --min-retrievable 2 "${CLEANUP_STORES[@]}" 2>/dev/null)
-  echo "$out" > "$RUN/cleanup-dry-2.json"; note "    dry run: $(echo "$out" | jq -c '{refused, kept: [.kept[]? | {height, root: .root[0:16]}], delete: (.delete // .wouldDelete | length?)}' 2>/dev/null | cut -c1-800)"
+  echo "$out" > "$RUN/cleanup-dry-2.json"; note "    dry run: $(echo "$out" | jq -c '{refused, kept: .kept, delete: (.delete | length), newestKeptStableAtMs, sample: (.delete[0:3])}' 2>/dev/null | cut -c1-1200)"
   [ -z "$(echo "$out" | jq -r '.refused // empty')" ] && pass "the dry run lists what it keeps and deletes ($RUN/cleanup-dry-2.json)" \
     || fail "dry run refused: $(echo "$out" | jq -r .refused)"
   note "    stores before: a $(store_objects "$RUN/stores/a"); b $(store_objects "$RUN/stores/b")"
@@ -496,15 +496,15 @@ pub_normal_exits() {
   fund "$L" "$(gw address user2)" 20 >/dev/null; fund "$L" "$(gw address user6)" 20 >/dev/null; sleep 3
   exit_app_start --published "file:$RUN/stores/b" --published-gateway "http://127.0.0.1:$KUBO_GW/"
   d=$(discover user2); echo "$d" > "$RUN/discover-user2-normal.json"
-  note "    user2: $(echo "$d" | jq -c '{mode, height, proofSource, exits: [.exits[]? | {id: .id[0:16], kind, state, reason}]}' | cut -c1-700)"
-  a=$(exit_of "$d" ".id == \"$(cat "$RUN/claim-reserved")\" and .state == \"READY\"")
+  note "    user2: $(echo "$d" | jq -c '{mode, height, proofSource, exits: [.exits[]? | {id: .id[0:28], kind, state, reason}]}' | cut -c1-700)"
+  a=$(exit_of "$d" ".id == \"EXIT_CLAIM:$(cat "$RUN/claim-reserved")\" and .state == \"READY\"")
   if [ -n "$a" ]; then
     out=$(exit_build_submit user2 "$a"); note "    claim Exit: $out"
     [[ "$out" != *FAILED* ]] && pass "the RESERVED claim's Exit built from published data, nodes offline: ${out%% *}" || fail "claim Exit: $out"
   else fail "no READY exit for the RESERVED claim"; fi
   d=$(discover user6); echo "$d" > "$RUN/discover-user6-normal.json"
-  note "    user6: $(echo "$d" | jq -c '{exits: [.exits[]? | {id: .id[0:16], kind, state, reason}]}' | cut -c1-700)"
-  a=$(exit_of "$d" '(.kind | test("ACCEPT|Accept|accept")) and .state == "READY"')
+  note "    user6: $(echo "$d" | jq -c '{exits: [.exits[]? | {id: .id[0:28], kind, state, reason}]}' | cut -c1-700)"
+  a=$(exit_of "$d" '.kind == "ACCEPT_PROVED" and .state == "READY"')
   if [ -n "$a" ]; then
     out=$(exit_build_submit user6 "$a"); note "    proved Accept: $out"
     [[ "$out" != *FAILED* ]] && pass "proved Accept of user6's CREDITED deposit from published data, nodes offline: ${out%% *}" || fail "proved Accept: $out"
@@ -524,7 +524,7 @@ pub_exit_mode() {
   note "    status: $(curl -s "$XA/status" | jq -c '{mode, frozenHeight, frozenRoot}')"
   d=$(discover user5); echo "$d" > "$RUN/discover-user5-exit.json"
   note "    user5: $(echo "$d" | jq -c '{mode, height, root: .root[0:16], proofSource, exits: [.exits[]? | {kind, vault, amount, state, reason}]}' | cut -c1-800)"
-  a=$(exit_of "$d" '(.kind | test("BALANCE|Balance|balance")) and .state == "READY"')
+  a=$(exit_of "$d" '.kind == "BALANCE_EXIT" and .state == "READY"')
   if [ -n "$a" ]; then
     out=$(exit_build_submit user5 "$a"); note "    BalanceExit: $out"
     [[ "$out" != *FAILED* ]] && pass "user5's BalanceExit in exit mode, built from published data with every operator offline: ${out%% *} $(l1_tx "${out%% *}")" \
@@ -607,7 +607,7 @@ pub_f5() {
   note "    the static server stops: members cannot reach the stores"
   static_stop; h0=$(anchored_height); u0=$(anchor_updated)
   gw transfer-many user3 user4 1 1 8 250 >/dev/null 2>&1
-  for i in 1 2 3 4 5 6; do sleep 40; pub_sample "members cut off +$((i * 40)) s"; done
+  for i in 1 2 3 4 5 6 7 8 9; do sleep 40; pub_sample "members cut off +$((i * 40)) s"; done
   [ "$(anchored_height)" = "$h0" ] && pass "no advance while the members cannot read: $(pubst b | jq -c '{lastPendingReason, lastPendingSinceMs}')" || fail "advanced without member reads"
   [ "$(anchor_updated)" -gt "$u0" ] && pass "heartbeats continue: anchorUpdatedAtMs $u0 -> $(anchor_updated)" || fail "no heartbeat while members are cut off"
   note "    member B's pending log (INFO when the reason changes): $(grep 'publication check pending' "$RUN/node-b.log" | tail -3 | cut -c1-40,90-260 | tr '\n' '|')"
