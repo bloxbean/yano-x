@@ -1614,8 +1614,9 @@ Exit mode is terminal in v1 (Q17).
     13, 15 and 16);
   - the network gate: the publication drill against the pinned RustFS and Kubo 0.42.0 images, with the CID golden
     vectors (criterion 14);
-  - the alert gauges (root age, publication, stores, override) and the paused-root alert; until they exist the
-    runbook alerts on status fields;
+  - the alert gauges and thresholds of the runbook (root age, publication, stores, override); the two mandatory
+    pages, root age and the paused root, are status fields on every member (`anchor.rootAgeMs`,
+    `anchor.anchoredPausedWhileCommittedActive`), and the runbook alerts on status fields until the gauges exist;
   - cleanup deletes only from `file` stores.
 
 **8. Parameters.** All are script parameters with on-chain bounds:
@@ -3546,4 +3547,6 @@ names "a direct ZeroJ validity proof" as the selected long-term settlement direc
     the machine query `asset-payments/receipt` is retired (D14 migrations).
   - **M4a status after P1–P6** (2026-12-02): D8g §7 gains "Now built" and "Still open", and §8's M4a status
     records P1–P6. The design is unchanged. Still open: the live drills (12), (13), (15), (16), the network gate
-    (14), and the alert gauges. P4 was under final review when this was recorded.
+    (14), and the alert gauges. P4 was under final review when this was recorded. Its review fixes then added the
+    root-age and paused-root status fields, distinct-target store counting, backfill from confirmed L1 anchors that
+    honours `mirror=false`, and one mainnet policy (the L1 protocol magic must agree with the domain's network id).

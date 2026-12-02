@@ -57,6 +57,8 @@ nothing and names no stores adds none.
 The ledger checks this node's settings when it starts. A refusal names the setting to change.
 
 - **`published`**, on a co-signing member:
+  - the L1 the node follows must agree with the domain on mainnet: a node on mainnet (protocol magic `764824073`)
+    with a domain whose `address-network-id` is not 1, or the reverse, refuses to start;
   - `anchor.publication.enabled=true` is required;
   - `anchor.publication.min-retrievable` must be at least 2;
   - the distinct store targets must number at least `min-retrievable` (on a mainnet domain, `file` targets are not
@@ -68,8 +70,10 @@ The ledger checks this node's settings when it starts. A refusal names the setti
 - **`published`**, on the anchoring node, when the chain has `forced.*` settings:
   `anchor.max-interval-minutes + anchor.publication.publish-timeout-ms + anchor.publication.verify-timeout-ms` must be
   at most a tenth of `min(forced.heartbeat-timeout-ms, forced.deadline-ms)`.
-- **`published`** warnings: the node names exactly `min-retrievable` stores, so one store outage halts new
-  withdrawals; every store is a `file` store; no store is declared independent.
+- **`published`** warnings: the node's distinct store targets (counted by `target-id`, and without `file` targets on
+  a mainnet domain) number exactly `min-retrievable`, so one store outage halts new withdrawals; every store is a
+  `file` store; no store is declared independent; a store has no read endpoint (the warning names the setting to
+  add), so it never counts.
 - **`member-retention`**: a member that prunes proofs must set the anchor floor. A co-signing node with
   `anchor.publication.enabled=true` refuses to start, because no other member would produce the change sets it
   checks. Configured stores are ignored, with a warning.
@@ -156,8 +160,10 @@ leaves, 1 MiB chunks, sha2-256), so it can be fetched through any IPFS gateway.
    by diffing its own tries at the base root and the new root. The leader's pointer must name exactly that change
    set's hash, size, base root and CIDs; otherwise the member refuses (`PUBLICATION_MISMATCH`). The member then reads
    the change set from at least `min-retrievable` distinct stores, its own included, and each copy must match its own
-   bytes. Until it does, the member does not sign (PENDING) and retries with a backoff from 30 s to 5 min. The leader
-   runs the same check on itself before it starts a round.
+   bytes. Until it does, the member does not sign (PENDING) and retries with a backoff from 30 s to 5 min; each read
+   attempt is bounded by `verify-timeout-ms`, and the PENDING reason (logged at DEBUG) names the stores it could not
+   read. The leader runs the same check on itself before it starts a round, and does not sign a target whose
+   read-back no longer meets the floor in force, for example after an override ended.
 2. **L1 names the bytes.** The advance transaction carries the pointer in metadata label 7015. Pure heartbeats carry
    no metadata.
 3. **Checkpoints are attested on L1.** A root check cannot prove disclosure: swapping `[0, key, value]` for
@@ -183,9 +189,14 @@ so the anchor stays fresh; see the [runbook](ANCHOR_LEADER_HANDOVER.md#store-out
 ## Stores
 
 A node reads and writes the stores its `anchor.publication.stores` names. The leader publishes; members mirror their
-own identical exports (`mirror=true`) and read back. Distinct stores are counted by `target-id`. Writes are
-create-only everywhere: an object is never replaced, and an existing object with the same bytes counts as success.
-Nodes never delete published objects, and store lifecycle rules must not expire them.
+own identical exports (`mirror=true`) and read back. A node reads every store first and writes only to those that
+lack the object. Distinct stores are counted by `target-id`, everywhere: in the startup checks, at signing and in
+backfill. Writes are create-only everywhere: an object is never replaced, and an existing object with the same bytes
+counts as success. Nodes never delete published objects, and store lifecycle rules must not expire them.
+
+A network store call (an S3 write or read, a Kubo add, a gateway or HTTP read) has a time limit of one minute plus
+one millisecond per KiB of the object, so a 1 GiB write has about 18 minutes. A whole publication attempt is bounded by `publish-timeout-ms` on the leader and `verify-timeout-ms` on
+a member, and is cancelled when it runs over.
 
 All three store bundles (`org.yanoproject.x.publication.file`, `org.yanoproject.x.objectstore.s3`,
 `org.yanoproject.x.ipfs`) ship in the `plugins/` directory of the Yano X JVM distribution. A store type whose plugin
@@ -201,8 +212,8 @@ restart.
 | `anchor.publication.enabled` | `false` | On a co-signing member, the check before signing; on the leader, publication. Required on co-signers in `published`, refused in the other modes. Needs the `mpf-blake2b256-v1` commitment profile. |
 | `anchor.publication.stores` | — | Comma-separated store aliases this node reads, and writes where it can. Required when enabled. |
 | `anchor.publication.min-retrievable` | `2` | Distinct store targets a change set must be read back from before signing. `asset-payments` requires at least 2 in `published`. |
-| `anchor.publication.mirror` | `true` | Write this node's own exports (change sets and checkpoints) to its stores. |
-| `anchor.publication.publish-timeout-ms` | `600000` | One publication attempt on the leader. |
+| `anchor.publication.mirror` | `true` | On a member, write this node's own exports (change sets, checkpoints and backfill) to its stores. With `false` the member only reads. The leader always writes. |
+| `anchor.publication.publish-timeout-ms` | `600000` | One publication attempt on the leader, and one backfill run. |
 | `anchor.publication.verify-timeout-ms` | `600000` | One member verification attempt. A pinned leader target is abandoned after twice this. |
 
 ### Store target settings
@@ -222,7 +233,8 @@ Each target is `yano.app-chain.state-publication-stores.<type>.targets.<alias>.<
 | `directory` | Where objects are written and read. Created if missing. |
 | `read-base-url` | Optional: read over plain `http(s)` from a static server that exposes the directory. With no `directory`, the target is read-only. |
 
-A `file` store is a directory on one machine. It never outlives the operators, can never be `independent`, and on a
+The store refuses a key whose path below `directory` passes through a symbolic link, so a link planted in a shared
+directory cannot steer a read or a write elsewhere. A `file` store is a directory on one machine. It never outlives the operators, can never be `independent`, and on a
 mainnet domain never counts toward `min-retrievable`. Use it for a proof of concept on one machine, where every member
 and the exit app share the same directories.
 
@@ -230,17 +242,18 @@ and the exit app share the same directories.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `endpoint` | — | The S3 API origin, for writes. |
+| `endpoint` | — | The S3 API origin, for writes. It receives the credentials, so it must be `https`, or plain `http` to a loopback host. |
 | `bucket` | — | The bucket, for writes. |
 | `prefix` | none | Optional key prefix for writes. |
 | `region` | `us-east-1` | |
 | `path-style` | `true` | Path-style requests, as MinIO and RustFS expect. Set `false` for virtual-hosted AWS buckets. |
 | `access-key-file`, `secret-key-file` | — | Files holding the write credentials. Setting either makes the target writable; then `endpoint` and `bucket` are required. |
-| `read-base-url` | — | Where the keys resolve for anonymous reads: `GET <read-base-url><key>`. Include the bucket and any `prefix`. |
-| `allow-insecure-http` | `false` | Allow plain HTTP to a non-loopback host, for a local demo. Loopback hosts never need it. |
+| `read-base-url` | — | Where the keys resolve for anonymous reads: `GET <read-base-url><key>`. It must include the bucket and any `prefix`: the store does not add the prefix to reads. |
+| `allow-insecure-http` | `false` | Allow plain HTTP to a non-loopback `read-base-url`, for a local demo. It never applies to `endpoint`. Loopback hosts never need it. |
 
 Reads are anonymous GETs on `read-base-url`, exactly what an exit app or auditor without credentials does. **A target
-without `read-base-url` is never read back, so it never counts toward `min-retrievable`.** The bucket must allow
+without `read-base-url` is never read back, so it never counts toward `min-retrievable`;** the node warns at startup
+and names the setting. The bucket must allow
 anonymous reads of the published keys. Writes use `PutObject` with `If-None-Match: *` and a SHA-256 checksum.
 
 #### `ipfs`: Kubo (optional)
@@ -248,20 +261,22 @@ anonymous reads of the published keys. Writes use `PutObject` with `If-None-Matc
 | Field | Meaning |
 |---|---|
 | `api-url` | The Kubo RPC origin, for `add` and pin. Makes the target writable. |
-| `gateway-url` | The gateway base for reads, `GET <gateway-url>ipfs/<cid>`. |
-| `bearer-token-file` | Optional: a file holding the RPC bearer token. |
-| `allow-insecure-http` | Plain HTTP to a non-loopback host, for a local demo. |
+| `gateway-url` | The gateway base for reads, `GET <gateway-url>ipfs/<cid>`. Without it the target is never read back and never counts; the node warns at startup. |
+| `bearer-token-file` | Optional: a file holding the RPC bearer token. With a token, `api-url` must be `https`, loopback included. |
+| `allow-insecure-http` | Plain HTTP to a non-loopback host, for a local demo. It never lets a bearer token travel over plain HTTP. |
 
 The store adds with `cid-version=1`, raw leaves, 1 MiB chunks and sha2-256, then pins. If Kubo reports a CID other
 than the in-house one, that IPFS target is unavailable for that object; nothing else is affected, and the status lists
-the alias under `cidMismatch`.
+the alias under `cidMismatch`. When backfill restores an object to a writing IPFS target, the target counts again
+only once Kubo's pin reports the expected CID.
 
 ### Credentials
 
 S3 keys and the Kubo token are read from files named in the settings, never from the settings themselves. Keep each
 file readable only by the node's user, outside the data directory. A credential never appears in state, metadata,
-logs or status. HTTPS is required for every endpoint except a loopback host, unless the target sets
-`allow-insecure-http=true`.
+logs or status. An endpoint that receives a credential (the S3 `endpoint` with keys, the Kubo `api-url` with a
+token) refuses plain HTTP: S3 allows it only to a loopback host, and a Kubo token needs `https` even there.
+`allow-insecure-http=true` relaxes only endpoints that carry no credential.
 
 ### Mainnet and test networks
 
@@ -269,6 +284,7 @@ logs or status. HTTPS is required for every endpoint except a loopback host, unl
 |---|---|---|
 | A co-signer without an `independent=true` target | refuses to start | starts, with a warning and the `no independent store declared` notice |
 | `file` targets toward `min-retrievable` | never counted | counted, with the demo warning and notice |
+| A co-signer whose L1 (protocol magic) disagrees with the domain's network on mainnet | refuses to start | refuses to start |
 
 The independent store is not needed at signing time, so its outage alone does not halt withdrawals. While it lacks a
 change set since the latest attested checkpoint, the status shows `independentStoreLagging` and the trust label
@@ -332,8 +348,9 @@ them to each member's settings yourself.
    find "$DEMO/stores/a" -name '*.ysnap'
    ```
 
-   In the status, `lastPublishedMs` is set on the leader, `storeUp` shows `a` and `b` as `true`, and
-   `publicationMismatches` stays `0`.
+   In the status, `lastPublishedMs` is set on the leader, `storeUp` shows `a` and `b` as `true`,
+   `effectiveMinRetrievable` is `2`, and `publicationMismatches` stays `0`. After the advance confirms,
+   `.anchor.rootAgeMs` is small and `.anchor.anchoredPausedWhileCommittedActive` is `false`.
 
 6. Rebuild the anchored root from L1 and the stores with the QA tool. The tool reads the label-7015 pointers from a
    Blockfrost-compatible API that serves transaction CBOR (`txs/{hash}/cbor` or `txs/{hash}/metadata/cbor`); a Yano
@@ -405,13 +422,15 @@ do not reuse them.
   `state.proof-pruning.l1-stable-anchor-floor=true`; the node refuses to start otherwise.
 - **Root-age paging.** A fresh anchor no longer means a current root: heartbeats keep the anchor's `updatedAtMs`
   moving while publication is down. Page on root age, the time since the last advance that moved the anchored
-  height. The node exposes no root-age gauge yet; see the
-  [runbook's monitoring section](ANCHOR_LEADER_HANDOVER.md#what-to-monitor).
+  height: `anchor.rootAgeMs` in every member's status. Page also on `anchor.anchoredPausedWhileCommittedActive`.
+  There are no gauges for them yet; see the [runbook's monitoring section](ANCHOR_LEADER_HANDOVER.md#what-to-monitor).
 - **Timing.** On the anchoring node, keep `anchor.max-interval-minutes` plus both publication timeouts within a tenth
   of the smaller of `forced.heartbeat-timeout-ms` and `forced.deadline-ms`; the node refuses otherwise.
 - **Backups and retention.** No node deletes published objects. Turn off lifecycle expiry on buckets, keep IPFS pins,
   and back up the independent store's contents. Each node's spool directory (beside its app-chain ledger directory,
-  named `<ledger directory>-publication`) is a rebuildable cache, not state; deleting it only costs re-exports.
+  named `<ledger directory>-publication`) is a cache, not state, and the node removes files it no longer needs.
+  Do not delete it on a running deployment: besides costing re-exports, it drops the node's pending backfill
+  obligations for every anchor confirmed before the deletion.
 - **Cleanup.** Run `gw publication cleanup` only as the runbook describes, keeping at least two attested checkpoints
   (`--keep-checkpoints`, default 2), and never in exit mode. Today it deletes only from `file` stores.
 - **Credentials.** Write credentials live in files on each member, separate per store and per member. Readers need
