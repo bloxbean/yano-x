@@ -1,0 +1,1136 @@
+{
+  "profile" : "mpf-blake2b256-v1",
+  "chainId" : "payments-1",
+  "source" : "asset-payments",
+  "trustedRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+  "rootHeight" : 3,
+  "anchorTx" : "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7",
+  "receipts" : [ {
+    "intentId" : "8404a04e98dd8ec2dc803bbce4c593a9f2c08d883e3b6fd126127b7b06d9b2e0",
+    "response" : {
+      "chainId" : "payments-1",
+      "intentId" : "8404a04e98dd8ec2dc803bbce4c593a9f2c08d883e3b6fd126127b7b06d9b2e0",
+      "source" : "asset-payments",
+      "status" : "AVAILABLE",
+      "found" : true,
+      "proofPath" : "app-chain/chains/payments-1/outcomes/asset-payments/8404a04e98dd8ec2dc803bbce4c593a9f2c08d883e3b6fd126127b7b06d9b2e0/proof?anchored=true",
+      "committed" : {
+        "height" : 3,
+        "stateRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938"
+      },
+      "root" : {
+        "kind" : "anchored",
+        "label" : "anchored on L1",
+        "height" : 3,
+        "stateRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+        "anchor" : {
+          "anchoredHeight" : 3,
+          "transactionHash" : "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7",
+          "l1Slot" : 91234,
+          "stateRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938"
+        }
+      },
+      "receipt" : {
+        "accountId" : "6606b7b53e71d498faa0f1fcff2116f3f10d45b232c7b5d3d821548f",
+        "action" : "REGISTER_ACCOUNT",
+        "asset" : null,
+        "amount" : "0",
+        "outcome" : "ACCEPTED",
+        "reason" : "",
+        "height" : 1
+      },
+      "proof" : {
+        "height" : 1,
+        "ordinal" : 0,
+        "recordCborHex" : "8501006e61737365742d7061796d656e747358208404a04e98dd8ec2dc803bbce4c593a9f2c08d883e3b6fd126127b7b06d9b2e05858890158208404a04e98dd8ec2dc803bbce4c593a9f2c08d883e3b6fd126127b7b06d9b2e0581c6606b7b53e71d498faa0f1fcff2116f3f10d45b232c7b5d3d821548f7052454749535445525f4143434f554e548000006001",
+        "count" : 5,
+        "merklePath" : [ {
+          "side" : "RIGHT",
+          "siblingHashHex" : "fc20e0280e8030f6b20a330b9fe295e2745c39257f3ce648961d9bee71f192da"
+        }, {
+          "side" : "RIGHT",
+          "siblingHashHex" : "5e3602b6d4c0f0306d2d277e290750149a3f40c1c5db9c4cfb4e1b29cafb4129"
+        }, {
+          "side" : "RIGHT",
+          "siblingHashHex" : "a3d83a1f4b99a0ad911fa020fbab9ed544479925fc94a2a527b4a14da50a7f5c"
+        } ],
+        "outcomeRootCborHex" : "8358200d217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e800",
+        "stateKeyHex" : "7e6f782f726f6f742f0000000000000001",
+        "stateHeight" : 3,
+        "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+        "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f97610000000000000000000000000000000000000000000000000000000000000000"
+      }
+    },
+    "receipt" : {
+      "intentId" : "8404a04e98dd8ec2dc803bbce4c593a9f2c08d883e3b6fd126127b7b06d9b2e0",
+      "accountId" : "6606b7b53e71d498faa0f1fcff2116f3f10d45b232c7b5d3d821548f",
+      "action" : "REGISTER_ACCOUNT",
+      "assetUnit" : null,
+      "amount" : "0",
+      "outcome" : "ACCEPTED",
+      "reason" : "",
+      "height" : 1
+    },
+    "bodyHex" : "890158208404a04e98dd8ec2dc803bbce4c593a9f2c08d883e3b6fd126127b7b06d9b2e0581c6606b7b53e71d498faa0f1fcff2116f3f10d45b232c7b5d3d821548f7052454749535445525f4143434f554e548000006001"
+  }, {
+    "intentId" : "d08693a8219c49586778498c4fe5f8f7b5139a2af2df3493ac1ef19b563e942e",
+    "response" : {
+      "chainId" : "payments-1",
+      "intentId" : "d08693a8219c49586778498c4fe5f8f7b5139a2af2df3493ac1ef19b563e942e",
+      "source" : "asset-payments",
+      "status" : "AVAILABLE",
+      "found" : true,
+      "proofPath" : "app-chain/chains/payments-1/outcomes/asset-payments/d08693a8219c49586778498c4fe5f8f7b5139a2af2df3493ac1ef19b563e942e/proof?anchored=true",
+      "committed" : {
+        "height" : 3,
+        "stateRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938"
+      },
+      "root" : {
+        "kind" : "anchored",
+        "label" : "anchored on L1",
+        "height" : 3,
+        "stateRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+        "anchor" : {
+          "anchoredHeight" : 3,
+          "transactionHash" : "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7",
+          "l1Slot" : 91234,
+          "stateRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938"
+        }
+      },
+      "receipt" : {
+        "accountId" : "ffb653a7441f9fa0fcf39b809e3c589d309f1ef68fb7b67c4db2b0e8",
+        "action" : "REGISTER_ACCOUNT",
+        "asset" : null,
+        "amount" : "0",
+        "outcome" : "ACCEPTED",
+        "reason" : "",
+        "height" : 1
+      },
+      "proof" : {
+        "height" : 1,
+        "ordinal" : 1,
+        "recordCborHex" : "8501016e61737365742d7061796d656e74735820d08693a8219c49586778498c4fe5f8f7b5139a2af2df3493ac1ef19b563e942e585889015820d08693a8219c49586778498c4fe5f8f7b5139a2af2df3493ac1ef19b563e942e581cffb653a7441f9fa0fcf39b809e3c589d309f1ef68fb7b67c4db2b0e87052454749535445525f4143434f554e548000006001",
+        "count" : 5,
+        "merklePath" : [ {
+          "side" : "LEFT",
+          "siblingHashHex" : "67766ea1becd6564a6c018a6dc82eaa8f7a0577e049c29433d3e84dc63a09629"
+        }, {
+          "side" : "RIGHT",
+          "siblingHashHex" : "5e3602b6d4c0f0306d2d277e290750149a3f40c1c5db9c4cfb4e1b29cafb4129"
+        }, {
+          "side" : "RIGHT",
+          "siblingHashHex" : "a3d83a1f4b99a0ad911fa020fbab9ed544479925fc94a2a527b4a14da50a7f5c"
+        } ],
+        "outcomeRootCborHex" : "8358200d217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e800",
+        "stateKeyHex" : "7e6f782f726f6f742f0000000000000001",
+        "stateHeight" : 3,
+        "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+        "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f97610000000000000000000000000000000000000000000000000000000000000000"
+      }
+    },
+    "receipt" : {
+      "intentId" : "d08693a8219c49586778498c4fe5f8f7b5139a2af2df3493ac1ef19b563e942e",
+      "accountId" : "ffb653a7441f9fa0fcf39b809e3c589d309f1ef68fb7b67c4db2b0e8",
+      "action" : "REGISTER_ACCOUNT",
+      "assetUnit" : null,
+      "amount" : "0",
+      "outcome" : "ACCEPTED",
+      "reason" : "",
+      "height" : 1
+    },
+    "bodyHex" : "89015820d08693a8219c49586778498c4fe5f8f7b5139a2af2df3493ac1ef19b563e942e581cffb653a7441f9fa0fcf39b809e3c589d309f1ef68fb7b67c4db2b0e87052454749535445525f4143434f554e548000006001"
+  }, {
+    "intentId" : "fd3aea1d9231f8b75879bf811de172aa8eb677f6e5613c06aede1be438b80c98",
+    "response" : {
+      "chainId" : "payments-1",
+      "intentId" : "fd3aea1d9231f8b75879bf811de172aa8eb677f6e5613c06aede1be438b80c98",
+      "source" : "asset-payments",
+      "status" : "AVAILABLE",
+      "found" : true,
+      "proofPath" : "app-chain/chains/payments-1/outcomes/asset-payments/fd3aea1d9231f8b75879bf811de172aa8eb677f6e5613c06aede1be438b80c98/proof?anchored=true",
+      "committed" : {
+        "height" : 3,
+        "stateRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938"
+      },
+      "root" : {
+        "kind" : "anchored",
+        "label" : "anchored on L1",
+        "height" : 3,
+        "stateRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+        "anchor" : {
+          "anchoredHeight" : 3,
+          "transactionHash" : "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7",
+          "l1Slot" : 91234,
+          "stateRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938"
+        }
+      },
+      "receipt" : {
+        "accountId" : "d0746b9e0a690f3d20a90a39efecd19977a7d3848624fa7acd147220",
+        "action" : "REGISTER_ACCOUNT",
+        "asset" : null,
+        "amount" : "0",
+        "outcome" : "ACCEPTED",
+        "reason" : "",
+        "height" : 1
+      },
+      "proof" : {
+        "height" : 1,
+        "ordinal" : 2,
+        "recordCborHex" : "8501026e61737365742d7061796d656e74735820fd3aea1d9231f8b75879bf811de172aa8eb677f6e5613c06aede1be438b80c98585889015820fd3aea1d9231f8b75879bf811de172aa8eb677f6e5613c06aede1be438b80c98581cd0746b9e0a690f3d20a90a39efecd19977a7d3848624fa7acd1472207052454749535445525f4143434f554e548000006001",
+        "count" : 5,
+        "merklePath" : [ {
+          "side" : "RIGHT",
+          "siblingHashHex" : "14b3fbeac21877f2da838c8e9ddcb0b043c1cf14871ae21762cb8d0cab2eec8e"
+        }, {
+          "side" : "LEFT",
+          "siblingHashHex" : "b3c06f159fe5afc5262e5684410c106d56509a05907ecd197e4d82573cfdab5a"
+        }, {
+          "side" : "RIGHT",
+          "siblingHashHex" : "a3d83a1f4b99a0ad911fa020fbab9ed544479925fc94a2a527b4a14da50a7f5c"
+        } ],
+        "outcomeRootCborHex" : "8358200d217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e800",
+        "stateKeyHex" : "7e6f782f726f6f742f0000000000000001",
+        "stateHeight" : 3,
+        "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+        "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f97610000000000000000000000000000000000000000000000000000000000000000"
+      }
+    },
+    "receipt" : {
+      "intentId" : "fd3aea1d9231f8b75879bf811de172aa8eb677f6e5613c06aede1be438b80c98",
+      "accountId" : "d0746b9e0a690f3d20a90a39efecd19977a7d3848624fa7acd147220",
+      "action" : "REGISTER_ACCOUNT",
+      "assetUnit" : null,
+      "amount" : "0",
+      "outcome" : "ACCEPTED",
+      "reason" : "",
+      "height" : 1
+    },
+    "bodyHex" : "89015820fd3aea1d9231f8b75879bf811de172aa8eb677f6e5613c06aede1be438b80c98581cd0746b9e0a690f3d20a90a39efecd19977a7d3848624fa7acd1472207052454749535445525f4143434f554e548000006001"
+  }, {
+    "intentId" : "d0d8b487df3bb2514e41ff5f15b8be590b55dfbe332fd07c754d146076f6eeb4",
+    "response" : {
+      "chainId" : "payments-1",
+      "intentId" : "d0d8b487df3bb2514e41ff5f15b8be590b55dfbe332fd07c754d146076f6eeb4",
+      "source" : "asset-payments",
+      "status" : "AVAILABLE",
+      "found" : true,
+      "proofPath" : "app-chain/chains/payments-1/outcomes/asset-payments/d0d8b487df3bb2514e41ff5f15b8be590b55dfbe332fd07c754d146076f6eeb4/proof?anchored=true",
+      "committed" : {
+        "height" : 3,
+        "stateRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938"
+      },
+      "root" : {
+        "kind" : "anchored",
+        "label" : "anchored on L1",
+        "height" : 3,
+        "stateRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+        "anchor" : {
+          "anchoredHeight" : 3,
+          "transactionHash" : "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7",
+          "l1Slot" : 91234,
+          "stateRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938"
+        }
+      },
+      "receipt" : {
+        "accountId" : "31925882ec15a06b02a7dc0ca599c2132b5281d0a75d31d381107cdb",
+        "action" : "REGISTER_ACCOUNT",
+        "asset" : null,
+        "amount" : "0",
+        "outcome" : "ACCEPTED",
+        "reason" : "",
+        "height" : 1
+      },
+      "proof" : {
+        "height" : 1,
+        "ordinal" : 3,
+        "recordCborHex" : "8501036e61737365742d7061796d656e74735820d0d8b487df3bb2514e41ff5f15b8be590b55dfbe332fd07c754d146076f6eeb4585889015820d0d8b487df3bb2514e41ff5f15b8be590b55dfbe332fd07c754d146076f6eeb4581c31925882ec15a06b02a7dc0ca599c2132b5281d0a75d31d381107cdb7052454749535445525f4143434f554e548000006001",
+        "count" : 5,
+        "merklePath" : [ {
+          "side" : "LEFT",
+          "siblingHashHex" : "98cdbdeb1513afb725e494550cfcea835296082236d599c111f3da98af217615"
+        }, {
+          "side" : "LEFT",
+          "siblingHashHex" : "b3c06f159fe5afc5262e5684410c106d56509a05907ecd197e4d82573cfdab5a"
+        }, {
+          "side" : "RIGHT",
+          "siblingHashHex" : "a3d83a1f4b99a0ad911fa020fbab9ed544479925fc94a2a527b4a14da50a7f5c"
+        } ],
+        "outcomeRootCborHex" : "8358200d217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e800",
+        "stateKeyHex" : "7e6f782f726f6f742f0000000000000001",
+        "stateHeight" : 3,
+        "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+        "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f97610000000000000000000000000000000000000000000000000000000000000000"
+      }
+    },
+    "receipt" : {
+      "intentId" : "d0d8b487df3bb2514e41ff5f15b8be590b55dfbe332fd07c754d146076f6eeb4",
+      "accountId" : "31925882ec15a06b02a7dc0ca599c2132b5281d0a75d31d381107cdb",
+      "action" : "REGISTER_ACCOUNT",
+      "assetUnit" : null,
+      "amount" : "0",
+      "outcome" : "ACCEPTED",
+      "reason" : "",
+      "height" : 1
+    },
+    "bodyHex" : "89015820d0d8b487df3bb2514e41ff5f15b8be590b55dfbe332fd07c754d146076f6eeb4581c31925882ec15a06b02a7dc0ca599c2132b5281d0a75d31d381107cdb7052454749535445525f4143434f554e548000006001"
+  }, {
+    "intentId" : "806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586",
+    "response" : {
+      "chainId" : "payments-1",
+      "intentId" : "806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586",
+      "source" : "asset-payments",
+      "status" : "AVAILABLE",
+      "found" : true,
+      "proofPath" : "app-chain/chains/payments-1/outcomes/asset-payments/806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586/proof?anchored=true",
+      "committed" : {
+        "height" : 3,
+        "stateRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938"
+      },
+      "root" : {
+        "kind" : "anchored",
+        "label" : "anchored on L1",
+        "height" : 3,
+        "stateRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+        "anchor" : {
+          "anchoredHeight" : 3,
+          "transactionHash" : "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7",
+          "l1Slot" : 91234,
+          "stateRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938"
+        }
+      },
+      "receipt" : {
+        "accountId" : "835901ef57d1e49753544cad2e7eb79654083ba09d785afbd31c23b9",
+        "action" : "REGISTER_ACCOUNT",
+        "asset" : null,
+        "amount" : "0",
+        "outcome" : "ACCEPTED",
+        "reason" : "",
+        "height" : 1
+      },
+      "proof" : {
+        "height" : 1,
+        "ordinal" : 4,
+        "recordCborHex" : "8501046e61737365742d7061796d656e74735820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586585889015820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586581c835901ef57d1e49753544cad2e7eb79654083ba09d785afbd31c23b97052454749535445525f4143434f554e548000006001",
+        "count" : 5,
+        "merklePath" : [ {
+          "side" : "PASS_THROUGH",
+          "siblingHashHex" : ""
+        }, {
+          "side" : "PASS_THROUGH",
+          "siblingHashHex" : ""
+        }, {
+          "side" : "LEFT",
+          "siblingHashHex" : "0d3e7dd8aa438842e42797b23125524bd1eaeba0e6598a9a937f36966beac2c2"
+        } ],
+        "outcomeRootCborHex" : "8358200d217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e800",
+        "stateKeyHex" : "7e6f782f726f6f742f0000000000000001",
+        "stateHeight" : 3,
+        "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+        "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f97610000000000000000000000000000000000000000000000000000000000000000"
+      }
+    },
+    "receipt" : {
+      "intentId" : "806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586",
+      "accountId" : "835901ef57d1e49753544cad2e7eb79654083ba09d785afbd31c23b9",
+      "action" : "REGISTER_ACCOUNT",
+      "assetUnit" : null,
+      "amount" : "0",
+      "outcome" : "ACCEPTED",
+      "reason" : "",
+      "height" : 1
+    },
+    "bodyHex" : "89015820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586581c835901ef57d1e49753544cad2e7eb79654083ba09d785afbd31c23b97052454749535445525f4143434f554e548000006001"
+  }, {
+    "intentId" : "aee1bb8a7e47c5097b49b19f461f12deb43f37deee33a7baecdf6c52605a6ac4",
+    "response" : {
+      "chainId" : "payments-1",
+      "intentId" : "aee1bb8a7e47c5097b49b19f461f12deb43f37deee33a7baecdf6c52605a6ac4",
+      "source" : "asset-payments",
+      "status" : "AVAILABLE",
+      "found" : true,
+      "proofPath" : "app-chain/chains/payments-1/outcomes/asset-payments/aee1bb8a7e47c5097b49b19f461f12deb43f37deee33a7baecdf6c52605a6ac4/proof?anchored=true",
+      "committed" : {
+        "height" : 3,
+        "stateRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938"
+      },
+      "root" : {
+        "kind" : "anchored",
+        "label" : "anchored on L1",
+        "height" : 3,
+        "stateRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+        "anchor" : {
+          "anchoredHeight" : 3,
+          "transactionHash" : "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7",
+          "l1Slot" : 91234,
+          "stateRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938"
+        }
+      },
+      "receipt" : {
+        "accountId" : "6606b7b53e71d498faa0f1fcff2116f3f10d45b232c7b5d3d821548f",
+        "action" : "TRANSFER",
+        "asset" : {
+          "policyId" : "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0",
+          "assetName" : "5553444d",
+          "unit" : "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f05553444d",
+          "ada" : false
+        },
+        "amount" : "7",
+        "outcome" : "REJECTED",
+        "reason" : "INSUFFICIENT_BALANCE",
+        "height" : 2
+      },
+      "proof" : {
+        "height" : 2,
+        "ordinal" : 0,
+        "recordCborHex" : "8502006e61737365742d7061796d656e74735820aee1bb8a7e47c5097b49b19f461f12deb43f37deee33a7baecdf6c52605a6ac4588789015820aee1bb8a7e47c5097b49b19f461f12deb43f37deee33a7baecdf6c52605a6ac4581c6606b7b53e71d498faa0f1fcff2116f3f10d45b232c7b5d3d821548f685452414e5346455282581cf0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0445553444d070174494e53554646494349454e545f42414c414e434502",
+        "count" : 1,
+        "merklePath" : [ ],
+        "outcomeRootCborHex" : "835820aa32fe995313471150f224ea406d69b0b811d367e98e8890fe9785ea81be4771011b0000019ab697ebe8",
+        "stateKeyHex" : "7e6f782f726f6f742f0000000000000002",
+        "stateHeight" : 3,
+        "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+        "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff4462b44c35b5472fa3f6fbe33963f42fcb43547f93f5e621abdef83002990be4c050000000000000000000000000000000000000000000000000000000000000000d87a8200d87983064058207a185fa435828fcf95e74558dc98667b6cbb298c7d40cbf9f0f9d089a1ad28e3"
+      }
+    },
+    "receipt" : {
+      "intentId" : "aee1bb8a7e47c5097b49b19f461f12deb43f37deee33a7baecdf6c52605a6ac4",
+      "accountId" : "6606b7b53e71d498faa0f1fcff2116f3f10d45b232c7b5d3d821548f",
+      "action" : "TRANSFER",
+      "assetUnit" : "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f05553444d",
+      "amount" : "7",
+      "outcome" : "REJECTED",
+      "reason" : "INSUFFICIENT_BALANCE",
+      "height" : 2
+    },
+    "bodyHex" : "89015820aee1bb8a7e47c5097b49b19f461f12deb43f37deee33a7baecdf6c52605a6ac4581c6606b7b53e71d498faa0f1fcff2116f3f10d45b232c7b5d3d821548f685452414e5346455282581cf0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0445553444d070174494e53554646494349454e545f42414c414e434502"
+  } ],
+  "notIndexed" : {
+    "chainId" : "payments-1",
+    "intentId" : "abababababababababababababababababababababababababababababababab",
+    "source" : "asset-payments",
+    "status" : "NOT_INDEXED",
+    "found" : false,
+    "proofPath" : "app-chain/chains/payments-1/outcomes/asset-payments/abababababababababababababababababababababababababababababababab/proof?anchored=true",
+    "committed" : {
+      "height" : 3,
+      "stateRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938"
+    },
+    "used" : false,
+    "message" : "no receipt of this intent is indexed on this node; this is not an authenticated absence"
+  },
+  "mutations" : [ {
+    "name" : "expected source",
+    "proof" : {
+      "height" : 1,
+      "ordinal" : 4,
+      "recordCborHex" : "8501046e61737365742d7061796d656e74735820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586585889015820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586581c835901ef57d1e49753544cad2e7eb79654083ba09d785afbd31c23b97052454749535445525f4143434f554e548000006001",
+      "count" : 5,
+      "merklePath" : [ {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "LEFT",
+        "siblingHashHex" : "0d3e7dd8aa438842e42797b23125524bd1eaeba0e6598a9a937f36966beac2c2"
+      } ],
+      "outcomeRootCborHex" : "8358200d217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e800",
+      "stateKeyHex" : "7e6f782f726f6f742f0000000000000001",
+      "stateHeight" : 3,
+      "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+      "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f97610000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "expected" : {
+      "source" : "payments",
+      "lookupKeyHex" : "806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586"
+    },
+    "trustedRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+    "valid" : false,
+    "reason" : "record source differs from the expected source"
+  }, {
+    "name" : "expected lookup key",
+    "proof" : {
+      "height" : 1,
+      "ordinal" : 4,
+      "recordCborHex" : "8501046e61737365742d7061796d656e74735820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586585889015820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586581c835901ef57d1e49753544cad2e7eb79654083ba09d785afbd31c23b97052454749535445525f4143434f554e548000006001",
+      "count" : 5,
+      "merklePath" : [ {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "LEFT",
+        "siblingHashHex" : "0d3e7dd8aa438842e42797b23125524bd1eaeba0e6598a9a937f36966beac2c2"
+      } ],
+      "outcomeRootCborHex" : "8358200d217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e800",
+      "stateKeyHex" : "7e6f782f726f6f742f0000000000000001",
+      "stateHeight" : 3,
+      "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+      "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f97610000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "expected" : {
+      "source" : "asset-payments",
+      "lookupKeyHex" : "d0d8b487df3bb2514e41ff5f15b8be590b55dfbe332fd07c754d146076f6eeb4"
+    },
+    "trustedRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+    "valid" : false,
+    "reason" : "record lookup key differs from the expected key"
+  }, {
+    "name" : "expected height",
+    "proof" : {
+      "height" : 1,
+      "ordinal" : 4,
+      "recordCborHex" : "8501046e61737365742d7061796d656e74735820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586585889015820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586581c835901ef57d1e49753544cad2e7eb79654083ba09d785afbd31c23b97052454749535445525f4143434f554e548000006001",
+      "count" : 5,
+      "merklePath" : [ {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "LEFT",
+        "siblingHashHex" : "0d3e7dd8aa438842e42797b23125524bd1eaeba0e6598a9a937f36966beac2c2"
+      } ],
+      "outcomeRootCborHex" : "8358200d217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e800",
+      "stateKeyHex" : "7e6f782f726f6f742f0000000000000001",
+      "stateHeight" : 3,
+      "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+      "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f97610000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "expected" : {
+      "source" : "asset-payments",
+      "lookupKeyHex" : "806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586",
+      "height" : 2,
+      "ordinal" : 4
+    },
+    "trustedRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+    "valid" : false,
+    "reason" : "record height differs from the expected height"
+  }, {
+    "name" : "expected ordinal",
+    "proof" : {
+      "height" : 1,
+      "ordinal" : 4,
+      "recordCborHex" : "8501046e61737365742d7061796d656e74735820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586585889015820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586581c835901ef57d1e49753544cad2e7eb79654083ba09d785afbd31c23b97052454749535445525f4143434f554e548000006001",
+      "count" : 5,
+      "merklePath" : [ {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "LEFT",
+        "siblingHashHex" : "0d3e7dd8aa438842e42797b23125524bd1eaeba0e6598a9a937f36966beac2c2"
+      } ],
+      "outcomeRootCborHex" : "8358200d217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e800",
+      "stateKeyHex" : "7e6f782f726f6f742f0000000000000001",
+      "stateHeight" : 3,
+      "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+      "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f97610000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "expected" : {
+      "source" : "asset-payments",
+      "lookupKeyHex" : "806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586",
+      "height" : 1,
+      "ordinal" : 3
+    },
+    "trustedRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+    "valid" : false,
+    "reason" : "record ordinal differs from the expected ordinal"
+  }, {
+    "name" : "trusted root",
+    "proof" : {
+      "height" : 1,
+      "ordinal" : 4,
+      "recordCborHex" : "8501046e61737365742d7061796d656e74735820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586585889015820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586581c835901ef57d1e49753544cad2e7eb79654083ba09d785afbd31c23b97052454749535445525f4143434f554e548000006001",
+      "count" : 5,
+      "merklePath" : [ {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "LEFT",
+        "siblingHashHex" : "0d3e7dd8aa438842e42797b23125524bd1eaeba0e6598a9a937f36966beac2c2"
+      } ],
+      "outcomeRootCborHex" : "8358200d217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e800",
+      "stateKeyHex" : "7e6f782f726f6f742f0000000000000001",
+      "stateHeight" : 3,
+      "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+      "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f97610000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "expected" : {
+      "source" : "asset-payments",
+      "lookupKeyHex" : "806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586"
+    },
+    "trustedRoot" : "3ef21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+    "valid" : false,
+    "reason" : "proof is for a different state root than the trusted one"
+  }, {
+    "name" : "state key height",
+    "proof" : {
+      "height" : 1,
+      "ordinal" : 4,
+      "recordCborHex" : "8501046e61737365742d7061796d656e74735820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586585889015820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586581c835901ef57d1e49753544cad2e7eb79654083ba09d785afbd31c23b97052454749535445525f4143434f554e548000006001",
+      "count" : 5,
+      "merklePath" : [ {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "LEFT",
+        "siblingHashHex" : "0d3e7dd8aa438842e42797b23125524bd1eaeba0e6598a9a937f36966beac2c2"
+      } ],
+      "outcomeRootCborHex" : "8358200d217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e800",
+      "stateKeyHex" : "7e6f782f726f6f742f0000000000000002",
+      "stateHeight" : 3,
+      "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+      "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f97610000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "expected" : {
+      "source" : "asset-payments",
+      "lookupKeyHex" : "806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586"
+    },
+    "trustedRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+    "valid" : false,
+    "reason" : "state key does not name the record's height"
+  }, {
+    "name" : "state key prefix",
+    "proof" : {
+      "height" : 1,
+      "ordinal" : 4,
+      "recordCborHex" : "8501046e61737365742d7061796d656e74735820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586585889015820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586581c835901ef57d1e49753544cad2e7eb79654083ba09d785afbd31c23b97052454749535445525f4143434f554e548000006001",
+      "count" : 5,
+      "merklePath" : [ {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "LEFT",
+        "siblingHashHex" : "0d3e7dd8aa438842e42797b23125524bd1eaeba0e6598a9a937f36966beac2c2"
+      } ],
+      "outcomeRootCborHex" : "8358200d217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e800",
+      "stateKeyHex" : "7f6f782f726f6f742f0000000000000001",
+      "stateHeight" : 3,
+      "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+      "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f97610000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "expected" : {
+      "source" : "asset-payments",
+      "lookupKeyHex" : "806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586"
+    },
+    "trustedRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+    "valid" : false,
+    "reason" : "state key does not name the record's height"
+  }, {
+    "name" : "record ordinal",
+    "proof" : {
+      "height" : 1,
+      "ordinal" : 4,
+      "recordCborHex" : "8501036e61737365742d7061796d656e74735820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586585889015820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586581c835901ef57d1e49753544cad2e7eb79654083ba09d785afbd31c23b97052454749535445525f4143434f554e548000006001",
+      "count" : 5,
+      "merklePath" : [ {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "LEFT",
+        "siblingHashHex" : "0d3e7dd8aa438842e42797b23125524bd1eaeba0e6598a9a937f36966beac2c2"
+      } ],
+      "outcomeRootCborHex" : "8358200d217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e800",
+      "stateKeyHex" : "7e6f782f726f6f742f0000000000000001",
+      "stateHeight" : 3,
+      "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+      "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f97610000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "expected" : {
+      "source" : "asset-payments",
+      "lookupKeyHex" : "806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586"
+    },
+    "trustedRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+    "valid" : false,
+    "reason" : "Merkle path does not fold to the leaf's outcome root"
+  }, {
+    "name" : "record body",
+    "proof" : {
+      "height" : 1,
+      "ordinal" : 4,
+      "recordCborHex" : "8501046e61737365742d7061796d656e74735820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586585889015820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586581c835901ef57d1e49753544cad2e7eb79654083ba09d785afbd31c23b97052454749535445525f4143434f554e548000006000",
+      "count" : 5,
+      "merklePath" : [ {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "LEFT",
+        "siblingHashHex" : "0d3e7dd8aa438842e42797b23125524bd1eaeba0e6598a9a937f36966beac2c2"
+      } ],
+      "outcomeRootCborHex" : "8358200d217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e800",
+      "stateKeyHex" : "7e6f782f726f6f742f0000000000000001",
+      "stateHeight" : 3,
+      "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+      "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f97610000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "expected" : {
+      "source" : "asset-payments",
+      "lookupKeyHex" : "806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586"
+    },
+    "trustedRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+    "valid" : false,
+    "reason" : "Merkle path does not fold to the leaf's outcome root"
+  }, {
+    "name" : "record non-canonical",
+    "proof" : {
+      "height" : 1,
+      "ordinal" : 4,
+      "recordCborHex" : "850118046e61737365742d7061796d656e74735820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586585889015820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586581c835901ef57d1e49753544cad2e7eb79654083ba09d785afbd31c23b97052454749535445525f4143434f554e548000006001",
+      "count" : 5,
+      "merklePath" : [ {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "LEFT",
+        "siblingHashHex" : "0d3e7dd8aa438842e42797b23125524bd1eaeba0e6598a9a937f36966beac2c2"
+      } ],
+      "outcomeRootCborHex" : "8358200d217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e800",
+      "stateKeyHex" : "7e6f782f726f6f742f0000000000000001",
+      "stateHeight" : 3,
+      "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+      "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f97610000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "expected" : {
+      "source" : "asset-payments",
+      "lookupKeyHex" : "806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586"
+    },
+    "trustedRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+    "valid" : false,
+    "reason" : "malformed record or leaf: Non-canonical or malformed CBOR: non-minimal argument encoding"
+  }, {
+    "name" : "record trailing byte",
+    "proof" : {
+      "height" : 1,
+      "ordinal" : 4,
+      "recordCborHex" : "8501046e61737365742d7061796d656e74735820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586585889015820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586581c835901ef57d1e49753544cad2e7eb79654083ba09d785afbd31c23b97052454749535445525f4143434f554e54800000600100",
+      "count" : 5,
+      "merklePath" : [ {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "LEFT",
+        "siblingHashHex" : "0d3e7dd8aa438842e42797b23125524bd1eaeba0e6598a9a937f36966beac2c2"
+      } ],
+      "outcomeRootCborHex" : "8358200d217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e800",
+      "stateKeyHex" : "7e6f782f726f6f742f0000000000000001",
+      "stateHeight" : 3,
+      "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+      "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f97610000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "expected" : {
+      "source" : "asset-payments",
+      "lookupKeyHex" : "806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586"
+    },
+    "trustedRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+    "valid" : false,
+    "reason" : "malformed record or leaf: Non-canonical or malformed CBOR: trailing bytes after the last item"
+  }, {
+    "name" : "count",
+    "proof" : {
+      "height" : 1,
+      "ordinal" : 4,
+      "recordCborHex" : "8501046e61737365742d7061796d656e74735820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586585889015820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586581c835901ef57d1e49753544cad2e7eb79654083ba09d785afbd31c23b97052454749535445525f4143434f554e548000006001",
+      "count" : 6,
+      "merklePath" : [ {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "LEFT",
+        "siblingHashHex" : "0d3e7dd8aa438842e42797b23125524bd1eaeba0e6598a9a937f36966beac2c2"
+      } ],
+      "outcomeRootCborHex" : "8358200d217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e800",
+      "stateKeyHex" : "7e6f782f726f6f742f0000000000000001",
+      "stateHeight" : 3,
+      "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+      "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f97610000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "expected" : {
+      "source" : "asset-payments",
+      "lookupKeyHex" : "806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586"
+    },
+    "trustedRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+    "valid" : false,
+    "reason" : "ordinal or count does not match the leaf"
+  }, {
+    "name" : "merkle sibling",
+    "proof" : {
+      "height" : 1,
+      "ordinal" : 4,
+      "recordCborHex" : "8501046e61737365742d7061796d656e74735820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586585889015820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586581c835901ef57d1e49753544cad2e7eb79654083ba09d785afbd31c23b97052454749535445525f4143434f554e548000006001",
+      "count" : 5,
+      "merklePath" : [ {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "LEFT",
+        "siblingHashHex" : "0c3e7dd8aa438842e42797b23125524bd1eaeba0e6598a9a937f36966beac2c2"
+      } ],
+      "outcomeRootCborHex" : "8358200d217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e800",
+      "stateKeyHex" : "7e6f782f726f6f742f0000000000000001",
+      "stateHeight" : 3,
+      "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+      "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f97610000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "expected" : {
+      "source" : "asset-payments",
+      "lookupKeyHex" : "806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586"
+    },
+    "trustedRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+    "valid" : false,
+    "reason" : "Merkle path does not fold to the leaf's outcome root"
+  }, {
+    "name" : "merkle side",
+    "proof" : {
+      "height" : 1,
+      "ordinal" : 4,
+      "recordCborHex" : "8501046e61737365742d7061796d656e74735820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586585889015820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586581c835901ef57d1e49753544cad2e7eb79654083ba09d785afbd31c23b97052454749535445525f4143434f554e548000006001",
+      "count" : 5,
+      "merklePath" : [ {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "RIGHT",
+        "siblingHashHex" : "0d3e7dd8aa438842e42797b23125524bd1eaeba0e6598a9a937f36966beac2c2"
+      } ],
+      "outcomeRootCborHex" : "8358200d217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e800",
+      "stateKeyHex" : "7e6f782f726f6f742f0000000000000001",
+      "stateHeight" : 3,
+      "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+      "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f97610000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "expected" : {
+      "source" : "asset-payments",
+      "lookupKeyHex" : "806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586"
+    },
+    "trustedRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+    "valid" : false,
+    "reason" : "Merkle path does not fold to the leaf's outcome root"
+  }, {
+    "name" : "merkle extra step",
+    "proof" : {
+      "height" : 1,
+      "ordinal" : 4,
+      "recordCborHex" : "8501046e61737365742d7061796d656e74735820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586585889015820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586581c835901ef57d1e49753544cad2e7eb79654083ba09d785afbd31c23b97052454749535445525f4143434f554e548000006001",
+      "count" : 5,
+      "merklePath" : [ {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "LEFT",
+        "siblingHashHex" : "0d3e7dd8aa438842e42797b23125524bd1eaeba0e6598a9a937f36966beac2c2"
+      }, {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      } ],
+      "outcomeRootCborHex" : "8358200d217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e800",
+      "stateKeyHex" : "7e6f782f726f6f742f0000000000000001",
+      "stateHeight" : 3,
+      "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+      "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f97610000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "expected" : {
+      "source" : "asset-payments",
+      "lookupKeyHex" : "806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586"
+    },
+    "trustedRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+    "valid" : false,
+    "reason" : "Merkle path does not fold to the leaf's outcome root"
+  }, {
+    "name" : "merkle missing step",
+    "proof" : {
+      "height" : 1,
+      "ordinal" : 4,
+      "recordCborHex" : "8501046e61737365742d7061796d656e74735820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586585889015820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586581c835901ef57d1e49753544cad2e7eb79654083ba09d785afbd31c23b97052454749535445525f4143434f554e548000006001",
+      "count" : 5,
+      "merklePath" : [ {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "LEFT",
+        "siblingHashHex" : "0d3e7dd8aa438842e42797b23125524bd1eaeba0e6598a9a937f36966beac2c2"
+      } ],
+      "outcomeRootCborHex" : "8358200d217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e800",
+      "stateKeyHex" : "7e6f782f726f6f742f0000000000000001",
+      "stateHeight" : 3,
+      "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+      "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f97610000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "expected" : {
+      "source" : "asset-payments",
+      "lookupKeyHex" : "806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586"
+    },
+    "trustedRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+    "valid" : false,
+    "reason" : "Merkle path does not fold to the leaf's outcome root"
+  }, {
+    "name" : "outcome root",
+    "proof" : {
+      "height" : 1,
+      "ordinal" : 4,
+      "recordCborHex" : "8501046e61737365742d7061796d656e74735820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586585889015820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586581c835901ef57d1e49753544cad2e7eb79654083ba09d785afbd31c23b97052454749535445525f4143434f554e548000006001",
+      "count" : 5,
+      "merklePath" : [ {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "LEFT",
+        "siblingHashHex" : "0d3e7dd8aa438842e42797b23125524bd1eaeba0e6598a9a937f36966beac2c2"
+      } ],
+      "outcomeRootCborHex" : "8358200c217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e800",
+      "stateKeyHex" : "7e6f782f726f6f742f0000000000000001",
+      "stateHeight" : 3,
+      "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+      "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f97610000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "expected" : {
+      "source" : "asset-payments",
+      "lookupKeyHex" : "806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586"
+    },
+    "trustedRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+    "valid" : false,
+    "reason" : "Merkle path does not fold to the leaf's outcome root"
+  }, {
+    "name" : "outcome root block time",
+    "proof" : {
+      "height" : 1,
+      "ordinal" : 4,
+      "recordCborHex" : "8501046e61737365742d7061796d656e74735820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586585889015820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586581c835901ef57d1e49753544cad2e7eb79654083ba09d785afbd31c23b97052454749535445525f4143434f554e548000006001",
+      "count" : 5,
+      "merklePath" : [ {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "LEFT",
+        "siblingHashHex" : "0d3e7dd8aa438842e42797b23125524bd1eaeba0e6598a9a937f36966beac2c2"
+      } ],
+      "outcomeRootCborHex" : "8358200d217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e801",
+      "stateKeyHex" : "7e6f782f726f6f742f0000000000000001",
+      "stateHeight" : 3,
+      "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+      "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f97610000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "expected" : {
+      "source" : "asset-payments",
+      "lookupKeyHex" : "806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586"
+    },
+    "trustedRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+    "valid" : false,
+    "reason" : "state proof of the outcome root leaf does not verify"
+  }, {
+    "name" : "state proof wire",
+    "proof" : {
+      "height" : 1,
+      "ordinal" : 4,
+      "recordCborHex" : "8501046e61737365742d7061796d656e74735820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586585889015820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586581c835901ef57d1e49753544cad2e7eb79654083ba09d785afbd31c23b97052454749535445525f4143434f554e548000006001",
+      "count" : 5,
+      "merklePath" : [ {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "LEFT",
+        "siblingHashHex" : "0d3e7dd8aa438842e42797b23125524bd1eaeba0e6598a9a937f36966beac2c2"
+      } ],
+      "outcomeRootCborHex" : "8358200d217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e800",
+      "stateKeyHex" : "7e6f782f726f6f742f0000000000000001",
+      "stateHeight" : 3,
+      "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+      "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f97610000000000000000000000000000000000000000000000000000000000000001"
+    },
+    "expected" : {
+      "source" : "asset-payments",
+      "lookupKeyHex" : "806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586"
+    },
+    "trustedRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+    "valid" : false,
+    "reason" : "state proof of the outcome root leaf does not verify"
+  }, {
+    "name" : "state proof truncated",
+    "proof" : {
+      "height" : 1,
+      "ordinal" : 4,
+      "recordCborHex" : "8501046e61737365742d7061796d656e74735820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586585889015820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586581c835901ef57d1e49753544cad2e7eb79654083ba09d785afbd31c23b97052454749535445525f4143434f554e548000006001",
+      "count" : 5,
+      "merklePath" : [ {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "LEFT",
+        "siblingHashHex" : "0d3e7dd8aa438842e42797b23125524bd1eaeba0e6598a9a937f36966beac2c2"
+      } ],
+      "outcomeRootCborHex" : "8358200d217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e800",
+      "stateKeyHex" : "7e6f782f726f6f742f0000000000000001",
+      "stateHeight" : 3,
+      "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+      "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f976100000000000000000000000000000000000000000000000000000000000000"
+    },
+    "expected" : {
+      "source" : "asset-payments",
+      "lookupKeyHex" : "806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586"
+    },
+    "trustedRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+    "valid" : false,
+    "reason" : "state proof of the outcome root leaf does not verify"
+  }, {
+    "name" : "state root field",
+    "proof" : {
+      "height" : 1,
+      "ordinal" : 4,
+      "recordCborHex" : "8501046e61737365742d7061796d656e74735820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586585889015820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586581c835901ef57d1e49753544cad2e7eb79654083ba09d785afbd31c23b97052454749535445525f4143434f554e548000006001",
+      "count" : 5,
+      "merklePath" : [ {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "LEFT",
+        "siblingHashHex" : "0d3e7dd8aa438842e42797b23125524bd1eaeba0e6598a9a937f36966beac2c2"
+      } ],
+      "outcomeRootCborHex" : "8358200d217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e800",
+      "stateKeyHex" : "7e6f782f726f6f742f0000000000000001",
+      "stateHeight" : 3,
+      "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d939",
+      "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f97610000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "expected" : {
+      "source" : "asset-payments",
+      "lookupKeyHex" : "806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586"
+    },
+    "trustedRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+    "valid" : false,
+    "reason" : "proof is for a different state root than the trusted one"
+  }, {
+    "name" : "state height below the record",
+    "proof" : {
+      "height" : 1,
+      "ordinal" : 4,
+      "recordCborHex" : "8501046e61737365742d7061796d656e74735820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586585889015820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586581c835901ef57d1e49753544cad2e7eb79654083ba09d785afbd31c23b97052454749535445525f4143434f554e548000006001",
+      "count" : 5,
+      "merklePath" : [ {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "LEFT",
+        "siblingHashHex" : "0d3e7dd8aa438842e42797b23125524bd1eaeba0e6598a9a937f36966beac2c2"
+      } ],
+      "outcomeRootCborHex" : "8358200d217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e800",
+      "stateKeyHex" : "7e6f782f726f6f742f0000000000000001",
+      "stateHeight" : 0,
+      "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+      "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f97610000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "expected" : {
+      "source" : "asset-payments",
+      "lookupKeyHex" : "806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586"
+    },
+    "trustedRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+    "valid" : false,
+    "reason" : "state root precedes the record's block"
+  }, {
+    "name" : "saved receipt position",
+    "proof" : {
+      "height" : 1,
+      "ordinal" : 4,
+      "recordCborHex" : "8501046e61737365742d7061796d656e74735820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586585889015820806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586581c835901ef57d1e49753544cad2e7eb79654083ba09d785afbd31c23b97052454749535445525f4143434f554e548000006001",
+      "count" : 5,
+      "merklePath" : [ {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "PASS_THROUGH",
+        "siblingHashHex" : ""
+      }, {
+        "side" : "LEFT",
+        "siblingHashHex" : "0d3e7dd8aa438842e42797b23125524bd1eaeba0e6598a9a937f36966beac2c2"
+      } ],
+      "outcomeRootCborHex" : "8358200d217bd84422dc015ab6256078ae03ee8afd20b96383bc3c141006b6f30a699a051b0000019ab697e800",
+      "stateKeyHex" : "7e6f782f726f6f742f0000000000000001",
+      "stateHeight" : 3,
+      "stateRootHex" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+      "stateProofWireHex" : "82d87982005880812912384baee878f57f9bf1e8852ca995e08534dd4830d844dd5b4e5de354b6e473e86737099afe928298f89a2e2789cbd434194cd222b31d3f861c6d4ff446ce76a6c64245455d694f3bdcb413eb6a91e6d7acdc95123aa1021c46cc56a9d60000000000000000000000000000000000000000000000000000000000000000d8798200588071aa2e3b0825e0f5d25d3a0215efb0baa3967e332787b23f475da9ffc6f420ea85c09af929492a871e4fae32d9d5c36e352471cd659bcdb61de08f1722acc3b10eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f97610000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "expected" : {
+      "source" : "asset-payments",
+      "lookupKeyHex" : "806f9367f7a3ac9c82937342b3116067fb2ad7d293d3436d6f0f699af8861586",
+      "height" : 1,
+      "ordinal" : 4
+    },
+    "trustedRoot" : "3ff21545d50a1af8ddcebbe9070bcc665c40a6f7144772d63c9cf3768142d938",
+    "valid" : true,
+    "reason" : ""
+  } ],
+  "innerMismatch" : {
+    "intentId" : "6161616161616161616161616161616161616161616161616161616161616161",
+    "trustedRoot" : "12805a6d27ac9efb49d31bdd053a6e4612a7246ee4591e2e3cff4e1719c323f4",
+    "proof" : {
+      "height" : 3,
+      "ordinal" : 0,
+      "recordCborHex" : "8503006e61737365742d7061796d656e7473582061616161616161616161616161616161616161616161616161616161616161615858890158208404a04e98dd8ec2dc803bbce4c593a9f2c08d883e3b6fd126127b7b06d9b2e0581c6606b7b53e71d498faa0f1fcff2116f3f10d45b232c7b5d3d821548f7052454749535445525f4143434f554e548000006001",
+      "count" : 1,
+      "merklePath" : [ ],
+      "outcomeRootCborHex" : "835820640ec71f2f6be6a80eddc9ee8cbba1fbdc85b6aaa23868729c86337bcae70e88011b0000019ab697efd0",
+      "stateKeyHex" : "7e6f782f726f6f742f0000000000000003",
+      "stateHeight" : 4,
+      "stateRootHex" : "12805a6d27ac9efb49d31bdd053a6e4612a7246ee4591e2e3cff4e1719c323f4",
+      "stateProofWireHex" : "81d87982005880f038254d45bf2a53423eb908a650e6382c822631bd481a85dd248a295aee558bbd228c78493c30621843eefba7ed4a266f3340de5935210d8adfa54096b94dd5a5b8d76efa4887f1bbdbcb1e4aad95afa7fc5f2a0304e0fe645299cb03b55e2a0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "genericValid" : true,
+    "bodyIntentId" : "8404a04e98dd8ec2dc803bbce4c593a9f2c08d883e3b6fd126127b7b06d9b2e0"
+  }
+}
