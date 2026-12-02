@@ -11,8 +11,10 @@ The design is ADR-059 D8g §7 (r28) and the M4a design note; the code is the ref
 For running the anchor leader, store outages and the override, see the
 [anchor leader handover runbook](ANCHOR_LEADER_HANDOVER.md).
 
-Yano is pre-release. `published` mode has passed unit, integration and self-test gates; the live devnet drills and
-the network gate against pinned store images are still open (ADR-059 §8, M4a criteria 12–14).
+Yano is pre-release. `published` mode has passed unit, integration and self-test gates and live devnet drills with
+`file` stores and a local Kubo ([`DEVKIT_PUBLICATION_DEMO.md`](../../qa/harness/asset-gateway/DEVKIT_PUBLICATION_DEMO.md));
+a few drills and the network gate against the pinned RustFS and Kubo 0.42.0 images are still open (ADR-059 §8, M4a
+criteria 12–14).
 
 ## At a glance
 
@@ -161,8 +163,9 @@ leaves, 1 MiB chunks, sha2-256), so it can be fetched through any IPFS gateway.
    set's hash, size, base root and CIDs; otherwise the member refuses (`PUBLICATION_MISMATCH`). The member then reads
    the change set from at least `min-retrievable` distinct stores, its own included, and each copy must match its own
    bytes. Until it does, the member does not sign (PENDING) and retries with a backoff from 30 s to 5 min; each read
-   attempt is bounded by `verify-timeout-ms`, and the PENDING reason (logged at DEBUG) names the stores it could not
-   read. The leader runs the same check on itself before it starts a round, and does not sign a target whose
+   attempt is bounded by `verify-timeout-ms`, and the PENDING reason names the stores it could not read: it is logged
+   at INFO when it changes and shown as `anchor.publication.lastPendingReason` (with `lastPendingTargetHeight` and
+   `lastPendingSinceMs`) until the next signature. The leader runs the same check on itself before it starts a round, and does not sign a target whose
    read-back no longer meets the floor in force, for example after an override ended.
 2. **L1 names the bytes.** The advance transaction carries the pointer in metadata label 7015. Pure heartbeats carry
    no metadata.
@@ -298,8 +301,11 @@ demonstration: `file` stores never outlive the operators, and the node and trust
 **What you need.** An `asset-payments` devnet deployment with script anchoring (anchor profile v2), like the one the
 QA harness builds on Yaci DevKit ([`DEVKIT_DEMO.md`](../../qa/harness/asset-gateway/DEVKIT_DEMO.md)). The mode is a
 genesis setting, so it must be set on every member before the chain's first block: a new deployment, not an existing
-one. The harness scripts do not pass these settings yet (the `published` drill is ADR-059 M4a criterion 12), so add
-them to each member's settings yourself.
+one. The steps below add them to each member's settings by hand. The QA harness passes them for you: its time-advanced
+devnet drills (`devkit-exit-mode-demo.sh` with `KIND=published`, see
+[`DEVKIT_PUBLICATION_DEMO.md`](../../qa/harness/asset-gateway/DEVKIT_PUBLICATION_DEMO.md)) take the mode, the
+checkpoint interval and the store targets from `GW_DA_MODE`, `GW_DA_K` and `GW_PUB_STORES`, and serve the pointers on
+a Yano devnet L1 through `gw l1-proxy`.
 
 1. Create the two store directories, shared by every member and the exit app:
 
