@@ -1039,7 +1039,8 @@ final class ScriptAnchorService {
             if (bindGate != null && built.next().height() != built.prev().height()) {
                 // P4-1: an attestation counts only if the transaction carrying field 7 is the one that confirms.
                 bindGate.roundBound(built.next().height(), HexUtil.encodeHexString(built.bodyHash()),
-                        PublicationPointerV1.decodeAuxiliaryData(built.auxData()));
+                        PublicationPointerV1.decodeAuxiliaryData(built.auxData()),
+                        new StatePublicationWorker.Point(built.prev().height(), built.prev().stateRoot()));
             }
             PendingCosign cosign = new PendingCosign(built.tx(), built.bodyBytes(), built.bodyHash(),
                     built.requestBody(), signers, new ConcurrentHashMap<>(),
@@ -1503,7 +1504,7 @@ final class ScriptAnchorService {
                     verified.prev().stateRoot());
             AnchorPublicationGate.Check check = gate.check(spent, target, pointer);
             switch (check.verdict()) {
-                case SIGN -> gate.roundBound(target.height(), HexUtil.encodeHexString(bodyHash), pointer);
+                case SIGN -> gate.roundBound(target.height(), HexUtil.encodeHexString(bodyHash), pointer, spent);
                 case PENDING -> {
                     log.debug("Script-anchor: publication check pending for {} — not signing yet ({})",
                             target.height(), check.reason());

@@ -163,6 +163,8 @@ final class StatePublicationWorker implements AutoCloseable {
     private volatile Future<?> backfillRun;
     private volatile long backfillStartedAt;
     private volatile long backfillCutoff;
+    /** A stable, attested checkpoint waits only for an independent store: the guarantee stays reduced (V-1). */
+    private volatile boolean independentBlocksCutoff;
     private volatile long lastRevalidationAt;
     private volatile boolean backfillPending;
     private volatile boolean independentLagging;
@@ -409,6 +411,7 @@ final class StatePublicationWorker implements AutoCloseable {
 
     private boolean readsBack(PublicationStores.Target target, String key, ObjectDigest expected) {
         boolean match = false;
+        boolean failed = false;
         if (target.store().canRead() && !(target.ipfs() && cidMismatches.contains(target.alias()))) {
             try {
                 Optional<InputStream> opened = target.store().open(key, Optional.of(expected.cid()),
@@ -419,16 +422,21 @@ final class StatePublicationWorker implements AutoCloseable {
                     }
                 }
             } catch (IOException | RuntimeException failure) {
-                match = false;
+                failed = true;
             }
         }
-        storeUp.put(target.alias(), match);
         String pair = key + "|" + target.alias();
         if (match) {
+            storeUp.put(target.alias(), true);
             verifiedAt.put(pair, clock.getAsLong());
-        } else {
+        } else if (failed) {
+            // V-2: only a failing store puts every object it holds back on the re-check list.
+            storeUp.put(target.alias(), false);
             verifiedAt.remove(pair);
             markDirty(target.alias());
+        } else {
+            // A clean absence (a new object, before its write) concerns this object on this store alone.
+            verifiedAt.remove(pair);
         }
         return match;
     }
@@ -467,7 +475,7 @@ final class StatePublicationWorker implements AutoCloseable {
             CheckpointJob old = ordered.get(i);
             if (old.state != Checkpoint.State.EXPORTING) {
                 checkpoints.remove(HEX.formatHex(old.root));
-                old.drop();
+                old.drop(); // superseded: its kept parts leave the spool too
             }
         }
     }
@@ -635,6 +643,8 @@ final class StatePublicationWorker implements AutoCloseable {
      * to {@value #REVALIDATE_BUDGET_BYTES} bytes a run. Moves the cutoff, then recomputes the flags.
      */
     void backfill() {
+        independentBlocksCutoff = false;
+        repairCheckpointParts();
         moveCutoff();
         List<Obligation> entries;
         synchronized (this) {
@@ -708,8 +718,26 @@ final class StatePublicationWorker implements AutoCloseable {
             log.warn("App-chain '{}': publication backfill pending={}, independent store lagging={}", chainId,
                     pending, lagging);
         }
+        lagging = lagging || independentBlocksCutoff;
         backfillPending = pending;
         independentLagging = lagging;
+    }
+
+    /**
+     * Writes kept checkpoint parts to independent targets that lack them, and releases the parts of a checkpoint
+     * every independent target holds, or that a later READY checkpoint supersedes (V-1).
+     */
+    private void repairCheckpointParts() {
+        long newestReady = checkpoints.values().stream().filter(job -> job.state == Checkpoint.State.READY)
+                .mapToLong(job -> job.height).max().orElse(-1);
+        for (CheckpointJob job : List.copyOf(checkpoints.values())) {
+            if (job.spooledParts.isEmpty() || job.state != Checkpoint.State.READY) {
+                continue;
+            }
+            if (job.height < newestReady || independentsServe(job)) {
+                job.releaseParts();
+            }
+        }
     }
 
     private boolean restore(PublicationStores.Target target, String key, Path source, ObjectDigest digest) {
@@ -781,6 +809,64 @@ final class StatePublicationWorker implements AutoCloseable {
         }
     }
 
+    /**
+     * True when every {@code independent=true} target serves the checkpoint's manifest and parts. Missing objects
+     * are written again from the spool first, when this node writes.
+     */
+    private boolean independentsServe(CheckpointJob job) {
+        CheckpointManifest manifest = job.manifest;
+        if (manifest == null) {
+            return false;
+        }
+        Path manifestFile = spool.resolve("cp-" + HEX.formatHex(job.root) + "-manifest");
+        boolean writes = checkpointLeader || mirror;
+        for (PublicationStores.Target target : stores.targets()) {
+            if (!target.config().independent()) {
+                continue;
+            }
+            if (!serves(target, PublicationKeys.manifest(identity, job.root), manifest.digest(), manifestFile,
+                    writes)) {
+                return false;
+            }
+            for (int i = 0; i < manifest.parts().size(); i++) {
+                Path part = job.spooledParts.get(i);
+                if (!serves(target, PublicationKeys.part(identity, job.root, i), manifest.parts().get(i).digest(),
+                        part, writes)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private boolean serves(PublicationStores.Target target, String key, ObjectDigest digest, Path source,
+                           boolean writes) {
+        if (readsBack(target, key, digest)) {
+            return true;
+        }
+        return writes && source != null && Files.isRegularFile(source) && target.store().canWrite()
+                && restore(target, key, source, digest);
+    }
+
+    /** True when every independent target serves the checkpoint at {@code checkpoint}, manifest and parts. */
+    private boolean independentsServe(Point checkpoint, CheckpointManifest manifest) {
+        for (PublicationStores.Target target : stores.targets()) {
+            if (!target.config().independent()) {
+                continue;
+            }
+            if (!readsBack(target, PublicationKeys.manifest(identity, checkpoint.root()), manifest.digest())) {
+                return false;
+            }
+            for (int i = 0; i < manifest.parts().size(); i++) {
+                if (!readsBack(target, PublicationKeys.part(identity, checkpoint.root(), i),
+                        manifest.parts().get(i).digest())) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     private boolean checkpointRetrievable(Point checkpoint) {
         String id = checkpoint.hex();
         if (retrievableCheckpoints.contains(id)) {
@@ -819,9 +905,13 @@ final class StatePublicationWorker implements AutoCloseable {
                 // not from this target
             }
         }
-        if (serving.size() >= minRetrievable) {
+        if (serving.size() >= minRetrievable && manifest != null && independentsServe(checkpoint, manifest)) {
             retrievableCheckpoints.add(id);
             return true;
+        }
+        if (serving.size() >= minRetrievable) {
+            // Retrievable, but an independent store cannot rebuild from it yet: the cutoff stays (V-1).
+            independentBlocksCutoff = true;
         }
         return false;
     }
@@ -1038,6 +1128,8 @@ final class StatePublicationWorker implements AutoCloseable {
         volatile Checkpoint.State state = Checkpoint.State.LEASED;
         volatile CheckpointManifest manifest;
         volatile long confirmedAtSlot = -1;
+        /** Parts kept in the spool until every independent target holds them. */
+        volatile Map<Integer, Path> spooledParts = Map.of();
         private Future<?> running;
 
         CheckpointJob(long height, byte[] root, StateExporter.Lease lease) {
@@ -1072,6 +1164,7 @@ final class StatePublicationWorker implements AutoCloseable {
         void drop() {
             cancel();
             lease.close();
+            releaseParts();
         }
 
         void fail(String reason) {
@@ -1122,14 +1215,27 @@ final class StatePublicationWorker implements AutoCloseable {
             } catch (IOException | RuntimeException failure) {
                 fail("its export failed (" + failure.getClass().getSimpleName() + ")");
             } finally {
-                // Parts are large: once published (or failed) only the manifest stays in the spool (P4-3).
-                parts.values().forEach(StatePublicationWorker::deleteQuietly);
+                spooledParts = Map.copyOf(parts);
+                // Parts are large: they leave the spool once every independent target holds the checkpoint, or
+                // once a later checkpoint supersedes this one (V-1, P4-3).
+                if (state != Checkpoint.State.READY || independentsServe(this)) {
+                    releaseParts();
+                }
             }
         }
 
+        synchronized void releaseParts() {
+            spooledParts.values().forEach(StatePublicationWorker::deleteQuietly);
+            spooledParts = Map.of();
+        }
+
+        /**
+         * V-1: a checkpoint object goes to every target, with no early exit at the quorum: an independent store is
+         * often the slowest, and it must hold the checkpoint before the backfill cutoff can move past it.
+         */
         private boolean publishObject(String key, Path file, ObjectDigest digest) {
             Export object = new Export(null, null, digest, file, key);
-            return publish(object, true, minRetrievable, timeoutMs).counted() >= minRetrievable;
+            return publish(object, true, 0, timeoutMs).counted() >= minRetrievable;
         }
     }
 
