@@ -134,15 +134,27 @@ On a chain in `published` mode, `gw publication` reads the label-7015 pointers o
 
 - `gw publication verify [<dir>] --store ...` rebuilds the live anchor's root (in exit mode, the frozen root) from
   the newest attested checkpoint that verifies plus the change sets after it, and prints `matchesL1Datum`
-  (and `matchesFrozenRoot`). `K` is read from the domain API's trust view, else `--checkpoint-interval`.
+  (and `matchesFrozenRoot`); it exits 1 when the rebuild does not verify. Each object is served by the first store
+  whose bytes match L1, so a damaged mirror is skipped. `K` is read from the domain API's trust view, else
+  `--checkpoint-interval`. The rebuild keeps its trie nodes and disclosed entries in scratch files under `GW_DIR`.
 - `gw publication fetch <dir> --store ...` copies every change set and attested checkpoint L1 names into `<dir>`
-  (file-store layout), each checked against L1 before it is written, then verifies `<dir>` alone.
+  (file-store layout), each checked against L1 before it is written, then verifies the same target from `<dir>`
+  alone, and exits 1 when that does not verify.
 - `gw publication cleanup --keep-checkpoints 2 --min-retrievable 2 --store file:<dir> ...` is a dry run that prints
   what it would keep and delete; `--yes` deletes. It refuses in exit mode, with fewer than two kept checkpoints, when a
-  kept checkpoint does not verify from `--min-retrievable` stores, or when the newest kept one was attested on L1 less
-  than 7 days ago (L1 time). It deletes only checkpoints older than the oldest kept one and change sets whose root
-  precedes it, and only from `file:` stores.
-- `gw publication self-test` checks these rules on a synthetic thread, offline.
+  kept checkpoint does not verify from `--min-retrievable` distinct stores, or when the newest kept one's attestation
+  has been L1-stable (past the deployment's stability depth) for less than 7 days (L1 time).
+  - Stores are counted by canonical identity: a file store by its real path (a symlink or `./` names the same
+    store), a remote one by its normalized URL.
+  - It deletes only checkpoints older than the oldest kept one and change sets whose root precedes it, never an
+    object the retained history still needs (a transition that recurs after the oldest kept checkpoint is one file),
+    and only from `file:` stores.
+  - With `--yes` it reads the exit-mode thread on L1 again right before deleting and every 8 deletions, and stops
+    (`stopped`) on any change.
+- `gw publication self-test` checks these rules offline: on a synthetic thread, and on a synthetic published chain
+  with real objects in scratch file stores (a damaged first mirror, store aliases, a recurring transition, the
+  stability rule, exit mode during cleanup, a real deletion, fetch, and a restore through an in-process IPFS gateway
+  alone).
 
 ## The record of the run (2026-12-02)
 
