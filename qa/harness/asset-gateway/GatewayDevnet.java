@@ -412,6 +412,7 @@ public final class GatewayDevnet {
                     new PaymentsBodies.Transfer(asset(Integer.parseInt(rest[2])), accountId(rest[1]),
                             new BigInteger(rest[3])).encode()).toString());
             case "receipt" -> System.out.println(receipt(Hash32.ofHex(rest[0])));
+            case "tp" -> ThroughputPilot.run(rest);
             case "claims" -> System.out.println(JSON.writerWithDefaultPrettyPrinter().writeValueAsString(claims()));
             case "claim" -> System.out.println(claim(Hash32.ofHex(rest[0])));
             case "balance" -> System.out.println(balance(rest[0], Integer.parseInt(rest[1])));
@@ -2507,15 +2508,19 @@ public final class GatewayDevnet {
 
     /** CIP-30 {@code signData} with the user's enterprise address in the protected header. */
     static byte[][] signData(String user, byte[] payload) {
-        byte[] address = rawAddress(user);
+        return signData(seed(user), pub(user), rawAddress(user), payload);
+    }
+
+    /** CIP-30 {@code signData} by any key: {@code seed}, its public key and its enterprise address. */
+    static byte[][] signData(byte[] seed, byte[] pub, byte[] address, byte[] payload) {
         byte[] protectedHeader = cat(new byte[] {(byte) 0xa2, 0x01, 0x27, 0x67}, ascii("address"),
                 bstrHead(address.length), address);
         byte[] sigStructure = cat(new byte[] {(byte) 0x84, 0x6a}, ascii("Signature1"), bstrHead(protectedHeader.length),
                 protectedHeader, new byte[] {0x40}, bstrHead(payload.length), payload);
-        byte[] signature = WalletEd25519.sign(sigStructure, seed(user));
+        byte[] signature = WalletEd25519.sign(sigStructure, seed);
         byte[] sign1 = cat(new byte[] {(byte) 0x84}, bstrHead(protectedHeader.length), protectedHeader,
                 new byte[] {(byte) 0xa0}, bstrHead(payload.length), payload, bstrHead(64), signature);
-        byte[] key = cat(new byte[] {(byte) 0xa4, 0x01, 0x01, 0x03, 0x27, 0x20, 0x06, 0x21, 0x58, 0x20}, pub(user));
+        byte[] key = cat(new byte[] {(byte) 0xa4, 0x01, 0x01, 0x03, 0x27, 0x20, 0x06, 0x21, 0x58, 0x20}, pub);
         return new byte[][] {sign1, key};
     }
 
@@ -6631,6 +6636,559 @@ public final class GatewayDevnet {
                     if (attempt >= 2) throw failure;
                 }
             }
+        }
+    }
+
+    // ------------------------------------------------------------------ the DevKit throughput pilot
+
+    /**
+     * {@code tp ...}: the load tool of {@code devkit-throughput-pilot.sh} ({@code DEVKIT_THROUGHPUT_PILOT.md}). Its
+     * load accounts are keys derived from an index (and {@code GW_KEYSET}, {@code GW_SEED_SALT}); they hold no L1
+     * funds, only ledger balances transferred to them. Intents are submitted at a fixed offered rate with many in
+     * flight ({@code GW_TP_INFLIGHT}, default 512; signing on {@code GW_TP_SIGNERS} threads, default 8), round-robin
+     * over {@code GW_TP_INGRESS} (comma-separated {@code /api/v1/app-chain/} bases, default {@code GW_APP}). Every
+     * {@code sampleEvery}-th accepted submission is followed on the receipts route of {@code GW_APP} until its receipt
+     * is indexed (submit-to-final latency, polled every 200 ms).
+     * <pre>
+     *   tp register &lt;first&gt; &lt;count&gt; &lt;rate&gt;
+     *   tp fund &lt;wallet&gt; &lt;first&gt; &lt;count&gt; &lt;lovelace&gt; &lt;units&gt; &lt;rate&gt;
+     *   tp load &lt;seconds&gt; &lt;rate&gt; &lt;senders&gt; &lt;recipients&gt; &lt;sampleEvery&gt; &lt;samples.jsonl&gt;
+     *           [label]
+     *   tp deposits &lt;out.jsonl&gt; &lt;user:vault:qty&gt;...          (one deposit each, submitted together)
+     *   tp withdrawals &lt;out.jsonl&gt; &lt;spacingMs&gt; &lt;user:vault:amount:vaultLovelace&gt;...
+     *   tp blocks &lt;fromHeight&gt; &lt;toHeight&gt; &lt;out.jsonl&gt;
+     *   tp pubstats &lt;fileStoreDir&gt;     (every change set's and checkpoint's size and entries, one JSON line each)
+     * </pre>
+     * L1 times come from {@code DEVKIT_STORE} (Yaci Store, default {@code http://localhost:8080/api/v1/}).
+     */
+    static final class ThroughputPilot {
+        static final HttpClient CLIENT = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
+                .connectTimeout(Duration.ofSeconds(5))
+                .executor(java.util.concurrent.Executors.newFixedThreadPool(16, ThroughputPilot::daemon)).build();
+        static final Map<Integer, Account> ACCOUNTS = new java.util.concurrent.ConcurrentHashMap<>();
+
+        record Account(byte[] seed, byte[] pub, byte[] raw, byte[] accountId) {
+        }
+
+        record Intent(Hash32 id, byte[] request) {
+        }
+
+        /** Every pool of the tool runs daemon threads, so the command exits when it is done. */
+        static Thread daemon(Runnable task) {
+            Thread thread = new Thread(task);
+            thread.setDaemon(true);
+            return thread;
+        }
+
+        static Account account(int index) {
+            return ACCOUNTS.computeIfAbsent(index, i -> {
+                byte[] seed = Blake2bUtil.blake2bHash256(cat(ascii("yano-x-throughput-pilot"), new byte[] {
+                        (byte) KEYSET, (byte) SEED_SALT, (byte) (i >>> 24), (byte) (i >>> 16), (byte) (i >>> 8),
+                        (byte) (int) i}));
+                byte[] pub = KeyGenUtil.getPublicKeyFromPrivateKey(seed);
+                byte[] raw = new Address(AddressProvider.getEntAddress(Credential.fromKey(
+                        Blake2bUtil.blake2bHash224(pub)), Networks.testnet()).getAddress()).getBytes();
+                return new Account(seed, pub, raw, WalletAuthorizer.accountId(CardanoCredential.fromAddress(raw)));
+            });
+        }
+
+        static Account wallet(String name) {
+            return new Account(seed(name), pub(name), rawAddress(name), accountId(name));
+        }
+
+        static Intent intent(IntentEnvelopeV1.Domain domain, String topic, Account from, String action, byte[] body) {
+            byte[] nonce = new byte[16];
+            java.util.concurrent.ThreadLocalRandom.current().nextBytes(nonce);
+            byte[] envelope = new IntentEnvelopeV1(domain, action, from.accountId(), new IntentEnvelopeV1.Owner(),
+                    nonce, System.currentTimeMillis() + 300_000, body).encode();
+            byte[][] cose = signData(from.seed(), from.pub(), from.raw(), envelope);
+            byte[] message = new PaymentsMessageV1.Owner(cose[0], cose[1]).encode();
+            String request = "{\"topic\":\"" + topic + "\",\"bodyHex\":\"" + HEX.formatHex(message) + "\"}";
+            return new Intent(GatewayIds.intentId(envelope), request.getBytes(StandardCharsets.UTF_8));
+        }
+
+        static void run(String[] args) throws Exception {
+            IntentEnvelopeV1.Domain domain = intentDomain();
+            String topic = intentTopic();
+            switch (args[0]) {
+                case "register" -> {
+                    int first = Integer.parseInt(args[1]);
+                    System.out.println(drive(Double.parseDouble(args[3]), Integer.parseInt(args[2]), 0,
+                            i -> intent(domain, topic, account(first + i), "REGISTER_ACCOUNT",
+                                    PaymentsBodies.REGISTER_ACCOUNT), 50, null, "register"));
+                }
+                case "fund" -> {
+                    Account from = wallet(args[1]);
+                    int first = Integer.parseInt(args[2]);
+                    BigInteger lovelace = new BigInteger(args[4]);
+                    BigInteger units = new BigInteger(args[5]);
+                    AssetId ada = asset(0);
+                    AssetId token = asset(1);
+                    System.out.println(drive(Double.parseDouble(args[6]), 2 * Integer.parseInt(args[3]), 0,
+                            i -> intent(domain, topic, from, AssetPaymentsContract.TRANSFER,
+                                    new PaymentsBodies.Transfer(i % 2 == 0 ? ada : token,
+                                            account(first + i / 2).accountId(), i % 2 == 0 ? lovelace : units)
+                                            .encode()), 50, null, "fund"));
+                }
+                case "load" -> {
+                    long seconds = Long.parseLong(args[1]);
+                    double rate = Double.parseDouble(args[2]);
+                    int senders = Integer.parseInt(args[3]);
+                    int recipients = Integer.parseInt(args[4]);
+                    int sampleEvery = Integer.parseInt(args[5]);
+                    Path out = Path.of(args[6]);
+                    BigInteger amount = BigInteger.ONE;
+                    AssetId[] assets = {asset(0), asset(1)};
+                    for (int i = 0; i < Math.max(senders, recipients); i++) account(i);
+                    System.out.println(drive(rate, 0, seconds * 1000, i -> {
+                        int sender = i % senders;
+                        // A recipient other than the sender, spread over the recipients (a fixed stride).
+                        int recipient = (int) ((sender + 1 + (long) (i / senders) * 7919) % recipients);
+                        if (recipient == sender) recipient = (recipient + 1) % recipients;
+                        return intent(domain, topic, account(sender), AssetPaymentsContract.TRANSFER,
+                                new PaymentsBodies.Transfer(assets[(i / senders) % 2], account(recipient).accountId(),
+                                        amount).encode());
+                    }, sampleEvery, out, args.length > 7 ? args[7] : "load"));
+                }
+                case "deposits" -> deposits(Path.of(args[1]), Arrays.copyOfRange(args, 2, args.length));
+                case "withdrawals" -> withdrawals(Path.of(args[1]), Long.parseLong(args[2]),
+                        Arrays.copyOfRange(args, 3, args.length));
+                case "blocks" -> blocks(Long.parseLong(args[1]), Long.parseLong(args[2]), Path.of(args[3]));
+                case "pubstats" -> pubStats(Path.of(args[1]));
+                default -> throw new IllegalArgumentException("tp register|fund|load|deposits|withdrawals|blocks"
+                        + "|pubstats");
+            }
+        }
+
+        static List<String> ingress() {
+            String list = System.getenv().getOrDefault("GW_TP_INGRESS", app());
+            List<String> out = new ArrayList<>();
+            for (String base : list.split(",")) out.add(base.endsWith("/") ? base : base + "/");
+            return out;
+        }
+
+        static long percentile(List<Long> sorted, double p) {
+            return sorted.isEmpty() ? -1 : sorted.get(Math.max(0, (int) Math.ceil(p * sorted.size()) - 1));
+        }
+
+        static ObjectNode distribution(List<Long> values) {
+            List<Long> sorted = new ArrayList<>(values);
+            sorted.sort(null);
+            ObjectNode out = JSON.createObjectNode();
+            out.put("n", sorted.size());
+            if (sorted.isEmpty()) return out;
+            out.put("min", sorted.get(0));
+            out.put("p50", percentile(sorted, 0.50));
+            out.put("p95", percentile(sorted, 0.95));
+            out.put("p99", percentile(sorted, 0.99));
+            out.put("max", sorted.get(sorted.size() - 1));
+            return out;
+        }
+
+        static JsonNode tip() {
+            try {
+                return JSON.readTree(get(app() + "tip"));
+            } catch (Exception unavailable) {
+                return JSON.createObjectNode().put("error", unavailable.getClass().getSimpleName());
+            }
+        }
+
+        /**
+         * Submits {@code count} intents (or as many as {@code durationMs} allows) at {@code rate} per second, and
+         * follows every {@code sampleEvery}-th accepted one to its receipt. Returns the run's summary.
+         */
+        static String drive(double rate, long count, long durationMs, java.util.function.IntFunction<Intent> make,
+                            int sampleEvery, Path samplesOut, String label) throws Exception {
+            List<String> bases = ingress();
+            int maxInFlight = Integer.parseInt(System.getenv().getOrDefault("GW_TP_INFLIGHT", "512"));
+            java.util.concurrent.Semaphore inFlight = new java.util.concurrent.Semaphore(maxInFlight);
+            java.util.concurrent.ExecutorService signers = java.util.concurrent.Executors.newFixedThreadPool(
+                    Integer.parseInt(System.getenv().getOrDefault("GW_TP_SIGNERS", "8")), ThroughputPilot::daemon);
+            java.util.concurrent.ScheduledExecutorService pollers =
+                    java.util.concurrent.Executors.newScheduledThreadPool(8, ThroughputPilot::daemon);
+            Map<String, java.util.concurrent.atomic.AtomicLong> statuses =
+                    new java.util.concurrent.ConcurrentHashMap<>();
+            List<Long> postMs = java.util.Collections.synchronizedList(new ArrayList<>());
+            List<ObjectNode> samples = java.util.Collections.synchronizedList(new ArrayList<>());
+            java.util.concurrent.atomic.AtomicLong pending = new java.util.concurrent.atomic.AtomicLong();
+            java.util.concurrent.atomic.AtomicLong accepted = new java.util.concurrent.atomic.AtomicLong();
+            long backpressure = 0;
+            JsonNode tipBefore = tip();
+            long start = System.currentTimeMillis();
+            long n = 0;
+            while (true) {
+                long elapsed = System.currentTimeMillis() - start;
+                if (durationMs > 0 && elapsed >= durationMs || count > 0 && n >= count) break;
+                long due = (long) (elapsed * rate / 1000.0) + 1;
+                if (count > 0) due = Math.min(due, count);
+                if (n >= due) {
+                    java.util.concurrent.locks.LockSupport.parkNanos(500_000);
+                    continue;
+                }
+                if (!inFlight.tryAcquire()) {
+                    backpressure++;
+                    inFlight.acquire();
+                }
+                final int index = (int) n++;
+                signers.execute(() -> {
+                    Intent intent;
+                    try {
+                        intent = make.apply(index);
+                    } catch (RuntimeException failed) {
+                        inFlight.release();
+                        statuses.computeIfAbsent("build " + failed.getClass().getSimpleName(),
+                                k -> new java.util.concurrent.atomic.AtomicLong()).incrementAndGet();
+                        return;
+                    }
+                    String base = bases.get(index % bases.size());
+                    long submitMs = System.currentTimeMillis();
+                    long t0 = System.nanoTime();
+                    HttpRequest request = HttpRequest.newBuilder(URI.create(base + "messages"))
+                            .timeout(Duration.ofSeconds(30)).header("Content-Type", "application/json")
+                            .header("X-API-Key", API_KEY).POST(HttpRequest.BodyPublishers.ofByteArray(intent.request()))
+                            .build();
+                    CLIENT.sendAsync(request, HttpResponse.BodyHandlers.ofString()).whenComplete((response, error) -> {
+                        inFlight.release();
+                        postMs.add((System.nanoTime() - t0) / 1_000_000);
+                        int status = error != null ? -1 : response.statusCode();
+                        String key = status >= 200 && status < 300 ? String.valueOf(status)
+                                : status + " " + (error != null ? error.getClass().getSimpleName()
+                                        : response.body().replaceAll("\\s+", " ")
+                                                .substring(0, Math.min(100, response.body().length())));
+                        statuses.computeIfAbsent(key, k -> new java.util.concurrent.atomic.AtomicLong())
+                                .incrementAndGet();
+                        if (status >= 200 && status < 300) {
+                            long seq = accepted.incrementAndGet();
+                            if (samplesOut != null && seq % sampleEvery == 0) {
+                                pending.incrementAndGet();
+                                pollers.schedule(new ReceiptPoll(intent.id(), submitMs, pollers, samples, pending),
+                                        200, java.util.concurrent.TimeUnit.MILLISECONDS);
+                            }
+                        }
+                    });
+                });
+            }
+            long submitEnd = System.currentTimeMillis();
+            inFlight.tryAcquire(maxInFlight, 120, java.util.concurrent.TimeUnit.SECONDS);
+            long drainEnd = System.currentTimeMillis();
+            JsonNode tipAfter = tip();
+            long waitUntil = System.currentTimeMillis() + 240_000;
+            while (pending.get() > 0 && System.currentTimeMillis() < waitUntil) Thread.sleep(200);
+            signers.shutdownNow();
+            pollers.shutdownNow();
+            List<Long> finality = new ArrayList<>();
+            Map<String, Integer> outcomes = new TreeMap<>();
+            List<Long> recordBytes = new ArrayList<>();
+            synchronized (samples) {
+                for (ObjectNode sample : samples) {
+                    outcomes.merge(sample.path("outcome").asText("TIMEOUT") + (sample.path("reason").isTextual()
+                            && !sample.path("reason").asText().isEmpty() ? "(" + sample.path("reason").asText() + ")"
+                            : ""), 1, Integer::sum);
+                    if (sample.has("finalMs")) finality.add(sample.path("finalMs").asLong());
+                    if (sample.has("recordBytes")) recordBytes.add(sample.path("recordBytes").asLong());
+                }
+                if (samplesOut != null) {
+                    StringBuilder lines = new StringBuilder();
+                    for (ObjectNode sample : samples) lines.append(sample.toString()).append('\n');
+                    Files.writeString(samplesOut, lines.toString());
+                }
+            }
+            ObjectNode out = JSON.createObjectNode();
+            out.put("label", label);
+            out.put("targetRate", rate);
+            out.put("startMs", start);
+            out.put("submitEndMs", submitEnd);
+            out.put("submitted", n);
+            out.put("offeredPerS", 1000.0 * n / Math.max(1, submitEnd - start));
+            out.put("acceptedHttp", accepted.get());
+            out.put("acceptedHttpPerS", 1000.0 * accepted.get() / Math.max(1, drainEnd - start));
+            out.put("generatorBackpressure", backpressure);
+            out.set("httpStatuses", JSON.valueToTree(new TreeMap<>(statuses)));
+            synchronized (postMs) {
+                out.set("postMs", distribution(postMs));
+            }
+            out.set("submitToFinalMs", distribution(finality));
+            out.set("sampleOutcomes", JSON.valueToTree(outcomes));
+            out.set("receiptRecordBytes", distribution(recordBytes));
+            out.set("tipBefore", tipBefore);
+            out.set("tipAfter", tipAfter);
+            return out.toString();
+        }
+
+        /** Follows one submitted intent until its receipt is indexed (or 180 s pass). */
+        record ReceiptPoll(Hash32 id, long submitMs, java.util.concurrent.ScheduledExecutorService pollers,
+                           List<ObjectNode> samples, java.util.concurrent.atomic.AtomicLong pending)
+                implements Runnable {
+            @Override
+            public void run() {
+                long now = System.currentTimeMillis();
+                try {
+                    HttpResponse<String> response = CLIENT.send(HttpRequest.newBuilder(URI.create(plugin()
+                                    + "payments/receipts/" + id.hex())).timeout(Duration.ofSeconds(30)).GET().build(),
+                            HttpResponse.BodyHandlers.ofString());
+                    long seen = System.currentTimeMillis();
+                    JsonNode view = response.statusCode() == 200 ? JSON.readTree(response.body()) : null;
+                    if (view != null && view.path("found").asBoolean(false)) {
+                        ObjectNode sample = JSON.createObjectNode();
+                        sample.put("intentId", id.hex());
+                        sample.put("submitMs", submitMs);
+                        sample.put("seenMs", seen);
+                        sample.put("finalMs", seen - submitMs);
+                        sample.put("outcome", view.path("receipt").path("outcome").asText());
+                        sample.put("reason", view.path("receipt").path("reason").asText(""));
+                        sample.put("height", view.path("receipt").path("height").asLong());
+                        sample.put("rootKind", view.path("root").path("kind").asText());
+                        sample.put("recordBytes", view.path("proof").path("recordCborHex").asText("").length() / 2);
+                        samples.add(sample);
+                        pending.decrementAndGet();
+                        return;
+                    }
+                } catch (Exception transientFailure) {
+                    // retried below
+                }
+                if (now - submitMs > 180_000) {
+                    ObjectNode sample = JSON.createObjectNode();
+                    sample.put("intentId", id.hex());
+                    sample.put("submitMs", submitMs);
+                    sample.put("outcome", "TIMEOUT");
+                    samples.add(sample);
+                    pending.decrementAndGet();
+                    return;
+                }
+                try {
+                    pollers.schedule(this, 200, java.util.concurrent.TimeUnit.MILLISECONDS);
+                } catch (java.util.concurrent.RejectedExecutionException closed) {
+                    pending.decrementAndGet();
+                }
+            }
+        }
+
+        static String store() {
+            String base = System.getenv().getOrDefault("DEVKIT_STORE", "http://localhost:8080/api/v1/");
+            return base.endsWith("/") ? base : base + "/";
+        }
+
+        /** The L1 block of a transaction as Yaci Store sees it: {block, blockTimeMs}, or null while it has none. */
+        static ObjectNode l1Tx(String hash) {
+            try {
+                HttpResponse<String> response = CLIENT.send(HttpRequest.newBuilder(URI.create(store() + "txs/" + hash))
+                        .timeout(Duration.ofSeconds(10)).GET().build(), HttpResponse.BodyHandlers.ofString());
+                if (response.statusCode() != 200) return null;
+                JsonNode tx = JSON.readTree(response.body());
+                if (!tx.has("block_height") && !tx.has("block")) return null;
+                ObjectNode out = JSON.createObjectNode();
+                out.put("block", tx.path("block_height").asLong(tx.path("block").asLong()));
+                // Yaci Store's txs/{h} has no block time: the slot's start (1 s slots from the slot-zero time).
+                out.put("blockTimeMs", tx.has("block_time") ? tx.path("block_time").asLong() * 1000
+                        : Long.parseLong(need("genesis-time-ms")) + tx.path("slot").asLong() * slotLengthMs());
+                out.put("slot", tx.path("slot").asLong());
+                return out;
+            } catch (Exception unavailable) {
+                return null;
+            }
+        }
+
+        /** Deposits (one per user, submitted together), each followed until the ledger records it. */
+        static void deposits(Path out, String[] specs) throws Exception {
+            List<ObjectNode> rows = new ArrayList<>();
+            for (String spec : specs) {
+                String[] p = spec.split(":");
+                String user = p[0];
+                int v = Integer.parseInt(p[1]);
+                BigInteger quantity = new BigInteger(p[2]);
+                DepositDatumV1 datum = new DepositDatumV1(accountId(user), rawAddress(user), keyHash(user));
+                com.bloxbean.cardano.client.plutus.spec.PlutusData plutus =
+                        com.bloxbean.cardano.client.plutus.spec.PlutusData.deserialize(datum.encode());
+                List<Amount> amounts = v == 0 ? List.of(Amount.lovelace(quantity))
+                        : List.of(Amount.lovelace(BigInteger.valueOf(2_000_000)), Amount.asset(tokenUnit(), quantity));
+                Tx tx = new Tx().payToContract(need("vault." + v + ".address"), amounts, plutus)
+                        .from(walletAddress(user));
+                long submitMs = System.currentTimeMillis();
+                String hash = submit("tp-deposit-" + user + "-" + v + "-" + submitMs, builder().compose(tx)
+                        .mergeOutputs(false).withSigner(SignerProviders.signerFrom(secret(user))));
+                ObjectNode row = JSON.createObjectNode();
+                row.put("user", user);
+                row.put("vault", v);
+                row.put("quantity", quantity.toString());
+                row.put("tx", hash);
+                row.put("submitMs", submitMs);
+                rows.add(row);
+            }
+            long deadline = System.currentTimeMillis() + 600_000;
+            while (System.currentTimeMillis() < deadline) {
+                boolean done = true;
+                for (ObjectNode row : rows) {
+                    if (row.has("recordedMs")) continue;
+                    done = false;
+                    long now = System.currentTimeMillis();
+                    if (!row.has("l1SeenMs")) {
+                        ObjectNode l1 = l1Tx(row.path("tx").asText());
+                        if (l1 != null) {
+                            row.put("l1SeenMs", now);
+                            row.setAll(l1);
+                        }
+                    }
+                    JsonNode record = JSON.readTree(depositRecord(row.path("vault").asInt(), row.path("tx").asText(),
+                            0));
+                    if (record.has("status")) {
+                        row.put("recordedMs", System.currentTimeMillis());
+                        row.put("status", record.path("status").asText());
+                        row.put("recordHeight", record.path("height").asLong());
+                        if (!row.has("l1SeenMs")) {
+                            ObjectNode l1 = l1Tx(row.path("tx").asText());
+                            if (l1 != null) row.setAll(l1);
+                        }
+                    }
+                }
+                if (done) break;
+                Thread.sleep(250);
+            }
+            StringBuilder lines = new StringBuilder();
+            for (ObjectNode row : rows) {
+                if (row.has("recordedMs") && row.has("blockTimeMs")) {
+                    row.put("l1BlockToCreditedMs", row.path("recordedMs").asLong() - row.path("blockTimeMs").asLong());
+                    row.put("submitToCreditedMs", row.path("recordedMs").asLong() - row.path("submitMs").asLong());
+                }
+                if (row.has("recordedMs") && row.has("l1SeenMs")) {
+                    row.put("l1SeenToCreditedMs", row.path("recordedMs").asLong() - row.path("l1SeenMs").asLong());
+                }
+                lines.append(row.toString()).append('\n');
+                System.out.println(row);
+            }
+            Files.writeString(out, lines.toString(), java.nio.file.StandardOpenOption.CREATE,
+                    java.nio.file.StandardOpenOption.APPEND);
+        }
+
+        /** Withdrawals, one every {@code spacingMs}, each followed through reservation, Settle on L1 and PAID. */
+        static void withdrawals(Path out, long spacingMs, String[] specs) throws Exception {
+            List<ObjectNode> rows = new ArrayList<>();
+            for (String spec : specs) {
+                String[] p = spec.split(":");
+                int v = Integer.parseInt(p[1]);
+                byte[] body = new PaymentsBodies.RequestWithdrawal(vaultId(v), rawAddress(p[0]), new BigInteger(p[2]),
+                        new BigInteger(p[3])).encode();
+                ObjectNode submitted = submitIntent(p[0], AssetPaymentsContract.REQUEST_WITHDRAWAL, body);
+                ObjectNode row = JSON.createObjectNode();
+                row.put("user", p[0]);
+                row.put("vault", v);
+                row.put("amount", p[2]);
+                row.put("intentId", submitted.path("intentId").asText());
+                row.put("submitMs", submitted.path("submittedAtMs").asLong());
+                rows.add(row);
+                // Every submitted withdrawal is followed while the next one waits its turn.
+                long next = System.currentTimeMillis() + spacingMs;
+                while (System.currentTimeMillis() < next) {
+                    pollWithdrawals(rows);
+                    Thread.sleep(500);
+                }
+            }
+            long deadline = System.currentTimeMillis() + 1_200_000;
+            while (System.currentTimeMillis() < deadline && !pollWithdrawals(rows)) Thread.sleep(500);
+            StringBuilder lines = new StringBuilder();
+            for (ObjectNode row : rows) {
+                if (row.has("resolvedTx") && !row.path("resolvedTx").asText().isEmpty()) {
+                    ObjectNode l1 = l1Tx(row.path("resolvedTx").asText());
+                    if (l1 != null) {
+                        row.put("settleBlock", l1.path("block").asLong());
+                        row.put("settleBlockTimeMs", l1.path("blockTimeMs").asLong());
+                        long settleMs = l1.path("blockTimeMs").asLong();
+                        row.put("reservedToSettleMs", settleMs - row.path("reservedAtMs").asLong());
+                        row.put("settleToPaidSeenMs", row.path("paidSeenMs").asLong() - settleMs);
+                    }
+                    long paidMs = row.path("paidSeenMs").asLong();
+                    row.put("reservedToPaidSeenMs", paidMs - row.path("reservedAtMs").asLong());
+                    row.put("submitToPaidSeenMs", row.path("paidSeenMs").asLong() - row.path("submitMs").asLong());
+                }
+                lines.append(row.toString()).append('\n');
+                System.out.println(row);
+            }
+            Files.writeString(out, lines.toString(), java.nio.file.StandardOpenOption.CREATE,
+                    java.nio.file.StandardOpenOption.APPEND);
+        }
+
+        /** One pass over the withdrawals still in flight; true once every one is resolved or failed. */
+        static boolean pollWithdrawals(List<ObjectNode> rows) throws Exception {
+            boolean done = true;
+            for (ObjectNode row : rows) {
+                if (row.has("paidSeenMs") || row.has("failed")) continue;
+                done = false;
+                if (!row.has("claimId")) {
+                    JsonNode view = JSON.readTree(get(plugin() + "payments/receipts/"
+                            + row.path("intentId").asText()));
+                    if (!view.path("found").asBoolean(false)) continue;
+                    row.put("receiptSeenMs", System.currentTimeMillis());
+                    row.put("outcome", view.path("receipt").path("outcome").asText());
+                    JsonNode claim = view.path("withdrawals").path(0);
+                    if (claim.isMissingNode()) {
+                        row.put("failed", view.path("receipt").path("reason").asText("no claim"));
+                        continue;
+                    }
+                    row.put("claimId", claim.path("claimId").asText());
+                    row.put("reservedHeight", claim.path("reservedHeight").asLong());
+                    row.put("reservedAtMs", claim.path("reservedAtMs").asLong());
+                }
+                ObjectNode claim = claimJson(Hash32.ofHex(row.path("claimId").asText()));
+                String status = claim.path("status").asText();
+                if (!status.equals("RESERVED")) {
+                    row.put("paidSeenMs", System.currentTimeMillis());
+                    row.put("status", status);
+                    row.put("resolvedTx", claim.path("resolvedTx").asText(""));
+                    row.put("resolvedHeight", claim.path("resolvedHeight").asLong());
+                }
+            }
+            return done;
+        }
+
+        /** Every change set (bytes, entries) and checkpoint (parts, bytes, entries) in a file store. */
+        static void pubStats(Path store) throws Exception {
+            List<Path> files;
+            try (var walk = Files.walk(store)) {
+                files = walk.filter(Files::isRegularFile).filter(f -> f.toString().endsWith(".ysnap")).sorted().toList();
+            }
+            for (Path file : files) {
+                ObjectNode row = JSON.createObjectNode();
+                row.put("mtimeMs", Files.getLastModifiedTime(file).toMillis());
+                row.put("bytes", Files.size(file));
+                String name = store.relativize(file).toString();
+                if (name.contains("/cs/")) {
+                    row.put("kind", "change-set");
+                    try (InputStream in = Files.newInputStream(file)) {
+                        row.put("entries", org.yanoproject.x.framework.publication.ChangeSets.read(in, Long.MAX_VALUE)
+                                .header().entryCount());
+                    }
+                } else if (name.endsWith("manifest.ysnap")) {
+                    CheckpointManifest manifest = CheckpointManifest.decode(Files.readAllBytes(file));
+                    row.put("kind", "checkpoint");
+                    row.put("entries", manifest.entryCount());
+                    row.put("parts", manifest.parts().size());
+                    row.put("partBytes", manifest.parts().stream().mapToLong(CheckpointManifest.PartRef::size).sum());
+                } else {
+                    continue;
+                }
+                row.put("name", name.substring(name.lastIndexOf('/', name.lastIndexOf('/') - 1) + 1));
+                System.out.println(row);
+            }
+        }
+
+        /** The block summaries from {@code from} to {@code to} (GW_APP's blocks route), one JSON line each. */
+        static void blocks(long from, long to, Path out) throws Exception {
+            StringBuilder lines = new StringBuilder();
+            long next = from;
+            while (next <= to) {
+                JsonNode page = JSON.readTree(get(app() + "blocks?from=" + next + "&limit=100"));
+                JsonNode list = page.isArray() ? page : page.path("blocks");
+                if (!list.isArray() || list.isEmpty()) break;
+                long last = next - 1;
+                for (JsonNode block : list) {
+                    long height = block.path("height").asLong(block.path("blockNumber").asLong());
+                    if (height < next || height > to) continue;
+                    lines.append(block.toString()).append('\n');
+                    last = Math.max(last, height);
+                }
+                if (last < next) break;
+                next = last + 1;
+            }
+            Files.writeString(out, lines.toString());
         }
     }
 
