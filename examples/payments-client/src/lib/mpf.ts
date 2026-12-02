@@ -101,8 +101,9 @@ function decodeSteps(wire: Uint8Array): Step[] {
     const fields = reader.unsigned(4);
     const skip = reader.unsigned(0);
     if (skip >= remaining) malformed();
-    if (tag === -1 || tag === TAG_BRANCH) {
-      // A branch value hash (a third field) is never valid under the MPF commitment scheme.
+    if (tag === TAG_BRANCH) {
+      // Every step is a tagged constructor (the decoder refuses an untagged one); a branch value hash (a third
+      // field) is never valid under the MPF commitment scheme.
       if (fields !== 2) malformed();
       const packed = reader.bytes(4 * HASH);
       steps.push({ kind: 'branch', skip, neighbors: [0, 1, 2, 3].map((n) => packed.slice(n * HASH, (n + 1) * HASH)) });
@@ -312,6 +313,15 @@ function equal(left: Uint8Array, right: Uint8Array): boolean {
 }
 
 /** True when {@code wire} proves {@code key} → {@code value} under {@code root}. */
+/** Exposed for tests: the preflight's exclusion shape rules over decoded steps. */
+export function exclusionShapeAccepts(wire: Uint8Array, key: Uint8Array): boolean {
+  try {
+    return exclusionShapeOk(decodeSteps(wire), toNibbles(blake2b256(key)));
+  } catch {
+    return false;
+  }
+}
+
 export function verifyMpfInclusion(root: Uint8Array, key: Uint8Array, value: Uint8Array, wire: Uint8Array): boolean {
   try {
     if (!validInputs(root, key, value, wire)) return false;

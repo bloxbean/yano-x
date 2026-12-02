@@ -22,6 +22,12 @@ export const RECEIPT_VECTORS = raw as unknown as {
     reason: string }[];
   innerMismatch: { intentId: string; trustedRoot: string; proof: OutcomeProofView; genericValid: boolean;
     bodyIntentId: string };
+  receiptBodies: { name: string; bodyHex: string; valid: boolean }[];
+  boundaries: {
+    outcomes: { name: string; proof: OutcomeProofView; lookupKeyHex: string; trustedRoot: string; valid: boolean;
+      reason: string }[];
+    mpf: { name: string; rootHex: string; keyHex: string; valueHex: string | null; wireHex: string; valid: boolean }[];
+  };
   mpf: { root: string; cases: { name: string; rootHex: string; keyHex: string; valueHex: string | null; wireHex: string;
     valid: boolean }[] };
 };

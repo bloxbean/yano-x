@@ -378,7 +378,248 @@ class ReceiptProofVectorsTest {
 
         out.set("innerMismatch", innerMismatch(world));
         out.set("mpf", mpf(world));
+        out.set("receiptBodies", receiptBodies());
+        out.set("boundaries", boundaries());
         return out;
+    }
+
+    // ------------------------------------------------------------------ hardening vectors (review E13, E24, E25)
+
+    static String cbor(Object... items) {
+        return HEX.formatHex(cborBytes(java.util.List.of(items)));
+    }
+
+    /** Definite, shortest-form CBOR of nested lists, byte arrays, strings, longs and BigIntegers. */
+    static byte[] cborBytes(Object item) {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        writeCbor(out, item);
+        return out.toByteArray();
+    }
+
+    static void writeCbor(java.io.ByteArrayOutputStream out, Object item) {
+        if (item instanceof List<?> list) {
+            head(out, 4, BigInteger.valueOf(list.size()));
+            list.forEach(element -> writeCbor(out, element));
+        } else if (item instanceof byte[] bytes) {
+            head(out, 2, BigInteger.valueOf(bytes.length));
+            out.writeBytes(bytes);
+        } else if (item instanceof String text) {
+            byte[] bytes = text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            head(out, 3, BigInteger.valueOf(bytes.length));
+            out.writeBytes(bytes);
+        } else if (item instanceof Tagged tagged) {
+            head(out, 6, BigInteger.valueOf(tagged.tag()));
+            writeCbor(out, tagged.item());
+        } else if (item instanceof BigInteger value) {
+            head(out, 0, value);
+        } else if (item instanceof Number value) {
+            head(out, 0, BigInteger.valueOf(value.longValue()));
+        } else {
+            throw new IllegalArgumentException("unsupported " + item);
+        }
+    }
+
+    static void head(java.io.ByteArrayOutputStream out, int major, BigInteger n) {
+        int type = major << 5;
+        if (n.compareTo(BigInteger.valueOf(24)) < 0) {
+            out.write(type | n.intValue());
+            return;
+        }
+        if (n.signum() < 0 || n.bitLength() > 64) throw new IllegalArgumentException("not a CBOR uint: " + n);
+        int size = n.bitLength() <= 8 ? 1 : n.bitLength() <= 16 ? 2 : n.bitLength() <= 32 ? 4 : 8;
+        out.write(type | (size == 1 ? 24 : size == 2 ? 25 : size == 4 ? 26 : 27));
+        byte[] raw = n.toByteArray();
+        byte[] fixed = new byte[size];
+        int copy = Math.min(raw.length, size);
+        System.arraycopy(raw, raw.length - copy, fixed, size - copy, copy);
+        out.writeBytes(fixed);
+    }
+
+    /** ReceiptV1 bodies at and past the Java codec's limits, each with the ledger's verdict. */
+    static ArrayNode receiptBodies() {
+        byte[] intent = filled(32, 0x71);
+        byte[] account = filled(28, 0x72);
+        byte[] policy = filled(28, 0x73);
+        BigInteger u64 = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE);
+        Map<String, Object[]> cases = new LinkedHashMap<>();
+        cases.put("accepted ada", new Object[] {1, intent, account, "TRANSFER", List.of(new byte[0], new byte[0]), 5,
+                0, "", 9});
+        cases.put("accepted no asset", new Object[] {1, intent, account, "REGISTER_ACCOUNT", List.of(), 0, 0, "", 9});
+        cases.put("token", new Object[] {1, intent, account, "TRANSFER", List.of(policy, filled(32, 0x41)), u64, 0,
+                "", 9});
+        cases.put("policy 27 bytes", new Object[] {1, intent, account, "TRANSFER", List.of(filled(27, 1),
+                new byte[0]), 5, 0, "", 9});
+        cases.put("empty policy, a name", new Object[] {1, intent, account, "TRANSFER", List.of(new byte[0],
+                filled(3, 0x41)), 5, 0, "", 9});
+        cases.put("name 33 bytes", new Object[] {1, intent, account, "TRANSFER", List.of(policy, filled(33, 0x41)), 5,
+                0, "", 9});
+        cases.put("asset of one item", new Object[] {1, intent, account, "TRANSFER", List.of(policy), 5, 0, "", 9});
+        cases.put("empty action", new Object[] {1, intent, account, "", List.of(), 5, 0, "", 9});
+        cases.put("action 64 bytes", new Object[] {1, intent, account, "A".repeat(64), List.of(), 5, 0, "", 9});
+        cases.put("action 65 bytes", new Object[] {1, intent, account, "A".repeat(65), List.of(), 5, 0, "", 9});
+        cases.put("action 33 two-byte chars", new Object[] {1, intent, account, "\u00e9".repeat(33), List.of(), 5, 0,
+                "", 9});
+        cases.put("rejected without reason", new Object[] {1, intent, account, "TRANSFER", List.of(), 5, 1, "", 9});
+        cases.put("accepted with reason", new Object[] {1, intent, account, "TRANSFER", List.of(), 5, 0, "X", 9});
+        cases.put("rejected", new Object[] {1, intent, account, "TRANSFER", List.of(), 5, 1, "INSUFFICIENT_BALANCE",
+                9});
+        cases.put("outcome 2", new Object[] {1, intent, account, "TRANSFER", List.of(), 5, 2, "X", 9});
+        cases.put("version 2", new Object[] {2, intent, account, "TRANSFER", List.of(), 5, 0, "", 9});
+        cases.put("account 29 bytes", new Object[] {1, intent, filled(29, 1), "TRANSFER", List.of(), 5, 0, "", 9});
+        cases.put("intent 31 bytes", new Object[] {1, filled(31, 1), account, "TRANSFER", List.of(), 5, 0, "", 9});
+        cases.put("height 2^63-1", new Object[] {1, intent, account, "TRANSFER", List.of(), 5, 0, "",
+                BigInteger.valueOf(Long.MAX_VALUE)});
+        cases.put("height 2^63", new Object[] {1, intent, account, "TRANSFER", List.of(), 5, 0, "",
+                BigInteger.ONE.shiftLeft(63)});
+        cases.put("eight fields", new Object[] {1, intent, account, "TRANSFER", List.of(), 5, 0, ""});
+        ArrayNode out = JSON.createArrayNode();
+        for (Map.Entry<String, Object[]> entry : cases.entrySet()) {
+            String hex = cbor(entry.getValue());
+            boolean valid;
+            try {
+                PaymentsRecords.ReceiptV1.decode(HEX.parseHex(hex));
+                valid = true;
+            } catch (RuntimeException refused) {
+                valid = false;
+            }
+            out.addObject().put("name", entry.getKey()).put("bodyHex", hex).put("valid", valid);
+        }
+        // The same accepted body with its amount (5) in a two-byte head: the codec decodes canonical CBOR only.
+        String nonShortest = "8901" + "5820" + HEX.formatHex(intent) + "581c" + HEX.formatHex(account) + "6152" + "80"
+                + "1805" + "00" + "60" + "09";
+        boolean valid;
+        try {
+            PaymentsRecords.ReceiptV1.decode(HEX.parseHex(nonShortest));
+            valid = true;
+        } catch (RuntimeException refused) {
+            valid = false;
+        }
+        out.addObject().put("name", "amount in a non-shortest head").put("bodyHex", nonShortest).put("valid", valid);
+        return out;
+    }
+
+    /**
+     * Outcome proofs whose leaf carries a block time at the JavaScript and Java integer limits, and MPF proofs that
+     * only the preflight's shape rules (or the tagged-step rule) refuse, each with Java's verdict.
+     */
+    static ObjectNode boundaries() throws Exception {
+        ObjectNode out = JSON.createObjectNode();
+        ArrayNode outcomes = out.putArray("outcomes");
+        BigInteger[] times = {BigInteger.ONE.shiftLeft(53), BigInteger.ONE.shiftLeft(53).add(BigInteger.ONE),
+                BigInteger.valueOf(Long.MAX_VALUE), BigInteger.ONE.shiftLeft(63)};
+        for (BigInteger time : times) {
+            long height = 9;
+            OutcomeRecordV1 record = new OutcomeRecordV1(height, 0, SOURCE, filled(32, 0x62),
+                    PaymentsRecords.ReceiptV1.decode(HEX.parseHex(cbor(1, filled(32, 0x62), filled(28, 0x72),
+                            "TRANSFER", List.of(), 5, 0, "", height))).encode());
+            byte[] leaf = cborBytes(List.of(OutcomeKeys.outcomesRoot(List.of(record.hash())), 1, time));
+            MpfTrie trie = new MpfTrie(new MemoryStore());
+            for (int i = 0; i < 9; i++) trie.put(("t/" + i).getBytes(), new byte[] {(byte) i});
+            trie.put(OutcomeKeys.rootKey(height), leaf);
+            ObjectNode proof = JSON.createObjectNode();
+            proof.put("height", height);
+            proof.put("ordinal", 0);
+            proof.put("recordCborHex", HEX.formatHex(record.encode()));
+            proof.put("count", 1);
+            proof.putArray("merklePath");
+            proof.put("outcomeRootCborHex", HEX.formatHex(leaf));
+            proof.put("stateKeyHex", HEX.formatHex(OutcomeKeys.rootKey(height)));
+            proof.put("stateHeight", 12);
+            proof.put("stateRootHex", HEX.formatHex(trie.getRootHash()));
+            proof.put("stateProofWireHex", HEX.formatHex(trie.getProofWire(OutcomeKeys.rootKey(height))
+                    .orElseThrow()));
+            OutcomeProofVerifier.Result result = verify(proof, expectation(SOURCE, HEX.formatHex(filled(32, 0x62)),
+                    null, null), HEX.formatHex(trie.getRootHash()));
+            ObjectNode entry = outcomes.addObject();
+            entry.put("name", "block time " + time);
+            entry.set("proof", proof);
+            entry.put("lookupKeyHex", HEX.formatHex(filled(32, 0x62)));
+            entry.put("trustedRoot", HEX.formatHex(trie.getRootHash()));
+            entry.put("valid", result.valid());
+            entry.put("reason", result.reason());
+        }
+        ArrayNode mpf = out.putArray("mpf");
+        // An untagged Branch step: the decoder refuses a step without its constructor tag.
+        MpfTrie trie = new MpfTrie(new MemoryStore());
+        for (int i = 0; i < 40; i++) trie.put(("u/" + i).getBytes(), new byte[] {(byte) i});
+        byte[] key = "u/7".getBytes();
+        byte[] wire = trie.getProofWire(key).orElseThrow();
+        int at = indexOf(wire, new byte[] {(byte) 0xd8, 0x79, (byte) 0x82});
+        assertThat(at).as("a Branch step").isGreaterThan(0);
+        byte[] untagged = new byte[wire.length - 2];
+        System.arraycopy(wire, 0, untagged, 0, at);
+        System.arraycopy(wire, at + 2, untagged, at, wire.length - at - 2);
+        addCrafted(mpf, "untagged branch", trie.getRootHash(), key, new byte[] {7}, untagged);
+        addCrafted(mpf, "tagged branch (control)", trie.getRootHash(), key, new byte[] {7}, wire);
+        // The exclusion shape rules: a terminal Leaf at an odd cursor whose key hash has no raw byte above 15, and a
+        // terminal Fork at an odd cursor that reconstructs an odd-leaf-shaped prefix. Each root is the one the
+        // upstream fold computes, so only the rule refuses; the controls differ in one byte and verify.
+        for (int i = 0; i < 64; i++) {
+            byte[] absent = ("shape/" + i).getBytes();
+            int[] path = nibbles(com.bloxbean.cardano.client.crypto.Blake2bUtil.blake2bHash256(absent));
+            if (path[1] == 0) continue;
+            byte[] neighbors = filled(128, 0x31);
+            byte[] keyHash = new byte[32];
+            keyHash[0] = (byte) ((path[0] << 4) | ((path[1] + 1) % 16));
+            for (int b = 1; b < 32; b++) keyHash[b] = 0x05;
+            byte[] leafWire = cborBytes(List.of(new Tagged(121, List.of(0, neighbors)),
+                    new Tagged(123, List.of(0, keyHash, filled(32, 0x44)))));
+            addShape(mpf, "odd terminal leaf, raw bytes <= 15", absent, leafWire);
+            byte[] controlHash = keyHash.clone();
+            controlHash[31] = 0x10;
+            addShape(mpf, "odd terminal leaf, a raw byte above 15 (control)", absent,
+                    cborBytes(List.of(new Tagged(121, List.of(0, neighbors)),
+                            new Tagged(123, List.of(0, controlHash, filled(32, 0x44))))));
+            byte[] prefix = new byte[32];
+            byte[] forkWire = cborBytes(List.of(new Tagged(121, List.of(0, neighbors)),
+                    new Tagged(122, List.of(0, new Tagged(121, List.of(0, prefix, filled(32, 0x45)))))));
+            addShape(mpf, "odd terminal fork, odd-leaf-shaped prefix", absent, forkWire);
+            addShape(mpf, "odd terminal fork, one nibble shorter (control)", absent,
+                    cborBytes(List.of(new Tagged(121, List.of(0, neighbors)),
+                            new Tagged(122, List.of(0, new Tagged(121, List.of(0, new byte[31], filled(32, 0x45))))))));
+            break;
+        }
+        return out;
+    }
+
+    record Tagged(int tag, Object item) {
+    }
+
+    static int indexOf(byte[] bytes, byte[] pattern) {
+        outer:
+        for (int i = 0; i + pattern.length <= bytes.length; i++) {
+            for (int j = 0; j < pattern.length; j++) if (bytes[i + j] != pattern[j]) continue outer;
+            return i;
+        }
+        return -1;
+    }
+
+    static int[] nibbles(byte[] bytes) {
+        int[] out = new int[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) {
+            out[2 * i] = (bytes[i] >> 4) & 0x0f;
+            out[2 * i + 1] = bytes[i] & 0x0f;
+        }
+        return out;
+    }
+
+    static void addCrafted(ArrayNode cases, String name, byte[] root, byte[] key, byte[] value, byte[] wire) {
+        addMpf(cases, name, root, key, value, wire);
+    }
+
+    /** An absence proof whose root is the upstream fold's, so only the preflight's shape rule can refuse it. */
+    static void addShape(ArrayNode cases, String name, byte[] key, byte[] wire) throws Exception {
+        Class<?> decoder = Class.forName("com.bloxbean.cardano.vds.mpf.proof.ProofDecoder");
+        java.lang.reflect.Method decode = decoder.getDeclaredMethod("decode", byte[].class, int.class);
+        decode.setAccessible(true);
+        com.bloxbean.cardano.vds.mpf.proof.WireProof proof =
+                (com.bloxbean.cardano.vds.mpf.proof.WireProof) decode.invoke(null, wire, 32);
+        com.bloxbean.cardano.vds.core.api.HashFunction hash = com.bloxbean.cardano.vds.core.hash.Blake2b256::digest;
+        byte[] root = proof.computeRoot(key, null, false, hash,
+                new com.bloxbean.cardano.vds.mpf.commitment.MpfCommitmentScheme(hash));
+        assertThat(com.bloxbean.cardano.vds.mpf.proof.ProofVerifier.verify(root, key, null, false, wire))
+                .as("the upstream fold accepts " + name).isTrue();
+        addMpf(cases, name, root, key, null, wire);
     }
 
     /**

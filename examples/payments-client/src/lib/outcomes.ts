@@ -22,6 +22,13 @@ export const MAX_OUTCOMES_PER_BLOCK = 1_048_576;
 export const MAX_LOOKUP_KEY_BYTES = 64;
 export const MAX_BODY_BYTES = 16 * 1024;
 export const MAX_SOURCE_BYTES = 128;
+/** A path has one step per tree level: ceil(log2(1,048,576)) = 20. */
+export const MAX_PATH_STEPS = 20;
+/** Java's canonical reader refuses an argument above 2^63 - 1 (a signed long). */
+export const MAX_LONG = (1n << 63n) - 1n;
+const MAX_RECORD_HEX = 2 * (MAX_BODY_BYTES + 512);
+const MAX_LEAF_HEX = 2 * 64;
+const MAX_WIRE_HEX = 2 * 1024 * 1024;
 const LIST_DOMAIN = new TextEncoder().encode('yano:ox:list-root:v1');
 const ROOT_PREFIX = new TextEncoder().encode('~ox/root/');
 
@@ -43,12 +50,13 @@ export interface OutcomeProofView {
 export interface Expected {
   source: string;
   lookupKeyHex: string;
-  height?: number;
+  height?: number | bigint;
   ordinal?: number;
 }
 
+/** Integers stay bigint through verification, as Java's longs (review E24). */
 export interface OutcomeRecord {
-  height: number;
+  height: bigint;
   ordinal: number;
   source: string;
   lookupKey: Uint8Array;
@@ -58,7 +66,7 @@ export interface OutcomeRecord {
 export interface OutcomeLeaf {
   root: Uint8Array;
   count: number;
-  blockTimeMs: number;
+  blockTimeMs: bigint;
 }
 
 export type OutcomeVerdict =
@@ -70,7 +78,7 @@ const fail = (reason: string): OutcomeVerdict => ({ valid: false, reason });
 // ------------------------------------------------------------------ canonical codecs
 
 /** The value of a canonical item, or a throw: the bytes must re-encode to themselves (shortest heads, no extras). */
-function canonical(bytes: Uint8Array, max: number): Item {
+export function canonical(bytes: Uint8Array, max: number): Item {
   if (bytes.length > max) throw new Error('exceeds our decode bounds');
   const item = readAll(bytes);
   if (toHex(encode(plain(item))) !== toHex(bytes)) throw new Error('not canonical CBOR');
@@ -97,12 +105,17 @@ function safe(value: bigint, max: number, what: string): number {
   return Number(value);
 }
 
+function long(value: bigint, what: string): bigint {
+  if (value > MAX_LONG) throw new Error(`${what} exceeds 2^63 - 1`);
+  return value;
+}
+
 /** Strict decode of an OutcomeRecordV1, as the Java codec refuses: non-canonical, out of range, trailing bytes. */
 export function decodeOutcomeRecord(bytes: Uint8Array): OutcomeRecord {
   const item = canonical(bytes, MAX_BODY_BYTES + 512);
   const items = field(item, 'array').items;
   if (items.length !== 5) throw new Error('an outcome record has five fields');
-  const height = safe(field(items[0], 'uint').value, Number.MAX_SAFE_INTEGER, 'height');
+  const height = long(field(items[0], 'uint').value, 'height');
   const ordinal = safe(field(items[1], 'uint').value, MAX_OUTCOMES_PER_BLOCK - 1, 'ordinal');
   const source = field(items[2], 'text').value;
   const sourceBytes = new TextEncoder().encode(source).length;
@@ -111,7 +124,7 @@ export function decodeOutcomeRecord(bytes: Uint8Array): OutcomeRecord {
   if (lookupKey.length < 1 || lookupKey.length > MAX_LOOKUP_KEY_BYTES) throw new Error('lookup key');
   const body = field(items[4], 'bytes').value;
   if (body.length > MAX_BODY_BYTES) throw new Error('body');
-  if (height < 1) throw new Error('outcome height must be at least 1');
+  if (height < 1n) throw new Error('outcome height must be at least 1');
   return { height, ordinal, source, lookupKey, body };
 }
 
@@ -123,24 +136,25 @@ export function decodeOutcomeLeaf(bytes: Uint8Array): OutcomeLeaf {
   if (root.length !== 32) throw new Error('outcome root must be 32 bytes');
   const count = safe(field(items[1], 'uint').value, MAX_OUTCOMES_PER_BLOCK, 'count');
   if (count < 1) throw new Error('outcome count out of range');
-  const blockTimeMs = safe(field(items[2], 'uint').value, Number.MAX_SAFE_INTEGER, 'block time');
+  const blockTimeMs = long(field(items[2], 'uint').value, 'block time');
   return { root, count, blockTimeMs };
 }
 
 /** {@code ~ox/root/<height 8BE>}. */
-export function outcomeRootKey(height: number): Uint8Array {
+export function outcomeRootKey(height: number | bigint): Uint8Array {
   const key = new Uint8Array(ROOT_PREFIX.length + 8);
   key.set(ROOT_PREFIX);
   new DataView(key.buffer).setBigUint64(ROOT_PREFIX.length, BigInt(height));
   return key;
 }
 
-/** The height a root key names, or null when it is not a root key (or names height 0). */
-export function heightOfRootKey(key: Uint8Array): number | null {
+/** The height a root key names, or null when it is not a root key (or names a height Java reads as < 1). */
+export function heightOfRootKey(key: Uint8Array): bigint | null {
   if (key.length !== ROOT_PREFIX.length + 8) return null;
   for (let i = 0; i < ROOT_PREFIX.length; i++) if (key[i] !== ROOT_PREFIX[i]) return null;
-  const height = new DataView(key.buffer, key.byteOffset).getBigUint64(ROOT_PREFIX.length);
-  return height >= 1n && height <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(height) : null;
+  // Java reads the eight bytes as a signed long: the top bit set is a negative height, refused.
+  const height = new DataView(key.buffer, key.byteOffset).getBigInt64(ROOT_PREFIX.length);
+  return height >= 1n ? height : null;
 }
 
 // ------------------------------------------------------------------ the list commitment
@@ -176,7 +190,9 @@ export function verifyListPath(leafHash: Uint8Array, index: number, count: numbe
 
 // ------------------------------------------------------------------ the verifier
 
-const isHex = (value: unknown): value is string => typeof value === 'string' && /^([0-9a-f]{2})*$/.test(value);
+/** Lower-case hex of at most {@code max} characters, checked before anything is decoded or allocated (E21). */
+const isHex = (value: unknown, max = MAX_WIRE_HEX): value is string => typeof value === 'string'
+  && value.length <= max && value.length % 2 === 0 && /^[0-9a-f]*$/.test(value);
 const isInt = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value);
 
 /**
@@ -186,17 +202,20 @@ const isInt = (value: unknown): value is number => typeof value === 'number' && 
 export function verifyOutcomeProof(proof: unknown, expected: Expected, trustedRootHex: string,
                                    profile: string = MPF_PROFILE): OutcomeVerdict {
   if (profile !== MPF_PROFILE) return fail(`unsupported state commitment profile ${profile}`);
-  if (!isHex(trustedRootHex) || trustedRootHex.length !== 64) return fail('missing or malformed trusted root');
+  if (!isHex(trustedRootHex, 64) || trustedRootHex.length !== 64) return fail('missing or malformed trusted root');
   const view = proof as Partial<OutcomeProofView> | null;
-  if (!view || typeof view !== 'object' || !isHex(view.recordCborHex) || !isInt(view.count)
-    || !Array.isArray(view.merklePath) || !isHex(view.outcomeRootCborHex) || !isHex(view.stateKeyHex)
-    || !isInt(view.stateHeight) || !isHex(view.stateRootHex) || !isHex(view.stateProofWireHex)) {
+  if (!view || typeof view !== 'object' || !isHex(view.recordCborHex, MAX_RECORD_HEX) || !isInt(view.count)
+    || view.count < 1 || view.count > MAX_OUTCOMES_PER_BLOCK || !Array.isArray(view.merklePath)
+    || view.merklePath.length > MAX_PATH_STEPS || !isHex(view.outcomeRootCborHex, MAX_LEAF_HEX)
+    || !isHex(view.stateKeyHex, 2 * (ROOT_PREFIX.length + 8)) || !isInt(view.stateHeight) || view.stateHeight < 0
+    || !isHex(view.stateRootHex, 64) || view.stateRootHex.length !== 64
+    || !isHex(view.stateProofWireHex, MAX_WIRE_HEX)) {
     return fail('malformed proof view');
   }
   const path: { side: Side; sibling: Uint8Array }[] = [];
   for (const step of view.merklePath as unknown[]) {
     const entry = step as { side?: unknown; siblingHashHex?: unknown };
-    if (!entry || typeof entry !== 'object' || !isHex(entry.siblingHashHex)) return fail('malformed proof view');
+    if (!entry || typeof entry !== 'object' || !isHex(entry.siblingHashHex, 64)) return fail('malformed proof view');
     if (entry.side === 'PASS_THROUGH' ? entry.siblingHashHex !== ''
       : (entry.side !== 'LEFT' && entry.side !== 'RIGHT') || entry.siblingHashHex.length !== 64) {
       return fail('malformed proof view');
@@ -217,13 +236,13 @@ export function verifyOutcomeProof(proof: unknown, expected: Expected, trustedRo
   }
   const stateKey = fromHex(view.stateKeyHex);
   if (heightOfRootKey(stateKey) !== record.height) return fail('state key does not name the record\'s height');
-  if (expected.height !== undefined && expected.height !== record.height) {
+  if (expected.height !== undefined && BigInt(expected.height) !== record.height) {
     return fail('record height differs from the expected height');
   }
   if (expected.ordinal !== undefined && expected.ordinal !== record.ordinal) {
     return fail('record ordinal differs from the expected ordinal');
   }
-  if (view.stateHeight < record.height) return fail('state root precedes the record\'s block');
+  if (BigInt(view.stateHeight) < record.height) return fail('state root precedes the record\'s block');
   if (view.count !== leaf.count || record.ordinal >= leaf.count) return fail('ordinal or count does not match the leaf');
   if (!verifyListPath(blake2b256(fromHex(view.recordCborHex)), record.ordinal, leaf.count, path, leaf.root)) {
     return fail('Merkle path does not fold to the leaf\'s outcome root');

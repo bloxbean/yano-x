@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { RECEIPT_VECTORS as V } from '../test/receiptVectors';
 import { fromHex, toHex } from './hex';
-import { blake2b256, verifyMpfExclusion, verifyMpfInclusion } from './mpf';
+import { blake2b256, exclusionShapeAccepts, verifyMpfExclusion, verifyMpfInclusion } from './mpf';
 import { decodeOutcomeLeaf, decodeOutcomeRecord, heightOfRootKey, outcomeRootKey, verifyListPath,
   verifyOutcomeProof, type OutcomeProofView } from './outcomes';
 
@@ -67,7 +67,8 @@ describe('outcome proofs (shared vectors with OutcomeProofVerifier)', () => {
     expect(record.ordinal).toBe(2);
     expect(decodeOutcomeLeaf(fromHex(base.outcomeRootCborHex)).count).toBe(5);
     expect(() => decodeOutcomeRecord(fromHex(`${base.recordCborHex}00`))).toThrow();
-    expect(heightOfRootKey(outcomeRootKey(7))).toBe(7);
+    expect(heightOfRootKey(outcomeRootKey(7))).toBe(7n);
+    expect(heightOfRootKey(outcomeRootKey(1n << 63n))).toBeNull();
     expect(toHex(outcomeRootKey(record.height))).toBe(base.stateKeyHex);
     expect(heightOfRootKey(fromHex(base.stateKeyHex).slice(1))).toBeNull();
   });
@@ -81,6 +82,44 @@ describe('outcome proofs (shared vectors with OutcomeProofVerifier)', () => {
       expect(verifyListPath(hash, i, 5, path, leaf.root)).toBe(true);
       expect(verifyListPath(hash, i, 6, path, leaf.root)).toBe(false);
       expect(verifyListPath(hash, (i + 1) % 5, 5, path, leaf.root)).toBe(false);
+    }
+  });
+});
+
+describe('boundaries (E13, E21, E24)', () => {
+  it('keeps block times as bigint and refuses what Java refuses', () => {
+    for (const c of V.boundaries.outcomes) {
+      const verdict = verifyOutcomeProof(c.proof, { source: V.source, lookupKeyHex: c.lookupKeyHex }, c.trustedRoot);
+      expect(verdict.valid, `${c.name}: ${verdict.valid ? '' : verdict.reason}`).toBe(c.valid);
+      if (verdict.valid) expect(typeof verdict.leaf.blockTimeMs).toBe('bigint');
+    }
+    const at = V.boundaries.outcomes.find((c) => c.name === 'block time 9007199254740993')!;
+    const verdict = verifyOutcomeProof(at.proof, { source: V.source, lookupKeyHex: at.lookupKeyHex }, at.trustedRoot);
+    expect(verdict.valid && verdict.leaf.blockTimeMs).toBe(9007199254740993n);
+  });
+
+  it('agrees with Java on an untagged step and on each exclusion shape rule', () => {
+    for (const c of V.boundaries.mpf) {
+      const root = fromHex(c.rootHex);
+      const valid = c.valueHex === null ? verifyMpfExclusion(root, fromHex(c.keyHex), fromHex(c.wireHex))
+        : verifyMpfInclusion(root, fromHex(c.keyHex), fromHex(c.valueHex), fromHex(c.wireHex));
+      expect(valid, c.name).toBe(c.valid);
+      if (c.valueHex === null) {
+        // Only the shape rule tells the crafted cases from their controls: the folded root is right in both.
+        expect(exclusionShapeAccepts(fromHex(c.wireHex), fromHex(c.keyHex)), c.name).toBe(c.valid);
+      }
+    }
+  });
+
+  it('refuses oversized fields before decoding them', () => {
+    const base = proofOf(4);
+    const expected = { source: V.source, lookupKeyHex: V.receipts[4].intentId };
+    const steps = Array.from({ length: 21 }, () => ({ side: 'PASS_THROUGH', siblingHashHex: '' }));
+    for (const proof of [{ ...base, merklePath: steps }, { ...base, stateProofWireHex: 'ab'.repeat(1024 * 1024 + 1) },
+      { ...base, recordCborHex: 'ab'.repeat(17 * 1024) }, { ...base, count: 1_048_577 }, { ...base, count: 0 },
+      { ...base, stateKeyHex: `${base.stateKeyHex}00` }, { ...base, stateRootHex: `${base.stateRootHex}00` },
+      { ...base, merklePath: [{ side: 'LEFT', siblingHashHex: 'ab'.repeat(33) }] }]) {
+      expect(verifyOutcomeProof(proof, expected, V.trustedRoot).valid).toBe(false);
     }
   });
 });
