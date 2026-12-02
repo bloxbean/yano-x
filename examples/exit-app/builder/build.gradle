@@ -33,6 +33,10 @@ dependencies {
     runtimeOnly libs.slf4j.reload4j
 
     testImplementation files(project(':capabilities:asset-gateway-cardano-support').sourceSets.test.output)
+    // ADR-059 D8g §7 completeness: the exporter's own disclosure matcher, and the ledger's rules and query views
+    // that published data serves.
+    testImplementation project(':framework:publication')
+    testImplementation project(':ledgers:asset-payments:ledger')
     testImplementation project(':capabilities:asset-gateway-onchain')
     testImplementation libs.julc.vm.java
 }

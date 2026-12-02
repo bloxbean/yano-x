@@ -145,7 +145,11 @@ final class TestChain {
         return Codec.concat(ascii("source-of:"), txId.bytes());
     }
 
-    /** A node serving the world's state as {@code state/proof} envelopes at any height asked. */
+    /**
+     * A node serving the world's state as {@code state/proof} envelopes at any height asked. ADR-059 D8g §7
+     * (completeness): exits must work from published data alone, so every key an exit path reads must be one a
+     * {@code published} chain discloses in full; a read of a redacted key fails the test.
+     */
     static final class FakeNodes implements Nodes {
         final ExitAppFixtures.World world;
 
@@ -160,6 +164,7 @@ final class TestChain {
 
         @Override
         public Optional<JsonNode> proof(long height, byte[] key) {
+            Disclosure.requireDisclosed(key);
             return Optional.of(envelope(world, key, height));
         }
 
@@ -193,7 +198,7 @@ final class TestChain {
         return node;
     }
 
-    /** A frozen-snapshot file of {@code keys} at the world's current root and {@code height}. */
+    /** A frozen-snapshot file of {@code keys} (each disclosed) at the world's current root and {@code height}. */
     static ObjectNode snapshot(ExitAppFixtures.World world, long height, String mode, List<byte[]> keys,
                                java.util.Map<String, String> claims) {
         ObjectNode file = JSON.createObjectNode();
@@ -202,7 +207,11 @@ final class TestChain {
         file.put("height", height);
         file.put("stateRoot", Codec.hex(world.root()));
         ObjectNode proofs = file.putObject("proofs");
-        for (byte[] key : keys) proofs.set(Codec.hex(key), envelope(world, key, height));
+        for (byte[] key : keys) {
+            // ADR-059 D8g §7: a saved snapshot holds what exits prove, all of it disclosed in published data.
+            Disclosure.requireDisclosed(key);
+            proofs.set(Codec.hex(key), envelope(world, key, height));
+        }
         ObjectNode claimNode = file.putObject("claims");
         claims.forEach(claimNode::put);
         file.putObject("requests");

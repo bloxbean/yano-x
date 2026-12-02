@@ -26,7 +26,8 @@ class SnapshotTest {
 
     ObjectNode file() {
         world.anchor(List.of(leaf), 1_001);
-        return TestChain.snapshot(world, 1_001, "ANCHORED", List.of(claimKey, STATUS_KEY, TestChain.ascii("ap/none")),
+        return TestChain.snapshot(world, 1_001, "ANCHORED", List.of(claimKey, STATUS_KEY,
+                        TestChain.ascii("ap/deposit/none")),
                 Map.of(leaf.claimId().hex(), "vault:0"));
     }
 
@@ -42,7 +43,7 @@ class SnapshotTest {
                 assertThat(p.value()).isEqualTo(leaf.encode()));
         assertThat(proofs.at(1_000, root).inclusion(claimKey)).isEmpty();
         assertThat(proofs.at(1_001, new byte[32]).inclusion(claimKey)).isEmpty();
-        assertThat(proofs.absence(1_001, root, TestChain.ascii("ap/none"))).isPresent();
+        assertThat(proofs.absence(1_001, root, TestChain.ascii("ap/deposit/none"))).isPresent();
         assertThat(proofs.absence(1_001, root, claimKey)).isEmpty();
         assertThat(proofs.covers(1_001, root)).isTrue();
         assertThat(proofs.covers(1_002, root)).isFalse();
