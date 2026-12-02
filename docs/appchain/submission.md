@@ -45,6 +45,10 @@ current height-selected application configuration, not the genesis profile.
 The callback is read-only, may run concurrently, and must not retain its reader.
 Unexpected callback exceptions or a null result produce generic unavailability,
 not a malformed-command or business-rejection result.
+The callback sees a provisional envelope: topic, body, sender and expiry are
+final, but the message ID, sender-seq and signature are placeholders. The node
+assigns the seq after admission, when it pools and relays the message, so its
+own messages enter the pool in sender-seq order.
 
 Explicit diffusion-only configurations do not create an application ledger or
 candidate block. They retain the transport-only submission behavior and skip
