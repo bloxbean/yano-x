@@ -535,11 +535,18 @@ addition 15).
 - Components report their retention through `outcomeRetentionMs`, a genesis constant. The framework prunes
   `~ox/` once per block on the outer machine; components never prune it. Marker pruning stays in the component's
   own `apply`, sized to `max(64, 2 × intents in the block)`.
-- The parity harness (`AssetPaymentsKernelParityTest`, `Parity`) compares, per intent and source:
-  - receipt bodies;
-  - the absence of `ap/receipt/` in state;
-  - pruning;
-  - the composite retention rule (the largest declared value wins).
+- **I63 stays as it is**: the historical gate for the D7 kernel extraction (M2), byte parity against the machine
+  before D7. The r28 change is checked by its own comparison, run on the same fixtures before and after r28,
+  standalone and composite (`AssetPaymentsKernelParityTest`, `Parity`). It compares:
+  - the receipt bodies, per intent and source;
+  - the payment state, which must be unchanged apart from the removed `ap/receipt/` keys;
+  - the effects, which must be identical;
+  - the outcome-root leaves expected for each block;
+  - pruning, and the composite retention rule (the largest declared value wins).
+- `kernel.admit`'s admission context also carries the component's namespaced committed reader, because
+  `authorize(..., false)` reads account and grant state.
+- The component's marker sweep budget comes from the block's total message count, which its routed view still
+  sees. So markers that workflows create are covered (ADR-059 D14).
 
 ### D8. `asset-payments` as a composite component
 
@@ -1106,6 +1113,6 @@ BaFin substandard and CMTAT:
   people fits (D3).
 - r15 (2026-12-03, M3 code review M1): a composite payments component always needs the escape hatch
   (D8), since rules, bindings and limits can refuse its withdrawals.
-- r16 (2026-12-02, ADR-059 r28): D7 receipts become outcome records; `TransitionPlan` gains `outcomes`;
+- r16 (2026-12-03, ADR-059 r28): D7 receipts become outcome records; `TransitionPlan` gains `outcomes`;
   admission refuses expired intents using the tip timestamp; components only report retention; the parity
   harness covers it.
