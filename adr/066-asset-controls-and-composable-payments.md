@@ -1,6 +1,6 @@
 # ADR-066 — Asset controls in the payment ledger, and `asset-payments` as a composable machine
 
-- **Status:** Proposed (2026-12-03, r15). r2–r4 answer review rounds 1–3 (Fable approved r2 and
+- **Status:** Proposed (2026-12-03, r16). r2–r4 answer review rounds 1–3 (Fable approved r2 and
   r3); r5 records the maintainer's decisions on Q1–Q7; r6 aligns Part A with the BaFin CIP-113
   substandard and CMTAT; r7 answers review round 4; r8 records Fable's approval of r7; r9 folds in Codex round 5; Fable approved r9, and r10 adds its last two notes (revision history).
 - **Extends:** ADR-059 r26 (the asset gateway and the `asset-payments` ledger), ADR-061 r7 (CIP-113
@@ -518,6 +518,28 @@ Only **intents** become kernel commands. Everything else stays in the machine's 
 
 No block-boundary hook and no L1 observation in `TransitionContext` are needed: the composite runs
 the same non-intent path through the component's own `apply` (D8).
+
+*(r16, ADR-059 r28)* **Receipts are outcome records, not state writes** (ADR-059 D14 and §7 framework
+addition 15).
+- `TransitionPlan` keeps its `receipts` list and gains an ordered `outcomes` list through an added
+  constructor; the existing constructor passes no outcomes.
+- The kernel's accept plan puts the `ReceiptV1` in `outcomes` instead of writing `ap/receipt/<IntentId>`. Its
+  replay check reads only the single-use marker.
+- The event-binding workflow emits a plan's outcomes, with the component id as source, only when the cascade
+  commits. A rejected cascade emits nothing.
+- The standalone driver emits accepted and rejected receipts once the intent's writes are final, never from a
+  staged store that may be dropped.
+- `kernel.admit` gains an overload that receives the committed tip's timestamp, through
+  `EventBindingWorkflow`'s ingress. It refuses an intent whose `notAfterMs`, taken from the envelope that
+  `authorize` returns, is before that timestamp.
+- Components report their retention through `outcomeRetentionMs`, a genesis constant. The framework prunes
+  `~ox/` once per block on the outer machine; components never prune it. Marker pruning stays in the component's
+  own `apply`, sized to `max(64, 2 × intents in the block)`.
+- The parity harness (`AssetPaymentsKernelParityTest`, `Parity`) compares, per intent and source:
+  - receipt bodies;
+  - the absence of `ap/receipt/` in state;
+  - pruning;
+  - the composite retention rule (the largest declared value wins).
 
 ### D8. `asset-payments` as a composite component
 
@@ -1084,3 +1106,6 @@ BaFin substandard and CMTAT:
   people fits (D3).
 - r15 (2026-12-03, M3 code review M1): a composite payments component always needs the escape hatch
   (D8), since rules, bindings and limits can refuse its withdrawals.
+- r16 (2026-12-02, ADR-059 r28): D7 receipts become outcome records; `TransitionPlan` gains `outcomes`;
+  admission refuses expired intents using the tip timestamp; components only report retention; the parity
+  harness covers it.
