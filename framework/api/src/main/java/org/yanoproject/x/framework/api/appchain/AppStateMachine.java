@@ -82,6 +82,18 @@ public interface AppStateMachine {
     }
 
     /**
+     * Admission with the committed tip's timestamp (ADR-059 §7 framework addition 16). The runtime calls this
+     * overload on local submission and proposal selection, and a composite calls it for its components; the
+     * default forwards to {@link #validateForBlock(AppMessage, long, AppStateReader)}, so a machine overrides it
+     * only to use {@link AdmissionContext#tipTimestampMs()}, for example to refuse a message that has already
+     * expired at the tip. Same contract as that overload: advisory, side-effect free, safe for concurrent use,
+     * and the reader must not be retained.
+     */
+    default AdmissionResult validateForBlock(AppMessage message, AdmissionContext context) {
+        return validateForBlock(message, context.candidateHeight(), context.committedState());
+    }
+
+    /**
      * Local operator admission for one member-signed reserved-topic command.
      * Ordinary {@link AppChainGateway#submit(String, byte[])} never reaches
      * this hook. Implementations must fail closed; the runtime calls it before
@@ -112,6 +124,33 @@ public interface AppStateMachine {
      */
     default java.util.OptionalLong proofRetentionFloor(AppStateReader committedState) {
         return java.util.OptionalLong.empty();
+    }
+
+    /**
+     * ADR-059 §7 framework addition 15: how long this machine needs its outcome records kept, read from committed
+     * state. Empty (the default) means no opinion: the machine emits no outcomes, or does not care.
+     * {@link org.yanoproject.x.framework.api.appchain.outcomes.OutcomeKeys#FOREVER} keeps them forever; any other
+     * value is a retention in milliseconds, measured from each block's timestamp.
+     *
+     * <p>The value must be a genesis constant: fixed for the chain's life. The framework reads it at the start of
+     * every block from the outer machine (the one the runtime drives) and prunes at most
+     * {@value org.yanoproject.x.framework.api.appchain.outcomes.OutcomeKeys#MAX_PRUNED_PER_BLOCK} expired root
+     * leaves a block. Wrappers forward it; a composite returns the largest value its components declare, because
+     * one leaf holds every component's records of a block. A component never prunes {@code ~ox/} itself.</p>
+     */
+    default java.util.OptionalLong outcomeRetentionMs(AppStateReader committed) {
+        return java.util.OptionalLong.empty();
+    }
+
+    /**
+     * ADR-059 §7 framework addition 13: the disclosure rules of this machine's published state, fixed by code and
+     * genesis. An entry whose key matches a rule is published in full; every other entry is redacted to its path
+     * and value hash. Empty by default: everything is redacted. Wrappers forward it; a composite names each
+     * component's rules with the component id. Only chains that publish state use it.
+     */
+    default java.util.List<org.yanoproject.x.framework.api.appchain.publication.DisclosureRule>
+    publicStatePrefixes() {
+        return java.util.List.of();
     }
 
     /**

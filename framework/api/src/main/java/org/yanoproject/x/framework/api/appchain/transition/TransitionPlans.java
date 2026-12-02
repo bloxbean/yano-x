@@ -25,6 +25,22 @@ public final class TransitionPlans {
         plan.effects().forEach(effects::emit);
     }
 
+    /**
+     * Emits the plan's outcome records, in order. Call it only once the plan's writes are final in the block
+     * (ADR-059 §7 framework addition 15): for a standalone machine right after {@link #commit}, for a composite
+     * when the cascade commits.
+     */
+    public static void emitOutcomes(
+            TransitionPlan plan,
+            org.yanoproject.x.framework.api.appchain.outcomes.AppOutcomeEmitter outcomes
+    ) {
+        Objects.requireNonNull(plan, "plan");
+        Objects.requireNonNull(outcomes, "outcomes");
+        for (TransitionPlan.Outcome outcome : plan.outcomes()) {
+            outcomes.emit(outcome.lookupKey(), outcome.body());
+        }
+    }
+
     public static boolean commitIfApproved(
             TransitionDecision decision,
             AppStateWriter writer,

@@ -245,8 +245,7 @@ public final class DeclarativeRoleProviders {
                 }
                 mutations.add(StateMutation.delete(StagedActorCommandV1.stateKey(proposal.proposalId())));
             }
-            return TransitionDecision.approve(new TransitionPlan(mutations, result.plan().effects(),
-                    result.plan().consumptions(), result.plan().receipts(), events));
+            return TransitionDecision.approve(result.plan().withMutations(mutations).withEvents(events));
         }
 
         /**

@@ -123,6 +123,28 @@ class AppBlockExecutionContextTest {
                 .hasMessageContaining("index 0");
     }
 
+    @Test
+    void outcomesAreRefusedOutsideTheRuntimeAndStampedWithTheRoutedSource() {
+        AppBlock block = block(message(1, "a", new byte[]{1}), message(2, "b", new byte[]{2}));
+        AppBlockExecutionContext plain = AppBlockExecutionContext.fromValidatedBlock(block);
+        assertThatThrownBy(() -> plain.outcomes().emit(new byte[0], new byte[0]))
+                .isInstanceOf(IllegalStateException.class);
+
+        org.yanoproject.x.framework.api.appchain.outcomes.OutcomeBuffer buffer =
+                new org.yanoproject.x.framework.api.appchain.outcomes.OutcomeBuffer(block.height());
+        AppBlockExecutionContext outer = plain.withOutcomes(buffer, "composite");
+        outer.outcomes().emit(new byte[]{1}, new byte[]{1});
+        AppBlockExecutionContext component = outer.routeToMessageIndexes(List.of(1)).withOutcomeSource("payments");
+        component.outcomes().emit(new byte[]{2}, new byte[]{2});
+        outer.withPayloadViews(java.util.Map.of()).outcomes().emit(new byte[]{3}, new byte[]{3});
+
+        assertThat(buffer.records()).extracting(r -> r.source() + "/" + r.ordinal())
+                .containsExactly("composite/0", "payments/1", "composite/2");
+        assertThatThrownBy(() -> plain.withOutcomes(
+                new org.yanoproject.x.framework.api.appchain.outcomes.OutcomeBuffer(block.height() + 1), "x"))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static L1Observation observation(String id, long slot, int value) {
         return L1Observation.transaction(id, filled(value), slot, filled(value + 1),
                 new byte[]{(byte) value});

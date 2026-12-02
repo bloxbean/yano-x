@@ -316,8 +316,7 @@ final class AuthenticatedMapTransitionKernel implements
                 "resultCommitment", receipt.resultCommitment(), "resultCount", (long) receipt.results().size(),
                 "status", (long) receipt.status(), "errorCode", (long) receipt.errorCode()))));
         var plan = result.plan();
-        return TransitionDecision.approve(new TransitionPlan(plan.mutations(), plan.effects(), plan.consumptions(),
-                plan.receipts(), events));
+        return TransitionDecision.approve(plan.withEvents(events));
     }
 
     /**

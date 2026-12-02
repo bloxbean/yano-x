@@ -62,6 +62,17 @@ public interface AppStateMachineContext {
     }
 
     /**
+     * ADR-059 §7 framework addition 12: this node's state-publication and proof-pruning settings for the chain,
+     * empty when the context is built outside the runtime. Node configuration, like
+     * {@link #anchorMaxIntervalMs()}: a machine may only validate against it, and a refusal must print the exact
+     * setting to change ({@link org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationSettings#property}).
+     */
+    default Optional<org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationSettings>
+    anchorPublication() {
+        return Optional.empty();
+    }
+
+    /**
      * ADR-066 D8: the component id when this machine is constructed as a component of a composite, which namespaces
      * its state; empty when it is the chain's own state machine.
      */

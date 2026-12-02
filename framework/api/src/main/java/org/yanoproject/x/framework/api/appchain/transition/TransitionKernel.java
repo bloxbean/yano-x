@@ -39,6 +39,20 @@ public interface TransitionKernel<C, F> extends TransitionCapability<C, F> {
     }
 
     /**
+     * Advisory admission on a composite's ingress with what the next block builds on (ADR-059 §7 framework addition
+     * 16): the candidate height, this component's namespaced committed state and the committed tip's timestamp.
+     * The default delegates to command-only admission. Same rules as {@link #admit(Object)}: pure, no writes, and
+     * the reader must not be retained; acceptance does not guarantee approval.
+     *
+     * @param command decoded command
+     * @param context the admission context, whose state is this component's committed view
+     * @return a non-null admission result
+     */
+    default AdmissionResult admit(C command, org.yanoproject.x.framework.api.appchain.AdmissionContext context) {
+        return admit(command);
+    }
+
+    /**
      * Performs execution-context admission before facts are read. The default delegates to command-only
      * admission; overrides should preserve those checks before adding deterministic context checks.
      * This callback is not a substitute for authorization in the decision function.
