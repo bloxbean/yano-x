@@ -118,6 +118,29 @@ class AnchorPublicationGateTest {
         assertThat(AnchorPublicationGate.backoff(9)).isEqualTo(300_000);
     }
 
+    /** The standing PENDING reason, naming the unreadable stores, is in the status until the next signature. */
+    @Test
+    void theStatusShowsTheLatestPendingReasonUntilTheMemberSigns() throws Exception {
+        AnchorPublicationGate leader = gate(leaderChain, "leader", settings(2), 0, ab());
+        PublicationPointerV1 pointer = leader.pointerForRound(publish(leader, 3));
+        b.down.set(true);
+        AnchorPublicationGate member = gate(memberChain, "member", settings(2), 0, ab());
+        assertThat(member.statusMap()).doesNotContainKey("lastPendingReason");
+        long since = clock.get();
+        member.check(EMPTY, point(memberChain, 3), pointer);
+        clock.addAndGet(1_000);
+        member.check(EMPTY, point(memberChain, 3), pointer);
+        assertThat(member.statusMap())
+                .containsEntry("lastPendingReason", "read back from 1 of 2 stores (unreadable: b)")
+                .containsEntry("lastPendingTargetHeight", 3L)
+                .containsEntry("lastPendingSinceMs", since);
+        b.down.set(false);
+        clock.addAndGet(AnchorPublicationGate.BACKOFF_MIN_MS);
+        assertThat(member.check(EMPTY, point(memberChain, 3), pointer).verdict()).isEqualTo(Verdict.SIGN);
+        assertThat(member.statusMap()).doesNotContainKey("lastPendingReason")
+                .doesNotContainKey("lastPendingSinceMs");
+    }
+
     /** G2: lowering the floor never turns an earlier failed read into a signature; a fresh read decides. */
     @Test
     void anOverrideAfterAFailedReadRequiresAFreshRead() throws Exception {

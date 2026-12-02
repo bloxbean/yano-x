@@ -137,6 +137,8 @@ final class AnchorPublicationGate implements AutoCloseable {
     private final Map<String, Long> checkpointHeights = new ConcurrentHashMap<>();
     private volatile String lastRefusal;
     private volatile String lastNoExport;
+    /** The latest PENDING answer still standing (cleared by the next SIGN or REFUSED), for status and the log. */
+    private volatile Pending lastPending;
     private final AtomicLong mismatches = new AtomicLong();
     private final AtomicLong overriddenSignatures = new AtomicLong();
 
@@ -481,11 +483,35 @@ final class AnchorPublicationGate implements AutoCloseable {
         }
     }
 
+    /** A PENDING answer: its reason, the target it was for, and when it was first given with that reason. */
+    private record Pending(String reason, long targetHeight, long sinceMs) {
+    }
+
     /**
      * The sign-time check of a non-heartbeat advance (option B). The pointer's base already equals the spent anchor's
-     * root (the caller checks it with the auxiliary-data rules).
+     * root (the caller checks it with the auxiliary-data rules). A PENDING answer is kept for status
+     * ({@code lastPendingReason}) and logged at INFO whenever its reason changes; the next SIGN or REFUSED clears it.
      */
     Check check(Point spent, Point target, PublicationPointerV1 pointer) {
+        Check check = evaluate(spent, target, pointer);
+        switch (check.verdict()) {
+            case PENDING -> {
+                Pending previous = lastPending;
+                if (previous == null || !previous.reason().equals(check.reason())
+                        || previous.targetHeight() != target.height()) {
+                    lastPending = new Pending(check.reason(), target.height(), clock.getAsLong());
+                    log.info("App-chain '{}': publication check pending for target {}, not signing yet: {}", chainId,
+                            target.height(), check.reason());
+                }
+            }
+            case SIGN, REFUSED -> lastPending = null;
+            case NO_EXPORT -> {
+            }
+        }
+        return check;
+    }
+
+    private Check evaluate(Point spent, Point target, PublicationPointerV1 pointer) {
         String key = worker.identity().namespaceHex() + ":" + spent.hex() + "-" + target.hex();
         MemberJob job = jobs.computeIfAbsent(key, ignored -> new MemberJob(spent, target));
         long now = clock.getAsLong();
@@ -758,6 +784,12 @@ final class AnchorPublicationGate implements AutoCloseable {
         String noExport = lastNoExport;
         if (noExport != null) {
             status.put("lastNoExport", noExport);
+        }
+        Pending pending = lastPending;
+        if (pending != null) {
+            status.put("lastPendingReason", pending.reason());
+            status.put("lastPendingTargetHeight", pending.targetHeight());
+            status.put("lastPendingSinceMs", pending.sinceMs());
         }
         return status;
     }
