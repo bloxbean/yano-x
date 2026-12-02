@@ -169,6 +169,19 @@ in-flight exits. A CIP-113 vault is not relayed in either mode. Known limit: a `
 that committed state cannot enumerate, so the relayer stops a shard once one lands on it and says so; the claims left
 on that shard are paid by their holders' `exit-claim`, which rebuilds the shard from L1 (`ShardHistory`).
 
+Before a mass exit, fan each relaying or accepting fee wallet out to at least 16 outputs per vault (one per shard
+lane): every `Accept` or `Exit` spends up to three of its wallet's outputs into one change output and holds them
+until L1 passes its TTL, so a wallet of a few outputs builds one transaction per validity window.
+
+**The forced inbox at launch (ADR-059 R5, I24).** L1 delivery starts at a node's tip with no backfill, the inbox
+policy follows from the domain parameters, and a request needs no anchor to mint. A request minted before the chain
+follows L1 is therefore never recorded, and after `forced-deadline-ms` anyone can enter exit mode with it (trigger b).
+A node that settles or anchors (any node with this executor and `forced-inbox.policy-id`) scans the inbox at startup:
+a request older than `stability-window-ms` plus 10 minutes with no committed `forced/<requestId>` record (read
+through the ledger's scoped view on a composite chain) refuses the start while the chain has no live anchor, and is
+logged as an error once it has one; every reconciliation pass repeats the check. Do not publish domain parameters
+before the nodes follow L1; if the check fires at launch, redo the ceremony with fresh seed outpoints.
+
 On the owner, the `Settle` executor, the `Accept` batcher and the relayer share one assembly lock, one fee wallet and
 one set of pending-spend holds: none selects an output that another's pending transaction spends, and a payout never
 builds over a shard input a pending payout spends. A relaying non-owner has its own fee wallet and holds.

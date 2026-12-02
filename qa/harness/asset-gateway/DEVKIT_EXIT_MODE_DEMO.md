@@ -34,6 +34,25 @@ Settings on every chain: 1 s L1 slots and one-hour epochs; the anchor advances e
 validity window; `yano.utxo.rollbackWindow=5000000`, so spent outputs stay readable across the advanced days (the
 L1-only shard rebuild resolves every shard spend back to its bootstrap).
 
+## Launch rule: no domain parameters before the nodes follow L1
+
+The forced inbox's policy follows from the domain parameters, and a request needs no anchor to mint. L1 delivery
+starts at a node's tip with no backfill, so a request minted before the chain follows L1 is never recorded, and
+after `forcedDeadlineMs` anyone can end the domain with it by trigger (b) (ADR-059 R5, I24). Derive and publish the
+domain parameters only once the nodes follow L1 (here phase 0 derives them on a private L1 and nothing outside the
+script knows them until the chain follows L1 in phase 1).
+Every node that settles or anchors refuses to start, before the chain's first anchor, while the inbox holds a request
+older than the stability window plus 10 minutes with no committed record; after launch it logs the same finding as
+an error at startup and in every reconciliation pass. If it fires at launch, redo the ceremony with fresh seed
+outpoints, which give a new inbox policy.
+
+## Fee wallets before a mass exit
+
+Each `Accept` or `Exit` spends up to three of its fee wallet's outputs into one change output and holds them until
+L1 passes its TTL. Fan every fee wallet that relays or accepts out to at least 16 outputs per vault (one per shard
+lane) before a mass exit, or it builds one transaction per validity window. `gw pay-many <wallet> <wallet> <n> <ada>`
+does it in one L1 transaction; a devnet faucet's direct credit is visible only to the faucet node.
+
 ## Run it
 
 ```bash
@@ -61,7 +80,7 @@ deletes `RUN`.
    lovelace-only top-ups at the USDM vault.
 3. The owner C stops and B restarts without its relayer. Five withdrawals (two USDM, two ADA, one `OVX`) stay
    `RESERVED`; deposits of user5–7 and user2's `OVX` deposit stay `CREDITED` but unaccepted; `user40`'s USDM deposit
-   is `UNCREDITED(UNKNOWN_ACCOUNT)` and user3's unlisted `OVH` deposit is held (`PENDING_LISTING`).
+   is `UNCREDITED(UNKNOWN_BENEFICIARY)` and user3's unlisted `OVH` deposit is held (`PENDING_LISTING`).
 4. **Drill 1.** A, B and C stop. `EnterExitMode(stale)` is refused before the timeout. L1 time advances 24 h + 10 min,
    and a third party enters exit mode.
 5. A restarts alone and serves the frozen root. `frozen-snapshot` saves every account's proofs.
