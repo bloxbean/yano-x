@@ -91,7 +91,8 @@ public final class ExitApp {
                 open.pins().open().exitDelegateHash(), deployment.networkId())));
         Nodes http = config.nodes().isEmpty() ? Nodes.NONE : new Nodes.Http(config.nodes(), manifest.chainId(),
                 deployment.layout());
-        ExitPlanner planner = new ExitPlanner(deployment, l1, System::currentTimeMillis, new ExitPlanner.Settings(
+        ExitPlanner planner = new ExitPlanner(deployment, l1, l1Clock(l1, System::currentTimeMillis, 5_000),
+                new ExitPlanner.Settings(
                 config.shardMaxSteps(), config.claimScanLimit(), ExitPlanner.Settings.DEFAULT.fundingTarget(),
                 ExitPlanner.Settings.DEFAULT.maxFundingInputs()));
         probeSources(planner, deployment);
@@ -191,6 +192,30 @@ public final class ExitApp {
     }
 
     /** Refuses to start when the manifest's slot conversion is off the L1 tip by more than a few slots (B3). */
+    /**
+     * "Now" for discovery and validity windows: the wall clock, or the L1 tip's time where that is ahead (this
+     * machine's clock running behind L1, or a devnet whose L1 time was advanced), so a build's validity window always
+     * covers the L1 tip and the exit delays and triggers are judged in L1 time as the scripts judge them. The tip is
+     * read at most once per {@code refreshMs}; a failed read keeps the last one.
+     */
+    static java.util.function.LongSupplier l1Clock(L1 l1, java.util.function.LongSupplier wall, long refreshMs) {
+        long[] last = {Long.MIN_VALUE, Long.MIN_VALUE}; // read at (wall ms), tip time ms
+        return () -> {
+            long now = wall.getAsLong();
+            synchronized (last) {
+                if (last[0] == Long.MIN_VALUE || now - last[0] >= refreshMs) {
+                    try {
+                        last[1] = l1.tip().timeMs();
+                    } catch (RuntimeException unavailable) {
+                        // keep the last tip time
+                    }
+                    last[0] = now;
+                }
+                return Math.max(now, last[1]);
+            }
+        };
+    }
+
     static void checkTime(Deployment deployment, L1.Tip tip) {
         ExitManifest.TimeConfig time = deployment.time();
         long expected = time.slotToMs(tip.slot());
