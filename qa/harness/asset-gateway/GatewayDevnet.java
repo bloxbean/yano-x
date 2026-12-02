@@ -3417,6 +3417,10 @@ public final class GatewayDevnet {
         ObjectNode daNode = m.putObject("dataAvailability");
         daNode.put("mode", da.mode());
         daNode.put("checkpointIntervalBlocks", da.checkpointIntervalBlocks());
+        // The exit app's manifest carries the store notices (at most 8, each at most 200 characters).
+        ArrayNode manifestNotices = daNode.putArray("notices");
+        da.notices().stream().limit(8).map(n -> n.length() > 200 ? n.substring(0, 200) : n)
+                .forEach(manifestNotices::add);
         Path temporary = file.resolveSibling(file.getFileName() + ".tmp");
         Files.writeString(temporary, JSON.writerWithDefaultPrettyPrinter().writeValueAsString(m) + "\n");
         Files.move(temporary, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
@@ -3439,8 +3443,8 @@ public final class GatewayDevnet {
      * The chain's data-availability mode and {@code K} for the exit manifest (ADR-059 D8g §7): {@code GW_DA_MODE} and
      * {@code GW_CHECKPOINT_INTERVAL} override; else the payments domain API's {@code info.trust.dataAvailability}
      * (the route resolves the payments component on a composite chain); else, with a note on stderr, the genesis
-     * settings this tool passes the members (defaults included). The node's notices are printed, not written: the
-     * manifest format has no field for them.
+     * settings this tool passes the members (defaults included). The node's notices are written to the manifest's
+     * {@code dataAvailability.notices} and printed.
      */
     static DaField exitManifestDataAvailability() {
         String mode = null;
