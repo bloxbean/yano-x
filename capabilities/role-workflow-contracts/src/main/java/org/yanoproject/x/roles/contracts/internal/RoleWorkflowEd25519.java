@@ -1,6 +1,7 @@
 package org.yanoproject.x.roles.contracts.internal;
 
 import com.bloxbean.cardano.client.crypto.api.SigningProvider;
+import com.bloxbean.cardano.client.crypto.api.impl.BouncyCastleEd25519Verifier;
 import com.bloxbean.cardano.client.crypto.api.impl.EdDSASigningProvider;
 import org.yanoproject.x.roles.contracts.RoleWorkflowException;
 import org.yanoproject.x.roles.contracts.RoleWorkflowResultCode;
@@ -17,7 +18,13 @@ public final class RoleWorkflowEd25519 {
     private static final byte[] X509_PREFIX = {
             0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00
     };
-    private static final SigningProvider SECOND_VERIFIER = new EdDSASigningProvider();
+    /**
+     * CCL's BouncyCastle verifier, pinned rather than read from the replaceable global
+     * {@code CryptoConfiguration} verifier, so a component that reconfigures CCL cannot change what
+     * a member accepts.
+     */
+    private static final SigningProvider SECOND_VERIFIER =
+            new EdDSASigningProvider(new BouncyCastleEd25519Verifier());
 
     private RoleWorkflowEd25519() {
     }
