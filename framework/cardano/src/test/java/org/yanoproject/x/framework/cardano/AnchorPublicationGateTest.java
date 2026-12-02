@@ -649,6 +649,33 @@ class AnchorPublicationGateTest {
         }
     }
 
+    /**
+     * Found on the published devnet drill: once min-retrievable fast stores counted, the leader cancelled the slower
+     * third store's write (a Kubo add) in flight, so that store logged a failed write and showed down on every
+     * advance, and got its copy only from backfill. The quorum ends the wait, not the other writes.
+     */
+    @Test
+    void reachingTheQuorumDoesNotCancelASlowerStoresWrite() throws Exception {
+        CountDownLatch release = new CountDownLatch(1);
+        c.entered = new CountDownLatch(1);
+        c.block = release;
+        try {
+            AnchorPublicationGate leader = gate(leaderChain, "slow-third", timeouts(600_000), 0,
+                    List.of(target("a", a), target("b", b), target("c", c)), AnchorPublicationGate.STEP_CAP_BYTES,
+                    Executors.newVirtualThreadPerTaskExecutor(), Executors.newVirtualThreadPerTaskExecutor(),
+                    Executors.newVirtualThreadPerTaskExecutor());
+            assertThat(leader.leaderTarget(EMPTY, 0, 4, true, OptionalLong.empty())).isEmpty();
+            awaitState(leader, "READY");
+            assertThat(c.entered.await(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(c.interrupts.get()).as("the slow write is left to finish").isZero();
+            release.countDown();
+            awaitTrue(() -> c.objects.size() == 1);
+            awaitTrue(() -> Map.of("a", true, "b", true, "c", true).equals(leader.statusMap().get("storeUp")));
+        } finally {
+            release.countDown();
+        }
+    }
+
     /** G4/G18: an abandoned job stuck in uninterruptible I/O never blocks the next one. */
     @Test
     void anAbandonedStuckJobNeverBlocksTheNextOne() throws Exception {
