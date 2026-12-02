@@ -272,6 +272,23 @@ public final class DomainApiContext {
                         delegate.query(validatedChainId, validatedPath, params.clone()),
                         "queryService.query() must not return null");
             }
+
+            @Override
+            public org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup outcomeProof(
+                    String chainId, String source, byte[] lookupKey, java.util.OptionalLong recordHeight,
+                    java.util.OptionalInt ordinal) {
+                String validatedChainId = DomainApiValidation.chainId(chainId);
+                org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1.requireSource(source);
+                byte[] key = org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1
+                        .requireLookupKey(lookupKey).clone();
+                Objects.requireNonNull(recordHeight, "recordHeight");
+                Objects.requireNonNull(ordinal, "ordinal");
+                if (recordHeight.isPresent() != ordinal.isPresent()) {
+                    throw new IllegalArgumentException("recordHeight and ordinal go together");
+                }
+                return Objects.requireNonNull(delegate.outcomeProof(validatedChainId, source, key, recordHeight,
+                        ordinal), "queryService.outcomeProof() must not return null");
+            }
         };
     }
 }

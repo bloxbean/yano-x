@@ -210,11 +210,11 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
     @Override public void apply(AppBlockExecutionContext execution, CompositeWorkflowContext context) {
         var limits = program.ir().limits();
         Work work = new Work(limits.maxExpressionWorkPerBlock(), limits.maxDerivedPerBlock());
-        Work after = drainAfterEvents(execution.block(), context, work);
+        Work after = drainAfterEvents(execution, context, work);
         int visible = 0;
         for (AppMessage source : execution.messages()) {
             int index = execution.originalMessageIndex(visible++);
-            cascade(source, TransitionContext.of(execution.block(), index, source), context, work, null);
+            cascade(source, TransitionContext.of(execution.block(), index, source), context, work, null, execution);
         }
         context.workflowState().delete(WORK_KEY);
         context.workflowState().delete(EXPRESSION_KEY);
@@ -237,7 +237,8 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
      *
      * @return the share's counters, for diagnostics
      */
-    private Work drainAfterEvents(AppBlock block, CompositeWorkflowContext context, Work work) {
+    private Work drainAfterEvents(AppBlockExecutionContext execution, CompositeWorkflowContext context, Work work) {
+        AppBlock block = execution.block();
         var limits = program.ir().limits();
         List<String> order = program.ir().components().stream().map(BindingIrV1.Component::id).toList();
         boolean pending = false;
@@ -276,7 +277,7 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
                                                 + entry.workflowGeneration()));
                 Work ownerShare = shares.computeIfAbsent(entry.workflowGeneration(),
                         generation -> owner.afterShare(effects));
-                Outcome outcome = owner.afterCascade(component, entry, block, context, ownerShare, ran++ == 0);
+                Outcome outcome = owner.afterCascade(component, entry, execution, context, ownerShare, ran++ == 0);
                 if (outcome == Outcome.DEFERRED) break drain;
                 AfterCommitEvents.remove(store, entry);
                 drained++;
@@ -321,11 +322,12 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
     }
 
     /** One queued event as a cascade source: its stored origin's sender, the draining block's height and time. */
-    private Outcome afterCascade(String component, AfterCommitEvents.Entry entry, AppBlock block,
+    private Outcome afterCascade(String component, AfterCommitEvents.Entry entry, AppBlockExecutionContext execution,
                                  CompositeWorkflowContext context, Work share, boolean first) {
         if (!generations.containsKey(component)) {
             throw new IllegalStateException("after-commit entry names a component outside its generation");
         }
+        AppBlock block = execution.block();
         byte[] id = afterSourceId(component, entry.eventId());
         String topic = program.ir().components().stream().filter(candidate -> candidate.id().equals(component))
                 .findFirst().orElseThrow().ingressTopic();
@@ -335,7 +337,8 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
                 .authProof(new byte[0]).build();
         TransitionContext origin = new TransitionContext(block.height(), block.timestamp(), entry.origin().index(),
                 id, topic, sender);
-        return cascade(source, origin, context, share, new After(component, entry.transitionEvent(), first));
+        return cascade(source, origin, context, share, new After(component, entry.transitionEvent(), first),
+                execution);
     }
 
     /**
@@ -371,7 +374,7 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
     }
 
     private Outcome cascade(AppMessage source, TransitionContext origin, CompositeWorkflowContext context, Work work,
-                            After after) {
+                            After after, AppBlockExecutionContext execution) {
         String component = after != null ? after.component : ingress.get(source.getTopic());
         if (component == null) throw new IllegalStateException("source route is not declared");
         var limits = program.ir().limits();
@@ -615,6 +618,13 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
             for (Planned plan : plans) {
                 ComponentGeneration generation = generations.get(plan.step.component);
                 TransitionPlans.commit(plan.plan, context.state(generation), context.effects(generation));
+            }
+            // ADR-059 §7 framework addition 15, ADR-066 D7 (r16): once the whole cascade has committed, each plan's
+            // outcome records are emitted in plan order under its component's id. A rejected cascade commits nothing
+            // and so emits nothing.
+            for (Planned plan : plans) {
+                if (plan.plan.outcomes().isEmpty()) continue;
+                TransitionPlans.emitOutcomes(plan.plan, execution.withOutcomeSource(plan.step.component).outcomes());
             }
         }
         context.workflowState().put(WORK_KEY, ByteBuffer.allocate(4).putInt(work.derived).array());

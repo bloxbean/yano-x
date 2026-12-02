@@ -730,6 +730,22 @@ public final class DomainApiRegistry implements DomainApiGateway, AutoCloseable 
                                 "App chain is not hosted"));
                 return gateway.query(path, params);
             }
+
+            /** ADR-059 addition 15: the gateway's outcome proof against its latest committed root. */
+            @Override
+            public org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup outcomeProof(
+                    String chainId, String source, byte[] lookupKey, java.util.OptionalLong recordHeight,
+                    java.util.OptionalInt ordinal) {
+                AppChainGateway gateway = appChains.byId(chainId).orElseThrow(() ->
+                        new AppQueryException(AppQueryException.Code.UNAVAILABLE,
+                                "App chain is not hosted"));
+                long tip = gateway.tipHeight();
+                if (tip < 1) {
+                    return org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.of(
+                            org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.Status.NOT_INDEXED);
+                }
+                return gateway.outcomeProof(source, lookupKey, recordHeight, ordinal, tip);
+            }
         };
     }
 
