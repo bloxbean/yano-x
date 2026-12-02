@@ -138,6 +138,9 @@ final class StatePublicationWorker implements AutoCloseable {
     private final Map<String, Boolean> storeUp = new ConcurrentHashMap<>();
     private final Set<String> cidMismatches = ConcurrentHashMap.newKeySet();
     private volatile Point attested;
+    /** The leader publishes checkpoints and needs them read back before it attests; members compare their own. */
+    private volatile boolean checkpointLeader = true;
+    private volatile boolean mirror = true;
 
     StatePublicationWorker(String chainId, PublicationIdentity identity, DisclosureRules rules,
                            long checkpointInterval, StateExporter exporter, PublicationStores stores, boolean mainnet,
@@ -160,6 +163,15 @@ final class StatePublicationWorker implements AutoCloseable {
             throw new UncheckedIOException("cannot create the publication spool directory", failure);
         }
         loadIndexes();
+    }
+
+    /**
+     * This node's role for checkpoints: the leader writes and reads back before it may attest; a member writes only
+     * when it mirrors, and its own export is what it compares with an attestation.
+     */
+    void role(boolean leader, boolean mirrors) {
+        this.checkpointLeader = leader;
+        this.mirror = mirrors;
     }
 
     PublicationIdentity identity() {
@@ -607,15 +619,23 @@ final class StatePublicationWorker implements AutoCloseable {
                 Path manifestFile = spool.resolve("cp-" + rootHex + "-manifest");
                 Files.write(manifestFile, written.encode());
                 List<CheckpointManifest.PartRef> refs = written.parts();
-                boolean ok = publishObject(PublicationKeys.manifest(identity, root), manifestFile,
-                        written.digest());
-                for (int i = 0; ok && i < refs.size(); i++) {
-                    ok = publishObject(PublicationKeys.part(identity, root, i), parts.get(i), refs.get(i).digest());
+                boolean leads = checkpointLeader;
+                boolean ok = true;
+                if (leads || mirror) {
+                    ok = publishObject(PublicationKeys.manifest(identity, root), manifestFile, written.digest());
+                    for (int i = 0; ok && i < refs.size(); i++) {
+                        ok = publishObject(PublicationKeys.part(identity, root, i), parts.get(i),
+                                refs.get(i).digest());
+                    }
                 }
                 manifest = written;
-                if (!ok) {
+                if (!ok && leads) {
                     fail("fewer than min-retrievable stores serve it");
                     return;
+                }
+                if (!ok) {
+                    log.warn("App-chain '{}': mirroring the checkpoint at height {} reached fewer than"
+                            + " min-retrievable stores; backfill retries", chainId, height);
                 }
                 state = Checkpoint.State.READY;
                 lease.close();

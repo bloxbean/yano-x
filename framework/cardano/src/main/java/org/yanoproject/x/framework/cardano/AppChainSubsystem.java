@@ -1433,6 +1433,8 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
                             ledgerStore.metaPutAll(longs, bytes);
                         }
                     }, log);
+            worker.role(config.anchoringEnabled() && config.anchor() != null && config.anchor().scriptMode(),
+                    settings.mirror());
             service.wirePublication(gate, this::stableAnchoredHeight, this::anchorTargetHint);
             log.info("App-chain '{}': state publication on ({} stores, min-retrievable {})", name,
                     stores.targets().size(), settings.minRetrievable());

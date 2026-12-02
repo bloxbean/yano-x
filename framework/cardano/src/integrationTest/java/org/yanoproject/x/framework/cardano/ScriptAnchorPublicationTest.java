@@ -342,6 +342,7 @@ class ScriptAnchorPublicationTest {
         StatePublicationWorker worker = new StatePublicationWorker(CHAIN_ID, identity(chain), RULES, K,
                 chain.store().stateExporter(), stores, false, 2, Files.createDirectories(dir.resolve("spool-" + name)),
                 Runnable::run, now::get, LOG);
+        worker.role(name.equals("node-0"), true); // node 0 leads; the members mirror
         Map<String, Long> longs = new HashMap<>();
         Map<String, byte[]> bytes = new HashMap<>();
         return new AnchorPublicationGate(CHAIN_ID, worker, settings, Runnable::run, now::get,
