@@ -2321,8 +2321,12 @@ outcome and the balance effect. A message-inclusion proof would not: it proves i
   - Exit mode does not pause pruning: no exit reads receipts, and framework addition 10 keeps every proof from the
     frozen height on.
 - **Migrations, with their fixtures:**
-  - the domain API `receipts/{intentId}` and `PaymentsViewQueries` RECEIPT (l.89-93), which resolve through the
-    node's outcome index and return the record with its proof;
+  - the domain API route `receipts/{intentId}` is the only entry point for receipts. It resolves through the
+    node's outcome index and returns the record with its proof, by default under the latest L1-anchored root with
+    the anchor reference, and under the committed root, labelled "committed, not anchored", when the chain has no
+    anchor or the receipt is newer. The ledger's machine query `asset-payments/receipt` (`PaymentsViewQueries`
+    l.89-93) is retired without a shim: a state-machine query cannot reach the side store. Its place in the view
+    queries is taken by `asset-payments/intent-used`, the single-use marker;
   - the payments client: `explorer.ts:655` (`receiptKeyHex`, removed) and `:817-841` (`receiptOutcome`), with
     "Verify receipt" and a new "Save proof";
   - `gw receipt` (`GatewayDevnet.java:4360`);
@@ -3518,3 +3522,5 @@ names "a direct ZeroJ validity proof" as the selected long-term settlement direc
     - `NO_EXPORT`: the leader sees only the round's timeout; the two-round bound is unchanged;
     - the marker sweep claim is softened to what the budget guarantees at the supported rate;
     - ADR-066 D7 sizes the component's sweep by the block's total message count.
+  - **P3 review fixes** (Fable, Codex): the domain route `receipts/{intentId}` is the only receipt entry point, and
+    the machine query `asset-payments/receipt` is retired (D14 migrations).
