@@ -123,6 +123,13 @@ final class AnchorPublicationGate implements AutoCloseable {
     /** Transactions whose pointer carried field 7, by transaction hash; and the transaction built per height. */
     private final Map<String, Point> attestingTx = new ConcurrentHashMap<>();
     private final Map<Long, String> attestingTxByHeight = new ConcurrentHashMap<>();
+    /** The spent anchor (pointer base) of each round's transaction this node built or signed (V-4). */
+    private final Map<String, Point> roundBases = Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, false) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Point> eldest) {
+            return size() > MAX_CACHED;
+        }
+    });
 
     // member
     private final Map<String, MemberJob> jobs = new ConcurrentHashMap<>();
@@ -306,8 +313,8 @@ final class AnchorPublicationGate implements AutoCloseable {
             if (worker.checkpointRoot(job.base.height(), job.target.height())) {
                 worker.leaseCheckpoint(job.target.height(), job.target.root());
             }
-            StatePublicationWorker.Readback readback = worker.publish(export, true, settings.minRetrievable(),
-                    settings.publishTimeoutMs());
+            StatePublicationWorker.Readback readback = worker.publish(export, true, effectiveMinRetrievable(),
+                    remaining(job.startedAt, settings.publishTimeoutMs()));
             if (Thread.currentThread().isInterrupted() || job.state != State.WORKING) {
                 return;
             }
@@ -435,7 +442,10 @@ final class AnchorPublicationGate implements AutoCloseable {
      * A round's transaction was built (leader) or signed (member) with {@code pointer}: field 7 binds the attestation
      * to exactly this transaction; a round without it clears any earlier binding at that height (P4-1).
      */
-    void roundBound(long targetHeight, String txHash, PublicationPointerV1 pointer) {
+    void roundBound(long targetHeight, String txHash, PublicationPointerV1 pointer, Point base) {
+        if (base != null && Arrays.equals(base.root(), pointer.baseRoot())) {
+            roundBases.put(txHash, base);
+        }
         String previous = attestingTxByHeight.remove(targetHeight);
         if (previous != null) {
             attestingTx.remove(previous);
@@ -568,7 +578,7 @@ final class AnchorPublicationGate implements AutoCloseable {
                             job.export = worker.exportChangeSet(job.base, job.target);
                         }
                         StatePublicationWorker.Readback readback = worker.publish(job.export, settings.mirror(),
-                                settings.minRetrievable(), settings.verifyTimeoutMs());
+                                effectiveMinRetrievable(), remaining(job.startedAt, settings.verifyTimeoutMs()));
                         if (Thread.currentThread().isInterrupted()) {
                             return;
                         }
@@ -648,8 +658,12 @@ final class AnchorPublicationGate implements AutoCloseable {
      */
     void anchored(long fromHeight, long height, byte[] root, String txHash, long l1Slot) {
         worker.anchored(height, root, l1Slot);
-        long baseHeight = Math.max(0, fromHeight - 1);
-        byte[] baseRoot = baseHeight == 0 ? new byte[32] : rootAt.apply(baseHeight);
+        // V-4: the base is the confirmed pointer's base when this node built or signed the round. Otherwise it is
+        // the previous anchored height, which spans two advances when this node missed one.
+        // TODO(P5): read base-root from the confirmed transaction's label-7015 pointer for advances never seen.
+        Point bound = txHash == null ? null : roundBases.remove(txHash);
+        long baseHeight = bound != null ? bound.height() : Math.max(0, fromHeight - 1);
+        byte[] baseRoot = bound != null ? bound.root() : baseHeight == 0 ? new byte[32] : rootAt.apply(baseHeight);
         if (baseRoot != null && height > baseHeight) {
             worker.confirmedAdvance(new Point(baseHeight, baseRoot), new Point(height, root));
         }
@@ -786,6 +800,15 @@ final class AnchorPublicationGate implements AutoCloseable {
             Thread.currentThread().interrupt();
         }
         worker.close();
+    }
+
+    /**
+     * V-3: the time a job's read-back may still take before the outer timeout cancels the job, less a margin, so a
+     * good read is kept instead of being discarded by the cancel.
+     */
+    long remaining(long startedAt, long timeoutMs) {
+        long margin = Math.min(5_000, timeoutMs / 10);
+        return Math.max(1, timeoutMs - (clock.getAsLong() - startedAt) - margin);
     }
 
     static long backoff(int failures) {

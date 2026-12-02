@@ -328,12 +328,12 @@ class AnchorPublicationGateTest {
         Ready next = leader.leaderTarget(two, 2, 3, true, OptionalLong.empty()).orElseThrow();
         PublicationPointerV1 first = leader.pointerForRound(next);
         assertThat(first.attestation()).isPresent();
-        leader.roundBound(3, "aa".repeat(32), first);
+        leader.roundBound(3, "aa".repeat(32), first, null);
         assertThat(leader.pointerForRound(next).attestation()).isPresent();
         PublicationPointerV1 third = leader.pointerForRound(next);
         assertThat(third.attestation()).isEmpty();
         // P4-1: the round without field 7 replaces the binding; its confirmation attests nothing.
-        leader.roundBound(3, "cc".repeat(32), third);
+        leader.roundBound(3, "cc".repeat(32), third, null);
         leader.anchored(3, 3, point(leaderChain, 3).root(), "cc".repeat(32), 300);
         assertThat(leader.worker().statusMap()).doesNotContainKey("attestedCheckpointHeight");
         // Two more targets may try; the fourth gives up (the next checkpoint supersedes it).
@@ -355,14 +355,14 @@ class AnchorPublicationGateTest {
         Point two = readyCheckpoint(leader, 2);
         Ready next = leader.leaderTarget(two, 2, 3, true, OptionalLong.empty()).orElseThrow();
         PublicationPointerV1 attested = leader.pointerForRound(next);
-        leader.roundBound(3, "aa".repeat(32), attested);
+        leader.roundBound(3, "aa".repeat(32), attested, null);
         // Another transaction at that height confirms (a rebuilt round): no attestation.
         leader.anchored(3, 3, point(leaderChain, 3).root(), "bb".repeat(32), 300);
         assertThat(leader.worker().statusMap()).doesNotContainKey("attestedCheckpointHeight");
         AnchorPublicationGate other = gate(leaderChain, "other", settings(2), 2, ab());
         readyCheckpoint(other, 2);
         PublicationPointerV1 bound = other.pointerForRound(next);
-        other.roundBound(3, "aa".repeat(32), bound);
+        other.roundBound(3, "aa".repeat(32), bound, null);
         other.anchored(3, 3, point(leaderChain, 3).root(), "aa".repeat(32), 300);
         assertThat(other.worker().statusMap()).containsEntry("attestedCheckpointHeight", 2L);
     }
@@ -401,7 +401,7 @@ class AnchorPublicationGateTest {
         PublicationPointerV1 bad = PublicationPointerV1.of(next.export().digest(), two.root(), false)
                 .withAttestation(forged);
         assertThat(member.check(two, point(memberChain, 3), bad).verdict()).isEqualTo(Verdict.REFUSED);
-        member.roundBound(3, "dd".repeat(32), attested);
+        member.roundBound(3, "dd".repeat(32), attested, null);
         member.anchored(3, 3, point(memberChain, 3).root(), "dd".repeat(32), 300);
         assertThat(member.worker().statusMap()).containsEntry("attestedCheckpointHeight", 2L);
     }
@@ -565,7 +565,7 @@ class AnchorPublicationGateTest {
         Point two = readyCheckpoint(leader, 2);
         Ready next = leader.leaderTarget(two, 2, 3, true, OptionalLong.empty()).orElseThrow();
         PublicationPointerV1 attested = leader.pointerForRound(next);
-        leader.roundBound(3, "ab".repeat(32), attested);
+        leader.roundBound(3, "ab".repeat(32), attested, null);
         leader.anchored(3, 3, point(leaderChain, 3).root(), "ab".repeat(32), 300);
         String firstKey = PublicationKeys.changeSet(identity(leaderChain), EMPTY.root(), two.root());
         leader.tick(2);
@@ -682,6 +682,95 @@ class AnchorPublicationGateTest {
         assertThat(ended.get()).isInstanceOf(CancellationException.class);
         assertThatThrownBy(() -> worker.changeSetSize(EMPTY, tip))
                 .isInstanceOf(CancellationException.class);
+    }
+
+    /** V-3: under the override the quorum is the effective floor, so one good read is kept despite a hung store. */
+    @Test
+    void underTheOverrideAHungSecondStoreDoesNotHoldTheTarget() throws Exception {
+        CountDownLatch release = new CountDownLatch(1);
+        b.block = release;
+        try {
+            AnchorPublicationGate leader = productionGate(leaderChain, "override-hang", timeouts(60_000));
+            leader.setOverride(clock.get() + 3_600_000, "b hangs");
+            awaitTrue(() -> leader.leaderTarget(EMPTY, 0, 4, true, OptionalLong.empty()).isPresent());
+            assertThat(leader.leaderTarget(EMPTY, 0, 4, true, OptionalLong.empty()).orElseThrow().counted())
+                    .isEqualTo(1);
+            assertThat(leader.remaining(clock.get(), 60_000)).isEqualTo(55_000);
+        } finally {
+            release.countDown();
+        }
+    }
+
+    /** V-1: checkpoint objects wait for every target, so a slow independent store still receives them. */
+    @Test
+    void checkpointObjectsReachASlowIndependentStore() throws Exception {
+        CountDownLatch release = new CountDownLatch(1);
+        c.block = release;
+        Thread.ofVirtual().start(() -> {
+            try {
+                Thread.sleep(300);
+            } catch (InterruptedException ignored) {
+                // released below anyway
+            }
+            release.countDown();
+        });
+        AnchorPublicationGate leader = gate(leaderChain, "slow-independent", settings(2), 2, List.of(target("a", a),
+                target("b", b), PublicationTestStores.target("c", c, true)), AnchorPublicationGate.STEP_CAP_BYTES,
+                new DirectExecutorService(), new DirectExecutorService(), Executors.newVirtualThreadPerTaskExecutor());
+        Point two = readyCheckpoint(leader, 2);
+        assertThat(c.objects).containsKey(PublicationKeys.manifest(identity(leaderChain), two.root()))
+                .containsKey(PublicationKeys.part(identity(leaderChain), two.root(), 0));
+    }
+
+    /**
+     * V-1: the cutoff waits until every independent store serves the checkpoint; meanwhile the obligations and the
+     * parts stay, and the guarantee is reduced.
+     */
+    @Test
+    void theCutoffWaitsForEveryIndependentStore() throws Exception {
+        AnchorPublicationGate leader = gate(leaderChain, "independent-cutoff", settings(2), 2, List.of(
+                target("a", a), target("b", b), PublicationTestStores.target("c", c, true)));
+        c.down.set(true);
+        Point two = readyCheckpoint(leader, 2);
+        Path spool = dir.resolve("spool-independent-cutoff");
+        assertThat(parts(spool)).as("parts kept for the independent store").isNotEmpty();
+        Ready next = leader.leaderTarget(two, 2, 3, true, OptionalLong.empty()).orElseThrow();
+        PublicationPointerV1 attested = leader.pointerForRound(next);
+        leader.roundBound(3, "ac".repeat(32), attested, two);
+        leader.anchored(3, 3, point(leaderChain, 3).root(), "ac".repeat(32), 300);
+        leader.tick(3);
+        leader.worker().backfill();
+        assertThat(leader.worker().backfillCutoff()).isZero();
+        assertThat(leader.status().independentStoreLagging()).isTrue();
+        String firstKey = PublicationKeys.changeSet(identity(leaderChain), EMPTY.root(), two.root());
+        assertThat(leader.worker().obligationKeys()).contains(firstKey);
+        c.down.set(false);
+        leader.worker().requestBackfill();
+        leader.worker().backfill();
+        assertThat(c.objects).containsKey(PublicationKeys.part(identity(leaderChain), two.root(), 0));
+        assertThat(parts(spool)).as("released once the independent store has them").isEmpty();
+        leader.worker().backfill();
+        assertThat(leader.worker().backfillCutoff()).isEqualTo(2);
+        assertThat(leader.status().independentStoreLagging()).isFalse();
+    }
+
+    /** V-2: a new object's first (clean) miss never sends every other object back to re-checking. */
+    @Test
+    void aNewExportDoesNotTriggerAFullReread() throws Exception {
+        AnchorPublicationGate leader = gate(leaderChain, "reread", settings(2), 0, ab());
+        Ready first = publish(leader, 3);
+        leader.worker().backfill();
+        leader.anchored(1, 3, first.target().root(), "a3".repeat(32), 100);
+        leader.leaderTarget(first.target(), 3, 5, true, OptionalLong.empty()).orElseThrow();
+        int reads = a.reads.get() + b.reads.get();
+        leader.worker().backfill();
+        assertThat(a.reads.get() + b.reads.get()).isEqualTo(reads);
+    }
+
+    static List<String> parts(Path spool) throws Exception {
+        try (Stream<Path> files = Files.list(spool)) {
+            return files.map(path -> path.getFileName().toString()).filter(name -> name.contains("-part-")).toList();
+        }
     }
 
     AnchorPublicationSettings timeouts(long publishTimeoutMs) {
