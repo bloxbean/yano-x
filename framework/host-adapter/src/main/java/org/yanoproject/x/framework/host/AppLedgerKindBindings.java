@@ -45,6 +45,9 @@ import org.yanoproject.x.framework.api.appchain.observation.ObservationResult;
 import org.yanoproject.x.framework.api.appchain.proof.ProofSubjectDescriptorV1;
 import org.yanoproject.x.framework.api.appchain.proof.ProofSubjectProvider;
 import org.yanoproject.x.framework.api.appchain.publication.DisclosureRule;
+import org.yanoproject.x.framework.api.appchain.publication.StatePublicationStore;
+import org.yanoproject.x.framework.api.appchain.publication.StatePublicationStoreFactory;
+import org.yanoproject.x.framework.api.appchain.publication.StoreTarget;
 import org.yanoproject.x.framework.api.appchain.sequencer.SequencerContext;
 import org.yanoproject.x.framework.api.appchain.sequencer.SequencerMode.ProposalEligibility;
 import org.yanoproject.x.framework.api.appchain.sequencer.SequencerMode;
@@ -77,6 +80,9 @@ import org.yanoproject.x.framework.api.plugin.domain.DomainApiRoute;
 import org.yanoproject.x.framework.api.plugin.domain.LocalReadModelContext;
 import org.yanoproject.x.framework.api.plugin.domain.LocalReadModelProvider;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -211,6 +217,75 @@ public final class AppLedgerKindBindings {
         public Sink() {
             super("finalized-sink", FinalizedStreamSinkFactory.class, FinalizedStreamSinkFactory::scheme,
                     SinkFactoryFacade::new);
+        }
+    }
+
+    /** ADR-059 §7 framework addition 14: publication store types ({@code file}, {@code s3}, {@code ipfs}). */
+    public static final class PublicationStore extends Binding<StatePublicationStoreFactory> {
+        public PublicationStore() {
+            super("state-publication-store", StatePublicationStoreFactory.class, StatePublicationStoreFactory::type,
+                    PublicationStoreFactoryFacade::new);
+        }
+    }
+
+    private record PublicationStoreFactoryFacade(
+            StatePublicationStoreFactory delegate,
+            PluginCallbackScope scope
+    ) implements StatePublicationStoreFactory {
+        private PublicationStoreFactoryFacade {
+            Objects.requireNonNull(delegate, "delegate");
+        }
+
+        @Override
+        public String type() {
+            return scope.call(delegate::type);
+        }
+
+        @Override
+        public StatePublicationStore create(StoreTarget target) {
+            return scope.activation("create state-publication-store product", () -> scope.call(() -> scope.product(
+                    Objects.requireNonNull(delegate.create(target), "StatePublicationStoreFactory.create()"),
+                    store -> new PublicationStoreFacade(store, scope))));
+        }
+    }
+
+    private record PublicationStoreFacade(
+            StatePublicationStore delegate,
+            PluginCallbackScope scope
+    ) implements StatePublicationStore {
+        private PublicationStoreFacade {
+            Objects.requireNonNull(delegate, "delegate");
+        }
+
+        @Override
+        public boolean canWrite() {
+            return scope.call(delegate::canWrite);
+        }
+
+        @Override
+        public PutResult put(String key, Path file, byte[] contentHash, long size, byte[] cid)
+                throws IOException {
+            StatePublicationStore.requireKey(key);
+            return Objects.requireNonNull(scope.call(() -> delegate.put(key, file, contentHash.clone(), size,
+                    cid.clone())), "StatePublicationStore.put()");
+        }
+
+        @Override
+        public Optional<String> pin(byte[] cid) throws IOException {
+            return Objects.requireNonNull(scope.call(() -> delegate.pin(cid.clone())), "StatePublicationStore.pin()");
+        }
+
+        @Override
+        public Optional<InputStream> open(String key, Optional<byte[]> cid, long maxBytes)
+                throws IOException {
+            StatePublicationStore.requireKey(key);
+            return Objects.requireNonNull(scope.call(() -> delegate.open(key, cid.map(byte[]::clone), maxBytes)),
+                    "StatePublicationStore.open()");
+        }
+
+        @Override
+        public void close() {
+            scope.runCleanup(delegate::close);
         }
     }
 
@@ -735,6 +810,18 @@ public final class AppLedgerKindBindings {
                     "AppStateMachine.publicStatePrefixes() must not return null");
             return List.copyOf(FacadeSupport.snapshotList(values, scope, 1024,
                     "AppStateMachine must declare at most 1024 disclosure rules"));
+        }
+
+        @Override
+        public OptionalLong publicationCheckpointIntervalBlocks() {
+            return Objects.requireNonNull(scope.call(delegate::publicationCheckpointIntervalBlocks),
+                    "AppStateMachine.publicationCheckpointIntervalBlocks() must not return null");
+        }
+
+        @Override
+        public OptionalLong anchorTargetHint(AppStateReader committedState, long anchoredHeight) {
+            return Objects.requireNonNull(scope.call(() -> delegate.anchorTargetHint(committedState, anchoredHeight)),
+                    "AppStateMachine.anchorTargetHint() must not return null");
         }
 
         /** ADR-066 D8 item 6: a composite never retires a component that retains custody. */

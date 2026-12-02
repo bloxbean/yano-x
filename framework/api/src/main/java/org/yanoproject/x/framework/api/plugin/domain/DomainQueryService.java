@@ -55,4 +55,13 @@ public interface DomainQueryService {
     default Optional<AnchorPublicationSettings> anchorPublication(String chainId) {
         return Optional.empty();
     }
+
+    /**
+     * ADR-059 §7 framework addition 14: this node's publication status for the chain (backfill pending, an
+     * independent store lagging), node-local and never consensus. Empty when this node does not publish.
+     */
+    default Optional<org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationStatus>
+    anchorPublicationStatus(String chainId) {
+        return Optional.empty();
+    }
 }

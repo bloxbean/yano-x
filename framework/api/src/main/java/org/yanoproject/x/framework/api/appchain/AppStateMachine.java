@@ -162,6 +162,30 @@ public interface AppStateMachine {
     }
 
     /**
+     * ADR-059 D8g §7 (framework addition 14): the genesis {@code checkpoint-interval-blocks} ({@code K}) of this
+     * machine's published state. An advance from the anchored height {@code s} to {@code n} makes {@code n}'s root a
+     * checkpoint root when {@code floor(n / K) > floor(s / K)}. Empty by default: the chain publishes no checkpoints.
+     * It must be a genesis constant. Wrappers forward it; a composite names the smallest value its components declare.
+     */
+    default OptionalLong publicationCheckpointIntervalBlocks() {
+        return OptionalLong.empty();
+    }
+
+    /**
+     * ADR-059 D8g §7 (trigger c): the height the anchor leader of a publishing chain should anchor next, before it
+     * catches up to its tip, read from committed state; empty by default. A height at or below
+     * {@code anchoredHeight}, or above the committed tip, is ignored. The leader still caps the change set at its step
+     * cap, so a hint never makes an advance larger. For example, a ledger whose anchored status is paused while its
+     * committed status is active names the resume height, the smallest advance that clears the pause.
+     *
+     * <p>Node-local: it never enters consensus. It must read committed state only through {@code committedState},
+     * cheaply and without side effects, and must not block or call back into the node.</p>
+     */
+    default OptionalLong anchorTargetHint(AppStateReader committedState, long anchoredHeight) {
+        return OptionalLong.empty();
+    }
+
+    /**
      * ADR-066 D8, framework item 6: whether this machine holds custody liabilities (balances owed to users) and may
      * name a {@link #proofRetentionFloor}. A composite never retires such a component: an ADR-015 profile change that
      * removes or ends it is refused, so its floor and its liabilities never leave the profile. False by default.

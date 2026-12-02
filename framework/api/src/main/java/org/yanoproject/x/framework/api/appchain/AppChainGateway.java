@@ -440,6 +440,33 @@ public interface AppChainGateway {
     }
 
     /**
+     * ADR-059 §7 framework addition 14: this node's publication status for the chain (backfill, the reduced
+     * guarantee while an independent store lags, the override). Node-local, never consensus. Empty when this node
+     * does not publish.
+     */
+    default Optional<org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationStatus>
+    anchorPublicationStatus() {
+        return Optional.empty();
+    }
+
+    /**
+     * ADR-059 design A.6: sets this member's time-boxed publication override, which lowers its own
+     * {@code min-retrievable} to 1 (never 0) until {@code untilMs}, at most 24 hours ahead. A new call replaces the
+     * old one. Persisted, logged and shown in status.
+     *
+     * @throws UnsupportedOperationException when this node runs no publication check
+     * @throws IllegalArgumentException      when {@code untilMs} is not in the next 24 hours or the reason is blank
+     */
+    default void setPublicationOverride(long untilMs, String reason) {
+        throw new UnsupportedOperationException("this node runs no state-publication check");
+    }
+
+    /** Ends this member's publication override; false when none was active. */
+    default boolean clearPublicationOverride() {
+        throw new UnsupportedOperationException("this node runs no state-publication check");
+    }
+
+    /**
      * Effect consensus/runtime observability. Consensus open/expiry values are
      * present even without a local executor; runtime gauges then read zero.
      */

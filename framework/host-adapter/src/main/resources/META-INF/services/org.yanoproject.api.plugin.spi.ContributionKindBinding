@@ -7,5 +7,6 @@ org.yanoproject.x.framework.host.AppLedgerKindBindings$EpochObserver
 org.yanoproject.x.framework.host.AppLedgerKindBindings$Observation
 org.yanoproject.x.framework.host.AppLedgerKindBindings$Signer
 org.yanoproject.x.framework.host.AppLedgerKindBindings$Sink
+org.yanoproject.x.framework.host.AppLedgerKindBindings$PublicationStore
 org.yanoproject.x.framework.host.AppLedgerKindBindings$Domain
 org.yanoproject.x.framework.host.AppLedgerKindBindings$LocalReadModel

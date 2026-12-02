@@ -757,6 +757,12 @@ public final class DomainApiRegistry implements DomainApiGateway, AutoCloseable 
                 return hosted(chainId).anchorPublication();
             }
 
+            @Override
+            public java.util.Optional<org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationStatus>
+            anchorPublicationStatus(String chainId) {
+                return hosted(chainId).anchorPublicationStatus();
+            }
+
             private AppChainGateway hosted(String chainId) {
                 return appChains.byId(chainId).orElseThrow(() ->
                         new AppQueryException(AppQueryException.Code.UNAVAILABLE, "App chain is not hosted"));

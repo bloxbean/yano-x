@@ -1001,6 +1001,16 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             }
 
             @Override
+            public OptionalLong publicationCheckpointIntervalBlocks() {
+                return delegate.publicationCheckpointIntervalBlocks();
+            }
+
+            @Override
+            public OptionalLong anchorTargetHint(AppStateReader committedState, long anchoredHeight) {
+                return delegate.anchorTargetHint(committedState, anchoredHeight);
+            }
+
+            @Override
             public boolean retainsCustody() {
                 return delegate.retainsCustody();
             }
@@ -3367,6 +3377,84 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     @Override
     public Optional<AnchorPublicationSettings> anchorPublication() {
         return Optional.of(AnchorPublicationConfig.from(config, protocolMagic, scriptCoSigning()));
+    }
+
+    /** ADR-059 addition 14: this node's publication status, from the Cardano integration's publication worker. */
+    @Override
+    public Optional<org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationStatus>
+    anchorPublicationStatus() {
+        return generationUseOr(Optional.empty(), this::anchorPublicationStatusWithinGeneration);
+    }
+
+    @Override
+    public void setPublicationOverride(long untilMs, String reason) {
+        requireGenerationUse(() -> {
+            setPublicationOverrideWithinGeneration(untilMs, reason);
+            return null;
+        });
+    }
+
+    @Override
+    public boolean clearPublicationOverride() {
+        return requireGenerationUse(this::clearPublicationOverrideWithinGeneration);
+    }
+
+    protected Optional<org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationStatus>
+    anchorPublicationStatusWithinGeneration() {
+        return Optional.empty();
+    }
+
+    protected void setPublicationOverrideWithinGeneration(long untilMs, String reason) {
+        throw new UnsupportedOperationException("App-chain '" + config.chainId()
+                + "' runs no state-publication check");
+    }
+
+    protected boolean clearPublicationOverrideWithinGeneration() {
+        throw new UnsupportedOperationException("App-chain '" + config.chainId()
+                + "' runs no state-publication check");
+    }
+
+    /** The ledger's directory; node-local caches (such as the publication spool) live next to it. */
+    protected final Path ledgerDirectory() {
+        return Path.of(ledgerPath);
+    }
+
+    /** ADR-059 addition 13: the outer machine's disclosure rules, for the anchor publication worker. */
+    protected final List<DisclosureRule> publicationDisclosureRules() {
+        return List.copyOf(Objects.requireNonNull(stateMachine.publicStatePrefixes(),
+                "AppStateMachine.publicStatePrefixes returned null"));
+    }
+
+    /** ADR-059 addition 14: the outer machine's genesis checkpoint interval, empty when it publishes none. */
+    protected final OptionalLong publicationCheckpointIntervalBlocks() {
+        return Objects.requireNonNull(stateMachine.publicationCheckpointIntervalBlocks(),
+                "AppStateMachine.publicationCheckpointIntervalBlocks returned null");
+    }
+
+    /**
+     * ADR-059 D8g §7 (trigger c): the outer machine's preferred next anchor height above {@code anchoredHeight},
+     * read from committed state; empty for none or when it cannot be read.
+     */
+    protected final OptionalLong anchorTargetHint(long anchoredHeight) {
+        AppLedgerStore currentLedger = ledger;
+        if (currentLedger == null) {
+            return OptionalLong.empty();
+        }
+        AppLedgerStore.CommittedStateSnapshot snapshot = currentLedger.captureCommittedState();
+        ExpiringQueryContext context = new ExpiringQueryContext(
+                currentLedger, snapshot.height(), snapshot.stateRoot(), null);
+        try {
+            OptionalLong hint = Objects.requireNonNull(stateMachine.anchorTargetHint(context, anchoredHeight),
+                    "AppStateMachine.anchorTargetHint returned null");
+            return hint.isPresent() && hint.getAsLong() > anchoredHeight && hint.getAsLong() <= snapshot.height()
+                    ? hint : OptionalLong.empty();
+        } catch (RuntimeException failure) {
+            log.warn("App-chain '{}' anchor target hint unreadable (errorType={})", config.chainId(),
+                    failure.getClass().getName());
+            return OptionalLong.empty();
+        } finally {
+            context.expire();
+        }
     }
 
     @Override

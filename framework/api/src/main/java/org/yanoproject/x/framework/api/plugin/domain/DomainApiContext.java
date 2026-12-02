@@ -304,6 +304,13 @@ public final class DomainApiContext {
                 return Objects.requireNonNull(delegate.anchorPublication(DomainApiValidation.chainId(chainId)),
                         "queryService.anchorPublication() must not return null");
             }
+
+            @Override
+            public java.util.Optional<org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationStatus>
+            anchorPublicationStatus(String chainId) {
+                return Objects.requireNonNull(delegate.anchorPublicationStatus(DomainApiValidation.chainId(chainId)),
+                        "queryService.anchorPublicationStatus() must not return null");
+            }
         };
     }
 }

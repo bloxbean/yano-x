@@ -131,6 +131,14 @@ public final class DeclarativeRoleProviders {
         publicStatePrefixes() {
             return delegate.publicStatePrefixes();
         }
+
+        @Override public OptionalLong publicationCheckpointIntervalBlocks() {
+            return delegate.publicationCheckpointIntervalBlocks();
+        }
+
+        @Override public OptionalLong anchorTargetHint(AppStateReader committedState, long anchoredHeight) {
+            return delegate.anchorTargetHint(committedState, anchoredHeight);
+        }
         @Override public List<ProofSubjectProvider> proofSubjectProviders() { return delegate.proofSubjectProviders(); }
         @Override public byte[] query(String path, byte[] params, AppQueryContext context) {
             return delegate.query(path, params, context);

@@ -532,6 +532,39 @@ public final class CompositeStateMachine implements AppStateMachine {
         return List.copyOf(CompositeOutcomePins.disclosure(genesis.profile().components(), productsOf(genesis)));
     }
 
+    /**
+     * ADR-059 D8g §7: the smallest checkpoint interval a component of the genesis-selected profile declares; empty
+     * when none publishes. One chain has one anchor thread, so it has one checkpoint rule.
+     */
+    @Override
+    public OptionalLong publicationCheckpointIntervalBlocks() {
+        OptionalLong smallest = OptionalLong.empty();
+        for (ComponentBinding component : runtimeFor(profileBytes).components()) {
+            OptionalLong interval = Objects.requireNonNull(component.product().publicationCheckpointIntervalBlocks(),
+                    "component publicationCheckpointIntervalBlocks");
+            if (interval.isPresent() && (smallest.isEmpty() || interval.getAsLong() < smallest.getAsLong())) {
+                smallest = interval;
+            }
+        }
+        return smallest;
+    }
+
+    /** ADR-059 D8g §7 (trigger c): the lowest hint any component names, each read through its own namespace. */
+    @Override
+    public OptionalLong anchorTargetHint(AppStateReader committedState, long anchoredHeight) {
+        OptionalLong lowest = OptionalLong.empty();
+        for (ComponentBinding component : runtimeForState(committedState).components()) {
+            OptionalLong hint = Objects.requireNonNull(component.product().anchorTargetHint(
+                    NamespacedStateViews.reader(component.descriptor().componentId(), committedState),
+                    anchoredHeight), "component anchorTargetHint");
+            if (hint.isPresent() && hint.getAsLong() > anchoredHeight
+                    && (lowest.isEmpty() || hint.getAsLong() < lowest.getAsLong())) {
+                lowest = hint;
+            }
+        }
+        return lowest;
+    }
+
     private static Function<ComponentDescriptor, AppStateMachine> productsOf(
             RuntimeEntry runtime) {
         Map<ComponentDescriptor, AppStateMachine> products = new LinkedHashMap<>();
