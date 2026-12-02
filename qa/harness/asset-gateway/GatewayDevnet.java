@@ -253,6 +253,11 @@ public final class GatewayDevnet {
                               deposit <user> <vault> <qty> [lovelace] | register <user>
                               withdraw <user> <vault> <amount> <vaultLovelace> [recipientWallet] [base]
                               transfer <fromUser> <toUser> <vault> <amount>
+                              transfer-many <fromUser> <toUser> <vault> <amount> <count> [intervalMs]
+                              pointer <txHash>   (the label-7015 publication pointer of a transaction, from GW_INDEXER)
+                              cip30-wallet <wallet>   (the exit app's build request wallet: CIP-30 UTxOs and change)
+                              l1-proxy <port> <upstreamApiBase> <n2nHost:port>   (a devnet L1 API that also serves
+                                              txs/{h}/metadata/cbor, read from blocks over node-to-node)
                               receipt <intentId>   (verified outcome proof; rootL1Matched when proved under the L1
                                               anchor's root) | claims | claim <claimId> | balance <user> <vault>
                               deposit-record <vault> <tx> <idx> | wait-tx <tx> [timeoutS] | utxos <address>
@@ -398,6 +403,11 @@ public final class GatewayDevnet {
             case "withdraw-many" -> withdrawMany(rest);
             case "measure" -> measure(Long.parseLong(rest[0]), Integer.parseInt(rest[1]),
                     rest.length > 2 ? Integer.parseInt(rest[2]) : 1800);
+            case "transfer-many" -> transferMany(rest[0], rest[1], Integer.parseInt(rest[2]), new BigInteger(rest[3]),
+                    Integer.parseInt(rest[4]), rest.length > 5 ? Long.parseLong(rest[5]) : 250);
+            case "l1-proxy" -> l1Proxy(Integer.parseInt(rest[0]), rest[1], rest[2]);
+            case "cip30-wallet" -> cip30Wallet(rest[0]);
+            case "pointer" -> System.out.println(pointerJson(rest[0]));
             case "transfer" -> System.out.println(submitIntent(rest[0], AssetPaymentsContract.TRANSFER,
                     new PaymentsBodies.Transfer(asset(Integer.parseInt(rest[2])), accountId(rest[1]),
                             new BigInteger(rest[3])).encode()).toString());
@@ -2166,7 +2176,70 @@ public final class GatewayDevnet {
             }
             default -> args.add(x + "owner=false");
         }
+        dataAvailabilityArgs(args, m, node);
         return args;
+    }
+
+    /**
+     * ADR-059 D8g §7 (r28): the chain's data-availability genesis settings and, in {@code published} mode, this
+     * node's publication settings, from the environment (all optional; nothing is added when they are unset):
+     * <ul>
+     *   <li>{@code GW_DA_MODE} {@code published|member-retention|none}, {@code GW_DA_K} (the checkpoint interval,
+     *       at least 1000) and {@code GW_RECEIPTS_RETENTION} ({@code forever} or days): ledger settings, identical
+     *       on every member (in a composite they become the payments component's configuration);</li>
+     *   <li>{@code GW_PUB_STORES} (or {@code GW_PUB_STORES_<NODE>} for one node): comma-separated targets
+     *       {@code alias=file:<dir>}, {@code alias=file-url:<readBaseUrl>} (a read-only file target read over HTTP)
+     *       or {@code alias=ipfs:<apiUrl>|<gatewayUrl>}, each optionally followed by {@code ;<field>=<value>}
+     *       target fields ({@code target-id}, {@code independent}); and {@code anchor.publication.enabled=true}
+     *       with them;</li>
+     *   <li>{@code GW_PUB_MIN_RETRIEVABLE} (default 2) and {@code GW_PUB_NODES} (the nodes that enable publication,
+     *       default {@code abc}).</li>
+     * </ul>
+     */
+    static void dataAvailabilityArgs(List<String> args, String m, String node) {
+        Map<String, String> env = System.getenv();
+        if (env.containsKey("GW_DA_MODE")) args.add(m + "data-availability.mode=" + env.get("GW_DA_MODE"));
+        if (env.containsKey("GW_DA_K")) {
+            args.add(m + "data-availability.checkpoint-interval-blocks=" + env.get("GW_DA_K"));
+        }
+        if (env.containsKey("GW_RECEIPTS_RETENTION")) {
+            args.add(m + "receipts.retention=" + env.get("GW_RECEIPTS_RETENTION"));
+        }
+        String stores = env.getOrDefault("GW_PUB_STORES_" + node.toUpperCase(), env.getOrDefault("GW_PUB_STORES",
+                ""));
+        if (stores.isBlank() || !env.getOrDefault("GW_PUB_NODES", "abc").contains(node)) return;
+        String s = "-Dyano.app-chain.state-publication-stores.";
+        List<String> aliases = new ArrayList<>();
+        for (String target : stores.split(",")) {
+            int eq = target.indexOf('=');
+            if (eq < 1) throw new IllegalArgumentException("GW_PUB_STORES: alias=file:<dir> or alias=ipfs:<api>|<gw>");
+            String alias = target.substring(0, eq).trim();
+            String[] parts = target.substring(eq + 1).trim().split(";");
+            String spec = parts[0];
+            String type;
+            if (spec.startsWith("file:")) {
+                type = "file";
+                args.add(s + "file.targets." + alias + ".directory=" + spec.substring("file:".length()));
+            } else if (spec.startsWith("file-url:")) {
+                type = "file";
+                args.add(s + "file.targets." + alias + ".read-base-url=" + spec.substring("file-url:".length()));
+            } else if (spec.startsWith("ipfs:")) {
+                type = "ipfs";
+                String[] urls = spec.substring("ipfs:".length()).split("\\|");
+                args.add(s + "ipfs.targets." + alias + ".api-url=" + urls[0]);
+                args.add(s + "ipfs.targets." + alias + ".gateway-url=" + urls[1]);
+            } else {
+                throw new IllegalArgumentException("GW_PUB_STORES: unknown store " + spec);
+            }
+            for (int i = 1; i < parts.length; i++) {
+                args.add(s + type + ".targets." + alias + "." + parts[i].trim());
+            }
+            aliases.add(alias);
+        }
+        String a = "-Dyano.app-chain.anchor.publication.";
+        args.add(a + "enabled=true");
+        args.add(a + "stores=" + String.join(",", aliases));
+        args.add(a + "min-retrievable=" + env.getOrDefault("GW_PUB_MIN_RETRIEVABLE", "2"));
     }
 
     /**
@@ -6206,6 +6279,285 @@ public final class GatewayDevnet {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         for (byte[] part : parts) out.writeBytes(part);
         return out.toByteArray();
+    }
+
+    // ------------------------------------------------------------------ drill traffic and an L1 metadata source
+
+    /**
+     * {@code transfer-many <from> <to> <vault> <amount> <count> [intervalMs]}: {@code count} transfers, one every
+     * {@code intervalMs} (default 250), so a devnet whose blocks follow messages makes about one block each (the
+     * {@code published} drills need more than {@code 2 K} blocks for two checkpoints).
+     */
+    static void transferMany(String from, String to, int vault, BigInteger amount, int count, long intervalMs)
+            throws Exception {
+        long start = System.currentTimeMillis();
+        int accepted = 0;
+        String last = null;
+        for (int i = 0; i < count; i++) {
+            ObjectNode out = submitIntent(from, AssetPaymentsContract.TRANSFER,
+                    new PaymentsBodies.Transfer(asset(vault), accountId(to), amount).encode());
+            last = out.path("intentId").asText();
+            if (!out.path("response").has("error")) accepted++;
+            long due = start + (i + 1) * intervalMs;
+            long wait = due - System.currentTimeMillis();
+            if (wait > 0) Thread.sleep(wait);
+        }
+        System.out.println("{\"submitted\":" + count + ",\"accepted\":" + accepted + ",\"lastIntentId\":\"" + last
+                + "\",\"ms\":" + (System.currentTimeMillis() - start) + "}");
+    }
+
+    /**
+     * {@code l1-proxy <port> <upstream /api/v1/ base> <n2nHost:port>}: a Blockfrost-compatible L1 API on
+     * {@code 127.0.0.1:<port>} for a Yano devnet L1, whose REST API serves no transaction CBOR or metadata. Every
+     * request goes to the upstream unchanged, except {@code GET txs/{hash}/metadata/cbor}, which this answers from L1
+     * itself: it finds the transaction's block through the upstream ({@code txs/{hash}}), fetches that block from the
+     * node over node-to-node block fetch, and returns the transaction's metadata as Blockfrost rows (one per label,
+     * each with its CBOR in {@code metadata}; a single label's row carries the whole metadata map, byte for byte).
+     * The publication readers ({@code gw publication}, the exit app's {@code --published}) verify every object
+     * against the pointer they read here, and the rebuilt root against the anchor datum, so this source is trusted
+     * no further than L1 itself.
+     */
+    static void l1Proxy(int port, String upstream, String n2n) throws Exception {
+        String base = upstream.endsWith("/") ? upstream : upstream + "/";
+        String prefix = URI.create(base).getPath();
+        L1Blocks blocks = new L1Blocks(n2n.substring(0, n2n.lastIndexOf(':')),
+                Integer.parseInt(n2n.substring(n2n.lastIndexOf(':') + 1)));
+        Pattern metadata = Pattern.compile("txs/([0-9a-f]{64})/metadata/cbor");
+        com.sun.net.httpserver.HttpServer server = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", port), 64);
+        server.setExecutor(java.util.concurrent.Executors.newFixedThreadPool(16));
+        server.createContext("/", exchange -> {
+            int status = 502;
+            byte[] body = new byte[0];
+            String type = "application/json";
+            try {
+                String path = exchange.getRequestURI().getRawPath();
+                String rest = path.startsWith(prefix) ? path.substring(prefix.length()) : path.replaceFirst("^/", "");
+                Matcher match = metadata.matcher(rest);
+                if (exchange.getRequestMethod().equals("GET") && match.matches()) {
+                    Optional<byte[]> rows = blocks.metadataRows(base, match.group(1));
+                    status = rows.isPresent() ? 200 : 404;
+                    body = rows.orElse("{\"status_code\":404,\"error\":\"Not Found\"}".getBytes(
+                            StandardCharsets.UTF_8));
+                } else {
+                    String query = exchange.getRequestURI().getRawQuery();
+                    HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(base + rest
+                            + (query == null ? "" : "?" + query))).timeout(Duration.ofSeconds(60));
+                    for (String header : List.of("Content-Type", "X-API-Key", "Accept")) {
+                        String value = exchange.getRequestHeaders().getFirst(header);
+                        if (value != null) request.header(header, value);
+                    }
+                    byte[] sent = exchange.getRequestBody().readAllBytes();
+                    request.method(exchange.getRequestMethod(), sent.length == 0
+                            ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofByteArray(sent));
+                    HttpResponse<byte[]> response = HTTP.send(request.build(), HttpResponse.BodyHandlers.ofByteArray());
+                    status = response.statusCode();
+                    body = response.body();
+                    type = response.headers().firstValue("Content-Type").orElse(type);
+                }
+            } catch (Exception failure) {
+                body = ("{\"status_code\":502,\"error\":\"" + failure.getClass().getSimpleName() + "\"}")
+                        .getBytes(StandardCharsets.UTF_8);
+                status = 502;
+            }
+            exchange.getResponseHeaders().set("Content-Type", type);
+            exchange.sendResponseHeaders(status, body.length == 0 ? -1 : body.length);
+            if (body.length > 0) {
+                try (var out = exchange.getResponseBody()) {
+                    out.write(body);
+                }
+            }
+            exchange.close();
+        });
+        server.start();
+        System.out.println("{\"l1Proxy\":\"http://127.0.0.1:" + port + prefix + "\",\"upstream\":\"" + base
+                + "\",\"n2n\":\"" + n2n + "\"}");
+        Thread.currentThread().join();
+    }
+
+    /** {@code pointer <txHash>}: the transaction's label-7015 pointer, decoded, or {@code {"pointer": null}}. */
+    static String pointerJson(String txHash) throws Exception {
+        ObjectNode out = JSON.createObjectNode();
+        out.put("tx", txHash);
+        Optional<PublicationPointerV1> found = pointerOf(txHash);
+        if (found.isEmpty()) {
+            out.putNull("pointer");
+            return out.toString();
+        }
+        PublicationPointerV1 p = found.get();
+        ObjectNode pointer = out.putObject("pointer");
+        pointer.put("contentHash", HEX.formatHex(p.contentHash()));
+        pointer.put("size", p.size());
+        ArrayNode cids = pointer.putArray("cids");
+        p.cids().forEach(cid -> cids.add(HEX.formatHex(cid)));
+        pointer.put("baseRoot", HEX.formatHex(p.baseRoot()));
+        p.previousHash().ifPresent(previous -> pointer.put("previousHash", HEX.formatHex(previous)));
+        p.attestation().ifPresent(a -> {
+            ObjectNode att = pointer.putObject("attestation");
+            att.put("root", HEX.formatHex(a.root()));
+            att.put("manifestHash", HEX.formatHex(a.manifestHash()));
+            att.put("manifestSize", a.manifestSize());
+            att.put("manifestCid", HEX.formatHex(a.manifestCid()));
+        });
+        return out.toString();
+    }
+
+    /**
+     * {@code cip30-wallet <wallet>}: {@code {utxos: [hex], changeAddress: hex}} as a CIP-30 wallet answers the exit
+     * app's {@code POST /api/build} (each UTxO the {@code TransactionUnspentOutput} CBOR {@code [input, output]};
+     * outputs with a datum or a script are left out), read from {@code GW_L1}.
+     */
+    static void cip30Wallet(String wallet) throws Exception {
+        String address = address(wallet);
+        ObjectNode out = JSON.createObjectNode();
+        ArrayNode utxos = out.putArray("utxos");
+        for (int page = 1; ; page++) {
+            JsonNode rows = JSON.readTree(get(l1() + "addresses/" + address + "/utxos?count=100&page=" + page));
+            if (!rows.isArray() || rows.isEmpty()) break;
+            for (JsonNode row : rows) {
+                if (row.hasNonNull("inline_datum") || row.hasNonNull("data_hash")
+                        || row.hasNonNull("reference_script_hash")) continue;
+                co.nstant.in.cbor.model.Array input = new co.nstant.in.cbor.model.Array();
+                input.add(new co.nstant.in.cbor.model.ByteString(HEX.parseHex(row.path("tx_hash").asText())));
+                input.add(new co.nstant.in.cbor.model.UnsignedInteger(row.path("output_index").asLong()));
+                co.nstant.in.cbor.model.Map output = new co.nstant.in.cbor.model.Map();
+                output.put(new co.nstant.in.cbor.model.UnsignedInteger(0),
+                        new co.nstant.in.cbor.model.ByteString(new Address(address).getBytes()));
+                BigInteger lovelace = BigInteger.ZERO;
+                Map<String, co.nstant.in.cbor.model.Map> byPolicy = new TreeMap<>();
+                for (JsonNode amount : row.path("amount")) {
+                    String unit = amount.path("unit").asText();
+                    BigInteger quantity = new BigInteger(amount.path("quantity").asText());
+                    if (unit.equals("lovelace")) {
+                        lovelace = quantity;
+                    } else {
+                        byPolicy.computeIfAbsent(unit.substring(0, 56), p -> new co.nstant.in.cbor.model.Map())
+                                .put(new co.nstant.in.cbor.model.ByteString(HEX.parseHex(unit.substring(56))),
+                                        new co.nstant.in.cbor.model.UnsignedInteger(quantity));
+                    }
+                }
+                if (byPolicy.isEmpty()) {
+                    output.put(new co.nstant.in.cbor.model.UnsignedInteger(1),
+                            new co.nstant.in.cbor.model.UnsignedInteger(lovelace));
+                } else {
+                    co.nstant.in.cbor.model.Array value = new co.nstant.in.cbor.model.Array();
+                    value.add(new co.nstant.in.cbor.model.UnsignedInteger(lovelace));
+                    co.nstant.in.cbor.model.Map policies = new co.nstant.in.cbor.model.Map();
+                    byPolicy.forEach((policy, names) -> policies.put(
+                            new co.nstant.in.cbor.model.ByteString(HEX.parseHex(policy)), names));
+                    value.add(policies);
+                    output.put(new co.nstant.in.cbor.model.UnsignedInteger(1), value);
+                }
+                co.nstant.in.cbor.model.Array pair = new co.nstant.in.cbor.model.Array();
+                pair.add(input);
+                pair.add(output);
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                new co.nstant.in.cbor.CborEncoder(bytes).encode(pair);
+                utxos.add(HEX.formatHex(bytes.toByteArray()));
+            }
+            if (rows.size() < 100) break;
+        }
+        out.put("changeAddress", HEX.formatHex(new Address(address).getBytes()));
+        System.out.println(out);
+    }
+
+    /** Blocks fetched over node-to-node block fetch, one at a time, on one connection (reopened when it drops). */
+    static final class L1Blocks {
+        private final String host;
+        private final int port;
+        private final Map<String, byte[]> rowsByTx = new java.util.concurrent.ConcurrentHashMap<>();
+        private com.bloxbean.cardano.yaci.helper.BlockRangeSync sync;
+        private volatile java.util.concurrent.CompletableFuture<
+                List<com.bloxbean.cardano.yaci.helper.model.Transaction>> pending;
+
+        L1Blocks(String host, int port) {
+            this.host = host;
+            this.port = port;
+        }
+
+        /** The Blockfrost metadata rows of {@code txHash}; empty when the upstream does not know the transaction. */
+        Optional<byte[]> metadataRows(String base, String txHash) throws Exception {
+            byte[] cached = rowsByTx.get(txHash);
+            if (cached != null) return Optional.of(cached);
+            HttpResponse<String> tx = HTTP.send(HttpRequest.newBuilder(URI.create(base + "txs/" + txHash)).GET()
+                    .timeout(Duration.ofSeconds(30)).build(), HttpResponse.BodyHandlers.ofString());
+            if (tx.statusCode() != 200) return Optional.empty();
+            JsonNode content = JSON.readTree(tx.body());
+            String block = content.path("block").asText(content.path("block_hash").asText(""));
+            long slot = content.path("slot").asLong(-1);
+            if (block.length() != 64 || slot < 0) {
+                throw new IllegalStateException("txs/" + txHash + " names no block hash and slot");
+            }
+            com.bloxbean.cardano.yaci.helper.model.Transaction found = null;
+            for (var candidate : fetch(slot, block)) {
+                if (candidate.getTxHash().equals(txHash)) found = candidate;
+            }
+            if (found == null) throw new IllegalStateException("block " + block + " does not hold " + txHash);
+            ArrayNode rows = JSON.createArrayNode();
+            var aux = found.getAuxData();
+            String hex = aux == null ? null : aux.getMetadataCbor();
+            if (hex != null && !hex.isEmpty()) {
+                byte[] map = HEX.parseHex(hex);
+                List<co.nstant.in.cbor.model.DataItem> items = co.nstant.in.cbor.CborDecoder.decode(map);
+                if (items.size() != 1 || !(items.getFirst() instanceof co.nstant.in.cbor.model.Map labels)) {
+                    throw new IllegalStateException("the metadata of " + txHash + " is not one map");
+                }
+                for (co.nstant.in.cbor.model.DataItem label : labels.getKeys()) {
+                    ObjectNode row = rows.addObject();
+                    row.put("label", label.toString());
+                    if (labels.getKeys().size() == 1) {
+                        row.put("metadata", HEX.formatHex(map));
+                    } else {
+                        ByteArrayOutputStream value = new ByteArrayOutputStream();
+                        new co.nstant.in.cbor.CborEncoder(value).encode(labels.get(label));
+                        row.put("metadata", HEX.formatHex(value.toByteArray()));
+                    }
+                }
+            }
+            byte[] out = JSON.writeValueAsBytes(rows);
+            rowsByTx.put(txHash, out);
+            return Optional.of(out);
+        }
+
+        private synchronized List<com.bloxbean.cardano.yaci.helper.model.Transaction> fetch(long slot, String hash)
+                throws Exception {
+            for (int attempt = 0; ; attempt++) {
+                if (sync == null || !sync.isRunning()) {
+                    sync = new com.bloxbean.cardano.yaci.helper.BlockRangeSync(host, port, NETWORK_MAGIC);
+                    sync.start(new com.bloxbean.cardano.yaci.helper.listener.BlockChainDataListener() {
+                        @Override
+                        public void onBlock(com.bloxbean.cardano.yaci.core.model.Era era,
+                                            com.bloxbean.cardano.yaci.core.model.Block block,
+                                            List<com.bloxbean.cardano.yaci.helper.model.Transaction> txs) {
+                            var waiting = pending;
+                            if (waiting != null) waiting.complete(txs);
+                        }
+
+                        @Override
+                        public void noBlockFound(com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Point from,
+                                                 com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Point to) {
+                            var waiting = pending;
+                            if (waiting != null) waiting.completeExceptionally(
+                                    new IllegalStateException("no block at " + from));
+                        }
+                    });
+                }
+                pending = new java.util.concurrent.CompletableFuture<>();
+                var point = new com.bloxbean.cardano.yaci.core.protocol.chainsync.messages.Point(slot, hash);
+                try {
+                    sync.fetch(point, point);
+                    return pending.get(30, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (Exception failure) {
+                    try {
+                        sync.stop();
+                    } catch (RuntimeException ignored) {
+                        // reopened on the next attempt
+                    }
+                    sync = null;
+                    if (attempt >= 2) throw failure;
+                }
+            }
+        }
     }
 
     private GatewayDevnet() {

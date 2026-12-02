@@ -28,7 +28,7 @@
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 : "${DIST:?DIST must be an unpacked yano-x-jvm distribution}" "${RUN:?RUN must be a state directory}"
-KIND=${KIND:?KIND must be stale, censored or paused}
+KIND=${KIND:?KIND must be stale, censored, paused, published or retention}
 mkdir -p "$RUN"
 RUN=$(cd "$RUN" && pwd)
 export JAR=$DIST/yano.jar
@@ -36,7 +36,10 @@ case $KIND in
   stale) BASE=7540; N2N=13840; KEYSET=0x90; USERS=40 ;;
   censored) BASE=7544; N2N=13844; KEYSET=0xa0; USERS=12 ;;
   paused) BASE=7548; N2N=13848; KEYSET=0xb0; USERS=12 ;;
-  *) echo "KIND must be stale, censored or paused" >&2; exit 2 ;;
+  # The data-availability drills (ADR-059 M4a criteria 12, 15, 16; publication-drills.sh).
+  published) BASE=7570; N2N=13870; KEYSET=0xc0; USERS=12 ;;
+  retention) BASE=7575; N2N=13875; KEYSET=0xd0; USERS=12 ;;
+  *) echo "KIND must be stale, censored, paused, published or retention" >&2; exit 2 ;;
 esac
 export HTTP_L=${HTTP_L:-$BASE} HTTP_A=${HTTP_A:-$((BASE + 1))} HTTP_B=${HTTP_B:-$((BASE + 2))} HTTP_C=${HTTP_C:-$((BASE + 3))}
 export N2N_L=${N2N_L:-$N2N} N2N_A=${N2N_A:-$((N2N + 1))} N2N_B=${N2N_B:-$((N2N + 2))} N2N_C=${N2N_C:-$((N2N + 3))}
@@ -53,7 +56,14 @@ BUNDLE=org.yanoproject.x.asset-payments
 L=http://localhost:$HTTP_L/api/v1
 export GW_L1=$L/
 
+# Per-kind services beside the nodes (the published kind's Kubo and L1 metadata proxy); no-ops otherwise.
+kind_services() { :; }
+kind_stop() { :; }
+kind_app_args() { :; }
+case $KIND in published|retention) source "$HERE/publication-drills.sh" ;; esac
+
 if [ "${1:-}" = reset ]; then
+  kind_stop
   for n in l a b c; do pid=$(cat "$RUN/node-$n.pid" 2>/dev/null) && kill "$pid" 2>/dev/null; done
   sleep 5; rm -rf "$RUN"; echo "removed $RUN"; exit 0
 fi
@@ -116,6 +126,7 @@ app_args() {
     b) # The stale drill keeps every deposit its own accepted output (drills 9 and 10): one deposit per Accept.
        [ "$KIND" = stale ] && echo "-Dyano.app-chain.effects.executors.asset-settlement.accept.max-proved-batch=1" ;;
   esac
+  kind_app_args "$1"
 }
 
 running() { local pid; pid=$(cat "$RUN/node-$1.pid" 2>/dev/null) && kill -0 "$pid" 2>/dev/null; }
@@ -141,6 +152,7 @@ deploy() {
   export L1_GENESIS_ID; L1_GENESIS_ID=$(cat "$RUN/l1-genesis-id")
   log "deploy $KIND: chain $CHAIN, keyset $GW_KEYSET, L1 genesis $T ($L1_GENESIS_ID)"
   start_node l l1only; wait_ready $HTTP_L 120 || exit 1
+  kind_services
   HUB=$(gw address hub)
   O=$(fund "$L" "$HUB" 30000 | jq -r '"\(.tx_hash)#\(.index)"'); log "hub $O"
   GW_ANCHOR_ADA=500 gw distribute "$O" || exit 1
@@ -169,6 +181,7 @@ deploy() {
 phase1() {
   assert_ports_free $HTTP_A $N2N_A $HTTP_B $N2N_B $HTTP_C $N2N_C || exit 2
   running l || { start_node l l1only; wait_ready $HTTP_L 120 || exit 1; }
+  kind_services
   export L1_GENESIS_ID; L1_GENESIS_ID=$(cat "$RUN/l1-genesis-id")
   log "phase 1: the payments chain on A, B and C"
   start_node a app; wait_ready $HTTP_A 120 || exit 1
@@ -651,6 +664,7 @@ case "${1:-}" in
   start)
     if [ -f "$RUN/deployed" ]; then
       running l || { start_node l l1only; wait_ready $HTTP_L 120 || exit 1; }
+      kind_services
       for n in a b c; do running $n || start_node $n app; done
       for n in a b c; do wait_ready "$(http_port $n)" 120 || exit 1; done
     else
@@ -662,7 +676,7 @@ case "${1:-}" in
   step) # <function>: one stage of a drill (stale_prepare, stale_freeze, stale_exits, stale_final), evidence appended
     FAILS=(); users=(); for i in $(seq 1 $((GW_USERS - 1))); do users+=("user$i"); done; stranger=user$GW_USERS
     "$2"; [ ${#FAILS[@]} -eq 0 ] && note "STEP $2: PASS" || note "STEP $2: FAIL (${FAILS[*]})" ;;
-  stop) for n in a b c l; do stop_node $n; done ;;
+  stop) for n in a b c l; do stop_node $n; done; kind_stop ;;
   restart-l1) stop_node l; start_node l l1only; wait_ready $HTTP_L 120 ;;
   status)
     echo "L1 slot $(l1_slot), L1 time $(l1_time_ms) ms, wall $(( $(date +%s) * 1000 )) ms; mode $(gw exit-mode 2>/dev/null)"
