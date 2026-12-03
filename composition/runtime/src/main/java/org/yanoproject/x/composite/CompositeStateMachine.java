@@ -846,14 +846,27 @@ public final class CompositeStateMachine implements AppStateMachine {
         writer.put(markerKey, profileBytes.clone());
     }
 
+    /**
+     * Removes this block's effect quota counters. Only counters that exist are deleted: deleting an absent key
+     * still changes a classic JMT root and costs snapshot budget, and the catalog includes dormant entries
+     * whose counters are never written, so an unconditional delete would make the root depend on which
+     * profiles a node has installed. Counters are incremented through this same writer, so in-block writes
+     * are visible here.
+     */
     private void clearQuotaCounters(long blockHeight, AppStateWriter writer) {
         for (ComponentBinding component : allComponents) {
             ComponentDescriptor descriptor = component.descriptor();
-            writer.delete(CompositeStateKeys.quotaKey(blockHeight, descriptor.generation()));
+            deleteIfPresent(writer, CompositeStateKeys.quotaKey(blockHeight, descriptor.generation()));
         }
         for (WorkflowBinding workflow : allWorkflows) {
             WorkflowDescriptor descriptor = workflow.descriptor();
-            writer.delete(CompositeStateKeys.workflowQuotaKey(blockHeight, descriptor));
+            deleteIfPresent(writer, CompositeStateKeys.workflowQuotaKey(blockHeight, descriptor));
+        }
+    }
+
+    private static void deleteIfPresent(AppStateWriter writer, byte[] key) {
+        if (writer.get(key).isPresent()) {
+            writer.delete(key);
         }
     }
 
