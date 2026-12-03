@@ -70,4 +70,9 @@ final class SeenMessageIds {
     int size() {
         return expiryByIdHex.size();
     }
+
+    /** A lock-free pre-check; {@link #markSeen} stays the authoritative first-sighting test. */
+    boolean contains(String messageIdHex) {
+        return expiryByIdHex.containsKey(messageIdHex);
+    }
 }
