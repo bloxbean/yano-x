@@ -76,8 +76,10 @@ import org.yanoproject.x.framework.api.appchain.transition.TransitionPlan;
 import org.yanoproject.x.walletauth.CardanoCredential;
 import org.yanoproject.x.walletauth.CoseSign1Verifier;
 import org.yanoproject.x.walletauth.IntentEnvelopeV1;
+import org.yanoproject.x.walletauth.SessionGrantV1;
 import org.yanoproject.x.walletauth.WalletAuthException;
 import org.yanoproject.x.walletauth.WalletAuthorizer;
+import org.yanoproject.x.walletauth.WalletSignatureBatch;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -531,6 +533,15 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         List<AppMessage> messages = context.messages();
         // ADR-066 D8: only a composite component with a subscribing binding ever receives a subscription.
         AfterCommitEvents.Subscription after = context.afterCommitSubscription().orElse(null);
+        // ADR-059 D13 §1: the block's wallet signatures are verified in parallel first; the loop still decides each
+        // message in order, with the same outcome (WalletSignatureBatch).
+        walletSignatures(state, messages).verifyThenRun(() -> applyMessages(context, state, block, messages, after));
+        flushSettlementBatches(state, block, effects);
+        recordBacklog(state);
+    }
+
+    private void applyMessages(AppBlockExecutionContext context, AssetAccounts.Store state, AppBlock block,
+                               List<AppMessage> messages, AfterCommitEvents.Subscription after) {
         for (int visible = 0; visible < messages.size(); visible++) {
             AppMessage message = messages.get(visible);
             String topic = message.getTopic();
@@ -569,8 +580,40 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             }
             // Every other topic (framework '~' topics included) is not this ledger's.
         }
-        flushSettlementBatches(state, block, effects);
-        recordBacklog(state);
+    }
+
+    /**
+     * The wallet and session signatures of the block's intents, for {@link WalletSignatureBatch}: each owner or
+     * rotation signature, and each session signature under the key of the grant its envelope names in the state as
+     * it stands before the first message. Anything that does not decode, or names no grant, is left to the ordered
+     * rules, as is every intent a composite component takes through its ingress.
+     */
+    private WalletSignatureBatch walletSignatures(AssetAccounts.Store state, List<AppMessage> messages) {
+        WalletSignatureBatch batch = new WalletSignatureBatch();
+        if (settings.componentId().isPresent()) return batch;
+        for (AppMessage message : messages) {
+            if (!AssetPaymentsContract.INTENT_TOPIC.equals(message.getTopic())) continue;
+            try {
+                switch (PaymentsMessageV1.decode(message.getBody())) {
+                    case PaymentsMessageV1.Owner owner -> batch.addCose(owner.coseSign1(), owner.coseKey());
+                    case PaymentsMessageV1.Rotation rotation -> {
+                        batch.addCose(rotation.currentSign1(), rotation.currentKey());
+                        batch.addCose(rotation.newSign1(), rotation.newKey());
+                    }
+                    case PaymentsMessageV1.Session session -> {
+                        if (IntentEnvelopeV1.decode(session.envelope()).authorizer()
+                                instanceof IntentEnvelopeV1.Session named) {
+                            state.get(AssetPaymentsContract.grantKey(named.grantId())).map(SessionGrantV1::decode)
+                                    .ifPresent(grant -> batch.addSession(session.envelope(), session.signature(),
+                                            grant.sessionKey()));
+                        }
+                    }
+                }
+            } catch (RuntimeException undecidedHere) {
+                // The ordered rules decide this message, exactly as without the batch.
+            }
+        }
+        return batch;
     }
 
     @Override

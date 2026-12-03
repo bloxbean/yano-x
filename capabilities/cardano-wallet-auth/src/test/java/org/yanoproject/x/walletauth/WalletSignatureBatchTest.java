@@ -1,0 +1,73 @@
+package org.yanoproject.x.walletauth;
+
+import com.bloxbean.cardano.client.crypto.KeyGenUtil;
+import org.junit.jupiter.api.Test;
+import org.yanoproject.x.walletauth.internal.WalletEd25519;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class WalletSignatureBatchTest {
+    private static final byte[] SEED = HexFormat.of().parseHex("21".repeat(32));
+    private static final byte[] KEY = KeyGenUtil.getPublicKeyFromPrivateKey(SEED);
+
+    @Test
+    void outcomesInsideTheBatchAreTheOrderedOutcomes() {
+        List<byte[][]> cases = new ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            byte[] message = ("intent " + i).getBytes(StandardCharsets.US_ASCII);
+            byte[] signature = WalletEd25519.sign(message, SEED);
+            if (i % 3 == 0) signature[i % 64] ^= 1;
+            cases.add(new byte[][] {message, signature});
+        }
+        WalletSignatureBatch batch = new WalletSignatureBatch();
+        cases.forEach(c -> batch.addSession(c[0], c[1], KEY));
+        assertThat(batch.size()).isGreaterThanOrEqualTo(WalletSignatureBatch.PARALLEL_THRESHOLD);
+        List<Boolean> inside = new ArrayList<>();
+        batch.verifyThenRun(() -> cases.forEach(c -> inside.add(WalletEd25519.verify(c[1], c[0], KEY))));
+        List<Boolean> ordered = cases.stream().map(c -> WalletEd25519.verifyNow(c[1], c[0], KEY)).toList();
+        assertThat(inside).isEqualTo(ordered);
+        assertThat(ordered).contains(true, false);
+    }
+
+    @Test
+    void bytesNotQueuedAreVerifiedInOrderAndQueuedBytesCannotBeChangedAfterwards() {
+        WalletSignatureBatch batch = new WalletSignatureBatch();
+        byte[] message = "queued".getBytes(StandardCharsets.US_ASCII);
+        byte[] signature = WalletEd25519.sign(message, SEED);
+        for (int i = 0; i < WalletSignatureBatch.PARALLEL_THRESHOLD; i++) batch.addSession(message, signature, KEY);
+        // The caller's arrays are copied: changing them later cannot turn a queued outcome into another one's.
+        signature[0] ^= 1;
+        byte[] other = "not queued".getBytes(StandardCharsets.US_ASCII);
+        byte[] otherSignature = WalletEd25519.sign(other, SEED);
+        List<Boolean> seen = new ArrayList<>();
+        batch.verifyThenRun(() -> {
+            seen.add(WalletEd25519.verify(signature, message, KEY));
+            seen.add(WalletEd25519.verify(otherSignature, other, KEY));
+            seen.add(WalletEd25519.verify(otherSignature, message, KEY));
+        });
+        assertThat(seen).containsExactly(false, true, false);
+    }
+
+    @Test
+    void malformedCoseIsLeftToTheOrderedRulesAndFailuresPropagate() {
+        WalletSignatureBatch batch = new WalletSignatureBatch();
+        batch.addCose(new byte[] {1, 2, 3}, new byte[] {4});
+        batch.addCose(null, null);
+        assertThat(batch.size()).isZero();
+        assertThatThrownBy(() -> batch.verifyThenRun(() -> {
+            throw new IllegalStateException("store unavailable");
+        })).isInstanceOf(IllegalStateException.class);
+        for (int i = 0; i < WalletSignatureBatch.PARALLEL_THRESHOLD; i++) {
+            batch.addSession(new byte[] {(byte) i}, new byte[64], KEY);
+        }
+        assertThatThrownBy(() -> batch.verifyThenRun(() -> {
+            throw new IllegalStateException("store unavailable");
+        })).isInstanceOf(IllegalStateException.class);
+    }
+}

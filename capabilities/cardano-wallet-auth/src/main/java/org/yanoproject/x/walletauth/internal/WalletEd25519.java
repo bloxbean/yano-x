@@ -4,6 +4,9 @@ import com.bloxbean.cardano.client.crypto.api.SigningProvider;
 import com.bloxbean.cardano.client.crypto.api.impl.BouncyCastleEd25519Verifier;
 import com.bloxbean.cardano.client.crypto.api.impl.EdDSASigningProvider;
 
+import java.util.Arrays;
+import java.util.Map;
+
 /**
  * The pinned Ed25519 acceptance rule for wallet and session signatures (ADR-059 D13 §1), the same
  * rule as {@code RoleWorkflowEd25519}. A signature is accepted exactly when, with a 64-byte
@@ -25,11 +28,53 @@ import com.bloxbean.cardano.client.crypto.api.impl.EdDSASigningProvider;
  */
 public final class WalletEd25519 {
     private static final SigningProvider ED25519 = new EdDSASigningProvider(new BouncyCastleEd25519Verifier());
+    /** Outcomes of this rule computed ahead of the ordered checks, visible to {@link #verify} on the bound thread. */
+    private static final ScopedValue<Map<Check, Boolean>> AHEAD = ScopedValue.newInstance();
+
+    /** One signature check, compared by the contents of its three byte arrays. */
+    public record Check(byte[] signature, byte[] message, byte[] publicKey) {
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof Check check && Arrays.equals(signature, check.signature)
+                    && Arrays.equals(message, check.message) && Arrays.equals(publicKey, check.publicKey);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * (31 * Arrays.hashCode(signature) + Arrays.hashCode(message)) + Arrays.hashCode(publicKey);
+        }
+    }
 
     private WalletEd25519() {
     }
 
+    /**
+     * Whether the rule accepts the signature. Inside {@link #withOutcomes} an outcome computed ahead for exactly these
+     * bytes is returned instead of computing it again; it is the same outcome, because the rule is a pure function of
+     * the bytes.
+     */
     public static boolean verify(byte[] signature, byte[] message, byte[] publicKey) {
+        if (signature == null || signature.length != 64 || message == null
+                || publicKey == null || publicKey.length != 32) {
+            return false;
+        }
+        if (AHEAD.isBound()) {
+            Boolean ahead = AHEAD.get().get(new Check(signature, message, publicKey));
+            if (ahead != null) return ahead;
+        }
+        return verifyNow(signature, message, publicKey);
+    }
+
+    /**
+     * Runs {@code action} on this thread with {@code outcomes} (each the result of {@link #verify} for its check)
+     * visible to {@link #verify}. The map must not change while {@code action} runs.
+     */
+    public static void withOutcomes(Map<Check, Boolean> outcomes, Runnable action) {
+        ScopedValue.where(AHEAD, outcomes).run(action);
+    }
+
+    /** {@link #verify}, never answered from outcomes computed ahead. */
+    public static boolean verifyNow(byte[] signature, byte[] message, byte[] publicKey) {
         if (signature == null || signature.length != 64 || message == null
                 || publicKey == null || publicKey.length != 32) {
             return false;
