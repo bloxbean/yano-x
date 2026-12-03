@@ -590,7 +590,11 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
      */
     private WalletSignatureBatch walletSignatures(AssetAccounts.Store state, List<AppMessage> messages) {
         WalletSignatureBatch batch = new WalletSignatureBatch();
-        if (settings.componentId().isPresent()) return batch;
+        if (settings.componentId().isPresent() || messages.stream().filter(message ->
+                AssetPaymentsContract.INTENT_TOPIC.equals(message.getTopic())).count()
+                < WalletSignatureBatch.PARALLEL_THRESHOLD) {
+            return batch; // checked by the ordered rules alone, without reading anything twice
+        }
         for (AppMessage message : messages) {
             if (!AssetPaymentsContract.INTENT_TOPIC.equals(message.getTopic())) continue;
             try {
