@@ -8,6 +8,7 @@ import org.julclang.ledger.TxInInfo;
 import org.julclang.ledger.TxInfo;
 import org.julclang.ledger.TxOut;
 import org.julclang.ledger.TxOutRef;
+import org.julclang.ledger.Value;
 import org.julclang.stdlib.Builtins;
 import org.julclang.stdlib.annotation.OnchainLibrary;
 import org.julclang.stdlib.lib.ValuesLib;
@@ -133,6 +134,15 @@ public final class GatewayTx {
             return inline.datum();
         }
         return invalidMode();
+    }
+
+    /**
+     * The lovelace of a value: the amount of the first token of its first policy, read positionally, as the Aiken
+     * backends' {@code lovelace_of} reads it. A ledger value always carries its ADA entry first.
+     */
+    public static BigInteger lovelaceOf(Value value) {
+        PlutusData first = Builtins.headList(Builtins.unMapData(value));
+        return Builtins.unIData(Builtins.sndPair(Builtins.headList(Builtins.unMapData(Builtins.sndPair(first)))));
     }
 
     /** The spend redeemer of {@code ref}, or {@code I -1} when it has none. */
