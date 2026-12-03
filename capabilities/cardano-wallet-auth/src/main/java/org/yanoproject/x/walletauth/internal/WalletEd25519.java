@@ -31,8 +31,20 @@ public final class WalletEd25519 {
     /** Outcomes of this rule computed ahead of the ordered checks, visible to {@link #verify} on the bound thread. */
     private static final ScopedValue<Map<Check, Boolean>> AHEAD = ScopedValue.newInstance();
 
-    /** One signature check, compared by the contents of its three byte arrays. */
-    public record Check(byte[] signature, byte[] message, byte[] publicKey) {
+    /**
+     * One signature check, compared by the contents of its three byte arrays. Its order (lexicographic over the
+     * signature, then the message, then the key) is consistent with {@code equals}, so a hash map holding checks
+     * whose hashes collide stays logarithmic per lookup.
+     */
+    public record Check(byte[] signature, byte[] message, byte[] publicKey) implements Comparable<Check> {
+        @Override
+        public int compareTo(Check other) {
+            int bySignature = Arrays.compare(signature, other.signature);
+            if (bySignature != 0) return bySignature;
+            int byMessage = Arrays.compare(message, other.message);
+            return byMessage != 0 ? byMessage : Arrays.compare(publicKey, other.publicKey);
+        }
+
         @Override
         public boolean equals(Object other) {
             return other instanceof Check check && Arrays.equals(signature, check.signature)

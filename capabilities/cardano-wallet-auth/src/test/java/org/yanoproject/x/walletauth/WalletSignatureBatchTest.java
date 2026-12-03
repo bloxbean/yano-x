@@ -6,8 +6,10 @@ import org.yanoproject.x.walletauth.internal.WalletEd25519;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -57,6 +59,39 @@ class WalletSignatureBatchTest {
         List<Boolean> serial = cases.stream().map(c -> WalletEd25519.verifyNow(c[1], c[0], KEY)).toList();
         assertThat(inside).isEqualTo(serial);
         assertThat(inside.get(3)).isTrue(); // its check ahead threw; the ordered check accepted it
+    }
+
+    @Test
+    void checksWithCollidingHashesStayDistinctAndOrdered() {
+        // A byte pair (a, -31a) adds nothing to Arrays.hashCode, so these 729 signatures share one hash.
+        List<WalletEd25519.Check> colliding = new ArrayList<>();
+        for (int a = -4; a <= 4; a++) {
+            for (int b = -4; b <= 4; b++) {
+                for (int c = -4; c <= 4; c++) {
+                    byte[] signature = new byte[64];
+                    int[] pairs = {a, b, c};
+                    for (int p = 0; p < pairs.length; p++) {
+                        signature[2 * p] = (byte) pairs[p];
+                        signature[2 * p + 1] = (byte) (-31 * pairs[p]);
+                    }
+                    colliding.add(new WalletEd25519.Check(signature, new byte[] {1}, KEY));
+                }
+            }
+        }
+        assertThat(colliding.stream().map(WalletEd25519.Check::hashCode).distinct()).hasSize(1);
+        Map<WalletEd25519.Check, Boolean> map = new HashMap<>();
+        colliding.forEach(check -> map.put(check, true));
+        assertThat(map).hasSize(colliding.size());
+        for (WalletEd25519.Check x : colliding.subList(0, 50)) {
+            for (WalletEd25519.Check y : colliding.subList(0, 50)) {
+                assertThat(Integer.signum(x.compareTo(y))).isEqualTo(-Integer.signum(y.compareTo(x)));
+                assertThat(x.compareTo(y) == 0).isEqualTo(x.equals(y));
+            }
+        }
+        WalletEd25519.Check copy = new WalletEd25519.Check(colliding.get(7).signature().clone(), new byte[] {1},
+                KEY.clone());
+        assertThat(copy.compareTo(colliding.get(7))).isZero();
+        assertThat(map).containsKey(copy);
     }
 
     @Test
