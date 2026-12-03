@@ -31,6 +31,7 @@ import org.yanoproject.x.framework.api.appchain.AppQueryPath;
 import org.yanoproject.x.framework.api.appchain.AppSubmissionRejectedException;
 import org.yanoproject.x.framework.api.appchain.FinalityCert;
 import org.yanoproject.x.framework.api.appchain.MembershipChangeRejectedException;
+import org.yanoproject.x.framework.api.appchain.PendingMessageStatus;
 import org.yanoproject.x.framework.api.appchain.PoolFullException;
 import org.yanoproject.x.framework.api.appchain.ReceivedAppMessage;
 import org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec;
@@ -71,6 +72,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 /**
@@ -980,7 +982,12 @@ public class AppChainResource {
                     "from", start, "blocks", page)).build();
         }
 
-        /** Lookup one finalized message by id: position + full content. */
+        /**
+         * Lookup one finalized message by id: position + full content. An id this node accepted but re-sequenced
+         * (ADR app-layer/008.1.1, I1.2b) answers with the finalized message under its new id and
+         * {@code resequencedFrom}, or 404 with {@code status} and {@code currentMessageId} while that is pending;
+         * an accepted id dropped as stale answers 410 {@code DROPPED_STALE}.
+         */
         @GET
         @Path("messages/{messageIdHex}")
         public Response messageById(@PathParam("messageIdHex") String messageIdHex) {
@@ -991,12 +998,76 @@ public class AppChainResource {
                 return badRequest("Invalid messageId hex");
             }
             String normalizedId = HexUtil.encodeHexString(messageId); // canonical lowercase
+            Optional<Response> finalized = finalizedMessage(messageId, null);
+            if (finalized.isPresent()) {
+                return finalized.get();
+            }
+            PendingMessageStatus pending = gateway.pendingMessageStatus(messageId).orElse(null);
+            if (pending == null) {
+                // It may have been finalized, and forgotten as pending, between the two reads.
+                return finalizedMessage(messageId, null).orElseGet(() -> notFinalized(normalizedId, null, false));
+            }
+            if (pending.state() == PendingMessageStatus.State.RESEQUENCED) {
+                Optional<Response> current = finalizedMessage(
+                        HexUtil.decodeHexString(pending.currentMessageId()), normalizedId);
+                if (current.isPresent()) {
+                    return current.get();
+                }
+            }
+            return notFinalized(normalizedId, pending, true);
+        }
+
+        /**
+         * The answer for an id with no finalized message under it. When this node accepted it (ADR 008.1.1 I1.2b)
+         * the body carries {@code status} and {@code currentMessageId}; such state is per node, in memory and best
+         * effort, so a plain 404 does not prove that an accepted message was not included under another id.
+         * {@code goneWhenStale}: answer 410 for {@code DROPPED_STALE} (message reads); proof routes keep 404.
+         */
+        private Response notFinalized(String normalizedId, PendingMessageStatus pending, boolean goneWhenStale) {
+            if (pending == null) {
+                return Response.status(Response.Status.NOT_FOUND)
+                        .entity(Map.of("error", "No finalized message with id " + normalizedId)).build();
+            }
+            boolean stale = pending.state() == PendingMessageStatus.State.DROPPED_STALE;
+            Map<String, Object> result = new LinkedHashMap<>();
+            result.put("error", stale
+                    ? "Message " + normalizedId + " was dropped as stale and can never be finalized; resubmit it"
+                    : pending.state() == PendingMessageStatus.State.RESEQUENCED
+                    ? "Message " + normalizedId + " was re-sequenced; use currentMessageId"
+                    : "No finalized message with id " + normalizedId + " yet");
+            result.put("messageId", normalizedId);
+            result.put("status", pending.state().name());
+            result.put("currentMessageId", pending.currentMessageId());
+            return Response.status(stale && goneWhenStale ? Response.Status.GONE : Response.Status.NOT_FOUND)
+                    .entity(result).build();
+        }
+
+        /**
+         * A proof route's answer for an id with no finalized message under it: the same body, always 404. When this
+         * node knows nothing about the id, the proof is read once more first: it may have been finalized, and
+         * forgotten as pending, between the two reads.
+         */
+        private Response proofNotFound(String normalizedId, Supplier<Optional<Response>> retry) {
+            byte[] messageId = HexUtil.decodeHexString(normalizedId);
+            PendingMessageStatus pending = gateway.pendingMessageStatus(messageId).orElse(null);
+            if (pending == null) {
+                return retry.get().orElseGet(() -> notFinalized(normalizedId, null, false));
+            }
+            return notFinalized(normalizedId, pending, false);
+        }
+
+        /** The finalized message under {@code messageId}, tagged with the id it was re-sequenced from, if any. */
+        private Optional<Response> finalizedMessage(byte[] messageId, String resequencedFrom) {
+            String normalizedId = HexUtil.encodeHexString(messageId);
             return gateway.messageHeight(messageId)
                     .flatMap(height -> gateway.block(height).map(b -> {
                         int index = 0;
                         for (var m : b.messages()) {
                             if (m.getMessageIdHex().equalsIgnoreCase(normalizedId)) {
                                 Map<String, Object> result = new LinkedHashMap<>();
+                                if (resequencedFrom != null) {
+                                    result.put("resequencedFrom", resequencedFrom);
+                                }
                                 result.put("messageId", m.getMessageIdHex());
                                 result.put("chainId", b.chainId());
                                 result.put("height", height);
@@ -1010,10 +1081,8 @@ public class AppChainResource {
                             index++;
                         }
                         return Response.status(Response.Status.NOT_FOUND)
-                                .entity(Map.of("error", "Message index inconsistent for " + messageIdHex)).build();
-                    }))
-                    .orElse(Response.status(Response.Status.NOT_FOUND)
-                            .entity(Map.of("error", "No finalized message with id " + messageIdHex)).build());
+                                .entity(Map.of("error", "Message index inconsistent for " + normalizedId)).build();
+                    }));
         }
 
         /** Finalized message refs on a topic, ascending (height, index). */
@@ -1620,6 +1689,11 @@ public class AppChainResource {
                 return badRequest("Message id must be 32 bytes of canonical lowercase hex");
             }
             byte[] messageId = HexUtil.decodeHexString(messageIdHex);
+            return messageProofResponse(messageId).orElseGet(() -> proofNotFound(messageIdHex,
+                    () -> messageProofResponse(messageId)));
+        }
+
+        private Optional<Response> messageProofResponse(byte[] messageId) {
             return gateway.messageInclusionProof(messageId).map(proof -> {
                 Map<String, Object> result = new LinkedHashMap<>();
                 result.put("schemaVersion", proof.schemaVersion());
@@ -1634,9 +1708,7 @@ public class AppChainResource {
                 result.put("siblings", proof.siblings().stream()
                         .map(HexUtil::encodeHexString).toList());
                 return Response.ok(result).build();
-            }).orElse(Response.status(Response.Status.NOT_FOUND)
-                    .entity(Map.of("error", "No finalized message with id "
-                            + messageIdHex)).build());
+            });
         }
 
         /** Assemble every locally available ADR-037 message proof path. */
@@ -1646,10 +1718,10 @@ public class AppChainResource {
             if (messageIdHex == null || !messageIdHex.matches("[0-9a-f]{64}")) {
                 return badRequest("Message id must be 32 bytes of canonical lowercase hex");
             }
-            return gateway.messageProofPackage(HexUtil.decodeHexString(messageIdHex))
-                    .map(value -> Response.ok(value).build())
-                    .orElse(Response.status(Response.Status.NOT_FOUND).entity(Map.of(
-                            "error", "No finalized message with id " + messageIdHex)).build());
+            byte[] messageId = HexUtil.decodeHexString(messageIdHex);
+            Supplier<Optional<Response>> read = () -> gateway.messageProofPackage(messageId)
+                    .map(value -> Response.ok(value).build());
+            return read.get().orElseGet(() -> proofNotFound(messageIdHex, read));
         }
 
         /** Profile-tagged native proof for a canonical state key. */

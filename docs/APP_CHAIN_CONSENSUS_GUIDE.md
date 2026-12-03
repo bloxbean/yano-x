@@ -92,14 +92,20 @@ business rule is a **deterministic no-op** on every member.
 A node numbers its own messages only after admission and pools and relays them
 in that order; each link to a peer keeps that order. If a slow admission could let seq N+1 be pooled before N, the
 proposer could finalize N+1 first and the replay floor would then drop N,
-although its submitter already had a 202 (ADR-008.1.1, I1.2a). Across nodes,
-gossip is still best-effort: with three or more members a receiver can see one
-sender's messages out of order, and a link can lose messages.
+although its submitter already had a 202 (ADR-008.1.1, I1.2a). Every node also
+marks seen, pools and relays an inbound message under a per-sender lock, so it
+pools and relays one sender's messages in the order it first saw them (I1.2c).
+Across nodes, gossip is still best-effort: with three or more members a
+receiver can see one sender's messages out of order, and a link or a full pool
+can lose messages. The node that answered 202 therefore watches its own
+messages: when a later message of its own is finalized first, it signs the lost
+one again under a new seq and keeps an alias from the old id (I1.2b). None of
+this changes block validity; a re-sequenced message is an ordinary envelope.
 
 The early application callback applies to local submissions on every sequenced
 machine, not inbound gossip or explicit diffusion-only mode. **202** is only a
 local acceptance acknowledgement; unexpected callback failures produce generic
-**503**, and full-pool submissions remain **429**. See the
+**503**, and submissions at the local pool limit remain **429**. See the
 [submission API contract](appchain/submission.md) for safe rejection codes,
 snapshot lifetime, and retry semantics.
 

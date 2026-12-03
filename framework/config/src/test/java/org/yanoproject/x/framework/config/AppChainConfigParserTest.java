@@ -29,6 +29,25 @@ class AppChainConfigParserTest {
                 .containsExactly(AppChainConfigParser.parse(values));
     }
 
+    /** ADR 008.1.1 I1.2b: the node-local accepted-message settings reach the runtime from flat and indexed config. */
+    @Test
+    void acceptedMessageSettingsAreForwardedFromFlatAndIndexedConfig() {
+        Map<String, Object> values = base();
+        values.put("pool.local-submit-limit-percent", 60);
+        values.put("message.resequence.max-attempts", "5");
+        values.put("message.resequence.max-per-commit", "32");
+        Map<String, Object> flat = new LinkedHashMap<>();
+        values.forEach((key, value) -> flat.put("yano.app-chain." + key, value));
+        for (AppChainConfig config : List.of(AppChainConfigParser.parseChains(flat, false).getFirst(),
+                AppChainConfigParser.parseChains(Map.of("yano.app-chain.chains", List.of(values)), false)
+                        .getFirst())) {
+            assertThat(config.pluginSettings())
+                    .containsEntry("pool.local-submit-limit-percent", "60")
+                    .containsEntry("message.resequence.max-attempts", "5")
+                    .containsEntry("message.resequence.max-per-commit", "32");
+        }
+    }
+
     @Test
     void standaloneProfileIsAdditiveAndCannotBeSilentlyOverridden() {
         Map<String, Object> values = base();

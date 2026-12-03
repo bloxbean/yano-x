@@ -91,6 +91,13 @@ public final class AppChainPropertyKeys {
     public static final String POOL_MAX_MESSAGES = "yano.app-chain.pool.max-messages";
     /** Consensus-visible sender-seq enforcement (008.1 I1.2); default false. */
     public static final String MESSAGE_ENFORCE_SENDER_SEQ = "yano.app-chain.message.enforce-sender-seq";
+    /** Share of the pool at which local submissions get 429 (ADR 008.1.1 I1.2b); node-local, default 75. */
+    public static final String POOL_LOCAL_SUBMIT_LIMIT_PERCENT = "yano.app-chain.pool.local-submit-limit-percent";
+    /** Re-sequencings of one accepted message before it is dropped as stale (I1.2b); node-local, 0..16. */
+    public static final String MESSAGE_RESEQUENCE_MAX_ATTEMPTS = "yano.app-chain.message.resequence.max-attempts";
+    /** Own orphans re-sequenced per finalized block at most (I1.2b); node-local. */
+    public static final String MESSAGE_RESEQUENCE_MAX_PER_COMMIT =
+            "yano.app-chain.message.resequence.max-per-commit";
     /** Opt-in API-key authentication for READ/SUBMIT; PRIVILEGED always requires a full key. */
     public static final String API_AUTH_ENABLED = "yano.app-chain.api.auth.enabled";
     /**

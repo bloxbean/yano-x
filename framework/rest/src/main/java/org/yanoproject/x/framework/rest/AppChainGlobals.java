@@ -204,6 +204,7 @@ public class AppChainGlobals implements RuntimeGlobalsContributor {
         globals.put(AppChainPropertyKeys.RETENTION_KEEP_BLOCKS, appChainRetentionKeepBlocks);
         globals.put(AppChainPropertyKeys.POOL_MAX_MESSAGES, appChainPoolMaxMessages);
         globals.put(AppChainPropertyKeys.MESSAGE_ENFORCE_SENDER_SEQ, appChainEnforceSenderSeq);
+        forwardAcceptedMessageKeys(globals);
         globals.put(AppChainPropertyKeys.VALIDATION_STRICT, appChainValidationStrict);
         // Dynamic plugin config is copied verbatim so extension settings can
         // be enabled from node-app config, not only through direct runtime
@@ -240,7 +241,9 @@ public class AppChainGlobals implements RuntimeGlobalsContributor {
                 "anchor.mode", "anchor.script.validator", "anchor.script.thread-policy",
                 "l1.stability-depth", "webhooks",
                 "retention.enabled", "retention.keep-blocks",
-                "pool.max-messages", "message.enforce-sender-seq"
+                "pool.max-messages", "message.enforce-sender-seq",
+                "pool.local-submit-limit-percent", "message.resequence.max-attempts",
+                "message.resequence.max-per-commit"
         };
         for (int i = 0; i < 50; i++) {
             String prefix = "yano.app-chain.chains[" + i + "].";
@@ -266,6 +269,15 @@ public class AppChainGlobals implements RuntimeGlobalsContributor {
     }
 
     private static final List<String> APP_CHAIN_DYNAMIC_PREFIXES = AppChainConfigParser.dynamicPrefixes();
+
+    /** Node-local accepted-message settings (ADR 008.1.1 I1.2b), forwarded only when set: the runtime has defaults. */
+    void forwardAcceptedMessageKeys(Map<String, Object> globals) {
+        for (String key : List.of(AppChainPropertyKeys.POOL_LOCAL_SUBMIT_LIMIT_PERCENT,
+                AppChainPropertyKeys.MESSAGE_RESEQUENCE_MAX_ATTEMPTS,
+                AppChainPropertyKeys.MESSAGE_RESEQUENCE_MAX_PER_COMMIT)) {
+            appConfig.getOptionalValue(key, String.class).ifPresent(value -> globals.put(key, value));
+        }
+    }
 
     private static boolean isAppChainDynamicKey(String property, String base) {
         return APP_CHAIN_DYNAMIC_PREFIXES.stream()

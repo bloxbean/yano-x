@@ -888,6 +888,11 @@ public final class AppLedgerStore implements AutoCloseable {
 
     // Generic system inputs have independent replay domains. Proposal-time
     // certificates must never retire a member's pending effect/governance work.
+    /** True when a topic's messages share their sender's ordinary replay domain (all but results and ticks). */
+    static boolean ordinarySeqDomain(String topic) {
+        return !ObservationTopics.RESULT.equals(topic) && !ObservationTopics.TICK.equals(topic);
+    }
+
     static String senderSeqDomain(AppMessage message) {
         String topic = message.getTopic();
         return HexUtil.encodeHexString(message.getSender())

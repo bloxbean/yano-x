@@ -933,8 +933,9 @@ public final class AppChainEngine implements AutoCloseable {
             pool.remove(List.of(message));
             return true;
         });
-        // Exclude anything already finalized (re-gossip after restart)
-        candidates.removeIf(m -> ledger.messageHeight(m.getMessageId()).isPresent());
+        // Exclude anything already finalized (re-gossip after restart), and drop it from the pool: a seq-0 copy is
+        // never purged by a floor and would otherwise hold the head of the pool
+        candidates.removeIf(m -> ledger.messageHeight(m.getMessageId()).isPresent() && pool.dropFinalized(m));
         // Apply the follower's per-message checks (consensus guide §4.2 item 10)
         // at the candidate height, so an honest leader never proposes a block
         // every follower must reject. What can never pass is dropped.
