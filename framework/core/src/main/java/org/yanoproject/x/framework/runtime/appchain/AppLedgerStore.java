@@ -103,6 +103,8 @@ public final class AppLedgerStore implements AutoCloseable {
     private final List<ColumnFamilyHandle> cfHandles = new ArrayList<>();
     private final ColumnFamilyHandle blocksCf;
     private final ColumnFamilyHandle metaCf;
+    /** In-memory copy of the durable {@link #KEY_MPF_PROOF_PRUNE_WATERMARK}; see {@link #mpfProofPruneWatermark()}. */
+    private volatile long mpfProofPruneWatermark;
     private final ColumnFamilyHandle msgsCf;
     private final ColumnFamilyHandle queryIndexCf;
     private final ColumnFamilyHandle fxRecordsCf;
@@ -201,6 +203,7 @@ public final class AppLedgerStore implements AutoCloseable {
             this.snapshotLifecycleCf = cfHandles.get(17);
             this.observationsCf = cfHandles.get(18);
             this.observationRuntimeCf = cfHandles.get(19);
+            this.mpfProofPruneWatermark = metaLong(KEY_MPF_PROOF_PRUNE_WATERMARK, 1);
             dropStaleMpfGcColumnFamilies();
             this.stateBackend = StateCommitmentProfiles.MPF.id().equals(profileId)
                     ? new MpfAuthenticatedStateBackend(
@@ -481,8 +484,13 @@ public final class AppLedgerStore implements AutoCloseable {
         return stateBackend.pruneBefore(retainFromHeight);
     }
 
+    /**
+     * The oldest height whose MPF state is still retained. Every committed-state read checks it, so it is served
+     * from memory: the durable value is loaded once at open and changes only through
+     * {@link #advanceMpfProofPruneWatermark(long)}.
+     */
     long mpfProofPruneWatermark() {
-        return metaLong(KEY_MPF_PROOF_PRUNE_WATERMARK, 1);
+        return mpfProofPruneWatermark;
     }
 
     long mpfProofGcCompletedWatermark() {
@@ -502,6 +510,7 @@ public final class AppLedgerStore implements AutoCloseable {
         } catch (RocksDBException failure) {
             throw new RuntimeException("Failed to durably advance MPF proof watermark", failure);
         }
+        mpfProofPruneWatermark = retainFromHeight;
     }
 
     void completeMpfProofGc(long retainFromHeight) {
