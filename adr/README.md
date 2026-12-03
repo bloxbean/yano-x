@@ -9,6 +9,7 @@ does not require a sibling Yano checkout.
 | [ADR-029](029-repository-split-analysis.md) | Original repository-split inventory, options, and rationale |
 | [ADR-030](refactoring/030-repository-split-yano-x-execution-plan.md) | Repository ownership, execution phases, naming, packaging, and release gates |
 | [ADR-011](app-layer/011-plugin-architecture.md) | Host/plugin SPI, catalog, compatibility, isolation, and lifecycle contract |
+| [ADR-008.1.1](app-layer/008.1.1-own-message-sender-seq-order.md) | Accepted, implemented: amends core ADR-008.1 I1.2 with invariant I1.2a — a node takes, signs, pools and relays its own sender-seqs in one ordered step after concurrent admission, so an accepted message is never dropped behind its own later seq on the submitting node (cross-node reordering and loss are ADR-060 scope) |
 | [ADR-031](app-layer/031-composable-state-machine-foundation-and-portable-proofs.md) | Reusable state-machine, capability, composition, and portable-proof contract |
 | [ADR-031.1](app-layer/031.1-declarative-event-bindings-for-composite-workflows.md) | Implemented (experimental, unreleased): declarative event bindings that compose catalog state machines into atomic cascades through a committed, restricted-CEL binding IR |
 | [ADR-031.2](app-layer/031.2-guided-declarative-binding-editor.md) | Implemented (experimental, unreleased): catalog-driven binding authoring in Studio, safe YAML round trips, CLI-authoritative validation and rehearsal explanation; no runtime or deployment authority in the editor |

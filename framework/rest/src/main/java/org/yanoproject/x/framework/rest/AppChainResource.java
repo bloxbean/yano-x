@@ -1258,7 +1258,16 @@ public class AppChainResource {
         public Response cancelEffect(@PathParam("height") long height,
                                      @PathParam("ordinal") int ordinal,
                                      @QueryParam("reason") @DefaultValue("operator-cancel") String reason) {
-            boolean cancelled = gateway.cancelEffect(height, ordinal, reason);
+            boolean cancelled;
+            try {
+                cancelled = gateway.cancelEffect(height, ordinal, reason);
+            } catch (PoolFullException busy) {
+                // Backpressure: the CANCELLED result was not pooled, so nothing was cancelled yet.
+                return Response.status(429).entity(Map.of("error", busy.getMessage())).build();
+            } catch (IllegalStateException unavailable) {
+                return Response.status(Response.Status.SERVICE_UNAVAILABLE)
+                        .entity(Map.of("error", unavailable.getMessage())).build();
+            }
             return cancelled
                     ? Response.accepted(Map.of("cancelled", true)).build()
                     : Response.status(Response.Status.CONFLICT)
