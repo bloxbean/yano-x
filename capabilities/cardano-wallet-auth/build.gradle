@@ -12,6 +12,17 @@ dependencies {
     testImplementation libs.cardano.client.lib
 }
 
+// ADR-059 D13 §1: the Ed25519 differential harness and its vectors, shared with role-workflow-contracts.
+sourceSets.test.java.srcDir 'src/ed25519Differential/java'
+sourceSets.test.resources.srcDir 'src/ed25519Differential/resources'
+
+tasks.named('test') {
+    // A long run of the differential test: -Ped25519DifferentialFamilies=N (each family is ten cases).
+    if (project.hasProperty('ed25519DifferentialFamilies')) {
+        systemProperty 'ed25519.differential.families', project.property('ed25519DifferentialFamilies')
+    }
+}
+
 java {
     sourceCompatibility = 25
     targetCompatibility = 25
