@@ -97,6 +97,11 @@ class AssetPaymentsWalletSignatureBatchTest {
                 block.add(intent(session(otherSeed, wrongKey)));
                 forged.add(wrongKey);
             }
+            // Validly signed but expired at the block's time: refused before its signature, not checked ahead.
+            IntentEnvelopeV1 expired = envelope(alice.accountId(), AssetPaymentsContract.TRANSFER, session, ++nonce,
+                    T0 + 2_500, transferBody(bob, 1));
+            block.add(intent(session(sessionSeed, expired)));
+            forged.add(expired);
             for (int i = 0; i < 5; i++) {
                 IntentEnvelopeV1 pay = envelope(alice.accountId(), AssetPaymentsContract.TRANSFER, OWNER, ++nonce,
                         EXPIRY, transferBody(bob, 1));

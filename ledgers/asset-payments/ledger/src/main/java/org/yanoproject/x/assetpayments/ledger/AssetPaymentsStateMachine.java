@@ -535,7 +535,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         AfterCommitEvents.Subscription after = context.afterCommitSubscription().orElse(null);
         // ADR-059 D13 §1: the block's wallet signatures are verified in parallel first; the loop still decides each
         // message in order, with the same outcome (WalletSignatureBatch).
-        walletSignatures(state, messages).verifyThenRun(() -> applyMessages(context, state, block, messages, after));
+        walletSignatures(state, messages, block.timestamp())
+                .verifyThenRun(() -> applyMessages(context, state, block, messages, after));
         flushSettlementBatches(state, block, effects);
         recordBacklog(state);
     }
@@ -585,10 +586,12 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     /**
      * The wallet and session signatures of the block's intents, for {@link WalletSignatureBatch}: each owner or
      * rotation signature, and each session signature under the key of the grant its envelope names in the state as
-     * it stands before the first message. Anything that does not decode, or names no grant, is left to the ordered
-     * rules, as is every intent a composite component takes through its ingress.
+     * it stands before the first message, unless the envelope is of another domain or expired at the block's time.
+     * Anything that does not decode, or names no grant, is left to the ordered rules, as is every intent a composite
+     * component takes through its ingress.
      */
-    private WalletSignatureBatch walletSignatures(AssetAccounts.Store state, List<AppMessage> messages) {
+    private WalletSignatureBatch walletSignatures(AssetAccounts.Store state, List<AppMessage> messages,
+                                                  long blockTimeMs) {
         WalletSignatureBatch batch = new WalletSignatureBatch();
         if (settings.componentId().isPresent() || messages.stream().filter(message ->
                 AssetPaymentsContract.INTENT_TOPIC.equals(message.getTopic())).count()
@@ -605,8 +608,10 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                         batch.addCose(rotation.newSign1(), rotation.newKey());
                     }
                     case PaymentsMessageV1.Session session -> {
-                        if (IntentEnvelopeV1.decode(session.envelope()).authorizer()
-                                instanceof IntentEnvelopeV1.Session named) {
+                        // An envelope of another domain or already expired is refused before its signature.
+                        IntentEnvelopeV1 envelope = IntentEnvelopeV1.decode(session.envelope());
+                        if (envelope.domain().equals(settings.intentDomain()) && blockTimeMs <= envelope.notAfterMs()
+                                && envelope.authorizer() instanceof IntentEnvelopeV1.Session named) {
                             state.get(AssetPaymentsContract.grantKey(named.grantId())).map(SessionGrantV1::decode)
                                     .ifPresent(grant -> batch.addSession(session.envelope(), session.signature(),
                                             grant.sessionKey()));
