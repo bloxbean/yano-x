@@ -1,6 +1,8 @@
 package org.yanoproject.x.composite;
 
 import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.yanoproject.x.composite.contracts.CompositeCommitmentV1;
 import org.yanoproject.x.composite.contracts.CompositeGovernanceStatusV1;
 import org.yanoproject.x.composite.contracts.CompositeProfileEpochV1;
@@ -34,6 +36,7 @@ import java.util.function.Function;
 
 /** Deterministic authenticated state protocol for ADR-015 profile epochs. */
 final class CompositeProfileGovernanceRuntime {
+    private static final Logger log = LoggerFactory.getLogger(CompositeProfileGovernanceRuntime.class);
     private static final int PROPOSAL_CODEC_VERSION = 1;
     private static final int MAX_PROPOSAL_STATE_BYTES = 72 * 1024;
     private static final int DRAIN_CODEC_VERSION = 1;
@@ -447,6 +450,8 @@ final class CompositeProfileGovernanceRuntime {
                     CompositeProfileCodec.decode(proposal.profileBytes()), proposal.begin.activationHeight());
             return true;
         } catch (IllegalArgumentException refused) {
+            log.warn("Composite profile proposal for target {} is voided at scheduling: {}",
+                    HexFormat.of().formatHex(proposal.begin.targetProfileDigest()), refused.getMessage());
             return false;
         }
     }
@@ -489,7 +494,11 @@ final class CompositeProfileGovernanceRuntime {
         // floor) is never retired, so it stays in every target profile, open-ended.
         for (ComponentDescriptor oldDescriptor : base.components()) {
             var product = catalog.componentProducts().get(oldDescriptor.generation());
-            if (product == null || !product.product().retainsCustody()) continue;
+            if (product == null) {
+                // A missing executable can only stop this node, never void the proposal.
+                throw new IllegalStateException("component product is absent: " + oldDescriptor.generation());
+            }
+            if (!product.product().retainsCustody()) continue;
             // Active from the transition height on and open-ended: a replacement starting later leaves a gap.
             // Codex P3: and the replacement retains custody itself, so a later transition cannot retire it.
             boolean retained = target.components().stream().anyMatch(candidate ->
@@ -505,7 +514,7 @@ final class CompositeProfileGovernanceRuntime {
         Function<ComponentDescriptor, AppStateMachine> products = descriptor -> {
                     var product = catalog.componentProducts().get(descriptor.generation());
                     if (product == null) {
-                        throw new IllegalArgumentException("component product is absent: " + descriptor.generation());
+                        throw new IllegalStateException("component product is absent: " + descriptor.generation());
                     }
                     return product.product();
                 };
