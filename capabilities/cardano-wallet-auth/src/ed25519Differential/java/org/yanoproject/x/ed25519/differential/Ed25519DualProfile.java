@@ -1,7 +1,6 @@
 package org.yanoproject.x.ed25519.differential;
 
 import com.bloxbean.cardano.client.crypto.api.SigningProvider;
-import com.bloxbean.cardano.client.crypto.api.impl.BouncyCastleEd25519Verifier;
 import com.bloxbean.cardano.client.crypto.api.impl.EdDSASigningProvider;
 
 import java.security.KeyFactory;
@@ -12,15 +11,17 @@ import java.security.spec.X509EncodedKeySpec;
 
 /**
  * The reference for the differential test: the Ed25519 acceptance rule of ADR-059 D13 §1 as first built, kept here
- * only as a test oracle. A signature is accepted only if the JDK's SunEC verifier and CCL's pinned BouncyCastle
- * verifier both accept it. This is the code {@code WalletEd25519} and {@code RoleWorkflowEd25519} ran before the
- * SunEC pass was dropped, with the CCL verifier pinned as it is in production.
+ * only as a test oracle. A signature is accepted only if the JDK's SunEC verifier and CCL's verifier both accept it.
+ * This is literally the code {@code WalletEd25519} and {@code RoleWorkflowEd25519} ran before the SunEC pass was
+ * dropped: {@code new EdDSASigningProvider()}, which verifies with CCL's global {@code CryptoConfiguration} verifier.
+ * The comparison therefore holds under CCL's default configuration (its {@code BouncyCastleEd25519Verifier}), which
+ * no production code here changes; production now pins that verifier.
  */
 public final class Ed25519DualProfile {
     private static final byte[] X509_PREFIX = {
             0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00
     };
-    private static final SigningProvider CCL = new EdDSASigningProvider(new BouncyCastleEd25519Verifier());
+    private static final SigningProvider CCL = new EdDSASigningProvider();
     private static final Provider SUN_EC = sunEc();
 
     private Ed25519DualProfile() {

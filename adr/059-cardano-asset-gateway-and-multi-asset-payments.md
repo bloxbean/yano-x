@@ -2124,7 +2124,9 @@ required the JDK's SunEC verifier to accept. SunEC's checks are each implied by 
 `BouncyCastleEd25519Verifier`, pinned rather than read from CCL's replaceable global
 configuration. A differential test against the dual profile, over the RFC 8032, Wycheproof,
 ed25519-speccheck and libsodium-verdict vectors and a seeded random and mutated corpus, finds no
-input on which they disagree.
+input on which they disagree. The equivalence is exact under CCL's default configuration: the dual
+profile read CCL's replaceable global verifier (by default this same `BouncyCastleEd25519Verifier`),
+which no production code here sets; the pin removes that dependence.
 
 **2. Credential binding and accounts** (B-F12)
 

@@ -19,8 +19,9 @@ import java.util.Map;
  *       {@code R} byte for byte (the cofactorless equation, so {@code R} is canonical too).</li>
  * </ul>
  * CCL's {@link BouncyCastleEd25519Verifier} decides it, pinned rather than read from the
- * replaceable global {@code CryptoConfiguration} verifier. This is the acceptance of the earlier
- * dual profile, which also required the JDK's SunEC verifier to accept: SunEC's checks (S below
+ * replaceable global {@code CryptoConfiguration} verifier. Under CCL's default configuration
+ * (which the earlier code read, and no production code here changes) this is the acceptance of the
+ * earlier dual profile, which also required the JDK's SunEC verifier to accept: SunEC's checks (S below
  * L, canonical {@code y} for {@code A} and {@code R}, no {@code x = 0} with the sign bit set, and
  * the cofactorless equation) are each implied by the rule above, so the second pass never
  * rejected a signature this rule accepts. The differential test in this module's tests checks

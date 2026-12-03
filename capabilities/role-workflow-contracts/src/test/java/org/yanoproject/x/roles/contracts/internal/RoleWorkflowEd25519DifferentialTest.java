@@ -4,9 +4,9 @@ import org.junit.jupiter.api.Test;
 import org.yanoproject.x.ed25519.differential.Ed25519Differential;
 
 /**
- * {@link RoleWorkflowEd25519} against the earlier dual profile (the JDK's SunEC verifier and CCL's pinned verifier
- * both accepting), over published edge-case vectors and a seeded random and mutated corpus. They
- * must agree on every input (ADR-059 D13 §1).
+ * {@link RoleWorkflowEd25519} against the earlier dual profile (the JDK's SunEC verifier and CCL's verifier both
+ * accepting, under CCL's default configuration), over published edge-case vectors and a seeded
+ * random and mutated corpus. They must agree on every input (ADR-059 D13 §1).
  */
 class RoleWorkflowEd25519DifferentialTest {
     @Test

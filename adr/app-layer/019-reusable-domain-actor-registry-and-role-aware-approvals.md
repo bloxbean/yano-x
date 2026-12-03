@@ -337,7 +337,10 @@ and the encoding of `SB - kA` equal to `R` byte for byte (cofactorless). Each
 SunEC check is implied by that rule, so the second pass was removed. A
 differential test against the dual profile (`src/ed25519Differential` in
 `capabilities/cardano-wallet-auth`, also run by `role-workflow-contracts`)
-shows identical verdicts; see ADR-059 D13 §1. Preferred definite CBOR is
+shows identical verdicts under CCL's default configuration: the dual profile
+read CCL's replaceable global verifier (by default this same verifier), which
+no production code here sets, and the pin removes that dependence; see ADR-059
+D13 §1. Preferred definite CBOR is
 required, and every set-like array must already use its frozen sorted order;
 decoders reject rather than normalize alternative bytes.
 

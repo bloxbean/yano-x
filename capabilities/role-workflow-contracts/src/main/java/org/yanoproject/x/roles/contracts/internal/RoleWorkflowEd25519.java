@@ -12,9 +12,10 @@ import org.yanoproject.x.roles.contracts.RoleWorkflowResultCode;
  * libsodium's small-order encodings; {@code A} the canonical encoding of a curve point; and the
  * encoding of {@code SB - kA} equal to {@code R} byte for byte (cofactorless). CCL's
  * {@link BouncyCastleEd25519Verifier} decides it, pinned rather than read from the replaceable
- * global {@code CryptoConfiguration} verifier. It accepts exactly what the earlier dual profile
- * (the JDK's SunEC verifier and CCL's both accepting) accepted; the differential test in this
- * module's tests checks the two against each other.
+ * global {@code CryptoConfiguration} verifier. Under CCL's default configuration it accepts
+ * exactly what the earlier dual profile (the JDK's SunEC verifier and CCL's global verifier both
+ * accepting) accepted; the differential test in this module's tests checks the two against each
+ * other.
  */
 public final class RoleWorkflowEd25519 {
     private static final SigningProvider ED25519 = new EdDSASigningProvider(new BouncyCastleEd25519Verifier());
