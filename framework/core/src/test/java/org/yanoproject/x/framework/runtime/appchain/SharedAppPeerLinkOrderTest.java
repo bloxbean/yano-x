@@ -1,13 +1,17 @@
 package org.yanoproject.x.framework.runtime.appchain;
 
 import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
+import com.bloxbean.cardano.yaci.core.protocol.appmsg.n2n.AppMsgSubmissionAgent;
 import com.bloxbean.cardano.yaci.core.protocol.appmsg.n2n.AppMsgSubmissionConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.slf4j.LoggerFactory;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -85,6 +89,44 @@ class SharedAppPeerLinkOrderTest {
         assertThat(fallback.received()).containsExactly(queued, next);
     }
 
+    /**
+     * ADR-060 D1: with the shared agent's ordinary lane full, a priority topic passes the held-back ordinary
+     * messages and lands in the priority lane at once; the ordinary ones still arrive in order.
+     */
+    @Test
+    void priorityTopicBypassesAFullSharedOrdinaryLane() throws Exception {
+        AgentBackedTransport transport = new AgentBackedTransport(3);
+        SharedAppPeerLink link = link(transport, () -> new RecordingLink(null));
+        for (int i = 1; i <= 5; i++) {
+            link.enqueue(message(i, "app/topic"));
+        }
+        assertThat(transport.ordinarySeqs()).containsExactly(1L, 2L, 3L);
+
+        AppMessage vote = message(100, "~consensus/vote");
+        link.enqueue(vote);
+        assertThat(transport.agent.getPriorityQueueSize()).isEqualTo(1);
+        assertThat(transport.ordinarySeqs()).containsExactly(1L, 2L, 3L);
+
+        List<Long> delivered = new ArrayList<>(transport.acknowledgeOrdinary());
+        link.ensureConnectedAsync();                // the periodic tick re-offers the held-back head
+        delivered.addAll(transport.acknowledgeOrdinary());
+        assertThat(delivered).containsExactly(1L, 2L, 3L, 4L, 5L);
+    }
+
+    private static AppMessage message(int sequence, String topic) {
+        byte[] id = new byte[32];
+        ByteBuffer.wrap(id).putInt(28, sequence);
+        return AppMessage.builder()
+                .messageId(id)
+                .chainId("c1")
+                .topic(topic)
+                .sender(new byte[32])
+                .senderSeq(sequence)
+                .expiresAt(System.currentTimeMillis() / 1000 + 600)
+                .body(("m" + sequence).getBytes(StandardCharsets.UTF_8))
+                .build();
+    }
+
     private static SharedAppPeerLink link(SharedAppTransport transport,
                                           Supplier<AppPeerLink> fallback) {
         return new SharedAppPeerLink(transport, KEY, KEY, fallback, 0, LoggerFactory.getLogger("test"));
@@ -134,6 +176,53 @@ class SharedAppPeerLinkOrderTest {
             synchronized (accepted) {
                 return List.copyOf(accepted);
             }
+        }
+    }
+
+    /** Shared session backed by a real agent with a small ordinary lane, offered as SharedAppTransport does. */
+    private static final class AgentBackedTransport extends SharedAppTransport {
+        private final int ordinaryLimit;
+        final AppMsgSubmissionAgent agent;
+
+        AgentBackedTransport(int ordinaryLimit) {
+            this(AppMsgSubmissionConfig.builder().chainIds(Set.of("c1"))
+                    .maxPendingMessages(ordinaryLimit)
+                    .priority(m -> AppChainSystemTopics.isPriorityDiffusion(m.getTopic()))
+                    .build());
+        }
+
+        private AgentBackedTransport(AppMsgSubmissionConfig config) {
+            super(config, Set.of(KEY), LoggerFactory.getLogger("agent-backed-transport"));
+            this.ordinaryLimit = config.getMaxPendingMessages();
+            this.agent = new AppMsgSubmissionAgent(config);
+        }
+
+        @Override
+        boolean isUp(String endpointKey) {
+            return true;
+        }
+
+        @Override
+        AgentOffer.Result enqueue(String endpointKey, AppMessage message) {
+            return AgentOffer.offer(agent, message, ordinaryLimit);
+        }
+
+        @SuppressWarnings("unchecked")
+        private Map<Object, AppMessage> ordinaryLane() throws Exception {
+            var field = AppMsgSubmissionAgent.class.getDeclaredField("pendingOrdinary");
+            field.setAccessible(true);
+            return (Map<Object, AppMessage>) field.get(agent);
+        }
+
+        List<Long> ordinarySeqs() throws Exception {
+            return ordinaryLane().values().stream().map(AppMessage::getSenderSeq).toList();
+        }
+
+        /** Stands in for the peer acknowledging the whole ordinary lane; returns the seqs in order. */
+        List<Long> acknowledgeOrdinary() throws Exception {
+            List<Long> seqs = ordinarySeqs();
+            ordinaryLane().clear();
+            return seqs;
         }
     }
 

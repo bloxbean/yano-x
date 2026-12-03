@@ -69,6 +69,8 @@ Notes on these values:
   - A message already in the queue is still handed to the live Yaci agent. Proposal
     re-gossip and observation re-diffusion re-send on purpose, and the agent may have
     rejected the first copy because a lane was full.
+  - Ordinary messages are held back in order while the agent's ordinary lane is full (ADR
+    008.1.1), and a re-send waits while any are held back. Priority topics bypass the hold-back.
   - A reconnect re-offers ordinary messages in arrival order, so a sender's seqs stay in
     order. It re-offers only the 256 most recent consensus and anchor envelopes, newest
     first: older rounds are finalized or re-gossiped, and stale proposals would otherwise

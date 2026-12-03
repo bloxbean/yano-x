@@ -22,6 +22,8 @@ import org.yanoproject.x.framework.api.appchain.AppChainConfig;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -30,6 +32,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.LongStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -295,6 +298,118 @@ class AppPeerClientLifecycleTest {
         }
     }
 
+    /** ADR-060 D1: priority topics are never held back behind ordinary messages waiting for lane room. */
+    @Test
+    void priorityTopicBypassesHeldBackOrdinaryMessages() throws Exception {
+        CapturingTransportFactory factory = new CapturingTransportFactory();
+        AppPeerClient client = laneClient(factory, 3);
+        try {
+            client.ensureConnected();
+            negotiate(factory);
+            for (int i = 1; i <= 5; i++) {
+                client.enqueue(message(i));
+            }
+            assertThat(queuedSeqs(factory.appMsgAgent)).containsExactly(1L, 2L, 3L);
+
+            AppMessage vote = message(100, "~consensus/vote");
+            client.enqueue(vote);
+            assertThat(priorityLane(factory.appMsgAgent).values()).containsExactly(vote);
+            assertThat(queuedSeqs(factory.appMsgAgent)).containsExactly(1L, 2L, 3L);
+
+            List<Long> delivered = new ArrayList<>(acknowledge(factory.appMsgAgent, 3));
+            client.keepAliveTick();
+            delivered.addAll(acknowledge(factory.appMsgAgent, 3));
+            assertThat(delivered).containsExactly(1L, 2L, 3L, 4L, 5L);
+        } finally {
+            client.shutdown();
+        }
+    }
+
+    /**
+     * A reconnect re-offers more ordinary messages than the lane holds: all arrive in seq order across retries,
+     * none skipped, while the newest priority entries go first, capped at 256.
+     */
+    @Test
+    void reconnectReoffersOrdinaryInOrderAcrossRetriesAndNewestPriorityFirst() throws Exception {
+        CapturingTransportFactory factory = new CapturingTransportFactory();
+        AppPeerClient client = laneClient(factory, 3);
+        try {
+            client.ensureConnected();
+            negotiate(factory);
+            for (int i = 1; i <= 300; i++) {
+                if (i <= 10) {
+                    client.enqueue(message(i));
+                }
+                client.enqueue(message(1000 + i, "~anchor/sig"));
+            }
+
+            reconnect(factory);
+
+            List<Long> priority = priorityLane(factory.appMsgAgent).values().stream()
+                    .map(AppMessage::getSenderSeq).toList();
+            assertThat(priority).hasSize(256);
+            assertThat(priority.getFirst()).isEqualTo(1300L);
+            assertThat(priority.getLast()).isEqualTo(1045L);
+            assertThat(priority).isSortedAccordingTo(Comparator.reverseOrder());
+
+            List<Long> delivered = drain(client, factory.appMsgAgent);
+            assertThat(delivered).containsExactlyElementsOf(LongStream.rangeClosed(1, 10).boxed().toList());
+        } finally {
+            client.shutdown();
+        }
+    }
+
+    /** A held-back head evicted from the reconnect cache leaves the hold-back too: loss only, never reorder. */
+    @Test
+    void evictionOfAHeldBackHeadKeepsDeliverySorted() throws Exception {
+        CapturingTransportFactory factory = new CapturingTransportFactory();
+        AppPeerClient client = laneClient(factory, 3);
+        try {
+            client.ensureConnected();
+            negotiate(factory);
+            int total = AppPeerClient.REPLAY_QUEUE_LIMIT + 5;
+            for (int i = 1; i <= total; i++) {
+                client.enqueue(message(i));
+            }
+            // 1..3 are on the agent; the cache evicted 1..5, so the held-back 4 and 5 are gone with it.
+            List<Long> delivered = drain(client, factory.appMsgAgent);
+
+            assertThat(delivered).isSorted().doesNotContain(4L, 5L).startsWith(1L, 2L, 3L, 6L);
+            assertThat(delivered).hasSize(total - 2).endsWith((long) total);
+        } finally {
+            client.shutdown();
+        }
+    }
+
+    /** Acknowledges whole lanes and ticks until nothing is held back; returns ordinary seqs in delivery order. */
+    private static List<Long> drain(AppPeerClient client, AppMsgSubmissionAgent agent) throws Exception {
+        List<Long> delivered = new ArrayList<>();
+        while (true) {
+            List<Long> batch = acknowledge(agent, ordinaryLane(agent).size());
+            if (batch.isEmpty()) {
+                return delivered;
+            }
+            delivered.addAll(batch);
+            client.keepAliveTick();
+        }
+    }
+
+    /** Dedicated client whose agent has an ordinary lane of {@code ordinaryLimit} and the production priority lane. */
+    private static AppPeerClient laneClient(CapturingTransportFactory factory, int ordinaryLimit) {
+        return new AppPeerClient(
+                new AppChainConfig.AppPeer("127.0.0.1", 3001),
+                42,
+                AppMsgSubmissionConfig.builder().chainIds(Set.of("c1"))
+                        .maxPendingMessages(ordinaryLimit)
+                        .priority(m -> AppChainSystemTopics.isPriorityDiffusion(m.getTopic()))
+                        .build(),
+                null,
+                LOG,
+                factory,
+                () -> { },
+                () -> { });
+    }
+
     /** The agent's ordinary lane, in arrival order. */
     @SuppressWarnings("unchecked")
     private static Map<Object, AppMessage> ordinaryLane(AppMsgSubmissionAgent agent) throws Exception {
@@ -307,13 +422,23 @@ class AppPeerClientLifecycleTest {
         return ordinaryLane(agent).values().stream().map(AppMessage::getSenderSeq).toList();
     }
 
-    /** Stands in for the peer acknowledging the oldest {@code count} ordinary messages. */
-    private static void acknowledge(AppMsgSubmissionAgent agent, int count) throws Exception {
+    /** The agent's priority lane, in arrival order. */
+    @SuppressWarnings("unchecked")
+    private static Map<Object, AppMessage> priorityLane(AppMsgSubmissionAgent agent) throws Exception {
+        var field = AppMsgSubmissionAgent.class.getDeclaredField("pendingPriority");
+        field.setAccessible(true);
+        return (Map<Object, AppMessage>) field.get(agent);
+    }
+
+    /** Stands in for the peer acknowledging the oldest {@code count} ordinary messages; returns their seqs. */
+    private static List<Long> acknowledge(AppMsgSubmissionAgent agent, int count) throws Exception {
+        List<Long> acknowledged = new ArrayList<>();
         Iterator<AppMessage> oldest = ordinaryLane(agent).values().iterator();
-        for (int i = 0; i < count; i++) {
-            oldest.next();
+        for (int i = 0; i < count && oldest.hasNext(); i++) {
+            acknowledged.add(oldest.next().getSenderSeq());
             oldest.remove();
         }
+        return acknowledged;
     }
 
     @Test
@@ -365,17 +490,25 @@ class AppPeerClientLifecycleTest {
         return message(sequence, ("message-" + sequence).getBytes(StandardCharsets.UTF_8));
     }
 
+    private static AppMessage message(int sequence, String topic) {
+        return message(sequence, topic, ("message-" + sequence).getBytes(StandardCharsets.UTF_8));
+    }
+
     private static AppMessage message(int sequence, int bodyBytes) {
         return message(sequence, new byte[bodyBytes]);
     }
 
     private static AppMessage message(int sequence, byte[] body) {
+        return message(sequence, "test", body);
+    }
+
+    private static AppMessage message(int sequence, String topic, byte[] body) {
         byte[] id = new byte[32];
         ByteBuffer.wrap(id).putInt(28, sequence);
         return AppMessage.builder()
                 .messageId(id)
                 .chainId("c1")
-                .topic("test")
+                .topic(topic)
                 .sender(new byte[32])
                 .senderSeq(sequence)
                 .expiresAt(System.currentTimeMillis() / 1000 + 600)
