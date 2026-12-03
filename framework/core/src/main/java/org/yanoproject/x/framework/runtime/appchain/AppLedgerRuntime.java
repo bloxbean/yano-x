@@ -5091,8 +5091,8 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             boolean existingStore = Files.exists(Path.of(ledgerPath, "CURRENT"));
             AppLedgerStore ledgerStore = new AppLedgerStore(
                     ledgerPath, log, stateCommitmentIdentity);
-            this.ledger = ledgerStore;
             pool.clearFloors(); // floors cached from a previous (or restored-over) ledger must not be reused
+            this.ledger = ledgerStore;
             verifyOperatingProfile(ledgerStore, existingStore);
             // Integrity check catches a corrupt/partial restore (E5.3) at startup.
             if (!ledgerStore.stateBackend().verifyIntegrity().valid()) {

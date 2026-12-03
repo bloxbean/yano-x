@@ -107,6 +107,10 @@ finalized; a lost message with no later one behind it expires at its TTL.
 When the network is saturated, the node answers **429** instead of **202**:
 local submissions stop at the local submission limit, so the remaining room in
 every member's pool is kept for relayed copies.
+Governance commands, privileged commands and effect cancels are never refused
+because the node already tracks as many accepted messages as its pool holds. In
+that state they are pooled but not sequenced again if they are lost, so resubmit
+them if they do not finalize.
 
 A finalized business rejection is different from an early **400**: its message
 ID is already consumed. Submit a new signed envelope to retry after correcting
