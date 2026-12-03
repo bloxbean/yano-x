@@ -357,9 +357,9 @@ a single-chain convenience.
 | Method & path | Purpose |
 |---|---|
 | `GET /chains` | Hosted chains: `[{chainId, tipHeight, stateRoot}]`. |
-| `POST /messages` | Submit a message. Body: `{"topic": "...", "body": "<text>"}` or `{"topic": "...", "bodyHex": "<hex bytes>"}`. Returns `202` with the content-derived `messageId`. |
+| `POST /messages` | Submit a message. Body: `{"topic": "...", "body": "<text>"}` or `{"topic": "...", "bodyHex": "<hex bytes>"}`. Returns `202` with the content-derived `messageId`: the node keeps the message in play until it is final or expires, unless it restarts (§4). |
 | `GET /messages?limit=100&topic=...` | Recently accepted messages (local + peer), with sender, sequence, body hex, source. |
-| `GET /messages/{messageIdHex}` | One finalized message: position (`height`, `index`) + full content (§15). |
+| `GET /messages/{messageIdHex}` | One finalized message: position (`height`, `index`) + full content (§15). For an id this node re-sequenced, the message under its new id with `resequencedFrom`; `404` while not final (with `status` and `currentMessageId` when this node accepted it); `410` `DROPPED_STALE` for an accepted id that can never be final (§4). |
 | `GET /messages/by-topic/{topic}?fromHeight=&limit=` | Finalized message refs on a topic, ascending (§15). |
 | `GET /messages/by-sender/{senderHex}?fromHeight=&limit=` | Finalized message refs from a member key, ascending (§15). |
 | `GET /status` | Chain status: role, tip height, state root, pool size, peer connectivity, counters, anchor + sink progress. |
@@ -387,14 +387,33 @@ Submission notes:
   (default 600) — an unfinalized message expires out of the pool after that.
 - Topics starting with `~` are reserved (consensus/system traffic).
 - **Backpressure**: when the pending pool (`pool.max-messages`, default
-  10 000) is full, `POST /messages` returns **429** and the message is
-  neither stored nor relayed — back off and retry. Inbound gossip dropped by
-  a full pool is counted in `GET /status` under `drops.pool_full`
-  (never an error: the sender's own node already holds the message).
+  10 000) holds `pool.local-submit-limit-percent` of its capacity (default
+  75%), `POST /messages` returns **429** and the message is neither stored
+  nor relayed — back off and retry. Counted as `drops.pool_soft_limit`. The
+  remaining room is for relayed copies of other members' messages, which may
+  fill the pool; inbound gossip dropped by a full pool is counted under
+  `drops.pool_full`. Governance, privileged commands and effect results are
+  not held to the local limit.
+- **What 202 means**: this node checked the message, signed it, holds it in
+  memory, has offered it to its peers, and keeps it in play until it is
+  finalized or its TTL runs out, unless this node restarts first (pending
+  messages are in memory only). If gossip loses it and a later message from
+  this node is finalized first, the node signs the same topic, body and
+  expiry again under a new seq (counted as `drops.own_orphaned` and
+  `ownMessages.resequenced`, logged with the old id and seq). The message id
+  then changes, and `GET /messages/{id}` on this node points to the new id.
+  Ids your application puts in the body, such as a payment's intent id, never
+  change. After `message.resequence.max-attempts` re-sequencings (default 3)
+  the node gives up and `GET /messages/{id}` answers **410** `DROPPED_STALE`.
+  A lost message with no later message from this node behind it expires at
+  its TTL. 202 is not finality: wait for the message, or for payments the
+  receipt by intent id, and resubmit if it is not final within its TTL.
 - **Replay protection (sender-seq)**: every envelope carries a per-sender
   sequence number. A message whose seq is at or below the sender's last
   *finalized* seq is a replay — rejected at admission on every ledger node
-  (counted as `drops.stale_seq`). Gaps are allowed and meaningless (seqs are
+  (counted as `drops.stale_seq`). After each commit every node also drops
+  pooled messages at or below the floors the block raised
+  (`drops.stale_purged`). Gaps are allowed and meaningless (seqs are
   wall-clock-seeded so restarts never reuse one); the seq does **not** define
   ordering — the sequencer does. With `message.enforce-sender-seq: true`
   the rule also becomes consensus-visible: followers reject any block whose
@@ -1007,6 +1026,9 @@ Flat (single-chain) keys. The same suffixes apply per chain under
 | `l1.stability-depth` | `0` | Depth of the stable L1 reference in app blocks (0 = off). When > 0, followers verify each proposal's L1 ref against their **own** L1 view (monotonic, hash-matched at depth; brief proposer lead is retried, a fabricated ref is rejected fail-closed) and the node refuses to start without an L1 event feed |
 | `pool.max-messages` | `10000` | Pending-pool capacity; a full pool returns 429 on submit and drops (counted) inbound gossip (§4) |
 | `message.enforce-sender-seq` | `false` | Consensus-visible sender-seq rule: followers reject blocks with stale/duplicate per-sender seqs (§4). Must match on all members |
+| `pool.local-submit-limit-percent` | `75` | Node-local: share of `pool.max-messages` at which local submissions get 429; relayed copies may fill the rest (§4) |
+| `message.resequence.max-attempts` | `3` | Node-local: how often this node signs one accepted message again after a later own message was finalized first; `0` disables (§4) |
+| `message.resequence.max-per-commit` | `256` | Node-local: own orphans re-sequenced per finalized block at most; the rest wait for the next block (§4) |
 | `effects.enabled` | `false` | Enable the effect system (§17). **Consensus-affecting — must match on all members**; also all `effects.*` caps and gate/commitment keys below |
 | `effects.max-per-block` / `max-payload-bytes` / `max-expiry-blocks` / `result-window-blocks` | `256` / `16384` / `100000` / `100000` | Deterministic emission caps and result-incorporation window (§17.1); payload bytes are capped at 16 MiB—use payload-by-hash for larger bodies |
 | `effects.default-gate` | `app-final` | `app-final` \| `l1-anchored` \| `zk-settled` — when emitted effects become executable (§17.4) |

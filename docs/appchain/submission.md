@@ -7,9 +7,9 @@ Authentication and topic permissions still apply.
 
 | Response | Meaning | Next step |
 |---|---|---|
-| **202** with `messageId` | Locally admitted, retained, and offered for diffusion | Wait for inclusion and inspect the application's result; this is not finality or business success |
+| **202** with `messageId` | Locally admitted, retained, and offered for diffusion; this node keeps it in play until it is finalized or expires (see [What 202 promises](#what-202-promises)) | Wait for inclusion and inspect the application's result; this is not finality or business success |
 | **400** with `code` (and sometimes `details`) | The selected application rejected local admission before pool retention or relay | Correct the command or applicable configuration before submitting again |
-| **429** | The local pending pool is full; the message was not relayed | Retry after backpressure clears |
+| **429** | The local pending pool reached its local submission limit (`pool.local-submit-limit-percent`, 75% of `pool.max-messages` by default) or is full; the message was not relayed | Retry after backpressure clears |
 | **503** | Application admission is unavailable, the chain is stopped/paused, or this node is not a member at the next height (for example a joiner whose membership epoch is scheduled but not yet active) | Investigate node health and operator diagnostics before retrying; a joiner can submit once status `memberActiveForNextBlock` is `true` |
 
 Malformed HTTP input and envelope limits can also produce **400** through the
@@ -69,6 +69,32 @@ State can change between submission and selection. A message accepted locally
 may therefore never be included, and even an included message can fail an
 application rule. Check inclusion and the application's receipt/state rather
 than treating **202** as success.
+
+### What 202 promises
+
+**202** means this node checked the message, signed it, holds it in memory and
+offered it to its peers, and that it keeps the message in play until it is
+finalized or its TTL (`default-ttl-seconds`, 600 s by default) runs out,
+unless this node restarts first. Pending messages live in memory only: a
+**202** does not survive a restart of the node that gave it.
+
+Gossip is best-effort, so a peer can lose the relayed copy (for example when
+its pool is full). Once a later message from this node is finalized first, the
+lost one can never be finalized under its seq. The node then signs the same
+topic, body and expiry again under a new seq, pools it and relays it. Its
+message ID changes; `GET /messages/{oldId}` on this node then answers with the
+finalized message under its new ID (`resequencedFrom` names the old one), or
+**404** with `status: RESEQUENCED` and `currentMessageId` while it is pending.
+IDs your application puts in the body, such as a payment's intent ID, never
+change. A message is sequenced again at most `message.resequence.max-attempts`
+times (default 3); after that, and when that setting is 0,
+`GET /messages/{id}` answers **410** with `status: DROPPED_STALE`: resubmit it.
+Re-sequencing starts only once a later message from this node is finalized; a
+lost message with no later one behind it expires at its TTL.
+
+When the network is saturated, the node answers **429** instead of **202**:
+local submissions stop at the local submission limit, so the remaining room in
+every member's pool is kept for relayed copies.
 
 A finalized business rejection is different from an early **400**: its message
 ID is already consumed. Submit a new signed envelope to retry after correcting
