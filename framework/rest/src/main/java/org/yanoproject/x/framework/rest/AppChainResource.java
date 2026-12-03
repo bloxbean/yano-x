@@ -31,6 +31,7 @@ import org.yanoproject.x.framework.api.appchain.AppQueryPath;
 import org.yanoproject.x.framework.api.appchain.AppSubmissionRejectedException;
 import org.yanoproject.x.framework.api.appchain.FinalityCert;
 import org.yanoproject.x.framework.api.appchain.MembershipChangeRejectedException;
+import org.yanoproject.x.framework.api.appchain.PendingMessageStatus;
 import org.yanoproject.x.framework.api.appchain.PoolFullException;
 import org.yanoproject.x.framework.api.appchain.ReceivedAppMessage;
 import org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec;
@@ -980,7 +981,12 @@ public class AppChainResource {
                     "from", start, "blocks", page)).build();
         }
 
-        /** Lookup one finalized message by id: position + full content. */
+        /**
+         * Lookup one finalized message by id: position + full content. An id this node accepted but re-sequenced
+         * (ADR app-layer/008.1.1, I1.2b) answers with the finalized message under its new id and
+         * {@code resequencedFrom}, or 404 with {@code status} and {@code currentMessageId} while that is pending;
+         * an accepted id dropped as stale answers 410 {@code DROPPED_STALE}.
+         */
         @GET
         @Path("messages/{messageIdHex}")
         public Response messageById(@PathParam("messageIdHex") String messageIdHex) {
@@ -991,12 +997,45 @@ public class AppChainResource {
                 return badRequest("Invalid messageId hex");
             }
             String normalizedId = HexUtil.encodeHexString(messageId); // canonical lowercase
+            Optional<Response> finalized = finalizedMessage(messageId, null);
+            if (finalized.isPresent()) {
+                return finalized.get();
+            }
+            PendingMessageStatus pending = gateway.pendingMessageStatus(messageId).orElse(null);
+            if (pending == null) {
+                return Response.status(Response.Status.NOT_FOUND)
+                        .entity(Map.of("error", "No finalized message with id " + messageIdHex)).build();
+            }
+            if (pending.state() == PendingMessageStatus.State.RESEQUENCED) {
+                Optional<Response> current = finalizedMessage(
+                        HexUtil.decodeHexString(pending.currentMessageId()), normalizedId);
+                if (current.isPresent()) {
+                    return current.get();
+                }
+            }
+            Map<String, Object> result = new LinkedHashMap<>();
+            result.put("error", pending.state() == PendingMessageStatus.State.DROPPED_STALE
+                    ? "Message " + normalizedId + " was dropped as stale and can never be finalized; resubmit it"
+                    : "No finalized message with id " + normalizedId + " yet");
+            result.put("messageId", normalizedId);
+            result.put("status", pending.state().name());
+            result.put("currentMessageId", pending.currentMessageId());
+            return Response.status(pending.state() == PendingMessageStatus.State.DROPPED_STALE
+                    ? Response.Status.GONE : Response.Status.NOT_FOUND).entity(result).build();
+        }
+
+        /** The finalized message under {@code messageId}, tagged with the id it was re-sequenced from, if any. */
+        private Optional<Response> finalizedMessage(byte[] messageId, String resequencedFrom) {
+            String normalizedId = HexUtil.encodeHexString(messageId);
             return gateway.messageHeight(messageId)
                     .flatMap(height -> gateway.block(height).map(b -> {
                         int index = 0;
                         for (var m : b.messages()) {
                             if (m.getMessageIdHex().equalsIgnoreCase(normalizedId)) {
                                 Map<String, Object> result = new LinkedHashMap<>();
+                                if (resequencedFrom != null) {
+                                    result.put("resequencedFrom", resequencedFrom);
+                                }
                                 result.put("messageId", m.getMessageIdHex());
                                 result.put("chainId", b.chainId());
                                 result.put("height", height);
@@ -1010,10 +1049,8 @@ public class AppChainResource {
                             index++;
                         }
                         return Response.status(Response.Status.NOT_FOUND)
-                                .entity(Map.of("error", "Message index inconsistent for " + messageIdHex)).build();
-                    }))
-                    .orElse(Response.status(Response.Status.NOT_FOUND)
-                            .entity(Map.of("error", "No finalized message with id " + messageIdHex)).build());
+                                .entity(Map.of("error", "Message index inconsistent for " + normalizedId)).build();
+                    }));
         }
 
         /** Finalized message refs on a topic, ascending (height, index). */

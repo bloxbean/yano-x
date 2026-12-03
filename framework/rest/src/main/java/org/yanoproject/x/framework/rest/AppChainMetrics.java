@@ -49,7 +49,10 @@ import java.util.concurrent.TimeUnit;
  *   yano_appchain_composite_profile_epoch{chain} gauge
  *   yano_appchain_composite_governance_proposal_state{chain} gauge
  *   yano_appchain_composite_governance_local_ready{chain} gauge
- *   yano_appchain_messages_dropped_total{chain,reason} counter (pool_full, stale_seq, ...)
+ *   yano_appchain_messages_dropped_total{chain,reason} counter (pool_full, pool_soft_limit, stale_seq,
+ *                                         stale_purged, own_orphaned, own_dropped_stale, own_expired, ...)
+ *   yano_appchain_messages_resequenced_total{chain} function counter (own orphans sequenced again)
+ *   yano_appchain_own_pending{chain}         gauge (own accepted messages not yet final)
  *   yano_appchain_admission_rejected_total{chain,code} function counter (APPLICATION_REJECTED)
  *   yano_appchain_admission_unavailable_total{chain,code} function counter (CALLBACK_FAILED, STATE_UNAVAILABLE)
  *   yano_appchain_blocks_finalized_total     counter
@@ -237,7 +240,8 @@ public class AppChainMetrics {
                 .tag("chain", chain)
                 .description("Retired component generations still reserving effect-result quota")
                 .register(registry);
-        for (String reason : new String[]{"pool_full", "stale_seq", "bad_auth", "not_member"}) {
+        for (String reason : new String[]{"pool_full", "pool_soft_limit", "stale_seq", "stale_purged",
+                "own_orphaned", "own_dropped_stale", "own_expired", "bad_auth", "not_member"}) {
             FunctionCounter
                     .builder("yano.appchain.messages.dropped", snapshot,
                             s -> s.drop(reason))
@@ -246,6 +250,15 @@ public class AppChainMetrics {
                     .description("Messages dropped before sequencing, by reason")
                     .register(registry);
         }
+        FunctionCounter.builder("yano.appchain.messages.resequenced", snapshot,
+                        s -> s.nested("ownMessages", "resequenced"))
+                .tag("chain", chain)
+                .description("Own accepted messages sequenced again after a later own message was finalized first")
+                .register(registry);
+        Gauge.builder("yano.appchain.own.pending", snapshot, s -> s.nested("ownMessages", "pending"))
+                .tag("chain", chain)
+                .description("Messages this node accepted that are not final, expired or dropped yet")
+                .register(registry);
         registerAdmissionCounter(chain, snapshot, "rejected", "admissionRejections", "APPLICATION_REJECTED");
         registerAdmissionCounter(chain, snapshot, "unavailable", "admissionUnavailable", "CALLBACK_FAILED");
         registerAdmissionCounter(chain, snapshot, "unavailable", "admissionUnavailable", "STATE_UNAVAILABLE");

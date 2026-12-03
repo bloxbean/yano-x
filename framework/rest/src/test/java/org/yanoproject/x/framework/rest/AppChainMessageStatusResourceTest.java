@@ -1,0 +1,91 @@
+package org.yanoproject.x.framework.rest;
+
+import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
+import com.bloxbean.cardano.yaci.core.util.HexUtil;
+import jakarta.ws.rs.core.Response;
+import org.junit.jupiter.api.Test;
+import org.yanoproject.x.framework.api.appchain.AppBlock;
+import org.yanoproject.x.framework.api.appchain.AppChainGateway;
+import org.yanoproject.x.framework.api.appchain.PendingMessageStatus;
+
+import java.lang.reflect.Proxy;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+
+/** GET messages/{id} for ids this node accepted but did not finalize under that id (ADR 008.1.1, I1.2b). */
+class AppChainMessageStatusResourceTest {
+    private static final String OLD = "aa".repeat(32);
+    private static final String NEW = "bb".repeat(32);
+
+    @Test
+    void unknownIdStays404() {
+        try (Response response = resource(null, Optional.empty()).messageById(OLD)) {
+            assertEquals(404, response.getStatus());
+        }
+    }
+
+    @Test
+    void resequencedIdAnswersWithTheFinalizedMessageUnderItsNewId() {
+        AppMessage message = message(NEW);
+        try (Response response = resource(message, Optional.of(new PendingMessageStatus(OLD,
+                PendingMessageStatus.State.RESEQUENCED, NEW))).messageById(OLD)) {
+            assertEquals(200, response.getStatus());
+            Map<?, ?> body = (Map<?, ?>) response.getEntity();
+            assertEquals(OLD, body.get("resequencedFrom"));
+            assertEquals(NEW, body.get("messageId"));
+            assertEquals(7L, body.get("height"));
+        }
+    }
+
+    @Test
+    void resequencedIdStill404WhileTheNewIdIsPending() {
+        try (Response response = resource(null, Optional.of(new PendingMessageStatus(OLD,
+                PendingMessageStatus.State.RESEQUENCED, NEW))).messageById(OLD)) {
+            assertEquals(404, response.getStatus());
+            Map<?, ?> body = (Map<?, ?>) response.getEntity();
+            assertEquals("RESEQUENCED", body.get("status"));
+            assertEquals(NEW, body.get("currentMessageId"));
+            assertFalse(body.containsKey("height"));
+        }
+    }
+
+    @Test
+    void droppedStaleIs410() {
+        try (Response response = resource(null, Optional.of(new PendingMessageStatus(OLD,
+                PendingMessageStatus.State.DROPPED_STALE, OLD))).messageById(OLD)) {
+            assertEquals(410, response.getStatus());
+            assertEquals("DROPPED_STALE", ((Map<?, ?>) response.getEntity()).get("status"));
+        }
+    }
+
+    /** A gateway whose only finalized message is {@code finalized} at height 7. */
+    private static AppChainResource.ChainScopedResource resource(AppMessage finalized,
+                                                                 Optional<PendingMessageStatus> pending) {
+        AppChainGateway gateway = (AppChainGateway) Proxy.newProxyInstance(AppChainGateway.class.getClassLoader(),
+                new Class<?>[]{AppChainGateway.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "messageHeight" -> finalized != null
+                            && HexUtil.encodeHexString((byte[]) args[0]).equals(finalized.getMessageIdHex())
+                            ? Optional.of(7L) : Optional.empty();
+                    case "block" -> Optional.of(block(finalized));
+                    case "pendingMessageStatus" -> pending;
+                    case "chainId" -> "status-chain";
+                    default -> throw new AssertionError("Unexpected gateway operation: " + method.getName());
+                });
+        return new AppChainResource.ChainScopedResource(gateway);
+    }
+
+    private static AppBlock block(AppMessage message) {
+        return new AppBlock(AppBlock.BLOCK_VERSION, "status-chain", 7, new byte[32], 0, new byte[0], 1234,
+                new byte[32], new byte[32], List.of(message), new byte[32], null);
+    }
+
+    private static AppMessage message(String id) {
+        return AppMessage.builder().messageId(HexUtil.decodeHexString(id)).chainId("status-chain").topic("t")
+                .sender(new byte[32]).senderSeq(9).expiresAt(100).body(new byte[] {1}).authScheme(0)
+                .authProof(new byte[64]).build();
+    }
+}
