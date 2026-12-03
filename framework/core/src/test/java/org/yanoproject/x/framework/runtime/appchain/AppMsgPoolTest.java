@@ -84,6 +84,27 @@ class AppMsgPoolTest {
         assertThat(pool.size()).isEqualTo(1);
     }
 
+    /** Codex 3: a commit raises only cached floors; on a miss the durable floor is read later, never undercut. */
+    @Test
+    void commitFloorsRaisesOnlyCachedFloors() {
+        AppMsgPool pool = new AppMsgPool(16);
+        byte[] cachedSender = new byte[32];
+        byte[] uncachedSender = new byte[32];
+        uncachedSender[0] = 9;
+        pool.rememberFloor(cachedSender, 100);
+        AppMessage stale = message(uncachedSender, 3, "stale");
+        pool.add(stale);
+
+        List<AppMessage> removed = pool.commitFloors(Map.of(ByteBuffer.wrap(cachedSender.clone()), 50L,
+                ByteBuffer.wrap(uncachedSender.clone()), 5L));
+
+        assertThat(pool.cachedFloor(cachedSender)).as("a lower block never lowers it").hasValue(100);
+        assertThat(pool.cachedFloor(uncachedSender)).as("a miss stays a miss").isEmpty();
+        assertThat(removed).as("the block's own seq still purges").containsExactly(stale);
+        pool.clearFloors();
+        assertThat(pool.cachedFloor(cachedSender)).isEmpty();
+    }
+
     private static AppMessage message(long seq, String body) {
         return message(new byte[32], seq, body);
     }

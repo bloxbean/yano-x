@@ -72,6 +72,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 /**
@@ -1041,10 +1042,18 @@ public class AppChainResource {
                     .entity(result).build();
         }
 
-        /** A proof route's answer for an id with no finalized message under it: the same body, always 404. */
-        private Response proofNotFound(String normalizedId) {
+        /**
+         * A proof route's answer for an id with no finalized message under it: the same body, always 404. When this
+         * node knows nothing about the id, the proof is read once more first: it may have been finalized, and
+         * forgotten as pending, between the two reads.
+         */
+        private Response proofNotFound(String normalizedId, Supplier<Optional<Response>> retry) {
             byte[] messageId = HexUtil.decodeHexString(normalizedId);
-            return notFinalized(normalizedId, gateway.pendingMessageStatus(messageId).orElse(null), false);
+            PendingMessageStatus pending = gateway.pendingMessageStatus(messageId).orElse(null);
+            if (pending == null) {
+                return retry.get().orElseGet(() -> notFinalized(normalizedId, null, false));
+            }
+            return notFinalized(normalizedId, pending, false);
         }
 
         /** The finalized message under {@code messageId}, tagged with the id it was re-sequenced from, if any. */
@@ -1680,6 +1689,11 @@ public class AppChainResource {
                 return badRequest("Message id must be 32 bytes of canonical lowercase hex");
             }
             byte[] messageId = HexUtil.decodeHexString(messageIdHex);
+            return messageProofResponse(messageId).orElseGet(() -> proofNotFound(messageIdHex,
+                    () -> messageProofResponse(messageId)));
+        }
+
+        private Optional<Response> messageProofResponse(byte[] messageId) {
             return gateway.messageInclusionProof(messageId).map(proof -> {
                 Map<String, Object> result = new LinkedHashMap<>();
                 result.put("schemaVersion", proof.schemaVersion());
@@ -1694,7 +1708,7 @@ public class AppChainResource {
                 result.put("siblings", proof.siblings().stream()
                         .map(HexUtil::encodeHexString).toList());
                 return Response.ok(result).build();
-            }).orElseGet(() -> proofNotFound(messageIdHex));
+            });
         }
 
         /** Assemble every locally available ADR-037 message proof path. */
@@ -1704,9 +1718,10 @@ public class AppChainResource {
             if (messageIdHex == null || !messageIdHex.matches("[0-9a-f]{64}")) {
                 return badRequest("Message id must be 32 bytes of canonical lowercase hex");
             }
-            return gateway.messageProofPackage(HexUtil.decodeHexString(messageIdHex))
-                    .map(value -> Response.ok(value).build())
-                    .orElseGet(() -> proofNotFound(messageIdHex));
+            byte[] messageId = HexUtil.decodeHexString(messageIdHex);
+            Supplier<Optional<Response>> read = () -> gateway.messageProofPackage(messageId)
+                    .map(value -> Response.ok(value).build());
+            return read.get().orElseGet(() -> proofNotFound(messageIdHex, read));
         }
 
         /** Profile-tagged native proof for a canonical state key. */

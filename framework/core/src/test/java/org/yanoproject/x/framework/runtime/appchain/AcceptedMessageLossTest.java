@@ -272,11 +272,95 @@ class AcceptedMessageLossTest {
         }
     }
 
+    /** Round 2, 1: a full tracker refuses client submissions only; governance is still signed and pooled. */
+    @Test
+    void fullTrackerStillPoolsGovernanceUntracked() throws Exception {
+        try (Node node = follower("tracker-full-gov", 70, builder -> builder.poolMaxMessages(4).maxBlockMessages(4))) {
+            AppMessageSigner key = new AppMessageSigner(HexFormat.of().formatHex(seed(70)));
+            for (int seq = 1; seq <= 4; seq++) {
+                node.runtime.ownPendingForTesting().track(signed(key, "tracker-full-gov", seq,
+                        new byte[] {(byte) seq}), null);
+            }
+            assertThat(node.runtime.pendingMessagesForTesting()).isEmpty();
+            assertThatThrownBy(() -> node.runtime.submit(TOPIC, new byte[] {'c'}))
+                    .isInstanceOf(PoolFullException.class);
+
+            byte[] command = AppLedgerTestFixtures.governanceCommand(1, seed(170), 2, 1);
+            String id = node.runtime.submitGovernance("~governance/membership", command);
+            assertThat(ids(node.runtime.pendingMessagesForTesting())).containsExactly(id);
+            assertThat(node.runtime.ownPendingForTesting().isPending(id)).as("pooled untracked").isFalse();
+        }
+    }
+
+    /** Round 2, 2: floors cached from a previous ledger are forgotten when a ledger is opened again. */
+    @Test
+    void restartForgetsCachedFloors() throws Exception {
+        try (Node node = follower("floor-restart", 71, builder -> { })) {
+            AppMessageSigner peer = new AppMessageSigner(HexFormat.of().formatHex(seed(171)));
+            node.runtime.poolForTesting().rememberFloor(peer.publicKey(), 100); // as from a replaced ledger
+            node.runtime.onInboundMessages(List.of(signed(peer, "floor-restart", 75, new byte[] {1})));
+            assertThat(drops(node.runtime)).containsEntry("stale_seq", 1L);
+
+            node.runtime.stop();
+            node.runtime.start();
+            AppMessage admitted = signed(peer, "floor-restart", 76, new byte[] {2});
+            node.runtime.onInboundMessages(List.of(admitted));
+            assertThat(ids(node.runtime.pendingMessagesForTesting())).contains(admitted.getMessageIdHex());
+        }
+    }
+
+    /** Round 2, 4: a pooled copy of a finalized seq-0 envelope leaves the pool instead of holding its head. */
+    @Test
+    void finalizedSeqZeroCopyDoesNotHoldThePoolHead() throws Exception {
+        try (Node node = proposer("seq-zero-head", 72, builder -> builder.maxBlockMessages(1))) {
+            AppMessageSigner key = new AppMessageSigner(HexFormat.of().formatHex(seed(72)));
+            AppMessage seqZero = signed(key, "seq-zero-head", 0, new byte[] {'0'});
+            node.runtime.onInboundMessages(List.of(seqZero));
+            awaitTrue("seq-0 final", () -> isFinal(node.runtime, seqZero.getMessageIdHex()));
+            // A later block proves the seq-0 commit settled (its pool removal ran) before the copy goes back.
+            String settle = node.runtime.submit(TOPIC, new byte[] {'s'});
+            awaitTrue("settled", () -> isFinal(node.runtime, settle));
+            assertThat(node.runtime.poolForTesting().add(seqZero)).isEqualTo(AppMsgPool.AddResult.ADDED);
+
+            String next = node.runtime.submit(TOPIC, new byte[] {'n'});
+            awaitTrue("the next message is final", () -> isFinal(node.runtime, next), 15);
+            assertThat(ids(node.runtime.pendingMessagesForTesting())).doesNotContain(seqZero.getMessageIdHex());
+        }
+    }
+
+    /** Round 2, 5: an orphan whose admission is unavailable is skipped, and does not use up the per-commit bound. */
+    @Test
+    void unavailableAdmissionDoesNotStarveTheNextOrphan() throws Exception {
+        AppChainConfig config = AppChainConfig.builder("orphan-unavailable")
+                .signingKeyHex(HexFormat.of().formatHex(seed(73)))
+                .memberKeysHex(Set.of(publicKeyHex(seed(73)))).proposerKeyHex(publicKeyHex(seed(73))).threshold(1)
+                .blockIntervalMs(20).poolMaxMessages(10_000).stateMachineId(OrderedLogStateMachine.ID)
+                .stateCommitmentIdentity(TestStateCommitments.MPF)
+                .pluginSettings(Map.of(AppLedgerOperatingProfile.SETTING, AppLedgerOperatingProfile.STANDALONE.id(),
+                        AppLedgerRuntime.RESEQUENCE_MAX_PER_COMMIT_SETTING, "1"))
+                .build();
+        try (Node node = new Node(config, directory.resolve("orphan-unavailable").toString(), null, null,
+                new RefusingLog(new byte[] {'r'}, new byte[] {'u'})).start()) {
+            AppMessageSigner key = new AppMessageSigner(HexFormat.of().formatHex(seed(73)));
+            AppMessage unavailable = signed(key, "orphan-unavailable", 1_000, new byte[] {'u'});
+            AppMessage lost = signed(key, "orphan-unavailable", 1_001, new byte[] {'l'});
+            node.runtime.ownPendingForTesting().track(unavailable, null);
+            node.runtime.ownPendingForTesting().track(lost, null);
+            String trigger = node.runtime.submit(TOPIC, new byte[] {'t'});
+            awaitTrue("trigger final", () -> isFinal(node.runtime, trigger));
+            awaitTrue("lost re-sequenced and final", () -> node.runtime.pendingMessageStatus(hex(
+                    lost.getMessageIdHex())).map(status -> isFinal(node.runtime, status.currentMessageId()))
+                    .orElse(false));
+            assertThat(node.runtime.ownPendingForTesting().atOrBelow(1_000, 1)).singleElement()
+                    .satisfies(entry -> assertThat(entry.resequenced()).as("not an attempt").isZero());
+        }
+    }
+
     /** Fable: a message admission now refuses ends as dropped-stale at once instead of being gossiped again. */
     @Test
     void orphanThatAdmissionNowRefusesIsDroppedStaleWithoutResequencing() throws Exception {
         try (Node node = new Node(proposerConfig("orphan-refused", 68), directory.resolve("orphan-refused")
-                .toString(), null, null, new RefusingLog(new byte[] {'r'})).start()) {
+                .toString(), null, null, new RefusingLog(new byte[] {'r'}, null)).start()) {
             AppMessageSigner key = new AppMessageSigner(HexFormat.of().formatHex(seed(68)));
             AppMessage refused = signed(key, "orphan-refused", 1_000, new byte[] {'r'});
             node.runtime.ownPendingForTesting().track(refused, null);
@@ -401,7 +485,11 @@ class AcceptedMessageLossTest {
     }
 
     private static void awaitTrue(String what, BooleanSupplier condition) throws InterruptedException {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        awaitTrue(what, condition, 60);
+    }
+
+    private static void awaitTrue(String what, BooleanSupplier condition, int seconds) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
         while (!condition.getAsBoolean()) {
             if (System.nanoTime() >= deadline) {
                 throw new AssertionError("timed out: " + what);
@@ -558,13 +646,15 @@ class AcceptedMessageLossTest {
         }
     }
 
-    /** The ordered log, with local admission refusing one body. */
+    /** The ordered log, with local admission refusing one body and failing (unavailable) for another. */
     private static final class RefusingLog implements AppStateMachine {
         private final OrderedLogStateMachine delegate = new OrderedLogStateMachine();
         private final byte[] refused;
+        private final byte[] failing;
 
-        RefusingLog(byte[] refused) {
+        RefusingLog(byte[] refused, byte[] failing) {
             this.refused = refused;
+            this.failing = failing;
         }
 
         @Override
@@ -581,6 +671,9 @@ class AcceptedMessageLossTest {
 
         @Override
         public AdmissionResult validateForBlock(AppMessage message, AdmissionContext context) {
+            if (failing != null && Arrays.equals(message.getBody(), failing)) {
+                throw new IllegalStateException("admission state unavailable");
+            }
             return Arrays.equals(message.getBody(), refused) ? AdmissionResult.reject("REFUSED_NOW")
                     : delegate.validateForBlock(message, context);
         }

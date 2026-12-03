@@ -151,8 +151,8 @@ final class AppMsgPool {
 
     /**
      * After a block commits: raise each sender's cached floor to the block's own highest seq for that sender, then
-     * remove the pooled messages at or below the raised floors (ADR 008.1.1, I1.2b). No ledger read: the block's
-     * highest seq is the new floor whenever the proposer was honest, and never above it.
+     * remove the pooled messages at or below those floors (ADR 008.1.1, I1.2b). No ledger read: the block's highest
+     * seq never exceeds the new durable floor, so the purge only removes messages no honest proposer can include.
      *
      * @param blockMaxBySender the block's highest ordinary-domain seq per sender, keyed by
      *                         {@code ByteBuffer.wrap(sender)}
@@ -160,8 +160,18 @@ final class AppMsgPool {
      */
     synchronized List<AppMessage> commitFloors(Map<ByteBuffer, Long> blockMaxBySender) {
         Map<ByteBuffer, Long> raised = new HashMap<>();
-        blockMaxBySender.forEach((sender, max) -> raised.put(sender, floors.merge(sender, max, Math::max)));
+        blockMaxBySender.forEach((sender, max) -> {
+            // Only a cached floor is raised: on a miss the next admission reads the durable floor, which a block
+            // with lower seqs (catch-up of an older block) must not undercut in the cache.
+            Long cached = floors.computeIfPresent(sender, (key, floor) -> Math.max(floor, max));
+            raised.put(sender, cached != null ? cached : max);
+        });
         return removeAtOrBelowFloors(raised);
+    }
+
+    /** Forget every cached floor (a ledger was opened or restored). */
+    synchronized void clearFloors() {
+        floors.clear();
     }
 
     synchronized boolean contains(String messageIdHex) {
@@ -203,6 +213,12 @@ final class AppMsgPool {
             bytes += cost;
         }
         return selected;
+    }
+
+    /** Drop one message (a selection filter met it already finalized); always true, to filter in place. */
+    synchronized boolean dropFinalized(AppMessage message) {
+        pending.remove(message.getMessageIdHex());
+        return true;
     }
 
     /** Remove finalized messages (called after a block commits). */

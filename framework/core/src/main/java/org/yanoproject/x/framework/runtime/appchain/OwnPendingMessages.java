@@ -105,9 +105,11 @@ final class OwnPendingMessages {
         removeLocked(messageIdHex);
     }
 
-    /** Stop tracking an id and remember until its expiry that it can never be finalized. */
+    /** Stop tracking a still-tracked id and remember until its expiry that it can never be finalized. */
     synchronized void dropStale(AppMessage message) {
-        removeLocked(message.getMessageIdHex());
+        if (removeLocked(message.getMessageIdHex()) == null) {
+            return; // drained or settled meanwhile: no tombstone for an id this node no longer holds
+        }
         droppedStale.put(message.getMessageIdHex(), message.getExpiresAt());
         trim(droppedStale, aliasCapacity);
     }
@@ -178,6 +180,10 @@ final class OwnPendingMessages {
 
     synchronized int aliasCount() {
         return aliases.size();
+    }
+
+    synchronized int droppedStaleCount() {
+        return droppedStale.size();
     }
 
     private Pending removeLocked(String messageIdHex) {

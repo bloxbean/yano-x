@@ -1425,6 +1425,11 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         return pool.drainCandidates(Integer.MAX_VALUE, Long.MAX_VALUE, message -> true);
     }
 
+    /** Test seam: the pending pool itself (its floor cache, I1.2c). */
+    AppMsgPool poolForTesting() {
+        return pool;
+    }
+
     /** Test seam: this node's own accepted messages, aliases and tombstones (I1.2b). */
     OwnPendingMessages ownPendingForTesting() {
         return ownPending;
@@ -1902,17 +1907,19 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
      * harmless because the floor only rises.
      */
     private OwnEnvelope sequenceOwn(String topic, byte[] body, long expiresAt, boolean pooled) {
-        return sequenceOwn(topic, body, expiresAt, pooled, pool.capacity(), null);
+        return sequenceOwn(topic, body, expiresAt, pooled, pool.capacity(), null, false);
     }
 
     /**
      * {@link #sequenceOwn(String, byte[], long, boolean)} with a pool limit (local submissions pass the soft limit,
      * I1.2b) and, when re-sequencing an orphan, the envelope it replaces: that envelope leaves the pool in the same
      * section, before the new one is pooled, so the two are never pooled together. A pooled message is tracked in
-     * {@link #ownPending} until it is finalized or expires.
+     * {@link #ownPending} until it is finalized or expires. A full tracker refuses only a local client submission
+     * ({@code localSubmission}, answered 429); governance, privileged commands and effect results are then pooled
+     * untracked and are not sequenced again.
      */
     private OwnEnvelope sequenceOwn(String topic, byte[] body, long expiresAt, boolean pooled, int poolLimit,
-                                    AppMessage replaces) {
+                                    AppMessage replaces, boolean localSubmission) {
         ownSequenceOrder.lock();
         try {
             if (pooled && !generationUseGate.liveForCurrentThread()) {
@@ -1920,11 +1927,11 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 throw new IllegalStateException("App-chain '" + config.chainId()
                         + "' is stopping or restarting; the message was not accepted — retry");
             }
-            boolean tracked = pooled && ledger != null;
             if (replaces != null && !ownPending.isPending(replaces.getMessageIdHex())) {
                 return null; // drained, finalized or replaced meanwhile: nothing to sequence again
             }
-            if (tracked && replaces == null && !ownPending.hasRoom()) {
+            boolean tracked = pooled && ledger != null && (replaces != null || ownPending.hasRoom());
+            if (localSubmission && !tracked) {
                 return new OwnEnvelope(null, AppMsgPool.AddResult.FULL); // never evict a tracked 202; no seq taken
             }
             AppMessage message = signEnvelope(topic, body, nextOwnSeqLocked(), expiresAt);
@@ -2179,7 +2186,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         requireBelowLocalSubmitLimit(); // cheap, before admission; the pool insert checks again exactly
         long expiresAt = expiresAt(config.defaultTtlSeconds());
         validateLocalSubmission(provisionalEnvelope(effectiveTopic, body, expiresAt));
-        OwnEnvelope sequenced = sequenceOwn(effectiveTopic, body, expiresAt, true, localSubmitLimit, null);
+        OwnEnvelope sequenced = sequenceOwn(effectiveTopic, body, expiresAt, true, localSubmitLimit, null, true);
         if (sequenced.added() == AppMsgPool.AddResult.FULL) {
             throw localSubmitLimitReached();
         }
@@ -5084,6 +5091,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             AppLedgerStore ledgerStore = new AppLedgerStore(
                     ledgerPath, log, stateCommitmentIdentity);
             this.ledger = ledgerStore;
+            pool.clearFloors(); // floors cached from a previous (or restored-over) ledger must not be reused
             verifyOperatingProfile(ledgerStore, existingStore);
             // Integrity check catches a corrupt/partial restore (E5.3) at startup.
             if (!ledgerStore.stateBackend().verifyIntegrity().valid()) {
@@ -6267,7 +6275,12 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         try {
             long floor = currentLedger.senderSeq(signer.publicKey());
             long now = System.currentTimeMillis() / 1000;
-            for (OwnPendingMessages.Pending orphan : ownPending.atOrBelow(floor, resequenceMaxPerCommit)) {
+            int actioned = 0; // entries skipped for unavailable admission do not count
+            for (OwnPendingMessages.Pending orphan : ownPending.atOrBelow(floor, Integer.MAX_VALUE)) {
+                if (actioned >= resequenceMaxPerCommit) {
+                    break;
+                }
+                actioned++;
                 AppMessage old = orphan.message();
                 String oldId = old.getMessageIdHex();
                 if (currentLedger.messageHeight(old.getMessageId()).isPresent()) {
@@ -6289,13 +6302,17 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                             orphan.resequenced());
                     continue;
                 }
-                if (!stillAdmissible(old, floor)) {
+                Admission admission = admitAgain(old, floor);
+                if (admission != Admission.ADMITTED) {
+                    if (admission == Admission.UNAVAILABLE) {
+                        actioned--; // retried at the next commit; not an attempt
+                    }
                     continue;
                 }
                 OwnEnvelope again;
                 try {
                     again = sequenceOwn(old.getTopic(), old.getBody().clone(), old.getExpiresAt(), true,
-                            pool.capacity(), old);
+                            pool.capacity(), old, false);
                 } catch (IllegalStateException stoppingOrExpired) {
                     if (!old.isExpired(System.currentTimeMillis() / 1000)) {
                         return; // stopping: pending messages do not survive a restart anyway
@@ -6324,19 +6341,21 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
     }
 
+    private enum Admission { ADMITTED, REFUSED, UNAVAILABLE }
+
     /**
      * Local admission again, for a message a client submitted, before it is sequenced again: one the state now
      * refuses (for example one the proposer dropped on state grounds) ends as dropped-stale at once instead of being
-     * gossiped again. False when it was dropped or admission is unavailable (it then waits for the next commit).
+     * gossiped again. When admission is unavailable the message waits for the next commit.
      */
-    private boolean stillAdmissible(AppMessage old, long floor) {
+    private Admission admitAgain(AppMessage old, long floor) {
         String topic = old.getTopic() == null ? "" : old.getTopic();
         if (topic.startsWith(SYSTEM_TOPIC_PREFIX) && !TopicCommandRules.TOPIC.equals(topic)) {
-            return true; // governance, privileged and effect results have their own checks at proposal
+            return Admission.ADMITTED; // governance, privileged and effect results have their own checks at proposal
         }
         try {
             validateLocalSubmission(provisionalEnvelope(topic, old.getBody().clone(), old.getExpiresAt()));
-            return true;
+            return Admission.ADMITTED;
         } catch (AppSubmissionRejectedException refused) {
             pool.remove(List.of(old));
             ownPending.dropStale(old);
@@ -6345,9 +6364,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             AppMessageLog.LOG.info("App-chain '{}': own message {} seq {} orphaned at floor {} — dropped as stale, "
                     + "admission now refuses it ({})", config.chainId(), old.getMessageIdHex(), old.getSenderSeq(),
                     floor, refused.code());
-            return false;
+            return Admission.REFUSED;
         } catch (RuntimeException unavailable) {
-            return false;
+            return Admission.UNAVAILABLE;
         }
     }
 

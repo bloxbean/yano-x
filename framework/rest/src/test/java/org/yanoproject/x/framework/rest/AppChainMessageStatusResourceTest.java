@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Test;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppChainGateway;
 import org.yanoproject.x.framework.api.appchain.PendingMessageStatus;
+import org.yanoproject.x.framework.api.appchain.proof.MessageProofPackageV1;
 
 import java.lang.reflect.Proxy;
 import java.util.List;
@@ -15,6 +16,8 @@ import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.mockito.Mockito.mock;
 
 /** GET messages/{id} for ids this node accepted but did not finalize under that id (ADR 008.1.1, I1.2b). */
 class AppChainMessageStatusResourceTest {
@@ -95,6 +98,24 @@ class AppChainMessageStatusResourceTest {
         try (Response response = resource(null, Optional.empty()).messageProof(OLD)) {
             assertEquals(404, response.getStatus());
             assertFalse(((Map<?, ?>) response.getEntity()).containsKey("status"));
+        }
+    }
+
+    /** Codex 7: a proof finalized between the first read and the status lookup is served, not a bare 404. */
+    @Test
+    void proofPackageFinalizedDuringTheLookupIsServed() {
+        MessageProofPackageV1 proofPackage = mock(MessageProofPackageV1.class);
+        int[] reads = {0};
+        AppChainGateway gateway = (AppChainGateway) Proxy.newProxyInstance(AppChainGateway.class.getClassLoader(),
+                new Class<?>[]{AppChainGateway.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "messageProofPackage" -> reads[0]++ == 0 ? Optional.empty() : Optional.of(proofPackage);
+                    case "pendingMessageStatus" -> Optional.empty();
+                    default -> throw new AssertionError("Unexpected gateway operation: " + method.getName());
+                });
+        try (Response response = new AppChainResource.ChainScopedResource(gateway).messageProofPackage(OLD)) {
+            assertEquals(200, response.getStatus());
+            assertSame(proofPackage, response.getEntity());
+            assertEquals(2, reads[0]);
         }
     }
 

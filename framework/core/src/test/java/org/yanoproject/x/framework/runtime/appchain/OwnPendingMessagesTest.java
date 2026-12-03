@@ -112,6 +112,42 @@ class OwnPendingMessagesTest {
         assertThat(pending.lookup("00".repeat(32))).isNull();
     }
 
+    /** Codex 6: a drained (no longer tracked) id never comes back as a tombstone. */
+    @Test
+    void dropStaleOfADrainedIdLeavesNoTombstone() {
+        OwnPendingMessages pending = new OwnPendingMessages(4, 3);
+        AppMessage drained = message(1, "a", NOW + 60);
+        pending.track(drained, null);
+        pending.clearPending();
+        pending.dropStale(drained);
+        assertThat(pending.isDroppedStale(drained.getMessageIdHex())).isFalse();
+        assertThat(pending.lookup(drained.getMessageIdHex())).isNull();
+    }
+
+    /** Codex 4: aliases and tombstones are bounded at capacity x attempts; past it the oldest goes first. */
+    @Test
+    void aliasesAndTombstonesAreBoundedAtCapacityTimesAttempts() {
+        OwnPendingMessages pending = new OwnPendingMessages(1, 2); // bound 2
+        List<AppMessage> originals = new java.util.ArrayList<>();
+        List<AppMessage> replacements = new java.util.ArrayList<>();
+        for (int index = 0; index < 3; index++) {
+            AppMessage original = message(10 + index, "m" + index, NOW + 60);
+            AppMessage replacement = message(100 + index, "m" + index, NOW + 60);
+            originals.add(original);
+            replacements.add(replacement);
+            pending.track(original, null);
+            pending.track(replacement, original);
+            pending.dropStale(replacement);
+        }
+        assertThat(pending.aliasCount()).isEqualTo(2);
+        assertThat(pending.droppedStaleCount()).isEqualTo(2);
+        assertThat(pending.currentId(originals.getFirst().getMessageIdHex()))
+                .as("the oldest alias went first").isEqualTo(originals.getFirst().getMessageIdHex());
+        assertThat(pending.isDroppedStale(replacements.getFirst().getMessageIdHex())).isFalse();
+        assertThat(pending.lookup(originals.getLast().getMessageIdHex())).isEqualTo(new OwnPendingMessages.Lookup(
+                OwnPendingMessages.State.DROPPED_STALE, replacements.getLast().getMessageIdHex()));
+    }
+
     /** Codex 4: aliases are bounded at capacity x attempts, not at the pending capacity. */
     @Test
     void aliasesOutliveThePendingCapacity() {

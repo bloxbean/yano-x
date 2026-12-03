@@ -53,29 +53,29 @@ class AppChainGlobalsTest {
     }
 
 
-    /** Codex 3: the accepted-message settings reach the runtime parser from flat and indexed node config. */
+    /**
+     * Codex 3: the accepted-message settings reach the runtime parser from flat and indexed node config, through
+     * the production projection ({@code globals()}) and {@link AppChainConfigParser#parseChains}.
+     */
     @Test
-    void acceptedMessageSettingsReachTheRuntimeParserForBothConfigShapes() {
+    void acceptedMessageSettingsReachTheRuntimeParserForBothConfigShapes() throws Exception {
         Map<String, String> settings = Map.of(
                 "pool.local-submit-limit-percent", "60",
                 "message.resequence.max-attempts", "5",
                 "message.resequence.max-per-commit", "32");
-        Map<String, String> properties = new LinkedHashMap<>();
+        Map<String, String> flatProperties = new LinkedHashMap<>();
+        Map<String, String> indexedProperties = new LinkedHashMap<>();
         settings.forEach((key, value) -> {
-            properties.put("yano.app-chain." + key, value);
-            properties.put("yano.app-chain.chains[0]." + key, value);
+            flatProperties.put("yano.app-chain." + key, value);
+            indexedProperties.put("yano.app-chain.chains[0]." + key, value);
         });
-        properties.put("yano.app-chain.chains[0].chain-id", "orders");
-        var producer = new AppChainGlobals();
-        producer.appConfig = new PresentConfig(properties);
+        indexedProperties.put("yano.app-chain.chains[0].chain-id", "orders");
 
-        Map<String, Object> globals = new LinkedHashMap<>();
-        producer.forwardAcceptedMessageKeys(globals);
-        Map<String, Object> flat = new LinkedHashMap<>();
-        flat.put("chain-id", "orders");
-        globals.forEach((key, value) -> flat.put(key.substring("yano.app-chain.".length()), value));
-        var flatConfig = AppChainConfigParser.parse(flat);
-        var indexedConfig = AppChainConfigParser.parse(producer.parseAppChainChains().getFirst());
+        var flatProjection = projection(flatProperties, Optional.empty());
+        flatProjection.appChainId = Optional.of("orders");
+        var flatConfig = AppChainConfigParser.parseChains(flatProjection.globals(), false).getFirst();
+        var indexedConfig = AppChainConfigParser.parseChains(projection(indexedProperties,
+                Optional.of("org.yanoproject.x.app-ledger")).globals(), false).getFirst();
         settings.forEach((key, value) -> {
             assertEquals(value, flatConfig.pluginSettings().get(key), "flat: " + key);
             assertEquals(value, indexedConfig.pluginSettings().get(key), "indexed: " + key);
