@@ -1930,8 +1930,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             if (replaces != null && !ownPending.isPending(replaces.getMessageIdHex())) {
                 return null; // drained, finalized or replaced meanwhile: nothing to sequence again
             }
-            boolean tracked = pooled && ledger != null && (replaces != null || ownPending.hasRoom());
-            if (localSubmission && !tracked) {
+            boolean trackable = pooled && ledger != null; // diffusion-only nodes track nothing
+            boolean tracked = trackable && (replaces != null || ownPending.hasRoom());
+            if (localSubmission && trackable && !tracked) {
                 return new OwnEnvelope(null, AppMsgPool.AddResult.FULL); // never evict a tracked 202; no seq taken
             }
             AppMessage message = signEnvelope(topic, body, nextOwnSeqLocked(), expiresAt);
