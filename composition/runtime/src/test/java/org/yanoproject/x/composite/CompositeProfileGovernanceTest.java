@@ -132,7 +132,10 @@ class CompositeProfileGovernanceTest {
         assertThat(epoch.proposalHash()).containsExactly(proposalHash);
     }
 
-    /** ADR-066 D8, framework item 6: a profile change that retires a component retaining custody never seals. */
+    /**
+     * ADR-066 D8, framework item 6: a profile change that retires a component retaining custody is never scheduled.
+     * The check reads the target's executables, so it runs once every member has attested READY.
+     */
     @Test
     void aProfileChangeThatRetiresACustodyComponentIsRefused() {
         ComponentDescriptor custody = descriptor("vault", "1.0.0", 1, "vault.v1");
@@ -157,6 +160,7 @@ class CompositeProfileGovernanceTest {
         apply(machine, state, 2, command(A, begin),
                 command(A, new CompositeProfileGovernanceV1.Chunk(proposalId, 0, withoutVault.canonicalBytes())));
         apply(machine, state, 3, command(A, new CompositeProfileGovernanceV1.Seal(proposalId)));
+        approveAndReady(machine, state, begin, withoutVault);
         assertThat(status(machine, state).proposal()).isNull();
 
         // The same change without the custody flag seals.
@@ -171,7 +175,8 @@ class CompositeProfileGovernanceTest {
         apply(control, controlState, 2, command(A, begin),
                 command(A, new CompositeProfileGovernanceV1.Chunk(proposalId, 0, withoutVault.canonicalBytes())));
         apply(control, controlState, 3, command(A, new CompositeProfileGovernanceV1.Seal(proposalId)));
-        assertThat(status(control, controlState).proposal()).isNotNull();
+        approveAndReady(control, controlState, begin, withoutVault);
+        assertThat(status(control, controlState).proposal().statusCode()).isEqualTo(2);
 
         // Codex N9: a replacement generation of the custody component that starts after the switch leaves a gap.
         ComponentDescriptor late = descriptor("vault", "2.0.0", 10, "vault.v2");
@@ -189,6 +194,7 @@ class CompositeProfileGovernanceTest {
         apply(gap, gapState, 2, command(A, gapBegin),
                 command(A, new CompositeProfileGovernanceV1.Chunk(proposalId, 0, gapped.canonicalBytes())));
         apply(gap, gapState, 3, command(A, new CompositeProfileGovernanceV1.Seal(proposalId)));
+        approveAndReady(gap, gapState, gapBegin, gapped);
         assertThat(status(gap, gapState).proposal()).isNull();
 
         // Codex P3: a same-id replacement that does not retain custody could be retired by a later transition, so
@@ -212,7 +218,8 @@ class CompositeProfileGovernanceTest {
         apply(kept, keptState, 2, command(A, keptBegin),
                 command(A, new CompositeProfileGovernanceV1.Chunk(proposalId, 0, replaced.canonicalBytes())));
         apply(kept, keptState, 3, command(A, new CompositeProfileGovernanceV1.Seal(proposalId)));
-        assertThat(status(kept, keptState).proposal()).isNotNull();
+        approveAndReady(kept, keptState, keptBegin, replaced);
+        assertThat(status(kept, keptState).proposal().statusCode()).isEqualTo(2);
 
         // A catalog profile that ends a custody component is refused at construction.
         ComponentDescriptor ending = new ComponentDescriptor("vault", "1.0.0", "config", "records-state-v1", 1, 9,
@@ -225,8 +232,8 @@ class CompositeProfileGovernanceTest {
 
     /**
      * ADR-059 additions 13 and 15: retention and disclosure are genesis-pinned. An activation that keeps them goes
-     * through with outcomes outstanding on both sides of the boundary; one that changes either never seals, and a
-     * dormant catalog entry never contributes.
+     * through with outcomes outstanding on both sides of the boundary; one that changes either is never scheduled,
+     * and a dormant catalog entry never contributes.
      */
     @Test
     void outcomeRetentionAndDisclosureArePinnedAtGenesis() {
@@ -263,7 +270,9 @@ class CompositeProfileGovernanceTest {
             apply(machine, state, 2, command(A, begin),
                     command(A, new CompositeProfileGovernanceV1.Chunk(proposalId, 0, nextProfile.canonicalBytes())));
             apply(machine, state, 3, command(A, new CompositeProfileGovernanceV1.Seal(proposalId)));
-            assertThat(status(machine, state).proposal()).as("refused at seal").isNull();
+            assertThat(status(machine, state).proposal().statusCode()).as("sealed").isEqualTo(1);
+            approveAndReady(machine, state, begin, nextProfile);
+            assertThat(status(machine, state).proposal()).as("refused when every member is ready").isNull();
         }
 
         CompositeStateMachine machine = CompositeStateMachine.create(context(limits),
@@ -297,6 +306,84 @@ class CompositeProfileGovernanceTest {
                 .containsExactly(8));
         assertThat(machine.outcomeRetentionMs(state)).as("unchanged across the activation").hasValue(year);
         assertThat(machine.publicStatePrefixes()).containsExactly(rules.getFirst().inComponent("records"));
+    }
+
+    /**
+     * ADR-015 7.2: a member may seal, approve and stay SEALED before it deploys the target bundle. Sealing reads
+     * only the staged bytes and committed state, never the local catalog, so a member without the target entry
+     * commits the same state; checks that need the target's executables wait for every member's READY.
+     */
+    @Test
+    void sealingNeverDependsOnTheLocalCatalog() {
+        AppChainConsensusProfile limits = AppChainTestProfiles.fromSettings(Map.of(
+                "effects.enabled", "true", "effects.max-per-block", "4",
+                "effects.result-window-blocks", "3"));
+        // Outcome pins (ADR-059 additions 13 and 15).
+        ComponentDescriptor oldDescriptor = descriptor("records", "1.0.0", 1, "records.v1");
+        ComponentDescriptor nextDescriptor = descriptor("records", "2.0.0", 8, "records.v2");
+        CompositeProfile oldProfile = CompositeProfile.of("records-direct", "1", List.of(oldDescriptor));
+        CompositeProfile nextProfile = CompositeProfile.of("records-gated", "2", List.of(nextDescriptor));
+        RecordingComponent old = new RecordingComponent(oldDescriptor);
+        assertSealsWithoutTargetEntry(limits, oldProfile, nextProfile,
+                new CompositeProfileCatalog.Entry(oldProfile, List.of(old), List.of()),
+                new CompositeProfileCatalog.Entry(nextProfile,
+                        List.of(new RecordingComponent(nextDescriptor)), List.of()));
+        // Custody retention (ADR-066 D8): the target keeps the custody component in a new generation.
+        ComponentDescriptor vault = descriptor("vault", "1.0.0", 1, "vault.v1");
+        ComponentDescriptor nextVault = descriptor("vault", "2.0.0", 8, "vault.v2");
+        CompositeProfile withVault = CompositeProfile.of("with-vault", "1", List.of(vault, oldDescriptor));
+        CompositeProfile replaced = CompositeProfile.of("replaced", "2", List.of(nextVault, oldDescriptor));
+        assertSealsWithoutTargetEntry(limits, withVault, replaced,
+                new CompositeProfileCatalog.Entry(withVault,
+                        List.of(new RecordingComponent(vault, true), old), List.of()),
+                new CompositeProfileCatalog.Entry(replaced,
+                        List.of(new RecordingComponent(nextVault, true), old), List.of()));
+    }
+
+    private static void approveAndReady(CompositeStateMachine machine,
+                                        MemoryState state,
+                                        CompositeProfileGovernanceV1.Begin begin,
+                                        CompositeProfile target) {
+        byte[] proposalHash = CompositeProfileGovernanceV1.proposalHash("chain", begin);
+        apply(machine, state, 4,
+                command(A, new CompositeProfileGovernanceV1.Approve(proposalHash)),
+                command(B, new CompositeProfileGovernanceV1.Approve(proposalHash)),
+                command(A, new CompositeProfileGovernanceV1.Ready(proposalHash, target.digest())),
+                command(B, new CompositeProfileGovernanceV1.Ready(proposalHash, target.digest())),
+                command(C, new CompositeProfileGovernanceV1.Ready(proposalHash, target.digest())));
+    }
+
+    private static void assertSealsWithoutTargetEntry(AppChainConsensusProfile limits,
+                                                      CompositeProfile base,
+                                                      CompositeProfile target,
+                                                      CompositeProfileCatalog.Entry baseEntry,
+                                                      CompositeProfileCatalog.Entry targetEntry) {
+        CompositeStateMachine deployed = CompositeStateMachine.create(context(limits),
+                new CompositeProfileCatalog(List.of(baseEntry, targetEntry), 4, 3), base.digest());
+        CompositeStateMachine notYetDeployed = CompositeStateMachine.create(context(limits),
+                new CompositeProfileCatalog(List.of(baseEntry), 4, 3), base.digest());
+        MemoryState deployedState = new MemoryState();
+        MemoryState notYetDeployedState = new MemoryState();
+        byte[] proposalId = filled(9);
+        CompositeProfileGovernanceV1.Begin begin = new CompositeProfileGovernanceV1.Begin(
+                proposalId, base.digest(), membership().digest(), target.digest(),
+                target.canonicalBytes().length, 1, 8, 12);
+        byte[] proposalHash = CompositeProfileGovernanceV1.proposalHash("chain", begin);
+        for (var node : List.of(Map.entry(deployed, deployedState),
+                Map.entry(notYetDeployed, notYetDeployedState))) {
+            apply(node.getKey(), node.getValue(), 1);
+            apply(node.getKey(), node.getValue(), 2, command(A, begin),
+                    command(A, new CompositeProfileGovernanceV1.Chunk(proposalId, 0, target.canonicalBytes())));
+            apply(node.getKey(), node.getValue(), 3, command(A, new CompositeProfileGovernanceV1.Seal(proposalId)));
+            apply(node.getKey(), node.getValue(), 4,
+                    command(A, new CompositeProfileGovernanceV1.Approve(proposalHash)),
+                    command(B, new CompositeProfileGovernanceV1.Approve(proposalHash)),
+                    command(A, new CompositeProfileGovernanceV1.Ready(proposalHash, target.digest())));
+            assertThat(status(node.getKey(), node.getValue()).proposal().statusCode()).as("sealed").isEqualTo(1);
+        }
+        assertThat(notYetDeployedState.values.keySet()).isEqualTo(deployedState.values.keySet());
+        deployedState.values.forEach((key, value) ->
+                assertThat(notYetDeployedState.values.get(key)).as(key).containsExactly(value));
     }
 
     private static OutcomeBuffer applyWithOutcomes(

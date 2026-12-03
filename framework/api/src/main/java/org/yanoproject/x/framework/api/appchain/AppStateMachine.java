@@ -158,6 +158,9 @@ public interface AppStateMachine {
      * and value hash. Empty by default: everything is redacted. Wrappers forward it; a composite names each
      * component's rules with the component id. Only chains that publish state use it.
      *
+     * <p>The rules affect consensus: a composite profile change compares them, so they must be identical on every
+     * node for a given component descriptor, like {@link #outcomeRetentionMs}.</p>
+     *
      * <p>Every entry a rule matches is published in full, so it must fit the format's bounds: a key of at most
      * 1,024 bytes and a value of at most 16 MiB ({@code state-publication-v1.cddl}). The exporter refuses an export
      * that meets a larger disclosed entry, naming its key. Redacted entries have no such bound.</p>
@@ -198,6 +201,9 @@ public interface AppStateMachine {
      * ADR-066 D8, framework item 6: whether this machine holds custody liabilities (balances owed to users) and may
      * name a {@link #proofRetentionFloor}. A composite never retires such a component: an ADR-015 profile change that
      * removes or ends it is refused, so its floor and its liabilities never leave the profile. False by default.
+     *
+     * <p>The value affects consensus: it decides whether a profile change is refused, so it must be identical on
+     * every node for a given component descriptor, like {@link #outcomeRetentionMs}.</p>
      */
     default boolean retainsCustody() {
         return false;
