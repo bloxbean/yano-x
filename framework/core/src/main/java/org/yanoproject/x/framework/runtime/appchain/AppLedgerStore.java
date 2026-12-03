@@ -38,6 +38,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.TreeSet;
 import java.util.function.Consumer;
 
 /**
@@ -96,7 +97,6 @@ public final class AppLedgerStore implements AutoCloseable {
             "mpf_proof_prune_watermark";
     private static final String KEY_MPF_PROOF_GC_COMPLETED_WATERMARK =
             "mpf_proof_gc_completed_watermark";
-    private static final String KEY_VOTE_LOCK_PREFIX = "vote_lock_";
 
     private final RocksDB db;
     private final DBOptions dbOptions;
@@ -1038,11 +1038,109 @@ public final class AppLedgerStore implements AutoCloseable {
     }
 
     private static byte[] voteLockEnvelopeKey(long height) {
-        return (KEY_VOTE_LOCK_PREFIX + "env_" + height).getBytes(StandardCharsets.UTF_8);
+        return ConsensusRecordKeys.voteLockEnvelope(height);
     }
 
     private static byte[] voteLockViewKey(long height) {
-        return (KEY_VOTE_LOCK_PREFIX + "view_" + height).getBytes(StandardCharsets.UTF_8);
+        return ConsensusRecordKeys.voteLockView(height);
+    }
+
+    /**
+     * Stage the removal of every per-height consensus record of {@code height}: blind deletes of the exact keys,
+     * and a bounded scan of the two prefixes that hold that height's view-suffixed records.
+     */
+    private void stageConsensusRecordDeletes(WriteBatch batch, long height) throws RocksDBException {
+        for (byte[] key : ConsensusRecordKeys.exactKeys(height)) {
+            batch.delete(metaCf, key);
+        }
+        for (byte[] prefix : ConsensusRecordKeys.suffixedPrefixes(height)) {
+            try (Slice upper = new Slice(ConsensusRecordKeys.upperBound(prefix));
+                 ReadOptions options = new ReadOptions().setIterateUpperBound(upper);
+                 RocksIterator iterator = db.newIterator(metaCf, options)) {
+                for (iterator.seek(prefix); iterator.isValid(); iterator.next()) {
+                    batch.delete(metaCf, iterator.key());
+                }
+                iterator.status();
+            }
+        }
+    }
+
+    private final Object consensusRecordSweepLock = new Object();
+    private int consensusRecordSweepFamily;
+    private byte[] consensusRecordSweepResume;
+    private long consensusRecordSweepCleaned;
+
+    /**
+     * One bounded step of the startup sweep that removes the per-height consensus records of committed heights
+     * that commit-time removal never saw: records written before it existed, or carried in a ledger copied from
+     * another node. Only heights at most {@code tip - RETAINED_HEIGHTS} are touched, so the open height's vote lock
+     * and every record a reader can ask for stay. Each family is scanned once in key order from an in-memory
+     * position; a height skipped because it was still recent is removed by a later commit. Safe to repeat.
+     *
+     * @param maxHeights the most heights cleaned by this step
+     * @return true while families remain to be scanned
+     */
+    boolean sweepConsensusRecords(int maxHeights) {
+        if (maxHeights <= 0) {
+            throw new IllegalArgumentException("maxHeights must be positive");
+        }
+        synchronized (consensusRecordSweepLock) {
+            List<ConsensusRecordKeys.Family> families = ConsensusRecordKeys.SWEEP_FAMILIES;
+            long bound = tipHeight() - ConsensusRecordKeys.RETAINED_HEIGHTS;
+            TreeSet<Long> heights = new TreeSet<>();
+            try {
+                while (consensusRecordSweepFamily < families.size() && heights.size() < maxHeights) {
+                    if (scanConsensusRecordFamily(families.get(consensusRecordSweepFamily), bound, heights,
+                            maxHeights)) {
+                        consensusRecordSweepFamily++;
+                        consensusRecordSweepResume = null;
+                    }
+                }
+                if (!heights.isEmpty()) {
+                    try (WriteBatch batch = new WriteBatch(); WriteOptions options = new WriteOptions()) {
+                        for (long height : heights) {
+                            stageConsensusRecordDeletes(batch, height);
+                        }
+                        db.write(options, batch);
+                    }
+                    consensusRecordSweepCleaned += heights.size();
+                }
+            } catch (RocksDBException failure) {
+                throw new RuntimeException("Failed to sweep committed consensus records", failure);
+            }
+            boolean more = consensusRecordSweepFamily < families.size();
+            if (!more && consensusRecordSweepCleaned > 0) {
+                log.info("Removed the consensus records of {} committed app-chain height(s)",
+                        consensusRecordSweepCleaned);
+                consensusRecordSweepCleaned = 0;
+            }
+            return more;
+        }
+    }
+
+    /** Collect collectible heights from one family; true when the family is exhausted. */
+    private boolean scanConsensusRecordFamily(ConsensusRecordKeys.Family family, long bound,
+                                              TreeSet<Long> heights, int maxHeights) throws RocksDBException {
+        try (Slice upper = new Slice(family.upper());
+             ReadOptions options = new ReadOptions().setIterateUpperBound(upper);
+             RocksIterator iterator = db.newIterator(metaCf, options)) {
+            byte[] resume = consensusRecordSweepResume;
+            iterator.seek(resume != null ? resume : family.lower());
+            if (resume != null && iterator.isValid() && Arrays.equals(iterator.key(), resume)) {
+                iterator.next();
+            }
+            while (iterator.isValid() && heights.size() < maxHeights) {
+                byte[] key = iterator.key();
+                long height = ConsensusRecordKeys.height(family, key);
+                if (height >= 1 && height <= bound) {
+                    heights.add(height);
+                }
+                consensusRecordSweepResume = key;
+                iterator.next();
+            }
+            iterator.status();
+            return !iterator.isValid();
+        }
     }
 
     /**
@@ -1141,6 +1239,12 @@ public final class AppLedgerStore implements AutoCloseable {
                 byte[] committed = getMeta(key);
                 long floor = Math.max(committed == null ? 0 : ByteBuffer.wrap(committed).getLong(), seqEntry.getValue());
                 batch.put(metaCf, key, longBytes(floor));
+            }
+            // The per-height consensus records of a committed height are never read again (see
+            // ConsensusRecordKeys); remove an older height's records atomically with this commit.
+            long collectible = block.height() - ConsensusRecordKeys.RETAINED_HEIGHTS;
+            if (collectible >= 1) {
+                stageConsensusRecordDeletes(batch, collectible);
             }
             stateCommitFaults.at(StateCommitFaultInjector.FaultPoint.BEFORE_DURABLE_WRITE);
             try (WriteOptions writeOptions = new WriteOptions().setSync(true)) {
@@ -2765,7 +2869,7 @@ public final class AppLedgerStore implements AutoCloseable {
     }
 
     private static byte[] voteLockKey(long height) {
-        return (KEY_VOTE_LOCK_PREFIX + height).getBytes(StandardCharsets.UTF_8);
+        return ConsensusRecordKeys.voteLock(height);
     }
 
     private static byte[] heightKey(long height) {

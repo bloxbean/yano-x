@@ -151,6 +151,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     private static final int SEEN_IDS_HARD_CAP = 200_000;
     private static final long CONNECT_INTERVAL_SECONDS = 5;
     private static final long KEEPALIVE_INTERVAL_SECONDS = 20;
+    /** Bounds of one step of the startup sweep of committed consensus records (see AppLedgerStore). */
+    private static final int CONSENSUS_RECORD_SWEEP_HEIGHTS_PER_STEP = 1_000;
+    private static final long CONSENSUS_RECORD_SWEEP_DELAY_MS = 100;
     private static final int QUERY_QUEUE_CAPACITY = 16;
     private static final long QUERY_TIMEOUT_SECONDS = 2;
     private static final int MAX_QUERY_PATH_CHARACTERS = AppQueryPath.MAX_LENGTH;
@@ -4595,6 +4598,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                         + "(dedup degraded to best-effort under this load)", config.chainId(), capEvicted);
             }
         }, 30, 30, TimeUnit.SECONDS);
+        scheduleConsensusRecordSweep(exec, 5_000);
         AppChainEngine currentEngine = engine;
         if (currentEngine != null) {
             // EVERY member ticks (008.2): the tick self-gates through the
@@ -4707,6 +4711,37 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 + "' must be a positive block height, got '" + value + "'";
         return cause != null ? new IllegalArgumentException(message, cause)
                 : new IllegalArgumentException(message);
+    }
+
+    /**
+     * Remove, in bounded background steps on the main scheduler, the per-height consensus records of committed
+     * heights that a ledger still holds from before commit-time removal (one pass per start; see
+     * {@link AppLedgerStore#sweepConsensusRecords(int)}). Each step runs inside a generation use, so the ledger
+     * cannot close under it; a scheduler that is shutting down ends the pass.
+     */
+    private void scheduleConsensusRecordSweep(ScheduledExecutorService exec, long delayMs) {
+        try {
+            exec.schedule(() -> {
+                boolean more = generationUseOr(false, () -> {
+                    AppLedgerStore currentLedger = ledger;
+                    if (!running.get() || currentLedger == null) {
+                        return false;
+                    }
+                    try {
+                        return currentLedger.sweepConsensusRecords(CONSENSUS_RECORD_SWEEP_HEIGHTS_PER_STEP);
+                    } catch (RuntimeException failure) {
+                        log.warn("App-chain '{}' consensus-record sweep stopped (errorType={})",
+                                config.chainId(), failure.getClass().getName());
+                        return false;
+                    }
+                });
+                if (more) {
+                    scheduleConsensusRecordSweep(exec, CONSENSUS_RECORD_SWEEP_DELAY_MS);
+                }
+            }, delayMs, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException stopping) {
+            // The runtime is stopping; the next start sweeps again.
+        }
     }
 
     /** Prune message bodies below the L1_FINAL anchor horizon (E4.4). */
