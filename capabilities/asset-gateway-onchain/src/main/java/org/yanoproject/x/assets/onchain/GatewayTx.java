@@ -148,7 +148,10 @@ public final class GatewayTx {
     /** The spend redeemer of {@code ref}, or {@code I -1} when it has none. */
     public static PlutusData spendRedeemer(TxInfo tx, TxOutRef ref) {
         Optional<PlutusData> redeemer = tx.redeemers().lookup(new ScriptPurpose.Spending(ref));
-        return redeemer.isPresent() ? redeemer.get() : Builtins.iData(-1);
+        if (redeemer.isPresent()) {
+            return redeemer.get();
+        }
+        return Builtins.iData(-1);
     }
 
     /** The number of outputs whose payment credential is the script {@code scriptHash}, at any stake part. */
