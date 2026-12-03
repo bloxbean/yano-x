@@ -2067,8 +2067,9 @@ public final class AppChainEngine implements AutoCloseable {
         }
         if (pendingRound == null || notice.height() != pendingRound.block.height()
                 || !Arrays.equals(notice.blockHash(), pendingRound.blockHash)) {
-            log.warn("Cert notice for height {} but no matching pending round (catch-up arrives in M4)",
-                    notice.height());
+            log.warn("Cert notice for height {} but no matching pending round at local tip {} "
+                    + "— the certified block arrives through peer catch-up", notice.height(),
+                    ledger.tipHeight());
             return;
         }
         FinalityCert cert = AppBlockCodec.deserializeCertCanonical(notice.certBytes());
