@@ -36,6 +36,30 @@ class WalletSignatureBatchTest {
     }
 
     @Test
+    void aCheckAheadThatThrowsIsNotReusedAndTheOrderedCheckDecides() {
+        List<byte[][]> cases = new ArrayList<>();
+        for (int i = 0; i < 90; i++) {
+            byte[] message = ("intent " + i).getBytes(StandardCharsets.US_ASCII);
+            byte[] signature = WalletEd25519.sign(message, SEED);
+            if (i % 5 == 0) signature[i % 64] ^= 1;
+            cases.add(new byte[][] {message, signature});
+        }
+        // Every third check ahead throws (an exception or a linkage error), valid signatures among them.
+        WalletSignatureBatch batch = new WalletSignatureBatch((signature, message, key) -> {
+            int i = Integer.parseInt(new String(message, StandardCharsets.US_ASCII).substring(7));
+            if (i % 6 == 0) throw new IllegalStateException("verifier unavailable");
+            if (i % 6 == 3) throw new LinkageError("verifier unavailable");
+            return WalletEd25519.verifyOrThrow(signature, message, key);
+        });
+        cases.forEach(c -> batch.addSession(c[0], c[1], KEY));
+        List<Boolean> inside = new ArrayList<>();
+        batch.verifyThenRun(() -> cases.forEach(c -> inside.add(WalletEd25519.verify(c[1], c[0], KEY))));
+        List<Boolean> serial = cases.stream().map(c -> WalletEd25519.verifyNow(c[1], c[0], KEY)).toList();
+        assertThat(inside).isEqualTo(serial);
+        assertThat(inside.get(3)).isTrue(); // its check ahead threw; the ordered check accepted it
+    }
+
+    @Test
     void bytesNotQueuedAreVerifiedInOrderAndQueuedBytesCannotBeChangedAfterwards() {
         WalletSignatureBatch batch = new WalletSignatureBatch();
         byte[] message = "queued".getBytes(StandardCharsets.US_ASCII);

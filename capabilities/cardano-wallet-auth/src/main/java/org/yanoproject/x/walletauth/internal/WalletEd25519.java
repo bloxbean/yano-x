@@ -66,8 +66,8 @@ public final class WalletEd25519 {
     }
 
     /**
-     * Runs {@code action} on this thread with {@code outcomes} (each the result of {@link #verify} for its check)
-     * visible to {@link #verify}. The map must not change while {@code action} runs.
+     * Runs {@code action} on this thread with {@code outcomes} (each a verdict {@link #verifyOrThrow} returned for its
+     * check) visible to {@link #verify}. The map must not change while {@code action} runs.
      */
     public static void withOutcomes(Map<Check, Boolean> outcomes, Runnable action) {
         ScopedValue.where(AHEAD, outcomes).run(action);
@@ -75,15 +75,23 @@ public final class WalletEd25519 {
 
     /** {@link #verify}, never answered from outcomes computed ahead. */
     public static boolean verifyNow(byte[] signature, byte[] message, byte[] publicKey) {
+        try {
+            return verifyOrThrow(signature, message, publicKey);
+        } catch (Exception | LinkageError failure) {
+            return false;
+        }
+    }
+
+    /**
+     * {@link #verifyNow}, except that an exception from the verifier propagates instead of counting as a rejection.
+     * Only a verdict this returns may be reused by {@link #withOutcomes}: an exception is no verdict on the bytes.
+     */
+    public static boolean verifyOrThrow(byte[] signature, byte[] message, byte[] publicKey) {
         if (signature == null || signature.length != 64 || message == null
                 || publicKey == null || publicKey.length != 32) {
             return false;
         }
-        try {
-            return ED25519.verify(signature.clone(), message.clone(), publicKey.clone());
-        } catch (Exception | LinkageError failure) {
-            return false;
-        }
+        return ED25519.verify(signature.clone(), message.clone(), publicKey.clone());
     }
 
     public static byte[] sign(byte[] message, byte[] privateSeed) {
