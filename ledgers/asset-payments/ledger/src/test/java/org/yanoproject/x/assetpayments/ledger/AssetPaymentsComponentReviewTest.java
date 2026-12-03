@@ -9,6 +9,8 @@ import org.yanoproject.x.assets.contracts.ClaimKind;
 import org.yanoproject.x.assets.contracts.ClaimLeafV1;
 import org.yanoproject.x.assets.contracts.Hash32;
 import org.yanoproject.x.assets.contracts.PayoutConfirmation;
+import org.yanoproject.x.composite.CompositeProfileCatalog;
+import org.yanoproject.x.composite.CompositeStateMachine;
 import org.yanoproject.x.composite.bindings.DeclarativeCompositeProvider;
 import org.yanoproject.x.composite.contracts.BindingIrV1;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
@@ -194,10 +196,38 @@ class AssetPaymentsComponentReviewTest {
         assertThatThrownBy(() -> new DeclarativeCompositeProvider().create(context(settings, resolver,
                 document(genesis), document(generation(changed, 5)))))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("component payments at height 5 changes the asset-payments settings of its"
-                        + " generation at height 1");
+                .hasMessageContaining("component payments generations at heights 1 and 5 have different"
+                        + " asset-payments settings");
         assertThat(new DeclarativeCompositeProvider().create(context(settings, resolver, document(genesis),
                 document(generation(configuration, 5))))).isNotNull();
+    }
+
+    /**
+     * A domain bundle may assemble each entry on its own and build the catalog itself: the catalog refuses the
+     * replacement with other settings there too, and accepts one with the same settings.
+     */
+    @Test
+    void independentlyAssembledEntriesAreCheckedByTheCatalog() {
+        Map<String, String> settings = AssetPaymentsCompositeTest.chainSettings();
+        Map<String, Object> configuration = AssetPaymentsSettings.componentConfigurationOf(settings);
+        Map<String, Object> changed = new LinkedHashMap<>(configuration);
+        changed.put("exit-delay-ms", String.valueOf(48L * 3_600_000));
+        AppStateMachineResolver resolver = (id, context) -> new AssetPaymentsStateMachineProvider().create(context);
+        BindingIrV1 genesis = document(generation(configuration, 1));
+        BindingIrV1 kept = document(generation(configuration, 5));
+        BindingIrV1 other = document(generation(changed, 5));
+        AppStateMachineContext host = context(settings, resolver, genesis);
+        int maxEffects = host.consensusProfile().orElseThrow().effectsMaxPerBlock();
+        CompositeProfileCatalog.Entry first = DeclarativeCompositeProvider.entry(host, genesis);
+        assertThatThrownBy(() -> new CompositeProfileCatalog(
+                List.of(first, DeclarativeCompositeProvider.entry(host, other)), maxEffects))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("component payments generations at heights 1 and 5 have different"
+                        + " asset-payments settings");
+        CompositeProfileCatalog catalog = new CompositeProfileCatalog(
+                List.of(first, DeclarativeCompositeProvider.entry(host, kept)), maxEffects);
+        assertThat(CompositeStateMachine.create(context(settings, resolver, genesis, kept), catalog,
+                first.profile().digest())).isNotNull();
     }
 
     private static BindingIrV1.Component generation(Map<String, Object> configuration, long fromHeight) {

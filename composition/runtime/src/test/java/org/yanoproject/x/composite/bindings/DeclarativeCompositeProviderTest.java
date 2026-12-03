@@ -132,8 +132,8 @@ class DeclarativeCompositeProviderTest {
         changed.configurationIds.addAll(List.of("aa", "bb"));
         assertThatThrownBy(() -> new DeclarativeCompositeProvider().create(changed))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("component records at height 5 changes the asset-payments settings of its"
-                        + " generation at height 1")
+                .hasMessageContaining("component records generations at heights 1 and 5 have different"
+                        + " asset-payments settings")
                 .hasMessageContaining("could not restart");
         var kept = new Context(pinned(1), pinned(5));
         kept.configurationIds.addAll(List.of("aa", "aa"));
@@ -232,9 +232,10 @@ class DeclarativeCompositeProviderTest {
                 child = context;
                 String configurationId = configurationIds.poll();
                 return new AppStateMachine() {
-                    @Override public String id() { return "ordered-log"; }
+                    // The production contract: the resolver returns the machine it was asked for.
+                    @Override public String id() { return id; }
                     @Override public AppCapabilityManifest capabilityManifest() {
-                        if (configurationId == null) return AppCapabilityManifest.application(id());
+                        if (configurationId == null) return AppCapabilityManifest.application(id);
                         return AppCapabilityManifest.builder(id, "1.0.0").component(new AppCapabilityManifest.Component(
                                 id, "1.0.0", configurationId, "application/v1", List.of(), List.of(),
                                 AppCapabilityManifest.Origin.INTRINSIC)).build();
