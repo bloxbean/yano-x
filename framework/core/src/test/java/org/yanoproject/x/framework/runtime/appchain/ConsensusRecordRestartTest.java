@@ -88,8 +88,21 @@ class ConsensusRecordRestartTest {
         // Restart A on the same ledger. Its lock at the open height survived the removals, so it re-gossips the
         // locked proposal instead of building a new block, and the round finishes with exactly that block.
         linked = true;
-        start(nodeA, nodeB);
+        startPaused(nodeA, nodeB);
         assertThat(nodeA.ledger.prepareVoteLock(7)).isPresent();
+
+        // Before it ticks, the restarted A is offered a valid competing value for its locked height and view.
+        AppBlock locked = AppBlockCodec.deserialize(
+                ConsensusCodec.decodeEnvelope(nodeA.ledger.voteLockEnvelope(7).orElseThrow()).getBody());
+        AppBlock competing = new AppBlock(locked.version(), locked.chainId(), locked.height(),
+                locked.consensusContextDigest(), locked.view(), locked.prevHash(), locked.l1Slot(),
+                locked.l1BlockHash(), locked.timestamp() + 1, locked.messagesRoot(), locked.stateRoot(),
+                locked.messages(), locked.proposer(), locked.justification(), locked.cert());
+        assertThat(AppBlockCodec.blockHash(competing)).isNotEqualTo(lockedHash);
+        nodeA.engine.onConsensusMessage(
+                envelope(nodeA, ConsensusCodec.TOPIC_PROPOSE, AppBlockCodec.serialize(competing)));
+        awaitTrue("A refused the competing value", () -> nodeA.engine.splitVotesObserved() == 1);
+        startTicker(nodeA);
         awaitTrue("height 7 finalized on both", () -> nodeA.engine.tipHeight() == 7 && nodeB.engine.tipHeight() == 7);
         assertThat(AppBlockCodec.blockHash(nodeA.ledger.block(7).orElseThrow())).isEqualTo(lockedHash);
         assertThat(AppBlockCodec.blockHash(nodeB.ledger.block(7).orElseThrow())).isEqualTo(lockedHash);
@@ -153,6 +166,11 @@ class ConsensusRecordRestartTest {
     }
 
     private void start(Node self, Node peer) {
+        startPaused(self, peer);
+        startTicker(self);
+    }
+
+    private void startPaused(Node self, Node peer) {
         AppChainConfig config = AppChainConfig.builder(CHAIN)
                 .signingKeyHex(HexUtil.encodeHexString(self.seed))
                 .memberKeysHex(members)
@@ -167,6 +185,9 @@ class ConsensusRecordRestartTest {
                 new MemberGroup(members, 2), new FixedLeader(), 60_000, 100, config.blockMaxBytes(),
                 (topic, body) -> broadcast(self, peer, topic, body), log);
         self.engine.setEnvelopeRelay(message -> deliver(peer, message));
+    }
+
+    private static void startTicker(Node self) {
         self.ticker = new Thread(() -> {
             while (!Thread.currentThread().isInterrupted()) {
                 try {

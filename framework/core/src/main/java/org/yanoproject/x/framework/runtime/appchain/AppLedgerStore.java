@@ -1046,22 +1046,16 @@ public final class AppLedgerStore implements AutoCloseable {
     }
 
     /**
-     * Stage the removal of every per-height consensus record of {@code height}: blind deletes of the exact keys,
-     * and a bounded scan of the two prefixes that hold that height's view-suffixed records.
+     * Stage the removal of every per-height consensus record of {@code height} without reading: deletes of the exact
+     * keys, and one range delete of each {@code <family><height>_} interval that holds that height's view-suffixed
+     * records (no other height's key falls in it).
      */
     private void stageConsensusRecordDeletes(WriteBatch batch, long height) throws RocksDBException {
         for (byte[] key : ConsensusRecordKeys.exactKeys(height)) {
             batch.delete(metaCf, key);
         }
         for (byte[] prefix : ConsensusRecordKeys.suffixedPrefixes(height)) {
-            try (Slice upper = new Slice(ConsensusRecordKeys.upperBound(prefix));
-                 ReadOptions options = new ReadOptions().setIterateUpperBound(upper);
-                 RocksIterator iterator = db.newIterator(metaCf, options)) {
-                for (iterator.seek(prefix); iterator.isValid(); iterator.next()) {
-                    batch.delete(metaCf, iterator.key());
-                }
-                iterator.status();
-            }
+            batch.deleteRange(metaCf, prefix, ConsensusRecordKeys.upperBound(prefix));
         }
     }
 
@@ -1078,20 +1072,23 @@ public final class AppLedgerStore implements AutoCloseable {
      * position; a height skipped because it was still recent is removed by a later commit. Safe to repeat.
      *
      * @param maxHeights the most heights cleaned by this step
+     * @param maxKeys the most keys this step examines, whatever heights they name
      * @return true while families remain to be scanned
      */
-    boolean sweepConsensusRecords(int maxHeights) {
-        if (maxHeights <= 0) {
-            throw new IllegalArgumentException("maxHeights must be positive");
+    boolean sweepConsensusRecords(int maxHeights, int maxKeys) {
+        if (maxHeights <= 0 || maxKeys <= 0) {
+            throw new IllegalArgumentException("sweep bounds must be positive");
         }
         synchronized (consensusRecordSweepLock) {
             List<ConsensusRecordKeys.Family> families = ConsensusRecordKeys.SWEEP_FAMILIES;
             long bound = tipHeight() - ConsensusRecordKeys.RETAINED_HEIGHTS;
             TreeSet<Long> heights = new TreeSet<>();
+            int[] visited = {0};
             try {
-                while (consensusRecordSweepFamily < families.size() && heights.size() < maxHeights) {
+                while (consensusRecordSweepFamily < families.size()
+                        && heights.size() < maxHeights && visited[0] < maxKeys) {
                     if (scanConsensusRecordFamily(families.get(consensusRecordSweepFamily), bound, heights,
-                            maxHeights)) {
+                            maxHeights, visited, maxKeys)) {
                         consensusRecordSweepFamily++;
                         consensusRecordSweepResume = null;
                     }
@@ -1118,9 +1115,9 @@ public final class AppLedgerStore implements AutoCloseable {
         }
     }
 
-    /** Collect collectible heights from one family; true when the family is exhausted. */
-    private boolean scanConsensusRecordFamily(ConsensusRecordKeys.Family family, long bound,
-                                              TreeSet<Long> heights, int maxHeights) throws RocksDBException {
+    /** Collect collectible heights from one family within the step's budgets; true when the family is exhausted. */
+    private boolean scanConsensusRecordFamily(ConsensusRecordKeys.Family family, long bound, TreeSet<Long> heights,
+                                              int maxHeights, int[] visited, int maxKeys) throws RocksDBException {
         try (Slice upper = new Slice(family.upper());
              ReadOptions options = new ReadOptions().setIterateUpperBound(upper);
              RocksIterator iterator = db.newIterator(metaCf, options)) {
@@ -1129,13 +1126,14 @@ public final class AppLedgerStore implements AutoCloseable {
             if (resume != null && iterator.isValid() && Arrays.equals(iterator.key(), resume)) {
                 iterator.next();
             }
-            while (iterator.isValid() && heights.size() < maxHeights) {
+            while (iterator.isValid() && heights.size() < maxHeights && visited[0] < maxKeys) {
                 byte[] key = iterator.key();
                 long height = ConsensusRecordKeys.height(family, key);
                 if (height >= 1 && height <= bound) {
                     heights.add(height);
                 }
                 consensusRecordSweepResume = key;
+                visited[0]++;
                 iterator.next();
             }
             iterator.status();
