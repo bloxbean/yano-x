@@ -426,9 +426,29 @@ final class CompositeProfileGovernanceRuntime {
             if (height >= proposal.begin.activationHeight()) {
                 return null;
             }
+            if (proposal.status != Status.SCHEDULED && !keepsCatalogInvariants(state, proposal)) {
+                return null;
+            }
             proposal.status = Status.SCHEDULED;
         }
         return proposal;
+    }
+
+    /**
+     * The transition checks that need the target's executables. SEAL must not run them: a member may seal before it
+     * deploys the target bundle, and its local catalog would then decide the committed state. Scheduling needs every
+     * member's READY, which attests the target is in its catalog (ADR-015 7.2), so here each node holds it; one that
+     * does not stops, as it would at activation, instead of committing a different state.
+     */
+    private boolean keepsCatalogInvariants(AppStateReader state, Proposal proposal) {
+        catalog.require(proposal.begin.targetProfileDigest());
+        try {
+            validateCatalogTransition(state, CompositeProfileCodec.decode(activeProfile(state)),
+                    CompositeProfileCodec.decode(proposal.profileBytes()), proposal.begin.activationHeight());
+            return true;
+        } catch (IllegalArgumentException refused) {
+            return false;
+        }
     }
 
     private void validateTransition(AppStateReader state,
@@ -454,6 +474,17 @@ final class CompositeProfileGovernanceRuntime {
                         }
                     });
         }
+        target.validateGovernedEffectBudget(frameworkMaxEffects, config.resultDrainBlocks());
+        List<Drain> drains = transitionDrains(base, target, activationHeight,
+                pruneDrains(readDrains(state), activationHeight));
+        validateTransitionQuota(target, activationHeight, drains);
+    }
+
+    /** The checks of {@link #keepsCatalogInvariants}: each reads the products of the local executable catalog. */
+    private void validateCatalogTransition(AppStateReader state,
+                                           CompositeProfile base,
+                                           CompositeProfile target,
+                                           long activationHeight) {
         // ADR-066 D8, framework item 6: a component that retains custody (its liabilities and its proof-retention
         // floor) is never retired, so it stays in every target profile, open-ended.
         for (ComponentDescriptor oldDescriptor : base.components()) {
@@ -486,10 +517,6 @@ final class CompositeProfileGovernanceRuntime {
                 .equals(CompositeOutcomePins.disclosure(target.components(), products))) {
             throw new IllegalArgumentException("an activation must keep the genesis disclosure rules");
         }
-        target.validateGovernedEffectBudget(frameworkMaxEffects, config.resultDrainBlocks());
-        List<Drain> drains = transitionDrains(base, target, activationHeight,
-                pruneDrains(readDrains(state), activationHeight));
-        validateTransitionQuota(target, activationHeight, drains);
     }
 
     private boolean retainsCustody(ComponentDescriptor descriptor) {
