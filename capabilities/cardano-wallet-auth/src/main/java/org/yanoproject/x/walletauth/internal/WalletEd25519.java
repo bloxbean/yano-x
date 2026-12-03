@@ -4,30 +4,27 @@ import com.bloxbean.cardano.client.crypto.api.SigningProvider;
 import com.bloxbean.cardano.client.crypto.api.impl.BouncyCastleEd25519Verifier;
 import com.bloxbean.cardano.client.crypto.api.impl.EdDSASigningProvider;
 
-import java.security.KeyFactory;
-import java.security.Provider;
-import java.security.Security;
-import java.security.Signature;
-import java.security.spec.X509EncodedKeySpec;
-
 /**
- * The pinned Ed25519 acceptance rule for wallet and session signatures (ADR-059 D13 §1). It is
- * the same strict dual profile as {@code RoleWorkflowEd25519}: a signature is accepted only if
- * the JDK's SunEC verifier (RFC 8032 strict decoding, canonical S) and cardano-client-lib's
- * verifier both accept it. Every node runs the same rule, so verification is deterministic.
+ * The pinned Ed25519 acceptance rule for wallet and session signatures (ADR-059 D13 §1), the same
+ * rule as {@code RoleWorkflowEd25519}. A signature is accepted exactly when, with a 64-byte
+ * signature {@code R || S} and a 32-byte key {@code A}:
+ * <ul>
+ *   <li>{@code S < L};</li>
+ *   <li>neither {@code R} nor {@code A} is one of libsodium's small-order encodings;</li>
+ *   <li>{@code A} is the canonical encoding ({@code y < p}) of a curve point;</li>
+ *   <li>the encoding of {@code SB - kA}, with {@code k = SHA-512(R || A || M) mod L}, equals
+ *       {@code R} byte for byte (the cofactorless equation, so {@code R} is canonical too).</li>
+ * </ul>
+ * CCL's {@link BouncyCastleEd25519Verifier} decides it, pinned rather than read from the
+ * replaceable global {@code CryptoConfiguration} verifier. This is the acceptance of the earlier
+ * dual profile, which also required the JDK's SunEC verifier to accept: SunEC's checks (S below
+ * L, canonical {@code y} for {@code A} and {@code R}, no {@code x = 0} with the sign bit set, and
+ * the cofactorless equation) are each implied by the rule above, so the second pass never
+ * rejected a signature this rule accepts. The differential test in this module's tests checks
+ * the two against each other. Every node runs the same rule, so verification is deterministic.
  */
 public final class WalletEd25519 {
-    private static final byte[] X509_PREFIX = {
-            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00
-    };
-    /**
-     * CCL's BouncyCastle verifier, pinned rather than read from the replaceable global
-     * {@code CryptoConfiguration} verifier, so a component that reconfigures CCL cannot change what
-     * a member accepts.
-     */
-    private static final SigningProvider SECOND_VERIFIER =
-            new EdDSASigningProvider(new BouncyCastleEd25519Verifier());
-    private static final Provider STRICT_PROVIDER = strictProvider();
+    private static final SigningProvider ED25519 = new EdDSASigningProvider(new BouncyCastleEd25519Verifier());
 
     private WalletEd25519() {
     }
@@ -38,15 +35,7 @@ public final class WalletEd25519 {
             return false;
         }
         try {
-            byte[] encodedKey = new byte[X509_PREFIX.length + publicKey.length];
-            System.arraycopy(X509_PREFIX, 0, encodedKey, 0, X509_PREFIX.length);
-            System.arraycopy(publicKey, 0, encodedKey, X509_PREFIX.length, publicKey.length);
-            KeyFactory keyFactory = KeyFactory.getInstance("Ed25519", STRICT_PROVIDER);
-            Signature strict = Signature.getInstance("Ed25519", STRICT_PROVIDER);
-            strict.initVerify(keyFactory.generatePublic(new X509EncodedKeySpec(encodedKey)));
-            strict.update(message);
-            return strict.verify(signature)
-                    && SECOND_VERIFIER.verify(signature.clone(), message.clone(), publicKey.clone());
+            return ED25519.verify(signature.clone(), message.clone(), publicKey.clone());
         } catch (Exception | LinkageError failure) {
             return false;
         }
@@ -56,12 +45,6 @@ public final class WalletEd25519 {
         if (message == null || privateSeed == null || privateSeed.length != 32) {
             throw new IllegalArgumentException("a 32-byte seed and a message are required");
         }
-        return SECOND_VERIFIER.sign(message.clone(), privateSeed.clone());
-    }
-
-    private static Provider strictProvider() {
-        Provider provider = Security.getProvider("SunEC");
-        if (provider == null) throw new IllegalStateException("required Ed25519 verifier is unavailable");
-        return provider;
+        return ED25519.sign(message.clone(), privateSeed.clone());
     }
 }
