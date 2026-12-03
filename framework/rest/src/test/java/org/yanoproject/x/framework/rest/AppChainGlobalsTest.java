@@ -53,6 +53,35 @@ class AppChainGlobalsTest {
     }
 
 
+    /** Codex 3: the accepted-message settings reach the runtime parser from flat and indexed node config. */
+    @Test
+    void acceptedMessageSettingsReachTheRuntimeParserForBothConfigShapes() {
+        Map<String, String> settings = Map.of(
+                "pool.local-submit-limit-percent", "60",
+                "message.resequence.max-attempts", "5",
+                "message.resequence.max-per-commit", "32");
+        Map<String, String> properties = new LinkedHashMap<>();
+        settings.forEach((key, value) -> {
+            properties.put("yano.app-chain." + key, value);
+            properties.put("yano.app-chain.chains[0]." + key, value);
+        });
+        properties.put("yano.app-chain.chains[0].chain-id", "orders");
+        var producer = new AppChainGlobals();
+        producer.appConfig = new PresentConfig(properties);
+
+        Map<String, Object> globals = new LinkedHashMap<>();
+        producer.forwardAcceptedMessageKeys(globals);
+        Map<String, Object> flat = new LinkedHashMap<>();
+        flat.put("chain-id", "orders");
+        globals.forEach((key, value) -> flat.put(key.substring("yano.app-chain.".length()), value));
+        var flatConfig = AppChainConfigParser.parse(flat);
+        var indexedConfig = AppChainConfigParser.parse(producer.parseAppChainChains().getFirst());
+        settings.forEach((key, value) -> {
+            assertEquals(value, flatConfig.pluginSettings().get(key), "flat: " + key);
+            assertEquals(value, indexedConfig.pluginSettings().get(key), "indexed: " + key);
+        });
+    }
+
     @Test
     void dynamicSettingsAreForwardedForFlatAndIndexedAppChains() {
         var producer = new AppChainGlobals();
