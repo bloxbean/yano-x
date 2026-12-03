@@ -10,6 +10,7 @@ import org.yanoproject.x.composite.WorkflowDescriptor;
 import org.yanoproject.x.composite.contracts.AggregateQueryLimitsV1;
 import org.yanoproject.x.composite.contracts.BindingCbor;
 import org.yanoproject.x.composite.contracts.BindingIrV1;
+import org.yanoproject.x.framework.api.appchain.AppCapabilityManifest;
 import org.yanoproject.x.framework.api.appchain.AppChainConsensusProfile;
 import org.yanoproject.x.framework.api.appchain.AppChainMembershipView;
 import org.yanoproject.x.framework.api.appchain.AppStateMachine;
@@ -31,6 +32,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Catalog-only assembly of committed binding documents. No machine implementations are linked here.
@@ -65,6 +67,13 @@ public final class DeclarativeCompositeProvider implements AppStateMachineProvid
     public static final List<String> FORWARDED_PREFIXES = List.of("observers.", "anchor-profile.",
             "effects.executors.", "state.proof-pruning.");
     public static final String IR_SETTING = "machines.composite.binding-ir";
+    /**
+     * The catalog machines whose state is pinned to their whole configuration when it is created: {@code init}
+     * refuses state written under any other, and every generation of the catalog runs {@code init} at startup.
+     * Each names that configuration as its manifest components' {@code configurationId}. asset-payments writes its
+     * settings digest into the domain record (ADR-059 D14).
+     */
+    static final Set<String> CONFIGURATION_PINNED_MACHINES = Set.of("asset-payments");
     @Override public String id() { return ID; }
     @Override public AppStateMachine create() {
         throw new IllegalArgumentException("binding IR and host context required");
@@ -146,6 +155,7 @@ public final class DeclarativeCompositeProvider implements AppStateMachineProvid
             }
             AppStateMachine machine = resolver.create(component.machineId(),
                     new ComponentContext(context, settings, component.id(), component.ownedTopics()));
+            requirePinnedConfiguration(assembly, component, machine);
             TransitionKernel<?, ?> kernel = machine.transitionKernel().orElseThrow(() ->
                     new IllegalArgumentException("component has no transition kernel: " + component.id()));
             byte[] normalized = TransitionScalars.encode(kernel.configuration().normalize(supplied));
@@ -195,6 +205,26 @@ public final class DeclarativeCompositeProvider implements AppStateMachineProvid
     }
 
     /**
+     * Refuses a generation of a {@link #CONFIGURATION_PINNED_MACHINES} component whose configuration differs from an
+     * earlier generation of the same component id. Such a replacement executes on a fresh node, but its {@code init}
+     * refuses the state the first generation created, so the chain could not restart once it had written that state.
+     */
+    private static void requirePinnedConfiguration(Assembly assembly, BindingIrV1.Component component,
+                                                   AppStateMachine machine) {
+        if (!CONFIGURATION_PINNED_MACHINES.contains(component.machineId())) return;
+        PinnedConfiguration configuration = new PinnedConfiguration(component.fromHeight(),
+                machine.capabilityManifest().components().stream()
+                        .map(AppCapabilityManifest.Component::configurationId).toList());
+        PinnedConfiguration first = assembly.pinned.putIfAbsent(component.id(), configuration);
+        if (first != null && !first.configurationIds().equals(configuration.configurationIds())) {
+            throw new IllegalArgumentException("component " + component.id() + " at height " + component.fromHeight()
+                    + " changes the " + component.machineId() + " settings of its generation at height "
+                    + first.fromHeight() + ": its state is pinned to the settings it was created with, so the node"
+                    + " could not restart; a replacement generation must keep the same settings");
+        }
+    }
+
+    /**
      * ADR-066 D8, framework item 2: the settings a declarative child is constructed with. The chain-level settings
      * under {@link #FORWARDED_PREFIXES} are forwarded from the parent; the component's own settings come only from
      * its committed configuration, as {@code machines.<machineId>.<key>} (bytes as lowercase hex). The YAML compiler
@@ -225,7 +255,9 @@ public final class DeclarativeCompositeProvider implements AppStateMachineProvid
     private static final class Assembly {
         private final Map<String, ComponentProduct> components = new LinkedHashMap<>();
         private final Map<Long, WorkflowProduct> workflows = new LinkedHashMap<>();
+        private final Map<String, PinnedConfiguration> pinned = new LinkedHashMap<>();
     }
+    private record PinnedConfiguration(long fromHeight, List<String> configurationIds) { }
     private record ComponentProduct(byte[] specification, ComponentDescriptor descriptor,
                                     AppStateMachine machine, TransitionKernel<?, ?> kernel) { }
     private record WorkflowProduct(byte[] document, EventBindingWorkflow workflow) { }

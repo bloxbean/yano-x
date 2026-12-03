@@ -179,6 +179,37 @@ class AssetPaymentsComponentReviewTest {
         });
     }
 
+    /**
+     * A replacement payments generation with other settings would execute on a fresh node, but its {@code init}
+     * refuses the domain record the first generation wrote, so the chain could not restart: the catalog is refused.
+     */
+    @Test
+    void aReplacementGenerationWithOtherSettingsIsRefusedAtConstruction() {
+        Map<String, String> settings = AssetPaymentsCompositeTest.chainSettings();
+        Map<String, Object> configuration = AssetPaymentsSettings.componentConfigurationOf(settings);
+        BindingIrV1.Component genesis = generation(configuration, 1);
+        Map<String, Object> changed = new LinkedHashMap<>(configuration);
+        changed.put("exit-delay-ms", String.valueOf(48L * 3_600_000));
+        AppStateMachineResolver resolver = (id, context) -> new AssetPaymentsStateMachineProvider().create(context);
+        assertThatThrownBy(() -> new DeclarativeCompositeProvider().create(context(settings, resolver,
+                document(genesis), document(generation(changed, 5)))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("component payments at height 5 changes the asset-payments settings of its"
+                        + " generation at height 1");
+        assertThat(new DeclarativeCompositeProvider().create(context(settings, resolver, document(genesis),
+                document(generation(configuration, 5))))).isNotNull();
+    }
+
+    private static BindingIrV1.Component generation(Map<String, Object> configuration, long fromHeight) {
+        BindingIrV1.Component zero = AssetPaymentsCompositeTest.paymentsComponent(configuration, List.of());
+        return new BindingIrV1.Component(zero.id(), zero.machineId(), zero.ingressTopic(), zero.configuration(), 1,
+                fromHeight, List.of(), Map.of(), zero.ownedTopics());
+    }
+
+    private static BindingIrV1 document(BindingIrV1.Component component) {
+        return new BindingIrV1(List.of(component), List.of(), BindingIrV1.Limits.DEFAULT, component.fromHeight());
+    }
+
     private static AppStateMachine construct(Map<String, String> settings, List<String> owned) {
         Map<String, Object> configuration = AssetPaymentsSettings.componentConfigurationOf(settings);
         BindingIrV1.Component zero = AssetPaymentsCompositeTest.paymentsComponent(configuration, List.of(), owned);
@@ -190,12 +221,26 @@ class AssetPaymentsComponentReviewTest {
 
     private static AppStateMachineContext context(Map<String, String> chain, BindingIrV1.Component component,
                                                   AppStateMachineResolver resolver) {
-        BindingIrV1 document = new BindingIrV1(List.of(component), List.of(), BindingIrV1.Limits.DEFAULT, 1);
+        return context(chain, resolver,
+                new BindingIrV1(List.of(component), List.of(), BindingIrV1.Limits.DEFAULT, 1));
+    }
+
+    /** The genesis document first; any further documents form a governed catalog. */
+    private static AppStateMachineContext context(Map<String, String> chain, AppStateMachineResolver resolver,
+                                                  BindingIrV1... documents) {
         Map<String, String> settings = new LinkedHashMap<>();
         chain.forEach((key, value) -> {
             if (!key.startsWith("machines.")) settings.put(key, value);
         });
-        settings.put(DeclarativeCompositeProvider.IR_SETTING, HexFormat.of().formatHex(document.encode()));
+        settings.put(DeclarativeCompositeProvider.IR_SETTING, HexFormat.of().formatHex(documents[0].encode()));
+        if (documents.length > 1) {
+            settings.put("membership.mode", "governed");
+            settings.put("machines.composite.profile-mode", "governed");
+        }
+        for (int index = 1; index < documents.length; index++) {
+            settings.put("machines.composite.binding-ir-catalog[" + (index - 1) + "]",
+                    HexFormat.of().formatHex(documents[index].encode()));
+        }
         return new AppStateMachineContext() {
             @Override public String chainId() { return CHAIN; }
             @Override public Map<String, String> settings() { return Map.copyOf(settings); }
