@@ -29,7 +29,13 @@ public final class AppChainConfigParser {
             "anchor.mode", "anchor.script.validator", "anchor.script.thread-policy",
             "l1.stability-depth", "l1.epoch-stability-depth", "webhooks", "retention.enabled",
             "retention.keep-blocks", "pool.max-messages",
-            "message.enforce-sender-seq");
+            "message.enforce-sender-seq", "pool.local-submit-limit-percent",
+            "message.resequence.max-attempts", "message.resequence.max-per-commit");
+
+    /** Node-local framework keys the runtime reads from its forwarded settings (ADR 008.1.1 I1.2b). */
+    private static final Set<String> FORWARDED_FRAMEWORK_SUFFIXES = Set.of(
+            "pool.local-submit-limit-percent", "message.resequence.max-attempts",
+            "message.resequence.max-per-commit");
 
     /**
      * Chain-wide script-anchor profile (ADR-059 framework additions 3 and 5): read by every
@@ -260,7 +266,8 @@ public final class AppChainConfigParser {
     public static Map<String, String> pluginSettings(Map<String, ?> settings) {
         Map<String, String> result = new LinkedHashMap<>();
         settings.forEach((key, value) -> {
-            if (value != null && DYNAMIC_PREFIXES.stream().anyMatch(key::startsWith)) {
+            if (value != null && (DYNAMIC_PREFIXES.stream().anyMatch(key::startsWith)
+                    || FORWARDED_FRAMEWORK_SUFFIXES.contains(key))) {
                 result.put(key, String.valueOf(value));
             }
         });

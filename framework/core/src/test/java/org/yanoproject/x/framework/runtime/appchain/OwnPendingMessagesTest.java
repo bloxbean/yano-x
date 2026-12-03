@@ -14,7 +14,7 @@ class OwnPendingMessagesTest {
 
     @Test
     void orphansAreTheTrackedMessagesAtOrBelowTheFloorLowestFirst() {
-        OwnPendingMessages pending = new OwnPendingMessages(16);
+        OwnPendingMessages pending = new OwnPendingMessages(16, 3);
         AppMessage first = message(10, "a", NOW + 60);
         AppMessage second = message(11, "b", NOW + 60);
         AppMessage third = message(12, "c", NOW + 60);
@@ -32,7 +32,7 @@ class OwnPendingMessagesTest {
 
     @Test
     void resequencingReplacesTheEntryAndAliasesTheOldIdUntilExpiry() {
-        OwnPendingMessages pending = new OwnPendingMessages(16);
+        OwnPendingMessages pending = new OwnPendingMessages(16, 3);
         AppMessage orphan = message(10, "a", NOW + 60);
         AppMessage again = message(20, "a", NOW + 60);
         AppMessage thirdTime = message(30, "a", NOW + 60);
@@ -60,7 +60,7 @@ class OwnPendingMessagesTest {
 
     @Test
     void droppedStaleIsRememberedUntilExpiryAndDrainForgetsPendingOnly() {
-        OwnPendingMessages pending = new OwnPendingMessages(16);
+        OwnPendingMessages pending = new OwnPendingMessages(16, 3);
         AppMessage stale = message(10, "a", NOW + 30);
         AppMessage live = message(11, "b", NOW + 30);
         AppMessage replaced = message(12, "c", NOW + 30);
@@ -81,15 +81,51 @@ class OwnPendingMessagesTest {
         assertThat(pending.isDroppedStale(stale.getMessageIdHex())).isFalse();
     }
 
+    /** Codex 1: a full tracker never evicts; a replacement reuses its predecessor's slot. */
     @Test
-    void capacityEvictsTheLowestSeqFirst() {
-        OwnPendingMessages pending = new OwnPendingMessages(2);
+    void fullTrackerNeverEvictsAndAReplacementReusesItsSlot() {
+        OwnPendingMessages pending = new OwnPendingMessages(2, 3);
         AppMessage oldest = message(1, "a", NOW + 60);
         pending.track(oldest, null);
         pending.track(message(2, "b", NOW + 60), null);
-        pending.track(message(3, "c", NOW + 60), null);
+        assertThat(pending.hasRoom()).isFalse();
+        assertThat(pending.isPending(oldest.getMessageIdHex())).isTrue();
+        pending.track(message(3, "a", NOW + 60), oldest);
         assertThat(pending.pendingCount()).isEqualTo(2);
-        assertThat(pending.isPending(oldest.getMessageIdHex())).isFalse();
+    }
+
+    /** Codex 9: alias, tombstone and pending state come from one lookup. */
+    @Test
+    void lookupReportsPendingResequencedAndDroppedStaleInOneStep() {
+        OwnPendingMessages pending = new OwnPendingMessages(16, 3);
+        AppMessage first = message(1, "a", NOW + 60);
+        AppMessage again = message(2, "a", NOW + 60);
+        pending.track(first, null);
+        assertThat(pending.lookup(first.getMessageIdHex()))
+                .isEqualTo(new OwnPendingMessages.Lookup(OwnPendingMessages.State.PENDING, first.getMessageIdHex()));
+        pending.track(again, first);
+        assertThat(pending.lookup(first.getMessageIdHex())).isEqualTo(new OwnPendingMessages.Lookup(
+                OwnPendingMessages.State.RESEQUENCED, again.getMessageIdHex()));
+        pending.dropStale(again);
+        assertThat(pending.lookup(first.getMessageIdHex())).isEqualTo(new OwnPendingMessages.Lookup(
+                OwnPendingMessages.State.DROPPED_STALE, again.getMessageIdHex()));
+        assertThat(pending.lookup("00".repeat(32))).isNull();
+    }
+
+    /** Codex 4: aliases are bounded at capacity x attempts, not at the pending capacity. */
+    @Test
+    void aliasesOutliveThePendingCapacity() {
+        OwnPendingMessages pending = new OwnPendingMessages(1, 3);
+        List<AppMessage> originals = new java.util.ArrayList<>();
+        for (int index = 0; index < 3; index++) {
+            AppMessage original = message(10 + index, "m" + index, NOW + 60);
+            originals.add(original);
+            pending.track(original, null);
+            pending.track(message(100 + index, "m" + index, NOW + 60), original);
+            pending.forget(pending.atOrBelow(Long.MAX_VALUE, 1).getFirst().message().getMessageIdHex());
+        }
+        assertThat(pending.aliasCount()).isEqualTo(3);
+        assertThat(pending.lookup(originals.getFirst().getMessageIdHex())).isNotNull();
     }
 
     private static AppMessage message(long seq, String body, long expiresAt) {

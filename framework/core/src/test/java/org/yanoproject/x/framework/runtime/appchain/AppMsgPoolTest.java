@@ -42,9 +42,9 @@ class AppMsgPoolTest {
                 .isEqualTo(AppMsgPool.AddResult.FULL);
     }
 
-    /** ADR 008.1.1 I1.2b: at commit, entries at or below a raised floor leave the pool; others stay. */
+    /** ADR 008.1.1 I1.2b: at commit, entries at or below the block's highest seq leave the pool; others stay. */
     @Test
-    void removeAtOrBelowFloorsDropsOnlyStaleSeqsOfTheRaisedDomains() {
+    void commitFloorsDropsOnlyStaleSeqsOfTheBlockSenders() {
         AppMsgPool pool = new AppMsgPool(16);
         byte[] other = new byte[32];
         other[0] = 7;
@@ -54,13 +54,34 @@ class AppMsgPoolTest {
         AppMessage otherSender = message(other, 3, "other");
         List.of(stale, atFloor, live, otherSender).forEach(pool::add);
 
-        List<AppMessage> removed = pool.removeAtOrBelowFloors(
-                Map.of(ByteBuffer.wrap(new byte[32]), 6L));
+        List<AppMessage> removed = pool.commitFloors(Map.of(ByteBuffer.wrap(new byte[32]), 6L));
 
         assertThat(removed).containsExactly(stale, atFloor);
         assertThat(pool.contains(live.getMessageIdHex())).isTrue();
         assertThat(pool.contains(otherSender.getMessageIdHex())).as("its floor did not move").isTrue();
-        assertThat(pool.removeAtOrBelowFloors(Map.of())).isEmpty();
+        assertThat(pool.commitFloors(Map.of())).isEmpty();
+    }
+
+    /**
+     * F2: the floor check and the insert are one step, against the higher of the floor read before and the cached
+     * floor a commit raised meanwhile, so a stale copy cannot be pooled just after the purge.
+     */
+    @Test
+    void addAboveFloorRefusesSeqsAtOrBelowTheKnownOrCachedFloor() {
+        AppMsgPool pool = new AppMsgPool(16);
+        byte[] sender = new byte[32];
+        assertThat(pool.cachedFloor(sender)).isEmpty();
+        pool.rememberFloor(sender, 4);
+        pool.rememberFloor(sender, 2);
+        assertThat(pool.cachedFloor(sender)).hasValue(4);
+        assertThat(pool.addAboveFloor(message(4, "at-cached"), 0)).isEqualTo(AppMsgPool.AddResult.STALE);
+        assertThat(pool.addAboveFloor(message(5, "at-known"), 5)).isEqualTo(AppMsgPool.AddResult.STALE);
+
+        // A commit raises the floor after the reader saw 4: the insert still sees the raised floor.
+        pool.commitFloors(Map.of(ByteBuffer.wrap(new byte[32]), 9L));
+        assertThat(pool.addAboveFloor(message(8, "below-raised"), 4)).isEqualTo(AppMsgPool.AddResult.STALE);
+        assertThat(pool.addAboveFloor(message(10, "live"), 4)).isEqualTo(AppMsgPool.AddResult.ADDED);
+        assertThat(pool.size()).isEqualTo(1);
     }
 
     private static AppMessage message(long seq, String body) {

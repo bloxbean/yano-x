@@ -1003,8 +1003,8 @@ public class AppChainResource {
             }
             PendingMessageStatus pending = gateway.pendingMessageStatus(messageId).orElse(null);
             if (pending == null) {
-                return Response.status(Response.Status.NOT_FOUND)
-                        .entity(Map.of("error", "No finalized message with id " + messageIdHex)).build();
+                // It may have been finalized, and forgotten as pending, between the two reads.
+                return finalizedMessage(messageId, null).orElseGet(() -> notFinalized(normalizedId, null, false));
             }
             if (pending.state() == PendingMessageStatus.State.RESEQUENCED) {
                 Optional<Response> current = finalizedMessage(
@@ -1013,15 +1013,38 @@ public class AppChainResource {
                     return current.get();
                 }
             }
+            return notFinalized(normalizedId, pending, true);
+        }
+
+        /**
+         * The answer for an id with no finalized message under it. When this node accepted it (ADR 008.1.1 I1.2b)
+         * the body carries {@code status} and {@code currentMessageId}; such state is per node, in memory and best
+         * effort, so a plain 404 does not prove that an accepted message was not included under another id.
+         * {@code goneWhenStale}: answer 410 for {@code DROPPED_STALE} (message reads); proof routes keep 404.
+         */
+        private Response notFinalized(String normalizedId, PendingMessageStatus pending, boolean goneWhenStale) {
+            if (pending == null) {
+                return Response.status(Response.Status.NOT_FOUND)
+                        .entity(Map.of("error", "No finalized message with id " + normalizedId)).build();
+            }
+            boolean stale = pending.state() == PendingMessageStatus.State.DROPPED_STALE;
             Map<String, Object> result = new LinkedHashMap<>();
-            result.put("error", pending.state() == PendingMessageStatus.State.DROPPED_STALE
+            result.put("error", stale
                     ? "Message " + normalizedId + " was dropped as stale and can never be finalized; resubmit it"
+                    : pending.state() == PendingMessageStatus.State.RESEQUENCED
+                    ? "Message " + normalizedId + " was re-sequenced; use currentMessageId"
                     : "No finalized message with id " + normalizedId + " yet");
             result.put("messageId", normalizedId);
             result.put("status", pending.state().name());
             result.put("currentMessageId", pending.currentMessageId());
-            return Response.status(pending.state() == PendingMessageStatus.State.DROPPED_STALE
-                    ? Response.Status.GONE : Response.Status.NOT_FOUND).entity(result).build();
+            return Response.status(stale && goneWhenStale ? Response.Status.GONE : Response.Status.NOT_FOUND)
+                    .entity(result).build();
+        }
+
+        /** A proof route's answer for an id with no finalized message under it: the same body, always 404. */
+        private Response proofNotFound(String normalizedId) {
+            byte[] messageId = HexUtil.decodeHexString(normalizedId);
+            return notFinalized(normalizedId, gateway.pendingMessageStatus(messageId).orElse(null), false);
         }
 
         /** The finalized message under {@code messageId}, tagged with the id it was re-sequenced from, if any. */
@@ -1671,9 +1694,7 @@ public class AppChainResource {
                 result.put("siblings", proof.siblings().stream()
                         .map(HexUtil::encodeHexString).toList());
                 return Response.ok(result).build();
-            }).orElse(Response.status(Response.Status.NOT_FOUND)
-                    .entity(Map.of("error", "No finalized message with id "
-                            + messageIdHex)).build());
+            }).orElseGet(() -> proofNotFound(messageIdHex));
         }
 
         /** Assemble every locally available ADR-037 message proof path. */
@@ -1685,8 +1706,7 @@ public class AppChainResource {
             }
             return gateway.messageProofPackage(HexUtil.decodeHexString(messageIdHex))
                     .map(value -> Response.ok(value).build())
-                    .orElse(Response.status(Response.Status.NOT_FOUND).entity(Map.of(
-                            "error", "No finalized message with id " + messageIdHex)).build());
+                    .orElseGet(() -> proofNotFound(messageIdHex));
         }
 
         /** Profile-tagged native proof for a canonical state key. */

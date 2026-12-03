@@ -372,6 +372,15 @@ public final class AppChainPropertyRegistry {
                 PropertyType.BOOLEAN, "false", PropertyScope.CONSENSUS_SHARED,
                 ChangePolicy.NEW_CHAIN_REQUIRED, true,
                 "Consensus-visible per-sender sequence enforcement"));
+        definitions.add(bounded(AppChainPropertyKeys.POOL_LOCAL_SUBMIT_LIMIT_PERCENT, PropertyType.INTEGER,
+                "75", 1L, 100L, PropertyScope.NODE_LOCAL, ChangePolicy.RESTART_REQUIRED,
+                "Share of the pending pool at which local submissions get 429"));
+        definitions.add(bounded(AppChainPropertyKeys.MESSAGE_RESEQUENCE_MAX_ATTEMPTS, PropertyType.INTEGER,
+                "3", 0L, 16L, PropertyScope.NODE_LOCAL, ChangePolicy.RESTART_REQUIRED,
+                "Times one accepted message is sequenced again before it is dropped as stale; 0 disables"));
+        definitions.add(bounded(AppChainPropertyKeys.MESSAGE_RESEQUENCE_MAX_PER_COMMIT, PropertyType.INTEGER,
+                "256", 1L, null, PropertyScope.NODE_LOCAL, ChangePolicy.RESTART_REQUIRED,
+                "Own orphans sequenced again per finalized block at most"));
         definitions.add(plain(AppChainPropertyKeys.API_AUTH_ENABLED, PropertyType.BOOLEAN,
                 "false", PropertyScope.NODE_LOCAL, ChangePolicy.RESTART_REQUIRED, false,
                 "Enable broad READ/SUBMIT API-key authentication"));

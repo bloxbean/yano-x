@@ -62,6 +62,42 @@ class AppChainMessageStatusResourceTest {
         }
     }
 
+    /**
+     * F1: a proof route must not answer a bare 404 for an id this node re-sequenced; the body names the id to fetch
+     * the proof under, the same body GET messages/{id} gives.
+     */
+    @Test
+    void proofRoutesOfAResequencedIdPointToTheCurrentId() {
+        AppChainResource.ChainScopedResource resource = resource(message(NEW), Optional.of(
+                new PendingMessageStatus(OLD, PendingMessageStatus.State.RESEQUENCED, NEW)));
+        for (Response response : List.of(resource.messageProof(OLD), resource.messageProofPackage(OLD))) {
+            try (response) {
+                assertEquals(404, response.getStatus());
+                Map<?, ?> body = (Map<?, ?>) response.getEntity();
+                assertEquals("RESEQUENCED", body.get("status"));
+                assertEquals(NEW, body.get("currentMessageId"));
+            }
+        }
+    }
+
+    @Test
+    void proofRoutesOfADroppedStaleIdStay404WithItsStatus() {
+        AppChainResource.ChainScopedResource resource = resource(null, Optional.of(
+                new PendingMessageStatus(OLD, PendingMessageStatus.State.DROPPED_STALE, OLD)));
+        try (Response response = resource.messageProof(OLD)) {
+            assertEquals(404, response.getStatus());
+            assertEquals("DROPPED_STALE", ((Map<?, ?>) response.getEntity()).get("status"));
+        }
+    }
+
+    @Test
+    void proofOfAnUnknownIdIsAPlain404() {
+        try (Response response = resource(null, Optional.empty()).messageProof(OLD)) {
+            assertEquals(404, response.getStatus());
+            assertFalse(((Map<?, ?>) response.getEntity()).containsKey("status"));
+        }
+    }
+
     /** A gateway whose only finalized message is {@code finalized} at height 7. */
     private static AppChainResource.ChainScopedResource resource(AppMessage finalized,
                                                                  Optional<PendingMessageStatus> pending) {
@@ -72,6 +108,7 @@ class AppChainMessageStatusResourceTest {
                             ? Optional.of(7L) : Optional.empty();
                     case "block" -> Optional.of(block(finalized));
                     case "pendingMessageStatus" -> pending;
+                    case "messageInclusionProof", "messageProofPackage" -> Optional.empty();
                     case "chainId" -> "status-chain";
                     default -> throw new AssertionError("Unexpected gateway operation: " + method.getName());
                 });

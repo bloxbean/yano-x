@@ -7,9 +7,11 @@ import org.yanoproject.x.framework.api.appchain.observation.ObservationTopics;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 
@@ -27,8 +29,27 @@ final class AppMsgPool {
     private final Map<String, TickEntry> ticksBySender = new LinkedHashMap<>();
     private record TickEntry(long anchor, String messageId, long retainedUntil) { }
 
-    /** Outcome of {@link #add} — callers surface FULL (backpressure) vs DUPLICATE. */
-    enum AddResult { ADDED, FULL, DUPLICATE }
+    /**
+     * Outcome of {@link #add} — callers surface FULL (backpressure) vs DUPLICATE; STALE only from
+     * {@link #addAboveFloor}.
+     */
+    enum AddResult { ADDED, FULL, DUPLICATE, STALE }
+
+    /** Bound of the per-sender floor cache; a sender it no longer holds is read from the ledger again. */
+    static final int FLOOR_CACHE_LIMIT = 65_536;
+
+    /**
+     * Ordinary-domain finalized floor per sender (ADR 008.1 I1.2), cached so admission does not read the ledger
+     * metadata under the inbound sender stripe (ADR 008.1.1, I1.2c). Least recently used first out. Guarded by this
+     * pool's monitor, like the pool itself, so a floor check and its insert are one step and a commit's purge
+     * cannot interleave with them.
+     */
+    private final LinkedHashMap<ByteBuffer, Long> floors = new LinkedHashMap<>(256, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<ByteBuffer, Long> eldest) {
+            return size() > FLOOR_CACHE_LIMIT;
+        }
+    };
 
     AppMsgPool(int maxSize) {
         this(maxSize, 0);
@@ -95,6 +116,54 @@ final class AppMsgPool {
         return maxSize;
     }
 
+    /** The cached ordinary-domain floor of {@code sender}, if this pool holds one. */
+    synchronized OptionalLong cachedFloor(byte[] sender) {
+        Long floor = floors.get(ByteBuffer.wrap(sender));
+        return floor == null ? OptionalLong.empty() : OptionalLong.of(floor);
+    }
+
+    /** Remember a floor read from the ledger; a cached floor never goes down. */
+    synchronized void rememberFloor(byte[] sender, long floor) {
+        floors.merge(ByteBuffer.wrap(sender.clone()), floor, Math::max);
+    }
+
+    /**
+     * Add an inbound copy unless its seq is at or below its sender's floor: {@code knownFloor} (read before) or the
+     * cached ordinary-domain floor, whichever is higher. Check and insert are one step under this monitor, which
+     * {@link #commitFloors} also takes, so a stale copy cannot slip in just after a commit's purge.
+     */
+    synchronized AddResult addAboveFloor(AppMessage message, long knownFloor) {
+        long seq = message.getSenderSeq();
+        if (seq > 0) {
+            long floor = knownFloor;
+            if (AppLedgerStore.ordinarySeqDomain(message.getTopic())) {
+                Long cached = floors.get(ByteBuffer.wrap(message.getSender()));
+                if (cached != null) {
+                    floor = Math.max(floor, cached);
+                }
+            }
+            if (seq <= floor) {
+                return AddResult.STALE;
+            }
+        }
+        return add(message);
+    }
+
+    /**
+     * After a block commits: raise each sender's cached floor to the block's own highest seq for that sender, then
+     * remove the pooled messages at or below the raised floors (ADR 008.1.1, I1.2b). No ledger read: the block's
+     * highest seq is the new floor whenever the proposer was honest, and never above it.
+     *
+     * @param blockMaxBySender the block's highest ordinary-domain seq per sender, keyed by
+     *                         {@code ByteBuffer.wrap(sender)}
+     * @return the removed messages, oldest first
+     */
+    synchronized List<AppMessage> commitFloors(Map<ByteBuffer, Long> blockMaxBySender) {
+        Map<ByteBuffer, Long> raised = new HashMap<>();
+        blockMaxBySender.forEach((sender, max) -> raised.put(sender, floors.merge(sender, max, Math::max)));
+        return removeAtOrBelowFloors(raised);
+    }
+
     synchronized boolean contains(String messageIdHex) {
         return pending.containsKey(messageIdHex);
     }
@@ -145,15 +214,15 @@ final class AppMsgPool {
 
     /**
      * Remove every message whose sender-seq is at or below its sender's finalized floor (called after a block
-     * commits). Such a message can never be finalized: the proposer drops it and enforcing followers reject it
-     * (ADR 008.1 I1.2), so keeping it only takes room from live messages (ADR 008.1.1, I1.2b). Ticks keep their
-     * own replay domain and dedup watermark and are left to the proposer.
+     * commits, holding this monitor). Such a message can never be finalized: the proposer drops it and enforcing
+     * followers reject it (ADR 008.1 I1.2), so keeping it only takes room from live messages (ADR 008.1.1, I1.2b).
+     * Ticks keep their own replay domain and dedup watermark and are left to the proposer.
      *
      * @param floorsBySender the ordinary-domain finalized floor of each sender whose floor the block raised, keyed
      *                       by {@code ByteBuffer.wrap(sender)}
      * @return the removed messages, oldest first
      */
-    synchronized List<AppMessage> removeAtOrBelowFloors(Map<ByteBuffer, Long> floorsBySender) {
+    private List<AppMessage> removeAtOrBelowFloors(Map<ByteBuffer, Long> floorsBySender) {
         if (floorsBySender.isEmpty() || pending.isEmpty()) {
             return List.of();
         }

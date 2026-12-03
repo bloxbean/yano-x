@@ -18,6 +18,9 @@ import java.util.TreeMap;
  * honest proposer can include it any more. The runtime then signs the same topic, body and expiry again under a new
  * seq and records an alias from the old id to the new one, kept until the message expires.
  *
+ * <p>Aliases and dropped-stale tombstones are best effort: per node, in memory, kept until the message's expiry, gone
+ * on a restart, and bounded (oldest out first once {@code pending capacity x max attempts} is exceeded).
+ *
  * <p>Every method holds this object's monitor briefly and never calls out. The runtime may call {@link #track} while
  * it holds its own-sequence lock; it never takes that lock while holding this monitor.
  */
@@ -28,21 +31,35 @@ final class OwnPendingMessages {
 
     private record Alias(String currentIdHex, long expiresAt) { }
 
-    /** Bound on alias hops followed by a lookup; each hop is one re-sequencing, itself bounded. */
-    private static final int MAX_ALIAS_HOPS = 16;
+    /** What this node knows about one id, read in one step. */
+    enum State { PENDING, RESEQUENCED, DROPPED_STALE }
+
+    /** @param currentIdHex the id now carrying the message (the asked id unless it was re-sequenced) */
+    record Lookup(State state, String currentIdHex) { }
+
+    /** Bound on alias hops a lookup follows, and so on re-sequencings of one message. */
+    static final int MAX_ALIAS_HOPS = 16;
 
     private final int capacity;
+    private final int aliasCapacity;
     private final TreeMap<Long, Pending> bySeq = new TreeMap<>();
     private final Map<String, Long> seqById = new HashMap<>();
     private final LinkedHashMap<String, Alias> aliases = new LinkedHashMap<>();
     private final LinkedHashMap<String, Long> droppedStale = new LinkedHashMap<>();
 
     /**
-     * @param capacity memory backstop for each of the pending, alias and dropped-stale sets; the oldest entry goes
-     *                 first. The pool capacity is a natural value: every tracked message was admitted to the pool.
+     * @param capacity    pending messages tracked at most; a full tracker refuses new local messages (never evicts)
+     * @param maxAttempts re-sequencings per message; aliases and tombstones are bounded at
+     *                    {@code capacity x max(1, maxAttempts)}
      */
-    OwnPendingMessages(int capacity) {
+    OwnPendingMessages(int capacity, int maxAttempts) {
         this.capacity = Math.max(1, capacity);
+        this.aliasCapacity = (int) Math.min(Integer.MAX_VALUE, (long) this.capacity * Math.max(1, maxAttempts));
+    }
+
+    /** True while another message can be tracked; a replacement reuses its predecessor's slot. */
+    synchronized boolean hasRoom() {
+        return bySeq.size() < capacity;
     }
 
     /**
@@ -55,13 +72,10 @@ final class OwnPendingMessages {
             Pending old = removeLocked(replaces.getMessageIdHex());
             resequenced = (old == null ? 0 : old.resequenced()) + 1;
             aliases.put(replaces.getMessageIdHex(), new Alias(message.getMessageIdHex(), message.getExpiresAt()));
-            trim(aliases);
+            trim(aliases, aliasCapacity);
         }
         bySeq.put(message.getSenderSeq(), new Pending(message, resequenced));
         seqById.put(message.getMessageIdHex(), message.getSenderSeq());
-        while (bySeq.size() > capacity) {
-            removeLocked(bySeq.firstEntry().getValue().message().getMessageIdHex());
-        }
     }
 
     /** Forget finalized ids (any sender; ids of other senders are simply absent). */
@@ -95,7 +109,7 @@ final class OwnPendingMessages {
     synchronized void dropStale(AppMessage message) {
         removeLocked(message.getMessageIdHex());
         droppedStale.put(message.getMessageIdHex(), message.getExpiresAt());
-        trim(droppedStale);
+        trim(droppedStale, aliasCapacity);
     }
 
     /** Forget everything pending (admin drain): nothing drained is sequenced again. Aliases stay. */
@@ -135,6 +149,21 @@ final class OwnPendingMessages {
         return current;
     }
 
+    /**
+     * Alias, tombstone and pending state of one id in one step, so a concurrent re-sequencing cannot make a known id
+     * look unknown. Null when this tracker knows nothing about it.
+     */
+    synchronized Lookup lookup(String messageIdHex) {
+        String current = currentId(messageIdHex);
+        if (droppedStale.containsKey(current)) {
+            return new Lookup(State.DROPPED_STALE, current);
+        }
+        if (!current.equals(messageIdHex)) {
+            return new Lookup(State.RESEQUENCED, current);
+        }
+        return seqById.containsKey(messageIdHex) ? new Lookup(State.PENDING, messageIdHex) : null;
+    }
+
     synchronized boolean isPending(String messageIdHex) {
         return seqById.containsKey(messageIdHex);
     }
@@ -156,8 +185,8 @@ final class OwnPendingMessages {
         return seq == null ? null : bySeq.remove(seq);
     }
 
-    private <V> void trim(LinkedHashMap<String, V> map) {
-        while (map.size() > capacity) {
+    private static <V> void trim(LinkedHashMap<String, V> map, int bound) {
+        while (map.size() > bound) {
             Iterator<String> oldest = map.keySet().iterator();
             oldest.next();
             oldest.remove();
