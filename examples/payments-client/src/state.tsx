@@ -9,18 +9,17 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import {
   DEPOSIT_DEADLINE_MS, forgetSession, loadSessions, ownsAccount, chooseAccount as pickAccount, readDeposit,
   readReceipt,
-  type DepositSubmitted, type FlowContext, type ReviewRequest, type Submitted
+  type DepositSubmitted, type ReceiptRead, type FlowContext, type ReviewRequest, type Submitted
 } from './flows';
 import {
   discoverChain, PaymentsApi, scanForcedTransfers, type AccountView, type Committed, type DepositRecordView,
-  type Info, type ReceiptView
+  type Info
 } from './lib/api';
 import type { Guidance } from './lib/recovery';
 import { loadConfig, loadScript, type ClientConfig } from './lib/config';
-import { factOf } from './lib/display';
 import { describeCode, errorMessage, setNodeRefusals } from './lib/errors';
 import { credentialFromAddress, type Credential } from './lib/intents';
-import type { Fact } from './lib/proof';
+import { receiptErrorText, receiptSource, STANDALONE_SOURCE } from './lib/receipts';
 import { ed25519Supported } from './lib/session';
 import { connectWallet, installedWallets, type ConnectedWallet, type WalletDescriptor } from './lib/wallet';
 
@@ -56,14 +55,14 @@ export const EXPIRY_GRACE_MS = 30_000;
 
 // ------------------------------------------------------------------ query options shared by views
 
-export function receiptQuery(api: PaymentsApi, item: IntentActivity) {
+export function receiptQuery(api: PaymentsApi, item: IntentActivity, source: string = STANDALONE_SOURCE) {
   return {
-    queryKey: ['receipt', api.chainId, item.intentId],
-    // W63: only this intent's own receipt (its intent id, and action when found) counts.
-    queryFn: () => readReceipt(api, item.intentId, item.action),
+    queryKey: ['receipt', api.chainId, item.intentId, source],
+    // W63: only this intent's own receipt (its intent id, and action when found), verified here (ADR-059 D14), counts.
+    queryFn: () => readReceipt(api, item.intentId, item.action, source),
     // Polls until the receipt is found, or its absence is read after expiry and grace (A29); a failed read keeps
     // polling.
-    refetchInterval: (query: { state: { data?: ReceiptView; status: string; dataUpdatedAt: number } }) =>
+    refetchInterval: (query: { state: { data?: ReceiptRead; status: string; dataUpdatedAt: number } }) =>
       query.state.status !== 'error' && (query.state.data?.found
         || (query.state.data && query.state.dataUpdatedAt > item.notAfterMs + EXPIRY_GRACE_MS)) ? false : 2_000,
     refetchIntervalInBackground: true,
@@ -109,22 +108,27 @@ export function depositQuery(api: PaymentsApi, info: Info, item: DepositSubmitte
 export type IntentState =
   | { state: 'pending' }
   | { state: 'expired' }
-  | { state: 'unavailable' }
-  | { state: 'accepted' | 'rejected'; reason: string; height: number; fact: Fact };
+  | { state: 'unavailable'; reason?: string }
+  | { state: 'accepted' | 'rejected'; reason: string; height: bigint; receipt: ReceiptRead }
+  /** No receipt is indexed although the intent's single-use marker is in state: decided, outcome unavailable here. */
+  | { state: 'unknown' };
 
 /**
  * An intent's state from its receipt read ({@link receiptQuery}): final from its own receipt; unavailable while the
  * read fails; expired only on an absence read after expiry and grace (A29), so an
  * executed intent is never shown as expired.
  */
-export function intentState(item: IntentActivity, read: { data?: ReceiptView; isError?: boolean;
-  dataUpdatedAt?: number }, now: number): IntentState {
+export function intentState(item: IntentActivity, read: { data?: ReceiptRead; isError?: boolean;
+  error?: unknown; dataUpdatedAt?: number }, now: number): IntentState {
   const receipt = read.data;
-  if (receipt?.found && receipt.receipt) {
-    return { state: receipt.receipt.outcome === 'ACCEPTED' ? 'accepted' : 'rejected', reason: receipt.receipt.reason,
-      height: receipt.receipt.height, fact: factOf(receipt.proof, receipt.committed) };
+  const verified = receipt?.found ? receipt.verified?.receipt : undefined;
+  if (receipt && verified) {
+    return { state: verified.outcome === 'ACCEPTED' ? 'accepted' : 'rejected', reason: verified.reason,
+      height: verified.height, receipt };
   }
-  if (read.isError) return { state: 'unavailable' };
+  if (read.isError) return { state: 'unavailable', reason: read.error ? receiptErrorText(read.error) : undefined };
+  // E15: a decided intent (its marker in state) whose receipt is not indexed is unknown here, never "not executed".
+  if (receipt && !receipt.found && receipt.used === true) return { state: 'unknown' };
   const deadline = item.notAfterMs + EXPIRY_GRACE_MS;
   return receipt && now > deadline && (read.dataUpdatedAt ?? 0) > deadline ? { state: 'expired' }
     : { state: 'pending' };
@@ -354,24 +358,25 @@ export function PaymentsProvider({ children }: { children: ReactNode }) {
   // Follow every submitted intent and deposit to its terminal state, wherever the user is in the UI.
   const intents = activity.filter((item): item is IntentActivity => item.kind === 'intent');
   const deposits = activity.filter((item): item is DepositActivity => item.kind === 'deposit');
-  const receipts = useQueries({ queries: api ? intents.map((item) => receiptQuery(api, item)) : [] });
+  const receipts = useQueries({ queries: api ? intents.map((item) => receiptQuery(api, item, receiptSource(info)))
+    : [] });
   const depositRecords = useQueries({ queries: api && info ? deposits.map((item) => depositQuery(api, info, item))
     : [] });
   const handled = useRef(new Set<string>());
   useEffect(() => {
     intents.forEach((item, i) => {
-      const receipt = receipts[i]?.data;
-      if (!receipt?.found || !receipt.receipt || handled.current.has(item.id)) return;
+      const receipt = receipts[i]?.data?.verified?.receipt;
+      if (!receipt || handled.current.has(item.id)) return;
       handled.current.add(item.id);
-      const accepted = receipt.receipt.outcome === 'ACCEPTED';
+      const accepted = receipt.outcome === 'ACCEPTED';
       if (item.action === 'REVOKE_SESSION' && accepted && item.grantId && api && account) {
         void forgetSession(api.chainId, account.accountId, item.grantId).then(() => invalidateAccount(queries));
       }
       // Toasts state facts only; what to do next is the node's guidance, shown where it is kept current.
       toast(accepted
-        ? { tone: 'accent', title: `${item.title}: accepted`, detail: `Final at height ${receipt.receipt.height}.` }
-        : { tone: 'rose', title: `${item.title}: rejected (${receipt.receipt.reason})`,
-          detail: describeCode(receipt.receipt.reason) });
+        ? { tone: 'accent', title: `${item.title}: accepted`, detail: `Final at height ${receipt.height}.` }
+        : { tone: 'rose', title: `${item.title}: rejected (${receipt.reason})`,
+          detail: describeCode(receipt.reason) });
       invalidateAccount(queries);
     });
     deposits.forEach((item, i) => {

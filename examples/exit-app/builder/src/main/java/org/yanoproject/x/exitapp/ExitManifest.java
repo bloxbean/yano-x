@@ -35,13 +35,15 @@ import java.util.List;
  * @param dedicatedVaults  the dedicated native vaults (ADA and token), each with its own shards
  * @param openVault        the ADR-065 open vault, or null
  * @param cip113Vaults     the ADR-061 CIP-113 vaults
+ * @param dataAvailability the chain's genesis data-availability settings (ADR-059 D8g §7, r28), optional: where exit
+ *                         proofs come from once the operators are gone, and the checkpoint interval of published data
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public record ExitManifest(String format, Integer networkId, Long networkMagic, String chainId,
                            TimeConfig slotConfig, Chain chain, Anchor anchor,
                            ExitMode exitMode, ForcedInbox forcedInbox, Keys keys, Profile profile,
                            List<DedicatedVault> dedicatedVaults, OpenVault openVault,
-                           List<Cip113Vault> cip113Vaults) {
+                           List<Cip113Vault> cip113Vaults, DataAvailability dataAvailability) {
     public static final String FORMAT = "yano-x-exit-manifest/v1";
 
     static final ObjectMapper JSON = new ObjectMapper()
@@ -169,6 +171,24 @@ public record ExitManifest(String format, Integer networkId, Long networkMagic, 
     /** One approved wiring tuple (ADR-061 D10): the params fields 0 to 3 and the delegates paired with them. */
     public record ApprovedTuple(String dispatcher, String issuanceLogic, String transfer, String thirdParty, int keys,
                                 String transferDelegate, String thirdPartyDelegate, String unfrackingDelegate) {
+    }
+
+    /**
+     * The chain's genesis {@code machines.asset-payments.data-availability.*} settings (ADR-059 D8g §7, r28).
+     *
+     * @param mode                     {@code published}, {@code member-retention} or {@code none}
+     * @param checkpointIntervalBlocks {@code K}, the checkpoint interval of published data; optional, 86,400 when
+     *                                 absent (the genesis default)
+     * @param notices                  optional: the store notices of the trust label's data-availability field, as the
+     *                                 chain's {@code info.trust.dataAvailability.notices} states them (for example
+     *                                 {@code local files only (demo)}, {@code no independent store declared}); at most
+     *                                 8, each at most 200 characters
+     */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record DataAvailability(String mode, Long checkpointIntervalBlocks, List<String> notices) {
+        public DataAvailability(String mode, Long checkpointIntervalBlocks) {
+            this(mode, checkpointIntervalBlocks, null);
+        }
     }
 
     public static ExitManifest read(Path file) throws IOException {

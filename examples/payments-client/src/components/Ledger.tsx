@@ -2,6 +2,7 @@ import type { Info } from '../lib/api';
 import { formatUnits } from '../lib/amounts';
 import { assetIdText, factOf, laneState, listingBadge, listingText, short, vaultLabel, vaultStatus } from '../lib/display';
 import { laneIdMismatch } from '../lib/lanes';
+import { trustSummary } from '../lib/trust';
 import { Badge, Facts, Mono } from '../ui';
 import { ProofCheck } from './common';
 import { ControlLabels, IssuerControls } from './Controls';
@@ -23,6 +24,7 @@ export function LedgerPanel({ info }: { info: Info }) {
         ...(info.exitMode ? [['Exit mode', info.exitMode.frozen ? `frozen since height ${info.exitMode.height}`
           : 'not recorded'] as [string, string]] : []),
       ]} />
+      <TrustPanel info={info} />
       {info.openVault && (
         <div className="space-y-2" data-testid="open-vault">
           <div className="text-sm font-semibold">Open vault</div>
@@ -85,6 +87,34 @@ export function LedgerPanel({ info }: { info: Info }) {
           </tbody>
         </table>
       </div>
+    </div>
+  );
+}
+
+/**
+ * D18 (ADR-059 D8g §9): the custody trust label and its data-availability field, what each guarantees without
+ * operators, and the notices this chain's node adds (for example "local files only (demo)").
+ */
+export function TrustPanel({ info }: { info: Info }) {
+  const trust = trustSummary(info.trust);
+  if (!trust) return null;
+  return (
+    <div className="space-y-2 rounded-xl border border-line bg-surface-2 p-3" data-testid="trust">
+      <div className="flex flex-wrap items-center gap-2 text-sm font-semibold">Trust
+        <Badge tone="cyan" data-testid="trust-label">{trust.label}</Badge>
+        {trust.dataAvailability && <Badge tone={trust.dataAvailability === 'PUBLISHED' ? 'accent' : 'amber'}
+          data-testid="trust-da">data availability: {trust.dataAvailability}</Badge>}
+      </div>
+      {trust.labelText && <p className="text-xs text-muted">{trust.labelText}</p>}
+      {trust.meaning && <p className="text-xs text-muted" data-testid="trust-da-meaning">{trust.meaning}</p>}
+      {trust.notices.length > 0 && (
+        <ul className="list-disc space-y-0.5 pl-5 text-xs text-amber" data-testid="trust-notices">
+          {trust.notices.map((notice) => <li key={notice}>{notice}</li>)}
+        </ul>
+      )}
+      {trust.receiptsRetention && <p className="text-[11px] text-faint">Receipts are kept {trust.receiptsRetention
+        === 'forever' ? 'forever' : `for ${trust.receiptsRetention} days`} by the chain; save a receipt's proof to keep
+        it longer.</p>}
     </div>
   );
 }

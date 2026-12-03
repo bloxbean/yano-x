@@ -1,7 +1,5 @@
 package org.yanoproject.x.assetpayments.ledger;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.yanoproject.x.assetpayments.contracts.AssetPaymentsContract;
 import org.yanoproject.x.assets.contracts.SettlementBatchV1;
 import org.yanoproject.x.framework.api.appchain.AppChainConsensusProfile;
@@ -12,7 +10,6 @@ import org.yanoproject.x.framework.api.appchain.AppStateMachineProvider;
 
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 
 /**
  * Service-loaded provider of the {@code asset-payments} state machine (ADR-059 D14). Selected by a
@@ -30,23 +27,14 @@ public final class AssetPaymentsStateMachineProvider implements AppStateMachineP
         return AssetPaymentsContract.STATE_MACHINE_ID;
     }
 
-    private static final Logger LOG = LoggerFactory.getLogger(AssetPaymentsStateMachineProvider.class);
-
     /**
-     * The doctor check of proof retention (ADR-059 D8b, D8g §7; node-local, never consensus): a chain with the
-     * escape hatch (an exit-mode observer) whose node prunes MPF proofs without the L1-stable anchor floor can stop
-     * serving the proofs that relayed exits and the user's exits prove under an anchored or frozen root.
+     * ADR-059 D8g §7 (r28): the data-availability startup checks against this node's publication and proof-pruning
+     * settings (node-local, never consensus), read when the machine's {@code init} runs: the context reports whether
+     * this node co-signs only from then on. A refusal names the exact setting to change.
      */
-    static Optional<String> pruningWarning(AssetPaymentsSettings settings, Map<String, String> chainSettings) {
-        boolean pruning = "true".equalsIgnoreCase(chainSettings.getOrDefault("state.proof-pruning.enabled", "false")
-                .trim());
-        boolean floor = "true".equalsIgnoreCase(chainSettings.getOrDefault(
-                "state.proof-pruning.l1-stable-anchor-floor", "false").trim());
-        if (settings.exitModeTopic().isEmpty() || !pruning || floor) return Optional.empty();
-        return Optional.of("asset-payments: state.proof-pruning.enabled=true without"
-                + " state.proof-pruning.l1-stable-anchor-floor=true: this node can prune the proofs under the live"
-                + " anchor's root that Exit relaying and user exits need; set the floor (ADR-059 D8b), or leave proof"
-                + " pruning off. Once exit mode is recorded, the frozen height is kept either way (D8g §7).");
+    static DataAvailability.Startup dataAvailability(AssetPaymentsSettings settings, AppStateMachineContext context) {
+        return DataAvailability.check(settings, context.anchorPublication(), context.settings(),
+                context.anchorMaxIntervalMs());
     }
 
     /** ADR-066 D8: the longest component id whose physical key parameters fit the scripts' 64-byte bound. */
@@ -122,7 +110,7 @@ public final class AssetPaymentsStateMachineProvider implements AppStateMachineP
         // the composite gives it; standalone settings pass unchanged.
         AssetPaymentsSettings settings = AssetPaymentsSettings.parse(context.chainId(), settings(context),
                 new AssetPaymentsSettings.FrameworkTiming(profile.l1StabilityDepth(), context.anchorMaxIntervalMs()));
-        pruningWarning(settings, context.settings()).ifPresent(warning -> LOG.warn("{}", warning));
+        java.util.function.Supplier<DataAvailability.Startup> startupCheck = () -> dataAvailability(settings, context);
         checkOwnedTopics(settings, context);
         if (profile.l1StabilityDepth() < settings.minStabilityDepth()) {
             throw new IllegalArgumentException("asset-payments requires l1.stability-depth >= "
@@ -134,7 +122,7 @@ public final class AssetPaymentsStateMachineProvider implements AppStateMachineP
         AppChainMembershipView membership = context.membershipView().orElse(null);
         if (!profile.effectsEnabled()) {
             return new AssetPaymentsStateMachine(settings, profile.blockMaxForwardSkewMs(), false,
-                    settings.settlement().batchSize(), membership);
+                    settings.settlement().batchSize(), membership, startupCheck);
         }
         AssetPaymentsSettings.Settlement settlement = settings.settlement();
         int payloadCap = SettlementBatchV1.maxClaimsWithin(profile.effectsMaxPayloadBytes());
@@ -149,6 +137,6 @@ public final class AssetPaymentsStateMachineProvider implements AppStateMachineP
                     + settlement.expiryBlocks() + ") exceeds the chain's effect expiry window (" + expiryWindow + ")");
         }
         return new AssetPaymentsStateMachine(settings, profile.blockMaxForwardSkewMs(), true,
-                Math.min(settlement.batchSize(), payloadCap), membership);
+                Math.min(settlement.batchSize(), payloadCap), membership, startupCheck);
     }
 }

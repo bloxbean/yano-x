@@ -5,11 +5,13 @@ import com.bloxbean.cardano.client.crypto.Blake2bUtil;
 import com.bloxbean.cardano.client.plutus.spec.PlutusData;
 import org.yanoproject.x.assets.cardano.support.settlement.AcceptTxBuilder;
 import org.yanoproject.x.assets.cardano.support.settlement.GatewayPlutus;
+import org.yanoproject.x.assets.cardano.support.settlement.NodeStateProofs;
 import org.yanoproject.x.assets.cardano.support.settlement.PayoutTxBuilder;
 import org.yanoproject.x.assets.cardano.support.settlement.ProgrammableSettlement;
 import org.yanoproject.x.assets.cardano.support.settlement.ProgrammableVaultTxAssembler;
 import org.yanoproject.x.assets.cardano.support.settlement.ResolvedOutput;
 import org.yanoproject.x.assets.cardano.support.settlement.StateProof;
+import org.yanoproject.x.assets.cardano.support.settlement.UserExits;
 import org.yanoproject.x.assets.cardano.support.settlement.VaultPins;
 import org.yanoproject.x.assets.contracts.DepositRecordV1;
 import org.yanoproject.x.assets.contracts.Hash32;
@@ -30,8 +32,7 @@ import java.util.Set;
  * with {@code exit-relayer.enabled} runs the proved half only ({@link #provedOnly}), with its own fee wallet and
  * assembly, so relayers keep custody flowing into the vault while the owner is down (Fable P2-2).
  *
- * <p>One pass, under the node's {@link OwnerAssembly} lock, for each vault whose exit-mode thread is {@code NORMAL}
- * (proved acceptance in exit mode is M4a):
+ * <p>One pass, under the node's {@link OwnerAssembly} lock, for each vault whose exit-mode thread is {@code NORMAL}:
  * <ol>
  *   <li>take the deposit-shaped outputs at the vault address that no pending submission spends, and keep those whose
  *       record in committed state is {@code CREDITED} for this vault at or below the live anchor's height, in
@@ -47,6 +48,17 @@ import java.util.Set;
  * </ol>
  * An {@code Accept} only moves credited value into spendable custody: it changes no ledger state, and its continuation
  * becomes custody a later {@code Settle} selects (V10).
+ *
+ * <p><b>Exit mode</b> (ADR-059 D8f, D8g §4, M4a). Once the exit-mode thread is {@code EXIT}, no co-signed
+ * {@code Accept} exists, and the pass submits only the proved {@code Accept} of the deposits whose {@code CREDITED}
+ * record the frozen root holds (recorded at or below the frozen height, for this outpoint), with proofs at exactly the
+ * frozen height and root and no anchor referenced. In exit mode a credited but unaccepted deposit is backing for an
+ * exit leaf or claim (D8g §6), and a balance or claim exit can spend it only once it is accepted, so this keeps
+ * custody available to the holders; it needs no signature but the fee wallet's, and its delay for a non-owner does not
+ * apply (no owner can co-sign any more). Refunds stay with the depositors (each needs its refund key), and so does
+ * {@code Consolidate}: it pays no obligation, it would invalidate the holders' in-flight exits (the D8g §4 trade-off),
+ * and for an open-vault lane or a CIP-113 vault it withdraws the exit delegate's live reward balance, which the node's
+ * UTxO view does not serve. A CIP-113 vault's proved {@code Accept} is not built by this release in either mode.
  */
 final class DepositAcceptor {
     private final NodeServices node;
@@ -127,10 +139,12 @@ final class DepositAcceptor {
     }
 
     private String accept(VaultPins pins) throws Exception {
+        Optional<ResolvedOutput> exitMode = node.l1().exitMode(pins);
+        Optional<UserExits.Mode> mode = exitMode.flatMap(DepositAcceptor::mode);
+        if (mode.isPresent() && mode.get().exit()) return acceptFrozen(pins, exitMode.get(), mode.get());
         Optional<NodeL1View.Anchored> anchor = node.l1().anchor(pins);
         if (anchor.isEmpty()) return "no live anchor";
-        Optional<ResolvedOutput> exitMode = node.l1().exitMode(pins);
-        if (exitMode.isEmpty() || !normal(exitMode.get())) return "exit mode: acceptance by proof is M4a";
+        if (exitMode.isEmpty() || !normal(exitMode.get())) return "no readable exit-mode thread";
         AssetSettlementSettings.ScriptRefs refs = node.settings().scriptRefs(pins);
         Optional<ResolvedOutput> vaultRef = node.l1().resolve(refs.vault());
         if (vaultRef.isEmpty()) return "no vault reference script";
@@ -206,11 +220,53 @@ final class DepositAcceptor {
         return submit(proved.built(), Map.of(), "accepted (proved) ");
     }
 
+    /**
+     * EXIT mode: the proved {@code Accept} of deposits whose {@code CREDITED} record is in the frozen root, proved at
+     * exactly the frozen height and root, with no anchor referenced. The window starts at the applied L1 tip and ends
+     * one window past the later of the wall clock and that tip.
+     */
+    private String acceptFrozen(VaultPins pins, ResolvedOutput exitMode, UserExits.Mode mode) throws Exception {
+        if (pins.cip113()) return "exit mode: a proved CIP-113 Accept is not built by this release";
+        // Codex R3: wait while the tip cannot be read; the window starts at the applied tip (as the relayer's).
+        java.util.OptionalLong tip = node.l1().appliedTipSlot();
+        if (tip.isEmpty()) return "waiting: the applied L1 tip cannot be read, so no exit-mode window can be chosen";
+        StateProof.Source frozen = NodeStateProofs.at(mode.frozenHeight(), mode.frozenRoot(), node.proofs());
+        if (frozen.inclusion(pins.domainStatusKey()).isEmpty()) {
+            return "exit mode: no proof at the frozen height " + mode.frozenHeight() + " from this node";
+        }
+        AssetSettlementSettings.ScriptRefs refs = node.settings().scriptRefs(pins);
+        Optional<ResolvedOutput> vaultRef = node.l1().resolve(refs.vault());
+        if (vaultRef.isEmpty()) return "no vault reference script";
+        Set<ResolvedOutput.Outpoint> held = assembly.held(node.l1());
+        List<ResolvedOutput> deposits = creditedDeposits(pins, mode.frozenHeight(), held, Long.MAX_VALUE, true);
+        if (deposits.isEmpty()) return "nothing to accept";
+        ProtocolParams pp = node.protocolParams().get();
+        if (pp == null) return "no protocol parameters";
+        List<ResolvedOutput> funding = wallet.funding(node.l1().at(wallet.address()), held);
+        if (funding.isEmpty()) return "no fee wallet funds";
+        long slot = Math.max(node.settings().slots().slotAt(node.clock().getAsLong()), tip.getAsLong());
+        AcceptTxBuilder.Context context = new AcceptTxBuilder.Context(pins, null, exitMode, List.of(vaultRef.get()),
+                new PayoutTxBuilder.Funding(funding, wallet.address()), tip.getAsLong(),
+                slot + node.settings().validityWindowSlots(), pp);
+        Attempt proved = build(deposits, node.settings().tasks().acceptProvedBatch(),
+                batch -> UserExits.acceptProved(context, batch, frozen, node.evaluator()));
+        if (proved.built() == null) return "exit mode: no proved Accept: " + proved.failure();
+        return submit(proved.built(), Map.of(), "accepted (proved, exit mode) ");
+    }
+
+    private static Optional<UserExits.Mode> mode(ResolvedOutput exitMode) {
+        try {
+            return Optional.of(UserExits.mode(exitMode));
+        } catch (UserExits.Refused unreadable) {
+            return Optional.empty();
+        }
+    }
+
     /** The build context, its validity interval from this node's clock now: one validity window from the tip. */
     private AcceptTxBuilder.Context context(VaultPins pins, NodeL1View.Anchored anchor, ResolvedOutput exitMode,
                                             List<ResolvedOutput> scriptRefs, List<ResolvedOutput> funding,
                                             ProtocolParams pp) {
-        long slot = node.settings().slots().slotAt(node.clock().getAsLong());
+        long slot = NodeL1View.buildSlot(node.settings().slots(), node.clock().getAsLong(), node.l1());
         return new AcceptTxBuilder.Context(pins, anchor.output(), exitMode, scriptRefs,
                 new PayoutTxBuilder.Funding(funding, wallet.address()), Math.max(0, slot - 60),
                 slot + node.settings().validityWindowSlots(), pp);
@@ -225,7 +281,13 @@ final class DepositAcceptor {
      */
     private List<ResolvedOutput> creditedDeposits(VaultPins pins, long anchorHeight,
                                                   Set<ResolvedOutput.Outpoint> held, long now) {
-        long youngest = cosign == null ? now - node.settings().stabilityWindow().toMillis()
+        return creditedDeposits(pins, anchorHeight, held, now, false);
+    }
+
+    /** As above; {@code frozen} drops the non-owner's delay (in exit mode no owner can co-sign an Accept). */
+    private List<ResolvedOutput> creditedDeposits(VaultPins pins, long anchorHeight,
+                                                  Set<ResolvedOutput.Outpoint> held, long now, boolean frozen) {
+        long youngest = cosign == null && !frozen ? now - node.settings().stabilityWindow().toMillis()
                 - node.settings().tasks().relayerAcceptDelayMs() : Long.MAX_VALUE;
         int from = scanFrom.getOrDefault(pins.vaultId(), 1);
         NodeL1View.Window window = node.l1().window(pins.vaultAddress(), from);
@@ -247,7 +309,7 @@ final class DepositAcceptor {
             if (record.isPresent() && record.get().status() == DepositRecordV1.Status.CREDITED
                     && record.get().vaultId().equals(pins.vaultId()) && record.get().height() <= anchorHeight
                     && sameOutput && node.timeOf(record.get().slot()) <= youngest
-                    && creditOldEnough(pins, record.get(), now)) {
+                    && (frozen || creditOldEnough(pins, record.get(), now))) {
                 credited.add(out);
             }
         }
@@ -309,22 +371,39 @@ final class DepositAcceptor {
     record Attempt(AcceptTxBuilder.Built built, String failure) {
     }
 
-    /** The first of {@code deposits} that fit: at most {@code cap}, halved on a per-transaction limit or short funding. */
+    /**
+     * The first of {@code deposits} that fit: at most {@code cap}, halved on a per-transaction limit or short funding.
+     * A batch that fails for another reason is retried as singletons (Codex R2): one deposit that can never be accepted
+     * (below the continuation minimum after a min-UTxO rise, say) must not starve the rest, so after a singleton fails
+     * for its own reason the next candidate of the window is tried. Short funding is no deposit's fault and stops the
+     * walk. At most one {@code Accept} is built per call.
+     */
     static Attempt build(List<ResolvedOutput> deposits, int cap,
-                                 java.util.function.Function<List<ResolvedOutput>, AcceptTxBuilder.Built> builder) {
+                         java.util.function.Function<List<ResolvedOutput>, AcceptTxBuilder.Built> builder) {
         int size = Math.min(cap, deposits.size());
         String failure = "nothing to build";
-        while (size >= 1) {
+        while (size > 1) {
             try {
                 return new Attempt(builder.apply(deposits.subList(0, size)), null);
-            } catch (PayoutTxBuilder.LimitExceeded | PayoutTxBuilder.FundingShort tooLarge) {
+            } catch (PayoutTxBuilder.FundingShort | PayoutTxBuilder.LimitExceeded tooLarge) {
                 failure = tooLarge.getMessage();
                 size = size / 2;
             } catch (PayoutTxBuilder.BuildException unbuildable) {
-                return new Attempt(null, unbuildable.getMessage());
+                failure = unbuildable.getMessage();
+                size = 1;
             }
         }
-        return new Attempt(null, failure);
+        String first = null;
+        for (int i = 0; i < Math.min(cap, deposits.size()); i++) {
+            try {
+                return new Attempt(builder.apply(deposits.subList(i, i + 1)), null);
+            } catch (PayoutTxBuilder.FundingShort short_) {
+                return new Attempt(null, first != null ? first : short_.getMessage());
+            } catch (PayoutTxBuilder.BuildException unbuildable) {
+                if (first == null) first = unbuildable.getMessage();
+            }
+        }
+        return new Attempt(null, first != null ? first : failure);
     }
 
     private String submit(AcceptTxBuilder.Built built, Map<String, byte[]> signatures, String note)

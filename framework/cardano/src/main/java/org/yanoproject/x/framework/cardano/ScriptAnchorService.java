@@ -3,6 +3,7 @@ package org.yanoproject.x.framework.cardano;
 import co.nstant.in.cbor.model.Array;
 import co.nstant.in.cbor.model.ByteString;
 import co.nstant.in.cbor.model.DataItem;
+import co.nstant.in.cbor.model.SimpleValue;
 import co.nstant.in.cbor.model.UnsignedInteger;
 import com.bloxbean.cardano.client.address.Address;
 import com.bloxbean.cardano.client.address.AddressProvider;
@@ -19,6 +20,7 @@ import com.bloxbean.cardano.client.crypto.KeyGenUtil;
 import com.bloxbean.cardano.client.crypto.SecretKey;
 import com.bloxbean.cardano.client.crypto.VerificationKey;
 import com.bloxbean.cardano.client.function.helper.SignerProviders;
+import com.bloxbean.cardano.client.metadata.MetadataBuilder;
 import com.bloxbean.cardano.client.plutus.spec.BigIntPlutusData;
 import com.bloxbean.cardano.client.plutus.spec.PlutusV3Script;
 import com.bloxbean.cardano.client.quicktx.QuickTxBuilder;
@@ -46,6 +48,7 @@ import org.yanoproject.x.framework.api.appchain.AppChainConfig;
 import org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec;
 import org.yanoproject.x.framework.api.appchain.codec.internal.CborStructurePreflight;
 import org.yanoproject.x.framework.api.appchain.signer.SignerProvider;
+import org.yanoproject.x.framework.publication.PublicationPointerV1;
 import org.yanoproject.x.framework.runtime.appchain.AppChainEngine;
 import org.yanoproject.x.framework.runtime.appchain.AppLedgerStore;
 import org.yanoproject.x.framework.runtime.appchain.AppMessageSigner;
@@ -68,6 +71,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
@@ -124,6 +128,8 @@ import java.util.function.Supplier;
 final class ScriptAnchorService {
 
     static final String TOPIC_SIGN = "~anchor/sign";
+    /** Sign request v2 (ADR-059 D8g §7); v1 is replaced. */
+    static final int SIGN_REQUEST_VERSION = 2;
     static final String TOPIC_SIG = "~anchor/sig";
     private static final CborStructurePreflight.Limits ANCHOR_MESSAGE_CBOR_LIMITS =
             new CborStructurePreflight.Limits(
@@ -182,6 +188,8 @@ final class ScriptAnchorService {
     /** Durable L1 facts awaiting local completion (ADR-038 D4a); empty means none. */
     private static final String META_SCRIPT_OBSERVED_SUBMIT = "anchor_script_observed_submit_v1";
     private static final String META_SCRIPT_OBSERVED_BOOTSTRAP = "anchor_script_observed_bootstrap_v1";
+    /** ADR-059 D8g §1 (r28): the L1 time ({@code updatedAtMs}) of the last confirmed height advance, for root age. */
+    private static final String META_LAST_ROOT_ADVANCE_MS = "anchor_last_root_advance_l1_ms";
     private static final int MAX_ADOPTION_TXS = 8;
 
     private final String chainId;
@@ -238,6 +246,8 @@ final class ScriptAnchorService {
     /** {@code membership.anchor-handoff}: next members and co-signers follow the handoff (D8h §2). */
     private volatile boolean handoffMode;
     private volatile Supplier<Optional<MembershipHandoff>> pendingHandoff = Optional::empty;
+    /** Clock of co-sign round and submission timeouts (replaceable in tests). */
+    private volatile LongSupplier roundClock = System::currentTimeMillis;
     /** Wall clock for heartbeat scheduling (replaceable in tests). */
     private volatile LongSupplier wallClock = System::currentTimeMillis;
     /** This node's configured UTxO storage filter (review P2-1); NONE when unfiltered. */
@@ -247,6 +257,12 @@ final class ScriptAnchorService {
     /** Last co-sign request this member refused on the body rules, for status (review P2-1). */
     private volatile BodyRefusal lastCosignRefusal;
     private volatile long lastCosignRefusalAt;
+    /** ADR-059 addition 14: the publish-before-anchoring gate; null when publication is off on this node. */
+    private volatile AnchorPublicationGate publication;
+    private volatile LongSupplier stableAnchoredHeight = () -> 0L;
+    private volatile LongFunction<OptionalLong> anchorTargetHint = anchored -> OptionalLong.empty();
+    /** The current round's plan with publication on: a pure heartbeat, or a published target. */
+    private volatile RoundPlan roundPlan;
 
     ScriptAnchorService(String chainId,
                         String applicationId,
@@ -338,6 +354,47 @@ final class ScriptAnchorService {
 
     void setWallClock(LongSupplier clock) {
         this.wallClock = Objects.requireNonNull(clock, "clock");
+    }
+
+    void setRoundClock(LongSupplier clock) {
+        this.roundClock = Objects.requireNonNull(clock, "clock");
+    }
+
+    /**
+     * Turns on the publish-before-anchoring rules (ADR-059 D8g §7, addition 14): sign request v2 then requires a
+     * pointer on every non-heartbeat advance, the member check runs before every such signature, and the leader
+     * anchors only published targets.
+     *
+     * @param gate                 the gate and its worker
+     * @param stableAnchoredHeight the highest app height an L1-stable anchor covers (checkpoint exports wait for it)
+     * @param anchorTargetHint     the machine's preferred next target above an anchored height (trigger c)
+     */
+    void wirePublication(AnchorPublicationGate gate, LongSupplier stableAnchoredHeight,
+                         LongFunction<OptionalLong> anchorTargetHint) {
+        this.publication = Objects.requireNonNull(gate, "gate");
+        this.stableAnchoredHeight = Objects.requireNonNull(stableAnchoredHeight, "stableAnchoredHeight");
+        this.anchorTargetHint = Objects.requireNonNull(anchorTargetHint, "anchorTargetHint");
+    }
+
+    AnchorPublicationGate publication() {
+        return publication;
+    }
+
+    /**
+     * The machine's preferred next target above an anchored height (trigger c). Every member reads it for the
+     * mandatory page "anchored PAUSED while committed ACTIVE" ({@code anchoredPausedWhileCommittedActive}).
+     */
+    void wireAnchorTargetHint(LongFunction<OptionalLong> anchorTargetHint) {
+        this.anchorTargetHint = Objects.requireNonNull(anchorTargetHint, "anchorTargetHint");
+    }
+
+    /** Stops the publication worker; the anchor service holds nothing else to release. */
+    void close() {
+        AnchorPublicationGate gate = publication;
+        publication = null;
+        if (gate != null) {
+            gate.close();
+        }
     }
 
     /**
@@ -722,6 +779,15 @@ final class ScriptAnchorService {
     private AnchorService.ConfirmedAnchor tickLocked() {
         try {
             if (!leader) {
+                // Checkpoint exports after L1 stability, lease expiry and backfill run on members too.
+                AnchorPublicationGate memberGate = publication;
+                if (memberGate != null) {
+                    try {
+                        memberGate.tick(stableAnchoredHeight.getAsLong());
+                    } catch (RuntimeException failure) {
+                        logFailure("publication tick", failure);
+                    }
+                }
                 // Every member derives the durable anchor frontier from
                 // its OWN authenticated L1 UTxO view. Followers never
                 // enter any construction/submission path below.
@@ -755,11 +821,21 @@ final class ScriptAnchorService {
 
             PendingSubmit submit = pendingSubmit;
             if (submit != null) {
-                if (System.currentTimeMillis() - submit.submittedAt() > RESUBMIT_AFTER_MS) {
+                if (roundClock.getAsLong() - submit.submittedAt() > RESUBMIT_AFTER_MS) {
                     log.warn("Script-anchor tx {} not observed on L1 within {}ms — restarting co-sign",
                             submit.txHash(), RESUBMIT_AFTER_MS);
                     pendingSubmit = null;
-                    startCosignRound(null);
+                    AnchorPublicationGate submitGate = publication;
+                    if (submitGate != null) {
+                        // G11: re-plan, so the heartbeat and pin-expiry rules apply to the retry.
+                        RoundPlan failedPlan = roundPlan;
+                        if (failedPlan != null && !failedPlan.heartbeat()) {
+                            submitGate.roundFailed();
+                        }
+                        startPublishedRound(submitGate, true, tipHeightSupplier.get(), lastAnchoredHeight());
+                    } else {
+                        startCosignRound(null);
+                    }
                 }
                 return null;
             }
@@ -768,7 +844,7 @@ final class ScriptAnchorService {
             if (cosign != null) {
                 if (cosignComplete(cosign)) {
                     assembleAndSubmit(cosign);
-                } else if (System.currentTimeMillis() - cosign.startedAt() > COSIGN_ROUND_TIMEOUT_MS) {
+                } else if (roundClock.getAsLong() - cosign.startedAt() > COSIGN_ROUND_TIMEOUT_MS) {
                     retryWithResponsiveSubset(cosign);
                 } else {
                     // Nudge: re-diffuse the same request for members that missed it
@@ -779,9 +855,19 @@ final class ScriptAnchorService {
 
             long tip = tipHeightSupplier.get();
             long lastAnchored = lastAnchoredHeight();
+            AnchorPublicationGate gate = publication;
+            if (gate != null) {
+                try {
+                    gate.tick(stableAnchoredHeight.getAsLong());
+                } catch (RuntimeException failure) {
+                    // P4-5: publication housekeeping never suppresses a heartbeat.
+                    logFailure("publication tick", failure);
+                }
+            }
             if (tip <= lastAnchored) {
                 // Anchor v2: keep an idle chain's anchor fresh with a pure heartbeat.
                 if (profile.v2() && heartbeatDue()) {
+                    roundPlan = RoundPlan.HEARTBEAT;
                     startCosignRound(null);
                 }
                 return null;
@@ -799,7 +885,9 @@ final class ScriptAnchorService {
                                 >= anchorConfig.maxIntervalMinutes() * 60_000
                         : true;
             }
-            if (dueByCount || dueByTime) {
+            if (gate != null) {
+                startPublishedRound(gate, dueByCount || dueByTime, tip, lastAnchored);
+            } else if (dueByCount || dueByTime) {
                 startCosignRound(null);
             }
             return null;
@@ -810,6 +898,56 @@ final class ScriptAnchorService {
             // after which the process is unsafe may terminate the task.
             recordFailure("tick", failure);
             return null;
+        }
+    }
+
+    /**
+     * ADR-059 D8g §7 (publication on): the leader anchors only its published target, and sends a pure heartbeat
+     * whenever the anchor is due and no newer target is published, even while its tip is ahead, and after a failed
+     * round. A store outage therefore never stops heartbeats.
+     */
+    private void startPublishedRound(AnchorPublicationGate gate, boolean due, long tip, long lastAnchored) {
+        AnchorDatumCodec.AnchorDatum current = currentDatum();
+        if (current == null) {
+            return;
+        }
+        Optional<AnchorPublicationGate.Ready> ready;
+        try {
+            StatePublicationWorker.Point spent = new StatePublicationWorker.Point(current.height(),
+                    current.stateRoot());
+            ready = gate.leaderTarget(spent, lastAnchored, tip, due, anchorTargetHint.apply(current.height()));
+        } catch (RuntimeException failure) {
+            // P4-5: a publication failure falls through to the heartbeat.
+            logFailure("publication target", failure);
+            ready = Optional.empty();
+        }
+        boolean heartbeat = profile.v2() && heartbeatDue();
+        if (ready.isPresent() && !(heartbeat && gate.lastRoundFailed())) {
+            roundPlan = RoundPlan.target(ready.get());
+            startCosignRound(null);
+            if (pendingCosign == null && pendingSubmit == null) {
+                // The target round never started (a refused body, the floor, an exception): fail it, so the next
+                // due anchor may be a heartbeat.
+                gate.roundFailed();
+            }
+        } else if (heartbeat) {
+            roundPlan = RoundPlan.HEARTBEAT;
+            gate.heartbeatSent();
+            startCosignRound(null);
+        }
+    }
+
+    private AnchorDatumCodec.AnchorDatum currentDatum() {
+        Utxo anchorUtxo = findAnchorUtxo(ledger.metaBytes(META_SCRIPT_POLICY_ID), ledger.metaBytes(META_SCRIPT_HASH));
+        return anchorUtxo == null ? null : AnchorDatumCodec.decode(anchorUtxo.inlineDatum());
+    }
+
+    /** A co-sign round with publication on: a pure heartbeat, or a published target with its pointer. */
+    private record RoundPlan(boolean heartbeat, AnchorPublicationGate.Ready ready) {
+        static final RoundPlan HEARTBEAT = new RoundPlan(true, null);
+
+        static RoundPlan target(AnchorPublicationGate.Ready ready) {
+            return new RoundPlan(false, ready);
         }
     }
 
@@ -826,7 +964,12 @@ final class ScriptAnchorService {
                     confirmed = completeObservedSubmit();
                 } else if (bootstrapped() && pendingSubmit == null && pendingCosign == null
                         && tipHeightSupplier.get() > lastAnchoredHeight()) {
-                    startCosignRound(null);
+                    AnchorPublicationGate gate = publication;
+                    if (gate != null) {
+                        startPublishedRound(gate, true, tipHeightSupplier.get(), lastAnchoredHeight());
+                    } else {
+                        startCosignRound(null);
+                    }
                     started = pendingCosign != null || pendingSubmit != null;
                 }
             } catch (Throwable failure) {
@@ -855,6 +998,18 @@ final class ScriptAnchorService {
                 log.warn("Script-anchor: {}", lastError);
                 return;
             }
+            AnchorPublicationGate floorGate = publication;
+            RoundPlan floorPlan = roundPlan;
+            if (floorGate != null && floorPlan != null && !floorPlan.heartbeat()
+                    && !floorGate.floorHolds(floorPlan.ready())) {
+                // G1: the leader never self-signs a target whose read-back no longer meets the floor (an override
+                // that expired or was cleared); the gate re-reads the stores first.
+                lastError = "Script-anchor target " + floorPlan.ready().target().height() + " was read back from "
+                        + floorPlan.ready().counted() + " stores, below min-retrievable "
+                        + floorGate.effectiveMinRetrievable() + " — not signing";
+                log.warn("Script-anchor: {}", lastError);
+                return;
+            }
             BuiltAdvance built = buildAdvanceTx(signers);
             if (built == null)
                 return; // nothing to anchor / anchor UTxO not visible yet
@@ -868,6 +1023,11 @@ final class ScriptAnchorService {
                 // members refuse (review M4-F2).
                 refusal = v2AdvanceProblem(built.tx().getBody(), built.prev(), built.next());
             }
+            if (refusal == null) {
+                // Sign request v2 (G15): the same auxiliary-data case its members require.
+                refusal = auxiliaryDataProblem(built.tx().getBody(), built.auxData(),
+                        built.next().height() == built.prev().height());
+            }
             if (refusal != null) {
                 lastError = "Script-anchor own advance body refused (" + refusal.kind().label() + "): "
                         + refusal.detail();
@@ -875,9 +1035,16 @@ final class ScriptAnchorService {
                 return;
             }
 
+            AnchorPublicationGate bindGate = publication;
+            if (bindGate != null && built.next().height() != built.prev().height()) {
+                // P4-1: an attestation counts only if the transaction carrying field 7 is the one that confirms.
+                bindGate.roundBound(built.next().height(), HexUtil.encodeHexString(built.bodyHash()),
+                        PublicationPointerV1.decodeAuxiliaryData(built.auxData()),
+                        new StatePublicationWorker.Point(built.prev().height(), built.prev().stateRoot()));
+            }
             PendingCosign cosign = new PendingCosign(built.tx(), built.bodyBytes(), built.bodyHash(),
                     built.requestBody(), signers, new ConcurrentHashMap<>(),
-                    built.fromHeight(), built.toHeight(), System.currentTimeMillis());
+                    built.fromHeight(), built.toHeight(), roundClock.getAsLong());
             // Leader is a member too — its witness comes first
             String selfHex = memberSigner.publicKeyHex().toLowerCase(Locale.ROOT);
             if (signers.contains(selfHex)) {
@@ -917,6 +1084,11 @@ final class ScriptAnchorService {
             lastError = "Co-sign round timed out below threshold (" + responsive.size()
                     + "/" + threshold + ") — will retry next tick";
             log.warn("Script-anchor: {}", lastError);
+            AnchorPublicationGate gate = publication;
+            RoundPlan plan = roundPlan;
+            if (gate != null && plan != null && !plan.heartbeat()) {
+                gate.roundFailed();
+            }
         }
     }
 
@@ -952,7 +1124,7 @@ final class ScriptAnchorService {
             String txHash = txSubmitter.apply(tx.serialize());
             pendingCosign = null;
             pendingSubmit = new PendingSubmit(cosign.fromHeight(), cosign.toHeight(), txHash,
-                    System.currentTimeMillis());
+                    roundClock.getAsLong());
             lastError = null;
             lastCosignRefusal = null;
             log.info("Script-anchor tx submitted: {} (app blocks {}..{}, {} member witnesses)",
@@ -965,7 +1137,8 @@ final class ScriptAnchorService {
 
     private record BuiltAdvance(Transaction tx, byte[] bodyBytes, byte[] bodyHash, byte[] requestBody,
                                 long fromHeight, long toHeight, Utxo anchorUtxo, byte[] scriptHash,
-                                AnchorDatumCodec.AnchorDatum prev, AnchorDatumCodec.AnchorDatum next) {
+                                AnchorDatumCodec.AnchorDatum prev, AnchorDatumCodec.AnchorDatum next,
+                                byte[] auxData) {
     }
 
     /** Who co-signs an advance, and how many of them the anchor's input datum requires. */
@@ -1056,9 +1229,28 @@ final class ScriptAnchorService {
         return current != null && aged(current);
     }
 
+    /**
+     * ADR-059 D8g §1 (r28): the anchor's age in L1 time, as trigger (a) measures it, through the anchor profile's slot
+     * clock. Where the node's wall clock is ahead of its L1 tip it is used instead, so a lagging L1 view never delays a
+     * heartbeat; a time-advanced L1 (the devnet harness) is always honored.
+     */
     private boolean aged(AnchorDatumCodec.AnchorDatum current) {
-        return wallClock.getAsLong() - current.updatedAtMs()
-                >= anchorConfig.maxIntervalMinutes() * 60_000L;
+        return l1Now() - current.updatedAtMs() >= anchorConfig.maxIntervalMinutes() * 60_000L;
+    }
+
+    /** This node's L1 time: its applied L1 tip through the slot clock, or the wall clock where that is ahead. */
+    private long l1Now() {
+        long now = wallClock.getAsLong();
+        AnchorProfileSettings.SlotTime slotTime = profile.slotTime();
+        AppChainEngine.L1Ref tipPoint = slotTime == null ? null : observedL1TipPoint();
+        if (tipPoint != null && tipPoint.slot() > 0) {
+            try {
+                now = Math.max(now, slotTime.toPosixMs(tipPoint.slot()));
+            } catch (RuntimeException beforeOrigin) {
+                // the wall clock stands
+            }
+        }
+        return now;
     }
 
     private AnchorDatumCodec.AnchorDatum currentV2Datum() {
@@ -1102,13 +1294,26 @@ final class ScriptAnchorService {
         AnchorDatumCodec.AnchorDatum prev = AnchorDatumCodec.decode(anchorUtxo.inlineDatum());
         long tip = tipHeightSupplier.get();
         boolean heartbeat = false;
-        if (tip <= prev.height()) {
+        AnchorPublicationGate gate = publication;
+        RoundPlan plan = roundPlan;
+        byte[] auxData = null;
+        if (gate != null && plan != null && !plan.heartbeat()) {
+            // ADR-059 D8g §7: only the published target, and only against the base it was published for.
+            AnchorPublicationGate.Ready ready = plan.ready();
+            if (ready.base().height() != prev.height()
+                    || !Arrays.equals(ready.base().root(), prev.stateRoot())) {
+                log.debug("Script-anchor: the spent anchor moved since the target was published");
+                return null;
+            }
+            auxData = gate.pointerForRound(ready).encodeAuxiliaryData();
+        } else if (gate != null || tip <= prev.height()) {
             // Anchor v2 pure heartbeat: same height, block, root, members and threshold.
             if (!profile.v2() || prev.version() != AnchorDatumCodec.ABI_VERSION_V2 || !heartbeatDue())
                 return null;
             heartbeat = true;
         }
-        AnchorDatumCodec.AnchorDatum next = heartbeat ? prev : datumAtTip();
+        AnchorDatumCodec.AnchorDatum next = heartbeat ? prev
+                : auxData != null ? datumAt(plan.ready().target().height()) : datumAtTip();
         if (next == null)
             return null;
         ValidityWindow window = null;
@@ -1151,6 +1356,10 @@ final class ScriptAnchorService {
                 .collectFrom(NodeUtxoSupplier.toCcl(anchorUtxo), BigIntPlutusData.of(0))
                 .attachSpendingValidator(validator)
                 .payToContract(scriptAddress.getAddress(), continuing, AnchorDatumCodec.encode(next));
+        if (auxData != null) {
+            // The label-7015 pointer is the whole auxiliary data; its exact bytes are checked after the build.
+            scriptTx.attachMetadata(MetadataBuilder.deserialize(auxData));
+        }
         QuickTxBuilder.TxContext context = txContext(scriptTx, signersHex.size())
                 .withRequiredSigners(requiredSigners);
         if (window != null) {
@@ -1158,13 +1367,19 @@ final class ScriptAnchorService {
         }
         Transaction tx = context.buildAndSign();
 
+        if (auxData != null && (!Arrays.equals(
+                CborSerializationUtil.serialize(tx.getAuxiliaryData().serialize()), auxData)
+                || !Arrays.equals(tx.getBody().getAuxiliaryDataHash(),
+                        Blake2bUtil.blake2bHash256(auxData)))) {
+            throw new IllegalStateException("the built transaction re-encodes the publication pointer");
+        }
         byte[] bodyBytes = CborSerializationUtil.serialize(tx.getBody().serialize(Era.Conway));
         byte[] bodyHash = Blake2bUtil.blake2bHash256(bodyBytes);
-        byte[] requestBody = encodeSignRequest(bodyBytes, policyId, scriptHash);
+        byte[] requestBody = encodeSignRequest(bodyBytes, policyId, scriptHash, auxData);
         // A heartbeat anchors no new block: its confirmation covers exactly its height.
         return new BuiltAdvance(tx, bodyBytes, bodyHash, requestBody,
                 heartbeat ? prev.height() : prev.height() + 1, next.height(), anchorUtxo, scriptHash,
-                prev, next);
+                prev, next, auxData);
     }
 
     /**
@@ -1251,8 +1466,23 @@ final class ScriptAnchorService {
         // fully verified candidate when a responsive subset advances the anchor.
         boolean listed = body.getRequiredSigners() != null && body.getRequiredSigners().stream()
                 .anyMatch(pkh -> java.util.Arrays.equals(pkh, selfPkh));
-        if (!verifyAdvance(body, request.policyId(), request.scriptHash()))
+        VerifiedAdvance verified = verifyAdvance(body, request.policyId(), request.scriptHash());
+        if (verified == null)
             return;
+        // Sign request v2 (ADR-059 D8g §7, G15): which auxiliary data this member requires depends on the advance
+        // and on its own node, and a request outside its case is refused.
+        boolean heartbeat = verified.datum().height() == verified.prev().height();
+        BodyRefusal auxRefusal = auxiliaryDataProblem(body, request.auxData(), heartbeat);
+        if (auxRefusal != null) {
+            recordCosignRefusal(auxRefusal);
+            return;
+        }
+        AnchorPublicationGate gate = publication;
+        StatePublicationWorker.Point target = new StatePublicationWorker.Point(verified.datum().height(),
+                verified.datum().stateRoot());
+        if (gate != null && !heartbeat) {
+            gate.advanceVerified(verified.prev().height(), target);
+        }
         clearCosignRefusal();
 
         byte[] bodyHash = Blake2bUtil.blake2bHash256(request.bodyBytes());
@@ -1267,6 +1497,29 @@ final class ScriptAnchorService {
             // the exact verified transaction in our own committed L1 UTxO view.
             return;
         }
+        if (gate != null && !heartbeat) {
+            // ADR-059 D8g §7: the member's own change set, read back from min-retrievable stores (option B).
+            PublicationPointerV1 pointer = PublicationPointerV1.decodeAuxiliaryData(request.auxData());
+            StatePublicationWorker.Point spent = new StatePublicationWorker.Point(verified.prev().height(),
+                    verified.prev().stateRoot());
+            AnchorPublicationGate.Check check = gate.check(spent, target, pointer);
+            switch (check.verdict()) {
+                case SIGN -> gate.roundBound(target.height(), HexUtil.encodeHexString(bodyHash), pointer, spent);
+                case PENDING -> {
+                    log.debug("Script-anchor: publication check pending for {} — not signing yet ({})",
+                            target.height(), check.reason());
+                    return;
+                }
+                case REFUSED -> {
+                    recordCosignRefusal(BodyRefusal.publication(check.reason()));
+                    return;
+                }
+                case NO_EXPORT -> {
+                    // A local reason: no signature and no reply (G14, R22).
+                    return;
+                }
+            }
+        }
         byte[] witnessSig = memberSigner.sign(bodyHash);
         diffuser.accept(TOPIC_SIG, encodeSignature(bodyHash, witnessSig));
         log.info("Script-anchor: verified advance body {} — witness sent (member {})",
@@ -1278,38 +1531,42 @@ final class ScriptAnchorService {
      * checked against THIS node's own ledger and L1 view — a compromised
      * leader cannot obtain witnesses for a bogus advance.
      */
-    private boolean verifyAdvance(TransactionBody body, byte[] policyId, byte[] scriptHash) {
+    /** The spent anchor's datum and the advance's next datum, once {@link #verifyAdvance} passed. */
+    private record VerifiedAdvance(AnchorDatumCodec.AnchorDatum prev, AnchorDatumCodec.AnchorDatum datum) {
+    }
+
+    private VerifiedAdvance verifyAdvance(TransactionBody body, byte[] policyId, byte[] scriptHash) {
         byte[] expectedScriptHash;
         try {
             expectedScriptHash = AnchorScriptArtifacts.scriptHash(artifacts.validator(policyId));
         } catch (Throwable failure) {
             logFailure("anchor identity verification", failure);
-            return false;
+            return null;
         }
         if (!java.util.Arrays.equals(expectedScriptHash, scriptHash)) {
             log.warn("Script-anchor: sign request validator does not match configured artifact — refused");
-            return false;
+            return null;
         }
         // 0. Adopt (or match) the anchor identity. A pinned identity is already
         // installed, so a request can only match it (ADR-059 D8b).
         boolean adopting = ledger.metaBytes(META_SCRIPT_POLICY_ID) == null
                 || ledger.metaBytes(META_SCRIPT_POLICY_ID).length != 28;
         if (!adoptOrMatchIdentity(policyId, scriptHash))
-            return false;
+            return null;
         Address scriptAddress = AddressProvider.getEntAddress(Credential.fromScript(scriptHash), network);
 
         // 1. The tx spends MY view of the anchor UTxO
         Utxo anchorUtxo = findAnchorUtxo(policyId, scriptHash);
         if (anchorUtxo == null) {
             log.debug("Script-anchor: cannot verify sign request — anchor UTxO not in local L1 view");
-            return false;
+            return null;
         }
         boolean spendsAnchor = body.getInputs() != null && body.getInputs().stream()
                 .anyMatch(in -> in.getTransactionId().equalsIgnoreCase(anchorUtxo.outpoint().txHash())
                         && in.getIndex() == anchorUtxo.outpoint().index());
         if (!spendsAnchor) {
             log.warn("Script-anchor: sign request does not spend my anchor UTxO — refused");
-            return false;
+            return null;
         }
         // 1a. ADR-059 D8h §1 / framework addition 6: every input resolved, no other script
         // input, nothing locked by my member key, no mint/certificate/withdrawal/vote/proposal.
@@ -1317,11 +1574,11 @@ final class ScriptAnchorService {
                 Blake2bUtil.blake2bHash224(memberSigner.publicKey()));
         if (refusal != null) {
             recordCosignRefusal(refusal);
-            return false;
+            return null;
         }
         if (adopting && !validAdoptionBaseline(anchorUtxo)) {
             log.warn("Script-anchor: candidate identity baseline does not match local chain/membership — refused");
-            return false;
+            return null;
         }
 
         // 2. Exactly one continuing output: script address, thread NFT, inline datum
@@ -1331,17 +1588,17 @@ final class ScriptAnchorService {
                         .toList();
         if (continuing.size() != 1) {
             log.warn("Script-anchor: sign request has {} continuing outputs — refused", continuing.size());
-            return false;
+            return null;
         }
         TransactionOutput next = continuing.get(0);
         if (!carriesThreadToken(next.getValue(), policyId)
                 || next.getValue().getCoin().longValue() < anchorUtxo.lovelace().longValue()) {
             log.warn("Script-anchor: continuing output drops the thread token or value — refused");
-            return false;
+            return null;
         }
         if (next.getInlineDatum() == null) {
             log.warn("Script-anchor: continuing output has no inline datum — refused");
-            return false;
+            return null;
         }
 
         // 3. The next datum matches MY chain history and membership
@@ -1352,17 +1609,17 @@ final class ScriptAnchorService {
             prev = AnchorDatumCodec.decode(anchorUtxo.inlineDatum());
         } catch (Throwable failure) {
             logFailure("continuing datum decode", failure);
-            return false;
+            return null;
         }
         if (!hasExpectedIdentity(datum)) {
             log.warn("Script-anchor: datum identity mismatch — refused");
-            return false;
+            return null;
         }
         long myTip = tipHeightSupplier.get();
         if (datum.height() <= 0 || datum.height() > myTip) {
             log.debug("Script-anchor: datum height {} beyond my tip {} — not signing yet",
                     datum.height(), myTip);
-            return false;
+            return null;
         }
         AppBlock myBlock = blockByHeight.apply(datum.height());
         if (myBlock == null
@@ -1370,21 +1627,21 @@ final class ScriptAnchorService {
                 || !java.util.Arrays.equals(myBlock.stateRoot(), datum.stateRoot())) {
             log.warn("Script-anchor: datum block-hash/state-root differ from MY block {} — refused",
                     datum.height());
-            return false;
+            return null;
         }
         // 3a. Anchor v2 (ADR-059 D8g §1): the validator's heartbeat and time rules.
         if (profile.v2()) {
             BodyRefusal v2Problem = v2AdvanceProblem(body, prev, datum);
             if (v2Problem != null) {
                 recordCosignRefusal(v2Problem);
-                return false;
+                return null;
             }
         }
         Set<String> datumMembers = hexKeys(datum.memberKeys());
         if (!acceptableMembership(datumMembers, datum.threshold())) {
             log.warn("Script-anchor: datum membership/threshold differ from my current epoch "
                     + "(and any committed pending handoff) — refused");
-            return false;
+            return null;
         }
         Set<String> requiredSignerHashes = new TreeSet<>();
         if (body.getRequiredSigners() != null) {
@@ -1405,9 +1662,9 @@ final class ScriptAnchorService {
                 .count();
         if (requiredMembers < authorizingThreshold) {
             log.warn("Script-anchor: sign request lists fewer than the local member threshold — refused");
-            return false;
+            return null;
         }
-        return true;
+        return new VerifiedAdvance(prev, datum);
     }
 
     /**
@@ -1568,6 +1825,40 @@ final class ScriptAnchorService {
     }
 
     /**
+     * Sign request v2's auxiliary-data rule (ADR-059 D8g §7, G15), or null when it holds:
+     * <ul>
+     *   <li>a pure heartbeat, in every mode: no auxiliary data and no {@code auxiliary_data_hash};</li>
+     *   <li>publication enabled on this node and not a heartbeat: the pointer is required, its blake2b-256 equals the
+     *       body's {@code auxiliary_data_hash}, and it holds exactly label 7015 (no other label, no script) with a
+     *       well-formed pointer;</li>
+     *   <li>otherwise: no auxiliary data and no {@code auxiliary_data_hash}.</li>
+     * </ul>
+     */
+    private BodyRefusal auxiliaryDataProblem(TransactionBody body, byte[] auxData, boolean heartbeat) {
+        byte[] bodyHash = body.getAuxiliaryDataHash();
+        boolean hashPresent = bodyHash != null && bodyHash.length > 0;
+        if (heartbeat || publication == null) {
+            if (auxData != null || hashPresent) {
+                return BodyRefusal.hazard(heartbeat ? "a heartbeat must carry no auxiliary data"
+                        : "auxiliary data on an advance while publication is off on this node");
+            }
+            return null;
+        }
+        if (auxData == null || !hashPresent) {
+            return BodyRefusal.publication("the advance carries no publication pointer");
+        }
+        if (!Arrays.equals(Blake2bUtil.blake2bHash256(auxData), bodyHash)) {
+            return BodyRefusal.hazard("the auxiliary data does not hash to the body's auxiliary_data_hash");
+        }
+        try {
+            PublicationPointerV1.decodeAuxiliaryData(auxData);
+        } catch (RuntimeException malformed) {
+            return BodyRefusal.hazard("the auxiliary data is not exactly one well-formed label-7015 pointer");
+        }
+        return null;
+    }
+
+    /**
      * Why a co-sign body was refused (review P2-1). {@link Kind#UNRESOLVED_INPUT} means this
      * node's UTxO view lacks an input (a lagging or filtered view: an availability problem);
      * {@link Kind#HAZARD} means the body itself is unsafe to sign; {@link Kind#L1_TIP_BOUND}
@@ -1579,7 +1870,9 @@ final class ScriptAnchorService {
         enum Kind {
             UNRESOLVED_INPUT("unresolvable-input"),
             HAZARD("hazard"),
-            L1_TIP_BOUND("l1-tip-bound");
+            L1_TIP_BOUND("l1-tip-bound"),
+            /** ADR-059 D8g §7: the publication pointer is missing or names other bytes (PUBLICATION_MISMATCH). */
+            PUBLICATION("publication");
 
             private final String label;
 
@@ -1603,6 +1896,10 @@ final class ScriptAnchorService {
         static BodyRefusal tipBound(String detail) {
             return new BodyRefusal(Kind.L1_TIP_BOUND, detail);
         }
+
+        static BodyRefusal publication(String detail) {
+            return new BodyRefusal(Kind.PUBLICATION, detail);
+        }
     }
 
     /** A later verified request (or an observed anchor) supersedes an earlier refusal. */
@@ -1622,6 +1919,8 @@ final class ScriptAnchorService {
         if (refusal.kind() == BodyRefusal.Kind.UNRESOLVED_INPUT) {
             lastError = COSIGN_REFUSED + "unresolvable input — " + refusal.detail()
                     + " (this member's UTxO view must hold every input of the leader's body)";
+        } else if (refusal.kind() == BodyRefusal.Kind.PUBLICATION) {
+            lastError = COSIGN_REFUSED + "publication — " + refusal.detail();
         } else if (refusal.kind() == BodyRefusal.Kind.L1_TIP_BOUND) {
             lastError = COSIGN_REFUSED + "validity window not bounded by my L1 tip — " + refusal.detail()
                     + " (either this member's L1 view is behind, or the body is future-dated)";
@@ -1935,10 +2234,40 @@ final class ScriptAnchorService {
         if (confirmed == null) {
             return;
         }
+        recordRootAdvance(confirmed);
+        AnchorPublicationGate gate = publication;
+        if (gate != null) {
+            try {
+                AppBlock anchored = blockByHeight.apply(confirmed.toHeight());
+                if (anchored != null) {
+                    gate.anchored(confirmed.fromHeight(), confirmed.toHeight(), anchored.stateRoot(),
+                            confirmed.txHash() == null ? null : confirmed.txHash().toLowerCase(Locale.ROOT),
+                            confirmed.l1Slot());
+                }
+            } catch (Throwable failure) {
+                recordFailure("publication confirmation", failure);
+            }
+        }
         try {
             confirmationListener.accept(confirmed);
         } catch (Throwable failure) {
             recordFailure("confirmation notification", failure);
+        }
+    }
+
+    /**
+     * Root age (D8g §1, r28): a confirmed height advance moves the root; heartbeats only refresh {@code updatedAtMs},
+     * so they never hide a stale root.
+     */
+    private void recordRootAdvance(AnchorService.ConfirmedAnchor confirmed) {
+        try {
+            AnchorDatumCodec.AnchorDatum current = currentDatum();
+            if (current != null && current.height() == confirmed.toHeight() && current.updatedAtMs() > 0
+                    && current.updatedAtMs() > ledger.metaLong(META_LAST_ROOT_ADVANCE_MS, 0L)) {
+                ledger.metaPutAll(Map.of(META_LAST_ROOT_ADVANCE_MS, current.updatedAtMs()), Map.of());
+            }
+        } catch (RuntimeException unreadable) {
+            logFailure("root advance record", unreadable);
         }
     }
 
@@ -2336,6 +2665,14 @@ final class ScriptAnchorService {
      *         {@code RETRYABLE} when the rewind could not be written
      */
     L1PhaseResult onL1Rollback(long rollbackToSlot) {
+        AnchorPublicationGate rollbackGate = publication;
+        if (rollbackGate != null) {
+            try {
+                rollbackGate.onL1Rollback(rollbackToSlot);
+            } catch (RuntimeException failure) {
+                logFailure("publication rollback", failure);
+            }
+        }
         synchronized (anchorLock) {
             try {
                 boolean changed = false;
@@ -2596,6 +2933,27 @@ final class ScriptAnchorService {
                 status.put("utxoViewWarning", warning);
             }
         }
+        // Mandatory pages on every member (ADR-059 D8g §1 and §7, r28): root age in L1 time, and an anchored
+        // PAUSED status while the committed status is ACTIVE.
+        long rootAdvance = ledger.metaLong(META_LAST_ROOT_ADVANCE_MS, 0L);
+        if (rootAdvance > 0) {
+            status.put("lastRootAdvanceL1Ms", rootAdvance);
+            status.put("rootAgeMs", Math.max(0, l1Now() - rootAdvance));
+        }
+        try {
+            status.put("anchoredPausedWhileCommittedActive",
+                    anchorTargetHint.apply(lastAnchoredHeight()).isPresent());
+        } catch (RuntimeException unreadable) {
+            status.put("anchoredPausedWhileCommittedActive", "unreadable");
+        }
+        AnchorPublicationGate gate = publication;
+        if (gate != null) {
+            try {
+                status.put("publication", gate.statusMap());
+            } catch (RuntimeException unreadable) {
+                status.put("publication", "unreadable");
+            }
+        }
         BodyRefusal refusal = lastCosignRefusal;
         if (refusal != null) {
             status.put("lastCosignRefusalKind", refusal.kind().label());
@@ -2698,7 +3056,10 @@ final class ScriptAnchorService {
     }
 
     private AnchorDatumCodec.AnchorDatum datumAtTip() {
-        long tip = tipHeightSupplier.get();
+        return datumAt(tipHeightSupplier.get());
+    }
+
+    private AnchorDatumCodec.AnchorDatum datumAt(long tip) {
         byte[] blockHash = new byte[32];
         byte[] stateRoot = new byte[32];
         if (tip > 0) {
@@ -2895,19 +3256,27 @@ final class ScriptAnchorService {
     // Message codecs: [version, ...] CBOR arrays
     // ------------------------------------------------------------------
 
-    private record SignRequest(byte[] bodyBytes, byte[] policyId, byte[] scriptHash) {
+    /** Sign request v2 (ADR-059 D8g §7): {@code [2, body, policyId, scriptHash, auxData / null]}. */
+    private record SignRequest(byte[] bodyBytes, byte[] policyId, byte[] scriptHash, byte[] auxData) {
     }
 
     private record SignatureReply(byte[] bodyHash, byte[] signature) {
     }
 
+    /** Sign request v2 without auxiliary data (a heartbeat, or a chain without publication). */
     static byte[] encodeSignRequest(byte[] bodyBytes, byte[] policyId, byte[] scriptHash) {
+        return encodeSignRequest(bodyBytes, policyId, scriptHash, null);
+    }
+
+    /** Sign request v2: {@code [2, body, policyId, scriptHash, auxData / null]}; v1 is gone. */
+    static byte[] encodeSignRequest(byte[] bodyBytes, byte[] policyId, byte[] scriptHash, byte[] auxData) {
         try {
             Array array = new Array();
-            array.add(new UnsignedInteger(1));
+            array.add(new UnsignedInteger(SIGN_REQUEST_VERSION));
             array.add(new ByteString(bodyBytes));
             array.add(new ByteString(policyId));
             array.add(new ByteString(scriptHash));
+            array.add(auxData == null ? SimpleValue.NULL : new ByteString(auxData));
             return CborSerializationUtil.serialize(array);
         } catch (Exception e) {
             throw new IllegalStateException("Sign request encoding failed", e);
@@ -2921,19 +3290,31 @@ final class ScriptAnchorService {
             }
             Array array = (Array) CborSerializationUtil.deserialize(body);
             List<DataItem> items = array.getDataItems();
-            if (items.size() != 4) {
+            if (items.size() != 5) {
                 return null;
             }
             long version = ((UnsignedInteger) items.get(0)).getValue().longValueExact();
-            if (version != 1)
+            if (version != SIGN_REQUEST_VERSION)
                 return null;
             byte[] bodyBytes = ((ByteString) items.get(1)).getBytes();
             byte[] policyId = ((ByteString) items.get(2)).getBytes();
             byte[] scriptHash = ((ByteString) items.get(3)).getBytes();
+            DataItem aux = items.get(4);
+            byte[] auxData;
+            if (aux instanceof ByteString bytes) {
+                auxData = bytes.getBytes();
+                if (auxData.length == 0 || auxData.length > PublicationPointerV1.MAX_BYTES + 16) {
+                    return null;
+                }
+            } else if (SimpleValue.NULL.equals(aux)) {
+                auxData = null;
+            } else {
+                return null;
+            }
             if (bodyBytes.length == 0 || policyId.length != 28 || scriptHash.length != 28) {
                 return null;
             }
-            return new SignRequest(bodyBytes, policyId, scriptHash);
+            return new SignRequest(bodyBytes, policyId, scriptHash, auxData);
         } catch (Throwable failure) {
             logFailure("sign request decode", failure);
             return null;

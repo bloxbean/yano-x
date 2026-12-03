@@ -29,17 +29,25 @@ import org.yanoproject.x.framework.api.appchain.l1view.BridgeDiffusionHandler;
 import org.yanoproject.x.framework.api.appchain.l1view.L1EpochObserver;
 import org.yanoproject.x.framework.api.appchain.l1view.L1EpochStateProvider;
 import org.yanoproject.x.framework.api.appchain.l1view.L1Observation;
+import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoff;
+import org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationSettings;
+import org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationStatus;
 import org.yanoproject.x.framework.api.appchain.signer.SignerProvider;
 import org.yanoproject.x.framework.api.appchain.state.StateProofEnvelope;
 import org.yanoproject.x.framework.cardano.api.effects.AppChainEffectContext;
 import org.yanoproject.x.framework.cardano.api.effects.AppEffectExecutorFactory;
 import org.yanoproject.x.framework.cardano.api.events.AppChainAnchoredEvent;
 import org.yanoproject.x.framework.runtime.appchain.AppChainEngine;
-import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoff;
 import org.yanoproject.x.framework.runtime.appchain.AppLedgerRuntime;
 import org.yanoproject.x.framework.runtime.appchain.AppLedgerStore;
+import org.yanoproject.x.framework.runtime.appchain.StateExporter;
+import org.yanoproject.x.framework.publication.DisclosureRules;
+import org.yanoproject.x.framework.publication.PublicationIdentity;
 
+import java.nio.file.Path;
 import java.util.*;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -194,6 +202,15 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
         this.anchorProtocolParamsSupplier = supplier;
     }
 
+
+    /**
+     * Every ledger member with L1 access runs the script-anchor co-sign verifier (008.4); the single decision
+     * that wires it here and that {@code AnchorPublicationSettings.coSigning()} reports (ADR-059 addition 12).
+     */
+    @Override
+    protected boolean scriptCoSigning() {
+        return txSubmitter != null && utxoStateSupplier != null;
+    }
 
     public void wireL1(java.util.function.Function<byte[], String> txSubmitter,
                        java.util.function.Supplier<org.yanoproject.api.utxo.UtxoState> utxoStateSupplier) {
@@ -1285,7 +1302,7 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
         // verifier (zero follower config — sign requests are verified
         // against this node's own ledger + L1 view); the node with
         // anchor.enabled + anchor.mode=script leads bootstrap/advances.
-        if (txSubmitter != null && utxoStateSupplier != null) {
+        if (scriptCoSigning()) {
             boolean scriptLeader = config.anchoringEnabled() && anchorScriptMode;
             try {
                 var scriptConfig = config.anchor() != null && config.anchor().script() != null
@@ -1332,6 +1349,7 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
                 scriptService.setCompletionGate(this::l1Reconciled);
                 scriptService.wireAnchorProfile(anchorProfile);
                 scriptService.wireMembershipHandoff(membershipHandoff, this::pendingMembershipHandoff);
+                scriptService.wireAnchorTargetHint(this::anchorTargetHint);
                 createdScriptService = scriptService;
             } catch (Exception e) {
                 log.warn("Script-anchor service unavailable (errorType={})",
@@ -1347,6 +1365,7 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
             // Co-signing resolves every body input locally: a filtered UTxO store must admit
             // the anchor thread and the leader's wallet (review P2-1).
             createdScriptService.checkUtxoViewFilter(utxoViewFilter);
+            wirePublication(createdScriptService, ledgerStore);
             this.scriptAnchorService = createdScriptService;
         } else if (anchorProfile.pinned() != null && txSubmitter != null && utxoStateSupplier != null) {
             throw new IllegalStateException("App-chain '" + config.chainId()
@@ -1357,6 +1376,110 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
                     + MembershipHandoff.SETTING + "=true requires a running script anchor, which "
                     + "could not be started");
         }
+    }
+
+    /**
+     * ADR-059 §7 framework addition 14: with {@code anchor.publication.enabled=true}, the co-sign verifier (and the
+     * leader) run the publish-before-anchoring gate over this node's own stores. Every refusal names the setting to
+     * change.
+     */
+    private void wirePublication(ScriptAnchorService service, AppLedgerStore ledgerStore) {
+        AnchorPublicationSettings settings = anchorPublication().orElseThrow();
+        if (!settings.enabled()) {
+            return;
+        }
+        String enabled = AnchorPublicationSettings.property(AnchorPublicationSettings.ENABLED);
+        if (settings.stores().isEmpty()) {
+            throw new IllegalStateException("App-chain '" + config.chainId() + "': " + enabled + "=true needs"
+                    + " stores: name them in " + AnchorPublicationSettings.property(AnchorPublicationSettings.STORES));
+        }
+        StateExporter exporter;
+        try {
+            exporter = ledgerStore.stateExporter();
+        } catch (UnsupportedOperationException notMpf) {
+            throw new IllegalStateException("App-chain '" + config.chainId() + "': " + enabled + "=true needs the"
+                    + " mpf-blake2b256-v1 state commitment profile; set " + enabled + "=false");
+        }
+        var identity = ledgerStore.stateCommitmentIdentity();
+        PublicationIdentity publicationIdentity = new PublicationIdentity(config.chainId(), identity.genesisId(),
+                config.stateMachineId(), identity.profile().id(), identity.profile().formatFingerprint());
+        PublicationStores stores = PublicationStores.open(config.chainId(), settings, config.pluginSettings(),
+                pluginProviders, log);
+        String name = config.chainId();
+        // Every job runs on its own virtual thread, so one stuck store call never blocks the next job; each is
+        // bounded by publish-timeout-ms / verify-timeout-ms and cancelled by interrupt.
+        ExecutorService changeSets = Executors.newThreadPerTaskExecutor(Thread.ofVirtual()
+                .name("appchain-publication-" + name + "-", 0).factory());
+        ExecutorService checkpoints = Executors.newThreadPerTaskExecutor(Thread.ofVirtual()
+                .name("appchain-checkpoint-" + name + "-", 0).factory());
+        ExecutorService storeIo = Executors.newThreadPerTaskExecutor(Thread.ofVirtual()
+                .name("appchain-store-io-" + name + "-", 0).factory());
+        try {
+            StatePublicationWorker worker = new StatePublicationWorker(name, publicationIdentity,
+                    DisclosureRules.of(publicationDisclosureRules()),
+                    publicationCheckpointIntervalBlocks().orElse(0L), exporter, stores,
+                    protocolMagic == MAINNET_PROTOCOL_MAGIC, settings.minRetrievable(),
+                    Path.of(ledgerDirectory() + "-publication"), checkpoints, storeIo, System::currentTimeMillis,
+                    settings.publishTimeoutMs(), log);
+            AnchorPublicationGate gate = new AnchorPublicationGate(name, worker, settings, changeSets,
+                    System::currentTimeMillis, height -> ledgerStore.block(height).map(AppBlock::stateRoot)
+                    .orElse(null), new AnchorPublicationGate.Meta() {
+                        @Override
+                        public long getLong(String key, long fallback) {
+                            return ledgerStore.metaLong(key, fallback);
+                        }
+
+                        @Override
+                        public byte[] getBytes(String key) {
+                            return ledgerStore.metaBytes(key);
+                        }
+
+                        @Override
+                        public void put(Map<String, Long> longs, Map<String, byte[]> bytes) {
+                            ledgerStore.metaPutAll(longs, bytes);
+                        }
+                    }, log);
+            worker.role(config.anchoringEnabled() && config.anchor() != null && config.anchor().scriptMode(),
+                    settings.mirror());
+            service.wirePublication(gate, this::stableAnchoredHeight, this::anchorTargetHint);
+            log.info("App-chain '{}': state publication on ({} stores, min-retrievable {})", name,
+                    stores.targets().size(), settings.minRetrievable());
+        } catch (RuntimeException failure) {
+            changeSets.shutdownNow();
+            checkpoints.shutdownNow();
+            storeIo.shutdownNow();
+            stores.close();
+            throw failure;
+        }
+    }
+
+    private static final long MAINNET_PROTOCOL_MAGIC = 764_824_073L;
+
+    @Override
+    protected Optional<AnchorPublicationStatus> anchorPublicationStatusWithinGeneration() {
+        ScriptAnchorService current = scriptAnchorService;
+        AnchorPublicationGate gate = current == null ? null : current.publication();
+        return gate == null ? Optional.empty() : Optional.of(gate.status());
+    }
+
+    @Override
+    protected void setPublicationOverrideWithinGeneration(long untilMs, String reason) {
+        requirePublicationGate().setOverride(untilMs, reason);
+    }
+
+    @Override
+    protected boolean clearPublicationOverrideWithinGeneration() {
+        return requirePublicationGate().clearOverride();
+    }
+
+    private AnchorPublicationGate requirePublicationGate() {
+        ScriptAnchorService current = scriptAnchorService;
+        AnchorPublicationGate gate = current == null ? null : current.publication();
+        if (gate == null) {
+            throw new UnsupportedOperationException("App-chain '" + config.chainId() + "' runs no state-publication"
+                    + " check (" + AnchorPublicationSettings.property(AnchorPublicationSettings.ENABLED) + ")");
+        }
+        return gate;
     }
 
     /**
@@ -1527,6 +1650,10 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
 
     @Override
     protected void clearIntegrationReferences() {
+        ScriptAnchorService retiring = scriptAnchorService;
+        if (retiring != null) {
+            retiring.close();
+        }
         anchorService = null;
         scriptAnchorService = null;
         observationService = null;

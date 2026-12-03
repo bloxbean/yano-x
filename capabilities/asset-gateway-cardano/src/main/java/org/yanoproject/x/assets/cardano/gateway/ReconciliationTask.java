@@ -196,8 +196,11 @@ final class ReconciliationTask {
         if (openVault.isPresent()) doctor();
         controlsDoctor();
         afterQueueDoctor();
-        return String.join("; ", reports.stream().map(report -> "vault " + report.vaultId() + " "
+        Optional<String> inbox = inboxDoctor();
+        String outcome = String.join("; ", reports.stream().map(report -> "vault " + report.vaultId() + " "
                 + report.verdict() + persistence(report)).toList());
+        // ADR-059 R5 / I24: an orphaned forced request, or an undecided scan, shows in the pass's outcome too.
+        return inbox.map(line -> outcome.isEmpty() ? line : outcome + "; " + line).orElse(outcome);
     }
 
     /** Q66: the summary's persistence mark of one row, naming its unit when the row is a lane. */
@@ -465,6 +468,38 @@ final class ReconciliationTask {
             });
         } catch (RuntimeException unavailable) {
             // The doctor reads only.
+        }
+    }
+
+    private volatile ForcedInboxGuard inboxGuard;
+    private List<ForcedInboxGuard.Orphan> lastOrphans = List.of();
+
+    /** ADR-059 R5 / I24: the doctor also checks the forced inbox for requests the ledger never recorded. */
+    void useInboxGuard(ForcedInboxGuard guard) {
+        this.inboxGuard = guard;
+    }
+
+    /** The orphans the last pass found (logged loudly whenever the set changes). */
+    List<ForcedInboxGuard.Orphan> inboxOrphans() {
+        return lastOrphans;
+    }
+
+    /** The pass's line for the forced inbox: the orphans, or why the scan could not decide; empty when clean. */
+    private Optional<String> inboxDoctor() {
+        ForcedInboxGuard guard = inboxGuard;
+        if (guard == null) return Optional.empty();
+        try {
+            ForcedInboxGuard.Scan scan = guard.scan(false);
+            if (scan.unknown().isPresent()) {
+                return Optional.of("forced inbox check undecided: " + scan.unknown().get());
+            }
+            if (!scan.orphans().equals(lastOrphans) && !scan.orphans().isEmpty()) {
+                LOG.error("{}", guard.describe(scan.orphans()));
+            }
+            lastOrphans = scan.orphans();
+            return scan.orphans().isEmpty() ? Optional.empty() : Optional.of(guard.describe(scan.orphans()));
+        } catch (RuntimeException unavailable) {
+            return Optional.of("forced inbox check undecided: " + unavailable);
         }
     }
 

@@ -21,9 +21,7 @@ import org.yanoproject.runtime.kernel.Subsystem;
 import org.yanoproject.runtime.kernel.SubsystemHealth;
 import org.yanoproject.runtime.plugins.PluginProviderRegistry;
 import org.yanoproject.runtime.util.LifecycleFailures;
-import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoff;
-import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoffGate;
-import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoffGateProvider;
+import org.yanoproject.x.framework.api.appchain.AdmissionContext;
 import org.yanoproject.x.framework.api.appchain.AppAnchorCommitment;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
@@ -70,18 +68,24 @@ import org.yanoproject.x.framework.api.appchain.effects.ResultPolicy;
 import org.yanoproject.x.framework.api.appchain.evidence.EvidenceBundle;
 import org.yanoproject.x.framework.api.appchain.evidence.MessageInclusionProof;
 import org.yanoproject.x.framework.api.appchain.l1view.BridgeDiffusionHandler;
+import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoff;
+import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoffGate;
+import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoffGateProvider;
 import org.yanoproject.x.framework.api.appchain.observation.AppObservationEmitter;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationHashes;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationProfileV1;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationResult;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationTick;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationTopics;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup;
 import org.yanoproject.x.framework.api.appchain.proof.MessageProofPackageV1;
 import org.yanoproject.x.framework.api.appchain.proof.ProofLabVocabulary;
 import org.yanoproject.x.framework.api.appchain.proof.ProofSubjectDescriptorV1;
 import org.yanoproject.x.framework.api.appchain.proof.ProofSubjectProvider;
 import org.yanoproject.x.framework.api.appchain.proof.ProofSubjectRegistry;
 import org.yanoproject.x.framework.api.appchain.proof.TypedProofResultV1;
+import org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationSettings;
+import org.yanoproject.x.framework.api.appchain.publication.DisclosureRule;
 import org.yanoproject.x.framework.api.appchain.sequencer.SequencerContext;
 import org.yanoproject.x.framework.api.appchain.sequencer.SequencerMode;
 import org.yanoproject.x.framework.api.appchain.sequencer.SequencerModeProvider;
@@ -123,6 +127,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -570,6 +576,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             AtomicReference<StateCommitmentIdentity> stateIdentityRef =
                     new AtomicReference<>(provisionalStateIdentity);
             this.proofPruningSettings = StateProofPruningSettings.from(config);
+            AnchorPublicationConfig.from(config, protocolMagic, false); // fail fast on a malformed setting
             this.protocolMagic = protocolMagic;
             this.eventBus = eventBus;
             this.log = Objects.requireNonNull(log, "log");
@@ -601,6 +608,12 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                                 @Override
                                 public java.util.OptionalLong anchorMaxIntervalMs() {
                                     return config.anchorMaxIntervalMs();
+                                }
+                                @Override
+                                public Optional<AnchorPublicationSettings> anchorPublication() {
+                                    // co-signing is known once L1 is wired: read it at call time (from init on)
+                                    return Optional.of(AnchorPublicationConfig.from(config, protocolMagic,
+                                            scriptCoSigning()));
                                 }
                                 @Override
                                 public Optional<StateCommitmentIdentity> stateCommitmentIdentity() {
@@ -969,6 +982,33 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             @Override
             public OptionalLong proofRetentionFloor(AppStateReader committedState) {
                 return delegate.proofRetentionFloor(committedState);
+            }
+
+            @Override
+            public AdmissionResult validateForBlock(AppMessage message,
+                    AdmissionContext context) {
+                return delegate.validateForBlock(message, context);
+            }
+
+            @Override
+            public OptionalLong outcomeRetentionMs(AppStateReader committed) {
+                return delegate.outcomeRetentionMs(committed);
+            }
+
+            @Override
+            public List<DisclosureRule> publicStatePrefixes() {
+                return delegate.publicStatePrefixes();
+            }
+
+            @Override
+            public OptionalLong publicationCheckpointIntervalBlocks() {
+                return delegate.publicationCheckpointIntervalBlocks();
+            }
+
+            @Override
+            public OptionalLong anchorTargetHint(AppStateReader committedState, AppStateReader anchoredState,
+                                                 long anchoredHeight) {
+                return delegate.anchorTargetHint(committedState, anchoredState, anchoredHeight);
             }
 
             @Override
@@ -1893,8 +1933,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
         AppStateMachine.AdmissionResult result;
         try {
-            result = stateMachine.validateForBlock(verdict.machineMessage(), Math.addExact(snapshot.height(), 1L),
-                    context);
+            // ADR-059 addition 16: admission also sees the committed tip block's timestamp.
+            result = stateMachine.validateForBlock(verdict.machineMessage(),
+                    new AdmissionContext(Math.addExact(snapshot.height(), 1L), context, snapshot.tipTimestampMs()));
             if (result == null) {
                 throw new IllegalStateException("Invalid admission result");
             }
@@ -3333,6 +3374,113 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         });
     }
 
+    /** ADR-059 addition 12: the settings the state machine sees, co-signing as wired now. */
+    @Override
+    public Optional<AnchorPublicationSettings> anchorPublication() {
+        return Optional.of(AnchorPublicationConfig.from(config, protocolMagic, scriptCoSigning()));
+    }
+
+    /** ADR-059 addition 14: this node's publication status, from the Cardano integration's publication worker. */
+    @Override
+    public Optional<org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationStatus>
+    anchorPublicationStatus() {
+        return generationUseOr(Optional.empty(), this::anchorPublicationStatusWithinGeneration);
+    }
+
+    @Override
+    public void setPublicationOverride(long untilMs, String reason) {
+        requireGenerationUse(() -> {
+            setPublicationOverrideWithinGeneration(untilMs, reason);
+            return null;
+        });
+    }
+
+    @Override
+    public boolean clearPublicationOverride() {
+        return requireGenerationUse(this::clearPublicationOverrideWithinGeneration);
+    }
+
+    protected Optional<org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationStatus>
+    anchorPublicationStatusWithinGeneration() {
+        return Optional.empty();
+    }
+
+    protected void setPublicationOverrideWithinGeneration(long untilMs, String reason) {
+        throw new UnsupportedOperationException("App-chain '" + config.chainId()
+                + "' runs no state-publication check");
+    }
+
+    protected boolean clearPublicationOverrideWithinGeneration() {
+        throw new UnsupportedOperationException("App-chain '" + config.chainId()
+                + "' runs no state-publication check");
+    }
+
+    /** The ledger's directory; node-local caches (such as the publication spool) live next to it. */
+    protected final Path ledgerDirectory() {
+        return Path.of(ledgerPath);
+    }
+
+    /** ADR-059 addition 13: the outer machine's disclosure rules, for the anchor publication worker. */
+    protected final List<DisclosureRule> publicationDisclosureRules() {
+        return List.copyOf(Objects.requireNonNull(stateMachine.publicStatePrefixes(),
+                "AppStateMachine.publicStatePrefixes returned null"));
+    }
+
+    /** ADR-059 addition 14: the outer machine's genesis checkpoint interval, empty when it publishes none. */
+    protected final OptionalLong publicationCheckpointIntervalBlocks() {
+        return Objects.requireNonNull(stateMachine.publicationCheckpointIntervalBlocks(),
+                "AppStateMachine.publicationCheckpointIntervalBlocks returned null");
+    }
+
+    /**
+     * ADR-059 D8g §7 (trigger c): the outer machine's preferred next anchor height above {@code anchoredHeight},
+     * read from committed state and the state at {@code anchoredHeight}; empty for none or when it cannot be read.
+     */
+    protected final OptionalLong anchorTargetHint(long anchoredHeight) {
+        AppLedgerStore currentLedger = ledger;
+        if (currentLedger == null) {
+            return OptionalLong.empty();
+        }
+        AppLedgerStore.CommittedStateSnapshot snapshot = currentLedger.captureCommittedState();
+        if (anchoredHeight < 1 || anchoredHeight > snapshot.height()) {
+            return OptionalLong.empty();
+        }
+        byte[] anchoredRoot = currentLedger.block(anchoredHeight).map(AppBlock::stateRoot).orElse(null);
+        if (anchoredRoot == null) {
+            return OptionalLong.empty();
+        }
+        ExpiringQueryContext committed = new ExpiringQueryContext(
+                currentLedger, snapshot.height(), snapshot.stateRoot(), null);
+        ExpiringQueryContext anchored = new ExpiringQueryContext(currentLedger, anchoredHeight, anchoredRoot, null);
+        try {
+            OptionalLong hint = Objects.requireNonNull(stateMachine.anchorTargetHint(committed, anchored,
+                    anchoredHeight), "AppStateMachine.anchorTargetHint returned null");
+            return hint.isPresent() && hint.getAsLong() > anchoredHeight && hint.getAsLong() <= snapshot.height()
+                    ? hint : OptionalLong.empty();
+        } catch (RuntimeException failure) {
+            log.warn("App-chain '{}' anchor target hint unreadable (errorType={})", config.chainId(),
+                    failure.getClass().getName());
+            return OptionalLong.empty();
+        } finally {
+            committed.expire();
+            anchored.expire();
+        }
+    }
+
+    @Override
+    public OutcomeProofLookup outcomeProof(
+            String source, byte[] lookupKey, OptionalLong recordHeight, OptionalInt ordinal,
+            long rootHeight) {
+        var unavailable = OutcomeProofLookup.of(
+                OutcomeProofLookup.Status.NOT_INDEXED);
+        return generationUseOr(unavailable, () -> {
+            AppLedgerStore currentLedger = ledger;
+            return currentLedger != null
+                    ? currentLedger.outcomeProof(source, lookupKey, recordHeight, ordinal, rootHeight)
+                    : unavailable;
+        });
+    }
+
     @Override
     public Map<String, Object> effectStats() {
         return generationUseOr(inactiveEffectStats(null), () -> {
@@ -4637,6 +4785,13 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             chainEngine.setOnBlockFinalized(this::onBlockFinalized);
             chainEngine.setL1RefSupplier(this::stableL1Ref);
             chainEngine.setL1RefValidator(this::checkL1Ref);
+            OptionalLong clockOffset = DevnetClockOffset.from(config.pluginSettings(), protocolMagic);
+            if (clockOffset.isPresent()) {
+                chainEngine.setWallClock(DevnetClockOffset.clock(clockOffset.getAsLong(), System::currentTimeMillis));
+                log.warn("App-chain '{}': devnet test clock offset {} ms on app-block timestamps"
+                        + " (yano.app-chain.{}); every member must run the same offset", config.chainId(),
+                        clockOffset.getAsLong(), DevnetClockOffset.SETTING);
+            }
             if (observationSettings.profile().enabled()) {
                 ledgerStore.verifyObservationIndexes();
                 ObservationProviders providers = ObservationProviders.from(
@@ -6320,6 +6475,14 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 chainEngine.configuredConsensusContextDigest(height, observerProfileDigest));
     }
     protected void createAnchorServices(AppLedgerStore ledgerStore) { }
+
+    /**
+     * True when this node runs the script-anchor co-sign verifier: the same decision that wires it
+     * ({@code AppChainSubsystem}). Known once L1 access is wired, so a machine reads it from {@code init} on.
+     */
+    protected boolean scriptCoSigning() {
+        return false;
+    }
     protected void startIntegrationInputs(long generationToken, AppLedgerStore ledgerStore) { }
     protected void scheduleIntegration(ScheduledExecutorService exec) { }
     protected void appendIntegrationStatus(Map<String, Object> status) { }

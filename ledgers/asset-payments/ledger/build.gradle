@@ -36,6 +36,9 @@ dependencies {
     testImplementation rootProject.ext.yanoModule('yano-runtime')
     // Yano's runtime no longer re-exports the X framework (ADR-064 D1).
     testImplementation project(':framework:core')
+    // ADR-059 D8g §7 (r28): the startup checks run from init() inside a real AppChainSubsystem, whose L1 wiring
+    // decides whether the node co-signs.
+    testImplementation project(':framework:cardano')
     // ADR-066 D8: the composite domain API test commits a real canonical composite profile, and the payments
     // component runs inside a declarative composite.
     testImplementation project(':composition:runtime')
@@ -48,6 +51,8 @@ dependencies {
     // The in-process settlement test builds a Settle with the support library's builder and body check.
     testImplementation project(':capabilities:asset-gateway-cardano-support')
     testImplementation libs.cardano.client.mpf
+    // ADR-059 D14 (r28): the receipt-proof vectors the web client shares are checked with the Java verifier.
+    testImplementation project(':framework:proof-verifier')
     testImplementation libs.yaci.core
     testImplementation libs.cardano.client.address
     testImplementation libs.cardano.client.common

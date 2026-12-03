@@ -3,6 +3,7 @@ package org.yanoproject.x.framework.api.appchain;
 import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
 import org.junit.jupiter.api.Test;
 import org.yanoproject.x.framework.api.appchain.l1view.L1Observation;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeBuffer;
 import org.yanoproject.x.framework.api.appchain.topics.TopicMessageView;
 import org.yanoproject.x.framework.api.appchain.topics.TopicPayloadMessage;
 import org.yanoproject.x.framework.api.appchain.topics.TopicWire.EffectiveOutcome;
@@ -121,6 +122,34 @@ class AppBlockExecutionContextTest {
                 message(1, "~l1/epoch", observation.encode()))))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("index 0");
+    }
+
+    @Test
+    void outcomesAreRefusedOutsideTheRuntimeAndStampedWithTheRoutedSource() {
+        AppBlock block = block(message(1, "a", new byte[]{1}), message(2, "b", new byte[]{2}));
+        AppBlockExecutionContext plain = AppBlockExecutionContext.fromValidatedBlock(block);
+        assertThatThrownBy(() -> plain.outcomes().emit(new byte[]{1}, new byte[0]))
+                .isInstanceOf(IllegalStateException.class);
+
+        OutcomeBuffer buffer =
+                new OutcomeBuffer(block.height());
+        AppBlockExecutionContext outer = plain.withOutcomes(buffer, "composite");
+        outer.outcomes().emit(new byte[]{1}, new byte[]{1});
+        AppBlockExecutionContext component = outer.routeToMessageIndexes(List.of(1)).withOutcomeSource("payments");
+        component.outcomes().emit(new byte[]{2}, new byte[]{2});
+        outer.withPayloadViews(Map.of()).outcomes().emit(new byte[]{3}, new byte[]{3});
+
+        assertThat(buffer.records()).extracting(r -> r.source() + "/" + r.ordinal())
+                .containsExactly("composite/0", "payments/1", "composite/2");
+        // a component's view cannot be re-scoped, nor given another buffer
+        assertThatThrownBy(() -> component.withOutcomeSource("other")).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> component.routeToMessageIndexes(List.of()).withOutcomeSource("other"))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> component.withOutcomes(new org.yanoproject.x.framework.api.appchain.outcomes
+                .OutcomeBuffer(block.height()), "other")).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> plain.withOutcomes(
+                new OutcomeBuffer(block.height() + 1), "x"))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     private static L1Observation observation(String id, long slot, int value) {

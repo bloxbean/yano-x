@@ -139,7 +139,7 @@ class AppChainConfigParserTest {
                 .hasMessageContaining("effects.result.signerz");
         assertThat(AppChainConfigParser.strictOwnershipDomains())
                 .containsExactlyInAnyOrder("effects.result.", "state.", "block-time.", "topics.",
-                        "anchor-profile.");
+                        "anchor-profile.", "anchor.publication.");
 
         settings.remove("effects.result.signerz");
         // membership. stays open for plugin strategies, but the consensus-committed handoff

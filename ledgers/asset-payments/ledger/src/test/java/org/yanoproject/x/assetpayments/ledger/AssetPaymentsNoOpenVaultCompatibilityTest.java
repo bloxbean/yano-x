@@ -27,7 +27,9 @@ import static org.yanoproject.x.assetpayments.ledger.PaymentsHarness.*;
 
 /**
  * ADR-065 I55: a chain without an open vault is byte for byte the chain it was before the open vault existed. The
- * pinned values below were produced by the ledger as it stood before ADR-065 (commit {@code 48e7f963}): the settings
+ * values were first pinned before ADR-065 (commit {@code 48e7f963}) and are re-pinned at ADR-059 r28, which changed
+ * both on purpose: the settings digest always carries the data-availability settings, defaults included, and receipts
+ * are outcome records under {@code ~ox/root/<height>} instead of {@code ap/receipt/} leaves. They are the settings
  * digest of the shared test genesis, and the authenticated state root (FxKernel, MPF) after every height of a scenario
  * of deposits, junk outputs, transfers, an owner rotation and a rescan. Any new key, record or digest field written
  * by a chain without an open vault changes one of them.
@@ -36,16 +38,16 @@ class AssetPaymentsNoOpenVaultCompatibilityTest {
     static final long HARNESS_T0 = 1_700_000_000_000L;
     static final long NOT_AFTER = HARNESS_T0 + 100_000;
 
-    /** {@code AssetPaymentsSettings.digest()} of {@link PaymentsHarness#settings()} before ADR-065. */
-    static final String DIGEST = "c0afb4358be29bf43f3af03391f4ccfe3b205e2041c1361d2fd5dc16bb6eeda0";
-    /** The state root after heights 1-6 of {@link #scenario} before ADR-065. */
+    /** {@code AssetPaymentsSettings.digest()} of {@link PaymentsHarness#settings()} (ADR-059 r28). */
+    static final String DIGEST = "7d5d96493dd0bf3e156f0f2b1e1b363080f3d7a89e786ff67697af4fd9779f6b";
+    /** The state root after heights 1-6 of {@link #scenario} (ADR-059 r28). */
     static final List<String> ROOTS = List.of(
-            "bf8e889c7fb1d9d55019f53937b9ca8fd81711cdd77c3f7bb2da869a01253955",
-            "74b994752f526dc66c8c8ca6900b89c197c352e09025670d40421713803933ed",
-            "66ae8922f3312a631a0c57638c5458792b1ee1bb3d69a726d64e3e609fc48a96",
-            "aa175ac7c088e11b55747d6e61646f4c39f3b5b3e420dce47a1f42e2a301bbf8",
-            "aa175ac7c088e11b55747d6e61646f4c39f3b5b3e420dce47a1f42e2a301bbf8",
-            "aa175ac7c088e11b55747d6e61646f4c39f3b5b3e420dce47a1f42e2a301bbf8");
+            "e214ec954c058462326c621fff1e8de18f8b5bd1d6714d94d1b2233234ae367a",
+            "056ef8eb223e10afc5a263691e2f69afb663403303dbee081e38f352c4add4f8",
+            "3af6a3a904112753a4b66dd903ab1fba9df270affcacd9a42628e8ef1b804b20",
+            "b96e7f0d8c0e672c43986d0a080c38d4f83f8d19f3d4ee95e3e576e173e67ed1",
+            "b96e7f0d8c0e672c43986d0a080c38d4f83f8d19f3d4ee95e3e576e173e67ed1",
+            "b96e7f0d8c0e672c43986d0a080c38d4f83f8d19f3d4ee95e3e576e173e67ed1");
 
     final TestWallet alice = TestWallet.of(1);
     final TestWallet bob = TestWallet.of(2);

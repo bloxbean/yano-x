@@ -6,6 +6,7 @@ import com.bloxbean.cardano.yaci.core.util.HexUtil;
 import org.rocksdb.WriteBatch;
 import org.slf4j.Logger;
 import org.yanoproject.runtime.util.LifecycleFailures;
+import org.yanoproject.x.framework.api.appchain.AdmissionContext;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
 import org.yanoproject.x.framework.api.appchain.AppChainConfig;
@@ -720,6 +721,7 @@ public final class AppChainEngine implements AutoCloseable {
             }
             ledger.stageFx(applied.batch, block.height(), applied.systemInputs.effects());
             ledger.stageObservations(applied.batch, block.height(), applied.systemInputs.observations());
+            ledger.stageOutcomes(applied.batch, block.height(), applied.systemInputs.outcomes());
             blockCommitHook.accept(block, applied.batch);
             ledger.commitBlock(block, blockHash, applied.stateCommit, applied.batch,
                     governanceWrites(block));
@@ -1000,6 +1002,8 @@ public final class AppChainEngine implements AutoCloseable {
                 consensusProfileGuard.profile().maxMessageBytes());
         String generation = generationId();
         Set<String> statementsInBlock = new HashSet<>();
+        // ADR-059 addition 16: proposal selection admits against the parent block's timestamp.
+        long parentTimestamp = ledger.tipTimestamp();
         candidates.removeIf(m -> {
             TopicRegistryKernel.Verdict verdict = TopicRegistryKernel.judge(m, config.chainId(), generation,
                     blockTime, parentTopics, statementsInBlock);
@@ -1017,7 +1021,8 @@ public final class AppChainEngine implements AutoCloseable {
             }
             TopicWriteRules.Result write = verdict.write();
             AppStateMachine.AdmissionResult result = stateMachine.validateForBlock(
-                    verdict.machineMessage(), candidateHeight, new CommittedStateReader());
+                    verdict.machineMessage(), new AdmissionContext(
+                            candidateHeight, new CommittedStateReader(), parentTimestamp));
             if (!result.isAccepted()) {
                 // Admission reasons are plugin-controlled free text. Do not
                 // copy a possibly secret-bearing reason into the default node
@@ -2137,6 +2142,7 @@ public final class AppChainEngine implements AutoCloseable {
         try (AppliedBlock applied = round.applied) {
             ledger.stageFx(applied.batch, finalBlock.height(), applied.systemInputs.effects());
             ledger.stageObservations(applied.batch, finalBlock.height(), applied.systemInputs.observations());
+            ledger.stageOutcomes(applied.batch, finalBlock.height(), applied.systemInputs.outcomes());
             blockCommitHook.accept(finalBlock, applied.batch);
             ledger.commitBlock(finalBlock, round.blockHash, applied.stateCommit, applied.batch,
                     governanceWrites(finalBlock));

@@ -205,6 +205,11 @@ public final class ExitAppFixtures {
             w = new OpenVaultWorld(backend);
         }
 
+        /** A world whose ledger is laid out as {@code layout} (a composite component, ADR-066 D8). */
+        public Open(OpenVaultBackend backend, ProofKeyLayout layout) {
+            w = new OpenVaultWorld(backend, layout);
+        }
+
         public OpenVaultPins pins() {
             return w.pins;
         }
@@ -402,6 +407,24 @@ public final class ExitAppFixtures {
 
     public static BigInteger lovelace(long value) {
         return BigInteger.valueOf(value);
+    }
+
+    /** Every key and value of a dedicated world's state, for publishing it as a change set (ADR-059 D8g §7). */
+    public static List<byte[][]> entries(Dedicated world) {
+        List<byte[][]> out = new java.util.ArrayList<>();
+        for (MpfTrie.Entry entry : trie(world.w.state).getAllEntries()) {
+            out.add(new byte[][] {entry.getKey(), entry.getValue()});
+        }
+        return out;
+    }
+
+    /** Every key and value of an open-vault world's state. */
+    public static List<byte[][]> entries(Open world) {
+        List<byte[][]> out = new java.util.ArrayList<>();
+        for (MpfTrie.Entry entry : trie(world.w.state).getAllEntries()) {
+            out.add(new byte[][] {entry.getKey(), entry.getValue()});
+        }
+        return out;
     }
 
     private static MpfTrie trie(PayoutWorld.StateTrie state) {

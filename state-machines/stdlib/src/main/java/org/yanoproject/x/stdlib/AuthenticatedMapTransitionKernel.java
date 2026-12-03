@@ -1,6 +1,5 @@
 package org.yanoproject.x.stdlib;
 
-import org.yanoproject.x.proofs.cbor.CborBounds;
 import co.nstant.in.cbor.model.ByteString;
 import co.nstant.in.cbor.model.DataItem;
 import co.nstant.in.cbor.model.NegativeInteger;
@@ -27,6 +26,7 @@ import org.yanoproject.x.framework.api.appchain.transition.TransitionPlan;
 import org.yanoproject.x.framework.api.appchain.transition.TransitionScalars;
 import org.yanoproject.x.framework.api.appchain.transition.TransitionWorkReference;
 import org.yanoproject.x.framework.api.appchain.transition.TransitionWorkRequest;
+import org.yanoproject.x.proofs.cbor.CborBounds;
 import org.yanoproject.x.roles.contracts.ApprovalProposalV1;
 import org.yanoproject.x.roles.contracts.RoleWorkflowKeys;
 import org.yanoproject.x.stdlib.contracts.AuthenticatedMapAuthorizationContract.AuthenticatedMapCommandV1;
@@ -316,8 +316,7 @@ final class AuthenticatedMapTransitionKernel implements
                 "resultCommitment", receipt.resultCommitment(), "resultCount", (long) receipt.results().size(),
                 "status", (long) receipt.status(), "errorCode", (long) receipt.errorCode()))));
         var plan = result.plan();
-        return TransitionDecision.approve(new TransitionPlan(plan.mutations(), plan.effects(), plan.consumptions(),
-                plan.receipts(), events));
+        return TransitionDecision.approve(plan.withEvents(events));
     }
 
     /**

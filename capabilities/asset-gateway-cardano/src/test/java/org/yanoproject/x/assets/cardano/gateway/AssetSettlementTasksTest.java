@@ -41,7 +41,9 @@ import org.yanoproject.api.utxo.model.Outpoint;
 import org.yanoproject.api.utxo.model.Utxo;
 import org.yanoproject.x.assets.cardano.support.settlement.GatewayPlutus;
 import org.yanoproject.x.assets.cardano.support.settlement.PayoutTxBuilder;
+import org.yanoproject.x.assets.cardano.support.settlement.AcceptTxBuilder;
 import org.yanoproject.x.assets.cardano.support.settlement.ResolvedOutput;
+import org.yanoproject.x.assets.cardano.support.settlement.ShardMirror;
 import org.yanoproject.x.assets.contracts.AssetId;
 import org.yanoproject.x.assets.contracts.AssetValue;
 import org.yanoproject.x.assets.contracts.ClaimKind;
@@ -98,6 +100,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * ADR-059 M4 part 2 stage 3a at runtime, through the real factory, over an L1 whose vault and shard scripts are the
@@ -444,6 +447,8 @@ class AssetSettlementTasksTest {
         org.yanoproject.x.assets.contracts.AssetAccounts.VaultCounters counters =
                 org.yanoproject.x.assets.contracts.AssetAccounts.VaultCounters.ZERO;
         long height = 1_000;
+        /** The forced requests whose {@code forced/<requestId>} record is committed. */
+        final Set<Hash32> forcedRecords = new HashSet<>();
         /** A consumer that does not serve the exit-mode flag (O18), or whose flag query is busy (Q47). */
         boolean exitModeUnserved;
         boolean exitModeBusy;
@@ -466,6 +471,15 @@ class AssetSettlementTasksTest {
                 case SettlementQueries.DEPOSIT -> Optional.ofNullable(deposits.get(Hash32.of(request)))
                         .map(DepositRecordV1::encode).orElse(new byte[0]);
                 // The payments ledger answers the exit-mode flag on every chain (empty until the freeze).
+                case CommittedClaims.FORCED -> {
+                    byte[] record = forcedRecords.contains(Hash32.of(request)) ? new byte[] {(byte) 0x85, 0x01}
+                            : new byte[0];
+                    byte[] out = new byte[2 + record.length];
+                    out[0] = (byte) 0x81;
+                    out[1] = (byte) (0x40 | record.length);
+                    System.arraycopy(record, 0, out, 2, record.length);
+                    yield out;
+                }
                 case CommittedClaims.EXIT_MODE -> {
                     if (exitModeUnserved) {
                         throw new org.yanoproject.x.framework.api.appchain.AppQueryException(
@@ -1105,18 +1119,399 @@ class AssetSettlementTasksTest {
         assertThat(trie.get(concat(CLAIM_PREFIX, eligible.claimId().bytes()))).isNull();
     }
 
+    // ------------------------------------------------------------------ exit mode (ADR-059 D8g §4, M4a)
+
+    /** The frozen height of {@link #freeze}: the anchored height it froze. */
+    long frozenHeight = -1;
+
+    /**
+     * Enters exit mode on L1 as {@code EnterExitMode} would: the exit-mode thread moves to
+     * {@code EXIT(trie root, anchorHeight, frozenAtMs)} and the live anchor leaves the L1 view, so nothing can
+     * reference it. The node keeps serving proofs at the frozen height (D8g §7).
+     */
+    void freeze() {
+        frozenHeight = anchorHeight;
+        var datum = ConstrPlutusData.of(1, BytesPlutusData.of(trie.getRootHash()), BigIntPlutusData.of(anchorHeight),
+                BigIntPlutusData.of(NOW - DAY));
+        synchronized (l1) {
+            l1.keySet().removeIf(key -> key.startsWith("64".repeat(32)) || key.startsWith("63".repeat(32)));
+        }
+        put(utxo("64".repeat(32), 1, enterprise(EXIT_HASH), 2_000_000, asset(EXIT_POLICY, "", 1), serialize(datum),
+                null));
+    }
+
+    /** The relayer of a non-owner member with {@code exit-relayer.enabled}, as {@link #product} builds it. */
+    ExitRelayTask relayerOf(Node node, Map<String, String> extra) throws Exception {
+        return ((AssetSettlementExecutorFactory.CosignOnly) product(node, false, true, extra)).relayer().orElseThrow();
+    }
+
+    /** The reference inputs of a submitted transaction, as {@code txHash#index}. */
+    static Set<String> references(byte[] cbor) {
+        Set<String> out = new HashSet<>();
+        var refs = tx(cbor).getBody().getReferenceInputs();
+        if (refs != null) refs.forEach(input -> out.add(input.getTransactionId() + "#" + input.getIndex()));
+        return out;
+    }
+
+    /**
+     * M4a: once the exit-mode thread is {@code EXIT}, the relayer pays a user withdrawal {@code RESERVED} in the frozen
+     * root although it was reserved an hour ago (no exit delay) and the frozen status leaf is {@code PAUSED} (no status
+     * check, I30), with no live anchor on L1: the claim and the status leaf are proved at exactly the frozen height,
+     * the exit-mode thread is the state reference, and the compiled vault validator accepts the transaction. It names
+     * no required signer and carries only the fee wallet's witness: the relayer never signs as a member. A claim
+     * reserved above the frozen height is not in the frozen root and is not relayed (its value is in the holder's exit
+     * leaf).
+     */
     @Test
-    void theRelayerRefusesInExitMode() throws Exception {
-        exitModeDatum = "d87a80";
+    void inExitModeTheRelayerPaysAReservedClaimFromTheFrozenRootWithNoDelayNoStatusAndNoAnchor() throws Exception {
+        seed();
+        trie.put(layout.domainStatusKey(), new DomainStatusV1(DomainStatusV1.Status.PAUSED, 50, NOW - HOUR, DAY)
+                .encode());
+        Node relayerNode = new Node(MEMBER_SEED);
+        ClaimLeafV1 young = reserve(3, 1, 900, NOW - HOUR, relayerNode);
+        reserve(4, 2, ANCHORED + 5, NOW - 2 * DAY, relayerNode); // above the frozen height
+        freeze();
+        ExitRelayTask relayer = relayerOf(relayerNode, Map.of());
+
+        String outcome = relayer.runOnce();
+
+        assertThat(outcome).as(outcome).startsWith("relayed 1 on shard 3").contains("exit mode, frozen height 1000")
+                .doesNotContain("shard 4");
+        assertThat(submitted).hasSize(1);
+        byte[] exit = submitted.getFirst();
+        assertPasses(exit);
+        assertThat(((ConstrPlutusData) leadRedeemer(exit)).getAlternative()).isEqualTo(GatewayPlutus.EXIT);
+        assertThat(paidBy(exit)).containsExactly(young.claimId());
+        Transaction tx = tx(exit);
+        assertThat(tx.getBody().getRequiredSigners()).isNullOrEmpty();
+        assertThat(tx.getWitnessSet().getVkeyWitnesses()).hasSize(1);
+        assertThat(references(exit)).contains("64".repeat(32) + "#1").noneMatch(ref -> ref.startsWith("63".repeat(32)));
+        assertThat(inputs(exit)).contains("6a".repeat(32) + "#0"); // the relayer's own fee wallet
+        assertThat(relayerNode.proofHeights).isNotEmpty().containsOnly(frozenHeight);
+        // Not relayed twice while its Exit is pending: its insert is in the mirror.
+        assertThat(relayer.runOnce()).isEqualTo("nothing to relay from the frozen root now: shards [3] wait for a"
+                + " pending payout");
+        assertThat(submitted).hasSize(1);
+    }
+
+    /**
+     * ADR-066 D8 on a composite chain: the relayer reads the payments component's scoped queries and proves the
+     * component's physical claim and status keys at the frozen height; the vault applied with the component's key
+     * parameters accepts the exit-mode {@code Exit}.
+     */
+    @Test
+    void inExitModeOnACompositeChainTheRelayerPaysFromTheComponentsFrozenKeys() throws Exception {
+        useLayout(ProofKeyLayout.composite("payments"));
         seed();
         Node relayerNode = new Node(MEMBER_SEED);
-        reserve(3, 1, 900, NOW - 2 * DAY, relayerNode);
-        anchor();
-        ExitRelayTask relayer = ((AssetSettlementExecutorFactory.CosignOnly) product(relayerNode, false, true))
-                .relayer().orElseThrow();
-        assertThat(relayer.runOnce()).isEqualTo(org.yanoproject.x.assets.cardano.support.settlement.ExitRelayer
-                .EXIT_MODE_REFUSAL);
+        ClaimLeafV1 claim = reserve(7, 3, 900, NOW - HOUR, relayerNode);
+        freeze();
+        ExitRelayTask relayer = relayerOf(relayerNode, Map.of());
+
+        String outcome = relayer.runOnce();
+
+        assertThat(outcome).as(outcome).startsWith("relayed 1 on shard 7");
+        assertThat(relayerNode.queried).isNotEmpty().allMatch(path -> path.startsWith("components/payments/"));
+        assertPasses(submitted.getFirst());
+        assertThat(paidBy(submitted.getFirst())).containsExactly(claim.claimId());
+        assertThat(trie.get(concat(CLAIM_PREFIX, claim.claimId().bytes()))).isNull();
+    }
+
+    /**
+     * Bounded per pass: at most one {@code Exit} per shard per vault per pass, of at most {@code maxExitBatch} claims;
+     * the shard's next batch chains on the landed output in a later pass, and no claim is paid twice.
+     */
+    @Test
+    void inExitModeAPassRelaysOneExitPerShardOfAtMostTheBatchCap() throws Exception {
+        useExitCap(2);
+        seed();
+        Node relayerNode = new Node(MEMBER_SEED);
+        List<Hash32> reserved = new ArrayList<>();
+        for (int i = 0; i < 3; i++) reserved.add(reserve(5, 10 + i, 900, NOW - DAY + i, relayerNode).claimId());
+        reserved.add(reserve(9, 20, 900, NOW - DAY, relayerNode).claimId());
+        freeze();
+        ExitRelayTask relayer = relayerOf(relayerNode, Map.of("max-exit-batch", "2"));
+
+        assertThat(relayer.runOnce()).startsWith("relayed 2 on shard 5");
+        List<Hash32> paid = new ArrayList<>();
+        for (int pass = 0; pass < 3 && submitted.size() > pass; pass++) {
+            byte[] exit = submitted.get(pass);
+            assertPasses(exit);
+            assertThat(paidBy(exit)).hasSizeLessThanOrEqualTo(2);
+            paid.addAll(paidBy(exit));
+            land(exit);
+            now += 5_000;
+            if (pass < 2) assertThat(relayer.runOnce()).startsWith("relayed 1 on shard");
+        }
+        assertThat(paid).containsExactlyInAnyOrderElementsOf(reserved);
+        assertNoDoubleSpend();
+    }
+
+    /**
+     * Idempotent across restarts: the relayed {@code Exit} lands, the node restarts before the payout observer confirms
+     * it, and the new relayer, which has lost its pending inserts, finds the claim still {@code RESERVED} in committed
+     * state but its nullifier in the live shard root: the confirmed mirror misses the root, so the shard waits and
+     * nothing is paid twice. Once committed state has the claim {@code PAID}, there is nothing to relay.
+     */
+    @Test
+    void inExitModeARestartedRelayerNeverPaysALandedClaimAgain() throws Exception {
+        seed();
+        Node relayerNode = new Node(MEMBER_SEED);
+        ClaimLeafV1 claim = reserve(3, 4, 900, NOW - HOUR, relayerNode);
+        freeze();
+        assertThat(relayerOf(relayerNode, Map.of()).runOnce()).startsWith("relayed 1 on shard 3");
+        byte[] exit = submitted.getFirst();
+        land(exit);
+        now += 5_000;
+
+        ExitRelayTask restarted = relayerOf(relayerNode, Map.of());
+        String outcome = restarted.runOnce();
+
+        assertThat(outcome).as(outcome).startsWith("nothing relayable in exit mode: shards [3] stopped");
+        assertThat(submitted).hasSize(1);
+        relayerNode.ledger.status.put(claim.claimId(), relayerNode.ledger.status.get(claim.claimId())
+                .resolve(SettlementRecords.ClaimStatus.PAID, Hash32.ofHex(TransactionUtil.getTxHash(exit)), 1_100));
+        assertThat(restarted.runOnce()).isEqualTo("no reserved claims");
+        assertThat(submitted).hasSize(1);
+    }
+
+    /**
+     * The known limit (D8h §6): a holder's {@code BalanceExit} put an escape id into shard 3, which no claim record
+     * lists, so the node's mirror misses that shard's live root and the relayer stops shard 3 and says so; the claims
+     * on other shards are still relayed.
+     */
+    @Test
+    void inExitModeAShardCarryingAnEscapeIdIsStoppedAndTheOthersRelay() throws Exception {
+        seed();
+        Hash32 escape = GatewayIds.escapeNullifier(VAULT, filled(28, 0xe1));
+        byte[] e = escape.bytes().clone();
+        e[31] = (byte) ((e[31] & 0xf0) | 3);
+        Hash32 onShard3 = Hash32.of(e);
+        put(utxo("62".repeat(32), 3, enterprise(shardHash), 2_000_000, asset(SHARD_POLICY, "03", 1),
+                serialize(ConstrPlutusData.of(0, BigIntPlutusData.of(1), BigIntPlutusData.of(3),
+                        BytesPlutusData.of(ShardMirror.of(3, List.of(onShard3)).root()))), null));
+        Node relayerNode = new Node(MEMBER_SEED);
+        reserve(3, 5, 900, NOW - HOUR, relayerNode);
+        freeze();
+        ExitRelayTask relayer = relayerOf(relayerNode, Map.of());
+        assertThat(relayer.runOnce()).startsWith("nothing relayable in exit mode: shards [3] stopped");
         assertThat(submitted).isEmpty();
+
+        ClaimLeafV1 other = reserve(6, 6, 900, NOW - HOUR, relayerNode);
+        freeze();
+        String outcome = relayer.runOnce();
+        // Codex R5: the stopped shard is reported beside the relay.
+        assertThat(outcome).as(outcome).startsWith("relayed 1 on shard 6")
+                .endsWith("shards [3] stopped: their mirrors miss the live root");
+        assertThat(paidBy(submitted.getFirst())).containsExactly(other.claimId());
+    }
+
+    /**
+     * No exit-mode rule reads the clock, so the window starts at the later of the wall clock and the applied L1 tip:
+     * an L1 whose slot time runs a day ahead of the wall clock (a devnet time advance) still includes the relayed Exit.
+     */
+    @Test
+    void inExitModeTheValidityWindowFollowsAnL1TipAheadOfTheWallClock() throws Exception {
+        seed();
+        Node relayerNode = new Node(MEMBER_SEED);
+        reserve(3, 7, 900, NOW - HOUR, relayerNode);
+        freeze();
+        long first = now / 1_000 + 86_400;
+        frozenTipSlot = first; // the node starts while L1 time runs a day ahead of its wall clock
+        ExitRelayTask relayer = relayerOf(relayerNode, Map.of());
+        // Codex R1: with no TTL file the grace runs past the first tip read plus the longest window (600 slots), not
+        // past the wall clock's start slot, which an L1 a day ahead has long passed.
+        assertThat(relayer.runOnce()).isEqualTo(OwnerAssembly.WARMING_UP);
+        long tip = first + 601;
+        frozenTipSlot = tip;
+
+        assertThat(relayer.runOnce()).startsWith("relayed 1 on shard 3");
+
+        // Codex R4: the window is [selected slot, selected slot + validity-window-slots].
+        var body = tx(submitted.getFirst()).getBody();
+        assertThat(body.getValidityStartInterval()).isEqualTo(tip);
+        assertThat(body.getTtl()).isEqualTo(tip + 600);
+    }
+
+    /**
+     * Fable N1: on a real L1 the wall clock runs ahead of the last block, and a lower bound past the tip is not valid
+     * yet; the exit-mode window starts at the applied tip and ends one window past the wall clock's slot, for the
+     * relayer and the acceptor alike.
+     */
+    @Test
+    void inExitModeTheWindowStartsAtTheAppliedTipWhenTheWallClockIsAhead() throws Exception {
+        seed();
+        Node relayerNode = new Node(MEMBER_SEED);
+        reserve(3, 9, 900, NOW - HOUR, relayerNode);
+        deposit(0, 900, DepositAdmission.Reason.NONE, relayerNode);
+        for (int i = 1; i <= 3; i++) {
+            put(utxo("6a".repeat(32), i, keyAddress(RELAYER_FEE_SEED), 80_000_000, List.of(), null, null));
+        }
+        freeze();
+        AssetSettlementExecutorFactory.CosignOnly product = (AssetSettlementExecutorFactory.CosignOnly) product(
+                relayerNode, false, true);
+        long wall = now / 1_000;
+        long tip = wall - 30;
+        frozenTipSlot = tip;
+
+        assertThat(product.relayer().orElseThrow().runOnce()).startsWith("relayed 1 on shard 3");
+        assertThat(product.acceptor().orElseThrow().runOnce()).startsWith("accepted (proved, exit mode) 1 deposits");
+
+        assertThat(submitted).hasSize(2).allSatisfy(cbor -> {
+            var body = tx(cbor).getBody();
+            assertThat(body.getValidityStartInterval()).isEqualTo(tip);
+            assertThat(body.getTtl()).isEqualTo(wall + 600);
+        });
+    }
+
+    /**
+     * Codex R3: after the grace, a view whose applied tip cannot be read defers exit-mode assembly instead of choosing
+     * a slot-0 window that has already expired (and whose TTL could overwrite a persisted one); so does the acceptor.
+     */
+    @Test
+    void inExitModeAnUnreadableTipDefersAssembly() throws Exception {
+        seed();
+        Node relayerNode = new Node(MEMBER_SEED);
+        freeze();
+        AssetSettlementExecutorFactory.CosignOnly product = (AssetSettlementExecutorFactory.CosignOnly) product(
+                relayerNode, false, true);
+        ExitRelayTask relayer = product.relayer().orElseThrow();
+        assertThat(relayer.runOnce()).isEqualTo("no reserved claims"); // past the grace
+        reserve(3, 8, 900, NOW - HOUR, relayerNode);
+        deposit(0, 900, DepositAdmission.Reason.NONE, relayerNode);
+        storeDisabled = true;
+
+        assertThat(relayer.runOnce()).startsWith("waiting: the applied L1 tip cannot be read");
+        assertThat(product.acceptor().orElseThrow().runOnce()).startsWith("waiting: the applied L1 tip cannot");
+        assertThat(submitted).isEmpty();
+    }
+
+    /**
+     * M4a: in exit mode the acceptor submits the proved {@code Accept} of each deposit whose {@code CREDITED} record
+     * the frozen root holds, proved at the frozen height with no anchor referenced and no member signature, so credited
+     * value the operators never accepted becomes custody the holders' exits can spend; a non-owner relayer's delay does
+     * not apply. A deposit credited above the frozen height and an {@code UNCREDITED} one are left alone (the first is
+     * not in the frozen root; the second is refunded by its depositor).
+     */
+    @Test
+    void inExitModeCreditedDepositsAreAcceptedByProofUnderTheFrozenRoot() throws Exception {
+        seed();
+        Node relayerNode = new Node(MEMBER_SEED);
+        ResolvedOutput.Outpoint credited = deposit(0, 900, now / 1_000, DepositAdmission.Reason.NONE, relayerNode);
+        deposit(1, ANCHORED + 1, DepositAdmission.Reason.NONE, relayerNode);
+        deposit(2, 900, DepositAdmission.Reason.DEPOSITS_PAUSED, relayerNode);
+        freeze();
+        AssetSettlementExecutorFactory.CosignOnly product = (AssetSettlementExecutorFactory.CosignOnly) product(
+                relayerNode, false, true, Map.of("accept.relayer-delay-ms", "604800000"));
+
+        String outcome = product.acceptor().orElseThrow().runOnce();
+
+        assertThat(outcome).as(outcome).startsWith("accepted (proved, exit mode) 1 deposits");
+        byte[] accept = submitted.getFirst();
+        assertPasses(accept);
+        assertThat(inputs(accept)).contains(credited.toString()).hasSize(2);
+        assertThat(((ConstrPlutusData) leadRedeemer(accept)).getAlternative()).isEqualTo(GatewayPlutus.ACCEPT_PROVED);
+        assertThat(tx(accept).getBody().getRequiredSigners()).isNullOrEmpty();
+        assertThat(references(accept)).noneMatch(ref -> ref.startsWith("63".repeat(32)));
+        assertThat(relayerNode.proofHeights).isNotEmpty().containsOnly(frozenHeight);
+        assertThat(product.acceptor().orElseThrow().runOnce()).isEqualTo("nothing to accept");
+    }
+
+    // ------------------------------------------------------------------ the forced inbox guard (R5 / I24)
+
+    static final byte[] INBOX_HASH = filled(28, 0x51);
+
+    /** An output at the forced inbox carrying request {@code requestId}, created at L1 time {@code atMs}. */
+    void inboxRequest(int index, Hash32 requestId, long atMs) {
+        Utxo base = utxo("6e".repeat(32), index, enterprise(INBOX_HASH), 1_800_000,
+                asset(HexFormat.of().formatHex(INBOX_HASH), requestId.hex(), 1), null, null);
+        put(new Utxo(base.outpoint(), base.address(), base.lovelace(), base.assets(), null, null, null, null, false,
+                atMs / 1_000, 10, "bb".repeat(32)));
+    }
+
+    /** The guard as the factory builds it on {@code node}, its settings parsed without the inbox (no derivation). */
+    Optional<ForcedInboxGuard> guard(Node node) throws Exception {
+        Map<String, String> config = config(false, false);
+        AssetSettlementSettings settings = AssetSettlementSettings.parse(config);
+        NodeL1View l1 = new NodeL1View(node.l1UtxoView());
+        CommittedClaims committed = new CommittedClaims((path, request) ->
+                node.query(settings.layout().queryPath(path), request).payload());
+        Map<String, String> withInbox = new LinkedHashMap<>(config);
+        withInbox.put(AssetSettlementSettings.FORCED_INBOX, HexFormat.of().formatHex(INBOX_HASH));
+        return AssetSettlementExecutorFactory.inboxGuard(withInbox, settings, node, l1, committed);
+    }
+
+    /**
+     * M4a E1: a request minted before the chain followed L1 is never recorded, and after the deadline anyone could end
+     * the domain with it. Before the chain's first anchor the node refuses to start on any unrecorded request, however
+     * young (Fable N2: L1 delivery has no baseline yet, so even a young one is never observed): anchoring never begins
+     * on such a domain. A recorded request does not refuse.
+     */
+    @Test
+    void anyUnrecordedInboxRequestRefusesTheStartBeforeTheFirstAnchor() throws Exception {
+        seed();
+        Node node = new Node(MEMBER_SEED);
+        Hash32 recorded = Hash32.of(filled(32, 0x71));
+        node.ledger.forcedRecords.add(recorded);
+        inboxRequest(0, recorded, NOW - 2 * HOUR);
+        assertThat(guard(node)).isPresent(); // no live anchor, but nothing orphaned
+
+        Hash32 young = Hash32.of(filled(32, 0x72));
+        inboxRequest(1, young, NOW - 60_000);
+        assertThatThrownBy(() -> guard(node)).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(young.hex()).hasMessageContaining("R5/I24")
+                .hasMessageContaining("redo the launch ceremony with fresh seed outpoints");
+
+        Hash32 old = Hash32.of(filled(32, 0x73));
+        inboxRequest(2, old, NOW - 2 * HOUR);
+        assertThatThrownBy(() -> guard(node)).hasMessageContaining(old.hex()).hasMessageContaining(young.hex());
+    }
+
+    /**
+     * After launch an orphan would refuse every node and leave the requests still in flight unrecorded, so the check is
+     * a loud alert instead: the node starts, and every reconciliation pass names the orphan in its outcome (Fable N3).
+     * A request still within the stability window plus the margin is not one yet; an undecided scan says so.
+     */
+    @Test
+    void afterLaunchAnOrphanIsAnAlertInEveryReconciliationOutcome() throws Exception {
+        seed();
+        anchor();
+        Node node = new Node(MEMBER_SEED);
+        Hash32 orphan = Hash32.of(filled(32, 0x74));
+        Hash32 young = Hash32.of(filled(32, 0x76));
+        inboxRequest(0, orphan, NOW - 2 * HOUR);
+        inboxRequest(1, young, NOW - 60_000);
+        ForcedInboxGuard guard = guard(node).orElseThrow();
+
+        assertThat(guard.scan(false).orphans()).extracting(ForcedInboxGuard.Orphan::requestId).containsExactly(orphan);
+        ReconciliationTask doctor = new ReconciliationTask(new NodeL1View(node.l1UtxoView()),
+                new CommittedClaims((path, request) -> node.query(path, request).payload()),
+                AssetSettlementSettings.parse(config(false, false)).pins(), Optional.empty(), () -> now);
+        doctor.useInboxGuard(guard);
+        String outcome = doctor.runOnce();
+        assertThat(outcome).contains("never recorded").contains(orphan.hex()).doesNotContain(young.hex());
+        assertThat(doctor.inboxOrphans()).extracting(ForcedInboxGuard.Orphan::requestId).containsExactly(orphan);
+        assertThat(doctor.runOnce()).contains(orphan.hex()); // every pass, not only when it changes
+
+        node.ledger.forcedRecords.add(orphan);
+        assertThat(doctor.runOnce()).doesNotContain("never recorded");
+        assertThat(doctor.inboxOrphans()).isEmpty();
+        storeDisabled = true;
+        assertThat(doctor.runOnce()).contains("forced inbox check undecided: the applied L1 tip cannot be read");
+    }
+
+    /** ADR-066 D8: on a composite chain the record is read through the component's scoped view. */
+    @Test
+    void onACompositeChainTheInboxGuardReadsTheComponentsRecords() throws Exception {
+        useLayout(ProofKeyLayout.composite("payments"));
+        seed();
+        Node node = new Node(MEMBER_SEED);
+        Hash32 recorded = Hash32.of(filled(32, 0x75));
+        node.ledger.forcedRecords.add(recorded);
+        inboxRequest(0, recorded, NOW - 2 * HOUR);
+
+        assertThat(guard(node).orElseThrow().scan(true).orphans()).isEmpty();
+        assertThat(node.queried).contains("components/payments/" + CommittedClaims.FORCED);
     }
 
     /** Replaces the vault's accepted custody with outputs of these lovelace amounts, each with plenty of USDM. */
@@ -1902,16 +2297,48 @@ class AssetSettlementTasksTest {
             if (batch.size() > 2) throw new PayoutTxBuilder.FundingShort("funding does not cover the fee");
             throw new PayoutTxBuilder.BuildException("stopped at " + batch.size());
         });
-        assertThat(tried).containsExactly(8, 4, 2);
-        assertThat(funded.failure()).isEqualTo("stopped at 2");
+        // A batch that fails for its own reason is retried one deposit at a time (Codex R2).
+        assertThat(tried).containsExactly(8, 4, 2, 1, 1, 1, 1, 1, 1, 1, 1);
+        assertThat(funded.failure()).isEqualTo("stopped at 1");
 
         tried.clear();
         DepositAcceptor.Attempt limited = DepositAcceptor.build(deposits, 8, batch -> {
             tried.add(batch.size());
             throw new PayoutTxBuilder.LimitExceeded("too large");
         });
-        assertThat(tried).containsExactly(8, 4, 2, 1);
+        assertThat(tried).containsExactly(8, 4, 2, 1, 1, 1, 1, 1, 1, 1, 1);
         assertThat(limited.failure()).isEqualTo("too large");
+
+        // Short funding is no deposit's fault: the singleton walk stops at once.
+        tried.clear();
+        DepositAcceptor.Attempt unfunded = DepositAcceptor.build(deposits, 8, batch -> {
+            tried.add(batch.size());
+            throw new PayoutTxBuilder.FundingShort("no funds");
+        });
+        assertThat(tried).containsExactly(8, 4, 2, 1);
+        assertThat(unfunded.failure()).isEqualTo("no funds");
+    }
+
+    /**
+     * Codex R2: one deposit that can never be accepted (below the continuation minimum after a min-UTxO rise) no longer
+     * starves the rest: after the first singleton fails for its own reason, the next candidate of the window is built,
+     * and still only one Accept results.
+     */
+    @Test
+    void anUnbuildableDepositDoesNotStarveTheNextOne() {
+        List<ResolvedOutput> deposits = Collections.nCopies(3, null);
+        AcceptTxBuilder.Built ok = new AcceptTxBuilder.Built(new Transaction(), new byte[0], Hash32.of(new byte[32]),
+                List.of(), List.of(), List.of(), BigInteger.ZERO, List.of());
+        List<Integer> tried = new ArrayList<>();
+        DepositAcceptor.Attempt attempt = DepositAcceptor.build(deposits, 3, batch -> {
+            tried.add(batch.size());
+            if (tried.size() <= 3) {
+                throw new PayoutTxBuilder.BuildException("the continuation is below its minimum");
+            }
+            return ok;
+        });
+        assertThat(tried).containsExactly(3, 1, 1, 1);
+        assertThat(attempt.built()).isSameAs(ok);
     }
 
     /** Fable P3-3 (r22): a StackOverflowError of one pass is logged like any failure; the timer keeps running. */

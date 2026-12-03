@@ -25,7 +25,8 @@ import java.util.Set;
  * ap/used/&lt;IntentId&gt;             [not_after_ms]      single-use marker, pruned after expiry
  * ap/used-queue/&lt;u64 be&gt;         [intent_id, not_after_ms]
  * ap/used-queue-meta             [head, tail]
- * ap/receipt/&lt;IntentId&gt;          ReceiptV1           write-once, kept
+ * ap/receipt/&lt;IntentId&gt;          (none)              ADR-059 r28: never written; a receipt is an outcome record
+ *                                                    (framework addition 15), keyed by its IntentId
  * ap/claim-seq                   [next]              the next claim sequence (M4)
  * ap/claim-index/&lt;u64 be&gt;        claim_id            dense index of every reserved claim, from 0
  * ap/settle-queue/&lt;VaultId&gt;&lt;shard&gt;&lt;u64 be&gt;   [claim_id, queued_at_ms]   unbatched RESERVED claims
@@ -118,8 +119,40 @@ public final class AssetPaymentsContract {
     /** ADR-065 D7: the bound of one account's held index. */
     public static final int MAX_HELD = 32;
     public static final int MAX_GRANTS_PER_ACCOUNT = 16;
-    /** Bound on expired {@code used/} entries pruned per block (D14). */
+    /**
+     * The floor of the per-block sweep of expired single-use markers (D14). The budget is
+     * {@code max(MAX_PRUNE_PER_BLOCK, 2 x the block's total message count)} ({@link #pruneBudget}).
+     */
     public static final int MAX_PRUNE_PER_BLOCK = 64;
+
+    /**
+     * ADR-059 D14 (r28): how many expired single-use markers (intents', and ADR-066 issuer commands') one block may
+     * delete: {@code max(64, 2 x the block's total message count)}. Each block can then remove at least twice the
+     * markers it writes, so at the supported rate the expired backlog does not grow; a burst above it only delays
+     * removals, which never weakens replay safety.
+     */
+    public static int pruneBudget(int blockMessages) {
+        if (blockMessages < 0) throw new IllegalArgumentException("message count must not be negative");
+        return (int) Math.min(Integer.MAX_VALUE, Math.max(MAX_PRUNE_PER_BLOCK, 2L * blockMessages));
+    }
+
+    /**
+     * ADR-059 D8g §7 (r28), framework addition 13: the local key prefixes published in full in {@code published} mode;
+     * every other entry is redacted to its path and value hash. They are exactly what an exit needs without operators:
+     * <ul>
+     *   <li>what the exit scripts prove: claims ({@code claim/}) and claim statuses ({@code claim-status/}), deposit
+     *       records ({@code deposit/}), exit leaves ({@code x/}), forced records ({@code forced/}) and the status leaf
+     *       ({@code domain-status});</li>
+     *   <li>what exit discovery reads: accounts ({@code account/}), the registry ({@code registry/}), the lanes
+     *       ({@code lanes}), the claim sequence ({@code claim-seq}) and index ({@code claim-index/}), held deposits
+     *       ({@code held/}), and the domain ({@code domain}) and exit-mode ({@code exit-mode}) records.</li>
+     * </ul>
+     * Disclosed entries are public. In a composite, the same local prefixes apply under the component's id.
+     */
+    public static final java.util.List<String> PUBLIC_STATE_PREFIXES = java.util.List.of(
+            "ap/claim/", "ap/claim-status/", "ap/deposit/", "ap/x/", "ap/forced/", "ap/domain-status",
+            "ap/account/", "ap/registry/", "ap/lanes", "ap/claim-seq", "ap/claim-index/", "ap/held/",
+            "ap/domain", "ap/exit-mode");
 
     public static final byte[] PREFIX = ascii("ap/");
 
@@ -163,6 +196,10 @@ public final class AssetPaymentsContract {
         return concat(PREFIX, ascii("domain-status"));
     }
 
+    /**
+     * ADR-059 r28: the retired {@code receipt/<IntentId>} state key. The ledger never writes it: a receipt is an
+     * outcome record. It stays named only so tools and tests can assert that no such leaf exists.
+     */
     public static byte[] receiptKey(Hash32 intentId) {
         return concat(PREFIX, ascii("receipt/"), intentId.bytes());
     }

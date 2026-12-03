@@ -72,8 +72,8 @@ test.describe.serial('the public explorer', () => {
     await page.getByTestId('raw-body').locator('summary').click();
     await expect(page.getByTestId('raw-body').locator('pre')).toHaveText(/^[0-9a-f ]+$/);
     await expect(page.getByTestId('record-panel').getByTestId('outcome')).toHaveText('Accepted');
-    await page.getByTestId('record-panel').getByTestId('proof-verify').click();
-    await expect(page.getByTestId('record-panel').getByTestId('proof-verdict')).toContainText('verified at height');
+    await page.getByTestId('record-panel').getByTestId('receipt-verify').click();
+    await expect(page.getByTestId('record-panel').getByTestId('receipt-verdict')).toContainText('Verified in this browser');
     // Accounts are shown by their bech32 id with the hex below it; an owner signature names its key's L1 address.
     const detail = page.getByTestId('tx-facts').getByTestId('detail-account').first();
     await expect(detail).toHaveText(ACCOUNT_ID);

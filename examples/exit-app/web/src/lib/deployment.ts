@@ -3,8 +3,8 @@
  * serves the manifest, so it is pinned by the hoster, not by the user; it decides which script addresses an output
  * may pay and which script reward accounts may be withdrawn from, never how much of the wallet's value may leave.
  *
- * Fields read (names agreed with the builder), only from the pinned view (pinnedView: never under l1, nodes or
- * builderVersion):
+ * Fields read (names agreed with the builder), only from the pinned view (pinnedView: never under l1, nodes,
+ * builderVersion, proofSources or dataAvailabilityLabel):
  *   networkId, chainId                      numbers / strings
  *   slotConfig { zeroTimeMs, zeroSlot, slotLengthMs }
  *   forcedInbox { policyId, address }       the inbox minting policy and address
@@ -153,7 +153,7 @@ export function timeOfSlot(config: SlotConfig, slot: bigint): number {
 }
 
 /** Top-level fields of the served manifest that change between builders or over time, left out of the pin. */
-export const PIN_EXCLUDED_FIELDS = ['l1', 'builderVersion', 'nodes'];
+export const PIN_EXCLUDED_FIELDS = ['l1', 'builderVersion', 'nodes', 'proofSources', 'dataAvailabilityLabel'];
 
 /** JSON with every object's keys sorted (by UTF-16 code unit) and no whitespace. */
 export function canonicalJson(value: unknown): string {

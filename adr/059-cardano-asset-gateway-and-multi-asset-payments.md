@@ -1,6 +1,6 @@
 # ADR-059 — Cardano asset gateway, with a multi-asset payment ledger as its first consumer
 
-- **Status:** Accepted (2026-12-01, r26), implementation in progress (M4a). Design approved by reviewer3 (r8), review A, Fable (r11), and review B, Codex (r13). Approved by reviewer3 (r8) and by review A, Fable (r11). The maintainer decided D8 in r3 and the open questions in r4. r15 to r23 record the rules settled while implementing M4, and r25 those settled while implementing M4a's forced requests (see the revision history).
+- **Status:** Accepted (2026-12-01, r26), M4a complete (r29). Design approved by reviewer3 (r8), review A, Fable (r11), and review B, Codex (r13). Approved by reviewer3 (r8) and by review A, Fable (r11). The maintainer decided D8 in r3 and the open questions in r4. r15 to r23 record the rules settled while implementing M4, and r25 those settled while implementing M4a's forced requests (see the revision history). r28 records the design of M4a's data availability (modes, publication, outcome roots for receipts) and the leader handover runbook, approved by Fable after review with Codex.
 - **Issues:**
   - [#110](https://github.com/bloxbean/yano-x/issues/110): generic Cardano asset ingress and
     settlement framework.
@@ -161,14 +161,14 @@ Reusable framework pieces (all in Yano X since ADR-057):
 **Non-goals**
 
 These follow #110 §14 and #109's non-goals:
-- trustless exit against a colluding threshold. The escape hatch (D8g) covers operators that are absent, censoring or keep the domain paused;
+- trustless exit against a colluding threshold. The escape hatch (D8g) covers operators that are absent, censoring or keep the domain paused. *(r28)* Without operators, it works unconditionally only in `published` mode; in `member-retention`, while one member organization serves proofs or the user has saved proofs; in `none`, with operator or saved proofs (D8g §7);
 - a universal vault script;
 - liquidity shared across applications;
 - swaps, issuance or lending;
 - a DEX product;
 - changes to EUTxO bridge semantics or script hashes;
 - a new contribution kind or host SPI in v1, except the framework's `membership-handoff-gate`
-  kind (§7 item 4, r16);
+  kind (§7 item 4, r16) and *(r28)* the `state-publication-store` kind (§7 item 14);
 - production funds before §12's gates close.
 
 **Scope reductions, stated explicitly:**
@@ -242,6 +242,9 @@ The label also carries the escape hatch (D8g):
 - if operators censor a forced withdrawal or stop anchoring, anyone can put the vault into exit
   mode;
 - in exit mode, every user withdraws their balance as of the last anchored root.
+- *(r28)* how far that works without operators depends on the data-availability mode (D8g §7):
+  unconditionally in `published`; in `member-retention`, while one member organization serves proofs or the
+  user has saved proofs; in `none`, with operator or saved proofs.
 
 The label also states two limits:
 - a colluding threshold can still steal by anchoring a false root. A future ZK validity profile
@@ -290,7 +293,9 @@ kinds:
 
 The consuming application ships its own `app-state-machine`.
 
-The gateway introduces no new contribution kind and no new host SPI. Framework additions are
+The gateway introduces no new contribution kind and no new host SPI. *(r28)* The framework adds one more
+kind for publication stores, `state-publication-store` (§7 item 14); `framework/publication` is a pure library
+and the stores are plugin contributions. Framework additions are
 listed in §7: an additive `MpfAnchorLib` result, a proof-retention floor, and a membership handoff
 gate. The handoff gate is the one exception: the framework adds a `membership-handoff-gate`
 contribution kind (CONSENSUS tier) for it, recorded as a decision under §7 item 4 (r16). Each
@@ -1099,6 +1104,19 @@ colluding threshold that fabricates a root. §13a covers that case and the later
   ends the domain. A documented manual handover, in which another member turns on
   `anchor.enabled`, is an M4a exit criterion.
 
+  *(r28)*
+  - **The runbook** is `docs/appchain/ANCHOR_LEADER_HANDOVER.md`. It covers:
+    - planned and unplanned handover, and fencing the old leader;
+    - a standby fee wallet that every member's UTxO filter admits;
+    - in `published` mode, standby writes to stores the members read;
+    - a pending membership handoff (D8b), and the settlement owner;
+    - coordinating the publication override, offline store cleanup, and the local demo stores.
+  - **The anchor's age is measured in L1 time**, as trigger (a) measures it.
+  - **With publication (§7), a fresh `updatedAtMs` no longer implies a current root.** Root age, the time since
+    the last non-heartbeat advance, is a mandatory paging alert on every member, in every mode.
+  - **The first advance.** Heartbeats start once the anchor height is at least 1, so the first advance after
+    bootstrap must land within `heartbeatTimeoutMs`. Deposits wait for it anyway (D8b).
+
 **2. Forced-withdrawal requests: rules R1–R5.**
 - **R1. `ForcedInboxValidator`, minting purpose.** It is one script with two purposes (D4 step 3).
   A mint creates exactly one token, under these conditions:
@@ -1225,6 +1243,13 @@ colluding threshold that fabricates a root. §13a covers that case and the later
 - **R5. Doctor check.** The doctor and genesis validation require that `forcedDeadlineMs` is at
   least 10 × (stability-depth time + anchor interval).
 
+  *(r27)* **Known limit, guarded by the nodes.** A request minted before the chain's first L1 baseline is
+  never observed (delivery starts at the tip, with no backfill), so I24 fails for it and trigger (b) can use
+  it after the deadline. Nodes that settle or anchor refuse to start before the first anchor while the inbox
+  holds any request without a committed record; after launch, a request unrecorded past the stability window
+  plus a margin is an alert in every reconciliation pass. The launch ceremony publishes no domain parameters
+  before the nodes follow L1, and is redone with fresh seeds if the check fires.
+
   *(r25)* **Where it is checked.** The genesis settings are `machines.asset-payments.forced.*`:
   `observer-id`, `deadline-ms` and `heartbeat-timeout-ms`. Each timing defaults to 72 h and must lie
   in [24 h, 30 d] (§8). R5 reads `deadline-ms ≥ 10 × (d × 20 s + anchor interval)`, where `d` is
@@ -1343,14 +1368,169 @@ Exit mode is terminal in v1 (Q17).
   vault. That is stated.
 
 **7. Data availability without operators (R5-F9).**
-- **State proofs.** The client SDK saves each user's exit-leaf proof and claim proofs at every
-  L1-stable anchor. Snapshots are also published by content hash to at least two stores (S3 and
-  IPFS connectors). The anchor datum's root identifies the snapshot.
-- **Publish before anchoring (r9, Codex r7 F5).** Before a member co-signs a root-changing anchor
-  advance, it checks that the snapshot for that root is retrievable from the designated stores,
-  using the root-to-snapshot lookup. So a root can never become final on L1 while its exit proofs
-  exist only on operator nodes. This adds publication latency to anchoring, but nothing to
-  `Settle`.
+- *(r28)* **Data-availability mode.** Each deployment pins `data-availability.mode` in genesis. It always
+  enters the settings digest, the default included, and the trust label carries it (§9). The scripts, exit
+  mode and every exit path are the same in all modes. **How far the escape hatch works without operators
+  depends on the mode:**
+  - **`published`: unconditionally.** Change sets and checkpoints are published to independent stores
+    (below). Anyone can rebuild the state at every root covered by retained published history, from the
+    oldest kept checkpoint on, the frozen root included, from L1 and published data.
+  - **`member-retention`** (the default): while at least one member organization serves proofs, or for a user
+    who holds the proofs for the frozen root.
+  - **`none`:** with the operators' proofs, or the user's own saved proofs.
+
+  L1 alone never supplies an exit-leaf proof: it comes from published data, a member or a saved proof.
+- *(r28)* **Proof retention per mode** (each a startup check in `asset-payments`, through framework addition
+  12):
+  - **`published`:** a co-signing node that prunes proofs must run `state.proof-pruning.l1-stable-anchor-floor
+    =true`, because its change-set check needs the trie at the spent anchor's root.
+  - **`member-retention`:** every member that prunes proofs must run the anchor floor. With it, a member keeps
+    proofs from the latest L1-stable anchor on (D8b), and framework addition 10 keeps everything from the frozen
+    height once exit mode is recorded.
+  - **`none`:** no check. The r25 warning below remains.
+- **State proofs.** In every mode, after each L1-stable anchor, the client SDK saves the latest proofs a
+  user's exits need. These are the keys `FrozenSnapshotPlan` collects for each vault where the user holds a
+  balance or a claim:
+  - the user's exit leaves;
+  - the claims paying the user's keys;
+  - the record or verified absence of every deposit refundable to the user's keys;
+  - **the record of every deposit-shaped output at that vault's address**, including credited deposits that
+    other users made. A holder may need to `Accept` those by proof before a `BalanceExit` has custody to spend.
+- *(r28)* **Published data (`published` only).**
+  - **Where it lives.** The formats (`state-publication-v1.cddl`) and the pointer codec live in a pure library,
+    `framework/publication`. It depends only on `framework/api` and the MPF library. Its rebuild client reaches
+    L1 and the stores through interfaces the caller supplies.
+  - **Encoding.** Objects are uncompressed canonical CBOR (RFC 8949 §4.2.1): they are mostly hashes, and
+    members compare bytes. Stores may use transport encoding.
+  - **Change sets.** Every non-heartbeat advance has a change set, `state-change-set-v1`: the entries that
+    differ between the root of the anchor the advance spends (`base-root`) and its own root.
+    - Entries are strictly ascending by path, one per path, with no no-ops.
+    - A full put is `[0, key, value]`, a redacted put is `[1, path32, valueHash32]`, and a delete is
+      `[2, path32]`.
+    - The bootstrap's zero root is the empty trie. Change sets chain by root.
+  - **Checkpoints.** `state-checkpoint-v1` holds the full state at the new root of every advance from height
+    `s` to `n` with `floor(n / K) > floor(s / K)`. `K = checkpoint-interval-blocks` is a genesis setting,
+    always in the settings digest, at least 1,000, default 86,400.
+    - It is a manifest plus path-range parts. A part is cut at the first entry boundary at or past 1 GiB, and
+      is at most 4 GiB; each carries a hash and a CID.
+    - It is exported after the advance is L1-stable, under a lease taken when the leader builds the advance or a
+      member's `verifyAdvance` passes. The lease is released, and the checkpoint skipped, after about `2 × K`
+      blocks.
+    - It never gates anchoring.
+  - **Redaction.** Entries under the disclosed prefixes are written in full:
+    - those the exit scripts prove: claims and claim statuses, deposits, exit leaves, forced records and the
+      status leaf;
+    - those exit discovery reads: accounts, the registry, lanes, `ap/claim-seq`, `ap/claim-index/`, held
+      deposits, and the domain and exit-mode records.
+
+    All other entries are redacted. The rules come from the state machine (§7 framework addition 13).
+    - Each rule starts with a `kind`. v1 defines the prefix rule `[0, component / null, local-prefix]`, and a
+      reader refuses a kind it does not know.
+    - The rules are sorted ascending by the bytewise order of each rule's full canonical CBOR encoding, and
+      duplicates are refused.
+    - **Disclosed entries are public.**
+  - **Binding.**
+    - A client checks every object's bytes against L1: change sets against their advance's pointer, checkpoint
+      manifests against an attestation in a later advance's pointer, parts against the manifest. These byte
+      checks, not the root, prove what is disclosed, because a redacted form has the same root.
+    - Then, as a separate step, the client loads the checkpoint (or the empty trie) into an `MpfTrie` in
+      pre-hashed form, applies the change sets in order checking each `base-root` and resulting root, and
+      compares the final root with the L1 anchor datum (in exit mode, also with `frozenRoot`).
+  - **Lookup.**
+    - Deterministic keys under `v1/<namespace>/`, where `namespace = blake2b-256(CBOR [chainId,
+      chainGenesisId, applicationId, commitmentProfileId, formatFingerprint])`.
+    - The pointer in the advance transaction's metadata, label 7015, carries: the change set's hash, size and
+      CID; advisory URLs; `base-root`; the previous change set's hash, as a locator only; and optionally a
+      checkpoint attestation (root, manifest hash, size and CID).
+    - A reader walks back along the anchor thread to the transaction carrying label 7015. A frozen root's
+      pointer cannot change, but its CIDs and keys work wherever the objects are hosted.
+  - **CIDs** are computed in-house with fixed UnixFS parameters, so members can compare them.
+    - If a node's Kubo reports a different CID, only that IPFS target is unavailable; an advance is never
+      refused for it.
+    - Golden vectors are checked against both pinned Kubo versions. If either disagrees, CIDs become
+      unverified locators outside the compared bytes, which is safe because clients check bytes against L1.
+  - **Stores.** `state-publication-store` plugin contributions: S3, IPFS (optional), and a local `file` store
+    for demos. The leader publishes and members mirror; at least one store should outlive the operators.
+  - **Independent stores.** Each co-signing member declares, for its own store targets, which are operated
+    independently of the members (`independent=true`), such as by an auditor or a regulator.
+    - On a mainnet domain (the network id is pinned in the domain), a co-signing node in `published` refuses to
+      start unless at least one of its own targets is independent, and `file` targets never count toward
+      `min-retrievable` there.
+    - On other networks it starts with a warning, and the trust label carries the demo text, so a `file` proof
+      of concept needs no extra flags.
+    - A `file` target can never be declared independent.
+    - The independent store is **not** required at signing time, so one store outage cannot halt withdrawals.
+      While an independent store lacks any change set since the latest attested checkpoint, including under the
+      override, an alert stays up and the trust label shows the reduced guarantee, until backfill completes.
+  - **Size.** The leader caps a change set at 1 GiB. When the change set to its tip is larger, for example
+    after a store outage, it anchors a lower height that fits and catches up over several advances.
+  - **Retention.** Nodes delete nothing, and store lifecycle rules must not expire published objects. An
+    offline tool keeps the newest `keep-checkpoints` attested checkpoints (at least 2). Before it deletes
+    anything:
+    - each kept checkpoint must verify from at least `min-retrievable` distinct stores;
+    - the newest kept checkpoint must have been L1-stable for 7 days;
+    - the domain must not be in exit mode.
+
+    It may then delete only older checkpoints, and change sets older than the oldest kept checkpoint.
+- **Publish before anchoring (r9, Codex r7 F5; mechanism r28, `published` only).**
+  - **Sign request v2** (`framework/cardano`) is `[2, body, policyId, scriptHash, auxData / null]`. It replaces
+    v1. What a member requires depends on the advance and on its own node (G15):
+    - **Publication enabled on this node, and the advance is not a pure heartbeat:** the pointer is required.
+      `auxData` is present, `blake2b-256(auxData)` equals the body's `auxiliary_data_hash`, and the auxiliary data
+      holds exactly label 7015, with no other label and no script, and a well-formed pointer.
+    - **Otherwise** (publication off on this node, in any mode): `auxData` is null and the body has no
+      `auxiliary_data_hash`.
+    - **A pure heartbeat**, in every mode: no auxiliary data at all.
+
+    A member refuses any request outside its case.
+  - **The check.** Before a member co-signs an advance that is not a pure heartbeat, it computes its own change
+    set by diffing its own tries at `base-root` and the new root. It reads the change set from at least
+    `min-retrievable` (at least 2) of its read endpoints, its own mirror included, each matching its own bytes.
+    The pointer must name exactly the hash, size, base and CIDs of the bytes it verified.
+  - **Attestation.** The leader attaches a checkpoint attestation only:
+    - after its own publication and read-back of that checkpoint;
+    - to a change set of at most 64 MiB, never a catch-up step;
+    - in the **first** two rounds of a target.
+
+    After three targets without success, the checkpoint is given up and the next one supersedes it.
+    - A member signs an attestation only if the manifest matches its own export.
+    - A member with no export and no way to make one records the local reason `NO_EXPORT` and does not sign. No
+      reply message is sent, so the leader sees only the round's timeout; it counts that round as a failed
+      attestation round, and the two-round bound is unchanged.
+    - So an unattestable checkpoint delays anchoring by at most two rounds per target, over at most three
+      targets.
+  - **Failures.** A failed read only defers the signature, with backoff. A mismatch is refused.
+  - **The leader** applies the same check to itself, and keeps one target until it is anchored or abandoned.
+  - **The guarantee.** From the first advance on, a root never becomes final on L1 while its data exists only
+    on operator nodes.
+  - **The cost.** Publication latency adds to anchoring and, because `Settle` pays only claims at or below the
+    anchored height (V12), to withdrawal latency. A publication outage halts new withdrawals.
+  - **Policy.** The check is node-local co-sign policy. `asset-payments` refuses to start a co-signing node
+    without it in `published` mode (§7 framework addition 12). Outside `published`, a co-signing node refuses to start with
+    `anchor.publication.enabled=true`, so a node never runs a check its chain's mode does not define.
+- *(r28)* **Stall safety (`published`).**
+  - **Trigger (a).** After the first advance, pure heartbeats bypass the check. The leader sends one whenever the
+    anchor is due and no newer target is published, even while its tip is ahead, and after a failed round. So a
+    store outage never fires trigger (a).
+  - **Trigger (b).** A forced request behind a stale root lets anyone enter exit mode after about
+    `forcedDeadlineMs`. That freezes a published root.
+  - **Trigger (c).** An outage can keep a `PAUSED` status anchored after the chain has resumed. If it lasts past
+    `maxPauseMs` from the pause, trigger (c) fires.
+    - The status change alone does not make a small change set: a change set holds every change since the
+      anchored root.
+    - So when the anchored status is `PAUSED` and the committed status is `ACTIVE`, the leader's next target is
+      the resume height, the smallest advance that clears the pause, before catching up further. The resume
+      height yields to the 1 GiB step cap: when the change set to it is larger, the leader catches up in capped
+      steps toward it first.
+    - A paging alert, "anchored status PAUSED while committed ACTIVE", runs on every member (§11).
+  - **Alerts.** Root age, the time since the last non-heartbeat advance, is a mandatory paging alert on every
+    member.
+  - **Mitigations:** three stores with two required; relocation; stepwise catch-up; and, on anchoring nodes,
+    `max-interval + publish-timeout + verify-timeout ≤ min(heartbeatTimeoutMs, forcedDeadlineMs) / 10`.
+  - **The override.** There is no automatic grace. A member's operator may set a time-boxed override (at most
+    24 h, persisted, logged, coordinated by the runbook) that lowers that member's `min-retrievable` to 1,
+    never 0. After recovery, the leader and mirrors backfill every change set since the latest retrievable
+    checkpoint to all their stores, and an alert stays up until that is done.
 - **Shard witnesses.** The SDK **rebuilds each shard trie from L1 alone**, by replaying shard
   spends from the bootstrap. Their redeemers carry the inserted ids, readable through any
   Cardano chain indexer. It then checks the result against the live shard root. No operator API
@@ -1367,7 +1547,9 @@ Exit mode is terminal in v1 (Q17).
   should set `state.proof-pruning.l1-stable-anchor-floor=true` (D8b). Two warnings cover this: at
   startup, `asset-payments` warns when proof pruning is on without the anchor floor on a chain with
   an exit-mode observer; in exit mode, the open vault's doctor warns when this node cannot serve the
-  status leaf's proof at the frozen height.
+  status leaf's proof at the frozen height. *(r28)* The startup warning becomes a startup failure in
+  `published` (for co-signing nodes) and in `member-retention` (for members); only `none` keeps the
+  warning (§7 above).
 - *(r25)* **User-side tools, as built.** In `asset-gateway-cardano-support`, each builder checks its
   preconditions, refuses with a plain reason, and evaluates every script before returning:
   - `EnterExitMode`: triggers (a), (b) and (c). The continuation is `EXIT(frozenRoot,
@@ -1411,9 +1593,32 @@ Exit mode is terminal in v1 (Q17).
   and inclusion or absence, and nothing is written if any fails. The exit commands read such a file as their proof
   source (`GW_PROOFS=file:<file>`). This is proof saving by an explicit command, not the SDK's
   automatic saving at every L1-stable anchor.
-- *(r25)* **Not built yet.** Snapshot publication to external stores, and the publish-before-
-  anchoring check; the manual leader handover runbook (§1); exit-mode relaying by the node (the D9 relayer
-  still refuses in exit mode); and the measured mass-exit throughput.
+- *(r25)* **Not built yet.** The data-availability modes, publication (change sets, checkpoints, stores,
+  the publish-before-anchoring check) and the outcome roots for receipts, all designed in r28; the manual
+  leader handover runbook (§1). *(r27)* Exit-mode relaying by the node
+  (D9) is built, and the mass-exit throughput is measured (§8, M4a).
+  *(r28, M4a P1–P6)* **Now built:**
+  - the three data-availability modes, with their genesis settings, startup checks and trust-label field;
+  - `framework/publication`: the formats, the label-7015 pointer, in-house CIDs and the rebuild client;
+  - change-set and checkpoint export under export leases (`framework/core`);
+  - the `state-publication-store` kind, with the `file`, `s3` and `ipfs` stores;
+  - the publication worker and the publish-before-anchoring check (`framework/cardano`): sign request v2, the
+    pinned target and 1 GiB step cap, checkpoint attestation, the override endpoint and backfill;
+  - outcome roots for receipts, with optional retention;
+  - the exit app's rebuild from published data; the payments client's receipt verification, **Save proof** and
+    automatic exit-proof saving after each anchor; the QA tool's `gw publication verify|fetch|cleanup`;
+  - the guide `docs/appchain/STATE_PUBLICATION.md` and the runbook `docs/appchain/ANCHOR_LEADER_HANDOVER.md`.
+
+  *(M4a P7, 2026-12-02)* **Drilled** on a time-advanced devnet L1 (`DEVKIT_PUBLICATION_DEMO.md`): criteria (14),
+  (15) and (16) passed; (12) passed in part and (13) in part (§8, M4a).
+
+  **Still open:**
+  - F8, a leader handover during a pending membership handoff: deferred behind the gate in §8 (M4a), since it
+    needs a governed-membership payments deployment and harness support for governance member changes;
+  - the alert gauges and thresholds of the runbook (root age, publication, stores, override); the two mandatory
+    pages, root age and the paused root, are status fields on every member (`anchor.rootAgeMs`,
+    `anchor.anchoredPausedWhileCommittedActive`), and the runbook alerts on status fields until the gauges exist;
+  - cleanup deletes only from `file` stores.
 
 **8. Parameters.** All are script parameters with on-chain bounds:
 
@@ -1428,6 +1633,17 @@ the domain paused, customers can withdraw their balance and claims as of the las
 using only L1 and saved or published data. A colluding threshold can still steal by anchoring a
 false root, or by recording a false rejection. ZK removes the first (§13a).
 
+*(r28)* The label carries the data-availability mode:
+- `PUBLISHED`: exits work with every operator gone. It adds "no independent store declared" when no store is
+  `independent=true`, and "local files only (demo)" when every store is `file`.
+- `MEMBER_RETENTION`: exits work while one member organization survives, or with the user's saved proofs for
+  the frozen root.
+- `OPERATORS_ONLY`.
+
+In `published`, the disclosed state is public: balances by account, claims and their statuses, deposits,
+forced records, accounts and the registry. A fresh anchor no longer means a current root: new withdrawals
+wait until a published root is anchored.
+
 ### D8h. Co-sign safety, handoff, observers and the shard mirror (new in r5, review round 3)
 
 **1. Body checks must resolve every input (R3-F2).**
@@ -1440,7 +1656,9 @@ capture the anchor.
 The rule for **every** co-sign service (`Settle`, co-signed `Accept`, and anchor advances): a
 member signs only after doing all of the following. The **owner applies the same checks before
 it signs itself** (r7).
-0. **Signing data (r7).** The request carries the full unsigned transaction: the body plus a
+0. **Signing data (r7).** *(r28: this rule applies to the vault co-sign services, `Settle` and co-signed
+   `Accept`. Anchor co-signing uses sign request v2, D8g §7; `ScriptAnchorService.java:1254-1271, 2904-2911`.)*
+   The request carries the full unsigned transaction: the body plus a
    witness set that holds redeemers and datums but no vkey witnesses. The member recomputes
    `script_data_hash` and refuses to sign on a mismatch. It can therefore inspect the claim ids
    and shard inserts in the redeemers. *(r19)* The member also refuses a request that does not
@@ -1652,8 +1870,19 @@ the member set, as `anchor.ak` and `SettlementVaultValidator` do:
    that mirror from L1 alone (D8g §7). A mismatch with the shard's on-chain root stops the relayer
    for that shard.
 3. Group claims by shard. Select vault UTxOs most useful first, as the co-signed path does, spend
-   them in canonical outpoint order, and select again on contention. *(r19)* This relayer works in
-   `NORMAL` only and refuses in exit mode; exit-mode relaying is M4a. *(r21)* Custody that no
+   them in canonical outpoint order, and select again on contention. *(r27, replacing r19)* In exit
+   mode the relayer pays every user claim `RESERVED` in the frozen root: it references no anchor,
+   proves each claim and the status leaf at exactly the frozen height and root (which the node
+   retains, D8g §7), and applies no delay and no status check (D8g §4, I30); governed claims are never
+   paid (I22). Its validity window starts at the node's applied L1 tip and ends one window past the
+   later of the wall clock and that tip. The node's batcher, in exit mode, submits only proved
+   `Accept`s of deposits `CREDITED` in the
+   frozen root. Refunds, `BalanceExit` and `Consolidate` stay user-side: the first two need the refund
+   or holder key, and `Consolidate` pays no obligation and would invalidate the holders' in-flight
+   exits (§4). *Known limit:* a `BalanceExit` inserts an escape id that committed state cannot
+   enumerate, so once one lands on a shard the node's mirror misses that shard's root and the relayer
+   stops the shard (step 2); the holders pay the claims left there with the L1-only shard rebuild
+   (D8g §7). A CIP-113 vault is not relayed by the node in either mode. *(r21)* Custody that no
    pending submission spends and that does not cover a batch is split on like a per-transaction
    limit, and *(r22)* so is fee funding or collateral that does not cover it; a claim that alone
    does not fit is skipped to the next. *(r22)* Payout custody, for `Settle` and `Exit`, is
@@ -2002,7 +2231,7 @@ cannot alter the intent (Q6).
 - the domain status leaf (D8a);
 - the custody set and the operational floor accounts (D10, D11);
 - per-asset counters;
-- receipts.
+- receipts *(superseded in r28: receipts are outcome records under per-block outcome roots, below)*.
 
 **Asset registry.** Each entry holds `AssetId`, `VaultId`, script hash, display metadata,
 status, `activeFromSlot` and `addedAtHeight`.
@@ -2044,19 +2273,87 @@ follow-up work, because it requires the machine to expose a `TransitionKernel`.
 **Receipts (revised in r5, R3-F8).**
 - Only an **authenticated, not-yet-used** intent writes anything. It writes both of these:
   - `used/<IntentId>`;
-  - `receipt/<IntentId>` once, whether its outcome is `ACCEPTED` or a business `REJECTED`.
+  - `receipt/<IntentId>` once, whether its outcome is `ACCEPTED` or a business `REJECTED`. *(superseded
+    in r28: the receipt is an outcome record, not a state write)*
 - An intent that is unauthenticated, expired or replayed writes nothing. It is dropped at
   `validate` or skipped in `apply`, so a receipt can never be overwritten or pre-poisoned.
 - `used/` entries are pruned deterministically once `notAfter + maxForwardSkewMs` has passed. The
-  pruning is bounded per block.
+  pruning is bounded per block. *(superseded in r28: the bound is `max(64, 2 × the block's total message
+  count)`, below)*
 - Receipts are kept. Each tenfold growth adds less than one MPF level, since a level is 16-way,
-  and that depth feeds the `Exit` budget (Q15).
+  and that depth feeds the `Exit` budget (Q15). *(superseded in r28: receipts leave the state)*
 
 A receipt holds
-`ReceiptV1(IntentId, AccountId, action, AssetId, amount, outcome, height)`. A typed **state**
-proof of that key against a finalized root proves both the outcome and the balance effect. A
-message-inclusion proof would not: it proves inclusion, not the outcome (B-F17;
-`MessageProofVerifier.java:38-83`).
+`ReceiptV1(IntentId, AccountId, action, AssetId, amount, outcome, height)`. *(superseded in r28 by the
+outcome-proof contract below)* A typed **state** proof of that key against a finalized root proves both the
+outcome and the balance effect. A message-inclusion proof would not: it proves inclusion, not the outcome
+(B-F17; `MessageProofVerifier.java:38-83`).
+
+*(r28)* **Receipts are outcomes, not state.** This supersedes the lines marked *(superseded in r28)* above.
+- **What changes.** The ledger emits each `ReceiptV1` (`PaymentsRecords.java:418`) as an outcome record (§7
+  framework addition 15), keyed by its `IntentId`, once the intent's writes are final. That covers an accepted
+  intent, and in standalone also a business `REJECTED`. The ledger no longer writes `ap/receipt/<IntentId>`.
+- **What stays in state.** The `intent-claim/<IntentId>` link. Deposit records and withdrawal claims stay in
+  state and are not pruned in this revision; a pruning option with an index can come later.
+- **The outcome-proof contract.** A receipt's proof is:
+  - the record;
+  - its Merkle path to the block's outcome root;
+  - a state proof of `~ox/root/<height>` under a chosen root, normally the latest L1-anchored one.
+
+  The verifier takes the expected source and the expected intent id as inputs, checks them against the
+  authenticated record, and binds the height and ordinal to the proof. The client shows the outcome from the
+  verified `ReceiptV1` body, after checking that its inner intent id is the one requested. A saved proof
+  verifies against its own anchor; binding it to another root needs a fresh outer state proof. This replaces
+  the typed state proof of `receipt/<IntentId>`.
+- **Lookups.** The route is `GET /app-chain/chains/{chainId}/outcomes/{source}/{lookupKeyHex}/proof`, with
+  `rootHeight=<h>` or `anchored=true` choosing the state root (the latest committed one by default), and
+  `recordHeight` with `ordinal` for a saved receipt. The node classifies every answer; the route only maps it.
+  - A lookup by intent id alone that finds no index row is `NOT_INDEXED`. That is not an authenticated absence.
+  - `PRUNED` applies only to a request that carries a height and an ordinal (from a saved receipt) whose rows
+    retention has removed.
+  - `PRUNED` needs an in-range ordinal whose leaf the requested root still holds.
+  - A requested root whose state proofs this node pruned, before or during the read, is `STATE_PRUNED`.
+  - A leaf whose rows are missing although retention has not pruned them is an integrity error.
+- **Replay protection rests on the single-use marker alone.** A marker is deleted only in a block whose
+  timestamp is past the intent's `notAfterMs` plus the forward skew. Block timestamps never decrease, so every
+  later block refuses the intent as expired.
+- **Admission.** Admission refuses an intent whose `notAfterMs` is before the committed tip's timestamp. It
+  reads `notAfterMs` from the envelope that `authorize(..., false)` returns, after its signature check. The TTL
+  cap stays in `apply`.
+  - That `authorize` also reads account and grant state. So a composite's workflow admission context carries the
+    component's namespaced committed reader as well as the tip timestamp (`CompositeStateMachine.java:348-363`,
+    `EventBindingWorkflow.java:171-183`, §7 framework addition 16).
+- **The marker sweep.** The per-block budget is `max(64, 2 × the block's total message count)`.
+  - The count is read from the full `AppBlock`. A composite component's routed view keeps the full block
+    (`AppBlockExecutionContext.java:139-167`), even though it excludes payment ingress. So the budget covers
+    markers that workflows create, and the component's sweep, which runs before the workflow, still has enough.
+  - The queue is FIFO by insertion and stops at its first unexpired entry. A marker written at block time `t`
+    becomes removable no later than `t + maxIntentTtlMs + maxForwardSkewMs`.
+  - With this budget each block can remove at least twice the markers it writes, so at the supported rate the
+    expired backlog does not grow, and state holds about the markers written in the last
+    `maxIntentTtlMs + maxForwardSkewMs`, plus one block's worth. A burst above the budget only delays removals.
+  - Issuer markers follow the same rule.
+  - This bounds state size only. A slower sweep keeps markers longer, which never weakens replay safety.
+- **Retention.** `receipts.retention` (genesis, always in the settings digest) is `forever` (the default) or a
+  whole number of days, at least 365.
+  - It is a genesis constant.
+  - The framework prunes outcome leaves and their side rows whose block time plus the retention has passed, at
+    most 64 leaves per block.
+  - Under `forever` there is no expiry queue and no pruning.
+  - Exit mode does not pause pruning: no exit reads receipts, and framework addition 10 keeps every proof from the
+    frozen height on.
+- **Migrations, with their fixtures:**
+  - the domain API route `receipts/{intentId}` is the only entry point for receipts. It resolves through the
+    node's outcome index and returns the record with its proof, by default under the latest L1-anchored root with
+    the anchor reference, and under the committed root, labelled "committed, not anchored", when the chain has no
+    anchor or the receipt is newer. The ledger's machine query `asset-payments/receipt` (`PaymentsViewQueries`
+    l.89-93) is retired without a shim: a state-machine query cannot reach the side store. Its place in the view
+    queries is taken by `asset-payments/intent-used`, the single-use marker;
+  - the payments client: `explorer.ts:655` (`receiptKeyHex`, removed) and `:817-841` (`receiptOutcome`), with
+    "Verify receipt" and a new "Save proof";
+  - `gw receipt` (`GatewayDevnet.java:4360`);
+  - `BundleSmoke.java:149`, which captures the emitted receipt and asserts there are no legacy leaves.
+- **Exits.** No exit path or exit tool reads receipts.
 
 ### D14a. Owner rotation (new in r2)
 
@@ -2239,6 +2536,8 @@ can authorize an invalid root. The surfaces also state:
 - the exit delay, in L1 time;
 - the escape-hatch timeouts.
 - what happens if the threshold's keys are lost.
+- *(r28)* the data-availability mode and what it guarantees without operators (D8g §7, §9), with the
+  "no independent store declared" and "local files only (demo)" texts where they apply.
 
 ## 6. Invariants
 
@@ -2287,13 +2586,24 @@ can authorize an invalid root. The surfaces also state:
 - `DepositDatumV1`, `VaultContinuationV1`, `FloorTopUpV1`, `MigrationInV1` (M4b);
 - `ExitLeafV1`, `ForcedWithdrawalV1`, `ExitModeV1`, anchor datum v2;
 - the claims of the four new observers (D8h §3);
-- `IntentEnvelopeV1`, session grants, `ReceiptV1`.
+- `IntentEnvelopeV1`, session grants, `ReceiptV1` (*(r28)* now an outcome body);
+- *(r28)* `state-change-set-v1`, `state-checkpoint-v1`, `state-checkpoint-part-v1`, the publication pointer
+  (metadata label 7015) and anchor sign request v2, in `framework/publication`;
+- *(r28)* `OutcomeRecordV1` and `OutcomeRootV1`.
 
 Their CDDL lives beside the contracts. A change needs a new version, plus either a governed
 activation height or a new profile id.
 
 **Existing formats.** None change. The EUTxO bridge, `balances` and `cardano.payment` keep their
 bytes and behaviour (I14).
+
+*(r28)* Three framework-level formats change:
+- anchor sign request v1 is replaced by v2 (D8g §7);
+- the snapshot manifest's `ledgerFormat` goes from 3 to 4 (the `app_outcomes` column family);
+- every `asset-payments` genesis settings digest changes, because `data-availability.mode`,
+  `checkpoint-interval-blocks` and `receipts.retention` always enter it.
+
+The implementing PR regenerates the affected fixtures and goldens.
 
 **Framework additions.** Each needs its own review and API-level decision:
 1. `MpfAnchorLib` additionally returns the anchored height, member keys and threshold. This is additive, in an on-chain
@@ -2348,8 +2658,52 @@ bytes and behaviour (I14).
 11. *(r25)* `AppStateMachineContext.anchorMaxIntervalMs()`: this node's anchoring cadence, empty
     when it does not anchor. It is node configuration, so a state machine may only validate against
     it (D8g R5).
+12. *(r28)* `AppStateMachineContext.anchorPublication()`: this node's publication and proof-pruning settings
+    (co-signing, enabled, `min-retrievable`, store count, types and independence, mirror, timeouts, proof
+    pruning, anchor floor), and the domain's network. It is node configuration, like item 11; a state machine may
+    only validate against it (D8g §7). Every startup refusal built on it prints the exact setting to change.
+13. *(r28)* `AppStateMachine.publicStatePrefixes()`: the disclosure rules of published data, fixed by code and
+    genesis, empty by default (everything redacted). Wrappers forward it; a composite names each component's
+    rules with its id.
+14. *(r28)* Anchor publication, active in `published` mode:
+    - **`framework/publication`**, a new pure library: the formats, CDDL, disclosure order, CIDs, pointer codec,
+      pre-hashed trie loader, verifier and rebuild client. It depends only on `framework/api` and the MPF
+      library, and the rebuild client reaches L1 and the stores through interfaces the caller supplies.
+    - **In `framework/core`:** the trie walk and diff, and the checkpoint exporter, with export leases that the
+      prune recheck honors under the write lock (no lease for the empty trie).
+    - **The `state-publication-store` contribution kind**, with S3, IPFS and `file` stores in plugin bundles.
+    - **In `framework/cardano`:**
+      - a publication worker (publisher, mirror, checkpoint and backfill) as its own component behind a narrow
+        interface;
+      - sign request v2;
+      - in `ScriptAnchorService`, only target selection (the pinned target, the 1 GiB step cap, heartbeats while
+        the tip is ahead) and the sign-time check (pointer, bounded attestation, backoff, override).
+    - The artifact inventory gains the new modules when they are built.
 
-Without 1–6, 8 and 9, the profile is not safe to fund. Items 1–4, 6, 8 and 9 are M4 entry gates. Item 5, anchor v2, is an M4 **deliverable**, so the M4 vault pins the final anchor hash. Item 7 gates M4b only. *(r25)* Items 10 and 11 were delivered within M4a.
+    In every mode, the anchor's age is measured in L1 time, as trigger (a) measures it.
+15. *(r28)* **Outcome commitments**, an opt-in helper modelled on effects (`FxKeys`, `FxKernel`):
+    - `AppBlockExecutionContext.outcomes()` emits records, from final writes only.
+    - After `apply`, on the effects-enabled and effects-disabled paths alike, the framework writes
+      `~ox/root/<height>` (`[root, count, blockTimeMs]`, a count-bound list root with its own domain) only for
+      blocks with outcomes.
+    - It keeps the record bodies and a lookup index in the `app_outcomes` column family of `appchain-chainstate`,
+      committed with the block and rebuildable by replay.
+    - `~ox/` is reserved unconditionally.
+    - `AppStateMachine.outcomeRetentionMs(committed)` declares a retention: empty for no opinion,
+      `Long.MAX_VALUE` for forever, a genesis constant otherwise. The largest declared value wins.
+    - The framework prunes once per block on the outer machine, at most 64 leaves, and keeps an expiry queue only
+      when the value is finite.
+    - Proofs bind a record to a chosen state root.
+
+    Machines that emit nothing (OrderedLog, the authenticated map, the stdlib machines) are unaffected. The
+    snapshot manifest's `ledgerFormat` goes from 3 to 4.
+16. *(r28)* Admission context:
+    - The committed tip's block timestamp is available to admission on local submission, proposal selection and
+      composite ingress.
+    - A composite workflow's admission context also carries the component's namespaced committed reader.
+    - So a state machine can refuse expired messages early. Admission stays advisory.
+
+Without 1–6, 8 and 9, the profile is not safe to fund. Items 1–4, 6, 8 and 9 are M4 entry gates. Item 5, anchor v2, is an M4 **deliverable**, so the M4 vault pins the final anchor hash. Item 7 gates M4b only. *(r25)* Items 10 and 11 were delivered within M4a. *(r28)* Items 12–16 are M4a deliverables.
 
 **Distribution.** The bundles join the JVM ZIP like other optional bundles and stay off until
 selected. The ZIP and Central size budget is checked when they are added.
@@ -2363,7 +2717,7 @@ selected. The ZIP and Central size budget is checked when they are added.
 | M2 | `cardano-wallet-auth` | M1 (codecs) | V3 passes. The cryptographic oracles agree, or every disagreement is recorded. I10 and I11. |
 | M3 | Ingress: deposit observer, `DepositAdmission`, payment ledger without withdrawals, `asset-escrow` deposits | M1, M2 | On devnet, ADA and two native tokens are credited exactly once across restart and rescan. Every V5 fixture meets its stated expected outcome. A9 and A10 credit exactly the genuine deposits; the others never credit or halt. I1, I2, I13, I16, I29. |
 | M4 | Settlement: vault (`Settle`, `Exit`, `Accept`, governed claims), shard and policy validators; payout observer; relayer; brake; anchor v2, pinning, handoff and proof floor | M3; framework additions 1–4, 6, 8 and 9 (§7). Anchor v2 (item 5) is delivered within M4. | Co-signed `Settle` path, with each member running the body check. V6 negative suite for both redeemers. Measured `Settle` and `Exit` batch caps and costs. On devnet, an `Exit` after the owner node is stopped. A `Settle` racing an `Exit` on the same claim: exactly one succeeds. Partial and full devnet withdrawals in each asset while transfers continue. A third-party relayer pays a claim. The last liability is withdrawn from the last UTxO. A sub-minimum ADA request is rejected. A token payout supplemented by the builder succeeds. *(r16)* The claim reservation's feasibility check calls `CardanoAddresses.payableRecipient` (canonical pointer within the Conway limits, key payment credential, domain network), with a test (I19). *(r15)* The absence verifier's malformed-proof and completeness suites pass; measured caps cover units and full transaction size, with several vault inputs (`Follow`). Sustained `Settle` throughput and p95 latency are measured under the configured anchor interval. I5-I9, I12, I15, I17-I23, I26-I29. |
-| M4a | *(r5; r7)* Escape hatch: forced-withdrawal inbox, policy and observer; exit-mode thread and triggers (a)–(c); `Refund` and `BalanceExit`; exit leaves; snapshot publication; SDK proof saving and L1-only shard rebuild; leader handover runbook. *(r19)* Exit-mode relaying: claims proved against the frozen root with no exit delay and no live anchor; until then the M4 relayer refuses in exit mode ("exit-mode relaying is M4a"). *(r25)* **Status: in progress.** Built: the forced-withdrawal observer and ledger processing (R1–R5) with the `forced.*` genesis settings and the executor's derivation check; the `EnterExitMode` builder for triggers (a)–(c); the user-side forced-request mint and burn; every user-side exit path (claim `Exit`, proved `Accept`, `BalanceExit`, `Consolidate`, the refunds) for dedicated vaults, open-vault lanes and CIP-113 vaults; the L1-only shard rebuild; proof saving to a file (`frozen-snapshot`, dedicated vaults included); and the node's proof-retention floor (framework addition 10). Not built: the items listed in D8g §7. The devnet forced-request drill (`devkit-open-vault-demo.sh forced`, steps F1–F4: a forced withdrawal `RESERVED` then `PAID`, a `REJECTED(NOT_OWNER)` request, a D18 release then `RefundReleased`, each burn pruning its record) passed on DevKit chain `ov-devkit-forced-1` together with the open-vault drill. The exit-mode drills (1)–(11) are not yet recorded as run. | M4 | Devnet drills. (1) Stop all operators: after the heartbeat timeout anyone enters exit mode, and every account exits its frozen balance, every reserved claim is paid, every credited-but-unaccepted deposit is accepted by proof, and every uncredited deposit is refunded. Then the vault holds only the floor and unattributed value. (2) Censor one forced request: exit mode is triggered by trigger (b). (3) An honestly processed forced request cannot trigger exit mode. (4) A second `BalanceExit` fails. (5) `Settle` is rejected in exit mode. (6) Keep the domain paused: trigger (c) fires after `maxPauseMs`. Also the toggle case: `PAUSE`, then `RESUME`/`PAUSE` before `maxPauseMs`. A user `Exit` succeeds once the claim reaches its maximum age, proving the `PAUSED` status leaf, whose status is ignored. (7) Refund an `UNCREDITED` deposit, and fail to refund a credited one. (8) Two holders on the same shard redeem with **every operator API offline**, using only L1 and saved or published data. (9) Measured `BalanceExit` budget and mass-exit throughput. *(r15)* (10) Fragmented custody (hundreds of small accepted UTxOs) is consolidated in exit mode, then exited. (11) Several forced requests of one requester are burned in one transaction with one summed refund. I24, I25, I30, I32, I33. |
+| M4a | *(r5; r7)* Escape hatch: forced-withdrawal inbox, policy and observer; exit-mode thread and triggers (a)–(c); `Refund` and `BalanceExit`; exit leaves; snapshot publication; SDK proof saving and L1-only shard rebuild; leader handover runbook. *(r19)* Exit-mode relaying: claims proved against the frozen root with no exit delay and no live anchor; until then the M4 relayer refuses in exit mode ("exit-mode relaying is M4a"). *(r25)* **Status: in progress.** Built: the forced-withdrawal observer and ledger processing (R1–R5) with the `forced.*` genesis settings and the executor's derivation check; the `EnterExitMode` builder for triggers (a)–(c); the user-side forced-request mint and burn; every user-side exit path (claim `Exit`, proved `Accept`, `BalanceExit`, `Consolidate`, the refunds) for dedicated vaults, open-vault lanes and CIP-113 vaults; the L1-only shard rebuild; proof saving to a file (`frozen-snapshot`, dedicated vaults included); and the node's proof-retention floor (framework addition 10). Not built: the items listed in D8g §7. The devnet forced-request drill (`devkit-open-vault-demo.sh forced`, steps F1–F4: a forced withdrawal `RESERVED` then `PAID`, a `REJECTED(NOT_OWNER)` request, a D18 release then `RefundReleased`, each burn pruning its record) passed on DevKit chain `ov-devkit-forced-1` together with the open-vault drill. *(r27)* Exit-mode relaying by the node is built (D9). The exit-mode drills (1)–(11) passed on fresh chains (`devkit-exit-mode-demo.sh`, `DEVKIT_EXIT_MODE_DEMO.md`): on a private Yano devnet L1 whose time advances on request, since the scripts bound the timeouts to at least 24 h, 24 h and 72 h and DevKit's L1 runs on the wall clock. They covered the dedicated ADA and USDM vaults and an open-vault lane; CIP-113 vaults were not covered. A `BalanceExit` of one vault input measured 1.76–1.86 M memory and 535–563 M CPU steps (1.7–1.8 KB); a mass exit of 37 holders exited 35 in 9 blocks, at most 12 in one block: one spend per shard per block bounds a vault to 16 exits per block, and exits in one block need distinct custody outputs. *(r28)* M4a P1–P6 built the data-availability modes, publication with its stores, gate, override and backfill, outcome roots for receipts, the clients' use of them, the publication guide and the leader handover runbook (D8g §7, "Now built"). *(P7)* The drills ran on a time-advanced devnet L1 (`DEVKIT_PUBLICATION_DEMO.md`), standalone and composite. (15) and (16) passed. (12) passed in part: publication with byte-identical member exports, co-signing and attested checkpoints; offline discovery; NORMAL-mode claim `Exit`, proved `Accept` and forced burn from published data with every node API offline; trigger (b) under heartbeats during a store outage, then `BalanceExit` from the surviving store; two of three stores riding through; the override, then backfill; cleanup, then a restore through IPFS alone; exits in exit mode from published data. Not drilled live: the 1 GiB stepwise catch-up, slow verification, an unattestable checkpoint, and the mainnet refusal (unreachable on a devnet L1, where G12 refuses the mismatch first). (13) passed in part: planned and unplanned handovers, and a standby writing to stores the members do not read (members PENDING until it writes where they read); the handover during a pending membership handoff was not drilled (the harness deploys static membership). (14) passed: on the pinned RustFS 1.0.0-beta.9 and Kubo 0.42.0 images, advances published to an `s3` store on RustFS and an `ipfs` store on Kubo 0.42.0 (with a `file` store) and co-signed from them, a checkpoint attested with its parts in RustFS, a rebuild from each store alone, one outage of each store ridden through and backfilled; the CID golden vectors from 0 B to 1 GiB+1 match the in-house CIDs on Kubo 0.42.0 and 0.9.1 alike, with the fixed `add` flags and POST-only RPC on both. *(r29)* **Status: complete.** Criteria (14), (15) and (16) passed live. Criterion (12) is met by the live drills listed above, plus tests for three leader-side rules that were not drilled live because they only bound or delay anchoring and no exit depends on them: the stepwise catch-up past the 1 GiB step cap (G1), slow verification with a pinned target (D1), and an unattestable checkpoint delaying anchoring by at most the bounded rounds (G8), all in `AnchorPublicationGateTest`. The mainnet refusal without an independent store is met by `AssetPaymentsCoSignerStartupTest`: on a devnet L1 the network-mismatch check (G12) refuses first, and that refusal was observed live. Criterion (13) is met for planned and unplanned handovers and for a standby writing to other stores. A handover during a pending membership handoff (F8) is deferred: M4a's payments domains have static membership, so it cannot occur on them. **Gate:** before any payments domain enables `membership.mode=governed` with `membership.anchor-handoff`, F8 must be drilled live on a governed-membership deployment; until then the runbook's precondition (no `pendingHandoffMembers`) and U4 apply. | M4 | Devnet drills. (1) Stop all operators: after the heartbeat timeout anyone enters exit mode, and every account exits its frozen balance, every reserved claim is paid, every credited-but-unaccepted deposit is accepted by proof, and every uncredited deposit is refunded. Then the vault holds only the floor and unattributed value. (2) Censor one forced request: exit mode is triggered by trigger (b). (3) An honestly processed forced request cannot trigger exit mode. (4) A second `BalanceExit` fails. (5) `Settle` is rejected in exit mode. (6) Keep the domain paused: trigger (c) fires after `maxPauseMs`. Also the toggle case: `PAUSE`, then `RESUME`/`PAUSE` before `maxPauseMs`. A user `Exit` succeeds once the claim reaches its maximum age, proving the `PAUSED` status leaf, whose status is ignored. (7) Refund an `UNCREDITED` deposit, and fail to refund a credited one. (8) Two holders on the same shard redeem with **every operator API offline**, using only L1 and saved or published data. (9) Measured `BalanceExit` budget and mass-exit throughput. *(r15)* (10) Fragmented custody (hundreds of small accepted UTxOs) is consolidated in exit mode, then exited. (11) Several forced requests of one requester are burned in one transaction with one summed refund. *(r28)* (12) `published` drills on the time-advanced devnet: NORMAL-mode proved `Accept`, forced burn and claim `Exit` from attested checkpoints plus change sets with every node API offline; offline discovery from published data (`ap/claim/`, `ap/claim-status/`, `ap/claim-seq`, `ap/claim-index/`) lists a `RESERVED` claim and excludes a `PAID` one; on a mainnet-pinned domain, a co-signing node without an independent store refuses to start; trigger (b) under heartbeats during a store outage, then `BalanceExit` from published data; an outage with stepwise catch-up past the 1 GiB cap; two of three stores riding through one outage; the override at one store, then backfill; slow verification with a pinned target; an unattestable checkpoint delaying anchoring by at most the bounded rounds; cleanup followed by a restore through IPFS alone. (13) Planned and unplanned leader handovers, one during a pending membership handoff, one with the standby writing to different stores. (14) The publication drill against the pinned RustFS and Kubo 0.42.0 images, with the CID golden vectors. (15) `member-retention`: exits, including a deposit refund, after the operator nodes but one are stopped, and with only saved proofs, including a `BalanceExit` whose custody is another depositor's credited UTxO, accepted by proof first. (16) Receipts: a verified outcome proof under an anchored root, and retention pruning driven by app-block timestamps. I24, I25, I30, I32, I33. |
 | M4b | *(new in r5)* `MIGRATE` and post-genesis vault addition. Its full spending and confirmation rules are specified in an ADR revision before work starts. | Framework addition 7 | Devnet: migrate a vault, with both its liabilities and its custody, to a new vault while transfers continue. Reconciliation shows no false deficit. |
 | M5 | Second consumer end to end, conformance kit, EUTxO helper adoption | M4a | `asset-escrow` passes the kit. EUTxO golden bytes unchanged (I14). Substitution passes, and an incompatible configuration fails closed. |
 | M6 | Hardening and qualification | M5 | Drills: multi-node failure, deep rollback (both D15b cases), relayer, signer and anchor outages, handoff under an anchor outage, contention. Wallet interoperability report covering Lace, Eternl, Yoroi and hardware wallets, mobile, user rejection, and unsupported `signData`. Metrics (D15a) running. Throughput, p50/p95/p99 finality latency, resource use and L1 costs reported for single-asset and multi-asset workloads. Trust and operations documentation. |
@@ -2386,7 +2740,7 @@ selected. The ZIP and Central size budget is checked when they are added.
 - `Exit` waits at least the delay plus one anchor interval,
   and is bounded by the MPF proof cost.
 - Every anchor advance invalidates in-flight payout transactions.
-- Nine additions to the framework (§7).
+- Sixteen additions to the framework (§7). *(r25 and r28 added items 10–16.)*
 - Six to eight new modules.
 - An application gateway is needed to relay intents, and it can censor them.
 - The custody assumption is unchanged: a colluding threshold can steal. If the threshold's keys
@@ -2531,6 +2885,20 @@ Budgets are measured, not estimated.
 - An external relayer racing the local executor.
 - A rolled-back payout, paid again.
 
+*(r28)* **V8 — published data and outcome roots**
+- Golden and refusal vectors for the change set, checkpoint, part and pointer, including the canonical
+  disclosure order and an unknown rule kind.
+- The pre-hashed `MpfTrie` against a normal trie (roots and proof wires).
+- Member byte comparison against client apply-and-compare, on random and real states, standalone and
+  composite.
+- A disclosed entry swapped for its redacted form keeps the root and is caught by the byte check.
+- In-house CIDs at 0 B, 1 B, 1 MiB, 1 MiB + 1, 174 MiB, 174 MiB + 1 and a multi-GiB part, against both pinned
+  Kubo versions.
+- Replay from the empty trie and from a checkpoint; a base rollback.
+- Outcome list roots and proofs, including pass-through shapes and the binding of source, key, height and
+  ordinal; retention order and limits; `BalanceExit`, `RefundAbsent` and trigger (b) with proofs from
+  published data.
+
 ## 11. Risks
 
 | Risk | Mitigation |
@@ -2539,7 +2907,13 @@ Budgets are measured, not estimated.
 | Threshold keys are lost | Users exit through trigger (a). Governed sweeps and migration become impossible. Key-management drills in M6. |
 | Blind signing of intents | The client shows the decoded intent. Short TTL with single-use ids. Session limits. Documentation. |
 | Batch size limited by the MPF budget | Affects only `Exit`. The co-signed `Settle` default avoids it. Measured in M4 (Q15). |
-| Anchor stalls or anchor churn | A stall longer than `heartbeatTimeoutMs` triggers terminal exit mode, so the anchor leader is **custody-relevant for liveness**. Mitigations: leader handover runbook and anchor-age alerts. Each anchor advance invalidates in-flight `Settle` chains; aligning advances to batch boundaries reduces this, and M4 measures it. |
+| Anchor stalls or anchor churn | A stall longer than `heartbeatTimeoutMs` triggers terminal exit mode, so the anchor leader is **custody-relevant for liveness**. Mitigations: leader handover runbook (`docs/appchain/ANCHOR_LEADER_HANDOVER.md`), anchor-age and *(r28)* mandatory root-age alerts. Each anchor advance invalidates in-flight `Settle` chains; aligning advances to batch boundaries reduces this, and M4 measures it. *(r28)* In `published`, heartbeats bypass the publish check; a store outage halts new withdrawals, is followed by a stepwise catch-up, and can end the domain through trigger (b) after about `forcedDeadlineMs`, at a published root. |
+| *(r28)* Publication stores down or expired | Two of three stores, at least one outliving the operators; one declared independent per co-signing member, required to start on mainnet (a `file` store is never independent); relocation through deterministic keys and CIDs; no automatic or lifecycle deletes; root-age paging; an override down to one store, never zero, then backfill, with an alert and a reduced trust label until the independent store has every change set since the latest attested checkpoint. |
+| *(r28)* A store outage keeps a `PAUSED` status anchored after the chain resumes | Trigger (c) can fire after `maxPauseMs`. The leader targets the resume height first, the smallest advance that clears the pause, and every member pages on "anchored status PAUSED while committed ACTIVE". |
+| *(r28)* Data unavailable with every operator gone | Guaranteed only in `published`. In `member-retention`, exits need one surviving member or the user's saved proofs; in `none`, the operators or saved proofs. The trust label states which. |
+| *(r28)* Disclosure substituted by redaction | Clients check every change set's bytes against its L1 pointer, and checkpoints against an L1 attestation; members compare bytes before co-signing. |
+| *(r28)* State growth at high throughput | At 200M payments a month over 5 years, receipts in state would be 12B leaves (about 3 TB of MPF nodes, about 840 GB redacted in a checkpoint). As outcome roots they are at most 158M leaves under `forever` (about 40 GB of nodes, about 11 GB redacted), or a year of leaves plus queue entries with 365-day retention (about 16 GB, 4.3 GB redacted). The outcome bodies (about 80 GB a month per node, a planning figure) live in a side store outside state, checkpoints and change sets. Change sets stay at about 21 MB per 10-minute anchor. Deposit and withdrawal records stay in state and are not pruned in this revision. |
+| *(r28)* A change set or a checkpoint part outgrows its bound | The leader's 1 GiB step cap with stepwise catch-up; 4 GiB format limit per object; a page at 50%; P0 measures; content-addressed node deltas as a later format version. |
 | Handoff mistakes strand claims | D8b gate and doctor check. Drill under an anchor outage. |
 | Dust flood to vault or inbox addresses | Costs the attacker min-ADA and a fee per output. Journal back-pressure. Forced records are pruned after burn (R4). Metric. |
 | Extraction changes EUTxO behaviour | Byte-identical golden gates (D16). |
@@ -2556,7 +2930,8 @@ No real-value deployment until all of these are done:
    - `anchor.ak` v2;
 1a. independent review of the co-sign body checks (D8h §1), which are custody-critical;
 2. independent review of `anchor.ak` and the `ScriptAnchorService` co-sign checks, which become
-   custody-critical under D8;
+   custody-critical under D8; *(r28)* including the publish check, the pinned target and step cap, the
+   heartbeat rules, the pointer and attestation checks, and the outcome-root writer and pruning;
 3. independent review of the observers, `DepositAdmission` and `PayoutConfirmation`;
 4. independent review of the D13 verifier;
 5. custody, handoff, deep-rollback and incident drills;
@@ -2595,7 +2970,7 @@ Passing tests and benchmarks is not evidence of security. These gates are in add
 | Q13 | — | **Decided in r2:** V2 binds the key and the value, with the composite key derivation pinned. |
 | Q15 | Use a two-level withdrawal root to make `Exit` cheaper? | **Decided in r4:** v1 ships a single-level `Exit`, which is simpler to audit, and `Exit` is only a fallback. If M4 measures fewer than 4 claims per `Exit` transaction, a two-level root becomes a profile version under its own review. |
 | Q17 | Make exit mode recoverable? | **Not in v1.** Exit mode is terminal, and its timeouts are generous. Recorded option: let a fresh anchor before the first exit-mode spend cancel the exit. That would cut the cost of false triggers. |
-| Q18 | *(new in r5)* Data-availability providers for snapshots | Two independent stores by default (the S3 and IPFS connectors). Revisit in the ZK PR. |
+| Q18 | *(new in r5)* Data-availability providers for snapshots | Two independent stores by default (the S3 and IPFS connectors). Revisit in the ZK PR. **Decided in r28:** a data-availability mode per deployment (D8g §7). `published` needs two of the member's stores (three recommended; one outliving the operators; one declared independent for production), each checked byte for byte against the member's own change set, and one under an explicit override. |
 | Q16 | Exit delay | **Decided in r4:** L1 time (`exitDelayMs`), read from the status leaf and bounded by script parameters. 24 h, within [6 h, 30 d]. |
 
 ## 13a. Guarantees, and the future ZK validity profile (new in r5)
@@ -2606,12 +2981,12 @@ Passing tests and benchmarks is not evidence of security. These gates are in add
 |---|---|---|
 | A relayer, an owner node, or anyone on L1 tries to pay the wrong amount, the wrong recipient, or pay twice | **Prevented on chain** | V4-V8, the nullifier bijection, and the exact value equation |
 | A minority of members (below threshold) tries to move funds | **Prevented** | V9 threshold. The anchor threshold. |
-| Operators go offline, stop anchoring, keep the domain paused, or censor by **omission** | **Funds are not locked** | Proof `Exit` for anchored claims. Forced-withdrawal inbox. Triggers (a), (b) and (c). `BalanceExit` from L1 data alone (D8g). |
+| Operators go offline, stop anchoring, keep the domain paused, or censor by **omission** | **Funds are not locked** | Proof `Exit` for anchored claims. Forced-withdrawal inbox. Triggers (a), (b) and (c). `BalanceExit` with L1 data plus proofs: *(r28)* published data in `published` mode, a surviving member's or saved proofs in `member-retention`, operator or saved proofs in `none` (D8g §7). |
 | A quorum records a **false rejection** of a forced request | **Not prevented** | It is a fabricated transition, so it falls under the colluding-threshold row below. |
 | A ledger bug pays out a claim that differs from the ledger's record | **Contained** | The observer halts on the mismatch. The brake on `Exit`. |
 | A ledger bug creates a wrong but internally consistent claim | **Not contained on `Settle`** | Honest members running the same bug would sign it. Mitigation: code review, conformance tests, and the `Exit` delay. |
 | A **colluding threshold** anchors a fabricated root, or co-signs a false `Settle` or `Accept` | **Not prevented**: stated trust assumption | Reduced by independent operators, HSM-held keys, a high threshold and public monitoring. The ZK profile below removes it **only** if that profile also disables proof-free `Settle` and co-signed `Accept`, and authenticates deposits on chain. |
-| Every copy of the state data is lost | **Not guaranteed** | Client-side proof saving plus mirrored snapshots. Revisited with ZK. |
+| Every copy of the state data is lost | **Not guaranteed** | Client-side proof saving, plus *(r28)* published checkpoints and change sets in `published` mode (D8g §7). Revisited with ZK. |
 
 The documentation and every user surface must state the last two rows plainly (D18).
 
@@ -3102,3 +3477,86 @@ names "a direct ZeroJ validity proof" as the selected long-term settlement direc
     vectors.
 - **r26** (2026-12-01): status Proposed → Accepted, by the maintainer. M4a stays in progress: the
   items D8g §7 lists as not built and the exit-mode drills (1)–(11) remain. No design change.
+- **r27** (2026-12-02): records the M4a exit-mode relaying and the exit-mode drills. No design change.
+  - D9 step 3: the relayer in exit mode (frozen-root claims, no anchor, no delay, a window starting at
+    the applied L1 tip), the batcher's
+    proved `Accept` in exit mode, what stays user-side, and the escape-id limit of the node's mirror.
+  - D8g §7 and §8 (M4a): relaying built; drills (1)–(11) passed on a time-advanced devnet L1, with the
+    measured `BalanceExit` budget and mass-exit throughput.
+  - R5 and I24: a known limit and its guard. L1 delivery starts at a node's tip with no backfill, the inbox
+    policy follows from the domain parameters before the chain exists, and the mint references no anchor, so
+    a request minted before the chain's first L1 baseline is never recorded (I24 fails for it) and, after
+    `forcedDeadlineMs`, anyone can enter exit mode with it by trigger (b). No script changes. Every node that
+    settles or anchors refuses to start while the chain has no live anchor and the inbox holds any request
+    with no committed `forced/<requestId>` record (read through the scoped view, so a composite's physical
+    key); after launch a request unrecorded past the stability window plus a margin is a loud alert at
+    startup and in every reconciliation pass's outcome. Launch rule: do not publish domain parameters before the nodes follow
+    L1; if the check fires, redo the ceremony with fresh seed outpoints (a new inbox policy).
+- **r28** (2026-12-02): the design of M4a's data availability for high throughput, and the leader handover
+  runbook, after Fable's and Codex's reviews and the maintainer's decisions. Fable approved it.
+  - **D8g §7 and §9:** data-availability modes (`published`, `member-retention` the default, `none`), pinned in
+    genesis, always in the settings digest, and carried by the trust label. Trustless exit with every operator
+    gone holds only in `published`. Saved proofs include deposit inclusion and absence proofs.
+  - **`published`:**
+    - per-advance change sets chained by root, with a 1 GiB step cap and stepwise catch-up;
+    - checkpoints at height-rule roots, attested on L1 by a later pointer with bounded retries;
+    - redaction outside the exit-relevant prefixes, with extensible rule kinds and byte checks against L1;
+    - in-house CIDs, with a Kubo fallback;
+    - a publish check that compares the member's own change set byte for byte;
+    - stall safety with heartbeats, trigger (b) as the residual risk, an override down to one store, and
+      backfill;
+    - offline cleanup keeping at least two attested checkpoints;
+    - S3, IPFS and a demo-only `file` store; an independent store required for production;
+    - a new pure library, `framework/publication`.
+  - **D8g §1:** the handover runbook, the anchor's age in L1 time, mandatory root-age paging.
+  - **D14:**
+    - receipts become outcome records under per-block outcome roots, with optional retention of at least 365
+      days, a genesis constant;
+    - replay protection rests on the single-use marker;
+    - admission refuses expired intents;
+    - the marker sweep keeps pace with the supported rate;
+    - deposit and withdrawal records stay in state.
+  - **§7:** framework additions 12–16. **§8:** M4a criteria (12)–(16). **§10:** V8. **§11:** rows, with sizes at
+    200M payments a month. **§12** gate 2. **Q18** decided. **ADR-066 r16:** the kernel note.
+  - **Review fixes to the r28 text** (Fable G11–G14, Codex R16–R31):
+    - every guarantee names the data-availability mode (§2, §3, D18, §13a);
+    - the independent-store rules (refused start on mainnet, not required at signing, a reduced label until
+      backfill);
+    - the library's boundaries and the publication worker;
+    - sign request v2 specified, with D8h rule 0 scoped to the vault co-sign services;
+    - the attestation conditions and the local `NO_EXPORT`;
+    - byte-determinism rules;
+    - `ap/claim-seq` named, and the offline discovery test;
+    - the anchor-floor startup rule per mode;
+    - the paused-root case of trigger (c);
+    - saved proofs include the deposits backing a balance;
+    - composite admission gets the namespaced reader;
+    - a marker sweep budget from the block's total message count, with its FIFO bound;
+    - `NOT_INDEXED` versus `PRUNED`;
+    - receipts marked superseded in D14, the outcome-proof contract, the named migrations;
+    - the compatibility notes (sign request v1 replaced, `ledgerFormat` 4, digest fixtures);
+    - sixteen framework additions.
+  - **Fixes to the r28 text** (Fable G15, G16), with the M4a P1/P2 implementation:
+    - sign request v2 has three cases: publication enabled on the node and a non-heartbeat advance require the
+      pointer; otherwise `auxData` is null and the body has no `auxiliary_data_hash`; a pure heartbeat never
+      carries auxiliary data;
+    - the resume-height target of trigger (c) yields to the 1 GiB step cap;
+    - `NO_EXPORT`: the leader sees only the round's timeout; the two-round bound is unchanged;
+    - the marker sweep claim is softened to what the budget guarantees at the supported rate;
+    - ADR-066 D7 sizes the component's sweep by the block's total message count.
+  - **P3 review fixes** (Fable, Codex): the domain route `receipts/{intentId}` is the only receipt entry point, and
+    the machine query `asset-payments/receipt` is retired (D14 migrations).
+  - **M4a drills (P7, 2026-12-02)**: (14), (15) and (16) passed; (12) and (13) passed in part, as §8's M4a status
+    lists. The network gate ran on the pinned RustFS 1.0.0-beta.9 and Kubo 0.42.0 images; the in-house CIDs need no
+    fallback to Kubo-reported locators. The drills found and fixed: a leader that cancelled a slower store's write
+    once `min-retrievable` was reached; an exit app that judged time by the wall clock behind a time-advanced L1; and
+    smaller reporting fixes (the PENDING reason in the anchor status, discovery's proof source, startup refusals'
+    reasons in the log). A test-only `consensus.devnet-clock-offset-ms` drives receipt retention by app-block time.
+  - **M4a status after P1–P6** (2026-12-02): D8g §7 gains "Now built" and "Still open", and §8's M4a status
+    records P1–P6. The design is unchanged. Still open: the live drills (12), (13), (15), (16), the network gate
+    (14), and the alert gauges. P4 was under final review when this was recorded. Its review fixes then added the
+    root-age and paused-root status fields, distinct-target store counting, backfill from confirmed L1 anchors that
+    honours `mirror=false`, and one mainnet policy (the L1 protocol magic must agree with the domain's network id).
+- **r29** (2026-12-02): M4a closed. §8 records which parts of criteria (12) and (13) are met by tests rather than live
+  drills, and gates governed membership on payments domains on the F8 drill. The design is unchanged. Closure
+  decided by Fable after the P7 round-2 drills and the network gate (14).

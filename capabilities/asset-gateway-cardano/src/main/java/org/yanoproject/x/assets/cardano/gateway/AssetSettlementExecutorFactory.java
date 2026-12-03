@@ -34,6 +34,7 @@ import org.yanoproject.x.framework.cardano.api.effects.AppEffectExecutorFactory;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -57,7 +58,8 @@ import java.util.function.Supplier;
  * co-signed {@code Accept} with {@link AcceptBodyCheck} (D8h §1). The owner also batches credited deposits into
  * {@code Accept}s ({@link DepositAcceptor}, {@code accept.interval-ms}); any node with {@code exit-relayer.enabled}
  * relays {@code EXIT_ELIGIBLE} claims by proof {@code Exit} ({@link ExitRelayTask}), with state proofs from this
- * node at the referenced live anchor's height, and a relaying non-owner also submits proved {@code Accept}s. They
+ * node at the referenced live anchor's height, or in exit mode the claims {@code RESERVED} in the frozen root with
+ * proofs at the frozen height, and a relaying non-owner also submits proved {@code Accept}s. They
  * run on a timer owned by the executor product, which stops it on close; on the owner they share the {@code Settle}
  * executor's assembly lock, pending-spend holds and fee wallet ({@link OwnerAssembly}), and a relaying non-owner has
  * its own.
@@ -111,12 +113,14 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
         NodeServices node = new NodeServices(settings, l1, committed, context.protocolParams(), evaluator,
                 context::submitTx, clock, NodeServices.proofsOf(context));
         int network = settings.vaults().domain().addressNetworkId();
+        Optional<ForcedInboxGuard> inboxGuard = inboxGuard(config, settings, context, l1, committed);
         AssetSettlementSettings.Tasks taskSettings = settings.tasks();
         // D15: every node may reconcile; it only reads its own L1 view and committed state.
         ReconciliationTask reconciliation = taskSettings.reconciliationIntervalMs() > 0
                 ? new ReconciliationTask(l1, committed, settings.pins(), taskSettings.reconciliationReport(), clock,
                 Optional.of(settings), Optional.of(NodeServices.proofsOf(context)))
                 : null;
+        if (reconciliation != null) inboxGuard.ifPresent(reconciliation::useInboxGuard);
         if (!settings.owner()) {
             if (!taskSettings.exitRelayer()) {
                 CosignOnly product = new CosignOnly(cosign, null, null, reconciliation);
@@ -133,7 +137,8 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
             FeeWallet wallet = new FeeWallet(taskSettings.relayerSeed().orElseThrow(), network, memberKey,
                     "exit-relayer.fee-wallet.key-file");
             OwnerAssembly assembly = new OwnerAssembly(clock.getAsLong(), settings.slots(),
-                    OwnerAssembly.ttlFileFor(settings.pendingTtlFile(), context.chainId(), wallet.address()));
+                    OwnerAssembly.ttlFileFor(settings.pendingTtlFile(), context.chainId(), wallet.address()),
+                    l1.appliedTipSlot());
             if (reconciliation != null) reconciliation.useAssembly(assembly);
             ExitRelayTask relayer = new ExitRelayTask(node, assembly, wallet);
             DepositAcceptor acceptor = taskSettings.acceptIntervalMs() > 0
@@ -157,7 +162,8 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
                 new IllegalArgumentException("the settlement owner needs fee-wallet.key-file")), network, memberKey,
                 "fee-wallet.key-file");
         OwnerAssembly assembly = new OwnerAssembly(clock.getAsLong(), settings.slots(),
-                OwnerAssembly.ttlFileFor(settings.pendingTtlFile(), context.chainId(), wallet.address()));
+                OwnerAssembly.ttlFileFor(settings.pendingTtlFile(), context.chainId(), wallet.address()),
+                    l1.appliedTipSlot());
         if (reconciliation != null) reconciliation.useAssembly(assembly);
         AssetSettlementExecutor executor = new AssetSettlementExecutor(settings, l1, committed, cosign,
                 context.protocolParams(), evaluator, context::submitTx, clock, memberKey, assembly, wallet);
@@ -175,6 +181,34 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
             executor.ownTasks(tasks);
         }
         return products(executor, acceptor, relayer, reconciliation);
+    }
+
+    /**
+     * ADR-059 R5 / I24 (M4a): on a node that settles or anchors (both carry this executor), a forced request the ledger
+     * never recorded refuses the start while the chain has no live anchor yet, so anchoring never begins on a domain
+     * anyone can end by trigger (b); after launch it is a loud alert, here and in every reconciliation pass
+     * ({@link ForcedInboxGuard}).
+     */
+    static Optional<ForcedInboxGuard> inboxGuard(Map<String, String> config, AssetSettlementSettings settings,
+                                                 AppChainEffectContext context, NodeL1View l1,
+                                                 CommittedClaims committed) {
+        String inbox = config.get(AssetSettlementSettings.FORCED_INBOX);
+        if (inbox == null || inbox.isBlank()) return Optional.empty();
+        ForcedInboxGuard guard = new ForcedInboxGuard(HexFormat.of().parseHex(inbox.trim()),
+                settings.vaults().domain().addressNetworkId(), context.l1UtxoView(), l1, committed, settings.slots(),
+                settings.stabilityWindow().toMillis());
+        boolean launched = !settings.pins().isEmpty() && l1.anchor(settings.pins().getFirst())
+                .filter(anchored -> anchored.datum().height() >= 1).isPresent();
+        // Before launch any unrecorded request is an orphan (L1 delivery has no baseline yet); after it, only one
+        // unrecorded past the stability window plus the margin.
+        ForcedInboxGuard.Scan scan = guard.scan(!launched);
+        if (scan.unknown().isPresent()) {
+            LOG.warn("forced inbox check deferred to the reconciliation passes: {}", scan.unknown().get());
+        } else if (!scan.orphans().isEmpty()) {
+            if (!launched) throw new IllegalStateException(guard.refusal(scan.orphans()));
+            LOG.error("{}; the chain is past launch, so this node runs: alert only", guard.describe(scan.orphans()));
+        }
+        return Optional.of(guard);
     }
 
     /**

@@ -13,6 +13,7 @@ import org.yanoproject.x.framework.api.appchain.AppStateWriter;
 import org.yanoproject.x.framework.api.appchain.codec.MessageCodec;
 import org.yanoproject.x.framework.api.appchain.effects.AppEffectEmitter;
 import org.yanoproject.x.framework.api.appchain.proof.ProofSubjectProvider;
+import org.yanoproject.x.framework.api.appchain.publication.DisclosureRule;
 import org.yanoproject.x.framework.api.appchain.transition.CommandDescriptor;
 import org.yanoproject.x.framework.api.appchain.transition.ConfigurationDescriptor;
 import org.yanoproject.x.framework.api.appchain.transition.EventDescriptor;
@@ -122,6 +123,22 @@ public final class DeclarativeRoleProviders {
         @Override public AppCapabilityManifest capabilityManifest() { return delegate.capabilityManifest(); }
         @Override public OptionalLong proofRetentionFloor(AppStateReader committedState) {
             return delegate.proofRetentionFloor(committedState);
+        }
+        @Override public OptionalLong outcomeRetentionMs(AppStateReader committed) {
+            return delegate.outcomeRetentionMs(committed);
+        }
+        @Override public List<DisclosureRule>
+        publicStatePrefixes() {
+            return delegate.publicStatePrefixes();
+        }
+
+        @Override public OptionalLong publicationCheckpointIntervalBlocks() {
+            return delegate.publicationCheckpointIntervalBlocks();
+        }
+
+        @Override public OptionalLong anchorTargetHint(AppStateReader committedState, AppStateReader anchoredState,
+                                                     long anchoredHeight) {
+            return delegate.anchorTargetHint(committedState, anchoredState, anchoredHeight);
         }
         @Override public List<ProofSubjectProvider> proofSubjectProviders() { return delegate.proofSubjectProviders(); }
         @Override public byte[] query(String path, byte[] params, AppQueryContext context) {
@@ -245,8 +262,7 @@ public final class DeclarativeRoleProviders {
                 }
                 mutations.add(StateMutation.delete(StagedActorCommandV1.stateKey(proposal.proposalId())));
             }
-            return TransitionDecision.approve(new TransitionPlan(mutations, result.plan().effects(),
-                    result.plan().consumptions(), result.plan().receipts(), events));
+            return TransitionDecision.approve(result.plan().withMutations(mutations).withEvents(events));
         }
 
         /**

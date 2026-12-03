@@ -56,6 +56,35 @@ public interface L1 {
     /** A confirmed transaction's CBOR; empty when this source does not serve it. */
     Optional<byte[]> transactionCbor(Hash32 txId);
 
+    /** One row of a transaction's metadata as {@code txs/{hash}/metadata/cbor} serves it: a label and CBOR bytes. */
+    record Metadatum(String label, byte[] cbor) {
+        public Metadatum {
+            cbor = cbor.clone();
+        }
+
+        @Override
+        public byte[] cbor() {
+            return cbor.clone();
+        }
+    }
+
+    /**
+     * A confirmed transaction's metadata rows ({@code txs/{hash}/metadata/cbor}); an empty list for a transaction
+     * without metadata; empty when this source does not serve the route. The fallback for a pointer when the API does
+     * not serve the transaction's CBOR.
+     */
+    default Optional<List<Metadatum>> transactionMetadata(Hash32 txId) {
+        return Optional.empty();
+    }
+
+    /**
+     * The reference inputs of a confirmed transaction, resolved with their inline datums (the {@code reference}
+     * inputs of {@code txs/{hash}/utxos}); empty when this source cannot show them.
+     */
+    default Optional<List<ResolvedOutput>> referenceInputs(Hash32 txId) {
+        return Optional.empty();
+    }
+
     /** Submits a signed transaction; returns its id. */
     Hash32 submit(byte[] signedCbor);
 

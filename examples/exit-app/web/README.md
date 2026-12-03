@@ -30,7 +30,8 @@ The page loads `exit-app.json` from its own origin:
 - `maxFeeLovelace`: the highest fee the page lets a wallet sign. Default 10 ADA; values above 25 ADA are clamped.
 - `manifestPin` (optional, recommended): the deployment manifest this site serves exits for. It is the sha256 (hex)
   of the manifest the builder serves at `/api/manifest`, as canonical JSON (object keys sorted, no whitespace, UTF-8)
-  without its `l1`, `builderVersion` and `nodes` fields. The page computes it and shows it in the deployment panel:
+  without its `l1`, `builderVersion`, `nodes`, `proofSources` and `dataAvailabilityLabel` fields (what describes one builder,
+  not the deployment). The page computes it and shows it in the deployment panel:
   check the manifest, then copy the value here. With a pin, the page refuses any builder that serves another
   manifest, and the builder may be changed with `?builder=<url>` or in the page. Without a pin, `?builder=` is
   ignored (a link cannot switch the deployment), and a builder saved or typed in the page is used under a warning.

@@ -75,7 +75,7 @@ app_args() { # <node a|b|c>
 -Dyano.app-chain.effects.executor.enabled=true
 -Dyano.app-chain.effects.executor.tick-ms=500
 EOF
-  if [ "$n" = a ]; then
+  if [ "$n" = "${ANCHOR_NODE:-a}" ]; then # the anchor leader (ANCHOR_NODE=none: no node anchors)
     cat <<EOF
 -Dyano.app-chain.anchor.enabled=true
 -Dyano.app-chain.anchor.signing-key=$SEED_ANCHOR

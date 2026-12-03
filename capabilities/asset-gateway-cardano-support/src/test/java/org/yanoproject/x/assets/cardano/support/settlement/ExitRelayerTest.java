@@ -143,24 +143,100 @@ class ExitRelayerTest {
                 .isInstanceOf(PayoutTxBuilder.BuildException.class).hasMessageContaining("evaluation failed");
     }
 
-    /** Review P2-14 (deferred to M4a): this normal-mode relayer refuses once the exit-mode thread is in EXIT. */
+    /** The normal-mode planner and builder refuse once the exit-mode thread is not {@code NORMAL}. */
     @Test
-    void exitModeRelayingIsRefusedUntilM4a() {
+    void theNormalModeRelayerRefusesOnceTheThreadIsNotNormal() {
         PayoutWorld world = new PayoutWorld(PayoutWorld.TOKEN);
         List<ClaimLeafV1> claims = world.claims(3, 1);
         world.anchor(claims, 50_000);
-        ResolvedOutput exit = new ResolvedOutput(world.exitMode.outpoint(), world.exitMode.address(),
-                world.exitMode.lovelace(), world.exitMode.assets(),
-                Optional.of(new byte[] {(byte) 0xd8, 0x7a, (byte) 0x80}), Optional.empty());
-        assertThatThrownBy(() -> ExitRelayer.plan(reserved(claims), world.pins, exit, world.anchorHeight, ACTIVE,
-                PayoutWorld.NOW_MS, index -> world.mirrors[index])).hasMessage(ExitRelayer.EXIT_MODE_REFUSAL);
-        PayoutTxBuilder.Context base = world.context(3);
-        PayoutTxBuilder.Context context = new PayoutTxBuilder.Context(base.pins(), base.vaultUtxos(),
-                base.shardInput(), base.anchor(), exit, base.scriptRefs(), base.funding(), base.validFromSlot(),
-                base.ttlSlot(), base.protocolParams(), base.maxVaultInputs());
-        assertThatThrownBy(() -> ExitRelayer.build(context, new ExitRelayer.Batch(3, claims),
+        world.enterExitMode();
+        assertThatThrownBy(() -> ExitRelayer.plan(reserved(claims), world.pins, world.exitMode, world.anchorHeight,
+                ACTIVE, PayoutWorld.NOW_MS, index -> world.mirrors[index])).hasMessage(ExitRelayer.EXIT_MODE_REFUSAL);
+        assertThatThrownBy(() -> ExitRelayer.build(world.context(3), new ExitRelayer.Batch(3, claims),
                 key -> Optional.of(world.state.proof(key)), world.mirrors[3], world.evaluator()))
                 .hasMessage(ExitRelayer.EXIT_MODE_REFUSAL);
+    }
+
+    /** An {@code EXIT}-mode context: the exit-mode thread is the only state reference, no live anchor. */
+    static PayoutTxBuilder.Context frozenContext(PayoutWorld world, int shard) {
+        PayoutTxBuilder.Context base = world.context(shard);
+        return new PayoutTxBuilder.Context(base.pins(), base.vaultUtxos(), base.shardInput(), world.exitMode,
+                world.exitMode, base.scriptRefs(), base.funding(), base.validFromSlot(), base.ttlSlot(),
+                base.protocolParams(), base.maxVaultInputs());
+    }
+
+    /**
+     * ADR-059 D8g §4, M4a: once the thread is {@code EXIT}, the relayer pays the user withdrawals {@code RESERVED} in
+     * the frozen root with no exit delay and no status check (a claim reserved an hour ago, a {@code PAUSED} frozen
+     * status), proved under the frozen root with no live anchor, on a token vault and the ADA vault, in a batch the
+     * compiled validators accept; it names no required signer. A claim reserved above the frozen height, a governed
+     * claim, a claim already nullified on L1 and a {@code PAID} claim are not planned.
+     */
+    @Test
+    void inExitModeReservedUserClaimsArePaidFromTheFrozenRootWithNoDelayNoStatusAndNoAnchor() throws Exception {
+        for (AssetId asset : List.of(PayoutWorld.TOKEN, AssetId.ADA)) {
+            PayoutWorld world = new PayoutWorld(asset);
+            int shard = 5;
+            List<ClaimLeafV1> claims = new ArrayList<>();
+            for (ClaimLeafV1 leaf : world.claims(shard, 3)) claims.add(reservedAt(leaf, PayoutWorld.NOW_MS - 1_000));
+            ClaimLeafV1 nullified = world.claim(shard, 77);
+            ClaimLeafV1 base = world.claim(shard, 78);
+            ClaimLeafV1 governed = new ClaimLeafV1(base.claimId(), base.vaultId(),
+                    org.yanoproject.x.assets.contracts.ClaimKind.SWEEP_OPERATIONAL, base.value(), base.vaultLovelace(),
+                    base.recipient(), base.reservedHeight(), base.reservedAtMs());
+            ClaimLeafV1 paid = world.claim(shard, 79);
+            List<ClaimLeafV1> frozen = new ArrayList<>(claims);
+            frozen.addAll(List.of(nullified, governed, paid));
+            world.state.put(world.statusKey, new DomainStatusV1(DomainStatusV1.Status.PAUSED, 50, 0,
+                    PayoutWorld.EXIT_DELAY).encode());
+            world.anchor(frozen, 50_000);
+            world.enterExitMode();
+            // The nullified claim's id is on L1 in the planner's view of the shard.
+            ShardMirror seen = ShardMirror.of(shard, List.of(nullified.claimId()));
+            ClaimLeafV1 afterFreeze = world.claim(shard, 9_000_000); // reserved at height 9,000,100, above 50,000
+            List<ExitRelayer.Candidate> candidates = new ArrayList<>(reserved(frozen));
+            candidates.set(frozen.indexOf(paid), new ExitRelayer.Candidate(paid, ClaimStatus.PAID));
+            candidates.add(new ExitRelayer.Candidate(afterFreeze, ClaimStatus.RESERVED));
+
+            List<ExitRelayer.Batch> batches = ExitRelayer.planFrozen(candidates, world.pins, world.exitMode,
+                    index -> index == shard ? seen : world.mirrors[index]);
+
+            assertThat(batches).singleElement().satisfies(batch -> assertThat(batch.claims())
+                    .containsExactlyInAnyOrderElementsOf(claims));
+            PayoutTxBuilder.Built built = ExitRelayer.buildFrozen(frozenContext(world, shard), batches.getFirst(),
+                    key -> Optional.of(world.state.proof(key)), world.mirrors[shard], world.evaluator());
+            world.evaluate(built);
+            assertThat(built.transaction().getBody().getRequiredSigners()).isNullOrEmpty();
+            assertThat(built.transaction().getBody().getReferenceInputs()).extracting(input -> input.getTransactionId()
+                    + "#" + input.getIndex()).doesNotContain(world.anchor.outpoint().toString());
+            assertThat(built.claimIds()).containsExactlyInAnyOrderElementsOf(claims.stream()
+                    .map(ClaimLeafV1::claimId).toList());
+        }
+    }
+
+    /** The frozen-root builder refuses a governed claim (I22), a live anchor reference and a {@code NORMAL} thread. */
+    @Test
+    void theFrozenRootBuilderRefusesGovernedClaimsALiveAnchorAndANormalThread() {
+        PayoutWorld world = new PayoutWorld(PayoutWorld.TOKEN);
+        ClaimLeafV1 base = world.claim(2, 1);
+        ClaimLeafV1 governed = new ClaimLeafV1(base.claimId(), base.vaultId(),
+                org.yanoproject.x.assets.contracts.ClaimKind.SWEEP_OPERATIONAL, base.value(), base.vaultLovelace(),
+                base.recipient(), base.reservedHeight(), base.reservedAtMs());
+        ClaimLeafV1 user = world.claim(2, 2);
+        world.anchor(List.of(governed, user), 5_000);
+        assertThatThrownBy(() -> ExitRelayer.planFrozen(reserved(List.of(user)), world.pins, world.exitMode,
+                index -> world.mirrors[index])).isInstanceOf(UserExits.Refused.class);
+        world.enterExitMode();
+        assertThatThrownBy(() -> ExitRelayer.buildFrozen(frozenContext(world, 2), new ExitRelayer.Batch(2,
+                List.of(governed)), key -> Optional.of(world.state.proof(key)), world.mirrors[2], world.evaluator()))
+                .hasMessageContaining("I22");
+        PayoutTxBuilder.Context base2 = world.context(2);
+        PayoutTxBuilder.Context withAnchor = new PayoutTxBuilder.Context(base2.pins(), base2.vaultUtxos(),
+                base2.shardInput(), world.anchor, world.exitMode, base2.scriptRefs(), base2.funding(),
+                base2.validFromSlot(), base2.ttlSlot(), base2.protocolParams(), base2.maxVaultInputs());
+        assertThatThrownBy(() -> ExitRelayer.buildFrozen(withAnchor, new ExitRelayer.Batch(2, List.of(user)),
+                key -> Optional.of(world.state.proof(key)), world.mirrors[2], world.evaluator()))
+                .hasMessageContaining("references no live anchor");
     }
 
     @Test

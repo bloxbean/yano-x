@@ -106,6 +106,14 @@ class AssetPaymentsDomainApiTest {
         useLedger(settings());
     }
 
+    /** When set, the node's outcome lookup reports an integrity fault. */
+    boolean integrityFault;
+    /** The chain's latest L1-confirmed anchor the query service reports, or null. */
+    org.yanoproject.x.framework.api.appchain.AppAnchorCommitment anchor;
+    /** This node's publication settings the query service reports, or null. */
+    org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationSettings publication;
+    org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationStatus publicationStatus;
+
     /** Points the API at a fresh ledger with these settings. */
     void useLedger(Map<String, String> settings) {
         ledger = new PaymentsHarness(settings);
@@ -125,6 +133,32 @@ class AssetPaymentsDomainApiTest {
                 long height = ledger.height + (moved.test(reads++) ? 1 : 0);
                 return new AppQueryResult(chainId, AssetPaymentsContract.STATE_MACHINE_ID, height,
                         filled(32, 0x3c), rewrite.apply(path, ledger.query(path, params)));
+            }
+
+            @Override
+            public org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup outcomeProof(
+                    String chainId, String source, byte[] lookupKey, java.util.OptionalLong recordHeight,
+                    java.util.OptionalInt ordinal, java.util.OptionalLong rootHeight) {
+                if (integrityFault) throw new IllegalStateException("an outcome leaf lacks its unpruned rows");
+                return ledger.outcomeProof(source, lookupKey, recordHeight, ordinal, rootHeight);
+            }
+
+            @Override
+            public Optional<org.yanoproject.x.framework.api.appchain.AppAnchorCommitment> latestAnchor(
+                    String chainId) {
+                return Optional.ofNullable(anchor);
+            }
+
+            @Override
+            public Optional<org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationSettings>
+            anchorPublication(String chainId) {
+                return Optional.ofNullable(publication);
+            }
+
+            @Override
+            public Optional<org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationStatus>
+            anchorPublicationStatus(String chainId) {
+                return Optional.ofNullable(publicationStatus);
             }
         };
         L1TransactionBuilderService l1 = new L1TransactionBuilderService() {
@@ -445,14 +479,36 @@ class AssetPaymentsDomainApiTest {
         assertThat(receipt.path("found").asBoolean()).isTrue();
         assertThat(receipt.path("receipt").path("outcome").asText()).isEqualTo("ACCEPTED");
         assertThat(receipt.path("receipt").path("amount").asText()).isEqualTo("4000000");
-        assertThat(receipt.path("proof").path("keyHex").asText())
-                .isEqualTo(HEX.formatHex(AssetPaymentsContract.receiptKey(intentId(transfer))));
-        assertThat(receipt.path("proof").path("proofPath").asText()).isEqualTo("app-chain/chains/" + CHAIN
-                + "/state/proof/" + HEX.formatHex(AssetPaymentsContract.receiptKey(intentId(transfer)))
-                + "?height=" + ledger.height);
+        // ADR-059 D14 (r28): an outcome record of the ledger, with its proof, and the route that proves it under the
+        // latest L1-anchored root; no ap/receipt/ key exists.
+        assertThat(receipt.path("status").asText()).isEqualTo("AVAILABLE");
+        assertThat(receipt.path("source").asText()).isEqualTo(AssetPaymentsContract.STATE_MACHINE_ID);
+        assertThat(receipt.path("proof").path("height").asLong()).isEqualTo(ledger.height - 1);
+        assertThat(receipt.path("proof").path("stateKeyHex").asText()).isEqualTo(HEX.formatHex(
+                org.yanoproject.x.framework.api.appchain.outcomes.OutcomeKeys.rootKey(ledger.height - 1)));
+        var record = org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1.decode(
+                HEX.parseHex(receipt.path("proof").path("recordCborHex").asText()));
+        assertThat(record.lookupKey()).isEqualTo(intentId(transfer).bytes());
+        assertThat(PaymentsRecords.ReceiptV1.decode(record.body()).intentId()).isEqualTo(intentId(transfer));
+        assertThat(receipt.path("proofPath").asText()).isEqualTo("app-chain/chains/" + CHAIN + "/outcomes/"
+                + AssetPaymentsContract.STATE_MACHINE_ID + "/" + intentId(transfer).hex() + "/proof?anchored=true");
+        assertThat(ledger.get(AssetPaymentsContract.receiptKey(intentId(transfer)))).isEmpty();
         JsonNode absent = get(AssetPaymentsDomainApi.RECEIPT, "receipts/x", Map.of("intent_id", "ab".repeat(32)));
         assertThat(absent.path("found").asBoolean()).isFalse();
-        assertThat(absent.path("proof").path("valueHex").isNull()).isTrue();
+        assertThat(absent.path("status").asText()).isEqualTo("NOT_INDEXED");
+        assertThat(absent.path("used").asBoolean()).isFalse();
+        assertThat(absent.has("proof")).isFalse();
+        // PRUNED only with a saved receipt's height and ordinal; an id-only lookup stays NOT_INDEXED.
+        long saved = receipt.path("proof").path("height").asLong();
+        ledger.prunedOutcomeHeights.add(saved);
+        assertThat(call(AssetPaymentsDomainApi.RECEIPT, DomainHttpMethod.GET, "receipts/x",
+                Map.of("intent_id", intentId(transfer).hex()), Map.of("height", List.of(String.valueOf(saved)),
+                        "ordinal", List.of("0")), null, 410).path("error").asText()).isEqualTo("PRUNED");
+        JsonNode idOnly = get(AssetPaymentsDomainApi.RECEIPT, "receipts/x", Map.of("intent_id",
+                intentId(transfer).hex()));
+        assertThat(idOnly.path("status").asText()).isEqualTo("NOT_INDEXED");
+        assertThat(idOnly.path("used").asBoolean()).isTrue();
+        ledger.prunedOutcomeHeights.clear();
 
         JsonNode sessions = get(AssetPaymentsDomainApi.SESSIONS, "accounts/x/sessions",
                 Map.of("account_id", HEX.formatHex(alice.accountId())));
@@ -1415,11 +1471,107 @@ class AssetPaymentsDomainApiTest {
                 .contains(AssetPaymentsContract.CLAIM_DEPOSIT, AssetPaymentsContract.RELEASE_DEPOSIT);
     }
 
+    /** ADR-059 D14 (r28, P3-2): a receipt is proved under the latest anchored root, else the committed one. */
+    @Test
+    void receiptsAreProvedUnderTheLatestAnchorAndOtherwiseLabelledCommitted() throws Exception {
+        ledger.block(T0, register(alice));
+        ledger.block(T0 + 1_000);
+        Hash32 first = intentIdOfLatestRegistration();
+        JsonNode unanchored = get(AssetPaymentsDomainApi.RECEIPT, "receipts/x", Map.of("intent_id", first.hex()));
+        assertThat(unanchored.path("root").path("kind").asText()).isEqualTo("committed");
+        assertThat(unanchored.path("root").path("label").asText()).isEqualTo("committed, not anchored");
+        assertThat(unanchored.path("proof").path("stateHeight").asLong()).isEqualTo(2);
+
+        // The harness proves every root as 0x3c..; the anchor's root must be the proof's root (Fable N-1).
+        anchor = new org.yanoproject.x.framework.api.appchain.AppAnchorCommitment(CHAIN, "script", 1,
+                filled(32, 0x3c), filled(32, 0x12), "ab".repeat(32), 4_242);
+        JsonNode anchored = get(AssetPaymentsDomainApi.RECEIPT, "receipts/x", Map.of("intent_id", first.hex()));
+        assertThat(anchored.path("root").path("kind").asText()).isEqualTo("anchored");
+        assertThat(anchored.path("root").path("anchor").path("anchoredHeight").asLong()).isEqualTo(1);
+        assertThat(anchored.path("root").path("anchor").path("transactionHash").asText()).isEqualTo("ab".repeat(32));
+        assertThat(anchored.path("proof").path("stateHeight").asLong()).isEqualTo(1);
+
+        // A receipt newer than the latest anchor is proved under the committed root, and says so.
+        ledger.block(T0 + 2_000, register(bob));
+        Hash32 second = intentIdOfLatestRegistration();
+        JsonNode fresh = get(AssetPaymentsDomainApi.RECEIPT, "receipts/x", Map.of("intent_id", second.hex()));
+        assertThat(fresh.path("found").asBoolean()).isTrue();
+        assertThat(fresh.path("root").path("kind").asText()).isEqualTo("committed");
+        assertThat(fresh.path("proof").path("stateHeight").asLong()).isEqualTo(3);
+        // An anchor this response's committed point has not reached yet is not used.
+        anchor = new org.yanoproject.x.framework.api.appchain.AppAnchorCommitment(CHAIN, "script", 9,
+                filled(32, 0x11), filled(32, 0x12), "cd".repeat(32), 4_243);
+        assertThat(get(AssetPaymentsDomainApi.RECEIPT, "receipts/x", Map.of("intent_id", first.hex()))
+                .path("root").path("kind").asText()).isEqualTo("committed");
+    }
+
+    /** Fable N-1: a proof under another root than the chosen anchor's is an integrity failure, never "anchored". */
+    @Test
+    void aProofWhoseRootDiffersFromTheChosenAnchorIsAnIntegrityFailure() {
+        ledger.block(T0, register(alice));
+        ledger.block(T0 + 1_000);
+        Hash32 first = intentIdOfLatestRegistration();
+        anchor = new org.yanoproject.x.framework.api.appchain.AppAnchorCommitment(CHAIN, "script", 1,
+                filled(32, 0x11), filled(32, 0x12), "ab".repeat(32), 4_242);
+        assertThatThrownBy(() -> get(AssetPaymentsDomainApi.RECEIPT, "receipts/x", Map.of("intent_id",
+                first.hex()))).isInstanceOfSatisfying(
+                org.yanoproject.x.framework.api.plugin.domain.DomainApiException.class,
+                failure -> assertThat(failure.code()).isEqualTo(
+                        org.yanoproject.x.framework.api.plugin.domain.DomainApiException.Code.INTEGRITY));
+    }
+
+    /** D5: an integrity fault is typed, so the host answers 500 INTEGRITY (a response may not carry 500). */
+    @Test
+    void anIntegrityFaultIsATypedFailureTheHostMapsTo500() {
+        ledger.block(T0, register(alice));
+        integrityFault = true;
+        assertThatThrownBy(() -> get(AssetPaymentsDomainApi.RECEIPT, "receipts/x", Map.of("intent_id",
+                intentIdOfLatestRegistration().hex()))).isInstanceOfSatisfying(
+                org.yanoproject.x.framework.api.plugin.domain.DomainApiException.class,
+                failure -> assertThat(failure.code()).isEqualTo(
+                        org.yanoproject.x.framework.api.plugin.domain.DomainApiException.Code.INTEGRITY));
+    }
+
+    /** D7: the trust field is genesis-derived; this node's own stores add their notices in the domain API. */
+    @Test
+    void theTrustFieldAddsThisNodesStoreNoticesOnlyInPublished() throws Exception {
+        assertThat(get(AssetPaymentsDomainApi.INFO, "info", Map.of()).path("trust").path("dataAvailability")
+                .path("notices")).isEmpty();
+        Map<String, String> published = new LinkedHashMap<>(settings());
+        published.put("machines.asset-payments.data-availability.mode", "published");
+        useLedger(published);
+        publication = new org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationSettings(true, false,
+                true, 2, List.of(new org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationSettings
+                .Store("a", "file", "file/a", false)), true, 600_000, 600_000, false, false,
+                java.util.OptionalLong.empty());
+        JsonNode field = get(AssetPaymentsDomainApi.INFO, "info", Map.of()).path("trust").path("dataAvailability");
+        assertThat(field.path("label").asText()).isEqualTo("PUBLISHED");
+        assertThat(texts(field.path("notices"))).containsExactly(DataAvailability.FILE_ONLY,
+                DataAvailability.NO_INDEPENDENT_STORE);
+        // R16/G12: while the worker reports an independent store lagging, the label shows the reduced guarantee.
+        publicationStatus = new org.yanoproject.x.framework.api.appchain.publication.AnchorPublicationStatus(true,
+                true, java.util.OptionalLong.empty());
+        assertThat(texts(get(AssetPaymentsDomainApi.INFO, "info", Map.of()).path("trust").path("dataAvailability")
+                .path("notices"))).endsWith(DataAvailability.REDUCED);
+        publicationStatus = null;
+        // The committed view itself carries no node-local text.
+        assertThat(PaymentsViewQueries.DataAvailabilityView.decode(ledger.query(
+                PaymentsViewQueries.DATA_AVAILABILITY, new byte[0]))).isEqualTo(
+                new PaymentsViewQueries.DataAvailabilityView("published", "PUBLISHED", 86_400, "forever"));
+    }
+
+    /** The intent id of the latest receipt the ledger emitted. */
+    Hash32 intentIdOfLatestRegistration() {
+        return Hash32.of(ledger.outcomes.getLast().lookupKey());
+    }
+
     @Test
     void aDedicatedOnlyInfoPayloadIsByteForByteWhatItWasBeforeTheOpenVault() throws Exception {
-        // The INFO view bytes of this chain at e122cb507 (before ADR-065 OV4), after its first block.
+        // The INFO view bytes of this chain after its first block: unchanged in shape since e122cb507 (before ADR-065
+        // OV4); re-pinned at ADR-059 r28, whose settings digest (inside the domain record) always carries the
+        // data-availability settings.
         String baseline = new String(java.nio.file.Files.readAllBytes(java.nio.file.Path.of(
-                "src/test/resources/asset-payments/info-dedicated-only-e122cb507.hex"))).strip();
+                "src/test/resources/asset-payments/info-dedicated-only-r28.hex"))).strip();
         ledger.block(T0);
         assertThat(HEX.formatHex(ledger.query(PaymentsViewQueries.INFO, new byte[0]))).isEqualTo(baseline);
     }

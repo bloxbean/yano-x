@@ -335,6 +335,15 @@
       "publishToCentral": false
     },
     {
+      "modulePath": ":connectors:publication-file",
+      "directory": "connectors/publication-file",
+      "artifactId": "yano-x-publication-file",
+      "publicationType": "runtime-plugin",
+      "pluginBundleId": "org.yanoproject.x.publication.file",
+      "bundleArtifactId": "yano-x-publication-file-bundle",
+      "publishToCentral": false
+    },
+    {
       "modulePath": ":connectors:ipfs",
       "directory": "connectors/ipfs",
       "artifactId": "yano-x-ipfs",
@@ -536,6 +545,14 @@
       "modulePath": ":framework:proof-verifier",
       "directory": "framework/proof-verifier",
       "artifactId": "yano-x-appchain-proof-verifier",
+      "publicationType": "library",
+      "pluginBundleId": null,
+      "bundleArtifactId": null
+    },
+    {
+      "modulePath": ":framework:publication",
+      "directory": "framework/publication",
+      "artifactId": "yano-x-appchain-publication",
       "publicationType": "library",
       "pluginBundleId": null,
       "bundleArtifactId": null

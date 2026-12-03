@@ -63,6 +63,12 @@
       "forbiddenNameChars": "."
     },
     {
+      "key": "state-publication-store",
+      "serviceInterface": "org.yanoproject.x.framework.api.appchain.publication.StatePublicationStoreFactory",
+      "manifestRequired": true,
+      "trustTier": "PRIVILEGED_LOCAL"
+    },
+    {
       "key": "domain-api",
       "serviceInterface": "org.yanoproject.x.framework.api.plugin.domain.DomainApiProvider",
       "manifestRequired": true,

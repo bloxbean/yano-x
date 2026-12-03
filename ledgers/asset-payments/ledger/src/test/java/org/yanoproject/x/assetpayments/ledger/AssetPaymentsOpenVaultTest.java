@@ -852,13 +852,16 @@ class AssetPaymentsOpenVaultTest {
         Map<String, String> open = new HashMap<>(OpenVaultFixture.openSettings());
         AssetPaymentsSettings withHatch = AssetPaymentsSettings.parse(PaymentsHarness.CHAIN, open);
         AssetPaymentsSettings without = AssetPaymentsSettings.parse(PaymentsHarness.CHAIN, PaymentsHarness.settings());
-        assertThat(AssetPaymentsStateMachineProvider.pruningWarning(withHatch, open)).isEmpty();
+        assertThat(warnings(withHatch, open)).isEmpty();
         open.put("state.proof-pruning.enabled", "true");
-        assertThat(AssetPaymentsStateMachineProvider.pruningWarning(withHatch, open)).get().asString()
-                .contains("l1-stable-anchor-floor=true");
-        assertThat(AssetPaymentsStateMachineProvider.pruningWarning(without, open)).isEmpty();
+        assertThat(warnings(withHatch, open)).singleElement().asString().contains("l1-stable-anchor-floor=true");
+        assertThat(warnings(without, open)).isEmpty();
         open.put("state.proof-pruning.l1-stable-anchor-floor", "true");
-        assertThat(AssetPaymentsStateMachineProvider.pruningWarning(withHatch, open)).isEmpty();
+        assertThat(warnings(withHatch, open)).isEmpty();
+    }
+
+    private static List<String> warnings(AssetPaymentsSettings settings, Map<String, String> chain) {
+        return DataAvailability.check(settings, Optional.empty(), chain, java.util.OptionalLong.empty()).warnings();
     }
 
     @Test

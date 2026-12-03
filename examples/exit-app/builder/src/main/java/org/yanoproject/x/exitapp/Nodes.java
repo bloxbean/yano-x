@@ -47,7 +47,18 @@ public interface Nodes {
         }
     };
 
+    /** Whether this source answers at all: a configured node, or the published data. */
     boolean configured();
+
+    /** Whether app-chain nodes ({@code --node}) answer through this source, as discovery reports them. */
+    default boolean nodesConfigured() {
+        return configured();
+    }
+
+    /** Whether the published data ({@code --published}) answers through this source. */
+    default boolean published() {
+        return false;
+    }
 
     /**
      * A node's proof envelope of {@code key} at {@code height}, exactly as its chain-scoped
@@ -63,6 +74,56 @@ public interface Nodes {
 
     /** A GET of the asset-payments plugin route {@code path} of the configured chain; empty when no node answers. */
     Optional<JsonNode> plugin(String path);
+
+    /**
+     * {@code primary} first, then {@code fallback}: each read asks the primary (published data) and, when it has no
+     * answer or refuses, the fallback (the configured nodes). With no fallback, the primary's refusal is the answer,
+     * so its plain reason reaches the user.
+     */
+    static Nodes firstOf(Nodes primary, Nodes fallback) {
+        return new Nodes() {
+            @Override
+            public boolean configured() {
+                return primary.configured() || fallback.configured();
+            }
+
+            @Override
+            public boolean nodesConfigured() {
+                return primary.nodesConfigured() || fallback.nodesConfigured();
+            }
+
+            @Override
+            public boolean published() {
+                return primary.published() || fallback.published();
+            }
+
+            @Override
+            public Optional<JsonNode> proof(long height, byte[] key) {
+                return ask(() -> primary.proof(height, key), () -> fallback.proof(height, key));
+            }
+
+            @Override
+            public Optional<byte[]> query(String path, byte[] params) {
+                return ask(() -> primary.query(path, params), () -> fallback.query(path, params));
+            }
+
+            @Override
+            public Optional<JsonNode> plugin(String path) {
+                return ask(() -> primary.plugin(path), () -> fallback.plugin(path));
+            }
+
+            private <T> Optional<T> ask(java.util.function.Supplier<Optional<T>> first,
+                                        java.util.function.Supplier<Optional<T>> second) {
+                try {
+                    Optional<T> answer = first.get();
+                    if (answer.isPresent() || !fallback.configured()) return answer;
+                } catch (org.yanoproject.x.assets.cardano.support.settlement.UserExits.Refused refused) {
+                    if (!fallback.configured()) throw refused;
+                }
+                return second.get();
+            }
+        };
+    }
 
     /** {@link Nodes} over HTTP. */
     final class Http implements Nodes {
