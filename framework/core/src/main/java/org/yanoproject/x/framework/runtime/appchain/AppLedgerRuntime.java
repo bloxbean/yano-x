@@ -274,9 +274,11 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
 
     // M4: catch-up + stall detection
     private static final long STALL_WINDOW_MS = 60_000;
-    private volatile long bestPeerTip;
+    private final AtomicLong bestPeerTip = new AtomicLong();
     private volatile long lastProgressAt = System.currentTimeMillis();
     private volatile long lastStallEventAt;
+    /** Index of the peer asked first on the next catch-up tick; advances every tick. */
+    private final AtomicInteger catchUpCursor = new AtomicInteger();
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     /**
@@ -1393,7 +1395,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
 
     private void onCatchUpBlocksWithinGeneration(
             String peerId, List<byte[]> blocks, long serverTipHeight) {
-        bestPeerTip = Math.max(bestPeerTip, serverTipHeight);
+        bestPeerTip.accumulateAndGet(serverTipHeight, Math::max);
         AppChainEngine currentEngine = engine;
         if (currentEngine != null && !blocks.isEmpty()) {
             log.info("Catch-up: received {} block(s) from {} (peer tip: {})",
@@ -1406,29 +1408,56 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         generationUseOrNoop(this::catchUpTickWithinGeneration);
     }
 
+    /**
+     * Sends one catch-up request, starting at the next peer in rotation. Always
+     * starting at the first configured peer lets two lagging members that list
+     * each other first poll only each other forever, never reaching a member
+     * that holds the certified blocks (WAN cluster minority wedge).
+     *
+     * @return the peer asked, or null when no connected peer accepted a request
+     */
+    static AppPeerLink requestCatchUpRotating(List<AppPeerLink> peers, AtomicInteger cursor,
+                                              String chainId, long tip) {
+        int size = peers.size();
+        if (size == 0) {
+            return null;
+        }
+        int start = Math.floorMod(cursor.getAndIncrement(), size);
+        for (int i = 0; i < size; i++) {
+            AppPeerLink peer = peers.get((start + i) % size);
+            try {
+                if (peer.isConnected() && peer.requestCatchUp(chainId, tip + 1, tip + 50)) {
+                    return peer; // one in-flight catch-up request at a time
+                }
+            } catch (RuntimeException failure) {
+                // A link shutting down under us (closed event loop) is a failed send for this peer only;
+                // escaping would end the fixed-delay schedule and stop catch-up for good.
+                AppMessageLog.LOG.debug("Catch-up request to {} failed (errorType={})", peer.peerId(),
+                        failure.getClass().getName());
+            }
+        }
+        return null;
+    }
+
     private void catchUpTickWithinGeneration() {
         AppChainEngine currentEngine = engine;
         if (!running.get() || currentEngine == null) {
             return;
         }
         long tip = currentEngine.tipHeight();
-        for (AppPeerLink peerClient : peerClients) {
-            if (peerClient.isConnected()
-                    && peerClient.requestCatchUp(config.chainId(), tip + 1, tip + 50)) {
-                break; // one in-flight catch-up request at a time
-            }
-        }
+        requestCatchUpRotating(List.copyOf(peerClients), catchUpCursor, config.chainId(), tip);
         // Stall detection: a peer is ahead but we've made no progress in a while
         long now = System.currentTimeMillis();
-        if (bestPeerTip > tip && now - lastProgressAt > STALL_WINDOW_MS
+        long peerTip = bestPeerTip.get();
+        if (peerTip > tip && now - lastProgressAt > STALL_WINDOW_MS
                 && now - lastStallEventAt > STALL_WINDOW_MS) {
             lastStallEventAt = now;
             log.warn("App chain '{}' appears stalled: local tip {}, best peer tip {}",
-                    config.chainId(), tip, bestPeerTip);
+                    config.chainId(), tip, peerTip);
             if (eventBus != null) {
                 try {
                     eventBus.publish(new AppChainStalledEvent(
-                                    config.chainId(), tip, bestPeerTip),
+                                    config.chainId(), tip, peerTip),
                             EventMetadata.builder().build(), PublishOptions.builder().build());
                 } catch (Exception e) {
                     log.warn("Failed to publish AppChainStalledEvent (errorType={})",
@@ -4353,7 +4382,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                         .mapToLong(Long::longValue).average().orElse(0)));
             }
         }
-        status.put("stalled", bestPeerTip > tipHeight()
+        status.put("stalled", bestPeerTip.get() > tipHeight()
                 && System.currentTimeMillis() - lastProgressAt > STALL_WINDOW_MS);
         status.put("storedMessages", recentMessages.size());
         Map<String, Boolean> peers = new LinkedHashMap<>();
