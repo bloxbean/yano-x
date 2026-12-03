@@ -6661,6 +6661,7 @@ public final class GatewayDevnet {
      *   tp withdrawals &lt;out.jsonl&gt; &lt;spacingMs&gt; &lt;user:vault:amount:vaultLovelace&gt;...
      *   tp blocks &lt;fromHeight&gt; &lt;toHeight&gt; &lt;out.jsonl&gt;
      *   tp pubstats &lt;fileStoreDir&gt;     (every change set's and checkpoint's size and entries, one JSON line each)
+     *   tp audit &lt;accepted.tsv&gt; &lt;out.jsonl&gt; [concurrency]   (the outcome of every 202 that load recorded)
      * </pre>
      * L1 times come from {@code DEVKIT_STORE} (Yaci Store, default {@code http://localhost:8080/api/v1/}).
      */
@@ -6761,8 +6762,10 @@ public final class GatewayDevnet {
                         Arrays.copyOfRange(args, 3, args.length));
                 case "blocks" -> blocks(Long.parseLong(args[1]), Long.parseLong(args[2]), Path.of(args[3]));
                 case "pubstats" -> pubStats(Path.of(args[1]));
+                case "audit" -> audit(Path.of(args[1]), Path.of(args[2]),
+                        args.length > 3 ? Integer.parseInt(args[3]) : 32);
                 default -> throw new IllegalArgumentException("tp register|fund|load|deposits|withdrawals|blocks"
-                        + "|pubstats");
+                        + "|pubstats|audit");
             }
         }
 
@@ -6818,6 +6821,8 @@ public final class GatewayDevnet {
             List<ObjectNode> samples = java.util.Collections.synchronizedList(new ArrayList<>());
             java.util.concurrent.atomic.AtomicLong pending = new java.util.concurrent.atomic.AtomicLong();
             java.util.concurrent.atomic.AtomicLong accepted = new java.util.concurrent.atomic.AtomicLong();
+            // Every 202: message id, intent id, submit time (accepted-<label>.tsv beside the samples, for tp audit).
+            java.util.Queue<String> acceptedIds = new java.util.concurrent.ConcurrentLinkedQueue<>();
             long backpressure = 0;
             JsonNode tipBefore = tip();
             long start = System.currentTimeMillis();
@@ -6865,6 +6870,8 @@ public final class GatewayDevnet {
                                 .incrementAndGet();
                         if (status >= 200 && status < 300) {
                             long seq = accepted.incrementAndGet();
+                            String messageId = acceptedMessageId(response.body());
+                            acceptedIds.add(messageId + "\t" + intent.id().hex() + "\t" + submitMs);
                             if (samplesOut != null && seq % sampleEvery == 0) {
                                 pending.incrementAndGet();
                                 pollers.schedule(new ReceiptPoll(intent.id(), submitMs, pollers, samples, pending),
@@ -6899,6 +6906,11 @@ public final class GatewayDevnet {
                     Files.writeString(samplesOut, lines.toString());
                 }
             }
+            if (samplesOut != null) {
+                StringBuilder lines = new StringBuilder();
+                for (String row : acceptedIds) lines.append(row).append('\n');
+                Files.writeString(acceptedOut(samplesOut), lines.toString());
+            }
             ObjectNode out = JSON.createObjectNode();
             out.put("label", label);
             out.put("targetRate", rate);
@@ -6919,6 +6931,99 @@ public final class GatewayDevnet {
             out.set("tipBefore", tipBefore);
             out.set("tipAfter", tipAfter);
             return out.toString();
+        }
+
+        /** The {@code messageId} of a 202 answer ({@code -} when the body has none). */
+        static String acceptedMessageId(String body) {
+            try {
+                return JSON.readTree(body).path("messageId").asText("-");
+            } catch (Exception unreadable) {
+                return "-";
+            }
+        }
+
+        /** {@code samples-<label>.jsonl} -> {@code accepted-<label>.tsv} in the same directory. */
+        static Path acceptedOut(Path samplesOut) {
+            String name = samplesOut.getFileName().toString();
+            name = (name.startsWith("samples-") ? "accepted-" + name.substring(8) : "accepted-" + name)
+                    .replaceAll("\\.jsonl$", "") + ".tsv";
+            return samplesOut.resolveSibling(name);
+        }
+
+        /**
+         * {@code tp audit <accepted.tsv> <out.jsonl> [concurrency]}: the outcome, on the accepting node (GW_APP), of
+         * every message id the generator got a 202 for. {@code GET messages/{id}}: 200 is final (with
+         * {@code resequencedFrom} when it was finalized under a new id); 410 is {@code DROPPED_STALE}; 404 carries
+         * {@code status} ({@code PENDING}, {@code RESEQUENCED}) while the node still tracks the id, or nothing. An id
+         * the node no longer tracks is looked up once more by its intent's payments receipt (a receipt means the
+         * intent was finalized, under whatever id). Prints the counts; writes one line per id that is not final.
+         */
+        static void audit(Path accepted, Path out, int concurrency) throws Exception {
+            List<String[]> rows = new ArrayList<>();
+            for (String line : Files.readAllLines(accepted)) {
+                if (!line.isBlank()) rows.add(line.split("\t"));
+            }
+            Map<String, java.util.concurrent.atomic.AtomicLong> counts = new java.util.concurrent.ConcurrentHashMap<>();
+            java.util.Queue<String> notFinal = new java.util.concurrent.ConcurrentLinkedQueue<>();
+            java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(concurrency,
+                    ThroughputPilot::daemon);
+            List<java.util.concurrent.Future<?>> work = new ArrayList<>();
+            for (String[] row : rows) {
+                work.add(pool.submit(() -> {
+                    String state = auditOne(row[0], row.length > 1 ? row[1] : "");
+                    counts.computeIfAbsent(state, k -> new java.util.concurrent.atomic.AtomicLong()).incrementAndGet();
+                    if (!state.startsWith("FINAL")) {
+                        ObjectNode miss = JSON.createObjectNode();
+                        miss.put("messageId", row[0]);
+                        miss.put("intentId", row.length > 1 ? row[1] : "");
+                        miss.put("submitMs", row.length > 2 ? Long.parseLong(row[2]) : 0);
+                        miss.put("state", state);
+                        notFinal.add(miss.toString());
+                    }
+                    return null;
+                }));
+            }
+            for (java.util.concurrent.Future<?> f : work) f.get();
+            pool.shutdownNow();
+            StringBuilder lines = new StringBuilder();
+            for (String line : notFinal) lines.append(line).append('\n');
+            Files.writeString(out, lines.toString());
+            ObjectNode summary = JSON.createObjectNode();
+            summary.put("accepted", rows.size());
+            summary.set("states", JSON.valueToTree(new TreeMap<>(counts)));
+            long finals = counts.entrySet().stream().filter(e -> e.getKey().startsWith("FINAL"))
+                    .mapToLong(e -> e.getValue().get()).sum();
+            long stale = counts.getOrDefault("DROPPED_STALE", new java.util.concurrent.atomic.AtomicLong()).get();
+            summary.put("notFinal", rows.size() - finals);
+            summary.put("notFinalExceptDroppedStale", rows.size() - finals - stale);
+            System.out.println(summary);
+        }
+
+        static String auditOne(String messageId, String intentId) {
+            for (int attempt = 0; attempt < 3; attempt++) {
+                try {
+                    HttpResponse<String> r = CLIENT.send(HttpRequest.newBuilder(URI.create(app() + "messages/"
+                                    + messageId)).timeout(Duration.ofSeconds(30)).GET().build(),
+                            HttpResponse.BodyHandlers.ofString());
+                    JsonNode body = r.body().isBlank() ? JSON.createObjectNode() : JSON.readTree(r.body());
+                    if (r.statusCode() == 200) {
+                        return body.hasNonNull("resequencedFrom") ? "FINAL_RESEQUENCED" : "FINAL";
+                    }
+                    if (r.statusCode() == 410) return "DROPPED_STALE";
+                    if (r.statusCode() == 404) {
+                        String status = body.path("status").asText("");
+                        if (!status.isEmpty()) return status;
+                        if (!intentId.isEmpty()) {
+                            JsonNode view = JSON.readTree(get(plugin() + "payments/receipts/" + intentId));
+                            if (view.path("found").asBoolean(false)) return "FINAL_BY_RECEIPT";
+                        }
+                        return "UNKNOWN";
+                    }
+                } catch (Exception retry) {
+                    // retried
+                }
+            }
+            return "ERROR";
         }
 
         /** Follows one submitted intent until its receipt is indexed (or 180 s pass). */

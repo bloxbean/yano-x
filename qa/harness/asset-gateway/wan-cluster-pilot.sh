@@ -20,9 +20,10 @@
 #                    generator on the remote host, with disjoint senders
 #   sustain <rate>   one SUSTAIN_S-second step
 #   deposits | withdrawals | pubstats | sample-start | sample-stop | drops <label> | collect | status | stop
+#   audit <label>... the outcome of every 202 of a step on its ingress node (load_step runs it unless NO_AUDIT)
 # Environment: VM_HOST [benchmark-vm], VM_CP [~/.ssh/cm/bvm] (the control master), VM_ROOT
 # [/home/app/yano-x/m4a-wan], VM_JAVA_HOME, THRESHOLD [3], LOCAL_XMX [4g], VM_XMX [3g], and the pilot's SENDERS,
-# RECIPIENTS, STEP_S, SUSTAIN_S, SAMPLE_PER_S, PILOT_OUT.
+# RECIPIENTS, STEP_S, SUSTAIN_S, SAMPLE_PER_S, PILOT_OUT, RAMP_GAP_S (idle seconds between ramp steps, default 20).
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 : "${DIST:?DIST must be an unpacked yano-x-jvm distribution}" "${RUN:?RUN must be a state directory}"
@@ -473,7 +474,7 @@ drops() { # <label>: every node's drop counters, pool size and peers, and its st
   local n p
   for n in $NODES; do
     p=$(http_port "$n")
-    curl -s -m 5 "http://localhost:$p/q/metrics" | grep -E '^yano_appchain_(messages_dropped_total|pool_size|peers_connected|stalled|messages_finalized_total|blocks_finalized_total|admission_(rejected|unavailable)_total)' \
+    curl -s -m 5 "http://localhost:$p/q/metrics" | grep -E '^yano_appchain_(messages_dropped_total|messages_resequenced_total|own_pending|pool_size|peers_connected|stalled|messages_finalized_total|blocks_finalized_total|admission_(rejected|unavailable)_total)' \
       | sed "s/^/$n\t/" > "$OUT/metrics-$1-$n.tsv"
     printf '%s\t%s\t%s\n' "$1" "$n" "$(node_grep "$n" 'dropped: stale sender-seq' | wc -l | tr -d ' ')" >> "$OUT/stale-seq.tsv"
   done
@@ -489,6 +490,7 @@ generator() { # <node> <rate> <seconds> <label> <sender offset> <senders> <every
       > $VM_OUT/gen-$label-$n.json 2> $VM_OUT/gen-$label-$n.err"
     vmget "$VM_OUT/gen-$label-$n.json" > "$OUT/gen-$label-$n.json"
     vmget "$VM_OUT/samples-$label-$n.jsonl" > "$OUT/samples-$label-$n.jsonl"
+    vmget "$VM_OUT/accepted-$label-$n.tsv" > "$OUT/accepted-$label-$n.tsv"
   else
     GW_APP=http://localhost:$p/api/v1/app-chain/ GW_TP_SENDER_OFFSET=$offset \
       gw tp load "$secs" "$rate" "$senders" "$RECIPIENTS" "$every" "$OUT/samples-$label-$n.jsonl" "$label-$n" \
@@ -512,6 +514,28 @@ load_step() { # <rate> <seconds> <label>: half the rate to each ingress node (IN
   GW_APP=http://localhost:$(http_port "$PROPOSER")/api/v1/app-chain/ gw tp blocks "$h0" "$h1" "$OUT/blocks-$label.jsonl"
   drops "$label-after"
   summarize "$label"
+  [ -n "${NO_AUDIT:-}" ] || audit "$label"
+}
+
+audit() { # <label>: on each ingress node, the outcome of every message id its generator got a 202 for (tp audit)
+  local label=$1 n p pids=()
+  for n in $INGRESS; do
+    p=$(http_port "$n")
+    if remote "$n"; then
+      vmrun "cd $VM_RUN && GW_DIR=$VM_RUN/gw GW_KEYSET=$GW_KEYSET GW_SEED_SALT=$GW_SEED_SALT \
+        GW_APP=http://localhost:$p/api/v1/app-chain/ $VM_TOOL/gw tp audit $VM_OUT/accepted-$label-$n.tsv \
+        $VM_OUT/audit-$label-$n.jsonl 2> /dev/null" > "$OUT/audit-$label-$n.json" &
+    else
+      GW_APP=http://localhost:$p/api/v1/app-chain/ gw tp audit "$OUT/accepted-$label-$n.tsv" \
+        "$OUT/audit-$label-$n.jsonl" > "$OUT/audit-$label-$n.json" &
+    fi
+    pids+=($!)
+  done
+  wait "${pids[@]}"
+  for n in $INGRESS; do
+    remote "$n" && vmget "$VM_OUT/audit-$label-$n.jsonl" > "$OUT/audit-$label-$n.jsonl"
+    printf '%s\t%s\t%s\n' "$label" "$n" "$(cat "$OUT/audit-$label-$n.json")" | tee -a "$OUT/audit.tsv"
+  done
 }
 
 summarize() { # <label>: the two generators' summaries as one load-<label>.json, and one line of steps.jsonl
@@ -649,10 +673,11 @@ case "${1:-}" in
     fi
     ;;
   prepare) prepare ;;
-  ramp) shift; for r in "$@"; do load_step "$r" "$STEP_S" "ramp-$r"; sleep 20; done ;;
+  ramp) shift; for r in "$@"; do load_step "$r" "$STEP_S" "ramp-$r"; sleep "${RAMP_GAP_S:-20}"; done ;;
   sustain) load_step "$2" "$SUSTAIN_S" "sustain-$2" ;;
   summarize) summarize "$2" ;;
   drops) drops "$2" ;;
+  audit) shift; for l in "$@"; do audit "$l"; done ;;
   deposits)
     for i in $(seq 1 "${DEPOSIT_ROUNDS:-2}"); do
       gw tp deposits "$OUT/deposits.jsonl" user2:0:20000000 user3:0:20000000 user4:0:20000000 user5:0:20000000 \

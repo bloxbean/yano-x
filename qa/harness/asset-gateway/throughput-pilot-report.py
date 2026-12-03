@@ -4,7 +4,8 @@ over each sustained run, deposit and withdrawal latencies (with the anchor stage
 cadence, and, for a published chain, the publication costs. Usage: throughput-pilot-report.py <RUN>
 For wan-cluster-pilot.sh runs set PILOT_NODES (sampled nodes and generators), PILOT_MEMBERS (the members whose
 verification lines count) and PILOT_STORES (the store directories under RUN/stores); the defaults are the
-three-member DevKit pilot's. Its drop counters and stale sender-seq counts per step are reported when present."""
+three-member DevKit pilot's. Its drop and re-sequencing counters, own pending gauge and stale sender-seq counts per step are reported when
+present."""
 import glob
 import json
 import os
@@ -248,11 +249,24 @@ for label in sorted({k[0][:-len("-before")] for k in stale if k[0].endswith("-be
             entry["staleSenderSeq"][node] = stale[(label + "-after", node)] - stale[(label + "-before", node)]
         before, after = counters(label + "-before", node), counters(label + "-after", node)
         delta = {k: round(v - before.get(k, 0)) for k, v in after.items()
-                 if k.startswith("yano_appchain_messages_dropped_total") and v - before.get(k, 0) > 0}
+                 if k.startswith(("yano_appchain_messages_dropped_total", "yano_appchain_messages_resequenced_total"))
+                 and v - before.get(k, 0) > 0}
         if delta:
             entry["dropped"][node] = delta
+        if after.get("yano_appchain_own_pending"):
+            entry.setdefault("ownPendingAfter", {})[node] = round(after["yano_appchain_own_pending"])
     drop_steps.append(entry)
 if drop_steps:
     report["drops"] = drop_steps
+
+# wan-cluster-pilot.sh audit: the outcome of every 202 on its ingress node (the last audit of a step wins)
+audits = {}
+if os.path.exists(os.path.join(OUT, "audit.tsv")):
+    for row in open(os.path.join(OUT, "audit.tsv")):
+        f = row.rstrip("\n").split("\t", 2)
+        if len(f) == 3 and f[2].startswith("{"):
+            audits.setdefault(f[0], {})[f[1]] = json.loads(f[2])
+if audits:
+    report["audits"] = audits
 
 print(json.dumps(report, indent=1))

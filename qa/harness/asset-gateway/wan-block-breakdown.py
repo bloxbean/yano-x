@@ -5,7 +5,7 @@ For every block of a load step (pilot/blocks-<label>.jsonl) it reports the propo
 execution (block timestamp to its "Proposed app block" line), each member's "Prepared app block" time after the
 proposal (transit plus that member's execution), the proposer's commit time after the proposal (the certificate:
 prepares and commits back to the threshold), which members signed the certificate, each member's execution by block size (a laptop member's Prepared time after the
-proposal; a remote member's less ONE_WAY_MS of transit), and, per ingress site, the time from a sampled payment's
+proposal; a remote member's less ONE_WAY_MS of transit), the same per message (perMessageMs), and, per ingress site, the time from a sampled payment's
 submission to the timestamp of the block that included it (gossip to the proposer plus the wait for the next build;
 the remote generator's clock is the remote host's).
 
@@ -146,6 +146,22 @@ for label in LABELS:
             execs[n] = dist(vals)
         summary[f"memberExecMs_{lo}to{hi}msgs"] = {"blocks": len(sized),
                                                    "messages": dist([r["messages"] for r in sized]), "byNode": execs}
+    # Per-message execution (ms) on blocks of at least PER_MSG_MIN messages: the proposer's build, and each other
+    # member's Prepared time after the proposal (less ONE_WAY_MS for a remote member), divided by the block's size.
+    least = int(os.environ.get("PER_MSG_MIN", "50"))
+    big = [r for r in rows if r["messages"] >= least]
+    per_msg = {"blocks": len(big), "byNode": {}}
+    for n in "abcde":
+        vals = [r["proposerExecMs"] / r["messages"] for r in big if r["proposer"] == n and r["proposerExecMs"]]
+        if vals:
+            per_msg["byNode"][f"{n}-proposer"] = {k: (round(v, 3) if isinstance(v, float) else v)
+                                                  for k, v in dist(vals).items()}
+        vals = [(r["preparedAfterProposalMs"][n] - (one_way if SITE[n] == "vm" else 0)) / r["messages"] for r in big
+                if n != r["proposer"] and n in r.get("preparedAfterProposalMs", {})]
+        if vals:
+            per_msg["byNode"][f"{n}-member"] = {k: (round(v, 3) if isinstance(v, float) else v)
+                                                for k, v in dist(vals).items()}
+    summary["perMessageMs"] = per_msg
     stamps = {r["height"]: None for r in rows}
     for line in open(os.path.join(RUN, "pilot", f"blocks-{label}.jsonl")):
         b = json.loads(line)

@@ -2,10 +2,13 @@
 
 `wan-cluster-pilot.sh` repeats the DevKit throughput pilot ([`DEVKIT_THROUGHPUT_PILOT.md`](DEVKIT_THROUGHPUT_PILOT.md))
 on five members at two sites: two on this laptop and three on a remote VM. It is for QA only; every key is a fixed
-public devnet key. It records two runs. The first (2026-12-02/03, build `01d26e3d1`) measured only
+public devnet key. It records three runs. The first (2026-12-02/03, build `01d26e3d1`) measured only
 `member-retention`. The second (2026-12-03, build `96c765719`, see "Second run") repeated it on the integrated
 build and added `published`, the VM-only comparison and an ordered-log baseline. **The second run moved the knee from
-about 75/s to about 250/s**, and its sections supersede the first run's conclusions where they differ.
+about 75/s to about 250/s**, and its sections supersede the first run's conclusions where they differ. The third
+(2026-12-03, build `d836deec6`, see "Third run") measured PRs #134, #135 and #136: `member-retention` now holds
+250/s and 200/s for 6 minutes without losing a payment, and spread ordered-log ingress is no longer capped at about
+700/s.
 
 ## Summary (first run)
 
@@ -493,3 +496,208 @@ node logs and arguments (signing keys redacted). Also: `retention/pilot/sustain-
 attempt), `retention/pilot/finalized-seqs.txt` (every finalized sender-seq, for the loss analysis),
 `retention/pilot/jstack/`, `orders/LoadGen.java`, `orders/pilot/orders-<step>-{vm,lap}.txt` (the LoadGen output),
 `console/`, and `zip.sha256`.
+
+## Third run (2026-12-03): catch-up rotation, the in-memory prune watermark, accepted messages kept in play
+
+### Summary of the third run
+
+- **`member-retention` holds 250/s and 200/s for 6 minutes.** Sustained 250/s finalized **243.1/s** (run 2: 143/s,
+  collapsed within about 20 s); sustained 200/s finalized **196.0/s** (run 2: 108/s, then 69.6/s after a restart).
+  Latency is not flat: the chain alternates between about 400-message blocks every 2 s and short bursts of
+  3,000–4,200-message blocks, so p50 is 11.5–16 s and p95 30–35 s (run 2: p50 34–88 s). The local soft limit
+  answered 2,197 and 1,007 submissions with 429 (0.8 % and 1.4 %); the full-pool 429 was never returned.
+- **No accepted payment or message was lost.** Every 202 was audited on its ingress node with `GET messages/{id}`:
+  all 318,546 accepted payments in `member-retention` (10 ramp steps and both sustained runs) and all 78,750 in the
+  valid `published` steps are `FINAL`. No message was re-sequenced or dropped as stale. The ordered log finalized
+  every accepted message in every step, including those that lost 8,500–13,700 in run 2. `stale_seq`, `pool_full`,
+  `stale_purged`, `own_orphaned`, `own_dropped_stale` and `own_expired` were 0 on all five nodes in every step.
+- **The proposer-only slowdown is gone (#135).** Proposer `a` builds payments at 0.53–0.80 ms a message (p50) in every
+  step, including both sustained runs; in run 2 it was 2.2–6.4 ms in the sustained attempts. With ordered-log ingress
+  on all five nodes, the proposer builds at 0.058–0.065 ms a message; in run 2 it was 0.9–1.6 ms.
+- **The ramp knee moved past 300/s.** At 300/s the chain finalized 294.9/s (run 2: 275.3/s) with p50 4.7–4.8 s (run 2:
+  8.6–9.2 s). At 350/s it finalized 344.2/s with no 429 (run 2: 87.5/s and 13,447 answered 429), p50 11.8–12.8 s.
+- **Ordered log:** VM ingress at 3,000/s finalized 2,414/s with nothing lost (run 2: collapse to 841/s, 8,894 lost).
+  Spread ingress at 1,000 and 2,000/s finalized 964–995/s and 1,559–1,614/s (run 2: 716 and 693/s).
+- **The laptop pair caught up after a partition (#134).** In `published` the laptop went to sleep (lid closed, on
+  battery) at 19:20:19, which cut both laptop nodes off for about 70 minutes while the VM trio kept committing. After
+  the tunnels were restored, `a` and `b` applied the missing certified blocks by catch-up and all five nodes stopped
+  at the same height (550). The same sleep invalidated `published` from 250/s on; see "What did not run".
+- **The remaining limit is the VM members' execution under backlog.** It is about 1.5–1.9 ms a payment in the ramp
+  steps and 2.5–2.9 ms (p50, up to 8 ms) during the large-block bursts of the sustained runs. The certificate then
+  waits for one VM vote, while laptop member `b` validates the same blocks at 0.5–0.6 ms.
+
+### What was run (third run)
+
+| | |
+|---|---|
+| Build | Branch `perf/m4a-wan-cluster` at `d836deec6`: run 2's build plus PR #134 (catch-up rotates peers), PR #135 (MPF proof-prune watermark from memory) and PR #136 (202-accepted messages kept in play: 429 at 75 % pool use for local submissions, stale purge at commit, own orphans re-sequenced under a new id, per-sender ordering lock on inbound messages, the new drop reasons and counters, `GET messages/{id}` with `RESEQUENCED`/410) |
+| ZIP | `yano-x-jvm-0.1.0-pre6.zip`, sha256 `c6c942cdf59ea2eaa4e0731ae996d858c5d5eabd5cfa0e9c9d34199cc123ea50`, built with `-PyanoVersion=0.1.0-pre23-gossip-SNAPSHOT -PyanoJvmDist=…/yano-0.1.0-pre23-gossip.zip -PuseMavenLocal=true` (Yaci `0.5.0-pre18-gossip-31cf9ff-SNAPSHOT`) |
+| Chains | New deployments on DevKit: `wan-retention-3` (seed salt 0x80), `wan-published-3` (0x81), and `orders` (0x83). The shape is the same as run 2: 5 members, threshold 3, 1 s blocks, at most 5,000 messages, pool 10,000 (payments) or 50,000 (`orders`) |
+| Hosts | The same laptop and VM as run 2, with VM nodes at `-Xmx2g`. Laptop 1-minute load average p50 3.7 (max 12.4) in `member-retention` and 2.5 (max 5.3) in the ordered-log runs. Laptop nodes `a` and `b` started from a copy of run 2's synced L1 store, and the VM nodes from `a`'s copy as before |
+| Harness changes | `tp load` writes every 202 (message id, intent id, submit time) to `accepted-<label>-<node>.tsv`. A new `tp audit` asks the ingress node for each id: `GET messages/{id}`, with a fallback to the intent's receipt when the node no longer tracks the id. `load_step` runs it after every step (`audit.tsv`; skipped with `NO_AUDIT`). `drops` also records `messages_resequenced_total` and `own_pending`. `RAMP_GAP_S` sets the idle time between ramp steps. `wan-block-breakdown.py` reports per-message execution by node (`perMessageMs`). `throughput-pilot-report.py` reports the re-sequencing counter and the audits |
+
+### Payments, `member-retention`: run 3 against run 2
+
+| Offered | Run 3 finalized/s, interval (largest block) | Run 3 p50 / p95 (s), `b` / `d` | Run 2 finalized/s, interval | Run 2 p50 / p95 (s), `b` / `d` |
+|---|---|---|---|---|
+| 50 | 49.2, 1.05 s | 1.4 / 2.1, 1.4 / 2.0 | 49.1, 1.14 s | 1.6 / 2.5, 1.6 / 2.6 |
+| 75 | 73.8, 1.10 s | 1.4 / 2.4, 1.4 / 2.4 | 74.3, 1.17 s | 1.6 / 2.9, 1.6 / 2.7 |
+| 100 | 98.5, 1.28 s | 1.6 / 2.9, 1.6 / 2.8 | 98.9, 1.05 s | 1.4 / 2.1, 1.4 / 2.1 |
+| 125 | 123.2, 1.30 s | 1.6 / 3.1, 1.8 / 3.0 | 123.8, 1.43 s | 1.9 / 3.3, 1.8 / 3.2 |
+| 150 | 147.6, 1.57 s | 2.0 / 3.1, 2.0 / 3.3 | 148.1, 1.99 s | 2.4 / 3.3, 2.4 / 3.4 |
+| 175 | 171.5, 1.98 s | 2.4 / 3.3, 2.4 / 3.4 | 172.5, 1.99 s | 2.5 / 3.3, 2.4 / 3.5 |
+| 200 | 197.1, 1.99 s | 2.5 / 3.5, 2.5 / 3.5 | 196.8, 2.08 s | 2.7 / 4.1, 2.7 / 4.3 |
+| 250 | 243.9, 2.01 s | 2.7 / 3.7, 2.9 / 3.7 | 245.8, 2.23 s | 3.1 / 5.1, 3.3 / 5.3 |
+| 300 | **294.9**, 3.07 s (1,540) | **4.7 / 8.2, 4.8 / 8.5** | 275.3, 4.87 s (2,419) | 8.6 / 14.8, 9.2 / 15.4 |
+| 350 | **344.2**, 7.39 s (3,511), no 429 | 11.8 / 16.8, 12.8 / 18.2 | 87.5 (collapse), 13,447 answered 429 | 102 / 179, 23 / 127 |
+| **Sustained 250, 360 s** | **243.1**, 6.79 s (4,245); 2,197 soft-limit 429 | 14.8 / 29.8, 16.1 / 31.4 | 143.0, 13.5 s; 31,668 full-pool 429 | 34 / 139, 37 / 162 |
+| **Sustained 200, 360 s** | **196.0**, 5.27 s (4,209); 1,007 soft-limit 429 | 11.5 / 33.0, 12.3 / 35.2 | 108.0, 20.0 s; 27,705 full-pool 429 (69.6 after a restart) | 83 / 117, 88 / 111 |
+
+Every sampled payment was `ACCEPTED` in every step (900–3,600 samples a step); none timed out. The REST call stayed
+at p95 1–4 ms.
+
+**What the sustained runs look like.** Both start with blocks of about 400 messages every 2 s. Then one slower
+block makes the next one larger, and the larger block runs slower per message on the VM members. During those
+bursts, blocks reach 3,000–4,200 messages and commit 10–14 s after their proposal. The chain then drains back to
+400-message blocks. Sustained 200 spent about half of its 6 minutes in the steady state (blocks of 391–413 messages,
+the proposer committing 1.0–1.3 s after each proposal). There was no view change during either run, apart from the
+one per step that run 2 also had.
+
+### Accepted messages, 429s and drops
+
+| Run, steps | 202 accepted | Audit: final / not final (`DROPPED_STALE`) | 429 soft limit / full pool | `stale_seq` / `pool_full` / `stale_purged` / `own_orphaned` / `resequenced` / `own_dropped_stale` / `own_expired` (all nodes) | Stale sender-seq log lines |
+|---|---|---|---|---|---|
+| `member-retention` ramp 50–350 | 159,750 | 159,750 / **0** | 0 / 0 | 0 / 0 / 0 / 0 / 0 / 0 / 0 | 0 |
+| `member-retention` sustained 250 | 87,803 | 87,803 / **0** | 2,197 / 0 | 0 / 0 / 0 / 0 / 0 / 0 / 0 | 0 |
+| `member-retention` sustained 200 | 70,993 | 70,993 / **0** | 1,007 / 0 | 0 / 0 / 0 / 0 / 0 / 0 / 0 | 0 |
+| `published` ramp 50–200 | 78,750 | 78,750 / **0** | 0 / 0 | 0 / 0 / 0 / 0 / 0 / 0 / 0 | 0 |
+| Ordered log, all 8 steps | 611,220 | every one finalized (counted from the blocks) | 27,754 / 0 (spread 2,000/s for 90 s) | 0 / 0 / 0 / 0 / 0 / 0 / 0 | 0 |
+
+- In run 2, 1,632 accepted payments were lost in `member-retention` above the knee and 1 below it; the ordered log
+  lost 8,512–13,700 a step above saturation. In run 3, no accepted message was lost at any rate.
+- The **soft limit** is what keeps the pools usable. The ingress nodes answer local submissions with 429 at 7,500 of
+  10,000, so relayed copies always have room: `pool_full` stayed at 0 everywhere, where run 2 had 6–46 k per node.
+  The ordered log at spread 2,000/s for 90 s was refused 27,754 times (15 %), all at the soft limit, on every node.
+  In run 2 the same step answered 88,458 times with a full-pool 429 and still lost about 13.7 k.
+- **Re-sequencing never triggered.** With the per-sender ordering lock, no node finalized a later own message before
+  an earlier one, so `own_orphaned`, `resequenced` and `own_dropped_stale` stayed at 0. The re-sequencing path is
+  therefore not exercised by this run. `own_pending` was 0 on every node once each step drained.
+
+### Execution per message and the per-block breakdown
+
+Per-message times are from `wan-block-breakdown.py`'s `perMessageMs`: blocks of at least 50 messages (500 for the
+ordered log), p50. For a member, this is its `Prepared` time after the proposal, less 175 ms of transit for a VM
+member.
+
+| | Proposer `a` | Member `b` (laptop) | Members `c`, `d`, `e` (VM) |
+|---|---|---|---|
+| Payments, run 3 ramp 150–350 | 0.53–0.77 ms | 0.34–0.58 ms | 1.5–2.1 ms |
+| Payments, run 3 sustained 250 / 200 | **0.80 / 0.68 ms** (max 2.4 / 1.7) | 0.57 / 0.51 ms | 2.8–2.9 / 2.5–2.6 ms (max 8.3) |
+| Payments, run 2 ramp (blocks of 400–530) | 0.5–0.8 ms | 0.35–0.57 ms | 1.3–1.9 ms |
+| Payments, run 2 sustained attempts | 2.2–6.4 ms | 0.48 ms | — |
+| Ordered log, run 3 VM ingress | 0.045–0.057 ms | 0.034–0.044 ms | 0.19–0.33 ms |
+| Ordered log, run 3 spread ingress | **0.058–0.065 ms** | 0.046–0.052 ms | 0.36–0.50 ms |
+| Ordered log, run 2 spread ingress | 0.9–1.6 ms | 0.04–0.05 ms | — |
+
+| `member-retention` | 50/s | 200/s | 250/s | 300/s | Sustained 250/s | Sustained 200/s |
+|---|---|---|---|---|---|---|
+| Messages per block, p50 | 50 | 397 | 501 | 893 | 1,254 | 417 |
+| Wait, previous commit to the next block | 0.19 s | 0.65 s | 0.39 s | 0.34 s | 0.43 s | 0.57 s |
+| Proposer execution | 0.03 s | 0.22 s | 0.33 s | 0.67 s | 0.96 s | 0.36 s |
+| VM members `Prepared` after the proposal | 0.41 s | 0.82 s | 0.98 s | 1.62 s | 3.40 s | 1.23 s |
+| VM members committed after the proposal | 0.43 s | 0.91 s | 1.10 s | 1.77 s | 3.68 s | 1.31 s |
+| Proposer committed after the proposal | 0.82 s | 1.14 s | 1.24 s | 1.98 s | 3.83 s | 1.69 s |
+| Run 2, proposer committed after the proposal | 0.85 s | 1.19 s | 1.44 s | — | — | — |
+
+- Every step had one view change, and `d` proposed one block a step; `a` proposed the rest.
+- Certificates now often carry laptop member `b` (`a,b,d` in 22 of 56 sustained-250 blocks), because `b` validates
+  about 5× faster than a VM member. Every certificate still needs one VM vote, since `a` and `b` make only 2 of 3.
+- In bursts, all three nodes slow down per message at once (proposer 0.95, `b` 0.84 and VM members 3.1 ms on a
+  3,291-message block). Ramp-350 blocks of the same size ran at 0.66, 0.47 and 1.4–2.2 ms. The cause was not
+  determined; GC on the 2 GB VM heaps and store compaction (12 GB of app-chain data per node by the end) are
+  candidates.
+
+### Ordered log: run 3 against run 2
+
+| Ingress, offered | Accepted (202) | Finalized/s | Lost | Block interval | p50 / p90 / p99 submit to block (s) | Run 2: finalized/s, lost, p50 |
+|---|---|---|---|---|---|---|
+| VM, 1,000 | 30,000 | 987.5 | 0 | 1.38 s | 0.99 / 1.98 / 2.36 | 962, 0, 0.99 |
+| VM, 2,000 | 60,000 | 2,016.5 | 0 | 1.98 s | 1.27 / 2.10 / 2.37 | 1,901, 0, 1.30 |
+| VM, 3,000 | 89,973 | **2,413.6** | **0** | 2.07 s | 5.16 / 7.75 / 8.83 | 841 (collapse), 8,894, 29.6 |
+| VM, 2,000 for 90 s | 180,000 (no 429) | **1,728.2** | **0** | 2.81 s | 4.64 / 13.1 / 16.2 | 709, 8,512 (78,888 got 429), 56 |
+| all 5, 300 | 9,000 | 287.3 | 0 | 1.36 s | 0.70–1.11 / 1.87–3.28 | 282–298, 0, 1.06–1.39 |
+| all 5, 1,000 | 30,001 | **964–995** | 0 | 1.94 s | 1.01–1.28 / 1.83–2.08 | 716, 0, 7.3–8.5 |
+| all 5, 2,000 | 60,000 | **1,559–1,614** | 0 | 2.96 s | 5.67–6.39 / 8.49–8.93 | 693, 0, 24.7–29.2 |
+| all 5, 2,000 for 90 s | 152,246 (27,754 got the soft-limit 429) | 1,331–1,350 | **0** | 3.69 s | 15.6–17.2 / 27.1–27.7 | 470–584, about 13.7 k (88,458 got 429), 64–81 |
+
+Ranges are the two `LoadGen` instances (VM and laptop share of the rate). CPU at VM 2,000/s: `a` 0.58, `b` 0.56 and
+`c`–`e` 3.0–3.1 cores. At spread 2,000/s: `a` 0.53, `b` 0.53 and `c`–`e` 2.3–2.5.
+
+### Payments, `published` (steps 50–200 only)
+
+| Offered | Run 3 finalized/s, interval | Run 3 p50 / p95 (s), `b` / `d` | Run 2 finalized/s, interval | Run 2 p50 / p95 (s), `b` / `d` |
+|---|---|---|---|---|
+| 50 | 49.2, 1.01 s | 1.4 / 1.8, 1.4 / 1.8 | 49.1, 1.12 s | 1.6 / 2.6, 1.4 / 2.6 |
+| 75 | 73.9, 1.06 s | 1.4 / 2.1, 1.4 / 2.0 | 73.9, 1.13 s | 1.6 / 2.7, 1.6 / 2.6 |
+| 100 | 98.5, 1.08 s | 1.4 / 2.4, 1.6 / 2.4 | 98.4, 1.27 s | 1.6 / 2.9, 1.6 / 2.8 |
+| 125 | 123.1, 1.30 s | 1.7 / 2.9, 1.6 / 3.0 | 123.1, 1.12 s | 1.6 / 2.7, 1.6 / 2.8 |
+| 150 | 145.8, 1.36 s | 1.8 / 3.1, 1.8 / 3.2 | 147.8, 1.66 s | 2.0 / 3.3, 2.0 / 3.3 |
+| 175 | 172.4, 1.95 s | 2.5 / 3.5, 2.6 / 3.6 | 170.0, 2.01 s | 2.5 / 3.5, 2.4 / 3.4 |
+| 200 | 197.1, 2.00 s | 2.6 / 3.5, 2.6 / 3.7 | 197.4, 2.10 s | 2.7 / 4.1, 2.7 / 4.3 |
+
+Below the knee, `published` behaves as in run 2. The fixes matter only under backlog.
+
+### CPU per node (cores)
+
+| Step | a | b | c | d (ingress) | e | Run 2, same step: a / b / c, e / d |
+|---|---|---|---|---|---|---|
+| `member-retention` 250 | 0.30 | 0.35 | 0.78 | 0.85 | 0.74 | 0.33 / 0.41 / 0.69–0.76 / 0.96 |
+| `member-retention` 350 | 0.61 | 1.35 | 1.14 | 3.11 | 1.14 | — |
+| Sustained 250 | 0.48 | 1.15 | 1.05 | 2.45 | 1.04 | — |
+| Sustained 200 | 0.33 | 1.01 | 0.92 | 2.24 | 0.91 | — |
+| `published` 200 | 0.27 | 0.29 | 0.72 | 0.93 | 0.70 | — |
+
+No node is CPU-bound. Ingress `d` takes the most CPU (admission plus relaying), and `b`'s CPU triples under
+backlog. App-chain disk after `member-retention` (about 320,000 payments) was 12 GB per node, about 37 KB a payment.
+
+### Problems found in the third run
+
+1. **Sustained latency still degrades in bursts** (performance). Throughput holds at 250/s and 200/s, but p95 is
+   30–35 s. In the bursts, VM member execution rises from about 1.6 to about 3 ms a payment (up to 8 ms), and every
+   node slows per message at once. The cause is not known yet; the next step is GC logs and store statistics on a VM
+   member during a sustained run.
+2. **An accepted id with no status while it was still pending.** During the laptop's sleep, `b` answered 404 with no
+   `status` for 3,644 ids it had accepted in `published` 250/s, while its `own_pending` gauge read 2,557. The
+   partition and sleep make this inconclusive. All five nodes later converged at the same height, but whether those
+   payments were finalized was not audited before the nodes were stopped. It should be checked under a controlled
+   partition.
+3. **The laptop must stay awake.** A closed lid on battery put it into clamshell sleep, which dropped every SSH
+   tunnel. Run the pilot on AC power with sleep disabled, or with the proposer site on a server.
+
+### What did not run (third run)
+
+The laptop went into clamshell sleep on battery at 19:20:19, during `published` 250/s, and stayed asleep. All its
+SSH connections (the tunnels and the control master) dropped, and the laptop nodes and generator ran only during
+short dark-wake windows.
+
+- **`published` 250 and 300/s and the sustained 200 and 250/s.** The 250/s step is invalid: the VM trio carried the
+  chain without the laptop pair, and `b`'s generator froze. The run was stopped there.
+- **The VM-only (`vmonly`) wedge check.** The script is ready (`console/vmonly-run.sh`: 60 s steps with 15 s idle
+  gaps and a 5 s height tracker of all five nodes), but it needs the laptop pair awake. The unplanned partition in
+  `published` gave some evidence instead: after about 70 minutes cut off, the laptop pair caught up to the VM trio
+  (62 and 59 catch-up log lines on `a` and `b`), where run 2's minority stayed wedged.
+
+### Evidence (third run)
+
+`/Users/satya/work/bloxbean/yano-x-drill-evidence/m4a/wan-cluster/run3/`. `retention/`, `published/` and `orders/` each
+hold:
+
+- `pilot/`: steps, generator outputs, samples, blocks, metrics before and after each step, `stale-seq.tsv`,
+  `resources.tsv` with the laptop's load rows, `engine-<node>.log`, `block-breakdown.json` (`retention`, `orders`),
+  `run3-table.txt` (per-step summary), `audit.tsv` with `audit-<step>-<node>.json(l)` and the gzipped
+  `accepted-<step>-<node>.tsv` (every 202);
+- `member-keys.txt`;
+- the node logs (gzipped) and arguments, with signing keys redacted.
+
+Also: `orders/LoadGen.java`, `orders/pilot/orders-<step>-{vm,lap}.txt`, `console/` (console output and the run
+scripts) and `zip.sha256`.
