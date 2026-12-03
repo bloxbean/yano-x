@@ -2,11 +2,12 @@
 
 `wan-cluster-pilot.sh` repeats the DevKit throughput pilot ([`DEVKIT_THROUGHPUT_PILOT.md`](DEVKIT_THROUGHPUT_PILOT.md))
 on five members at two sites: two on this laptop and three on a remote VM. It is for QA only; every key is a fixed
-public devnet key. This file records the first run (2026-12-02/03). Only the `member-retention` configuration was
-measured. The `published` run and the comparison with the proposer and ingress on the VM did not run; see "What did
-not run".
+public devnet key. It records two runs. The first (2026-12-02/03, build `01d26e3d1`) measured only
+`member-retention`. The second (2026-12-03, build `96c765719`, see "Second run") repeated it on the integrated
+build and added `published`, the VM-only comparison and an ordered-log baseline. **The second run moved the knee from
+about 75/s to about 250/s**, and its sections supersede the first run's conclusions where they differ.
 
-## Summary
+## Summary (first run)
 
 - **Sustained throughput: 74.7 payments/s for 6 minutes** (27,000 payments, every sampled payment `ACCEPTED`), with
   submit-to-final p50 4.5–4.6 s, p95 6.8–7.2 s and max 9.5–10.5 s. The same from both ingress nodes (laptop `b`, VM
@@ -223,7 +224,9 @@ much of the WAN part goes away; it did not run (below).
 5. **The shared SSH control master**: its VM-to-laptop throughput had dropped to about 100 KB/s even without this
    run's tunnels; the run used its own connections.
 
-## What did not run
+## What did not run (first run)
+
+Both items below ran in the second run, on the integrated build that resolved the conflict.
 
 - **`published` mode** (file stores `lap`, `vm` and `mirror`, `min-retrievable` 2, K = 1000) is implemented in
   `wan-cluster-pilot.sh` but was not measured. The final PR #131 head (`108187b71`, four commits after `b6926efc1`,
@@ -247,3 +250,246 @@ Everything is in `/Users/satya/work/bloxbean/yano-x-drill-evidence/m4a/wan-clust
 | `retention/node-*.log.gz`, `node-*.args` | node logs and arguments (signing keys redacted) |
 | `console/` | the console output of each command and the ZIP build log |
 | `zip.sha256`, `pr131-final-conflict.diff` | the ZIP checksum and the unresolved merge conflict |
+
+## Second run (2026-12-03): the integrated build
+
+### Summary of the second run
+
+- **The knee moved from about 75/s to about 250/s.** At 250/s the cluster finalized 245.8/s in `member-retention`
+  and 240.4/s in `published`, with blocks every 2.2–2.5 s and p50 3.1–3.7 s. At 300/s both degrade (block interval
+  4.7–4.9 s, p50 7–9 s). Up to 200/s, p50 is 1.4–2.7 s; the first run's was 2.6 s at 50/s and 5.4 s at 75/s.
+- **Sustained runs.**
+  - `published` held **149.3/s for 6 minutes** (54,000 payments, all `ACCEPTED`), p50 3.3–3.4 s, p95 7.7–8.1 s.
+  - `member-retention` did not hold 250 or 200/s for 6 minutes, although the 90 s steps did. Each sustained
+    attempt went into 5,000-message blocks within the first 20 s, with view changes. The cause is the proposer's
+    block build, which slowed to 2–6 ms a message while the members validated the same blocks at about 0.5 ms; a
+    restart of the proposer did not clear it (see "Problems found").
+- **Per-message execution fell 3–4×.** Payments now take 0.5–0.8 ms per message on the proposer and 1.3–1.9 ms on
+  the VM members; in the first run they took 2.5–3.6 and 2.7–4.5 ms. The wallet Ed25519 speed-up is the main change.
+  The ordered log on the same cluster takes about 0.05 ms on the proposer and 0.14–0.18 ms on the VM members, so a
+  payment still costs **about 10–15× an ordered-log message**.
+- **Ordered-log baseline: no platform regression.** VM ingress at 1,000 and 2,000 msg/s finalized 962 and 1,901
+  msg/s with nothing lost; the 2026-11-25 cluster B gave 984 and 1,969. Spread ingress at 300 msg/s lost **0** of
+  9,000 (the study lost 1,946). The payments limit is the ledger's per-message cost, not the platform.
+- **Stale sender-seq drops below the knee: 1, not 0.** One payment that VM ingress `d` accepted at 175/s in
+  `member-retention` was never finalized (details below). `published` had 0 at every rate. Above the knee
+  (`member-retention` 350/s and the sustained attempts; ordered log at 3,000/s and the 90 s 2,000/s steps), full pools
+  drop relayed copies (`pool_full`), and the later sender-seqs then drop the earlier ones as stale: accepted
+  messages are lost.
+- **The VM-only comparison:** with the proposer and both ingress nodes on the VM, blocks come every 1.0 s and p50 is 0.6–1.0 s up to 175/s, against 1.4–2.5 s across the WAN. But the knee is lower, about 200/s: the VM proposer executes a payment at about 1.4–1.7 ms, twice the laptop proposer's 0.6–0.8 ms. Both laptop nodes also wedged at height 15 during the prepare step and never caught up, even after a restart (see "Problems found").
+
+### What was run
+
+| | |
+|---|---|
+| Build | Branch `perf/m4a-wan-cluster` at `96c765719`: PR #130 (with the composite Seal determinism fix), the final PR #131 reconciled with PR #114 (ordinary messages held back in seq order, priority topics bypass), the gateway validators on julc 0.1.0-pre22 (new script hashes), and the wallet Ed25519 speed-up (one pinned verifier and a parallel per-block pre-pass). Every run in this section used this one build |
+| ZIP | `yano-x-jvm-0.1.0-pre6.zip`, sha256 `45f4a1f1eff386cce43e023b973565e970bb4ac0aeca2a8e1f71e6210c3da910`; Yano `0.1.0-pre23-gossip-SNAPSHOT`, Yaci PR #263 at `31cf9ff` |
+| Chains | Fresh deployments and bootstraps on DevKit: `wan-retention-2` (seed salt 0x76), `wan-published-2` (0x77), `wan-vmonly-2` (0x78), and the ordered-log chain `orders` (0x79). Same shape as the first run: 5 members, threshold 3, 1 s blocks, at most 5,000 messages, pool 10,000 (payments) or 50,000 (`orders`), dedicated ADA and USDM vaults, anchor leader `a` |
+| Laptop | As before; 1-minute load average p50 8.3 (max 27) in `member-retention`, 4.2 (max 6.4) in `published` and 5.5 (max 11) in the ordered-log runs: much quieter than the first run (p50 29.5, max 142) |
+| VM | As before; about 12 GB available at the start (the other services' JVMs had grown), so the VM nodes ran with `-Xmx2g` (first run `-Xmx3g`); RSS peaked at 3.5 GB (`d`, overload) |
+| Tunnels | One SSH connection per cross-site node pair, as in the first run |
+| `published` stores | `lap` and `mirror` on the laptop, `vm` on the VM, `min-retrievable` 2, K = 1000. The first layout (only `lap` on the laptop) could not publish: the leader must reach `min-retrievable` from its own writes before the co-sign round, and the members mirror only what they verify, so the leader now writes two stores and the VM members mirror into `vm` (45 MB, 59 change sets) |
+| Harness changes | `CONFIG=orders` and `orders-init`/`orders-load` (the 2026-11-25 `LoadGen.java`), `CONFIG=vmonly`, per-ingress generators (`INGRESS`), the sampler's laptop load rows and a 5 s cap on `jcmd`, and a fix for the first push of the pending-TTL files |
+
+### Payments results
+
+| Offered | `member-retention` finalized/s, interval | p50 / p95 / max (s), `b` / `d` | `published` finalized/s, interval | p50 / p95 / max (s), `b` / `d` | First run (retention) finalized/s, p50 |
+|---|---|---|---|---|---|
+| 50 | 49.1, 1.14 s | 1.6 / 2.5 / 3.1, 1.6 / 2.6 / 3.2 | 49.1, 1.12 s | 1.6 / 2.6 / 3.1, 1.4 / 2.6 / 3.1 | 49.5, 2.7 |
+| 75 | 74.3, 1.17 s | 1.6 / 2.9 / 3.3, 1.6 / 2.7 / 3.2 | 73.9, 1.13 s | 1.6 / 2.7 / 3.2, 1.6 / 2.6 / 3.1 | 73.5, 5.4 |
+| 100 | 98.9, 1.05 s | 1.4 / 2.1 / 3.3, 1.4 / 2.1 / 3.5 | 98.4, 1.27 s | 1.6 / 2.9 / 3.3, 1.6 / 2.8 / 3.5 | 72.6 (backlog), 25 |
+| 125 | 123.8, 1.43 s | 1.9 / 3.3 / 3.8, 1.8 / 3.2 / 3.7 | 123.1, 1.12 s | 1.6 / 2.7 / 3.3, 1.6 / 2.8 / 3.5 | 116 (drain), 50 |
+| 150 | 148.1, 1.99 s | 2.4 / 3.3 / 3.9, 2.4 / 3.4 / 4.1 | 147.8, 1.66 s | 2.0 / 3.3 / 3.5, 2.0 / 3.3 / 3.7 | 97, 67 |
+| 175 | 172.5, 1.99 s | 2.5 / 3.3 / 3.9, 2.4 / 3.5 / 3.7 | 170.0, 2.01 s | 2.5 / 3.5 / 3.7, 2.4 / 3.4 / 3.9 | — |
+| 200 | 196.8, 2.08 s | 2.7 / 4.1 / 5.6, 2.7 / 4.3 / 6.1 | 197.4, 2.10 s | 2.7 / 4.1 / 5.6, 2.7 / 4.3 / 5.7 | — |
+| 250 | **245.8**, 2.23 s | 3.1 / 5.1 / 5.8, 3.3 / 5.3 / 5.9 | **240.4**, 2.50 s | 3.5 / 5.4 / 7.0, 3.7 / 5.8 / 7.0 | — |
+| 300 | 275.3, 4.87 s (blocks to 2,419) | 8.6 / 14.8 / 16.7, 9.2 / 15.4 / 17.4 | 295.6, 4.71 s (blocks to 3,926) | 7.0 / 17.3 / 21.3, 7.7 / 18.7 / 24.1 | — |
+| 350 | 87.5 (collapse), 13,447 answered 429 | 102 / 179 / 182, 23 / 127 / 130 | — | — | — |
+| Sustained | 250 and 200: collapsed (below) | — | **149.3 for 360 s** (54,000), 2.48 s | **3.3 / 7.7 / 11.3, 3.4 / 8.1 / 11.4** | 74.7 at 75, p50 4.5 |
+
+Every sampled payment was `ACCEPTED` in every ramp step up to 300/s. The 74 samples that timed out at 350/s were
+all final later.
+
+**Deposits** (20 each): L1 block to credited p50 6.0 / 6.0 s (p95 7.0 / 6.9 s) in `member-retention` / `published`,
+as in the first run (5.9 s). **Withdrawals** (10 each, all `PAID`):
+
+| Stage, p50 / max | `member-retention` | `published` | First run (retention) |
+|---|---|---|---|
+| Reservation to the covering anchor confirmed | 6.7 / 11.7 s | 27.1 / 41.5 s | 6.1 / 11.1 s |
+| Anchor confirmed to `Settle` in an L1 block | 112 / 196 s | 16.9 / 21.9 s | 59 / 197 s |
+| Reservation to `PAID` | 128 / 214 s (min 28) | **48.4 / 68.2 s** | 71 / 214 s |
+
+In `member-retention`, one `Settle` that owner `c` submitted (10:34:13) was never included in an L1 block; the
+executor gave up only at its 180 s inclusion timeout (`inclusion-timeout-ms=180000`), and the vault's next
+withdrawals waited behind it. The first run had two such misses. `published` had none and matches the laptop
+pilot's (B) withdrawal times (46.9 s).
+
+**Publication** (`published`; 59 change sets, all on both laptop stores and mirrored to `vm`):
+
+| Measure | WAN run 2 | Laptop pilot (B) |
+|---|---|---|
+| Change set per anchor | p50 701 KB, p95 1.9 MB, max 3.3 MB; p50 10,458 entries | p50 669 KB, p95 1.29 MB |
+| Leader export / write and read-back | p50 317 ms, p95 1,481 ms / p50 5 ms | p50 597 ms / 22 ms |
+| Member verification (export plus read-back) | p50 1,185 ms, p95 13.6 s, max 32.5 s; VM members' export p50 1.3 s (max 30 s), laptop member `b` 0.3 s (max 2.8 s) | p50 1,071 ms, p95 3,394 ms |
+| Anchor cadence | every 30.0 s (p50), 11 blocks | every 30.0 s |
+| Checkpoint | none: the chain reached height 734, below K = 1000 | at height 1009 |
+| Store sizes | `lap` 46.7 MB, `mirror` 46.7 MB, `vm` 45 MB | 67.3 MB per store |
+
+### Drops (stale sender-seq, `pool_full`)
+
+| Run, steps | Stale sender-seq lines a / b / c / d / e | `pool_full` drops | Accepted but never finalized |
+|---|---|---|---|
+| `member-retention` 50–150, 250, 300 | 0 | 0 | 0 |
+| `member-retention` 175–200 | 1 message (dropped on a, b, c, e) | 0 | **1** (ingress `d`) |
+| `member-retention` 350 | 0 / 1 / 0 / 0 / 0 | 6,480–46,173 per node over 350 and the sustained attempts (the ingress counts include the 429 answers) | 1,630 of `d`'s and 2 of `b`'s accepted payments, over 350/s and the sustained attempts |
+| `member-retention` sustained 250 | 1 / 2 / 70 / 0 / 144 | | |
+| `published`, every step and the sustained run | 0 | 0 | 0 |
+| VM-only (`vmonly`) | 0 on every node | 5–99 k a step on the wedged laptop nodes (their pools are full); 0 on c, d, e up to 250/s, 825 and 917 on d and e at 300/s | not counted (no stale drops)
+
+The loss below the knee: message `bd55c0c6…` from ingress `d` with sender-seq …777811 is missing from block 408
+(10:06:37, the 175/s step), which carries `d`'s …777810 and …777812. Later, four nodes dropped it as stale when
+peers re-offered it. It never reached the proposer before …777812 did. Every member relays every message, so `d`'s
+messages reach the proposer by several paths, and the per-link FIFO of PR #131 cannot order them across paths.
+That is the likely cause; it was not confirmed with packet-level evidence. Above the knee the mechanism is the
+known one: a full pool on a member drops a relayed copy (`pool_full`), and the next block's later sender-seq makes
+the gap permanent.
+
+### Per-block breakdown
+
+Proposer `a` (laptop) built nearly every block below the knee (one view change per step).
+
+| | Retention 50/s | Retention 200/s | Retention 250/s | Published 200/s | Published 250/s | Published sustained 150/s |
+|---|---|---|---|---|---|---|
+| Messages per block, p50 | 51 | 398 | 499 | 401 | 533 | 303 |
+| Wait, previous commit to the next block | 0.19 s | 0.56 s | 0.32 s | 0.62 s | 0.50 s | 0.46 s |
+| Proposer execution | 0.03 s | 0.29 s | 0.39 s | 0.21 s | 0.28 s | 0.27 s |
+| VM members `Prepared` after the proposal | 0.44 s | 0.86 s | 1.14 s | 0.94 s | 1.55 s | 1.10 s |
+| VM members committed after the proposal | 0.47 s | 0.95 s | 1.23 s | 1.03 s | 1.69 s | 1.16 s |
+| Proposer committed after the proposal | 0.85 s | 1.19 s | 1.44 s | 1.19 s | 1.76 s | 1.37 s |
+| Submit to the including block, ingress `b` / `d` | 0.58 / 0.96 s | 1.05 / 1.32 s | 1.14 / 1.40 s | 1.06 / 1.27 s | 1.28 / 1.56 s | 1.24 / 1.54 s |
+
+Execution per message (a remote member's `Prepared` time after the proposal, less 175 ms of transit):
+
+| | Proposer `a` | Member `b` (laptop) | Members `c`, `d`, `e` (VM) |
+|---|---|---|---|
+| Payments, run 2 (blocks of 400–530) | 0.5–0.8 ms | 0.35–0.57 ms | 1.3–1.9 ms |
+| Payments, run 1 (blocks of about 300) | 2.5–3.6 ms | 1.2–1.9 ms | 2.7–3.1 ms |
+| Ordered log, run 2 (blocks of about 4,000) | 0.05 ms | 0.04 ms | 0.14–0.18 ms |
+
+**What the interval is made of at 250/s in `member-retention`** (2.23 s): about 0.3 s waiting for the next tick,
+0.4 s proposer execution, about 0.2 s transit out, about 1.0 s VM member execution, and 0.2 s for the VM votes to
+reach the proposer. The VM members' execution is now the largest part: they are on the certificate's path (the
+certificate is the proposer and two VM members), and the QEMU CPU executes a payment about 2.5–3.5× slower than the
+laptop. The VM-to-laptop queueing that cost about 0.8 s a block in the first run is down to about 0.2 s at 250/s:
+less gossip per payment-second and the reconciled #131/#114 links.
+
+**CPU per node** (`member-retention`, 250/s): `a` 0.33 cores (1.8 CPU-s per 1,000 payments), `b` 0.41 (2.2),
+`c`/`e` 0.69–0.76 (3.5–3.9), `d` 0.96 (4.9, ingress); generators 0.15 (laptop) and 0.30 (VM). `published` at 250/s:
+`a` 0.29, `b` 0.33, VM members 0.87–1.09 cores. No node is CPU-bound; the engine threads were parked in 17 and
+18 of 20 thread dumps of `a` and `d` at 250/s.
+
+### Ordered-log baseline
+
+The 2026-11-25 perf template exactly: chain `orders` (audit-log recipe: `ordered-log`, fixed sequencer), 1 s blocks,
+at most 5,000 messages, pool 50,000; node-signed 128-byte messages over REST from the study's `LoadGen.java`
+(concurrency 128, sample 50); 30 s steps, plus 90 s steps at 2,000. It is a separate orders-only deployment on the
+same five hosts (the same ports range, tunnels and threshold 3), run with no payments load.
+
+| Ingress, offered | Accepted (202) | Finalized/s | Lost | Stale drops added | Block interval | msgs/block | p50 / p90 / p99 submit to block | 2026-11-25 |
+|---|---|---|---|---|---|---|---|---|
+| VM (c, d, e), 1,000 | 30,000 | 962 | 0 | 0 | 1.36 s | 1,250 | 0.99 / 2.05 / 2.42 s | B: 984; C: 993 |
+| VM, 2,000 | 60,000 | 1,901 | 0 | 0 | 1.97 s | 3,529 | 1.30 / 2.14 / 2.43 s | B: 1,969; C: 1,986 |
+| VM, 3,000 | 90,000 | 841 (collapse) | 8,894 | 6.0–8.9 k per node | 6.0 s | 4,771 | 29.6 / 61.8 / 68.8 s | B: 2,953; C: 2,483 (a repeat collapsed, about 24 k lost) |
+| VM, 2,000 for 90 s | 101,113 (78,888 got 429) | 709 | 8,512 | 3.9–6.8 k | 6.5 s | 4,410 | 56 / 74 / 76 s | — |
+| all 5 (3/5 VM, 2/5 laptop), 300 | 9,000 | 282–298 | **0** | **0** | 2.0 s | about 530 | 1.06–1.39 / 1.8–2.2 s | B, spread: 1,946 of 9,000 lost |
+| all 5, 1,000 | 30,000 | 716 | 0 | 0 | 6.0 s | 3,750 | 7.3–8.5 / 13.7–14.1 s | — |
+| all 5, 2,000 | 60,000 | 693 | 0 | 0 | 7.2 s | 4,615 | 24.7–29.2 / 49.5–52.3 s | — |
+| all 5, 2,000 for 90 s | 91,542 (88,458 got 429) | 470–584 | about 13.7 k | 0.6–12.9 k | 7.7–9.8 s | about 4,300 | 64–81 / 83–91 s | — |
+
+- **No platform regression.** VM ingress matches the study up to 2,000 msg/s; spread ingress no longer loses
+  messages below saturation (#114 and #131). The cluster differs from the study's: 5 members with threshold 3, a
+  proposer on the laptop (each certificate needs a VM vote over the WAN, so a round is about 0.9–1.5 s against
+  0.5 s), and loss-limited VM-to-laptop flows. It saturates near 2,000 msg/s for 90 s, where cluster C held 2,483
+  for 30 s.
+- **Above saturation messages are still lost** (`pool_full` drops of relayed copies, then stale sender-seq), as in
+  the study's repeat cluster C run.
+- **When the proposer also takes REST ingress, its block build slows about 20–30×**: 0.9–1.6 ms a message (547 ms
+  for 608; 7.1 s for 4,484) against 0.05 ms with VM-only ingress, while laptop member `b`, which also takes
+  ingress, stays at 0.04–0.05 ms. That caps spread ingress at about 700 msg/s. The sustained payments collapses show
+  the same proposer-only slowdown (below). Not root-caused.
+
+### VM-only comparison (`CONFIG=vmonly`: proposer `c`, ingress `d` and `e`, `member-retention`)
+
+| Offered | Finalized/s | Block interval | Largest block | p50 / p95 / max (s), `d` / `e` | Same rate across the WAN (`member-retention`, run 2), p50 |
+|---|---|---|---|---|---|
+| 50 | 49.6 | 1.00 s | 50 | 0.61 / 1.02 / 1.04, 0.62 / 1.02 / 1.05 | 1.6 s |
+| 75 | 74.7 | 1.00 s | 76 | 0.82 / 1.23 / 1.24, 0.82 / 1.23 / 1.24 | 1.6 s |
+| 100 | 99.2 | 1.00 s | 101 | 0.82 / 1.22 / 1.24, 0.82 / 1.22 / 1.24 | 1.4 s |
+| 125 | 123.6 | 1.00 s | 127 | 1.01 / 1.42 / 1.44, 0.82 / 1.42 / 1.64 | 1.8–1.9 s |
+| 150 | 149.3 | 1.00 s | 151 | 0.82 / 1.42 / 1.64, 1.02 / 1.42 / 1.63 | 2.4 s |
+| 175 | 173.6 | 1.00 s | 176 | 1.02 / 1.62 / 1.83, 1.03 / 1.62 / 1.83 | 2.4–2.5 s |
+| 200 | 198.7 | 1.25 s | 401 | 1.42 / 3.26 / 3.88, 1.42 / 3.26 / 3.88 | 2.7 s |
+| 250 | 231.2 | 2.24 s | 2,003 | 3.27 / 13.7 / 16.5, 3.28 / 13.9 / 16.7 | 3.1–3.3 s |
+| 300 | 225.7 (collapse) | 11.5 s | 5,000 | 30.4 / 102 / 104, 30.2 / 101 / 106 | 8.6–9.2 s |
+
+The 350/s step was stopped. Every sampled payment was `ACCEPTED` up to 250/s; at 300/s 843 of 900 samples were final
+within 180 s.
+
+Per-block breakdown (proposer `c`, certificate always `c`, `d`, `e`):
+
+| | 50/s | 150/s | 200/s | 250/s |
+|---|---|---|---|---|
+| Messages per block, p50 | 50 | 150 | 200 | 500 |
+| Wait, previous commit to the next block | 0.87 s | 0.63 s | 0.48 s | 0.60 s |
+| Proposer `c` execution | 0.06 s | 0.19 s | 0.37 s | 0.71 s |
+| Members `d`, `e` `Prepared` after the proposal | 0.05 s | 0.13 s | 0.28 s | 0.49 s |
+| Proposer committed after the proposal | 0.07 s | 0.18 s | 0.34 s | 0.60 s |
+
+- **The WAN costs about 0.5–1 s of latency a payment**: below the knee the certificate comes 0.07–0.6 s after the
+  proposal on the VM, against 0.85–1.44 s across the WAN, and the blocks keep to the 1 s tick.
+- **But the throughput knee is lower on the VM** (about 200/s against about 250/s), because the VM proposer
+  executes a payment in about 1.4–1.7 ms (0.71 s for 500 messages) and the members validate in about 1.0–1.1 ms,
+  against 0.6–0.8 ms for the laptop proposer. Placing the proposer on the faster host is worth more than removing
+  the WAN round trip.
+- CPU at 250/s: `c` 0.87 cores (4.1 CPU-s per 1,000 payments), `d` 1.27 and `e` 1.41 (ingress, 6.0–6.6), the VM
+  generator 0.33; the wedged laptop nodes 0.27 each.
+- No deposits or withdrawals were measured on this chain: its anchor leader `a` was wedged at height 15, so no
+  anchor covered a reservation.
+
+
+### Problems found in the second run
+
+1. **The proposer's block build slows down under sustained load** (performance, not root-caused). In each
+   `member-retention` sustained attempt the proposer `a` built blocks at 2.2 ms (sustained 250) and then 6.4 ms a
+   message (sustained 200: 324 messages in 2.07 s), while member `b` validated the same blocks at 0.48 ms; the
+   ramp steps before them built at 0.6–0.8 ms. Blocks grew past the 10 s round, the members changed views, and the
+   chain ran 5,000-message blocks with 429s until the load stopped. Restarting `a` did not help (the third attempt
+   built at 6.4 ms a message from its first block). The ordered log shows the same proposer-only slowdown when the
+   proposer takes REST ingress. Candidates: the proposer's admission of its pool for the block (topic rules and the
+   kernel's intent checks against a state of about 450,000 payments), or the pre-pass futures it waits on while
+   gossip verification fills the same executor. A profile of the proposer during a sustained run is the next step.
+2. **Accepted payments are lost** above the knee (`pool_full` of relayed copies, then stale sender-seq: 1,632 in
+   `member-retention`), and **one below it** (`d`, 175/s), probably by multi-path relay overtaking.
+3. **A remote owner's `Settle` can miss L1 and stall a vault for 180 s** (`inclusion-timeout-ms`), once in
+   `member-retention` (twice in the first run). Not investigated.
+4. **Remote member verification of a change set** takes up to 30 s on the VM (export), against 3 s on the laptop.
+5. **A minority of members can wedge for good** (liveness). In `vmonly`, while the prepare step funded the senders
+   (12:20), the two laptop members prepared a view-1 block at height 16 that the VM members did not commit. They then
+   logged "Cert notice for height 16 but no matching pending round (catch-up arrives in M4)" for every later block,
+   stayed at height 15 for the whole run (the VM members reached 688), and stayed there after a restart ("Locked
+   proposal at height 16 has expired — partial round cannot be re-gossiped"). The VM trio still met threshold 3, but
+   with no spare vote, and the anchor leader `a` was among the wedged nodes. Under the 300/s overload the trio then
+   timed out rounds with "1 of 3 prepares" and nearly stopped. A member that falls behind a committed height has no
+   catch-up in this build.
+6. **`published` needs the leader to write `min-retrievable` stores itself**: with only one store on the leader's
+   site, no change set was ever published (`read back from 1 of 2 required stores`), so the store layout was changed.
+
+### Evidence (second run)
+
+`/Users/satya/work/bloxbean/yano-x-drill-evidence/m4a/wan-cluster/run2/`: `retention/`, `published/`, `vmonly/`
+and `orders/` each hold `pilot/` (steps, generator outputs, samples, blocks, metrics and stale counts per step,
+`resources.tsv` with the laptop's load rows, `report.json`, `block-breakdown.json`, `engine-<node>.log`) and the
+node logs and arguments (signing keys redacted). Also: `retention/pilot/sustain-200-first/` (the first 200/s
+attempt), `retention/pilot/finalized-seqs.txt` (every finalized sender-seq, for the loss analysis),
+`retention/pilot/jstack/`, `orders/LoadGen.java`, `orders/pilot/orders-<step>-{vm,lap}.txt` (the LoadGen output),
+`console/`, and `zip.sha256`.

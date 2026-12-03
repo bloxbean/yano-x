@@ -2,14 +2,14 @@
 # The WAN cluster pilot of the asset-payments chain (ADR-059 M4a; QA only, every key is a fixed public devnet key).
 # The DevKit throughput pilot (devkit-throughput-pilot.sh, DEVKIT_THROUGHPUT_PILOT.md) on five members at two sites:
 #   a, b   this machine (a proposes and anchors; b relays exits and takes the local half of the load)
-#   c, d, e  a remote Linux host reached over SSH (c owns settlement; d takes the remote half of the load; e writes
-#          the mirror store in `published`)
+#   c, d, e  a remote Linux host reached over SSH (c owns settlement; d takes the remote half of the load)
+# In `published`, stores lap and mirror are on this machine and vm on the remote host (see the CONFIG block).
 # The L1 is the Yaci DevKit on this machine; the remote nodes reach its node-to-node port, Yaci Store and this site's
 # nodes through SSH reverse forwards (-R), and this machine reaches the remote nodes through local forwards (-L). Each
 # cross-site node pair has its own SSH connection (pair_local, pair_remote); HTTP, DevKit and the stores share one
 # more, and commands use the control master VM_CP. Threshold 3 of 5. Results are in WAN_CLUSTER_PILOT.md.
 #
-#   CONFIG=<retention|published|vmonly> DIST=<unpacked yano-x-jvm> RUN=<state dir> [GW=<launcher>] wan-cluster-pilot.sh <cmd>
+#   CONFIG=<retention|published|vmonly|orders> DIST=<unpacked yano-x-jvm> RUN=<state dir> [GW=<launcher>] wan-cluster-pilot.sh <cmd>
 #
 # Commands (as in devkit-throughput-pilot.sh, plus the remote site):
 #   vm-setup         copy the distribution and the load tool to the remote host (once per build)
@@ -26,7 +26,7 @@
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 : "${DIST:?DIST must be an unpacked yano-x-jvm distribution}" "${RUN:?RUN must be a state directory}"
-: "${CONFIG:?CONFIG must be retention, published or vmonly}"
+: "${CONFIG:?CONFIG must be retention, published, vmonly or orders}"
 mkdir -p "$RUN"
 RUN=$(cd "$RUN" && pwd)
 export JAR=$DIST/yano.jar
@@ -51,15 +51,20 @@ case $CONFIG in
           export GW_DA_MODE=member-retention PAIR_REMOTE_BASE=23880 ;;
   published) BASE=7580; N2N=13880; SALT=74; export GW_DA_MODE=published GW_DA_K=${GW_DA_K:-1000}
              export GW_PUB_MIN_RETRIEVABLE=${GW_PUB_MIN_RETRIEVABLE:-2} GW_PUB_NODES=abcde
-             # One file store per site plus a mirror: lap (here), vm (remote) and mirror (remote, written by e).
-             # Each node writes the stores on its own disk and reads the other site's over HTTP.
+             # One file store per site plus a mirror: lap and mirror here, vm at the remote site. The anchor leader (a)
+             # must reach min-retrievable 2 before its co-sign round, so it writes two stores itself (lap, mirror);
+             # the remote members read those over HTTP and mirror into vm. Each node writes only its own disk.
              LAP=lap=file-url:http://localhost:$LAP_STORES_PORT/lap
+             MIR=mirror=file-url:http://localhost:$LAP_STORES_PORT/mirror
              VMS=vm=file-url:http://localhost:$VM_STORES_PORT/vm
-             MIR=mirror=file-url:http://localhost:$VM_STORES_PORT/mirror
-             export GW_PUB_STORES_A="lap=file:$RUN/stores/lap,$VMS,$MIR" GW_PUB_STORES_B="lap=file:$RUN/stores/lap,$VMS,$MIR"
-             export GW_PUB_STORES_C="$LAP,vm=file:$RUN/stores/vm,$MIR" GW_PUB_STORES_D="$LAP,vm=file:$RUN/stores/vm,$MIR"
-             export GW_PUB_STORES_E="$LAP,vm=file:$RUN/stores/vm,mirror=file:$RUN/stores/mirror" ;;
-  *) echo "CONFIG must be retention, published or vmonly" >&2; exit 2 ;;
+             export GW_PUB_STORES_A="lap=file:$RUN/stores/lap,mirror=file:$RUN/stores/mirror,$VMS"
+             export GW_PUB_STORES_B="$GW_PUB_STORES_A"
+             export GW_PUB_STORES_C="$LAP,$MIR,vm=file:$RUN/stores/vm" GW_PUB_STORES_D="$LAP,$MIR,vm=file:$RUN/stores/vm"
+             export GW_PUB_STORES_E="$LAP,$MIR,vm=file:$RUN/stores/vm" ;;
+  # The ordered-log baseline: the 2026-11-25 study's "orders" chain (audit-log recipe: ordered-log, fixed sequencer,
+  # 1 s blocks, at most 5,000 messages a block, pool 50,000) on the same five nodes, no payments chain, no anchoring.
+  orders) BASE=7585; N2N=13885; SALT=79; ORDERS=1; export PAIR_REMOTE_BASE=23890 ;;
+  *) echo "CONFIG must be retention, published, vmonly or orders" >&2; exit 2 ;;
 esac
 export GW_RECEIPTS_RETENTION=${GW_RECEIPTS_RETENTION:-365}
 export HTTP_A=$BASE HTTP_B=$((BASE + 1)) HTTP_C=$((BASE + 2)) HTTP_D=$((BASE + 3)) HTTP_E=$((BASE + 4))
@@ -82,6 +87,7 @@ SUSTAIN_S=${SUSTAIN_S:-360}
 SAMPLE_PER_S=${SAMPLE_PER_S:-5}
 OUT=${PILOT_OUT:-$RUN/pilot}
 VM_OUT=$VM_RUN/pilot
+LOADGEN=${LOADGEN:-}   # the 2026-11-25 study's LoadGen.java (orders-load)
 mkdir -p "$OUT"
 
 # ------------------------------------------------------------------ the remote host
@@ -162,7 +168,7 @@ tunnels() { # <forward|cancel>
 store_servers() { # <start|stop>: each site serves its own stores read-only over HTTP (published only)
   [ "$CONFIG" = published ] || return 0
   if [ "$1" = start ]; then
-    mkdir -p "$RUN/stores/lap"
+    mkdir -p "$RUN/stores/lap" "$RUN/stores/mirror"
     if ! { [ -f "$RUN/stores-http.pid" ] && kill -0 "$(cat "$RUN/stores-http.pid")" 2>/dev/null; }; then
       perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV or die' python3 -m http.server "$LAP_STORES_PORT" --bind 127.0.0.1 --directory "$RUN/stores" > "$RUN/stores-http.log" 2>&1 &
       echo $! > "$RUN/stores-http.pid"
@@ -227,9 +233,21 @@ l1_args() { # <node>: DevKit is L1 (the remote site reaches its node-to-node por
   else echo "-Dyano.remote.host=localhost -Dyano.remote.port=$DEVKIT_PORT"; fi
 }
 
+orders_args() { # <node> <peers>: one ordered-log chain "orders" (chains[0]), as the 2026-11-25 perf template
+  local c="yano.app-chain.chains[0]"
+  printf '%s\n' "-Dyano.app-chain.enabled=true" "-Dyano.app-chain.storage.path=$RUN/$1/appchain" \
+    "-Dyano.app-chain.api.keys=$APIKEY" "-D$c.chain-id=orders" "-D$c.state-machine=ordered-log" \
+    "-D$c.signing-key=$(seed_of "$1")" "-D$c.members=$PUB_A,$PUB_B,$PUB_C,$PUB_D,$PUB_E" "-D$c.peers=$2" \
+    "-D$c.sequencer.proposer=$(pub_of "$PROPOSER")" "-D$c.threshold=$THRESHOLD" "-D$c.block.interval-ms=1000" \
+    "-D$c.block.max-messages=5000" "-D$c.pool.max-messages=50000" "-D$c.l1.stability-depth=4" \
+    "-D$c.state.commitment-profile=mpf-blake2b256-v1" "-D$c.state.format-fingerprint=$FPRINT" \
+    "-D$c.state.genesis-id=$GENID"
+}
+
 app_args() { # <node>
   local n=$1 peers="" m T; T=$(cat "$RUN/genesis-time-ms")
   for m in $NODES; do [ "$m" = "$n" ] || peers="${peers:+$peers,}localhost:$(peer_port "$n" "$m")"; done
+  if [ -n "${ORDERS:-}" ]; then orders_args "$n" "$peers"; return; fi
   cat <<EOF
 -Dyano.app-chain.enabled=true
 -Dyano.app-chain.chain-id=$(grep '^chain-id=' "$GW_DIR/deploy.properties" | cut -d= -f2)
@@ -321,7 +339,7 @@ node_grep() { # <node> <pattern>: the node's log lines that match (grepped where
 push_gw_dir() { # [all]: the deployment record and wallet key files the remote nodes and the remote tool read; the
   # remote nodes' own pending-TTL files only with "all" (before their first start), since they update them
   local keep=(--exclude 'node-*-pending-ttl*'); [ "${1:-}" = all ] && keep=()
-  COPYFILE_DISABLE=1 tar --no-mac-metadata -C "$RUN" --exclude '._*' "${keep[@]}" -czf - gw genesis genesis-time-ms l1-genesis-id \
+  COPYFILE_DISABLE=1 tar --no-mac-metadata -C "$RUN" --exclude '._*' ${keep[@]+"${keep[@]}"} -czf - gw genesis genesis-time-ms l1-genesis-id \
     | vm "sudo -n su - app -c 'mkdir -p $VM_RUN && tar --warning=no-unknown-keyword -xzf - -C $VM_RUN'"
 }
 
@@ -406,7 +424,8 @@ deploy() {
 }
 
 # ------------------------------------------------------------------ measurements
-app_height() { curl -s "http://localhost:$HTTP_A/api/v1/app-chain/status" | jq -r '.tipHeight // 0'; }
+# Heights and block summaries come from the proposer (a minority site can fall behind; see WAN_CLUSTER_PILOT.md).
+app_height() { curl -s "http://localhost:$(http_port "$PROPOSER")/api/v1/app-chain/status" | jq -r '.tipHeight // 0'; }
 
 wait_receipt() { # <intentId> [timeout_s]: until the receipt is indexed on A
   local i; for i in $(seq 1 $(( ${2:-120} * 2 ))); do
@@ -490,7 +509,7 @@ load_step() { # <rate> <seconds> <label>: half the rate to each ingress node (IN
   done
   wait "${pids[@]}"
   sleep 5; h1=$(app_height)
-  gw tp blocks "$h0" "$h1" "$OUT/blocks-$label.jsonl"
+  GW_APP=http://localhost:$(http_port "$PROPOSER")/api/v1/app-chain/ gw tp blocks "$h0" "$h1" "$OUT/blocks-$label.jsonl"
   drops "$label-after"
   summarize "$label"
 }
@@ -566,12 +585,16 @@ pubstats() { # change sets and checkpoints in store lap, and the publication log
 sampler() { # every 10 s: per local node and generator, CPU %, cumulative CPU, RSS, heap used, app-chain disk, height
   while true; do
     local t; t=$(date +%s)
+    # The laptop's 1-minute load average as its own row (node "load"), since other work shares this machine.
+    printf '%s\tload\t%s\n' "$t" "$(sysctl -n vm.loadavg | awk '{print $2}')" >> "$OUT/resources.tsv"
     for n in $LOCAL_NODES; do
       local pid; pid=$(cat "$RUN/node-$n.pid" 2>/dev/null) || continue
       kill -0 "$pid" 2>/dev/null || continue
       local ps heap disk h
+      # Each row carries the time of its own ps, and jcmd gets 5 s: on a loaded machine it can stall for minutes.
+      t=$(date +%s)
       ps=$(ps -o %cpu=,time=,rss= -p "$pid" | awk '{print $1"\t"$2"\t"$3}')
-      heap=$(jcmd "$pid" GC.heap_info 2>/dev/null | awk '/garbage-first heap|total/ { for (i=1;i<=NF;i++) if ($i == "used") { print $(i+1); exit } }')
+      heap=$(perl -e 'alarm 5; exec @ARGV' jcmd "$pid" GC.heap_info 2>/dev/null | awk '/garbage-first heap|total/ { for (i=1;i<=NF;i++) if ($i == "used") { print $(i+1); exit } }')
       disk=$(du -sk "$RUN/$n/appchain" 2>/dev/null | cut -f1)
       h=$(curl -s -m 2 "http://localhost:$(http_port $n)/api/v1/app-chain/status" | jq -r '.tipHeight // ""')
       printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$t" "$n" "$ps" "$heap" "$disk" "$h" >> "$OUT/resources.tsv"
@@ -662,6 +685,29 @@ case "${1:-}" in
     vmrun "> $VM_OUT/resources.tsv"
     for n in $REMOTE_NODES; do vmget "$VM_RUN/node-$n.log" > "$RUN/node-$n.log"; done
     ;;
+  orders-init) # <laptop RUN> <remote RUN>: the five nodes start from L1 stores a synced deployment left (stopped)
+    [ -n "${ORDERS:-}" ] || { echo "orders-init is for CONFIG=orders" >&2; exit 2; }
+    for n in $LOCAL_NODES; do mkdir -p "$RUN/$n"; cp -R "$2/a/chainstate" "$RUN/$n/"; done
+    vmrun "for n in $REMOTE_NODES; do mkdir -p $VM_RUN/\$n && cp -a $3/c/chainstate $VM_RUN/\$n/; done; du -sh $VM_RUN/c/chainstate"
+    vmput "$LOADGEN" "$VM_ROOT/LoadGen.java"
+    touch "$RUN/deployed" ;;
+  orders-load) # <label> <seconds> <rate> <vm|all>: the study's LoadGen (log mode, 128 B, concurrency 128, sample 50)
+    # on the ingress nodes' own site: vm = c, d, e round-robin; all = c, d, e (3/5 of the rate) and a, b (2/5)
+    label=$2 secs=$3 rate=$4 set=$5
+    drops "$label-before"
+    vt="http://127.0.0.1:$HTTP_C,http://127.0.0.1:$HTTP_D,http://127.0.0.1:$HTTP_E"
+    vr=$rate; [ "$set" = all ] && vr=$(( rate * 3 / 5 ))
+    lg="--chain orders --mode log --duration $secs --concurrency 128 --size 128 --sample 50 --api-key $APIKEY"
+    vmrun "cd $VM_ROOT && $VM_JAVA_HOME/bin/java -Xmx2g LoadGen.java --targets $vt --rate $vr $lg" \
+      > "$OUT/orders-$label-vm.txt" 2>&1 &
+    vp=$!
+    if [ "$set" = all ]; then
+      (cd "$OUT" && java -Xmx2g "$LOADGEN" --targets "http://127.0.0.1:$HTTP_A,http://127.0.0.1:$HTTP_B" \
+        --rate $(( rate * 2 / 5 )) $lg) > "$OUT/orders-$label-lap.txt" 2>&1
+    fi
+    wait $vp
+    drops "$label-after"
+    grep -h "RESULT\|finalized\|latency\|drained" "$OUT"/orders-$label-*.txt ;;
   stop) for n in $NODES; do stop_node $n; done; store_servers stop ;;
   status)
     echo "DevKit slot $(devkit_slot)"
