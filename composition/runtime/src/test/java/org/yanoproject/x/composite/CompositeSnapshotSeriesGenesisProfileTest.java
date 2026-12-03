@@ -23,6 +23,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Authenticated snapshot declarations feed the genesis-pinned state-commitment identity, so they come
@@ -35,6 +36,10 @@ class CompositeSnapshotSeriesGenesisProfileTest {
             "records", "1", List.of(RECORDS));
     private static final CompositeProfile DORMANT = CompositeProfile.of(
             "records-audited", "2", List.of(RECORDS, AUDIT));
+    private static final ComponentDescriptor RECORDS_V2 = new ComponentDescriptor("records", "2.0.0",
+            "config", "records-state-v1", 1, 0, List.of("records.v2"), List.of("get"), 1);
+    private static final CompositeProfile REPLACEMENT = CompositeProfile.of(
+            "records-next", "2", List.of(RECORDS_V2));
 
     @Test
     void dormantEntryAddingASnapshotSeriesDoesNotChangeTheDeclarations() {
@@ -48,10 +53,48 @@ class CompositeSnapshotSeriesGenesisProfileTest {
         assertThat(sourceIds(withDormant)).isEqualTo(sourceIds(genesisOnly));
     }
 
-    private static CompositeStateMachine machine(boolean withDormant) {
-        AppChainConsensusProfile limits = AppChainTestProfiles.fromSettings(Map.of(
+    @Test
+    void dormantEntryRedeclaringAGenesisSeriesDifferentlyIsRefusedAtConstruction() {
+        assertThatThrownBy(() -> replacementMachine(
+                new SnapshotComponent("daily", 20, "blake2b256@daily-source-v1")))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("incompatible authenticated snapshot declaration: records.daily");
+    }
+
+    @Test
+    void dormantEntryRedeclaringAGenesisVerifierDifferentlyIsRefusedAtConstruction() {
+        assertThatThrownBy(() -> replacementMachine(
+                new SnapshotComponent("daily", 10, "other-semantics")))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("incompatible authenticated snapshot source verifier: records.daily");
+    }
+
+    @Test
+    void dormantEntryRedeclaringAGenesisSeriesIdenticallyIsAccepted() {
+        CompositeStateMachine machine = replacementMachine(new SnapshotComponent("daily"));
+
+        assertThat(machine.authenticatedSnapshotSeries())
+                .isEqualTo(machine(false).authenticatedSnapshotSeries());
+        assertThat(sourceIds(machine)).containsExactly("records.daily");
+    }
+
+    /** Genesis records v1 plus a dormant profile replacing it with records v2 (same component namespace). */
+    private static CompositeStateMachine replacementMachine(SnapshotComponent next) {
+        List<CompositeProfileCatalog.Entry> entries = List.of(
+                new CompositeProfileCatalog.Entry(GENESIS, List.of(new SnapshotComponent("daily")), List.of()),
+                new CompositeProfileCatalog.Entry(REPLACEMENT, List.of(next), List.of()));
+        return CompositeStateMachine.create(context(limits()),
+                new CompositeProfileCatalog(entries, 4, 3), GENESIS.digest());
+    }
+
+    private static AppChainConsensusProfile limits() {
+        return AppChainTestProfiles.fromSettings(Map.of(
                 "effects.enabled", "true", "effects.max-per-block", "4",
                 "effects.result-window-blocks", "3"));
+    }
+
+    private static CompositeStateMachine machine(boolean withDormant) {
+        AppChainConsensusProfile limits = limits();
         SnapshotComponent records = new SnapshotComponent("daily");
         List<CompositeProfileCatalog.Entry> entries = new ArrayList<>();
         // Supplied first; the catalog canonicalizes entries by digest either way.
@@ -103,9 +146,17 @@ class CompositeSnapshotSeriesGenesisProfileTest {
     /** A component declaring one off-chain snapshot series with its matching source verifier. */
     static final class SnapshotComponent implements AppStateMachine {
         private final String seriesId;
+        private final int maxEntriesPerChunk;
+        private final String compatibilityId;
 
         SnapshotComponent(String seriesId) {
+            this(seriesId, 10, "blake2b256@" + seriesId + "-source-v1");
+        }
+
+        SnapshotComponent(String seriesId, int maxEntriesPerChunk, String compatibilityId) {
             this.seriesId = seriesId;
+            this.maxEntriesPerChunk = maxEntriesPerChunk;
+            this.compatibilityId = compatibilityId;
         }
 
         @Override public String id() { return "snapshot-" + seriesId; }
@@ -118,7 +169,7 @@ class CompositeSnapshotSeriesGenesisProfileTest {
                     StateCommitmentProfiles.MPF.proofEncodingId(),
                     AuthenticatedSnapshotSeriesDescriptorV1.VerificationTarget.OFF_CHAIN,
                     AuthenticatedSnapshotSeriesDescriptorV1.Visibility.PUBLIC,
-                    "blake2b256", seriesId + "-source-v1", 10, 4096, 256, 8192, 100,
+                    "blake2b256", seriesId + "-source-v1", maxEntriesPerChunk, 4096, 256, 8192, 100,
                     AuthenticatedSnapshotSeriesDescriptorV1.RecoveryCoverage.DATASET));
         }
 
@@ -128,6 +179,7 @@ class CompositeSnapshotSeriesGenesisProfileTest {
                 @Override public String seriesId() { return seriesId; }
                 @Override public String algorithm() { return "blake2b256"; }
                 @Override public String wireVersion() { return seriesId + "-source-v1"; }
+                @Override public String compatibilityId() { return compatibilityId; }
                 @Override public byte[] initial(SnapshotDescriptorDraftV1 draft) { return new byte[32]; }
                 @Override public byte[] append(byte[] accumulator, long chunkIndex,
                                                List<SnapshotEntry> entries) {
