@@ -194,9 +194,15 @@ TTL runs out, unless this node restarts first: pending messages live in memory
 only. If gossip drops it and a later message from this node is finalized first,
 the node re-sequences it: it signs the same topic, body and expiry again under
 a new seq. Its message id then changes, and `GET /messages/{id}` on this node
-points to the new id. Ids inside the body, such as a payment's intent id, never
-change. After `message.resequence.max-attempts` (default 3) re-sequencings,
-`GET /messages/{id}` answers `410` with `status: DROPPED_STALE`; resubmit. When
+points to the new id; the proof routes answer `404` with `status` and
+`currentMessageId`, so fetch the proof under `currentMessageId`. The alias is
+per node, in memory, and gone at the message's expiry or a restart, so a plain
+`404` for an id that was answered `202` does not prove it was not included. Ids
+inside the body, such as a payment's intent id, never change; a non-idempotent
+application must carry its own idempotency key in the body, or set
+`message.resequence.max-attempts: 0` for stable ids. A message admission now
+refuses, or one re-sequenced `message.resequence.max-attempts` times (default
+3, at most 16), answers `410` with `status: DROPPED_STALE`; resubmit it. When
 the network is saturated, the node answers `429` instead of `202`.
 
 Inbound gossip dropped by a full pool is counted in `GET /status` under

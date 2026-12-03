@@ -85,12 +85,24 @@ topic, body and expiry again under a new seq, pools it and relays it. Its
 message ID changes; `GET /messages/{oldId}` on this node then answers with the
 finalized message under its new ID (`resequencedFrom` names the old one), or
 **404** with `status: RESEQUENCED` and `currentMessageId` while it is pending.
-IDs your application puts in the body, such as a payment's intent ID, never
-change. A message is sequenced again at most `message.resequence.max-attempts`
-times (default 3); after that, and when that setting is 0,
-`GET /messages/{id}` answers **410** with `status: DROPPED_STALE`: resubmit it.
-Re-sequencing starts only once a later message from this node is finalized; a
-lost message with no later one behind it expires at its TTL.
+`GET /messages/{oldId}/proof` and `/proof-package` answer **404** with the same
+`status` and `currentMessageId`: fetch the proof under `currentMessageId`.
+
+The alias is best effort: it lives on the node that answered 202, in memory,
+until the message's expiry or a restart of that node, and other members never
+have it. A plain **404** for an ID that was answered 202 therefore does not
+prove that the message was not included. IDs your application puts in the
+body, such as a payment's intent ID, never change. An application that is not
+idempotent must carry its own idempotency key in the body and look results up
+by it, or set `message.resequence.max-attempts: 0` so message IDs stay stable
+(lost messages then end as `DROPPED_STALE`).
+
+Before a message is sequenced again, the node runs local admission on it once
+more. A message admission now refuses, and one already sequenced again
+`message.resequence.max-attempts` times (default 3, at most 16), is dropped:
+`GET /messages/{id}` answers **410** with `status: DROPPED_STALE`, and you can
+resubmit it. Re-sequencing starts only once a later message from this node is
+finalized; a lost message with no later one behind it expires at its TTL.
 
 When the network is saturated, the node answers **429** instead of **202**:
 local submissions stop at the local submission limit, so the remaining room in

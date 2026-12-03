@@ -401,13 +401,23 @@ Submission notes:
   this node is finalized first, the node signs the same topic, body and
   expiry again under a new seq (counted as `drops.own_orphaned` and
   `ownMessages.resequenced`, logged with the old id and seq). The message id
-  then changes, and `GET /messages/{id}` on this node points to the new id.
-  Ids your application puts in the body, such as a payment's intent id, never
-  change. After `message.resequence.max-attempts` re-sequencings (default 3)
-  the node gives up and `GET /messages/{id}` answers **410** `DROPPED_STALE`.
-  A lost message with no later message from this node behind it expires at
-  its TTL. 202 is not finality: wait for the message, or for payments the
-  receipt by intent id, and resubmit if it is not final within its TTL.
+  then changes. `GET /messages/{id}` on this node answers with the message
+  under its new id, and `GET /messages/{id}/proof` and `.../proof-package`
+  answer **404** with `status` and `currentMessageId`: fetch the proof under
+  `currentMessageId`. The alias is per node and in memory; it is gone at the
+  message's expiry or when the node restarts, and other members never had it.
+  A plain 404 for an id this node answered 202 for therefore does **not**
+  prove the message was not included. Ids your application puts in the body,
+  such as a payment's intent id, never change; an application that is not
+  idempotent must carry its own idempotency key in the body, or set
+  `message.resequence.max-attempts: 0` to keep message ids stable. A message
+  admission now refuses, and one already re-sequenced
+  `message.resequence.max-attempts` times (default 3, at most 16), is dropped:
+  `GET /messages/{id}` answers **410** `DROPPED_STALE` and you can resubmit
+  it. A lost message with no later message from this node behind it expires
+  at its TTL. 202 is not finality: wait for the message (or for payments the
+  receipt by intent id). Before resubmitting a message that is not final
+  within its TTL, look it up by its idempotency key, not by its message id.
 - **Replay protection (sender-seq)**: every envelope carries a per-sender
   sequence number. A message whose seq is at or below the sender's last
   *finalized* seq is a replay — rejected at admission on every ledger node
@@ -1027,8 +1037,8 @@ Flat (single-chain) keys. The same suffixes apply per chain under
 | `pool.max-messages` | `10000` | Pending-pool capacity; a full pool returns 429 on submit and drops (counted) inbound gossip (§4) |
 | `message.enforce-sender-seq` | `false` | Consensus-visible sender-seq rule: followers reject blocks with stale/duplicate per-sender seqs (§4). Must match on all members |
 | `pool.local-submit-limit-percent` | `75` | Node-local: share of `pool.max-messages` at which local submissions get 429; relayed copies may fill the rest (§4) |
-| `message.resequence.max-attempts` | `3` | Node-local: how often this node signs one accepted message again after a later own message was finalized first; `0` disables (§4) |
-| `message.resequence.max-per-commit` | `256` | Node-local: own orphans re-sequenced per finalized block at most; the rest wait for the next block (§4) |
+| `message.resequence.max-attempts` | `3` | Node-local: how often this node signs one accepted message again after a later own message was finalized first; `0` disables and keeps message ids stable; at most `16` (§4) |
+| `message.resequence.max-per-commit` | `256` | Node-local: own orphans re-sequenced per finalized block at most (at least 1); the rest wait for the next block (§4) |
 | `effects.enabled` | `false` | Enable the effect system (§17). **Consensus-affecting — must match on all members**; also all `effects.*` caps and gate/commitment keys below |
 | `effects.max-per-block` / `max-payload-bytes` / `max-expiry-blocks` / `result-window-blocks` | `256` / `16384` / `100000` / `100000` | Deterministic emission caps and result-incorporation window (§17.1); payload bytes are capped at 16 MiB—use payload-by-hash for larger bodies |
 | `effects.default-gate` | `app-final` | `app-final` \| `l1-anchored` \| `zk-settled` — when emitted effects become executable (§17.4) |
