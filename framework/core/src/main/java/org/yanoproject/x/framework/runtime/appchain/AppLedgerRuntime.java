@@ -4743,7 +4743,10 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 });
                 if (outcome[0] == 1) {
                     scheduleConsensusRecordSweep(exec, generationToken, CONSENSUS_RECORD_SWEEP_DELAY_MS);
-                } else if (outcome[0] == -1 && lifecycleState == LifecycleState.STARTING) {
+                } else if (outcome[0] == -1 && (lifecycleState == LifecycleState.STARTING
+                        || lifecycleState == LifecycleState.RUNNING)) {
+                    // Refused while starting, or RUNNING was published just after the refusal: try again. A stopped
+                    // or replaced generation's scheduler is shut down, so this reschedule is rejected and ends the pass.
                     scheduleConsensusRecordSweep(exec, generationToken, consensusRecordSweepStartDelayMs);
                 }
             }, delayMs, TimeUnit.MILLISECONDS);
