@@ -233,10 +233,15 @@ public final class CompositeStateMachine implements AppStateMachine {
         return profile;
     }
 
+    /**
+     * Snapshot series of the genesis profile's components only. The selected series are hashed into the
+     * state-commitment identity, so dormant catalog entries (installed early for a rolling upgrade) must not
+     * contribute: every node computes the same identity whatever future profiles it has installed.
+     */
     @Override
     public List<AuthenticatedSnapshotSeriesDescriptorV1> authenticatedSnapshotSeries() {
         Map<String, AuthenticatedSnapshotSeriesDescriptorV1> declared = new LinkedHashMap<>();
-        for (ComponentBinding component : allComponents) {
+        for (ComponentBinding component : genesisComponents()) {
             String componentId = component.descriptor().componentId();
             for (var series : component.product().authenticatedSnapshotSeries()) {
                 String scopedId = componentId + "." + series.seriesId();
@@ -254,7 +259,7 @@ public final class CompositeStateMachine implements AppStateMachine {
     @Override
     public List<AuthenticatedSnapshotSourceCommitmentV1> authenticatedSnapshotSourceCommitments() {
         Map<String, AuthenticatedSnapshotSourceCommitmentV1> declared = new LinkedHashMap<>();
-        for (ComponentBinding component : allComponents) {
+        for (ComponentBinding component : genesisComponents()) {
             String componentId = component.descriptor().componentId();
             for (var source : component.product().authenticatedSnapshotSourceCommitments()) {
                 String scopedId = componentId + "." + source.seriesId();
@@ -271,6 +276,13 @@ public final class CompositeStateMachine implements AppStateMachine {
         }
         return declared.values().stream().sorted(java.util.Comparator.comparing(
                 AuthenticatedSnapshotSourceCommitmentV1::seriesId)).toList();
+    }
+
+    /** The genesis profile's component bindings, in profile order; excludes dormant catalog entries. */
+    private List<ComponentBinding> genesisComponents() {
+        return profile.components().stream()
+                .map(descriptor -> componentsByGeneration.get(descriptor.generation()))
+                .toList();
     }
 
     @Override
