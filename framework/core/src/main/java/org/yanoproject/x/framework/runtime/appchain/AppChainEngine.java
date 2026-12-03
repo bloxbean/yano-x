@@ -1067,7 +1067,7 @@ public final class AppChainEngine implements AutoCloseable {
         if (highest == null) {
             return null;
         }
-        byte[] encoded = ledger.metaBytes("consensus_prepared_value_" + height);
+        byte[] encoded = ledger.metaBytes(ConsensusRecordKeys.preparedValue(height));
         if (encoded == null) {
             return null;
         }
@@ -1465,8 +1465,8 @@ public final class AppChainEngine implements AutoCloseable {
         CertifiedConsensusCodec.SignedTimeout signed =
                 new CertifiedConsensusCodec.SignedTimeout(signer.publicKey(), timeout);
         collected.put(signer.publicKeyHex(), signed);
-        ledger.metaPutBytesSync("consensus_timeout_" + height + "_" + targetView
-                + "_" + signer.publicKeyHex(), CertifiedConsensusCodec.encodeTimeout(timeout));
+        ledger.metaPutBytesSync(ConsensusRecordKeys.timeout(height, targetView, signer.publicKeyHex()),
+                CertifiedConsensusCodec.encodeTimeout(timeout));
         broadcast.apply(ConsensusCodec.TOPIC_TIMEOUT,
                 CertifiedConsensusCodec.encodeTimeout(timeout));
         maybeInstallNewView(height, targetView);
@@ -1477,7 +1477,7 @@ public final class AppChainEngine implements AutoCloseable {
                 && pendingRound.preparedQc != null) {
             return CertifiedConsensusCodec.encodeQc(pendingRound.preparedQc);
         }
-        byte[] retained = ledger.metaBytes("consensus_highest_prepared_" + height);
+        byte[] retained = ledger.metaBytes(ConsensusRecordKeys.highestPrepared(height));
         if (retained == null) {
             return new byte[0];
         }
@@ -1601,7 +1601,7 @@ public final class AppChainEngine implements AutoCloseable {
             commitRound(new FinalityCert(FinalityCert.SCHEME_ED25519, qc.signatures()));
             return true;
         }
-        byte[] encoded = ledger.metaBytes("consensus_prepared_value_" + qc.height());
+        byte[] encoded = ledger.metaBytes(ConsensusRecordKeys.preparedValue(qc.height()));
         if (encoded == null) {
             return false;
         }
@@ -1739,7 +1739,7 @@ public final class AppChainEngine implements AutoCloseable {
             return RecoveryProposal.FRESH_VALUE;
         }
         boolean samePreparedValue = Arrays.equals(highest.valueHash(), AppBlockCodec.valueHash(block));
-        byte[] encoded = ledger.metaBytes("consensus_prepared_value_" + block.height());
+        byte[] encoded = ledger.metaBytes(ConsensusRecordKeys.preparedValue(block.height()));
         if (encoded != null) {
             AppBlock prepared = AppBlockCodec.deserializeCanonical(encoded, proposalMaxBytes);
             samePreparedValue &= Arrays.equals(AppBlockCodec.blockHash(prepared), highest.blockHash());
@@ -1924,9 +1924,9 @@ public final class AppChainEngine implements AutoCloseable {
                 pendingRound.block.consensusContextDigest(), pendingRound.blockHash,
                 AppBlockCodec.valueHash(pendingRound.block), signatures);
         pendingRound.preparedQc = qc;
-        ledger.metaPutBytesSync("consensus_highest_prepared_" + height,
+        ledger.metaPutBytesSync(ConsensusRecordKeys.highestPrepared(height),
                 CertifiedConsensusCodec.encodeQc(qc));
-        ledger.metaPutBytesSync("consensus_prepared_value_" + height,
+        ledger.metaPutBytesSync(ConsensusRecordKeys.preparedValue(height),
                 AppBlockCodec.serialize(pendingRound.block));
         blockPreparedHook.accept(pendingRound.block);
         broadcast.apply(ConsensusCodec.TOPIC_PREPARED, CertifiedConsensusCodec.encodeQc(qc));
@@ -1944,9 +1944,9 @@ public final class AppChainEngine implements AutoCloseable {
             return;
         }
         pendingRound.preparedQc = qc;
-        ledger.metaPutBytesSync("consensus_highest_prepared_" + qc.height(),
+        ledger.metaPutBytesSync(ConsensusRecordKeys.highestPrepared(qc.height()),
                 CertifiedConsensusCodec.encodeQc(qc));
-        ledger.metaPutBytesSync("consensus_prepared_value_" + qc.height(),
+        ledger.metaPutBytesSync(ConsensusRecordKeys.preparedValue(qc.height()),
                 AppBlockCodec.serialize(pendingRound.block));
         blockPreparedHook.accept(pendingRound.block);
         enterCommit(qc);
@@ -1959,8 +1959,8 @@ public final class AppChainEngine implements AutoCloseable {
         }
         byte[] signature = signer.sign(certifiedVoteDigest(
                 CertifiedConsensusCodec.Phase.COMMIT, round.block));
-        ledger.metaPutBytesSync("consensus_commit_vote_" + round.block.height()
-                + "_" + round.block.view(), round.blockHash);
+        ledger.metaPutBytesSync(ConsensusRecordKeys.commitVote(round.block.height(), round.block.view()),
+                round.blockHash);
         round.commits.put(signer.publicKeyHex(), signature);
         broadcastCertifiedVote(CertifiedConsensusCodec.Phase.COMMIT, round.block);
         maybeFinalize();
