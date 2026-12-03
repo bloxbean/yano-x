@@ -5,6 +5,7 @@ import com.bloxbean.cardano.yaci.core.util.HexUtil;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationTick;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationTopics;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -47,11 +48,19 @@ final class AppMsgPool {
     }
 
     synchronized AddResult add(AppMessage message) {
+        return add(message, maxSize);
+    }
+
+    /**
+     * Add unless the pool already holds {@code limit} messages (capped at the capacity). Local submissions pass a
+     * soft limit below the capacity, so relayed copies keep headroom (ADR 008.1.1, I1.2b).
+     */
+    synchronized AddResult add(AppMessage message, int limit) {
         if (ObservationTopics.TICK.equals(message.getTopic())) return addTick(message);
         if (pending.containsKey(message.getMessageIdHex())) {
             return AddResult.DUPLICATE;
         }
-        if (pending.size() >= maxSize) {
+        if (pending.size() >= Math.min(limit, maxSize)) {
             return AddResult.FULL;
         }
         pending.put(message.getMessageIdHex(), message);
@@ -132,6 +141,35 @@ final class AppMsgPool {
         for (AppMessage message : messages) {
             pending.remove(message.getMessageIdHex());
         }
+    }
+
+    /**
+     * Remove every message whose sender-seq is at or below its sender's finalized floor (called after a block
+     * commits). Such a message can never be finalized: the proposer drops it and enforcing followers reject it
+     * (ADR 008.1 I1.2), so keeping it only takes room from live messages (ADR 008.1.1, I1.2b). Ticks keep their
+     * own replay domain and dedup watermark and are left to the proposer.
+     *
+     * @param floorsBySender the ordinary-domain finalized floor of each sender whose floor the block raised, keyed
+     *                       by {@code ByteBuffer.wrap(sender)}
+     * @return the removed messages, oldest first
+     */
+    synchronized List<AppMessage> removeAtOrBelowFloors(Map<ByteBuffer, Long> floorsBySender) {
+        if (floorsBySender.isEmpty() || pending.isEmpty()) {
+            return List.of();
+        }
+        List<AppMessage> removed = new ArrayList<>();
+        for (var iterator = pending.values().iterator(); iterator.hasNext();) {
+            AppMessage message = iterator.next();
+            if (message.getSenderSeq() <= 0 || !AppLedgerStore.ordinarySeqDomain(message.getTopic())) {
+                continue;
+            }
+            Long floor = floorsBySender.get(ByteBuffer.wrap(message.getSender()));
+            if (floor != null && message.getSenderSeq() <= floor) {
+                iterator.remove();
+                removed.add(message);
+            }
+        }
+        return removed;
     }
 
     synchronized void sweepExpired() {

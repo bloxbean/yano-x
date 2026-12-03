@@ -1,0 +1,103 @@
+package org.yanoproject.x.framework.runtime.appchain;
+
+import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
+import org.junit.jupiter.api.Test;
+
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** ADR 008.1.1 I1.2b: own accepted messages, their orphans, aliases and tombstones. */
+class OwnPendingMessagesTest {
+    private static final long NOW = 1_000_000;
+
+    @Test
+    void orphansAreTheTrackedMessagesAtOrBelowTheFloorLowestFirst() {
+        OwnPendingMessages pending = new OwnPendingMessages(16);
+        AppMessage first = message(10, "a", NOW + 60);
+        AppMessage second = message(11, "b", NOW + 60);
+        AppMessage third = message(12, "c", NOW + 60);
+        List.of(third, first, second).forEach(message -> pending.track(message, null));
+
+        assertThat(pending.atOrBelow(11, 10)).extracting(OwnPendingMessages.Pending::message)
+                .containsExactly(first, second);
+        assertThat(pending.atOrBelow(11, 1)).extracting(OwnPendingMessages.Pending::message)
+                .as("bounded per call").containsExactly(first);
+
+        pending.finalized(List.of(first));
+        assertThat(pending.atOrBelow(12, 10)).extracting(OwnPendingMessages.Pending::message)
+                .containsExactly(second, third);
+    }
+
+    @Test
+    void resequencingReplacesTheEntryAndAliasesTheOldIdUntilExpiry() {
+        OwnPendingMessages pending = new OwnPendingMessages(16);
+        AppMessage orphan = message(10, "a", NOW + 60);
+        AppMessage again = message(20, "a", NOW + 60);
+        AppMessage thirdTime = message(30, "a", NOW + 60);
+        pending.track(orphan, null);
+
+        pending.track(again, orphan);
+        assertThat(pending.isPending(orphan.getMessageIdHex())).as("never both copies").isFalse();
+        assertThat(pending.isPending(again.getMessageIdHex())).isTrue();
+        assertThat(pending.currentId(orphan.getMessageIdHex())).isEqualTo(again.getMessageIdHex());
+        assertThat(pending.atOrBelow(20, 10)).singleElement()
+                .satisfies(entry -> assertThat(entry.resequenced()).isEqualTo(1));
+
+        pending.track(thirdTime, again);
+        assertThat(pending.currentId(orphan.getMessageIdHex())).as("alias chain followed")
+                .isEqualTo(thirdTime.getMessageIdHex());
+        assertThat(pending.atOrBelow(30, 10)).singleElement()
+                .satisfies(entry -> assertThat(entry.resequenced()).isEqualTo(2));
+        assertThat(pending.pendingCount()).isEqualTo(1);
+
+        assertThat(pending.sweepExpired(NOW + 61)).isEqualTo(1);
+        assertThat(pending.pendingCount()).isZero();
+        assertThat(pending.aliasCount()).isZero();
+        assertThat(pending.currentId(orphan.getMessageIdHex())).isEqualTo(orphan.getMessageIdHex());
+    }
+
+    @Test
+    void droppedStaleIsRememberedUntilExpiryAndDrainForgetsPendingOnly() {
+        OwnPendingMessages pending = new OwnPendingMessages(16);
+        AppMessage stale = message(10, "a", NOW + 30);
+        AppMessage live = message(11, "b", NOW + 30);
+        AppMessage replaced = message(12, "c", NOW + 30);
+        pending.track(stale, null);
+        pending.track(live, null);
+        pending.track(message(13, "c", NOW + 30), null);
+        pending.track(replaced, null);
+
+        pending.dropStale(stale);
+        assertThat(pending.isPending(stale.getMessageIdHex())).isFalse();
+        assertThat(pending.isDroppedStale(stale.getMessageIdHex())).isTrue();
+
+        assertThat(pending.clearPending()).isEqualTo(3);
+        assertThat(pending.isPending(live.getMessageIdHex())).isFalse();
+        assertThat(pending.isDroppedStale(stale.getMessageIdHex())).isTrue();
+
+        assertThat(pending.sweepExpired(NOW + 31)).isZero();
+        assertThat(pending.isDroppedStale(stale.getMessageIdHex())).isFalse();
+    }
+
+    @Test
+    void capacityEvictsTheLowestSeqFirst() {
+        OwnPendingMessages pending = new OwnPendingMessages(2);
+        AppMessage oldest = message(1, "a", NOW + 60);
+        pending.track(oldest, null);
+        pending.track(message(2, "b", NOW + 60), null);
+        pending.track(message(3, "c", NOW + 60), null);
+        assertThat(pending.pendingCount()).isEqualTo(2);
+        assertThat(pending.isPending(oldest.getMessageIdHex())).isFalse();
+    }
+
+    private static AppMessage message(long seq, String body, long expiresAt) {
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        byte[] sender = new byte[32];
+        return AppMessage.builder()
+                .messageId(AppMessage.computeMessageId("own-chain", "t", sender, seq, expiresAt, bytes))
+                .chainId("own-chain").topic("t").sender(sender).senderSeq(seq)
+                .expiresAt(expiresAt).body(bytes).authScheme(0).authProof(new byte[64]).build();
+    }
+}
