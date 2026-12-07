@@ -7,6 +7,7 @@ import org.yanoproject.x.assets.contracts.DepositAdmission;
 import org.yanoproject.x.assets.contracts.DepositRecordV1;
 import org.yanoproject.x.assets.contracts.ExitLeafV1;
 import org.yanoproject.x.assets.contracts.GatewayIds;
+import org.yanoproject.x.assets.contracts.ProofKeyLayout;
 import org.yanoproject.x.assets.contracts.SettlementRecords.ClaimStatus;
 
 import java.math.BigInteger;
@@ -70,7 +71,45 @@ class DedicatedUserExitsTest {
         }
     }
 
+    /**
+     * ADR-066 D8 item 3: a ledger running as the composite component {@code payments} stores every record at the
+     * component's physical key, and its vault is the same validator applied with the component's key parameters (its
+     * own script hash). A matured claim exits under the anchor, a credited deposit is accepted by proof, and after a
+     * freeze a holder (a 28-byte account) leaves in full: balance exit, claim exit, uncredited and unrecorded deposits
+     * returned, each evaluated against the scripts on every backend.
+     */
+    @Test
+    void aCompositeComponentsLedgerHasEveryWayOutOnEveryBackend() throws Exception {
+        ProofKeyLayout layout = ProofKeyLayout.composite("payments");
+        byte[] account = filled(ProofKeyLayout.ACCOUNT_BYTES, 0xa1);
+        for (ShardBackend backend : ShardBackend.values()) {
+            for (AssetId asset : ASSETS) {
+                PayoutWorld world = new PayoutWorld(asset, backend, layout);
+                assertThat(world.vaultHash).isNotEqualTo(new PayoutWorld(asset, backend).vaultHash);
+                ClaimLeafV1 leaf = world.claim(5, 1);
+                ResolvedOutput deposit = world.deposit(3);
+                world.credit(List.of(deposit), 900, 950);
+                world.anchor(List.of(leaf), 1_001);
+                // The state holds the component's physical keys, not the ledger's local ones.
+                byte[] localClaim = cat("ap/claim/".getBytes(StandardCharsets.US_ASCII), leaf.claimId().bytes());
+                assertThat(world.state.nativeProof(layout.physicalKey(localClaim), 1_001).value())
+                        .isEqualTo(leaf.encode());
+                assertThat(cat(layout.claimKeyPrefix(), leaf.claimId().bytes()))
+                        .isEqualTo(layout.physicalKey(localClaim));
+                world.evaluate(DedicatedUserExits.exitClaim(world.context(5), leaf, ClaimStatus.RESERVED, 1_001,
+                        proofs(world), world.mirrors[5], NOW_MS, world.evaluator()));
+                world.evaluate(DedicatedUserExits.acceptProved(world.acceptContext(), List.of(deposit),
+                        proofs(world), world.evaluator()));
+                holderLeavesInFull(new PayoutWorld(asset, backend, layout), account);
+            }
+        }
+    }
+
     private static void holderLeavesInFull(PayoutWorld world) throws Exception {
+        holderLeavesInFull(world, HOLDER);
+    }
+
+    private static void holderLeavesInFull(PayoutWorld world, byte[] holder) throws Exception {
         boolean ada = world.asset.isAda();
         // Accepted custody in three small fragments, a CREDITED deposit the operators never accepted, an UNCREDITED
         // deposit, a deposit never recorded, a reserved claim, and the holder's exit leaf.
@@ -88,13 +127,13 @@ class DedicatedUserExitsTest {
         BigInteger amount = BigInteger.valueOf(ada ? 25_000_000L : 700);
         ExitLeafV1 leaf = new ExitLeafV1(HOLDER_KEY, world.vaultId, amount,
                 BigInteger.valueOf(ada ? 0 : 1_500_000));
-        world.state.put(cat(cat(EXIT_PREFIX, world.vaultId.bytes()), HOLDER), leaf.encode());
+        world.state.put(cat(cat(world.exitPrefix, world.vaultId.bytes()), holder), leaf.encode());
         world.anchor(List.of(reserved), 1_001);
         world.enterExitMode();
-        int shard = DedicatedUserExits.balanceExitShard(world.pins, HOLDER);
+        int shard = DedicatedUserExits.balanceExitShard(world.pins, holder);
 
         // The fragments alone do not cover the balance.
-        assertThatThrownBy(() -> balanceExit(world, shard, 8)).isInstanceOf(UserExits.Refused.class)
+        assertThatThrownBy(() -> balanceExit(world, holder, shard, 8)).isInstanceOf(UserExits.Refused.class)
                 .hasMessageContaining("accept-proved");
         // 1. Accept the credited deposit under the frozen root, no anchor referenced, only a fee payer.
         AcceptTxBuilder.Built accepted = DedicatedUserExits.acceptProved(exitAcceptContext(world),
@@ -104,7 +143,7 @@ class DedicatedUserExitsTest {
                 .noneMatch(ref -> ref.getTransactionId().equals(world.anchor.outpoint().txId().hex()));
         world.include(accepted);
         // Two inputs cannot yet back it: the custody is fragmented.
-        assertThatThrownBy(() -> balanceExit(world, shard, 2)).isInstanceOf(UserExits.Refused.class)
+        assertThatThrownBy(() -> balanceExit(world, holder, shard, 2)).isInstanceOf(UserExits.Refused.class)
                 .hasMessageContaining("consolidate");
         // 2. Consolidate the fragments.
         AcceptTxBuilder.Built merged = DedicatedUserExits.consolidate(exitAcceptContext(world), world.vaultUtxos, 3,
@@ -114,7 +153,7 @@ class DedicatedUserExitsTest {
         assertThat(merged.requiredSigners()).isEmpty();
         world.include(merged);
         // 3. The balance leaves in full, signed by the holder key.
-        PayoutTxBuilder.Built balance = balanceExit(world, shard, 2);
+        PayoutTxBuilder.Built balance = balanceExit(world, holder, shard, 2);
         world.evaluate(balance);
         assertThat(balance.requiredSigners()).singleElement().isEqualTo(HOLDER_KEY);
         var payout = balance.transaction().getBody().getOutputs().getFirst();
@@ -124,7 +163,7 @@ class DedicatedUserExitsTest {
             assertThat(SettleBodyCheck.assets(payout)).containsEntry(world.asset, amount);
         }
         assertThat(GatewayPlutus.decodeContinuation(balance.transaction().getBody().getOutputs().get(1)
-                .getInlineDatum())).containsExactly(GatewayIds.escapeNullifier(world.vaultId, HOLDER));
+                .getInlineDatum())).containsExactly(GatewayIds.escapeNullifier(world.vaultId, holder));
 
         // The claim exits under the frozen root (from custody that covers it); the uncredited and the unrecorded
         // deposits go back whole.
@@ -255,7 +294,12 @@ class DedicatedUserExitsTest {
     }
 
     private static PayoutTxBuilder.Built balanceExit(PayoutWorld world, int shard, int maxVaultInputs) {
-        return DedicatedUserExits.balanceExit(exitContext(world, shard, maxVaultInputs), EXIT_PREFIX, HOLDER,
+        return balanceExit(world, HOLDER, shard, maxVaultInputs);
+    }
+
+    private static PayoutTxBuilder.Built balanceExit(PayoutWorld world, byte[] holder, int shard,
+                                                     int maxVaultInputs) {
+        return DedicatedUserExits.balanceExit(exitContext(world, shard, maxVaultInputs), world.exitPrefix, holder,
                 HOLDER_KEY, recipient(), world.mirrors[shard], proofs(world), world.evaluator());
     }
 

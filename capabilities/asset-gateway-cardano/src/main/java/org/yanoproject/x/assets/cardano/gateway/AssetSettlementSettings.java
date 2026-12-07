@@ -2,6 +2,7 @@ package org.yanoproject.x.assets.cardano.gateway;
 
 import com.bloxbean.cardano.client.address.Address;
 import org.yanoproject.x.assets.cardano.support.VaultAddresses;
+import org.yanoproject.x.assets.cardano.support.settlement.DedicatedVaultScripts;
 import org.yanoproject.x.assets.cardano.support.settlement.AcceptTxBuilder;
 import org.yanoproject.x.assets.cardano.support.settlement.EscapeHatchScripts;
 import org.yanoproject.x.assets.cardano.support.settlement.OpenVaultBackend;
@@ -12,6 +13,7 @@ import org.yanoproject.x.assets.cardano.support.settlement.ResolvedOutput;
 import org.yanoproject.x.assets.cardano.support.settlement.VaultPins;
 import org.yanoproject.x.assets.contracts.EscapeHatchParameters;
 import org.yanoproject.x.assets.contracts.Hash32;
+import org.yanoproject.x.assets.contracts.ProofKeyLayout;
 
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
@@ -48,8 +50,11 @@ import static org.yanoproject.x.assets.cardano.gateway.SettingsValues.required;
  * exit-mode.policy-id, exit-mode.script-hash
  * continuation-floor                the vault profile's continuationFloor (lovelace)
  * max-settle-batch (16), max-exit-batch (8), max-pause-ms (604800000, within [72 h, 30 d], the scripts' bounds)
- * claim-key-prefix (ap/claim/), deposit-key-prefix (ap/deposit/), domain-status-key (ap/domain-status)
- *                                   ASCII, the vault script's parameters
+ * component-id                      ADR-066 D8: the chain's asset-payments component id when the ledger runs as a
+ *                                   component of a composite chain, absent when it is the chain's state machine; the
+ *                                   scripts' key prefixes and the ledger's query paths follow from it
+ *                                   ({@link ProofKeyLayout}), and it must be the genesis' machines.asset-payments.
+ *                                   component-id
  * owner (false)                     exactly one node per chain builds and submits (single-owner pinning)
  * round-timeout-ms (30000)          the fail-closed co-sign round timeout
  * slot.zero-time-ms, slot.zero-slot, slot.length-ms    the L1 slot clock: the owner's validity intervals, and every
@@ -94,12 +99,10 @@ import static org.yanoproject.x.assets.cardano.gateway.SettingsValues.required;
  * reconciliation.max-address-outputs the per-address safety cap of a pass's pinned L1 read: an address holding more
  *   (100000)                         outputs is UNAVAILABLE rather than holding L1 apply longer (ADR-065 Q48); the
  *                                    host listing's own bound (100000 in Yano 0.1.0-pre20) applies too
- * exit-key-prefix (ap/x/)           ASCII, the custody scripts' exit key prefix (a CIP-113 vault's and the open
- *                                   vault's parameter)
  * forced-inbox.policy-id            ADR-059 D8g: the ForcedInboxValidator hash; with it the node derives the inbox
  *                                   and the exit-mode thread validator at startup and refuses to start unless they are
  *                                   this pin and exit-mode.script-hash (required on a chain with a forced inbox)
- * heartbeat-timeout-ms, forced-deadline-ms (259200000 each), forced-key-prefix (ap/forced/),
+ * heartbeat-timeout-ms, forced-deadline-ms (259200000 each),
  * max-mint-window-ms (600000)       the thread's and the inbox's other parameters, as the scripts take them
  * </pre>
  *
@@ -141,7 +144,7 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
                                SlotClock slots, long validityWindowSlots, int maxVaultInputs,
                                Duration inclusionTimeout, BigInteger maxSupplementPerPayout,
                                Duration stabilityWindow, Tasks tasks, Optional<Path> pendingTtlFile,
-                               Optional<OpenVault> openVault) {
+                               Optional<OpenVault> openVault, ProofKeyLayout layout) {
     /**
      * ADR-065: the open vault this executor serves (one scope for every lane, D12): its pins, from which every lane's
      * are derived at runtime from the committed registry, and its reference scripts.
@@ -214,18 +217,17 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
     /**
      * ADR-059 D8g (FW1): with {@code forced-inbox.policy-id} the node derives the forced inbox and the exit-mode thread
      * validator from the domain, the pinned anchor, the exit-mode policy, {@code heartbeat-timeout-ms},
-     * {@code forced-deadline-ms}, {@code max-pause-ms}, {@code forced-key-prefix} (ap/forced/),
-     * {@code domain-status-key} and {@code max-mint-window-ms} (600000), and refuses to start unless they are the
+     * {@code forced-deadline-ms}, {@code max-pause-ms}, the layout's forced key prefix and status key (ADR-066 D8)
+     * and {@code max-mint-window-ms} (600000), and refuses to start unless they are the
      * pinned inbox policy and {@code exit-mode.script-hash}: the timeouts and the key prefix the ledger validates are
      * then the ones the scripts enforce. A chain with a forced inbox requires these keys on every node that settles
      * (the payments ledger checks they equal its genesis values).
      */
     private static void requireEscapeHatch(Map<String, String> config, Hash32 domainId, VaultPins.Anchor anchor,
-                                           byte[] exitPolicy, byte[] exitHash, long maxPause, byte[] statusKey) {
+                                           byte[] exitPolicy, byte[] exitHash, long maxPause, ProofKeyLayout layout) {
         String inbox = config.get(FORCED_INBOX);
         if (inbox == null || inbox.isBlank()) {
-            for (String key : List.of("heartbeat-timeout-ms", "forced-deadline-ms", "forced-key-prefix",
-                    "max-mint-window-ms")) {
+            for (String key : List.of("heartbeat-timeout-ms", "forced-deadline-ms", "max-mint-window-ms")) {
                 if (config.containsKey(key)) throw new IllegalArgumentException(key + " needs " + FORCED_INBOX);
             }
             return;
@@ -236,8 +238,7 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
                 bounded(optional(config, "heartbeat-timeout-ms", fallback), 0, Long.MAX_VALUE / 4,
                         "heartbeat-timeout-ms"),
                 bounded(optional(config, "forced-deadline-ms", fallback), 0, Long.MAX_VALUE / 4, "forced-deadline-ms"),
-                maxPause, optional(config, "forced-key-prefix", "ap/forced/").getBytes(StandardCharsets.US_ASCII),
-                statusKey, bounded(optional(config, "max-mint-window-ms", "600000"), 1, 86_400_000L,
+                maxPause, layout.forcedKeyPrefix(), layout.domainStatusKey(), bounded(optional(config, "max-mint-window-ms", "600000"), 1, 86_400_000L,
                 "max-mint-window-ms"));
         EscapeHatchScripts.requireDerived(parameters, exitHash);
     }
@@ -278,13 +279,13 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
         // bounds within [6 h, 30 d]): a parameter outside disables the NORMAL permissionless Exit, so refuse it here.
         long maxPause = bounded(optional(config, "max-pause-ms", "604800000"), MIN_MAX_PAUSE_MS, MAX_MAX_PAUSE_MS,
                 "max-pause-ms");
-        byte[] claimPrefix = optional(config, "claim-key-prefix", "ap/claim/").getBytes(StandardCharsets.US_ASCII);
-        byte[] depositPrefix = optional(config, "deposit-key-prefix", "ap/deposit/")
-                .getBytes(StandardCharsets.US_ASCII);
-        byte[] statusKey = optional(config, "domain-status-key", "ap/domain-status").getBytes(StandardCharsets.US_ASCII);
-        byte[] exitPrefix = optional(config, "exit-key-prefix", "ap/x/").getBytes(StandardCharsets.US_ASCII);
+        ProofKeyLayout layout = layout(config);
+        byte[] claimPrefix = layout.claimKeyPrefix();
+        byte[] depositPrefix = layout.depositKeyPrefix();
+        byte[] statusKey = layout.domainStatusKey();
+        byte[] exitPrefix = layout.exitKeyPrefix();
         VaultPins.Anchor pinnedAnchor = pinnedAnchor(anchor);
-        requireEscapeHatch(config, vaults.domain().domainId(), pinnedAnchor, exitPolicy, exitHash, maxPause, statusKey);
+        requireEscapeHatch(config, vaults.domain().domainId(), pinnedAnchor, exitPolicy, exitHash, maxPause, layout);
         List<VaultPins> pins = new ArrayList<>();
         Map<Hash32, ScriptRefs> refs = new LinkedHashMap<>();
         int network = vaults.domain().addressNetworkId();
@@ -331,6 +332,17 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
                     if (key.startsWith("cip113.")) {
                         throw new IllegalArgumentException(prefix + key + " needs " + prefix + "custody = cip113");
                     }
+                }
+                // ADR-066 D8 (Codex N3): the pinned dedicated vault must be the one its parameters and this key layout
+                // derive, as the exit app checks; a composite's vault has its own script hash.
+                try {
+                    DedicatedVaultScripts.requireDerived(new DedicatedVaultScripts.Parameters(
+                            vaults.domain().domainId(), vault.asset(), network, pinnedAnchor, vault.shardPolicyId(),
+                            exitPolicy, exitHash, claimPrefix, depositPrefix, exitPrefix, statusKey, maxSettle, maxExit,
+                            floor, EXIT_DELAY_FLOOR_MS, EXIT_DELAY_CEILING_MS, maxPause), vault.scriptHash());
+                } catch (IllegalArgumentException mismatch) {
+                    throw new IllegalArgumentException(prefix + mismatch.getMessage()
+                            + " (check component-id and the vault's parameters)", mismatch);
                 }
             }
             pins.add(new VaultPins(vault.vaultId(), vault.asset(), network, vault.scriptHash(),
@@ -409,7 +421,52 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
                 inclusion,
                 BigInteger.valueOf(bounded(optional(config, "max-supplement-per-payout", "0"), 0, 100_000_000L,
                         "max-supplement-per-payout")),
-                stability, tasks, ttlFile, open);
+                stability, tasks, ttlFile, open, layout);
+    }
+
+    /**
+     * The settings that named the key prefixes one by one before ADR-066 D8 derived them from the component id, in the
+     * order claim, deposit, exit, forced, status.
+     */
+    static final List<String> REMOVED_PREFIX_KEYS = List.of("claim-key-prefix", "deposit-key-prefix",
+            "exit-key-prefix", "forced-key-prefix", "domain-status-key");
+
+    /**
+     * ADR-066 D8 item 3: the scripts' key prefixes and the ledger's query paths, standalone without
+     * {@code component-id}, the component's with it. A prefix is never configured on its own: it could only disagree
+     * with the ledger and the scripts.
+     */
+    static ProofKeyLayout layout(Map<String, String> config) {
+        String component = config.get("component-id");
+        ProofKeyLayout layout;
+        if (component == null) {
+            layout = ProofKeyLayout.standalone();
+        } else {
+            try {
+                layout = ProofKeyLayout.composite(component.trim());
+            } catch (IllegalArgumentException invalid) {
+                throw new IllegalArgumentException("component-id: " + invalid.getMessage(), invalid);
+            }
+        }
+        // Codex N17: an explicit legacy prefix that names exactly the derived bytes (as text or as hex) is accepted;
+        // only a value that disagrees with the ledger and the scripts is refused.
+        List<byte[]> derived = List.of(layout.claimKeyPrefix(), layout.depositKeyPrefix(), layout.exitKeyPrefix(),
+                layout.forcedKeyPrefix(), layout.domainStatusKey());
+        for (int index = 0; index < REMOVED_PREFIX_KEYS.size(); index++) {
+            String key = REMOVED_PREFIX_KEYS.get(index);
+            String value = config.get(key);
+            if (value == null) continue;
+            byte[] expected = derived.get(index);
+            String trimmed = value.trim();
+            boolean same = trimmed.equals(new String(expected, StandardCharsets.ISO_8859_1))
+                    && Arrays.equals(trimmed.getBytes(StandardCharsets.ISO_8859_1), expected)
+                    || trimmed.equalsIgnoreCase(HexFormat.of().formatHex(expected));
+            if (!same) {
+                throw new IllegalArgumentException(key + " differs from the key layout's derived value: the key"
+                        + " prefixes follow from component-id (ADR-066 D8)");
+            }
+        }
+        return layout;
     }
 
     /**

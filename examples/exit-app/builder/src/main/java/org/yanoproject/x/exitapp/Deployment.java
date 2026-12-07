@@ -15,6 +15,7 @@ import org.yanoproject.x.assets.contracts.Cip113Wiring;
 import org.yanoproject.x.assets.contracts.Cip113WiringClaimV1;
 import org.yanoproject.x.assets.contracts.GatewayIds;
 import org.yanoproject.x.assets.contracts.Hash32;
+import org.yanoproject.x.assets.contracts.ProofKeyLayout;
 
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
@@ -81,6 +82,7 @@ public final class Deployment {
     private final byte[] depositPrefix;
     private final byte[] exitPrefix;
     private final byte[] statusKey;
+    private final ProofKeyLayout layout;
     private final List<Dedicated> dedicated;
     private final Optional<Open> open;
     private final List<Cip113> cip113;
@@ -124,9 +126,13 @@ public final class Deployment {
         checks.require(domainId.equals(pinnedDomain), "chain.domainId", "is " + domainId.hex()
                 + " derived from the network, chain id, genesis id, application and domain profile");
 
+        // The anchor datum carries the chain's state machine id, which is the payments application id only on a
+        // standalone chain (a composite chain's is declarative-composite).
+        byte[] anchorApplication = a.applicationId() == null ? application
+                : ascii(checks, "anchor.applicationId", a.applicationId());
         anchor = checks.get("anchor", () -> new VaultPins.Anchor(hash28(a.policyId(), "policy id"),
                 hex(a.assetName(), 0, 32, "asset name"), hash28(a.scriptHash(), "script hash"), genesis.bytes(),
-                application, commitment, fingerprint));
+                anchorApplication, commitment, fingerprint));
         anchorAddress = anchor == null ? null : Codec.enterpriseScript(anchor.scriptHash(), networkId);
         claimPrefix = checks.get("keys.claimPrefix", () -> hex(keys.claimPrefix(), 1, 64, "claim prefix"));
         depositPrefix = checks.get("keys.depositPrefix", () -> hex(keys.depositPrefix(), 1, 64, "deposit prefix"));
@@ -134,6 +140,21 @@ public final class Deployment {
         statusKey = checks.get("keys.domainStatusKey", () -> hex(keys.domainStatusKey(), 1, 64, "status key"));
         byte[] forcedPrefix = checks.get("keys.forcedPrefix", () -> hex(keys.forcedPrefix(), 1, 64,
                 "forced prefix"));
+        // ADR-066 D8: every prefix is the one the ledger's layout derives, standalone or for the named component.
+        layout = checks.get("keys.componentId", () -> ProofKeyLayout.of(Optional.ofNullable(keys.componentId())));
+        if (layout != null) {
+            String from = layout.componentId().map(id -> "component " + id).orElse("a standalone ledger");
+            checks.require(claimPrefix == null || Arrays.equals(claimPrefix, layout.claimKeyPrefix()),
+                    "keys.claimPrefix", "is " + Codec.hex(layout.claimKeyPrefix()) + " for " + from);
+            checks.require(depositPrefix == null || Arrays.equals(depositPrefix, layout.depositKeyPrefix()),
+                    "keys.depositPrefix", "is " + Codec.hex(layout.depositKeyPrefix()) + " for " + from);
+            checks.require(exitPrefix == null || Arrays.equals(exitPrefix, layout.exitKeyPrefix()),
+                    "keys.exitPrefix", "is " + Codec.hex(layout.exitKeyPrefix()) + " for " + from);
+            checks.require(statusKey == null || Arrays.equals(statusKey, layout.domainStatusKey()),
+                    "keys.domainStatusKey", "is " + Codec.hex(layout.domainStatusKey()) + " for " + from);
+            checks.require(forcedPrefix == null || Arrays.equals(forcedPrefix, layout.forcedKeyPrefix()),
+                    "keys.forcedPrefix", "is " + Codec.hex(layout.forcedKeyPrefix()) + " for " + from);
+        }
         ShardBackend shardBackend = checks.get("profile.shardBackend", () -> ShardBackend.parse(
                 profile.shardBackend()));
         checks.require(profile.maxSettleBatch() >= 1 && profile.maxSettleBatch() <= VaultPins.ON_CHAIN_MAX_BATCH
@@ -359,6 +380,11 @@ public final class Deployment {
 
     public AssetId exitModeToken() {
         return AssetId.of(exitPins.exitPolicyId(), new byte[0]);
+    }
+
+    /** Where the ledger's records and queries are: standalone, or the manifest's payments component (ADR-066 D8). */
+    public ProofKeyLayout layout() {
+        return layout;
     }
 
     public byte[] claimPrefix() {

@@ -20,6 +20,7 @@ import org.yanoproject.x.assets.contracts.Quantities;
 import org.yanoproject.x.framework.api.appchain.AppStateMachine.AdmissionResult;
 import org.yanoproject.x.framework.api.appchain.AppStateReader;
 import org.yanoproject.x.framework.api.appchain.codec.MessageCodec;
+import org.yanoproject.x.framework.api.appchain.transition.AfterCommitEvents;
 import org.yanoproject.x.framework.api.appchain.transition.CommandDescriptor;
 import org.yanoproject.x.framework.api.appchain.transition.ConfigurationDescriptor;
 import org.yanoproject.x.framework.api.appchain.transition.EventDescriptor;
@@ -28,6 +29,7 @@ import org.yanoproject.x.framework.api.appchain.transition.RuleValueView;
 import org.yanoproject.x.framework.api.appchain.transition.StateMutation;
 import org.yanoproject.x.framework.api.appchain.transition.TransitionContext;
 import org.yanoproject.x.framework.api.appchain.transition.TransitionDecision;
+import org.yanoproject.x.framework.api.appchain.transition.TransitionEvent;
 import org.yanoproject.x.framework.api.appchain.transition.TransitionKernel;
 import org.yanoproject.x.framework.api.appchain.transition.TransitionPlan;
 import org.yanoproject.x.framework.api.appchain.transition.TransitionScalars;
@@ -272,7 +274,8 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
             byte[] receipt = new ReceiptV1(intentId, envelope.accountId(), envelope.action(), result.asset(),
                     result.amount(), PaymentsRecords.Outcome.ACCEPTED, "", context.height()).encode();
             TransitionPlan plan = new TransitionPlan(mutations, List.of(), consumptions,
-                    List.of(StateMutation.put(AssetPaymentsContract.receiptKey(intentId), receipt)), List.of());
+                    List.of(StateMutation.put(AssetPaymentsContract.receiptKey(intentId), receipt)),
+                    componentMode ? intentEvents(authorized, action, result) : List.of());
             return new Decided(TransitionDecision.approve(plan), Disposition.ACCEPTED, verified, result.asset(),
                     result.amount(), Optional.empty());
         } catch (StagedStore.StoreFailure failure) {
@@ -952,15 +955,144 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
                 CommandDescriptor.Role.EVIDENCE);
     }
 
-    /** Intent outcome events are D8's, with the composite wiring (M3). */
+    // ------------------------------------------------------------------ events (D8)
+
+    static final String TRANSFER_ACCEPTED = "asset-payments.transfer.accepted.v1";
+    static final String WITHDRAWAL_RESERVED = "asset-payments.withdrawal.reserved.v1";
+    static final String SESSION_AUTHORIZED = "asset-payments.session.authorized.v1";
+
+    /**
+     * D8: the intent outcome events, only from the component-mode kernel (the standalone driver's plans carry none, so
+     * its state, receipts and effects are unchanged). Every account field is the <b>verified</b> account of the
+     * envelope, never the submitting node. Component mode refuses amounts above 2^63-1, so every amount is exact.
+     */
     @Override
     public List<EventDescriptor> events() {
-        return List.of();
+        return List.of(new EventDescriptor(TRANSFER_ACCEPTED, List.of(field("intentId", TransitionScalars.Type.BYTES),
+                        field("from", TransitionScalars.Type.BYTES), field("to", TransitionScalars.Type.BYTES),
+                        field("asset", TransitionScalars.Type.TEXT), field("amount", TransitionScalars.Type.INTEGER))),
+                new EventDescriptor(WITHDRAWAL_RESERVED, List.of(field("claimId", TransitionScalars.Type.BYTES),
+                        field("account", TransitionScalars.Type.BYTES), field("asset", TransitionScalars.Type.TEXT),
+                        field("amount", TransitionScalars.Type.INTEGER))),
+                new EventDescriptor(SESSION_AUTHORIZED, List.of(field("account", TransitionScalars.Type.BYTES),
+                        field("grantId", TransitionScalars.Type.BYTES))));
     }
 
-    /** The component's settings stay the ledger's committed settings; the composite projection is M3's. */
+    /** The approved intent's event, if its action declares one; never fails the decision. */
+    private List<TransitionEvent> intentEvents(WalletAuthorizer.Authorized authorized, StagedStore action,
+                                               Result result) {
+        IntentEnvelopeV1 envelope = authorized.envelope();
+        try {
+            Map<String, Object> fields = new LinkedHashMap<>();
+            String event;
+            switch (envelope.action()) {
+                case AssetPaymentsContract.TRANSFER -> {
+                    PaymentsBodies.Transfer body = PaymentsBodies.Transfer.decode(envelope.body());
+                    event = TRANSFER_ACCEPTED;
+                    fields.put("intentId", authorized.intentId().bytes());
+                    fields.put("from", envelope.accountId());
+                    fields.put("to", body.toAccount());
+                    fields.put("asset", body.asset().toString());
+                    fields.put("amount", body.amount().longValueExact());
+                }
+                case AssetPaymentsContract.REQUEST_WITHDRAWAL -> {
+                    byte[] claimId = action.get(AssetPaymentsContract.intentClaimKey(authorized.intentId()))
+                            .orElse(null);
+                    if (claimId == null || result.asset().isEmpty()) return List.of();
+                    event = WITHDRAWAL_RESERVED;
+                    fields.put("claimId", claimId);
+                    fields.put("account", envelope.accountId());
+                    fields.put("asset", result.asset().get().toString());
+                    fields.put("amount", result.amount().longValueExact());
+                }
+                case WalletAuthorizer.AUTHORIZE_SESSION -> {
+                    event = SESSION_AUTHORIZED;
+                    fields.put("account", envelope.accountId());
+                    fields.put("grantId", authorized.intentId().bytes());
+                }
+                default -> {
+                    return List.of();
+                }
+            }
+            return List.of(new TransitionEvent(event, TransitionScalars.encode(fields)));
+        } catch (RuntimeException unrepresentable) {
+            return List.of();
+        }
+    }
+
+    static final String DEPOSIT_RECORDED = "asset-payments.deposit.recorded.v1";
+    static final String PAYOUT_CONFIRMED = "asset-payments.payout.confirmed.v1";
+    static final String FORCED_RECORDED = "asset-payments.forced.recorded.v1";
+
+    /**
+     * D8 "After-commit events from L1-driven steps": recorded by the machine's own {@code apply} after the step
+     * commits, only in component mode and only when a binding subscribes ({@link AfterCommitEvents}). Each {@code u64}
+     * quantity is carried twice: saturated at 2^63-1 with a {@code …Saturated} flag, and exact as an eight-byte
+     * big-endian {@code …U64}. {@code originHeight} and {@code originIndex} are the observation message's block height
+     * and index, as provenance. A deposit names no asset for a {@code MIXED_ASSETS} record and no account without a
+     * beneficiary; a forced record names no account for a {@code MALFORMED} request.
+     */
+    @Override
+    public List<EventDescriptor> afterCommitEvents() {
+        List<CommandDescriptor.Field> origin = List.of(field("originHeight", TransitionScalars.Type.INTEGER),
+                field("originIndex", TransitionScalars.Type.INTEGER));
+        List<CommandDescriptor.Field> deposit = new ArrayList<>(List.of(
+                field("depositId", TransitionScalars.Type.BYTES), optional("account", TransitionScalars.Type.BYTES),
+                optional("asset", TransitionScalars.Type.TEXT), field("status", TransitionScalars.Type.TEXT)));
+        deposit.addAll(quantity("amount"));
+        deposit.addAll(origin);
+        List<CommandDescriptor.Field> payout = new ArrayList<>(List.of(
+                field("claimId", TransitionScalars.Type.BYTES), field("recipient", TransitionScalars.Type.BYTES),
+                field("asset", TransitionScalars.Type.TEXT), field("l1TxId", TransitionScalars.Type.BYTES)));
+        payout.addAll(quantity("amount"));
+        payout.addAll(origin);
+        List<CommandDescriptor.Field> forced = new ArrayList<>(List.of(
+                field("requestId", TransitionScalars.Type.BYTES), optional("account", TransitionScalars.Type.BYTES),
+                field("outcome", TransitionScalars.Type.TEXT)));
+        forced.addAll(origin);
+        return List.of(new EventDescriptor(DEPOSIT_RECORDED, deposit), new EventDescriptor(PAYOUT_CONFIRMED, payout),
+                new EventDescriptor(FORCED_RECORDED, forced));
+    }
+
+    private static List<CommandDescriptor.Field> quantity(String name) {
+        return List.of(field(name, TransitionScalars.Type.INTEGER),
+                field(name + "Saturated", TransitionScalars.Type.BOOLEAN),
+                field(name + "U64", TransitionScalars.Type.BYTES));
+    }
+
+    /** A u64 quantity's three event fields: saturated, flag, exact eight bytes big-endian. */
+    static Map<String, Object> quantityFields(String name, BigInteger value) {
+        if (value.signum() < 0 || value.bitLength() > 64) throw new IllegalArgumentException("not a u64");
+        byte[] exact = new byte[8];
+        byte[] magnitude = value.toByteArray();
+        int length = Math.min(magnitude.length, 8);
+        System.arraycopy(magnitude, magnitude.length - length, exact, 8 - length, length);
+        Map<String, Object> fields = new LinkedHashMap<>();
+        fields.put(name, saturated(value));
+        fields.put(name + "Saturated", above(value));
+        fields.put(name + "U64", exact);
+        return fields;
+    }
+
+    private static CommandDescriptor.Field field(String name, TransitionScalars.Type type) {
+        return new CommandDescriptor.Field(name, type, true, CommandDescriptor.Role.DATA);
+    }
+
+    private static CommandDescriptor.Field optional(String name, TransitionScalars.Type type) {
+        return new CommandDescriptor.Field(name, type, false, CommandDescriptor.Role.DATA);
+    }
+
+    /**
+     * D8 framework item 2: the component's committed configuration. Every setting of {@link AssetPaymentsSettings}
+     * outside the chain-level observer, anchor and executor settings is declared here; an empty optional means "not
+     * configured", so the settings parser applies its own default. The dedicated vaults and the open vault's genesis
+     * lanes are each one bounded canonical encoding ({@code vaults}, {@code open-vault.lanes}), so sixteen vaults fit
+     * the 64-entry component configuration; the provider expands them for the parser. A payments component needs a
+     * non-zero {@code maxEffectsPerBlock} on a chain with effects: its settlement flush emits a batch per block and
+     * parks its round-robin cursor on the component quota ({@code EffectLimitExceededException}).
+     */
     @Override
     public ConfigurationDescriptor configuration() {
-        return ConfigurationDescriptor.empty();
+        return AssetPaymentsSettings.componentConfiguration();
     }
 }

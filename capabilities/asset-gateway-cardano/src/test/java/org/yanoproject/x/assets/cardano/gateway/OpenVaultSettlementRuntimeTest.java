@@ -129,7 +129,9 @@ class OpenVaultSettlementRuntimeTest {
     static final AssetId LANE_B = AssetId.ofHex("7b".repeat(28), "45555254");
     static final Hash32 LANE_A_ID = GatewayIds.laneId(DOMAIN, LANE_A);
     static final Hash32 LANE_B_ID = GatewayIds.laneId(DOMAIN, LANE_B);
-    static final byte[] DEDICATED_HASH = filled(28, 0x02);
+    // ADR-066 D8 (Codex N3): the dedicated vault its pins derive, which a settling node checks at startup.
+    static final byte[] DEDICATED_HASH = DedicatedVaults.hash(DedicatedVaults.USDM, "a2".repeat(28), ANCHOR_NAME,
+            org.yanoproject.x.assets.contracts.ProofKeyLayout.standalone(), 16, 8, 2_000_000, 7 * DedicatedVaults.DAY);
     static final String DEDICATED_SHARD_POLICY = "a2".repeat(28);
     static final long NOW = 1_764_000_000_000L;
     static final long SLOT_NOW = NOW / 1_000;

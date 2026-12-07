@@ -43,7 +43,8 @@ class OpenVaultRuntimeTest {
     static final String EXIT_POLICY = "d1".repeat(28);
     static final byte[] EXIT_HASH = filled(28, 0x31);
     static final String FINGERPRINT = "fa".repeat(32);
-    static final byte[] VAULT_HASH = filled(28, 0x02);
+    // ADR-066 D8 (Codex N3): the dedicated vault its pins derive, which a settling node checks at startup.
+    static final byte[] VAULT_HASH = DedicatedVaults.standalone();
     static final String SHARD_POLICY = "a2".repeat(28);
     static final String OPEN_SHARD_POLICY = "a9".repeat(28);
     static final long OPEN_FLOOR = 3_000_000;
@@ -155,8 +156,11 @@ class OpenVaultRuntimeTest {
         for (String edge : java.util.List.of(Long.toString(72L * 3_600_000), Long.toString(30L * 24 * 3_600_000))) {
             Map<String, String> pause = config(OpenVaultBackend.AIKEN);
             pause.put("max-pause-ms", edge);
-            // In bounds: the bound passes, and the pins (derived at the default 7 d) then name another script.
-            assertThatThrownBy(() -> AssetSettlementSettings.parse(pause)).hasMessageContaining("open-vault.script-hash");
+            // In bounds: the bound passes, and the open vault's pins (derived at the default 7 d) then name another
+            // script; the dedicated vault is re-derived for the pause, so the open vault's check is the one that fails.
+            Map<String, String> rederived = DedicatedVaults.derive(pause);
+            assertThatThrownBy(() -> AssetSettlementSettings.parse(rederived))
+                    .hasMessageContaining("open-vault.script-hash");
         }
     }
 

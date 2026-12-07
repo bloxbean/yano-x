@@ -14,6 +14,10 @@ dependencies {
     implementation(project(':capabilities:asset-gateway-contracts')) {
         transitive = false
     }
+    // ADR-066 D8: the composite component-key encoding the key layout derives the scripts' prefixes from.
+    implementation(project(':composition:contracts')) {
+        transitive = false
+    }
     compileOnly libs.yaci.core
     compileOnly libs.cardano.client.address
     compileOnly libs.cardano.client.common

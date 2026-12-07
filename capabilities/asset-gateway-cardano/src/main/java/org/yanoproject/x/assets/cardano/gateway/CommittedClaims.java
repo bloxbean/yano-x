@@ -286,6 +286,20 @@ final class CommittedClaims implements SettleBodyCheck.Committed, AcceptBodyChec
         return payload(EXIT_MODE, new byte[0]).map(bytes -> bytes.length > 0);
     }
 
+    static final String AFTER_QUEUE = "asset-payments/after-queue";
+
+    /**
+     * ADR-066 D8 (Codex N18): the payments ledger's after-commit events dropped so far and the last dropped id, from
+     * its committed queue header; {@code [0, -1]} when it never queued one, empty when the read failed.
+     */
+    Optional<long[]> afterQueueDrops() {
+        return payload(AFTER_QUEUE, new byte[0]).map(bytes -> {
+            if (bytes.length == 0) return new long[] {0, -1};
+            var fields = org.yanoproject.x.framework.api.appchain.transition.TransitionScalars.decode(bytes);
+            return new long[] {(Long) fields.get("overflow"), (Long) fields.get("lastDroppedId")};
+        });
+    }
+
     /** The exit-mode flag as one committed query answers it, the failure kept apart (ADR-065 Q47). */
     enum ExitModeFlag {
         RECORDED, NOT_RECORDED,

@@ -454,6 +454,11 @@ public final class AppLedgerKindBindings {
             return FacadeSupport.snapshotList(scope.call(delegate::events), scope,
                     256, "too many kernel event descriptors");
         }
+        /** ADR-066 D8: the after-commit event descriptors, as scoped and bounded as {@link #events()}. */
+        @Override public List<EventDescriptor> afterCommitEvents() {
+            return FacadeSupport.snapshotList(scope.call(delegate::afterCommitEvents), scope,
+                    256, "too many kernel after-commit event descriptors");
+        }
         @Override public ConfigurationDescriptor configuration() {
             return scope.call(delegate::configuration);
         }
@@ -704,6 +709,18 @@ public final class AppLedgerKindBindings {
         public OptionalLong proofRetentionFloor(AppStateReader committedState) {
             return Objects.requireNonNull(scope.call(() -> delegate.proofRetentionFloor(committedState)),
                     "AppStateMachine.proofRetentionFloor() must not return null");
+        }
+
+        /** ADR-066 D8 item 6: a composite never retires a component that retains custody. */
+        @Override
+        public boolean retainsCustody() {
+            return scope.call(delegate::retainsCustody);
+        }
+
+        /** ADR-066 D8 item 5: the effects per block the plugin needs, checked against its component quota. */
+        @Override
+        public int requiredEffectsPerBlock() {
+            return scope.call(delegate::requiredEffectsPerBlock);
         }
 
         @Override

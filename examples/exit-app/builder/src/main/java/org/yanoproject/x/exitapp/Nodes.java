@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.yanoproject.x.assets.contracts.ProofKeyLayout;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -12,6 +13,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -53,7 +55,10 @@ public interface Nodes {
      */
     Optional<JsonNode> proof(long height, byte[] key);
 
-    /** The payload of an app query of the configured chain; empty when no node answers. */
+    /**
+     * The payload of the ledger's app query {@code path} of the configured chain (its component's scoped path on a
+     * composite chain, ADR-066 D8); empty when no node answers.
+     */
     Optional<byte[]> query(String path, byte[] params);
 
     /** A GET of the asset-payments plugin route {@code path} of the configured chain; empty when no node answers. */
@@ -66,11 +71,18 @@ public interface Nodes {
         private static final int MAX_BODY_CHARS = 4 * 1024 * 1024;
         private final List<String> bases;
         private final String chainId;
+        private final ProofKeyLayout layout;
         private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
 
         public Http(List<String> bases, String chainId) {
+            this(bases, chainId, ProofKeyLayout.standalone());
+        }
+
+        /** Nodes of a chain whose ledger is laid out as {@code layout}: its queries are the component's scoped paths. */
+        public Http(List<String> bases, String chainId, ProofKeyLayout layout) {
             this.bases = bases.stream().map(base -> base.endsWith("/") ? base : base + "/").toList();
             this.chainId = chainId;
+            this.layout = Objects.requireNonNull(layout, "layout");
         }
 
         @Override
@@ -95,7 +107,7 @@ public interface Nodes {
             for (String base : bases) {
                 try {
                     HttpResponse<String> response = http.send(HttpRequest.newBuilder(URI.create(base + "chains/"
-                                    + chainId + "/query/" + path)).timeout(Duration.ofSeconds(20))
+                                    + chainId + "/query/" + layout.queryPath(path))).timeout(Duration.ofSeconds(20))
                             .header("Content-Type", "application/json")
                             .POST(HttpRequest.BodyPublishers.ofString(body.toString())).build(),
                             HttpResponse.BodyHandlers.ofString());

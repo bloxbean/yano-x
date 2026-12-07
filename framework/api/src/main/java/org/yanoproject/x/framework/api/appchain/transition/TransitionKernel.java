@@ -275,6 +275,15 @@ public interface TransitionKernel<C, F> extends TransitionCapability<C, F> {
     /** Returns schemas for native events the kernel can produce; composite baseline events are added by its caller. */
     List<EventDescriptor> events();
 
+    /**
+     * ADR-066 D8: schemas of the after-commit events the owning machine's own {@code apply} records for steps that
+     * never enter the cascade engine (for example L1 observations). A binding may subscribe to one like a native
+     * event; it then fires only after the producing step has committed, from the component's after-commit queue
+     * ({@link AfterCommitEvents}), and can never undo that step. Ids are disjoint from {@link #events()}. Empty by
+     * default: the machine records none.
+     */
+    default List<EventDescriptor> afterCommitEvents() { return List.of(); }
+
     /** Returns the configuration schema and defaults used to normalize committed component configuration. */
     ConfigurationDescriptor configuration();
 

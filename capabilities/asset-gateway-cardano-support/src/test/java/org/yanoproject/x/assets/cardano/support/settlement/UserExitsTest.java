@@ -10,6 +10,7 @@ import org.yanoproject.x.assets.contracts.DepositRecordV1;
 import org.yanoproject.x.assets.contracts.ExitLeafV1;
 import org.yanoproject.x.assets.contracts.GatewayIds;
 import org.yanoproject.x.assets.contracts.LaneContinuationV1;
+import org.yanoproject.x.assets.contracts.ProofKeyLayout;
 import org.yanoproject.x.assets.contracts.SettlementRecords.ClaimStatus;
 
 import java.math.BigInteger;
@@ -115,8 +116,27 @@ class UserExitsTest {
         for (OpenVaultBackend backend : OpenVaultBackend.values()) exitModeWaysOut(backend);
     }
 
+    /**
+     * ADR-066 D8 (Fable M9): an open vault whose ledger is the composite component {@code payments} is its own script,
+     * applied with the component's key parameters; in exit mode the lane claim Exit, the uncredited refund and the
+     * balance exit are proved at the component's physical keys and pass that script on both backends.
+     */
+    @Test
+    void aCompositeComponentsOpenVaultHasEveryWayOutOnBothBackends() throws Exception {
+        ProofKeyLayout layout = ProofKeyLayout.composite("payments");
+        for (OpenVaultBackend backend : OpenVaultBackend.values()) {
+            assertThat(new OpenVaultWorld(backend, layout).vaultHash)
+                    .isNotEqualTo(new OpenVaultWorld(backend).vaultHash);
+            exitModeWaysOut(backend, layout);
+        }
+    }
+
     private static void exitModeWaysOut(OpenVaultBackend backend) throws Exception {
-        OpenVaultWorld world = new OpenVaultWorld(backend);
+        exitModeWaysOut(backend, ProofKeyLayout.standalone());
+    }
+
+    private static void exitModeWaysOut(OpenVaultBackend backend, ProofKeyLayout layout) throws Exception {
+        OpenVaultWorld world = new OpenVaultWorld(backend, layout);
         int claimShard = 6;
         ClaimLeafV1 reserved = world.claim(LANE_A, claimShard, 4);
         ResolvedOutput held = world.deposit(OpenVaultWorld.UNLISTED, 40, 3_000_000);
@@ -124,7 +144,7 @@ class UserExitsTest {
         ResolvedOutput unrecorded = world.deposit(OpenVaultWorld.UNLISTED, 9, 3_000_000);
         ExitLeafV1 leaf = new ExitLeafV1(OpenVaultWorld.HOLDER_KEY, LANE_A_ID, BigInteger.valueOf(250),
                 BigInteger.valueOf(1_500_000));
-        world.state.put(exitKey(HOLDER), leaf.encode());
+        world.state.put(exitKey(layout, HOLDER), leaf.encode());
         world.anchor(List.of(reserved), 1_001);
         world.enterExitMode();
         UserExits.Mode mode = UserExits.mode(world.exitMode);
@@ -418,6 +438,10 @@ class UserExitsTest {
 
     private static StateProof.Source anchored(OpenVaultWorld world) {
         return key -> Optional.of(world.state.proof(key));
+    }
+
+    private static byte[] exitKey(ProofKeyLayout layout, byte[] holder) {
+        return OpenVaultTxBuilder.concat(OpenVaultTxBuilder.concat(layout.exitKeyPrefix(), LANE_A_ID.bytes()), holder);
     }
 
     private static byte[] exitKey(byte[] holder) {

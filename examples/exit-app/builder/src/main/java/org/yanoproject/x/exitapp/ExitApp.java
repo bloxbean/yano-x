@@ -77,7 +77,8 @@ public final class ExitApp {
         checkTime(deployment, l1.tip());
         l1.probe(deployment.exitPins().threadAddress(), deployment.open().map(open -> Codec.scriptReward(
                 open.pins().open().exitDelegateHash(), deployment.networkId())));
-        Nodes nodes = config.nodes().isEmpty() ? Nodes.NONE : new Nodes.Http(config.nodes(), manifest.chainId());
+        Nodes nodes = config.nodes().isEmpty() ? Nodes.NONE : new Nodes.Http(config.nodes(), manifest.chainId(),
+                deployment.layout());
         ExitPlanner planner = new ExitPlanner(deployment, l1, System::currentTimeMillis, new ExitPlanner.Settings(
                 config.shardMaxSteps(), config.claimScanLimit(), ExitPlanner.Settings.DEFAULT.fundingTarget(),
                 ExitPlanner.Settings.DEFAULT.maxFundingInputs()));

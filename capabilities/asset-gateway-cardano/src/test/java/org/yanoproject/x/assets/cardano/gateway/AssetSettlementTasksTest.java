@@ -52,6 +52,7 @@ import org.yanoproject.x.assets.contracts.DepositRecordV1;
 import org.yanoproject.x.assets.contracts.DomainStatusV1;
 import org.yanoproject.x.assets.contracts.GatewayIds;
 import org.yanoproject.x.assets.contracts.Hash32;
+import org.yanoproject.x.assets.contracts.ProofKeyLayout;
 import org.yanoproject.x.assets.contracts.SettlementBatchV1;
 import org.yanoproject.x.assets.contracts.SettlementQueries;
 import org.yanoproject.x.assets.contracts.SettlementRecords;
@@ -146,7 +147,22 @@ class AssetSettlementTasksTest {
     static final byte[] SHARD_HASH;
 
     static {
-        Program vault = template("AssetVaultValidator").applyParams(PlutusData.bytes(DOMAIN.bytes()),
+        Program vault = vaultProgram(ProofKeyLayout.standalone());
+        VAULT_SCRIPT = JulcScriptAdapter.fromProgram(vault);
+        VAULT_HASH = HexFormat.of().parseHex(JulcScriptAdapter.scriptHash(vault));
+        Program shard = shardProgram(VAULT_HASH);
+        SHARD_SCRIPT = JulcScriptAdapter.fromProgram(shard);
+        SHARD_HASH = HexFormat.of().parseHex(JulcScriptAdapter.scriptHash(shard));
+    }
+
+    /** The vault applied with {@code layout}'s key parameters (ADR-066 D8: a composite component's own script). */
+    static Program vaultProgram(ProofKeyLayout layout) {
+        return vaultProgram(layout, 8);
+    }
+
+    /** The vault applied with {@code layout}'s key parameters and an Exit batch cap of {@code maxExit}. */
+    static Program vaultProgram(ProofKeyLayout layout, int maxExit) {
+        return template("AssetVaultValidator").applyParams(PlutusData.bytes(DOMAIN.bytes()),
                 PlutusData.bytes(USDM.policyId()), PlutusData.bytes(USDM.assetName()), PlutusData.integer(0),
                 PlutusData.integer(0), PlutusData.bytes(HexFormat.of().parseHex(ANCHOR_POLICY)),
                 PlutusData.bytes(new byte[0]), PlutusData.bytes(ANCHOR_HASH),
@@ -156,16 +172,46 @@ class AssetSettlementTasksTest {
                 PlutusData.bytes(HexFormat.of().parseHex(FINGERPRINT)),
                 PlutusData.bytes(HexFormat.of().parseHex(SHARD_POLICY)),
                 PlutusData.bytes(HexFormat.of().parseHex(EXIT_POLICY)), PlutusData.bytes(EXIT_HASH),
-                PlutusData.bytes(CLAIM_PREFIX), PlutusData.bytes(DEPOSIT_PREFIX),
-                PlutusData.bytes("ap/x/".getBytes(StandardCharsets.US_ASCII)), PlutusData.bytes(STATUS_KEY),
-                PlutusData.integer(16), PlutusData.integer(8), PlutusData.integer(2_000_000),
+                PlutusData.bytes(layout.claimKeyPrefix()), PlutusData.bytes(layout.depositKeyPrefix()),
+                PlutusData.bytes(layout.exitKeyPrefix()), PlutusData.bytes(layout.domainStatusKey()),
+                PlutusData.integer(16), PlutusData.integer(maxExit), PlutusData.integer(2_000_000),
                 PlutusData.integer(6 * HOUR), PlutusData.integer(30 * DAY), PlutusData.integer(7 * DAY));
-        VAULT_SCRIPT = JulcScriptAdapter.fromProgram(vault);
-        VAULT_HASH = HexFormat.of().parseHex(JulcScriptAdapter.scriptHash(vault));
-        Program shard = template("AssetShardValidator").applyParams(
-                PlutusData.bytes(HexFormat.of().parseHex(SHARD_POLICY)), PlutusData.bytes(VAULT_HASH));
-        SHARD_SCRIPT = JulcScriptAdapter.fromProgram(shard);
-        SHARD_HASH = HexFormat.of().parseHex(JulcScriptAdapter.scriptHash(shard));
+    }
+
+    static Program shardProgram(byte[] vaultHash) {
+        return template("AssetShardValidator").applyParams(
+                PlutusData.bytes(HexFormat.of().parseHex(SHARD_POLICY)), PlutusData.bytes(vaultHash));
+    }
+
+    /** Where this world's ledger keeps its records, and the vault and shard applied for it (standalone by default). */
+    ProofKeyLayout layout = ProofKeyLayout.standalone();
+    PlutusV3Script vaultScript = VAULT_SCRIPT;
+    byte[] vaultHash = VAULT_HASH;
+    PlutusV3Script shardScript = SHARD_SCRIPT;
+    byte[] shardHash = SHARD_HASH;
+
+    /**
+     * ADR-066 D8 (Codex N3): the Exit batch cap is a vault script parameter, so a world whose relayer caps exits lower
+     * runs a vault applied for that cap; call before {@link #seed}.
+     */
+    void useExitCap(int maxExit) {
+        Program vault = vaultProgram(layout, maxExit);
+        vaultScript = JulcScriptAdapter.fromProgram(vault);
+        vaultHash = HexFormat.of().parseHex(JulcScriptAdapter.scriptHash(vault));
+        Program shard = shardProgram(vaultHash);
+        shardScript = JulcScriptAdapter.fromProgram(shard);
+        shardHash = HexFormat.of().parseHex(JulcScriptAdapter.scriptHash(shard));
+    }
+
+    /** Lays this world out as {@code layout}: call before {@link #seed}. */
+    void useLayout(ProofKeyLayout layout) {
+        this.layout = layout;
+        Program vault = vaultProgram(layout);
+        vaultScript = JulcScriptAdapter.fromProgram(vault);
+        vaultHash = HexFormat.of().parseHex(JulcScriptAdapter.scriptHash(vault));
+        Program shard = shardProgram(vaultHash);
+        shardScript = JulcScriptAdapter.fromProgram(shard);
+        shardHash = HexFormat.of().parseHex(JulcScriptAdapter.scriptHash(shard));
     }
 
     @TempDir
@@ -341,12 +387,12 @@ class AssetSettlementTasksTest {
 
     /** Accepted custody, the 16 empty shards, the exit-mode thread, the reference scripts and the fee wallets. */
     void seed() {
-        put(utxo("61".repeat(32), 0, enterprise(VAULT_HASH), 50_000_000, asset("f0".repeat(28), "5553444d", 100_000),
+        put(utxo("61".repeat(32), 0, enterprise(vaultHash), 50_000_000, asset("f0".repeat(28), "5553444d", 100_000),
                 HexFormat.of().parseHex("d87a8180"), null));
-        put(utxo("61".repeat(32), 1, enterprise(VAULT_HASH), 50_000_000, asset("f0".repeat(28), "5553444d", 100_000),
+        put(utxo("61".repeat(32), 1, enterprise(vaultHash), 50_000_000, asset("f0".repeat(28), "5553444d", 100_000),
                 HexFormat.of().parseHex("d87a8180"), null));
         for (int shard = 0; shard < 16; shard++) {
-            put(utxo("62".repeat(32), shard, enterprise(SHARD_HASH), 2_000_000,
+            put(utxo("62".repeat(32), shard, enterprise(shardHash), 2_000_000,
                     asset(SHARD_POLICY, String.format("%02x", shard), 1),
                     serialize(ConstrPlutusData.of(0, BigIntPlutusData.of(1), BigIntPlutusData.of(shard),
                             BytesPlutusData.of(new byte[32]))), null));
@@ -354,12 +400,12 @@ class AssetSettlementTasksTest {
         put(utxo("64".repeat(32), 0, enterprise(EXIT_HASH), 2_000_000, asset(EXIT_POLICY, "", 1),
                 HexFormat.of().parseHex(exitModeDatum), null));
         put(utxo("65".repeat(32), 0, keyAddress(FEE_SEED), 30_000_000, List.of(), null,
-                HexFormat.of().formatHex(VAULT_HASH)));
+                HexFormat.of().formatHex(vaultHash)));
         put(utxo("65".repeat(32), 1, keyAddress(FEE_SEED), 30_000_000, List.of(), null,
-                HexFormat.of().formatHex(SHARD_HASH)));
+                HexFormat.of().formatHex(shardHash)));
         put(utxo("60".repeat(32), 0, keyAddress(FEE_SEED), 80_000_000, List.of(), null, null));
         put(utxo("6a".repeat(32), 0, keyAddress(RELAYER_FEE_SEED), 80_000_000, List.of(), null, null));
-        trie.put(STATUS_KEY, new DomainStatusV1(DomainStatusV1.Status.ACTIVE, 50, 0, DAY).encode());
+        trie.put(layout.domainStatusKey(), new DomainStatusV1(DomainStatusV1.Status.ACTIVE, 50, 0, DAY).encode());
     }
 
     /** The live anchor at {@code anchorHeight}, members owner and member, threshold 2, over the trie's root. */
@@ -454,7 +500,7 @@ class AssetSettlementTasksTest {
             node.ledger.status.put(leaf.claimId(),
                     SettlementRecords.ClaimStatusV1.reserved(leaf.claimId(), leaf.reservedHeight()));
         }
-        if (height <= anchorHeight) trie.put(concat(CLAIM_PREFIX, leaf.claimId().bytes()), leaf.encode());
+        if (height <= anchorHeight) trie.put(concat(layout.claimKeyPrefix(), leaf.claimId().bytes()), leaf.encode());
         return leaf;
     }
 
@@ -471,7 +517,7 @@ class AssetSettlementTasksTest {
         byte[] datum = new DepositDatumV1(filled(28, 0xa1), concat(new byte[] {0x60}, refundKey), refundKey).encode();
         long lovelace = 2_000_000L + index;
         long quantity = 500 + index;
-        put(utxo(txHash, index, enterprise(VAULT_HASH), lovelace, asset("f0".repeat(28), "5553444d", quantity), datum,
+        put(utxo(txHash, index, enterprise(vaultHash), lovelace, asset("f0".repeat(28), "5553444d", quantity), datum,
                 null));
         Hash32 tx = Hash32.ofHex(txHash);
         Hash32 depositId = GatewayIds.depositId(VAULT, tx, index);
@@ -484,7 +530,7 @@ class AssetSettlementTasksTest {
                 credited ? BigInteger.valueOf(quantity) : BigInteger.ZERO,
                 credited ? BigInteger.valueOf(lovelace) : BigInteger.ZERO);
         for (Node node : nodes) node.ledger.deposits.put(depositId, record);
-        if (height <= anchorHeight) trie.put(concat(DEPOSIT_PREFIX, depositId.bytes()), record.encode());
+        if (height <= anchorHeight) trie.put(concat(layout.depositKeyPrefix(), depositId.bytes()), record.encode());
         return new ResolvedOutput.Outpoint(tx, index);
     }
 
@@ -537,9 +583,27 @@ class AssetSettlementTasksTest {
 
         @Override public IntSupplier threshold() { return () -> 2; }
 
+        /** Every query path this node was asked, as the executor sent it. */
+        final List<String> queried = Collections.synchronizedList(new ArrayList<>());
+
+        /**
+         * The ledger's queries, as the chain serves them: unscoped on a standalone chain; on a composite chain only
+         * the payments component's scoped paths ({@code components/<id>/...}), as a composite answers (ADR-066 D8).
+         */
         @Override
         public AppQueryResult query(String path, byte[] request) {
-            return new AppQueryResult(CHAIN, "asset-payments", 1, new byte[32], ledger.answer(path, request));
+            queried.add(path);
+            String local = path;
+            if (layout.isComposite()) {
+                String scope = "components/" + layout.componentId().orElseThrow() + "/";
+                if (!path.startsWith(scope)) {
+                    throw new org.yanoproject.x.framework.api.appchain.AppQueryException(
+                            org.yanoproject.x.framework.api.appchain.AppQueryException.Code.UNSUPPORTED, path);
+                }
+                local = path.substring(scope.length());
+            }
+            return new AppQueryResult(CHAIN, layout.isComposite() ? "composite" : "asset-payments", 1, new byte[32],
+                    ledger.answer(local, request));
         }
 
         @Override public Supplier<UtxoState> l1UtxoView() { return AssetSettlementTasksTest.this::view; }
@@ -651,8 +715,8 @@ class AssetSettlementTasksTest {
             }
         };
         ProtocolParamsSupplier params = AssetSettlementTasksTest::params;
-        Map<String, PlutusScript> scripts = Map.of(HexFormat.of().formatHex(VAULT_HASH), VAULT_SCRIPT,
-                HexFormat.of().formatHex(SHARD_HASH), SHARD_SCRIPT);
+        Map<String, PlutusScript> scripts = Map.of(HexFormat.of().formatHex(vaultHash), vaultScript,
+                HexFormat.of().formatHex(shardHash), shardScript);
         JulcTransactionEvaluator evaluator = new JulcTransactionEvaluator(supplier, params,
                 hash -> Optional.ofNullable(scripts.get(hash)), SLOTS);
         try {
@@ -708,11 +772,11 @@ class AssetSettlementTasksTest {
         config.put("domain.chain-id", CHAIN);
         config.put("domain.genesis-id", GENESIS);
         config.put("vaults.0.asset", "f0".repeat(28) + ".5553444d");
-        config.put("vaults.0.script-hash", HexFormat.of().formatHex(VAULT_HASH));
-        config.put("vaults.0.address", enterprise(VAULT_HASH));
+        config.put("vaults.0.script-hash", HexFormat.of().formatHex(vaultHash));
+        config.put("vaults.0.address", enterprise(vaultHash));
         config.put("vaults.0.shard-policy-id", SHARD_POLICY);
-        config.put("vaults.0.shard-script-hash", HexFormat.of().formatHex(SHARD_HASH));
-        config.put("vaults.0.shard-address", enterprise(SHARD_HASH));
+        config.put("vaults.0.shard-script-hash", HexFormat.of().formatHex(shardHash));
+        config.put("vaults.0.shard-address", enterprise(shardHash));
         config.put("vaults.0.script-ref", "65".repeat(32) + "#0");
         config.put("vaults.0.shard-script-ref", "65".repeat(32) + "#1");
         config.put("anchor.thread-policy-id", ANCHOR_POLICY);
@@ -729,6 +793,7 @@ class AssetSettlementTasksTest {
         config.put("slot.zero-time-ms", "0");
         config.put("slot.zero-slot", "0");
         config.put("slot.length-ms", "1000");
+        layout.componentId().ifPresent(id -> config.put("component-id", id));
         if (owner) {
             Path key = temp.resolve("fee.skey");
             Files.writeString(key, HexFormat.of().formatHex(FEE_SEED));
@@ -835,7 +900,7 @@ class AssetSettlementTasksTest {
                 .map(in -> in.getTransactionId() + "#" + in.getIndex()).sorted().toList();
         for (int i = 0; i < order.size(); i++) {
             Utxo spent = l1.get(order.get(i));
-            if (spent != null && spent.address().equals(enterprise(VAULT_HASH))) {
+            if (spent != null && spent.address().equals(enterprise(vaultHash))) {
                 int index = i;
                 return tx.getWitnessSet().getRedeemers().stream()
                         .filter(r -> r.getTag() == RedeemerTag.Spend && r.getIndex().intValue() == index)
@@ -954,7 +1019,7 @@ class AssetSettlementTasksTest {
     void aCreditedDepositPastTheFirstWindowOfVaultOutputsIsAccepted() throws Exception {
         seed(); // two custody outputs at the vault
         for (int i = 0; i < NodeL1View.PAGE * NodeL1View.MAX_PAGES; i++) {
-            put(utxo("7e".repeat(32), i, enterprise(VAULT_HASH), 2_000_000, List.of(), null, null));
+            put(utxo("7e".repeat(32), i, enterprise(vaultHash), 2_000_000, List.of(), null, null));
         }
         Node owner = new Node(OWNER_SEED);
         Node member = new Node(MEMBER_SEED);
@@ -1008,6 +1073,38 @@ class AssetSettlementTasksTest {
         assertThat(immature.claimId()).isNotEqualTo(unanchored.claimId());
     }
 
+    /**
+     * ADR-066 D8 items 3-4: on a composite chain whose payments component is {@code payments}, the relayer discovers a
+     * reserved claim by walking the claim index through the component's scoped queries, and relays it by a proof
+     * {@code Exit} from the component's physical claim and status keys, which the vault applied with the component's
+     * key parameters accepts.
+     */
+    @Test
+    void onACompositeChainTheRelayerFindsAReservedClaimThroughScopedQueriesAndRelaysIt() throws Exception {
+        useLayout(ProofKeyLayout.composite("payments"));
+        assertThat(vaultHash).isNotEqualTo(VAULT_HASH);
+        seed();
+        Node relayerNode = new Node(MEMBER_SEED);
+        ClaimLeafV1 eligible = reserve(3, 1, 900, NOW - 2 * DAY, relayerNode);
+        anchor();
+        ExitRelayTask relayer = ((AssetSettlementExecutorFactory.CosignOnly) product(relayerNode, false, true))
+                .relayer().orElseThrow();
+
+        String outcome = relayer.runOnce();
+
+        assertThat(outcome).as(outcome).startsWith("relayed 1 on shard 3");
+        assertThat(relayerNode.queried).isNotEmpty().allMatch(path -> path.startsWith("components/payments/"))
+                .contains("components/payments/" + SettlementQueries.CLAIM_COUNT);
+        byte[] exit = submitted.getFirst();
+        assertPasses(exit);
+        assertThat(GatewayPlutus.decodeContinuation(tx(exit).getBody().getOutputs()
+                .get(tx(exit).getBody().getOutputs().size() - 3).getInlineDatum())).containsExactly(eligible.claimId());
+        // The proofs were of the component's physical keys.
+        assertThat(trie.get(concat(ProofKeyLayout.composite("payments").claimKeyPrefix(),
+                eligible.claimId().bytes()))).isEqualTo(eligible.encode());
+        assertThat(trie.get(concat(CLAIM_PREFIX, eligible.claimId().bytes()))).isNull();
+    }
+
     @Test
     void theRelayerRefusesInExitMode() throws Exception {
         exitModeDatum = "d87a80";
@@ -1028,7 +1125,7 @@ class AssetSettlementTasksTest {
             l1.keySet().removeIf(key -> key.startsWith("61".repeat(32)));
         }
         for (int i = 0; i < lovelace.length; i++) {
-            put(utxo("61".repeat(32), i, enterprise(VAULT_HASH), lovelace[i],
+            put(utxo("61".repeat(32), i, enterprise(vaultHash), lovelace[i],
                     asset("f0".repeat(28), "5553444d", 100_000), HexFormat.of().parseHex("d87a8180"), null));
         }
     }
@@ -1104,6 +1201,7 @@ class AssetSettlementTasksTest {
      */
     @Test
     void anUnpayableClaimDoesNotStarveTheNextClaimOnItsShard() throws Exception {
+        useExitCap(1);
         seed();
         custody(6_000_000, 6_000_000);
         Node relayerNode = new Node(MEMBER_SEED);
@@ -1147,7 +1245,9 @@ class AssetSettlementTasksTest {
     // ------------------------------------------------------------------ robustness
 
     /** A second vault, configured first, whose vault and shard addresses the L1 view cannot read. */
-    static final byte[] BROKEN_VAULT_HASH = filled(28, 0x99);
+    // ADR-066 D8 (Codex N3): a correctly pinned ADA vault, so the node starts; its L1 addresses are what fail.
+    static final byte[] BROKEN_VAULT_HASH = DedicatedVaults.hash(AssetId.ADA, "b3".repeat(28),
+            ProofKeyLayout.standalone(), 16, 8, 2_000_000, 7 * DAY);
     static final byte[] BROKEN_SHARD_HASH = ShardBackend.JULC.derive(filled(28, 0xb3), BROKEN_VAULT_HASH, 0)
             .scriptHash();
 
@@ -1628,6 +1728,7 @@ class AssetSettlementTasksTest {
      */
     @Test
     void aLandedPayoutsInsertsStayUntilCommittedSoTheShardKeepsRelaying() throws Exception {
+        useExitCap(1);
         seed();
         custody(50_000_000); // one custody output: each Exit continues the previous one's
         Node relayerNode = new Node(MEMBER_SEED);
@@ -1664,7 +1765,7 @@ class AssetSettlementTasksTest {
             put(utxo("60".repeat(32), i, keyAddress(FEE_SEED), 80_000_000, List.of(), null, null));
         }
         for (int i = 0; i < NodeL1View.PAGE * NodeL1View.MAX_PAGES; i++) {
-            put(utxo("7e".repeat(32), i, enterprise(VAULT_HASH), 2_000_000, List.of(), null, null));
+            put(utxo("7e".repeat(32), i, enterprise(vaultHash), 2_000_000, List.of(), null, null));
         }
         custody(50_000_000, 50_000_000); // now behind the 5,000 others
         Node owner = new Node(OWNER_SEED);
@@ -1861,6 +1962,7 @@ class AssetSettlementTasksTest {
     /** Codex #3: a read that cannot answer never retires a pending insert, even past the payout's TTL. */
     @Test
     void anUnanswerableReadKeepsALandedPayoutsInserts() throws Exception {
+        useExitCap(1);
         seed();
         custody(50_000_000);
         Node relayerNode = new Node(MEMBER_SEED);
@@ -1889,10 +1991,10 @@ class AssetSettlementTasksTest {
         seed();
         custody();
         for (int i = 0; i < NodeL1View.PAGE * NodeL1View.MAX_PAGES; i++) {
-            put(utxo("61".repeat(32), i, enterprise(VAULT_HASH), 2_000_000, asset("f0".repeat(28), "5553444d", 1_000),
+            put(utxo("61".repeat(32), i, enterprise(vaultHash), 2_000_000, asset("f0".repeat(28), "5553444d", 1_000),
                     HexFormat.of().parseHex("d87a8180"), null));
         }
-        put(utxo("6e".repeat(32), 0, enterprise(VAULT_HASH), 30_000_000, asset("f0".repeat(28), "5553444d", 100_000),
+        put(utxo("6e".repeat(32), 0, enterprise(vaultHash), 30_000_000, asset("f0".repeat(28), "5553444d", 100_000),
                 HexFormat.of().parseHex("d87a8180"), null));
         Node relayerNode = new Node(MEMBER_SEED);
         ClaimLeafV1 claim = reserve(3, 141, 900, NOW - 2 * DAY, 18_000_000, relayerNode);
