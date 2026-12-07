@@ -243,7 +243,7 @@ public final class OpenVaultExitDelegate {
                 && Builtins.nullList(Builtins.tailList(f2))
                 && Builtins.lengthOfByteString(refundKeyHash) == 28
                 && GatewayTx.signedBy(tx, refundKeyHash)
-                && ValuesLib.lovelaceOf(paid).compareTo(ValuesLib.lovelaceOf(spent)) >= 0
+                && GatewayTx.lovelaceOf(paid).compareTo(GatewayTx.lovelaceOf(spent)) >= 0
                 && Builtins.equalsData(Builtins.mapData(Builtins.tailList(Builtins.unMapData(paid))),
                 Builtins.mapData(Builtins.tailList(Builtins.unMapData(spent))))
                 && Builtins.equalsByteString(GatewayCodec.addressBytes(refund.address().toPlutusData(),
@@ -284,7 +284,7 @@ public final class OpenVaultExitDelegate {
                 && foreignInputs(tx.inputs(), vaultHash).equals(BigInteger.ONE)
                 && outputs.size() > 1
                 && ValuesLib.assetOf(payout.value(), lane.policyId(), lane.assetName()).equals(amount)
-                && ValuesLib.lovelaceOf(payout.value()).compareTo(lovelace) >= 0
+                && GatewayTx.lovelaceOf(payout.value()).compareTo(lovelace) >= 0
                 && Builtins.lengthOfByteString(GatewayCodec.paymentKeyHash(address)) == 28
                 && Builtins.equalsByteString(GatewayCodec.addressBytes(address, addressNetworkId.longValue()),
                 exit.recipient())
@@ -320,7 +320,7 @@ public final class OpenVaultExitDelegate {
         TxOut out = outputs.get(index);
         Value value = out.value();
         byte[] laneId = laneIdOf(lane);
-        BigInteger outLovelace = ValuesLib.lovelaceOf(value);
+        BigInteger outLovelace = GatewayTx.lovelaceOf(value);
         BigInteger inLovelace = inputLovelace(vaults);
         BigInteger outAsset = ValuesLib.assetOf(value, lane.policyId(), lane.assetName());
         BigInteger inAsset = inputAsset(vaults, lane);
@@ -417,7 +417,7 @@ public final class OpenVaultExitDelegate {
         if (vaults.isEmpty()) {
             return BigInteger.ZERO;
         }
-        return ValuesLib.lovelaceOf(vaults.head().resolved().value()).add(inputLovelace(vaults.tail()));
+        return GatewayTx.lovelaceOf(vaults.head().resolved().value()).add(inputLovelace(vaults.tail()));
     }
 
     private static BigInteger inputAsset(JulcList<TxInInfo> vaults, Lane lane) {
