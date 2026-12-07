@@ -49,6 +49,7 @@ import org.yanoproject.x.framework.api.appchain.AppSubmissionRejectedException;
 import org.yanoproject.x.framework.api.appchain.FinalityCert;
 import org.yanoproject.x.framework.api.appchain.MembershipChangeRejectedException;
 import org.yanoproject.x.framework.api.appchain.MessageRef;
+import org.yanoproject.x.framework.api.appchain.PendingMessageStatus;
 import org.yanoproject.x.framework.api.appchain.PoolFullException;
 import org.yanoproject.x.framework.api.appchain.ReceivedAppMessage;
 import org.yanoproject.x.framework.api.appchain.authmap.AuthenticatedMapValidatorResolver;
@@ -123,6 +124,7 @@ import org.yanoproject.x.framework.runtime.plugins.CatalogAuthenticatedMapValida
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -145,6 +147,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -231,6 +234,41 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
 
     // M2: sequenced ledger (present when sequencing is enabled)
     private final AppMsgPool pool;
+
+    /**
+     * Local submissions (REST and SDK) are refused with 429 once the pool holds this share of its capacity; relayed
+     * copies, governance, privileged commands and effect results may still fill it (ADR 008.1.1, I1.2b).
+     */
+    static final String LOCAL_SUBMIT_LIMIT_PERCENT_SETTING = "pool.local-submit-limit-percent";
+    static final long DEFAULT_LOCAL_SUBMIT_LIMIT_PERCENT = 75;
+    /** Own orphans sequenced again per finalized block at most; the rest wait for the next block (I1.2b). */
+    static final String RESEQUENCE_MAX_PER_COMMIT_SETTING = "message.resequence.max-per-commit";
+    static final long DEFAULT_RESEQUENCE_MAX_PER_COMMIT = 256;
+    /** Re-sequencings of one accepted message before it is dropped as stale; 0 disables, at most 16 (I1.2b). */
+    static final String RESEQUENCE_MAX_ATTEMPTS_SETTING = "message.resequence.max-attempts";
+    static final long DEFAULT_RESEQUENCE_MAX_ATTEMPTS = 3;
+    private final int localSubmitLimit;
+    private final int resequenceMaxPerCommit;
+    private final int resequenceMaxAttempts;
+    /** Own accepted messages until final or expired, with old-to-new id aliases (I1.2b). In memory only. */
+    private final OwnPendingMessages ownPending;
+    private final AtomicLong resequencedCount = new AtomicLong();
+    /** A re-sequencing pass is queued on {@link #scheduler}; commits meanwhile do not queue another. */
+    private final AtomicBoolean resequencingQueued = new AtomicBoolean();
+    /**
+     * Inbound first-sighting order (ADR 008.1.1, I1.2c). A pooled message is marked seen, pooled and relayed under
+     * its sender's stripe, so a sender's messages are pooled and relayed in the order this node first saw them: a
+     * thread that skips N as a duplicate cannot pool N+1 while another thread is still between marking N seen and
+     * pooling it.
+     *
+     * <p>Lock order: a sender stripe or {@link #ownSequenceOrder} (a thread never holds both), then the pool
+     * monitor, then a peer link's queue monitor, then its agent. Neither is held across network I/O or event
+     * publication. The re-sequencing pass (I1.2b) runs on {@link #scheduler} and takes {@link #ownSequenceOrder}
+     * once per message; the commit thread only purges the pool and updates {@link #ownPending}.
+     */
+    private final ReentrantLock[] inboundSenderOrder = newStripes(64);
+    /** Test seam: runs on an inbound thread after first sighting, under the sender stripe. */
+    volatile Consumer<AppMessage> afterInboundSightingForTesting = ignored -> { };
     protected volatile AppLedgerStore ledger;
     protected volatile AppChainEngine engine;
     private final AppStateMachine stateMachine;
@@ -614,6 +652,16 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             this.observationSettings = ObservationSettings.from(config, group);
             this.seenMessageIds = new SeenMessageIds(SEEN_IDS_HARD_CAP);
             this.pool = new AppMsgPool(config.poolMaxMessages(), observationSettings.profile().maxTicksInPool());
+            this.localSubmitLimit = localSubmitLimit(pool.capacity(),
+                    parseLongSetting(LOCAL_SUBMIT_LIMIT_PERCENT_SETTING, DEFAULT_LOCAL_SUBMIT_LIMIT_PERCENT));
+            this.resequenceMaxPerCommit = (int) Math.clamp(
+                    parseLongSetting(RESEQUENCE_MAX_PER_COMMIT_SETTING, DEFAULT_RESEQUENCE_MAX_PER_COMMIT),
+                    1, Integer.MAX_VALUE);
+            // At most one hop per re-sequencing, so the alias chain a lookup follows stays within its bound.
+            this.resequenceMaxAttempts = (int) Math.clamp(
+                    parseLongSetting(RESEQUENCE_MAX_ATTEMPTS_SETTING, DEFAULT_RESEQUENCE_MAX_ATTEMPTS),
+                    0, OwnPendingMessages.MAX_ALIAS_HOPS);
+            this.ownPending = new OwnPendingMessages(pool.capacity(), resequenceMaxAttempts);
             AppStateMachineContext stateMachineContext =
                     new AppStateMachineContext() {
                                 @Override public String chainId() { return config.chainId(); }
@@ -1377,6 +1425,16 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         return pool.drainCandidates(Integer.MAX_VALUE, Long.MAX_VALUE, message -> true);
     }
 
+    /** Test seam: the pending pool itself (its floor cache, I1.2c). */
+    AppMsgPool poolForTesting() {
+        return pool;
+    }
+
+    /** Test seam: this node's own accepted messages, aliases and tombstones (I1.2b). */
+    OwnPendingMessages ownPendingForTesting() {
+        return ownPending;
+    }
+
     AppChainConfig chainConfig() {
         return config;
     }
@@ -1476,9 +1534,13 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
 
     private void onInboundMessagesWithinGeneration(List<AppMessage> messages) {
         for (AppMessage message : messages) {
+            String topic = message.getTopic() != null ? message.getTopic() : "";
+            if (pooledOnArrival(topic)) {
+                onInboundPooledMessage(message);
+                continue;
+            }
             boolean firstSighting =
                     seenMessageIds.markSeen(message.getMessageIdHex(), message.getExpiresAt());
-            String topic = message.getTopic() != null ? message.getTopic() : "";
             // Only ~consensus/* gets the engine fast-path; other system topics
             // (~governance/*) are SEQUENCED like ordinary messages (008.3)
             if (topic.startsWith(AppChainSystemTopics.CONSENSUS_DIFFUSION_PREFIX)) {
@@ -1541,13 +1603,101 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 }
                 continue;
             }
-            if (topicRefusedOnArrival(message)) {
-                countDrop("topic_refused");
-                continue;
-            }
-            route(message, ReceivedAppMessage.Source.PEER);
-            relay(message);
+            // Every other topic was pooled above (pooledOnArrival).
         }
+    }
+
+    /** Topics an inbound copy may be pooled for sequencing: all but consensus and diffusion-only traffic. */
+    private static boolean pooledOnArrival(String topic) {
+        return !topic.startsWith(AppChainSystemTopics.CONSENSUS_DIFFUSION_PREFIX)
+                && !ObservationTopics.isDiffusionOnly(topic)
+                && !topic.startsWith(AppChainSystemTopics.ANCHOR_DIFFUSION_PREFIX)
+                && !topic.startsWith(AppChainSystemTopics.BRIDGE_DIFFUSION_PREFIX);
+    }
+
+    /**
+     * Mark seen, pool and relay one inbound message that may be pooled, in first-sighting order per sender
+     * (ADR 008.1.1, I1.2c): from {@link SeenMessageIds#markSeen} through the pool insert and the relay this runs
+     * under the sender's stripe of {@link #inboundSenderOrder}. The duplicate pre-check and the topic-policy check
+     * stay outside it; neither pools nor relays anything. The received event is published after the stripe is
+     * released.
+     */
+    private void onInboundPooledMessage(AppMessage message) {
+        String messageIdHex = message.getMessageIdHex();
+        if (seenMessageIds.contains(messageIdHex)) {
+            duplicateCount.incrementAndGet();
+            return;
+        }
+        if (topicRefusedOnArrival(message)) {
+            if (seenMessageIds.markSeen(messageIdHex, message.getExpiresAt())) {
+                receivedCount.incrementAndGet();
+                countDrop("topic_refused");
+            } else {
+                duplicateCount.incrementAndGet();
+            }
+            return;
+        }
+        // Ledger reads stay outside the stripe: the finalized-id index, and the sender's floor on a cache miss.
+        AppLedgerStore currentLedger = ledger;
+        if (currentLedger != null && currentLedger.messageHeight(message.getMessageId()).isPresent()) {
+            if (seenMessageIds.markSeen(messageIdHex, message.getExpiresAt())) {
+                receivedCount.incrementAndGet();
+            }
+            duplicateCount.incrementAndGet(); // already finalized in a block
+            return;
+        }
+        long knownFloor = knownFloor(message, currentLedger);
+        boolean pooled;
+        ReentrantLock order = inboundSenderOrder[stripe(message.getSender(), inboundSenderOrder.length)];
+        order.lock();
+        try {
+            if (!seenMessageIds.markSeen(messageIdHex, message.getExpiresAt())) {
+                duplicateCount.incrementAndGet();
+                return;
+            }
+            receivedCount.incrementAndGet();
+            afterInboundSightingForTesting.accept(message);
+            pooled = admitToPool(message, knownFloor);
+            relay(message);
+        } finally {
+            order.unlock();
+        }
+        if (pooled) {
+            record(message, ReceivedAppMessage.Source.PEER);
+        }
+    }
+
+    /**
+     * The sender's finalized floor for an inbound copy, read before the sender stripe is taken (I1.2c): the pool's
+     * cached ordinary-domain floor, or one ledger read that fills the cache. Results and ticks keep their own replay
+     * domains and are read directly. 0 means no floor applies.
+     */
+    private long knownFloor(AppMessage message, AppLedgerStore currentLedger) {
+        if (currentLedger == null || message.getSenderSeq() <= 0) {
+            return 0;
+        }
+        if (!AppLedgerStore.ordinarySeqDomain(message.getTopic())) {
+            return currentLedger.senderSeq(message);
+        }
+        OptionalLong cached = pool.cachedFloor(message.getSender());
+        if (cached.isPresent()) {
+            return cached.getAsLong();
+        }
+        long floor = currentLedger.senderSeq(message.getSender());
+        pool.rememberFloor(message.getSender(), floor);
+        return floor;
+    }
+
+    private static ReentrantLock[] newStripes(int count) {
+        ReentrantLock[] stripes = new ReentrantLock[count];
+        for (int index = 0; index < count; index++) {
+            stripes[index] = new ReentrantLock();
+        }
+        return stripes;
+    }
+
+    static int stripe(byte[] sender, int stripes) {
+        return Math.floorMod(Arrays.hashCode(sender), stripes);
     }
 
     /**
@@ -1619,28 +1769,37 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             duplicateCount.incrementAndGet();
             return; // already finalized in a block
         }
+        if (admitToPool(message, knownFloor(message, currentLedger))) {
+            record(message, source);
+        }
+    }
+
+    /**
+     * Pool an inbound copy for sequencing; true when it was added. Counters record every other outcome. The floor
+     * check and the insert are one step under the pool monitor (I1.2c), with no ledger read.
+     */
+    private boolean admitToPool(AppMessage message, long knownFloor) {
+        AppMsgPool.AddResult added = pool.addAboveFloor(message, knownFloor);
         // Replay floor (I1.2): a seq at or below the sender's last finalized
         // seq is a replay — reject at admission (node-local, always on)
-        if (currentLedger != null && message.getSenderSeq() > 0
-                && message.getSenderSeq() <= currentLedger.senderSeq(message)) {
+        if (added == AppMsgPool.AddResult.STALE) {
             countDrop("stale_seq");
             AppMessageLog.LOG.debug("App-chain '{}': stale sender-seq {} from {} — dropped",
                     config.chainId(), message.getSenderSeq(), message.getMessageIdHex());
-            return;
+            return false;
         }
-        AppMsgPool.AddResult added = pool.add(message);
         if (added == AppMsgPool.AddResult.FULL) {
             // Gossip is best-effort; the drop is surfaced via counters, not errors
             countDrop("pool_full");
             AppMessageLog.LOG.debug("App-chain '{}' pool full ({}): dropped inbound message {}",
                     config.chainId(), pool.capacity(), message.getMessageIdHex());
-            return;
+            return false;
         }
         if (added == AppMsgPool.AddResult.DUPLICATE) {
             duplicateCount.incrementAndGet();
-            return;
+            return false;
         }
-        record(message, source);
+        return true;
     }
 
     private void relay(AppMessage message) {
@@ -1748,6 +1907,19 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
      * harmless because the floor only rises.
      */
     private OwnEnvelope sequenceOwn(String topic, byte[] body, long expiresAt, boolean pooled) {
+        return sequenceOwn(topic, body, expiresAt, pooled, pool.capacity(), null, false);
+    }
+
+    /**
+     * {@link #sequenceOwn(String, byte[], long, boolean)} with a pool limit (local submissions pass the soft limit,
+     * I1.2b) and, when re-sequencing an orphan, the envelope it replaces: that envelope leaves the pool in the same
+     * section, before the new one is pooled, so the two are never pooled together. A pooled message is tracked in
+     * {@link #ownPending} until it is finalized or expires. A full tracker refuses only a local client submission
+     * ({@code localSubmission}, answered 429); governance, privileged commands and effect results are then pooled
+     * untracked and are not sequenced again.
+     */
+    private OwnEnvelope sequenceOwn(String topic, byte[] body, long expiresAt, boolean pooled, int poolLimit,
+                                    AppMessage replaces, boolean localSubmission) {
         ownSequenceOrder.lock();
         try {
             if (pooled && !generationUseGate.liveForCurrentThread()) {
@@ -1755,13 +1927,27 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 throw new IllegalStateException("App-chain '" + config.chainId()
                         + "' is stopping or restarting; the message was not accepted — retry");
             }
+            if (replaces != null && !ownPending.isPending(replaces.getMessageIdHex())) {
+                return null; // drained, finalized or replaced meanwhile: nothing to sequence again
+            }
+            boolean trackable = pooled && ledger != null; // diffusion-only nodes track nothing
+            boolean tracked = trackable && (replaces != null || ownPending.hasRoom());
+            if (localSubmission && trackable && !tracked) {
+                return new OwnEnvelope(null, AppMsgPool.AddResult.FULL); // never evict a tracked 202; no seq taken
+            }
             AppMessage message = signEnvelope(topic, body, nextOwnSeqLocked(), expiresAt);
             if (message.isExpired(System.currentTimeMillis() / 1000)) {
                 throw new IllegalStateException("App message expired before it could be pooled "
                         + "(admission outlasted its TTL); it was not accepted — retry");
             }
             seenMessageIds.markSeen(message.getMessageIdHex(), expiresAt);
-            AppMsgPool.AddResult added = pooled ? pool.add(message) : null;
+            if (replaces != null) {
+                pool.remove(List.of(replaces));
+            }
+            AppMsgPool.AddResult added = pooled ? pool.add(message, poolLimit) : null;
+            if (added == AppMsgPool.AddResult.ADDED && tracked) {
+                ownPending.track(message, replaces);
+            }
             if (added == null || added == AppMsgPool.AddResult.ADDED) {
                 relay(message);
             }
@@ -1998,13 +2184,12 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         // Admission judges a provisional envelope, concurrently; the seq is taken
         // only afterwards, together with pooling and relaying (I1.2a).
         requireOwnEnvelopeProfile(effectiveTopic, body);
+        requireBelowLocalSubmitLimit(); // cheap, before admission; the pool insert checks again exactly
         long expiresAt = expiresAt(config.defaultTtlSeconds());
         validateLocalSubmission(provisionalEnvelope(effectiveTopic, body, expiresAt));
-        OwnEnvelope sequenced = sequenceOwn(effectiveTopic, body, expiresAt, true);
+        OwnEnvelope sequenced = sequenceOwn(effectiveTopic, body, expiresAt, true, localSubmitLimit, null, true);
         if (sequenced.added() == AppMsgPool.AddResult.FULL) {
-            countDrop("pool_full");
-            throw new PoolFullException("App-chain '" + config.chainId()
-                    + "' pending pool is full (" + pool.capacity() + " messages) — retry later");
+            throw localSubmitLimitReached();
         }
         AppMessage message = sequenced.message();
         submittedCount.incrementAndGet();
@@ -2012,6 +2197,30 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         AppMessageLog.LOG.debug("App message submitted: id={}, chain={}, topic={}, seq={}",
                 message.getMessageIdHex(), config.chainId(), effectiveTopic, message.getSenderSeq());
         return message.getMessageIdHex();
+    }
+
+    /**
+     * Refuse a local submission while the pool holds {@link #localSubmitLimit} messages (I1.2b): the remaining room
+     * is for relayed copies of other members' messages, so this node answers 429 before gossip has to drop them.
+     */
+    private void requireBelowLocalSubmitLimit() {
+        if (pool.size() >= localSubmitLimit) {
+            throw localSubmitLimitReached();
+        }
+    }
+
+    private PoolFullException localSubmitLimitReached() {
+        boolean soft = localSubmitLimit < pool.capacity();
+        countDrop(soft ? "pool_soft_limit" : "pool_full");
+        return new PoolFullException("App-chain '" + config.chainId() + "' pending pool is "
+                + (soft ? "at its local submission limit (" + localSubmitLimit + " of " + pool.capacity()
+                        + " messages)" : "full (" + pool.capacity() + " messages)")
+                + " — retry later");
+    }
+
+    static int localSubmitLimit(int capacity, long percent) {
+        long clamped = Math.clamp(percent, 1, 100);
+        return (int) Math.max(1, Math.min(capacity, (capacity * clamped + 99) / 100));
     }
 
     /**
@@ -4019,7 +4228,14 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     @Override
     public int drainPool() {
         return requireGenerationUse(() -> {
-            int dropped = pool.clear();
+            int dropped;
+            ownSequenceOrder.lock(); // serializes with own-message pooling and re-sequencing (lock order: own, pool)
+            try {
+                dropped = pool.clear();
+                ownPending.clearPending(); // drained on purpose: nothing drained is sequenced again
+            } finally {
+                ownSequenceOrder.unlock();
+            }
             log.info("App-chain '{}' pool drained: {} pending message(s) dropped (admin)",
                     config.chainId(), dropped);
             return dropped;
@@ -4316,6 +4532,11 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
         status.put("poolSize", pool.size());
         status.put("poolCapacity", pool.capacity());
+        status.put("poolLocalSubmitLimit", localSubmitLimit);
+        status.put("ownMessages", Map.of(
+                "pending", ownPending.pendingCount(),
+                "aliases", ownPending.aliasCount(),
+                "resequenced", resequencedCount.get()));
         status.put("submissionsPaused", submissionsPaused.get());
         status.put("submitted", submittedCount.get());
         status.put("received", receivedCount.get());
@@ -4870,6 +5091,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             boolean existingStore = Files.exists(Path.of(ledgerPath, "CURRENT"));
             AppLedgerStore ledgerStore = new AppLedgerStore(
                     ledgerPath, log, stateCommitmentIdentity);
+            pool.clearFloors(); // floors cached from a previous (or restored-over) ledger must not be reused
             this.ledger = ledgerStore;
             verifyOperatingProfile(ledgerStore, existingStore);
             // Integrity check catches a corrupt/partial restore (E5.3) at startup.
@@ -5068,6 +5290,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             return t;
         });
         this.scheduler = exec;
+        resequencingQueued.set(false); // a pass queued on a previous generation's scheduler never ran
 
         AuthenticatedSnapshotSettings snapshotSettings = AuthenticatedSnapshotSettings.from(config);
         if (snapshotSettings.enabled()) {
@@ -5110,6 +5333,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
         exec.scheduleWithFixedDelay(() -> {
             pool.sweepExpired();
+            sweepOwnPending(System.currentTimeMillis() / 1000);
             int capEvicted = seenMessageIds.sweep(System.currentTimeMillis() / 1000);
             if (capEvicted > 0) {
                 log.warn("App-chain '{}' seen-ids hard cap hit — evicted {} unexpired entries "
@@ -5988,9 +6212,199 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         generationUseOrNoop(() -> onBlockFinalizedWithinGeneration(block, blockHash));
     }
 
+    /**
+     * After a commit (ADR 008.1.1, I1.2b), on every node: drop pooled messages at or below the floors the block
+     * raised, since no honest proposer can include them any more, then sequence this node's own orphans again.
+     */
+    private void reconcilePoolAfterCommit(AppBlock block) {
+        AppLedgerStore currentLedger = ledger;
+        if (currentLedger == null) {
+            return;
+        }
+        // The block's own highest seq per sender, as the ledger computes the new floor; no ledger read.
+        Map<ByteBuffer, Long> blockMax = new HashMap<>();
+        for (AppMessage message : block.messages()) {
+            byte[] sender = message.getSender();
+            if (sender == null || sender.length == 0 || message.getSenderSeq() <= 0
+                    || !AppLedgerStore.ordinarySeqDomain(message.getTopic())) {
+                continue;
+            }
+            blockMax.merge(ByteBuffer.wrap(sender), message.getSenderSeq(), Math::max);
+        }
+        List<AppMessage> purged = pool.commitFloors(blockMax);
+        for (int index = 0; index < purged.size(); index++) {
+            countDrop("stale_purged");
+        }
+        ownPending.finalized(block.messages());
+        if (ownPending.pendingCount() > 0) {
+            queueResequencing();
+        }
+    }
+
+    /**
+     * Run {@link #resequenceOwnOrphans} on the runtime scheduler, off the commit thread: the pass takes
+     * {@link #ownSequenceOrder} and the peer links, so the engine or a catch-up thread never waits on them, and the
+     * pass itself starts holding no lock.
+     */
+    private void queueResequencing() {
+        ScheduledExecutorService exec = scheduler;
+        if (exec == null || !resequencingQueued.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            exec.execute(() -> {
+                resequencingQueued.set(false);
+                generationUseOrNoop(this::resequenceOwnOrphans);
+            });
+        } catch (RejectedExecutionException stopping) {
+            resequencingQueued.set(false); // stopping: pending messages do not survive a restart anyway
+        }
+    }
+
+    /**
+     * Sequence this node's orphans again (I1.2b): own messages it accepted whose seq is now at or below its
+     * finalized floor without being finalized. No honest proposer can include them, and enforcing followers reject
+     * them. Each is signed again with the same topic, body and expiry under a new seq, pooled and relayed, and its
+     * old id is aliased to the new one until expiry. Bounded per commit; a message already finalized under its id
+     * is never sequenced again, and one sequenced {@link #resequenceMaxAttempts} times is dropped as stale.
+     */
+    private void resequenceOwnOrphans() {
+        AppLedgerStore currentLedger = ledger;
+        if (currentLedger == null) {
+            return;
+        }
+        try {
+            long floor = currentLedger.senderSeq(signer.publicKey());
+            long now = System.currentTimeMillis() / 1000;
+            int actioned = 0; // entries skipped for unavailable admission do not count
+            for (OwnPendingMessages.Pending orphan : ownPending.atOrBelow(floor, Integer.MAX_VALUE)) {
+                if (actioned >= resequenceMaxPerCommit) {
+                    break;
+                }
+                actioned++;
+                AppMessage old = orphan.message();
+                String oldId = old.getMessageIdHex();
+                if (currentLedger.messageHeight(old.getMessageId()).isPresent()) {
+                    ownPending.forget(oldId); // finalized meanwhile: never sequence it again
+                    continue;
+                }
+                if (old.isExpired(now)) {
+                    ownPending.forget(oldId);
+                    countDrop("own_expired");
+                    continue;
+                }
+                if (orphan.resequenced() >= resequenceMaxAttempts) {
+                    pool.remove(List.of(old));
+                    ownPending.dropStale(old);
+                    countDrop("own_orphaned");
+                    countDrop("own_dropped_stale");
+                    AppMessageLog.LOG.info("App-chain '{}': own message {} seq {} orphaned at floor {} — dropped as "
+                            + "stale after {} re-sequencing(s)", config.chainId(), oldId, old.getSenderSeq(), floor,
+                            orphan.resequenced());
+                    continue;
+                }
+                Admission admission = admitAgain(old, floor);
+                if (admission != Admission.ADMITTED) {
+                    if (admission == Admission.UNAVAILABLE) {
+                        actioned--; // retried at the next commit; not an attempt
+                    }
+                    continue;
+                }
+                OwnEnvelope again;
+                try {
+                    again = sequenceOwn(old.getTopic(), old.getBody().clone(), old.getExpiresAt(), true,
+                            pool.capacity(), old, false);
+                } catch (IllegalStateException stoppingOrExpired) {
+                    if (!old.isExpired(System.currentTimeMillis() / 1000)) {
+                        return; // stopping: pending messages do not survive a restart anyway
+                    }
+                    ownPending.forget(oldId); // expired while waiting for the lock; the rest still get their turn
+                    countDrop("own_expired");
+                    continue;
+                }
+                if (again == null) {
+                    continue; // drained or replaced meanwhile
+                }
+                if (again.added() != AppMsgPool.AddResult.ADDED) {
+                    return; // pool full even for accepted work: retry at the next commit
+                }
+                countDrop("own_orphaned");
+                resequencedCount.incrementAndGet();
+                AppMessageLog.LOG.info("App-chain '{}': own message {} seq {} orphaned at floor {} — re-sequenced as "
+                        + "{} seq {}", config.chainId(), oldId, old.getSenderSeq(), floor,
+                        again.message().getMessageIdHex(), again.message().getSenderSeq());
+                record(again.message(), ReceivedAppMessage.Source.LOCAL);
+            }
+        } catch (RuntimeException failure) {
+            // Best-effort: entries stay tracked and the next commit tries again. A scheduler task must not throw.
+            log.warn("App-chain '{}' re-sequencing pass failed (errorType={})", config.chainId(),
+                    failure.getClass().getName());
+        }
+    }
+
+    private enum Admission { ADMITTED, REFUSED, UNAVAILABLE }
+
+    /**
+     * Local admission again, for a message a client submitted, before it is sequenced again: one the state now
+     * refuses (for example one the proposer dropped on state grounds) ends as dropped-stale at once instead of being
+     * gossiped again. When admission is unavailable the message waits for the next commit.
+     */
+    private Admission admitAgain(AppMessage old, long floor) {
+        String topic = old.getTopic() == null ? "" : old.getTopic();
+        if (topic.startsWith(SYSTEM_TOPIC_PREFIX) && !TopicCommandRules.TOPIC.equals(topic)) {
+            return Admission.ADMITTED; // governance, privileged and effect results have their own checks at proposal
+        }
+        try {
+            validateLocalSubmission(provisionalEnvelope(topic, old.getBody().clone(), old.getExpiresAt()));
+            return Admission.ADMITTED;
+        } catch (AppSubmissionRejectedException refused) {
+            pool.remove(List.of(old));
+            ownPending.dropStale(old);
+            countDrop("own_orphaned");
+            countDrop("own_dropped_stale");
+            AppMessageLog.LOG.info("App-chain '{}': own message {} seq {} orphaned at floor {} — dropped as stale, "
+                    + "admission now refuses it ({})", config.chainId(), old.getMessageIdHex(), old.getSenderSeq(),
+                    floor, refused.code());
+            return Admission.REFUSED;
+        } catch (RuntimeException unavailable) {
+            return Admission.UNAVAILABLE;
+        }
+    }
+
+    private void sweepOwnPending(long nowSeconds) {
+        int expired = ownPending.sweepExpired(nowSeconds);
+        for (int index = 0; index < expired; index++) {
+            countDrop("own_expired");
+        }
+    }
+
+    @Override
+    public Optional<PendingMessageStatus> pendingMessageStatus(byte[] messageId) {
+        return generationUseOr(Optional.empty(), () -> {
+            String requested = HexUtil.encodeHexString(messageId);
+            OwnPendingMessages.Lookup own = ownPending.lookup(requested);
+            if (own != null) {
+                return Optional.of(new PendingMessageStatus(requested,
+                        PendingMessageStatus.State.valueOf(own.state().name()), own.currentIdHex()));
+            }
+            if (pool.contains(requested)) {
+                return Optional.of(new PendingMessageStatus(requested, PendingMessageStatus.State.PENDING,
+                        requested));
+            }
+            return Optional.empty();
+        });
+    }
+
     private void onBlockFinalizedWithinGeneration(AppBlock block, byte[] blockHash) {
         long now = System.currentTimeMillis();
         lastProgressAt = now;
+        try {
+            reconcilePoolAfterCommit(block);
+        } catch (RuntimeException failure) {
+            // Pool hygiene is best-effort; the next commit retries it. It must not stop the listeners below.
+            log.warn("App-chain '{}' post-commit pool reconciliation failed (errorType={})", config.chainId(),
+                    failure.getClass().getName());
+        }
         synchronized (recentBlockIntervals) {
             if (lastBlockAtMillis > 0) {
                 recentBlockIntervals.addLast(now - lastBlockAtMillis);
@@ -6255,6 +6669,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             closeResource("main scheduler", () -> shutdownScheduler(exec, "main"),
                     cleanupFailures);
         }
+        resequencingQueued.set(false); // a queued pass dropped by the shutdown must not block the next generation
         ScheduledExecutorService pruneExec = proofPruningScheduler;
         proofPruningScheduler = null;
         if (pruneExec != null) {

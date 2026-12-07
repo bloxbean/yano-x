@@ -54,7 +54,8 @@ public interface AppChainGateway {
      * @param body  opaque application payload
      * @return the content-derived message id (hex)
      * @throws AppSubmissionRejectedException if local application admission rejects the message
-     * @throws PoolFullException if the local pending pool cannot retain the message
+     * @throws PoolFullException if the local pending pool cannot retain the message, or holds its local submission
+     *                           limit ({@code pool.local-submit-limit-percent}, ADR app-layer/008.1.1 I1.2b)
      */
     String submit(String topic, byte[] body);
 
@@ -341,6 +342,15 @@ public interface AppChainGateway {
 
     /** Height at which a message id was finalized, if it was. */
     java.util.Optional<Long> messageHeight(byte[] messageId);
+
+    /**
+     * This node's view of a message id that is not finalized under that id (ADR app-layer/008.1.1, I1.2b): still
+     * pending, re-sequenced under a new id, or dropped as stale. Empty when the node knows nothing about the id.
+     * Pending state lives in memory only and does not survive a restart of this node.
+     */
+    default java.util.Optional<PendingMessageStatus> pendingMessageStatus(byte[] messageId) {
+        return java.util.Optional.empty();
+    }
 
     /**
      * Subscribe to finalized blocks (APP_FINAL). The listener is invoked once
