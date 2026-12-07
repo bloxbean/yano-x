@@ -194,7 +194,7 @@ public final class ForcedInboxValidator {
         TxOut out = outputs.head();
         BigInteger rest = paidTo(outputs.tail(), requester);
         return Builtins.equalsByteString(GatewayCodec.paymentKeyHash(out.address().toPlutusData()), requester)
-                ? rest.add(ValuesLib.lovelaceOf(out.value())) : rest;
+                ? rest.add(GatewayTx.lovelaceOf(out.value())) : rest;
     }
 
     /**
@@ -209,7 +209,7 @@ public final class ForcedInboxValidator {
         BigInteger rest = requested(inputs.tail(), policy, requester);
         return Builtins.equalsByteString(GatewayCodec.paymentScriptHash(out.address().toPlutusData()), policy)
                 && Builtins.equalsByteString(GatewayTx.forcedRequester(GatewayTx.inlineDatum(out.datum())), requester)
-                ? rest.add(ValuesLib.lovelaceOf(out.value())) : rest;
+                ? rest.add(GatewayTx.lovelaceOf(out.value())) : rest;
     }
 
     /** A reference input holds the exit-mode thread token (empty name) and an {@code EXIT} datum. */
