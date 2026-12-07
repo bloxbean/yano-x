@@ -25,6 +25,8 @@ import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongSupplier;
@@ -85,6 +87,17 @@ final class AppPeerClient implements AppPeerLink {
      * an agent reset during TCP reconnect cannot lose an unacknowledged body.
      */
     private final Deque<AppMessage> replayQueue = new ArrayDeque<>();
+    /**
+     * Messages the ready agent has not accepted yet, oldest first; guarded by {@link #replayQueue}. The head
+     * is offered again before anything newer, so a full agent queue delays later sender-seqs instead of
+     * letting them overtake (ADR 008.1.1). Rebuilt from the replay cache on every negotiation.
+     */
+    private final Deque<AppMessage> unoffered = new ArrayDeque<>();
+    /** Whether {@link #unoffered} is non-empty; written under {@link #replayQueue}, read lock-free. */
+    private volatile boolean hasUnoffered;
+    private final AtomicBoolean retryScheduled = new AtomicBoolean();
+    /** Bound of the agents this link creates; a test seam may lower it before the first connect. */
+    int agentQueueLimit = AgentOffer.DEFAULT_AGENT_QUEUE_LIMIT;
 
     private volatile PeerTransport client;
     private volatile AppMsgSubmissionAgent agent;
@@ -243,7 +256,51 @@ final class AppPeerClient implements AppPeerLink {
             PeerTransport currentClient = client;
             if (currentAgent != null && readyAgent == currentAgent
                     && currentClient != null && currentClient.isRunning()) {
-                currentAgent.enqueueMessage(message);
+                if (unoffered.size() >= REPLAY_QUEUE_LIMIT) {
+                    unoffered.pollFirst();
+                }
+                unoffered.addLast(message);
+                offerPendingLocked(currentAgent);
+            }
+        }
+    }
+
+    /** Offer the not-yet-accepted messages in order, stopping at the first the agent cannot take yet. */
+    private void offerPendingLocked(AppMsgSubmissionAgent target) {
+        AppMessage head;
+        while ((head = unoffered.peekFirst()) != null) {
+            if (AgentOffer.offer(target, head, agentQueueLimit) == AgentOffer.Result.RETRY) {
+                break;
+            }
+            unoffered.pollFirst();
+        }
+        hasUnoffered = !unoffered.isEmpty();
+    }
+
+    /**
+     * Called from the agent's listener, which runs while the event loop holds the agent's monitor: taking
+     * {@link #replayQueue} there would invert the submitters' order (queue, then agent) and deadlock. The
+     * retry therefore runs on another thread.
+     */
+    private void scheduleRetry(AppMsgSubmissionAgent target) {
+        if (!hasUnoffered || !retryScheduled.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            CompletableFuture.runAsync(() -> {
+                retryScheduled.set(false);
+                retryPending(target);
+            });
+        } catch (RejectedExecutionException rejected) {
+            retryScheduled.set(false); // the keep-alive tick and the next enqueue still retry
+        }
+    }
+
+    /** Offer what a full agent queue held back, now that the peer has drained some of it. */
+    private void retryPending(AppMsgSubmissionAgent target) {
+        synchronized (replayQueue) {
+            if (!shutdown && readyAgent == target && agent == target) {
+                offerPendingLocked(target);
             }
         }
     }
@@ -298,7 +355,7 @@ final class AppPeerClient implements AppPeerLink {
 
         disposeClient();
 
-        AppMsgSubmissionAgent newAgent = new AppMsgSubmissionAgent(appMsgConfig);
+        AppMsgSubmissionAgent newAgent = new AppMsgSubmissionAgent(appMsgConfig, agentQueueLimit);
         newAgent.addListener(new AppMsgSubmissionListener() {
             @Override
             public void onDisconnect() {
@@ -307,6 +364,8 @@ final class AppPeerClient implements AppPeerLink {
                         readyAgent = null;
                         awaitingInitAckEpoch = -1;
                         connectionEpoch++;
+                        unoffered.clear(); // the next negotiation re-offers the whole replay cache
+                        hasUnoffered = false;
                     }
                 }
             }
@@ -332,11 +391,13 @@ final class AppPeerClient implements AppPeerLink {
 
             @Override
             public void handleRequestMessageIds(MsgRequestMessageIds request) {
+                scheduleRetry(newAgent); // the request acknowledged earlier ids, freeing queue space
                 newAgent.sendNextMessage();
             }
 
             @Override
             public void handleRequestMessages(MsgRequestMessages request) {
+                scheduleRetry(newAgent);
                 newAgent.sendNextMessage();
             }
         });
@@ -450,18 +511,22 @@ final class AppPeerClient implements AppPeerLink {
         }
     }
 
-    /** Caller owns {@link #replayQueue}'s monitor. */
+    /** Caller owns {@link #replayQueue}'s monitor. Re-offers the replay cache in order. */
     private void offerReplayQueueLocked(AppMsgSubmissionAgent target) {
         long now = System.currentTimeMillis() / 1000;
         replayQueue.removeIf(queued -> queued.isExpired(now));
-        for (AppMessage queued : replayQueue) {
-            target.enqueueMessage(queued);
-        }
+        unoffered.clear();
+        unoffered.addAll(replayQueue);
+        offerPendingLocked(target);
     }
 
     /** Periodic keep-alive heartbeat; no-op when disconnected. */
     @Override
     public void keepAliveTick() {
+        AppMsgSubmissionAgent currentAgent = agent;
+        if (currentAgent != null) {
+            retryPending(currentAgent);
+        }
         KeepAliveAgent ka = keepAliveAgent;
         if (ka != null && isConnected()) {
             try {
@@ -489,6 +554,8 @@ final class AppPeerClient implements AppPeerLink {
         } finally {
             synchronized (replayQueue) {
                 replayQueue.clear();
+                unoffered.clear();
+                hasUnoffered = false;
             }
         }
         if (failure != null) {

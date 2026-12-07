@@ -2831,6 +2831,15 @@ public final class AppLedgerStore implements AutoCloseable {
         }
     }
 
+    /** Like {@link #metaPutLong}, but synced to disk before it returns (durable allocation marks). */
+    void metaPutLongSync(String key, long value) {
+        try (WriteOptions options = new WriteOptions().setSync(true)) {
+            db.put(metaCf, options, key.getBytes(StandardCharsets.UTF_8), longBytes(value));
+        } catch (RocksDBException e) {
+            throw new RuntimeException("Failed to write app ledger meta " + key, e);
+        }
+    }
+
     /** Atomically initialize a group of long-valued metadata entries. */
     void metaPutLongs(Map<String, Long> values) {
         metaPutAll(values, Map.of());
