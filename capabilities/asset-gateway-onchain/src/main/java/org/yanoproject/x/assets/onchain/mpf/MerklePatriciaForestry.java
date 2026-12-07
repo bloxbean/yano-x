@@ -23,6 +23,11 @@ import java.util.List;
  * miss() rejects a terminal step that reads as the other node kind (a leaf as a branch, a fork as the key's
  * own leaf), and a fork's neighbor must end above the leaf level.
  * <p>
+ * It differs from the bridge's copy in one respect: a step that is neither a branch nor a fork is read as a leaf
+ * through a view cast ({@code (ProofStep.Leaf) (Object) step}), so the step's constructor tag is checked only where
+ * the Aiken shard backend checks it (ADR-059 D8c: both backends read proof steps positionally and accept the same
+ * encodings).
+ * <p>
  * {@link #has} and {@link #miss} check the shape of every proof step before comparing
  * roots (see {@link #isWellFormed}); a malformed proof makes them return false.
  * {@link #including} and {@link #excluding} do not check the shape.
@@ -260,7 +265,7 @@ public class MerklePatriciaForestry {
                 return doFork(path, cursor, nc, root, f.neighbor().nibble(),
                         f.neighbor().prefix(), f.neighbor().root());
             } else {
-                ProofStep.Leaf l = (ProofStep.Leaf) step;
+                ProofStep.Leaf l = (ProofStep.Leaf) (Object) step;
                 int nc = cursor + l.skip();
                 byte[] root = doIncluding(path, value, nc + 1, steps);
                 return doFork(path, cursor, nc, root, nibble(l.key(), nc),
@@ -292,7 +297,7 @@ public class MerklePatriciaForestry {
                             : ByteStringLib.append(nibbles(path, cursor, cursor + f.skip()), neighborPrefix);
                     return combine(prefix, f.neighbor().root());
                 } else {
-                    ProofStep.Leaf l = (ProofStep.Leaf) step;
+                    ProofStep.Leaf l = (ProofStep.Leaf) (Object) step;
                     return combine(suffix(l.key(), cursor), l.value());
                 }
             } else {
@@ -307,7 +312,7 @@ public class MerklePatriciaForestry {
                     return doFork(path, cursor, nc, root, f.neighbor().nibble(),
                             f.neighbor().prefix(), f.neighbor().root());
                 } else {
-                    ProofStep.Leaf l = (ProofStep.Leaf) step;
+                    ProofStep.Leaf l = (ProofStep.Leaf) (Object) step;
                     int nc = cursor + l.skip();
                     byte[] root = doExcluding(path, nc + 1, steps);
                     return doFork(path, cursor, nc, root, nibble(l.key(), nc),
@@ -379,7 +384,7 @@ public class MerklePatriciaForestry {
                         && ByteStringLib.length(neighbor.root()) == 32
                         && isWellFormed(path, at + 1, steps);
             } else {
-                ProofStep.Leaf l = (ProofStep.Leaf) step;
+                ProofStep.Leaf l = (ProofStep.Leaf) (Object) step;
                 int skip = l.skip();
                 int at = cursor + skip;
                 byte[] key = l.key();
@@ -428,7 +433,7 @@ public class MerklePatriciaForestry {
                     return excludedTerminalIsUnambiguous(path, cursor + f.skip() + 1, steps);
                 }
             } else {
-                ProofStep.Leaf l = (ProofStep.Leaf) step;
+                ProofStep.Leaf l = (ProofStep.Leaf) (Object) step;
                 if (steps.isEmpty()) {
                     return cursor % 2 == 0 || !allNibbles(l.key(), (cursor + 1) / 2);
                 } else {
