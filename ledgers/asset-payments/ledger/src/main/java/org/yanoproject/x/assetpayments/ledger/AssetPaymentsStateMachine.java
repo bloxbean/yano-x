@@ -1,7 +1,10 @@
 package org.yanoproject.x.assetpayments.ledger;
 
 import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
+import org.yanoproject.x.assetpayments.contracts.AssetControlsV1;
 import org.yanoproject.x.assetpayments.contracts.AssetPaymentsContract;
+import org.yanoproject.x.assetpayments.contracts.ControlRecords;
+import org.yanoproject.x.assetpayments.contracts.IssuerCommandV1;
 import org.yanoproject.x.assetpayments.contracts.OpenVaultQueries;
 import org.yanoproject.x.assetpayments.contracts.PaymentsBodies;
 import org.yanoproject.x.assetpayments.contracts.PaymentsGovernanceV1;
@@ -144,6 +147,14 @@ import java.util.Set;
  * held open-vault deposit, or {@code REJECTED(reason)}; after the exit-mode freeze every request is
  * {@code DOMAIN_FROZEN}. The token's observed burn deletes the record.
  *
+ * <p><b>Asset controls</b> (ADR-066 Part A). A CIP-113 vault may declare issuer controls at genesis
+ * ({@code ap/controls/}); issuer commands on {@link IssuerCommandV1#TOPIC} freeze and unfreeze accounts, force
+ * transfers, pause the asset and manage the admin and roles ({@link AssetControls}). A freeze, an issuer pause and the
+ * members' account hold ({@code ACCOUNT_HOLD}) refuse transfers and voluntary withdrawals only; no control decides a
+ * deposit, a payout, a forced request, a forced release, exit mode or a governance command (I59, I62). A forced
+ * {@code ALL} whose amount or min-ADA credit is positive but below the payout minimum is reserved and paid by
+ * {@code Exit} only, never queued for a co-signed {@code Settle} (D4).
+ *
  * <p><b>Diagnostics</b> (D15a). {@link #operationalStatus()} reports node-local counts of what this node executed
  * (deposits credited, uncredited or unattributed by reason, payouts paid, no-op or mismatched by reason, intents by
  * outcome, governance decisions, settlement batches), the reservation-to-{@code PAID} latency, the per-vault withdrawal
@@ -165,6 +176,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     private final AppChainMembershipView membership;
     /** The genesis dedicated vault ids; every other registry entry is a lane of the open vault (ADR-065). */
     private final Set<Hash32> dedicatedIds = new HashSet<>();
+    /** ADR-066: issuer commands and the D4-D6 refusals. */
+    private final AssetControls controls;
 
     AssetPaymentsStateMachine(AssetPaymentsSettings settings, long maxForwardSkewMs, boolean batching, int batchCap,
                               AppChainMembershipView membership) {
@@ -175,6 +188,11 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         }
         if (settings.maxIntentTtlMs() <= maxForwardSkewMs) {
             throw new IllegalArgumentException("max-intent-ttl-ms must exceed the chain's maximum forward clock skew");
+        }
+        if (settings.vaults().stream().anyMatch(vault -> vault.controls().isPresent())
+                && settings.issuerMaxTtlMs() <= maxForwardSkewMs) {
+            throw new IllegalArgumentException("controls.issuer-max-ttl-ms must exceed the chain's maximum forward"
+                    + " clock skew");
         }
         this.settings = settings;
         this.maxForwardSkewMs = maxForwardSkewMs;
@@ -191,6 +209,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 .filter(pinned -> Arrays.equals(pinned, policy)).map(this::wiring), Optional.of(settings));
         this.membership = membership;
         settings.vaults().forEach(vault -> dedicatedIds.add(vault.vaultId()));
+        this.controls = new AssetControls(settings);
     }
 
     /** The user actions this chain executes: ADR-065's two only with an open vault, so I55 keeps every other chain. */
@@ -237,6 +256,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 || gateTopic(message.getTopic())) {
             return AdmissionResult.accept();
         }
+        if (IssuerCommandV1.TOPIC.equals(message.getTopic())) return validateIssuer(message.getBody());
         if (!AssetPaymentsContract.INTENT_TOPIC.equals(message.getTopic())) {
             return AdmissionResult.reject("asset-payments accepts only topic " + AssetPaymentsContract.INTENT_TOPIC);
         }
@@ -258,14 +278,54 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         }
     }
 
+    /**
+     * ADR-066 D3, advisory: a decodable issuer command of this domain naming a genesis vault that declares controls.
+     * Authentication against the current controls happens in {@link #validateForBlock} and again in {@code apply()}.
+     */
+    private AdmissionResult validateIssuer(byte[] body) {
+        try {
+            IssuerCommandV1.Body decoded = IssuerCommandV1.decode(body).body();
+            if (!decoded.domainId().equals(settings.domainId())) return AdmissionResult.reject("WRONG_DOMAIN");
+            if (settings.vaults().stream().noneMatch(vault -> vault.vaultId().equals(decoded.vaultId())
+                    && vault.controls().isPresent())) {
+                return AdmissionResult.reject("NO_CONTROLS");
+            }
+            return AdmissionResult.accept();
+        } catch (RuntimeException invalid) {
+            return AdmissionResult.reject("INVALID_ISSUER_COMMAND");
+        }
+    }
+
     @Override
     public AdmissionResult validateForBlock(AppMessage message, long candidateHeight, AppStateReader committed) {
         AdmissionResult structural = validate(message);
+        if (structural.isAccepted() && IssuerCommandV1.TOPIC.equals(message.getTopic())) {
+            try {
+                // H2: a failed read of the committed state is the store's, never the command's: it escapes, so the
+                // engine keeps the message for a later block instead of evicting it.
+                AssetAccounts.Store store = StagedStore.guarded(StagedStore.readOnly(committed));
+                Optional<AssetControls.Authenticated> authenticated = controls.authenticate(message.getBody(), store,
+                        0, false);
+                if (authenticated.isEmpty()) return AdmissionResult.reject("UNAUTHENTICATED");
+                IssuerCommandV1.Body body = authenticated.get().body();
+                if (store.get(AssetPaymentsContract.issuerUsedKey(body.vaultId(), body.commandId())).isPresent()
+                        || store.get(AssetPaymentsContract.issuerReceiptKey(body.vaultId(), body.commandId()))
+                        .isPresent()) {
+                    return AdmissionResult.reject("REPLAYED");
+                }
+                return AdmissionResult.accept();
+            } catch (StagedStore.StoreFailure failure) {
+                throw failure.original();
+            } catch (RuntimeException invalid) {
+                return AdmissionResult.reject("INVALID_ISSUER_COMMAND");
+            }
+        }
         if (!structural.isAccepted() || !AssetPaymentsContract.INTENT_TOPIC.equals(message.getTopic())) {
             return structural;
         }
         try {
-            AssetAccounts.Store store = StagedStore.readOnly(committed);
+            // H2: a failed account or grant read escapes, so the message stays in the pool for a later block.
+            AssetAccounts.Store store = StagedStore.guarded(StagedStore.readOnly(committed));
             // Advisory only: the clock check happens again, against the block timestamp, in apply().
             WalletAuthorizer.Authorized authorized = authorize(PaymentsMessageV1.decode(message.getBody()), store,
                     Long.MAX_VALUE / 4, false);
@@ -274,6 +334,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 return AdmissionResult.reject("REPLAYED");
             }
             return AdmissionResult.accept();
+        } catch (StagedStore.StoreFailure failure) {
+            throw failure.original();
         } catch (WalletAuthException unauthenticated) {
             return AdmissionResult.reject("UNAUTHENTICATED");
         } catch (RuntimeException invalid) {
@@ -299,6 +361,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 case PaymentsGovernanceV1.AssetStatusChange change -> Optional.of(change.vaultId());
                 case PaymentsGovernanceV1.AssetHold hold -> Optional.of(hold.vaultId());
                 case PaymentsGovernanceV1.AssetResume resume -> Optional.of(resume.vaultId());
+                case PaymentsGovernanceV1.AssetControlsRelax relax -> Optional.of(relax.vaultId());
                 default -> Optional.empty();
             };
             if (subject.isPresent() && settings.openVault().isEmpty()
@@ -324,6 +387,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         AssetAccounts.Store state = StagedStore.over(writer);
         ensureGenesis(state, block);
         pruneUsedIntents(state, block.timestamp());
+        pruneUsedIssuerCommands(state, block.timestamp());
         List<AppMessage> messages = context.messages();
         for (int visible = 0; visible < messages.size(); visible++) {
             AppMessage message = messages.get(visible);
@@ -353,6 +417,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 processIntent(state, message.getBody(), block);
             } else if (PaymentsGovernanceV1.TOPIC.equals(topic)) {
                 processGovernance(state, message, block);
+            } else if (IssuerCommandV1.TOPIC.equals(topic)) {
+                processIssuer(state, message.getBody(), block);
             }
             // Every other topic (framework '~' topics included) is not this ledger's.
         }
@@ -442,6 +508,9 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                         Optional.of(fields)), new Cip113Wiring.ApprovedTuple(fields, custody.transferDelegate(),
                         custody.thirdPartyDelegate(), custody.unfrackingDelegate()));
             });
+            // ADR-066 D2: the current controls start as the genesis declaration.
+            vault.controls().ifPresent(declared -> state.put(AssetPaymentsContract.controlsKey(vault.vaultId()),
+                    declared.encode()));
             if (vault.status() == PaymentsRecords.AssetStatus.WIND_DOWN) {
                 // A vault configured in WIND_DOWN starts its retirement window at genesis (D14).
                 state.put(AssetPaymentsContract.windDownKey(vault.vaultId()),
@@ -500,14 +569,108 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         }
     }
 
+    /**
+     * ADR-066 D3: the issuer commands' single-use markers, pruned exactly as the intents' ({@link #pruneUsedIntents}):
+     * FIFO, after {@code notAfterMs} plus the forward skew, at most {@link AssetPaymentsContract#MAX_PRUNE_PER_BLOCK}
+     * per block. Their receipts are kept, so a replay stays refused after its marker is gone.
+     */
+    private void pruneUsedIssuerCommands(AssetAccounts.Store state, long blockTimeMs) {
+        Optional<byte[]> stored = state.get(AssetPaymentsContract.issuerUsedQueueMetaKey());
+        if (stored.isEmpty()) return;
+        long[] meta = PaymentsRecords.decodeU64s(stored.get(), 2);
+        long head = meta[0];
+        int pruned = 0;
+        while (head < meta[1] && pruned < AssetPaymentsContract.MAX_PRUNE_PER_BLOCK) {
+            byte[] queueKey = AssetPaymentsContract.issuerUsedQueueKey(head);
+            ControlRecords.QueuedCommand queued = state.get(queueKey).map(ControlRecords.QueuedCommand::decode)
+                    .orElseThrow(() -> new IllegalStateException("issuer-command queue entry missing"));
+            long expiry = queued.notAfterMs() > Long.MAX_VALUE - maxForwardSkewMs
+                    ? Long.MAX_VALUE : queued.notAfterMs() + maxForwardSkewMs;
+            if (blockTimeMs <= expiry) break;
+            state.delete(AssetPaymentsContract.issuerUsedKey(queued.vaultId(), queued.commandId()));
+            state.delete(queueKey);
+            head++;
+            pruned++;
+        }
+        if (pruned > 0) {
+            state.put(AssetPaymentsContract.issuerUsedQueueMetaKey(), PaymentsRecords.encodeU64s(head, meta[1]));
+        }
+    }
+
+    // ------------------------------------------------------------------ issuer commands (ADR-066 D3)
+
+    /**
+     * One issuer command in block order: authenticated against the controls as committed so far (D3 step 1), else
+     * nothing is written; a replay of {@code (vaultId, commandId)} writes nothing; otherwise the marker and one
+     * {@link ControlRecords.IssuerReceiptV1} are written, and the action's writes only when it is applied.
+     */
+    private void processIssuer(AssetAccounts.Store state, byte[] body, AppBlock block) {
+        // A store failure escapes (the block is retried), so no node can apply part of a command another applies whole.
+        StagedStore staged = new StagedStore(StagedStore.guarded(state));
+        String counted;
+        try {
+            Optional<AssetControls.Authenticated> authenticated = controls.authenticate(body, staged,
+                    block.timestamp(), true);
+            if (authenticated.isEmpty()) {
+                diagnostics.count("issuer.unauthenticated");
+                return;
+            }
+            IssuerCommandV1.Body command = authenticated.get().body();
+            Hash32 vaultId = command.vaultId();
+            Hash32 commandId = command.commandId();
+            if (staged.get(AssetPaymentsContract.issuerUsedKey(vaultId, commandId)).isPresent()
+                    || staged.get(AssetPaymentsContract.issuerReceiptKey(vaultId, commandId)).isPresent()) {
+                diagnostics.count("issuer.replayed");
+                return;
+            }
+            StagedStore action = new StagedStore(staged);
+            String refusal = controls.execute(action, authenticated.get(), block.height(), frozen(staged));
+            if (refusal.isEmpty()) action.commit();
+            markIssuerUsed(staged, vaultId, commandId, command.notAfterMs());
+            indexReceipt(staged, vaultId, commandId);
+            staged.put(AssetPaymentsContract.issuerReceiptKey(vaultId, commandId), new ControlRecords.IssuerReceiptV1(
+                    vaultId, commandId, command.action().code(), command.action().reason(),
+                    refusal.isEmpty() ? PaymentsRecords.Outcome.ACCEPTED : PaymentsRecords.Outcome.REJECTED, refusal,
+                    block.height()).encode());
+            staged.commit();
+            counted = refusal.isEmpty() ? "issuer.applied." + command.action().name() : "issuer.refused." + refusal;
+        } catch (StagedStore.StoreFailure failure) {
+            throw failure.original();
+        } catch (RuntimeException unexpected) {
+            dropped("issuer", block.height(), unexpected);
+            return;
+        }
+        observe("issuer", () -> diagnostics.count(counted));
+    }
+
+    /** The vault's dense index of its issuer receipts, in decision order ({@code ap/issuer-receipt-index/}). */
+    private static void indexReceipt(AssetAccounts.Store state, Hash32 vaultId, Hash32 commandId) {
+        long sequence = state.get(AssetPaymentsContract.issuerReceiptSequenceKey(vaultId))
+                .map(bytes -> PaymentsRecords.decodeU64s(bytes, 1)[0]).orElse(0L);
+        state.put(AssetPaymentsContract.issuerReceiptIndexKey(vaultId, sequence), commandId.bytes());
+        state.put(AssetPaymentsContract.issuerReceiptSequenceKey(vaultId), PaymentsRecords.encodeU64s(sequence + 1));
+    }
+
+    private void markIssuerUsed(AssetAccounts.Store state, Hash32 vaultId, Hash32 commandId, long notAfterMs) {
+        state.put(AssetPaymentsContract.issuerUsedKey(vaultId, commandId), PaymentsRecords.encodeU64s(notAfterMs));
+        long[] meta = state.get(AssetPaymentsContract.issuerUsedQueueMetaKey())
+                .map(bytes -> PaymentsRecords.decodeU64s(bytes, 2)).orElse(new long[] {0, 0});
+        state.put(AssetPaymentsContract.issuerUsedQueueKey(meta[1]),
+                new ControlRecords.QueuedCommand(vaultId, commandId, notAfterMs).encode());
+        state.put(AssetPaymentsContract.issuerUsedQueueMetaKey(), PaymentsRecords.encodeU64s(meta[0], meta[1] + 1));
+    }
+
     // ------------------------------------------------------------------ governance (D14, D8a)
 
     private void processGovernance(AssetAccounts.Store state, AppMessage message, AppBlock block) {
-        StagedStore staged = new StagedStore(state);
+        // A store failure escapes (the block is retried); only the command's own errors are decided here.
+        StagedStore staged = new StagedStore(StagedStore.guarded(state));
         PaymentsGovernance.Result result;
         try {
             result = governance.process(staged, message.getSender(), message.getBody(), block);
             staged.commit();
+        } catch (StagedStore.StoreFailure failure) {
+            throw failure.original();
         } catch (RuntimeException unexpected) {
             // Deterministic on every member; the staged writes are dropped and the chain continues.
             dropped("governance", block.height(), unexpected);
@@ -964,12 +1127,15 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     }
 
     private void processIntent(AssetAccounts.Store state, byte[] body, AppBlock block) {
-        StagedStore staged = new StagedStore(state);
+        // A store failure escapes (the block is retried): no node drops or half-writes an intent another applies.
+        StagedStore staged = new StagedStore(StagedStore.guarded(state));
         String counted;
         try {
             WalletAuthorizer.Authorized authorized;
             try {
                 authorized = authorize(PaymentsMessageV1.decode(body), staged, block.timestamp(), true);
+            } catch (StagedStore.StoreFailure failure) {
+                throw failure; // a failed account or grant read is the store's, never an unauthenticated intent
             } catch (RuntimeException unauthenticated) {
                 diagnostics.count("intents.unauthenticated");
                 return; // unauthenticated, expired or malformed: nothing is written (D14)
@@ -997,6 +1163,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             staged.commit();
             counted = result.rejection().isEmpty() ? "intents.accepted." + envelope.action()
                     : "intents.rejected." + result.rejection();
+        } catch (StagedStore.StoreFailure failure) {
+            throw failure.original();
         } catch (RuntimeException unexpected) {
             // Deterministic on every member; nothing of this intent is written and the chain continues.
             dropped("intent", block.height(), unexpected);
@@ -1168,6 +1336,9 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         if (Arrays.equals(from, to)) return Result.rejected("SELF_TRANSFER").about(body.asset(), body.amount());
         Optional<AccountRecordV1> recipient = account(state, to);
         if (recipient.isEmpty()) return Result.rejected("UNKNOWN_RECIPIENT").about(body.asset(), body.amount());
+        // ADR-066 D4, D5a, D6: an issuer pause, a hold or a freeze of either side refuses the transfer.
+        String control = AssetControls.transferRefusal(state, vaultId, from, to);
+        if (control != null) return Result.rejected(control).about(body.asset(), body.amount());
         if (authorized.grant().isPresent()) {
             SessionGrantV1 grant = authorized.grant().get();
             byte[] usageKey = AssetPaymentsContract.usageKey(grant.grantId(), vaultId);
@@ -1345,6 +1516,10 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         }
         // ADR-061 D14: voluntary withdrawals of a held asset are refused; forced withdrawals are not.
         if (entry.get().status().held()) return Result.rejected("ASSET_HELD").about(asset, amount);
+        byte[] owner = authorized.envelope().accountId();
+        // ADR-066 D4, D5a, D6: an issuer pause, a hold or a freeze refuses a voluntary withdrawal; never a forced one.
+        String control = AssetControls.withdrawalRefusal(state, body.vaultId(), owner);
+        if (control != null) return Result.rejected(control).about(asset, amount);
         if (!feasible(entry.get(), body.recipient(), amount)) {
             return Result.rejected("INFEASIBLE_RECIPIENT").about(asset, amount);
         }
@@ -1390,6 +1565,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
      * immutable {@code USER_WITHDRAWAL} claim leaf with a {@code RESERVED} status, its dense index entry, and (on a
      * chain with effects) its settlement queue entry. The caller has checked feasibility and the balances. Shared by
      * {@code REQUEST_WITHDRAWAL} and a forced withdrawal (ADR-059 D8g R3), which reserve exactly the same claim.
+     * A forced {@code ALL} below the payout minimum (ADR-066 D4) is reserved the same way and, by {@link #queued},
+     * joins no settlement queue, so it is paid by {@code Exit} with a supplement.
      */
     private Hash32 reserveClaim(StagedStore state, RegistryEntryV1 entry, byte[] accountId, byte[] recipient,
                                 BigInteger amount, BigInteger lovelace, AppBlock block) {
@@ -1547,7 +1724,10 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         if (!feasible(entry, request.recipient(), amount)) {
             return rejected(PaymentsRecords.ForcedReason.INFEASIBLE_RECIPIENT, height);
         }
-        if (belowMinimum) return rejected(PaymentsRecords.ForcedReason.BELOW_MINIMUM, height);
+        // ADR-066 D4 (r9): a forced ALL whose amount or min-ADA credit is positive is reserved even below the
+        // minimum, for any account; such a claim is never queued and is paid by Exit with a lovelace supplement.
+        boolean exitOnly = belowMinimum && request.all() && (amount.signum() > 0 || lovelace.signum() > 0);
+        if (belowMinimum && !exitOnly) return rejected(PaymentsRecords.ForcedReason.BELOW_MINIMUM, height);
         if (available.compareTo(amount) < 0) return rejected(PaymentsRecords.ForcedReason.INSUFFICIENT_BALANCE, height);
         Hash32 claimId = reserveClaim(state, entry, accountId, request.recipient(), amount, lovelace, block);
         return PaymentsRecords.ForcedRecordV1.reserved(claimId, height);
@@ -1583,15 +1763,17 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     // ------------------------------------------------------------------ settlement batches (D7 step 4)
 
     /**
-     * Whether a reserved claim joins a settlement queue. A token claim whose {@code vaultLovelace} is below
+     * Whether a reserved claim joins a settlement queue ({@link AssetPaymentsContract#queuedForSettlement}, shared
+     * with the domain API). A token claim whose {@code vaultLovelace} is below
      * {@code settlement.min-queued-vault-lovelace} could be paid by a co-signed batch only with a supplement from the
      * operator's fee wallet (D11), which the executor refuses by default; batching it would only cycle effects, so it
      * stays {@code RESERVED} and payable by {@code Exit}, where the relayer or the user supplements it. ADA and
-     * credit-only claims pay at least {@code min-ada-payout} of lovelace and always queue.
+     * credit-only claims queue when they pay at least {@code min-ada-payout}; below it they are ADR-066 D4's forced
+     * {@code ALL}s, never queued.
      */
     private boolean queued(AssetId asset, BigInteger amount, BigInteger vaultLovelace) {
-        return asset.isAda() || amount.signum() == 0
-                || vaultLovelace.compareTo(BigInteger.valueOf(settings.settlement().minQueuedVaultLovelace())) >= 0;
+        return AssetPaymentsContract.queuedForSettlement(asset, amount, vaultLovelace, settings.minAdaPayout(),
+                settings.settlement().minQueuedVaultLovelace());
     }
 
     private void enqueue(AssetAccounts.Store state, Hash32 vaultId, Hash32 claimId, long queuedAtMs) {
@@ -1678,7 +1860,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         boolean emitted = false;
         for (int step = 0; step < pairs.size(); step++) {
             Pair pair = pairs.get((start + step) % pairs.size());
-            StagedStore staged = new StagedStore(state);
+            StagedStore staged = new StagedStore(StagedStore.guarded(state));
             try {
                 long before = batchSequence(staged);
                 if (flushQueue(staged, pair.id(), pair.shard(), block, effects, policy)) {
@@ -1690,6 +1872,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 diagnostics.count("batches.notEmitted");
                 resume = pair;
                 break;
+            } catch (StagedStore.StoreFailure failure) {
+                throw failure.original();
             } catch (RuntimeException refused) {
                 diagnostics.count("batches.notEmitted");
             }
@@ -1727,10 +1911,12 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                                 AssetPaymentsSettings.Settlement policy) {
         for (RegistryEntryV1 vault : settings.vaults()) {
             for (int shard = 0; shard < SettlementBatchV1.SHARDS; shard++) {
-                StagedStore staged = new StagedStore(state);
+                StagedStore staged = new StagedStore(StagedStore.guarded(state));
                 try {
                     if (!flushQueue(staged, vault.vaultId(), shard, block, effects, policy)) continue;
                     staged.commit();
+                } catch (StagedStore.StoreFailure failure) {
+                    throw failure.original();
                 } catch (RuntimeException refused) {
                     // Deterministic on every member; this shard's staged writes are dropped and the next shard runs.
                     // A per-block effect limit lands here by design, so it is counted but not logged as a failure.
@@ -1799,7 +1985,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         if (sequence < 0) return;
         diagnostics.begin(context.block().height());
         AssetAccounts.Store state = StagedStore.over(writer);
-        StagedStore staged = new StagedStore(state);
+        StagedStore staged = new StagedStore(StagedStore.guarded(state));
         try {
             byte[] key = AssetPaymentsContract.settleBatchKey(sequence);
             Optional<byte[]> record = staged.get(key);
@@ -1817,6 +2003,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 }
             }
             staged.commit();
+        } catch (StagedStore.StoreFailure failure) {
+            throw failure.original();
         } catch (RuntimeException unexpected) {
             // Deterministic on every member; nothing is written.
             dropped("effect-result", context.block().height(), unexpected);

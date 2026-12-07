@@ -1,5 +1,6 @@
 package org.yanoproject.x.assets.cardano.gateway;
 
+import org.yanoproject.x.proofs.cbor.CborBounds;
 import com.bloxbean.cardano.client.api.TransactionEvaluator;
 import com.bloxbean.cardano.client.api.model.EvaluationResult;
 import com.bloxbean.cardano.client.api.model.Result;
@@ -273,6 +274,7 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
         byte[] openAddress = settings.openVault().orElseThrow().pins().address();
         Transaction decoded;
         try {
+            CborBounds.requireWithinInputSize(tx);
             decoded = Transaction.deserialize(tx);
         } catch (Exception malformed) {
             return Optional.empty();

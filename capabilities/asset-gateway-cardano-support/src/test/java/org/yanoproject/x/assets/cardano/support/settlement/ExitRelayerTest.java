@@ -64,6 +64,50 @@ class ExitRelayerTest {
         exitPasses(AssetId.ADA, 8);
     }
 
+    /**
+     * ADR-066 D4: a forced {@code ALL} below the payout minimum is reserved but never queued for a co-signed Settle;
+     * it is paid by this permissionless Exit, whose builder adds the missing lovelace from the funding inputs (059-V5).
+     * A sub-minimum ADA claim, a credit-only claim and a token claim without vault lovelace all pass the compiled
+     * validators unchanged.
+     */
+    @Test
+    void subMinimumClaimsExitWithALovelaceSupplement() throws Exception {
+        PayoutWorld ada = new PayoutWorld(AssetId.ADA);
+        ClaimLeafV1 small = ada.claim(6, 1);
+        small = new ClaimLeafV1(small.claimId(), small.vaultId(), small.kind(),
+                org.yanoproject.x.assets.contracts.AssetValue.single(AssetId.ADA, java.math.BigInteger.valueOf(
+                        300_000)), java.math.BigInteger.ZERO, small.recipient(), small.reservedHeight(),
+                small.reservedAtMs());
+        exitsWithSupplement(ada, small);
+
+        PayoutWorld token = new PayoutWorld(PayoutWorld.TOKEN);
+        ClaimLeafV1 base = token.claim(6, 2);
+        ClaimLeafV1 creditOnly = new ClaimLeafV1(base.claimId(), base.vaultId(), base.kind(),
+                org.yanoproject.x.assets.contracts.AssetValue.EMPTY, java.math.BigInteger.valueOf(200_000),
+                base.recipient(), base.reservedHeight(), base.reservedAtMs());
+        exitsWithSupplement(token, creditOnly);
+
+        PayoutWorld bare = new PayoutWorld(PayoutWorld.TOKEN);
+        ClaimLeafV1 tokens = bare.claim(6, 3);
+        ClaimLeafV1 noLovelace = new ClaimLeafV1(tokens.claimId(), tokens.vaultId(), tokens.kind(), tokens.value(),
+                java.math.BigInteger.ZERO, tokens.recipient(), tokens.reservedHeight(), tokens.reservedAtMs());
+        exitsWithSupplement(bare, noLovelace);
+    }
+
+    private void exitsWithSupplement(PayoutWorld world, ClaimLeafV1 leaf) throws Exception {
+        world.anchor(List.of(leaf), 50_000);
+        assertThat(PayoutTxBuilder.payoutSupplement(world.pins, leaf, PayoutWorld.PARAMS)).isPositive();
+        List<ExitRelayer.Batch> batches = ExitRelayer.plan(reserved(List.of(leaf)), world.pins, world.exitMode,
+                world.anchorHeight, ACTIVE, PayoutWorld.NOW_MS, index -> world.mirrors[index]);
+        assertThat(batches).singleElement().satisfies(batch -> assertThat(batch.claims()).containsExactly(leaf));
+        PayoutTxBuilder.Built built = ExitRelayer.build(world.context(6), batches.getFirst(),
+                key -> Optional.of(world.state.proof(key)), world.mirrors[6], world.evaluator());
+        world.evaluate(built);
+        var payout = built.transaction().getBody().getOutputs().getFirst();
+        assertThat(payout.getValue().getCoin()).isGreaterThan(leaf.vaultLovelace()
+                .add(leaf.value().quantityOf(AssetId.ADA)));
+    }
+
     @Test
     void ineligibleClaimsAreNotRelayed() throws Exception {
         PayoutWorld world = new PayoutWorld(PayoutWorld.TOKEN);

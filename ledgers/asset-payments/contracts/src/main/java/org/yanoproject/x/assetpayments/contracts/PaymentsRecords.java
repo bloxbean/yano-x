@@ -100,7 +100,25 @@ public final class PaymentsRecords {
          * not override the issuer; after a seizure only the co-signed path pauses, so the loss falls on the last to
          * exit; every asset under one policy shares one freeze.
          */
-        ISSUER_CONTROLLED
+        ISSUER_CONTROLLED,
+        /** ADR-066 D9: the issuer can freeze accounts for this asset in the ledger ({@code FREEZE}). */
+        ISSUER_CAN_FREEZE_ACCOUNTS,
+        /** ADR-066 D9: the issuer can force transfers of this asset in the ledger ({@code FORCED_TRANSFER}). */
+        ISSUER_CAN_FORCE_TRANSFERS,
+        /** ADR-066 D9: the issuer can pause transfers of this asset in the ledger ({@code PAUSE}). */
+        ISSUER_CAN_PAUSE_TRANSFERS,
+        /** ADR-066 D9: the asset may require KYC to send or to receive ({@code KYC}). */
+        KYC_POLICY;
+
+        /** ADR-066 D9: the labels of the issuer powers set in {@code powers}, in bit order. */
+        public static List<TrustLabel> controls(int powers) {
+            List<TrustLabel> labels = new ArrayList<>();
+            if ((powers & AssetControlsV1.FREEZE) != 0) labels.add(ISSUER_CAN_FREEZE_ACCOUNTS);
+            if ((powers & AssetControlsV1.FORCED_TRANSFER) != 0) labels.add(ISSUER_CAN_FORCE_TRANSFERS);
+            if ((powers & AssetControlsV1.PAUSE) != 0) labels.add(ISSUER_CAN_PAUSE_TRANSFERS);
+            if ((powers & AssetControlsV1.KYC) != 0) labels.add(KYC_POLICY);
+            return List.copyOf(labels);
+        }
     }
 
     /**
@@ -219,12 +237,21 @@ public final class PaymentsRecords {
     /**
      * {@code [1, vault_id, asset, script_hash(28), vault_address: tstr, status, active_from_slot,
      * added_at_height, ticker: tstr, decimals]}, and for a CIP-113 vault (ADR-061 D1) an eleventh element, its
-     * {@link Cip113Custody} pins. A native vault's entry is byte for byte the ten-element form. Ticker and decimals
-     * are display data only.
+     * {@link Cip113Custody} pins, and for a CIP-113 vault with issuer controls (ADR-066 D2) a twelfth, its genesis
+     * {@link AssetControlsV1}. A native vault's entry is byte for byte the ten-element form, and a CIP-113 vault
+     * without controls the eleven-element form. Ticker and decimals are display data only.
      */
     public record RegistryEntryV1(Hash32 vaultId, AssetId asset, byte[] scriptHash, String vaultAddress,
                                   AssetStatus status, long activeFromSlot, long addedAtHeight, String ticker,
-                                  int decimals, Optional<Cip113Custody> custody) {
+                                  int decimals, Optional<Cip113Custody> custody, Optional<AssetControlsV1> controls) {
+        /** An entry without issuer controls. */
+        public RegistryEntryV1(Hash32 vaultId, AssetId asset, byte[] scriptHash, String vaultAddress,
+                               AssetStatus status, long activeFromSlot, long addedAtHeight, String ticker,
+                               int decimals, Optional<Cip113Custody> custody) {
+            this(vaultId, asset, scriptHash, vaultAddress, status, activeFromSlot, addedAtHeight, ticker, decimals,
+                    custody, Optional.empty());
+        }
+
         /** A native vault's entry. */
         public RegistryEntryV1(Hash32 vaultId, AssetId asset, byte[] scriptHash, String vaultAddress,
                                AssetStatus status, long activeFromSlot, long addedAtHeight, String ticker,
@@ -243,11 +270,15 @@ public final class PaymentsRecords {
         /** The same entry with {@code next} as its status ({@code ASSET_HOLD}, {@code ASSET_RESUME}). */
         public RegistryEntryV1 withStatus(AssetStatus next) {
             return new RegistryEntryV1(vaultId, asset, scriptHash, vaultAddress, next, activeFromSlot, addedAtHeight,
-                    ticker, decimals, custody);
+                    ticker, decimals, custody, controls);
         }
 
         public RegistryEntryV1 {
             Objects.requireNonNull(custody, "custody");
+            Objects.requireNonNull(controls, "controls");
+            if (controls.isPresent() && custody.isEmpty()) {
+                throw new IllegalArgumentException("issuer controls apply to CIP-113 vaults only (ADR-066 D1)");
+            }
             if (status == AssetStatus.ISSUER_HOLD && custody.isEmpty()) {
                 throw new IllegalArgumentException("ISSUER_HOLD applies to CIP-113 assets only");
             }
@@ -292,11 +323,12 @@ public final class PaymentsRecords {
             array.add(new UnicodeString(ticker));
             array.add(AssetCbor.uint(decimals));
             custody.ifPresent(pins -> array.add(pins.encode()));
+            controls.ifPresent(declared -> array.add(declared.item()));
             return AssetCbor.encode(array);
         }
 
         public static RegistryEntryV1 decode(byte[] bytes) {
-            List<DataItem> items = AssetCbor.decodeArray(bytes, 10, 11).getDataItems();
+            List<DataItem> items = AssetCbor.decodeArray(bytes, 10, 11, 12).getDataItems();
             if (AssetCbor.uintLong(items.get(0)) != 1) throw AssetCbor.malformed("registry entry version");
             try {
                 return new RegistryEntryV1(Hash32.of(AssetCbor.bytes(items.get(1), 32, 32)),
@@ -304,7 +336,8 @@ public final class PaymentsRecords {
                         AssetCbor.text(items.get(4), 128), AssetStatus.fromCode(AssetCbor.uintLong(items.get(5))),
                         AssetCbor.uintLong(items.get(6)), AssetCbor.uintLong(items.get(7)),
                         AssetCbor.text(items.get(8), 64), (int) Math.min(AssetCbor.uintLong(items.get(9)), 64),
-                        items.size() == 11 ? Optional.of(Cip113Custody.decode(items.get(10))) : Optional.empty());
+                        items.size() >= 11 ? Optional.of(Cip113Custody.decode(items.get(10))) : Optional.empty(),
+                        items.size() == 12 ? Optional.of(AssetControlsV1.of(items.get(11))) : Optional.empty());
             } catch (IllegalArgumentException invalid) {
                 throw AssetCbor.malformed(invalid.getMessage());
             }

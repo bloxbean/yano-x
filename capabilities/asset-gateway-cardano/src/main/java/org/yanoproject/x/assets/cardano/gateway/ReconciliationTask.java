@@ -194,6 +194,7 @@ final class ReconciliationTask {
         reportFile.ifPresent(this::write);
         // Q64: diagnostics only after the checked reports are published.
         if (openVault.isPresent()) doctor();
+        controlsDoctor();
         return String.join("; ", reports.stream().map(report -> "vault " + report.vaultId() + " "
                 + report.verdict() + persistence(report)).toList());
     }
@@ -446,6 +447,38 @@ final class ReconciliationTask {
         } catch (RuntimeException unavailable) {
             // The doctor reads only; an unavailable view is told by the reports.
         }
+    }
+
+    private List<String> lastControls = List.of();
+    private Map<Hash32, ControlsListingDoctor.Outcome> lastOutcomes = Map.of();
+
+    /**
+     * ADR-066 D1: the listing check of issuer controls (node-local). Each vault's outcome is logged when it changes: a
+     * pass at INFO, a refusal as an error, a registry node out of this node's view as a warning.
+     */
+    private void controlsDoctor() {
+        try {
+            List<ControlsListingDoctor.Outcome> outcomes = ControlsListingDoctor.outcomes(vaults, l1, committed);
+            for (ControlsListingDoctor.Outcome outcome : ControlsListingDoctor.changed(lastOutcomes, outcomes)) {
+                switch (outcome.kind()) {
+                    case PASSED -> LOG.info("{}", outcome.line());
+                    case REFUSED -> LOG.error("{}", outcome.line());
+                    case NOT_VISIBLE -> LOG.warn("{}", outcome.line());
+                }
+            }
+            Map<Hash32, ControlsListingDoctor.Outcome> next = new LinkedHashMap<>();
+            outcomes.forEach(outcome -> next.put(outcome.vaultId(), outcome));
+            lastOutcomes = next;
+            lastControls = outcomes.stream().filter(outcome -> outcome.kind() == ControlsListingDoctor.Outcome.Kind
+                    .REFUSED).map(ControlsListingDoctor.Outcome::line).toList();
+        } catch (RuntimeException unavailable) {
+            // The doctor reads only; an unavailable view is told by the reports.
+        }
+    }
+
+    /** The latest listing errors of issuer controls (ADR-066 D1); empty when none. */
+    List<String> controlsListingErrors() {
+        return lastControls;
     }
 
     private List<Report> unavailableAll(String why) {

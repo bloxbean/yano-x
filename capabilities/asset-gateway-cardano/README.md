@@ -125,8 +125,16 @@ for the vault's parameters must be the pinned `script-hash` and `exit-delegate-h
   (the runtime withdraws zero, and a positive balance makes the transaction fail on L1 until it is rebuilt), and an
   adapter for any substandard other than the Yano X test substandard (`yano-x-test`).
 
+A CIP-113 vault may also declare issuer controls (ADR-066): freeze, forced transfer and pause in the ledger, with an
+M-of-N issuer admin and roles. The reconciliation task then runs the listing check of each controlled vault
+(`ControlsListingDoctor`, `Cip113L1.controlsListingRefusal`): its registry node must permission the token's
+third-party logic to a designated key, and its substandard must have an adapter. A refused listing is logged as an
+error naming the vault and the reason. The check is node-local and never consensus. See
+[Asset controls](../../docs/appchain/ASSET_CONTROLS.md).
+
 The user deposit is built by `ProgrammableDepositBuilder`. `qa/harness/asset-gateway/Cip113Devnet.java` runs a
-deposit, an `Accept` and a `Settle` on Yaci DevKit.
+deposit, an `Accept` and a `Settle` on Yaci DevKit; with `CIP113_CONTROLLED=true` it registers the controlled
+variant, whose token node permissions its third-party logic to the issuer's key.
 
 ## `Accept` and the exit relayer
 
