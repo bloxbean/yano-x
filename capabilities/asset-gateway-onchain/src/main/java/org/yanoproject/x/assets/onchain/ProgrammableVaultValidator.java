@@ -387,7 +387,7 @@ public final class ProgrammableVaultValidator {
         byte[] recipient = sweep.recipient();
         JulcList<SweepAsset> assets = sweep.assets();
         long natives = assets.size() - (depositShaped ? 1 : 0);
-        BigInteger inputLovelace = ValuesLib.lovelaceOf(value);
+        BigInteger inputLovelace = GatewayTx.lovelaceOf(value);
         BigInteger vaultLovelace = depositShaped ? committedLovelace(assets) : inputLovelace;
         byte[] withdrawalKey = depositShaped ? ProgrammableVaultLib.depositId(vaultId, datum)
                 : GatewayCodec.outRefCbor((byte[]) (Object) swept.outRef().txId(), swept.outRef().index());
@@ -412,7 +412,7 @@ public final class ProgrammableVaultValidator {
                 && Builtins.equalsByteString(proof.value(), GatewayCodec.claimLeaf(claimId, vaultId, BigInteger.ONE,
                 assetValue, vaultLovelace, recipient, sweep.reservedHeight(), sweep.reservedAtMs()))
                 && MpfOnChainVerifier.verifyInclusion(proof, root)
-                && ValuesLib.lovelaceOf(payout.value()).compareTo(inputLovelace) >= 0
+                && GatewayTx.lovelaceOf(payout.value()).compareTo(inputLovelace) >= 0
                 && Builtins.equalsData(Builtins.mapData(Builtins.tailList(Builtins.unMapData(payout.value()))),
                 Builtins.mapData(Builtins.tailList(Builtins.unMapData(value))))
                 && ProgrammableVaultLib.payable(payoutAddress, plbHash, natives > 0)

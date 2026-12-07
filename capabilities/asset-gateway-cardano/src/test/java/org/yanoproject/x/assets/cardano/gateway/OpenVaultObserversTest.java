@@ -114,7 +114,9 @@ class OpenVaultObserversTest {
 
     /**
      * I55: without the block, each observer's identity bytes are exactly those built before ADR-065. The digests were
-     * computed on the parent commit of this change, whose observers had no open-vault code.
+     * computed on the parent commit of this change, whose observers had no open-vault code. The payout and bootstrap
+     * digests were re-recorded when the julc shard moved to julc 0.1.0-pre22: their settings pin the julc shard's script
+     * hash ({@code SettlementFixtures.shardHash}), and only that hash changed.
      */
     @Test
     void identitiesWithoutAnOpenVaultAreTheirPreAdr065Bytes() {
@@ -127,8 +129,8 @@ class OpenVaultObserversTest {
     }
 
     static final String PINNED_DEPOSIT = "0d16390454945351098b8395e838131651d9c27e9dfc42487116e6e57d9df492";
-    static final String PINNED_PAYOUT = "e7f15fff5e825666176e48fdf9a6e3bd538a37d89d9edf5a79aa2d89451ebfc7";
-    static final String PINNED_BOOTSTRAP = "685e92321616c91a9b06cacd862345c8449de45767a6908585a92d682617ac4e";
+    static final String PINNED_PAYOUT = "3790fcbc26436b2792eda6b4c14d0061ddd04b40ae29bdb4bf1fca0827a3b13f";
+    static final String PINNED_BOOTSTRAP = "07facf1449334e3812ef6dbd53bac8993573c60e4b4b8037a63b1f2b8d0fac46";
 
     @Test
     void theOpenVaultBlockIsPartOfEachObserversIdentity() {
