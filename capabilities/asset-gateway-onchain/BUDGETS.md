@@ -28,8 +28,29 @@ julc VM against real tries and serializes each whole transaction. Rerun it with:
   floor top-ups for `Settle` and `Exit`, small continuations for `BalanceExit`, deposits for `AcceptProved`,
   alternating continuations and top-ups for `Consolidate`). Caps are measured with the profile's batch caps set to
   the on-chain maximum (64).
-- **Toolchain.** julc 0.1.0-pre20, default optimization level (`pv11-safe`), the same toolchain that compiles the
-  committed artifacts. The Aiken shard backend has its own section below.
+- **Toolchain.** The figures in this file were measured with julc 0.1.0-pre20, default optimization level
+  (`pv11-safe`). The committed julc artifacts are now compiled with julc 0.1.0-pre22 (see
+  [julc 0.1.0-pre22](#julc-010-pre22) below); the per-transaction figures have not been re-measured. The Aiken shard
+  backend has its own section below.
+
+## julc 0.1.0-pre22
+
+Moving the julc backends from 0.1.0-pre20 to 0.1.0-pre22 leaves every verdict unchanged and makes every julc template
+smaller. Unparameterized template sizes (the `cborHex` bytes of `META-INF/plutus/*.plutus.json`):
+
+| Template | pre20 | pre22 |
+|---|---:|---:|
+| `AssetVaultValidator` | 14,936 | 13,615 |
+| `AssetShardValidator` | 4,493 | 3,920 |
+| `AssetShardThreadPolicy` | 1,713 | 1,367 |
+| `ExitModeThreadPolicy` | 1,042 | 787 |
+| `ExitModeThreadValidator` | 7,207 | 6,376 |
+| `ForcedInboxValidator` | 10,347 | 8,467 |
+
+The Aiken artifacts are unchanged. The julc sources read two things positionally, as the Aiken backends do, so both
+backends keep accepting the same encodings: a value's lovelace (`GatewayTx.lovelaceOf`, the first token of the first
+policy) and a proof step that is neither a branch nor a fork (read as a leaf through a view cast in
+`mpf/MerklePatriciaForestry`). The differential test (`AssetShardBackendDifferentialTest`) reports no disagreement.
 
 ## Execution units and transaction sizes
 
