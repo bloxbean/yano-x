@@ -406,7 +406,7 @@ public final class AssetVaultValidator {
      */
     private static boolean paysClaim(TxOut output, byte[] recipient, BigInteger quantity, BigInteger vaultLovelace) {
         PlutusData address = output.address().toPlutusData();
-        BigInteger paidLovelace = ValuesLib.lovelaceOf(output.value());
+        BigInteger paidLovelace = GatewayTx.lovelaceOf(output.value());
         boolean amounts = adaVault()
                 ? paidLovelace.compareTo(quantity) >= 0
                 : ValuesLib.assetOf(output.value(), assetPolicyId, assetName).equals(quantity)
@@ -427,7 +427,7 @@ public final class AssetVaultValidator {
                                              PlutusData ids, BigInteger floor) {
         TxOut out = outputs.get(index);
         Value value = out.value();
-        BigInteger outLovelace = ValuesLib.lovelaceOf(value);
+        BigInteger outLovelace = GatewayTx.lovelaceOf(value);
         BigInteger inLovelace = inputLovelace(vaults);
         boolean amounts = adaVault()
                 ? outLovelace.equals(inLovelace.subtract(quantity))
@@ -493,7 +493,7 @@ public final class AssetVaultValidator {
         GatewayCodec.DomainStatus status = provedStatus(sweep.statusProof(), root);
         // SweepCommitment: every entry of the value (the lovelace too, for the ADA vault), and for a token vault the
         // lovelace as vault_lovelace.
-        BigInteger vaultLovelace = adaVault() ? BigInteger.ZERO : ValuesLib.lovelaceOf(value);
+        BigInteger vaultLovelace = adaVault() ? BigInteger.ZERO : GatewayTx.lovelaceOf(value);
         byte[] assetValue = Builtins.appendByteString(
                 GatewayCodec.head(4, BigInteger.valueOf(assets.size())), sweptAssets(assets, value));
         byte[] withdrawalKey = GatewayCodec.outRefCbor((byte[]) (Object) swept.outRef().txId(),
@@ -514,7 +514,7 @@ public final class AssetVaultValidator {
                 && Builtins.equalsByteString(proof.value(), GatewayCodec.claimLeaf(claimId, vaultId, BigInteger.ONE,
                 assetValue, vaultLovelace, recipient, sweep.reservedHeight(), sweep.reservedAtMs()))
                 && MpfOnChainVerifier.verifyInclusion(proof, root)
-                && ValuesLib.lovelaceOf(payout.value()).compareTo(ValuesLib.lovelaceOf(value)) >= 0
+                && GatewayTx.lovelaceOf(payout.value()).compareTo(GatewayTx.lovelaceOf(value)) >= 0
                 && Builtins.equalsData(Builtins.mapData(Builtins.tailList(Builtins.unMapData(payout.value()))),
                 Builtins.mapData(Builtins.tailList(Builtins.unMapData(value))))
                 && Builtins.lengthOfByteString(GatewayCodec.paymentKeyHash(payout.address().toPlutusData())) == 28
@@ -763,7 +763,7 @@ public final class AssetVaultValidator {
         if (vaults.isEmpty()) {
             return BigInteger.ZERO;
         }
-        return ValuesLib.lovelaceOf(vaults.head().resolved().value()).add(inputLovelace(vaults.tail()));
+        return GatewayTx.lovelaceOf(vaults.head().resolved().value()).add(inputLovelace(vaults.tail()));
     }
 
     private static BigInteger inputAsset(JulcList<TxInInfo> vaults) {

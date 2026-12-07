@@ -139,8 +139,9 @@ pins them to golden vectors computed outside the code under test. The ABI is
   accepts only `RegisterCredential`. Neither script constrains the withdrawal's amount.
 - **Two backends (D15).** `OpenVaultValidator`/`OpenVaultExitDelegate` (julc) and `open_vault.ak`/`open_vault_exit.ak`
   (Aiken, sharing `aiken/lib/yano_x/open_vault.ak`) take the same parameters in the same order and read Data
-  positionally alike. The Aiken pair is smaller (11,152 against 15,490 applied bytes for the open vault) and is the
-  default. The open vault's shard is the ordinary `AssetShardValidator(openShardThreadPolicyId, openVaultScriptHash)`.
+  positionally alike. The Aiken pair is smaller (11,152 against 14,123 applied bytes for the open vault, julc
+  0.1.0-pre22) and is the default. The open vault's shard is the ordinary
+  `AssetShardValidator(openShardThreadPolicyId, openVaultScriptHash)`.
 
 `OpenVaultPayoutConformanceTest`, `OpenVaultAcceptRefundConformanceTest` and `OpenVaultDelegationConformanceTest` run
 each case of ADR-065 §10's on-chain list (1-14) on both backends and require the same verdict from each script;
