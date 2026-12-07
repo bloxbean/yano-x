@@ -454,7 +454,7 @@ public final class OpenVaultValidator {
                                      Lane lane) {
         PlutusData address = output.address().toPlutusData();
         return ValuesLib.assetOf(output.value(), lane.policyId(), lane.assetName()).equals(quantity)
-                && ValuesLib.lovelaceOf(output.value()).compareTo(vaultLovelace) >= 0
+                && GatewayTx.lovelaceOf(output.value()).compareTo(vaultLovelace) >= 0
                 && Builtins.lengthOfByteString(GatewayCodec.paymentKeyHash(address)) == 28
                 && Builtins.equalsByteString(GatewayCodec.addressBytes(address, addressNetworkId.longValue()),
                 recipient);
@@ -473,7 +473,7 @@ public final class OpenVaultValidator {
                                              boolean merge) {
         TxOut out = outputs.get(index);
         Value value = out.value();
-        BigInteger outLovelace = ValuesLib.lovelaceOf(value);
+        BigInteger outLovelace = GatewayTx.lovelaceOf(value);
         BigInteger inLovelace = inputLovelace(vaults);
         BigInteger outAsset = ValuesLib.assetOf(value, lane.policyId(), lane.assetName());
         BigInteger inAsset = inputAsset(vaults, lane);
@@ -540,7 +540,7 @@ public final class OpenVaultValidator {
         JulcList<SweepAsset> assets = sweep.assets();
         GatewayCodec.DomainStatus status = provedStatus(sweep.statusProof(), root);
         // SweepCommitment: every native entry of the value, and the lovelace as vault_lovelace.
-        BigInteger vaultLovelace = ValuesLib.lovelaceOf(value);
+        BigInteger vaultLovelace = GatewayTx.lovelaceOf(value);
         byte[] assetValue = Builtins.appendByteString(
                 GatewayCodec.head(4, BigInteger.valueOf(assets.size())), sweptAssets(assets, value));
         byte[] withdrawalKey = GatewayCodec.outRefCbor((byte[]) (Object) swept.outRef().txId(),
@@ -701,7 +701,7 @@ public final class OpenVaultValidator {
 
     /** {@code paid} holds exactly the native assets of {@code spent} and at least its lovelace. */
     private static boolean nativeAssetsKept(Value paid, Value spent) {
-        return ValuesLib.lovelaceOf(paid).compareTo(ValuesLib.lovelaceOf(spent)) >= 0
+        return GatewayTx.lovelaceOf(paid).compareTo(GatewayTx.lovelaceOf(spent)) >= 0
                 && Builtins.equalsData(Builtins.mapData(Builtins.tailList(Builtins.unMapData(paid))),
                 Builtins.mapData(Builtins.tailList(Builtins.unMapData(spent))));
     }
@@ -785,7 +785,7 @@ public final class OpenVaultValidator {
         if (vaults.isEmpty()) {
             return BigInteger.ZERO;
         }
-        return ValuesLib.lovelaceOf(vaults.head().resolved().value()).add(inputLovelace(vaults.tail()));
+        return GatewayTx.lovelaceOf(vaults.head().resolved().value()).add(inputLovelace(vaults.tail()));
     }
 
     private static BigInteger inputAsset(JulcList<TxInInfo> vaults, Lane lane) {

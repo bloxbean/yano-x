@@ -221,7 +221,10 @@ also re-derives `h` and `e` from the manifest's pins. A CIP-113 vault therefore 
 was derived for that deployment's domain. The drill's fixture vault is derived for the drill's own domain
 (`exit-manifest-vault` prints the domain id), so it does not fit a `gw` deployment's manifest.
 [`builder/src/test/resources/devnet-exit-manifest.json`](builder/src/test/resources/devnet-exit-manifest.json) is
-the manifest of DevKit chain `ov-devkit-forced-1`.
+the manifest of DevKit chain `ov-devkit-forced-1` with its scripts re-derived from the same parameters for the julc
+0.1.0-pre22 artifacts: the forced inbox policy id, every script hash, delegate hash and script address follow from the
+committed templates, while the anchor, the thread and shard policy ids and the reference-script outpoints are that
+chain's.
 
 ## Manifest (`yano-x-exit-manifest/v1`)
 
