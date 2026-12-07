@@ -28,6 +28,8 @@ import com.bloxbean.cardano.client.transaction.spec.script.ScriptPubkey;
 import com.bloxbean.cardano.client.transaction.util.TransactionUtil;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.julclang.clientlib.JulcScriptAdapter;
 import org.julclang.clientlib.eval.JulcTransactionEvaluator;
 import org.julclang.clientlib.eval.SlotConfig;
@@ -76,6 +78,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -94,7 +97,10 @@ import java.util.regex.Pattern;
  * one-shot policies (protocol params, registry nodes, the token) are native scripts the drill controls, the julc
  * custody scripts h and e and the shard variant as reference scripts, then a user deposit through the D6 deposit
  * builder, a co-signed Accept and a co-signed Settle, all assembled by ProgrammableVaultTxAssembler and validated by
- * the node. Commands: fund | deploy | deposit | accept | settle | hashes | all. State: $CIP113_WORK/state.properties.
+ * the node. Commands: fund | deploy | deposit | accept | settle | hashes | all, and
+ * {@code exit-manifest-vault <file> [index]}: the vault's {@code cip113Vaults[]} entry of the exit app's manifest
+ * (no secrets), which {@code GatewayDevnet exit-manifest} includes from {@code GW_CIP113_MANIFEST}. State:
+ * $CIP113_WORK/state.properties.
  *
  * <p>Build with the M4 tool's classpath and run from the repository root:
  * <pre>
@@ -143,7 +149,10 @@ public final class Cip113Devnet {
                 case "deregister" -> deregister();
                 case "runtime" -> runtime();
                 case "all" -> { fund(); deploy(); deposit(); accept(); settle(); }
-                default -> throw new IllegalArgumentException("fund | deploy | deposit | accept | settle | runtime | all");
+                case "exit-manifest-vault" -> exitManifestVault(Path.of(args[1]), args.length > 2
+                        ? Integer.parseInt(args[2]) : 2);
+                default -> throw new IllegalArgumentException("fund | deploy | deposit | accept | settle | runtime"
+                        + " | all | exit-manifest-vault <file> [index]");
             }
         } finally {
             try (Writer out = Files.newBufferedWriter(stateFile)) { STATE.store(out, "ADR-061 devnet drill"); }
@@ -337,6 +346,71 @@ public final class Cip113Devnet {
                     .withSigner(SignerProviders.signerFrom(secret("issuer"))));
             STATE.setProperty("fixtures", hash);
         }
+    }
+
+    // ------------------------------------------------------------------ the exit app's manifest entry
+
+    /**
+     * {@code exit-manifest-vault <file> [index]}: writes this deployment's CIP-113 vault as one
+     * {@code cip113Vaults[]} entry of the exit app's {@code yano-x-exit-manifest/v1} (examples/exit-app): its pins
+     * (unit, vault id, ordinal, backend, {@code h}, {@code e}, smart-wallet address, floor, shard), the reference
+     * scripts {@code deploy} published ({@code h}, the shard, {@code e}; PLB, the dispatcher, the transfer delegate
+     * and the hook), the protocol-params and registry locations, and the approved wiring tuple. It holds no seed, key
+     * or credential. The entry is valid only in a manifest of the domain this vault was derived for (printed on
+     * stdout): the builder checks the vault id and re-derives {@code h} and {@code e} from that manifest's pins.
+     */
+    static void exitManifestVault(Path file, int index) throws Exception {
+        World w = world();
+        for (String ref : List.of("h", "e", "shard", "plb", "dispatcher", "transfer", "hook")) {
+            if (!STATE.containsKey("ref." + ref)) throw new IllegalStateException("run deploy first: no ref." + ref);
+        }
+        ObjectNode vault = JSON.createObjectNode();
+        vault.put("index", index);
+        vault.put("unit", HEX.formatHex(w.token().policyId()) + HEX.formatHex(w.token().assetName()));
+        vault.put("vaultId", w.vaultId().hex());
+        vault.put("ordinal", 0);
+        vault.put("backend", ProgrammableBackend.JULC.id());
+        vault.put("scriptHash", HEX.formatHex(w.custody().custodyHash()));
+        vault.put("exitDelegateHash", HEX.formatHex(w.custody().exitDelegateHash()));
+        vault.put("address", new Address(w.custody().smartWallet()).toBech32());
+        vault.put("continuationFloor", "2000000");
+        vault.put("maxInlineDatumBytes", BOUND);
+        ObjectNode shard = vault.putObject("shard");
+        shard.put("policyId", HEX.formatHex(policyId("shard")));
+        shard.put("scriptHash", HEX.formatHex(w.shard().scriptHash()));
+        shard.put("address", new Address(w.shard().address()).toBech32());
+        ObjectNode refs = vault.putObject("referenceScripts");
+        refs.put("vault", STATE.getProperty("ref.h"));
+        refs.put("shard", STATE.getProperty("ref.shard"));
+        refs.put("delegate", STATE.getProperty("ref.e"));
+        ObjectNode deployment = vault.putObject("deployment");
+        deployment.put("plbHash", HEX.formatHex(w.plb()));
+        deployment.put("paramsPolicy", HEX.formatHex(policyId("params")));
+        deployment.put("registryNodePolicy", HEX.formatHex(policyId("registry")));
+        // The drill's fixture policies are issuer-key scripts: the params and registry outputs sit at the issuer.
+        deployment.put("paramsUtxoAt", wallet("issuer"));
+        deployment.put("registryUtxosAt", wallet("issuer"));
+        deployment.put("substandard", Cip113L1.TEST_SUBSTANDARD);
+        ArrayNode deploymentRefs = deployment.putArray("referenceScripts");
+        for (String ref : List.of("plb", "dispatcher", "transfer", "hook")) {
+            deploymentRefs.add(STATE.getProperty("ref." + ref));
+        }
+        deployment.putArray("hookScriptHashes").add(HEX.formatHex(w.hook()));
+        Cip113Wiring.ApprovedTuple tuple = w.tuple();
+        vault.putArray("approvedTuples").addObject()
+                .put("dispatcher", HEX.formatHex(tuple.fields().dispatcher()))
+                .put("issuanceLogic", HEX.formatHex(tuple.fields().issuanceLogic()))
+                .put("transfer", HEX.formatHex(tuple.fields().transfer()))
+                .put("thirdParty", HEX.formatHex(tuple.fields().thirdParty()))
+                .put("keys", tuple.fields().keys())
+                .put("transferDelegate", HEX.formatHex(tuple.transferDelegate()))
+                .put("thirdPartyDelegate", HEX.formatHex(tuple.thirdPartyDelegate()))
+                .put("unfrackingDelegate", HEX.formatHex(tuple.unfrackingDelegate()));
+        Path temporary = file.resolveSibling(file.getFileName() + ".tmp");
+        Files.writeString(temporary, JSON.writerWithDefaultPrettyPrinter().writeValueAsString(vault) + "\n");
+        Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        System.out.println("{\"file\":" + JSON.writeValueAsString(file.toString()) + ",\"domainId\":\""
+                + w.domain().hex() + "\",\"vaultId\":\"" + w.vaultId().hex() + "\"}");
     }
 
     // ------------------------------------------------------------------ the drill steps
