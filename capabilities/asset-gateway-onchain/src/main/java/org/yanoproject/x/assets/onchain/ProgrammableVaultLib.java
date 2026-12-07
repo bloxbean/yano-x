@@ -234,7 +234,7 @@ public final class ProgrammableVaultLib {
         if (vaults.isEmpty()) {
             return BigInteger.ZERO;
         }
-        return ValuesLib.lovelaceOf(vaults.head().resolved().value()).add(inputLovelace(vaults.tail()));
+        return GatewayTx.lovelaceOf(vaults.head().resolved().value()).add(inputLovelace(vaults.tail()));
     }
 
     public static BigInteger inputAsset(JulcList<TxInInfo> vaults, byte[] policy, byte[] name) {
@@ -373,7 +373,7 @@ public final class ProgrammableVaultLib {
                                  byte[] plb, byte[] policy, byte[] name, long networkId) {
         PlutusData address = output.address().toPlutusData();
         return ValuesLib.assetOf(output.value(), policy, name).equals(quantity)
-                && ValuesLib.lovelaceOf(output.value()).compareTo(vaultLovelace) >= 0
+                && GatewayTx.lovelaceOf(output.value()).compareTo(vaultLovelace) >= 0
                 && payable(address, plb, quantity.signum() > 0)
                 && Builtins.constrTag(output.datum().toPlutusData()) != 1
                 && output.referenceScript().isEmpty()
@@ -392,7 +392,7 @@ public final class ProgrammableVaultLib {
                                             long maxIds, BigInteger floor, byte[] policy, byte[] name) {
         TxOut out = outputs.get(index);
         Value value = out.value();
-        BigInteger outLovelace = ValuesLib.lovelaceOf(value);
+        BigInteger outLovelace = GatewayTx.lovelaceOf(value);
         return idCount <= maxIds
                 && outLovelace.equals(inputLovelace(vaults).subtract(lovelace))
                 && ValuesLib.assetOf(value, policy, name).equals(inputAsset(vaults, policy, name).subtract(quantity))
