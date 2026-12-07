@@ -4,6 +4,7 @@ import { assetIdText, factOf, laneState, listingBadge, listingText, short, vault
 import { laneIdMismatch } from '../lib/lanes';
 import { Badge, Facts, Mono } from '../ui';
 import { ProofCheck } from './common';
+import { ControlLabels, IssuerControls } from './Controls';
 
 /** The chain this client is bound to: its intent domain and the vault registry, each vault with its proof. */
 export function LedgerPanel({ info }: { info: Info }) {
@@ -57,6 +58,11 @@ export function LedgerPanel({ info }: { info: Info }) {
                   <td className="px-3 py-2">
                     <div className="font-medium">{vaultLabel(vault)} <span className="text-xs font-normal text-faint">{vault.decimals} dp</span></div>
                     <Mono className="block max-w-[220px] break-all text-[10px]">{assetIdText(vault)}</Mono>
+                    {vault.trustLabels?.includes('ISSUER_CONTROLLED') && <Badge tone="cyan" className="mt-1">
+                      Issuer-controlled</Badge>}
+                    <ControlLabels labels={vault.controls?.trustLabels ?? vault.trustLabels} className="mt-1" />
+                    {vault.controls && <div className="mt-1 max-w-[320px]"><IssuerControls controls={vault.controls}
+                      compact /></div>}
                   </td>
                   <td className="px-3 py-2"><Badge tone={status.tone}>{status.label}</Badge></td>
                   <td className="px-3 py-2" data-testid="registry-kind">

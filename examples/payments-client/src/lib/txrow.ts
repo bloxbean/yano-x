@@ -38,7 +38,7 @@ export interface RowView {
 const TONES: Record<TxKind, RowTone> = {
   register: 'accent', transfer: 'accent', 'session-pay': 'cyan', 'session-authorize': 'violet', revoke: 'amber',
   withdraw: 'amber', rotate: 'violet', 'claim-deposit': 'lime', 'release-deposit': 'amber', deposit: 'lime',
-  payout: 'lime', observation: 'default', governance: 'violet',
+  payout: 'lime', observation: 'default', governance: 'violet', issuer: 'rose', 'forced-transfer': 'rose', kyc: 'cyan',
   unknown: 'default',
 };
 
@@ -141,10 +141,48 @@ export function rowView(tx: DecodedTx, vaults: VaultView[], networkId = 0): RowV
       const command = tx.governance;
       if (!command) return base;
       const vault = vaultById(vaults, command.vaultId);
+      const vaultText = vault ? vaultLabel(vault) : `vault ${short(command.vaultId ?? '', 4)}`;
+      if (command.command === 'ACCOUNT_HOLD' || command.command === 'ACCOUNT_RESUME') {
+        return { ...base, from: { text: `command #${command.sequence}` }, to: account(command.accountId),
+          extra: command.command === 'ACCOUNT_HOLD' ? 'hold the account (every asset)' : 'lift the account hold' };
+      }
       return { ...base, from: { text: `command #${command.sequence}` },
-        to: { text: command.command === 'ASSET_STATUS'
-          ? `${vault ? vaultLabel(vault) : `vault ${short(command.vaultId ?? '', 4)}`} → ${command.status}`
-          : command.command === 'PAUSE' ? 'pause the domain' : 'resume the domain' } };
+        to: { text: command.command === 'ASSET_STATUS' ? `${vaultText} → ${command.status}`
+          : command.command === 'ASSET_CONTROLS_RELAX' ? `${vaultText}: remove ${command.powers?.join(', ')}`
+            : command.command === 'PAUSE' ? 'pause the domain' : command.command === 'RESUME' ? 'resume the domain'
+              : `governance action ${command.code}` } };
+    }
+    case 'forced-transfer': {
+      const vault = vaultById(vaults, tx.vaultId);
+      const view = tx.amount !== undefined ? money(tx.amount, vault, `vault ${short(tx.vaultId ?? '', 4)}`) : {};
+      return { ...base, from: account(tx.from), to: account(tx.to), ...view,
+        extra: `issuer, ${tx.issuer?.signers.length ?? 0} signature${tx.issuer?.signers.length === 1 ? '' : 's'}` };
+    }
+    case 'kyc': {
+      const statement = tx.kyc;
+      if (!statement) return base;
+      return { ...base, title: statement.revocation ? 'KYC revocation' : 'KYC attestation',
+        from: { text: `verifier ${short(statement.verifier, 4)}`, title: statement.verifier }, to: account(statement.account),
+        extra: statement.revocation ? `revokes (seq ${statement.seq})` : `seq ${statement.seq}, until `
+          + `${statement.expiresAtMs <= BigInt(8.64e15) ? new Date(Number(statement.expiresAtMs)).toISOString().slice(0, 10)
+            : statement.expiresAtMs.toString()}`, ...(tx.error ? { note: tx.error } : {}) };
+    }
+    case 'issuer': {
+      const command = tx.issuer;
+      if (!command) return base;
+      const vault = vaultById(vaults, command.vaultId);
+      const asset = vault ? vaultLabel(vault) : `vault ${short(command.vaultId, 4)}`;
+      const what: Record<string, string> = {
+        FREEZE_ACCOUNT: `freeze for ${asset}`, UNFREEZE_ACCOUNT: `unfreeze for ${asset}`,
+        PAUSE_TRANSFERS: command.paused ? `pause ${asset}` : `resume ${asset}`,
+        SET_ROLE: `${command.role?.toLowerCase().replace('_', ' ')} of ${asset} → ${command.holder
+          ? `${command.holder.threshold}-of-${command.holder.keys.length}` : 'the admin'}`,
+        ROTATE_ADMIN: `admin of ${asset} → ${command.newAdmin?.threshold}-of-${command.newAdmin?.keys.length}`,
+        SET_KYC_POLICY: `KYC policy of ${asset}`,
+      };
+      return { ...base, from: { text: `issuer of ${asset}` },
+        to: command.account ? account(command.account) : { text: what[command.action] ?? command.action },
+        ...(command.account ? { extra: what[command.action] } : {}) };
     }
     default:
       return { ...base, note: `${tx.topic || '(no topic)'} · ${tx.size} bytes${tx.error ? ` · ${tx.error}` : ''}` };

@@ -4,10 +4,13 @@ import {
   releaseDeposit, runIntent,
   readReceipt, scopesOf, transfer, unlistedTarget, withdraw, type FlowContext
 } from './flows';
-import { describeCode } from './lib/errors';
+import { ControlsRefusal, statusRefusal, transferRefusal, withdrawalRefusal } from './lib/controls';
+import { ISSUER_VECTORS } from './test/issuerVectors';
+import { describeCode, errorMessage } from './lib/errors';
 import { receiptKeyHex } from './lib/explorer';
 import { depositQuery, EXPIRY_GRACE_MS, intentState, receiptQuery } from './state';
-import { ApiError, type AssetInstructions, type DepositLookup, type PaymentsApi } from './lib/api';
+import { ApiError, type AccountControlsView, type AccountKycView, type AssetControlStatus, type AssetInstructions, type DepositLookup,
+  type PaymentsApi } from './lib/api';
 import { bech32Encode } from './lib/bech32';
 import { accountIdBech32 } from './lib/ids';
 import type { ClientConfig } from './lib/config';
@@ -22,16 +25,33 @@ import {
 } from './test/fixtures';
 
 const RECIPIENT = 'ab'.repeat(28);
+const proofRef = { keyHex: 'aa', valueHex: null, height: 7, proofPath: '' };
+/** USDM's entry in an account's controls view (ADR-066 D9). */
+function usdmControls(flags: Partial<AssetControlStatus>): AssetControlStatus {
+  return { vaultId: USDM.vaultId, asset: USDM.asset, ticker: 'USDM', decimals: 6, status: 'ACTIVE', frozen: false,
+    freeze: null, issuerPaused: false, canSend: true, canReceive: true, freezeProof: proofRef, ...flags };
+}
 const OTHER_KEY = '0e'.repeat(28);
 /** An enterprise address of another key: its account is the recipient's in these tests. */
 const OTHER_ADDRESS = bech32Encode('addr_test', fromHex(`60${OTHER_KEY}`));
 const OTHER_ACCOUNT = credentialFromAddress(fromHex(`60${OTHER_KEY}`)).accountId;
 
 /** A node whose encoder agrees with this client, unless told otherwise; every account but `unregistered` exists. */
-function fakeApi(overrides: { encode?: 'wrong'; prepare?: 'wrong'; unregistered?: string; rotated?: string } = {}) {
+function fakeApi(overrides: { encode?: 'wrong'; prepare?: 'wrong'; unregistered?: string; rotated?: string;
+  controls?: Record<string, Partial<AccountControlsView>>; noControlsRoute?: boolean; topic?: string } = {}) {
   const calls = { submit: vi.fn(async () => ({ messageId: 'm' })) };
   const api = {
     chainId: INFO.chainId,
+    // ADR-066: every account is unrestricted unless the test says otherwise.
+    accountControls: vi.fn(async (id: string): Promise<AccountControlsView> => {
+      if (overrides.noControlsRoute) throw new ApiError(404, 'UNKNOWN_ROUTE', 'no such route');
+      return { chainId: INFO.chainId, accountId: id, committed: INFO.committed, held: false, hold: null,
+        holdProof: proofRef, assets: [], ...overrides.controls?.[id] };
+    }),
+    accountKyc: vi.fn(async (id: string): Promise<AccountKycView> => {
+      if (overrides.noControlsRoute) throw new ApiError(404, 'UNKNOWN_ROUTE', 'no such route');
+      return { accountId: id, committed: INFO.committed, assets: [] };
+    }),
     account: vi.fn(async (id: string) => ({ accountId: id, registered: id !== overrides.unregistered,
       owner: { credentialKind: 'PAYMENT_KEY', keyHash: id === overrides.rotated ? '99'.repeat(28) : OTHER_KEY },
       committed: { height: 7 } })),
@@ -45,7 +65,8 @@ function fakeApi(overrides: { encode?: 'wrong'; prepare?: 'wrong'; unregistered?
     prepareMessage: async (request: { envelopeHex: string; signatureHex: string }) => {
       const body = sessionMessage(fromHex(request.envelopeHex), fromHex(request.signatureHex));
       if (overrides.prepare === 'wrong') body[0] ^= 1;
-      return { topic: INFO.intentTopic, bodyHex: toHex(body), intentId: intentId(fromHex(request.envelopeHex)) };
+      return { topic: overrides.topic ?? INFO.intentTopic, bodyHex: toHex(body),
+        intentId: intentId(fromHex(request.envelopeHex)) };
     },
     submit: calls.submit,
   };
@@ -87,6 +108,12 @@ describe('the intent pipeline', () => {
     expect(ctx.wallet.api.signData).not.toHaveBeenCalled();
     expect(calls.submit).toHaveBeenCalledWith(INFO.intentTopic, expect.stringMatching(/^[0-9a-f]+$/));
     expect(submitted.intentId).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('submits to the ingress topic the node names, as a composite component has its own', async () => {
+    const { api, calls } = fakeApi({ topic: 'payments.command.v1' });
+    await runIntent(context(api), 'TRANSFER', body, [], await session());
+    expect(calls.submit).toHaveBeenCalledWith('payments.command.v1', expect.stringMatching(/^[0-9a-f]+$/));
   });
 
   it('refuses to submit a prepared message that is not the signed intent', async () => {
@@ -160,6 +187,51 @@ describe('the intent pipeline', () => {
     // A node that does not report the threshold leaves the check to the ledger.
     const older = { ...context(api, review()), info: { ...INFO, minQueuedVaultLovelace: undefined } };
     await expect(withdraw(older, input('0'), undefined)).rejects.toThrow('reviewed');
+  });
+
+  it('refuses before review a transfer or withdrawal the asset controls refuse, in the ledger\'s order', async () => {
+    const to = bech32Encode('addr_test', fromHex(`60${OTHER_KEY}`));
+    const cases: [Record<string, Partial<AccountControlsView>>, 'send' | 'withdraw', string][] = [
+      [{ [ACCOUNT.accountId]: { assets: [usdmControls({ frozen: true })] } }, 'send', 'ACCOUNT_FROZEN'],
+      [{ [ACCOUNT.accountId]: { held: true } }, 'send', 'ACCOUNT_HELD'],
+      [{ [OTHER_ACCOUNT]: { assets: [usdmControls({ frozen: true })] } }, 'send', 'RECIPIENT_FROZEN'],
+      [{ [OTHER_ACCOUNT]: { held: true } }, 'send', 'RECIPIENT_HELD'],
+      // The issuer pause comes first, as in AssetControls.transferRefusal.
+      [{ [ACCOUNT.accountId]: { held: true, assets: [usdmControls({ issuerPaused: true })] } }, 'send',
+        'ASSET_PAUSED_BY_ISSUER'],
+      [{ [ACCOUNT.accountId]: { assets: [usdmControls({ frozen: true })] } }, 'withdraw', 'ACCOUNT_FROZEN'],
+      [{ [ACCOUNT.accountId]: { held: true } }, 'withdraw', 'ACCOUNT_HELD'],
+      [{ [ACCOUNT.accountId]: { assets: [usdmControls({ issuerPaused: true })] } }, 'withdraw',
+        'ASSET_PAUSED_BY_ISSUER'],
+    ];
+    for (const [controls, action, code] of cases) {
+      const { api, calls } = fakeApi({ controls });
+      const encode = vi.spyOn(api, 'encodeIntent');
+      const ctx = context(api);
+      const run = action === 'send'
+        ? transfer(ctx, { vaultId: USDM.vaultId, to: OTHER_ADDRESS, amount: '1' })
+        : withdraw(ctx, { vaultId: USDM.vaultId, amount: '5', all: false, lovelace: '1300000', to }, undefined);
+      const failure = await run.then(() => null, (error: unknown) => error);
+      expect(failure, `${action} ${code}`).toBeInstanceOf(ControlsRefusal);
+      expect((failure as ControlsRefusal).code).toBe(code);
+      expect(errorMessage(failure)).toBe(`${describeCode(code)} (${code})`);
+      expect(encode).not.toHaveBeenCalled();
+      expect(ctx.review).not.toHaveBeenCalled();
+      expect(ctx.wallet.api.signData).not.toHaveBeenCalled();
+      expect(calls.submit).not.toHaveBeenCalled();
+    }
+  });
+
+  it('lets through what the controls allow: another asset, a recipient of another frozen asset, an older node', async () => {
+    const review = () => vi.fn(async () => { throw new Error('reviewed'); });
+    // The account is frozen for USDM only; ADA still moves.
+    const frozen = fakeApi({ controls: { [ACCOUNT.accountId]: { assets: [usdmControls({ frozen: true })] } } });
+    await expect(transfer(context(frozen.api, review()), { vaultId: ADA.vaultId, to: OTHER_ADDRESS, amount: '1' }))
+      .rejects.toThrow('reviewed');
+    // A node without the controls routes leaves the decision to the ledger.
+    const older = fakeApi({ noControlsRoute: true });
+    await expect(transfer(context(older.api, review()), { vaultId: USDM.vaultId, to: OTHER_ADDRESS, amount: '1' }))
+      .rejects.toThrow('reviewed');
   });
 
   it('acts for another account given by its bech32 or hex id, on this network only', async () => {
@@ -459,5 +531,92 @@ describe('an honest node whose proof route is down', () => {
     const receipt = await receiptQuery(api, intent).queryFn();
     expect(intentState(intent, { data: receipt }, 1).state).toBe('accepted');
     expect(down).not.toHaveBeenCalled();
+  });
+});
+
+describe('the pre-check against the domain API\'s real answers (IssuerVectorsTest responses)', () => {
+  const r = ISSUER_VECTORS.responses;
+  const usdm = r.info.vaults.find((vault) => vault.ticker === 'USDM')!;
+  const eurc = r.info.vaults.find((vault) => vault.ticker === 'EURC')!;
+  const alice = credentialFromAddress(fromHex(ISSUER_VECTORS.wallets[0].address));
+
+  function realApi(views: Partial<Record<'aliceControls' | 'bobControls' | 'aliceKyc' | 'bobKyc', unknown>> = {}) {
+    const all = { ...r, ...views } as typeof r;
+    const pick = (id: string, a: unknown, b: unknown) => (id === r.aliceAccountId ? a : b);
+    return {
+      ...fakeApi().api,
+      accountControls: vi.fn(async (id: string) => pick(id, all.aliceControls, all.bobControls)),
+      accountKyc: vi.fn(async (id: string) => pick(id, all.aliceKyc, all.bobKyc)),
+    };
+  }
+
+  function realContext(api: unknown) {
+    return { ...context(api), info: { ...INFO, vaults: r.info.vaults }, credential: alice, account: alice };
+  }
+
+  it('reads the issuer pause from payments/info (transfersEnabled false)', async () => {
+    expect(usdm.transfersEnabled).toBe(false);
+    const failure = await transfer(realContext(realApi()), { vaultId: usdm.vaultId, to: r.bobAccountId, amount: '1' })
+      .then(() => null, (error: unknown) => error);
+    expect((failure as ControlsRefusal).code).toBe('ASSET_PAUSED_BY_ISSUER');
+  });
+
+  it('checks the members\' status where each Java handler does (W7)', async () => {
+    // The stranger is not registered; everyone else is.
+    const api = () => ({ ...realApi(), account: vi.fn(async (id: string) => ({ accountId: id,
+      registered: id !== 'cd'.repeat(28), owner: { credentialKind: 'PAYMENT_KEY', keyHash: 'ee'.repeat(28) },
+      committed: { height: 7 } })) });
+    const at = (status: string) => ({ ...realContext(api()), info: { ...INFO, vaults: r.info.vaults.map((vault) =>
+      vault.vaultId === eurc.vaultId ? { ...vault, status } : vault) } });
+    const code = (run: Promise<unknown>) => run.then(() => null, (error: unknown) => (error as ControlsRefusal).code
+      ?? (error as Error).message);
+    const stranger = accountIdBech32('cd'.repeat(28), 0);
+    // A transfer: the members' status before the recipient (an unregistered one here) ...
+    expect(await code(transfer(at('TRANSFERS_PAUSED'), { vaultId: eurc.vaultId, to: stranger, amount: '1' })))
+      .toBe('TRANSFERS_PAUSED');
+    expect(await code(transfer(at('ISSUER_HOLD'), { vaultId: eurc.vaultId, to: stranger, amount: '1' })))
+      .toBe('TRANSFERS_PAUSED');
+    // ... but the issuer pause after it, as AssetControls runs after the recipient check.
+    expect(await code(transfer(realContext(api()), { vaultId: usdm.vaultId, to: stranger, amount: '1' })))
+      .toMatch(/not registered/);
+    // A withdrawal: RETIRED, then ISSUER_HOLD, before the controls (alice is KYC-unverified on EURC: never gates it).
+    const to = bech32Encode('addr_test', fromHex(`60${OTHER_KEY}`));
+    const input = { vaultId: eurc.vaultId, amount: '1', all: false, lovelace: '1300000', to };
+    expect(await code(withdraw(at('RETIRED'), input, undefined))).toBe('ASSET_RETIRED');
+    expect(await code(withdraw(at('ISSUER_HOLD'), input, undefined))).toBe('ASSET_HELD');
+    // TRANSFERS_PAUSED and WIND_DOWN never stop a withdrawal at this point.
+    const review = vi.fn(async () => { throw new Error('reviewed'); });
+    expect(await code(withdraw({ ...at('TRANSFERS_PAUSED'), review }, input, undefined))).toBe('reviewed');
+    expect(statusRefusal({ status: 'WIND_DOWN' }, 'withdraw')).toBeNull();
+    // The controls come before the amount checks, as in Java: a frozen account's too-small ADA withdrawal reads
+    // ACCOUNT_FROZEN, not the minimum.
+    const frozenApi = { ...api(), accountControls: vi.fn(async (id: string) => ({ ...r.aliceControls, accountId: id,
+      assets: [{ ...r.aliceControls.assets[0], vaultId: ADA.vaultId, frozen: true, issuerPaused: false }] })) };
+    const ada = { ...realContext(frozenApi), info: { ...INFO, vaults: [...r.info.vaults, ADA] } };
+    expect(await code(withdraw(ada, { vaultId: ADA.vaultId, amount: '0.5', all: false, lovelace: '0', to }, undefined)))
+      .toBe('ACCOUNT_FROZEN');
+    expect(statusRefusal({ status: 'DEPOSITS_PAUSED' }, 'transfer')).toBeNull();
+  });
+
+  it('refuses a sender without the KYC the asset requires, from accounts/{id}/kyc', async () => {
+    // Alice holds V2's attestation, which EURC does not trust.
+    expect(eurc.transfersEnabled).toBe(true);
+    const failure = await transfer(realContext(realApi()), { vaultId: eurc.vaultId, to: r.bobAccountId, amount: '1' })
+      .then(() => null, (error: unknown) => error);
+    expect((failure as ControlsRefusal).code).toBe('KYC_REQUIRED');
+    expect(errorMessage(failure)).toMatch(/KYC attestation.*\(KYC_REQUIRED\)$/);
+  });
+
+  it('maps a recipient without KYC to RECIPIENT_KYC_REQUIRED, and keeps KYC out of withdrawals', () => {
+    // Alice on USDM with the pause lifted: verified by V2. Bob: no attestation, and USDM requires one to receive.
+    const lifted = { ...r.aliceControls, assets: r.aliceControls.assets.map((asset) => asset.vaultId === usdm.vaultId
+      ? { ...asset, issuerPaused: false, transfersEnabled: true, canSend: true, canReceive: true } : asset) };
+    const bob = { ...r.bobControls, assets: r.bobControls.assets.map((asset) => ({ ...asset, issuerPaused: false })) };
+    expect(transferRefusal(lifted, bob, usdm.vaultId, { senderKyc: r.aliceKyc, recipientKyc: r.bobKyc }))
+      .toBe('RECIPIENT_KYC_REQUIRED');
+    // Without the KYC views, canReceive (which the node computes with KYC) says the same.
+    expect(transferRefusal(lifted, bob, usdm.vaultId)).toBe('RECIPIENT_KYC_REQUIRED');
+    expect(withdrawalRefusal(r.bobControls, eurc.vaultId, eurc)).toBeNull();
+    expect(withdrawalRefusal(r.aliceControls, usdm.vaultId, usdm)).toBe('ASSET_PAUSED_BY_ISSUER');
   });
 });

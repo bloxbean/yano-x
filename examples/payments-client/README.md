@@ -421,6 +421,12 @@ pinned to the committed height the answer was read at.
 | `POST deposits/build` | Unsigned deposit transaction CBOR built from the wallet's `getUtxos()`, for a `vaultId` or any `asset`, with `outcome` (`CREDITED` or `HELD`); a deposit the ledger would never credit is refused (`NEVER_CREDITED`) |
 | `POST intents/encode` | Canonical envelope bytes and intent id for a JSON-described intent |
 | `POST intents/message` | `PaymentsMessageV1` body for a `signData` result or a session signature, after an advisory authorization pre-check |
+| `GET vaults/{vaultId}/controls` | ADR-066: a controlled asset's declared and current controls: powers, the admin's and each role's M-of-N key hashes, trust labels, the issuer pause, with proofs |
+| `GET accounts/{accountId}/controls` | ADR-066: the members' hold (every asset) and, per controlled asset, `frozen`, `issuerPaused`, `canSend`, `canReceive`, with proofs |
+| `GET forced-transfers?account=&before=&limit=` | ADR-066 D5: forced-transfer records, newest first, each with its proof |
+| `GET issuer-receipts/{vaultId}/{commandId}` | ADR-066 D3: an issuer command's receipt (outcome and refusal code) |
+| `GET refusal-codes` | The refusal codes in plain words, preferred by the client; its own table (`lib/errors.ts`) is the fallback |
+| `GET accounts/{accountId}/kyc` | ADR-066 D6a: the account's KYC per controlled asset, judged at the committed block time (null: unknown) |
 
 `SETTLING` means the claim is in a settlement batch whose result isn't recorded
 yet. It is telemetry, not a consensus status. `PAID` is set only by the payout
@@ -431,7 +437,9 @@ the chain's `minQueuedVaultLovelace` (`settlement.min-queued-vault-lovelace`,
 ADR-059 D11). The ledger never puts it in a settlement batch, because its payout
 would need min-UTxO from the operator's fee wallet, so only `Exit` can pay it.
 The client refuses such a withdrawal before the review and labels an existing
-one **Exit only**. Tokens received by transfer carry no min-ADA credit, so their
+one **Payable by exit**. The same holds for a forced `ALL` withdrawal of a balance
+below the payout minimum (ADR-066 D4): it is reserved, never queued, and paid by
+`Exit`, where the relayer or the holder adds the missing lovelace. Tokens received by transfer carry no min-ADA credit, so their
 owner has to deposit the asset from Cardano before withdrawing it (ADR-059
 Q19).
 
@@ -451,6 +459,63 @@ larger than the deposit observer reads (`observers.<id>.datum.max-bytes` and
 
 An accepted withdrawal's receipt names its claim through the ledger's
 `intent-claim/<IntentId>` entry, with that entry's proof as `intentLinkProof`.
+
+## Asset controls (ADR-066)
+
+A CIP-113 asset can declare issuer controls at genesis: freeze accounts, force
+transfers, pause transfers. The ledger's members can also hold an account for
+every asset, and can remove (never add) an issuer power. The client shows them
+where a holder decides:
+
+- **Per asset**, on the welcome page, each balance card and the ledger panel:
+  the trust labels in plain words ("Issuer can freeze accounts", "Issuer can
+  force transfers", "Issuer can pause transfers") and, under **Issuer
+  controls**, the issuer admin's and each role's M-of-N with its key hashes. A
+  role without its own holder is the admin's.
+- **Per account and asset**, on the dashboard and the explorer's account page:
+  **Frozen** (the issuer, this asset), **Held** (the members, every asset) and
+  **Paused by issuer** badges, with what is refused, and the account's KYC
+  status where the asset requires KYC (`accounts/{id}/kyc`): verified by which
+  verifier and until when, or what is missing. KYC is judged at the committed
+  block time (`checkedAtBlockTimeMs`). When the node cannot judge it, it
+  answers null, shown as "unknown", never as unverified. The ledger's KYC
+  policy and the L1 token's own KYC checks (`l1Kyc`) are shown apart. The
+  ledger stores only the verifier, the dates and a hash of the verifier's own
+  record.
+- **Before signing**, a send that the ledger would refuse is blocked with its
+  code and meaning, in the order of the ledger's handler:
+  1. the members' asset status, before the recipient is looked at
+     (`TRANSFERS_PAUSED`), then the recipient check, then the issuer pause from
+     the asset's entry in `payments/info` (`ASSET_PAUSED_BY_ISSUER`);
+  2. the sender's hold, freeze and KYC (`ACCOUNT_HELD`, `ACCOUNT_FROZEN`,
+     `KYC_REQUIRED`);
+  3. the recipient's hold, freeze and KYC (`RECIPIENT_HELD`, `RECIPIENT_FROZEN`,
+     `RECIPIENT_KYC_REQUIRED`).
+
+  KYC is read from `accounts/{id}/kyc`. A false `canSend` or `canReceive` that
+  no other flag explains is also read as missing KYC. A voluntary withdrawal is
+  blocked by a retired (`ASSET_RETIRED`) or held (`ASSET_HELD`) asset, then by
+  the issuer pause, a hold or a freeze: neither KYC nor the members' transfer
+  pause gates it. The ledger decides again at block time.
+- **Next to every restriction**: ledger controls never block deposits, forced
+  withdrawals or exits; the asset's own L1 rules and the vault's status still
+  apply (ADR-066 I59, I62). The note says whether the vault's status permits
+  deposits (not while the asset is held or its deposits are paused), and that
+  exit mode credits none; it never promises that a deposit credits now. The note links to
+  the exit app (`exitAppUrl` in `payments-client.json`, by default the exit
+  app's README). For an issuer-controlled (CIP-113) token it adds that the exit
+  still follows the issuer's own L1 rules.
+- **Forced transfers** that moved the account's balance are listed in the
+  activity column and on the explorer's account page, each with its issuer
+  command, reason hash and proof, with a continuation to older ones. The
+  explorer decodes issuer commands (`asset-payments.issuer`), KYC attestations
+  and revocations (`asset-payments.kyc`) and the members' hold, resume and relax
+  commands,
+  and binds each issuer command to its issuer receipt. A command without a
+  receipt did not authenticate and changed nothing.
+
+Issuers compose and co-sign their commands with the
+[issuer console](../issuer-console/README.md).
 
 ## Run it
 
@@ -485,6 +550,7 @@ to the stored session keys.
 | `explorerTxUrl` | | L1 explorer link template, with `{tx}` |
 | `networkLabel` | | Display label only |
 | `maxDepositFeeLovelace` | | The highest deposit fee the client lets a wallet sign. The default is `2000000`. |
+| `exitAppUrl` | | Where a restricted holder learns to force a withdrawal or exit: the deployment's hosted exit app, or (empty) the exit app's README |
 
 ### Devnet with Yaci DevKit
 
@@ -548,6 +614,15 @@ deposit and a withdrawal captured from a devnet chain, payouts and governance;
 malformed, oversized and deeply nested input; outcomes bound to the record
 value; the row mapping; chain-response checks; routes; search parsing and
 resolution; and component tests of the transaction row and the search box.
+For asset controls (ADR-066): the pre-check's order and scope, the refusal codes,
+the trust labels and authorities, the balance card, hold banner, forced-transfer
+records and ledger panel, the Send form's block, and the explorer's decoding of
+issuer commands, issuer receipts and forced-transfer records from vectors the
+Java contracts produced
+(`ledgers/asset-payments/ledger/src/test/resources/asset-payments/issuer-vectors-v1.json`,
+asserted by `IssuerVectorsTest`, shared with the issuer console). The same file
+carries the domain API's real answers for an issuer-paused, KYC-gated asset,
+which the pre-check and KYC tests run against.
 
 ## End-to-end test
 
@@ -589,6 +664,30 @@ refresh only the explorer screenshots:
 PAYMENTS_NODE_URL=http://localhost:7470 npx playwright test e2e/explorer.spec.ts
 PAYMENTS_NODE_URL=http://localhost:7470 npm run screenshots -- -g explorer
 ```
+
+### Asset controls, against a mocked node
+
+`e2e/mocked/controls.spec.ts` needs no chain, node or DevKit: it intercepts the
+node API and injects a CIP-30 test wallet. It covers what a holder sees of
+ADR-066 controls:
+
+- a frozen account's badge and notice, with the note that deposits still credit
+  and that forced withdrawal and exit stay available, and the link to the exit
+  app;
+- the asset's trust labels and its admin's and roles' M-of-N;
+- a forced transfer in the activity;
+- a send and a withdrawal blocked before signing (`ACCOUNT_FROZEN`);
+- a members' hold that covers every asset (`ACCOUNT_HELD`);
+- KYC status, a send blocked for missing KYC (`KYC_REQUIRED`), and a withdrawal
+  of the same asset left open.
+
+It also refreshes `docs/screenshots/controls-*.png`.
+
+```bash
+npm run test:e2e:mocked     # dev server on PAYMENTS_MOCKED_PORT (5199)
+```
+
+![A frozen account](docs/screenshots/controls-dashboard.png)
 
 ## Wallet compatibility
 

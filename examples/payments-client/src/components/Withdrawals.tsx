@@ -11,14 +11,17 @@ import { Stepper, type Step } from './common';
 export function lifecycleBadge(lifecycle: string): { label: string; tone: 'accent' | 'rose' | 'amber' } {
   if (lifecycle === 'PAID') return { label: 'PAID', tone: 'accent' };
   if (lifecycle === 'PAID_MISMATCH') return { label: 'PAID_MISMATCH', tone: 'rose' };
-  if (lifecycle === 'EXIT_ONLY') return { label: 'Exit only', tone: 'rose' };
+  if (lifecycle === 'EXIT_ONLY') return { label: 'Payable by exit', tone: 'amber' };
   return { label: lifecycle, tone: 'amber' };
 }
 
 /** Why a claim without an L1 payout is waiting. */
 export function lifecycleNote(lifecycle: string): string {
   if (lifecycle === 'SETTLING') return 'Settlement batch open';
-  if (lifecycle === 'EXIT_ONLY') return 'Too little min-ADA for a settlement batch: the operator never pays it, only Exit can';
+  // ADR-059 D11 and ADR-066 D4: a claim below the settlement minimum (a small token withdrawal, or a forced ALL of a
+  // sub-minimum balance) is reserved but never queued; Exit pays it, the relayer or the holder adding the lovelace.
+  if (lifecycle === 'EXIT_ONLY') return 'Reserved, payable by exit: below the settlement batch minimum, so the operator '
+    + 'never queues it; an Exit on Cardano pays it (the relayer or you add the missing lovelace)';
   return 'Awaiting settlement';
 }
 

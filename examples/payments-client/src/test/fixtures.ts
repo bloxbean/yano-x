@@ -1,5 +1,5 @@
 /** Shared test fixtures: a chain info in the shape of payments/info, on the Java vectors' intent domain. */
-import type { HeldDeposit, Info, VaultView } from '../lib/api';
+import type { AccountControlsView, ControlsView, HeldDeposit, Info, VaultView } from '../lib/api';
 import { encode } from '../lib/cbor';
 import { DEPOSIT_REASONS, depositKeyHex } from '../lib/explorer';
 import { fromHex, toHex } from '../lib/hex';
@@ -115,3 +115,38 @@ export const HELD_UNLISTED: HeldDeposit = {
     when: 'NOW' }], refundNeeds: 'PAYABLE_REFUND_ADDRESS', anchorHeight: null, note: null },
   committed: { height: 7, stateRoot: '3c'.repeat(32) }
 };
+
+// ------------------------------------------------------------------ ADR-066: a controlled asset
+
+const authority = (threshold: number, ...keys: string[]) => ({ threshold, keys, mOfN: `${threshold}-of-${keys.length}` });
+
+/** USDM's current controls as payments/info and vaults/{id}/controls report them (AssetControlsDomainApiTest). */
+export const USDM_CONTROLS: ControlsView = {
+  powers: ['FREEZE', 'FORCED_TRANSFER', 'PAUSE'],
+  admin: authority(2, '0d'.repeat(28), '0e'.repeat(28), '0f'.repeat(28)),
+  roles: {
+    freezer: { enabled: true, holder: authority(1, 'f1'.repeat(28)), heldByAdmin: false },
+    forcedTransfer: { enabled: true, holder: authority(2, 'e1'.repeat(28), 'e2'.repeat(28)), heldByAdmin: false },
+    pauser: { enabled: true, holder: null, heldByAdmin: true },
+    kycManager: { enabled: false, holder: null, heldByAdmin: true },
+  },
+  kycPolicy: null,
+  trustLabels: ['ISSUER_CAN_FREEZE_ACCOUNTS', 'ISSUER_CAN_FORCE_TRANSFERS', 'ISSUER_CAN_PAUSE_TRANSFERS'],
+  issuerPaused: false, issuerPause: null, issuerTopic: 'asset-payments.issuer', proof, pauseProof: proof,
+};
+
+export const CONTROLLED_USDM: VaultView = {
+  ...USDM, trustLabels: ['ISSUER_CONTROLLED', ...USDM_CONTROLS.trustLabels], controls: USDM_CONTROLS,
+};
+
+/** An account's controls view: the hold, and USDM's flags. */
+export function accountControls(flags: { held?: boolean; frozen?: boolean; issuerPaused?: boolean } = {},
+                                accountId = ACCOUNT.accountId): AccountControlsView {
+  return { chainId: INFO.chainId, accountId, committed: INFO.committed, held: !!flags.held,
+    hold: flags.held ? { reasonHash: '5e'.repeat(32), decisionSequence: 3, height: 6 } : null, holdProof: proof,
+    assets: [{ vaultId: USDM.vaultId, asset: USDM.asset, ticker: 'USDM', decimals: 6, status: 'ACTIVE',
+      frozen: !!flags.frozen, freeze: flags.frozen ? { reasonHash: '5e'.repeat(32), commandId: 'ab'.repeat(32),
+        height: 5 } : null, issuerPaused: !!flags.issuerPaused,
+      canSend: !flags.held && !flags.frozen && !flags.issuerPaused,
+      canReceive: !flags.held && !flags.frozen && !flags.issuerPaused, freezeProof: proof }] };
+}
