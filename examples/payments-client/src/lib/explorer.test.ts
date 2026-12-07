@@ -3,14 +3,15 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   DEPOSIT_ID, DEPOSIT_MESSAGE, DEPOSIT_RECORD, LIVE_ACCOUNT, LIVE_ADA_VAULT, MEMBER, WITHDRAW_INTENT_ID,
-  WITHDRAW_MESSAGE, WITHDRAW_RECEIPT
+  WITHDRAW_MESSAGE
 } from '../test/explorer-fixtures';
+import { RECEIPT_VECTORS as RV } from '../test/receiptVectors';
 import { ISSUER_VECTORS } from '../test/issuerVectors';
 import { encode, readAll, type CborValue } from './cbor';
 import { MAX_BODY_BYTES, parseMessage, type ChainMessage } from './chain';
 import {
   contextOf, decodeDepositValue, decodeForcedTransferValue, decodeIssuerReceiptValue, decodeMessage, depositKeyHex,
-  depositOutcome, GOVERNANCE_TOPIC, involves, ISSUER_TOPIC, KYC_TOPIC, issuerReceiptKeyHex, issuerReceiptOutcome, receiptKeyHex,
+  depositOutcome, GOVERNANCE_TOPIC, involves, ISSUER_TOPIC, KYC_TOPIC, issuerReceiptKeyHex, issuerReceiptOutcome,
   receiptOutcome, type DecodedTx
 } from './explorer';
 import { fromHex, toHex } from './hex';
@@ -213,37 +214,58 @@ describe('malformed and hostile input never throws', () => {
 });
 
 describe('outcomes bound to the message', () => {
-  it('reads an accepted receipt from the record value its proof covers', () => {
-    const outcome = receiptOutcome(WITHDRAW_INTENT_ID, 10, WITHDRAW_RECEIPT);
+  // ADR-059 D14 (r28): receipts are outcome records; the fixtures are the domain API's real answers
+  // (receipt-proof-vectors-v1.json), proved under a real MPF root.
+  const accepted = RV.receipts.find((e) => e.receipt.outcome === 'ACCEPTED')!;
+  const rejected = RV.receipts.find((e) => e.receipt.outcome === 'REJECTED')!;
+  const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+
+  it('binds the receipt to the message\'s block: an earlier decision is a replay, a later one inconsistent (E14)', () => {
+    const height = accepted.receipt.height;
+    expect(receiptOutcome(accepted.intentId, height + 3, accepted.response, RV.source))
+      .toMatchObject({ state: 'replayed', code: 'REPLAY' });
+    expect(receiptOutcome(accepted.intentId, height + 3, accepted.response, RV.source).text).toMatch(/changed nothing/);
+    expect(receiptOutcome(accepted.intentId, height - 1, accepted.response, RV.source).state).toBe('inconsistent');
+  });
+
+  it('reads an accepted receipt from its verified outcome record', () => {
+    const outcome = receiptOutcome(accepted.intentId, accepted.receipt.height, accepted.response, RV.source);
     expect(outcome.state).toBe('accepted');
-    expect(outcome.fact).toEqual({ keyHex: receiptKeyHex(WITHDRAW_INTENT_ID), valueHex: WITHDRAW_RECEIPT.proof.valueHex,
-      height: 10, stateRoot: WITHDRAW_RECEIPT.committed.stateRoot });
+    expect(outcome.fact).toBeUndefined();
+    expect(outcome.receipt?.check.receipt.intentId).toBe(accepted.intentId);
+    expect(outcome.receipt?.check.root.kind).toBe('anchored');
   });
 
-  it('refuses a receipt view for another key, another intent, or one that disagrees with its value', () => {
+  it('refuses an answer for another intent or source, a tampered proof, or a view that disagrees', () => {
     const other = 'cd'.repeat(32);
-    expect(receiptOutcome(other, 10, WITHDRAW_RECEIPT).state).toBe('inconsistent');
-    expect(receiptOutcome(other, 10, { ...WITHDRAW_RECEIPT, proof: { ...WITHDRAW_RECEIPT.proof,
-      keyHex: receiptKeyHex(other) } }).text).toMatch(/another intent/);
-    const lying = { ...WITHDRAW_RECEIPT, receipt: { ...WITHDRAW_RECEIPT.receipt, outcome: 'REJECTED', reason: 'X' } };
-    expect(receiptOutcome(WITHDRAW_INTENT_ID, 10, lying).state).toBe('inconsistent');
-    expect(receiptOutcome(WITHDRAW_INTENT_ID, 10, { found: 'yes' }).state).toBe('inconsistent');
+    expect(receiptOutcome(other, 1, accepted.response, RV.source).text).toMatch(/another intent/);
+    expect(receiptOutcome(accepted.intentId, 1, accepted.response, 'payments').state).toBe('inconsistent');
+    const lying = clone(accepted.response);
+    lying.receipt!.outcome = 'REJECTED';
+    lying.receipt!.reason = 'X';
+    expect(receiptOutcome(accepted.intentId, 1, lying, RV.source).state).toBe('inconsistent');
+    const tampered = clone(accepted.response);
+    tampered.proof!.count += 1;
+    expect(receiptOutcome(accepted.intentId, 1, tampered, RV.source).text).toMatch(/does not verify/);
+    expect(receiptOutcome(accepted.intentId, 1, { found: 'yes' }, RV.source).state).toBe('inconsistent');
   });
 
-  it('reports a rejection with its readable reason', () => {
-    // [1, intent, account, "TRANSFER", [], 5, outcome 1, "UNKNOWN_RECIPIENT", 9]
-    const value = toHex(encode([1, fromHex(WITHDRAW_INTENT_ID), fromHex(LIVE_ACCOUNT), 'TRANSFER', [], 5, 1,
-      'UNKNOWN_RECIPIENT', 9]));
-    const view = { ...WITHDRAW_RECEIPT, proof: { ...WITHDRAW_RECEIPT.proof, valueHex: value }, receipt: undefined };
-    const outcome = receiptOutcome(WITHDRAW_INTENT_ID, 9, view);
-    expect(outcome).toMatchObject({ state: 'rejected', code: 'UNKNOWN_RECIPIENT' });
-    expect(outcome.text).toMatch(/not registered/);
+  it('reports a rejection with its readable reason, from the verified body', () => {
+    const outcome = receiptOutcome(rejected.intentId, rejected.receipt.height, rejected.response, RV.source);
+    expect(outcome).toMatchObject({ state: 'rejected', code: rejected.receipt.reason });
+    expect(outcome.text.length).toBeGreaterThan(5);
   });
 
-  it('waits for a view behind the block, and reports no receipt once the view has passed it', () => {
-    const absent = { ...WITHDRAW_RECEIPT, found: false, proof: { ...WITHDRAW_RECEIPT.proof, valueHex: null } };
-    expect(receiptOutcome(WITHDRAW_INTENT_ID, 11, absent).state).toBe('pending');
-    expect(receiptOutcome(WITHDRAW_INTENT_ID, 10, absent).state).toBe('none');
+  it('waits for a view behind the block, and says NOT_INDEXED is not an authenticated absence', () => {
+    const absent = RV.notIndexed;
+    const height = absent.committed.height;
+    expect(receiptOutcome(absent.intentId, height + 1, absent, RV.source).state).toBe('pending');
+    const none = receiptOutcome(absent.intentId, height, absent, RV.source);
+    // E15: an unindexed outcome is unavailable here, never "no receipt" or "not executed".
+    expect(none).toMatchObject({ state: 'unknown', code: 'NOT_INDEXED', used: false });
+    expect(none.text).toMatch(/not proof that none exists/);
+    expect(receiptOutcome(absent.intentId, height, { ...absent, status: 'PRUNED' }, RV.source).state)
+      .toBe('inconsistent');
   });
 
   it('reads a deposit record from its value, bound to the claim\'s deposit id', () => {
@@ -314,7 +336,7 @@ describe('decoding issuer commands (ADR-066 D3), from the Java contracts\' vecto
     expect(issuerReceiptOutcome(v.vaultId, v.commandId, 40, view(v.issuerReceiptAccepted)).state).toBe('accepted');
     expect(issuerReceiptOutcome(v.vaultId, v.commandId, 40, view(null)).state).toBe('none');
     expect(issuerReceiptOutcome(v.vaultId, v.commandId, 60, view(null)).state).toBe('pending');
-    expect(issuerReceiptOutcome(v.vaultId, v.commandId, 40, view(v.issuerReceipt, receiptKeyHex('00'.repeat(32))))
+    expect(issuerReceiptOutcome(v.vaultId, v.commandId, 40, view(v.issuerReceipt, depositKeyHex('00'.repeat(32))))
       .state).toBe('inconsistent');
     expect(issuerReceiptOutcome('00'.repeat(32), v.commandId, 40, view(v.issuerReceipt,
       issuerReceiptKeyHex('00'.repeat(32), v.commandId))).state).toBe('inconsistent');

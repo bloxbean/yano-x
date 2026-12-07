@@ -166,7 +166,7 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                              long retireAfterWindDownMs, DatumBounds depositDatumBounds,
                              Optional<String> wiringObserverId, Optional<String> exitModeObserverId,
                              Optional<OpenVault> openVault, Optional<Forced> forced, long issuerMaxTtlMs,
-                             Optional<String> componentId) {
+                             Optional<String> componentId, DataAvailability dataAvailability) {
     /** ADR-066 D3 (r14): the issuer commands' expiry window, default 24 h, at most 7 d. */
     static final long DEFAULT_ISSUER_MAX_TTL_MS = 24L * 3_600_000;
     static final long MAX_ISSUER_MAX_TTL_MS = 7L * 24 * 3_600_000;
@@ -325,7 +325,8 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
             "open-vault.script-hash", "open-vault.address", "open-vault.shard-policy", "open-vault.shard-address",
             "open-vault.backend", "open-vault.max-lanes", "open-vault.continuation-floor",
             "open-vault.coins-per-utxo-byte-bound", "open-vault.shard-bootstrap-observer-id",
-            "open-vault.anchor-observer-id");
+            "open-vault.anchor-observer-id", DataAvailability.MODE, DataAvailability.CHECKPOINT_INTERVAL,
+            DataAvailability.RECEIPTS_RETENTION);
 
     /**
      * ADR-066 D8, framework item 2: the configuration a payments component commits in its composite profile. Every
@@ -669,7 +670,7 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                 payoutId.isEmpty() ? Optional.empty() : Optional.of(payoutId), ttl, minDepth, exitDelay, vaults,
                 minAdaPayout, payoutLovelaceCap, settlement, retireAfter, datumBounds(all, observerId), wiringId,
                 exitModeId.isEmpty() ? Optional.empty() : Optional.of(exitModeId), openVault, forced, issuerTtl,
-                componentId);
+                componentId, DataAvailability.parse(settings));
         checkExecutorLayout(all, componentId);
         checkExecutorVaults(all, chainId, domainId, vaults);
         checkExecutorAnchorApplication(all, componentId);
@@ -1432,6 +1433,9 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                 "settlement.expiry-blocks=" + settlement.expiryBlocks(),
                 "settlement.min-queued-vault-lovelace=" + settlement.minQueuedVaultLovelace(),
                 "retire-after-wind-down-ms=" + retireAfterWindDownMs));
+        // ADR-059 r28 (D8g §7, D14): the data-availability mode, the checkpoint interval and the receipt retention
+        // always join the digest, defaults included: they define the trust label and the state layout.
+        fields.addAll(dataAvailability.digestFields());
         // ADR-061 (r5): the wiring observer whose observations the ledger records is part of a CIP-113 domain's
         // configuration; a native domain's digest is unchanged.
         wiringObserverId.ifPresent(id -> fields.add("cip113.wiring-observer-id=" + id));

@@ -34,6 +34,8 @@ import org.yanoproject.x.framework.api.appchain.AppStateWriter;
 import org.yanoproject.x.framework.api.appchain.FinalityCert;
 import org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec;
 import org.yanoproject.x.framework.api.appchain.l1view.L1Observation;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeBuffer;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1;
 import org.yanoproject.x.walletauth.IntentEnvelopeV1;
 import org.yanoproject.x.walletauth.internal.WalletEd25519;
 
@@ -240,6 +242,13 @@ final class PaymentsHarness {
     // ------------------------------------------------------------------ the ledger under test
 
     final TreeMap<String, byte[]> state = new TreeMap<>();
+    /**
+     * ADR-059 D14 (r28): every outcome record the machine emitted in a block that applied, in emission order, as the
+     * runtime's outcome buffer collects them (a failed block's records are discarded with it).
+     */
+    final List<OutcomeRecordV1> outcomes = new ArrayList<>();
+    /** The outcome records of the latest block applied. */
+    List<OutcomeRecordV1> blockOutcomes = List.of();
     /** Every effect the machine emitted, with its id, in emission order (effects mode only). */
     final List<Map.Entry<EffectId, EffectIntent>> emitted = new ArrayList<>();
     AppStateMachine machine;
@@ -277,6 +286,7 @@ final class PaymentsHarness {
         machine.init(writer(), null);
         this.effects = !effects ? null : emitter(emitted, () -> ordinal++, () -> ordinal);
         componentMode = settings.containsKey("machines.asset-payments.component-id");
+        componentId = settings.get("machines.asset-payments.component-id");
         // A component's intents enter through the binding workflow, not its apply (ADR-066 D8), so the standalone
         // reference is not its parity baseline.
         if (Parity.ENABLED && !componentMode) {
@@ -335,7 +345,7 @@ final class PaymentsHarness {
                 AppBlockCodec.messagesRoot(List.of()), new byte[32], List.of(), filled(32, 0x5e),
                 FinalityCert.empty());
         prevHash = AppBlockCodec.blockHash(block);
-        AppBlockExecutionContext context = AppBlockExecutionContext.fromValidatedBlock(block);
+        AppBlockExecutionContext context = withOutcomes(AppBlockExecutionContext.fromValidatedBlock(block));
         EffectResult result = new EffectResult(id, intent.type(), intent.scope(), outcome, new byte[0], null, height);
         run(context, List.of(), (target, writer, emitter) -> {
             target.onEffectResult(context, result, writer, emitter);
@@ -347,9 +357,18 @@ final class PaymentsHarness {
         void run(AppStateMachine target, AppStateWriter writer, AppEffectEmitter effects);
     }
 
+    /** The block's context with a fresh outcome buffer, as the runtime attaches one with the machine's id. */
+    private AppBlockExecutionContext withOutcomes(AppBlockExecutionContext context) {
+        buffer = new OutcomeBuffer(context.block().height());
+        return context.withOutcomes(buffer, machine.id());
+    }
+
+    private OutcomeBuffer buffer;
+
     /** Runs one block on the machine and, with parity, on the reference from the same pre-state, and compares. */
     private void run(AppBlockExecutionContext context, List<AppMessage> messages, Step step) {
         int emittedBefore = emitted.size();
+        blockOutcomes = List.of();
         if (reference != null) {
             referenceState.clear();
             referenceState.putAll(state);
@@ -371,7 +390,7 @@ final class PaymentsHarness {
                 boolean fails = failWrite.test(key);
                 if (fails) failedWrites.add(ordinal);
                 return fails;
-            }), effects);
+            }, null), effects);
         } catch (RuntimeException thrown) {
             failure = thrown;
         }
@@ -380,18 +399,32 @@ final class PaymentsHarness {
             // the block's writes, that the machine's predicate failed, without calling the predicate, so it can never
             // satisfy a test's assertion about the machine, and two writes to one key are told apart.
             List<String> referenceTrace = new ArrayList<>();
+            // ADR-059 r28: the reference writes each receipt into state; the machine emits it as an outcome record
+            // instead. Those writes are set aside (not traced, not counted, not stored) and compared with the outcomes.
+            List<byte[][]> referenceReceipts = new ArrayList<>();
             RuntimeException expected = null;
             try {
                 step.run(reference, tracing(referenceState, referenceTrace,
-                        (ordinal, key) -> failedWrites.contains(ordinal)), referenceEffects);
+                        (ordinal, key) -> failedWrites.contains(ordinal), referenceReceipts), referenceEffects);
             } catch (RuntimeException thrown) {
                 expected = thrown;
             }
             parityBlocks++;
+            // ADR-059 r28: the machine's marker sweep budget is max(64, 2 x the block's messages); the frozen
+            // reference keeps 64. Only in a block of more than 32 messages can the machine delete more expired markers
+            // at block start; there the comparison sets the marker writes aside and checks the difference explicitly.
+            boolean widerSweep = AssetPaymentsContract.pruneBudget(context.block().messages().size())
+                    > AssetPaymentsContract.MAX_PRUNE_PER_BLOCK;
             Parity.sameOutcome(height, failure, expected);
-            Parity.sameWrites(height, trace, referenceTrace);
+            Parity.sameWrites(height, widerSweep ? Parity.withoutMarkers(trace) : trace,
+                    widerSweep ? Parity.withoutMarkers(referenceTrace) : referenceTrace);
             if (failure == null) {
-                Parity.sameState(height, state, referenceState);
+                Parity.sameReceipts(height, buffer.records(), referenceReceipts);
+                if (widerSweep) {
+                    Parity.sameStateAfterWiderSweep(height, context.block().timestamp(), state, referenceState);
+                } else {
+                    Parity.sameState(height, state, referenceState);
+                }
                 Parity.sameEffects(height, emitted.subList(emittedBefore, emitted.size()), referenceEmitted);
                 if (!machine.operationalStatus().equals(reference.operationalStatus())) {
                     throw new AssertionError("I63: diagnostics differ at height " + height + ": "
@@ -401,6 +434,9 @@ final class PaymentsHarness {
         }
         Golden.record(this, height, digest(), emitted.subList(emittedBefore, emitted.size()), failure);
         if (failure != null) throw failure;
+        blockOutcomes = buffer.records();
+        outcomes.addAll(blockOutcomes);
+        blockTimes.put(height, context.block().timestamp());
     }
 
     /** validateForBlock's answer, or the failure it throws (a failed read keeps the message for retry). */
@@ -432,7 +468,8 @@ final class PaymentsHarness {
      * A writer over {@code state} that records every put and delete, in order and including one that fails, in
      * {@code trace}, and fails a write when {@code failing} says so.
      */
-    private AppStateWriter tracing(TreeMap<String, byte[]> state, List<String> trace, WriteFailure failing) {
+    private AppStateWriter tracing(TreeMap<String, byte[]> state, List<String> trace, WriteFailure failing,
+                                   List<byte[][]> receipts) {
         return new AppStateWriter() {
             @Override public Optional<byte[]> get(byte[] key) {
                 if (failRead.test(key)) throw readFailure.get();
@@ -440,6 +477,10 @@ final class PaymentsHarness {
             }
             @Override public byte[] stateRoot() { return new byte[32]; }
             @Override public void put(byte[] key, byte[] value) {
+                if (receipts != null && Parity.isLegacyReceipt(key)) {
+                    receipts.add(new byte[][] {key.clone(), value.clone()});
+                    return;
+                }
                 trace.add("put " + HexFormat.of().formatHex(key) + " " + HexFormat.of().formatHex(value));
                 if (failing.fails(trace.size() - 1, key)) throw new IllegalStateException("store unavailable");
                 state.put(HexFormat.of().formatHex(key), value.clone());
@@ -531,20 +572,22 @@ final class PaymentsHarness {
         AppBlock block = new AppBlock(AppBlock.BLOCK_VERSION, CHAIN, height, prevHash, 0, new byte[0], timestamp,
                 AppBlockCodec.messagesRoot(appMessages), new byte[32], appMessages, sender, FinalityCert.empty());
         prevHash = AppBlockCodec.blockHash(block);
-        AppBlockExecutionContext context = AppBlockExecutionContext.fromValidatedBlock(block);
+        AppBlockExecutionContext context = withOutcomes(AppBlockExecutionContext.fromValidatedBlock(block));
         run(context, appMessages, (target, writer, emitter) -> {
             target.apply(context, writer, emitter);
-            if (componentMode) decideIntents(target, context, writer, emitter);
+            if (componentMode && target == machine) decideIntents(target, context, writer, emitter, componentId);
         });
     }
 
     /** ADR-066 D8: a payments component's settings; its intents are decided by the kernel, as the workflow does. */
     final boolean componentMode;
+    /** The component id of a component-mode harness, the source of its receipts. */
+    final String componentId;
 
     /** Runs each intent through the component kernel and commits an approved plan, as the binding workflow would. */
     @SuppressWarnings({"unchecked", "rawtypes"})
     private static void decideIntents(AppStateMachine target, AppBlockExecutionContext context, AppStateWriter writer,
-                                      AppEffectEmitter effects) {
+                                      AppEffectEmitter effects, String componentId) {
         var kernel = (org.yanoproject.x.framework.api.appchain.transition.TransitionKernel) target.transitionKernel()
                 .orElseThrow();
         List<AppMessage> messages = context.messages();
@@ -564,8 +607,10 @@ final class PaymentsHarness {
             var decision = kernel.decide(command, transition, facts);
             if (decision instanceof org.yanoproject.x.framework.api.appchain.transition.TransitionDecision.Approved
                     approved) {
+                // As the binding workflow does: the plan's writes, then its outcomes under the component id.
                 org.yanoproject.x.framework.api.appchain.transition.TransitionPlans.commit(approved.plan(), writer,
-                        effects != null ? effects : AppEffectEmitter.rejecting("effects are disabled"));
+                        effects != null ? effects : AppEffectEmitter.rejecting("effects are disabled"),
+                        context.withOutcomeSource(componentId).outcomes());
             }
         }
     }
@@ -606,9 +651,69 @@ final class PaymentsHarness {
                 .orElse(AssetAccounts.VaultCounters.ZERO);
     }
 
-    Optional<PaymentsRecords.ReceiptV1> receipt(IntentEnvelopeV1 envelope) {
-        return get(AssetPaymentsContract.receiptKey(intentId(envelope))).map(PaymentsRecords.ReceiptV1::decode);
+    /** Each height's block timestamp, for the outcome root leaves this harness stands in for. */
+    private final Map<Long, Long> blockTimes = new java.util.HashMap<>();
+    /** Heights whose outcome rows a test marks as removed by retention on this "node". */
+    final java.util.Set<Long> prunedOutcomeHeights = new java.util.HashSet<>();
+
+    /**
+     * ADR-059 addition 15, as a node's outcome index answers it: the record of {@code source} and {@code lookupKey}
+     * (or at {@code recordHeight} and {@code ordinal}), with its Merkle path and root leaf, under the root at
+     * {@code rootHeight} (the latest when empty). The harness keeps no trie, so the outer state proof is a stand-in.
+     */
+    org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup outcomeProof(
+            String source, byte[] lookupKey, java.util.OptionalLong recordHeight, java.util.OptionalInt ordinal,
+            java.util.OptionalLong rootHeight) {
+        long rootAt = rootHeight.orElse(height);
+        if (rootAt < 1 || rootAt > height) {
+            return org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.of(
+                    org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.Status.NO_ROOT);
+        }
+        Optional<OutcomeRecordV1> found;
+        if (recordHeight.isPresent()) {
+            if (prunedOutcomeHeights.contains(recordHeight.getAsLong())) {
+                return org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.of(
+                        org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.Status.PRUNED);
+            }
+            found = outcomes.stream().filter(record -> record.height() == recordHeight.getAsLong()
+                    && record.ordinal() == ordinal.getAsInt()).findFirst();
+        } else {
+            found = outcomes.stream().filter(record -> record.source().equals(source)
+                    && Arrays.equals(record.lookupKey(), lookupKey)
+                    && !prunedOutcomeHeights.contains(record.height())).findFirst();
+        }
+        if (found.isEmpty()) {
+            return org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.of(
+                    org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.Status.NOT_INDEXED);
+        }
+        OutcomeRecordV1 record = found.get();
+        if (record.height() > rootAt) {
+            return org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.of(
+                    org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.Status.NOT_IN_ROOT);
+        }
+        List<byte[]> hashes = outcomes.stream().filter(other -> other.height() == record.height())
+                .map(OutcomeRecordV1::hash).toList();
+        var root = new org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRootV1(
+                org.yanoproject.x.framework.api.appchain.outcomes.OutcomeKeys.outcomesRoot(hashes), hashes.size(),
+                blockTimes.get(record.height()));
+        return org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup.available(
+                new org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProof(record.encode(), hashes.size(),
+                        org.yanoproject.x.framework.api.appchain.outcomes.OutcomeKeys.outcomeProof(hashes,
+                                record.ordinal()), root.encode(),
+                        org.yanoproject.x.framework.api.appchain.outcomes.OutcomeKeys.rootKey(record.height()),
+                        rootAt, filled(32, 0x3c), new byte[] {0}));
     }
+
+    /** ADR-059 D14 (r28): the intent's receipt, the outcome record emitted under its intent id. */
+    Optional<PaymentsRecords.ReceiptV1> receipt(IntentEnvelopeV1 envelope) {
+        return receipt(intentId(envelope));
+    }
+
+    Optional<PaymentsRecords.ReceiptV1> receipt(Hash32 intentId) {
+        return outcomes.stream().filter(record -> Arrays.equals(record.lookupKey(), intentId.bytes()))
+                .findFirst().map(record -> PaymentsRecords.ReceiptV1.decode(record.body()));
+    }
+
 
     Optional<DepositRecordV1> depositRecord(Hash32 depositId) {
         byte[] key = AssetPaymentsContract.PREFIX.clone();

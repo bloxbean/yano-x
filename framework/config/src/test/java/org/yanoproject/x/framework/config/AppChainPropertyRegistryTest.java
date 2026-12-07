@@ -49,10 +49,10 @@ class AppChainPropertyRegistryTest {
         assertThat(storagePath.scope()).isEqualTo(PropertyScope.NODE_LOCAL);
 
         assertThat(registry.dynamicNamespaces()).extracting(DynamicNamespaceDefinition::prefix)
-                .containsExactly("anchor-profile.", "block-time.", "capabilities.", "consensus.", "effects.",
-                        "effects.result.",
+                .containsExactly("anchor-profile.", "anchor.publication.", "block-time.", "capabilities.",
+                        "consensus.", "effects.", "effects.result.",
                         "machines.", "membership.", "observation.", "observations.", "observers.", "sequencer.",
-                        "sinks.", "state.", "topics.", "transport.", "zk.");
+                        "sinks.", "state-publication-stores.", "state.", "topics.", "transport.", "zk.");
         assertThat(registry.dynamicNamespace("effects.result.unknown"))
                 .get().extracting(DynamicNamespaceDefinition::coverage)
                 .isEqualTo(ValidationCoverage.FULL);

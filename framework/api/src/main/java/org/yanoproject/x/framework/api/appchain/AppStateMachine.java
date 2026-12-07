@@ -5,7 +5,9 @@ import org.yanoproject.x.framework.api.appchain.effects.AppEffectEmitter;
 import org.yanoproject.x.framework.api.appchain.effects.EffectResult;
 import org.yanoproject.x.framework.api.appchain.observation.AppObservationEmitter;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationResult;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeKeys;
 import org.yanoproject.x.framework.api.appchain.proof.ProofSubjectProvider;
+import org.yanoproject.x.framework.api.appchain.publication.DisclosureRule;
 import org.yanoproject.x.framework.api.appchain.snapshot.AuthenticatedSnapshotSeriesDescriptorV1;
 import org.yanoproject.x.framework.api.appchain.snapshot.AuthenticatedSnapshotSourceCommitmentV1;
 import org.yanoproject.x.framework.api.appchain.transition.TransitionKernel;
@@ -13,8 +15,10 @@ import org.yanoproject.x.framework.api.appchain.transition.TransitionKernel;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 
 /**
  * The developer-facing SPI of the Yano app-chain framework: a deterministic
@@ -82,6 +86,18 @@ public interface AppStateMachine {
     }
 
     /**
+     * Admission with the committed tip's timestamp (ADR-059 §7 framework addition 16). The runtime calls this
+     * overload on local submission and proposal selection, and a composite calls it for its components; the
+     * default forwards to {@link #validateForBlock(AppMessage, long, AppStateReader)}, so a machine overrides it
+     * only to use {@link AdmissionContext#tipTimestampMs()}, for example to refuse a message that has already
+     * expired at the tip. Same contract as that overload: advisory, side-effect free, safe for concurrent use,
+     * and the reader must not be retained.
+     */
+    default AdmissionResult validateForBlock(AppMessage message, AdmissionContext context) {
+        return validateForBlock(message, context.candidateHeight(), context.committedState());
+    }
+
+    /**
      * Local operator admission for one member-signed reserved-topic command.
      * Ordinary {@link AppChainGateway#submit(String, byte[])} never reaches
      * this hook. Implementations must fail closed; the runtime calls it before
@@ -111,13 +127,77 @@ public interface AppStateMachine {
      * other runtime APIs), block, or wait on another thread: any of these can deadlock the node.</p>
      */
     default java.util.OptionalLong proofRetentionFloor(AppStateReader committedState) {
-        return java.util.OptionalLong.empty();
+        return OptionalLong.empty();
+    }
+
+    /**
+     * ADR-059 §7 framework addition 15: how long this machine needs its outcome records kept, read from committed
+     * state. Empty (the default) means no opinion: the machine emits no outcomes, or does not care.
+     * {@link OutcomeKeys#FOREVER} keeps them forever; any other
+     * value is a retention in milliseconds, measured from each block's timestamp.
+     *
+     * <p>The value must be a genesis constant: fixed for the chain's life. The framework reads it at the start of
+     * every block from the outer machine (the one the runtime drives) and prunes at most
+     * {@value OutcomeKeys#MAX_PRUNED_PER_BLOCK} expired root
+     * leaves a block. Wrappers forward it; a composite returns the largest value its components declare, because
+     * one leaf holds every component's records of a block. A component never prunes {@code ~ox/} itself.</p>
+     */
+    default OptionalLong outcomeRetentionMs(AppStateReader committed) {
+        return OptionalLong.empty();
+    }
+
+    /**
+     * ADR-059 §7 framework addition 13: the disclosure rules of this machine's published state, fixed by code and
+     * genesis. An entry whose key matches a rule is published in full; every other entry is redacted to its path
+     * and value hash. Empty by default: everything is redacted. Wrappers forward it; a composite names each
+     * component's rules with the component id. Only chains that publish state use it.
+     *
+     * <p>The rules affect consensus: a composite profile change compares them, so they must be identical on every
+     * node for a given component descriptor, like {@link #outcomeRetentionMs}.</p>
+     *
+     * <p>Every entry a rule matches is published in full, so it must fit the format's bounds: a key of at most
+     * 1,024 bytes and a value of at most 16 MiB ({@code state-publication-v1.cddl}). The exporter refuses an export
+     * that meets a larger disclosed entry, naming its key. Redacted entries have no such bound.</p>
+     */
+    default List<DisclosureRule>
+    publicStatePrefixes() {
+        return List.of();
+    }
+
+    /**
+     * ADR-059 D8g §7 (framework addition 14): the genesis {@code checkpoint-interval-blocks} ({@code K}) of this
+     * machine's published state. An advance from the anchored height {@code s} to {@code n} makes {@code n}'s root a
+     * checkpoint root when {@code floor(n / K) > floor(s / K)}. Empty by default: the chain publishes no checkpoints.
+     * It must be a genesis constant. Wrappers forward it; a composite names the smallest value its components declare.
+     */
+    default OptionalLong publicationCheckpointIntervalBlocks() {
+        return OptionalLong.empty();
+    }
+
+    /**
+     * ADR-059 D8g §7 (trigger c): the height the anchor leader of a publishing chain should anchor next, before it
+     * catches up to its tip, read from committed state; empty by default. A height at or below
+     * {@code anchoredHeight}, or above the committed tip, is ignored. The leader still caps the change set at its step
+     * cap, so a hint never makes an advance larger. For example, a ledger whose anchored status is paused while its
+     * committed status is active names the resume height, the smallest advance that clears the pause.
+     *
+     * <p>Node-local: it never enters consensus. It must read state only through {@code committedState} (the tip) and
+     * {@code anchoredState} (the state at {@code anchoredHeight}), cheaply and without side effects, and must not block
+     * or call back into the node. A non-empty hint also drives the mandatory page "anchored PAUSED while committed
+     * ACTIVE" ({@code anchor.anchoredPausedWhileCommittedActive}) on every member.</p>
+     */
+    default OptionalLong anchorTargetHint(AppStateReader committedState, AppStateReader anchoredState,
+                                          long anchoredHeight) {
+        return OptionalLong.empty();
     }
 
     /**
      * ADR-066 D8, framework item 6: whether this machine holds custody liabilities (balances owed to users) and may
      * name a {@link #proofRetentionFloor}. A composite never retires such a component: an ADR-015 profile change that
      * removes or ends it is refused, so its floor and its liabilities never leave the profile. False by default.
+     *
+     * <p>The value affects consensus: it decides whether a profile change is refused, so it must be identical on
+     * every node for a given component descriptor, like {@link #outcomeRetentionMs}.</p>
      */
     default boolean retainsCustody() {
         return false;
@@ -141,17 +221,17 @@ public interface AppStateMachine {
     /** Data-only typed proof contracts contributed by this application profile. */
     default java.util.List<ProofSubjectProvider>
     proofSubjectProviders() {
-        return java.util.List.of();
+        return List.of();
     }
 
     /** Authenticated snapshot series this machine can populate when enabled by the chain. */
     default java.util.List<AuthenticatedSnapshotSeriesDescriptorV1> authenticatedSnapshotSeries() {
-        return java.util.List.of();
+        return List.of();
     }
 
     /** Incremental source-commitment verifiers for every declared snapshot series. */
     default java.util.List<AuthenticatedSnapshotSourceCommitmentV1> authenticatedSnapshotSourceCommitments() {
-        return java.util.List.of();
+        return List.of();
     }
 
     /**

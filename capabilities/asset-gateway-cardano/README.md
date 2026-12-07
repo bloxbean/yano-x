@@ -154,7 +154,37 @@ rebuilt. Payout custody is collected from every page of the vault address (up to
 picks the most useful inputs from all of it. When the free
 custody or the fee funding does not cover a batch, the relayer tries smaller ones and skips a claim that does not fit
 alone. A relaying non-owner also submits proved `Accept`s of deposits creditable for at least `accept.relayer-delay-ms`, so
-custody keeps flowing while the owner is down. The relayer refuses in exit mode, which is M4a.
+custody keeps flowing while the owner is down.
+
+In exit mode (ADR-059 D8g §4, M4a) the same relayer pays every user withdrawal `RESERVED` in the frozen root: it
+references no anchor, proves each claim and the status leaf at exactly the thread's frozen height and root (which a
+pruning node keeps once the ledger has recorded exit mode), and applies no exit delay and no status check. The batcher,
+on the owner and on a relaying non-owner alike, then submits only proved `Accept`s of deposits whose `CREDITED` record
+the frozen root holds, so credited value the operators never accepted becomes custody the holders' exits can spend.
+Their validity window starts at the node's applied L1 tip (a later lower bound, such as the wall clock, which usually
+runs ahead of the last block, would not be valid yet) and ends one validity window past the later of the wall clock
+and that tip; while the tip cannot be read they wait. A pass submits at most one `Exit` per shard and vault. Neither signs as a member. Refunds,
+`BalanceExit` and `Consolidate` stay with the users (`DedicatedUserExits`, `UserExits`, `ProgrammableUserExits`):
+the first two need the refund or holder key, and `Consolidate` pays no obligation and would invalidate the holders'
+in-flight exits. A CIP-113 vault is not relayed in either mode. Known limit: a `BalanceExit` inserts an escape id
+that committed state cannot enumerate, so the relayer stops a shard once one lands on it and says so; the claims left
+on that shard are paid by their holders' `exit-claim`, which rebuilds the shard from L1 (`ShardHistory`).
+
+Before a mass exit, fan each relaying or accepting fee wallet out to at least 16 outputs per vault (one per shard
+lane): every `Accept` or `Exit` spends up to three of its wallet's outputs into one change output and holds them
+until L1 passes its TTL, so a wallet of a few outputs builds one transaction per validity window.
+
+**The forced inbox at launch (ADR-059 R5, I24).** L1 delivery starts at a node's tip with no backfill, the inbox
+policy follows from the domain parameters, and a request needs no anchor to mint. A request minted before the chain
+follows L1 is therefore never recorded, and after `forced-deadline-ms` anyone can enter exit mode with it (trigger b).
+A node that settles or anchors (any node with this executor and `forced-inbox.policy-id`) scans the inbox at startup.
+While the chain has no live anchor, any request with no committed `forced/<requestId>` record (read through the
+ledger's scoped view on a composite chain) refuses the start, whatever its age. Once the chain has an anchor, a
+request still unrecorded `stability-window-ms` plus 10 minutes after its output is logged as an error at startup, and
+every reconciliation pass repeats the check and appends the finding (or that the scan could not decide) to its
+outcome, which the task status shows; this needs a non-zero `reconciliation.interval-ms` (the default is 300000). Do
+not publish domain parameters before the nodes follow L1; if the check fires at launch, redo the ceremony with fresh
+seed outpoints.
 
 On the owner, the `Settle` executor, the `Accept` batcher and the relayer share one assembly lock, one fee wallet and
 one set of pending-spend holds: none selects an output that another's pending transaction spends, and a payout never

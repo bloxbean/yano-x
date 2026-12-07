@@ -13,6 +13,7 @@ import { accountHref, blockHref, txHref } from '../../route';
 import { usePayments } from '../../state';
 import { Badge, LiveDot, Skeleton } from '../../ui';
 import { ProofCheck } from '../common';
+import { ReceiptProof } from '../ReceiptProof';
 import { useOutcome } from './hooks';
 
 export const KIND_ICONS: Record<TxKind, LucideIcon> = {
@@ -45,10 +46,10 @@ export function OutcomeBadge({ tx, outcome, error }: { tx: DecodedTx; outcome?: 
   const label = tx.issuer && (outcome.state === 'accepted' || outcome.state === 'rejected')
     ? (outcome.state === 'accepted' ? 'Command applied' : 'Command refused') : {
     accepted: 'Accepted', rejected: 'Rejected', credited: 'Credited', uncredited: 'Uncredited', none: 'No receipt',
-    pending: 'Pending', inconsistent: 'Inconsistent',
+    pending: 'Pending', inconsistent: 'Inconsistent', unknown: 'Outcome unavailable', replayed: 'Replay',
   }[outcome.state];
   const tone = ({ accepted: 'accent', credited: 'lime', rejected: 'rose', inconsistent: 'rose', uncredited: 'amber',
-    none: 'default', pending: 'default' } as const)[outcome.state];
+    none: 'default', pending: 'default', unknown: 'amber', replayed: 'default' } as const)[outcome.state];
   return (
     <span className="flex min-w-0 flex-wrap items-center gap-1">
       <Badge tone={tone} title={outcome.text} data-testid="outcome">
@@ -151,7 +152,9 @@ export function LiveTxRow({ tx, timestamp, fresh }: { tx: DecodedTx; timestamp?:
   return (
     <TxRow tx={tx} vaults={info?.vaults ?? []} outcome={outcome} outcomeError={error} timestamp={timestamp} now={now}
       explorerTxUrl={config?.explorerTxUrl} networkId={info?.intentDomain.addressNetworkId ?? 0}
-      fresh={fresh} verify={outcome?.fact ? <ProofCheck fact={outcome.fact} label="Verify" compact /> : null} />
+      fresh={fresh} verify={outcome?.fact ? <ProofCheck fact={outcome.fact} label="Verify" compact />
+        : outcome?.receipt ? <ReceiptProof intentId={outcome.receipt.intentId} source={outcome.receipt.source}
+          view={outcome.receipt.view} compact /> : null} />
   );
 }
 

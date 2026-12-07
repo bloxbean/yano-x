@@ -23,6 +23,19 @@ export interface ClientConfig {
    * default the exit app's documentation (ADR-066 I62: forced withdrawal and exit always work).
    */
   exitAppUrl: string;
+  /**
+   * A Blockfrost-compatible L1 API base for exit-proof saving (the vault outputs a holder's exits may need); empty
+   * uses the node's own (nodeUrl: a Yano node serves /addresses/{address}/utxos).
+   */
+  l1ApiUrl: string;
+  /**
+   * The anchor thread token (policy id ‖ asset name, hex). With it, receipts and saved proofs resolve their anchored
+   * root on L1 through l1ApiUrl and show "Verified on L1"; without it they show "Proof valid — root reported by node".
+   */
+  anchorThreadUnit: string;
+  /** The forced-withdrawal inbox (bech32 address and policy id), for saving pending forced-request proofs. */
+  forcedInboxAddress: string;
+  forcedInboxPolicyId: string;
 }
 
 const DEFAULTS: ClientConfig = {
@@ -33,7 +46,11 @@ const DEFAULTS: ClientConfig = {
   explorerTxUrl: '',
   networkLabel: '',
   maxDepositFeeLovelace: '2000000',
-  exitAppUrl: 'https://github.com/bloxbean/yano-x/blob/main/examples/exit-app/README.md'
+  exitAppUrl: 'https://github.com/bloxbean/yano-x/blob/main/examples/exit-app/README.md',
+  l1ApiUrl: '',
+  anchorThreadUnit: '',
+  forcedInboxAddress: '',
+  forcedInboxPolicyId: ''
 };
 
 /**

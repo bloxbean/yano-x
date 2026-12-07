@@ -18,6 +18,10 @@ export function manifest() {
     forcedInbox: { policyId: INBOX_POLICY, address: toHex(INBOX_ADDR) },
     vaults: [{ kind: 'DEDICATED', vaultId: VAULT_ID, unit: 'lovelace', address: toHex(VAULT_ADDR),
       shardAddress: toHex(SHARD_ADDR) }],
+    dataAvailability: { mode: 'published', checkpointIntervalBlocks: 86_400 },
+    // The builder's own, unpinned description of itself (ADR-059 D8g §7).
+    dataAvailabilityLabel: { mode: 'published', label: 'PUBLISHED' },
+    proofSources: { snapshot: true, nodes: false, published: true },
     l1: { networkId: 0 }
   };
 }

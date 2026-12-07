@@ -9,6 +9,7 @@ import org.yanoproject.x.composite.CompositeWorkflowContext;
 import org.yanoproject.x.composite.WorkflowDescriptor;
 import org.yanoproject.x.composite.contracts.BindingIrV1;
 import org.yanoproject.x.composite.contracts.BindingReceiptV1;
+import org.yanoproject.x.framework.api.appchain.AdmissionContext;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
 import org.yanoproject.x.framework.api.appchain.AppChainConsensusProfile;
@@ -18,9 +19,9 @@ import org.yanoproject.x.framework.api.appchain.effects.EffectIntent;
 import org.yanoproject.x.framework.api.appchain.effects.FinalityGate;
 import org.yanoproject.x.framework.api.appchain.effects.ResultPolicy;
 import org.yanoproject.x.framework.api.appchain.schema.CborSchema;
-import org.yanoproject.x.framework.api.appchain.transition.AfterCommitEvents;
 import org.yanoproject.x.framework.api.appchain.topics.TopicMessageView;
 import org.yanoproject.x.framework.api.appchain.topics.TopicWire;
+import org.yanoproject.x.framework.api.appchain.transition.AfterCommitEvents;
 import org.yanoproject.x.framework.api.appchain.transition.StateMutation;
 import org.yanoproject.x.framework.api.appchain.transition.TransitionContext;
 import org.yanoproject.x.framework.api.appchain.transition.TransitionDecision;
@@ -143,6 +144,18 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
      * carries structured details (rule, deny code, deciding write) for REST callers (bloxbean/yano#153).
      */
     @Override public AdmissionResult validate(AppMessage source) {
+        return validate(source, null);
+    }
+
+    /**
+     * ADR-059 addition 16: the same admission, with the committed tip's timestamp and the source component's
+     * namespaced committed reader handed to its kernel ({@link TransitionKernel#admit(Object, AdmissionContext)}).
+     */
+    @Override public AdmissionResult validateForBlock(AppMessage source, AdmissionContext context) {
+        return validate(source, Objects.requireNonNull(context, "context"));
+    }
+
+    private AdmissionResult validate(AppMessage source, AdmissionContext admission) {
         String component = ingress.get(source.getTopic());
         if (component == null) return AdmissionResult.reject("UNKNOWN_BINDING_SOURCE");
         try {
@@ -161,14 +174,17 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
                 && !TopicRuleViews.acceptsTopicSchema(program.kernel(component).commands())) {
             return AdmissionResult.reject("TOPIC_SCHEMA_INCOMPATIBLE");
         }
-        return validateKernel(program.kernel(component), component, source);
+        AdmissionContext componentAdmission = admission == null ? null : admission.withCommittedState(
+                CompositeStateKeys.componentReader(component, admission.committedState()));
+        return validateKernel(program.kernel(component), component, source, componentAdmission);
     }
 
     /**
      * Decoding failures are bad input; failures in the stateless admission implementation are not. An accepted
      * command then passes the component's static rules, which may read its write view.
      */
-    private <C> AdmissionResult validateKernel(TransitionKernel<C, ?> kernel, String component, AppMessage source) {
+    private <C> AdmissionResult validateKernel(TransitionKernel<C, ?> kernel, String component, AppMessage source,
+                                               AdmissionContext admission) {
         byte[] body = source.getBody();
         var codec = kernel.codec();
         C command;
@@ -177,8 +193,9 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
         } catch (RuntimeException malformed) {
             return AdmissionResult.reject("MALFORMED_SOURCE_COMMAND");
         }
-        AdmissionResult admitted = Objects.requireNonNull(kernel.admit(command),
-                "kernel returned null stateless admission");
+        AdmissionResult admitted = Objects.requireNonNull(
+                admission == null ? kernel.admit(command) : kernel.admit(command, admission),
+                admission == null ? "kernel returned null stateless admission" : "kernel returned null admission");
         if (!admitted.isAccepted()) return admitted;
         return program.rules().advisory(component, source, program.ir().limits(), () -> kernel.ruleWrites(command));
     }
@@ -193,11 +210,11 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
     @Override public void apply(AppBlockExecutionContext execution, CompositeWorkflowContext context) {
         var limits = program.ir().limits();
         Work work = new Work(limits.maxExpressionWorkPerBlock(), limits.maxDerivedPerBlock());
-        Work after = drainAfterEvents(execution.block(), context, work);
+        Work after = drainAfterEvents(execution, context, work);
         int visible = 0;
         for (AppMessage source : execution.messages()) {
             int index = execution.originalMessageIndex(visible++);
-            cascade(source, TransitionContext.of(execution.block(), index, source), context, work, null);
+            cascade(source, TransitionContext.of(execution.block(), index, source), context, work, null, execution);
         }
         context.workflowState().delete(WORK_KEY);
         context.workflowState().delete(EXPRESSION_KEY);
@@ -220,7 +237,8 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
      *
      * @return the share's counters, for diagnostics
      */
-    private Work drainAfterEvents(AppBlock block, CompositeWorkflowContext context, Work work) {
+    private Work drainAfterEvents(AppBlockExecutionContext execution, CompositeWorkflowContext context, Work work) {
+        AppBlock block = execution.block();
         var limits = program.ir().limits();
         List<String> order = program.ir().components().stream().map(BindingIrV1.Component::id).toList();
         boolean pending = false;
@@ -259,7 +277,7 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
                                                 + entry.workflowGeneration()));
                 Work ownerShare = shares.computeIfAbsent(entry.workflowGeneration(),
                         generation -> owner.afterShare(effects));
-                Outcome outcome = owner.afterCascade(component, entry, block, context, ownerShare, ran++ == 0);
+                Outcome outcome = owner.afterCascade(component, entry, execution, context, ownerShare, ran++ == 0);
                 if (outcome == Outcome.DEFERRED) break drain;
                 AfterCommitEvents.remove(store, entry);
                 drained++;
@@ -304,11 +322,12 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
     }
 
     /** One queued event as a cascade source: its stored origin's sender, the draining block's height and time. */
-    private Outcome afterCascade(String component, AfterCommitEvents.Entry entry, AppBlock block,
+    private Outcome afterCascade(String component, AfterCommitEvents.Entry entry, AppBlockExecutionContext execution,
                                  CompositeWorkflowContext context, Work share, boolean first) {
         if (!generations.containsKey(component)) {
             throw new IllegalStateException("after-commit entry names a component outside its generation");
         }
+        AppBlock block = execution.block();
         byte[] id = afterSourceId(component, entry.eventId());
         String topic = program.ir().components().stream().filter(candidate -> candidate.id().equals(component))
                 .findFirst().orElseThrow().ingressTopic();
@@ -318,7 +337,8 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
                 .authProof(new byte[0]).build();
         TransitionContext origin = new TransitionContext(block.height(), block.timestamp(), entry.origin().index(),
                 id, topic, sender);
-        return cascade(source, origin, context, share, new After(component, entry.transitionEvent(), first));
+        return cascade(source, origin, context, share, new After(component, entry.transitionEvent(), first),
+                execution);
     }
 
     /**
@@ -354,7 +374,7 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
     }
 
     private Outcome cascade(AppMessage source, TransitionContext origin, CompositeWorkflowContext context, Work work,
-                            After after) {
+                            After after, AppBlockExecutionContext execution) {
         String component = after != null ? after.component : ingress.get(source.getTopic());
         if (component == null) throw new IllegalStateException("source route is not declared");
         var limits = program.ir().limits();
@@ -594,10 +614,14 @@ public final class EventBindingWorkflow implements CompositeWorkflow {
         }
         // Receipt encoding is part of approval, never a fallible operation after component commits.
         // No broad catch surrounds commit: remaining failures are infrastructure/invariant failures.
+        // ADR-059 §7 framework addition 15, ADR-066 D7 (r16): only an approved cascade commits, plan by plan, and each
+        // plan's outcome records are emitted with its writes, in plan order, under its component's id (the workflow's
+        // view is unscoped, so it is scoped once per plan). A rejected cascade commits and emits nothing.
         if (failure == null) {
             for (Planned plan : plans) {
                 ComponentGeneration generation = generations.get(plan.step.component);
-                TransitionPlans.commit(plan.plan, context.state(generation), context.effects(generation));
+                TransitionPlans.commit(plan.plan, context.state(generation), context.effects(generation),
+                        execution.withOutcomeSource(plan.step.component).outcomes());
             }
         }
         context.workflowState().put(WORK_KEY, ByteBuffer.allocate(4).putInt(work.derived).array());

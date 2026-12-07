@@ -1,8 +1,10 @@
 package org.yanoproject.x.composite;
 
+import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
 import org.yanoproject.x.composite.bindings.EventBindingWorkflow;
 import org.yanoproject.x.composite.contracts.AggregateQueryCodecV1;
 import org.yanoproject.x.composite.contracts.BindingIrV1;
+import org.yanoproject.x.framework.api.appchain.AdmissionContext;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
 import org.yanoproject.x.framework.api.appchain.AppCapabilityIds;
@@ -25,6 +27,7 @@ import org.yanoproject.x.framework.api.appchain.effects.FxResultBody;
 import org.yanoproject.x.framework.api.appchain.effects.ResultPolicy;
 import org.yanoproject.x.framework.api.appchain.l1view.L1Observation;
 import org.yanoproject.x.framework.api.appchain.proof.ProofSubjectProvider;
+import org.yanoproject.x.framework.api.appchain.publication.DisclosureRule;
 import org.yanoproject.x.framework.api.appchain.snapshot.AuthenticatedSnapshotSeriesDescriptorV1;
 import org.yanoproject.x.framework.api.appchain.snapshot.AuthenticatedSnapshotSourceCommitmentV1;
 import org.yanoproject.x.framework.api.appchain.topics.TopicKeys;
@@ -42,9 +45,10 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.OptionalLong;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
+import java.util.function.Function;
 
 /** Deterministic routing, isolation, query, and effect-ownership boundary. */
 public final class CompositeStateMachine implements AppStateMachine {
@@ -168,6 +172,13 @@ public final class CompositeStateMachine implements AppStateMachine {
         for (CompositeProfileCatalog.Entry entry : catalog.entries()) {
             List<ComponentBinding> bindings = new ArrayList<>(entry.machines().size());
             for (int index = 0; index < entry.machines().size(); index++) {
+                if (entry.machines().get(index) instanceof CompositeStateMachine) {
+                    // Fable F-2 (ADR-059 M4a): one composite level owns the outcome buffer, the retention and the
+                    // disclosure rules; a nested composite would re-scope its components' records and rules.
+                    throw new IllegalArgumentException("composite component "
+                            + entry.profile().components().get(index).componentId()
+                            + " is itself a composite state machine: nesting composites is not supported");
+                }
                 ComponentBinding binding = new ComponentBinding(
                         entry.profile().components().get(index), entry.machines().get(index));
                 bindings.add(binding);
@@ -293,31 +304,41 @@ public final class CompositeStateMachine implements AppStateMachine {
     public AdmissionResult validate(
             com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage message
     ) {
-        return validateAgainstRuntime(message, runtimeFor(profileBytes), 1, false, null);
+        return validateAgainstRuntime(message, runtimeFor(profileBytes), 1, null);
     }
 
     @Override
     public AdmissionResult validateForBlock(
-            com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage message,
+            AppMessage message,
             long candidateHeight,
             AppStateReader committedState
     ) {
         if (candidateHeight < 1) {
             return AdmissionResult.reject("Invalid composite candidate height");
         }
+        return validateForBlock(message, new AdmissionContext(candidateHeight, committedState, 0));
+    }
+
+    /**
+     * ADR-059 addition 16: components see the context over their own namespace; workflows get the composite's
+     * committed view and namespace it per component themselves.
+     */
+    @Override
+    public AdmissionResult validateForBlock(
+            AppMessage message,
+            AdmissionContext context
+    ) {
         RuntimeEntry runtime = governance != null
-                ? runtimeFor(governance.profileForCandidateHeight(candidateHeight, committedState))
+                ? runtimeFor(governance.profileForCandidateHeight(context.candidateHeight(), context.committedState()))
                 : runtimeFor(profileBytes);
-        return validateAgainstRuntime(
-                message, runtime, candidateHeight, true, committedState);
+        return validateAgainstRuntime(message, runtime, context.candidateHeight(), context);
     }
 
     private AdmissionResult validateAgainstRuntime(
-            com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage message,
+            AppMessage message,
             RuntimeEntry runtime,
             long candidateHeight,
-            boolean candidateAware,
-            AppStateReader committedState
+            AdmissionContext admission
     ) {
         String topic = message.getTopic();
         if (FxResultBody.TOPIC.equals(topic)) {
@@ -346,20 +367,17 @@ public final class CompositeStateMachine implements AppStateMachine {
             return AdmissionResult.reject("Unknown composite message topic");
         }
         for (ComponentBinding candidate : candidates) {
-            AdmissionResult result = candidateAware
-                    ? candidate.product().validateForBlock(
-                    snapshot(message), candidateHeight,
-                    NamespacedStateViews.reader(
-                            candidate.descriptor().componentId(), committedState))
+            AdmissionResult result = admission != null
+                    ? candidate.product().validateForBlock(snapshot(message), admission.withCommittedState(
+                    NamespacedStateViews.reader(candidate.descriptor().componentId(), admission.committedState())))
                     : candidate.product().validate(snapshot(message));
             if (!result.isAccepted()) {
                 return result;
             }
         }
         for (WorkflowBinding workflow : workflowCandidates) {
-            AdmissionResult result = candidateAware
-                    ? workflow.product().validateForBlock(
-                    snapshot(message), candidateHeight)
+            AdmissionResult result = admission != null
+                    ? workflow.product().validateForBlock(snapshot(message), admission)
                     : workflow.product().validate(snapshot(message));
             if (!result.isAccepted()) {
                 return result;
@@ -387,7 +405,9 @@ public final class CompositeStateMachine implements AppStateMachine {
             }
             List<Integer> routed = routeIndexes(
                     context, descriptor.topics()::contains);
-            AppBlockExecutionContext route = context.routeToMessageIndexes(routed);
+            // ADR-059 addition 15: a component's outcome records carry its component id as their source.
+            AppBlockExecutionContext route = context.routeToMessageIndexes(routed)
+                    .withOutcomeSource(descriptor.componentId());
             // ADR-066 D8, framework item 7: the active profile's subscribed after-commit events, set per block.
             var subscription = afterCommitSubscription(runtime, descriptor.componentId(), block.height());
             if (subscription.isPresent()) route = route.withAfterCommitSubscription(subscription.get());
@@ -488,6 +508,70 @@ public final class CompositeStateMachine implements AppStateMachine {
             if (floor.isPresent() && (lowest.isEmpty() || floor.getAsLong() < lowest.getAsLong())) lowest = floor;
         }
         return lowest;
+    }
+
+    /**
+     * ADR-059 addition 15: the largest outcome retention a component of the genesis-selected profile declares, each
+     * read through its own namespace; empty when none declares one. One leaf holds every component's records of a
+     * block, so it lives as long as the longest-lived component needs. The value is genesis-pinned: governance
+     * refuses an activation that would change it, and dormant catalog entries never contribute.
+     */
+    @Override
+    public OptionalLong outcomeRetentionMs(AppStateReader committedState) {
+        RuntimeEntry genesis = runtimeFor(profileBytes);
+        return CompositeOutcomePins.retention(genesis.profile().components(), productsOf(genesis), committedState);
+    }
+
+    /**
+     * ADR-059 addition 13: the genesis-selected profile's disclosure rules, each component's scoped to its id. Like
+     * the retention, an activation may not change them.
+     */
+    @Override
+    public List<DisclosureRule> publicStatePrefixes() {
+        RuntimeEntry genesis = runtimeFor(profileBytes);
+        return List.copyOf(CompositeOutcomePins.disclosure(genesis.profile().components(), productsOf(genesis)));
+    }
+
+    /**
+     * ADR-059 D8g §7: the smallest checkpoint interval a component of the genesis-selected profile declares; empty
+     * when none publishes. One chain has one anchor thread, so it has one checkpoint rule.
+     */
+    @Override
+    public OptionalLong publicationCheckpointIntervalBlocks() {
+        OptionalLong smallest = OptionalLong.empty();
+        for (ComponentBinding component : runtimeFor(profileBytes).components()) {
+            OptionalLong interval = Objects.requireNonNull(component.product().publicationCheckpointIntervalBlocks(),
+                    "component publicationCheckpointIntervalBlocks");
+            if (interval.isPresent() && (smallest.isEmpty() || interval.getAsLong() < smallest.getAsLong())) {
+                smallest = interval;
+            }
+        }
+        return smallest;
+    }
+
+    /** ADR-059 D8g §7 (trigger c): the lowest hint any component names, each read through its own namespace. */
+    @Override
+    public OptionalLong anchorTargetHint(AppStateReader committedState, AppStateReader anchoredState,
+                                         long anchoredHeight) {
+        OptionalLong lowest = OptionalLong.empty();
+        for (ComponentBinding component : runtimeForState(committedState).components()) {
+            OptionalLong hint = Objects.requireNonNull(component.product().anchorTargetHint(
+                    NamespacedStateViews.reader(component.descriptor().componentId(), committedState),
+                    NamespacedStateViews.reader(component.descriptor().componentId(), anchoredState),
+                    anchoredHeight), "component anchorTargetHint");
+            if (hint.isPresent() && hint.getAsLong() > anchoredHeight
+                    && (lowest.isEmpty() || hint.getAsLong() < lowest.getAsLong())) {
+                lowest = hint;
+            }
+        }
+        return lowest;
+    }
+
+    private static Function<ComponentDescriptor, AppStateMachine> productsOf(
+            RuntimeEntry runtime) {
+        Map<ComponentDescriptor, AppStateMachine> products = new LinkedHashMap<>();
+        runtime.components().forEach(binding -> products.put(binding.descriptor(), binding.product()));
+        return products::get;
     }
 
     @Override
@@ -657,7 +741,9 @@ public final class CompositeStateMachine implements AppStateMachine {
                 .orElseThrow(() -> new IllegalStateException(
                         "composite effect owner references an unavailable generation: " + generation));
         ComponentDescriptor descriptor = component.descriptor();
-        component.product().onEffectResult(context.routeToMessageIndexes(List.of()), result,
+        // ADR-059 addition 15: outcomes from a component's effect callback carry its id, as in apply.
+        component.product().onEffectResult(context.routeToMessageIndexes(List.of())
+                        .withOutcomeSource(descriptor.componentId()), result,
                 NamespacedStateViews.writer(descriptor.componentId(), writer),
                 new OwnedEmitter(block.height(), descriptor, writer, effects));
         writer.delete(ownerKey);

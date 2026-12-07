@@ -50,10 +50,26 @@ public final class AppChainConfigParser {
             "anchor-profile.pinned.commitment-profile",
             "anchor-profile.pinned.format-fingerprint");
 
+    /**
+     * This node's state publication for the chain's anchor (ADR-059 framework addition 12): node configuration,
+     * never consensus.
+     */
+    public static final String ANCHOR_PUBLICATION_PREFIX = "anchor.publication.";
+    public static final Set<String> ANCHOR_PUBLICATION_KEYS = Set.of(
+            "anchor.publication.enabled",
+            "anchor.publication.stores",
+            "anchor.publication.min-retrievable",
+            "anchor.publication.mirror",
+            "anchor.publication.publish-timeout-ms",
+            "anchor.publication.verify-timeout-ms");
+    /** Store targets, {@code state-publication-stores.<type>.targets.<alias>.<field>}: an open plugin namespace. */
+    public static final String STATE_PUBLICATION_STORES_PREFIX = "state-publication-stores.";
+
     private static final List<String> DYNAMIC_PREFIXES = List.of(
             "sinks.", "zk.", "machines.", "state.", "sequencer.", "membership.",
             "observation.", "observations.", "consensus.", "observers.", "transport.", "effects.", "capabilities.",
-            "block-time.", ANCHOR_PROFILE_PREFIX, TopicChainSettings.PREFIX);
+            "block-time.", ANCHOR_PROFILE_PREFIX, TopicChainSettings.PREFIX, ANCHOR_PUBLICATION_PREFIX,
+            STATE_PUBLICATION_STORES_PREFIX);
 
     /*
      * Narrow ownership domains whose complete key set is parsed and parity-tested by Yano.
@@ -65,6 +81,7 @@ public final class AppChainConfigParser {
                     AppChainConsensusProfile.BLOCK_MAX_BACKWARD_SKEW_SETTING),
             TopicChainSettings.PREFIX, TopicChainSettings.KEYS,
             ANCHOR_PROFILE_PREFIX, ANCHOR_PROFILE_KEYS,
+            ANCHOR_PUBLICATION_PREFIX, ANCHOR_PUBLICATION_KEYS,
             "state.", Set.of(
                     StateCommitmentIdentity.PROFILE_SETTING,
                     StateCommitmentIdentity.FINGERPRINT_SETTING,

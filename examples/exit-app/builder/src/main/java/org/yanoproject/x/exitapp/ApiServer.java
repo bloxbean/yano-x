@@ -58,6 +58,13 @@ public final class ApiServer {
 
     private static final ObjectMapper JSON = new ObjectMapper();
 
+    /**
+     * Where this builder's proofs come from besides an uploaded snapshot (ADR-059 D8g §7): configured nodes, and the
+     * state rebuilt from published data.
+     */
+    public record Sources(boolean nodes, Optional<PublishedState> published) {
+    }
+
     /** A JSON response. */
     public record Response(int status, JsonNode body) {
     }
@@ -80,6 +87,7 @@ public final class ApiServer {
     private final String version;
     private final Semaphore heavy;
     private final Optional<WebUi> ui;
+    private final Sources sources;
     private final Object statusLock = new Object();
     private CachedStatus statusCache;
     private CompletableFuture<JsonNode> statusInFlight;
@@ -92,6 +100,13 @@ public final class ApiServer {
 
     /** {@code ui}: the web UI served at {@code /}; empty serves the API only. */
     ApiServer(ExitPlanner planner, Nodes nodes, String version, int concurrency, Optional<WebUi> ui) {
+        this(planner, nodes, version, concurrency, ui, new Sources(nodes.configured(), Optional.empty()));
+    }
+
+    /** {@code sources}: what {@code nodes} reads from, for the page's trust facts. */
+    ApiServer(ExitPlanner planner, Nodes nodes, String version, int concurrency, Optional<WebUi> ui,
+              Sources sources) {
+        this.sources = sources;
         this.ui = ui;
         this.planner = planner;
         this.discovery = new Discovery(planner);
@@ -335,6 +350,18 @@ public final class ApiServer {
         ObjectNode out = (ObjectNode) JSON.valueToTree(deployment.manifest());
         out.put("builderVersion", version);
         out.put("trustLabel", TRUST_LABEL);
+        DataAvailabilityMode da = deployment.dataAvailability();
+        ObjectNode availability = out.putObject("dataAvailabilityLabel");
+        availability.put("mode", da.wire());
+        availability.put("label", da.label());
+        availability.put("meaning", da.meaning());
+        availability.put("checkpointIntervalBlocks", deployment.checkpointIntervalBlocks());
+        deployment.dataAvailabilityNotices().forEach(availability.withArray("notices")::add);
+        ObjectNode proofSources = out.putObject("proofSources");
+        proofSources.put("snapshot", true);
+        proofSources.put("nodes", sources.nodes());
+        proofSources.put("published", sources.published().isPresent());
+        sources.published().ifPresent(state -> proofSources.set("publishedStatus", state.status()));
         ObjectNode allow = out.putObject("allowLists");
         hexArray(allow.putArray("scriptOutputAddresses"), deployment.scriptOutputAddresses());
         hexArray(allow.putArray("smartWalletPaymentScriptHashes"), deployment.smartWalletPaymentScriptHashes());

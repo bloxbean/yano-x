@@ -41,7 +41,10 @@ import java.util.Set;
  *              (ADR-065 D13; present only with an open vault, so a dedicated-only INFO payload is unchanged)
  * asset-payments/account    account_id(28)            -> [account_record / h'', [* [vault_id, exit_leaf / h'']],
  *                                                           [* [grant, [* [vault_id, used_u64]]]]]
- * asset-payments/receipt    intent_id(32)             -> [receipt / h'']
+ * asset-payments/intent-used intent_id(32)            -> [used_marker / h'']   (until the marker is pruned)
+ * asset-payments/data-availability h''               -> [mode, label, checkpoint_interval_blocks, receipts_retention]
+ *                                                           (ADR-059 D8g §9: genesis-derived only, so every member
+ *                                                           answers alike; node-local notices are the domain API's)
  * asset-payments/intent-claim intent_id(32)           -> [claim_id / h'']   (accepted withdrawals only)
  * asset-payments/claim      claim_id(32)              -> [claim_leaf / h'', claim_status / h'', in_open_batch]
  * asset-payments/claims-of  [account_id, before, limit] -> [[* [sequence, claim_leaf, claim_status, in_open_batch]],
@@ -61,7 +64,13 @@ import java.util.Set;
 final class PaymentsViewQueries {
     static final String INFO = "asset-payments/info";
     static final String ACCOUNT = "asset-payments/account";
-    static final String RECEIPT = "asset-payments/receipt";
+    /**
+     * ADR-059 D14 (r28): the intent's single-use marker. Receipts are outcome records, which the domain API reads
+     * through the node's outcome index, never from state.
+     */
+    static final String INTENT_USED = "asset-payments/intent-used";
+    /** ADR-059 D8g §9, D18 (r28): the trust label's data-availability field and the genesis settings behind it. */
+    static final String DATA_AVAILABILITY = "asset-payments/data-availability";
     static final String CLAIM = "asset-payments/claim";
     static final String CLAIMS_OF = "asset-payments/claims-of";
     static final String INTENT_CLAIM = "asset-payments/intent-claim";
@@ -90,7 +99,8 @@ final class PaymentsViewQueries {
         return switch (path) {
             case INFO -> Optional.of(info(state));
             case ACCOUNT -> Optional.of(account(state, account(request)));
-            case RECEIPT -> Optional.of(single(state.get(AssetPaymentsContract.receiptKey(Hash32.of(request)))));
+            case INTENT_USED -> Optional.of(single(state.get(AssetPaymentsContract.usedKey(Hash32.of(request)))));
+            case DATA_AVAILABILITY -> Optional.of(dataAvailability());
             case CLAIM -> Optional.of(claim(state, Hash32.of(request)));
             case CLAIMS_OF -> Optional.of(claimsOf(state, request));
             case INTENT_CLAIM ->
@@ -120,6 +130,12 @@ final class PaymentsViewQueries {
                 state.get(AssetPaymentsContract.domainStatusKey()), settings.depositDatumBounds(),
                 BigInteger.valueOf(settings.settlement().minQueuedVaultLovelace()),
                 settings.openVault().map(OpenVaultView::of)).encode();
+    }
+
+    private byte[] dataAvailability() {
+        DataAvailability da = settings.dataAvailability();
+        return new DataAvailabilityView(da.mode().wire(), da.mode().label(), da.checkpointIntervalBlocks(),
+                da.retentionText()).encode();
     }
 
     private byte[] account(AssetAccounts.Store state, byte[] accountId) {
@@ -363,6 +379,27 @@ final class PaymentsViewQueries {
                             (int) AssetCbor.uintLong(items.get(9))),
                     AssetCbor.uint(items.get(10), Quantities.MAX_U64),
                     items.size() == 12 ? Optional.of(OpenVaultView.decode(items.get(11))) : Optional.empty());
+        }
+    }
+
+    /**
+     * ADR-059 D8g §9, D18 (r28): the data-availability field of the trust label, from genesis settings only, so the
+     * committed query is deterministic. The notices about this node's own stores are added by the domain API.
+     */
+    record DataAvailabilityView(String mode, String label, long checkpointIntervalBlocks, String receiptsRetention) {
+        byte[] encode() {
+            Array out = new Array();
+            out.add(new UnicodeString(mode));
+            out.add(new UnicodeString(label));
+            out.add(AssetCbor.uint(checkpointIntervalBlocks));
+            out.add(new UnicodeString(receiptsRetention));
+            return AssetCbor.encode(out);
+        }
+
+        static DataAvailabilityView decode(byte[] payload) {
+            List<DataItem> items = AssetCbor.decodeArray(payload, 4).getDataItems();
+            return new DataAvailabilityView(AssetCbor.text(items.get(0), 32), AssetCbor.text(items.get(1), 32),
+                    AssetCbor.uintLong(items.get(2)), AssetCbor.text(items.get(3), 24));
         }
     }
 

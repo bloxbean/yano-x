@@ -167,6 +167,40 @@ public final class BlockfrostL1 implements L1 {
     }
 
     @Override
+    public Optional<List<ResolvedOutput>> referenceInputs(Hash32 txId) {
+        HttpResponse<String> response = get("txs/" + txId.hex() + "/utxos");
+        if (response.statusCode() == 404) return Optional.empty();
+        JsonNode tx = json(response, "txs/utxos");
+        List<ResolvedOutput> out = new ArrayList<>();
+        for (JsonNode input : tx.path("inputs")) {
+            if (input.path("reference").asBoolean(false)) out.add(resolve(input, null));
+        }
+        return Optional.of(out);
+    }
+
+    /**
+     * {@code txs/{hash}/metadata/cbor}: each row's {@code metadata} (CBOR hex), or the older {@code cbor_metadata}
+     * ({@code \\x}-prefixed hex). Empty when the API does not serve the route.
+     */
+    @Override
+    public Optional<List<Metadatum>> transactionMetadata(Hash32 txId) {
+        try {
+            HttpResponse<String> response = get("txs/" + txId.hex() + "/metadata/cbor");
+            if (response.statusCode() != 200) return Optional.empty();
+            List<Metadatum> rows = new ArrayList<>();
+            for (JsonNode row : JSON.readTree(response.body())) {
+                String hex = row.hasNonNull("metadata") ? row.get("metadata").asText()
+                        : row.path("cbor_metadata").asText("");
+                if (hex.startsWith("\\x")) hex = hex.substring(2);
+                rows.add(new Metadatum(row.path("label").asText(), Codec.HEX.parseHex(hex)));
+            }
+            return Optional.of(rows);
+        } catch (RuntimeException | java.io.IOException unavailable) {
+            return Optional.empty();
+        }
+    }
+
+    @Override
     public Optional<byte[]> transactionCbor(Hash32 txId) {
         try {
             // A non-200 answer (404 from an API without the route, or for a transaction it does not have yet) means

@@ -106,7 +106,19 @@ final class OwnerAssembly {
      * The assembly of a node started at {@code startedAtMs} on the slot clock {@code slots}, persisting TTLs to
      * {@code ttlFile} when given.
      */
+    /** An assembly whose start tip is taken to be its start slot (the wall clock's). */
     OwnerAssembly(long startedAtMs, AssetSettlementSettings.SlotClock slots, Optional<Path> ttlFile) {
+        this(startedAtMs, slots, ttlFile, OptionalLong.of(slots.slotAt(startedAtMs)));
+    }
+
+    /**
+     * With the applied L1 tip this node read at its start, when it could (Codex R1): the no-file grace then also waits
+     * one window past it, since an L1 whose time runs ahead of the wall clock carried the TTLs of the previous run.
+     * Unreadable at the start, the first tip a pass reads takes its place.
+     */
+    OwnerAssembly(long startedAtMs, AssetSettlementSettings.SlotClock slots, Optional<Path> ttlFile,
+                  OptionalLong startTip) {
+        this.firstTip = startTip.orElse(-1);
         this.startedAtMs = startedAtMs;
         this.startSlot = slots.slotAt(startedAtMs);
         this.maxWindowSlots = ceilDiv(AssetSettlementSettings.MAX_VALIDITY_WINDOW_MS, slots.slotLengthMs());
@@ -138,22 +150,28 @@ final class OwnerAssembly {
         }
     }
 
+    /** The applied tip at the start, or the first one read (Codex R1): L1 time may run ahead of the wall clock. */
+    private volatile long firstTip;
+
     /**
      * True during the startup grace: until the applied L1 view is past the TTL slot persisted before the start, or,
      * without a valid one, until both the longest permitted window plus the slack has passed and the applied tip is
-     * past the start slot plus the longest permitted window. A view whose tip cannot be read keeps the grace.
+     * past the later of the start slot and the first applied tip read, plus the longest permitted window (a transaction
+     * submitted before the restart may carry a TTL up to one window past the L1 tip of its time, whatever the wall
+     * clock said). A view whose tip cannot be read keeps the grace.
      */
     boolean warmingUp(long nowMs, NodeL1View l1) {
         if (ready) return false;
         OptionalLong applied = l1.appliedTipSlot();
         if (applied.isEmpty()) return true;
         long tip = applied.getAsLong();
+        if (firstTip < 0) firstTip = tip;
         boolean over;
         if (persistedTtl.isPresent() && valid(persistedTtl.getAsLong(), tip)) {
             over = tip > persistedTtl.getAsLong();
         } else {
             over = nowMs >= startedAtMs + AssetSettlementSettings.MAX_VALIDITY_WINDOW_MS + SLACK_MS
-                    && tip > startSlot + maxWindowSlots;
+                    && tip > Math.max(startSlot, firstTip) + maxWindowSlots;
         }
         if (over) ready = true;
         return !over;

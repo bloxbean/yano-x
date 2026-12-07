@@ -71,6 +71,12 @@ class ApiServerTest {
                 assertThat(v.path("kind").asText()).isEqualTo("DEDICATED"));
         assertThat(manifest.path("allowLists").path("scriptOutputAddresses")).hasSize(4);
         assertThat(manifest.path("trustLabel").asText()).isEqualTo("FEDERATED_COSIGNED_WITH_ESCAPE_HATCH");
+        // ADR-059 D8g §9 (r28): a manifest without the mode says so; the builder states its own proof sources.
+        assertThat(manifest.path("dataAvailabilityLabel").path("label").asText()).isEqualTo("UNSTATED");
+        assertThat(manifest.path("dataAvailabilityLabel").path("checkpointIntervalBlocks").asLong())
+                .isEqualTo(86_400);
+        assertThat(manifest.path("proofSources").path("snapshot").asBoolean()).isTrue();
+        assertThat(manifest.path("proofSources").path("published").asBoolean()).isFalse();
     }
 
     @Test

@@ -149,16 +149,26 @@ class AssetPaymentsKernelTest {
         // The decision wrote nothing to its view.
         assertThat(same(view.state, ledger.ledger.state)).isTrue();
         var plan = ((TransitionDecision.Approved) decision).plan();
-        assertThat(plan.receipts()).hasSize(1);
+        // ADR-059 r28: the receipt is the plan's one outcome record, never a state write.
+        assertThat(plan.receipts()).isEmpty();
+        assertThat(plan.outcomes()).singleElement().satisfies(outcome -> {
+            assertThat(outcome.lookupKey()).isEqualTo(intentId(transfer).bytes());
+            assertThat(PaymentsRecords.ReceiptV1.decode(outcome.body()).outcome())
+                    .isEqualTo(PaymentsRecords.Outcome.ACCEPTED);
+        });
         assertThat(plan.consumptions()).anyMatch(write -> java.util.Arrays.equals(write.key(),
                 AssetPaymentsContract.usedKey(intentId(transfer))));
         assertThat(plan.effects()).isEmpty();
+        java.util.List<byte[]> emitted = new java.util.ArrayList<>();
         TransitionPlans.commit(plan, view, new AppEffectEmitter() {
             @Override public EffectId emit(EffectIntent intent) { throw new AssertionError("no effect"); }
             @Override public long pendingCount() { return 0; }
-        });
+        }, (key, body) -> emitted.add(body));
+        assertThat(emitted).singleElement().isEqualTo(plan.outcomes().getFirst().body());
         ledger.block(message);
         assertThat(ledger.chain.reason(transfer)).isEmpty();
+        assertThat(ledger.ledger.blockOutcomes).singleElement().satisfies(record ->
+                assertThat(record.body()).isEqualTo(plan.outcomes().getFirst().body()));
         assertThat(view.state.keySet()).isEqualTo(ledger.ledger.state.keySet());
         view.state.forEach((key, value) -> assertThat(value).as(key).isEqualTo(ledger.ledger.state.get(key)));
         Map<String, Object> values = kernel.ruleFactValues(decode(message), context, facts);
@@ -328,7 +338,7 @@ class AssetPaymentsKernelTest {
             TransitionPlans.commit(plan, overlay, new AppEffectEmitter() {
                 @Override public EffectId emit(EffectIntent effect) { throw new AssertionError("no effect"); }
                 @Override public long pendingCount() { return 0; }
-            });
+            }, (key, body) -> { });
         }
         ledger.block(one, two);
         assertThat(ledger.chain.reason(first)).isEmpty();

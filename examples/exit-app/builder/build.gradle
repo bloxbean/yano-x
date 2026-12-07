@@ -24,6 +24,8 @@ dependencies {
     implementation libs.cardano.client.backend.blockfrost
     implementation libs.cbor
     implementation project(':sdk:proof-contracts')
+    // ADR-059 D8g §7 (r28): --published rebuilds the root in use from L1 and published data (the rebuild client).
+    implementation project(':framework:publication')
     // MPF absence proofs are normalized with the client SDK's converter, as the QA tool does.
     implementation project(':sdk:client')
     // The applied exit-mode, forced-inbox and dedicated-vault validators (derivation checks and witness scripts).
@@ -33,6 +35,9 @@ dependencies {
     runtimeOnly libs.slf4j.reload4j
 
     testImplementation files(project(':capabilities:asset-gateway-cardano-support').sourceSets.test.output)
+    // ADR-059 D8g §7 completeness: the exporter's own disclosure matcher, and the ledger's rules and query views
+    // that published data serves.
+    testImplementation project(':ledgers:asset-payments:ledger')
     testImplementation project(':capabilities:asset-gateway-onchain')
     testImplementation libs.julc.vm.java
 }

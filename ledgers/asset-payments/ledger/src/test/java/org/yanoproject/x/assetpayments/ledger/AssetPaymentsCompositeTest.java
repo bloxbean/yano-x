@@ -109,7 +109,38 @@ class AssetPaymentsCompositeTest {
         assertThat(chain.balance(alice)).isEqualTo(60);
         // The denied intent consumed nothing: no single-use marker, no ledger receipt.
         assertThat(chain.payments(AssetPaymentsContract.usedKey(intentId(above)))).isEmpty();
-        assertThat(chain.payments(AssetPaymentsContract.receiptKey(intentId(above)))).isEmpty();
+        assertThat(chain.paymentsReceipt(intentId(above))).isEmpty();
+        // ADR-059 r28: the accepted cascade emitted its receipt, under the component id.
+        assertThat(chain.paymentsReceipt(intentId(within))).get().extracting(PaymentsRecords.ReceiptV1::outcome)
+                .isEqualTo(PaymentsRecords.Outcome.ACCEPTED);
+    }
+
+    /**
+     * ADR-059 addition 16 (R26): composite ingress admission authenticates against the payments component's own
+     * namespaced committed state and refuses an intent only once the committed tip is past its notAfterMs.
+     */
+    @Test
+    void ingressAdmissionReadsTheComponentsNamespaceAndTheTip() {
+        Composite chain = new Composite(BindingIrV1.Limits.DEFAULT, false);
+        chain.fund(this);
+        IntentEnvelopeV1 pay = transfer(alice, bob, 5);
+        AppMessage message = chain.intent(owner(alice, pay));
+        long tip = T0 + chain.height * 1_000;
+        assertThat(chain.machine.validateForBlock(message, new org.yanoproject.x.framework.api.appchain
+                .AdmissionContext(chain.height + 1, chain.writer(), tip)).isAccepted()).isTrue();
+        var late = chain.machine.validateForBlock(message, new org.yanoproject.x.framework.api.appchain
+                .AdmissionContext(chain.height + 1, chain.writer(), EXPIRY + 1));
+        assertThat(late.reason()).isEqualTo("EXPIRED");
+        // An account the component never registered is refused: the kernel reads only the component's own keys.
+        TestWallet carol = TestWallet.of(3);
+        var unknown = chain.machine.validateForBlock(chain.intent(owner(carol, transfer(carol, bob, 1))),
+                new org.yanoproject.x.framework.api.appchain.AdmissionContext(chain.height + 1, chain.writer(), tip));
+        assertThat(unknown.reason()).isEqualTo("UNAUTHENTICATED");
+        chain.block(message);
+        assertThat(chain.paymentsReceipt(intentId(pay))).isPresent();
+        var replay = chain.machine.validateForBlock(message, new org.yanoproject.x.framework.api.appchain
+                .AdmissionContext(chain.height + 1, chain.writer(), tip + 1_000));
+        assertThat(replay.reason()).isEqualTo("REPLAYED");
     }
 
     @Test
@@ -138,7 +169,8 @@ class AssetPaymentsCompositeTest {
         assertThat(chain.record(intentId(pay).bytes())).isPresent();
         assertThat(chain.balance(bob)).isEqualTo(30);
         // The derived payment was verified as a direct submission: its ledger receipt names alice.
-        assertThat(chain.payments(AssetPaymentsContract.receiptKey(intentId(pay)))).isPresent();
+        assertThat(chain.paymentsReceipt(intentId(pay))).get().extracting(PaymentsRecords.ReceiptV1::accountId)
+                .isEqualTo(alice.accountId());
     }
 
     /** I64: a refused derived payment rejects the cascade and consumes nothing; the intent stays submittable. */
@@ -148,12 +180,15 @@ class AssetPaymentsCompositeTest {
         chain.fund(this);
         IntentEnvelopeV1 tooMuch = transfer(bob, alice, 5);
         AppMessage held = chain.hold(owner(bob, tooMuch));
+        int before = chain.outcomes.size();
         chain.block(held);
         BindingReceiptV1 receipt = chain.receipt(held);
         assertThat(receipt.accepted()).isFalse();
         assertThat(receipt.code()).isEqualTo("INSUFFICIENT_BALANCE");
         assertThat(chain.payments(AssetPaymentsContract.usedKey(intentId(tooMuch)))).isEmpty();
-        assertThat(chain.payments(AssetPaymentsContract.receiptKey(intentId(tooMuch)))).isEmpty();
+        // The rejected cascade emitted nothing, not even the holder step's records.
+        assertThat(chain.paymentsReceipt(intentId(tooMuch))).isEmpty();
+        assertThat(chain.outcomes).hasSize(before);
         // Nothing of the cascade committed: the holder's own write is gone too.
         assertThat(chain.state.keySet()).noneMatch(key -> key.startsWith(hex(CompositeStateKeys.componentKey(
                 "holder", "held/".getBytes(StandardCharsets.US_ASCII)))));
@@ -783,7 +818,22 @@ class AssetPaymentsCompositeTest {
             height++;
             AppBlock block = new AppBlock(1, CHAIN, height, new byte[32], height, new byte[32], T0 + height * 1_000,
                     new byte[32], new byte[32], List.of(messages), new byte[32], FinalityCert.empty());
-            machine.apply(AppBlockExecutionContext.fromValidatedBlock(block), writer(), effects);
+            // ADR-059 addition 15: the runtime's outcome buffer, with the composite's id as the outer source.
+            var buffer = new org.yanoproject.x.framework.api.appchain.outcomes.OutcomeBuffer(height);
+            machine.apply(AppBlockExecutionContext.fromValidatedBlock(block).withOutcomes(buffer, machine.id()),
+                    writer(), effects);
+            outcomes.addAll(buffer.records());
+        }
+
+        /** Every outcome record the chain's blocks emitted, in order. */
+        final List<org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1> outcomes = new ArrayList<>();
+
+        /** ADR-059 D14 (r28): the payments component's receipt of an intent, an outcome record, never a state key. */
+        Optional<PaymentsRecords.ReceiptV1> paymentsReceipt(Hash32 intentId) {
+            assertThat(payments(AssetPaymentsContract.receiptKey(intentId))).isEmpty();
+            return outcomes.stream().filter(record -> record.source().equals("payments")
+                            && Arrays.equals(record.lookupKey(), intentId.bytes())).findFirst()
+                    .map(record -> PaymentsRecords.ReceiptV1.decode(record.body()));
         }
 
         AppStateWriter writer() {

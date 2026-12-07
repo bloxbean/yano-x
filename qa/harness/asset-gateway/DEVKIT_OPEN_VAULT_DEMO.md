@@ -174,7 +174,8 @@ settings with the relayer on again.
   (`EXIT_DELAY_FLOOR`, ADR-059 D8e), and the ledger's `exit-delay-ms` is bounded to [6 h, 30 d]. The refusal above is
   the live part.
 - **The exit-mode drill.** `EXIT` is terminal. The heartbeat, forced-request and pause timeouts the scripts accept are
-  at least 24 hours. The in-memory exit-mode tests cover the freeze and the `EXIT` actions:
+  at least 24 hours. `devkit-exit-mode-demo.sh` runs drills (1)–(11) on a private Yano devnet L1 whose time advances
+  on request (`DEVKIT_EXIT_MODE_DEMO.md`). The in-memory exit-mode tests cover the freeze and the `EXIT` actions:
   - `AssetPaymentsOpenVaultTest` and `AssetPaymentsOpenVaultConformanceTest` (`ledgers/asset-payments/ledger`);
   - `OpenVaultSettlementRuntimeTest` (`capabilities/asset-gateway-cardano`);
   - the open-vault conformance suites in `capabilities/asset-gateway-onchain`.

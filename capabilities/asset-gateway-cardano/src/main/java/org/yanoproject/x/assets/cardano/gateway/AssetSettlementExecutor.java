@@ -404,7 +404,7 @@ final class AssetSettlementExecutor implements AppEffectExecutor {
         boolean held = !pendingSpends.isEmpty();
         List<ResolvedOutput> funding = wallet.funding(l1.at(wallet.address()), pendingSpends);
         if (funding.isEmpty()) return outcome(EffectExecution.retry(WAIT_FOR_ANCHOR), "no fee wallet funds");
-        long slot = settings.slots().slotAt(clock.getAsLong());
+        long slot = NodeL1View.buildSlot(settings.slots(), clock.getAsLong(), l1);
         PayoutTxBuilder.Context context = new PayoutTxBuilder.Context(pins, vaultUtxos,
                 shardInput.get(), anchor.get().output(), exitMode.get(), scriptRefs,
                 new PayoutTxBuilder.Funding(funding, wallet.address()), Math.max(0, slot - 60),

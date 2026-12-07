@@ -83,6 +83,15 @@ final class NodeL1View {
     }
 
     /**
+     * The slot a transaction built now starts from: the later of the wall clock's slot and the applied L1 tip, so an
+     * L1 whose slot time runs ahead of the wall clock (a devnet time advance) still includes it; the wall clock alone
+     * while the tip cannot be read.
+     */
+    static long buildSlot(AssetSettlementSettings.SlotClock slots, long nowMs, NodeL1View l1) {
+        return Math.max(slots.slotAt(nowMs), l1.appliedTipSlot().orElse(0));
+    }
+
+    /**
      * Whether the view has ever held {@code outpoint}, spent or unspent: the output of a transaction it applied. The
      * host's point reads answer empty on a failure too, so an empty answer is {@link Read#ABSENT} only while the
      * applied tip can be read, and {@link Read#UNKNOWN} otherwise.

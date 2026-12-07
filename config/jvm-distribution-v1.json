@@ -15,6 +15,7 @@
     "org.yanoproject.x.ipfs",
     "org.yanoproject.x.kafka",
     "org.yanoproject.x.objectstore.s3",
+    "org.yanoproject.x.publication.file",
     "org.yanoproject.x.role-workflow",
     "org.yanoproject.x.showcase",
     "org.yanoproject.x.stdlib"
