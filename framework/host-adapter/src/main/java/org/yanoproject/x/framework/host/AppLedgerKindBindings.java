@@ -83,6 +83,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.BiFunction;
@@ -697,6 +698,12 @@ public final class AppLedgerKindBindings {
         public Map<String, Object> operationalStatus() {
             Map<String, Object> values = scope.call(delegate::operationalStatus);
             return FacadeSupport.snapshotStatus(values, scope);
+        }
+
+        @Override
+        public OptionalLong proofRetentionFloor(AppStateReader committedState) {
+            return Objects.requireNonNull(scope.call(() -> delegate.proofRetentionFloor(committedState)),
+                    "AppStateMachine.proofRetentionFloor() must not return null");
         }
 
         @Override

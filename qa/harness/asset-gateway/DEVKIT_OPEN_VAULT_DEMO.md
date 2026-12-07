@@ -94,20 +94,44 @@ These `gw` commands let a user take their funds out with their own key, from L1 
 every proof against the anchored or frozen root, so the node cannot redirect funds. Wrong data can still make a
 command refuse, or a submitted transaction fail and cost its collateral. Without `submit` a command only builds and
 prints. A refusal prints `{"refused": "<reason>"}`, exits 3 and submits nothing. `exit-claim` prints the claim's
-recipient and amounts before it signs.
+recipient and amounts before it signs. Point `GW_APP` and `GW_PROOFS` at the same node (your own). Commands such as
+`frozen-snapshot` read committed records from `GW_APP` and proofs from `GW_PROOFS`, and a lagging second node only
+makes them refuse.
 
-The exit-mode ways out still depend on a node that serves the frozen root and the shard sets. The `EnterExitMode`
-builder, frozen-root proof retention and rebuilding shard sets from L1 history are planned for the next PR (module
-README, "The user's trustless way out").
+Shard sets are rebuilt from L1 history alone (the L1 node's `txs/{hash}/utxos`), so balance exits and claim exits
+need no node index. Proofs can come from a file saved earlier with `frozen-snapshot` (`GW_PROOFS=file:<file>`), so
+the exit-mode ways out need no operator node at all once that file exists. A pruning node keeps every proof from the
+frozen height on once the ledger has recorded exit mode. Proof pruning is off by default. If you enable it on a chain
+with an exit-mode thread, also set `state.proof-pruning.l1-stable-anchor-floor=true`, so the proofs under the live
+anchor (relayed and user exits, the censored trigger) are never pruned before exit mode.
 
 | Command | When it works |
 |---|---|
 | `gw exit-mode` | Always: prints `NORMAL`, or `EXIT` with the frozen height and root. |
 | `gw refund-released <tx#ix> [submit]` | `NORMAL`. The deposit was released (`RELEASE_DEPOSIT`) and an anchor covers the release. |
 | `gw exit-claim <claimId> <feeWallet> [submit]` | `NORMAL`: the claim is `RESERVED` and anchored, its exit delay (at least 6 h) has elapsed, and the anchored status is `ACTIVE`. `EXIT`: the claim is a reserved user withdrawal in the frozen root. Anyone may pay the fee; the claim's recipient is paid. |
-| `gw balance-exit <lane> <user> [submit]` | `EXIT`: the user's exit leaf of the lane is in the frozen root, and the user's key is its holder key. |
+| `gw balance-exit <lane> <user> [holderAccountId] [submit]` | `EXIT`: the account's exit leaf of the lane is in the frozen root, and the user's key is its holder key. The account defaults to the user's own; after an owner rotation name the stable account id. |
+| `gw accept-proved <lane> <feeWallet> [submit]` | Either mode: up to 12 outstanding deposits of the lane with `CREDITED` records (frozen root in `EXIT`) become lane custody. The batch is halved on a transaction limit or short funding. Anyone may submit it. |
+| `gw consolidate <lane> <feeWallet> [maxInputs] [submit]` | `EXIT`: merges up to `maxInputs` (default 8) of the lane's smallest accepted custody outputs into one. Run it when `balance-exit` refuses for fragmented custody. Anyone may submit it. |
 | `gw refund-uncredited <tx#ix> [submit]` | `EXIT`: the deposit's record is `UNCREDITED` in the frozen root. |
 | `gw refund-absent <tx#ix> [submit]` | `EXIT`: the deposit has no record in the frozen root. |
+| `gw enter-exit-mode stale <feeWallet> [submit]` | `NORMAL`: the live anchor has not moved for `heartbeatTimeoutMs` (72 h here). Anyone may submit it. |
+| `gw enter-exit-mode censored <tx#ix> <feeWallet> [submit]` | `NORMAL`: the forced request at `<tx#ix>` is past `forcedDeadlineMs` (72 h) in L1 time and in the live anchor's time, and its record is proved absent under the live anchor's root. |
+| `gw enter-exit-mode paused <feeWallet> [submit]` | `NORMAL`: the anchored status is `PAUSED` or `HALTED` since at least `maxPauseMs` (7 d). |
+| `gw frozen-snapshot <file> <user>[=<accountId>][,...] <name\|unit\|vault:0\|vault:1\|request:tx#ix>...` | A node serves the frozen height (`EXIT`) or the live anchor's height (`NORMAL`; take it again after each anchor). Saves the status leaf, the holders' exit leaves of those lanes and dedicated vaults, their reserved claims, their refundable deposits' records or absences, every outstanding deposit record of those lanes and vaults, and the records of the named pending forced requests. The dedicated-vault commands (`exit-claim`, `balance-exit 0\|1`, `accept-proved 0\|1`, `refund-*`) then run from the file too. Any proof that cannot be fetched or checked aborts it, and the file is left unchanged. |
+| `gw shard-set <shard> [maxSteps]` | Always: the open shard's paid ids rebuilt from L1 history, checked against its live root. It replays only from the last verified set in `$GW_DIR/shard-sets/` while that set is still on the thread. |
+| `gw forced-withdraw <holder>[=<accountIdHex>] <vault\|lane> <amount\|ALL> [requester] [payout] [submit]` | `NORMAL`: mints an R1 forced request of the holder's account, funded and signed by the requester (default the holder); the claim pays the payout wallet (default the requester), printed before submitting. After an owner rotation, name the account with `=<accountIdHex>` and sign with the new key's wallet. The ledger records it `RESERVED` with the claim a withdrawal would reserve, or `REJECTED(reason)`. |
+| `gw forced-release <tx#ix> [requester] [submit]` | `NORMAL`: the ADR-065 D18 request for a held open-vault deposit (`VaultId` = its `DepositId`, `ALL`); recorded `RELEASED`, then `refund-released`. |
+| `gw forced-status <requestId>` | Always: the request's `forced/<requestId>` record and its proof key, from the payments route `forced/{request_id}`. |
+| `gw forced-burn <requestId> [feeWallet] [submit]` | `NORMAL`: an anchor covers the record (its inclusion proof); `EXIT`: always. Burns the token, refunds its min-ADA to the requester, and the observed burn prunes the record. |
+
+The requester funds and signs its request alone, from outputs of its own key's enterprise address. For a stake-key
+account (credential kind 1) that is the enterprise address whose payment credential is the stake key hash: move a
+little ADA there first; a base address's outputs are locked by its payment key, which is not the account's key.
+
+`devkit-open-vault-demo.sh forced` (after `drill`) runs the forced-request steps: a forced withdrawal `RESERVED` then
+`PAID`, a `REJECTED(NOT_OWNER)` request, a D18 forced release then `RefundReleased`, and every request's burn pruning
+its record; evidence in `RUN/forced.log`.
 
 The full preconditions are in the module README (`capabilities/asset-gateway-cardano/README.md`, "The user's
 trustless way out").
@@ -125,6 +149,24 @@ What was run live on this chain:
 
 `UserExitsTest` (`capabilities/asset-gateway-cardano-support`) builds every one of these transactions and evaluates it
 against the applied scripts on both backends. It covers the exit-mode ones, which a devnet cannot reach.
+`EnterExitModeTest` evaluates each trigger's `EnterExitMode` against the applied exit-mode thread validator, and uses
+its `EXIT` continuation for balance and claim exits on both backends. `ShardHistoryTest` rebuilds a shard set from
+the recorded history of real claim exits and a balance exit, and refuses tampered histories.
+
+### Demonstrating a user-run Exit live
+
+Node B relays every matured reserved claim with a proof `Exit` (`exit-relayer.enabled=true`, every 20 s). So the
+exit-only claim the drill reserves in step 10 is paid by B about a minute after its 6 h delay, not by the user. To
+show the user's own `exit-claim` instead, restart node B with its relayer off before the claim matures:
+
+```bash
+source qa/harness/asset-gateway/m4-lib.sh   # with the same DIST, RUN, ports, CHAIN and GW_KEYSET as start
+stop_node b; GW_B_RELAYS=false start_node b app
+```
+
+Then, after the maturity time the drill prints, run `gw exit-claim <claimId> <feeWallet> submit`. Any wallet with a
+pure-ADA output can pay the fee. The claim still pays its own recipient. A later plain `start` regenerates node B's
+settings with the relayer on again.
 
 ## Not run on DevKit
 

@@ -82,6 +82,7 @@ class OpenVaultPinnedAnchorTest {
         }
         settings.put(E + "exit-mode.policy-id", OpenVaultFixture.EXIT_POLICY);
         settings.put(E + "exit-mode.script-hash", OpenVaultFixture.EXIT_SCRIPT);
+        settings.put(E + "forced-inbox.policy-id", OpenVaultFixture.INBOX_POLICY);
         OpenVaultFixture.ANCHOR_IDENTITY.forEach((key, value) -> settings.put(E + "anchor." + key, value));
         return settings;
     }

@@ -31,6 +31,62 @@ final class StagedStore implements AssetAccounts.Store {
         };
     }
 
+    /**
+     * A failure of the chain's state store itself (a read, a write or a commit), as opposed to an error in the data a
+     * transition interprets. It carries the store's own exception, which the handler rethrows, so the block's
+     * application fails as a whole and is retried; no handler's input-error catch can mistake it for bad L1 content.
+     */
+    static final class StoreFailure extends RuntimeException {
+        private final RuntimeException original;
+
+        StoreFailure(RuntimeException original) {
+            super(original.getMessage(), original, false, false);
+            this.original = original;
+        }
+
+        RuntimeException original() {
+            return original;
+        }
+    }
+
+    /** {@code store} with every exception it raises wrapped in {@link StoreFailure}. */
+    static AssetAccounts.Store guarded(AssetAccounts.Store store) {
+        return new AssetAccounts.Store() {
+            @Override
+            public Optional<byte[]> get(byte[] key) {
+                try {
+                    return store.get(key);
+                } catch (StoreFailure failure) {
+                    throw failure;
+                } catch (RuntimeException failure) {
+                    throw new StoreFailure(failure);
+                }
+            }
+
+            @Override
+            public void put(byte[] key, byte[] value) {
+                try {
+                    store.put(key, value);
+                } catch (StoreFailure failure) {
+                    throw failure;
+                } catch (RuntimeException failure) {
+                    throw new StoreFailure(failure);
+                }
+            }
+
+            @Override
+            public void delete(byte[] key) {
+                try {
+                    store.delete(key);
+                } catch (StoreFailure failure) {
+                    throw failure;
+                } catch (RuntimeException failure) {
+                    throw new StoreFailure(failure);
+                }
+            }
+        };
+    }
+
     /** A read-only store over committed state; any write is a programming error. */
     static AssetAccounts.Store readOnly(AppStateReader reader) {
         return new AssetAccounts.Store() {

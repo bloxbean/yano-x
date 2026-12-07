@@ -21,6 +21,7 @@ import java.math.BigInteger;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
@@ -124,8 +125,36 @@ public final class UserExits {
     public static PayoutTxBuilder.Built exitClaim(PayoutTxBuilder.Context context, ClaimLeafV1 leaf,
                                                   ClaimStatus status, long anchorHeight, StateProof.Source proofs,
                                                   ShardMirror mirror, long l1TimeMs, TransactionEvaluator evaluator) {
-        VaultPins pins = context.pins();
-        Mode mode = mode(context.exitMode());
+        if (context.pins().programmable().isPresent()) {
+            throw new IllegalArgumentException("a CIP-113 vault exits through ProgrammableUserExits");
+        }
+        ExitProofs proved = exitClaimProofs(context.pins(), mode(context.exitMode()), leaf, status, anchorHeight,
+                proofs, mirror, l1TimeMs);
+        // The vault inputs are the smallest set covering the claim, largest first, up to the context's bound; the
+        // transaction's evaluated budget and size decide whether they fit.
+        try {
+            return PayoutTxBuilder.exit(context, List.of(leaf), List.of(proved.claim()), proved.status(), mirror,
+                    evaluator);
+        } catch (PayoutTxBuilder.LimitExceeded tooLarge) {
+            throw new Refused("the claim needs more vault custody inputs than one transaction can carry ("
+                    + tooLarge.getMessage() + "); in exit mode, merge the custody first with consolidate");
+        } catch (PayoutTxBuilder.CustodyShort uncovered) {
+            throw new Refused("the vault's accepted custody does not cover this claim: accept its CREDITED deposits"
+                    + " first with accept-proved (permissionless), then retry");
+        }
+    }
+
+    /** The proofs an {@code Exit} of one claim carries once every precondition passed. */
+    record ExitProofs(StateProof claim, StateProof status) {
+    }
+
+    /**
+     * The preconditions of the {@code Exit} of one claim, the same for every custody kind (see {@link #exitClaim}),
+     * and the proofs its redeemer carries: the claim's leaf and the domain status leaf under the proved root.
+     */
+    static ExitProofs exitClaimProofs(VaultPins pins, Mode mode, ClaimLeafV1 leaf, ClaimStatus status,
+                                      long anchorHeight, StateProof.Source proofs, ShardMirror mirror,
+                                      long l1TimeMs) {
         String claim = "claim " + leaf.claimId().hex();
         if (!leaf.vaultId().equals(pins.vaultId())) {
             throw new Refused(claim + " belongs to vault " + leaf.vaultId().hex() + ", not " + pins.vaultId().hex());
@@ -176,7 +205,7 @@ public final class UserExits {
                         + Instant.ofEpochMilli(saturatedAdd(matured, pins.maxPauseMs())) : ""));
             }
         }
-        return PayoutTxBuilder.exit(context, List.of(leaf), List.of(proof), statusProof, mirror, evaluator);
+        return new ExitProofs(proof, statusProof);
     }
 
     // ------------------------------------------------------------------ balance-exit
@@ -213,14 +242,89 @@ public final class UserExits {
         if (mirror.contains(org.yanoproject.x.assets.contracts.GatewayIds.escapeNullifier(pins.vaultId(), holderId))) {
             throw new Refused("this balance has already exited: its escape nullifier is on L1");
         }
-        return OpenVaultTxBuilder.balanceExit(context, lane, new OpenVaultTxBuilder.ExitLeaf(holderId, leaf, recipient),
-                custody, shardInput, mirror, frozenProofs, maxVaultInputs, evaluator);
+        try {
+            return OpenVaultTxBuilder.balanceExit(context, lane, new OpenVaultTxBuilder.ExitLeaf(holderId, leaf,
+                    recipient), custody, shardInput, mirror, frozenProofs, maxVaultInputs, evaluator);
+        } catch (PayoutTxBuilder.LimitExceeded fragmented) {
+            throw new Refused("the lane's accepted custody is too fragmented for one balance exit ("
+                    + fragmented.getMessage() + "): merge it first with consolidate (permissionless in exit mode),"
+                    + " then retry");
+        } catch (PayoutTxBuilder.CustodyShort uncovered) {
+            throw new Refused("the lane's accepted custody does not cover this balance: accept its CREDITED deposits"
+                    + " first with accept-proved (permissionless), then retry");
+        }
+    }
+
+    /**
+     * {@code Consolidate} (EXIT, ADR-059 D8g §4, ADR-065 D16): merges up to {@code maxInputs} of the lane's smallest
+     * accepted custody outputs into one continuation, so a balance exit or claim exit is not blocked by fragmented
+     * custody. Permissionless: only the fee payer signs, and the merged value stays in the lane.
+     */
+    public static OpenVaultTxBuilder.Built consolidate(OpenVaultTxBuilder.Context context, AssetId lane,
+                                                       List<ResolvedOutput> custody, int maxInputs,
+                                                       TransactionEvaluator evaluator) {
+        requireExit(context.exitMode(), "consolidate");
+        if (maxInputs < 2) throw new Refused("consolidate merges at least two outputs: maxInputs must be 2 or more");
+        VaultPins pins = context.pins().lane(lane);
+        List<ResolvedOutput> fragments = custody.stream().filter(out -> PayoutTxBuilder.accepted(out, pins))
+                .sorted(Comparator.comparing((ResolvedOutput out) -> out.quantityOf(lane))
+                        .thenComparing(ResolvedOutput::lovelace).thenComparing(ResolvedOutput::outpoint))
+                .limit(maxInputs).toList();
+        if (fragments.size() < 2) {
+            throw new Refused("lane " + pins.vaultId().hex() + " has fewer than two accepted custody outputs: nothing"
+                    + " to consolidate");
+        }
+        try {
+            return OpenVaultTxBuilder.consolidate(context, lane, fragments, evaluator);
+        } catch (PayoutTxBuilder.LimitExceeded tooMany) {
+            throw new Refused("merging " + fragments.size() + " outputs exceeds a transaction limit ("
+                    + tooMany.getMessage() + "): pass a smaller maxInputs");
+        }
     }
 
     /** The shard a {@code BalanceExit} of {@code holderId} in {@code lane} inserts its escape nullifier into. */
     public static int balanceExitShard(OpenVaultPins pins, AssetId lane, byte[] holderId) {
         return SettlementBatchV1.shardOf(org.yanoproject.x.assets.contracts.GatewayIds.escapeNullifier(
                 pins.laneId(lane), holderId));
+    }
+
+    // ------------------------------------------------------------------ accept-proved
+
+    /**
+     * The permissionless proved {@code Accept} (ADR-059 D8f) of {@code deposits}, unaccepted deposits of the lane of
+     * {@code context.pins()} whose records are {@code CREDITED}: it turns them into accepted custody, so a
+     * {@code BalanceExit} or {@code Exit} of that lane is not short of custody while the operators are offline. In
+     * {@code EXIT} the records are proved under the frozen root ({@link #frozenProofs}) and no anchor is referenced
+     * ({@code context.anchor()} null); in {@code NORMAL} under the referenced anchor's root. It needs no signature but
+     * the fee payer's and pays nobody: the deposits merge into one lane continuation.
+     */
+    public static AcceptTxBuilder.Built acceptProved(AcceptTxBuilder.Context context, List<ResolvedOutput> deposits,
+                                                     StateProof.Source proofs, TransactionEvaluator evaluator) {
+        Mode mode = mode(context.exitMode());
+        VaultPins pins = context.pins();
+        if (deposits.isEmpty()) throw new Refused("accept-proved needs at least one deposit");
+        if (deposits.size() > AcceptTxBuilder.MAX_PROVED) {
+            throw new Refused("a proved Accept merges at most " + AcceptTxBuilder.MAX_PROVED + " deposits");
+        }
+        if (mode.exit() == (context.anchor() != null)) {
+            throw new Refused(mode.exit() ? "in exit mode a proved Accept proves under the frozen root and references"
+                    + " no anchor" : "before exit mode a proved Accept proves under the referenced live anchor");
+        }
+        for (ResolvedOutput deposit : deposits) {
+            if (!AcceptTxBuilder.depositShaped(deposit, pins)) {
+                throw new Refused("output " + deposit.outpoint() + " is not an unaccepted deposit of vault "
+                        + pins.vaultId().hex());
+            }
+            Hash32 depositId = AcceptTxBuilder.depositId(pins, deposit.outpoint());
+            byte[] key = AcceptTxBuilder.depositKey(pins, depositId);
+            if (proofs.inclusion(key).isEmpty()) {
+                throw new Refused("no proof of deposit " + depositId.hex() + "'s record at the "
+                        + (mode.exit() ? "frozen root (height " + mode.frozenHeight() + ")" : "anchored root")
+                        + ": it was never credited (refund it instead), or this source cannot prove it; ask another"
+                        + " node or use a snapshot");
+            }
+        }
+        return AcceptTxBuilder.proved(context, deposits, proofs, evaluator);
     }
 
     // ------------------------------------------------------------------ refunds in exit mode
@@ -250,11 +354,29 @@ public final class UserExits {
         MpfNormalizedNonMembershipProof proof = absence.orElseThrow(() -> new Refused("no absence proof of the"
                 + " deposit's record at the frozen root (height " + mode.frozenHeight() + "): the record exists (use"
                 + " refund-uncredited) or this node cannot prove it"));
-        if (!Arrays.equals(proof.key(), key) || !Arrays.equals(proof.stateRoot(), mode.frozenRoot())
-                || !proof.verify()) {
+        if (!provesAbsent(proof, key, mode.frozenRoot())) {
             throw new Refused("the absence proof is not of this deposit's record key at the frozen root");
         }
         return OpenVaultTxBuilder.refundAbsent(context, deposit, absenceData(proof), evaluator);
+    }
+
+    /** True when {@code proof} proves {@code key} absent under {@code root}. */
+    public static boolean provesAbsent(MpfNormalizedNonMembershipProof proof, byte[] key, byte[] root) {
+        try {
+            return Arrays.equals(proof.key(), key) && Arrays.equals(proof.stateRoot(), root) && proof.verify();
+        } catch (RuntimeException malformed) {
+            return false;
+        }
+    }
+
+    /**
+     * True when the raw Shelley address {@code recipient} pays the key {@code keyHash} on {@code networkId}: its payment
+     * credential is that key, whatever its stake part. A claim found this way is paid to its exact proved recipient.
+     */
+    public static boolean paysKey(byte[] recipient, byte[] keyHash, int networkId) {
+        return recipient != null && recipient.length >= 29 && (recipient[0] & 0x0f) == networkId
+                && ResolvedOutput.paymentCredential(recipient)
+                .filter(credential -> !credential.script() && Arrays.equals(credential.hash(), keyHash)).isPresent();
     }
 
     /** {@code AbsenceProof} as the scripts read it: the seven-field layout of the on-chain verifier. */
@@ -272,7 +394,7 @@ public final class UserExits {
 
     // ------------------------------------------------------------------ helpers
 
-    private static Mode requireExit(ResolvedOutput exitModeThread, String action) {
+    static Mode requireExit(ResolvedOutput exitModeThread, String action) {
         Mode mode = mode(exitModeThread);
         if (!mode.exit()) {
             throw new Refused(action + " runs only after the domain entered exit mode, and the exit-mode thread is"
@@ -286,12 +408,12 @@ public final class UserExits {
         return OpenVaultTxBuilder.depositId(pins, deposit);
     }
 
-    private static long saturatedAdd(long left, long right) {
+    static long saturatedAdd(long left, long right) {
         long sum = left + right;
         return ((left ^ sum) & (right ^ sum)) < 0 ? Long.MAX_VALUE : sum;
     }
 
-    private static byte[] concat(byte[] left, byte[] right) {
+    static byte[] concat(byte[] left, byte[] right) {
         byte[] out = Arrays.copyOf(left, left.length + right.length);
         System.arraycopy(right, 0, out, left.length, right.length);
         return out;

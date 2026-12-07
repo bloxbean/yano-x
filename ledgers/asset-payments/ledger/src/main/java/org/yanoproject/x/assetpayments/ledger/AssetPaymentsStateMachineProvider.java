@@ -1,5 +1,7 @@
 package org.yanoproject.x.assetpayments.ledger;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.yanoproject.x.assetpayments.contracts.AssetPaymentsContract;
 import org.yanoproject.x.assets.contracts.SettlementBatchV1;
 import org.yanoproject.x.framework.api.appchain.AppChainConsensusProfile;
@@ -7,6 +9,9 @@ import org.yanoproject.x.framework.api.appchain.AppChainMembershipView;
 import org.yanoproject.x.framework.api.appchain.AppStateMachine;
 import org.yanoproject.x.framework.api.appchain.AppStateMachineContext;
 import org.yanoproject.x.framework.api.appchain.AppStateMachineProvider;
+
+import java.util.Map;
+import java.util.Optional;
 
 /**
  * Service-loaded provider of the {@code asset-payments} state machine (ADR-059 D14). Selected by a
@@ -24,6 +29,25 @@ public final class AssetPaymentsStateMachineProvider implements AppStateMachineP
         return AssetPaymentsContract.STATE_MACHINE_ID;
     }
 
+    private static final Logger LOG = LoggerFactory.getLogger(AssetPaymentsStateMachineProvider.class);
+
+    /**
+     * The doctor check of proof retention (ADR-059 D8b, D8g §7; node-local, never consensus): a chain with the
+     * escape hatch (an exit-mode observer) whose node prunes MPF proofs without the L1-stable anchor floor can stop
+     * serving the proofs that relayed exits and the user's exits prove under an anchored or frozen root.
+     */
+    static Optional<String> pruningWarning(AssetPaymentsSettings settings, Map<String, String> chainSettings) {
+        boolean pruning = "true".equalsIgnoreCase(chainSettings.getOrDefault("state.proof-pruning.enabled", "false")
+                .trim());
+        boolean floor = "true".equalsIgnoreCase(chainSettings.getOrDefault(
+                "state.proof-pruning.l1-stable-anchor-floor", "false").trim());
+        if (settings.exitModeTopic().isEmpty() || !pruning || floor) return Optional.empty();
+        return Optional.of("asset-payments: state.proof-pruning.enabled=true without"
+                + " state.proof-pruning.l1-stable-anchor-floor=true: this node can prune the proofs under the live"
+                + " anchor's root that Exit relaying and user exits need; set the floor (ADR-059 D8b), or leave proof"
+                + " pruning off. Once exit mode is recorded, the frozen height is kept either way (D8g §7).");
+    }
+
     @Override
     public AppStateMachine create() {
         throw new IllegalArgumentException("asset-payments requires its machines.asset-payments.* configuration");
@@ -31,9 +55,13 @@ public final class AssetPaymentsStateMachineProvider implements AppStateMachineP
 
     @Override
     public AppStateMachine create(AppStateMachineContext context) {
-        AssetPaymentsSettings settings = AssetPaymentsSettings.parse(context.chainId(), context.settings());
         AppChainConsensusProfile profile = context.consensusProfile().orElseThrow(() ->
                 new IllegalArgumentException("asset-payments requires the chain's consensus profile"));
+        // ADR-059 D8g R5: the depth term on every node, the cadence term only where this node anchors (R8); the plugin
+        // settings carry neither.
+        AssetPaymentsSettings settings = AssetPaymentsSettings.parse(context.chainId(), context.settings(),
+                new AssetPaymentsSettings.FrameworkTiming(profile.l1StabilityDepth(), context.anchorMaxIntervalMs()));
+        pruningWarning(settings, context.settings()).ifPresent(warning -> LOG.warn("{}", warning));
         if (profile.l1StabilityDepth() < settings.minStabilityDepth()) {
             throw new IllegalArgumentException("asset-payments requires l1.stability-depth >= "
                     + settings.minStabilityDepth());

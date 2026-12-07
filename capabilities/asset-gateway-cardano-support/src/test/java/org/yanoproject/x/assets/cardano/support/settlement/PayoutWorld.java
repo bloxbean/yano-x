@@ -9,6 +9,9 @@ import com.bloxbean.cardano.client.api.model.EvaluationResult;
 import com.bloxbean.cardano.client.api.model.Utxo;
 import com.bloxbean.cardano.client.crypto.Blake2bUtil;
 import com.bloxbean.cardano.client.crypto.KeyGenUtil;
+import com.bloxbean.cardano.client.plutus.spec.BigIntPlutusData;
+import com.bloxbean.cardano.client.plutus.spec.BytesPlutusData;
+import com.bloxbean.cardano.client.plutus.spec.ConstrPlutusData;
 import com.bloxbean.cardano.client.plutus.spec.PlutusScript;
 import com.bloxbean.cardano.client.plutus.spec.PlutusV3Script;
 import com.bloxbean.cardano.vds.core.api.NodeStore;
@@ -121,7 +124,7 @@ final class PayoutWorld {
     final ResolvedOutput[] shards = new ResolvedOutput[16];
     final ShardMirror[] mirrors = new ShardMirror[16];
     ResolvedOutput anchor;
-    final ResolvedOutput exitMode;
+    ResolvedOutput exitMode;
     final ResolvedOutput vaultRef;
     final ResolvedOutput shardRef;
     final ResolvedOutput fee;
@@ -209,6 +212,20 @@ final class PayoutWorld {
         anchorHeight = height;
         utxos.remove(anchor.outpoint());
         anchor = add(anchorOutput(outpoint(0x63, (int) (height % 1000)), state.root(), height));
+    }
+
+    /** Moves the exit-mode thread to {@code EXIT(root, height, ms)}, freezing the anchored state as it now is. */
+    void enterExitMode() {
+        utxos.remove(exitMode.outpoint());
+        com.bloxbean.cardano.client.plutus.spec.PlutusData exit = ConstrPlutusData.of(1,
+                BytesPlutusData.of(state.root()), BigIntPlutusData.of(anchorHeight),
+                BigIntPlutusData.of(NOW_MS - HOUR));
+        try {
+            exitMode = add(new ResolvedOutput(outpoint(0x64, 1), exitMode.address(), exitMode.lovelace(),
+                    new TreeMap<>(exitMode.assets()), Optional.of(exit.serializeToBytes()), Optional.empty()));
+        } catch (Exception failure) {
+            throw new IllegalStateException(failure);
+        }
     }
 
     // ------------------------------------------------------------------ deposits (Accept, D8f)
@@ -322,6 +339,17 @@ final class PayoutWorld {
 
     /** The julc phase-2 evaluator over this world's UTxOs and scripts. */
     JulcTransactionEvaluator evaluator() {
+        return evaluator(PARAMS);
+    }
+
+    /** The vault and shard scripts by hash, as a reference-script supplier would serve them. */
+    Map<String, PlutusScript> scripts() {
+        return Map.of(HexFormat.of().formatHex(vaultHash), vaultScript, HexFormat.of().formatHex(shardHash),
+                shardScript);
+    }
+
+    /** julc's phase-2 evaluator over this world's outputs and scripts, under {@code pp}. */
+    JulcTransactionEvaluator evaluator(ProtocolParams pp) {
         UtxoSupplier supplier = new UtxoSupplier() {
             @Override
             public List<Utxo> getPage(String address, Integer count, Integer page, OrderEnum order) {
@@ -334,9 +362,8 @@ final class PayoutWorld {
                 return Optional.ofNullable(out).map(PayoutTxBuilder::utxo);
             }
         };
-        ProtocolParamsSupplier params = () -> PARAMS;
-        Map<String, PlutusScript> scripts = Map.of(HexFormat.of().formatHex(vaultHash), vaultScript,
-                HexFormat.of().formatHex(shardHash), shardScript);
+        ProtocolParamsSupplier params = () -> pp;
+        Map<String, PlutusScript> scripts = scripts();
         return new JulcTransactionEvaluator(supplier, params, hash -> Optional.ofNullable(scripts.get(hash)), SLOTS);
     }
 
@@ -366,6 +393,11 @@ final class PayoutWorld {
             spent.assets().forEach((asset, quantity) -> balance.merge(asset.toString(), quantity, BigInteger::add));
         }
         balance.merge("lovelace", body.getFee().negate(), BigInteger::add);
+        if (body.getWithdrawals() != null) {
+            for (var withdrawal : body.getWithdrawals()) {
+                balance.merge("lovelace", withdrawal.getCoin(), BigInteger::add);
+            }
+        }
         for (var out : body.getOutputs()) {
             balance.merge("lovelace", out.getValue().getCoin().negate(), BigInteger::add);
             if (out.getValue().getMultiAssets() == null) continue;
@@ -473,7 +505,7 @@ final class PayoutWorld {
         }
     }
 
-    private static byte[] continuationDatum() {
+    static byte[] continuationDatum() {
         return cat(new byte[] {(byte) 0xd8, 0x7a, (byte) 0x81, (byte) 0x80});
     }
 

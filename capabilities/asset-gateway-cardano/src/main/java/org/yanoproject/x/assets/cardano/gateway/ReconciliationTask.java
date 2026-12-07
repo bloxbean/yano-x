@@ -2,6 +2,7 @@ package org.yanoproject.x.assets.cardano.gateway;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.yanoproject.x.assets.cardano.support.settlement.NodeStateProofs;
 import org.yanoproject.x.assets.cardano.support.settlement.ExitRelayer;
 import org.yanoproject.x.assets.cardano.support.settlement.OpenVaultPins;
 import org.yanoproject.x.assets.cardano.support.settlement.PayoutTxBuilder;
@@ -75,6 +76,7 @@ final class ReconciliationTask {
     /** ADR-065: the open vault, reconciled per listed lane with one open-vault bucket; empty without one. */
     private final Optional<AssetSettlementSettings> openVault;
     private List<String> lastDoctor = List.of();
+    private final Optional<NodeStateProofs.AtHeight> proofs;
     /** The per-address safety cap of the pinned L1 read (Q48, O20). */
     private final long maxAddressOutputs;
 
@@ -85,6 +87,14 @@ final class ReconciliationTask {
 
     ReconciliationTask(NodeL1View l1, CommittedClaims committed, List<VaultPins> vaults, Optional<Path> reportFile,
                        LongSupplier clock, Optional<AssetSettlementSettings> openVault) {
+        this(l1, committed, vaults, reportFile, clock, openVault, Optional.empty());
+    }
+
+    /** With this node's proof service, which the open vault's doctor probes in exit mode. */
+    ReconciliationTask(NodeL1View l1, CommittedClaims committed, List<VaultPins> vaults, Optional<Path> reportFile,
+                       LongSupplier clock, Optional<AssetSettlementSettings> openVault,
+                       Optional<NodeStateProofs.AtHeight> proofs) {
+        this.proofs = Objects.requireNonNull(proofs, "proofs");
         this.openVault = openVault.filter(settings -> settings.openVault().isPresent());
         this.maxAddressOutputs = openVault.map(settings -> settings.tasks().reconciliationMaxAddressOutputs())
                 .orElse(NodeL1View.DEFAULT_MAX_ADDRESS_OUTPUTS);
@@ -430,7 +440,7 @@ final class ReconciliationTask {
         try {
             // ADR-065 C7: the doctor check of the bootstraps, logged when it changes.
             List<String> warnings = OpenVaultDoctor.check(openVault.get().openVault().orElseThrow().pins(), l1,
-                    committed);
+                    committed, proofs);
             if (!warnings.equals(lastDoctor)) warnings.forEach(warning -> LOG.warn("{}", warning));
             lastDoctor = warnings;
         } catch (RuntimeException unavailable) {

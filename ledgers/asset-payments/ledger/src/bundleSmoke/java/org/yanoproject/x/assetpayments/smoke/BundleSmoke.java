@@ -165,7 +165,7 @@ public final class BundleSmoke {
                 p -> p.type().equals("asset-vault-payout-v1"));
         if (payoutProvider.getClass().getClassLoader() != gateway) throw new AssertionError("payout not from bundle");
         payoutProvider.consensusIdentity("payouts", payoutSettings);
-        for (String type : List.of("asset-shard-bootstrap-v1", "asset-anchor-v1")) {
+        for (String type : List.of("asset-shard-bootstrap-v1", "asset-anchor-v1", "asset-forced-withdrawal-v1")) {
             only(ServiceLoader.load(L1ObserverProvider.class, gateway), p -> p.type().equals(type));
         }
         only(ServiceLoader.load(L1ObserverProvider.class, gateway), p -> p.type().equals("asset-shard-bootstrap-v1"))

@@ -9,6 +9,7 @@ import com.bloxbean.cardano.vds.mpf.rocksdb.gc.strategy.OnDiskMarkSweepStrategy;
 import org.rocksdb.RocksDBException;
 import org.rocksdb.WriteBatch;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
+import org.yanoproject.x.framework.api.appchain.AppStateReader;
 import org.yanoproject.x.framework.api.appchain.state.AuthenticatedStateBackend;
 import org.yanoproject.x.framework.api.appchain.state.CandidateState;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentIdentity;
@@ -168,13 +169,41 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
         return ledger.tipHeight() == 0 ? 0 : ledger.mpfProofPruneWatermark();
     }
 
+    /**
+     * Recomputes, under the backend's write lock (no candidate open, so no block can commit meanwhile), the height to
+     * prune below from the committed state at the locked tip: a retention decision read before the lock may predate a
+     * block that changed it.
+     */
+    @FunctionalInterface
+    interface LockedRetention {
+        long retainFrom(long tip, AppStateReader committed);
+    }
+
     @Override
     public int pruneBefore(long retainFromHeight) {
+        return pruneBefore(retainFromHeight, null);
+    }
+
+    /**
+     * {@link #pruneBefore(long)}, with {@code recheck} applied under the write lock: the prune goes no further than it
+     * allows, and prunes nothing when it allows nothing or only heights already pruned.
+     */
+    int pruneBefore(long requestedHeight, LockedRetention recheck) {
         long stamp = access.writeLock();
         int deleted;
+        long retainFromHeight = requestedHeight;
         try {
             long tip = ledger.tipHeight();
             long current = oldestProvableHeight();
+            if (recheck != null) {
+                long allowed = recheck.retainFrom(tip, lockedReader(tip));
+                if (allowed < retainFromHeight) {
+                    if (allowed <= 0 || allowed <= current) {
+                        return 0;
+                    }
+                    retainFromHeight = allowed;
+                }
+            }
             if (retainFromHeight < current) {
                 throw new IllegalArgumentException(
                         "MPF proof pruning cannot restore an older proof height");
@@ -227,6 +256,28 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
         ledger.compactMpfNodes();
         ledger.completeMpfProofGc(retainFromHeight);
         return deleted;
+    }
+
+    /** The committed state at {@code tip}, read without the lock: only for a caller that holds it. */
+    private AppStateReader lockedReader(long tip) {
+        return new AppStateReader() {
+            @Override
+            public Optional<byte[]> get(byte[] key) {
+                Objects.requireNonNull(key, "key");
+                return tip == 0 ? Optional.empty() : snapshot(tip).flatMap(snapshot -> Optional.ofNullable(
+                        new MpfTrie(durableNodes, snapshot.stateRoot()).get(key)));
+            }
+
+            @Override
+            public byte[] stateRoot() {
+                return committedRoot();
+            }
+
+            @Override
+            public long committedHeight() {
+                return tip;
+            }
+        };
     }
 
     private void verifyRetainedRoots(List<StateSnapshot> retained) {

@@ -21,6 +21,7 @@ import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.Map;
 import java.util.Objects;
+import java.util.OptionalLong;
 
 /** Same-transaction framework decorator for ADR-037's default block-root bridge. */
 public final class FinalizedBlockMessageRootIndexedStateMachine implements AppStateMachine {
@@ -81,6 +82,9 @@ public final class FinalizedBlockMessageRootIndexedStateMachine implements AppSt
         return delegate.validatePrivilegedSystemSubmission(topic, body);
     }
     @Override public Map<String, Object> operationalStatus() { return delegate.operationalStatus(); }
+    @Override public OptionalLong proofRetentionFloor(AppStateReader committedState) {
+        return delegate.proofRetentionFloor(committedState);
+    }
     @Override public java.util.List<AuthenticatedSnapshotSeriesDescriptorV1> authenticatedSnapshotSeries() {
         return delegate.authenticatedSnapshotSeries();
     }

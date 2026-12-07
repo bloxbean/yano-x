@@ -36,6 +36,24 @@ class NodeStateProofsTest {
         }
     }
 
+    /** Codex 5: a proof saved to a snapshot is exactly of its key, height and root, and reconstructs the root. */
+    @Test
+    void aSavedProofIsCheckedForItsKeyHeightAndRoot() {
+        PayoutWorld.StateTrie trie = new PayoutWorld.StateTrie();
+        byte[] key = "ap/k/1".getBytes(StandardCharsets.US_ASCII);
+        trie.put(key, new byte[] {1});
+        trie.put("ap/k/2".getBytes(StandardCharsets.US_ASCII), new byte[] {2});
+        byte[] root = trie.root();
+        NodeStateProofs.NativeProof proof = trie.nativeProof(key, 7);
+        assertThat(NodeStateProofs.proves(proof, 7, root, key)).isTrue();
+        assertThat(NodeStateProofs.proves(proof, 8, root, key)).isFalse();
+        assertThat(NodeStateProofs.proves(proof, 7, new byte[32], key)).isFalse();
+        assertThat(NodeStateProofs.proves(proof, 7, root, "ap/k/2".getBytes(StandardCharsets.US_ASCII))).isFalse();
+        NodeStateProofs.NativeProof tampered = new NodeStateProofs.NativeProof(7, root, key, new byte[] {9},
+                proof.wire());
+        assertThat(NodeStateProofs.proves(tampered, 7, root, key)).isFalse();
+    }
+
     @Test
     void theAnchoredSourceAnswersOnlyItsHeightRootAndKey() {
         PayoutWorld.StateTrie trie = new PayoutWorld.StateTrie();

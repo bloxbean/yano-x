@@ -102,6 +102,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
     static final String ADDRESS = "payments.address";
     static final String RECEIPT = "payments.receipt";
     static final String WITHDRAWAL = "payments.withdrawal";
+    static final String FORCED = "payments.forced";
     static final String DEPOSIT_INSTRUCTIONS = "payments.deposit-instructions";
     static final String ASSET_DEPOSIT_INSTRUCTIONS = "payments.asset-deposit-instructions";
     static final String DEPOSIT = "payments.deposit";
@@ -116,6 +117,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
             route(ADDRESS, DomainHttpMethod.GET, "addresses/{address}"),
             route(RECEIPT, DomainHttpMethod.GET, "receipts/{intent_id}"),
             route(WITHDRAWAL, DomainHttpMethod.GET, "withdrawals/{claim_id}"),
+            route(FORCED, DomainHttpMethod.GET, "forced/{request_id}"),
             route(DEPOSIT_INSTRUCTIONS, DomainHttpMethod.GET, "vaults/{vault_id}/deposit-instructions"),
             route(ASSET_DEPOSIT_INSTRUCTIONS, DomainHttpMethod.GET, "assets/{unit}/deposit-instructions"),
             route(DEPOSIT, DomainHttpMethod.GET, "vaults/{vault_id}/deposits/{tx_id}/{output_index}"),
@@ -188,6 +190,7 @@ final class AssetPaymentsDomainApi implements DomainApi {
                 case ADDRESS -> address(info.get(), request.pathParameters().get("address"));
                 case RECEIPT -> receipt(info.get(), hash(request, "intent_id"));
                 case WITHDRAWAL -> withdrawal(info.get(), hash(request, "claim_id"));
+                case FORCED -> forced(info.get(), hash(request, "request_id"));
                 case DEPOSIT_INSTRUCTIONS -> depositInstructions(info.get(), hash(request, "vault_id"),
                         request.queryParameters());
                 case ASSET_DEPOSIT_INSTRUCTIONS -> assetDepositInstructions(info.get(),
@@ -487,6 +490,34 @@ final class AssetPaymentsDomainApi implements DomainApi {
         out.put("committed", committed(result));
         out.put("found", claim.isPresent());
         claim.ifPresent(value -> out.put("withdrawal", claimView(chain, result, value)));
+        return ok(out);
+    }
+
+    /**
+     * ADR-059 D8g R3: the {@code forced/<requestId>} record of a forced-withdrawal request, with the key's proof
+     * path: an inclusion proof once it is recorded (what the requester's burn needs, R2), an absence proof before it
+     * is recorded or after its burn pruned it (what trigger (b) needs past the deadline).
+     */
+    private DomainApiResponse forced(Chain chain, Hash32 requestId) {
+        AppQueryResult result = query(chain.id(), PaymentsViewQueries.FORCED, requestId.bytes());
+        Optional<byte[]> bytes = PaymentsViewQueries.decodeSingle(result.payload());
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("chainId", chain.id());
+        out.put("requestId", requestId.hex());
+        out.put("committed", committed(result));
+        out.put("found", bytes.isPresent());
+        out.put("proof", proof(result, chain.id(), AssetPaymentsContract.forcedKey(requestId), bytes.orElse(null)));
+        if (bytes.isEmpty()) return ok(out);
+        PaymentsRecords.ForcedRecordV1 record = PaymentsRecords.ForcedRecordV1.decode(bytes.get());
+        Map<String, Object> view = new LinkedHashMap<>();
+        view.put("outcome", record.outcome().name());
+        view.put("reason", record.reason().name());
+        view.put("claimId", record.outcome() == PaymentsRecords.ForcedOutcome.RESERVED
+                ? record.id().map(Hash32::hex).orElse(null) : null);
+        view.put("depositId", record.outcome() == PaymentsRecords.ForcedOutcome.RELEASED
+                ? record.id().map(Hash32::hex).orElse(null) : null);
+        view.put("height", record.height());
+        out.put("record", view);
         return ok(out);
     }
 

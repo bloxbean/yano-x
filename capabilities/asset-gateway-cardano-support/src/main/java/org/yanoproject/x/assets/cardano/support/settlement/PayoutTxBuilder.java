@@ -224,7 +224,7 @@ public final class PayoutTxBuilder {
 
     // ------------------------------------------------------------------ layout
 
-    private static int requireShard(List<ClaimLeafV1> claims, VaultPins pins, ResolvedOutput shardInput) {
+    static int requireShard(List<ClaimLeafV1> claims, VaultPins pins, ResolvedOutput shardInput) {
         if (claims.isEmpty() || claims.size() > VaultPins.ON_CHAIN_MAX_BATCH) {
             throw new BuildException("a payout pays 1-64 claims");
         }
@@ -249,8 +249,8 @@ public final class PayoutTxBuilder {
         return shard.assets().equals(Map.of(pins.shardToken(index), BigInteger.ONE));
     }
 
-    private static Built payout(Context context, List<ClaimLeafV1> claims, ShardMirror mirror, PlutusData action,
-                                List<byte[]> requiredSigners, TransactionEvaluator evaluator) {
+    static Built payout(Context context, List<ClaimLeafV1> claims, ShardMirror mirror, PlutusData action,
+                        List<byte[]> requiredSigners, TransactionEvaluator evaluator) {
         VaultPins pins = context.pins();
         ProtocolParams pp = context.protocolParams();
         int shard = SettlementBatchV1.shardOf(claims.getFirst().claimId());
@@ -604,10 +604,13 @@ public final class PayoutTxBuilder {
 
     /**
      * An evaluation failure. A script that ran out of budget ("Budget exhausted for Spend[i]") is a per-transaction
-     * limit, which a smaller batch may meet, so it is {@link LimitExceeded}; any other failure is not.
+     * limit, which a smaller batch may meet, so it is {@link LimitExceeded}; any other failure is not, a script that
+     * failed with its budget reported beside the error ("Error term encountered ... Budget: CPU=...") included.
      */
     static BuildException evaluationFailure(String reason, Throwable cause) {
-        if (reason.toLowerCase(java.util.Locale.ROOT).contains("budget")) {
+        String lower = reason.toLowerCase(java.util.Locale.ROOT);
+        if (lower.contains("budget") && (lower.contains("exhaust") || lower.contains("exceed")
+                || lower.contains("out of") || lower.contains("overspen"))) {
             return new LimitExceeded("script evaluation ran out of budget: " + reason + "; split the batch");
         }
         return cause == null ? new BuildException("script evaluation failed: " + reason)
