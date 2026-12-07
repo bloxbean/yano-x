@@ -243,7 +243,17 @@ public final class SettleBodyCheck {
         PlutusData leadRedeemer = redeemers.get(lead);
         GatewayPlutus.DecodedSettle settle;
         try {
-            settle = GatewayPlutus.decodeSettle(leadRedeemer);
+            if (pins.openVault()) {
+                // ADR-065 D12: Settle(claims, shard, lane); the lane is the one these pins were derived for, so every
+                // input below is accepted custody of redeemer.lane and every claim leaf names laneId(redeemer.lane).
+                OpenVaultPlutus.DecodedSettle open = OpenVaultPlutus.decodeSettle(leadRedeemer);
+                if (!open.lane().equals(pins.asset())) throw hazard("Settle names another lane");
+                settle = open.settle();
+            } else {
+                settle = GatewayPlutus.decodeSettle(leadRedeemer);
+            }
+        } catch (BodyChecks.RefusedException refused) {
+            throw refused;
         } catch (RuntimeException notSettle) {
             throw hazard("the lead vault input does not carry Settle");
         }
@@ -303,7 +313,9 @@ public final class SettleBodyCheck {
             ClaimLeafV1 leaf = view.leaf();
             if (view.status().status() != ClaimStatus.RESERVED) throw hazard("claim " + claim.claimId() + " is resolved");
             if (leaf.kind() != ClaimKind.USER_WITHDRAWAL) throw hazard("a governed claim in Settle");
-            if (!leaf.vaultId().equals(pins.vaultId())) throw hazard("a claim of another vault");
+            if (!leaf.vaultId().equals(pins.vaultId())) {
+                throw hazard(pins.openVault() ? "a claim of another lane or vault" : "a claim of another vault");
+            }
             if (!leafMatches(leaf, claim, pins.asset())) throw hazard("claim fields differ from the committed leaf");
             if (leaf.reservedHeight() > anchor.height()) {
                 throw hazard("claim " + claim.claimId() + " is reserved above the referenced anchor (V12)");
@@ -349,7 +361,7 @@ public final class SettleBodyCheck {
                 && expectedLovelace.compareTo(pins.continuationFloor()) >= 0
                 && continuationAssets.equals(expectedAsset.signum() == 0 ? Map.of() : Map.of(pins.asset(), expectedAsset))
                 && continuation.getInlineDatum() != null
-                && continuationIds(continuation.getInlineDatum()).equals(ids);
+                && continuationIds(pins, continuation.getInlineDatum()).equals(Optional.of(ids));
         if (!continuationValid) throw hazard("output " + k + " is not the exact vault continuation");
         TransactionOutput shardContinuation = null;
         for (int i = 0; i < outputs.size(); i++) {
@@ -395,6 +407,7 @@ public final class SettleBodyCheck {
     /** An output that pays the vault other than its continuation: its script hash, or for CIP-113 also {@code e}. */
     private static boolean paysVault(VaultPins pins, byte[] raw, ResolvedOutput.PaymentCredential credential) {
         if (Arrays.equals(credential.hash(), pins.vaultScriptHash())) return true;
+        if (pins.open().map(o -> Arrays.equals(credential.hash(), o.exitDelegateHash())).orElse(false)) return true;
         return pins.programmable().map(p -> Arrays.equals(credential.hash(), p.exitDelegateHash())).orElse(false);
     }
 
@@ -430,11 +443,17 @@ public final class SettleBodyCheck {
         }
     }
 
-    private static List<Hash32> continuationIds(PlutusData datum) {
+    /**
+     * The ids of the continuation datum the pins require: {@code VaultContinuationV1(ids)} for a dedicated vault, and
+     * {@code LaneContinuationV1(laneId, ids)} of this lane for the open vault (ADR-065 D4); empty for anything else.
+     */
+    private static Optional<List<Hash32>> continuationIds(VaultPins pins, PlutusData datum) {
         try {
-            return GatewayPlutus.decodeContinuation(datum);
+            if (!pins.openVault()) return Optional.of(GatewayPlutus.decodeContinuation(datum));
+            OpenVaultPlutus.ContinuationDatum lane = OpenVaultPlutus.decodeLaneContinuation(datum);
+            return lane.laneId().equals(pins.vaultId()) ? Optional.of(lane.ids()) : Optional.empty();
         } catch (RuntimeException malformed) {
-            return List.of();
+            return Optional.empty();
         }
     }
 

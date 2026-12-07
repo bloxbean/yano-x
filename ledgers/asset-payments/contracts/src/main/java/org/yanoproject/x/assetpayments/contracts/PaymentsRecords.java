@@ -445,6 +445,255 @@ public final class PaymentsRecords {
         }
     }
 
+    // ------------------------------------------------------------------ ADR-065 open vault
+
+    /** ADR-065 D6: {@code ap/lanes}, the listed lane ids in listing order: {@code [* lane_id]}. */
+    public static byte[] encodeLanes(List<Hash32> lanes) {
+        if (lanes.size() > AssetPaymentsContract.MAX_LANES) throw new IllegalArgumentException("too many lanes");
+        Array array = new Array();
+        lanes.forEach(lane -> array.add(AssetCbor.bstr(lane.bytes())));
+        return AssetCbor.encode(array);
+    }
+
+    public static List<Hash32> decodeLanes(byte[] bytes) {
+        List<Hash32> out = new ArrayList<>();
+        for (DataItem item : AssetCbor.array(AssetCbor.decodeArray(bytes, arities(AssetPaymentsContract.MAX_LANES)),
+                0, AssetPaymentsContract.MAX_LANES).getDataItems()) {
+            out.add(Hash32.of(AssetCbor.bytes(item, 32, 32)));
+        }
+        return List.copyOf(out);
+    }
+
+    /** One held deposit of an account: its id, its lane and the asset the record does not name (ADR-065 D7). */
+    public record HeldEntry(Hash32 depositId, Hash32 laneId, AssetId asset) {
+        public HeldEntry {
+            Objects.requireNonNull(depositId, "deposit id");
+            Objects.requireNonNull(laneId, "lane id");
+            Objects.requireNonNull(asset, "asset");
+        }
+    }
+
+    /** ADR-065 D7: {@code ap/held/<AccountId>}, {@code [* [deposit_id, lane_id, asset]]}, at most 32 entries. */
+    public static byte[] encodeHeld(List<HeldEntry> held) {
+        if (held.size() > AssetPaymentsContract.MAX_HELD) throw new IllegalArgumentException("held index is full");
+        Array array = new Array();
+        for (HeldEntry entry : held) {
+            Array item = new Array();
+            item.add(AssetCbor.bstr(entry.depositId().bytes()));
+            item.add(AssetCbor.bstr(entry.laneId().bytes()));
+            item.add(PaymentsBodies.assetItem(entry.asset()));
+            array.add(item);
+        }
+        return AssetCbor.encode(array);
+    }
+
+    public static List<HeldEntry> decodeHeld(byte[] bytes) {
+        List<HeldEntry> out = new ArrayList<>();
+        for (DataItem item : AssetCbor.array(AssetCbor.decodeArray(bytes, arities(AssetPaymentsContract.MAX_HELD)),
+                0, AssetPaymentsContract.MAX_HELD).getDataItems()) {
+            List<DataItem> fields = AssetCbor.array(item, 3, 3).getDataItems();
+            out.add(new HeldEntry(Hash32.of(AssetCbor.bytes(fields.get(0), 32, 32)),
+                    Hash32.of(AssetCbor.bytes(fields.get(1), 32, 32)), PaymentsBodies.asset(fields.get(2))));
+        }
+        return List.copyOf(out);
+    }
+
+    /** One vault or lane with work: the bitmap of its 16 shard queues that are not empty (bit {@code i} is shard i). */
+    public record ActiveQueue(Hash32 id, int shards) {
+        public ActiveQueue {
+            Objects.requireNonNull(id, "id");
+            if (shards <= 0 || shards > 0xFFFF) throw new IllegalArgumentException("an active entry has a queue");
+        }
+    }
+
+    /**
+     * ADR-065 D6: {@code ap/active-queues}, {@code [[cursor_id / h'', cursor_shard], [* [id, shard_bitmap]]]}, written
+     * only on a chain with an open vault. It lists the dedicated vaults and lanes whose settlement queues hold work,
+     * strictly ascending by id bytes, and the {@code (id, shard)} key the next flush starts from (empty: the first
+     * pair). The flush visits the non-empty {@code (id, shard)} pairs in that stable key order, round-robin from the
+     * cursor, so a queue that empties and refills keeps its place and can never overtake a waiting pair; its reads
+     * scale with the queues that hold work, never with the lane count; and it stops at the first effect-limit
+     * refusal, which the next block resumes at.
+     */
+    public record ActiveQueuesV1(Optional<Hash32> cursorId, int cursorShard, List<ActiveQueue> entries) {
+        /** Every dedicated vault and every lane can be active at once. */
+        public static final int MAX_ENTRIES = AssetPaymentsContract.MAX_VAULTS + AssetPaymentsContract.MAX_LANES;
+        public static final ActiveQueuesV1 EMPTY = new ActiveQueuesV1(Optional.empty(), 0, List.of());
+
+        public ActiveQueuesV1 {
+            Objects.requireNonNull(cursorId, "cursor id");
+            entries = List.copyOf(entries);
+            if (cursorShard < 0 || cursorShard > 15 || entries.size() > MAX_ENTRIES
+                    || (cursorId.isEmpty() && cursorShard != 0)) {
+                throw new IllegalArgumentException("invalid active queues");
+            }
+            for (int i = 1; i < entries.size(); i++) {
+                if (entries.get(i - 1).id().compareTo(entries.get(i).id()) >= 0) {
+                    throw new IllegalArgumentException("active queues are strictly ascending by id");
+                }
+            }
+        }
+
+        /** This set with {@code shard} of {@code id} marked non-empty, in its key position; the cursor is kept. */
+        public ActiveQueuesV1 with(Hash32 id, int shard) {
+            List<ActiveQueue> next = new ArrayList<>(entries);
+            int position = 0;
+            while (position < next.size() && next.get(position).id().compareTo(id) < 0) position++;
+            if (position < next.size() && next.get(position).id().equals(id)) {
+                next.set(position, new ActiveQueue(id, next.get(position).shards() | (1 << shard)));
+            } else {
+                next.add(position, new ActiveQueue(id, 1 << shard));
+            }
+            return new ActiveQueuesV1(cursorId, cursorShard, next);
+        }
+
+        public byte[] encode() {
+            Array array = new Array();
+            Array cursor = new Array();
+            cursor.add(AssetCbor.bstr(cursorId.map(Hash32::bytes).orElse(new byte[0])));
+            cursor.add(AssetCbor.uint(cursorShard));
+            array.add(cursor);
+            Array list = new Array();
+            for (ActiveQueue entry : entries) {
+                Array item = new Array();
+                item.add(AssetCbor.bstr(entry.id().bytes()));
+                item.add(AssetCbor.uint(entry.shards()));
+                list.add(item);
+            }
+            array.add(list);
+            return AssetCbor.encode(array);
+        }
+
+        public static ActiveQueuesV1 decode(byte[] bytes) {
+            List<DataItem> items = AssetCbor.decodeArray(bytes, 2).getDataItems();
+            List<DataItem> cursor = AssetCbor.array(items.get(0), 2, 2).getDataItems();
+            List<ActiveQueue> entries = new ArrayList<>();
+            for (DataItem item : AssetCbor.array(items.get(1), 0, MAX_ENTRIES).getDataItems()) {
+                List<DataItem> fields = AssetCbor.array(item, 2, 2).getDataItems();
+                long shards = AssetCbor.uintLong(fields.get(1));
+                if (shards > 0xFFFF) throw AssetCbor.malformed("shard bitmap");
+                entries.add(new ActiveQueue(Hash32.of(AssetCbor.bytes(fields.get(0), 32, 32)), (int) shards));
+            }
+            long shard = AssetCbor.uintLong(cursor.get(1));
+            if (shard > 15) throw AssetCbor.malformed("active queue cursor");
+            try {
+                return new ActiveQueuesV1(optionalHash(cursor.get(0)), (int) shard, entries);
+            } catch (IllegalArgumentException invalid) {
+                throw AssetCbor.malformed(invalid.getMessage());
+            }
+        }
+    }
+
+    /**
+     * ADR-065 D6 gates 2 and 3: {@code ap/open-vault-gate}, {@code [1, shard_bootstrap_tx, anchor_bootstrap_tx,
+     * anchor_bootstrap_height, anchor_advance_tx]}: the verified bootstrap of the open vault's 16 shards, the stable
+     * {@code asset-anchor-v1} bootstrap and the anchored app height it carries, and the first verified advance carrying
+     * the approved members at a strictly greater anchored height (059-D8b). Each transaction is empty until recorded;
+     * the height is 0 until the anchor bootstrap is.
+     */
+    public record OpenVaultGateV1(Optional<Hash32> shardBootstrapTx, Optional<Hash32> anchorBootstrapTx,
+                                  long anchorBootstrapHeight, Optional<Hash32> anchorAdvanceTx) {
+        public static final OpenVaultGateV1 NONE = new OpenVaultGateV1(Optional.empty(), Optional.empty(), 0,
+                Optional.empty());
+
+        public OpenVaultGateV1 {
+            Objects.requireNonNull(shardBootstrapTx, "shard bootstrap");
+            Objects.requireNonNull(anchorBootstrapTx, "anchor bootstrap");
+            Objects.requireNonNull(anchorAdvanceTx, "anchor advance");
+            if (anchorAdvanceTx.isPresent() && anchorBootstrapTx.isEmpty()) {
+                throw new IllegalArgumentException("an anchor advance follows the anchor bootstrap");
+            }
+            if (anchorBootstrapHeight < 0 || (anchorBootstrapTx.isEmpty() && anchorBootstrapHeight != 0)) {
+                throw new IllegalArgumentException("the bootstrap height is recorded with the bootstrap");
+            }
+        }
+
+        public boolean bootstrapped() {
+            return shardBootstrapTx.isPresent();
+        }
+
+        public boolean anchored() {
+            return anchorAdvanceTx.isPresent();
+        }
+
+        public OpenVaultGateV1 withShardBootstrap(Hash32 tx) {
+            return new OpenVaultGateV1(Optional.of(tx), anchorBootstrapTx, anchorBootstrapHeight, anchorAdvanceTx);
+        }
+
+        public OpenVaultGateV1 withAnchorBootstrap(Hash32 tx, long height) {
+            return new OpenVaultGateV1(shardBootstrapTx, Optional.of(tx), height, Optional.empty());
+        }
+
+        public OpenVaultGateV1 withAnchorAdvance(Hash32 tx) {
+            return new OpenVaultGateV1(shardBootstrapTx, anchorBootstrapTx, anchorBootstrapHeight, Optional.of(tx));
+        }
+
+        public byte[] encode() {
+            Array array = new Array();
+            array.add(AssetCbor.uint(1));
+            array.add(AssetCbor.bstr(shardBootstrapTx.map(Hash32::bytes).orElse(new byte[0])));
+            array.add(AssetCbor.bstr(anchorBootstrapTx.map(Hash32::bytes).orElse(new byte[0])));
+            array.add(AssetCbor.uint(anchorBootstrapHeight));
+            array.add(AssetCbor.bstr(anchorAdvanceTx.map(Hash32::bytes).orElse(new byte[0])));
+            return AssetCbor.encode(array);
+        }
+
+        public static OpenVaultGateV1 decode(byte[] bytes) {
+            List<DataItem> items = AssetCbor.decodeArray(bytes, 5).getDataItems();
+            if (AssetCbor.uintLong(items.get(0)) != 1) throw AssetCbor.malformed("open vault gate version");
+            try {
+                return new OpenVaultGateV1(optionalHash(items.get(1)), optionalHash(items.get(2)),
+                        AssetCbor.uintLong(items.get(3)), optionalHash(items.get(4)));
+            } catch (IllegalArgumentException invalid) {
+                throw AssetCbor.malformed(invalid.getMessage());
+            }
+        }
+    }
+
+    /**
+     * ADR-065 D16, 059-D8g §3: {@code ap/exit-mode}, {@code [1, tx_id, frozen_root, frozen_height, frozen_at_ms,
+     * height]}: the finalized {@code asset-exit-mode-v1} observation and the app height that recorded it. Written once;
+     * from then on the ledger refuses every intent, reservation and credit.
+     */
+    public record ExitModeV1(Hash32 txId, Hash32 frozenRoot, long frozenHeight, long frozenAtMs, long height) {
+        public ExitModeV1 {
+            Objects.requireNonNull(txId, "tx id");
+            Objects.requireNonNull(frozenRoot, "frozen root");
+            if (frozenHeight < 0 || frozenAtMs < 0 || height < 0) throw new IllegalArgumentException("exit mode");
+        }
+
+        public byte[] encode() {
+            Array array = new Array();
+            array.add(AssetCbor.uint(1));
+            array.add(AssetCbor.bstr(txId.bytes()));
+            array.add(AssetCbor.bstr(frozenRoot.bytes()));
+            array.add(AssetCbor.uint(frozenHeight));
+            array.add(AssetCbor.uint(frozenAtMs));
+            array.add(AssetCbor.uint(height));
+            return AssetCbor.encode(array);
+        }
+
+        public static ExitModeV1 decode(byte[] bytes) {
+            List<DataItem> items = AssetCbor.decodeArray(bytes, 6).getDataItems();
+            if (AssetCbor.uintLong(items.get(0)) != 1) throw AssetCbor.malformed("exit mode version");
+            return new ExitModeV1(Hash32.of(AssetCbor.bytes(items.get(1), 32, 32)),
+                    Hash32.of(AssetCbor.bytes(items.get(2), 32, 32)), AssetCbor.uintLong(items.get(3)),
+                    AssetCbor.uintLong(items.get(4)), AssetCbor.uintLong(items.get(5)));
+        }
+    }
+
+    private static Optional<Hash32> optionalHash(DataItem item) {
+        byte[] bytes = AssetCbor.bytes(item, 0, 32);
+        if (bytes.length != 0 && bytes.length != 32) throw AssetCbor.malformed("a hash or nothing");
+        return bytes.length == 0 ? Optional.empty() : Optional.of(Hash32.of(bytes));
+    }
+
+    private static int[] arities(int max) {
+        int[] out = new int[max + 1];
+        for (int i = 0; i <= max; i++) out[i] = i;
+        return out;
+    }
+
     /** Small fixed-shape values: a u64, and arrays of u64s / an id plus a u64. */
     public static byte[] encodeU64s(long... values) {
         Array array = new Array();

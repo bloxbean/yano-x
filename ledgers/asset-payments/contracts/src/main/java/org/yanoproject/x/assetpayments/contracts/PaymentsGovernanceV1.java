@@ -3,6 +3,7 @@ package org.yanoproject.x.assetpayments.contracts;
 import co.nstant.in.cbor.model.Array;
 import co.nstant.in.cbor.model.DataItem;
 import org.yanoproject.x.assetpayments.contracts.PaymentsRecords.AssetStatus;
+import org.yanoproject.x.assets.contracts.AssetId;
 import org.yanoproject.x.assets.contracts.DomainStatusV1;
 import org.yanoproject.x.assets.contracts.Hash32;
 import org.yanoproject.x.assets.contracts.internal.AssetCbor;
@@ -31,6 +32,8 @@ import java.util.Optional;
  *   [5, params_policy, [tx_id, index], transfer_delegate, third_party_delegate, unfracking_delegate]
  *                           ASSET_REWIRE: approve the head wiring version of the CIP-113 deployment of
  *                           {@code params_policy} with the reviewed delegate hashes (ADR-061 D6)
+ *   [6, asset, ticker, decimals]
+ *                           ASSET_REGISTER: list a native token as a lane of the open vault (ADR-065 D6)
  * </pre>
  * {@code ASSET_STATUS} never moves an asset into or out of {@code ISSUER_HOLD}: only {@code ASSET_HOLD} and
  * {@code ASSET_RESUME} do.
@@ -64,7 +67,8 @@ public final class PaymentsGovernanceV1 {
     }
 
     /** One governed action. */
-    public sealed interface Action permits AssetStatusChange, Pause, Resume, AssetHold, AssetResume, AssetRewire {
+    public sealed interface Action permits AssetStatusChange, Pause, Resume, AssetHold, AssetResume, AssetRewire,
+            AssetRegister {
         int code();
     }
 
@@ -173,6 +177,30 @@ public final class PaymentsGovernanceV1 {
         }
     }
 
+    /**
+     * {@code ASSET_REGISTER(asset, ticker, decimals)} (ADR-065 D6): list a native token as a lane of the open vault.
+     * The command carries what the governance members approved; whether it applies (an open vault, a native asset not
+     * yet registered, the lane cap, no CIP-113 policy, a valid and unique ticker, decimals 0-19, a domain not
+     * {@code HALTED}) is decided in {@code apply()}, so a refusal is recorded in its {@link DecisionV1}.
+     */
+    public record AssetRegister(AssetId asset, String ticker, long decimals) implements Action {
+        /** The longest ticker the command carries; the applied rule is 1-16 printable ASCII characters. */
+        public static final int MAX_TICKER_BYTES = 64;
+
+        public AssetRegister {
+            Objects.requireNonNull(asset, "asset");
+            Objects.requireNonNull(ticker, "ticker");
+            if (ticker.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MAX_TICKER_BYTES || decimals < 0) {
+                throw new IllegalArgumentException("ticker or decimals out of range");
+            }
+        }
+
+        @Override
+        public int code() {
+            return 6;
+        }
+    }
+
     /** {@code ASSET_STATUS}: a lifecycle change of one registry entry. */
     public record AssetStatusChange(Hash32 vaultId, AssetStatus status) implements Action {
         public AssetStatusChange {
@@ -234,6 +262,11 @@ public final class PaymentsGovernanceV1 {
                     body.add(AssetCbor.bstr(rewire.thirdPartyDelegate()));
                     body.add(AssetCbor.bstr(rewire.unfrackingDelegate()));
                 }
+                case AssetRegister register -> {
+                    body.add(PaymentsBodies.assetItem(register.asset()));
+                    body.add(new co.nstant.in.cbor.model.UnicodeString(register.ticker()));
+                    body.add(AssetCbor.uint(register.decimals()));
+                }
                 case Pause ignored -> { }
                 case Resume ignored -> { }
             }
@@ -282,6 +315,12 @@ public final class PaymentsGovernanceV1 {
                             Hash32.of(AssetCbor.bytes(version.get(0), 32, 32)), index,
                             AssetCbor.bytes(body.get(3), 28, 28), AssetCbor.bytes(body.get(4), 28, 28),
                             AssetCbor.bytes(body.get(5), 28, 28));
+                }
+                case 6 -> {
+                    if (body.size() != 4) throw AssetCbor.malformed("ASSET_REGISTER takes an asset, ticker, decimals");
+                    yield new AssetRegister(PaymentsBodies.asset(body.get(1)),
+                            AssetCbor.text(body.get(2), AssetRegister.MAX_TICKER_BYTES),
+                            AssetCbor.uintLong(body.get(3)));
                 }
                 default -> throw AssetCbor.malformed("unknown governance action");
             };

@@ -26,6 +26,13 @@ public record ShardBootstrapObservationV1(Hash32 domainId, Hash32 vaultId, Hash3
     public static final int VERSION = 1;
     public static final String CLAIM_SCHEMA = "asset-shard-bootstrap-claim-v1";
     public static final int SHARDS = 16;
+    /** The most dedicated vaults a domain configures; their bootstrap event ordinals are 0 to this bound - 1. */
+    public static final int MAX_DEDICATED_VAULTS = 16;
+    /**
+     * ADR-065 D6 (r4, F21): the open vault's bootstrap observation carries {@code OpenVaultId} and this event ordinal,
+     * the first one past every dedicated vault's, so the two never collide.
+     */
+    public static final int OPEN_VAULT_EVENT_ORDINAL = MAX_DEDICATED_VAULTS;
 
     public enum Status {
         VERIFIED(0),

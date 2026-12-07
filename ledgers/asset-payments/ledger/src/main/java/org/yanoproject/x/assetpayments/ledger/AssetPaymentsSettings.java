@@ -71,7 +71,30 @@ import java.util.Set;
  * vaults.N.asset, vaults.N.script-hash, vaults.N.address                  the fixed vault set (I29), N = 0, 1, ...
  *                                                                         contiguous; distinct addresses, no other keys
  * vaults.N.status (ACTIVE), vaults.N.ticker (""), vaults.N.decimals (0), vaults.N.active-from-slot (0)
+ * exit-mode-observer-id                                                  optional (required with an open vault): the
+ *                                                                         asset-exit-mode-v1 observer whose finalized
+ *                                                                         observation freezes the ledger (ADR-065 D16)
+ * open-vault.*                                                           ADR-065: at most one open vault (below)
  * </pre>
+ *
+ * <p><b>The open vault</b> (ADR-065 D1, D6, D15). Absent, nothing below exists and the settings digest is unchanged
+ * (I55). Present:
+ * <pre>
+ * open-vault.script-hash, open-vault.address                             required; the address is the script's
+ *                                                                         enterprise address on the domain network
+ * open-vault.shard-policy, open-vault.shard-address                      required; its own shard set (D1)
+ * open-vault.backend (aiken)                                             aiken or julc (D15)
+ * open-vault.max-lanes (64, 1..256)                                      D6 bound of ap/lanes
+ * open-vault.continuation-floor                                          required; the D6 funded gate, at least the
+ *                                                                         min-UTxO of a last-holder continuation at
+ *                                                                         the byte-cost bound
+ * open-vault.coins-per-utxo-byte-bound (6465)                            1.5 x today's 4310 lovelace per byte
+ * open-vault.shard-bootstrap-observer-id, open-vault.anchor-observer-id  required; their facts feed the credit gate
+ * open-vault.lanes.N.asset, .ticker, .decimals (0), .status (ACTIVE)     genesis lanes, N = 0, 1, ... contiguous
+ * </pre>
+ * A genesis with an open vault requires a payout observer and configured {@code asset-vault-deposit-v1},
+ * {@code asset-vault-payout-v1}, {@code asset-shard-bootstrap-v1}, {@code asset-anchor-v1} and
+ * {@code asset-exit-mode-v1} observers (D5 "all four are required").
  *
  * When the chain also configures {@code observers.<deposit-observer-id>.*}, its type must be
  * {@code asset-vault-deposit-v1} and its domain, vault and {@code min-stability-depth} settings must
@@ -85,7 +108,41 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                              int minStabilityDepth, long exitDelayMs, List<PaymentsRecords.RegistryEntryV1> vaults,
                              long minAdaPayout, long payoutLovelaceCap, Settlement settlement,
                              long retireAfterWindDownMs, DatumBounds depositDatumBounds,
-                             Optional<String> wiringObserverId) {
+                             Optional<String> wiringObserverId, Optional<String> exitModeObserverId,
+                             Optional<OpenVault> openVault) {
+    /**
+     * ADR-065: the genesis open vault. {@code lanes} are the genesis lanes' registry entries; lanes listed later live
+     * only in ledger state.
+     */
+    record OpenVault(Hash32 openVaultId, byte[] scriptHash, String address, byte[] shardPolicy, String shardAddress,
+                     String backend, int maxLanes, long continuationFloor, long coinsPerUtxoByteBound,
+                     String shardBootstrapObserverId, String anchorObserverId,
+                     List<PaymentsRecords.RegistryEntryV1> lanes) {
+        OpenVault {
+            lanes = List.copyOf(lanes);
+            scriptHash = scriptHash.clone();
+            shardPolicy = shardPolicy.clone();
+        }
+
+        @Override
+        public byte[] scriptHash() {
+            return scriptHash.clone();
+        }
+
+        @Override
+        public byte[] shardPolicy() {
+            return shardPolicy.clone();
+        }
+
+        String shardBootstrapTopic() {
+            return "~l1/" + shardBootstrapObserverId;
+        }
+
+        String anchorTopic() {
+            return "~l1/" + anchorObserverId;
+        }
+    }
+
     /**
      * The deposit observer's inline-datum bounds ({@code observers.<deposit-observer-id>.datum.max-bytes} and
      * {@code datum.max-depth}, defaults 16384 and 16). The observer drops a deposit whose datum exceeds them, so the
@@ -125,6 +182,15 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
     static final long MAX_EXIT_DELAY_MS = 30L * 24 * 3_600_000;
     static final long DEFAULT_EXIT_DELAY_MS = 24L * 3_600_000;
     static final String WIRING_OBSERVER_TYPE = "asset-cip113-wiring-v1";
+    static final String SHARD_BOOTSTRAP_OBSERVER_TYPE = "asset-shard-bootstrap-v1";
+    static final String ANCHOR_OBSERVER_TYPE = "asset-anchor-v1";
+    static final String EXIT_MODE_OBSERVER_TYPE = "asset-exit-mode-v1";
+    /** ADR-065 D6: the genesis byte-cost bound, 1.5 x today's 4310 lovelace per byte. */
+    static final long DEFAULT_COINS_PER_UTXO_BYTE_BOUND = 6_465;
+    private static final Set<String> OPEN_VAULT_SETTINGS = Set.of("script-hash", "address", "shard-policy",
+            "shard-address", "backend", "max-lanes", "continuation-floor", "coins-per-utxo-byte-bound",
+            "shard-bootstrap-observer-id", "anchor-observer-id");
+    private static final Set<String> LANE_SETTINGS = Set.of("asset", "ticker", "decimals", "status");
     /** The mean Cardano L1 block interval; the retirement window is measured in multiples of it per depth. */
     static final long L1_BLOCK_INTERVAL_MS = 20_000;
 
@@ -247,13 +313,49 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
             throw new IllegalArgumentException(PREFIX + "cip113.wiring-observer-id must sort before "
                     + "deposit-observer-id (ADR-061 I48)");
         }
+        String exitModeId = optional(settings, "exit-mode-observer-id", "");
+        Optional<OpenVault> openVault = openVault(settings, all, networkId, domainId, vaults);
+        if (openVault.isPresent()) {
+            if (payoutId.isEmpty()) {
+                throw new IllegalArgumentException(PREFIX + "an open vault needs payout-observer-id (ADR-065 D5)");
+            }
+            if (exitModeId.isEmpty()) {
+                throw new IllegalArgumentException(PREFIX + "an open vault needs exit-mode-observer-id (ADR-065 D5)");
+            }
+        }
+        List<String> ids = new ArrayList<>(List.of(observerId));
+        if (!payoutId.isEmpty()) ids.add(payoutId);
+        wiringId.ifPresent(ids::add);
+        if (!exitModeId.isEmpty()) ids.add(exitModeId);
+        openVault.ifPresent(open -> {
+            ids.add(open.shardBootstrapObserverId());
+            ids.add(open.anchorObserverId());
+        });
+        if (new HashSet<>(ids).size() != ids.size()) {
+            throw new IllegalArgumentException(PREFIX + "the observer ids this ledger reads must be distinct");
+        }
         AssetPaymentsSettings parsed = new AssetPaymentsSettings(chainId, networkId, magic, genesis, applicationId,
                 profileId, profileVersion, domainId, observerId,
                 payoutId.isEmpty() ? Optional.empty() : Optional.of(payoutId), ttl, minDepth, exitDelay, vaults,
-                minAdaPayout, payoutLovelaceCap, settlement, retireAfter, datumBounds(all, observerId), wiringId);
+                minAdaPayout, payoutLovelaceCap, settlement, retireAfter, datumBounds(all, observerId), wiringId,
+                exitModeId.isEmpty() ? Optional.empty() : Optional.of(exitModeId), openVault);
         parsed.checkObserver(all, observerId, OBSERVER_TYPE);
         wiringId.ifPresent(id -> parsed.checkObserver(all, id, WIRING_OBSERVER_TYPE));
         parsed.payoutObserverId.ifPresent(id -> parsed.checkObserver(all, id, PAYOUT_OBSERVER_TYPE));
+        parsed.exitModeObserverId.ifPresent(id -> checkObserverType(all, id, EXIT_MODE_OBSERVER_TYPE, false));
+        openVault.ifPresent(open -> {
+            // ADR-065 D5 (r5, F24): the credit gate and the freeze read these observers' facts, so all are required.
+            checkObserverType(all, observerId, OBSERVER_TYPE, true);
+            checkObserverType(all, payoutId, PAYOUT_OBSERVER_TYPE, true);
+            checkObserverType(all, exitModeId, EXIT_MODE_OBSERVER_TYPE, true);
+            checkObserverType(all, open.shardBootstrapObserverId(), SHARD_BOOTSTRAP_OBSERVER_TYPE, true);
+            checkObserverType(all, open.anchorObserverId(), ANCHOR_OBSERVER_TYPE, true);
+            checkPinnedAnchor(all, open.anchorObserverId());
+            // ADR-065 O8: the bootstrap observer watches this domain's vaults and this open vault's shards.
+            parsed.checkObserver(all, open.shardBootstrapObserverId(), SHARD_BOOTSTRAP_OBSERVER_TYPE);
+            checkExitModeObserver(all, exitModeId);
+            parsed.checkExecutor(all, open);
+        });
         return parsed;
     }
 
@@ -342,6 +444,305 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
         }
     }
 
+    /**
+     * ADR-065 D1, D6: the open-vault block, or empty when the genesis has none. It validates the pins (the address is
+     * the script's enterprise address on the domain network, the hash and address belong to no dedicated vault), the
+     * bounds, the continuation floor against the last-holder continuation's min-UTxO at the byte-cost bound, and the
+     * genesis lanes with the {@code ASSET_REGISTER} rules.
+     */
+    private static Optional<OpenVault> openVault(Map<String, String> settings, Map<String, String> all, int networkId,
+                                                 Hash32 domainId, List<PaymentsRecords.RegistryEntryV1> vaults) {
+        boolean any = settings.keySet().stream().anyMatch(key -> key.startsWith("open-vault."));
+        if (!any) return Optional.empty();
+        String o = "open-vault.";
+        for (String key : settings.keySet()) {
+            if (!key.startsWith(o)) continue;
+            String rest = key.substring(o.length());
+            if (OPEN_VAULT_SETTINGS.contains(rest)) continue;
+            boolean lane = false;
+            if (rest.startsWith("lanes.")) {
+                String tail = rest.substring("lanes.".length());
+                int dot = tail.indexOf('.');
+                lane = dot > 0 && tail.substring(0, dot).chars().allMatch(Character::isDigit)
+                        && LANE_SETTINGS.contains(tail.substring(dot + 1));
+            }
+            if (!lane) throw new IllegalArgumentException("unknown open-vault setting " + PREFIX + key);
+        }
+        byte[] scriptHash = hex(required(settings, o + "script-hash"), 28, o + "script-hash");
+        String address = required(settings, o + "address");
+        byte[] addressBytes;
+        try {
+            addressBytes = new com.bloxbean.cardano.client.address.Address(address).getBytes();
+        } catch (RuntimeException invalid) {
+            throw new IllegalArgumentException(PREFIX + o + "address must be a bech32 Shelley address", invalid);
+        }
+        byte[] expected = new byte[29];
+        expected[0] = (byte) (0x70 | networkId);
+        System.arraycopy(scriptHash, 0, expected, 1, 28);
+        if (!Arrays.equals(addressBytes, expected)) {
+            throw new IllegalArgumentException(PREFIX + o + "address must be the enterprise address of "
+                    + o + "script-hash on the domain network");
+        }
+        for (PaymentsRecords.RegistryEntryV1 vault : vaults) {
+            if (Arrays.equals(vault.scriptHash(), scriptHash) || vault.vaultAddress().equals(address)) {
+                throw new IllegalArgumentException(PREFIX + "the open vault's script and address are its own");
+            }
+        }
+        byte[] shardPolicy = hex(required(settings, o + "shard-policy"), 28, o + "shard-policy");
+        String shardAddress = required(settings, o + "shard-address");
+        if (shardAddress.length() > 128 || !shardAddress.startsWith("addr")) {
+            throw new IllegalArgumentException(PREFIX + o + "shard-address must be a bech32 Shelley address");
+        }
+        String backend = optional(settings, o + "backend", DEFAULT_OPEN_VAULT_BACKEND);
+        if (!backend.equals("aiken") && !backend.equals("julc")) {
+            throw new IllegalArgumentException(PREFIX + o + "backend must be aiken or julc");
+        }
+        int maxLanes = (int) bounded(optional(settings, o + "max-lanes",
+                String.valueOf(AssetPaymentsContract.DEFAULT_MAX_LANES)), 1, AssetPaymentsContract.MAX_LANES,
+                o + "max-lanes");
+        long bound = bounded(optional(settings, o + "coins-per-utxo-byte-bound",
+                String.valueOf(DEFAULT_COINS_PER_UTXO_BYTE_BOUND)), 1, 1_000_000, o + "coins-per-utxo-byte-bound");
+        long floor = bounded(required(settings, o + "continuation-floor"), 1, 1_000_000_000_000L,
+                o + "continuation-floor");
+        long minimum = lastHolderContinuationMinUtxo(addressBytes.length, bound);
+        if (floor < minimum) {
+            throw new IllegalArgumentException(PREFIX + o + "continuation-floor " + floor + " is below the min-UTxO "
+                    + minimum + " of a last-holder lane continuation at " + bound + " lovelace per byte (ADR-065 D6)");
+        }
+        String bootstrapId = required(settings, o + "shard-bootstrap-observer-id");
+        String anchorId = required(settings, o + "anchor-observer-id");
+
+        List<PaymentsRecords.RegistryEntryV1> lanes = new ArrayList<>();
+        Set<AssetId> assets = new HashSet<>();
+        Set<String> tickers = new HashSet<>();
+        vaults.forEach(vault -> {
+            if (!vault.ticker().isEmpty()) tickers.add(foldTicker(vault.ticker()));
+        });
+        for (int index = 0; settings.containsKey(o + "lanes." + index + ".asset"); index++) {
+            String l = o + "lanes." + index + ".";
+            AssetId asset = asset(required(settings, l + "asset"), l + "asset");
+            String refusal = laneRefusal(asset, required(settings, l + "ticker"),
+                    bounded(optional(settings, l + "decimals", "0"), 0, Long.MAX_VALUE, l + "decimals"),
+                    vaults, assets, tickers, lanes.size(), maxLanes);
+            if (refusal != null) throw new IllegalArgumentException(PREFIX + l + "* is refused: " + refusal);
+            PaymentsRecords.AssetStatus status;
+            try {
+                status = PaymentsRecords.AssetStatus.valueOf(optional(settings, l + "status", "ACTIVE"));
+            } catch (IllegalArgumentException invalid) {
+                throw new IllegalArgumentException(PREFIX + l + "status is not a registry status", invalid);
+            }
+            if (status == PaymentsRecords.AssetStatus.ISSUER_HOLD) {
+                throw new IllegalArgumentException(PREFIX + l + "status ISSUER_HOLD is CIP-113 only");
+            }
+            assets.add(asset);
+            tickers.add(foldTicker(required(settings, l + "ticker")));
+            lanes.add(new PaymentsRecords.RegistryEntryV1(GatewayIds.laneId(domainId, asset), asset, scriptHash,
+                    address, status, 0, 0, required(settings, l + "ticker"),
+                    (int) bounded(optional(settings, l + "decimals", "0"), 0, 19, l + "decimals")));
+        }
+        long declared = settings.keySet().stream().filter(key -> key.startsWith(o + "lanes."))
+                .map(key -> key.substring((o + "lanes.").length(), key.indexOf('.', (o + "lanes.").length())))
+                .distinct().count();
+        if (declared != lanes.size()) {
+            throw new IllegalArgumentException(PREFIX + o + "lanes.N must be contiguous from 0 and name an asset");
+        }
+        return Optional.of(new OpenVault(GatewayIds.openVaultId(domainId), scriptHash, address, shardPolicy,
+                shardAddress, backend, maxLanes, floor, bound, bootstrapId, anchorId, lanes));
+    }
+
+    /**
+     * ADR-065 D6 conditions 2-6 for listing {@code asset}: a native asset, no registry entry (dedicated or lane), room
+     * under {@code max-lanes}, not a CIP-113 policy, a 1-16 character printable ticker unique ignoring ASCII case, and
+     * decimals 0-19. Returns the refusal reason, or null. Shared by genesis validation and {@code ASSET_REGISTER}.
+     */
+    static String laneRefusal(AssetId asset, String ticker, long decimals,
+                              List<PaymentsRecords.RegistryEntryV1> dedicated, Set<AssetId> lanes,
+                              Set<String> lowerTickers, int laneCount, int maxLanes) {
+        if (asset.isAda()) return "ADA_IS_NOT_LISTABLE";
+        if (lanes.contains(asset) || dedicated.stream().anyMatch(vault -> vault.asset().equals(asset))) {
+            return "ALREADY_REGISTERED";
+        }
+        if (laneCount >= maxLanes) return "LANES_FULL";
+        if (dedicated.stream().anyMatch(vault -> vault.custody().isPresent()
+                && Arrays.equals(vault.asset().policyId(), asset.policyId()))) {
+            return "CIP113_POLICY";
+        }
+        if (!validTicker(ticker)) return "BAD_TICKER";
+        if (lowerTickers.contains(foldTicker(ticker))) return "TICKER_TAKEN";
+        if (decimals < 0 || decimals > 19) return "BAD_DECIMALS";
+        return null;
+    }
+
+    /**
+     * ADR-065 D6: the ticker key the uniqueness rule compares, ignoring ASCII case only: {@code A-Z} fold to
+     * {@code a-z} and every other character is kept, with no locale or Unicode case mapping.
+     */
+    static String foldTicker(String ticker) {
+        StringBuilder out = new StringBuilder(ticker.length());
+        for (int i = 0; i < ticker.length(); i++) {
+            char c = ticker.charAt(i);
+            out.append(c >= 'A' && c <= 'Z' ? (char) (c + ('a' - 'A')) : c);
+        }
+        return out.toString();
+    }
+
+    /** ADR-065 D6: 1-16 printable ASCII characters (graphic, no space, so no look-alike by padding). */
+    static boolean validTicker(String ticker) {
+        return ticker != null && !ticker.isEmpty() && ticker.length() <= 16
+                && ticker.chars().allMatch(c -> c >= 0x21 && c <= 0x7e);
+    }
+
+    /**
+     * ADR-065 D6: the min-UTxO, at {@code coinsPerUtxoByte}, of the largest last-holder lane continuation: a
+     * post-Alonzo output map at an address of {@code addressBytes} holding u64-max lovelace and u64-max of one asset
+     * with a 32-byte name, with the inline datum {@code LaneContinuationV1(laneId, [one 32-byte id])}. The Babbage
+     * rule is {@code (160 + |output|) x coinsPerUtxoByte}.
+     */
+    static long lastHolderContinuationMinUtxo(int addressBytes, long coinsPerUtxoByte) {
+        int addressHead = addressBytes < 24 ? 1 : 2;
+        // [coin, {policy(28): {name(32): qty}}] with both quantities at u64 max.
+        int value = 1 + 9 + 1 + (2 + 28) + 1 + (2 + 32) + 9;
+        // d87d 82 5820<lane> 81 5820<id>
+        int datum = 2 + 1 + 34 + 1 + 34;
+        // [1, #6.24(bytes .cbor datum)]
+        int datumOption = 1 + 1 + 2 + 2 + datum;
+        int output = 1 + 1 + addressHead + addressBytes + 1 + value + 1 + datumOption;
+        return Math.multiplyExact(160L + output, coinsPerUtxoByte);
+    }
+
+    /**
+     * ADR-065 D5: an observer the open vault requires (or, when {@code required} is false, one that is configured)
+     * must have the expected type; with an open vault the deposit and payout observers must pin the same open vault.
+     */
+    /** The anchor identity keys of an {@code asset-anchor-v1} observer, as the chain pins them. */
+    private static final List<String> ANCHOR_IDENTITY = List.of("thread-policy-id", "thread-asset-name", "script-hash",
+            "genesis-id", "application-id", "commitment-profile", "format-fingerprint");
+
+    /**
+     * ADR-065 C2 (node startup): the anchor observer whose facts open the credit gate must watch exactly the chain's
+     * pinned anchor identity ({@code anchor-profile.pinned.*}, which the framework enforces against the anchor itself),
+     * whatever the membership-handoff configuration (O5: unconditionally). An observer whose identity
+     * ({@code observers.<id>.anchor.*}) is missing or differs, or a chain that pins none, fails startup.
+     */
+    private static void checkPinnedAnchor(Map<String, String> all, String observerId) {
+        String observer = "observers." + observerId + ".anchor.";
+        for (String key : ANCHOR_IDENTITY) {
+            String watched = all.get(observer + key);
+            String pinned = all.get("anchor-profile.pinned." + key);
+            boolean text = key.equals("application-id") || key.equals("commitment-profile");
+            String w = watched == null ? (key.equals("thread-asset-name") ? "" : null) : watched.trim();
+            String p = pinned == null ? null : pinned.trim();
+            if (w != null && !text) w = w.toLowerCase(Locale.ROOT);
+            if (p != null && !text) p = p.toLowerCase(Locale.ROOT);
+            if (p == null || !p.equals(w)) {
+                throw new IllegalArgumentException(observer + key + " must equal the chain's anchor-profile.pinned."
+                        + key + " (ADR-065 C2: the credit gate reads the pinned anchor only)");
+            }
+        }
+    }
+
+    /** The settlement executor's settings, which a node that settles configures beside this genesis. */
+    static final String EXECUTOR = "effects.executors.asset-settlement.";
+    private static final List<String> EXIT_MODE_PINS = List.of("policy-id", "script-hash");
+
+    /**
+     * ADR-065 Q2: the {@code asset-exit-mode-v1} observer whose observation freezes the ledger must watch the exit-mode
+     * thread the vault scripts take as their parameters: its {@code exit-mode.policy-id} and
+     * {@code exit-mode.script-hash} are required and, when this node settles, equal the settlement executor's (which
+     * derives the vault scripts from them, C3). The observer itself requires the thread at an enterprise address of
+     * that script hash.
+     */
+    private static void checkExitModeObserver(Map<String, String> all, String observerId) {
+        String observer = "observers." + observerId + ".exit-mode.";
+        for (String key : EXIT_MODE_PINS) {
+            String watched = trimmed(all.get(observer + key));
+            if (watched == null) throw new IllegalArgumentException(observer + key + " is required (ADR-065 Q2)");
+            String pinned = trimmed(all.get(EXECUTOR + "exit-mode." + key));
+            if (pinned != null && !pinned.equalsIgnoreCase(watched)) {
+                throw new IllegalArgumentException(observer + key + " must equal " + EXECUTOR + "exit-mode." + key
+                        + ", the vault scripts' exit-mode thread (ADR-065 Q2)");
+            }
+        }
+    }
+
+    /**
+     * ADR-065 Q3 (O1): when this node settles, its executor's open vault is this genesis' open vault: the same script,
+     * address, shard pins and backend (an omitted backend is {@code aiken} on both sides, Q4), and the same
+     * {@code continuation-floor}, the D6 gate value. The executor derives the script from its floor at startup (C3),
+     * so the genesis floor is bound to the script parameter.
+     */
+    private void checkExecutor(Map<String, String> all, OpenVault open) {
+        if (all.keySet().stream().noneMatch(key -> key.startsWith(EXECUTOR))) return; // this node does not settle
+        String e = EXECUTOR + "open-vault.";
+        // Q12: a node that settles an open-vault chain settles its open vault; an executor without the block would
+        // build nothing for the lanes and sign nothing for them, silently.
+        if (all.keySet().stream().noneMatch(key -> key.startsWith(e))) {
+            throw new IllegalArgumentException(EXECUTOR + "open-vault.* is required on a chain with an open vault"
+                    + " (ADR-065 Q12)");
+        }
+        // Q13: the executor derives the open vault from its anchor pins (C3): they must be the chain's pinned anchor.
+        for (String key : ANCHOR_IDENTITY) {
+            String executor = trimmed(all.get(EXECUTOR + "anchor." + key));
+            String pinned = trimmed(all.get("anchor-profile.pinned." + key));
+            if (key.equals("thread-asset-name")) {
+                executor = executor == null ? "" : executor;
+                pinned = pinned == null ? "" : pinned;
+            }
+            boolean text = key.equals("application-id") || key.equals("commitment-profile");
+            if (executor == null || pinned == null || !(text ? executor.equals(pinned)
+                    : executor.equalsIgnoreCase(pinned))) {
+                throw new IllegalArgumentException(EXECUTOR + "anchor." + key + " must equal the chain's"
+                        + " anchor-profile.pinned." + key + " (ADR-065 Q13: the open vault is derived from it)");
+            }
+        }
+        Map<String, String> expected = new LinkedHashMap<>();
+        expected.put("script-hash", HexFormat.of().formatHex(open.scriptHash()));
+        expected.put("address", open.address());
+        expected.put("shard-policy", HexFormat.of().formatHex(open.shardPolicy()));
+        expected.put("shard-address", open.shardAddress());
+        expected.put("backend", open.backend());
+        expected.forEach((key, value) -> {
+            String actual = trimmed(all.get(e + key));
+            if (actual == null && key.equals("backend")) actual = DEFAULT_OPEN_VAULT_BACKEND;
+            if (actual == null) throw new IllegalArgumentException(e + key + " is required (ADR-065 Q12)");
+            boolean hex = key.equals("script-hash") || key.equals("shard-policy");
+            if (!(hex ? value.equalsIgnoreCase(actual) : value.equals(actual))) {
+                throw new IllegalArgumentException(e + key + " differs from " + PREFIX + "open-vault." + key
+                        + " (ADR-065 Q3: the executor's open vault is the genesis open vault)");
+            }
+        });
+        // Q22 (O12): numbers compare as numbers.
+        String floor = trimmed(all.get(e + "continuation-floor"));
+        if (floor == null) throw new IllegalArgumentException(e + "continuation-floor is required (ADR-065 Q3)");
+        long parsed;
+        try {
+            parsed = Long.parseLong(floor);
+        } catch (NumberFormatException invalid) {
+            throw new IllegalArgumentException(e + "continuation-floor must be an integer", invalid);
+        }
+        if (parsed != open.continuationFloor()) {
+            throw new IllegalArgumentException(e + "continuation-floor differs from " + PREFIX
+                    + "open-vault.continuation-floor (ADR-065 Q3: the D6 gate value is the script parameter)");
+        }
+    }
+
+    /** ADR-065 D15: the open vault's backend when {@code open-vault.backend} is omitted, everywhere (Q4). */
+    static final String DEFAULT_OPEN_VAULT_BACKEND = "aiken";
+
+    private static String trimmed(String value) {
+        return value == null || value.isBlank() ? null : value.trim();
+    }
+
+    private static void checkObserverType(Map<String, String> all, String observerId, String type, boolean required) {
+        String key = "observers." + observerId + ".type";
+        String actual = all.get(key);
+        if (actual == null || actual.isBlank()) {
+            if (required) throw new IllegalArgumentException(key + " is required with an open vault (ADR-065 D5)");
+            return;
+        }
+        if (!type.equals(actual.trim())) throw new IllegalArgumentException(key + " must be " + type);
+    }
+
     /** ADR-061: the params policy of the domain's one CIP-113 deployment, when it has CIP-113 vaults. */
     Optional<byte[]> cip113ParamsPolicy() {
         return vaults.stream().flatMap(vault -> vault.custody().stream()).findFirst()
@@ -359,6 +760,17 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
 
     String depositTopic() {
         return "~l1/" + depositObserverId;
+    }
+
+    /** ADR-065 D16: the exit-mode topic, or empty when no exit-mode observer is configured. */
+    Optional<String> exitModeTopic() {
+        return exitModeObserverId.map(id -> "~l1/" + id);
+    }
+
+    /** ADR-065: whether {@code vaultId} names a lane of the open vault (its id is {@code laneId(asset)}). */
+    boolean isLane(PaymentsRecords.RegistryEntryV1 entry) {
+        return openVault.isPresent() && !entry.asset().isAda()
+                && GatewayIds.laneId(domainId, entry.asset()).equals(entry.vaultId());
     }
 
     /** The payout confirmation topic, or empty when no payout observer is configured. */
@@ -386,6 +798,23 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
         // ADR-061 (r5): the wiring observer whose observations the ledger records is part of a CIP-113 domain's
         // configuration; a native domain's digest is unchanged.
         wiringObserverId.ifPresent(id -> fields.add("cip113.wiring-observer-id=" + id));
+        // ADR-065 (I55): the freeze observer and the open vault join the digest only when configured.
+        exitModeObserverId.ifPresent(id -> fields.add("exit-mode-observer-id=" + id));
+        openVault.ifPresent(open -> {
+            fields.add("open-vault.script-hash=" + HexFormat.of().formatHex(open.scriptHash()));
+            fields.add("open-vault.address=" + open.address());
+            fields.add("open-vault.shard-policy=" + HexFormat.of().formatHex(open.shardPolicy()));
+            fields.add("open-vault.shard-address=" + open.shardAddress());
+            fields.add("open-vault.backend=" + open.backend());
+            fields.add("open-vault.max-lanes=" + open.maxLanes());
+            fields.add("open-vault.continuation-floor=" + open.continuationFloor());
+            fields.add("open-vault.coins-per-utxo-byte-bound=" + open.coinsPerUtxoByteBound());
+            fields.add("open-vault.shard-bootstrap-observer-id=" + open.shardBootstrapObserverId());
+            fields.add("open-vault.anchor-observer-id=" + open.anchorObserverId());
+            for (PaymentsRecords.RegistryEntryV1 lane : open.lanes()) {
+                fields.add("open-vault.lane=" + HexFormat.of().formatHex(lane.encode()));
+            }
+        });
         for (PaymentsRecords.RegistryEntryV1 vault : vaults) fields.add("vault=" + HexFormat.of().formatHex(vault.encode()));
         try {
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
@@ -456,9 +885,20 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
                 expected.put("programmable-backend", custody.backend());
             });
         }
+        // ADR-065 D5: the deposit and payout observers pin the same open vault.
+        boolean openPinned = type.equals(OBSERVER_TYPE) || type.equals(PAYOUT_OBSERVER_TYPE)
+                || type.equals(SHARD_BOOTSTRAP_OBSERVER_TYPE);
+        openVault.filter(open -> openPinned).ifPresent(open -> {
+            expected.put("open-vault.script-hash", HexFormat.of().formatHex(open.scriptHash()));
+            expected.put("open-vault.address", open.address());
+            expected.put("open-vault.shard-policy", HexFormat.of().formatHex(open.shardPolicy()));
+            expected.put("open-vault.shard-address", open.shardAddress());
+            expected.put("open-vault.backend", open.backend());
+        });
         Map<String, String> defaults = Map.of("domain.application-id", "asset-payments",
                 "domain.profile-id", "anchored-claim-vault-v1", "domain.profile-version", "1",
-                "min-stability-depth", "1", "programmable-backend", "julc");
+                "min-stability-depth", "1", "programmable-backend", "julc",
+                "open-vault.backend", DEFAULT_OPEN_VAULT_BACKEND);
         expected.forEach((key, value) -> {
             String actual = all.get(observer + key);
             actual = actual == null || actual.isBlank() ? defaults.get(key) : actual.trim();

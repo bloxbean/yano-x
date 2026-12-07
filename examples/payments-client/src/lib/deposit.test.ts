@@ -1,7 +1,7 @@
 import { blake2b } from '@noble/hashes/blake2.js';
 import { describe, expect, it } from 'vitest';
 import { concat, encode, head } from './cbor';
-import { depositDatum, DepositMismatch, verifyDeposit, type DepositExpectation } from './deposit';
+import { depositDatum, DepositMismatch, verifyDeposit, walletAssets, type DepositExpectation } from './deposit';
 import { fromHex, toHex } from './hex';
 
 // Hand-built CBOR in the shapes cardano-client-lib emits for the payments API's deposit.
@@ -128,5 +128,27 @@ describe('unsigned deposit check', () => {
     refused(deposit({ vaultValue: value('45555243', 400) }).hex, token, /exactly the vault's token/);
     refused(deposit({ vaultValue: value('5553444d', 4_000) }).hex, token, /deposits 4000, not 400/);
     refused(deposit({ vaultValue: value('5553444d', 400, 50_000_000) }).hex, token, /lovelace, not the 1500000/);
+  });
+});
+
+describe('the wallet\'s tokens (ADR-065 D13: deposit any token)', () => {
+  const token = (tx: Uint8Array, index: number, assets: [string, string, number][]) => {
+    const byPolicy = new Map<string, [Uint8Array, Uint8Array][]>();
+    for (const [p, n, q] of assets) byPolicy.set(p, [...(byPolicy.get(p) ?? []), [b(fromHex(n)), u(q)]]);
+    const multi = map(...[...byPolicy].map(([p, names]) => [b(fromHex(p)), map(...names)] as [Uint8Array, Uint8Array]));
+    return toHex(arr(arr(b(tx), u(index)), arr(b(change), arr(u(2_000_000), multi))));
+  };
+
+  it('sums each token over the UTxOs, sorted by policy and name, and ignores lovelace-only UTxOs', () => {
+    const other = 'e3'.repeat(28);
+    const assets = walletAssets([utxo(txA, 0, 50_000_000), token(txB, 1, [[policy, '4e', 5], [other, '', 1]]),
+      token(txA, 2, [[policy, '4e', 7], [policy, '41', 1]])]);
+    expect(assets).toEqual([
+      { policyId: policy, assetName: '41', quantity: 1n }, { policyId: policy, assetName: '4e', quantity: 12n },
+      { policyId: other, assetName: '', quantity: 1n }]);
+  });
+
+  it('refuses a malformed UTxO', () => {
+    expect(() => walletAssets(['01'])).toThrow();
   });
 });

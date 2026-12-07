@@ -37,6 +37,18 @@ import java.util.Set;
  * ap/gov-history/&lt;u64 be&gt;       DecisionV1          one write-once record per decided governance command
  * ap/wind-down/&lt;VaultId&gt;         [height, block_ms]  when the vault last entered WIND_DOWN; present only while
  *                                                    it is in WIND_DOWN (RETIRED waits out the window from here)
+ * ap/exit-mode                   ExitModeV1          ADR-065 D16: the finalized asset-exit-mode-v1 freeze; written
+ *                                                    once, on any chain that configures that observer
+ * </pre>
+ *
+ * <p><b>Open vault (ADR-065)</b>. Only a chain whose genesis configures an open vault writes these (I55):
+ * <pre>
+ * ap/lanes                       [* lane_id]         listed lane ids in listing order, at most open-vault.max-lanes
+ * ap/lane-floor/&lt;LaneId&gt;        u64                 lovelace of the lane's finalized lovelace-only LaneTopUpV1
+ *                                                    outputs (D6 funded gate); listed or not
+ * ap/held/&lt;AccountId&gt;           HeldIndexV1         the account's held (PENDING_LISTING) deposits, at most 32
+ * ap/active-queues               ActiveQueuesV1      lanes with a non-empty settlement queue and the flush cursor
+ * ap/open-vault-gate             OpenVaultGateV1     the open vault's shard bootstrap and the 059-D8b anchor gate
  * </pre>
  *
  * <p>The used-intent queue is FIFO by insertion. Because every accepted intent expires within
@@ -54,13 +66,27 @@ public final class AssetPaymentsContract {
     public static final String TRANSFER = "TRANSFER";
     /** Owner only (D14): checks feasibility, reserves and writes the claim (D7). */
     public static final String REQUEST_WITHDRAWAL = "REQUEST_WITHDRAWAL";
+    /** ADR-065 D8: owner only; credits a held open-vault deposit once its lane is creditable. */
+    public static final String CLAIM_DEPOSIT = "CLAIM_DEPOSIT";
+    /** ADR-065 D9: owner only; releases an uncredited open-vault deposit for a {@code RefundReleased}. */
+    public static final String RELEASE_DEPOSIT = "RELEASE_DEPOSIT";
+    /** ADR-065: the actions a chain with an open vault executes in addition to {@link #ACTIONS}. */
+    public static final Set<String> OPEN_VAULT_ACTIONS = Set.of(CLAIM_DEPOSIT, RELEASE_DEPOSIT);
     /** The user actions this ledger executes; governed commands ride {@link PaymentsGovernanceV1#TOPIC} instead. */
     public static final Set<String> ACTIONS = Set.of("REGISTER_ACCOUNT", "AUTHORIZE_SESSION",
             "REVOKE_SESSION", "ROTATE_OWNER", TRANSFER, REQUEST_WITHDRAWAL);
     /** The only action a session grant may carry: a session never withdraws (I11). */
     public static final Set<String> SESSION_ACTIONS = Set.of(TRANSFER);
 
-    public static final int MAX_VAULTS = 16;
+    public static final int MAX_VAULTS = org.yanoproject.x.assets.contracts.ShardBootstrapObservationV1
+            .MAX_DEDICATED_VAULTS;
+    /** ADR-065 D6: the open vault's shard-bootstrap event ordinal, past every dedicated vault's (0 .. MAX_VAULTS - 1). */
+    public static final int OPEN_VAULT_BOOTSTRAP_ORDINAL = MAX_VAULTS;
+    /** ADR-065 D6: {@code open-vault.max-lanes} defaults to 64 and is at most 256. */
+    public static final int DEFAULT_MAX_LANES = 64;
+    public static final int MAX_LANES = 256;
+    /** ADR-065 D7: the bound of one account's held index. */
+    public static final int MAX_HELD = 32;
     public static final int MAX_GRANTS_PER_ACCOUNT = 16;
     /** Bound on expired {@code used/} entries pruned per block (D14). */
     public static final int MAX_PRUNE_PER_BLOCK = 64;
@@ -159,6 +185,36 @@ public final class AssetPaymentsContract {
     /** When the vault entered {@code WIND_DOWN}: the deciding block's height and timestamp (D14 retirement). */
     public static byte[] windDownKey(Hash32 vaultId) {
         return concat(PREFIX, ascii("wind-down/"), vaultId.bytes());
+    }
+
+    /** ADR-065 D16: the recorded exit-mode freeze. */
+    public static byte[] exitModeKey() {
+        return concat(PREFIX, ascii("exit-mode"));
+    }
+
+    /** ADR-065 D6: the ordered list of listed lane ids. */
+    public static byte[] lanesKey() {
+        return concat(PREFIX, ascii("lanes"));
+    }
+
+    /** ADR-065 D6: the lovelace of a lane's finalized lovelace-only top-ups. */
+    public static byte[] laneFloorKey(Hash32 laneId) {
+        return concat(PREFIX, ascii("lane-floor/"), laneId.bytes());
+    }
+
+    /** ADR-065 D7: an account's held index. */
+    public static byte[] heldKey(byte[] accountId) {
+        return concat(PREFIX, ascii("held/"), requireAccount(accountId));
+    }
+
+    /** ADR-065 D6: the lanes with a non-empty settlement queue, and the round-robin cursor. */
+    public static byte[] activeQueuesKey() {
+        return concat(PREFIX, ascii("active-queues"));
+    }
+
+    /** ADR-065 D6: the open vault's committed shard bootstrap and anchor gate. */
+    public static byte[] openVaultGateKey() {
+        return concat(PREFIX, ascii("open-vault-gate"));
     }
 
     static byte[] u64(long value) {

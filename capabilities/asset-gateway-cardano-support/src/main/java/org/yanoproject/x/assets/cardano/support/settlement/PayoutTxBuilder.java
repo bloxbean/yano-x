@@ -199,7 +199,9 @@ public final class PayoutTxBuilder {
         }
         if (requiredSigners.isEmpty()) throw new BuildException("a Settle needs the members as required signers");
         int shard = requireShard(claims, pins, context.shardInput());
-        PlutusData action = GatewayPlutus.settle(claims, pins.asset(), shard);
+        // ADR-065 D3: an open-vault lane appends its lane last.
+        PlutusData action = pins.openVault() ? OpenVaultPlutus.settle(claims, pins.asset(), shard)
+                : GatewayPlutus.settle(claims, pins.asset(), shard);
         return payout(context, claims, mirror, action, requiredSigners, evaluator);
     }
 
@@ -215,7 +217,8 @@ public final class PayoutTxBuilder {
             throw new BuildException("an Exit pays at most " + pins.maxExitBatch() + " claims");
         }
         int shard = requireShard(claims, pins, context.shardInput());
-        PlutusData action = GatewayPlutus.exit(claims, proofs, status, pins.asset(), shard);
+        PlutusData action = pins.openVault() ? OpenVaultPlutus.exit(claims, proofs, status, pins.asset(), shard)
+                : GatewayPlutus.exit(claims, proofs, status, pins.asset(), shard);
         return payout(context, claims, mirror, action, List.of(), evaluator);
     }
 
@@ -296,15 +299,16 @@ public final class PayoutTxBuilder {
         BigInteger continuationLovelace = inLovelace.subtract(lovelaceDebit);
         TransactionOutput continuation = output(pins.vaultAddress(), continuationLovelace,
                 pins.adaVault() ? Map.of() : nonZero(pins.asset(), inAsset.subtract(assetDebit)),
-                GatewayPlutus.continuation(ids));
+                continuationDatum(pins, ids));
         if (continuationLovelace.compareTo(pins.continuationFloor()) < 0
                 || continuationLovelace.compareTo(minAda.calculateMinAda(continuation)) < 0) {
             throw new BuildException("the continuation would fall below the floor");
         }
         outputs.add(continuation);
         ResolvedOutput shardIn = context.shardInput();
-        outputs.add(output(pins.shardAddress(), shardIn.lovelace(), Map.of(pins.shardToken(shard), BigInteger.ONE),
-                GatewayPlutus.shardDatum(shard, plan.after())));
+        TransactionOutput shardOut = shardOutput(pins, shardIn, shard, plan.after(), pp);
+        supplements = supplements.add(shardOut.getValue().getCoin().subtract(shardIn.lovelace()));
+        outputs.add(shardOut);
         int changeIndex = outputs.size();
         outputs.add(output(context.funding().changeAddress(), BigInteger.ZERO, Map.of(), null));
 
@@ -491,7 +495,7 @@ public final class PayoutTxBuilder {
         Map<AssetId, BigInteger> assets = pins.adaVault() || assetLeft.signum() == 0 ? Map.of()
                 : Map.of(pins.asset(), assetLeft);
         TransactionOutput continuation = output(pins.vaultAddress(), lovelaceLeft, assets,
-                GatewayPlutus.continuation(ids));
+                continuationDatum(pins, ids));
         return lovelaceLeft.compareTo(pins.continuationFloor().max(minAda.calculateMinAda(continuation))) >= 0;
     }
 
@@ -500,7 +504,60 @@ public final class PayoutTxBuilder {
      * the vault asset, or a {@code FloorTopUpV1} holding lovelace alone.
      */
     public static boolean accepted(ResolvedOutput utxo, VaultPins pins) {
+        if (pins.openVault()) return acceptedLane(utxo, pins.vaultAddress(), pins.vaultId(), pins.asset());
         return accepted(utxo, pins.vaultAddress(), pins.asset());
+    }
+
+    /**
+     * ADR-065 D4, the open vault's acceptance rule: accepted custody of lane {@code laneId} (whose asset is
+     * {@code laneAsset}) is, at the exact open-vault address, a {@code LaneContinuationV1(laneId, _)} whose value is
+     * lane-clean (lovelace, plus optionally the lane asset alone), or a {@code LaneTopUpV1(laneId)} holding lovelace
+     * alone. The lane is bound by the datum; dedicated-vault shapes are never accepted (V21).
+     */
+    public static boolean acceptedLane(ResolvedOutput utxo, byte[] openVaultAddress, Hash32 laneId,
+                                       AssetId laneAsset) {
+        if (!utxo.sameAddress(openVaultAddress) || utxo.inlineDatum().isEmpty()) return false;
+        byte[] datum = utxo.inlineDatum().get();
+        Optional<org.yanoproject.x.assets.contracts.LaneContinuationV1> continuation =
+                org.yanoproject.x.assets.contracts.LaneContinuationV1.decode(datum);
+        if (continuation.isPresent()) {
+            return continuation.get().laneId().equals(laneId) && (utxo.assets().isEmpty()
+                    || (utxo.assets().size() == 1 && utxo.assets().containsKey(laneAsset)));
+        }
+        return org.yanoproject.x.assets.contracts.LaneTopUpV1.decode(datum)
+                .filter(topUp -> topUp.laneId().equals(laneId)).isPresent() && utxo.assets().isEmpty();
+    }
+
+    /**
+     * Raises {@code out}'s lovelace, in place, to the min-UTxO of the output as it will be serialized with that
+     * lovelace (the coin's own encoding grows with it), and returns the new lovelace. It never lowers it.
+     */
+    static BigInteger coveredMinAda(TransactionOutput out, ProtocolParams pp) {
+        MinAdaCalculator minAda = new MinAdaCalculator(pp);
+        for (int round = 0; round < 4; round++) {
+            BigInteger required = minAda.calculateMinAda(out);
+            if (required.compareTo(out.getValue().getCoin()) <= 0) break;
+            out.getValue().setCoin(required);
+        }
+        return out.getValue().getCoin();
+    }
+
+    /**
+     * The replaced shard output: the shard's thread token and new root, holding the input's lovelace or, when the
+     * current byte price needs more, the output's min-UTxO (059-D8h §1 step 5 allows at least the input's). The
+     * difference is the caller's to fund from its funding inputs.
+     */
+    static TransactionOutput shardOutput(VaultPins pins, ResolvedOutput shardIn, int shard, byte[] root,
+                                         ProtocolParams pp) {
+        TransactionOutput out = output(pins.shardAddress(), shardIn.lovelace(),
+                Map.of(pins.shardToken(shard), BigInteger.ONE), GatewayPlutus.shardDatum(shard, root));
+        coveredMinAda(out, pp);
+        return out;
+    }
+
+    /** The continuation datum a payout of {@code pins} creates: {@code LaneContinuationV1} for a lane (D4). */
+    static PlutusData continuationDatum(VaultPins pins, List<Hash32> ids) {
+        return pins.openVault() ? OpenVaultPlutus.laneContinuation(pins.vaultId(), ids) : GatewayPlutus.continuation(ids);
     }
 
     /** {@link #accepted(ResolvedOutput, VaultPins)} for the vault at {@code vaultAddress} holding {@code asset}. */

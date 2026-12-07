@@ -1,7 +1,7 @@
 import clsx from 'clsx';
 import {
-  ArrowDownToLine, ArrowRight, ArrowUpFromLine, Banknote, CircleHelp, ExternalLink, Eye, KeyRound, Landmark, RefreshCw,
-  Send, UserPlus, XCircle, Zap, type LucideIcon
+  ArrowDownToLine, ArrowRight, ArrowUpFromLine, Banknote, CircleHelp, ExternalLink, Eye, KeyRound, Landmark,
+  PackageCheck, RefreshCw, Send, Undo2, UserPlus, XCircle, Zap, type LucideIcon
 } from 'lucide-react';
 import type { ReactNode } from 'react';
 import type { VaultView } from '../../lib/api';
@@ -16,7 +16,8 @@ import { useOutcome } from './hooks';
 
 export const KIND_ICONS: Record<TxKind, LucideIcon> = {
   register: UserPlus, transfer: Send, 'session-pay': Zap, 'session-authorize': KeyRound, revoke: XCircle,
-  withdraw: ArrowUpFromLine, rotate: RefreshCw, deposit: ArrowDownToLine, payout: Banknote, observation: Eye,
+  withdraw: ArrowUpFromLine, rotate: RefreshCw, 'claim-deposit': PackageCheck, 'release-deposit': Undo2,
+  deposit: ArrowDownToLine, payout: Banknote, observation: Eye,
   governance: Landmark, unknown: CircleHelp,
 };
 

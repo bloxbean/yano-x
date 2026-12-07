@@ -29,6 +29,8 @@ import java.util.Set;
  * revoke_session_body    = [grant_id: hash32]
  * request_withdrawal_body = [vault_id: hash32, recipient: bytes .size (1..128), amount: u64, vault_lovelace: u64]
  * rotate_owner_body      = [credential_kind: 0 / 1, key_hash: bytes .size 28]   ; WalletAuthorizer.rotationBody
+ * claim_deposit_body     = [deposit_id: hash32]                                ; ADR-065 D8
+ * release_deposit_body   = [deposit_id: hash32]                                ; ADR-065 D9
  * </pre>
  */
 public final class PaymentsBodies {
@@ -260,6 +262,24 @@ public final class PaymentsBodies {
 
         public static RevokeSession decode(byte[] body) {
             return new RevokeSession(Hash32.of(AssetCbor.bytes(AssetCbor.decodeArray(body, 1).getDataItems().getFirst(),
+                    32, 32)));
+        }
+    }
+
+    /** ADR-065 D8, D9: the body of {@code CLAIM_DEPOSIT} and {@code RELEASE_DEPOSIT}, one deposit id. */
+    public record DepositRef(Hash32 depositId) {
+        public DepositRef {
+            Objects.requireNonNull(depositId, "deposit id");
+        }
+
+        public byte[] encode() {
+            Array array = new Array();
+            array.add(AssetCbor.bstr(depositId.bytes()));
+            return AssetCbor.encode(array);
+        }
+
+        public static DepositRef decode(byte[] body) {
+            return new DepositRef(Hash32.of(AssetCbor.bytes(AssetCbor.decodeArray(body, 1).getDataItems().getFirst(),
                     32, 32)));
         }
     }

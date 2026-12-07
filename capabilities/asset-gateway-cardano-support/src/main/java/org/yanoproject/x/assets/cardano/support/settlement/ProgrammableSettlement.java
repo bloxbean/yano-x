@@ -121,8 +121,8 @@ public final class ProgrammableSettlement {
             throw new PayoutTxBuilder.BuildException("the continuation would fall below the floor");
         }
         outputs.add(continuation);
-        outputs.add(PayoutTxBuilder.output(pins.shardAddress(), shardIn.lovelace(),
-                Map.of(pins.shardToken(shard), BigInteger.ONE), GatewayPlutus.shardDatum(shard, plan.after())));
+        // The assembler funds whatever the outputs need beyond the spent script inputs, the shard's top-up included.
+        outputs.add(PayoutTxBuilder.shardOutput(pins, shardIn, shard, plan.after(), pp));
 
         List<ResolvedOutput> references = new ArrayList<>(List.of(context.anchor(), context.exitMode()));
         references.addAll(context.scriptRefs());

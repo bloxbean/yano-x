@@ -13,6 +13,7 @@ import { useAccountView, usePayments, useSessions, useWithdrawals } from '../sta
 import { Badge, Button, Card, Copy, ErrorBox, LiveDot, Skeleton } from '../ui';
 import { ActivityFeed } from './Activity';
 import { Balances } from './Balances';
+import { HeldDeposits, infoPoint } from './HeldDeposits';
 import { useAction } from './common';
 import { OwnerAddress, ownerLabel } from './ids';
 import { DepositFlow } from './flows/DepositFlow';
@@ -35,6 +36,12 @@ export function Dashboard({ info }: { info: Info }) {
   const [link, setLink] = useState<string | null>(null);
   const registered = !!view.data?.registered;
   const owned = ownsAccount(view.data, credential);
+  const queries = useQueryClient();
+  // The held deposits' verdicts and guidance are read again whenever the chain's committed point or freeze changes.
+  const point = infoPoint(info);
+  useEffect(() => {
+    void queries.invalidateQueries({ queryKey: ['account'] });
+  }, [point, queries]);
 
   // Opened with a payment request link: show it once the account can pay.
   useEffect(() => {
@@ -49,6 +56,14 @@ export function Dashboard({ info }: { info: Info }) {
     <div className="space-y-6">
       <AccountHero info={info} onAction={setSheet} />
       {view.isError && <ErrorBox>Cannot read the account: {(view.error as Error).message}</ErrorBox>}
+      {info.exitMode?.frozen && (
+        <div role="alert" data-testid="exit-mode"
+          className="flex gap-2 rounded-2xl border border-rose/30 bg-rose/10 px-4 py-3 text-sm text-rose">
+          <AlertTriangle size={16} className="mt-0.5 shrink-0" />
+          Exit mode since height {info.exitMode.height}: the ledger refuses every intent, claim, release and credit.
+          Balances leave through Exit on Cardano; held deposits are refunded from their own outputs.
+        </div>
+      )}
       <div className="grid gap-6 lg:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
         <div className="space-y-6">
           {view.isLoading && <Card className="space-y-3 p-5"><Skeleton className="h-6 w-48" /><Skeleton className="h-16 w-full" /></Card>}
@@ -64,6 +79,7 @@ export function Dashboard({ info }: { info: Info }) {
           {view.data && registered && (
             <>
               <Balances view={view.data} vaults={info.vaults} loading={view.isLoading} onDeposit={() => setSheet('deposit')} />
+              <HeldDeposits info={info} view={view.data} />
               <Panels info={info} onAction={setSheet} />
             </>
           )}

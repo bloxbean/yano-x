@@ -34,7 +34,12 @@ import java.util.Locale;
  * REVOKE_SESSION      {"grantId": hex32}
  * REQUEST_WITHDRAWAL  {"vaultId": hex32, "recipient": hex | bech32, "amount": "n", "vaultLovelace": "n"}
  * ROTATE_OWNER        {"address": hex | bech32}   (the new owner's signing address)
+ * CLAIM_DEPOSIT       {"depositId": hex32}        (ADR-065 D8; owner only)
+ * RELEASE_DEPOSIT     {"depositId": hex32}        (ADR-065 D9; owner only)
  * </pre>
+ *
+ * <p>The two ADR-065 actions are encoded on every chain (encoding is pure bytes); a chain without an open vault
+ * rejects them at execution ({@code AssetPaymentsStateMachine#supported}).
  */
 final class PaymentsIntentJson {
     static final int UP_TO_32 = -1;
@@ -47,8 +52,10 @@ final class PaymentsIntentJson {
 
     static IntentEnvelopeV1 envelope(JsonNode json, IntentEnvelopeV1.Domain domain) {
         String action = text(json, "action");
-        if (!AssetPaymentsContract.ACTIONS.contains(action)) {
-            throw new IllegalArgumentException("action is not one of " + AssetPaymentsContract.ACTIONS);
+        if (!AssetPaymentsContract.ACTIONS.contains(action)
+                && !AssetPaymentsContract.OPEN_VAULT_ACTIONS.contains(action)) {
+            throw new IllegalArgumentException("action is not one of " + AssetPaymentsContract.ACTIONS + " or "
+                    + AssetPaymentsContract.OPEN_VAULT_ACTIONS);
         }
         JsonNode who = json.path("authorizer");
         IntentEnvelopeV1.Authorizer authorizer = switch (who.path("kind").asText("OWNER")) {
@@ -56,6 +63,11 @@ final class PaymentsIntentJson {
             case "SESSION" -> new IntentEnvelopeV1.Session(Hash32.of(hex(who, "grantId", 32)));
             default -> throw new IllegalArgumentException("authorizer.kind is OWNER or SESSION");
         };
+        // ADR-065 D8, D9: CLAIM_DEPOSIT and RELEASE_DEPOSIT are the owner's alone; the ledger rejects a session's.
+        if (AssetPaymentsContract.OPEN_VAULT_ACTIONS.contains(action)
+                && !(authorizer instanceof IntentEnvelopeV1.Owner)) {
+            throw new IllegalArgumentException(action + " is signed by the account's owner, never by a session");
+        }
         long notAfter = json.path("notAfterMs").asLong(-1);
         if (!json.path("notAfterMs").canConvertToLong() || notAfter < 0) {
             throw new IllegalArgumentException("notAfterMs must be a non-negative integer");
@@ -101,6 +113,13 @@ final class PaymentsIntentJson {
                     throw new IllegalArgumentException("the new owner's address is on another network");
                 }
                 yield WalletAuthorizer.rotationBody(target);
+            }
+            case AssetPaymentsContract.CLAIM_DEPOSIT, AssetPaymentsContract.RELEASE_DEPOSIT -> {
+                // Exactly [deposit_id(32)]: no other field may ride along unseen.
+                if (!body.isObject() || body.size() != 1) {
+                    throw new IllegalArgumentException(action + " body is exactly {\"depositId\": hex32}");
+                }
+                yield new PaymentsBodies.DepositRef(Hash32.of(hex(body, "depositId", 32))).encode();
             }
             default -> throw new IllegalArgumentException("unsupported action");
         };

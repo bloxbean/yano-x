@@ -17,7 +17,9 @@ import { fromHex, toHex } from './hex';
 export const INTENT_TAG = 'yano-intent-v1';
 export const INTENT_TOPIC = 'asset-payments.intents';
 export const ACTIONS = [
-  'REGISTER_ACCOUNT', 'AUTHORIZE_SESSION', 'REVOKE_SESSION', 'ROTATE_OWNER', 'TRANSFER', 'REQUEST_WITHDRAWAL'
+  'REGISTER_ACCOUNT', 'AUTHORIZE_SESSION', 'REVOKE_SESSION', 'ROTATE_OWNER', 'TRANSFER', 'REQUEST_WITHDRAWAL',
+  // ADR-065 D8, D9: owner-only, on a chain with an open vault.
+  'CLAIM_DEPOSIT', 'RELEASE_DEPOSIT'
 ] as const;
 export type Action = (typeof ACTIONS)[number];
 
@@ -50,7 +52,20 @@ const ascii = new TextEncoder();
 const INTENT_ID_TAG = ascii.encode('yano-asset-gateway-intent-v1\0');
 const ACCOUNT_TAG = ascii.encode('acct\0');
 
+/** ADR-065 D8, D9: the two open-vault actions are the owner's alone, with a body of exactly [deposit_id(32)]. */
+export const OWNER_ONLY_ACTIONS: readonly Action[] = ['CLAIM_DEPOSIT', 'RELEASE_DEPOSIT'];
+
+function checkDepositRef(envelope: Envelope): void {
+  if (!OWNER_ONLY_ACTIONS.includes(envelope.action)) return;
+  if (envelope.authorizer.kind !== 'OWNER') throw new Error(`${envelope.action} is signed by the owner, never a session`);
+  const body = envelope.body;
+  if (body.length !== 35 || body[0] !== 0x81 || body[1] !== 0x58 || body[2] !== 0x20) {
+    throw new Error(`the ${envelope.action} body is exactly [deposit_id(32)]`);
+  }
+}
+
 export function encodeEnvelope(envelope: Envelope): Uint8Array {
+  checkDepositRef(envelope);
   const { domain } = envelope;
   const who: CborValue[] = envelope.authorizer.kind === 'SESSION'
     ? [1, fromHex(envelope.authorizer.grantId, 32)]
@@ -116,6 +131,9 @@ export function requestWithdrawalBody(vaultId: string, recipient: Uint8Array, am
   return encode([fromHex(vaultId, 32), recipient, amount, vaultLovelace]);
 }
 
+/** {@code [deposit_id]}, PaymentsBodies.DepositRef: the body of CLAIM_DEPOSIT and RELEASE_DEPOSIT (ADR-065). */
+export const depositRefBody = (depositId: string): Uint8Array => encode([fromHex(depositId, 32)]);
+
 /** {@code [credential_kind, key_hash]}, WalletAuthorizer.rotationBody. */
 export function rotateOwnerBody(credentialKind: number, keyHash: string): Uint8Array {
   return encode([credentialKind, fromHex(keyHash, 28)]);
@@ -143,6 +161,10 @@ export function bodyFromJson(action: Action, json: Record<string, unknown>): Uin
       const credential = credentialFromAddress(fromHex(text('address')));
       return rotateOwnerBody(credential.kind, credential.keyHash);
     }
+    case 'CLAIM_DEPOSIT':
+    case 'RELEASE_DEPOSIT':
+      if (Object.keys(json).length !== 1) throw new Error(`the ${action} body is exactly {depositId}`);
+      return depositRefBody(text('depositId'));
   }
 }
 

@@ -33,8 +33,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  * redeemers with their units). The state trie holds {@value #STATE_LEAVES} leaves and each shard {@value #SHARD_IDS}
  * paid ids, so proofs have realistic depth. A batch cap is the largest batch whose units AND size fit. Results are
  * printed as {@code BUDGET|...} and {@code CAP|...} lines; {@code BUDGETS.md} records them.
+ *
+ * <p>The ADR-065 open vault is measured under both backends on the same transactions ({@code OPEN|...} lines,
+ * {@code backend} in the name); its exit delegate's withdrawal is part of every delegated transaction (D14).
  */
-class GatewayBudgetTest extends GatewayTestBase {
+class GatewayBudgetTest extends OpenVaultTestBase {
     static final int STATE_LEAVES = 20_000;
     static final int SHARD_IDS = 4_000;
     static final int MAX_TX_BYTES = 16_384;
@@ -367,5 +370,244 @@ class GatewayBudgetTest extends GatewayTestBase {
             // A reference script must fit in one output of a transaction of at most 16,384 bytes.
             assertThat(applied).isLessThan(15_500);
         }
+    }
+
+    // ------------------------------------------------------------------
+    // ADR-065 open vault, both backends (D14, D15)
+
+    private static StateTrie openState;
+    private static List<ClaimFx> openExitClaims;
+
+    @BeforeAll
+    static void openTrie() {
+        openExitClaims = new ArrayList<>();
+        for (int i = 0; i < 64; i++) {
+            openExitClaims.add(userClaim(0, 300 + i, LANE_A));
+        }
+        openState = stateWith(STATE_LEAVES, statusLeaf(DomainStatusV1.Status.ACTIVE, NOW - 30 * DAY, EXIT_DELAY),
+                LANE_A_ID, LANE_A, openExitClaims);
+    }
+
+    /**
+     * Runs every script of {@code tx} with the open vault of {@code backend} (profile caps at the on-chain maximum,
+     * 64), its exit delegate and the julc shard, and sizes the whole transaction with its withdrawals.
+     */
+    private Measured measureOpen(Tx tx, Backend backend, int scriptRefs, StringBuilder note) {
+        long cpu = 0;
+        long mem = 0;
+        Map<TxOutRef, long[]> units = new HashMap<>();
+        Map<String, long[]> rewards = new HashMap<>();
+        long vaultMem = 0;
+        for (Spent spent : tx.inputs) {
+            if (spent.redeemer() == null) {
+                continue;
+            }
+            boolean vault = spent.input().resolved().address().equals(vaultAddress());
+            EvalResult result = evaluate(vault ? openVault(backend, 64, 64) : shard(),
+                    tx.spending(spent.input().outRef()));
+            assertThat(result.isSuccess()).as("%s budget scenario succeeds: %s", backend, result).isTrue();
+            long c = result.budgetConsumed().cpuSteps();
+            long m = result.budgetConsumed().memoryUnits();
+            units.put(spent.input().outRef(), new long[] {c, m});
+            cpu += c;
+            mem += m;
+            vaultMem += vault ? m : 0;
+        }
+        long delegateMem = 0;
+        for (ScriptWithdrawal w : tx.scriptWithdrawals) {
+            EvalResult result = evaluate(exitDelegate(backend), tx.rewarding(w.hash()));
+            assertThat(result.isSuccess()).as("%s delegate succeeds: %s", backend, result).isTrue();
+            long c = result.budgetConsumed().cpuSteps();
+            long m = result.budgetConsumed().memoryUnits();
+            rewards.put(java.util.HexFormat.of().formatHex(w.hash()), new long[] {c, m});
+            cpu += c;
+            mem += m;
+            delegateMem += m;
+        }
+        note.setLength(0);
+        note.append("vault mem=").append(vaultMem);
+        if (delegateMem > 0) {
+            note.append(" e mem=").append(delegateMem);
+        }
+        return new Measured(cpu, mem, TxSizes.bytes(tx, units, rewards, scriptRefs));
+    }
+
+    /** Measures {@code tx} under both backends; returns whether each fits, julc first. */
+    private boolean[] openRow(String name, int k, int vaultInputs, Tx tx, int scriptRefs, String extra) {
+        boolean[] fits = new boolean[2];
+        for (Backend backend : Backend.values()) {
+            StringBuilder note = new StringBuilder();
+            Measured m = measureOpen(tx, backend, scriptRefs, note);
+            report("OPEN-" + name + "(" + backend.name().toLowerCase(java.util.Locale.ROOT) + ")", k, vaultInputs, m,
+                    note + " redeemer bytes=" + redeemerBytes(tx) + extra);
+            fits[backend.ordinal()] = m.fits();
+        }
+        return fits;
+    }
+
+    @Test
+    void openVaultSettleAndExitCaps() {
+        for (int followers : new int[] {0, 7}) {
+            int[] largest = new int[2];
+            boolean[] open = {true, true};
+            for (int k = 1; k <= 64 && (open[0] || open[1]); k = k < 16 ? k * 2 : k + 1) {
+                OpenPayout payout = new OpenPayout().claims(k);
+                payout.shardSeed = SHARD_IDS;
+                payout.topUps = followers;
+                boolean[] fits = openRow("Settle", k, followers + 1, payout.tx(), 2, "");
+                for (int b = 0; b < 2; b++) {
+                    if (open[b] && fits[b]) {
+                        largest[b] = k;
+                    } else {
+                        open[b] = false;
+                    }
+                }
+            }
+            for (Backend backend : Backend.values()) {
+                System.out.printf("CAP|OPEN-Settle(%s)|%d|%d%n", backend, followers + 1, largest[backend.ordinal()]);
+                assertThat(largest[backend.ordinal()]).as("%s open Settle cap", backend).isGreaterThanOrEqualTo(16);
+            }
+        }
+        for (int followers : new int[] {0, 3}) {
+            int[] largest = new int[2];
+            boolean[] open = {true, true};
+            for (int k = 1; k <= 16 && (open[0] || open[1]); k++) {
+                OpenPayout payout = new OpenPayout();
+                payout.claims = new ArrayList<>(openExitClaims.subList(0, k));
+                payout.exit = true;
+                payout.state = openState;
+                payout.shardSeed = SHARD_IDS;
+                payout.topUps = followers;
+                boolean[] fits = openRow("Exit", k, followers + 1, payout.tx(), 2,
+                        " state folds=" + openState.depth(openExitClaims.get(k - 1).key()));
+                for (int b = 0; b < 2; b++) {
+                    if (open[b] && fits[b]) {
+                        largest[b] = k;
+                    } else {
+                        open[b] = false;
+                    }
+                }
+            }
+            for (Backend backend : Backend.values()) {
+                System.out.printf("CAP|OPEN-Exit(%s)|%d|%d%n", backend, followers + 1, largest[backend.ordinal()]);
+                assertThat(largest[backend.ordinal()]).as("%s open Exit cap", backend).isGreaterThanOrEqualTo(8);
+            }
+        }
+    }
+
+    @Test
+    void openVaultDelegatedAndDepositActions() {
+        for (int followers : new int[] {0, 3, 7, 15}) {
+            OpenBalanceExit exit = new OpenBalanceExit();
+            exit.followers = followers;
+            exit.stateFill = STATE_LEAVES;
+            exit.shardSeed = SHARD_IDS;
+            boolean[] fits = openRow("BalanceExit", 1, followers + 1, exit.tx(), 3, "");
+            assertThat(fits).containsOnly(true);
+        }
+        for (int k : new int[] {1, 4, 8, 16}) {
+            OpenAccept accept = new OpenAccept();
+            accept.deposits = new ArrayList<>();
+            for (int i = 0; i < k; i++) {
+                accept.deposits.add(value(2_000_000, LANE_A, 500 + i));
+            }
+            boolean[] fits = openRow("AcceptCosigned", k, k, accept.tx(), 1, "");
+            assertThat(fits).containsOnly(true);
+        }
+        int[] provedCap = new int[2];
+        boolean[] open = {true, true};
+        for (int k = 1; k <= 24 && (open[0] || open[1]); k = k < 8 ? k + 1 : k + 2) {
+            OpenAccept accept = new OpenAccept();
+            accept.proved = true;
+            accept.stateFill = STATE_LEAVES;
+            accept.deposits = new ArrayList<>();
+            for (int i = 0; i < k; i++) {
+                accept.deposits.add(value(2_000_000, LANE_A, 500 + i));
+            }
+            boolean[] fits = openRow("AcceptProved", k, k, accept.tx(), 1, "");
+            for (int b = 0; b < 2; b++) {
+                if (open[b] && fits[b]) {
+                    provedCap[b] = k;
+                } else {
+                    open[b] = false;
+                }
+            }
+        }
+        for (Backend backend : Backend.values()) {
+            System.out.printf("CAP|OPEN-AcceptProved(%s)|%d%n", backend, provedCap[backend.ordinal()]);
+            assertThat(provedCap[backend.ordinal()]).isGreaterThanOrEqualTo(8);
+        }
+        int[] consolidateCap = new int[2];
+        open = new boolean[] {true, true};
+        for (int v = 2; v <= 40 && (open[0] || open[1]); v = v < 16 ? v * 2 : v + 4) {
+            OpenConsolidate consolidate = new OpenConsolidate();
+            consolidate.inputs = new ArrayList<>();
+            for (int i = 0; i < v; i++) {
+                consolidate.inputs.add(i % 2 == 0
+                        ? vaultInput(ref(0x61, i), value(1_500_000, LANE_A, 10 + i),
+                        laneContinuation(LANE_A_ID, List.of()))
+                        : vaultInput(ref(0x61, i), lovelace(FLOOR), laneTopUp(LANE_A_ID)));
+            }
+            boolean[] fits = openRow("Consolidate", v, v, consolidate.tx(), 2, "");
+            for (int b = 0; b < 2; b++) {
+                if (open[b] && fits[b]) {
+                    consolidateCap[b] = v;
+                } else {
+                    open[b] = false;
+                }
+            }
+        }
+        for (Backend backend : Backend.values()) {
+            System.out.printf("CAP|OPEN-Consolidate(%s)|%d%n", backend, consolidateCap[backend.ordinal()]);
+            assertThat(consolidateCap[backend.ordinal()]).isGreaterThanOrEqualTo(16);
+        }
+        for (RefundKind kind : RefundKind.values()) {
+            OpenRefund refund = new OpenRefund();
+            refund.kind = kind;
+            refund.absent = kind == RefundKind.ABSENT;
+            refund.reason = kind == RefundKind.RELEASED ? RELEASED : 16;
+            refund.stateFill = STATE_LEAVES;
+            String name = switch (kind) {
+                case RELEASED -> "RefundReleased";
+                case UNCREDITED -> "RefundUncredited";
+                case ABSENT -> "RefundAbsent";
+            };
+            boolean[] fits = openRow(name, 1, 1, refund.tx(), kind == RefundKind.RELEASED ? 1 : 2, "");
+            assertThat(fits).containsOnly(true);
+        }
+        OpenSweep sweep = new OpenSweep();
+        sweep.stateFill = STATE_LEAVES;
+        sweep.shardSeed = SHARD_IDS;
+        assertThat(openRow("SweepExit", 1, 1, sweep.tx(), 2, "")).containsOnly(true);
+    }
+
+    /**
+     * ADR-065 D14/D15: both backends' applied scripts against the 15,500-byte guard; the smaller applied open vault is
+     * the default backend.
+     */
+    @Test
+    void openVaultScriptSizes() {
+        int julcTemplate = bytesOf(program(OpenVaultValidator.class));
+        int julcApplied = bytesOf(openVault(Backend.JULC));
+        int julcDelegateTemplate = bytesOf(program(OpenVaultExitDelegate.class));
+        int julcDelegateApplied = bytesOf(exitDelegate(Backend.JULC));
+        int aikenTemplate = bytesOf(aikenTemplate(OPEN_AIKEN));
+        int aikenApplied = bytesOf(openVault(Backend.AIKEN));
+        int aikenDelegateTemplate = bytesOf(aikenTemplate(EXIT_AIKEN));
+        int aikenDelegateApplied = bytesOf(exitDelegate(Backend.AIKEN));
+        System.out.printf("SIZE|OpenVaultValidator|%d|%d%n", julcTemplate, julcApplied);
+        System.out.printf("SIZE|OpenVaultExitDelegate|%d|%d%n", julcDelegateTemplate, julcDelegateApplied);
+        System.out.printf("SIZE|OpenVaultValidatorAiken|%d|%d%n", aikenTemplate, aikenApplied);
+        System.out.printf("SIZE|OpenVaultExitDelegateAiken|%d|%d%n", aikenDelegateTemplate, aikenDelegateApplied);
+        System.out.printf("DEFAULT|open-vault-backend|%s%n", aikenApplied <= julcApplied ? "aiken" : "julc");
+        for (int applied : new int[] {julcApplied, julcDelegateApplied, aikenApplied, aikenDelegateApplied}) {
+            assertThat(applied).isLessThan(15_500);
+        }
+        // D15: the default is the smaller applied open vault; BUDGETS.md records Aiken.
+        assertThat(aikenApplied).isLessThan(julcApplied);
+    }
+
+    private static int bytesOf(Program program) {
+        return org.julclang.clientlib.JulcScriptAdapter.fromProgram(program).getCborHex().length() / 2;
     }
 }

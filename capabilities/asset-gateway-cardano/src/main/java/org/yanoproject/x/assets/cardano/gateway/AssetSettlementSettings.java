@@ -1,7 +1,10 @@
 package org.yanoproject.x.assets.cardano.gateway;
 
 import com.bloxbean.cardano.client.address.Address;
+import org.yanoproject.x.assets.cardano.support.VaultAddresses;
 import org.yanoproject.x.assets.cardano.support.settlement.AcceptTxBuilder;
+import org.yanoproject.x.assets.cardano.support.settlement.OpenVaultBackend;
+import org.yanoproject.x.assets.cardano.support.settlement.OpenVaultPins;
 import org.yanoproject.x.assets.cardano.support.settlement.ProgrammableBackend;
 import org.yanoproject.x.assets.cardano.support.settlement.ProgrammableVaultTxAssembler;
 import org.yanoproject.x.assets.cardano.support.settlement.ResolvedOutput;
@@ -14,6 +17,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -41,7 +45,7 @@ import static org.yanoproject.x.assets.cardano.gateway.SettingsValues.required;
  * anchor.*                          as for asset-anchor-v1 (the pinned anchor identity, D8b)
  * exit-mode.policy-id, exit-mode.script-hash
  * continuation-floor                the vault profile's continuationFloor (lovelace)
- * max-settle-batch (16), max-exit-batch (8), max-pause-ms (604800000)
+ * max-settle-batch (16), max-exit-batch (8), max-pause-ms (604800000, within [72 h, 30 d], the scripts' bounds)
  * claim-key-prefix (ap/claim/), deposit-key-prefix (ap/deposit/), domain-status-key (ap/domain-status)
  *                                   ASCII, the vault script's parameters
  * owner (false)                     exactly one node per chain builds and submits (single-owner pinning)
@@ -85,8 +89,25 @@ import static org.yanoproject.x.assets.cardano.gateway.SettingsValues.required;
  *   (300000)                        liabilities (D15), read-only; 0 disables it; at least 1000 otherwise
  * reconciliation.report-file        optional: a node-local file (put it under the node's data directory) that each
  *                                   pass replaces with the full report as JSON
- * exit-key-prefix (ap/x/)           ASCII, the custody scripts' exit key prefix (a CIP-113 vault's parameter)
+ * reconciliation.max-address-outputs the per-address safety cap of a pass's pinned L1 read: an address holding more
+ *   (100000)                         outputs is UNAVAILABLE rather than holding L1 apply longer (ADR-065 Q48); the
+ *                                    host listing's own bound (100000 in Yano 0.1.0-pre20) applies too
+ * exit-key-prefix (ap/x/)           ASCII, the custody scripts' exit key prefix (a CIP-113 vault's and the open
+ *                                   vault's parameter)
  * </pre>
+ *
+ * <p><b>The open vault (ADR-065).</b> One executor scope serves every lane of the genesis open vault (D12); its lanes
+ * are read from the committed registry, never from settings:
+ * <pre>
+ * open-vault.script-hash, open-vault.address, open-vault.shard-policy, open-vault.shard-address, open-vault.backend
+ *                                   as for the payout observer (the genesis pins)
+ * open-vault.exit-delegate-hash     56 hex: the exit delegate e (D14) the open vault takes as its last parameter
+ * open-vault.continuation-floor     the genesis open-vault.continuation-floor, the open vault's continuationFloor
+ * open-vault.script-ref, open-vault.shard-script-ref, open-vault.exit-delegate-script-ref
+ *                                   txhash#index of the outputs carrying the three reference scripts
+ * </pre>
+ * At startup the selected backend's {@code e} and open vault for these parameters must equal the pins and each be
+ * below the 15,500-byte size guard (C3); otherwise startup fails.
  *
  * <p><b>CIP-113 vaults (ADR-061).</b> A vault with {@code vaults.N.custody = cip113} also takes, beside the payout
  * observer's {@code cip113.plb-hash}, {@code cip113.exit-delegate-hash} and {@code programmable-backend}:
@@ -112,7 +133,27 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
                                boolean owner, Duration roundTimeout, Optional<byte[]> feeWalletSeed,
                                SlotClock slots, long validityWindowSlots, int maxVaultInputs,
                                Duration inclusionTimeout, BigInteger maxSupplementPerPayout,
-                               Duration stabilityWindow, Tasks tasks, Optional<Path> pendingTtlFile) {
+                               Duration stabilityWindow, Tasks tasks, Optional<Path> pendingTtlFile,
+                               Optional<OpenVault> openVault) {
+    /**
+     * ADR-065: the open vault this executor serves (one scope for every lane, D12): its pins, from which every lane's
+     * are derived at runtime from the committed registry, and its reference scripts.
+     */
+    record OpenVault(OpenVaultPins pins, OpenRefs refs) {
+    }
+
+    /** The reference-script outputs of the open vault: the vault, its shard and its exit delegate {@code e}. */
+    record OpenRefs(ResolvedOutput.Outpoint vault, ResolvedOutput.Outpoint shard, ResolvedOutput.Outpoint delegate) {
+        ScriptRefs payout() {
+            return new ScriptRefs(vault, shard);
+        }
+    }
+
+    /** The open-vault keys of {@code effects.executors.asset-settlement} (ADR-065). */
+    static final Set<String> OPEN_VAULT_KEYS = Set.of("script-hash", "address", "shard-policy", "shard-address",
+            "backend", "exit-delegate-hash", "continuation-floor", "script-ref", "shard-script-ref",
+            "exit-delegate-script-ref");
+
     /**
      * The validity window bound of every node that builds (the owner and a relayer): the members accept a TTL up to 10
      * minutes plus clock skew past their tip, and holds and the startup grace last one window.
@@ -125,6 +166,9 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
     /** The custody scripts' exit delay bounds (ADR-059 D8e), fixed parameters of a CIP-113 vault's h and e. */
     static final long EXIT_DELAY_FLOOR_MS = 6L * 3_600_000;
     static final long EXIT_DELAY_CEILING_MS = 30L * 24 * 3_600_000;
+    /** The vault scripts' bounds on their {@code maxPauseMs} parameter (V3): [72 h, 30 d]. */
+    static final long MIN_MAX_PAUSE_MS = 72L * 3_600_000;
+    static final long MAX_MAX_PAUSE_MS = 30L * 24 * 3_600_000;
 
     /**
      * The periodic tasks: the owner's {@code Accept} batching (D8f) and the permissionless exit relayer (D9).
@@ -138,7 +182,8 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
      */
     record Tasks(long acceptIntervalMs, int acceptBatch, int acceptProvedBatch, boolean exitRelayer,
                  long exitRelayIntervalMs, Optional<byte[]> relayerSeed, long relayerAcceptDelayMs,
-                 long reconciliationIntervalMs, Optional<Path> reconciliationReport) {
+                 long reconciliationIntervalMs, Optional<Path> reconciliationReport,
+                 long reconciliationMaxAddressOutputs) {
     }
 
     /** The reference-script outputs of one vault. */
@@ -160,8 +205,11 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
         Map<String, String> shardSettings = new LinkedHashMap<>();
         Map<String, String> anchorSettings = new LinkedHashMap<>();
         Map<Integer, Map<String, String>> extras = new LinkedHashMap<>();
+        Map<String, String> openSettings = new LinkedHashMap<>();
         config.forEach((key, value) -> {
-            if (key.startsWith("domain.") || key.equals(AssetVaultShardSettings.SHARD_BACKEND)
+            if (key.startsWith("open-vault.")) {
+                openSettings.put(key.substring("open-vault.".length()), value);
+            } else if (key.startsWith("domain.") || key.equals(AssetVaultShardSettings.SHARD_BACKEND)
                     || key.equals(AssetVaultShardSettings.PROGRAMMABLE_BACKEND)) {
                 shardSettings.put(key, value);
             } else if (key.startsWith("anchor.")) {
@@ -185,7 +233,10 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
                 "continuation-floor"));
         int maxSettle = (int) bounded(optional(config, "max-settle-batch", "16"), 1, 64, "max-settle-batch");
         int maxExit = (int) bounded(optional(config, "max-exit-batch", "8"), 1, 64, "max-exit-batch");
-        long maxPause = bounded(optional(config, "max-pause-ms", "604800000"), 0, Long.MAX_VALUE / 4, "max-pause-ms");
+        // The vault scripts accept a status proof only while maxPauseMs is within [72 h, 30 d] (and their exit delay
+        // bounds within [6 h, 30 d]): a parameter outside disables the NORMAL permissionless Exit, so refuse it here.
+        long maxPause = bounded(optional(config, "max-pause-ms", "604800000"), MIN_MAX_PAUSE_MS, MAX_MAX_PAUSE_MS,
+                "max-pause-ms");
         byte[] claimPrefix = optional(config, "claim-key-prefix", "ap/claim/").getBytes(StandardCharsets.US_ASCII);
         byte[] depositPrefix = optional(config, "deposit-key-prefix", "ap/deposit/")
                 .getBytes(StandardCharsets.US_ASCII);
@@ -301,9 +352,14 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
                         7 * 86_400_000L, "accept.relayer-delay-ms"),
                 reconciliationInterval(config),
                 Optional.ofNullable(config.get("reconciliation.report-file")).map(String::trim)
-                        .filter(value -> !value.isEmpty()).map(Path::of));
+                        .filter(value -> !value.isEmpty()).map(Path::of),
+                bounded(optional(config, "reconciliation.max-address-outputs",
+                        Long.toString(NodeL1View.DEFAULT_MAX_ADDRESS_OUTPUTS)), 1, 100_000_000L,
+                        "reconciliation.max-address-outputs"));
         Optional<Path> ttlFile = Optional.ofNullable(config.get("pending-ttl-file")).map(String::trim)
                 .filter(value -> !value.isEmpty()).map(Path::of);
+        Optional<OpenVault> open = openVault(openSettings, vaults, pinnedAnchor, exitPolicy, exitHash, claimPrefix,
+                depositPrefix, exitPrefix, statusKey, maxSettle, maxExit, maxPause, pins);
         return new AssetSettlementSettings(vaults, pins, refs, owner,
                 Duration.ofMillis(bounded(optional(config, "round-timeout-ms", "30000"), 100, 600_000,
                         "round-timeout-ms")), seed, slots, window,
@@ -311,7 +367,75 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
                 inclusion,
                 BigInteger.valueOf(bounded(optional(config, "max-supplement-per-payout", "0"), 0, 100_000_000L,
                         "max-supplement-per-payout")),
-                stability, tasks, ttlFile);
+                stability, tasks, ttlFile, open);
+    }
+
+    /**
+     * ADR-065 C3 (node startup): the open vault's pins, checked against the scripts. The selected backend's exit
+     * delegate and open vault for the open vault's parameters (the domain, the pinned anchor, its shard policy, the
+     * exit-mode thread, the key prefixes, the batch caps, {@code open-vault.continuation-floor} and the exit-delay
+     * bounds) must be the pinned {@code open-vault.exit-delegate-hash} and {@code open-vault.script-hash}, each applied
+     * script below the size guard, the address the script's enterprise address and the shard address the
+     * {@code shard-backend}'s shard of it; otherwise startup fails.
+     */
+    private static Optional<OpenVault> openVault(Map<String, String> settings, AssetVaultShardSettings vaults,
+                                                 VaultPins.Anchor anchor, byte[] exitPolicy, byte[] exitHash,
+                                                 byte[] claimPrefix, byte[] depositPrefix, byte[] exitPrefix,
+                                                 byte[] statusKey, int maxSettle, int maxExit, long maxPause,
+                                                 List<VaultPins> dedicated) {
+        if (settings.isEmpty()) return Optional.empty();
+        for (String key : settings.keySet()) {
+            if (!OPEN_VAULT_KEYS.contains(key)) throw new IllegalArgumentException("unknown setting open-vault." + key);
+        }
+        String o = "open-vault.";
+        int network = vaults.domain().addressNetworkId();
+        byte[] scriptHash = hex(requiredOpen(settings, "script-hash"), 28, o + "script-hash");
+        byte[] delegateHash = hex(requiredOpen(settings, "exit-delegate-hash"), 28, o + "exit-delegate-hash");
+        byte[] shardPolicy = hex(requiredOpen(settings, "shard-policy"), 28, o + "shard-policy");
+        OpenVaultBackend backend = OpenVaultBackend.parse(settings.get("backend"));
+        BigInteger floor = BigInteger.valueOf(bounded(requiredOpen(settings, "continuation-floor"), 1,
+                1_000_000_000_000L, o + "continuation-floor"));
+        OpenVaultBackend.Parameters parameters = new OpenVaultBackend.Parameters(vaults.domain().domainId(), network,
+                anchor, shardPolicy, exitPolicy, exitHash, claimPrefix, depositPrefix, exitPrefix, statusKey,
+                maxSettle, maxExit, floor, EXIT_DELAY_FLOOR_MS, EXIT_DELAY_CEILING_MS, maxPause);
+        OpenVaultBackend.Scripts scripts;
+        try {
+            scripts = backend.requireDerived(parameters, scriptHash, delegateHash);
+        } catch (IllegalArgumentException mismatch) {
+            throw new IllegalArgumentException(mismatch.getMessage() + " (check open-vault.backend,"
+                    + " open-vault.continuation-floor and the vault profile settings)", mismatch);
+        }
+        String address = VaultAddresses.requireEnterpriseScript(requiredOpen(settings, "address"), scriptHash, network);
+        byte[] shardHash = vaults.shardBackend().derive(shardPolicy, scriptHash, network).scriptHash();
+        String shardAddress = VaultAddresses.requireEnterpriseScript(requiredOpen(settings, "shard-address"), shardHash,
+                network);
+        for (VaultPins pins : dedicated) {
+            if (Arrays.equals(pins.vaultScriptHash(), scriptHash) || Arrays.equals(pins.shardPolicyId(), shardPolicy)) {
+                throw new IllegalArgumentException("the open vault has its own script and shard policy (ADR-065 D1)");
+            }
+        }
+        OpenVaultPins pins = new OpenVaultPins(new VaultPins.Open(vaults.domain().domainId(),
+                scripts.exitDelegateHash(), backend), network, scriptHash, new Address(address).getBytes(),
+                shardPolicy, shardHash, new Address(shardAddress).getBytes(), anchor, exitPolicy, exitHash,
+                claimPrefix, depositPrefix, exitPrefix, statusKey, floor, maxSettle, maxExit, maxPause,
+                vaults.shardBackend());
+        OpenRefs refs = new OpenRefs(outpoint(requiredOpen(settings, "script-ref"), o + "script-ref"),
+                outpoint(requiredOpen(settings, "shard-script-ref"), o + "shard-script-ref"),
+                outpoint(requiredOpen(settings, "exit-delegate-script-ref"), o + "exit-delegate-script-ref"));
+        return Optional.of(new OpenVault(pins, refs));
+    }
+
+    /** An {@code open-vault.*} setting, named in full when it is missing or blank (O12). */
+    private static String requiredOpen(Map<String, String> settings, String key) {
+        String value = settings.get(key);
+        if (value == null || value.isBlank()) throw new IllegalArgumentException("open-vault." + key + " is required");
+        return value.trim();
+    }
+
+    /** The reference scripts of a vault: a dedicated vault's own, or the open vault's for any of its lanes. */
+    ScriptRefs scriptRefs(VaultPins pins) {
+        if (pins.openVault()) return openVault.orElseThrow().refs().payout();
+        return scriptRefs.get(pins.vaultId());
     }
 
     /** The pinned anchor identity of the vault scripts' parameters (D8b), from {@code anchor.*}. */

@@ -7,7 +7,10 @@ hashlib.blake2b. Every committed vector is recomputed from the same documented i
 compared byte for byte. The M3 deposit vectors (Plutus-Data deposit datum, canonical Cardano
 value, deposit claim and record) live in deposit-vectors.properties beside the golden vectors and
 are recomputed the same way; deposit-datum-negative-vectors.properties must all be rejected by an
-independent Plutus-Data reader. Usage: verify-asset-gateway-vectors.py <golden-vectors.properties>
+independent Plutus-Data reader. The ADR-065 OV1 open-vault vectors (OpenVaultId, lane ids, the lane
+datums, the open deposit claim, the held/claimed/released records, the open payout form and the
+exit-mode claim) live in open-vault-vectors.properties and are recomputed the same way.
+Usage: verify-asset-gateway-vectors.py <golden-vectors.properties>
 """
 import hashlib
 import sys
@@ -308,6 +311,107 @@ def check_deposit(golden_path, golden):
     print(f"ADR-059 negative deposit datums rejected independently: {len(negative)}")
 
 
+def compute_open():
+    """ADR-065 OV1 vectors, from the documented formulas only."""
+    out = {}
+    domain = b2b("yano-asset-gateway-domain-v1\0",
+                 [0, 1, "payments-1", GENESIS, "asset-payments", "anchored-claim-vault-v1", 1])
+    usdm = asset(POLICY, b"USDM")
+    open_id = b2b("yano-asset-gateway-open-vault-v1\0", [domain])
+    lane = b2b("yano-asset-gateway-vault-v1\0", [domain, usdm, 1])
+    dedicated = b2b("yano-asset-gateway-vault-v1\0", [domain, usdm, 0])
+    assert lane != dedicated and open_id not in (lane, dedicated), "I50: lane, vault and open ids are distinct"
+    out["id.open-vault"] = open_id.hex()
+    out["id.lane.usdm"] = lane.hex()
+    out["id.lane.ff"] = b2b("yano-asset-gateway-vault-v1\0", [domain, asset(POLICY, b"\xff"), 1]).hex()
+    # LaneContinuationV1 = Constr 4 (tag 125) [lane, [ids]]; LaneTopUpV1 = Constr 5 (tag 126) [lane].
+    out["datum.lane-continuation"] = (bytes([0xd8, 125]) + enc([lane, [TX]])).hex()
+    out["datum.lane-continuation-empty"] = (bytes([0xd8, 125]) + enc([lane, []])).hex()
+    out["datum.lane-top-up"] = (bytes([0xd8, 126]) + enc([lane])).hex()
+
+    refund = bytes.fromhex("60") + KEY_HASH
+    single = hashlib.blake2b(cardano_value(1_500_000, [(POLICY, b"USDM", 49_504_950)]), digest_size=32).digest()
+    held = b2b("yano-asset-gateway-deposit-v1\0", [lane, TX, 2])
+    out["id.deposit.lane"] = held.hex()
+    who = [0, ACCOUNT, refund, KEY_HASH]
+    out["claim.open-deposit"] = enc([1, held, lane, TX, 2, 4_242_424, BLOCK, 0, usdm, b"", who,
+                                     49_504_950, 1_500_000, 1, single]).hex()
+    top_up = b2b("yano-asset-gateway-deposit-v1\0", [lane, TX, 5])
+    floor_hash = hashlib.blake2b(cardano_value(3_000_000, []), digest_size=32).digest()
+    out["claim.open-top-up"] = enc([1, top_up, lane, TX, 5, 4_242_424, BLOCK, 6, [], lane, [2],
+                                    0, 3_000_000, 0, floor_hash]).hex()
+    ada_only = b2b("yano-asset-gateway-deposit-v1\0", [open_id, TX, 6])
+    two_hash = hashlib.blake2b(cardano_value(2_000_000, []), digest_size=32).digest()
+    out["claim.open-lovelace"] = enc([1, ada_only, open_id, TX, 6, 4_242_424, BLOCK, 0, [], b"", who,
+                                      0, 2_000_000, 0, two_hash]).hex()
+
+    def record(height, status, reason, credited, credited_lovelace):
+        return enc([1, held, lane, TX, 2, 4_242_424, height, 0, status, reason, ACCOUNT, 49_504_950, 1_500_000,
+                    0, single, credited, credited_lovelace]).hex()
+
+    out["record.held"] = record(77, 1, 16, 0, 0)            # UNCREDITED(PENDING_LISTING)
+    out["record.claimed"] = record(99, 0, 0, 49_504_950, 1_500_000)  # CREDITED at the claim height
+    out["record.released"] = record(101, 1, 17, 0, 0)      # UNCREDITED(RELEASED) at the release height
+
+    recipient = bytes.fromhex("61") + KEY_HASH
+    out["claim.open-payout"] = enc([1, 2, domain, lane, TX, 4_242_424, BLOCK, 3, 1, 0, [TX],
+                                    [[recipient, 40, 1_200_000]], [2, 60, 2_000_000, 0, single]]).hex()
+    nullifier = hashlib.blake2b(b"escape\0" + lane + KEY_HASH, digest_size=32).digest()
+    out["claim.open-balance-exit"] = enc([1, 3, domain, lane, TX, 4_242_424, BLOCK, 3, 1, nullifier, KEY_HASH,
+                                          [recipient, 40, 1_200_000], [2, 60, 2_000_000, 0, single]]).hex()
+    # The open sweep's 14th field: blake2b-256 of the canonical asset_value of output 0's native assets.
+    swept = hashlib.blake2b(enc(value([(POLICY, b"USDM", 2), (POLICY, b"\xff", 1)])), digest_size=32).digest()
+    out["value.swept-assets.hash"] = swept.hex()
+    out["claim.open-sweep"] = enc([1, 2, domain, open_id, TX, 4_242_424, BLOCK, 4, 1, 1, [TX],
+                                   [[recipient, 0, 3_000_000]], [], swept]).hex()
+    out["claim.exit-mode"] = enc([1, TX, 0, 4_242_424, BLOCK, bytes.fromhex("aa" * 32), 1_234,
+                                  1_764_000_000_000]).hex()
+    return out
+
+
+def compute_ledger():
+    """ADR-065 OV1 asset-payments ledger vectors: ASSET_REGISTER, the deposit-action body, the open-vault records."""
+    def ident(byte):
+        return bytes([byte]) * 32
+
+    newt = [bytes.fromhex("e1" * 28), b"NEWT"]
+    out = {}
+    out["governance.asset-register"] = enc([1, 4, [6, newt, "NEWT", 6]]).hex()
+    out["body.deposit-ref"] = enc([ident(0x33)]).hex()
+    out["record.lanes"] = enc([ident(0x41), ident(0x42)]).hex()
+    out["record.held"] = enc([[ident(0x51), ident(0x41), newt]]).hex()
+    # [[cursor_id / h'', cursor_shard], entries strictly ascending by id]
+    out["record.active-queues"] = enc([[ident(0x61), 2], [[ident(0x41), 0x8000], [ident(0x61), 0x0005]]]).hex()
+    out["record.active-queues-start"] = enc([[b"", 0], [[ident(0x41), 1 << 15], [ident(0x61), 1]]]).hex()
+    out["record.open-vault-gate"] = enc([1, ident(0x71), ident(0x72), 5, b""]).hex()
+    out["record.open-vault-gate-open"] = enc([1, ident(0x71), ident(0x72), 5, ident(0x73)]).hex()
+    out["record.exit-mode"] = enc([1, ident(0x81), ident(0x82), 7, 8, 9]).hex()
+    return out
+
+
+def check_ledger(path):
+    committed = read_properties(path)
+    expected = compute_ledger()
+    failures = [k for k in sorted(set(expected) | set(committed)) if expected.get(k) != committed.get(k)]
+    for key in failures:
+        print(f"MISMATCH {key}: committed={committed.get(key)} independent={expected.get(key)}")
+    if failures:
+        sys.exit(1)
+    print(f"ADR-065 asset-payments ledger vectors verified independently: {len(expected)} values")
+
+
+def check_open(golden_path):
+    path = golden_path.replace("golden-vectors.properties", "open-vault-vectors.properties")
+    committed = read_properties(path)
+    expected = compute_open()
+    failures = [k for k in sorted(set(expected) | set(committed)) if expected.get(k) != committed.get(k)]
+    for key in failures:
+        print(f"MISMATCH {key}: committed={committed.get(key)} independent={expected.get(key)}")
+    if failures:
+        sys.exit(1)
+    print(f"ADR-065 open-vault vectors verified independently: {len(expected)} values")
+
+
 def decode(data):
     """Minimal decoder for the contract subset; raises ValueError on anything outside it."""
     pos = 0
@@ -410,7 +514,10 @@ def main(path):
     print(f"ADR-059 golden vectors verified independently ({oracle}): {len(expected)} values")
     check_negative(path.replace("golden-vectors.properties", "negative-vectors.properties"))
     check_deposit(path, committed)
+    check_open(path)
 
 
 if __name__ == "__main__":
     main(sys.argv[1])
+    if len(sys.argv) == 4 and sys.argv[2] == "--ledger":
+        check_ledger(sys.argv[3])

@@ -8,14 +8,18 @@ import com.bloxbean.cardano.client.plutus.spec.ExUnits;
 import com.bloxbean.cardano.client.plutus.spec.RedeemerTag;
 import com.bloxbean.cardano.client.transaction.spec.Transaction;
 import com.bloxbean.cardano.client.transaction.spec.TransactionInput;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.yanoproject.api.TxEvaluationGateway;
 import org.yanoproject.api.model.TxEvaluationResult;
 import org.yanoproject.x.assets.cardano.support.settlement.AcceptBodyCheck;
+import org.yanoproject.x.assets.cardano.support.settlement.OpenVaultPlutus;
 import org.yanoproject.x.assets.cardano.support.settlement.PayoutTxBuilder;
 import org.yanoproject.x.assets.cardano.support.settlement.ProgrammableBodyCheck;
 import org.yanoproject.x.assets.cardano.support.settlement.ResolvedOutput;
 import org.yanoproject.x.assets.cardano.support.settlement.SettleBodyCheck;
 import org.yanoproject.x.assets.cardano.support.settlement.VaultPins;
+import org.yanoproject.x.assets.contracts.AssetId;
 import org.yanoproject.x.assets.contracts.Hash32;
 import org.yanoproject.x.assets.contracts.SettlementBatchV1;
 import org.yanoproject.x.framework.api.appchain.AppQueryResult;
@@ -58,6 +62,7 @@ import java.util.function.Supplier;
  * its own.
  */
 public final class AssetSettlementExecutorFactory implements AppEffectExecutorFactory {
+    private static final Logger LOG = LoggerFactory.getLogger(AssetSettlementExecutorFactory.class);
     public static final String SCHEME = "asset-settlement";
 
     @Override
@@ -86,6 +91,10 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
                                           LongSupplier clock, boolean schedule) {
         if (context == null) return List.of();
         AssetSettlementSettings settings = AssetSettlementSettings.parse(config);
+        if (settings.openVault().isPresent()) {
+            LOG.warn("{}", OpenVaultDoctor.STARTUP_NOTE);
+            LOG.warn("{}", OpenVaultDoctor.DELEGATE_NOTE);
+        }
         NodeL1View l1 = new NodeL1View(context.l1UtxoView());
         CommittedClaims committed = new CommittedClaims((path, request) -> {
             AppQueryResult result = context.query(path, request);
@@ -103,7 +112,8 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
         AssetSettlementSettings.Tasks taskSettings = settings.tasks();
         // D15: every node may reconcile; it only reads its own L1 view and committed state.
         ReconciliationTask reconciliation = taskSettings.reconciliationIntervalMs() > 0
-                ? new ReconciliationTask(l1, committed, settings.pins(), taskSettings.reconciliationReport(), clock)
+                ? new ReconciliationTask(l1, committed, settings.pins(), taskSettings.reconciliationReport(), clock,
+                Optional.of(settings))
                 : null;
         if (!settings.owner()) {
             if (!taskSettings.exitRelayer()) {
@@ -122,6 +132,7 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
                     "exit-relayer.fee-wallet.key-file");
             OwnerAssembly assembly = new OwnerAssembly(clock.getAsLong(), settings.slots(),
                     OwnerAssembly.ttlFileFor(settings.pendingTtlFile(), context.chainId(), wallet.address()));
+            if (reconciliation != null) reconciliation.useAssembly(assembly);
             ExitRelayTask relayer = new ExitRelayTask(node, assembly, wallet);
             DepositAcceptor acceptor = taskSettings.acceptIntervalMs() > 0
                     ? DepositAcceptor.provedOnly(node, assembly, wallet) : null;
@@ -145,6 +156,7 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
                 "fee-wallet.key-file");
         OwnerAssembly assembly = new OwnerAssembly(clock.getAsLong(), settings.slots(),
                 OwnerAssembly.ttlFileFor(settings.pendingTtlFile(), context.chainId(), wallet.address()));
+        if (reconciliation != null) reconciliation.useAssembly(assembly);
         AssetSettlementExecutor executor = new AssetSettlementExecutor(settings, l1, committed, cosign,
                 context.protocolParams(), evaluator, context::submitTx, clock, memberKey, assembly, wallet);
         DepositAcceptor acceptor = taskSettings.acceptIntervalMs() > 0
@@ -192,10 +204,20 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
                 return new SettleBodyCheck.Refused(new SettleBodyCheck.Refusal(
                         SettleBodyCheck.Refusal.Kind.UNRESOLVED_INPUT, "no protocol parameters yet"));
             }
-            // No input at any vault (or none resolved): the first vault's check reports why.
-            VaultPins pins = spentVault(tx, settings.pins(), l1).orElse(settings.pins().getFirst());
             SettleBodyCheck.Tip tip = new SettleBodyCheck.Tip(settings.slots().slotAt(clock.getAsLong()),
                     settings.slots().slotLengthMs());
+            // ADR-065 D16 (Q1): once the ledger records the exit-mode freeze, members sign no Settle and no co-signed
+            // Accept of any vault, dedicated or lane; a freeze-enabled domain whose flag cannot be read refuses too.
+            Optional<String> frozen = frozen(settings, committed);
+            if (frozen.isPresent()) return refusal(frozen.get());
+            Optional<VaultPins> spent = spentVault(tx, settings.pins(), l1);
+            if (spent.isEmpty() && settings.openVault().isPresent()) {
+                Optional<SettleBodyCheck.Outcome> open = openBodyCheck(tx, settings, l1, committed, memberKeyHash,
+                        params, tip);
+                if (open.isPresent()) return open.get();
+            }
+            // No input at any vault (or none resolved): the first vault's check reports why.
+            VaultPins pins = spent.orElse(settings.pins().getFirst());
             if (pins.cip113()) return cip113BodyCheck(tx, pins, l1, committed, memberKeyHash, params, tip);
             if (AcceptBodyCheck.isAcceptRequest(tx)) {
                 return AcceptBodyCheck.check(tx, pins, memberKeyHash, l1::resolve, committed,
@@ -235,6 +257,81 @@ public final class AssetSettlementExecutorFactory implements AppEffectExecutorFa
         }
         return ProgrammableBodyCheck.checkSettle(tx, pins, view.get(), memberKeyHash, l1::resolve, committed,
                 committed::held, PayoutTxBuilder.costModels(params), tip);
+    }
+
+    /**
+     * ADR-065 D12: a request that spends the open vault, checked for the lane its lead redeemer names: that lane must
+     * be listed in this member's committed state, and the lane's pins (derived from the committed registry, never from
+     * the request) then bind every input, claim leaf and continuation ({@link SettleBodyCheck},
+     * {@link AcceptBodyCheck}). After the ledger records the exit-mode freeze, members sign neither (D16). Empty when
+     * no input is at the open address.
+     */
+    static Optional<SettleBodyCheck.Outcome> openBodyCheck(byte[] tx, AssetSettlementSettings settings, NodeL1View l1,
+                                                           CommittedClaims committed, byte[] memberKeyHash,
+                                                           com.bloxbean.cardano.client.api.model.ProtocolParams params,
+                                                           SettleBodyCheck.Tip tip) {
+        byte[] openAddress = settings.openVault().orElseThrow().pins().address();
+        Transaction decoded;
+        try {
+            decoded = Transaction.deserialize(tx);
+        } catch (Exception malformed) {
+            return Optional.empty();
+        }
+        java.util.TreeMap<ResolvedOutput.Outpoint, ResolvedOutput> inputs = new java.util.TreeMap<>();
+        for (TransactionInput input : decoded.getBody().getInputs()) {
+            ResolvedOutput.Outpoint outpoint = new ResolvedOutput.Outpoint(Hash32.ofHex(input.getTransactionId()),
+                    input.getIndex());
+            l1.resolve(outpoint).ifPresent(out -> inputs.put(outpoint, out));
+        }
+        List<ResolvedOutput.Outpoint> order = new ArrayList<>();
+        for (TransactionInput input : decoded.getBody().getInputs()) {
+            order.add(new ResolvedOutput.Outpoint(Hash32.ofHex(input.getTransactionId()), input.getIndex()));
+        }
+        order.sort(null);
+        int lead = -1;
+        for (int i = 0; i < order.size(); i++) {
+            ResolvedOutput out = inputs.get(order.get(i));
+            if (out != null && out.sameAddress(openAddress)) {
+                lead = i;
+                break;
+            }
+        }
+        if (lead < 0) return Optional.empty();
+        int leadIndex = lead;
+        Optional<AssetId> lane = decoded.getWitnessSet() == null || decoded.getWitnessSet().getRedeemers() == null
+                ? Optional.empty() : decoded.getWitnessSet().getRedeemers().stream()
+                .filter(r -> r.getTag() == RedeemerTag.Spend && r.getIndex().intValue() == leadIndex).findFirst()
+                .flatMap(r -> OpenVaultPlutus.laneOfRedeemer(r.getData()));
+        if (lane.isEmpty()) return Optional.of(refusal("the lead open-vault input names no lane"));
+        Optional<VaultPins> pins = OpenVaultLanes.listedLane(settings, committed, lane.get());
+        if (pins.isEmpty()) return Optional.of(refusal("the lane " + lane.get() + " is not listed in my state"));
+        if (AcceptBodyCheck.isAcceptRequest(tx)) {
+            return Optional.of(AcceptBodyCheck.check(tx, pins.get(), memberKeyHash, l1::resolve, committed,
+                    PayoutTxBuilder.costModels(params), tip));
+        }
+        return Optional.of(SettleBodyCheck.check(tx, pins.get(), memberKeyHash, l1::resolve, committed,
+                PayoutTxBuilder.costModels(params), tip));
+    }
+
+    /**
+     * Why no Settle or co-signed Accept may be built or signed now, or empty: the ledger has recorded the exit-mode
+     * freeze, or the flag cannot be confirmed (ADR-065 D16, Q47): on a freeze-enabled domain (one with an open vault,
+     * whose genesis requires the exit-mode observer) any failed read; on a domain without one, any failure but a
+     * confirmed {@code UNSUPPORTED} (a consumer that does not serve the flag is not frozen).
+     */
+    static Optional<String> frozen(AssetSettlementSettings settings, CommittedClaims committed) {
+        Optional<Boolean> recorded = committed.exitModeRule(settings.openVault().isPresent());
+        if (recorded.isEmpty()) {
+            return Optional.of("the exit-mode freeze flag cannot be confirmed (ADR-065 D16, fail closed)");
+        }
+        if (recorded.get()) {
+            return Optional.of("the ledger has recorded the exit-mode freeze (ADR-065 D16)");
+        }
+        return Optional.empty();
+    }
+
+    private static SettleBodyCheck.Outcome refusal(String detail) {
+        return new SettleBodyCheck.Refused(new SettleBodyCheck.Refusal(SettleBodyCheck.Refusal.Kind.HAZARD, detail));
     }
 
     /** The first configured vault with an input of {@code tx} at its address, resolved in this node's own view. */

@@ -18,6 +18,12 @@ import java.util.Objects;
  * credited_amount, credited_lovelace]}. {@code beneficiary} is the 28-byte account for a decoded
  * deposit datum and empty otherwise. {@code credited_*} are zero unless the status is
  * {@link Status#CREDITED}.
+ *
+ * <p><b>ADR-065 D10.</b> A dedicated vault's record is written once and never changes. An open-vault record has
+ * exactly two one-way, terminal transitions: {@code UNCREDITED(PENDING_LISTING) → CREDITED} by
+ * {@code CLAIM_DEPOSIT} ({@link #claimed}) and {@code UNCREDITED(r) → UNCREDITED(RELEASED)} for a releasable
+ * {@code r} by {@code RELEASE_DEPOSIT} ({@link #released}). Both rewrite {@code height} to the transition's height, so
+ * a claimed record carries its credit height (I56).
  */
 public record DepositRecordV1(Hash32 depositId, Hash32 vaultId, Hash32 txId, long outputIndex, long slot,
                               long height, VaultOutputShape shape, Status status, DepositAdmission.Reason reason,
@@ -74,6 +80,36 @@ public record DepositRecordV1(Hash32 depositId, Hash32 vaultId, Hash32 txId, lon
             throw new IllegalArgumentException("deposit record status, reason and credit disagree");
         }
         beneficiary = beneficiary.clone();
+    }
+
+    /** ADR-065 D9: the reasons a {@code RELEASE_DEPOSIT} may move to {@code RELEASED}. */
+    public static final java.util.Set<DepositAdmission.Reason> RELEASABLE = java.util.Collections.unmodifiableSet(
+            java.util.EnumSet.of(DepositAdmission.Reason.PENDING_LISTING, DepositAdmission.Reason.DEDICATED_ASSET,
+                    DepositAdmission.Reason.NOT_A_TOKEN, DepositAdmission.Reason.MIXED_ASSETS,
+                    DepositAdmission.Reason.DEPOSITS_PAUSED, DepositAdmission.Reason.UNKNOWN_BENEFICIARY,
+                    DepositAdmission.Reason.BALANCE_OVERFLOW));
+
+    /**
+     * ADR-065 D8, D10: the record a {@code CLAIM_DEPOSIT} at {@code height} writes: {@code CREDITED}, reason
+     * {@code NONE}, the registered quantity and the lovelace credited, and the claim's height.
+     */
+    public DepositRecordV1 claimed(long height) {
+        if (status != Status.UNCREDITED || reason != DepositAdmission.Reason.PENDING_LISTING) {
+            throw new IllegalStateException("only a held deposit can be claimed");
+        }
+        return new DepositRecordV1(depositId, vaultId, txId, outputIndex, slot, height, shape, Status.CREDITED,
+                DepositAdmission.Reason.NONE, beneficiary, registeredQuantity, lovelace, otherAssetCount, valueHash,
+                registeredQuantity, lovelace);
+    }
+
+    /** ADR-065 D9, D10: the record a {@code RELEASE_DEPOSIT} at {@code height} writes. */
+    public DepositRecordV1 released(long height) {
+        if (status != Status.UNCREDITED || !RELEASABLE.contains(reason)) {
+            throw new IllegalStateException("only an uncredited deposit with a releasable reason can be released");
+        }
+        return new DepositRecordV1(depositId, vaultId, txId, outputIndex, slot, height, shape, Status.UNCREDITED,
+                DepositAdmission.Reason.RELEASED, beneficiary, registeredQuantity, lovelace, otherAssetCount,
+                valueHash, BigInteger.ZERO, BigInteger.ZERO);
     }
 
     public byte[] encode() {
