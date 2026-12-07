@@ -78,7 +78,7 @@ public final class AssetShardValidator {
         return Builtins.lengthOfByteString(finalRoot) == 32
                 && GatewayCodec.isEnterpriseScript(next.address().toPlutusData(), ownHash)
                 && threadOnly(next.value(), name)
-                && ValuesLib.lovelaceOf(next.value()).compareTo(ValuesLib.lovelaceOf(own.resolved().value())) >= 0
+                && GatewayTx.lovelaceOf(next.value()).compareTo(GatewayTx.lovelaceOf(own.resolved().value())) >= 0
                 && next.referenceScript().isEmpty()
                 && Builtins.equalsData(GatewayTx.inlineDatum(next.datum()), expected);
     }
