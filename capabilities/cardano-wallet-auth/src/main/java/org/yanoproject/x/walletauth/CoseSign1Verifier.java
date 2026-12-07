@@ -112,6 +112,34 @@ public final class CoseSign1Verifier {
         }
     }
 
+    /**
+     * The attached payload of a {@code COSE_Sign1}, read without verifying anything: for a bound that refuses a
+     * message before its signature is checked. Never a substitute for {@link #verify}.
+     *
+     * @throws WalletAuthException when the structure is not a 4-element {@code COSE_Sign1} with an attached payload
+     */
+    public static byte[] unverifiedPayload(byte[] coseSign1) {
+        if (coseSign1 == null || coseSign1.length > StrictCbor.MAX_BYTES) {
+            throw new WalletAuthException("COSE_Sign1 larger than 16 KiB");
+        }
+        try {
+            Item root = StrictCbor.decode(coseSign1, true);
+            if (root instanceof Tagged tagged) {
+                if (tagged.tag() != TAG_COSE_SIGN1) throw new WalletAuthException("unexpected tag");
+                root = tagged.item();
+            }
+            if (!(root instanceof Arr array) || array.items().size() != 4
+                    || !(array.items().get(2) instanceof Bytes payload)) {
+                throw new WalletAuthException("COSE_Sign1 must be a 4-element array with an attached payload");
+            }
+            return payload.value();
+        } catch (StrictCbor.Malformed malformed) {
+            throw new WalletAuthException("malformed COSE: " + malformed.getMessage());
+        } catch (IllegalArgumentException invalid) {
+            throw new WalletAuthException(invalid.getMessage());
+        }
+    }
+
     /** Protected header: exactly {alg: -8, "address": bstr}, plus an optional kid; nothing else. */
     private static byte[] checkProtected(byte[] protectedBytes) throws StrictCbor.Malformed {
         if (protectedBytes.length == 0) throw new WalletAuthException("protected header is empty");

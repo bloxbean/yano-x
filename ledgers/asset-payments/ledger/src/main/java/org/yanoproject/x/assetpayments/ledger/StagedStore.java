@@ -4,7 +4,11 @@ import org.yanoproject.x.assets.contracts.AssetAccounts;
 import org.yanoproject.x.framework.api.appchain.AppStateReader;
 import org.yanoproject.x.framework.api.appchain.AppStateWriter;
 
+import org.yanoproject.x.framework.api.appchain.transition.StateMutation;
+
+import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeMap;
@@ -94,6 +98,26 @@ final class StagedStore implements AssetAccounts.Store {
             @Override public void put(byte[] key, byte[] value) { throw new IllegalStateException("read-only"); }
             @Override public void delete(byte[] key) { throw new IllegalStateException("read-only"); }
         };
+    }
+
+    /** A read-only view of {@code store}; any write is a programming error. */
+    static AssetAccounts.Store readOnly(AssetAccounts.Store store) {
+        return new AssetAccounts.Store() {
+            @Override public Optional<byte[]> get(byte[] key) { return store.get(key); }
+            @Override public void put(byte[] key, byte[] value) { throw new IllegalStateException("read-only"); }
+            @Override public void delete(byte[] key) { throw new IllegalStateException("read-only"); }
+        };
+    }
+
+    /** The staged writes in key order, the order {@link #commit()} applies them, as transition mutations. */
+    List<StateMutation> mutations() {
+        List<StateMutation> out = new ArrayList<>();
+        for (Map.Entry<String, Optional<byte[]>> write : writes.entrySet()) {
+            byte[] key = HexFormat.of().parseHex(write.getKey());
+            out.add(write.getValue().map(value -> StateMutation.put(key, value))
+                    .orElseGet(() -> StateMutation.delete(key)));
+        }
+        return out;
     }
 
     @Override

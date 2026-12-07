@@ -138,12 +138,17 @@ final class PaymentsHarness {
 
     static AppStateMachine machine(Map<String, String> settings, Optional<AppChainConsensusProfile> profile,
                                    AppChainMembershipView membership) {
-        return new AssetPaymentsStateMachineProvider().create(new AppStateMachineContext() {
+        return new AssetPaymentsStateMachineProvider().create(context(settings, profile, membership));
+    }
+
+    static AppStateMachineContext context(Map<String, String> settings, Optional<AppChainConsensusProfile> profile,
+                                          AppChainMembershipView membership) {
+        return new AppStateMachineContext() {
             @Override public String chainId() { return CHAIN; }
             @Override public Map<String, String> settings() { return settings; }
             @Override public Optional<AppChainConsensusProfile> consensusProfile() { return profile; }
             @Override public Optional<AppChainMembershipView> membershipView() { return Optional.of(membership); }
-        });
+        };
     }
 
     /** Three governing members, threshold two; the default sender of {@link #block} is none of them. */
@@ -262,15 +267,29 @@ final class PaymentsHarness {
         boolean effects = profile.effectsEnabled();
         machine = machine(settings, Optional.of(profile), membership);
         machine.init(writer(), null);
-        this.effects = !effects ? null : new AppEffectEmitter() {
+        this.effects = !effects ? null : emitter(emitted, () -> ordinal++, () -> ordinal);
+        if (Parity.ENABLED) {
+            reference = LegacyAssetPaymentsStateMachine.create(context(settings, Optional.of(profile), membership));
+            reference.init(writer(referenceState), null);
+            referenceEffects = !effects ? null : emitter(referenceEmitted, () -> referenceOrdinal++,
+                    () -> referenceOrdinal);
+        } else {
+            reference = null;
+            referenceEffects = null;
+        }
+    }
+
+    private AppEffectEmitter emitter(List<Map.Entry<EffectId, EffectIntent>> into,
+                                     java.util.function.IntSupplier next, java.util.function.IntSupplier current) {
+        return new AppEffectEmitter() {
             @Override
             public EffectId emit(EffectIntent intent) {
-                if (refuse.test(intent) || ordinal >= maxPerBlock) {
+                if (refuse.test(intent) || current.getAsInt() >= maxPerBlock) {
                     throw new org.yanoproject.x.framework.api.appchain.effects.EffectLimitExceededException(
                             "effects.max-per-block exceeded");
                 }
-                EffectId id = new EffectId(CHAIN, height, ordinal++);
-                emitted.add(Map.entry(id, intent));
+                EffectId id = new EffectId(CHAIN, height, next.getAsInt());
+                into.add(Map.entry(id, intent));
                 return id;
             }
 
@@ -280,6 +299,21 @@ final class PaymentsHarness {
             }
         };
     }
+
+    // ------------------------------------------------------------------ ADR-066 I63 parity
+
+    /**
+     * The machine as of da026c849, before D7 (I63). With parity on (the default; {@code -Dpayments.parity=false}
+     * turns it off), every block runs on it too, from the same pre-state, and must produce the same state, effects,
+     * failure, admission answers and diagnostics as the machine under test.
+     */
+    final AppStateMachine reference;
+    private final TreeMap<String, byte[]> referenceState = new TreeMap<>();
+    private final List<Map.Entry<EffectId, EffectIntent>> referenceEmitted = new ArrayList<>();
+    private final AppEffectEmitter referenceEffects;
+    private int referenceOrdinal;
+    /** Blocks compared with the reference by this harness. */
+    int parityBlocks;
 
     /** Incorporates one terminal effect outcome in a new block, before that block's (empty) messages. */
     void effectResult(long timestamp, EffectId id, EffectIntent intent, EffectOutcome outcome) {
@@ -291,9 +325,80 @@ final class PaymentsHarness {
                 FinalityCert.empty());
         prevHash = AppBlockCodec.blockHash(block);
         AppBlockExecutionContext context = AppBlockExecutionContext.fromValidatedBlock(block);
-        machine.onEffectResult(context, new EffectResult(id, intent.type(), intent.scope(), outcome,
-                new byte[0], null, height), writer(), effects);
-        machine.apply(context, writer(), effects);
+        EffectResult result = new EffectResult(id, intent.type(), intent.scope(), outcome, new byte[0], null, height);
+        run(context, List.of(), (target, writer, emitter) -> {
+            target.onEffectResult(context, result, writer, emitter);
+            target.apply(context, writer, emitter);
+        });
+    }
+
+    private interface Step {
+        void run(AppStateMachine target, AppStateWriter writer, AppEffectEmitter effects);
+    }
+
+    /** Runs one block on the machine and, with parity, on the reference from the same pre-state, and compares. */
+    private void run(AppBlockExecutionContext context, List<AppMessage> messages, Step step) {
+        int emittedBefore = emitted.size();
+        if (reference != null) {
+            referenceState.clear();
+            referenceState.putAll(state);
+            referenceEmitted.clear();
+            referenceOrdinal = 0;
+            // G6: admission is judged for the block being applied, at its height.
+            long candidate = context.block().height();
+            for (AppMessage message : messages) {
+                Parity.sameAdmission(machine.validate(message), reference.validate(message), "validate");
+                Parity.sameAdmission(admission(machine, message, writer(), candidate),
+                        admission(reference, message, writer(referenceState), candidate), "validateForBlock");
+            }
+        }
+        List<String> trace = new ArrayList<>();
+        java.util.Set<Integer> failedWrites = new java.util.HashSet<>();
+        RuntimeException failure = null;
+        try {
+            step.run(machine, tracing(state, trace, (ordinal, key) -> {
+                boolean fails = failWrite.test(key);
+                if (fails) failedWrites.add(ordinal);
+                return fails;
+            }), effects);
+        } catch (RuntimeException thrown) {
+            failure = thrown;
+        }
+        if (reference != null) {
+            // G5, Z4: the reference writes through its own trace and fails exactly the writes, by their position in
+            // the block's writes, that the machine's predicate failed, without calling the predicate, so it can never
+            // satisfy a test's assertion about the machine, and two writes to one key are told apart.
+            List<String> referenceTrace = new ArrayList<>();
+            RuntimeException expected = null;
+            try {
+                step.run(reference, tracing(referenceState, referenceTrace,
+                        (ordinal, key) -> failedWrites.contains(ordinal)), referenceEffects);
+            } catch (RuntimeException thrown) {
+                expected = thrown;
+            }
+            parityBlocks++;
+            Parity.sameOutcome(height, failure, expected);
+            Parity.sameWrites(height, trace, referenceTrace);
+            if (failure == null) {
+                Parity.sameState(height, state, referenceState);
+                Parity.sameEffects(height, emitted.subList(emittedBefore, emitted.size()), referenceEmitted);
+                if (!machine.operationalStatus().equals(reference.operationalStatus())) {
+                    throw new AssertionError("I63: diagnostics differ at height " + height + ": "
+                            + machine.operationalStatus() + " vs " + reference.operationalStatus());
+                }
+            }
+        }
+        Golden.record(this, height, digest(), emitted.subList(emittedBefore, emitted.size()), failure);
+        if (failure != null) throw failure;
+    }
+
+    /** validateForBlock's answer, or the failure it throws (a failed read keeps the message for retry). */
+    private Object admission(AppStateMachine target, AppMessage message, AppStateWriter committed, long candidate) {
+        try {
+            return target.validateForBlock(message, candidate, committed);
+        } catch (RuntimeException failure) {
+            return failure.getClass();
+        }
     }
 
     /** Keys whose read fails as an unavailable store would, to test that such failures propagate. */
@@ -304,6 +409,39 @@ final class PaymentsHarness {
     java.util.function.Supplier<RuntimeException> readFailure = () -> new IllegalStateException("store unavailable");
 
     AppStateWriter writer() {
+        return writer(state);
+    }
+
+    /** Whether the write at {@code ordinal} (its position among the block's writes) to {@code key} fails. */
+    interface WriteFailure {
+        boolean fails(int ordinal, byte[] key);
+    }
+
+    /**
+     * A writer over {@code state} that records every put and delete, in order and including one that fails, in
+     * {@code trace}, and fails a write when {@code failing} says so.
+     */
+    private AppStateWriter tracing(TreeMap<String, byte[]> state, List<String> trace, WriteFailure failing) {
+        return new AppStateWriter() {
+            @Override public Optional<byte[]> get(byte[] key) {
+                if (failRead.test(key)) throw readFailure.get();
+                return Optional.ofNullable(state.get(HexFormat.of().formatHex(key))).map(byte[]::clone);
+            }
+            @Override public byte[] stateRoot() { return new byte[32]; }
+            @Override public void put(byte[] key, byte[] value) {
+                trace.add("put " + HexFormat.of().formatHex(key) + " " + HexFormat.of().formatHex(value));
+                if (failing.fails(trace.size() - 1, key)) throw new IllegalStateException("store unavailable");
+                state.put(HexFormat.of().formatHex(key), value.clone());
+            }
+            @Override public void delete(byte[] key) {
+                trace.add("delete " + HexFormat.of().formatHex(key));
+                if (failing.fails(trace.size() - 1, key)) throw new IllegalStateException("store unavailable");
+                state.remove(HexFormat.of().formatHex(key));
+            }
+        };
+    }
+
+    private AppStateWriter writer(TreeMap<String, byte[]> state) {
         return new AppStateWriter() {
             @Override public Optional<byte[]> get(byte[] key) {
                 if (failRead.test(key)) throw readFailure.get();
@@ -382,7 +520,8 @@ final class PaymentsHarness {
         AppBlock block = new AppBlock(AppBlock.BLOCK_VERSION, CHAIN, height, prevHash, 0, new byte[0], timestamp,
                 AppBlockCodec.messagesRoot(appMessages), new byte[32], appMessages, sender, FinalityCert.empty());
         prevHash = AppBlockCodec.blockHash(block);
-        machine.apply(AppBlockExecutionContext.fromValidatedBlock(block), writer(), effects);
+        AppBlockExecutionContext context = AppBlockExecutionContext.fromValidatedBlock(block);
+        run(context, appMessages, (target, writer, emitter) -> target.apply(context, writer, emitter));
     }
 
     Optional<byte[]> get(byte[] key) {

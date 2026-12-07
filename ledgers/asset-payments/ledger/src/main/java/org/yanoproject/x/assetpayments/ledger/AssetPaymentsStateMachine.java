@@ -7,12 +7,10 @@ import org.yanoproject.x.assetpayments.contracts.ControlRecords;
 import org.yanoproject.x.assetpayments.contracts.IssuerCommandV1;
 import org.yanoproject.x.assetpayments.contracts.KycAttestationV1;
 import org.yanoproject.x.assetpayments.contracts.OpenVaultQueries;
-import org.yanoproject.x.assetpayments.contracts.PaymentsBodies;
 import org.yanoproject.x.assetpayments.contracts.PaymentsGovernanceV1;
 import org.yanoproject.x.assetpayments.contracts.PaymentsMessageV1;
 import org.yanoproject.x.assetpayments.contracts.PaymentsRecords;
 import org.yanoproject.x.assetpayments.contracts.PaymentsRecords.AccountRecordV1;
-import org.yanoproject.x.assetpayments.contracts.PaymentsRecords.ReceiptV1;
 import org.yanoproject.x.assetpayments.contracts.PaymentsRecords.RegistryEntryV1;
 import co.nstant.in.cbor.model.Array;
 import co.nstant.in.cbor.model.DataItem;
@@ -63,10 +61,14 @@ import org.yanoproject.x.framework.api.appchain.effects.EffectResult;
 import org.yanoproject.x.framework.api.appchain.effects.FinalityGate;
 import org.yanoproject.x.framework.api.appchain.effects.ResultPolicy;
 import org.yanoproject.x.framework.api.appchain.l1view.L1Observation;
+import org.yanoproject.x.framework.api.appchain.transition.StateMutation;
+import org.yanoproject.x.framework.api.appchain.transition.TransitionContext;
+import org.yanoproject.x.framework.api.appchain.transition.TransitionDecision;
+import org.yanoproject.x.framework.api.appchain.transition.TransitionKernel;
+import org.yanoproject.x.framework.api.appchain.transition.TransitionPlan;
 import org.yanoproject.x.walletauth.CardanoCredential;
 import org.yanoproject.x.walletauth.CoseSign1Verifier;
 import org.yanoproject.x.walletauth.IntentEnvelopeV1;
-import org.yanoproject.x.walletauth.SessionGrantV1;
 import org.yanoproject.x.walletauth.WalletAuthException;
 import org.yanoproject.x.walletauth.WalletAuthorizer;
 
@@ -156,6 +158,13 @@ import java.util.Set;
  * {@code ALL} whose amount or min-ADA credit is positive but below the payout minimum is reserved and paid by
  * {@code Exit} only, never queued for a co-signed {@code Settle} (D4).
  *
+ * <p><b>Kernel</b> (ADR-066 D7). Intents, and only intents, are decided by {@link AssetPaymentsKernel}, which
+ * {@link #transitionKernel()} exposes for a composite component. This machine's {@code apply} keeps its structure:
+ * genesis and marker pruning at block start; L1 observations, governance, issuer commands and attestations in block
+ * order; each intent through the kernel's decision; the settlement flush at block end. It commits an approved plan
+ * and, for a business refusal, writes the marker and the {@code REJECTED} receipt the kernel describes, so its state,
+ * receipts and effects are those of the machine before D7 (I63).
+ *
  * <p><b>Diagnostics</b> (D15a). {@link #operationalStatus()} reports node-local counts of what this node executed
  * (deposits credited, uncredited or unattributed by reason, payouts paid, no-op or mismatched by reason, intents by
  * outcome, governance decisions, settlement batches), the reservation-to-{@code PAID} latency, the per-vault withdrawal
@@ -179,6 +188,9 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     private final Set<Hash32> dedicatedIds = new HashSet<>();
     /** ADR-066: issuer commands and the D4-D6 refusals. */
     private final AssetControls controls;
+    /** ADR-066 D7: the intents' kernel as the standalone driver runs it, and as a composite component runs it. */
+    private final AssetPaymentsKernel intents;
+    private final AssetPaymentsKernel componentKernel;
 
     AssetPaymentsStateMachine(AssetPaymentsSettings settings, long maxForwardSkewMs, boolean batching, int batchCap,
                               AppChainMembershipView membership) {
@@ -211,10 +223,23 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         this.membership = membership;
         settings.vaults().forEach(vault -> dedicatedIds.add(vault.vaultId()));
         this.controls = new AssetControls(settings);
+        // The driver drops a failed intent itself; the component kernel reports one through the same diagnostics.
+        this.intents = new AssetPaymentsKernel(this, settings, authorizer, false, (height, failure) -> { });
+        this.componentKernel = new AssetPaymentsKernel(this, settings, authorizer, true,
+                (height, failure) -> dropped("intent", height, failure));
+    }
+
+    /**
+     * ADR-066 D7: the intents' kernel, for a composite component. It decides exactly as the standalone driver does,
+     * and refuses an amount above 2^63-1 ({@code AMOUNT_UNREPRESENTABLE}) before any rule reads it (D8).
+     */
+    @Override
+    public Optional<TransitionKernel<?, ?>> transitionKernel() {
+        return Optional.of(componentKernel);
     }
 
     /** The user actions this chain executes: ADR-065's two only with an open vault, so I55 keeps every other chain. */
-    private boolean supported(String action) {
+    boolean supported(String action) {
         return AssetPaymentsContract.ACTIONS.contains(action) || (settings.openVault().isPresent()
                 && AssetPaymentsContract.OPEN_VAULT_ACTIONS.contains(action));
     }
@@ -353,8 +378,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             // H2: a failed account or grant read escapes, so the message stays in the pool for a later block.
             AssetAccounts.Store store = StagedStore.guarded(StagedStore.readOnly(committed));
             // Advisory only: the clock check happens again, against the block timestamp, in apply().
-            WalletAuthorizer.Authorized authorized = authorize(PaymentsMessageV1.decode(message.getBody()), store,
-                    Long.MAX_VALUE / 4, false);
+            WalletAuthorizer.Authorized authorized = intents.authorize(PaymentsMessageV1.decode(message.getBody()),
+                    store, Long.MAX_VALUE / 4, false);
             if (store.get(AssetPaymentsContract.usedKey(authorized.intentId())).isPresent()
                     || store.get(AssetPaymentsContract.receiptKey(authorized.intentId())).isPresent()) {
                 return AdmissionResult.reject("REPLAYED");
@@ -440,7 +465,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                         .map(SequencedL1Observation::observation)
                         .ifPresent(observation -> recordGateFact(state, topic, observation, block));
             } else if (AssetPaymentsContract.INTENT_TOPIC.equals(topic)) {
-                processIntent(state, message.getBody(), block);
+                processIntent(state, message, context.originalMessageIndex(visible), block);
             } else if (PaymentsGovernanceV1.TOPIC.equals(topic)) {
                 processGovernance(state, message, block);
             } else if (IssuerCommandV1.TOPIC.equals(topic)) {
@@ -910,7 +935,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     }
 
     /** A listed lane's registry entry: a registry entry that is not a dedicated vault (ADR-065). */
-    private Optional<RegistryEntryV1> lane(AssetAccounts.Store state, Hash32 laneId) {
+    Optional<RegistryEntryV1> lane(AssetAccounts.Store state, Hash32 laneId) {
         if (settings.openVault().isEmpty() || dedicatedIds.contains(laneId)) return Optional.empty();
         return registry(state, laneId).filter(settings::isLane);
     }
@@ -919,7 +944,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
      * ADR-065 D6 gates 1-3 for a listed lane: null when it is funded, the open vault's shards are bootstrapped and the
      * 059-D8b anchor gate holds; otherwise the first unmet gate. Gate 4 (deposits enabled) is the lane's status.
      */
-    private String creditGate(AssetAccounts.Store state, Hash32 laneId) {
+    String creditGate(AssetAccounts.Store state, Hash32 laneId) {
         AssetPaymentsSettings.OpenVault open = settings.openVault().orElseThrow();
         BigInteger funded = state.get(AssetPaymentsContract.laneFloorKey(laneId)).map(PaymentsRecords::decodeAmount)
                 .orElse(BigInteger.ZERO);
@@ -936,7 +961,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     }
 
     /** ADR-065 D16: whether the ledger has recorded the exit-mode freeze. */
-    private static boolean frozen(AssetAccounts.Store state) {
+    static boolean frozen(AssetAccounts.Store state) {
         return state.get(AssetPaymentsContract.exitModeKey()).isPresent();
     }
 
@@ -951,7 +976,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     }
 
     /** ADR-065 D8, D9: claiming or releasing removes the deposit's held-index entry, if it has one. */
-    private static void removeHeld(AssetAccounts.Store state, byte[] accountId, Hash32 depositId) {
+    static void removeHeld(AssetAccounts.Store state, byte[] accountId, Hash32 depositId) {
         byte[] key = AssetPaymentsContract.heldKey(accountId);
         Optional<List<PaymentsRecords.HeldEntry>> stored = state.get(key).map(PaymentsRecords::decodeHeld);
         if (stored.isEmpty()) return;
@@ -1145,8 +1170,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     }
 
     /** The consumer's check: the beneficiary is a registered account and the credit cannot overflow. */
-    private Optional<DepositAdmission.Reason> refuseCredit(AssetAccounts.Store state, AssetAccounts accounts,
-                                                           DepositAdmission.CreditInstruction candidate) {
+    Optional<DepositAdmission.Reason> refuseCredit(AssetAccounts.Store state, AssetAccounts accounts,
+                                                   DepositAdmission.CreditInstruction candidate) {
         if (account(state, candidate.beneficiary()).isEmpty()) {
             return Optional.of(DepositAdmission.Reason.UNKNOWN_BENEFICIARY);
         }
@@ -1162,59 +1187,72 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         return Optional.empty();
     }
 
-    // ------------------------------------------------------------------ intents (D13, D14)
-
-    private record Result(String rejection, Optional<AssetId> asset, BigInteger amount) {
-        static Result accepted() {
-            return new Result("", Optional.empty(), BigInteger.ZERO);
-        }
-
-        static Result rejected(String reason) {
-            return new Result(reason, Optional.empty(), BigInteger.ZERO);
-        }
-
-        Result about(AssetId asset, BigInteger amount) {
-            return new Result(rejection, Optional.of(asset), amount);
-        }
+    List<Hash32> lanes(AssetAccounts.Store state) {
+        if (settings.openVault().isEmpty()) return List.of();
+        return state.get(AssetPaymentsContract.lanesKey()).map(PaymentsRecords::decodeLanes).orElse(List.of());
     }
 
-    private void processIntent(AssetAccounts.Store state, byte[] body, AppBlock block) {
-        // A store failure escapes (the block is retried): no node drops or half-writes an intent another applies.
-        StagedStore staged = new StagedStore(StagedStore.guarded(state));
+    // ------------------------------------------------------------------ intents (D13, D14; ADR-066 D7)
+
+    /**
+     * ADR-066 D7: the standalone driver of {@link AssetPaymentsKernel}. Every intent runs through the kernel's
+     * decision, as before D7: an approved plan is committed whole; a business refusal of an authenticated, unused
+     * intent writes its single-use marker and its {@code REJECTED} receipt (with the asset and amount it is about);
+     * an intent that does not authenticate, has expired, is malformed or was already used writes nothing (D14). All of
+     * one intent's writes are committed together in key order. A store failure escapes (the block is retried): no
+     * node drops or half-writes an intent another applies.
+     */
+    private void processIntent(AssetAccounts.Store state, AppMessage message, int originalIndex, AppBlock block) {
         String counted;
         try {
-            WalletAuthorizer.Authorized authorized;
+            PaymentsMessageV1 decoded;
             try {
-                authorized = authorize(PaymentsMessageV1.decode(body), staged, block.timestamp(), true);
-            } catch (StagedStore.StoreFailure failure) {
-                throw failure; // a failed account or grant read is the store's, never an unauthenticated intent
-            } catch (RuntimeException unauthenticated) {
+                decoded = PaymentsMessageV1.decode(message.getBody());
+            } catch (RuntimeException malformed) {
                 diagnostics.count("intents.unauthenticated");
-                return; // unauthenticated, expired or malformed: nothing is written (D14)
+                return; // malformed: nothing is written (D14)
             }
-            Hash32 intentId = authorized.intentId();
-            if (staged.get(AssetPaymentsContract.usedKey(intentId)).isPresent()
-                    || staged.get(AssetPaymentsContract.receiptKey(intentId)).isPresent()) {
-                diagnostics.count("intents.replayed");
-                return; // replayed: skipped, so a receipt is never overwritten
+            AssetAccounts.Store view = StagedStore.guarded(StagedStore.readOnly(state));
+            // R9: every message of a block applied here has a 32-byte message id and sender: proposals and catch-up
+            // blocks are refused otherwise (AppChainEngine.java:692-695 and 1296-1299, validFinalizedMessageProfile
+            // at 2354-2367), and a local proposal draws only such messages from the pool (944).
+            AssetPaymentsKernel.Decided decided = intents.evaluate(decoded,
+                    TransitionContext.of(block, originalIndex, message), view).decided();
+            List<StateMutation> writes = switch (decided.disposition()) {
+                case ACCEPTED -> {
+                    TransitionPlan plan = ((TransitionDecision.Approved) decided.decision()).plan();
+                    List<StateMutation> all = new ArrayList<>(plan.mutations());
+                    all.addAll(plan.consumptions());
+                    all.addAll(plan.receipts());
+                    yield all;
+                }
+                case REFUSED -> intents.refusal(decided, view, block.height());
+                case UNAUTHENTICATED -> {
+                    diagnostics.count("intents.unauthenticated");
+                    yield null; // unauthenticated or expired: nothing is written (D14)
+                }
+                case REPLAYED -> {
+                    diagnostics.count("intents.replayed");
+                    yield null; // replayed: skipped, so a receipt is never overwritten
+                }
+                case FAILED -> {
+                    dropped("intent", block.height(), decided.failure().orElseThrow());
+                    yield null;
+                }
+            };
+            if (writes == null) return;
+            StagedStore staged = new StagedStore(StagedStore.guarded(state));
+            for (StateMutation write : writes) {
+                if (write.kind() == StateMutation.Kind.PUT) {
+                    staged.put(write.key(), write.value());
+                } else {
+                    staged.delete(write.key());
+                }
             }
-            IntentEnvelopeV1 envelope = authorized.envelope();
-            StagedStore action = new StagedStore(staged);
-            Result result;
-            try {
-                result = execute(action, authorized, block);
-            } catch (WalletAuthException | IllegalArgumentException | ArithmeticException invalid) {
-                result = Result.rejected("INVALID_COMMAND");
-            }
-            if (result.rejection().isEmpty()) action.commit();
-            markUsed(staged, intentId, envelope.notAfterMs());
-            staged.put(AssetPaymentsContract.receiptKey(intentId), new ReceiptV1(intentId, envelope.accountId(),
-                    envelope.action(), result.asset(), result.amount(),
-                    result.rejection().isEmpty() ? PaymentsRecords.Outcome.ACCEPTED : PaymentsRecords.Outcome.REJECTED,
-                    result.rejection(), block.height()).encode());
             staged.commit();
-            counted = result.rejection().isEmpty() ? "intents.accepted." + envelope.action()
-                    : "intents.rejected." + result.rejection();
+            String action = decided.authorized().orElseThrow().envelope().action();
+            counted = decided.disposition() == AssetPaymentsKernel.Disposition.ACCEPTED ? "intents.accepted." + action
+                    : "intents.rejected." + decided.code();
         } catch (StagedStore.StoreFailure failure) {
             throw failure.original();
         } catch (RuntimeException unexpected) {
@@ -1225,294 +1263,12 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         observe("intent", () -> diagnostics.count(counted));
     }
 
-    private WalletAuthorizer.Authorized authorize(PaymentsMessageV1 message, AssetAccounts.Store state,
-                                                  long blockTimeMs, boolean checkClock) {
-        WalletAuthorizer.OwnerLookup owners = accountId -> account(state, accountId).map(record ->
-                new CardanoCredential(CardanoCredential.Kind.values()[record.credentialKind()], record.keyHash(),
-                        settings.addressNetworkId()));
-        WalletAuthorizer.GrantLookup grants = grantId ->
-                state.get(AssetPaymentsContract.grantKey(grantId)).map(SessionGrantV1::decode);
-        WalletAuthorizer auth = checkClock ? authorizer : new WalletAuthorizer(settings.intentDomain(), Long.MAX_VALUE);
-        long time = checkClock ? blockTimeMs : 0;
-        WalletAuthorizer.Authorized authorized = switch (message) {
-            case PaymentsMessageV1.Owner owner -> auth.authorizeOwner(owner.coseSign1(), owner.coseKey(), owners, time);
-            case PaymentsMessageV1.Session session ->
-                    auth.authorizeSession(session.envelope(), session.signature(), grants, time);
-            case PaymentsMessageV1.Rotation rotation -> auth.authorizeRotation(rotation.currentSign1(),
-                    rotation.currentKey(), rotation.newSign1(), rotation.newKey(), owners, time);
-        };
-        if (!supported(authorized.envelope().action())) {
-            throw new WalletAuthException("action is not supported by this ledger");
-        }
-        return authorized;
-    }
-
-    private Result execute(StagedStore state, WalletAuthorizer.Authorized authorized, AppBlock block) {
-        IntentEnvelopeV1 envelope = authorized.envelope();
-        byte[] accountId = envelope.accountId();
-        // ADR-065 D16, 059-D8g §3: once exit mode is recorded, every intent, reservation and credit is refused.
-        if (frozen(state)) return Result.rejected("EXIT_MODE");
-        return switch (envelope.action()) {
-            case WalletAuthorizer.REGISTER_ACCOUNT -> registerAccount(state, authorized, block.height());
-            case WalletAuthorizer.AUTHORIZE_SESSION -> authorizeSession(state, authorized, block.timestamp());
-            case WalletAuthorizer.REVOKE_SESSION -> revokeSession(state, accountId, envelope.body());
-            case WalletAuthorizer.ROTATE_OWNER -> rotateOwner(state, authorized);
-            case AssetPaymentsContract.TRANSFER -> transfer(state, authorized, block.timestamp());
-            case AssetPaymentsContract.REQUEST_WITHDRAWAL -> requestWithdrawal(state, authorized, block);
-            case AssetPaymentsContract.CLAIM_DEPOSIT -> claimDeposit(state, authorized, block.height());
-            case AssetPaymentsContract.RELEASE_DEPOSIT -> releaseDeposit(state, authorized, block.height());
-            default -> Result.rejected("UNSUPPORTED_ACTION");
-        };
-    }
-
-    private Result registerAccount(StagedStore state, WalletAuthorizer.Authorized authorized, long height) {
-        if (!PaymentsBodies.isEmpty(authorized.envelope().body())) return Result.rejected("BAD_BODY");
-        byte[] accountId = authorized.envelope().accountId();
-        if (account(state, accountId).isPresent()) return Result.accepted(); // idempotent for its owner
-        CardanoCredential owner = authorized.owner().orElseThrow();
-        state.put(AssetPaymentsContract.accountKey(accountId),
-                new AccountRecordV1(owner.kind().code(), owner.keyHash(), height, 0, List.of()).encode());
-        return Result.accepted();
-    }
-
-    private Result authorizeSession(StagedStore state, WalletAuthorizer.Authorized authorized, long blockTimeMs) {
-        PaymentsBodies.AuthorizeSession body;
-        try {
-            body = PaymentsBodies.AuthorizeSession.decode(authorized.envelope().body());
-        } catch (IllegalArgumentException invalid) {
-            return Result.rejected("BAD_BODY");
-        }
-        if (!AssetPaymentsContract.SESSION_ACTIONS.containsAll(body.actions())) {
-            return Result.rejected("ACTION_NOT_DELEGABLE");
-        }
-        for (SessionGrantV1.Limit limit : body.limits()) {
-            if (registry(state, limit.vaultId()).isEmpty()) return Result.rejected("UNKNOWN_VAULT");
-        }
-        if (body.notAfterMs() < blockTimeMs) return Result.rejected("GRANT_EXPIRED");
-        byte[] accountId = authorized.envelope().accountId();
-        AccountRecordV1 account = pruneExpiredGrants(state, account(state, accountId).orElseThrow(), accountId,
-                blockTimeMs);
-        if (account.grants().size() >= AssetPaymentsContract.MAX_GRANTS_PER_ACCOUNT) {
-            return Result.rejected("TOO_MANY_GRANTS");
-        }
-        Hash32 grantId = authorized.intentId();
-        SessionGrantV1 grant = new SessionGrantV1(grantId, accountId, body.sessionKey(), body.actions(),
-                body.limits(), body.recipients(), body.notAfterMs());
-        state.put(AssetPaymentsContract.grantKey(grantId), grant.encode());
-        List<Hash32> grants = new ArrayList<>(account.grants());
-        grants.add(grantId);
-        state.put(AssetPaymentsContract.accountKey(accountId), account.withGrants(grants).encode());
-        return Result.accepted();
-    }
-
-    /**
-     * Drops the account's grants that expired before {@code blockTimeMs} (the block timestamp, the
-     * only clock), with their usage counters, in the account's own grant order, so an expired grant
-     * never holds one of the {@link AssetPaymentsContract#MAX_GRANTS_PER_ACCOUNT} slots. Such a grant
-     * can no longer authorize anything ({@link SessionGrantV1#checkPayment} uses the same bound). The
-     * writes land in the action's staged store, so they persist only if the new grant is accepted.
-     */
-    private AccountRecordV1 pruneExpiredGrants(StagedStore state, AccountRecordV1 account, byte[] accountId,
-                                               long blockTimeMs) {
-        List<Hash32> live = new ArrayList<>();
-        for (Hash32 grantId : account.grants()) {
-            Optional<SessionGrantV1> grant = state.get(AssetPaymentsContract.grantKey(grantId))
-                    .map(SessionGrantV1::decode);
-            if (grant.isEmpty()) continue; // no grant record: the id authorizes nothing
-            if (grant.get().notAfterMs() < blockTimeMs) {
-                deleteGrant(state, grant.get());
-            } else {
-                live.add(grantId);
-            }
-        }
-        if (live.size() == account.grants().size()) return account;
-        AccountRecordV1 pruned = account.withGrants(live);
-        state.put(AssetPaymentsContract.accountKey(accountId), pruned.encode());
-        return pruned;
-    }
-
-    private Result revokeSession(StagedStore state, byte[] accountId, byte[] body) {
-        Hash32 grantId;
-        try {
-            grantId = PaymentsBodies.RevokeSession.decode(body).grantId();
-        } catch (IllegalArgumentException invalid) {
-            return Result.rejected("BAD_BODY");
-        }
-        Optional<SessionGrantV1> grant = state.get(AssetPaymentsContract.grantKey(grantId)).map(SessionGrantV1::decode);
-        if (grant.isEmpty() || !Arrays.equals(grant.get().accountId(), accountId)) {
-            return Result.rejected("UNKNOWN_GRANT");
-        }
-        AccountRecordV1 account = account(state, accountId).orElseThrow();
-        deleteGrant(state, grant.get());
-        state.put(AssetPaymentsContract.accountKey(accountId), account.withGrants(
-                account.grants().stream().filter(id -> !id.equals(grantId)).toList()).encode());
-        return Result.accepted();
-    }
-
-    /** D14a: replace the owner, rewrite the key in every exit leaf, revoke every grant. */
-    private Result rotateOwner(StagedStore state, WalletAuthorizer.Authorized authorized) {
-        byte[] accountId = authorized.envelope().accountId();
-        AccountRecordV1 account = account(state, accountId).orElseThrow();
-        CardanoCredential next = authorized.owner().orElseThrow();
-        if (next.kind().code() == account.credentialKind() && Arrays.equals(next.keyHash(), account.keyHash())) {
-            return Result.rejected("SAME_OWNER");
-        }
-        for (Hash32 grantId : account.grants()) {
-            state.get(AssetPaymentsContract.grantKey(grantId)).map(SessionGrantV1::decode)
-                    .ifPresent(grant -> deleteGrant(state, grant));
-        }
-        AssetAccounts accounts = new AssetAccounts(AssetPaymentsContract.PREFIX, state);
-        for (Hash32 vaultId : vaultIds(state)) {
-            accounts.rotateHolderKey(vaultId, accountId, next.keyHash());
-        }
-        state.put(AssetPaymentsContract.accountKey(accountId), new AccountRecordV1(next.kind().code(), next.keyHash(),
-                account.createdHeight(), account.rotations() + 1, List.of()).encode());
-        return Result.accepted();
-    }
-
-    private Result transfer(StagedStore state, WalletAuthorizer.Authorized authorized, long blockTimeMs) {
-        PaymentsBodies.Transfer body;
-        try {
-            body = PaymentsBodies.Transfer.decode(authorized.envelope().body());
-        } catch (IllegalArgumentException invalid) {
-            return Result.rejected("BAD_BODY");
-        }
-        Optional<RegistryEntryV1> entry = resolve(state, body.asset());
-        if (entry.isEmpty()) return Result.rejected("UNKNOWN_ASSET").about(body.asset(), body.amount());
-        Hash32 vaultId = entry.get().vaultId();
-        if (!entry.get().status().transfersEnabled()) {
-            return Result.rejected("TRANSFERS_PAUSED").about(body.asset(), body.amount());
-        }
-        byte[] from = authorized.envelope().accountId();
-        byte[] to = body.toAccount();
-        if (Arrays.equals(from, to)) return Result.rejected("SELF_TRANSFER").about(body.asset(), body.amount());
-        Optional<AccountRecordV1> recipient = account(state, to);
-        if (recipient.isEmpty()) return Result.rejected("UNKNOWN_RECIPIENT").about(body.asset(), body.amount());
-        // ADR-066 D4, D5a, D6: an issuer pause, a hold or a freeze of either side refuses the transfer.
-        String control = AssetControls.transferRefusal(state, vaultId, from, to, blockTimeMs);
-        if (control != null) return Result.rejected(control).about(body.asset(), body.amount());
-        if (authorized.grant().isPresent()) {
-            SessionGrantV1 grant = authorized.grant().get();
-            byte[] usageKey = AssetPaymentsContract.usageKey(grant.grantId(), vaultId);
-            BigInteger used = state.get(usageKey).map(PaymentsRecords::decodeAmount).orElse(BigInteger.ZERO);
-            try {
-                grant.checkPayment(AssetPaymentsContract.TRANSFER, vaultId, body.amount(), used, to, blockTimeMs);
-            } catch (WalletAuthException limit) {
-                return Result.rejected("SESSION_LIMIT").about(body.asset(), body.amount());
-            }
-            state.put(usageKey, PaymentsRecords.encodeAmount(Quantities.addU64(used, body.amount(), "usage")));
-        }
-        AssetAccounts accounts = new AssetAccounts(AssetPaymentsContract.PREFIX, state);
-        BigInteger available = accounts.balance(vaultId, from).map(ExitLeafV1::amount).orElse(BigInteger.ZERO);
-        if (available.compareTo(body.amount()) < 0) {
-            return Result.rejected("INSUFFICIENT_BALANCE").about(body.asset(), body.amount());
-        }
-        BigInteger received = accounts.balance(vaultId, to).map(ExitLeafV1::amount).orElse(BigInteger.ZERO);
-        if (received.add(body.amount()).compareTo(Quantities.MAX_U64) > 0) {
-            return Result.rejected("BALANCE_OVERFLOW").about(body.asset(), body.amount());
-        }
-        accounts.transfer(vaultId, from, to, recipient.get().keyHash(), body.amount());
-        return Result.accepted().about(body.asset(), body.amount());
-    }
-
-    /**
-     * ADR-065 D2: an asset's registry entry by formula, {@code vaultId(asset, 0)} then {@code laneId(asset)}. I29
-     * allows at most one hit; no asset index is stored, so a chain without an open vault reads exactly what it read
-     * before.
-     */
-    private Optional<RegistryEntryV1> resolve(AssetAccounts.Store state, AssetId asset) {
-        Optional<RegistryEntryV1> dedicated = registry(state, GatewayIds.vaultId(settings.domainId(), asset,
-                GatewayIds.DEDICATED_ORDINAL));
-        if (dedicated.isPresent() || asset.isAda() || settings.openVault().isEmpty()) return dedicated;
-        return lane(state, GatewayIds.laneId(settings.domainId(), asset));
-    }
-
-    /** ADR-065 D6: every per-vault loop visits the dedicated vaults, then the listed lanes in listing order. */
-    private List<Hash32> vaultIds(AssetAccounts.Store state) {
-        List<Hash32> ids = new ArrayList<>();
-        settings.vaults().forEach(vault -> ids.add(vault.vaultId()));
-        ids.addAll(lanes(state));
-        return ids;
-    }
-
-    private List<Hash32> lanes(AssetAccounts.Store state) {
-        if (settings.openVault().isEmpty()) return List.of();
-        return state.get(AssetPaymentsContract.lanesKey()).map(PaymentsRecords::decodeLanes).orElse(List.of());
-    }
-
-    /**
-     * ADR-065 D8 {@code CLAIM_DEPOSIT(depositId)}: owner-signed, never by a session. It credits a held
-     * ({@code UNCREDITED(PENDING_LISTING)}) deposit whose beneficiary is the signer, once its lane is listed and
-     * creditable and the credit passes the deposit credit checks: the record becomes {@code CREDITED} at the claim's
-     * height (I56), the account is credited the amount and the min-ADA credit, and the held entry is removed.
-     */
-    private Result claimDeposit(StagedStore state, WalletAuthorizer.Authorized authorized, long height) {
-        if (authorized.grant().isPresent()) return Result.rejected("OWNER_ONLY");
-        Hash32 depositId;
-        try {
-            depositId = PaymentsBodies.DepositRef.decode(authorized.envelope().body()).depositId();
-        } catch (IllegalArgumentException invalid) {
-            return Result.rejected("BAD_BODY");
-        }
-        Optional<DepositRecordV1> found = state.get(depositRecordKey(depositId)).map(DepositRecordV1::decode);
-        if (found.isEmpty()) return Result.rejected("UNKNOWN_DEPOSIT");
-        DepositRecordV1 record = found.get();
-        if (record.status() != DepositRecordV1.Status.UNCREDITED
-                || record.reason() != DepositAdmission.Reason.PENDING_LISTING) {
-            return Result.rejected("NOT_HELD");
-        }
-        byte[] accountId = authorized.envelope().accountId();
-        if (!Arrays.equals(record.beneficiary(), accountId)) return Result.rejected("NOT_BENEFICIARY");
-        Optional<RegistryEntryV1> lane = lane(state, record.vaultId());
-        if (lane.isEmpty()) return Result.rejected("LANE_NOT_LISTED");
-        AssetId asset = lane.get().asset();
-        BigInteger amount = record.registeredQuantity();
-        if (!lane.get().status().depositsEnabled()) return Result.rejected("DEPOSITS_PAUSED").about(asset, amount);
-        String gate = creditGate(state, lane.get().vaultId());
-        if (gate != null) return Result.rejected(gate).about(asset, amount);
-        AssetAccounts accounts = new AssetAccounts(AssetPaymentsContract.PREFIX, state);
-        DepositAdmission.CreditInstruction credit = new DepositAdmission.CreditInstruction(depositId,
-                lane.get().vaultId(), asset, accountId, amount, record.lovelace());
-        Optional<DepositAdmission.Reason> refused = refuseCredit(state, accounts, credit);
-        if (refused.isPresent()) return Result.rejected(refused.get().name()).about(asset, amount);
-        state.put(depositRecordKey(depositId), record.claimed(height).encode());
-        accounts.credit(credit.vaultId(), accountId, account(state, accountId).orElseThrow().keyHash(), amount,
-                record.lovelace());
-        removeHeld(state, accountId, depositId);
-        return Result.accepted().about(asset, amount);
-    }
-
-    /**
-     * ADR-065 D9 {@code RELEASE_DEPOSIT(depositId)}: owner-signed, never by a session. It moves an uncredited
-     * open-vault deposit of the signer with a releasable reason to {@code UNCREDITED(RELEASED)} at this height, for a
-     * {@code RefundReleased} signed by the deposit's refund key once an anchor covers it, and removes its held entry.
-     * A dedicated vault's record never changes.
-     */
-    private Result releaseDeposit(StagedStore state, WalletAuthorizer.Authorized authorized, long height) {
-        if (authorized.grant().isPresent()) return Result.rejected("OWNER_ONLY");
-        Hash32 depositId;
-        try {
-            depositId = PaymentsBodies.DepositRef.decode(authorized.envelope().body()).depositId();
-        } catch (IllegalArgumentException invalid) {
-            return Result.rejected("BAD_BODY");
-        }
-        Optional<DepositRecordV1> found = state.get(depositRecordKey(depositId)).map(DepositRecordV1::decode);
-        if (found.isEmpty()) return Result.rejected("UNKNOWN_DEPOSIT");
-        DepositRecordV1 record = found.get();
-        Optional<String> refused = releaseRefusal(record);
-        if (refused.isPresent()) return Result.rejected(refused.get());
-        byte[] accountId = authorized.envelope().accountId();
-        if (!Arrays.equals(record.beneficiary(), accountId)) return Result.rejected("NOT_BENEFICIARY");
-        release(state, depositId, record, height);
-        return Result.accepted();
-    }
-
     /**
      * ADR-065 D9: why {@code record} cannot be released ({@code NOT_RELEASABLE}: not uncredited with a releasable
      * reason; {@code NOT_OPEN_VAULT}: a dedicated vault's record), or empty when it can. Shared by
      * {@code RELEASE_DEPOSIT} and the forced release of D18.
      */
-    private Optional<String> releaseRefusal(DepositRecordV1 record) {
+    Optional<String> releaseRefusal(DepositRecordV1 record) {
         if (record.status() != DepositRecordV1.Status.UNCREDITED
                 || !DepositRecordV1.RELEASABLE.contains(record.reason())) {
             return Optional.of("NOT_RELEASABLE");
@@ -1525,7 +1281,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
      * ADR-065 D9, D10: the one release transition, {@code UNCREDITED(r)} to {@code UNCREDITED(RELEASED)} at
      * {@code height}, and the held-index entry's removal. Shared by {@code RELEASE_DEPOSIT} and D18.
      */
-    private void release(AssetAccounts.Store state, Hash32 depositId, DepositRecordV1 record, long height) {
+    void release(AssetAccounts.Store state, Hash32 depositId, DepositRecordV1 record, long height) {
         state.put(depositRecordKey(depositId), record.released(height).encode());
         removeHeld(state, record.beneficiary(), depositId);
     }
@@ -1543,69 +1299,11 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     // ------------------------------------------------------------------ withdrawals (D7, D11)
 
     /**
-     * {@code REQUEST_WITHDRAWAL}: feasibility, reservation and the claim records, in the intent's staged transition,
-     * so a rejection writes nothing but the receipt. Every check reads finalized state or the signed body; nothing
-     * depends on local configuration beyond the genesis settings (I13).
-     */
-    private Result requestWithdrawal(StagedStore state, WalletAuthorizer.Authorized authorized, AppBlock block) {
-        PaymentsBodies.RequestWithdrawal body;
-        try {
-            body = PaymentsBodies.RequestWithdrawal.decode(authorized.envelope().body());
-        } catch (IllegalArgumentException invalid) {
-            return Result.rejected("BAD_BODY");
-        }
-        Optional<RegistryEntryV1> entry = registry(state, body.vaultId());
-        if (entry.isEmpty()) return Result.rejected("UNKNOWN_VAULT");
-        AssetId asset = entry.get().asset();
-        BigInteger amount = body.amount();
-        BigInteger lovelace = body.vaultLovelace();
-        // A session never withdraws (I11); the grant model cannot carry this action, and this keeps it explicit.
-        if (authorized.grant().isPresent()) return Result.rejected("OWNER_ONLY").about(asset, amount);
-        // Only a payout observer can confirm a claim (D10); without one a reservation could never resolve.
-        if (settings.payoutObserverId().isEmpty()) return Result.rejected("WITHDRAWALS_DISABLED").about(asset, amount);
-        if (entry.get().status() == PaymentsRecords.AssetStatus.RETIRED) {
-            return Result.rejected("ASSET_RETIRED").about(asset, amount);
-        }
-        // ADR-061 D14: voluntary withdrawals of a held asset are refused; forced withdrawals are not.
-        if (entry.get().status().held()) return Result.rejected("ASSET_HELD").about(asset, amount);
-        byte[] owner = authorized.envelope().accountId();
-        // ADR-066 D4, D5a, D6: an issuer pause, a hold or a freeze refuses a voluntary withdrawal; never a forced one.
-        String control = AssetControls.withdrawalRefusal(state, body.vaultId(), owner);
-        if (control != null) return Result.rejected(control).about(asset, amount);
-        if (!feasible(entry.get(), body.recipient(), amount)) {
-            return Result.rejected("INFEASIBLE_RECIPIENT").about(asset, amount);
-        }
-        BigInteger minAda = BigInteger.valueOf(settings.minAdaPayout());
-        if (asset.isAda()) {
-            // V5: an ADA claim carries no vaultLovelace; its amount is the payout.
-            if (lovelace.signum() != 0) return Result.rejected("BAD_BODY").about(asset, amount);
-            if (amount.compareTo(minAda) < 0) return Result.rejected("BELOW_MINIMUM").about(asset, amount);
-        } else if (amount.signum() == 0) {
-            // A credit-only lovelace claim from a token vault (D11).
-            if (lovelace.compareTo(minAda) < 0) return Result.rejected("BELOW_MINIMUM").about(asset, amount);
-        } else if (lovelace.compareTo(BigInteger.valueOf(settings.payoutLovelaceCap())) > 0) {
-            return Result.rejected("VAULT_LOVELACE_CAP").about(asset, amount);
-        }
-        byte[] accountId = authorized.envelope().accountId();
-        AssetAccounts accounts = new AssetAccounts(AssetPaymentsContract.PREFIX, state);
-        Optional<ExitLeafV1> balance = accounts.balance(body.vaultId(), accountId);
-        if (balance.map(ExitLeafV1::amount).orElse(BigInteger.ZERO).compareTo(amount) < 0) {
-            return Result.rejected("INSUFFICIENT_BALANCE").about(asset, amount);
-        }
-        if (balance.map(ExitLeafV1::vaultLovelace).orElse(BigInteger.ZERO).compareTo(lovelace) < 0) {
-            return Result.rejected("INSUFFICIENT_MIN_ADA_CREDIT").about(asset, amount);
-        }
-        Hash32 claimId = reserveClaim(state, entry.get(), accountId, body.recipient(), amount, lovelace, block);
-        state.put(AssetPaymentsContract.intentClaimKey(authorized.intentId()), claimId.bytes());
-        return Result.accepted().about(asset, amount);
-    }
-
-    /**
      * D7 step 1 feasibility: a Shelley key-payment address on this network; a pointer only in canonical form within
      * the Conway limits. For a CIP-113 vault (ADR-061 D7): a key-owned smart wallet of the pinned deployment for a
      * claim that carries the asset; a lovelace-only claim may also pay a key address.
      */
-    private boolean feasible(RegistryEntryV1 entry, byte[] recipient, BigInteger amount) {
+    boolean feasible(RegistryEntryV1 entry, byte[] recipient, BigInteger amount) {
         return entry.custody().isPresent()
                 ? CardanoAddresses.payableProgrammableRecipient(recipient, entry.custody().get().plbHash(),
                 settings.addressNetworkId(), amount.signum() > 0)
@@ -1620,8 +1318,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
      * A forced {@code ALL} below the payout minimum (ADR-066 D4) is reserved the same way and, by {@link #queued},
      * joins no settlement queue, so it is paid by {@code Exit} with a supplement.
      */
-    private Hash32 reserveClaim(StagedStore state, RegistryEntryV1 entry, byte[] accountId, byte[] recipient,
-                                BigInteger amount, BigInteger lovelace, AppBlock block) {
+    Hash32 reserveClaim(StagedStore state, RegistryEntryV1 entry, byte[] accountId, byte[] recipient,
+                        BigInteger amount, BigInteger lovelace, long height, long blockTimeMs) {
         Hash32 vaultId = entry.vaultId();
         AssetId asset = entry.asset();
         long sequence = state.get(AssetPaymentsContract.claimSequenceKey())
@@ -1630,12 +1328,12 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         Hash32 claimId = GatewayIds.claimId(settings.domainId(), vaultId, ClaimKind.USER_WITHDRAWAL, accountId,
                 recipient, value, lovelace, sequence);
         ClaimLeafV1 leaf = new ClaimLeafV1(claimId, vaultId, ClaimKind.USER_WITHDRAWAL, value, lovelace, recipient,
-                block.height(), block.timestamp());
+                height, blockTimeMs);
         new AssetAccounts(AssetPaymentsContract.PREFIX, state).reserve(vaultId, accountId, amount, lovelace);
         payouts(state).writeReserved(state, leaf);
         state.put(AssetPaymentsContract.claimIndexKey(sequence), claimId.bytes());
         state.put(AssetPaymentsContract.claimSequenceKey(), PaymentsRecords.encodeU64s(sequence + 1));
-        if (batching && queued(asset, amount, lovelace)) enqueue(state, vaultId, claimId, block.timestamp());
+        if (batching && queued(asset, amount, lovelace)) enqueue(state, vaultId, claimId, blockTimeMs);
         return claimId;
     }
 
@@ -1781,7 +1479,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         boolean exitOnly = belowMinimum && request.all() && (amount.signum() > 0 || lovelace.signum() > 0);
         if (belowMinimum && !exitOnly) return rejected(PaymentsRecords.ForcedReason.BELOW_MINIMUM, height);
         if (available.compareTo(amount) < 0) return rejected(PaymentsRecords.ForcedReason.INSUFFICIENT_BALANCE, height);
-        Hash32 claimId = reserveClaim(state, entry, accountId, request.recipient(), amount, lovelace, block);
+        Hash32 claimId = reserveClaim(state, entry, accountId, request.recipient(), amount, lovelace, block.height(),
+                block.timestamp());
         return PaymentsRecords.ForcedRecordV1.reserved(claimId, height);
     }
 
@@ -2173,32 +1872,16 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     // ------------------------------------------------------------------ helpers
 
     /** The deposit record's key, as {@link DepositAdmission} writes it ({@code ap/deposit/<DepositId>}). */
-    private byte[] depositRecordKey(Hash32 depositId) {
+    byte[] depositRecordKey(Hash32 depositId) {
         return new DepositAdmission(AssetPaymentsContract.PREFIX, settings.depositObserverId(),
                 vaultId -> Optional.empty()).recordKey(depositId);
     }
 
-    private void markUsed(AssetAccounts.Store state, Hash32 intentId, long notAfterMs) {
-        state.put(AssetPaymentsContract.usedKey(intentId), PaymentsRecords.encodeU64s(notAfterMs));
-        long[] meta = state.get(AssetPaymentsContract.usedQueueMetaKey())
-                .map(bytes -> PaymentsRecords.decodeU64s(bytes, 2)).orElse(new long[] {0, 0});
-        state.put(AssetPaymentsContract.usedQueueKey(meta[1]),
-                new PaymentsRecords.QueuedIntent(intentId, notAfterMs).encode());
-        state.put(AssetPaymentsContract.usedQueueMetaKey(), PaymentsRecords.encodeU64s(meta[0], meta[1] + 1));
-    }
-
-    private void deleteGrant(AssetAccounts.Store state, SessionGrantV1 grant) {
-        state.delete(AssetPaymentsContract.grantKey(grant.grantId()));
-        for (SessionGrantV1.Limit limit : grant.limits()) {
-            state.delete(AssetPaymentsContract.usageKey(grant.grantId(), limit.vaultId()));
-        }
-    }
-
-    private static Optional<AccountRecordV1> account(AssetAccounts.Store state, byte[] accountId) {
+    static Optional<AccountRecordV1> account(AssetAccounts.Store state, byte[] accountId) {
         return state.get(AssetPaymentsContract.accountKey(accountId)).map(AccountRecordV1::decode);
     }
 
-    private static Optional<RegistryEntryV1> registry(AssetAccounts.Store state, Hash32 vaultId) {
+    static Optional<RegistryEntryV1> registry(AssetAccounts.Store state, Hash32 vaultId) {
         return state.get(AssetPaymentsContract.registryKey(vaultId)).map(RegistryEntryV1::decode);
     }
 }
