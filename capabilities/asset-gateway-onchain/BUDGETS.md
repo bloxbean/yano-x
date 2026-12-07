@@ -46,11 +46,15 @@ smaller. Unparameterized template sizes (the `cborHex` bytes of `META-INF/plutus
 | `ExitModeThreadPolicy` | 1,042 | 787 |
 | `ExitModeThreadValidator` | 7,207 | 6,376 |
 | `ForcedInboxValidator` | 10,347 | 8,467 |
+| `ProgrammableVaultValidator` | 14,608 | 13,226 |
+| `ProgrammableVaultExitDelegate` | 9,687 | 8,961 |
+| `ProgrammableShardValidator` | 4,517 | 3,941 |
 
 The Aiken artifacts are unchanged. The julc sources read two things positionally, as the Aiken backends do, so both
 backends keep accepting the same encodings: a value's lovelace (`GatewayTx.lovelaceOf`, the first token of the first
 policy) and a proof step that is neither a branch nor a fork (read as a leaf through a view cast in
-`mpf/MerklePatriciaForestry`). The differential test (`AssetShardBackendDifferentialTest`) reports no disagreement.
+`mpf/MerklePatriciaForestry`). The differential tests (`AssetShardBackendDifferentialTest`,
+`ProgrammableVaultBackendDifferentialTest`) report no disagreement.
 
 ## Execution units and transaction sizes
 
