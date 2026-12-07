@@ -29,6 +29,13 @@ import java.util.Optional;
  * asset-payments/issuer-receipts-of [vault_id, before, limit]
  *                                                             -> [[* [sequence, receipt]], next_before]
  * asset-payments/controls-settings h''                       -> [issuer_max_ttl_ms]
+ * asset-payments/kyc-status        account_id(28)            -> [* [vault_id, controls / h'',
+ *                                                                   [* [verifier, entry / h'']]]]
+ *                                                                (each controlled genesis vault, its current policy's
+ *                                                                verifiers; ADR-066 D6a)
+ * asset-payments/kyc-entry         [account_id, verifier]    -> [entry / h'']
+ * asset-payments/kyc-verifier      verifier(28)              -> [known / h'']
+ * asset-payments/kyc-verifiers     [before, limit]           -> [[* [sequence, verifier, known]], next_before]
  * </pre>
  *
  * <p>{@code forced-transfers} scans the dense {@code ap/forced-transfer/} sequence newest first from {@code before}
@@ -43,6 +50,12 @@ final class ControlViews {
     static final String FROZEN_OF = "asset-payments/frozen-of";
     static final String ISSUER_RECEIPTS_OF = "asset-payments/issuer-receipts-of";
     static final String CONTROLS_SETTINGS = "asset-payments/controls-settings";
+    static final String KYC_STATUS = "asset-payments/kyc-status";
+    /** {@code h''} -> {@code [block_time_ms] / []}: the committed block's timestamp, when the host knows it. */
+    static final String BLOCK_TIME = "asset-payments/block-time";
+    static final String KYC_ENTRY = "asset-payments/kyc-entry";
+    static final String KYC_VERIFIER = "asset-payments/kyc-verifier";
+    static final String KYC_VERIFIERS = "asset-payments/kyc-verifiers";
     static final int MAX_SCAN = 2_048;
     static final int MAX_PAGE = 64;
 
@@ -76,6 +89,14 @@ final class ControlViews {
                 out.add(AssetCbor.uint(settings.issuerMaxTtlMs()));
                 yield Optional.of(AssetCbor.encode(out));
             }
+            case KYC_STATUS -> Optional.of(kycStatus(state, account(request)));
+            case KYC_ENTRY -> {
+                List<DataItem> items = AssetCbor.decodeArray(request, 2).getDataItems();
+                yield Optional.of(single(state.get(AssetPaymentsContract.kycKey(AssetCbor.bytes(items.get(0), 28, 28),
+                        AssetCbor.bytes(items.get(1), 28, 28)))));
+            }
+            case KYC_VERIFIER -> Optional.of(single(state.get(AssetPaymentsContract.kycVerifierKey(key(request)))));
+            case KYC_VERIFIERS -> Optional.of(kycVerifiers(state, request));
             default -> Optional.empty();
         };
     }
@@ -133,6 +154,125 @@ final class ControlViews {
         out.add(AssetCbor.uint(sequence));
         out.add(AssetCbor.uint(scanned));
         return AssetCbor.encode(out);
+    }
+
+    private byte[] kycStatus(AssetAccounts.Store state, byte[] accountId) {
+        Array out = new Array();
+        for (Hash32 vaultId : controlledVaults()) {
+            Optional<byte[]> stored = state.get(AssetPaymentsContract.controlsKey(vaultId));
+            Array entry = new Array();
+            entry.add(AssetCbor.bstr(vaultId.bytes()));
+            entry.add(AssetCbor.bstr(stored.orElse(new byte[0])));
+            Array entries = new Array();
+            stored.map(org.yanoproject.x.assetpayments.contracts.AssetControlsV1::decode)
+                    .flatMap(org.yanoproject.x.assetpayments.contracts.AssetControlsV1::kyc)
+                    .ifPresent(policy -> policy.verifiers().forEach(verifier -> {
+                        Array pair = new Array();
+                        pair.add(AssetCbor.bstr(verifier));
+                        pair.add(AssetCbor.bstr(state.get(AssetPaymentsContract.kycKey(accountId, verifier))
+                                .orElse(new byte[0])));
+                        entries.add(pair);
+                    }));
+            entry.add(entries);
+            out.add(entry);
+        }
+        return AssetCbor.encode(out);
+    }
+
+    private static byte[] kycVerifiers(AssetAccounts.Store state, byte[] request) {
+        List<DataItem> items = AssetCbor.decodeArray(request, 2).getDataItems();
+        long before = AssetCbor.uintLong(items.get(0));
+        long limit = AssetCbor.uintLong(items.get(1));
+        if (limit < 1 || limit > MAX_PAGE) throw new IllegalArgumentException("limit is 1..64");
+        long count = state.get(AssetPaymentsContract.kycVerifierSequenceKey())
+                .map(bytes -> PaymentsRecords.decodeU64s(bytes, 1)[0]).orElse(0L);
+        long sequence = before == 0 ? count : Math.min(before, count);
+        Array matches = new Array();
+        while (sequence > 0 && matches.getDataItems().size() < limit) {
+            sequence--;
+            Optional<byte[]> verifier = state.get(AssetPaymentsContract.kycVerifierIndexKey(sequence));
+            if (verifier.isEmpty()) continue;
+            Array entry = new Array();
+            entry.add(AssetCbor.uint(sequence));
+            entry.add(AssetCbor.bstr(verifier.get()));
+            entry.add(AssetCbor.bstr(state.get(AssetPaymentsContract.kycVerifierKey(verifier.get()))
+                    .orElse(new byte[0])));
+            matches.add(entry);
+        }
+        Array out = new Array();
+        out.add(matches);
+        out.add(AssetCbor.uint(sequence));
+        return AssetCbor.encode(out);
+    }
+
+    static byte[] blockTime(java.util.OptionalLong time) {
+        Array out = new Array();
+        time.ifPresent(value -> out.add(AssetCbor.uint(value)));
+        return AssetCbor.encode(out);
+    }
+
+    static java.util.OptionalLong decodeBlockTime(byte[] payload) {
+        List<DataItem> items = AssetCbor.decodeArray(payload, 0, 1).getDataItems();
+        return items.isEmpty() ? java.util.OptionalLong.empty()
+                : java.util.OptionalLong.of(AssetCbor.uintLong(items.getFirst()));
+    }
+
+    static byte[] kycEntryRequest(byte[] accountId, byte[] verifier) {
+        Array array = new Array();
+        array.add(AssetCbor.bstr(accountId));
+        array.add(AssetCbor.bstr(verifier));
+        return AssetCbor.encode(array);
+    }
+
+    static byte[] kycVerifiersRequest(long before, int limit) {
+        Array array = new Array();
+        array.add(AssetCbor.uint(before));
+        array.add(AssetCbor.uint(limit));
+        return AssetCbor.encode(array);
+    }
+
+    record KycPair(byte[] verifier, Optional<byte[]> entry) { }
+
+    record KycVault(Hash32 vaultId, Optional<byte[]> controls, List<KycPair> entries) { }
+
+    static List<KycVault> decodeKycStatus(byte[] payload) {
+        List<KycVault> out = new ArrayList<>();
+        for (DataItem item : AssetCbor.decodeArray(payload).getDataItems()) {
+            List<DataItem> fields = AssetCbor.array(item, 3, 3).getDataItems();
+            List<KycPair> pairs = new ArrayList<>();
+            for (DataItem pair : AssetCbor.array(fields.get(2), 0, 8).getDataItems()) {
+                List<DataItem> two = AssetCbor.array(pair, 2, 2).getDataItems();
+                pairs.add(new KycPair(AssetCbor.bytes(two.get(0), 28, 28), optional(two.get(1))));
+            }
+            out.add(new KycVault(Hash32.of(AssetCbor.bytes(fields.get(0), 32, 32)), optional(fields.get(1)), pairs));
+        }
+        return out;
+    }
+
+    record KnownVerifier(long sequence, byte[] verifier, Optional<byte[]> known) { }
+
+    record KnownVerifiers(List<KnownVerifier> verifiers, long nextBefore) {
+        static KnownVerifiers decode(byte[] payload) {
+            List<DataItem> items = AssetCbor.decodeArray(payload, 2).getDataItems();
+            List<KnownVerifier> verifiers = new ArrayList<>();
+            for (DataItem item : AssetCbor.array(items.get(0), 0, MAX_PAGE).getDataItems()) {
+                List<DataItem> entry = AssetCbor.array(item, 3, 3).getDataItems();
+                verifiers.add(new KnownVerifier(AssetCbor.uintLong(entry.get(0)), AssetCbor.bytes(entry.get(1), 28, 28),
+                        optional(entry.get(2))));
+            }
+            return new KnownVerifiers(verifiers, AssetCbor.uintLong(items.get(1)));
+        }
+    }
+
+    private static byte[] single(Optional<byte[]> value) {
+        Array out = new Array();
+        out.add(AssetCbor.bstr(value.orElse(new byte[0])));
+        return AssetCbor.encode(out);
+    }
+
+    private static byte[] key(byte[] request) {
+        if (request == null || request.length != 28) throw new IllegalArgumentException("a key hash is 28 bytes");
+        return request.clone();
     }
 
     /** The vault's frozen accounts now, newest index first; an unfrozen account's index entry is skipped. */

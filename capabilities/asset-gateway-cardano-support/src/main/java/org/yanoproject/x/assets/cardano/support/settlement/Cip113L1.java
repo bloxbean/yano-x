@@ -174,6 +174,11 @@ public final class Cip113L1 {
                 : Optional.of(THIRD_PARTY_LOGIC_NOT_REVIEWED);
     }
 
+    /** ADR-066 D6a: the L1 KYC checks the substandard's adapter runs ({@code NONE} for the test substandard). */
+    public static String l1KycChecks(String substandard) {
+        return Cip113Requirements.l1KycChecks(substandard);
+    }
+
     private static Optional<Cip113Requirements.Credential> credential(Object field) {
         if (!(field instanceof PlutusDataReader.Constr credential) || credential.index() > 1
                 || credential.fields().size() != 1 || !(credential.fields().getFirst() instanceof byte[] hash)
