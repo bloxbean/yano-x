@@ -24,6 +24,11 @@
 # Environment: VM_HOST [benchmark-vm], VM_CP [~/.ssh/cm/bvm] (the control master), VM_ROOT
 # [/home/app/yano-x/m4a-wan], VM_JAVA_HOME, THRESHOLD [3], LOCAL_XMX [4g], VM_XMX [3g], and the pilot's SENDERS,
 # RECIPIENTS, STEP_S, SUSTAIN_S, SAMPLE_PER_S, PILOT_OUT, RAMP_GAP_S (idle seconds between ramp steps, default 20).
+# Run 4 added: LOCAL_NODES / REMOTE_NODES (a smaller layout), RUN_TAG (the remote run directory), GC_LOG=1 (every
+# node writes -Xlog:gc* next to its data), AB_RELAY=1 with relay-up | relay-down | partition <local node> |
+# heal <local node> (a controlled partition of one laptop node: its tunnels closed and the a-b link through a local
+# relay stopped; PARTITION_KEEP_RELAY=1 keeps a-b, to cut the whole laptop site off), LG_CONC (LoadGen
+# concurrency) and DEVKIT_STORE_PORT (any Blockfrost-style L1 API, such as an L1-only Yano node, for DEVKIT_STORE).
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 : "${DIST:?DIST must be an unpacked yano-x-jvm distribution}" "${RUN:?RUN must be a state directory}"
@@ -37,10 +42,10 @@ VM_ROOT=${VM_ROOT:-/home/app/yano-x/m4a-wan}
 VM_JAVA_HOME=${VM_JAVA_HOME:-/home/app/.sdkman/candidates/java/25.0.5.1.2-amzn}
 VM_DIST=$VM_ROOT/dist
 VM_TOOL=$VM_ROOT/tool
-VM_RUN=$VM_ROOT/run-$CONFIG
-LOCAL_NODES="a b"
-REMOTE_NODES="c d e"
-NODES="a b c d e"
+VM_RUN=$VM_ROOT/run-${RUN_TAG:-$CONFIG}   # RUN_TAG: two deployments of one CONFIG (orders on 3 and on 5 nodes)
+LOCAL_NODES=${LOCAL_NODES:-a b}     # a smaller layout drops nodes (the 3-node orders chain: LOCAL_NODES=a REMOTE_NODES="c d")
+REMOTE_NODES=${REMOTE_NODES:-c d e}
+NODES="$LOCAL_NODES $REMOTE_NODES"
 THRESHOLD=${THRESHOLD:-3}
 PROPOSER=${PROPOSER:-a}   # the configured sequencer (its key is genesis-bound: a new chain to change it)
 INGRESS=${INGRESS:-b d}   # the two load-ingress nodes
@@ -48,6 +53,7 @@ DEVKIT_TUNNEL=13890 STORE_TUNNEL=7591 LAP_STORES_PORT=7595 VM_STORES_PORT=7596
 case $CONFIG in
   retention) BASE=7570; N2N=13870; SALT=73; export GW_DA_MODE=member-retention ;;
   # The comparison run: member-retention with the proposer and both ingress nodes at the remote site.
+  # Run 4's VM-proposer payments step-up uses it too, with LOCAL_NODES/REMOTE_NODES, THRESHOLD and INGRESS_OVERRIDE.
   vmonly) BASE=7575; N2N=13875; SALT=75; PROPOSER=${PROPOSER_OVERRIDE:-c}; INGRESS=${INGRESS_OVERRIDE:-d e}
           export GW_DA_MODE=member-retention PAIR_REMOTE_BASE=23880 ;;
   published) BASE=7580; N2N=13880; SALT=74; export GW_DA_MODE=published GW_DA_K=${GW_DA_K:-1000}
@@ -136,7 +142,28 @@ pair_remote() { echo $(( ${PAIR_REMOTE_BASE:-23870} + $(site_index "$1") * 2 + $
 peer_port() { # <from> <to>: the port node <from> dials to reach node <to>
   if remote "$1" && ! remote "$2"; then pair_remote "$1" "$2"
   elif ! remote "$1" && remote "$2"; then pair_local "$1" "$2"
+  elif [ -n "${AB_RELAY:-}" ] && [ "$1$2" = ab ]; then echo "$RELAY_TO_B"
+  elif [ -n "${AB_RELAY:-}" ] && [ "$1$2" = ba ]; then echo "$RELAY_TO_A"
   else n2n_port "$2"; fi
+}
+# AB_RELAY: a and b reach each other through two local relays (a -> b on RELAY_TO_B, b -> a on RELAY_TO_A), so that
+# stopping them and closing b's tunnels cuts b off from every peer without touching the machine's network.
+RELAY_TO_B=13897 RELAY_TO_A=13898
+relay() { # <up|down>
+  local pidf="$RUN/ab-relay.pids"
+  if [ "$1" = up ]; then
+    [ -f "$pidf" ] && return 0
+    for spec in "$RELAY_TO_B:$(n2n_port b)" "$RELAY_TO_A:$(n2n_port a)"; do
+      perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV or die' socat "TCP-LISTEN:${spec%%:*},bind=127.0.0.1,reuseaddr,fork" \
+        "TCP:127.0.0.1:${spec#*:}" > /dev/null 2>&1 < /dev/null &
+      echo $! >> "$pidf"
+    done
+  else
+    [ -f "$pidf" ] || return 0
+    # each relay is a session of its own: stopping the session also closes the connections it forked
+    while read -r p; do kill -- "-$p" 2>/dev/null || kill "$p" 2>/dev/null; done < "$pidf"
+    rm -f "$pidf"
+  fi
 }
 
 tunnels() { # <forward|cancel>
@@ -145,8 +172,15 @@ tunnels() { # <forward|cancel>
     local path="$HOME/.ssh/cm/wan-$CONFIG-$1"; shift
     if [ "$op" = forward ]; then
       ssh -o ControlPath="$path" -O check "$VM" 2>/dev/null && return 0
-      ssh -fN -o ControlMaster=yes -o ControlPath="$path" -o ControlPersist=no -o ServerAliveInterval=15 \
-        -o ExitOnForwardFailure=yes -o BatchMode=yes "$@" "$VM" > /dev/null 2>&1 < /dev/null
+      # The jump host resets bursts of new connections, and a remote forward can still be bound by a connection
+      # that is closing: retry, spaced out, and say so when a forward could not be made.
+      local try
+      for try in 1 2 3 4 5; do
+        ssh -fN -o ControlMaster=yes -o ControlPath="$path" -o ControlPersist=no -o ServerAliveInterval=15 \
+          -o ExitOnForwardFailure=yes -o BatchMode=yes "$@" "$VM" > /dev/null 2>&1 < /dev/null && return 0
+        sleep $(( try * 5 ))
+      done
+      echo "tunnel $path could not be made: $*" >&2; return 1
     else
       ssh -o ControlPath="$path" -O exit "$VM" 2>/dev/null
     fi
@@ -238,12 +272,14 @@ orders_args() { # <node> <peers>: one ordered-log chain "orders" (chains[0]), as
   local c="yano.app-chain.chains[0]"
   printf '%s\n' "-Dyano.app-chain.enabled=true" "-Dyano.app-chain.storage.path=$RUN/$1/appchain" \
     "-Dyano.app-chain.api.keys=$APIKEY" "-D$c.chain-id=orders" "-D$c.state-machine=ordered-log" \
-    "-D$c.signing-key=$(seed_of "$1")" "-D$c.members=$PUB_A,$PUB_B,$PUB_C,$PUB_D,$PUB_E" "-D$c.peers=$2" \
+    "-D$c.signing-key=$(seed_of "$1")" "-D$c.members=$(members)" "-D$c.peers=$2" \
     "-D$c.sequencer.proposer=$(pub_of "$PROPOSER")" "-D$c.threshold=$THRESHOLD" "-D$c.block.interval-ms=1000" \
     "-D$c.block.max-messages=5000" "-D$c.pool.max-messages=50000" "-D$c.l1.stability-depth=4" \
     "-D$c.state.commitment-profile=mpf-blake2b256-v1" "-D$c.state.format-fingerprint=$FPRINT" \
     "-D$c.state.genesis-id=$GENID"
 }
+
+members() { local m out=""; for m in $NODES; do out="${out:+$out,}$(pub_of "$m")"; done; echo "$out"; }
 
 app_args() { # <node>
   local n=$1 peers="" m T; T=$(cat "$RUN/genesis-time-ms")
@@ -252,7 +288,7 @@ app_args() { # <node>
   cat <<EOF
 -Dyano.app-chain.enabled=true
 -Dyano.app-chain.chain-id=$(grep '^chain-id=' "$GW_DIR/deploy.properties" | cut -d= -f2)
--Dyano.app-chain.members=$PUB_A,$PUB_B,$PUB_C,$PUB_D,$PUB_E
+-Dyano.app-chain.members=$(members)
 -Dyano.app-chain.sequencer.proposer=$(pub_of "$PROPOSER")
 -Dyano.app-chain.threshold=$THRESHOLD
 -Dyano.app-chain.block.interval-ms=1000
@@ -299,7 +335,7 @@ start_node() { # <node> <l1only|app>
     push_gw_dir # gw args may have just written a wallet key file
     vmput "$RUN/node-$n.vm.args" "$VM_RUN/node-$n.args"
     vmrun "mkdir -p $VM_RUN/$n; cd $VM_DIST || exit 1
-      nohup $VM_JAVA_HOME/bin/java -Xmx${VM_XMX:-3g} \
+      nohup $VM_JAVA_HOME/bin/java -Xmx${VM_XMX:-3g} ${GC_LOG:+-Xlog:gc*:file=$VM_RUN/$n/gc-%p.log:time,uptime,level,tags:filecount=10,filesize=50m} \
       -Dquarkus.http.port=$http -Dyano.server.port=$n2n -Dyano.storage.path=$VM_RUN/$n/chainstate \
       -Dyano.history.dir=$VM_RUN/$n/history -Dquarkus.log.file.path=$VM_RUN/$n/yano-file.log \
       @$VM_RUN/node-$n.args -jar $VM_DIST/yano.jar >> $VM_RUN/node-$n.log 2>&1 < /dev/null &
@@ -308,7 +344,7 @@ start_node() { # <node> <l1only|app>
   else
     mkdir -p "$RUN/$n"
     # A session of its own, so stopping whatever started the script does not stop the node.
-    (cd "$DIST" && exec perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV or die' "$JAVA" -Xmx${LOCAL_XMX:-4g} -Dquarkus.http.port=$http -Dyano.server.port=$n2n \
+    (cd "$DIST" && exec perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV or die' "$JAVA" -Xmx${LOCAL_XMX:-4g} ${GC_LOG:+-Xlog:gc*:file=$RUN/$n/gc-%p.log:time,uptime,level,tags:filecount=10,filesize=50m} -Dquarkus.http.port=$http -Dyano.server.port=$n2n \
       -Dyano.storage.path=$RUN/$n/chainstate -Dyano.history.dir=$RUN/$n/history \
       -Dquarkus.log.file.path=$RUN/$n/yano-file.log @"$RUN/node-$n.args" -jar "$JAR" >> "$RUN/node-$n.log" 2>&1) &
     echo $! > "$RUN/node-$n.pid"
@@ -407,8 +443,9 @@ deploy() {
   [ -f "$RUN/gw-pushed" ] || { push_gw_dir all && touch "$RUN/gw-pushed"; }
   store_servers start
   start_node a app; wait_ready $HTTP_A 120 || exit 1
-  sleep 2; for n in b $REMOTE_NODES; do start_node $n app; done
-  for n in b $REMOTE_NODES; do wait_ready "$(http_port $n)" 300 || exit 1; done
+  local rest; rest=$(echo $NODES | tr ' ' '\n' | grep -vx a | tr '\n' ' ')
+  sleep 2; for n in $rest; do start_node $n app; done
+  for n in $rest; do wait_ready "$(http_port $n)" 300 || exit 1; done
   for n in $NODES; do wait_synced $n 600 || exit 1; done
   GEN=$(curl -s "$A/app-chain/state/identity" | jq -r .genesisId)
   [ "$GEN" = "$CHAIN_GENESIS" ] || { echo "effective state genesis id $GEN, not $CHAIN_GENESIS" >&2; exit 1; }
@@ -474,7 +511,9 @@ drops() { # <label>: every node's drop counters, pool size and peers, and its st
   local n p
   for n in $NODES; do
     p=$(http_port "$n")
-    curl -s -m 5 "http://localhost:$p/q/metrics" | grep -E '^yano_appchain_(messages_dropped_total|messages_resequenced_total|own_pending|pool_size|peers_connected|stalled|messages_finalized_total|blocks_finalized_total|admission_(rejected|unavailable)_total)' \
+    # a remote node's metrics are read on the remote host: under load the shared HTTP tunnel can miss a 5 s timeout
+    if remote "$n"; then vmrun "curl -s -m 10 http://localhost:$p/q/metrics"; else curl -s -m 10 "http://localhost:$p/q/metrics"; fi \
+      | grep -E '^yano_appchain_(messages_dropped_total|messages_resequenced_total|own_pending|pool_size|peers_connected|stalled|messages_finalized_total|blocks_finalized_total|admission_(rejected|unavailable)_total)' \
       | sed "s/^/$n\t/" > "$OUT/metrics-$1-$n.tsv"
     printf '%s\t%s\t%s\n' "$1" "$n" "$(node_grep "$n" 'dropped: stale sender-seq' | wc -l | tr -d ' ')" >> "$OUT/stale-seq.tsv"
   done
@@ -659,10 +698,18 @@ SH
 }
 
 case "${1:-}" in
-  tunnels-up) tunnels forward; store_servers start; echo "forwards up" ;;
+  tunnels-up) tunnels forward; store_servers start; [ -n "${AB_RELAY:-}" ] && relay up; echo "forwards up" ;;
+  relay-up) relay up ;;
+  relay-down) relay down ;;
+  partition) # <local node>: close its tunnels to every remote node and stop the a-b relay (AB_RELAY)
+    m=$2; for n in $REMOTE_NODES; do for c in "$m$n" "$n$m"; do
+      ssh -o ControlPath="$HOME/.ssh/cm/wan-$CONFIG-$c" -O exit "$VM" 2>/dev/null; done; done
+    if [ -n "${PARTITION_KEEP_RELAY:-}" ]; then log "node $m partitioned from the remote site (a-b kept)"
+    else relay down; log "node $m partitioned from every peer"; fi ;;
+  heal) tunnels forward; relay up; log "node $2 healed" ;;
   tunnels-down) store_servers stop; tunnels cancel; echo "forwards down" ;;
   start)
-    tunnels forward
+    tunnels forward; [ -n "${AB_RELAY:-}" ] && relay up
     if [ -f "$RUN/deployed" ]; then
       push_gw_dir; store_servers start
       for n in $NODES; do running $n && { echo "node $n is already running"; continue; }; start_node $n app; done
@@ -720,20 +767,21 @@ case "${1:-}" in
     # on the ingress nodes' own site: vm = c, d, e round-robin; all = c, d, e (3/5 of the rate) and a, b (2/5)
     label=$2 secs=$3 rate=$4 set=$5
     drops "$label-before"
-    vt="http://127.0.0.1:$HTTP_C,http://127.0.0.1:$HTTP_D,http://127.0.0.1:$HTTP_E"
-    vr=$rate; [ "$set" = all ] && vr=$(( rate * 3 / 5 ))
-    lg="--chain orders --mode log --duration $secs --concurrency 128 --size 128 --sample 50 --api-key $APIKEY"
+    vt=""; for n in ${ORDERS_VM_INGRESS:-$REMOTE_NODES}; do vt="${vt:+$vt,}http://127.0.0.1:$(http_port $n)"; done
+    lt=""; for n in $LOCAL_NODES; do lt="${lt:+$lt,}http://127.0.0.1:$(http_port $n)"; done
+    nv=$(echo ${ORDERS_VM_INGRESS:-$REMOTE_NODES} | wc -w); nl=$(echo $LOCAL_NODES | wc -w)
+    vr=$rate; [ "$set" = all ] && vr=$(( rate * nv / (nv + nl) ))
+    lg="--chain orders --mode log --duration $secs --concurrency ${LG_CONC:-128} --size 128 --sample 50 --api-key $APIKEY"
     vmrun "cd $VM_ROOT && $VM_JAVA_HOME/bin/java -Xmx2g LoadGen.java --targets $vt --rate $vr $lg" \
       > "$OUT/orders-$label-vm.txt" 2>&1 &
     vp=$!
     if [ "$set" = all ]; then
-      (cd "$OUT" && java -Xmx2g "$LOADGEN" --targets "http://127.0.0.1:$HTTP_A,http://127.0.0.1:$HTTP_B" \
-        --rate $(( rate * 2 / 5 )) $lg) > "$OUT/orders-$label-lap.txt" 2>&1
+      (cd "$OUT" && java -Xmx2g "$LOADGEN" --targets "$lt" --rate $(( rate - vr )) $lg) > "$OUT/orders-$label-lap.txt" 2>&1
     fi
     wait $vp
     drops "$label-after"
     grep -h "RESULT\|finalized\|latency\|drained" "$OUT"/orders-$label-*.txt ;;
-  stop) for n in $NODES; do stop_node $n; done; store_servers stop ;;
+  stop) for n in $NODES; do stop_node $n; done; store_servers stop; relay down ;;
   status)
     echo "DevKit slot $(devkit_slot)"
     for n in $NODES; do

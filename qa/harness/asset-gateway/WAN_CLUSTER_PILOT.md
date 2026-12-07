@@ -8,7 +8,9 @@ build and added `published`, the VM-only comparison and an ordered-log baseline.
 about 75/s to about 250/s**, and its sections supersede the first run's conclusions where they differ. The third
 (2026-12-03, build `d836deec6`, see "Third run") measured PRs #134, #135 and #136: `member-retention` now holds
 250/s and 200/s for 6 minutes without losing a payment, and spread ordered-log ingress is no longer capped at about
-700/s.
+700/s. The fourth (2026-12-07/08, build `d16270f80`, see "Fourth run") finished `published`, repeated the 2026-11-25
+cluster-B ordered-log steps, checked #134 and #136 under controlled conditions, measured payments with the proposer
+on the VM (about 380/s) and looked for the cause of the latency bursts (block size, not GC or compaction).
 
 ## Summary (first run)
 
@@ -701,3 +703,278 @@ hold:
 
 Also: `orders/LoadGen.java`, `orders/pilot/orders-<step>-{vm,lap}.txt`, `console/` (console output and the run
 scripts) and `zip.sha256`.
+
+## Fourth run (2026-12-07/08): the remaining steps, the ordered-log comparison, #134, #136, VM-proposer payments
+
+### Summary of the fourth run
+
+- **No accepted message was lost.** Every 202 was audited with `GET messages/{id}` on its ingress node (all steps except
+  the first, 300/s, step of each VM-proposer chain): 731,108 accepted payments across `published`, `member-retention`,
+  the two controlled partitions, the VM-only batches and the VM-proposer step-ups, all `FINAL`. `stale_seq`,
+  `pool_full`, `stale_purged`, `own_orphaned`, `own_dropped_stale`, `own_expired` and `messages_resequenced_total`
+  stayed at 0 on every node that could be read; the only drops were `pool_soft_limit` (the 429 answers). Every
+  ordered-log step finalized 100 % of its 202s.
+- **#134 (stuck minority): no wedge.** On a fresh `vmonly` chain (proposer `c`, ingress `d` and `e`), ten batches
+  with 12–15 s idle gaps left laptop nodes `a` and `b` at most 12.6 s behind the highest node (during `prepare`, where
+  run 2 wedged), and all five nodes ended at height 64 with the same state root, anchored to 64.
+- **#136 (status of accepted ids): no bare 404.** In two controlled partitions (laptop node `b` alone, and the whole
+  laptop site), `b` answered 404 with `status: PENDING` for every id it had accepted and not yet finalized (18,956
+  answers during the cuts), never a bare 404, and every id reached `FINAL` after the heal. Run 3's 3,644 bare 404s
+  came with the machine asleep; they did not reproduce without the sleep.
+- **Cluster-B-style ordered log: the study's numbers hold for 30 s steps.** 3 nodes (2 VM, 1 laptop, proposer on the
+  VM, threshold 2): 1,014 and 3,037 msg/s at 1,000 and 3,000 offered for 30 s with p50 0.49 s (study: 984 / 1,969 /
+  2,953, p50 0.49 s); the 30 s step at 2,000 lost 20 s to an idle-gap view change. For 90 s, 1,000 and 2,000 msg/s
+  hold (999 and 1,999, p50 0.5 s, p95 0.95 s);
+  3,000 held on a fresh chain (2,997, p50 0.49 s) and saturated at about 2,540 msg/s on the chain that had run the
+  other steps. **But the laptop follower does not keep up** at 1,000 msg/s and above: it fell 14–90 blocks behind and
+  catches up 50 blocks at a time over the VM-to-laptop link (about 100 KB/s per flow).
+- **Proposer location (5 nodes, ordered log at 3,000/s):** with the proposer on the VM, 2,524 msg/s for 30 s (p50
+  3.9 s) and 2,644 msg/s for 90 s (p50 2.7 s, no 429); run 3 with the proposer on the laptop: 2,414 msg/s for 30 s
+  (p50 5.2 s). The 3-node layout with the VM proposer held 3,000/s with p50 0.49 s, so node count and the 5-node
+  threshold, not proposer location, are what cost the most.
+- **VM-proposer payments ceiling: 400/s offered, 378–396/s finalized.** 3 nodes: 378/s at 400 (p95 9.7 s for VM
+  ingress), 385/s at 500 with 6,787 soft-limit 429s; 5 nodes: 396/s at 400 (p50 3.3 s), 370/s at 500 with 7,625
+  429s. Sustained 320/s for 5 minutes held on both (318.6/s and 317.6/s, all 96,000 `FINAL` each, drained in
+  3–5 s). Run 3's laptop proposer reached 344/s at 350 offered on 5 nodes. The VM proposer builds a
+  payment in 1.1–1.4 ms (laptop proposer: 0.5–0.8 ms), but the certificate forms on the VM without a WAN round.
+- **`published` 250 and 300/s and the sustained runs (left over from run 3):** 221 and 288/s in the 90 s steps
+  (p50 5.6–6.5 s); sustained 200/s held (197.8/s, all 72,000 `FINAL`, p50 6.8–7.1 s, p95 21–24 s); sustained 250/s did
+  not (212/s, 5,000-message blocks every 11.7 s, 10,267 soft-limit 429s, p50 21–50 s), with no accepted payment lost.
+- **Latency bursts: not GC, not compaction.** On VM member `d`, the slowest quarter of blocks spent 4–7 % of their
+  execution in GC pauses (longest pause 30 ms; 54 ms in `published`) and ran no slower when a store compaction overlapped them; the VM was 88 %
+  idle. A 4 GB heap instead of 2 GB changed nothing. What tracks the slowdown is block size: a payment costs
+  0.84–0.90 ms in blocks of 500–1,000 and 1.2–1.3 ms in blocks above 2,000, so a slow block makes the next block
+  larger and slower.
+- **New problems.** (1) After an idle gap longer than the 10 s round timeout, the next height moves to view 1, so the
+  first block after idle comes from the view-1 leader (laptop node `b` on `vmonly`) or after a 10–13 s stall; in the
+  ordered log the configured proposer did not propose for 13 s after load resumed. (2) The VM-to-laptop path is the
+  limit for laptop followers and for the laptop proposer's certificate (the VM members commit 0.8–1.8 s after the
+  proposal, the laptop proposer 0.4–1.7 s later still). (3) The app-chain store keeps its write-ahead logs: on VM member `d`, 3.6 GB of WAL
+  files beside 3.0 GB of tables, because one column family is flushed often and the others rarely. (4) The
+  `member-retention` ramp ran with the laptop at a 1-minute load average of about 16 (unrelated jobs), and was stopped
+  after 175/s; it is not comparable with run 3.
+
+### What was run (fourth run)
+
+| | |
+|---|---|
+| Build | Branch `perf/m4a-wan-cluster` at `d16270f80`: run 3's build plus PR #137 (committed heights' consensus records deleted from `app_meta`). Every run in this section used this one build |
+| ZIP | `yano-x-jvm-0.1.0-pre6.zip`, sha256 `52cd01b47deeb6f1dc9284cca8d48698b9b96b2e815ff2e1833670db1e1e930f`, built as in run 3 (`:distribution:jvm:yanoXJvmDistZip -PyanoVersion=0.1.0-pre23-gossip-SNAPSHOT -PyanoJvmDist=…/yano-0.1.0-pre23-gossip.zip -PuseMavenLocal=true`) |
+| L1 | Yaci DevKit as before, on a fresh devnet (its slot zero is 2026-12-07 13:16:41 UTC). DevKit's indexer was not usable for this run, so an L1-only Yano node on the laptop (HTTP 7598) served the harness's L1 queries (`DEVKIT_STORE`, `DEVKIT_STORE_PORT`), and every node started from a synced copy as before |
+| Chains | New deployments: `wan-published-4` (seed salt 0xa1), `wan-retention-4` (0xa2), `wan-vmonly-4` (0xa3), `wan-vmprop3-4` (0xa6), `wan-vmprop5-4` (0xa7); ordered-log `orders` on 3 nodes (0xa4, twice: `orders3` and the fresh repeat `orders3b`) and on 5 nodes (0xa5). Payments chains as before: 1 s blocks, at most 5,000 messages, pool 10,000, `member-retention` unless named `published` |
+| Hosts | The same laptop and VM, VM nodes `-Xmx2g`, every node with `-Xlog:gc*`. Laptop 1-minute load average p50 5.7 in `published` and 16.1 in `member-retention` (other jobs on the laptop). RTT through the jump host 0.33–0.41 s with spikes to 0.7–1.4 s; one VM-to-laptop flow 8 MB in 77 s (about 104 KB/s) |
+| Harness changes | `LOCAL_NODES`/`REMOTE_NODES` (3-node layouts), `RUN_TAG`, `GC_LOG=1`, `AB_RELAY=1` with `partition`/`heal` (a controlled partition: the node's SSH tunnels closed and the a–b link through a local relay stopped; `PARTITION_KEEP_RELAY=1` cuts the whole laptop site), `LG_CONC`, `DEVKIT_STORE_PORT`, remote metrics read on the VM, tunnel retries, `INGRESS_OVERRIDE`/`THRESHOLD` on `vmonly` for the VM-proposer layouts, and `GW_TP_LIVE_ACCEPTED=1` (`tp load` appends each 202 as it arrives, so the partition test can poll the ids) |
+
+### Payments, `published`: the steps run 3 could not finish
+
+| Offered | Run 4 finalized/s, interval (largest block) | Run 4 p50 / p95 (s), `b` / `d` | Run 3 | Run 2 |
+|---|---|---|---|---|
+| 200 (first step on the chain) | 197.1, 2.91 s (1,384) | 4.0 / 9.4, 3.4 / 10.3 | 197.1, 2.00 s; 2.6 / 3.5, 2.6 / 3.7 | 197.4, 2.10 s; 2.7 / 4.1 |
+| 250 | 221.4, 3.94 s (1,808) | 6.5 / 12.3, 5.6 / 13.1 | not run (laptop asleep) | 240.4, 2.50 s; 3.5 / 5.4 |
+| 300 | 288.1, 3.22 s (2,364) | 5.7 / 12.5, 6.3 / 13.1 | not run | 295.6, 4.71 s; 7.0 / 17.3 |
+| **Sustained 200, 360 s** | **197.8**, 4.52 s (4,288); no 429 | 7.1 / 24.3, 6.8 / 20.8 (max 34 s) | not run | — |
+| **Sustained 250, 360 s** | **212.3**, 11.7 s (5,000); 10,267 soft-limit 429s (11.4 %) | 49.7 / 94.6, 20.9 / 36.1 | not run | — |
+
+- Every 202 was `FINAL` in every step (79,733 in sustained 250, 72,000 in sustained 200). The only drops were
+  `pool_soft_limit`, 8,148 on `b` in sustained 250.
+- 31 change sets were published (p50 1.3 MB, max 7.3 MB); 18 co-sign rounds timed out below threshold and were
+  retried.
+- **Where the time goes** (from the node logs; the certified-block breakdown needs a running node): the VM members
+  commit 0.8–1.8 s after the proposal and the laptop proposer `a` 1.6–3.5 s after it, so 0.4–1.7 s a block is the
+  VM-to-laptop return of the votes (run 3: 0.1–0.4 s). Execution per payment matches run 3: `a` 0.40–0.68 ms, `b`
+  0.25–0.52 ms, VM members `c`, `e` 1.1–1.6 ms.
+
+### Payments, `member-retention` (stopped after 175/s)
+
+This chain carried the partition tests and a ramp from 50/s. The ramp ran with the laptop's load average at 16 (p50;
+an unrelated indexer and VM were busy), and was stopped after the 175/s step; the sustained 250/s run and its capture
+moved to the VM-proposer chain below.
+
+| Offered | Finalized/s, interval (largest block) | p50 / p95 (s), `b` / `d` | Run 3 |
+|---|---|---|---|
+| 50 | 48.5, 2.16 s (181) | 2.9 / 5.1, 2.6 / 5.3 | 49.2, 1.05 s; 1.4 / 2.1 |
+| 75 | 73.6, 1.96 s (188) | 2.6 / 3.5, 2.4 / 3.6 | 73.8, 1.10 s; 1.4 / 2.4 |
+| 100 | 94.1, 2.88 s (571) | 4.1 / 9.4, 3.5 / 8.4 | 98.5, 1.28 s; 1.6 / 2.9 |
+| 125 | 117.7, 5.15 s (1,250) | 9.2 / 14.4, 7.0 / 13.6 | 123.2, 1.30 s; 1.6 / 3.1 |
+| 150 | 123.4, 5.30 s (2,567) | 26.3 / 40.9, 10.4 / 22.4 | 147.6, 1.57 s; 2.0 / 3.1 |
+| 175 | 173.1, 3.57 s (2,298) | 5.3 / 8.0, 4.6 / 7.4 | 171.5, 1.98 s; 2.4 / 3.3 |
+
+Per-message execution matched run 3 (`a` 0.58–1.13 ms, `b` 0.39–0.88 ms, VM members 1.4–3.6 ms), but the proposer
+committed 0.8–1.3 s after the VM members did (run 3: 0.2–0.4 s): the votes' return to the busy laptop, as in
+`published`. All 60,750 accepted payments were `FINAL`.
+
+### #136: the status of accepted ids under a controlled partition
+
+`b` took 20/s and `d` 20/s for 180 s; at +30 s `b` was cut off for 74 s (its six SSH tunnels closed and the a–b relay
+stopped; the tunnels took about 30 s more to come back), or, in the second test, both laptop nodes were cut off from
+the VM site for 72 s (a–b kept). Every id `b` answered 202 for was asked on `b` every 4 s until it was final.
+
+| | `b` alone | the laptop site (`a` and `b`) |
+|---|---|---|
+| 202s on `b` / on `d` | 3,600 / 3,600 | 3,600 / 3,600 |
+| Answers during the cut: 404 `PENDING` / 200 | 9,558 / 294 | 9,398 / 353 |
+| **Bare 404 (no `status`)** | **0** | **0** |
+| `RESEQUENCED` / 410 `DROPPED_STALE` | 0 / 0 | 0 / 0 |
+| Audit after the heal | all 7,200 `FINAL` | all 7,200 `FINAL` |
+| `b` `own_pending` max | 2,329 | 2,088 |
+| `own_orphaned` / `resequenced` / `own_expired` / `own_dropped_stale` | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+| Heights | `b` stayed at 77 while the others reached 125; 129 on all five 17 s after the tunnels returned | the VM trio went from 164 to 170 in the cut (the proposer was on the laptop); all five at 189 with one root after |
+
+Verdict: the bare 404s of run 3 do not come from a partition. During the cut `b` keeps every accepted id in its
+own-pending set and answers `PENDING`; after the heal, catch-up and relay finalize them. The sleep case (process
+frozen, clock jump, then expiry or a generation restart) is the remaining candidate and was not reproduced here.
+
+### #134: the VM-only stuck-node check
+
+`vmonly` (proposer `c`, ingress `d` and `e`, threshold 3), a fresh chain. Heights of all five nodes every 2 s from
+the start, through `prepare` (where run 2 wedged) and ten batches: 5 s at 60/s and 3 s at 100/s alternately, each
+followed by 12–15 s idle.
+
+| | Run 4 | Run 2 |
+|---|---|---|
+| Laptop nodes `a`, `b` behind the highest node, max | 12.6 s (height 17, during `prepare`) | wedged at height 15 for good |
+| End | all five at height 64, root `d003726e…`, anchored to 64 | `a`, `b` at 15, the VM trio at 688 |
+| Batches: 3,000 accepted | all `FINAL` | — |
+| Submit to final, p50 per batch | 1.7–6.3 s | 0.6–1.0 s (continuous load) |
+
+Verdict: no stuck node. The latency of the batches shows the idle-gap problem: during each idle gap the height went
+to view 1, whose leader is laptop node `b`, so the first block of every batch was proposed across the WAN (17 view
+changes in 9 minutes; with no load at all the views escalated to 4 within about 2.5 minutes, with growing
+timeouts).
+
+### Ordered log: the cluster-B comparison
+
+Cluster B of the 2026-11-25 study: 2 VM nodes and 1 laptop node, the proposer on the VM, threshold 2 of 3 (majority),
+VM ingress (`LoadGen.java`, concurrency 64, 128-byte node-signed messages). Run 4 used the same layout (`c` and `d`
+on the VM, proposer `c`, `a` on the laptop) on its own fresh chain.
+
+| Offered (VM ingress) | 30 s: finalized/s, p50 / p95 | 90 s: finalized/s, p50 / p95, 429s | Study, cluster B (30 s) |
+|---|---|---|---|
+| 1,000 | **1,013.7**, 0.49 / 0.94 s | 998.7, 0.50 / 0.95 s, 0 | 984 (p50 0.49 s) |
+| 2,000 | 2,947.5 over 19 s, 15.5 / 18.6 s (a 20 s stall, 4,666 429s) | **1,999.4**, 0.51 / 0.96 s, 0 | 1,969 |
+| 3,000 | **3,037.3**, 0.49 / 0.94 s | 2,539.1, 8.2 / 13.1 s, 13,502; on a fresh chain (`orders3b`): **2,996.6**, 0.49 / 0.95 s, 0 | 2,953 |
+| 4,000 | 2,528.0, 8.4 / 13.4 s, 13,753 (saturated) | — | 2,525 (cluster A) |
+
+- Every accepted message was finalized (100 % in all 11 steps). The only drops were `pool_soft_limit`.
+- The 2,000/s 30 s step lost its first 20 s to the idle-gap view change (below): the configured proposer `c` did not
+  propose for 13 s after the load started, and view 1 was installed 46 s after the previous commit.
+- **The laptop follower falls behind.** At 1,000 msg/s and above, `a` received proposals tens of seconds late and
+  caught up in batches of 50 blocks; it was 14 blocks behind at 1,000/s, 90 behind after 4,000/s, and still 50 behind
+  4 minutes later. The study reported that its laptop follower kept up. The proposals for 1,000 msg/s need about
+  0.3 MB/s on the VM-to-laptop link, which carries about 0.1 MB/s per flow.
+
+**Proposer location on 5 nodes** (threshold 3, VM ingress on `c`, `d`, `e`, concurrency 128, fresh chain):
+
+| 3,000/s | Run 4, proposer `c` (VM) | Run 3, proposer `a` (laptop) | Run 2, proposer `a` |
+|---|---|---|---|
+| 30 s | 2,523.8/s, p50 3.9 s, p95 6.8 s, interval 1.98 s | 2,413.6/s, p50 5.2 s, p90 7.8 s, interval 2.07 s | 841/s (collapse) |
+| 90 s | 2,644.3/s, p50 2.7 s, p95 10.9 s, no 429 | — | — |
+
+Moving the proposer to the VM gives about 5 % more throughput and 1–2 s lower p50 on 5 nodes; the 3-node layout with
+the same VM proposer and threshold 2 holds 3,000/s at p50 0.49 s. With 5 nodes the certificate needs all three VM
+members, and the 30 s step on a fresh chain starts with the cold-start blocks. Both laptop nodes ended 67 blocks
+behind (22 against 89).
+
+### VM-proposer payments
+
+The payments chain on the cluster-B layout: `c` (proposer) and `d` on the VM, `a` on the laptop, threshold 2, so the
+certificate forms on the VM. `member-retention`, a fresh chain `wan-vmprop3-4`; half of the load to `a` (laptop) and
+half to `d` (VM), as in the retention runs. 90 s steps from 300/s, stopping at the first step whose finalized rate
+fell more than 10 % below the offered rate or whose backlog took more than 30 s to drain; then 300 s at 80 % of the
+ceiling. Latency is measured where the payment was submitted; the laptop figures include `a`'s lag in applying the
+blocks it receives over the VM-to-laptop link, so the VM ingress figures are the chain's.
+
+| Offered | 202 / 429 | Finalized/s | Interval (largest block) | Proposer `c` per payment | p50 / p95, VM `d` | p50 / p95, laptop `a` | Drained after |
+|---|---|---|---|---|---|---|---|
+| 300 | 27,000 / 0 | 293.7 | 1.26 s (2,870) | 1.06 ms | 1.2 / 6.9 s | 18.6 / 34.6 s | 16 s |
+| **400** | 36,000 / 0 | **378.1** | 2.44 s (2,848) | 1.20 ms | 4.1 / 9.7 s | 18.4 / 27.1 s | 15 s |
+| 500 (failed) | 38,213 / 6,787 | 385.2 (77 %) | 6.38 s (4,101) | 1.38 ms | 15.0 / 21.2 s | 15.6 / 22.0 s | 14 s |
+| **Sustained 320, 300 s** | 96,000 / 0 | **318.6** | 3.09 s (3,253) | 1.32 ms | 4.7 / 14.5 s | 9.5 / 16.9 s | 5 s |
+| Sustained 320, 4 GB heaps | 94,137 / 1,863 | 312.2 | 3.99 s (4,055) | — | 8.3 / 23.2 s | 18.4 / 32.2 s | — |
+
+- **Ceiling: 400/s offered, about 380/s finalized**; 500/s finalized 385/s with soft-limit 429s. The 202 audits of
+  400/s, 500/s and both sustained runs: every 202 `FINAL` (36,000; 38,213; 96,000; 94,137). The drop counters stayed
+  at 0 apart from `pool_soft_limit` (4,249 on `a`, 2,538 on `d`, the 500/s 429s); all three nodes ended at height 248
+  with one root.
+- **Against run 3's laptop proposer** (5 nodes, threshold 3): 294.9/s at 300 (p50 4.7–4.8 s), 344.2/s at 350 and
+  243.1/s sustained at 250. The VM proposer pays 1.1–1.4 ms a payment against 0.5–0.8 ms on the laptop, but needs no
+  WAN round for its certificate (the proposer commits 0.16–0.67 s after its proposal at 300–400/s and in the
+  sustained run), so the 3-node VM layout reaches about 10 % more and holds 320/s for 5 minutes with p50 4.7 s.
+- **5 nodes** (`wan-vmprop5-4`: `c` proposer, `d`, `e` on the VM, `a`, `b` on the laptop, threshold 3, so the
+  certificate is the three VM members; half the load to `b`, half to `d`, as in the retention runs):
+
+| Offered | 202 / 429 | Finalized/s | Interval (largest block) | Proposer `c` per payment | p50 / p95, VM `d` | p50 / p95, laptop `b` | Drained after |
+|---|---|---|---|---|---|---|---|
+| 300 | 27,000 / 0 | 296.4 | 1.00 s (363) | 1.04 ms | 1.2 / 1.6 s | 2.4 / 5.3 s | 3 s |
+| **400** | 36,000 / 0 | **395.6** | 2.36 s (1,252) | 1.20 ms | 3.3 / 5.5 s | 4.1 / 6.2 s | 5 s |
+| 500 (failed) | 37,375 / 7,625 | 369.6 (74 %) | 6.70 s (4,099) | 1.39 ms | 15.6 / 21.4 s | 16.3 / 21.8 s | 13 s |
+| **Sustained 320, 300 s** | 96,000 / 0 | **317.6** | 3.55 s (3,768) | 1.35 ms | 7.5 / 16.9 s | 8.5 / 18.9 s | 3 s |
+
+  Every 202 of 400/s, 500/s and the sustained run was `FINAL`; drops only `pool_soft_limit` (4,460 on `b`, 3,165 on
+  `d`); all five ended at height 252 with one root. The VM members commit 0.27–0.78 s after the proposal below the
+  ceiling and the laptop members 1.0–1.5 s after it; the laptop members validate at 1.2–1.8 ms a payment here (the
+  laptop was busy), the VM members at 0.6–0.9 ms. With the certificate formed on the VM, the 5-node chain reaches the
+  same ceiling as the 3-node one, and its latency at 300–400/s is lower than with a laptop proposer (run 3: p50
+  2.7–4.8 s at 250–300/s).
+
+### The latency bursts: GC, compaction and block size
+
+During the sustained 320/s run (and again with 4 GB heaps) the capture recorded, every second, `jstat -gcutil` of
+`c` and `d`, `vmstat` and `iostat` on the VM, the GC logs (`-Xlog:gc*`) and the RocksDB `LOG` of each VM node.
+`correlate.py` (evidence `console/`) takes each block's window on member `d`, from the proposal to `d`'s `Prepared`,
+and sums the GC pauses, store flushes and compactions and the host CPU inside it.
+
+| Member `d`, blocks of | 500–1,000 | 1,000–2,000 | over 2,000 |
+|---|---|---|---|
+| Execution per payment, 2 GB heap | 0.84 ms | 1.14 ms | 1.22 ms |
+| Execution per payment, 4 GB heap | 0.90 ms | 1.01 ms | 1.29 ms |
+| Share of the window in GC pauses (2 GB / 4 GB) | 1.4 % / 0.8 % | 3.7 % / 2.8 % | 7.4 % / 4.8 % |
+
+- **Compaction is not it:** blocks that overlapped a compaction ran at 0.975 ms a payment, the others at 0.997 ms
+  (4 GB: 1.02 and 1.04 ms). There were 57 flushes and compactions in the 5 minutes.
+- **GC is busy but not the cause:** on the 2 GB heap `d` ran about 5 young collections and one concurrent cycle a
+  second, with the old generation at 74 % (p50, up to 100 %), yet the longest pause was 30 ms (54 ms in `published`)
+  and pauses took at most 7 % of the slow blocks. Doubling the heap did not change the throughput or the bursts.
+- **The host is idle:** 6–12 % user CPU of 32 vCPUs, no I/O wait, steal under 1 %.
+- **Block size is what tracks the slowdown:** per payment, a block above 2,000 messages costs about 45 % more on the
+  member than one of 500–1,000. The same holds in `published` sustained 250 (VM members 1.15–1.58 ms in the faster
+  blocks, 2.5–3.2 ms in the slowest quarter). Since a slow block lets the pool grow and makes the next block larger,
+  the bursts feed themselves; the per-block costs that grow with the block (state reads and writes, the MPF update,
+  the receipts) are the next thing to profile.
+- Store sizes on `d` after about 300,000 payments: 3.6 GB of write-ahead log files beside 3.0 GB of table files.
+
+### Problems found in the fourth run
+
+1. **The first block after an idle gap waits for a view change** (latency). When a height sees no message for longer
+   than the round timeout (10 s), the members time out the view; when load resumes, the first block comes from the next
+   view's leader (laptop `b` on `vmonly`, so across the WAN) or only after the view change completes (13 s in the
+   ordered log, where the configured proposer `c` did not propose after load resumed). With no load the views escalate
+   (view 4 after about 2.5 minutes, with growing timeouts). This is the "one view change per step" of runs 2 and 3.
+2. **The VM-to-laptop path limits laptop members** (latency, liveness of followers). It carries about 0.1 MB/s per
+   flow; the laptop proposer learns of its certificate 0.4–1.7 s after the VM members, and laptop followers of a VM
+   proposer fall behind at 1,000 ordered-log msg/s or about 300 payments/s and catch up in 50-block batches.
+3. **Per-payment execution grows with block size** (performance): see the bursts above.
+4. **The app-chain store keeps its write-ahead logs** (disk): `max_total_wal_size` is 0, `mpf_nodes` flushes often
+   and the other column families rarely, so the WAL files are never released (3.6 GB against 3.0 GB of tables on `d`;
+   6.5 of 12 GB in run 3). Limiting the total WAL size in the store options should release them.
+5. **`published` sustained 250/s does not hold** across the WAN today (212/s, 11 % 429s); sustained 200/s does.
+6. **The harness**: `env -i` loses the SSH agent, so tunnels silently failed once and the VM nodes gave up on L1
+   (fixed by passing `SSH_AUTH_SOCK` and retrying tunnels); the jump host refuses bursts of new SSH connections.
+
+### What did not run (fourth run)
+
+- The `member-retention` steps 200–350/s and its sustained 250/s run, because of the laptop's load (above). The
+  burst capture ran on the VM-proposer chain instead.
+- The certified-block breakdown (`wan-block-breakdown.py`) for `published`: the nodes had been stopped. The per-block
+  figures above come from the node logs.
+- `published` on the VM-proposer layout (optional; not run).
+
+### Evidence (fourth run)
+
+`/Users/satya/work/bloxbean/yano-x-drill-evidence/m4a/wan-cluster/run4/`: `published/`, `retention/` (with
+`pilot/part-b/` and `pilot/part-site/`: `status-b.jsonl` with every answer, `counters.tsv`, `cut-at`, `heal-at`,
+audits), `vmonly/` (`pilot/heights.tsv`, batches, audit, tips), `orders3/`, `orders3b/`, `orders5/` (LoadGen output per
+step, blocks, metrics), `vmprop3/` and `vmprop5/` (`pilot/` with `stepup.txt`, `pool.tsv`, `capture-sustain-320/` and
+`capture-sustain-320-heap4g/`, `correlate-sustain-320.json`, `block-breakdown.json`; `pilot-4g/`), each with node logs
+(gzipped), arguments (signing keys redacted), GC logs and `member-keys.txt`; `console/` (console output, the run
+scripts, `status-poller.py`, `correlate.py`, `analyze.py`, `LoadGen.java`) and `zip.sha256`.

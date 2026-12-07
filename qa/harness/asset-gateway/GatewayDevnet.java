@@ -6651,7 +6651,8 @@ public final class GatewayDevnet {
      * flight ({@code GW_TP_INFLIGHT}, default 512; signing on {@code GW_TP_SIGNERS} threads, default 8), round-robin
      * over {@code GW_TP_INGRESS} (comma-separated {@code /api/v1/app-chain/} bases, default {@code GW_APP}). Every
      * {@code sampleEvery}-th accepted submission is followed on the receipts route of {@code GW_APP} until its receipt
-     * is indexed (submit-to-final latency, polled every 200 ms).
+     * is indexed (submit-to-final latency, polled every 200 ms). With {@code GW_TP_LIVE_ACCEPTED=1}, load appends
+     * each 202 to its {@code accepted-<label>.tsv} as it arrives, so another process can follow the ids during the run.
      * <pre>
      *   tp register &lt;first&gt; &lt;count&gt; &lt;rate&gt;
      *   tp fund &lt;wallet&gt; &lt;first&gt; &lt;count&gt; &lt;lovelace&gt; &lt;units&gt; &lt;rate&gt;
@@ -6823,6 +6824,8 @@ public final class GatewayDevnet {
             java.util.concurrent.atomic.AtomicLong accepted = new java.util.concurrent.atomic.AtomicLong();
             // Every 202: message id, intent id, submit time (accepted-<label>.tsv beside the samples, for tp audit).
             java.util.Queue<String> acceptedIds = new java.util.concurrent.ConcurrentLinkedQueue<>();
+            java.io.BufferedWriter live = samplesOut != null && "1".equals(System.getenv("GW_TP_LIVE_ACCEPTED"))
+                    ? Files.newBufferedWriter(acceptedOut(samplesOut)) : null;
             long backpressure = 0;
             JsonNode tipBefore = tip();
             long start = System.currentTimeMillis();
@@ -6871,7 +6874,19 @@ public final class GatewayDevnet {
                         if (status >= 200 && status < 300) {
                             long seq = accepted.incrementAndGet();
                             String messageId = acceptedMessageId(response.body());
-                            acceptedIds.add(messageId + "\t" + intent.id().hex() + "\t" + submitMs);
+                            String row = messageId + "\t" + intent.id().hex() + "\t" + submitMs;
+                            acceptedIds.add(row);
+                            if (live != null) {
+                                synchronized (live) {
+                                    try {
+                                        live.write(row);
+                                        live.newLine();
+                                        live.flush();
+                                    } catch (java.io.IOException unwritable) {
+                                        throw new java.io.UncheckedIOException(unwritable);
+                                    }
+                                }
+                            }
                             if (samplesOut != null && seq % sampleEvery == 0) {
                                 pending.incrementAndGet();
                                 pollers.schedule(new ReceiptPoll(intent.id(), submitMs, pollers, samples, pending),
@@ -6906,7 +6921,11 @@ public final class GatewayDevnet {
                     Files.writeString(samplesOut, lines.toString());
                 }
             }
-            if (samplesOut != null) {
+            if (live != null) {
+                synchronized (live) {
+                    live.close();
+                }
+            } else if (samplesOut != null) {
                 StringBuilder lines = new StringBuilder();
                 for (String row : acceptedIds) lines.append(row).append('\n');
                 Files.writeString(acceptedOut(samplesOut), lines.toString());
