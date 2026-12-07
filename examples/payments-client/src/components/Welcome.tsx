@@ -5,6 +5,7 @@ import { assetIdText, vaultLabel, vaultStatus } from '../lib/display';
 import { explorerHref } from '../route';
 import { usePayments } from '../state';
 import { Badge, Button, Card, LiveDot } from '../ui';
+import { ControlLabels, IssuerControls } from './Controls';
 import { WalletPicker } from './WalletPicker';
 
 const STEPS = [
@@ -77,7 +78,11 @@ export function Welcome({ info }: { info: Info }) {
                   <Badge tone={status.tone}>{status.label}</Badge>
                   <Badge>{vault.decimals} decimals</Badge>
                   {vault.trustLabel && <Badge tone="cyan">{vault.trustLabel}</Badge>}
+                  {vault.trustLabels?.includes('ISSUER_CONTROLLED') && <Badge tone="cyan">Issuer-controlled</Badge>}
                 </div>
+                <ControlLabels labels={vault.controls?.trustLabels ?? vault.trustLabels} className="relative mt-2" />
+                {vault.controls && <div className="relative mt-2"><IssuerControls controls={vault.controls} compact />
+                </div>}
               </Card>
             );
           })}

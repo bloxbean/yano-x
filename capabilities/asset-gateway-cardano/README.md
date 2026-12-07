@@ -412,8 +412,10 @@ the vault's own outputs it needs the user's own L1 view of:
 
 `balanceExit` also takes the domain's exit key prefix (`ap/x/`). A token payout goes to a key-owned smart wallet of
 the deployment (a lovelace-only one may go to a key address); a refund pays the deposit's exact value, every token
-included, to its datum's refund smart wallet. The `gw` commands do not drive a CIP-113 vault yet: the QA tool deploys
-none (`Cip113Devnet.java` runs the deposit, `Accept` and `Settle` drill only).
+included, to its datum's refund smart wallet. The `gw` user-exit commands do not drive a CIP-113 vault yet.
+The QA tool deploys one only for the ADR-066 controls demo
+(`qa/harness/asset-gateway/DEVKIT_CONTROLS_DEMO.md`): deposits, co-signed `Accept` and `Settle`, issuer commands and
+KYC. `Cip113Devnet.java` runs the L1-only deposit, `Accept` and `Settle` drill.
 
 **The issuer can block these ways out.** Every one runs the asset's transfer logic. While the issuer's substandard
 refuses the vault (a freeze or blacklist of the custody credential, or rewritten transfer logic), the builder's

@@ -27,6 +27,7 @@ import { proofMismatch, type Fact } from './lib/proof';
 import { recipientFields, recipientProblem, resolveRecipient, type ResolvedRecipient } from './lib/recipient';
 import { deleteSession, generateSessionKey, isStale, listSessions, MAX_SESSION_VALIDITY_MS, saveSession,
   signWithSession, type StoredSession } from './lib/session';
+import { ControlsRefusal, statusRefusal, transferRefusal, withdrawalRefusal } from './lib/controls';
 import { assembleSignedTx } from './lib/tx';
 import { addressBytes, signEnvelope, type ConnectedWallet } from './lib/wallet';
 
@@ -107,6 +108,51 @@ export async function checkedRecipient(ctx: Pick<FlowContext, 'api' | 'info' | '
   return resolved;
 }
 
+/**
+ * ADR-066: refuses, before any review or signature, a transfer (with {@code toAccount}) or a voluntary withdrawal
+ * that the ledger refuses now: the asset's members' status and issuer pause (its registry entry in payments/info),
+ * then the sender's hold, freeze and KYC, then the recipient's (AssetControls.transferRefusal). KYC is read from
+ * accounts/{id}/kyc. The ledger decides again at block time; a node that does not serve a route (404) leaves that
+ * check to the ledger.
+ */
+export async function checkControls(ctx: Pick<FlowContext, 'api' | 'account' | 'info'>, vaultId: string,
+                                    toAccount?: string): Promise<void> {
+  const vault = ctx.info.vaults.find((entry) => entry.vaultId === vaultId);
+  const optional = async <T extends { accountId: string }>(read: () => Promise<T>, accountId: string) => {
+    try {
+      const view = await read();
+      if (view.accountId !== accountId) throw new Error('the node answered with another account\'s controls');
+      return view;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return null;
+      throw error;
+    }
+  };
+  const from = ctx.account.accountId;
+  // A node without the controls routes: the asset's registry entry (issuer pause, transfersEnabled) still applies.
+  const sender = await optional(() => ctx.api.accountControls(from), from) ?? { chainId: ctx.info.chainId,
+    accountId: from, committed: ctx.info.committed, held: false, hold: null,
+    holdProof: { keyHex: '', valueHex: null, height: 0, proofPath: '' }, assets: [] };
+  let code: string | null;
+  if (toAccount) {
+    const [recipient, senderKyc, recipientKyc] = await Promise.all([
+      optional(() => ctx.api.accountControls(toAccount), toAccount),
+      optional(() => ctx.api.accountKyc(from), from),
+      optional(() => ctx.api.accountKyc(toAccount), toAccount),
+    ]);
+    code = transferRefusal(sender, recipient, vaultId, { vault, senderKyc, recipientKyc });
+  } else {
+    code = withdrawalRefusal(sender, vaultId, vault);
+  }
+  if (code) throw new ControlsRefusal(code, describeCode(code) ?? 'The asset\'s controls refuse this now.');
+}
+
+/** W7: the members' asset status, where the ledger's handler checks it (before the recipient; before controls). */
+function refuseStatus(vault: VaultView, action: 'transfer' | 'withdraw'): void {
+  const code = statusRefusal(vault, action);
+  if (code) throw new ControlsRefusal(code, describeCode(code) ?? 'The asset\'s status refuses this now.');
+}
+
 /** The fields every owner-signed intent's review adds: who acts, on which chain and genesis, until when. */
 export function intentReviewFields(fields: Field[], accountId: string, domain: IntentDomain, notAfterMs: number,
                                   id: string): Field[] {
@@ -164,7 +210,10 @@ export async function runIntent(ctx: FlowContext, action: Action, bodyJson: Reco
   if (prepared.bodyHex !== toHex(wrapped) || prepared.intentId !== id) {
     throw new Error('the prepared message differs from the signed intent; refusing to submit');
   }
-  await api.submit(INTENT_TOPIC, prepared.bodyHex);
+  // The node names the ledger's ingress topic: the standalone intent topic, or a composite component's own ingress.
+  const topic = typeof prepared.topic === 'string' && /^[A-Za-z0-9._-]{1,128}$/.test(prepared.topic)
+    ? prepared.topic : INTENT_TOPIC;
+  await api.submit(topic, prepared.bodyHex);
   return { intentId: id, action, title: actionTitle(action), fields, notAfterMs };
 }
 
@@ -201,7 +250,9 @@ export async function transfer(ctx: FlowContext, input: TransferInput): Promise<
 export async function transferBase(ctx: FlowContext, vaultId: string, toText: string, amount: bigint,
                                    extra: Field[] = []): Promise<Submitted> {
   const vault = vaultById(ctx.info, vaultId);
+  refuseStatus(vault, 'transfer');
   const to = await checkedRecipient(ctx, toText);
+  await checkControls(ctx, vault.vaultId, to.accountId);
   return runIntent(ctx, 'TRANSFER', { asset: { policyId: vault.asset.policyId, assetName: vault.asset.assetName },
     toAccount: to.accountId, amount: amount.toString() },
   [...transferFields(vault, amount, to, networkOf(ctx.info)), ...extra]);
@@ -255,7 +306,9 @@ export async function sessionPay(ctx: FlowContext, session: StoredSession, vault
                                  amountText: string): Promise<Submitted> {
   const vault = vaultById(ctx.info, vaultId);
   const amount = toBaseUnits(amountText, vault.decimals);
+  refuseStatus(vault, 'transfer');
   const to = await checkedRecipient(ctx, toText);
+  await checkControls(ctx, vault.vaultId, to.accountId);
   return runIntent(ctx, 'TRANSFER', { asset: { policyId: vault.asset.policyId, assetName: vault.asset.assetName },
     toAccount: to.accountId, amount: amount.toString() }, [['Send', `${formatUnits(amount, vault.decimals)} ${vaultLabel(vault)}`],
     ['Amount (base units)', amount.toString()], ['To account', accountIdBech32(to.accountId, networkOf(ctx.info))],
@@ -292,6 +345,9 @@ export async function withdraw(ctx: FlowContext, input: WithdrawInput, balance: 
   const amount = input.all ? BigInt(balance?.available ?? '0') : toBaseUnits(input.amount, vault.decimals);
   const vaultLovelace = vault.asset.ada ? 0n : BigInt(input.lovelace.trim() || '0');
   const recipient = parseAddress(input.to, networkOf(info));
+  // W7: as AssetPaymentsStateMachine.withdraw: the asset status, then the controls, then the amount checks.
+  refuseStatus(vault, 'withdraw');
+  await checkControls(ctx, vault.vaultId);
   if (vault.asset.ada && amount < BigInt(info.minAdaPayout)) {
     throw new Error(`an ADA withdrawal is at least ${formatUnits(info.minAdaPayout, 6)} ADA`);
   }
