@@ -1304,11 +1304,21 @@ Every snapshot carries a **signed manifest** (`snapshot-manifest.json` +
 `.sig`): the snapshotting member signs the chain id, height, tip block hash,
 state root, membership-epoch hash, last confirmed anchor and a sha256 of every
 file. On first start after a restore the node verifies — *before opening the
-database* — that the manifest is signed by a configured member key and that
-every file hash matches, then binds the opened ledger to the attested tip
-(height, block hash, state root, membership). Any mismatch refuses to start.
-A `.manifest-verified` marker skips re-verification on later restarts; legacy
-snapshots without a manifest still restore (integrity checks only).
+database* — that the manifest is signed by a configured member key, names the
+configured chain id, and that every file hash matches. It then binds the
+opened ledger to the attested tip (height, block hash, chain id, state root,
+membership, last anchor). Any mismatch refuses to start, and a refused restore
+is verified again on every later start. Only after binding succeeds does the
+node write a `.manifest-verified-v2` marker, which skips re-verification on
+later restarts; a `.manifest-verified` marker left by an older build is
+ignored. Legacy snapshots without a manifest still restore (integrity checks
+only).
+
+Opening the database changes its files, so a restore must not be reused once
+its first start has begun. **If a restore is interrupted** (the node stops
+before it reports `Restored snapshot bound to manifest`), or an upgraded node
+refuses a ledger that an older build restored, **re-copy the snapshot** into
+the ledger path and start again.
 
 Independently of manifests, **every** start now recomputes the tip block hash
 and verifies the tip's finality certificate against membership-at-height — a

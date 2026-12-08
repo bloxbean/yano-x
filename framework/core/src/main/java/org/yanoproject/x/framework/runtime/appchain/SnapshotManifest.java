@@ -35,7 +35,15 @@ final class SnapshotManifest {
 
     static final String MANIFEST_FILE = "snapshot-manifest.json";
     static final String SIG_FILE = "snapshot-manifest.sig";
-    static final String VERIFIED_MARKER = ".manifest-verified";
+    /**
+     * Written only after the opened ledger is bound to the manifest. Builds
+     * that wrote {@code .manifest-verified} before binding left that name on
+     * restores they later refused, so it is not honoured: a ledger carrying
+     * only the old marker is verified again.
+     */
+    static final String VERIFIED_MARKER = ".manifest-verified-v2";
+    /** Not data: excluded from the file hashes so it neither skips nor fails verification. */
+    static final String LEGACY_VERIFIED_MARKER = ".manifest-verified";
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
@@ -159,7 +167,7 @@ final class SnapshotManifest {
                                String tipBlockChainId, byte[] stateRoot, byte[] memberEpochsBytes,
                                String lastAnchorTx, long lastAnchorToHeight,
                                StateCommitmentIdentity stateIdentity) {
-        long height = manifest.path("height").asLong();
+        long height = requireLong(manifest, "height");
         if (tipHeight != height) {
             throw new IllegalStateException("Restored ledger tip " + tipHeight
                     + " != manifest height " + height);
@@ -171,30 +179,40 @@ final class SnapshotManifest {
             throw new IllegalStateException("Restored membership epochs do not match the manifest");
         }
         verifyLastAnchor(manifest, lastAnchorTx, lastAnchorToHeight);
-        if (height == 0) {
-            return; // empty-ledger snapshot: no tip block to bind
-        }
+        // Empty values encode an absent hash or root, as the writer does for an empty ledger
         String blockHashHex = tipBlockHash != null ? HexUtil.encodeHexString(tipBlockHash) : "";
         if (!blockHashHex.equals(manifest.path("blockHash").asText(""))) {
             throw new IllegalStateException("Restored tip block hash does not match the manifest");
-        }
-        if (!manifest.path("chainId").asText("").equals(tipBlockChainId)) {
-            throw new IllegalStateException("Restored tip block chain id '" + tipBlockChainId
-                    + "' does not match the manifest");
         }
         String stateRootHex = stateRoot != null ? HexUtil.encodeHexString(stateRoot) : "";
         if (!stateRootHex.equals(manifest.path("stateRoot").asText(""))) {
             throw new IllegalStateException("Restored state root does not match the manifest");
         }
+        if (height == 0) {
+            return; // empty-ledger snapshot: no tip block to bind
+        }
+        if (!manifest.path("chainId").asText("").equals(tipBlockChainId)) {
+            throw new IllegalStateException("Restored tip block chain id '" + tipBlockChainId
+                    + "' does not match the manifest");
+        }
+    }
+
+    /** A signed numeric field, refused unless it is an integer that fits a long exactly. */
+    private static long requireLong(JsonNode manifest, String field) {
+        JsonNode value = manifest.path(field);
+        if (!value.isIntegralNumber() || !value.canConvertToLong()) {
+            throw new IllegalStateException("Snapshot manifest field '" + field + "' is not a valid height");
+        }
+        return value.longValue();
     }
 
     /** The anchor pair is present exactly when {@link #write} would have written it. */
     private static void verifyLastAnchor(JsonNode manifest, String lastAnchorTx, long lastAnchorToHeight) {
         boolean expected = lastAnchorTx != null && !lastAnchorTx.isBlank();
         boolean matches = expected
-                ? lastAnchorTx.equals(manifest.path("lastAnchorTx").asText(null))
-                        && manifest.path("lastAnchorToHeight").isIntegralNumber()
-                        && manifest.path("lastAnchorToHeight").asLong() == lastAnchorToHeight
+                ? manifest.path("lastAnchorTx").isTextual()
+                        && lastAnchorTx.equals(manifest.path("lastAnchorTx").textValue())
+                        && requireLong(manifest, "lastAnchorToHeight") == lastAnchorToHeight
                 : !manifest.has("lastAnchorTx") && !manifest.has("lastAnchorToHeight");
         if (!matches) {
             throw new IllegalStateException("Restored last anchor does not match the manifest");
@@ -235,7 +253,7 @@ final class SnapshotManifest {
             paths.filter(Files::isRegularFile).forEach(file -> {
                 String relative = dir.relativize(file).toString();
                 if (MANIFEST_FILE.equals(relative) || SIG_FILE.equals(relative)
-                        || VERIFIED_MARKER.equals(relative)) {
+                        || VERIFIED_MARKER.equals(relative) || LEGACY_VERIFIED_MARKER.equals(relative)) {
                     return;
                 }
                 hashes.put(relative, sha256Hex(file));

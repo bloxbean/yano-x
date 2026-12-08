@@ -179,6 +179,8 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
 
     protected final SignerProvider signer;
     protected final MemberGroup group;
+    /** The configured member keys; trusted to sign a restored snapshot's manifest. */
+    private final Set<String> configuredMembers;
     /**
      * Own envelope sequence. Seeded from the wall clock so a restart never
      * reuses a lower seq (ADR 008.1 I1.2 — replay floor would reject it);
@@ -567,7 +569,8 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             this.log = Objects.requireNonNull(log, "log");
             this.signer = SignerProviders.resolveFromRegistry(
                     config.signingKeyHex(), pluginProviders, log);
-            this.group = new MemberGroup(normalizedMembers, config.threshold());
+            this.configuredMembers = Set.copyOf(normalizedMembers);
+            this.group = new MemberGroup(configuredMembers, config.threshold());
             this.observationSettings = ObservationSettings.from(config, group);
             this.seenMessageIds = new SeenMessageIds(SEEN_IDS_HARD_CAP);
             this.pool = new AppMsgPool(config.poolMaxMessages(), observationSettings.profile().maxTicksInPool());
@@ -3388,6 +3391,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     private void loadMemberOverride(AppLedgerStore ledgerStore) {
         String encoded = ledgerStore.metaString(META_MEMBER_EPOCHS);
         if (encoded == null || encoded.isBlank()) {
+            // No stored override: the configured membership, even if an earlier
+            // start on this runtime loaded another ledger's membership
+            group.load(List.of(new MemberGroup.Epoch(0, configuredMembers, config.threshold())));
             return;
         }
         group.load(MemberGroup.decode(encoded));
@@ -4392,7 +4398,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             // snapshot/normal dir; verified marker = already checked.
             com.fasterxml.jackson.databind.JsonNode restoredManifest =
                     SnapshotManifest.verifyPreOpen(java.nio.file.Path.of(ledgerPath),
-                            group.members(), config.chainId(), log);
+                            configuredMembers, config.chainId(), log);
             boolean existingStore = Files.exists(Path.of(ledgerPath, "CURRENT"));
             AppLedgerStore ledgerStore = new AppLedgerStore(
                     ledgerPath, log, stateCommitmentIdentity);

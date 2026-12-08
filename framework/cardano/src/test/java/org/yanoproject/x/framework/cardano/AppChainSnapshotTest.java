@@ -1,6 +1,7 @@
 package org.yanoproject.x.framework.cardano;
 import static org.yanoproject.x.framework.runtime.appchain.AppLedgerTestFixtures.effectRuntimeOwner;
 import static org.yanoproject.x.framework.runtime.appchain.AppLedgerTestFixtures.injectAfterSnapshotCheckpoint;
+import static org.yanoproject.x.framework.runtime.appchain.AppLedgerTestFixtures.ledgerStateIdentity;
 import static org.yanoproject.x.framework.runtime.appchain.AppLedgerTestFixtures.signer;
 import static org.yanoproject.x.framework.runtime.appchain.AppLedgerTestFixtures.verifySnapshotPostOpen;
 import org.yanoproject.x.framework.cardano.AppChainSubsystem;
@@ -51,6 +52,8 @@ class AppChainSnapshotTest {
     private static final Logger log = LoggerFactory.getLogger(AppChainSnapshotTest.class);
     private static final byte[] KEY_A = seed(150);
     private static final byte[] KEY_B = seed(151);
+    private static final byte[] KEY_C = seed(153);
+    private static final byte[] KEY_D = seed(154);
 
     @TempDir
     Path tempDir;
@@ -156,7 +159,7 @@ class AppChainSnapshotTest {
                     .isEqualTo(source.block(sourceTip).orElseThrow().stateRoot());
 
             // Manifest was verified pre-open and marked (008.1 I1.7)
-            assertThat(restoreBase.resolve("snap-chain").resolve(".manifest-verified"))
+            assertThat(restoreBase.resolve("snap-chain").resolve(".manifest-verified-v2"))
                     .exists();
         } finally {
             restored.close();
@@ -219,7 +222,7 @@ class AppChainSnapshotTest {
             assertThat(restored.tipHeight()).isEqualTo(checkpointTip);
             assertThat(restored.stateRoot()).isEqualTo(checkpointRoot);
             assertThat(restored.messageHeight(HexUtil.decodeHexString(lateIds.getFirst()))).isEmpty();
-            assertThat(restoreBase.resolve("snap-chain").resolve(".manifest-verified")).exists();
+            assertThat(restoreBase.resolve("snap-chain").resolve(".manifest-verified-v2")).exists();
         } finally {
             restored.close();
         }
@@ -428,10 +431,10 @@ class AppChainSnapshotTest {
         resignManifest(ledgerDir, manifest -> manifest.put("height", height + 1));
 
         assertRestoreRefused(config, restoreBase, "manifest height");
-        assertThat(ledgerDir.resolve(".manifest-verified")).doesNotExist();
+        assertThat(ledgerDir.resolve(".manifest-verified-v2")).doesNotExist();
         // A second start must not skip verification
         assertRestoreRefused(config, restoreBase, null);
-        assertThat(ledgerDir.resolve(".manifest-verified")).doesNotExist();
+        assertThat(ledgerDir.resolve(".manifest-verified-v2")).doesNotExist();
     }
 
     @Test
@@ -452,7 +455,7 @@ class AppChainSnapshotTest {
         copyDir(snapshotDir, resignedDir);
         resignManifest(resignedDir, manifest -> manifest.put("chainId", "other-chain"));
         assertRestoreRefused(otherChain, resignedBase, "tip block chain id");
-        assertThat(resignedDir.resolve(".manifest-verified")).doesNotExist();
+        assertThat(resignedDir.resolve(".manifest-verified-v2")).doesNotExist();
     }
 
     @Test
@@ -469,7 +472,7 @@ class AppChainSnapshotTest {
         });
 
         assertRestoreRefused(config, restoreBase, "last anchor");
-        assertThat(ledgerDir.resolve(".manifest-verified")).doesNotExist();
+        assertThat(ledgerDir.resolve(".manifest-verified-v2")).doesNotExist();
     }
 
     @Test
@@ -487,7 +490,17 @@ class AppChainSnapshotTest {
         copyDir(snapshotDir, tamperedDir);
         resignManifest(tamperedDir, manifest -> manifest.put("memberEpochsHash", "00".repeat(32)));
         assertRestoreRefused(config, tamperedBase, "membership epochs");
-        assertThat(tamperedDir.resolve(".manifest-verified")).doesNotExist();
+        assertThat(tamperedDir.resolve(".manifest-verified-v2")).doesNotExist();
+
+        // A non-empty tip block hash or state root at height 0 is refused
+        Path hashBase = tempDir.resolve("restore-0-hash");
+        copyDir(snapshotDir, hashBase.resolve("snap-chain"));
+        resignManifest(hashBase.resolve("snap-chain"), manifest -> manifest.put("blockHash", "11".repeat(32)));
+        assertRestoreRefused(config, hashBase, "tip block hash");
+        Path rootBase = tempDir.resolve("restore-0-root");
+        copyDir(snapshotDir, rootBase.resolve("snap-chain"));
+        resignManifest(rootBase.resolve("snap-chain"), manifest -> manifest.put("stateRoot", "22".repeat(32)));
+        assertRestoreRefused(config, rootBase, "state root");
 
         // The untouched empty snapshot restores and is marked
         Path restoreBase = tempDir.resolve("restore-0");
@@ -497,10 +510,125 @@ class AppChainSnapshotTest {
         restored.start();
         try {
             assertThat(restored.tipHeight()).isZero();
-            assertThat(restoreBase.resolve("snap-chain").resolve(".manifest-verified")).exists();
+            assertThat(restoreBase.resolve("snap-chain").resolve(".manifest-verified-v2")).exists();
         } finally {
             restored.close();
         }
+    }
+
+    @Test
+    void markerFromAnOlderBuild_doesNotSkipVerification() throws Exception {
+        AppChainConfig config = startSourceAndFinalize();
+        Path snapshotDir = tempDir.resolve("snapshot-m");
+        long height = source.snapshot(snapshotDir.toString());
+        Path restoreBase = tempDir.resolve("restore-m");
+        Path ledgerDir = restoreBase.resolve("snap-chain");
+        copyDir(snapshotDir, ledgerDir);
+        resignManifest(ledgerDir, manifest -> manifest.put("height", height + 1));
+        // Older builds wrote this name before binding, so a refused restore can carry it
+        Files.writeString(ledgerDir.resolve(".manifest-verified"), "verified 0");
+
+        assertRestoreRefused(config, restoreBase, "manifest height");
+        assertThat(ledgerDir.resolve(".manifest-verified-v2")).doesNotExist();
+    }
+
+    @Test
+    void refusedRestore_doesNotChangeTheSignersARetryTrusts() throws Exception {
+        // A snapshot whose ledger stores a membership without the configured key A
+        String pubC = HexUtil.encodeHexString(KeyGenUtil.getPublicKeyFromPrivateKey(KEY_C));
+        String pubD = HexUtil.encodeHexString(KeyGenUtil.getPublicKeyFromPrivateKey(KEY_D));
+        AppChainConfig foreignConfig = AppChainConfig.builder("snap-chain")
+                .signingKeyHex(HexUtil.encodeHexString(KEY_C))
+                .memberKeysHex(Set.of(pubC))
+                .proposerKeyHex(pubC)
+                .threshold(1)
+                .blockIntervalMs(300)
+                .stateCommitmentIdentity(TestStateCommitments.MPF)
+                .build();
+        AppChainSubsystem foreign = new AppChainSubsystem(foreignConfig, 42, null, null,
+                tempDir.resolve("source-foreign").toString(), null, log);
+        Path foreignSnapshot = tempDir.resolve("snapshot-foreign");
+        long foreignHeight;
+        foreign.start();
+        try {
+            String id = foreign.submit("t", "foreign".getBytes(StandardCharsets.UTF_8));
+            awaitTrue("foreign finalized", () -> foreign.messageHeight(HexUtil.decodeHexString(id)).isPresent());
+            foreign.addMember(pubD);
+            foreignHeight = foreign.snapshot(foreignSnapshot.toString());
+        } finally {
+            foreign.close();
+        }
+
+        // The valid snapshot, signed by the configured member A
+        AppChainConfig config = startSourceAndFinalize();
+        Path validSnapshot = tempDir.resolve("snapshot-valid");
+        source.snapshot(validSnapshot.toString());
+        long validHeight = source.tipHeight();
+        byte[] validRoot = source.stateRoot();
+
+        // First restore on runtime R: signed by A, so it opens, loads {C, D}, then fails binding
+        Path restoreBase = tempDir.resolve("restore-retry");
+        Path ledgerDir = restoreBase.resolve("snap-chain");
+        copyDir(foreignSnapshot, ledgerDir);
+        resignManifest(ledgerDir, manifest -> manifest.put("height", foreignHeight + 1));
+        AppChainSubsystem restored = new AppChainSubsystem(config, 42, null, null,
+                restoreBase.toString(), null, log);
+        try {
+            assertThatThrownBy(restored::start)
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("manifest height");
+
+            // Retry on the same runtime with the valid snapshot: still trusts the configured signer A
+            deleteDir(ledgerDir);
+            copyDir(validSnapshot, ledgerDir);
+            restored.start();
+            assertThat(restored.tipHeight()).isEqualTo(validHeight);
+            assertThat(restored.stateRoot()).isEqualTo(validRoot);
+            assertThat(ledgerDir.resolve(".manifest-verified-v2")).exists();
+        } finally {
+            restored.close();
+        }
+    }
+
+    @Test
+    void manifestHeights_mustBeExactLongs() throws Exception {
+        startSourceAndFinalize();
+        Path snapshotDir = tempDir.resolve("snapshot-n64");
+        long height = source.snapshot(snapshotDir.toString());
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var manifest = (com.fasterxml.jackson.databind.node.ObjectNode) mapper.readTree(
+                Files.readAllBytes(snapshotDir.resolve("snapshot-manifest.json")));
+        byte[] blockHash = AppBlockCodec.blockHash(source.block(height).orElseThrow());
+        byte[] root = HexUtil.decodeHexString(manifest.path("stateRoot").asText());
+        java.math.BigInteger wrap = java.math.BigInteger.ONE.shiftLeft(64);
+        StateCommitmentIdentity identity = ledgerStateIdentity(source);
+        String anchorTx = "ab".repeat(32);
+
+        // Baseline: the manifest as written binds
+        verifySnapshotPostOpen(manifest, height, blockHash, "snap-chain", root, null, null, 0L,
+                identity);
+
+        // A height that narrows to the tip only after wrapping is refused
+        var wrappedHeight = manifest.deepCopy().put("height", wrap.add(java.math.BigInteger.valueOf(height)));
+        assertThatThrownBy(() -> verifySnapshotPostOpen(wrappedHeight, height, blockHash, "snap-chain",
+                root, null, null, 0L, identity))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("'height'");
+        var textHeight = manifest.deepCopy().put("height", Long.toString(height));
+        assertThatThrownBy(() -> verifySnapshotPostOpen(textHeight, height, blockHash, "snap-chain",
+                root, null, null, 0L, identity))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("'height'");
+
+        // Same for the anchor height
+        var anchored = manifest.deepCopy().put("lastAnchorTx", anchorTx).put("lastAnchorToHeight", 1L);
+        verifySnapshotPostOpen(anchored, height, blockHash, "snap-chain", root, null, anchorTx, 1L,
+                identity);
+        var wrappedAnchor = anchored.deepCopy().put("lastAnchorToHeight", wrap.add(java.math.BigInteger.ONE));
+        assertThatThrownBy(() -> verifySnapshotPostOpen(wrappedAnchor, height, blockHash, "snap-chain",
+                root, null, anchorTx, 1L, identity))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("'lastAnchorToHeight'");
     }
 
     private void assertRestoreRefused(AppChainConfig config, Path restoreBase, String message) {
@@ -523,11 +651,13 @@ class AppChainSnapshotTest {
         var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
         var manifest = (com.fasterxml.jackson.databind.node.ObjectNode) mapper.readTree(
                 Files.readAllBytes(ledgerDir.resolve("snapshot-manifest.json")));
+        AppMessageSigner memberA = signer(HexUtil.encodeHexString(KEY_A));
+        manifest.put("signerKey", memberA.publicKeyHex());
         edit.accept(manifest);
         byte[] bytes = mapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(manifest);
         Files.write(ledgerDir.resolve("snapshot-manifest.json"), bytes);
         Files.writeString(ledgerDir.resolve("snapshot-manifest.sig"),
-                HexUtil.encodeHexString(signer(HexUtil.encodeHexString(KEY_A)).sign(bytes)));
+                HexUtil.encodeHexString(memberA.sign(bytes)));
     }
 
     private static AppChainConfig sourceConfig(String chainId) {
@@ -567,6 +697,14 @@ class AppChainSnapshotTest {
                     throw new RuntimeException(e);
                 }
             });
+        }
+    }
+
+    private static void deleteDir(Path dir) throws Exception {
+        try (var paths = Files.walk(dir)) {
+            for (Path path : paths.sorted(java.util.Comparator.reverseOrder()).toList()) {
+                Files.delete(path);
+            }
         }
     }
 

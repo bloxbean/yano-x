@@ -68,6 +68,10 @@ public final class AppLedgerTestFixtures {
         runtime.ledger.injectAfterSnapshotCheckpoint(hook);
     }
 
+    public static StateCommitmentIdentity ledgerStateIdentity(AppLedgerRuntime runtime) {
+        return runtime.ledger.stateCommitmentIdentity();
+    }
+
     public static void verifySnapshotPostOpen(JsonNode manifest, long height, byte[] hash, String chainId,
             byte[] root, byte[] memberEpochs, String lastAnchorTx, long lastAnchorToHeight,
             StateCommitmentIdentity identity) {
