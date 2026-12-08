@@ -591,7 +591,8 @@ still catch up. It also re-sends that NewView whenever it re-sends its own timeo
 limit: a member behind by more than the future-view lead drops the timeout, and if it has no work it
 sends no stale timeout to answer. A leader whose new view requires a prepared value takes it from its
 stored prepared value or, failing that, from the proposal it vote-locked, matching either by value
-hash. A leader that holds neither does not propose a fresh value; it times out like a follower.
+hash. A leader that holds neither, or whose re-execution of the value at its view yields another
+value hash, does not propose; it times out like a follower.
 
 ### 9.2 Durable observation journal
 
