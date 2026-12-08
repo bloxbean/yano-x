@@ -1,7 +1,7 @@
 # ADR-067 — Deterministic parallel execution of app-chain blocks
 
-- **Status:** Proposed (2026-12-08, r3). Design only; no production code. r2 answers the first design review; r3
-  folds in the second round (Fable: accepted; Codex: yes, with fixes); see the revision history.
+- **Status:** Proposed (2026-12-08, r4). Design only; no production code. r2 answers the first design review; r3
+  folds in the second round; r4 applies Fable's rulings on the third (Fable: accepted); see the revision history.
 - **Prerequisite:** the MPF write-path overlay (`MpfCandidate` buffers a block's writes in a sorted map and flushes
   them once, in key order, at `stateRoot()` and `prepare()`), as designed in the block-burst latency note §3. This
   ADR treats it as milestone M1.
@@ -18,7 +18,7 @@
 - **Risk:** high. It changes how every member computes the state root of a block. It changes no consensus format.
 
 **Notation.** D1–D16 are decisions (D5, D10 and D12 were withdrawn in r2 and keep their numbers), I1–I8 invariants,
-M1–M4 milestones, Q3–Q6 open questions (Q1, Q2 and Q7 are closed), and F*, P*, W* are audit items. Cite them
+M1–M4 milestones, Q3–Q6 open questions (Q1, Q2, Q4 and Q7 are closed), and F*, P*, W* are audit items. Cite them
 elsewhere as 067-D4, 067-I1 and so on. Code paths are abbreviated: `engine/` is
 `framework/core/src/main/java/org/yanoproject/x/framework/runtime/appchain/`, `api/` is
 `framework/api/src/main/java/org/yanoproject/x/framework/api/appchain/`, `payments/` is
@@ -117,8 +117,8 @@ let the serial path decide (D7). Compared outputs:
 3. Effect records: their bytes, ordinals and order (`engine/FxKernel.java:399-441`), the effects root, the expiry
    buckets and the open and expired counts (`:266-270`).
 4. Observation emissions and their ordinals (`engine/ObservationKernel.java:362`).
-5. The block's verdict: applied, or failed with an exception, which makes a proposal invalid
-   (`engine/AppChainEngine.java:1350-1357`) and a local proposal impossible.
+5. The block's verdict: applied, or deterministically invalid, which makes a proposal invalid
+   (`engine/AppChainEngine.java:1350-1357`) and a local proposal impossible; a local failure is not a verdict (D7).
 6. Everything staged with the block: `FxKernel.Result`, `ObservationKernel.Result`, `OutcomeKernel.Result`, and the
    authenticated-snapshot plan (`engine/AuthenticatedSnapshotRuntime.java:667-709`).
 7. Node-local, off-consensus outputs, which must also match so operators see the same numbers: the payments
@@ -220,8 +220,8 @@ public interface ParallelTask<R> {
 public record TaskOutput<R>(List<StateMutation> writes, R result) { }
 
 public interface CommitHook<R> {
-    /** Coordinator thread, block order. Merges the task's writes (and any commit-only writes) through writer, a
-     *  tracking writer (D4). The default merge applies writes in key order. */
+    /** Coordinator thread, block order. Merges the task's writes (and any commit-only writes) through writer.
+     *  The default merge applies writes in key order. */
     void committed(int index, List<StateMutation> writes, R result, AppStateWriter writer);
 }
 ```
@@ -282,14 +282,14 @@ For one run of tasks `t[0..n)` starting from the writer's state `B`:
    and marks as *predicted dependent* every task with a predicted key that an earlier task of the run also predicts.
 2. **Speculate.** Worker threads take non-dependent tasks in index order and execute each against a recording view
    over the frozen reader: the task sees `B`, plus its own writes. The view records every key read, absence included.
-3. **Commit, on one coordinator thread, in index order.** The coordinator keeps the set `dirty` of keys written in
-   this run, compared by byte content. For task `i`:
+3. **Commit, on one coordinator thread, in index order.** `dirty` is the key set of the candidate's mutable layer
+   opened at freeze (D6), compared by byte content, so a write by any path, including a framework kernel's captured
+   writer (F7 cancel), is in `dirty` before task `i + 1` is validated. For task `i`:
    - a set poison flag aborts the attempt (D3), before anything else is checked;
    - if a speculative result exists, it is valid (below) and none of its read keys is in `dirty`, it is used;
    - otherwise (predicted dependent, invalid, conflicting, or not yet claimed by a worker) the coordinator executes
      the task itself, against a view over the live writer (its poison flag is checked the same way);
-   - the commit hook then merges the writes through a **tracking writer**: every put and delete the hook completes,
-     task writes and commit-only writes alike, is added to `dirty` before task `i + 1` is validated.
+   - the commit hook then merges the writes, and any commit-only writes, through the machine's writer.
 
    If a worker is executing task `i` when the coordinator reaches it, the coordinator waits for that result; if no
    worker has claimed it, the coordinator claims and executes it. Either choice gives the same result. A speculative
@@ -334,8 +334,8 @@ read consults it last. Every key changed since block start is shadowed above it:
 buffer, and **flushed keys by a sealed value layer** that keeps each flushed key's final value, tombstones included,
 for the rest of the block. A cached base value can therefore never be returned for a key the block changed, whether
 the change was put after a cached absence or a delete after a cached presence, before or after a flush. Prefetch is
-**joined or cancelled before every flush and before discard**, so no fill runs while the trie moves to a new root or
-after the candidate is released.
+**stopped and joined before every flush and before discard** (no new fill is claimed, and every in-flight fill has
+terminated), so no fill runs while the trie moves to a new root or after the candidate is released.
 
 **M2 concurrent reader.** `MpfCandidate` implements `concurrentReader()` by sealing the current write buffer as an
 immutable layer and starting a new mutable layer above it; the reader is the sealed write layers, the flushed-value
@@ -351,8 +351,8 @@ copies, so no task can change bytes another task sees.
 
 `AuthenticatedStateBackend` needs no new method: a backend opts in by returning a reader.
 
-Hooks merge through a tracking writer over the **writer the machine received**, not the candidate, so every wrapper
-still sees the writes in block order: the reserved-prefix guard (`engine/FxKernel.java:329-380`), the snapshot session's
+Hooks merge through the **writer the machine received**, not the candidate, so every wrapper still sees the writes
+in block order: the reserved-prefix guard (`engine/FxKernel.java:329-380`), the snapshot session's
 per-block application budget (`engine/AuthenticatedSnapshotRuntime.java:689-709`) and the machine's own staging.
 For reads, the standalone wrapper chain only forwards (`FxKernel.java:348-351`,
 `AuthenticatedSnapshotRuntime.java:706`, `payments/StagedStore.java:30-36`), so reading the candidate directly is
@@ -360,34 +360,40 @@ equivalent. A wrapper that transforms reads (a composite's routed view) is why D
 
 ### D7. Failure model: abort, discard, decide serially
 
-Any of these aborts the attempt: an exception escaping a task; a latched poison flag (D3); an exception while
-committing (a guard, a budget, a store failure, the outcome cap in a commit hook); any `Error` that is not
+Any of these aborts the executor's attempt: an exception escaping a task; a latched poison flag (D3); an exception
+while committing (a guard, a budget, a store failure, the outcome cap in a commit hook); any `Error` that is not
 JVM-fatal. On abort the executor exits (D4 step 5) and rethrows a dedicated exception; `applyBlock` discards the
 candidate as it does for any failure (`engine/AppChainEngine.java:2269-2293`) and applies the block again **with
-every parallel step off** (`threads=0`). The serial attempt decides; cost is paid only on abort. The same rule
-covers M1b and D9.1.
+every parallel step off** (`threads=0`). The serial attempt decides; cost is paid only on abort. Block-level
+re-application exists only with the executor. The other steps fall back locally:
 
-The serial attempt keeps today's split between two kinds of failure, and the parallel path adds no third:
+- An `applyBatch` failure falls back inside the flush: the per-key loop runs from the same root and entries, and the
+  subtree buffers are discarded.
+- A pre-pass failure makes the ordered loop compute that verdict itself.
+
+Two kinds of failure, as today:
 
 - **Deterministic block invalidity** (a refused topic write, the outcome or effect cap, a reserved-prefix write):
   every honest node reaches it from the block alone, so it is the block's verdict.
 - **Local, retryable failure** (a store read or write, an interrupted or rejected pool task, executor
-  infrastructure): it says nothing about the block. Serial and parallel paths give it the same treatment as today's
-  serial path, a failed attempt retried at the next round or catch-up pass, never a vote against the block.
+  infrastructure): it says nothing about the block and is never a vote against it. A local failure in a parallel
+  attempt aborts to the immediate serial attempt. A local failure in that serial attempt is retried at the next
+  round, as today.
 
 JVM-fatal errors (`VirtualMachineError`, `ThreadDeath`, as `engine/AppChainEngine.java:2863-2870` treats them)
 propagate on both paths and are never retried serially.
 
 ### D8. Mismatch rules and the self-tripping switch
 
-These rules cover every parallel step, not only the executor: they apply whenever `threads > 0`.
+These rules apply to the executor (`mode` `shadow` or `on`). M1b, prefetch and D9.1 get no runtime serial recheck;
+they rely on the D14 and V7 gates, minority-first rollout and `threads=0` (§9).
 
-- **Member.** When a member computes a root different from a proposal's, it re-executes the block on the explicit
-  serial path (`threads=0` for this attempt: serial flush, no prefetch, no executor) before rejecting it. If the
-  serial root matches, it accepts, counts `execution.parallel.divergence`, logs the height, and **trips to
-  `threads=0`** (which also disables the executor) on this node until restart. If the serial root also differs, it
-  rejects as today (`engine/AppChainEngine.java:1359-1361`). Catch-up does the same (`:719-723`). A member therefore
-  never rejects a valid block because of a parallel bug.
+- **Member.** When a member running the executor computes a root different from a proposal's, it re-executes the
+  block on the explicit serial path (`threads=0` for this attempt: serial flush, no prefetch, no executor) before
+  rejecting it. If the serial root matches, it accepts, counts `execution.parallel.divergence`, logs the height, and
+  **trips to `threads=0`** (which also disables the executor) on this node until restart. If the serial root also
+  differs, it rejects as today (`engine/AppChainEngine.java:1359-1361`). Catch-up does the same (`:719-723`). A
+  member therefore never rejects a valid block because of a parallel bug.
 - **Proposer.** When a round the proposer led fails (no certificate before the view changes), the proposer re-applies
   its proposed block on the same explicit serial path. If the serial root differs from the root it proposed, it counts
   the divergence and trips to `threads=0`, so a faulty proposer costs at most one view change before it proposes
@@ -444,7 +450,7 @@ it takes a subtree in the flush), so `threads` counts it and the pool has `threa
 | Setting | Default | Meaning |
 |---|---|---|
 | `execution.parallel.threads` | `min(8, cores / 2)` | threads per step, the caller included; `cores` is `availableProcessors()`; `1` runs the new code paths on the caller alone; `0` runs today's serial code (per-key flush, no prefetch, serial admission, no executor) |
-| `execution.parallel.mode` | `off` until M4 qualifies it | executor only: `off`, `shadow` (execute both, compare, vote with the serial result computed at `threads=0`), `on` |
+| `execution.parallel.mode` | `off`; never `on` by default (opt-in per node, Q4) | executor only: `off`, `shadow` (execute both, compare, vote with the serial result computed at `threads=0`), `on` |
 | `execution.parallel.min-run` | 64 | a shorter run of eligible messages executes serially |
 
 On `benchmark-vm`, where three nodes share 32 vCPUs, the default gives 8 threads per node; an operator who wants a
@@ -484,7 +490,7 @@ for the executor. Everything else stays serial, with the block split as follows:
 4. **Serial epilogue:** `flushSettlementBatches` and `recordBacklog` (`:540-541`).
 
 The intent task is `processIntent` split at its existing seam (`:1399-1465`): decode, authorize and decide against
-the view (`:1404-1437`) produce the write list and the receipts; the merge is the executor's commit; the receipt
+the view (`:1404-1437`) produce the write list and the receipts; the merge moves to the commit hook; the receipt
 emission (`:1463`), the diagnostics counts (`:1408`, `:1427`, `:1431`, `:1464`) and `dropped` (`:1435`, `:1460`) move
 to the commit hook.
 
@@ -502,11 +508,13 @@ kernel keeps the entry and meta as ordinary plan mutations, as today (`payments/
 This lands with M3; the existing standalone goldens must stay byte-identical, and a fixture with the queue tail at
 `Long.MAX_VALUE` must drop the intent with no write and no receipt in both modes.
 
-**Signature verdicts.** In executor mode the ahead-of-time batch (`:538-539`, `:593-626`) is skipped: tasks verify
-on the workers. Verdicts that the verifier returned (never exceptions, the batch's rule) go into a block-scoped map,
-which the coordinator binds with `WalletEd25519.withOutcomes` for in-order re-executions, so a re-executed intent
-does not verify again. A verifier exception during speculation makes that task's whole result invalid (D4), even
-though the authorization layer catches it, so the intent is verified again in order.
+**Signature verdicts.** In executor mode, speculated intents verify inside their tasks on the workers.
+Predicted-dependent intents keep the ahead-of-time batch (`:538-539`, `:593-626`): `verifyOrThrow` on the workers,
+returned verdicts into the block map; their in-order execution then follows the serial rule. Only verdicts the
+verifier returned (never exceptions, the batch's rule) enter that block-scoped map, which the coordinator binds with
+`WalletEd25519.withOutcomes` for in-order executions, so an intent is not verified twice. A verifier exception
+during speculation makes that task's whole result invalid (D4), even though the authorization layer catches it, so
+the intent is verified again in order.
 
 **Diagnostics.** Counters and WARN events (P1) are buffered per block attempt. The attempt starts before the
 effect-result callbacks, which also count (`payments/AssetPaymentsStateMachine.java:1949`), through a node-local
@@ -659,8 +667,9 @@ serial execution, and the commit hooks ran in order.
   task's output. By D3.4 it produces the writes and result serial execution produces.
 - Otherwise the coordinator executes it against `S(i−1)` directly, which is serial execution.
 
-Its hook then merges its writes in index order, and everything the hook writes enters `dirty` before task `i + 1` is
-validated (D4 tracking writer), so a commit-only write can never be missed by a later validation. What timing
+Its hook then merges its writes in index order. Every write of the run, by any path, lands in the candidate's
+mutable layer and so in `dirty` before task `i + 1` is validated (D4), so no write, commit-only or framework, can be
+missed by a later validation. What timing
 decides is only *which* of the two paths a task takes: whether a worker finished it, and whether it was predicted
 dependent. Both paths give the same writes and result, and a refusal cannot be hidden by the machine (D3 latch).
 Workers have no side effects outside their private output; results reach the coordinator through a future's
@@ -684,12 +693,13 @@ and committed state; the ordered loop re-checks only the prefix-dependent statem
 - **I1 Serial equivalence.** For every block and base state, the parallel path yields the outputs of §3 equal byte
   for byte to the serial path's, or fails, and the serial path decides (D7).
 - **I2 Serial is the specification.** Every committed history replays with `threads=0` and `mode=off` to the same
-  roots. This is enforced while §9 keeps a serial voter in every quorum; after full rollout it rests on the parity
-  gates and the permanent shadow member, which detects a violation but cannot prevent its certification (§9 step 4).
+  roots. For M1b, prefetch and D9.1 this rests on their parity gates (D14, V7). For the executor it is enforced by a
+  serial voter in every quorum through M4; after that it rests on the gates, V4 replay, D8 and the permanent shadow
+  member, which detects a violation but cannot prevent its certification (§9 step 4).
 - **I3 No consensus surface.** Block, envelope and signing formats, state encoding, commitment profile, consensus
   profile, capability manifest and genesis are unchanged; the D11 settings are in no digest.
 - **I4 Tasks are pure.** A task reads only through its view and writes only its output (D3); a commit-only key's
-  value reaches only its hook's own writes (D3.6).
+  value reaches only its hook's own merge (D3.6).
 - **I5 Ordered outputs only in order.** Outcome records, effects, observations, events, diagnostics and dropped-
   transition logs come only from serial segments and commit hooks.
 - **I6 Bounded work.** A task executes at most twice; an abort costs one serial re-application of the block.
@@ -697,10 +707,12 @@ and committed state; the ordered loop re-checks only the prefix-dependent statem
   one can spend another's funds and no balance differs from serial. Deferral never hides state a decision needs:
   only keys that cannot affect a task's writes or result may be commit-only (D3.6), which excludes every balance,
   account, grant, claim sequence and marker. L1-driven paths (deposits, payouts, forced requests, exit mode: P7)
-  never run in parallel. While a serial voter is in every quorum, a parallel fault can cost liveness, never a
-  different committed state (D7, D8, §9), so it cannot lock funds. After full rollout the same holds only as far as
-  the parity gates are right; a certified divergence is handled as in §9 step 4. The trustless L1 exit (ADR-059 D8g,
-  ADR-065 D18) does not depend on any of this.
+  never run in parallel. While a serial voter is in every quorum (the executor through M4, §9), an executor fault can
+  cost liveness, never a different committed state (D7, D8), so it cannot lock funds. After M4 the executor rests on
+  the gates, V4, D8 and the permanent shadow member, and a certified divergence is handled as in §9 step 4; M1b,
+  prefetch and D9.1 rest on their parity gates, like any trie change. The exit mechanism (ADR-059 D8g, ADR-065 D18)
+  is unchanged; the amount a holder can exit is the exit leaf of the frozen anchored root, so it depends on root
+  correctness like every balance.
 - **I8 Derived state.** Derived indexes and `appchain-indexers` read committed blocks only; nothing in them changes.
 
 ### 8.3 Genesis and versioning
@@ -712,32 +724,34 @@ payments change of D13 keeps the standalone bytes.
 
 ## 9. Rollout
 
-The executor and the parallel flush are rolled out the same way; the flush has its parity gate (D14) first.
+**M1b, prefetch and D9.1** are pure functions with parity gates, like any trie change, and need no serial voter. Each
+ships with `threads=0` until its gate passes (D14, the M1 prefetch gate, V7), then runs on a minority of members
+first, then on all; `threads=0` is its kill switch.
 
-A **serial voter** is a member whose vote comes from the serial path: `threads=0` and a `mode` other than `on`.
-Voters are counted by the path actually used for their vote. A `shadow` member votes with its serial result, and that
-serial comparison runs with an explicit serial-flush override (`threads=0` for the comparison attempt), as a D8
-retry does; a member with `threads>0` and `mode=off` is not a serial voter once M1b is enabled. The count assumes
-honest serial voters: nodes are permissioned and the designated serial voters are trusted. To also tolerate `f`
-Byzantine members among them, keep `n − q + f + 1` serial voters instead of `n − q + 1` (`q` is the certificate
-quorum).
+**The executor** needs more. A **serial voter** is a member whose vote comes from the serial path: `threads=0`, or
+`mode=shadow` (which votes with its `threads=0` attempt). The count assumes honest serial voters: nodes are
+permissioned and the designated serial voters are trusted. To also tolerate `f` Byzantine members among them, keep
+`n − q + f + 1` serial voters instead of `n − q + 1` (`q` is the certificate quorum).
 
-1. Ship with the new behavior off by default (`mode=off`; `threads=0` until M1b's gate passes); tests run every
+1. The executor ships with `mode=off`. `mode=on` is never a default; it is opt-in per node (Q4). Tests run every
    setting.
 2. Devnet: a 4-node cluster with mixed settings, payments load, and the AGENTS.md runtime checks (identical height,
    root, profile, genesis and capability-manifest digest; finality certificates; proofs; catch-up and restart).
-3. WAN: first `shadow` (or, for M1b alone, `threads>0` on a minority) for at least one million payments with zero
-   mismatches; then the new behavior on, with at least `n − q + 1` serial voters left. Then **every certificate
-   quorum includes a serial voter**, so a shared deterministic bug can cost liveness but cannot be certified. During
-   the M1b rollout the protecting voters run `threads=0`.
-4. Full rollout removes that net. From then on **one member stays in `shadow` permanently**: it votes with the serial
-   result and alarms on any mismatch. It detects a shared bug but no longer prevents its certification. A mismatch
-   that is already certified is a chain incident, not a node fault: the certified block is final; the shadow member
-   cannot follow it and alarms; operators set every node to `threads=0` so nothing more is certified from the faulty
-   path; replay of the affected heights needs the release that certified them; and any balance that differs from the
-   serial replay is reconciled through the chain's governed recovery. That is why the gates come first.
-5. The kill switches are `mode=off` and `threads=0`, by setting or admin API, per node; D8 trips a node to `threads=0`
-   automatically on a divergence.
+3. WAN qualification (M4): `shadow` on every member for at least one million payments with zero mismatches; then
+   `on` with at least `n − q + 1` serial voters left. Through M4 **every certificate quorum includes a serial
+   voter**, so a shared deterministic bug can cost liveness but cannot be certified.
+4. After M4 the executor rests on the gates, V4 replay, D8 and **one member that stays in `shadow` permanently**: it
+   votes with the serial result and alarms on any mismatch. It detects a shared bug but no longer prevents its
+   certification. A mismatch that is already certified is a chain incident, not a node fault: the certified block
+   is final; the shadow member cannot follow it and alarms; operators set every node to `threads=0` so nothing more
+   is certified from the faulty path; replay or catch-up through the affected heights needs the release and the
+   parallel settings that certified them; a `threads=0` node rejects them (D8); and any balance that differs from
+   the serial replay is reconciled by a governance decision; this ADR defines no mechanism. A wrong root that is
+   anchored and then frozen by exit mode cannot be reconciled by governance; this is the residual risk of running
+   the executor without serial voters. Operators of exit-bearing chains may therefore keep `n − q + 1` serial voters
+   and accept the throughput cap; this is a documented choice, not a mandate.
+5. The kill switches are `mode=off` and `threads=0`, by setting or admin API, per node; D8 trips a node running the
+   executor to `threads=0` automatically on a divergence.
 
 ## 10. Expected gain
 
@@ -817,15 +831,16 @@ How to read it:
   followed by a put and a cached presence followed by a delete across a flush; apply, rollback, replay and restart
   parity on a local cluster; probe ≤ 28 nodes written and ≤ 0.30 ms apply per payment.
 - **M1b — Parallel flush.** The CCL `applyBatch` (upstream PR, pending approval) and its use in `MpfCandidate`'s
-  flush. Gate: D14's two parity gates, V3, probe flush time.
-- **Parallel admission (D9.1).** Engine-only. Gate: V7, V3.
+  flush. Gate: D14's two parity gates, V3, probe flush time. No runtime serial recheck; minority-first rollout and
+  `threads=0` (§9).
+- **Parallel admission (D9.1).** Engine-only. Gate: V7, V3; rollout as M1b.
 - **Measurement.** V6 on the probe and a WAN run after the three steps above. Output: the D16 gate metric, the
   throughput, p50 and p99 latency, CPU, and the commit and consensus share. It decides whether M2 starts.
 - **M2 — Framework executor (gated).** D2–D4, D6's `concurrentReader`, D7, D8, `shadow` mode, the conformance parity
   mode. Gate: V1, V3, V4 on a reference machine.
 - **M3 — Payments opts in (gated).** D13. Gate: V2, V5, V6.
-- **M4 — WAN qualification.** §9 step 3 on the WAN cluster, against the measurement step's baseline. It decides the
-  default `mode` and Q3.
+- **M4 — WAN qualification.** §9 step 3 on the WAN cluster, against the measurement step's baseline; the end of
+  the executor's mandatory serial voters. It decides Q3.
 
 ## 13. Risks
 
@@ -833,7 +848,7 @@ How to read it:
 |---|---|
 | A machine breaks D3 (hidden state) and still opts in | V2 parity in the conformance harness for every machine that opts in; shadow mode; D8 |
 | A machine swallows a view refusal | the D3 latch, checked by the coordinator |
-| A deterministic bug certified by an all-parallel quorum | §9: serial voters in every quorum until full rollout, then a permanent shadow member; V4 replay |
+| A deterministic bug certified by an all-parallel quorum | executor: serial voters in every quorum through M4, then the gates, V4 replay, D8 and a permanent shadow member (exit-bearing chains may keep serial voters, §9); M1b, prefetch, D9.1: parity gates and minority-first rollout |
 | An `applyBatch` edge case (root collapse) gives another root | D14 gate; serial fallback below two children |
 | Abort storms (frequent D7) double the cost | abort count is a metric; `mode=off` |
 | Pool threads compete with consensus, gossip and RocksDB threads | one bounded pool, `min(8, cores/2)`, settable per node (D11) |
@@ -845,7 +860,7 @@ How to read it:
 - **Q1 (closed in r2).** M1b lands before M2, and M2 is gated (D16).
 - **Q2 (closed in r2).** CCL owns the batch update (D14); a separate upstream PR, pending maintainer approval.
 - **Q3** Bound-checked commutative credits for merchant-shaped load (and for a future fee), only if M4 shows the need.
-- **Q4** After M4: executor `mode=on` by default, or opt-in per node?
+- **Q4 (closed in r4).** `mode=on` is never the default; it is opt-in per node (§9).
 - **Q5** Parallel cascades for `declarative-composite` chains, one task per root message, are left for a later ADR.
 - **Q6** The WAN `tp load` shape (how many senders and recipients, and how skewed), to calibrate `c`.
 - **Q7 (closed in r2).** Hardware: the laptop is a 16-core M4 Max; `benchmark-vm` has 32 vCPUs for three nodes
@@ -885,7 +900,7 @@ How to read it:
   Q3 and Q5 to one sentence each.
 - **r3 (2026-12-08):** folds in the second review round (Fable: accepted, with three P2s and three P3s; Codex: yes,
   with fixes). D6: flushed keys stay shadowed by a sealed value layer above the read cache, tombstones included;
-  prefetch is joined or cancelled before every flush and discard; the driver reaches prefetch through
+  prefetch is stopped and joined before every flush and discard; the driver reaches prefetch through
   `AppBlockExecutionContext.prefetch`, an API and driver change in M1's separate prefetch PR. D14: partition by the
   first nibble of `Blake2b-256(key)`, hashed once, children updated from depth one; the fallback is decided after the
   subtree updates from the surviving children, discarding the batch result; `threads=0` keeps the per-key loop; the
@@ -903,3 +918,17 @@ How to read it:
   published (tail at `Long.MAX_VALUE` drops the intent whole); diagnostics are buffered per block attempt. D3: both
   views return the same `committedHeight()`. §1.3 separates stateful check collection from pure verification. P1,
   P14, V2, V3 and the M1 gate extended; the `AppStateReader` citation fixed.
+- **r4 (2026-12-08):** applies Fable's acceptance edits and rulings on Codex's r3 review. §9: M1b, prefetch and D9.1
+  need no serial voter (parity gates, minority-first rollout, `threads=0`); a serial voter is `threads=0` or
+  `mode=shadow`; the executor keeps a serial voter in every quorum only through M4, then rests on the gates, V4, D8
+  and a permanent shadow member; a certified divergence needs the certifying release and settings to replay, and is
+  reconciled by a governance decision (no mechanism here); an anchored root frozen by exit mode is the residual risk;
+  exit-bearing chains may keep serial voters. Q4 closed: `mode=on` is opt-in per node, never a default. D4: `dirty` is
+  the key set of the candidate's mutable layer opened at freeze, so writes by any path count; the tracking writer is
+  gone (D2, D6, §8.1). D6: prefetch is stopped and joined before every flush and discard. D7: block-level
+  re-application only with the executor; `applyBatch` falls back to the per-key loop inside the flush; a pre-pass
+  failure is recomputed by the ordered loop; a local failure in a parallel attempt goes to the immediate serial
+  attempt, one in the serial attempt is retried at the next round. §3 item 5: a local failure is not a verdict. D8:
+  executor only. D13: predicted-dependent intents keep the ahead-of-time batch; the merge moves to the commit hook.
+  I2, I4 and I7 reworded (I7: the exit amount depends on root correctness like every balance); §12 and the §13 risk
+  row aligned.
