@@ -1,6 +1,6 @@
 # ADR-067 — Deterministic parallel execution of app-chain blocks
 
-- **Status:** Proposed (2026-12-08, r5). Design only; no production code. r2 answers the first design review; r3
+- **Status:** Proposed (2026-12-08, r6). Design only; no production code. r2 answers the first design review; r3
   folds in the second round; r4 applies Fable's rulings on the third (Fable: accepted); see the revision history.
 - **Prerequisite:** the MPF write-path overlay (`MpfCandidate` buffers a block's writes in a sorted map and flushes
   them once, in key order, at `stateRoot()` and `prepare()`), as designed in the block-burst latency note §3. This
@@ -465,6 +465,12 @@ node to stay inside its ≈ 10-core share sets 5. All settings are node-local: t
 consensus-profile digest, the settings digest and the capability manifest, like `pool.local-submit-limit-percent`
 (`engine/AppLedgerRuntime.java:242`). `mode` and `threads` can also be switched at runtime through the node-local
 admin API (ADR 006 E5.4), taking effect at the next block.
+
+*As shipped in M1b (r6 note).* The first implementation is more conservative than the table: the node setting is
+`yano.app-chain.execution.parallel.threads`, default **`0`** (serial) until the M4 measurement, capped at
+`availableProcessors()`, range 0–256, and **restart-required** (no admin-API switch yet). `min(8, cores / 2)` is the
+recommended value for operators who opt in. Runtime switching through the admin API is deferred to the executor
+milestone. Batch fallbacks (D7) are exposed as a node metric so a node that always falls back is visible.
 
 **Is the result really identical either way?** For a correct implementation, yes, by I1, and a cluster with mixed
 settings is valid. Three caveats, each handled:
@@ -943,3 +949,5 @@ How to read it:
 - **r5 (2026-12-08):** Codex's r4 review. D6 adds `CandidateState.writtenSinceFreeze(key)`, through which D4 reads
   `dirty`, so writes by any path count. V3 checks verdict parity for valid and invalid blocks only; a local failure is
   not a verdict. Audit row P6 matches D13's retained ahead-of-time batch. The notation line lists Q4 as closed.
+- **r6 (2026-12-08):** D11 records the M1b implementation's conservative defaults (`threads` default 0,
+  restart-required, capped at the processor count; admin-API switching deferred) and the fallback metric.
