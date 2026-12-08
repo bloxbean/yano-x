@@ -108,9 +108,13 @@ final class AppMsgPool {
         if (pending.size() >= maxSize && (previous == null || !pending.containsKey(previous.messageId()))) {
             return AddResult.FULL;
         }
+        // A newer hint that replaces a still-pooled one inherits its arrival: the work it stands for has waited
+        // since the first hint, and a stream of replacements must not keep it looking young to a round timer.
+        Long inherited = previous != null && pending.containsKey(previous.messageId())
+                ? arrivedAt.get(previous.messageId()) : null;
         if (previous != null) removePending(previous.messageId());
         pending.put(message.getMessageIdHex(), message);
-        arrivedAt.put(message.getMessageIdHex(), tickClock.getAsLong());
+        arrivedAt.put(message.getMessageIdHex(), inherited != null ? inherited : tickClock.getAsLong());
         ticksBySender.put(sender, new TickEntry(tick.anchorValue(), message.getMessageIdHex(),
                 tickClock.getAsLong() + 60_000_000_000L));
         return AddResult.ADDED;

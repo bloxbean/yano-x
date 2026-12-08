@@ -152,7 +152,12 @@ file. See [optional connectors](../OPTIONAL_CONNECTORS.md) and
   re-sends its vote every timeout until the new view installs. An idle chain
   therefore keeps its view, and the first block after a quiet period comes from
   the configured lead. A lead that is down while there is work is still replaced
-  after about one timeout.
+  after about one timeout. The timeout doubles with each view, up to
+  `round-timeout × 2^consensus.timeout-max-exponent`; keep that below the time
+  to live of submitted messages (`default-ttl-seconds`; defaults: 320 s against
+  600 s). Otherwise, at
+  high views a message expires before it has waited a full timeout, and pooled
+  messages alone no longer move the chain to the next view.
 - **Upgrading to the work-gated round timer**: it takes effect only once every
   member runs it. An older member still sends a timeout after every idle round
   timeout, and upgraded members join a peer's timeout, so a mixed membership

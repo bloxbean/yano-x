@@ -15,6 +15,14 @@ import org.yanoproject.x.framework.api.appchain.AppChainConfig;
 import org.yanoproject.x.framework.api.appchain.AppStateMachine;
 import org.yanoproject.x.framework.api.appchain.AppStateWriter;
 import org.yanoproject.x.framework.api.appchain.effects.AppEffectEmitter;
+import org.yanoproject.x.framework.api.appchain.observation.ObservationAnchorType;
+import org.yanoproject.x.framework.api.appchain.observation.ObservationDefinition;
+import org.yanoproject.x.framework.api.appchain.observation.ObservationHashes;
+import org.yanoproject.x.framework.api.appchain.observation.ObservationProfileV1;
+import org.yanoproject.x.framework.api.appchain.observation.ObservationReporterMode;
+import org.yanoproject.x.framework.api.appchain.observation.ObservationSourceConfiguration;
+import org.yanoproject.x.framework.api.appchain.observation.ObservationTick;
+import org.yanoproject.x.framework.api.appchain.observation.ObservationTopics;
 import org.yanoproject.x.framework.api.appchain.sequencer.SequencerContext;
 import org.yanoproject.x.framework.api.appchain.sequencer.SequencerMode;
 
@@ -24,6 +32,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
@@ -322,6 +331,95 @@ class AppChainEngineIdleTimerTest {
         }
     }
 
+    @Test
+    void poolWorkNoLeaderCanProposeYetLeavesNoExpiredTimerForLaterSystemWork() throws Exception {
+        start();
+        AppMessageSigner joining = signer(44);
+        Set<String> later = new HashSet<>(members);
+        later.add(joining.publicKeyHex());
+        group.appendEpoch(5, later, 2);
+        pool.add(message(joining, "early", 1));
+        tickFor(2 * ROUND_TIMEOUT_MS);
+        engine.setSystemWorkProbe(() -> true);
+        long probeOn = System.currentTimeMillis();
+        tickFor(ROUND_TIMEOUT_MS * 3 / 4);
+        assertThat(timeoutTargetViews).as("system work gets a full timeout of its own").isEmpty();
+        tickFor(ROUND_TIMEOUT_MS + 600);
+        assertThat(timeoutTargetViews).containsOnly(1L);
+        assertThat(timeoutSentAt.getFirst() - probeOn).isGreaterThanOrEqualTo(ROUND_TIMEOUT_MS);
+    }
+
+    @Test
+    void followerWhosePoolDrainedAfterItsVoteKeepsResendingIt() throws Exception {
+        start();
+        AppMessage work = message(proposer, "work", 1);
+        pool.add(work);
+        tickFor(ROUND_TIMEOUT_MS + 600);
+        assertThat(timeoutTargetViews).containsOnly(1L);
+        pool.remove(List.of(work)); // e.g. expired: this member now holds no work of its own
+        int sent = timeoutTargetViews.size();
+        tickFor(3 * ROUND_TIMEOUT_MS);
+        assertThat(timeoutTargetViews).as("re-sent while view 1 is not installed")
+                .hasSizeGreaterThanOrEqualTo(sent + 2).containsOnly(1L);
+        assertThat(timeoutBodies).allSatisfy(body -> assertThat(body).isEqualTo(timeoutBodies.getFirst()));
+    }
+
+    @Test
+    void validMessageBehindManyRefusedOnesIsReachedInOneTickBeforeItExpires() throws Exception {
+        // One-second ticks against a ten-second timeout, scaled down: limit 1, 200 ms ticks, 2 s timeout.
+        long timeoutMs = 2_000;
+        start(1, timeoutMs, new AppMsgPool(100), Map.of());
+        for (int index = 1; index <= 20; index++) {
+            pool.add(message(proposer, "bad-" + index, index));
+        }
+        // Pruning one refused message per 200 ms tick would reach the valid one only ~6 s in, after it expired.
+        long expiresAt = System.currentTimeMillis() / 1_000 + 5;
+        pool.add(signed(proposer, "idle-timer", "valid".getBytes(StandardCharsets.UTF_8), 21, expiresAt));
+        long deadline = System.currentTimeMillis() + timeoutMs + 2_500;
+        while (System.currentTimeMillis() < deadline && timeoutTargetViews.isEmpty()) {
+            engine.proposeTick();
+            Thread.sleep(200);
+        }
+        assertThat(timeoutTargetViews).containsOnly(1L);
+        assertThat(timeoutSentAt.getFirst()).isLessThan(expiresAt * 1_000);
+        assertThat(pool.size()).isEqualTo(1);
+    }
+
+    @Test
+    void deadLeaderWithOnlyReplacingObservationTicksIsReplacedWithinAboutTwoTimeouts() throws Exception {
+        AppMessageSigner attestor = signer(45);
+        ObservationDefinition definition = new ObservationDefinition(1, "delivery", 1, seed(1), seed(2),
+                seed(3), seed(4), ObservationReporterMode.ACTIVE_MEMBERS,
+                ObservationHashes.activeMemberRuleDigest(), 0, 2, 1, false, "fixture-attested-v1",
+                ObservationSourceConfiguration.attestedSourceDigest("source", List.of(attestor.publicKey())),
+                "identity-v1", ObservationSettings.ATTESTATION_EVIDENCE, ObservationSettings.EXACT_POLICY,
+                seed(6), seed(7), "one-source-v1", "source-version-v1", "digest-v1", 1, 1024, 1024, 1024, 3, 1);
+        ObservationProfileV1 profile = new ObservationProfileV1(1, true, 1, 2, 1, 2, 2, 1, 1,
+                List.of(definition), 100, 10, 100, 10, 100, 3, 1, 4096, 1024, 8192, 10, 16_384, 2, 20, 3);
+        start(10, ROUND_TIMEOUT_MS, new AppMsgPool(100, 4), Map.of(
+                "observations.profile-cbor-hex", HexUtil.encodeHexString(profile.encode()),
+                "observations.attestors.delivery", attestor.publicKeyHex(),
+                "observations.providers.delivery.source-id", "source"));
+        long firstTick = System.currentTimeMillis();
+        long deadline = firstTick + 4 * ROUND_TIMEOUT_MS;
+        long anchor = 1;
+        while (System.currentTimeMillis() < deadline && timeoutTargetViews.isEmpty()) {
+            // Healthy members keep emitting newer hints; each replaces its sender's previous one.
+            for (AppMessageSigner member : List.of(viewOneLeader, self)) {
+                assertThat(pool.add(signed(member, ObservationTopics.TICK,
+                        new ObservationTick(1, ObservationAnchorType.VERIFIED_L1_SLOT, anchor).encode(), anchor)))
+                        .isEqualTo(AppMsgPool.AddResult.ADDED);
+            }
+            anchor++;
+            for (int tick = 0; tick < ROUND_TIMEOUT_MS / 2 / 25; tick++) {
+                engine.proposeTick();
+                Thread.sleep(25);
+            }
+        }
+        assertThat(timeoutTargetViews).containsOnly(1L);
+        assertThat(timeoutSentAt.getFirst() - firstTick).isLessThan(2 * ROUND_TIMEOUT_MS);
+    }
+
     // ------------------------------------------------------------------
 
     private void start() {
@@ -329,20 +427,27 @@ class AppChainEngineIdleTimerTest {
     }
 
     private void start(int maxBlockMessages) {
+        start(maxBlockMessages, ROUND_TIMEOUT_MS, new AppMsgPool(100), Map.of());
+    }
+
+    private void start(int maxBlockMessages, long roundTimeoutMs, AppMsgPool messages,
+                       Map<String, String> settings) {
         AppChainConfig config = AppChainConfig.builder(CHAIN)
                 .signingKeyHex(HexUtil.encodeHexString(seed(seedOf(self))))
                 .memberKeysHex(members)
                 .proposerKeyHex(proposer.publicKeyHex())
                 .threshold(2)
                 .maxBlockMessages(maxBlockMessages)
+                .pluginSettings(settings)
+                .l1StabilityDepth(settings.isEmpty() ? 0 : 2)
                 .stateCommitmentIdentity(TestStateCommitments.MPF)
                 .build();
         Logger logger = mock(Logger.class);
         ledger = new AppLedgerStore(directory.resolve("ledger").toString(), logger);
-        pool = new AppMsgPool(100);
+        pool = messages;
         group = new MemberGroup(members, 2);
         engine = new AppChainEngine(config, ledger, pool, new Machine(rejectAll, selectionThrows), self, group,
-                new FixedMode(), ROUND_TIMEOUT_MS, maxBlockMessages, config.blockMaxBytes(),
+                new FixedMode(), roundTimeoutMs, maxBlockMessages, config.blockMaxBytes(),
                 (topic, body) -> {
                     broadcastTopics.add(topic);
                     if (ConsensusCodec.TOPIC_TIMEOUT.equals(topic)) {

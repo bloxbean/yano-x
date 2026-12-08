@@ -157,8 +157,10 @@ public final class AppChainEngine implements AutoCloseable {
     private long currentView;
     private byte[] currentJustification = new byte[0];
     private long heightStartedAt = System.currentTimeMillis();
-    /** When this non-leader first saw work at the current round; -1 while it knows of none. */
-    private long workObservedAt = -1;
+    /** When this non-leader first saw non-pool work (a lock, a peer's timeout, system inputs); -1 while none. */
+    private long otherWorkObservedAt = -1;
+    /** When this non-leader first saw pooled messages; -1 while its pool is empty. */
+    private long poolWorkObservedAt = -1;
     /** When this member last sent its own timeout vote, for re-gossip until the view installs. */
     private long ownTimeoutSentAt;
     private final Map<Long, Map<String, CertifiedConsensusCodec.SignedTimeout>> timeoutVotes =
@@ -917,9 +919,10 @@ public final class AppChainEngine implements AutoCloseable {
     /**
      * Pacemaker of a member that is not the current leader. The round timer runs only while this member knows of
      * work the leader has not finalized: a prepare lock at this height (any view), a peer's timeout for a higher
-     * view, ready system inputs, or pooled messages. It starts when the work is first seen (never before the round
-     * began), so an idle chain never times out its view and the first block after an idle gap comes from the
-     * configured leader.
+     * view, ready system inputs, or pooled messages. Pooled and non-pool work each start their own timer when first
+     * seen (never before the round began), so an idle chain never times out its view and the first block after an
+     * idle gap comes from the configured leader. Once this member has voted, it re-sends that vote every round
+     * timeout until the view installs, whether or not its own work has drained since.
      *
      * <p>With pooled messages as the only work, an expired timer is not yet a vote: on every tick the member runs
      * the leader's own selection (which drops what no leader would propose) and votes only once the oldest
@@ -930,23 +933,26 @@ public final class AppChainEngine implements AutoCloseable {
     private void followerTimeoutTick(long height, boolean lockedAtHeight) {
         long now = System.currentTimeMillis();
         boolean otherWork = lockedAtHeight || peerTimeoutAboveCurrentView() || systemWorkPending();
-        if (!otherWork && pool.size() == 0) {
-            workObservedAt = -1; // idle: nothing for the leader to propose
+        otherWorkObservedAt = otherWork ? (otherWorkObservedAt < 0 ? now : otherWorkObservedAt) : -1;
+        boolean poolWork = pool.size() > 0;
+        poolWorkObservedAt = poolWork ? (poolWorkObservedAt < 0 ? now : poolWorkObservedAt) : -1;
+        if (timeoutVotes.getOrDefault(currentView + 1, Map.of()).containsKey(signer.publicKeyHex())) {
+            // Already voted at this height: keep re-sending the same vote until the view installs, even if the
+            // work that prompted it has drained from this member since.
+            broadcastTimeout(height, currentView + 1);
             return;
         }
-        if (workObservedAt < 0) {
-            workObservedAt = now;
+        if (!otherWork && !poolWork) {
+            return; // idle: nothing for the leader to propose
         }
         long timeoutMs = currentRoundTimeoutMs();
-        if (now - Math.max(heightStartedAt, workObservedAt) <= timeoutMs) {
+        // Each kind of work has its own clock: pooled messages that no leader can propose yet must not leave an
+        // expired timer that later system work or a peer's vote would act on at once.
+        boolean overdue = (otherWork && now - Math.max(heightStartedAt, otherWorkObservedAt) > timeoutMs)
+                || (poolWork && now - Math.max(heightStartedAt, poolWorkObservedAt) > timeoutMs
+                && pooledWorkOverdue(height, timeoutMs));
+        if (!overdue) {
             return; // still the leader's turn
-        }
-        if (timeoutVotes.getOrDefault(currentView + 1, Map.of()).containsKey(signer.publicKeyHex())) {
-            broadcastTimeout(height, currentView + 1); // already voted: re-gossips the same vote when due
-            return;
-        }
-        if (!otherWork && !pooledWorkOverdue(height, timeoutMs)) {
-            return;
         }
         log.info("App-chain round at height {} view {}: no block after {} ms with work pending — voting for view {}",
                 height, currentView, timeoutMs, currentView + 1);
@@ -955,23 +961,31 @@ public final class AppChainEngine implements AutoCloseable {
 
     /**
      * True when the leader's own selection, run here, leaves a message pooled for at least {@code timeoutMs}, or
-     * cannot be run. Pruning the pool empty makes the member idle again; a selection that comes back empty while
-     * messages remain (the batch limit stopped at refused ones) is retried on the next tick.
+     * cannot be run. Within one call the selection is repeated while it only prunes (the batch limit stopped at
+     * refused messages), at most once per message pooled at the start, so valid work behind many refused messages
+     * is reached in one tick. Pruning the pool empty makes the member idle again.
      */
     private boolean pooledWorkOverdue(long height, long timeoutMs) {
-        List<AppMessage> proposable;
-        try {
-            long timestamp = Math.max(wallClock.getAsLong(), timestampOf(tipBlock()));
-            proposable = selectMessages(height, timestamp, List.of(), List.of());
-        } catch (Throwable failure) {
-            rethrowIfJvmFatal(failure);
-            log.warn("Follower selection at height {} failed — pooled messages count as unresolved work "
-                    + "(errorType={})", height, callbackFailureType(failure));
-            return true;
+        int budget = pool.size();
+        List<AppMessage> proposable = List.of();
+        for (int attempt = 0; attempt < budget; attempt++) {
+            int before = pool.size();
+            try {
+                long timestamp = Math.max(wallClock.getAsLong(), timestampOf(tipBlock()));
+                proposable = selectMessages(height, timestamp, List.of(), List.of());
+            } catch (Throwable failure) {
+                rethrowIfJvmFatal(failure);
+                log.warn("Follower selection at height {} failed — pooled messages count as unresolved work "
+                        + "(errorType={})", height, callbackFailureType(failure));
+                return true;
+            }
+            if (!proposable.isEmpty() || pool.size() == 0 || pool.size() >= before) {
+                break;
+            }
         }
         if (proposable.isEmpty()) {
             if (pool.size() == 0) {
-                workObservedAt = -1;
+                poolWorkObservedAt = -1;
             }
             return false;
         }
