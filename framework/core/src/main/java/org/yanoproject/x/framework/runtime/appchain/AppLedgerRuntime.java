@@ -5162,6 +5162,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                     chainEngine.closeCompletion().toCompletableFuture());
             chainEngine.setOnBlockFinalized(this::onBlockFinalized);
             chainEngine.setL1RefSupplier(this::stableL1Ref);
+            chainEngine.setSystemWorkProbe(this::systemWorkPending);
             chainEngine.setL1RefValidator(this::checkL1Ref);
             OptionalLong clockOffset = DevnetClockOffset.from(config.pluginSettings(), protocolMagic);
             if (clockOffset.isPresent()) {
@@ -7074,6 +7075,16 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     }
     protected AppChainEngine.L1Ref stableL1Ref() { return null; }
     protected AppChainEngine.L1Ref l1TipPoint() { return null; }
+
+    /**
+     * True while ready system inputs await a block: here certified generic observation results. A read only, run on
+     * the engine thread by a non-leader's round timer; it must never build, sign or sequence an input (the result
+     * input provider takes an own sequence number). Integrations add their own durable inputs.
+     */
+    protected boolean systemWorkPending() {
+        ObservationRuntime runtime = genericObservationRuntime;
+        return runtime != null && !runtime.readyCertificates(1).isEmpty();
+    }
     protected long stableAnchoredHeight() { return 0; }
 
     /**

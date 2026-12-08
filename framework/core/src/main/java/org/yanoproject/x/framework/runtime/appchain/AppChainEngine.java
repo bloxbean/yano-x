@@ -162,6 +162,11 @@ public final class AppChainEngine implements AutoCloseable {
     private final Set<String> finalityResponses = new HashSet<>();
     /** Fail-closed readiness gate for deterministic external inputs used while voting. */
     private volatile BooleanSupplier votingHealth = () -> true;
+    /**
+     * True while ready system inputs (stable L1 observations, certified observation results) await a block. Reads
+     * only: it must never build, sign or sequence an input. Consulted by a non-leader's round timer.
+     */
+    private volatile BooleanSupplier systemWorkProbe = () -> false;
     /** Proposals deferred because their l1-ref is ahead of the local L1 view: id → first deferral time. */
     private final Map<String, Long> deferredProposals = new HashMap<>();
 
@@ -255,6 +260,10 @@ public final class AppChainEngine implements AutoCloseable {
 
     public void setVotingHealth(BooleanSupplier votingHealth) {
         this.votingHealth = Objects.requireNonNull(votingHealth, "votingHealth");
+    }
+
+    public void setSystemWorkProbe(BooleanSupplier probe) {
+        this.systemWorkProbe = Objects.requireNonNull(probe, "probe");
     }
 
     public void setBlockCommitHook(BiConsumer<AppBlock, WriteBatch> hook) {
@@ -788,9 +797,7 @@ public final class AppChainEngine implements AutoCloseable {
                     ? sequencerMode.shouldProposeNow(height)
                     : signer.publicKeyHex().equalsIgnoreCase(leaderFor(height, currentView));
             if (!localLeader) {
-                if (System.currentTimeMillis() - heightStartedAt > currentRoundTimeoutMs()) {
-                    broadcastTimeout(height, currentView + 1);
-                }
+                followerTimeoutTick(height, existingLock.isPresent());
                 return;
             }
 
@@ -900,6 +907,63 @@ public final class AppChainEngine implements AutoCloseable {
             log.error("App-chain propose tick failed (errorType={})",
                     callbackFailureType(outcome));
             rethrowIfJvmFatal(outcome);
+        }
+    }
+
+    /**
+     * Pacemaker of a member that is not the current leader. The round timer runs only while this member knows of
+     * work the leader has not finalized: a prepare lock at this height (any view), a peer's timeout for a higher
+     * view, ready system inputs, or pooled messages. An idle chain never times out its view, so the first block
+     * after an idle gap comes from the configured leader. When the timer expires with pooled messages as the only
+     * work, the member runs the leader's own selection first (which drops what no leader would propose); with
+     * nothing proposable left it restarts the timer instead of voting to replace the leader.
+     */
+    private void followerTimeoutTick(long height, boolean lockedAtHeight) {
+        long now = System.currentTimeMillis();
+        boolean otherWork = lockedAtHeight || peerTimeoutAboveCurrentView() || systemWorkPending();
+        if (!otherWork && pool.size() == 0) {
+            heightStartedAt = now; // idle: nothing for the leader to propose
+            return;
+        }
+        if (now - heightStartedAt <= currentRoundTimeoutMs()
+                || timeoutVotes.getOrDefault(currentView + 1, Map.of()).containsKey(signer.publicKeyHex())) {
+            return; // still the leader's turn, or this member already voted to replace it
+        }
+        if (!otherWork) {
+            long timestamp = Math.max(wallClock.getAsLong(), timestampOf(tipBlock()));
+            if (selectMessages(height, timestamp, List.of(), List.of()).isEmpty()) {
+                heightStartedAt = now; // nothing a leader could propose: not a reason to replace it
+                return;
+            }
+        }
+        log.info("App-chain round at height {} view {}: no block after {} ms with work pending — voting for view {}",
+                height, currentView, currentRoundTimeoutMs(), currentView + 1);
+        broadcastTimeout(height, currentView + 1);
+    }
+
+    /** A valid timeout from another member for a view above the current one (join rule). */
+    private boolean peerTimeoutAboveCurrentView() {
+        String self = signer.publicKeyHex();
+        for (Map.Entry<Long, Map<String, CertifiedConsensusCodec.SignedTimeout>> votes : timeoutVotes.entrySet()) {
+            if (votes.getKey() > currentView) {
+                for (String voter : votes.getValue().keySet()) {
+                    if (!voter.equalsIgnoreCase(self)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean systemWorkPending() {
+        try {
+            return systemWorkProbe.getAsBoolean();
+        } catch (Throwable failure) {
+            // Fail toward liveness: an unreadable probe keeps the round timer running.
+            log.warn("System-work probe failed (errorType={})", callbackFailureType(failure));
+            rethrowIfJvmFatal(failure);
+            return true;
         }
     }
 
