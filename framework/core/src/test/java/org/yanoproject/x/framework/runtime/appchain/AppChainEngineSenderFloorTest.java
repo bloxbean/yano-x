@@ -37,15 +37,7 @@ class AppChainEngineSenderFloorTest {
     void inBlockFloorDefersButDoesNotPruneALowerSeqWhoseRaiserIsRefused(@TempDir Path dir)
             throws Exception {
         AppMessageSigner signer = new AppMessageSigner(SEED);
-        AppChainConfig config = AppChainConfig.builder(CHAIN)
-                .signingKeyHex(SEED)
-                .memberKeysHex(Set.of(signer.publicKeyHex()))
-                .proposerKeyHex(signer.publicKeyHex())
-                .threshold(1)
-                .enforceSenderSeq(true)
-                .pluginSettings(Map.of("consensus.operating-profile", "standalone-v1"))
-                .stateCommitmentIdentity(TestStateCommitments.MPF)
-                .build();
+        AppChainConfig config = config(signer);
         Logger logger = LoggerFactory.getLogger(getClass());
         AppMessage seq2 = signedMessage(signer, "refused", 2);
         AppMessage seq1 = signedMessage(signer, "valid", 1);
@@ -55,9 +47,7 @@ class AppChainEngineSenderFloorTest {
         assertThat(pool.add(seq1)).isEqualTo(AppMsgPool.AddResult.ADDED);
 
         AppLedgerStore ledger = new AppLedgerStore(dir.toString(), logger, TestStateCommitments.MPF);
-        AppChainEngine engine = new AppChainEngine(config, ledger, pool, new RefuseSeqTwoMachine(),
-                signer, new MemberGroup(Set.of(signer.publicKeyHex()), 1), new FixedSequencerMode(),
-                60_000, 16, config.blockMaxBytes(), (topic, body) -> null, logger);
+        AppChainEngine engine = engine(config, ledger, pool, new SeqTwoMachine(false), signer, logger);
         try {
             assertThat(ledger.senderSeq(seq1)).isZero();
 
@@ -81,6 +71,60 @@ class AppChainEngineSenderFloorTest {
             engine.closeCompletion().toCompletableFuture().get(5, TimeUnit.SECONDS);
             ledger.close();
         }
+    }
+
+    @Test
+    void lowerSeqDeferredBehindAKeptRaiserIsPrunedAsStaleOnceTheRaiserCommits(@TempDir Path dir)
+            throws Exception {
+        AppMessageSigner signer = new AppMessageSigner(SEED);
+        AppChainConfig config = config(signer);
+        Logger logger = LoggerFactory.getLogger(getClass());
+        AppMessage seq2 = signedMessage(signer, "kept", 2);
+        AppMessage seq1 = signedMessage(signer, "late", 1);
+        AppMsgPool pool = new AppMsgPool(16);
+        assertThat(pool.add(seq2)).isEqualTo(AppMsgPool.AddResult.ADDED);
+        assertThat(pool.add(seq1)).isEqualTo(AppMsgPool.AddResult.ADDED);
+
+        AppLedgerStore ledger = new AppLedgerStore(dir.toString(), logger, TestStateCommitments.MPF);
+        AppChainEngine engine = engine(config, ledger, pool, new SeqTwoMachine(true), signer, logger);
+        try {
+            engine.proposeTick();
+            awaitCondition(() -> ledger.messageHeight(seq2.getMessageId()).isPresent());
+            assertThat(ledger.messageHeight(seq2.getMessageId())).contains(1L);
+            assertThat(ledger.senderSeq(seq2)).isEqualTo(2);
+            assertThat(pool.contains(seq1.getMessageIdHex()))
+                    .as("seq 1 was only deferred behind seq 2 in block 1")
+                    .isTrue();
+
+            engine.proposeTick();
+            // Now at or below the committed floor of 2: stale, so pruned and never proposed.
+            awaitCondition(() -> !pool.contains(seq1.getMessageIdHex()));
+            assertThat(ledger.tipHeight()).isEqualTo(1);
+            assertThat(ledger.messageHeight(seq1.getMessageId())).isEmpty();
+        } finally {
+            engine.close();
+            engine.closeCompletion().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            ledger.close();
+        }
+    }
+
+    private static AppChainConfig config(AppMessageSigner signer) {
+        return AppChainConfig.builder(CHAIN)
+                .signingKeyHex(SEED)
+                .memberKeysHex(Set.of(signer.publicKeyHex()))
+                .proposerKeyHex(signer.publicKeyHex())
+                .threshold(1)
+                .enforceSenderSeq(true)
+                .pluginSettings(Map.of("consensus.operating-profile", "standalone-v1"))
+                .stateCommitmentIdentity(TestStateCommitments.MPF)
+                .build();
+    }
+
+    private static AppChainEngine engine(AppChainConfig config, AppLedgerStore ledger, AppMsgPool pool,
+                                         AppStateMachine machine, AppMessageSigner signer, Logger logger) {
+        return new AppChainEngine(config, ledger, pool, machine, signer,
+                new MemberGroup(Set.of(signer.publicKeyHex()), 1), new FixedSequencerMode(),
+                60_000, 16, config.blockMaxBytes(), (topic, body) -> null, logger);
     }
 
     private static AppMessage signedMessage(AppMessageSigner signer, String payload, long senderSeq) {
@@ -112,16 +156,17 @@ class AppChainEngineSenderFloorTest {
         assertThat(condition.getAsBoolean()).isTrue();
     }
 
-    private static final class RefuseSeqTwoMachine implements AppStateMachine {
+    /** Accepts everything except, when {@code admitSeqTwo} is false, sender-seq 2. */
+    private record SeqTwoMachine(boolean admitSeqTwo) implements AppStateMachine {
         @Override
         public String id() {
-            return "refuse-seq-two";
+            return "seq-two-machine";
         }
 
         @Override
         public AdmissionResult validateForBlock(AppMessage message, long candidateHeight,
                                                 AppStateReader committedState) {
-            return message.getSenderSeq() == 2
+            return message.getSenderSeq() == 2 && !admitSeqTwo
                     ? AdmissionResult.reject("refused") : AdmissionResult.accept();
         }
 

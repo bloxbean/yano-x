@@ -975,7 +975,10 @@ public final class AppChainEngine implements AutoCloseable {
                 pool.remove(List.of(m));
                 return true;
             }
-            if (m.getSenderSeq() <= senderFloor.getOrDefault(senderHex, committed)) {
+            long inBlockFloor = senderFloor.getOrDefault(senderHex, committed);
+            if (m.getSenderSeq() <= inBlockFloor) {
+                AppMessageLog.LOG.debug("Message {} deferred: sender-seq {} at or below in-block floor {}",
+                        m.getMessageIdHex().substring(0, 16), m.getSenderSeq(), inBlockFloor);
                 return true; // deferred to a later block; not pruned from the pool
             }
             if (config.enforceSenderSeq()) {
