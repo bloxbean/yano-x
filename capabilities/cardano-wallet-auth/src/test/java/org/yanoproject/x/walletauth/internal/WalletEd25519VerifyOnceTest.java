@@ -86,4 +86,27 @@ class WalletEd25519VerifyOnceTest {
         });
         assertThat(calls).containsExactly("outer");
     }
+
+    @Test
+    void aVerdictIsKeptOnlyForTheExactBytesItWasComputedOn() {
+        List<String> computed = new ArrayList<>();
+        byte[] callerSignature = signature.clone();
+        byte[] otherKey = KeyGenUtil.getPublicKeyFromPrivateKey(new byte[32]);
+        List<Boolean> verdicts = WalletEd25519.verifyingEachOnce(() -> {
+            List<Boolean> out = new ArrayList<>();
+            out.add(WalletEd25519.verify(callerSignature, message, key));
+            out.add(WalletEd25519.verify(signature, new byte[] {1, 2, 4}, key)); // only the message differs
+            out.add(WalletEd25519.verify(signature, message, otherKey)); // only the key differs
+            callerSignature[0] ^= 1; // the caller changes its array after the verdict was kept
+            out.add(WalletEd25519.verify(callerSignature, message, key));
+            out.add(WalletEd25519.verify(signature, message, key)); // the original bytes: the kept verdict
+            return out;
+        }, (s, m, k) -> {
+            computed.add(java.util.HexFormat.of().formatHex(s) + ":" + java.util.HexFormat.of().formatHex(m) + ":"
+                    + java.util.HexFormat.of().formatHex(k));
+            return WalletEd25519.verifyOrThrow(s, m, k);
+        });
+        assertThat(verdicts).containsExactly(true, false, false, false, true);
+        assertThat(computed).hasSize(4).doesNotHaveDuplicates();
+    }
 }

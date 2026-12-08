@@ -1,18 +1,25 @@
 package org.yanoproject.x.assetpayments.ledger;
 
 import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
+import com.bloxbean.cardano.client.crypto.KeyGenUtil;
 import org.junit.jupiter.api.Test;
+import org.yanoproject.x.assetpayments.contracts.PaymentsBodies;
+import org.yanoproject.x.assetpayments.contracts.PaymentsRecords;
 import org.yanoproject.x.assetpayments.contracts.AssetPaymentsContract;
 import org.yanoproject.x.assetpayments.contracts.PaymentsMessageV1;
 import org.yanoproject.x.assets.contracts.Hash32;
 import org.yanoproject.x.framework.api.appchain.AdmissionContext;
 import org.yanoproject.x.framework.api.appchain.AppStateMachine.AdmissionResult;
 import org.yanoproject.x.walletauth.IntentEnvelopeV1;
+import org.yanoproject.x.walletauth.SessionGrantV1;
 import org.yanoproject.x.walletauth.WalletAuthorizer;
 import org.yanoproject.x.walletauth.internal.WalletEd25519;
 
+import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -84,7 +91,36 @@ class AssetPaymentsAdmissionVerdictsTest {
         cases.add(new Case("rotation with a bad new signature", message(new PaymentsMessageV1.Rotation(
                 rotation.currentSign1(), rotation.currentKey(), flipLastByte(rotation.newSign1()),
                 rotation.newKey())), T0 + 2_000, "UNAUTHENTICATED"));
+        byte[] sessionSeed = filled(32, 0x31);
+        IntentEnvelopeV1 authorize = envelope(alice.accountId(), WalletAuthorizer.AUTHORIZE_SESSION, OWNER, ++nonce,
+                T0 + 60_000, new PaymentsBodies.AuthorizeSession(KeyGenUtil.getPublicKeyFromPrivateKey(sessionSeed),
+                        List.of(AssetPaymentsContract.TRANSFER), List.of(new SessionGrantV1.Limit(USDM_VAULT,
+                        BigInteger.valueOf(50), BigInteger.valueOf(1_000))), List.of(), T0 + 3_600_000).encode());
+        ledger.block(T0 + 3_000, intent(owner(alice, authorize)));
+        Hash32 grant = PaymentsRecords.AccountRecordV1.decode(ledger.get(AssetPaymentsContract.accountKey(
+                alice.accountId())).orElseThrow()).grants().getFirst();
+        cases.add(new Case("session", session(sessionSeed, grant, false), T0 + 3_000, ""));
+        cases.add(new Case("session with a bad signature", session(sessionSeed, grant, true), T0 + 3_000,
+                "UNAUTHENTICATED"));
+        cases.add(new Case("session naming no grant", session(sessionSeed, Hash32.of(filled(32, 0x44)), false),
+                T0 + 3_000, "UNAUTHENTICATED"));
         return cases;
+    }
+
+    AppMessage session(byte[] seed, Hash32 grant, boolean badSignature) {
+        IntentEnvelopeV1 transfer = envelope(alice.accountId(), AssetPaymentsContract.TRANSFER,
+                new IntentEnvelopeV1.Session(grant), ++nonce, T0 + 60_000,
+                AssetPaymentsStateMachineTest.transferBody(USDM, bob, 1));
+        byte[] signature = WalletEd25519.sign(transfer.encode(), seed);
+        return message(new PaymentsMessageV1.Session(transfer.encode(),
+                badSignature ? flipLastByte(signature) : signature));
+    }
+
+    /** How many signatures each case verifies: one per distinct signature, none for a session naming no grant. */
+    static int expectedChecks(Case c) {
+        if (c.name().startsWith("rotation")) return 2;
+        if (c.name().equals("session naming no grant")) return 0;
+        return 1;
     }
 
     static String code(AdmissionResult result) {
@@ -112,20 +148,26 @@ class AssetPaymentsAdmissionVerdictsTest {
         }
     }
 
+    /**
+     * Counts the signatures admission computes, with no scope but the one admission itself opens: a lookup map of
+     * outcomes computed ahead that knows none is consulted once per signature the scope has not seen yet, right before
+     * that signature is verified. Without admission's scope every check consults it, so an owner intent counts two.
+     */
     @Test
-    void eachSignatureIsVerifiedOnceWithTheSameVerdicts() {
+    void admissionVerifiesEachSignatureOnce() {
         for (Case c : cases()) {
             AtomicInteger checks = new AtomicInteger();
-            List<WalletEd25519.Check> seen = new ArrayList<>();
-            AdmissionResult counted = WalletEd25519.verifyingEachOnce(() -> admit(c.message(), c.tipTimestamp()),
-                    (signature, bytes, key) -> {
-                        checks.incrementAndGet();
-                        seen.add(new WalletEd25519.Check(signature.clone(), bytes.clone(), key.clone()));
-                        return WalletEd25519.verifyOrThrow(signature, bytes, key);
-                    });
-            assertThat(code(counted)).as(c.name()).isEqualTo(c.code());
-            assertThat(seen).as(c.name() + ": no signature verified twice").doesNotHaveDuplicates();
-            assertThat(checks.get()).as(c.name()).isEqualTo(c.name().startsWith("rotation") ? 2 : 1);
+            Map<WalletEd25519.Check, Boolean> nothingAhead = new HashMap<>() {
+                @Override
+                public Boolean get(Object key) {
+                    checks.incrementAndGet();
+                    return null;
+                }
+            };
+            AdmissionResult[] result = new AdmissionResult[1];
+            WalletEd25519.withOutcomes(nothingAhead, () -> result[0] = admit(c.message(), c.tipTimestamp()));
+            assertThat(code(result[0])).as(c.name()).isEqualTo(c.code());
+            assertThat(checks.get()).as(c.name()).isEqualTo(expectedChecks(c));
         }
     }
 
@@ -139,7 +181,9 @@ class AssetPaymentsAdmissionVerdictsTest {
                     (signature, bytes, key) -> {
                         throw new IllegalStateException("verifier unavailable");
                     });
-            assertThat(code(failing)).as(c.name()).isEqualTo("INVALID_INTENT");
+            // validate() checks an owner or rotation signature itself; a session signature is checked by authorize.
+            assertThat(code(failing)).as(c.name())
+                    .isEqualTo(c.name().startsWith("session") ? "UNAUTHENTICATED" : "INVALID_INTENT");
         }
     }
 }

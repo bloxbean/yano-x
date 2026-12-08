@@ -72,23 +72,31 @@ public final class WalletEd25519 {
                 || publicKey == null || publicKey.length != 32) {
             return false;
         }
+        if (MEMO.isBound()) {
+            Memo memo = MEMO.get();
+            // One snapshot of the bytes is both the key and what is verified, so a verdict is only ever kept under
+            // the bytes it was computed on, whatever the caller does with its arrays.
+            Check snapshot = new Check(signature.clone(), message.clone(), publicKey.clone());
+            Boolean known = memo.verdicts().get(snapshot);
+            if (known != null) return known;
+            Boolean ahead = AHEAD.isBound() ? AHEAD.get().get(snapshot) : null;
+            boolean verdict;
+            if (ahead != null) {
+                verdict = ahead;
+            } else {
+                try {
+                    verdict = memo.verifier().verify(snapshot.signature().clone(), snapshot.message().clone(),
+                            snapshot.publicKey().clone());
+                } catch (Exception | LinkageError failure) {
+                    return false; // as verifyNow; no verdict, so nothing is kept and a later check computes again
+                }
+            }
+            memo.verdicts().put(snapshot, verdict);
+            return verdict;
+        }
         if (AHEAD.isBound()) {
             Boolean ahead = AHEAD.get().get(new Check(signature, message, publicKey));
             if (ahead != null) return ahead;
-        }
-        if (MEMO.isBound()) {
-            Memo memo = MEMO.get();
-            Check check = new Check(signature.clone(), message.clone(), publicKey.clone());
-            Boolean known = memo.verdicts().get(check);
-            if (known != null) return known;
-            boolean verdict;
-            try {
-                verdict = memo.verifier().verify(signature, message, publicKey);
-            } catch (Exception | LinkageError failure) {
-                return false; // as verifyNow; no verdict, so nothing is kept and a later check computes again
-            }
-            memo.verdicts().put(check, verdict);
-            return verdict;
         }
         return verifyNow(signature, message, publicKey);
     }
@@ -103,7 +111,11 @@ public final class WalletEd25519 {
         return verifyingEachOnce(action, WalletEd25519::verifyOrThrow);
     }
 
-    /** {@link #verifyingEachOnce(Supplier)} with the check computed by {@code verifier}, for tests. */
+    /**
+     * {@link #verifyingEachOnce(Supplier)} with each check computed by {@code verifier}. This seam exists for tests
+     * only. Inside an enclosing scope the enclosing scope's verifier and verdicts are used, and {@code verifier} is
+     * ignored.
+     */
     public static <T> T verifyingEachOnce(Supplier<T> action, Verifier verifier) {
         if (MEMO.isBound()) return action.get();
         return ScopedValue.where(MEMO, new Memo(new HashMap<>(), verifier)).call(action::get);

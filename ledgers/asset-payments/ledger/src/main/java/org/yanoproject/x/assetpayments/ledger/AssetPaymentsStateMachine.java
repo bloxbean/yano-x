@@ -93,6 +93,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
@@ -436,6 +437,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     @Override
     public AdmissionResult validateForBlock(AppMessage message, AdmissionContext admission) {
         if (AssetPaymentsContract.INTENT_TOPIC.equals(message.getTopic())) {
+            Objects.requireNonNull(admission, "admission");
             // validate() and admitIntent both check the intent's signatures: verify each signature once.
             return WalletSignatureBatch.verifyEachOnce(() -> validateIntentForBlock(message, admission));
         }
