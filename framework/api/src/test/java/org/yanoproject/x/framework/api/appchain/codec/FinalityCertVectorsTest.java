@@ -86,7 +86,7 @@ class FinalityCertVectorsTest {
             }
             checked++;
         }
-        assertThat(checked).isEqualTo(26);
+        assertThat(checked).isEqualTo(30);
     }
 
     @Test

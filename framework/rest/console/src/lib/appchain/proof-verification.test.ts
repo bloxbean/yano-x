@@ -28,7 +28,24 @@ describe('proof envelope verification model', () => {
 
   it('accepts finality certificate schemes 0 and 1 only (ADR-068 D5)', () => {
     const signatures = [{ signer: '22'.repeat(32), signature: '33'.repeat(64) }];
+    const two = [...signatures, { signer: '44'.repeat(32), signature: '33'.repeat(64) }];
     const block = { view: 2 };
+    expect(parseProofEnvelope(JSON.stringify({
+      ...proof, block, finalityCertificate: { scheme: 1, view: 3, signatures: two }
+    })).finalityCertificate?.signatures).toHaveLength(2);
+    for (const [envelopeBlock, finalityCertificate] of [
+      [block, { scheme: 1, view: 3, signatures: [...two].reverse() }],
+      [block, { scheme: 1, view: 3, signatures: [two[0], two[0]] }],
+      [{}, { scheme: 1, view: 3, signatures }],
+      [{ view: '2' }, { scheme: 1, view: 3, signatures }],
+      [block, { scheme: 0, signatures: [{ signer: '22', signature: '33'.repeat(64) }] }],
+      [block, { scheme: 0, signatures: [{ signer: '22'.repeat(32), signature: '33'.repeat(63) }] }],
+      [block, { scheme: 0, signatures: [] }],
+      [block, { scheme: 0, signatures: Array.from({ length: 33 }, () => signatures[0]) }]
+    ] as const) {
+      expect(() => parseProofEnvelope(JSON.stringify({ ...proof, block: envelopeBlock, finalityCertificate })))
+        .toThrow('certificate');
+    }
     expect(parseProofEnvelope(JSON.stringify({
       ...proof, block, finalityCertificate: { scheme: 0, signatures }
     })).finalityCertificate?.scheme).toBe(0);

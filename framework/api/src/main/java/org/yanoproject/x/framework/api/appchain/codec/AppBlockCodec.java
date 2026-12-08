@@ -151,7 +151,7 @@ public final class AppBlockCodec {
         }
         byte[] proposer = ((ByteString) items.get(12)).getBytes();
         byte[] justification = ((ByteString) items.get(13)).getBytes();
-        FinalityCert cert = parseCert((Array) items.get(14));
+        FinalityCert cert = parseCert(items.get(14));
 
         return new AppBlock(version, chainId, height, contextDigest, view, prevHash,
                 l1Slot, l1BlockHash, timestamp, messagesRoot, stateRoot, messages,
@@ -192,7 +192,7 @@ public final class AppBlockCodec {
     }
 
     private static FinalityCert deserializeCertUnchecked(byte[] bytes) {
-        return parseCert((Array) CborSerializationUtil.deserializeOne(bytes));
+        return parseCert(CborSerializationUtil.deserializeOne(bytes));
     }
 
     /**
@@ -253,13 +253,21 @@ public final class AppBlockCodec {
         return certArr;
     }
 
-    private static FinalityCert parseCert(Array certArr) {
+    private static FinalityCert parseCert(DataItem item) {
+        if (!(item instanceof Array certArr) || certArr.getDataItems().isEmpty()
+                || !(certArr.getDataItems().getFirst() instanceof UnsignedInteger schemeItem)) {
+            throw invalid("Invalid finality certificate shape");
+        }
         List<DataItem> certItems = certArr.getDataItems();
-        int scheme = ((UnsignedInteger) certItems.get(0)).getValue().intValueExact();
+        int scheme = schemeItem.getValue().intValueExact();
         boolean certifiedView = scheme == FinalityCert.SCHEME_ED25519_CERTIFIED_VIEW;
         if (scheme != FinalityCert.SCHEME_ED25519 && !certifiedView
                 || certItems.size() != (certifiedView ? 3 : 2)) {
             throw invalid("Invalid finality certificate shape");
+        }
+        if (certifiedView && !(certItems.get(1) instanceof UnsignedInteger)
+                || !(certItems.get(certifiedView ? 2 : 1) instanceof Array)) {
+            throw invalid("Invalid finality certificate item type");
         }
         long view = certifiedView ? ((UnsignedInteger) certItems.get(1)).getValue().longValueExact() : 0;
         List<DataItem> encodedSignatures = ((Array) certItems.get(certifiedView ? 2 : 1)).getDataItems();
@@ -268,10 +276,12 @@ public final class AppBlockCodec {
         }
         List<FinalityCert.Signature> signatures = new ArrayList<>();
         for (DataItem sigDI : encodedSignatures) {
-            List<DataItem> sigItems = ((Array) sigDI).getDataItems();
-            if (sigItems.size() != 2) {
+            if (!(sigDI instanceof Array sigArray) || sigArray.getDataItems().size() != 2
+                    || !(sigArray.getDataItems().get(0) instanceof ByteString)
+                    || !(sigArray.getDataItems().get(1) instanceof ByteString)) {
                 throw invalid("Invalid finality certificate signature");
             }
+            List<DataItem> sigItems = sigArray.getDataItems();
             byte[] signer = ((ByteString) sigItems.get(0)).getBytes();
             byte[] signature = ((ByteString) sigItems.get(1)).getBytes();
             if (signer.length != 32 || signature.length != AppChainConfig.ED25519_SIGNATURE_BYTES) {

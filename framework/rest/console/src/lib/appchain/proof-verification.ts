@@ -88,7 +88,7 @@ function certificateField(
 ): FinalityCertificate | undefined {
   const certificate = objectField(parsed, 'finalityCertificate');
   if (certificate === undefined) return undefined;
-  const { scheme, view } = certificate;
+  const { scheme, view, signatures } = certificate;
   if (scheme !== 0 && scheme !== 1) {
     throw new Error('Proof finality certificate scheme must be 0 or 1.');
   }
@@ -97,10 +97,30 @@ function certificateField(
   }
   if (scheme === 1) {
     const headerView = block?.view;
-    if (typeof view !== 'number' || !Number.isSafeInteger(view) || view < 1
-      || (typeof headerView === 'number' && view <= headerView)) {
+    if (typeof headerView !== 'number' || !Number.isSafeInteger(headerView) || headerView < 0) {
+      throw new Error('Proof finality certificate scheme 1 needs an integer block header view.');
+    }
+    if (typeof view !== 'number' || !Number.isSafeInteger(view) || view <= headerView) {
       throw new Error('Proof finality certificate scheme 1 needs a view above the block header view.');
     }
+  }
+  // At most one signature per member (32 in v1), 32-byte signers and 64-byte signatures; scheme 1 orders its
+  // signers strictly ascending.
+  if (!Array.isArray(signatures) || signatures.length < 1 || signatures.length > 32) {
+    throw new Error('Proof finality certificate needs between 1 and 32 signatures.');
+  }
+  let previous: string | undefined;
+  for (const entry of signatures as unknown[]) {
+    const signer = (entry as { signer?: unknown })?.signer;
+    const signature = (entry as { signature?: unknown })?.signature;
+    if (typeof signer !== 'string' || !SHA256.test(signer)
+      || typeof signature !== 'string' || !/^[0-9a-f]{128}$/.test(signature)) {
+      throw new Error('Proof finality certificate signature entries are malformed.');
+    }
+    if (scheme === 1 && previous !== undefined && signer <= previous) {
+      throw new Error('Proof finality certificate scheme 1 needs ascending distinct signers.');
+    }
+    previous = signer;
   }
   return certificate as FinalityCertificate;
 }

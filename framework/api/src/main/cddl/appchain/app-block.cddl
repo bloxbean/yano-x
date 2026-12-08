@@ -7,6 +7,14 @@
 ; system topic "~consensus/propose") and stored in the app ledger. Prepare and
 ; commit votes sign domain-separated digests over the block hash.
 ;
+; A value's block bytes (header, messages, proposer, justification) are fixed
+; by the view of its first proposal, its origin view (ADR-068 D2). A value
+; recovered in a later view is re-proposed with exactly those bytes on
+; "~consensus/repropose", so view, proposer and justification mean origin
+; view, origin proposer and origin evidence; the view the commit quorum voted
+; in is recorded by the finality certificate (scheme 1). Execution never sees
+; the certificate.
+;
 ; block-hash = blake2b-256( cbor(app-block-header) )
 ;   The header binds the ordered message ids via messages-root and the committed
 ;   history via prev-hash. It does not bind every app-message envelope field or
@@ -23,7 +31,8 @@
 ;
 ; Consensus messages ride the ordinary authenticated app-message envelope
 ; (see app-message-envelope.cddl) on reserved system topics:
-;   "~consensus/propose" body = app-block (cert empty)
+;   "~consensus/propose" body = app-block (cert empty), a fresh value only
+;   "~consensus/repropose" body = repropose (ADR-068 D3)
 ;   "~consensus/prepare" body = certified-vote
 ;   "~consensus/prepared" body = quorum-certificate
 ;   "~consensus/commit" body = certified-vote
@@ -84,6 +93,16 @@ finality-cert-certified-view = [
 cert-signature = [
     signer    : bstr .size 32,        ; member Ed25519 public key
     signature : bstr .size 64
+]
+
+; The leader of target-view re-proposes the exact origin bytes of the prepared
+; value its NewView requires. The body is at most P + 64 bytes (P = block
+; max-bytes minus the certificate headroom), because fresh proposals stay
+; within P - R(n), R(n) = n * (9216 + 48) + 64 (ADR-068 D11).
+repropose = [
+    target-view   : uint,             ; >= 1, the view the round votes in
+    justification : bstr,             ; canonical new-view certificate for target-view
+    block         : app-block         ; origin bytes, certificate empty
 ]
 
 cert-notice = [
