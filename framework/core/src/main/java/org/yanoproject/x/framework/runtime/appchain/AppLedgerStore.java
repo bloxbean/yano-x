@@ -2537,6 +2537,8 @@ public final class AppLedgerStore implements AutoCloseable {
             return;
         }
         if (!sync) {
+            // Sync writes bypass the unkeyed hook: its tests count the unsynced group writes they fail. The keyed
+            // hook below sees every group write, synced or not.
             metaWriteFault.run();
         }
         Set<String> keys = new LinkedHashSet<>(longValues.keySet());
