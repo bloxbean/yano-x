@@ -10,9 +10,9 @@ import java.util.Map;
 /**
  * The pinned Ed25519 acceptance rule for wallet and session signatures (ADR-059 D13 §1), the same
  * rule as {@code RoleWorkflowEd25519}. One pinned verifier, CCL's {@link BouncyCastleEd25519Verifier},
- * decides it; it is not read from CCL's global configuration. Its acceptance is the same as the
- * earlier two-verifier profile, which the differential test in this module's tests checks. Every
- * node runs the same rule, so verification is deterministic.
+ * decides it; it is not read from CCL's global configuration. Under CCL's default configuration its
+ * acceptance is the same as the earlier two-verifier profile, which the differential test in this
+ * module's tests checks. Every node runs the same rule, so verification is deterministic.
  */
 public final class WalletEd25519 {
     private static final SigningProvider ED25519 = new EdDSASigningProvider(new BouncyCastleEd25519Verifier());

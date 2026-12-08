@@ -2118,7 +2118,7 @@ separately (V3).
 
 *(Revision note, 2026-12-03.)* `WalletEd25519` (and `RoleWorkflowEd25519`) now verify with one
 pinned verifier, CCL's `BouncyCastleEd25519Verifier`, instead of the earlier two-verifier profile.
-The acceptance is unchanged: a differential test against the earlier profile, over the RFC 8032,
+The acceptance is unchanged under CCL's default configuration: a differential test against the earlier profile, over the RFC 8032,
 Wycheproof, ed25519-speccheck and libsodium-verdict vectors and a seeded random and mutated corpus,
 finds no input on which they disagree.
 

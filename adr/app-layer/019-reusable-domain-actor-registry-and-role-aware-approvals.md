@@ -331,7 +331,8 @@ resolve through CCL's mutable global `CryptoConfiguration`. Invalid curve
 points, non-canonical signatures, or verifier failures return `false`.
 
 *(Revision note, 2026-12-03.)* V1 was first built as a two-verifier profile.
-It now runs one pinned verifier with the same acceptance; a differential test
+It now runs one pinned verifier with the same acceptance
+under CCL's default configuration; a differential test
 against the earlier profile (`src/ed25519Differential` in
 `capabilities/cardano-wallet-auth`, also run by `role-workflow-contracts`)
 shows identical verdicts; see ADR-059 D13 §1. Preferred definite CBOR is

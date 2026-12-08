@@ -18,4 +18,9 @@ class WalletEd25519DifferentialTest {
     void agreesWithTheDualProfileOnAGeneratedCorpus() {
         Ed25519Differential.assertAgreesOnGeneratedCorpus(WalletEd25519::verify);
     }
+
+    @Test
+    void rejectsMalformedArgumentsAsTheDualProfileDoes() {
+        Ed25519Differential.assertAgreesOnMalformedArguments(WalletEd25519::verify);
+    }
 }

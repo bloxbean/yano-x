@@ -18,4 +18,9 @@ class RoleWorkflowEd25519DifferentialTest {
     void agreesWithTheDualProfileOnAGeneratedCorpus() {
         Ed25519Differential.assertAgreesOnGeneratedCorpus(RoleWorkflowEd25519::verify);
     }
+
+    @Test
+    void rejectsMalformedArgumentsAsTheDualProfileDoes() {
+        Ed25519Differential.assertAgreesOnMalformedArguments(RoleWorkflowEd25519::verify);
+    }
 }

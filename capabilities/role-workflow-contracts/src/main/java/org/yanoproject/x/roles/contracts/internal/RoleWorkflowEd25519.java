@@ -10,8 +10,8 @@ import org.yanoproject.x.roles.contracts.RoleWorkflowResultCode;
  * Pinned, strict and total Ed25519 profile for the frozen role-workflow v1 contract, the same rule
  * as {@code WalletEd25519} (ADR-059 D13 §1). One pinned verifier, CCL's
  * {@link BouncyCastleEd25519Verifier}, decides it; it is not read from CCL's global configuration.
- * Its acceptance is the same as the earlier two-verifier profile, which the differential test in
- * this module's tests checks.
+ * Under CCL's default configuration its acceptance is the same as the earlier two-verifier
+ * profile, which the differential test in this module's tests checks.
  */
 public final class RoleWorkflowEd25519 {
     private static final SigningProvider ED25519 = new EdDSASigningProvider(new BouncyCastleEd25519Verifier());
