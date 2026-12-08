@@ -313,7 +313,7 @@ Multi-version Block-STM is listed in §15.
 
 ### D6. State-backend hooks
 
-Two additive `CandidateState` defaults:
+Three additive `CandidateState` defaults:
 
 ```java
 /** Advisory: read the base values of these keys, in parallel, into a block-scoped read cache. (M1) */
