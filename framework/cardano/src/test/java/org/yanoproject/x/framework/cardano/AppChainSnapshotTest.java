@@ -517,7 +517,7 @@ class AppChainSnapshotTest {
     }
 
     @Test
-    void markerFromAnOlderBuild_doesNotSkipVerification() throws Exception {
+    void legacyMarker_withTipBelowManifest_isRefused() throws Exception {
         AppChainConfig config = startSourceAndFinalize();
         Path snapshotDir = tempDir.resolve("snapshot-m");
         long height = source.snapshot(snapshotDir.toString());
@@ -528,8 +528,73 @@ class AppChainSnapshotTest {
         // Older builds wrote this name before binding, so a refused restore can carry it
         Files.writeString(ledgerDir.resolve(".manifest-verified"), "verified 0");
 
-        assertRestoreRefused(config, restoreBase, "manifest height");
+        assertRestoreRefused(config, restoreBase, "below manifest height");
         assertThat(ledgerDir.resolve(".manifest-verified-v2")).doesNotExist();
+    }
+
+    @Test
+    void legacyMarker_withTipAdvancedPastManifest_isAcceptedAndMarked() throws Exception {
+        // A node an earlier build restored at height N, which has committed since
+        AppChainConfig config = startSourceAndFinalize();
+        Path snapshotDir = tempDir.resolve("snapshot-adv");
+        long snapshotHeight = source.snapshot(snapshotDir.toString());
+        String id = source.submit("t", "after-restore".getBytes(StandardCharsets.UTF_8));
+        awaitTrue("advanced", () -> source.messageHeight(HexUtil.decodeHexString(id)).isPresent());
+        long advancedTip = source.tipHeight();
+        byte[] advancedRoot = source.stateRoot();
+        assertThat(advancedTip).isGreaterThan(snapshotHeight);
+        source.close();
+        source = null;
+
+        Path restoreBase = tempDir.resolve("restore-adv");
+        Path ledgerDir = restoreBase.resolve("snap-chain");
+        copyDir(tempDir.resolve("source").resolve("snap-chain"), ledgerDir);
+        Files.copy(snapshotDir.resolve("snapshot-manifest.json"), ledgerDir.resolve("snapshot-manifest.json"));
+        Files.copy(snapshotDir.resolve("snapshot-manifest.sig"), ledgerDir.resolve("snapshot-manifest.sig"));
+        Files.writeString(ledgerDir.resolve(".manifest-verified"), "verified 0");
+
+        AppChainSubsystem restored = new AppChainSubsystem(config, 42, null, null,
+                restoreBase.toString(), null, log);
+        restored.start();
+        try {
+            assertThat(restored.tipHeight()).isEqualTo(advancedTip);
+            assertThat(restored.stateRoot()).isEqualTo(advancedRoot);
+            assertThat(ledgerDir.resolve(".manifest-verified-v2")).exists();
+        } finally {
+            restored.close();
+        }
+    }
+
+    @Test
+    void legacyMarker_withTipAtManifestHeight_isBoundInFull() throws Exception {
+        AppChainConfig config = startSourceAndFinalize();
+        Path snapshotDir = tempDir.resolve("snapshot-eq");
+        source.snapshot(snapshotDir.toString());
+
+        // Bad binding at the snapshot height is refused
+        Path badBase = tempDir.resolve("restore-eq-bad");
+        Path badDir = badBase.resolve("snap-chain");
+        copyDir(snapshotDir, badDir);
+        resignManifest(badDir, manifest -> manifest.put("stateRoot", "22".repeat(32)));
+        Files.writeString(badDir.resolve(".manifest-verified"), "verified 0");
+        assertRestoreRefused(config, badBase, "state root");
+        assertThat(badDir.resolve(".manifest-verified-v2")).doesNotExist();
+
+        // A stray old marker beside a fresh, unopened snapshot takes the same path:
+        // file hashes skipped, full binding at the snapshot height, then marked
+        Path freshBase = tempDir.resolve("restore-eq-fresh");
+        Path freshDir = freshBase.resolve("snap-chain");
+        copyDir(snapshotDir, freshDir);
+        Files.writeString(freshDir.resolve(".manifest-verified"), "verified 0");
+        AppChainSubsystem restored = new AppChainSubsystem(config, 42, null, null,
+                freshBase.toString(), null, log);
+        restored.start();
+        try {
+            assertThat(restored.tipHeight()).isEqualTo(source.tipHeight());
+            assertThat(freshDir.resolve(".manifest-verified-v2")).exists();
+        } finally {
+            restored.close();
+        }
     }
 
     @Test

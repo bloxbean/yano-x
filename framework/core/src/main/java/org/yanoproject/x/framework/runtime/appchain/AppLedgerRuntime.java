@@ -4396,7 +4396,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             // snapshot must carry a valid member-signed manifest and intact file
             // hashes BEFORE RocksDB mutates the files. No manifest = legacy
             // snapshot/normal dir; verified marker = already checked.
-            com.fasterxml.jackson.databind.JsonNode restoredManifest =
+            SnapshotManifest.PreOpen restored =
                     SnapshotManifest.verifyPreOpen(java.nio.file.Path.of(ledgerPath),
                             configuredMembers, config.chainId(), log);
             boolean existingStore = Files.exists(Path.of(ledgerPath, "CURRENT"));
@@ -4414,11 +4414,13 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             // the engine — rotated membership survives restarts and wins over
             // the static config.
             loadMemberOverride(ledgerStore);
-            if (restoredManifest != null) {
+            boolean advancedSinceRestore = restored != null && restored.legacyMarker()
+                    && advancedPastLegacyRestore(restored, ledgerStore.tipHeight());
+            if (restored != null && !advancedSinceRestore) {
                 String epochsEncoded = ledgerStore.metaString(META_MEMBER_EPOCHS);
                 long tipH = ledgerStore.tipHeight();
                 Optional<AppBlock> tipBlock = tipH > 0 ? ledgerStore.block(tipH) : Optional.empty();
-                SnapshotManifest.verifyPostOpen(restoredManifest, tipH,
+                SnapshotManifest.verifyPostOpen(restored.manifest(), tipH,
                         tipBlock.map(AppBlockCodec::blockHash).orElse(null),
                         tipBlock.map(AppBlock::chainId).orElse(null),
                         ledgerStore.stateRoot(),
@@ -4431,11 +4433,18 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             // Strengthened integrity (I1.7): the tip block's recomputed hash and
             // its finality cert must hold against membership-at-height
             verifyTipCert(ledgerStore);
-            if (restoredManifest != null) {
-                // Only a fully bound restore is marked; a refused one is checked again on every start
+            if (restored != null) {
+                // Only a ledger that passed its checks is marked; a refused one is checked again on every start
                 SnapshotManifest.markVerified(java.nio.file.Path.of(ledgerPath));
-                log.info("Restored snapshot bound to manifest: height {}, chain '{}'",
-                        ledgerStore.tipHeight(), config.chainId());
+                if (advancedSinceRestore) {
+                    log.info("App-chain '{}' ledger restored by an earlier build has advanced from snapshot "
+                                    + "height {} to {}; marked verified",
+                            config.chainId(), SnapshotManifest.height(restored.manifest()),
+                            ledgerStore.tipHeight());
+                } else {
+                    log.info("Restored snapshot bound to manifest: height {}, chain '{}'",
+                            ledgerStore.tipHeight(), config.chainId());
+                }
             }
             // Own seq must stay above the finalized floor across restarts (I1.2)
             senderSeq.updateAndGet(v -> Math.max(v, ledgerStore.senderSeq(signer.publicKey())));
@@ -4856,6 +4865,22 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
      * threshold of valid member signatures at that height. Catches snapshots
      * whose stored roots merely agree with each other.
      */
+    /**
+     * An earlier build marked this ledger before binding it. One that has
+     * committed past the snapshot has run since its restore and is accepted
+     * without binding; one at the snapshot height is bound in full; one below
+     * it is a restore that build refused.
+     */
+    private boolean advancedPastLegacyRestore(SnapshotManifest.PreOpen restored, long tipHeight) {
+        long manifestHeight = SnapshotManifest.height(restored.manifest());
+        if (tipHeight < manifestHeight) {
+            throw new IllegalStateException("Restored ledger tip " + tipHeight
+                    + " is below manifest height " + manifestHeight
+                    + " — a restore an earlier build refused; re-copy the snapshot");
+        }
+        return tipHeight > manifestHeight;
+    }
+
     private void verifyTipCert(AppLedgerStore ledgerStore) {
         long tipH = ledgerStore.tipHeight();
         if (tipH == 0) {

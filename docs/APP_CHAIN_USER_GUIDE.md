@@ -1310,15 +1310,25 @@ opened ledger to the attested tip (height, block hash, chain id, state root,
 membership, last anchor). Any mismatch refuses to start, and a refused restore
 is verified again on every later start. Only after binding succeeds does the
 node write a `.manifest-verified-v2` marker, which skips re-verification on
-later restarts; a `.manifest-verified` marker left by an older build is
-ignored. Legacy snapshots without a manifest still restore (integrity checks
-only).
+later restarts. Legacy snapshots without a manifest still restore (integrity
+checks only).
+
+Older builds wrote a `.manifest-verified` marker before binding. A ledger that
+carries only that marker is checked again on its first start after an upgrade:
+the manifest signature and chain id are verified, but not the file hashes,
+because the files have changed since that ledger was first opened. Then:
+
+- **tip above the manifest height** — the node has committed blocks since its
+  restore. It starts and writes the new marker; no action is needed.
+- **tip equal to the manifest height** — the ledger is bound to the manifest
+  in full, as on a fresh restore.
+- **tip below the manifest height** — a restore the older build should have
+  refused. The node refuses to start; re-copy the snapshot.
 
 Opening the database changes its files, so a restore must not be reused once
 its first start has begun. **If a restore is interrupted** (the node stops
-before it reports `Restored snapshot bound to manifest`), or an upgraded node
-refuses a ledger that an older build restored, **re-copy the snapshot** into
-the ledger path and start again.
+before it reports `Restored snapshot bound to manifest`), **re-copy the
+snapshot** into the ledger path and start again.
 
 Independently of manifests, **every** start now recomputes the tip block hash
 and verifies the tip's finality certificate against membership-at-height — a

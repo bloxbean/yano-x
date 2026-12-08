@@ -35,14 +35,13 @@ final class SnapshotManifest {
 
     static final String MANIFEST_FILE = "snapshot-manifest.json";
     static final String SIG_FILE = "snapshot-manifest.sig";
-    /**
-     * Written only after the opened ledger is bound to the manifest. Builds
-     * that wrote {@code .manifest-verified} before binding left that name on
-     * restores they later refused, so it is not honoured: a ledger carrying
-     * only the old marker is verified again.
-     */
+    /** Written only after the opened ledger is bound to the manifest. */
     static final String VERIFIED_MARKER = ".manifest-verified-v2";
-    /** Not data: excluded from the file hashes so it neither skips nor fails verification. */
+    /**
+     * Marker of earlier builds, written before binding: it may sit on a healthy
+     * restored ledger or on a restore those builds refused. It never skips
+     * verification; see {@link PreOpen#legacyMarker()}. Excluded from the file hashes.
+     */
     static final String LEGACY_VERIFIED_MARKER = ".manifest-verified";
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
@@ -95,22 +94,34 @@ final class SnapshotManifest {
     }
 
     /**
+     * Result of pre-open verification.
+     *
+     * @param manifest     the signature-verified manifest the opened ledger is then checked against
+     * @param legacyMarker true when the ledger carries only an earlier build's marker: the
+     *                     file hashes were not checked (an opened ledger's files have changed),
+     *                     and the caller decides from the opened tip whether to bind
+     */
+    record PreOpen(JsonNode manifest, boolean legacyMarker) {
+    }
+
+    /**
      * Pre-open restore verification: manifest signature (by a trusted member
      * key), the signed chain id against the configured one, and every file
      * hash. No manifest, or an existing verified marker, means nothing to do.
-     * This does not write the marker: the caller writes it with
-     * {@link #markVerified} once the opened ledger is bound to the manifest.
+     * When only an earlier build's marker is present the file hashes are
+     * skipped. This does not write the marker: the caller writes it with
+     * {@link #markVerified} once the opened ledger passes its checks.
      *
-     * @return the parsed manifest when verification JUST ran (the caller then
-     *         binds the opened ledger to it), or null when skipped
+     * @return the verified manifest when verification JUST ran, or null when skipped
      * @throws IllegalStateException on any verification failure
      */
-    static JsonNode verifyPreOpen(Path ledgerDir, Set<String> trustedKeysHex, String expectedChainId,
-                                  Logger log) {
+    static PreOpen verifyPreOpen(Path ledgerDir, Set<String> trustedKeysHex, String expectedChainId,
+                                 Logger log) {
         Path manifestPath = ledgerDir.resolve(MANIFEST_FILE);
         if (!Files.exists(manifestPath) || Files.exists(ledgerDir.resolve(VERIFIED_MARKER))) {
             return null;
         }
+        boolean legacyMarker = Files.exists(ledgerDir.resolve(LEGACY_VERIFIED_MARKER));
         try {
             byte[] manifestBytes = Files.readAllBytes(manifestPath);
             JsonNode manifest = MAPPER.readTree(manifestBytes);
@@ -136,6 +147,12 @@ final class SnapshotManifest {
                         + "' does not match the configured chain '" + expectedChainId + "'");
             }
 
+            if (legacyMarker) {
+                log.info("Snapshot manifest signature VERIFIED (signer {}, height {}); file hashes skipped "
+                                + "because the ledger carries an earlier build's verification marker",
+                        signerKey, manifest.path("height").asLong());
+                return new PreOpen(manifest, true);
+            }
             Map<String, String> expected = new TreeMap<>();
             manifest.path("files").fields().forEachRemaining(
                     field -> expected.put(field.getKey(), field.getValue().asText()));
@@ -148,7 +165,7 @@ final class SnapshotManifest {
 
             log.info("Snapshot manifest VERIFIED: {} files, signer {}, height {}",
                     actual.size(), signerKey, manifest.path("height").asLong());
-            return manifest;
+            return new PreOpen(manifest, false);
         } catch (IllegalStateException e) {
             throw e;
         } catch (Exception e) {
@@ -195,6 +212,11 @@ final class SnapshotManifest {
             throw new IllegalStateException("Restored tip block chain id '" + tipBlockChainId
                     + "' does not match the manifest");
         }
+    }
+
+    /** The signed snapshot height. */
+    static long height(JsonNode manifest) {
+        return requireLong(manifest, "height");
     }
 
     /** A signed numeric field, refused unless it is an integer that fits a long exactly. */
