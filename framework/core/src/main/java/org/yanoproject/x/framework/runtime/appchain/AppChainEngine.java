@@ -871,20 +871,10 @@ public final class AppChainEngine implements AutoCloseable {
                         .toList();
                 timestamp = candidate.timestamp();
             } else {
-                // D12: never stamp below the parent, or a proposer whose clock
-                // trails the parent's would build an invalid block. Stamped before
-                // selection so topic admission judges with the block's own time.
-                long now = wallClock.getAsLong();
-                timestamp = Math.max(now, timestampOf(tipBlock()));
                 // The voters' fresh-value forward-skew rule, against this proposer's own clock: a clock that
                 // stepped back after stamping the parent must not sign a block its own vote rule would refuse.
-                // Nothing is gathered, selected, locked or signed; the next tick or commit tries again.
-                if (timestamp > now + maxForwardSkewMs) {
-                    if (clockBehindLoggedHeight != height) {
-                        clockBehindLoggedHeight = height;
-                        log.warn("Not proposing height {}: the parent's timestamp is more than {} ms ahead of "
-                                + "this node's clock", height, maxForwardSkewMs);
-                    }
+                // Checked first, before any input is gathered; the next tick or commit tries again.
+                if (parentAheadOfOwnClock(height, wallClock.getAsLong())) {
                     return;
                 }
                 mandatoryInputs = List.copyOf(mandatoryInputProvider.inputs(l1Ref));
@@ -896,6 +886,17 @@ public final class AppChainEngine implements AutoCloseable {
                     throw new IllegalStateException(
                             "Observation result provider returned invalid system inputs");
                 }
+                // D12: never stamp below the parent, or a proposer whose clock
+                // trails the parent's would build an invalid block. Stamped after the
+                // inputs are gathered (time spent there must not age the block against
+                // the voters' backward-skew bound) and before selection, so topic
+                // admission judges with the block's own time. The forward rule is
+                // checked again with the same sample.
+                long now = wallClock.getAsLong();
+                if (parentAheadOfOwnClock(height, now)) {
+                    return;
+                }
+                timestamp = Math.max(now, timestampOf(tipBlock()));
                 candidates = selectMessages(height, timestamp, mandatoryInputs, observationResults);
                 if (candidates.isEmpty()) {
                     return;
@@ -962,6 +963,22 @@ public final class AppChainEngine implements AutoCloseable {
                     callbackFailureType(outcome));
             rethrowIfJvmFatal(outcome);
         }
+    }
+
+    /**
+     * True when a fresh block at {@code height}, stamped at least at its parent's time, would lead {@code now} by
+     * more than the forward-skew bound; logged once per height.
+     */
+    private boolean parentAheadOfOwnClock(long height, long now) {
+        if (timestampOf(tipBlock()) <= now + maxForwardSkewMs) {
+            return false;
+        }
+        if (clockBehindLoggedHeight != height) {
+            clockBehindLoggedHeight = height;
+            log.warn("Not proposing height {}: the parent's timestamp is more than {} ms ahead of this node's clock",
+                    height, maxForwardSkewMs);
+        }
+        return true;
     }
 
     /** True when this member proposes at {@code height} in the current view (the proposer tick's rule). */

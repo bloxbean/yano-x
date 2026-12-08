@@ -91,6 +91,8 @@ class AppChainEngineProposeOnCommitTest {
     private final AtomicLong[] clockOffset = {new AtomicLong(), new AtomicLong(), new AtomicLong()};
     private long intervalMs = BLOCK_INTERVAL_MS;
     private long applySleepMs;
+    /** Runs on A's engine thread while A gathers a fresh block's mandatory inputs. */
+    private volatile Runnable duringInputGathering = () -> { };
     /** Runs on A's engine thread as A broadcasts each proposal, before any member can vote on it. */
     private volatile java.util.function.LongConsumer onLeaderProposal = height -> { };
     private Set<String> members;
@@ -390,6 +392,25 @@ class AppChainEngineProposeOnCommitTest {
         sameChain();
     }
 
+    /**
+     * Time spent gathering inputs must not age a fresh block: A stamps it from a clock sample taken after the
+     * inputs, so voters with a backward-skew bound judge the time it is actually proposed. A's clock advances 1 s
+     * while its input provider runs.
+     */
+    @Test
+    void freshBlockIsStampedAfterItsInputsAreGathered() throws Exception {
+        startGroup(2, Map.of(AppChainEngine.MIN_INTERVAL_SETTING, "0"));
+        duringInputGathering = () -> clockOffset[A].addAndGet(1_000);
+        fill(A, MAX_BLOCK_MESSAGES);
+        long beforeTick = System.currentTimeMillis();
+        engines[A].proposeTick();
+        awaitAll("height 1 finalizes", 1);
+        assertThat(ledgers.get(A).block(1).orElseThrow().timestamp())
+                .as("stamped from the clock sampled after input gathering")
+                .isGreaterThanOrEqualTo(beforeTick + 1_000);
+        sameChain();
+    }
+
     private int heldProposals(int member) {
         return engineMapSize(member, "nextHeightProposals");
     }
@@ -501,6 +522,7 @@ class AppChainEngineProposeOnCommitTest {
         if (member == A) {
             engines[member].setMandatoryInputProvider(reference -> {
                 mandatoryProviderCalls.incrementAndGet();
+                duringInputGathering.run();
                 return List.of();
             });
         }
