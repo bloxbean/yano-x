@@ -22,7 +22,7 @@ class AppBlockHeaderTest {
             assertThat(header.commitDigest(view)).isEqualTo(ConsensusDigests.commit(block, view));
             assertThat(header.commitDigest(view)).isEqualTo(ConsensusDigests.certifiedCommit(block));
             assertThat(header.commitDigest(view)).isNotEqualTo(header.blockHash());
-            assertThat(header.commitDigest(view)).isNotEqualTo(ConsensusDigests.prepare(block));
+            assertThat(header.commitDigest(view)).isNotEqualTo(ConsensusDigests.prepare(block, view));
             assertThat(header.commitDigest(view + 1)).isEqualTo(ConsensusDigests.commit(block, view + 1))
                     .isEqualTo(ConsensusDigests.certifiedCommit(block.withCert(
                             FinalityCert.of(view, view + 1, List.of()))))

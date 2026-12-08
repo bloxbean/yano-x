@@ -161,4 +161,10 @@ add_invalid_cert("scheme1-33-signatures", enc([1, 1, THIRTY_THREE]), "more signa
 add_invalid_block("scheme1-33-signatures-in-block", ORIGIN_VIEW_0, [1, 1, THIRTY_THREE],
                   "more signatures than members")
 
+# Wrongly typed items are refused explicitly.
+add_invalid_cert("scheme1-text-view", enc([1, "1", SIG]), "view is not an unsigned integer")
+add_invalid_cert("scheme0-map-signatures", enc([0, {}]), "signatures are not an array")
+add_invalid_cert("scheme0-signature-not-a-pair", enc([0, [bytes(96)]]), "signature entry is not a pair")
+add_invalid_cert("text-scheme", enc(["0", SIG]), "scheme is not an unsigned integer")
+
 print(json.dumps({"commitDomain": COMMIT_DOMAIN.hex(), "valid": valid, "invalid": invalid}, indent=2))

@@ -133,7 +133,8 @@ public final class AppChainEngine implements AutoCloseable {
     /** Mutations that must share the exact finalized-block RocksDB batch. */
     private volatile BiConsumer<AppBlock, WriteBatch> blockCommitHook = (block, batch) -> { };
     private volatile Consumer<AppBlock> blockInFlightHook = block -> { };
-    private volatile Consumer<AppBlock> blockPreparedHook = block -> { };
+    /** Called once a round's prepared QC is durable, with whether the round re-proposes a recovered value. */
+    private volatile BiConsumer<AppBlock, Boolean> blockPreparedHook = (block, recoveredValue) -> { };
     private volatile BiConsumer<AppBlock, AppStateWriter> frameworkStateHook =
             (block, state) -> { };
     /** Stable L1 reference for proposals; null supplier or null value = no L1 ref (zeros). */
@@ -161,8 +162,11 @@ public final class AppChainEngine implements AutoCloseable {
     private long newViewResentAt;
     /** The (height, view) whose missing prepared value was last logged, so the leader logs it once per view. */
     private String missingPreparedValueLogged = "";
-    /** The (height, view) whose prepared value re-executed to another value here; the leader does not propose it. */
-    private String unusablePreparedValue = "";
+    /**
+     * The (height, view) whose recovered value failed locally at this leader (re-execution to another state root, or
+     * an execution failure). The leader does not retry it every tick; it times out like a follower.
+     */
+    private String faultedRecoveredValue = "";
     /** The height whose undecodable vote-lock envelope was last logged. */
     private long undecodableLockLogged = -1;
     /** The height whose undecodable stored prepared value was last logged. */
@@ -217,7 +221,12 @@ public final class AppChainEngine implements AutoCloseable {
     }
 
     public interface ObservationPrefixValidator {
-        L1RefVerdict check(AppBlockExecutionContext executionContext);
+        /**
+         * @param certifiedValue true for a re-proposal of exact QC-certified bytes (ADR-068 D3): completeness is not
+         *                       re-run, included observations are judged at the block's own L1 reference, and
+         *                       UNKNOWN is acceptable
+         */
+        L1RefVerdict check(AppBlockExecutionContext executionContext, boolean certifiedValue);
     }
 
     void setL1RefSupplier(Supplier<L1Ref> supplier) {
@@ -293,7 +302,7 @@ public final class AppChainEngine implements AutoCloseable {
         this.blockInFlightHook = Objects.requireNonNull(hook, "hook");
     }
 
-    public void setBlockPreparedHook(Consumer<AppBlock> hook) {
+    public void setBlockPreparedHook(BiConsumer<AppBlock, Boolean> hook) {
         this.blockPreparedHook = Objects.requireNonNull(hook, "hook");
     }
 
@@ -716,7 +725,10 @@ public final class AppChainEngine implements AutoCloseable {
         if (!verifyCatchUpL1Ref(block, parent)) {
             return false;
         }
-        AppBlockExecutionContext executionContext = executionContext(block, "Catch-up block");
+        // ADR-068 D2: execution never sees the certificate; holders of different certificates for the same block
+        // execute it alike.
+        AppBlock executionBlock = block.withCert(FinalityCert.empty());
+        AppBlockExecutionContext executionContext = executionContext(executionBlock, "Catch-up block");
         if (executionContext == null || !verifyCatchUpObservations(executionContext)) {
             return false;
         }
@@ -745,7 +757,7 @@ public final class AppChainEngine implements AutoCloseable {
             discardRound();
         }
 
-        try (AppliedBlock applied = applyBlock(block, executionContext)) {
+        try (AppliedBlock applied = applyBlock(executionBlock, executionContext)) {
             if (!Arrays.equals(applied.block.stateRoot(), block.stateRoot())) {
                 log.warn("Catch-up block state-root mismatch at height {} — rejecting", block.height());
                 return false;
@@ -805,21 +817,34 @@ public final class AppChainEngine implements AutoCloseable {
             boolean localLeader = currentView == 0 && usesCustomSequencerMode()
                     ? sequencerMode.shouldProposeNow(height)
                     : signer.publicKeyHex().equalsIgnoreCase(leaderFor(height, currentView));
-            if (localLeader && unusablePreparedValue.equals(height + ":" + currentView)) {
-                localLeader = false; // logged when re-execution found it
-            } else if (localLeader && preparedValueMissing(height)) {
-                // The new view requires the prepared value, and only its certificate reached this member. A fresh
-                // value would be rejected by every follower, so the leader times out like a follower instead.
-                String logged = height + ":" + currentView;
-                if (!logged.equals(missingPreparedValueLogged)) {
-                    missingPreparedValueLogged = logged;
-                    log.warn("Not proposing at height {} view {}: the new view requires a prepared value this "
-                            + "member does not hold", height, currentView);
+            AppBlock reproposal = null;
+            CertifiedConsensusCodec.QuorumCertificate requiredValue = localLeader ? installedPreparedQc() : null;
+            if (requiredValue != null && faultedRecoveredValue.equals(height + ":" + currentView)) {
+                localLeader = false; // logged when the fault occurred
+            } else if (requiredValue != null) {
+                // ADR-068 D3: the new view requires the prepared value, re-proposed with its exact origin bytes. A
+                // leader that holds neither the stored value nor its vote-locked proposal never builds a fresh value
+                // (every follower would reject it); it times out like a follower instead.
+                reproposal = preparedBytes(height, requiredValue);
+                if (reproposal == null) {
+                    String logged = height + ":" + currentView;
+                    if (!logged.equals(missingPreparedValueLogged)) {
+                        missingPreparedValueLogged = logged;
+                        log.warn("Not proposing at height {} view {}: the new view requires a prepared value this "
+                                + "member does not hold", height, currentView);
+                    }
+                    localLeader = false;
                 }
-                localLeader = false;
             }
             if (!localLeader) {
                 if (System.currentTimeMillis() - heightStartedAt > currentRoundTimeoutMs()) {
+                    broadcastTimeout(height, currentView + 1);
+                }
+                return;
+            }
+            if (reproposal != null) {
+                if (!repropose(height, reproposal)
+                        && System.currentTimeMillis() - heightStartedAt > currentRoundTimeoutMs()) {
                     broadcastTimeout(height, currentView + 1);
                 }
                 return;
@@ -837,65 +862,58 @@ public final class AppChainEngine implements AutoCloseable {
                 return;
             }
             byte[] prevHash = ledger.tipHash();
-            AppBlock candidate = recoveryCandidate(height);
-            boolean recoveringPreparedValue = candidate != null;
-            byte[] requiredValueHash = recoveringPreparedValue
-                    ? highestPrepared(CertifiedConsensusCodec.decodeNewView(currentJustification)).valueHash()
-                    : null;
-            List<AppMessage> mandatoryInputs;
-            List<AppMessage> observationResults = List.of();
-            List<AppMessage> candidates;
-            long timestamp;
-            if (candidate != null) {
-                l1Ref = candidate.l1Slot() > 0
-                        ? new L1Ref(candidate.l1Slot(), candidate.l1BlockHash()) : null;
-                candidates = candidate.messages();
-                mandatoryInputs = candidates.stream()
-                        .takeWhile(message -> message.getTopic() != null
-                        && message.getTopic().startsWith(L1Observation.TOPIC_PREFIX))
-                        .toList();
-                timestamp = candidate.timestamp();
-            } else {
-                mandatoryInputs = List.copyOf(mandatoryInputProvider.inputs(l1Ref));
-                int available = Math.max(0, maxBlockMessages - mandatoryInputs.size());
-                observationResults = List.copyOf(
-                        observationResultInputProvider.inputs(height, available));
-                if (observationResults.size() > available || observationResults.stream()
-                        .anyMatch(message -> !ObservationTopics.RESULT.equals(message.getTopic()))) {
-                    throw new IllegalStateException(
-                            "Observation result provider returned invalid system inputs");
-                }
-                // D12: never stamp below the parent, or a proposer whose clock
-                // trails the parent's would build an invalid block. Stamped before
-                // selection so topic admission judges with the block's own time.
-                timestamp = Math.max(wallClock.getAsLong(), timestampOf(tipBlock()));
-                candidates = selectMessages(height, timestamp, mandatoryInputs, observationResults);
+            List<AppMessage> mandatoryInputs = List.copyOf(mandatoryInputProvider.inputs(l1Ref));
+            int available = Math.max(0, maxBlockMessages - mandatoryInputs.size());
+            List<AppMessage> observationResults = List.copyOf(
+                    observationResultInputProvider.inputs(height, available));
+            if (observationResults.size() > available || observationResults.stream()
+                    .anyMatch(message -> !ObservationTopics.RESULT.equals(message.getTopic()))) {
+                throw new IllegalStateException(
+                        "Observation result provider returned invalid system inputs");
+            }
+            // D12: never stamp below the parent, or a proposer whose clock
+            // trails the parent's would build an invalid block. Stamped before
+            // selection so topic admission judges with the block's own time.
+            long timestamp = Math.max(wallClock.getAsLong(), timestampOf(tipBlock()));
+            List<AppMessage> candidates = selectMessages(height, timestamp, mandatoryInputs, observationResults,
+                    freshProposalMaxBytes(height));
+            if (candidates.isEmpty()) {
+                return;
+            }
+            AppBlock candidate = buildCandidateBlock(height, prevHash, l1Ref, timestamp, candidates);
+            // Every follower refuses a block activating a governed change that breaks the reserve floor, so leave out
+            // the approvals of exactly that command; other governance commands stay.
+            for (Set<String> breakingNow = floorBreakingCommands(candidate); !breakingNow.isEmpty();
+                 breakingNow = floorBreakingCommands(candidate)) {
+                Set<String> breaking = breakingNow;
+                List<AppMessage> dropped = candidates.stream().filter(message ->
+                        GovernedMembership.TOPIC.equals(message.getTopic())
+                                && breaking.contains(HexUtil.encodeHexString(message.getBody()))).toList();
+                pool.remove(dropped);
+                log.warn("Dropping {} approval(s) of {} governed membership command(s) at height {}: the change "
+                        + "would break the reserve floor", dropped.size(), breaking.size(), height);
+                candidates = candidates.stream().filter(message -> !dropped.contains(message)).toList();
                 if (candidates.isEmpty()) {
                     return;
                 }
                 candidate = buildCandidateBlock(height, prevHash, l1Ref, timestamp, candidates);
             }
-            // Trim so the serialized block (which a proposal carries whole over
-            // the app-message transport) fits block.max-bytes — otherwise the
-            // proposal exceeds the transport limit and followers silently drop
-            // it, stalling the height. Deferred messages stay pooled for the
-            // next block (block-bytes fix).
-            if (AppBlockCodec.serialize(candidate).length > proposalMaxBytes) {
-                if (recoveringPreparedValue) {
-                    throw new IllegalStateException(
-                            "PREPARED_VALUE_WITH_NEW_VIEW_EVIDENCE_EXCEEDS_BLOCK_LIMIT");
-                }
+            // Trim so the serialized block fits the fresh-value limit P - R(n) (ADR-068 D11): its re-proposal,
+            // with a NewView of up to R(n) bytes, must still fit the transport. Deferred messages stay pooled for
+            // the next block (block-bytes fix).
+            long freshLimit = freshProposalMaxBytes(height);
+            if (AppBlockCodec.serialize(candidate).length > freshLimit) {
                 candidates = fitToBlockBytes(height, prevHash, l1Ref, timestamp,
-                        candidates, mandatoryInputs.size());
+                        candidates, mandatoryInputs.size(), freshLimit);
                 if (candidates.isEmpty()) {
-                    log.warn("App-chain '{}': cannot fit even one message under block.max-bytes ({}) "
+                    log.warn("App-chain '{}': cannot fit even one message under the fresh proposal limit ({}) "
                             + "at height {} — skipping this round", config.chainId(),
-                            proposalMaxBytes, height);
+                            freshLimit, height);
                     return;
                 }
                 candidate = buildCandidateBlock(height, prevHash, l1Ref, timestamp, candidates);
             }
-            if (AppBlockCodec.serialize(candidate).length > proposalMaxBytes) {
+            if (AppBlockCodec.serialize(candidate).length > freshLimit) {
                 log.error("App-chain '{}' produced a proposal above its v3 byte budget at height {}",
                         config.chainId(), height);
                 return;
@@ -903,19 +921,6 @@ public final class AppChainEngine implements AutoCloseable {
 
             AppliedBlock applied = applyBlock(candidate);
             AppBlock block = applied.block;
-            if (requiredValueHash != null
-                    && !Arrays.equals(AppBlockCodec.valueHash(block), requiredValueHash)) {
-                // Re-executed at this view the prepared value yields another value (a state machine that reads the
-                // block's view or proposer, say). Followers would reject it, so time out instead of proposing.
-                applied.close();
-                unusablePreparedValue = height + ":" + currentView;
-                log.warn("Not proposing at height {} view {}: the prepared value re-executes to another value at "
-                        + "this view", height, currentView);
-                if (System.currentTimeMillis() - heightStartedAt > currentRoundTimeoutMs()) {
-                    broadcastTimeout(height, currentView + 1);
-                }
-                return;
-            }
             byte[] blockHash;
             try {
                 blockHash = AppBlockCodec.blockHash(block);
@@ -923,12 +928,12 @@ public final class AppChainEngine implements AutoCloseable {
                 throw closeAppliedAfterFailure(applied, failure);
             }
 
-            PendingRound round = publishPendingRound(block, blockHash, applied);
+            PendingRound round = publishPendingRound(block, blockHash, applied, currentView);
             blockInFlightHook.accept(block);
             // Persist before signing: at most one prepare for this height/view.
-            ledger.putVoteLock(height, currentView, blockHash);
+            ledger.putVoteLock(height, round.view, blockHash);
             byte[] signature = signer.sign(certifiedVoteDigest(
-                    CertifiedConsensusCodec.Phase.PREPARE, block));
+                    CertifiedConsensusCodec.Phase.PREPARE, round));
             round.prepares.put(signer.publicKeyHex(), signature);
 
             AppMessage proposalEnvelope =
@@ -940,7 +945,7 @@ public final class AppChainEngine implements AutoCloseable {
             log.info("Proposed app block: height={}, view={}, msgs={}, hash={}",
                     height, currentView, block.messages().size(),
                     HexUtil.encodeHexString(blockHash));
-            broadcastCertifiedVote(CertifiedConsensusCodec.Phase.PREPARE, block);
+            broadcastCertifiedVote(CertifiedConsensusCodec.Phase.PREPARE, round);
             maybePrepare();
         } catch (Throwable e) {
             Throwable outcome = discardRoundAfterFailure(e);
@@ -953,7 +958,8 @@ public final class AppChainEngine implements AutoCloseable {
     private List<AppMessage> selectMessages(long candidateHeight,
                                             long blockTime,
                                             List<AppMessage> mandatoryInputs,
-                                            List<AppMessage> observationResults) {
+                                            List<AppMessage> observationResults,
+                                            long blockBytes) {
         if (mandatoryInputs.size() > maxBlockMessages) {
             throw new IllegalStateException("OBSERVATION_PREFIX_EXCEEDS_BLOCK_COUNT");
         }
@@ -961,7 +967,7 @@ public final class AppChainEngine implements AutoCloseable {
         // this height stays pooled (and does not crowd out others) until it is.
         List<AppMessage> candidates = pool.drainCandidates(
                 maxBlockMessages - mandatoryInputs.size() - observationResults.size(),
-                proposalMaxBytes, message -> !awaitsMembership(message, candidateHeight));
+                blockBytes, message -> !awaitsMembership(message, candidateHeight));
         // L1 observations have one framework-owned durable ingress. Stale
         // preview-era copies in the ordinary pool may never compete with or
         // duplicate the mandatory prefix.
@@ -1111,58 +1117,33 @@ public final class AppChainEngine implements AutoCloseable {
                 FinalityCert.empty());
     }
 
-    private AppBlock recoveryCandidate(long height) {
+    /** The highest prepared QC of the installed NewView, or null when the view admits a fresh value. */
+    private CertifiedConsensusCodec.QuorumCertificate installedPreparedQc() {
         if (currentView == 0 || currentJustification.length == 0) {
             return null;
         }
-        CertifiedConsensusCodec.NewViewCertificate certificate =
-                CertifiedConsensusCodec.decodeNewView(currentJustification);
-        CertifiedConsensusCodec.QuorumCertificate highest = highestPrepared(certificate);
-        if (highest == null) {
-            return null;
-        }
-        AppBlock prepared = heldPreparedValue(height, highest);
-        if (prepared == null) {
-            // doProposeTick skips proposing in this case; a fresh value here would violate the new view.
-            throw new IllegalStateException("New-view prepared value is not held locally");
-        }
-        return new AppBlock(AppBlock.BLOCK_VERSION, prepared.chainId(), prepared.height(),
-                prepared.consensusContextDigest(), currentView, prepared.prevHash(),
-                prepared.l1Slot(), prepared.l1BlockHash(), prepared.timestamp(),
-                prepared.messagesRoot(), prepared.stateRoot(), prepared.messages(),
-                signer.publicKey(), currentJustification, FinalityCert.empty());
-    }
-
-    /** Whether the installed new view certifies a prepared value this member does not hold. */
-    private boolean preparedValueMissing(long height) {
-        if (currentView == 0 || currentJustification.length == 0) {
-            return false;
-        }
-        CertifiedConsensusCodec.QuorumCertificate highest =
-                highestPrepared(CertifiedConsensusCodec.decodeNewView(currentJustification));
-        return highest != null && heldPreparedValue(height, highest) == null;
+        return highestPrepared(CertifiedConsensusCodec.decodeNewView(currentJustification));
     }
 
     /**
-     * A held body of the certificate's value, else null: the stored prepared value, or else the proposal this member
-     * vote-locked. A member that voted for the value but missed its prepared certificate holds only the lock. Both
-     * are matched by value hash, not block hash: a body may come from a lower view than the certificate, and the
-     * re-proposal is rebuilt at the current view anyway, so view, proposer and justification do not matter.
+     * The exact origin bytes of the value {@code qc} certifies, else null (ADR-068 D3): the stored prepared value, or
+     * else the proposal or re-proposal this member vote-locked. Both must carry the QC's block hash and value hash. The
+     * vote-lock envelope's TTL does not matter here: the QC certifies the bytes, not the envelope. An undecodable
+     * record counts as not held, so the leader times out instead of failing on it every tick.
      */
-    private AppBlock heldPreparedValue(long height, CertifiedConsensusCodec.QuorumCertificate highest) {
+    private AppBlock preparedBytes(long height, CertifiedConsensusCodec.QuorumCertificate qc) {
         byte[] encoded = ledger.metaBytes("consensus_prepared_value_" + height);
         if (encoded != null) {
             AppBlock prepared = null;
             try {
                 prepared = AppBlockCodec.deserializeCanonical(encoded, proposalMaxBytes);
             } catch (RuntimeException undecodable) {
-                // Not held, like an undecodable vote lock: fall through to the lock, else time out.
                 if (undecodablePreparedValueLogged != height) {
                     undecodablePreparedValueLogged = height;
                     log.warn("The stored prepared value at height {} cannot be decoded; it is not used", height);
                 }
             }
-            if (prepared != null && Arrays.equals(AppBlockCodec.valueHash(prepared), highest.valueHash())) {
+            if (prepared != null && certifiedBy(prepared, height, qc)) {
                 return prepared;
             }
         }
@@ -1173,12 +1154,15 @@ public final class AppChainEngine implements AutoCloseable {
         AppBlock proposal;
         try {
             AppMessage envelope = ConsensusCodec.decodeEnvelope(locked.get());
-            if (!ConsensusCodec.TOPIC_PROPOSE.equals(envelope.getTopic())) {
+            if (ConsensusCodec.TOPIC_PROPOSE.equals(envelope.getTopic())) {
+                proposal = AppBlockCodec.deserializeCanonical(envelope.getBody(), proposalMaxBytes);
+            } else if (ConsensusCodec.TOPIC_REPROPOSE.equals(envelope.getTopic())) {
+                proposal = CertifiedConsensusCodec.decodeRepropose(envelope.getBody(), reproposeMaxBytes(),
+                        proposalMaxBytes).block();
+            } else {
                 return null;
             }
-            proposal = AppBlockCodec.deserializeCanonical(envelope.getBody(), proposalMaxBytes);
         } catch (RuntimeException undecodable) {
-            // Not held: the leader times out rather than failing every tick on the same record.
             if (undecodableLockLogged != height) {
                 undecodableLockLogged = height;
                 log.warn("The vote-locked proposal at height {} cannot be decoded; it is not used as the "
@@ -1186,8 +1170,154 @@ public final class AppChainEngine implements AutoCloseable {
             }
             return null;
         }
-        return proposal.height() == height
-                && Arrays.equals(AppBlockCodec.valueHash(proposal), highest.valueHash()) ? proposal : null;
+        return certifiedBy(proposal, height, qc) ? proposal : null;
+    }
+
+    private static boolean certifiedBy(AppBlock block, long height, CertifiedConsensusCodec.QuorumCertificate qc) {
+        return block.height() == height && block.cert().signatures().isEmpty()
+                && Arrays.equals(AppBlockCodec.blockHash(block), qc.blockHash())
+                && Arrays.equals(AppBlockCodec.valueHash(block), qc.valueHash());
+    }
+
+    /**
+     * ADR-068 D11 live membership rule: the governed membership commands (hex of their bodies) whose activation in
+     * {@code block} would break the reserve floor. Every member decides alike from the committed governance state and
+     * membership.
+     */
+    private Set<String> floorBreakingCommands(AppBlock block) {
+        GovernedMembership current = governance;
+        if (current == null || block.messages().stream()
+                .noneMatch(message -> GovernedMembership.TOPIC.equals(message.getTopic()))) {
+            return Set.of();
+        }
+        Set<String> breaking = new java.util.LinkedHashSet<>();
+        for (GovernedMembership.Activation activation : current.simulateActivations(block)) {
+            if (reserveFloorViolation(config, activation.effect().members().size()) != null) {
+                breaking.add(activation.commandHex());
+            }
+        }
+        return breaking;
+    }
+
+    /** ADR-068 D11: the largest re-proposal body, the origin block bound plus the framing {@code W}. */
+    private long reproposeMaxBytes() {
+        return proposalMaxBytes + CertifiedConsensusCodec.REPROPOSE_FRAMING_BYTES;
+    }
+
+    /** ADR-068 D11: the fresh-value limit at {@code height}, {@code P - R(n)} for its membership. */
+    public long freshProposalMaxBytes(long height) {
+        return freshProposalMaxBytes(proposalMaxBytes, group.membersAt(height).size());
+    }
+
+    /**
+     * ADR-068 D11 {@code R(n) = n * (MAX_TIMEOUT_BYTES + 48) + 64}: the normative upper bound of a canonical NewView
+     * certificate for {@code members} members. {@code R(32)} is 296,512 bytes.
+     */
+    public static long newViewReserve(int members) {
+        return (long) members * (CertifiedConsensusCodec.MAX_TIMEOUT_BYTES + 48L) + 64L;
+    }
+
+    /** ADR-068 D11: {@code P - R(n)}, the largest fresh proposal for {@code members} members. */
+    public static long freshProposalMaxBytes(long proposalMaxBytes, int members) {
+        return proposalMaxBytes - newViewReserve(members);
+    }
+
+    /** ADR-068 D11: the QC-less NewView a fresh view &gt; 0 block carries, bounded by 192 bytes per timeout. */
+    static long qcLessNewViewBound(int members) {
+        return (long) members * 192L + 64L;
+    }
+
+    /**
+     * ADR-068 D11 floor, or null when it holds: {@code P - R(n) >= maxMessageBytes + BLOCK_ENVELOPE_HEADROOM_BYTES
+     * + (n * 192 + 64)}, so a fresh block at any view keeps room for one maximal message.
+     */
+    public static String reserveFloorViolation(AppChainConfig config, int members) {
+        long fresh = freshProposalMaxBytes(config.proposalMaxBytes(), members);
+        long required = (long) config.maxMessageBytes() + AppChainConfig.BLOCK_ENVELOPE_HEADROOM_BYTES
+                + qcLessNewViewBound(members);
+        return fresh >= required ? null : "REPROPOSE_RESERVE_EXCEEDS_BLOCK_BUDGET: with " + members
+                + " member(s) a fresh proposal may use " + fresh + " bytes, below the " + required
+                + " needed for one maximal message and its NewView";
+    }
+
+    /**
+     * Leader side of ADR-068 D3: re-propose the exact origin bytes of the prepared value in the current view, with
+     * the installed NewView. The round votes in the current view; the block keeps its origin view, proposer and
+     * justification, so the value keeps its one block hash.
+     */
+    /**
+     * @return true when the re-proposal went out; false when this leader does not re-propose this tick (its own
+     *         lock, its L1 view or a local fault), in which case it times out like a follower at the view deadline
+     */
+    private boolean repropose(long height, AppBlock block) {
+        byte[] blockHash = AppBlockCodec.blockHash(block);
+        Optional<AppLedgerStore.PrepareVoteLock> lock = ledger.prepareVoteLock(height);
+        if (lock.isPresent() && (lock.get().view() > currentView || lock.get().view() == currentView
+                && !Arrays.equals(lock.get().blockHash(), blockHash))) {
+            splitVotesObserved.incrementAndGet();
+            log.warn("Not re-proposing at height {} view {}: durable lock at view {}", height, currentView,
+                    lock.get().view());
+            return false;
+        }
+        // The leader runs the exact-value L1 rules its followers run (ADR-068 D3) before it locks or signs:
+        // MISMATCH means it does not re-propose; AHEAD means it waits for its L1 view.
+        AppBlockExecutionContext executionContext = executionContext(block, "Re-proposal");
+        L1RefVerdict l1 = executionContext == null ? L1RefVerdict.MISMATCH
+                : recoveredValueL1Verdict(block, tipBlock(), executionContext);
+        if (l1 == L1RefVerdict.AHEAD) {
+            log.debug("Not re-proposing at height {} view {} yet: its L1 evidence is ahead of the local L1 view",
+                    height, currentView);
+            return false;
+        }
+        if (l1 == L1RefVerdict.MISMATCH) {
+            String logged = height + ":" + currentView;
+            if (!logged.equals(missingPreparedValueLogged)) {
+                missingPreparedValueLogged = logged;
+                log.warn("Not re-proposing at height {} view {}: the prepared value contradicts this member's L1 "
+                        + "view", height, currentView);
+            }
+            return false;
+        }
+        AppliedBlock applied;
+        try {
+            applied = applyBlock(block, executionContext);
+        } catch (RuntimeException | Error failure) {
+            rethrowIfJvmFatal(failure);
+            faultedRecoveredValue = height + ":" + currentView;
+            log.error("Not re-proposing at height {} view {}: re-executing the prepared value failed here "
+                    + "(errorType={})", height, currentView, callbackFailureType(failure));
+            return false;
+        }
+        if (!Arrays.equals(applied.block.stateRoot(), block.stateRoot())) {
+            // Execution never sees view, proposer or certificate of the recovered block, so this is a local fault.
+            applied.close();
+            faultedRecoveredValue = height + ":" + currentView;
+            log.error("Not re-proposing at height {} view {}: the prepared value re-executes to another state root "
+                    + "here", height, currentView);
+            return false;
+        }
+        if (!votingHealthy()) {
+            // An external observation source became unhealthy during re-execution: do not lock, sign or publish.
+            applied.close();
+            return false;
+        }
+        PendingRound round = publishPendingRound(block, blockHash, applied, currentView);
+        blockInFlightHook.accept(block);
+        // Persist before signing: at most one prepare for this height/view.
+        ledger.putVoteLock(height, round.view, blockHash);
+        round.prepares.put(signer.publicKeyHex(),
+                signer.sign(certifiedVoteDigest(CertifiedConsensusCodec.Phase.PREPARE, round)));
+        AppMessage envelope = broadcast.apply(ConsensusCodec.TOPIC_REPROPOSE,
+                CertifiedConsensusCodec.encodeRepropose(currentView, currentJustification,
+                        AppBlockCodec.serialize(block)));
+        if (envelope != null) {
+            ledger.putVoteLockEnvelope(height, ConsensusCodec.encodeEnvelope(envelope));
+        }
+        log.info("Re-proposed prepared app block: height={}, view={}, origin view={}, hash={}",
+                height, currentView, block.view(), HexUtil.encodeHexString(blockHash));
+        broadcastCertifiedVote(CertifiedConsensusCodec.Phase.PREPARE, round);
+        maybePrepare();
+        return true;
     }
 
     /**
@@ -1197,28 +1327,28 @@ public final class AppChainEngine implements AutoCloseable {
      */
     private List<AppMessage> fitToBlockBytes(long height, byte[] prevHash, L1Ref l1Ref,
                                              long timestamp, List<AppMessage> candidates,
-                                             int mandatoryCount) {
+                                             int mandatoryCount, long limit) {
         List<AppMessage> list = new ArrayList<>(candidates);
         while (list.size() > Math.max(mandatoryCount, 1)) {
             int size = AppBlockCodec.serialize(
                     buildCandidateBlock(height, prevHash, l1Ref, timestamp, list)).length;
-            if (size <= proposalMaxBytes) {
+            if (size <= limit) {
                 break;
             }
             int drop = Math.max(1, (int) ((long) list.size()
-                    * (size - proposalMaxBytes) / size));
+                    * (size - limit) / size));
             drop = Math.min(drop, list.size() - mandatoryCount);
             list = new ArrayList<>(list.subList(0, list.size() - drop));
         }
         while (mandatoryCount > 1 && AppBlockCodec.serialize(
                 buildCandidateBlock(height, prevHash, l1Ref, timestamp, list)).length
-                > proposalMaxBytes) {
+                > limit) {
             mandatoryCount--;
             list = new ArrayList<>(list.subList(0, mandatoryCount));
         }
         if (!list.isEmpty() && AppBlockCodec.serialize(
                 buildCandidateBlock(height, prevHash, l1Ref, timestamp, list)).length
-                > proposalMaxBytes) {
+                > limit) {
             if (mandatoryCount > 0) {
                 unencodableMandatoryInputHandler.accept(list.getFirst());
                 throw new IllegalStateException("OBSERVATION_UNENCODABLE");
@@ -1227,7 +1357,7 @@ public final class AppChainEngine implements AutoCloseable {
             pool.remove(List.of(impossible));
             log.warn("App-chain '{}': message {} cannot fit in an otherwise empty v1 block "
                             + "under the proposal byte budget ({}) — dropping it",
-                    config.chainId(), impossible.getMessageIdHex(), proposalMaxBytes);
+                    config.chainId(), impossible.getMessageIdHex(), limit);
             return List.of();
         }
         if (list.size() < candidates.size()) {
@@ -1247,6 +1377,7 @@ public final class AppChainEngine implements AutoCloseable {
             reconcileWithDurableTip();
             switch (message.getTopic()) {
                 case ConsensusCodec.TOPIC_PROPOSE -> handleProposal(message);
+                case ConsensusCodec.TOPIC_REPROPOSE -> handleRepropose(message);
                 case ConsensusCodec.TOPIC_PREPARE -> handlePrepare(message);
                 case ConsensusCodec.TOPIC_PREPARED -> handlePrepared(message);
                 case ConsensusCodec.TOPIC_COMMIT -> handleCommit(message);
@@ -1276,6 +1407,15 @@ public final class AppChainEngine implements AutoCloseable {
         if (!validBlockProfile(block, "Proposal", true)) {
             return;
         }
+        // ADR-068 D11: followers enforce the fresh-value limit P - R(n) in place of P, so every value a quorum can
+        // prepare still fits its later re-proposal.
+        long freshLimit = freshProposalMaxBytes(block.height());
+        if (envelope.getBody().length > freshLimit) {
+            oversizedProposalsRejected.incrementAndGet();
+            log.warn("Proposal exceeds the fresh proposal limit ({} > {}) at height {} — rejecting",
+                    envelope.getBody().length, freshLimit, block.height());
+            return;
+        }
         long expectedHeight = ledger.tipHeight() + 1;
 
         if (block.height() <= ledger.tipHeight()) {
@@ -1293,9 +1433,10 @@ public final class AppChainEngine implements AutoCloseable {
             deferProposal(envelope, block, "external observation source is unhealthy");
             return;
         }
-        if (pendingRound != null
+        if (pendingRound != null && pendingRound.block.height() == block.height()
+                && pendingRound.view == block.view()
                 && Arrays.equals(pendingRound.blockHash, AppBlockCodec.blockHash(block))) {
-            return; // already tracking this exact round (own proposal / re-gossip echo)
+            return; // already tracking this exact round (own proposal / re-gossip echo), ADR-068 D3 step 4
         }
         // Authenticity: the envelope must be signed by the block's claimed
         // proposer — nobody can inject a block in another member's name
@@ -1360,9 +1501,9 @@ public final class AppChainEngine implements AutoCloseable {
                     block.height());
             return;
         }
-        RecoveryProposal recovery = block.view() > 0
-                ? recoveryProposal(block) : RecoveryProposal.FRESH_VALUE;
-        if (recovery == RecoveryProposal.INVALID) {
+        // ADR-068 D3: a propose is a fresh value only. At view > 0 its NewView must carry no prepared QC; a prepared
+        // value is re-proposed with its origin bytes on ~consensus/repropose.
+        if (block.view() > 0 && !freshValueAdmitted(block)) {
             log.warn("Proposal at height {} view {} violates the prepared-value rule — rejecting",
                     block.height(), block.view());
             return;
@@ -1372,11 +1513,8 @@ public final class AppChainEngine implements AutoCloseable {
             log.warn("Proposal timestamp precedes its parent at height {} — rejecting", block.height());
             return;
         }
-        // D12 vote rule: a fresh value may lead this voter's clock by at most the
-        // profile skew. A re-proposed prepared value keeps its original timestamp,
-        // which already passed this bound when it was first voted.
-        if (block.timestamp() > wallClock.getAsLong() + maxForwardSkewMs
-                && recovery != RecoveryProposal.PREPARED_VALUE) {
+        // D12 vote rule: a fresh value may lead this voter's clock by at most the profile skew.
+        if (block.timestamp() > wallClock.getAsLong() + maxForwardSkewMs) {
             log.warn("Proposal timestamp is more than {} ms ahead of the local clock at height {} "
                     + "— rejecting", maxForwardSkewMs, block.height());
             return;
@@ -1387,14 +1525,11 @@ public final class AppChainEngine implements AutoCloseable {
         // Every message inside the block must be a valid, member-signed envelope
         // whose body is within the per-message limit (the DoS guard now lives
         // here so the transport frame limit can be relaxed for whole-block
-        // proposals — block-bytes fix). A re-proposed prepared value is exempt
-        // from message expiry, as from the clock-skew rules above: its messages
-        // were live when it was first voted, and a quorum certified it since.
+        // proposals — block-bytes fix).
         long now = System.currentTimeMillis() / 1000;
-        boolean checkExpiry = recovery != RecoveryProposal.PREPARED_VALUE;
         for (AppMessage message : block.messages()) {
             if (!validFinalizedMessageProfile(message)
-                    || !message.hasValidMessageId() || (checkExpiry && message.isExpired(now))
+                    || !message.hasValidMessageId() || message.isExpired(now)
                     || !verifyMemberSignature(message, block.height())) {
                 log.warn("Proposal contains an invalid message at height {} — rejecting block",
                         block.height());
@@ -1412,6 +1547,12 @@ public final class AppChainEngine implements AutoCloseable {
             return;
         }
         if (!verifySenderSeqs(block, "Proposal")) {
+            return;
+        }
+        Set<String> floorBreaking = floorBreakingCommands(block);
+        if (!floorBreaking.isEmpty()) {
+            log.warn("Proposal at height {} activates a governed membership change that breaks the reserve floor "
+                    + "— not voting ({} command(s))", block.height(), floorBreaking.size());
             return;
         }
 
@@ -1460,18 +1601,18 @@ public final class AppChainEngine implements AutoCloseable {
             return;
         }
 
-        PendingRound round = publishPendingRound(block, blockHash, applied);
+        PendingRound round = publishPendingRound(block, blockHash, applied, block.view());
         try {
             blockInFlightHook.accept(block);
-            ledger.putVoteLock(block.height(), block.view(), blockHash);
+            ledger.putVoteLock(block.height(), round.view, blockHash);
             // Persist the original proposer-signed envelope for partial-round
             // re-gossip (ADR 008.2 §2.3)
             ledger.putVoteLockEnvelope(block.height(), ConsensusCodec.encodeEnvelope(envelope));
 
             byte[] signature = signer.sign(certifiedVoteDigest(
-                    CertifiedConsensusCodec.Phase.PREPARE, block));
+                    CertifiedConsensusCodec.Phase.PREPARE, round));
             round.prepares.put(signer.publicKeyHex(), signature);
-            broadcastCertifiedVote(CertifiedConsensusCodec.Phase.PREPARE, block);
+            broadcastCertifiedVote(CertifiedConsensusCodec.Phase.PREPARE, round);
             log.info("Prepared app block: height={}, view={}, hash={}", block.height(),
                     block.view(),
                     HexUtil.encodeHexString(blockHash));
@@ -1487,6 +1628,185 @@ public final class AppChainEngine implements AutoCloseable {
                 throw runtime;
             }
             throw new IllegalStateException("Failed to handle app-chain proposal", failure);
+        }
+    }
+
+    /**
+     * Follower side of ADR-068 D3. Steps 1 to 8 are read-only: they change no view, round, lock or pool state, so a
+     * non-leader, stale or invalid re-proposal leaves the previous round intact. Step 9 installs the NewView (if it is
+     * new), replaces a lower-view round, re-executes the origin block and votes in the target view.
+     */
+    private void handleRepropose(AppMessage envelope) {
+        // 1. Bounded canonical decode (D11: P + W).
+        if (envelope.getBody() == null || envelope.getBody().length == 0
+                || envelope.getBody().length > reproposeMaxBytes()) {
+            oversizedProposalsRejected.incrementAndGet();
+            log.warn("Re-proposal exceeds its byte budget ({} > {}) — rejecting",
+                    envelope.getBody() == null ? 0 : envelope.getBody().length, reproposeMaxBytes());
+            return;
+        }
+        CertifiedConsensusCodec.Repropose reproposal = CertifiedConsensusCodec.decodeRepropose(
+                envelope.getBody(), reproposeMaxBytes(), proposalMaxBytes);
+        AppBlock block = reproposal.block();
+        long targetView = reproposal.targetView();
+        if (!validBlockProfile(block, "Re-proposal", true)) {
+            return;
+        }
+        long height = ledger.tipHeight() + 1;
+        if (block.height() < height) {
+            return; // already finalized
+        }
+        if (block.height() != height) {
+            deferProposal(envelope, block, "ahead of local tip (expected " + height + ")");
+            return;
+        }
+        if (!votingHealthy()) {
+            deferProposal(envelope, block, "external observation source is unhealthy");
+            return;
+        }
+        // 2. The sender leads the target view, which is current or ahead within the lead.
+        if (!HexUtil.encodeHexString(envelope.getSender()).equalsIgnoreCase(leaderFor(height, targetView))
+                || targetView < currentView || targetView > currentView + maxFutureViewLead) {
+            log.warn("Re-proposal at height {} for view {} is not from that view's leader or not within the view "
+                    + "lead — rejecting", height, targetView);
+            return;
+        }
+        // 3. A valid NewView for exactly (height, context, target view), with no finality and a prepared QC. It is
+        // not installed yet.
+        CertifiedConsensusCodec.NewViewCertificate certificate;
+        CertifiedConsensusCodec.QuorumCertificate prepared;
+        try {
+            certificate = CertifiedConsensusCodec.decodeNewView(reproposal.justification());
+            prepared = certificate.height() == height && certificate.targetView() == targetView
+                    && validateNewViewEvidence(certificate) && highestFinality(certificate) == null
+                    ? highestPrepared(certificate) : null;
+        } catch (RuntimeException malformedOrConflicting) {
+            prepared = null;
+            certificate = null;
+        }
+        if (prepared == null) {
+            log.warn("Re-proposal at height {} view {} carries no valid NewView with a prepared certificate "
+                    + "— rejecting", height, targetView);
+            return;
+        }
+        byte[] blockHash = AppBlockCodec.blockHash(block);
+        // 4. An echo of the round already held.
+        if (pendingRound != null && pendingRound.block.height() == height && pendingRound.view == targetView
+                && Arrays.equals(pendingRound.blockHash, blockHash)) {
+            return;
+        }
+        // 5. The exact bytes the prepared QC certifies.
+        if (!Arrays.equals(blockHash, prepared.blockHash())
+                || !Arrays.equals(AppBlockCodec.valueHash(block), prepared.valueHash())) {
+            log.warn("Re-proposal at height {} view {} is not the block its prepared certificate names "
+                    + "— rejecting", height, targetView);
+            return;
+        }
+        // 6. Linkage, roots, context and messages, as for any proposal.
+        AppBlock parent = tipBlock();
+        if (!Arrays.equals(block.prevHash(), ledger.tipHash())
+                || block.timestamp() < timestampOf(parent)
+                || !Arrays.equals(block.messagesRoot(), AppBlockCodec.messagesRoot(block.messages()))
+                || !Arrays.equals(block.consensusContextDigest(), consensusContextProvider.apply(height))) {
+            log.warn("Re-proposal at height {} does not extend the local tip under this height's context "
+                    + "— rejecting", height);
+            return;
+        }
+        for (AppMessage message : block.messages()) {
+            // No expiry check: the messages were live when the value was first voted, and a quorum certified it.
+            if (!validFinalizedMessageProfile(message) || !message.hasValidMessageId()
+                    || !verifyMemberSignature(message, height) || !authorizedResultMessage(message)) {
+                log.warn("Re-proposal contains an invalid message at height {} — rejecting block", height);
+                return;
+            }
+        }
+        if (!verifySenderSeqs(block, "Re-proposal")) {
+            return;
+        }
+        // 7. The origin header is legitimate: its own view's leader and evidence, a member at this height.
+        if (!validHistoricalJustification(block)
+                || !group.containsAt(HexUtil.encodeHexString(block.proposer()), height)) {
+            log.warn("Re-proposal at height {} carries an illegitimate origin header (view {}) — rejecting",
+                    height, block.view());
+            return;
+        }
+        // 8. L1 reference and observations, under the exact-value rules (no forward skew or expiry; UNKNOWN is
+        // accepted on the strength of the prepared QC, AHEAD defers, MISMATCH rejects).
+        AppBlock executionBlock = block.withCert(FinalityCert.empty());
+        AppBlockExecutionContext executionContext = executionContext(executionBlock, "Re-proposal");
+        if (executionContext == null) {
+            return;
+        }
+        L1RefVerdict l1 = recoveredValueL1Verdict(block, parent, executionContext);
+        if (l1 == L1RefVerdict.AHEAD) {
+            deferAheadOfL1(envelope, block, "L1 evidence");
+            return;
+        }
+        if (l1 == L1RefVerdict.MISMATCH) {
+            deferredProposals.remove(envelope.getMessageIdHex());
+            log.warn("Re-proposal at height {} contradicts this member's L1 view — rejecting", height);
+            return;
+        }
+        Optional<AppLedgerStore.PrepareVoteLock> lock = ledger.prepareVoteLock(height);
+        if (lock.isPresent() && (lock.get().view() > targetView || lock.get().view() == targetView
+                && !Arrays.equals(lock.get().blockHash(), blockHash))) {
+            splitVotesObserved.incrementAndGet();
+            log.warn("Refusing prepare at height {} view {} due to durable lock at view {}",
+                    height, targetView, lock.get().view());
+            return;
+        }
+        // 9. Only now: install the NewView, replace a lower-view round, re-execute and vote in the target view. A
+        // failure from here leaves the member in the new view with no round, as a standalone NewView would.
+        if (targetView > currentView) {
+            installNewView(certificate, reproposal.justification());
+        }
+        if (pendingRound != null) {
+            discardRound();
+        }
+        AppliedBlock applied;
+        try {
+            applied = applyBlock(executionBlock, executionContext);
+        } catch (RuntimeException failure) {
+            TopicRefusedException refused = TopicRefusedException.causeOf(failure).orElseThrow(() -> failure);
+            log.warn("Re-proposal at height {} carries a refused topic message ({}) — rejecting",
+                    height, refused.refusal());
+            return;
+        }
+        if (!Arrays.equals(applied.block.stateRoot(), block.stateRoot())) {
+            try (applied) {
+                log.warn("Re-proposal state-root mismatch at height {} (local {} vs proposed {}) — rejecting",
+                        height, HexUtil.encodeHexString(applied.block.stateRoot()),
+                        HexUtil.encodeHexString(block.stateRoot()));
+            }
+            return;
+        }
+        if (!votingHealthy()) {
+            applied.close();
+            deferProposal(envelope, block, "external observation source became unhealthy");
+            return;
+        }
+        PendingRound round = publishPendingRound(block, blockHash, applied, targetView);
+        try {
+            blockInFlightHook.accept(block);
+            ledger.putVoteLock(height, round.view, blockHash);
+            ledger.putVoteLockEnvelope(height, ConsensusCodec.encodeEnvelope(envelope));
+            round.prepares.put(signer.publicKeyHex(),
+                    signer.sign(certifiedVoteDigest(CertifiedConsensusCodec.Phase.PREPARE, round)));
+            broadcastCertifiedVote(CertifiedConsensusCodec.Phase.PREPARE, round);
+            log.info("Prepared re-proposed app block: height={}, view={}, origin view={}, hash={}", height,
+                    targetView, block.view(), HexUtil.encodeHexString(blockHash));
+            maybePrepare();
+        } catch (Throwable failure) {
+            if (pendingRound == round) {
+                failure = discardRoundAfterFailure(failure);
+            }
+            if (failure instanceof Error error) {
+                throw error;
+            }
+            if (failure instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            throw new IllegalStateException("Failed to handle app-chain re-proposal", failure);
         }
     }
 
@@ -1695,8 +2015,13 @@ public final class AppChainEngine implements AutoCloseable {
     private void respondWithKnownFinality(AppMessage envelope,
                                           CertifiedConsensusCodec.Timeout timeout) {
         AppBlock block = ledger.block(timeout.height()).orElse(null);
-        if (block == null || timeout.targetView() <= block.view()
-                || timeout.targetView() > block.view() + maxFutureViewLead
+        if (block == null || !block.cert().supportedScheme()) {
+            return;
+        }
+        // ADR-068 D6: compare with the view the stored certificate was signed in, not the origin header view.
+        long certifiedView = block.cert().certifyingView(block.view());
+        if (timeout.targetView() <= certifiedView
+                || timeout.targetView() > certifiedView + maxFutureViewLead
                 || !Arrays.equals(timeout.contextDigest(), block.consensusContextDigest())) {
             return;
         }
@@ -1754,16 +2079,29 @@ public final class AppChainEngine implements AutoCloseable {
                 : CertifiedConsensusCodec.decodeQc(timeout.finalityCertificate());
     }
 
+    /** The commit QC a finalized block's certificate represents, at its certifying view (ADR-068 D6). */
     private CertifiedConsensusCodec.QuorumCertificate finalityQc(AppBlock block) {
         return new CertifiedConsensusCodec.QuorumCertificate(
-                CertifiedConsensusCodec.Phase.COMMIT, block.height(), block.view(),
+                CertifiedConsensusCodec.Phase.COMMIT, block.height(), block.cert().certifyingView(block.view()),
                 block.consensusContextDigest(), AppBlockCodec.blockHash(block),
                 AppBlockCodec.valueHash(block), block.cert().signatures());
     }
 
+    /**
+     * Finalize the pending round or the stored prepared value with a finality QC. The match is on (height, block hash,
+     * value hash), not on the view: a QC from another view for the same block is the same finality (ADR-068 D6). The
+     * certificate's scheme comes from the QC: scheme 0 at the header view, scheme 1 with the QC's view otherwise.
+     */
     private boolean adoptFinality(CertifiedConsensusCodec.QuorumCertificate qc) {
-        if (pendingRound != null && matchesPending(qc)) {
-            commitRound(new FinalityCert(FinalityCert.SCHEME_ED25519, qc.signatures()));
+        PendingRound round = pendingRound;
+        if (round != null && qc.height() == round.block.height()
+                && Arrays.equals(qc.contextDigest(), round.block.consensusContextDigest())
+                && Arrays.equals(qc.blockHash(), round.blockHash)
+                && Arrays.equals(qc.valueHash(), AppBlockCodec.valueHash(round.block))) {
+            if (qc.view() < round.block.view()) {
+                return false;
+            }
+            commitRound(FinalityCert.of(round.block.view(), qc.view(), qc.signatures()));
             return true;
         }
         byte[] encoded = ledger.metaBytes("consensus_prepared_value_" + qc.height());
@@ -1772,11 +2110,12 @@ public final class AppChainEngine implements AutoCloseable {
         }
         AppBlock prepared = AppBlockCodec.deserializeCanonical(encoded, proposalMaxBytes);
         if (!Arrays.equals(AppBlockCodec.blockHash(prepared), qc.blockHash())
-                || !Arrays.equals(AppBlockCodec.valueHash(prepared), qc.valueHash())) {
+                || !Arrays.equals(AppBlockCodec.valueHash(prepared), qc.valueHash())
+                || qc.view() < prepared.view()) {
             return false;
         }
         return applyCertifiedBlock(prepared.withCert(
-                new FinalityCert(FinalityCert.SCHEME_ED25519, qc.signatures())));
+                FinalityCert.of(prepared.view(), qc.view(), qc.signatures())));
     }
 
     private void maybeInstallNewView(long height, long targetView) {
@@ -1887,30 +2226,22 @@ public final class AppChainEngine implements AutoCloseable {
         }
     }
 
-    /** How a view&gt;0 proposal relates to the prepared-value rule of its new-view certificate. */
-    private enum RecoveryProposal { INVALID, FRESH_VALUE, PREPARED_VALUE }
-
-    private RecoveryProposal recoveryProposal(AppBlock block) {
+    /**
+     * Whether a {@code propose} at view &gt; 0 carries a valid NewView for its own height and view that admits a fresh
+     * value: no finality reference and no prepared QC (ADR-068 D3).
+     */
+    private boolean freshValueAdmitted(AppBlock block) {
         CertifiedConsensusCodec.NewViewCertificate certificate;
         try {
             certificate = CertifiedConsensusCodec.decodeNewView(block.justification());
-        } catch (IllegalArgumentException malformed) {
-            return RecoveryProposal.INVALID;
+            return certificate.height() == block.height()
+                    && certificate.targetView() == block.view()
+                    && validateNewView(certificate)
+                    && highestFinality(certificate) == null
+                    && highestPrepared(certificate) == null;
+        } catch (RuntimeException malformedOrConflicting) {
+            return false;
         }
-        if (certificate.height() != block.height()
-                || certificate.targetView() != block.view()
-                || !validateNewView(certificate)
-                || highestFinality(certificate) != null) {
-            return RecoveryProposal.INVALID;
-        }
-        CertifiedConsensusCodec.QuorumCertificate highest = highestPrepared(certificate);
-        if (highest == null) {
-            return RecoveryProposal.FRESH_VALUE;
-        }
-        // The certificate is verified, so its value hash alone decides. A locally stored body may be from a lower
-        // view than the certificate and must not veto a valid re-proposal.
-        return Arrays.equals(highest.valueHash(), AppBlockCodec.valueHash(block))
-                ? RecoveryProposal.PREPARED_VALUE : RecoveryProposal.INVALID;
     }
 
     /** The chain generation id every topic statement binds (ADR app-layer/039 D7), lowercase hex. */
@@ -2088,7 +2419,7 @@ public final class AppChainEngine implements AutoCloseable {
                     HexUtil.decodeHexString(vote.getKey()), vote.getValue()));
         }
         CertifiedConsensusCodec.QuorumCertificate qc = new CertifiedConsensusCodec.QuorumCertificate(
-                CertifiedConsensusCodec.Phase.PREPARE, height, pendingRound.block.view(),
+                CertifiedConsensusCodec.Phase.PREPARE, height, pendingRound.view,
                 pendingRound.block.consensusContextDigest(), pendingRound.blockHash,
                 AppBlockCodec.valueHash(pendingRound.block), signatures);
         recordPrepared(qc);
@@ -2119,7 +2450,7 @@ public final class AppChainEngine implements AutoCloseable {
                 "consensus_highest_prepared_" + qc.height(), CertifiedConsensusCodec.encodeQc(qc),
                 "consensus_prepared_value_" + qc.height(), AppBlockCodec.serialize(pendingRound.block)));
         pendingRound.preparedQc = qc;
-        blockPreparedHook.accept(pendingRound.block);
+        blockPreparedHook.accept(pendingRound.block, pendingRound.view > pendingRound.block.view());
     }
 
     private void enterCommit(CertifiedConsensusCodec.QuorumCertificate qc) {
@@ -2127,20 +2458,21 @@ public final class AppChainEngine implements AutoCloseable {
         if (round == null || round.commits.containsKey(signer.publicKeyHex())) {
             return;
         }
-        if (timedOutView(round.block.height(), round.block.view())) {
+        // ADR-068 D10: the gate binds the round view, not the block's origin view.
+        if (timedOutView(round.block.height(), round.view)) {
             // A timeout already signed for this view or a later one may carry no prepared certificate, so a NewView
             // built on it can admit a fresh value. Committing here as well could finalize this value alongside it.
             // The prepared certificate stays recorded; the round still finalizes from the other members' commits.
             log.info("Not signing a commit at height {} view {}: this member has timed out that view",
-                    round.block.height(), round.block.view());
+                    round.block.height(), round.view);
             return;
         }
         byte[] signature = signer.sign(certifiedVoteDigest(
-                CertifiedConsensusCodec.Phase.COMMIT, round.block));
+                CertifiedConsensusCodec.Phase.COMMIT, round));
         ledger.metaPutBytesSync("consensus_commit_vote_" + round.block.height()
-                + "_" + round.block.view(), round.blockHash);
+                + "_" + round.view, round.blockHash);
         round.commits.put(signer.publicKeyHex(), signature);
-        broadcastCertifiedVote(CertifiedConsensusCodec.Phase.COMMIT, round.block);
+        broadcastCertifiedVote(CertifiedConsensusCodec.Phase.COMMIT, round);
         maybeFinalize();
     }
 
@@ -2243,7 +2575,8 @@ public final class AppChainEngine implements AutoCloseable {
             signatures.add(new FinalityCert.Signature(
                     HexUtil.decodeHexString(vote.getKey()), vote.getValue()));
         }
-        FinalityCert cert = new FinalityCert(FinalityCert.SCHEME_ED25519, signatures);
+        // ADR-068 D5: scheme 0 when the round view is the header view, scheme 1 with the round view otherwise.
+        FinalityCert cert = FinalityCert.of(pendingRound.block.view(), pendingRound.view, signatures);
         commitRound(cert);
         AppBlock committed = ledger.block(ledger.tipHeight()).orElseThrow();
         broadcast.apply(ConsensusCodec.TOPIC_CERT,
@@ -2258,7 +2591,7 @@ public final class AppChainEngine implements AutoCloseable {
         PendingRound round = pendingRound;
         if (round == null || vote.phase() != phase
                 || vote.height() != round.block.height()
-                || vote.view() != round.block.view()
+                || vote.view() != round.view
                 || !Arrays.equals(vote.contextDigest(), round.block.consensusContextDigest())
                 || !Arrays.equals(vote.blockHash(), round.blockHash)
                 || !Arrays.equals(vote.valueHash(), AppBlockCodec.valueHash(round.block))) {
@@ -2267,13 +2600,13 @@ public final class AppChainEngine implements AutoCloseable {
         String voter = HexUtil.encodeHexString(envelope.getSender()).toLowerCase(Locale.ROOT);
         return group.containsAt(voter, vote.height())
                 && AppMessageSigner.verify(vote.signature(),
-                certifiedVoteDigest(phase, round.block), envelope.getSender());
+                certifiedVoteDigest(phase, round), envelope.getSender());
     }
 
     private boolean matchesPending(CertifiedConsensusCodec.QuorumCertificate qc) {
         PendingRound round = pendingRound;
         return round != null && qc.height() == round.block.height()
-                && qc.view() == round.block.view()
+                && qc.view() == round.view
                 && Arrays.equals(qc.contextDigest(), round.block.consensusContextDigest())
                 && Arrays.equals(qc.blockHash(), round.blockHash)
                 && Arrays.equals(qc.valueHash(), AppBlockCodec.valueHash(round.block));
@@ -2292,21 +2625,18 @@ public final class AppChainEngine implements AutoCloseable {
         });
     }
 
-    private byte[] certifiedVoteDigest(CertifiedConsensusCodec.Phase phase, AppBlock block) {
-        return CertifiedConsensusCodec.signingDigest(phase, block.height(), block.view(),
-                block.consensusContextDigest(), AppBlockCodec.blockHash(block),
-                AppBlockCodec.valueHash(block));
+    /** The digest a vote of {@code round} signs: the round view, never the block's origin view (ADR-068 D4). */
+    private static byte[] certifiedVoteDigest(CertifiedConsensusCodec.Phase phase, PendingRound round) {
+        return CertifiedConsensusCodec.signingDigest(phase, round.block.height(), round.view,
+                round.block.consensusContextDigest(), round.blockHash, AppBlockCodec.valueHash(round.block));
     }
 
-    static byte[] commitDigest(AppBlock block) {
-        return ConsensusDigests.commit(block, block.view());
-    }
-
-    private void broadcastCertifiedVote(CertifiedConsensusCodec.Phase phase, AppBlock block) {
-        byte[] digest = certifiedVoteDigest(phase, block);
+    private void broadcastCertifiedVote(CertifiedConsensusCodec.Phase phase, PendingRound round) {
+        AppBlock block = round.block;
+        byte[] digest = certifiedVoteDigest(phase, round);
         byte[] body = CertifiedConsensusCodec.encodeVote(new CertifiedConsensusCodec.Vote(
-                phase, block.height(), block.view(), block.consensusContextDigest(),
-                AppBlockCodec.blockHash(block), AppBlockCodec.valueHash(block),
+                phase, block.height(), round.view, block.consensusContextDigest(),
+                round.blockHash, AppBlockCodec.valueHash(block),
                 signer.sign(digest)));
         broadcast.apply(phase == CertifiedConsensusCodec.Phase.PREPARE
                 ? ConsensusCodec.TOPIC_PREPARE : ConsensusCodec.TOPIC_COMMIT, body);
@@ -2331,13 +2661,17 @@ public final class AppChainEngine implements AutoCloseable {
         commitRound(cert);
     }
 
-    /** Verifies threshold, member uniqueness and every signature. Never trust-by-mode. */
+    /**
+     * Verifies threshold, member uniqueness and every signature at the certificate's certifying view (ADR-068 D6:
+     * the header view for scheme 0, the certificate's view for scheme 1). Never trust-by-mode.
+     */
     private boolean verifyCert(FinalityCert cert, AppBlock block) {
-        if (cert == null || cert.scheme() != FinalityCert.SCHEME_ED25519
+        if (cert == null || !cert.supportedScheme() || !cert.canonicalFor(block.view())
                 || cert.signatures().isEmpty()
                 || cert.signatures().size() > AppChainConfig.MAX_MEMBERS) {
             return false;
         }
+        byte[] commitDigest = ConsensusDigests.commit(block, cert.certifyingView(block.view()));
         Set<String> seen = new HashSet<>();
         int valid = 0;
         for (FinalityCert.Signature signature : cert.signatures()) {
@@ -2352,8 +2686,7 @@ public final class AppChainEngine implements AutoCloseable {
             if (!group.containsAt(signerHex, block.height()) || !seen.add(signerHex)) {
                 return false;
             }
-            if (!AppMessageSigner.verify(signature.signature(),
-                    commitDigest(block), signature.signer())) {
+            if (!AppMessageSigner.verify(signature.signature(), commitDigest, signature.signer())) {
                 return false;
             }
             valid++;
@@ -2454,9 +2787,9 @@ public final class AppChainEngine implements AutoCloseable {
     }
 
     /** Transfer the staged batch to {@link #pendingRound} or close it on publication failure. */
-    private PendingRound publishPendingRound(AppBlock block, byte[] blockHash, AppliedBlock applied) {
+    private PendingRound publishPendingRound(AppBlock block, byte[] blockHash, AppliedBlock applied, long view) {
         try {
-            PendingRound round = new PendingRound(block, blockHash, applied);
+            PendingRound round = new PendingRound(block, blockHash, applied, view);
             pendingRound = round;
             return round;
         } catch (Throwable failure) {
@@ -2734,7 +3067,7 @@ public final class AppChainEngine implements AutoCloseable {
         }
         ObservationPrefixValidator prefixValidator = observationPrefixValidator;
         if (prefixValidator != null) {
-            L1RefVerdict prefixVerdict = prefixValidator.check(executionContext);
+            L1RefVerdict prefixVerdict = prefixValidator.check(executionContext, false);
             if (prefixVerdict != L1RefVerdict.OK) {
                 log.warn("Proposal at height {} has an incomplete or unverifiable mandatory "
                                 + "L1 observation prefix ({}) — not voting",
@@ -2788,25 +3121,83 @@ public final class AppChainEngine implements AutoCloseable {
                     return false;
                 }
                 case AHEAD -> {
-                    long waitMs = Math.max(config.blockIntervalMs() * 2, 5_000);
-                    long firstDeferred = deferredProposals.computeIfAbsent(
-                            envelope.getMessageIdHex(), id -> System.currentTimeMillis());
-                    if (System.currentTimeMillis() - firstDeferred < waitMs) {
-                        log.debug("Proposal observation ahead of local L1 view — deferring height {}",
-                                block.height());
-                        executor.schedule(() -> doHandleConsensusMessage(envelope), 500,
-                                TimeUnit.MILLISECONDS);
-                    } else {
-                        log.warn("Proposal observation still ahead of local L1 view after {} ms — "
-                                + "giving up at height {} (proposer will re-propose)",
-                                waitMs, block.height());
-                        deferredProposals.remove(envelope.getMessageIdHex());
-                    }
-                    return false;
+                    return deferAheadOfL1(envelope, block, "observation");
                 }
             }
         }
         return true;
+    }
+
+    /**
+     * ADR-068 D3 exact-value L1 rules for a re-proposed prepared value, shared by its leader and followers. The bytes
+     * are QC-certified, so forward skew and expiry do not apply and prefix completeness is not re-run; the L1
+     * reference and every included observation are checked against local evidence in certified-history mode, where a
+     * fact outside the local window (or a missing historical job) is UNKNOWN and accepted. AHEAD means the local L1
+     * view must advance; MISMATCH means local evidence contradicts the bytes.
+     *
+     * @return OK (UNKNOWN included), AHEAD or MISMATCH
+     */
+    private L1RefVerdict recoveredValueL1Verdict(AppBlock block, AppBlock parent,
+                                                 AppBlockExecutionContext executionContext) {
+        if (!AppLedgerOperatingProfile.from(config.pluginSettings()).accepts(block)) {
+            return L1RefVerdict.MISMATCH;
+        }
+        if (config.l1StabilityDepth() > 0) {
+            long prevSlot = parent != null ? parent.l1Slot() : 0L;
+            if (block.l1Slot() <= 0 || block.l1Slot() < prevSlot) {
+                return L1RefVerdict.MISMATCH;
+            }
+            L1RefValidator referenceValidator = l1RefValidator;
+            L1RefVerdict reference = referenceValidator != null
+                    ? referenceValidator.check(block.l1Slot(), block.l1BlockHash()) : L1RefVerdict.UNKNOWN;
+            if (reference == L1RefVerdict.MISMATCH || reference == L1RefVerdict.AHEAD) {
+                return reference;
+            }
+        }
+        List<SequencedL1Observation> observations = executionContext.l1Observations();
+        for (int index = 0; index < observations.size(); index++) {
+            if (observations.get(index).originalMessageIndex() != index) {
+                return L1RefVerdict.MISMATCH;
+            }
+        }
+        ObservationPrefixValidator prefixValidator = observationPrefixValidator;
+        if (prefixValidator != null) {
+            L1RefVerdict prefix = prefixValidator.check(executionContext, true);
+            if (prefix == L1RefVerdict.MISMATCH || prefix == L1RefVerdict.AHEAD) {
+                return prefix;
+            }
+        }
+        ObservationValidator validator = observationValidator;
+        Set<String> identities = new HashSet<>();
+        for (SequencedL1Observation sequenced : observations) {
+            var observation = sequenced.observation();
+            if (validator == null || observation.slot() > block.l1Slot()
+                    || !identities.add(HexUtil.encodeHexString(Blake2bUtil.blake2bHash256(observation.encode())))) {
+                return L1RefVerdict.MISMATCH;
+            }
+            // Certified-history mode: a missing historical job is UNKNOWN; only contradicting evidence is MISMATCH.
+            L1RefVerdict verdict = validator.check(sequenced, true);
+            if (verdict == L1RefVerdict.MISMATCH || verdict == L1RefVerdict.AHEAD) {
+                return verdict;
+            }
+        }
+        return L1RefVerdict.OK;
+    }
+
+    /** Bounded retry of a proposal whose L1 evidence is ahead of the local L1 view; always returns false. */
+    private boolean deferAheadOfL1(AppMessage envelope, AppBlock block, String what) {
+        long waitMs = Math.max(config.blockIntervalMs() * 2, 5_000);
+        long firstDeferred = deferredProposals.computeIfAbsent(
+                envelope.getMessageIdHex(), id -> System.currentTimeMillis());
+        if (System.currentTimeMillis() - firstDeferred < waitMs) {
+            log.debug("Proposal {} ahead of local L1 view — deferring height {}", what, block.height());
+            executor.schedule(() -> doHandleConsensusMessage(envelope), 500, TimeUnit.MILLISECONDS);
+        } else {
+            log.warn("Proposal {} still ahead of local L1 view after {} ms — "
+                    + "giving up at height {} (proposer will re-propose)", what, waitMs, block.height());
+            deferredProposals.remove(envelope.getMessageIdHex());
+        }
+        return false;
     }
 
     /**
@@ -2911,15 +3302,11 @@ public final class AppChainEngine implements AutoCloseable {
                 return false;
             }
             case UNKNOWN -> {
-                if (block.view() == 0) {
-                    log.warn("Proposal L1 ref (slot {}) is outside our independently verified "
-                            + "live window — not voting", block.l1Slot());
-                    return false;
-                }
-                // A recovery proposal must separately carry a fully verified
-                // PreparedQC and the byte-identical prepared application value.
-                log.info("Recovery proposal L1 ref is outside the live window; relying on "
-                        + "the verified prepared certificate at height {}", block.height());
+                // ADR-068 D3: a fresh value at any view gets the view-0 rule; only a re-proposal of exact
+                // QC-certified bytes is exempt (recoveredValueL1Verdict).
+                log.warn("Proposal L1 ref (slot {}) is outside our independently verified "
+                        + "live window — not voting", block.l1Slot());
+                return false;
             }
         }
         return true;
@@ -3128,15 +3515,24 @@ public final class AppChainEngine implements AutoCloseable {
         final AppBlock block;
         final byte[] blockHash;
         final AppliedBlock applied;
+        /**
+         * The view this round votes in (ADR-068 D4). It equals the header view for a fresh value and is a later view
+         * for a recovered value, whose block keeps its origin view. Every vote, QC, lock and record uses it.
+         */
+        final long view;
         final Map<String, byte[]> prepares = new LinkedHashMap<>();
         final Map<String, byte[]> commits = new LinkedHashMap<>();
         CertifiedConsensusCodec.QuorumCertificate preparedQc;
         final long startedAt = System.currentTimeMillis();
 
-        PendingRound(AppBlock block, byte[] blockHash, AppliedBlock applied) {
+        PendingRound(AppBlock block, byte[] blockHash, AppliedBlock applied, long view) {
+            if (view < block.view()) {
+                throw new IllegalArgumentException("A round cannot vote before its block's origin view");
+            }
             this.block = block;
             this.blockHash = blockHash;
             this.applied = applied;
+            this.view = view;
         }
     }
 

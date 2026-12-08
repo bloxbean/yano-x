@@ -22,8 +22,11 @@ public final class ConsensusDigests {
     private ConsensusDigests() {
     }
 
-    public static byte[] prepare(AppBlock block) {
-        return vote(PREPARE_DOMAIN, block);
+    /** Prepare digest of {@code block} signed in {@code view}, the view of the round (ADR-068 D4). */
+    public static byte[] prepare(AppBlock block, long view) {
+        Objects.requireNonNull(block, "block");
+        return vote(PREPARE_DOMAIN, block.height(), certifyingView(block.view(), view),
+                block.consensusContextDigest(), AppBlockCodec.blockHash(block), AppBlockCodec.valueHash(block));
     }
 
     /**
@@ -59,12 +62,6 @@ public final class ConsensusDigests {
             throw new IllegalArgumentException("A commit vote cannot precede the header view");
         }
         return view;
-    }
-
-    private static byte[] vote(byte[] domain, AppBlock block) {
-        Objects.requireNonNull(block, "block");
-        return vote(domain, block.height(), block.view(), block.consensusContextDigest(),
-                AppBlockCodec.blockHash(block), AppBlockCodec.valueHash(block));
     }
 
     private static byte[] vote(byte[] domain, long height, long view, byte[] context,

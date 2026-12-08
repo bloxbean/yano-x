@@ -164,10 +164,6 @@ public final class AppBlockExecutionContext {
         List<AppMessage> messages = block.messages().stream()
                 .map(AppBlockExecutionContext::snapshot)
                 .toList();
-        List<FinalityCert.Signature> signatures = block.cert().signatures().stream()
-                .map(signature -> new FinalityCert.Signature(
-                        signature.signer().clone(), signature.signature().clone()))
-                .toList();
         return new AppBlock(
                 block.version(),
                 block.chainId(),
@@ -183,7 +179,9 @@ public final class AppBlockExecutionContext {
                 messages,
                 block.proposer().clone(),
                 block.justification().clone(),
-                new FinalityCert(block.cert().scheme(), block.cert().view(), signatures));
+                // ADR-068 D2: execution never sees a certificate. Members can hold different certificates for one
+                // block (signer subsets, the view they were signed in), so a value must not depend on one.
+                FinalityCert.empty());
     }
 
     private static AppMessage snapshot(AppMessage message) {

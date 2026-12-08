@@ -138,13 +138,12 @@ class AppChainEngineCommitAfterTimeoutTest {
                 x.l1Slot(), x.l1BlockHash(), x.timestamp(), AppBlockCodec.messagesRoot(List.of(other)),
                 x.stateRoot(), List.of(other), signers.get(B).publicKey(),
                 CertifiedConsensusCodec.encodeNewView(certificate), FinalityCert.empty());
-        assertThat(recoveryProposal(engines[B], y)).as("a fresh value cannot follow a prepared one")
-                .isEqualTo("INVALID");
+        assertThat(freshValueAdmitted(engines[B], y)).as("a fresh value cannot follow a prepared one").isFalse();
         AppBlock xAgain = new AppBlock(AppBlock.BLOCK_VERSION, CHAIN, 1, x.consensusContextDigest(), 1, x.prevHash(),
                 x.l1Slot(), x.l1BlockHash(), x.timestamp(), x.messagesRoot(), x.stateRoot(), x.messages(),
                 signers.get(B).publicKey(), CertifiedConsensusCodec.encodeNewView(certificate), FinalityCert.empty());
-        assertThat(recoveryProposal(engines[B], xAgain)).as("the prepared value may be proposed again")
-                .isEqualTo("PREPARED_VALUE");
+        // ADR-068 D3: nor may the prepared value be rebuilt under a new hash; it is re-proposed with its origin bytes.
+        assertThat(freshValueAdmitted(engines[B], xAgain)).as("a rebuilt prepared value is not a propose").isFalse();
     }
 
     @Test
@@ -221,9 +220,12 @@ class AppChainEngineCommitAfterTimeoutTest {
         assertThat(engines[B].tipHeight()).as("B finalizes the re-proposed prepared value").isEqualTo(1);
         assertThat(engines[C].tipHeight()).as("C accepts it although its message expired").isEqualTo(1);
         AppBlock finalized = ledgers.get(C).block(1).orElseThrow();
-        // A loaded machine may time out view 1 too; the same value then finalizes in a later view.
-        assertThat(finalized.view()).isGreaterThanOrEqualTo(1);
-        assertThat(AppBlockCodec.valueHash(finalized)).isEqualTo(AppBlockCodec.valueHash(x));
+        // ADR-068: the recovered value keeps its origin block; the certificate records the later view it was signed
+        // in. A loaded machine may time out view 1 too; the same block then finalizes in a later view.
+        assertThat(AppBlockCodec.blockHash(finalized)).isEqualTo(AppBlockCodec.blockHash(x));
+        assertThat(finalized.view()).isZero();
+        assertThat(finalized.cert().scheme()).isEqualTo(FinalityCert.SCHEME_ED25519_CERTIFIED_VIEW);
+        assertThat(finalized.cert().view()).isGreaterThanOrEqualTo(1);
     }
 
     @Test
@@ -326,11 +328,11 @@ class AppChainEngineCommitAfterTimeoutTest {
         return sent.subList(from, sent.size()).stream().map(AppMessage::getTopic).toList();
     }
 
-    /** Reads the engine's recovery rule directly; the engine is idle while the test holds every delivery. */
-    private static String recoveryProposal(AppChainEngine engine, AppBlock block) throws Exception {
-        Method method = AppChainEngine.class.getDeclaredMethod("recoveryProposal", AppBlock.class);
+    /** Reads the engine's fresh-value rule directly; the engine is idle while the test holds every delivery. */
+    private static boolean freshValueAdmitted(AppChainEngine engine, AppBlock block) throws Exception {
+        Method method = AppChainEngine.class.getDeclaredMethod("freshValueAdmitted", AppBlock.class);
         method.setAccessible(true);
-        return String.valueOf(method.invoke(engine, block));
+        return (Boolean) method.invoke(engine, block);
     }
 
     private void startGroup() {

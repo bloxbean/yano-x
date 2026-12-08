@@ -15,6 +15,7 @@ import org.yanoproject.x.framework.api.appchain.AppStateMachine;
 import org.yanoproject.x.framework.api.appchain.AppStateWriter;
 import org.yanoproject.x.framework.api.appchain.FinalityCert;
 import org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec;
+import org.yanoproject.x.framework.api.appchain.consensus.ConsensusDigests;
 import org.yanoproject.x.framework.api.appchain.effects.AppEffectEmitter;
 import org.yanoproject.x.framework.api.appchain.l1view.L1Observation;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationProfileV1;
@@ -74,16 +75,17 @@ class AppChainEngineIdentityValidationTest {
                 AppMessage small = signedMessage(signer, CHAIN, ObservationTopics.RESULT, new byte[]{1}, 2);
                 AppMessage later = signedMessage(signer, CHAIN, ObservationTopics.RESULT, new byte[]{2}, 3);
                 Method fit = AppChainEngine.class.getDeclaredMethod("fitToBlockBytes", long.class,
-                        byte[].class, AppChainEngine.L1Ref.class, long.class, List.class, int.class);
+                        byte[].class, AppChainEngine.L1Ref.class, long.class, List.class, int.class, long.class);
                 fit.setAccessible(true);
+                long limit = engine.freshProposalMaxBytes(1);
                 List<AppMessage> retained = List.of(large, small);
                 assertThat((List<?>) fit.invoke(engine, 1L, AppBlock.GENESIS_PREV_HASH,
-                        null, 1L, List.of(small), 0)).isEqualTo(List.of(small));
+                        null, 1L, List.of(small), 0, limit)).isEqualTo(List.of(small));
                 assertThat((List<?>) fit.invoke(engine, 1L, AppBlock.GENESIS_PREV_HASH,
-                        null, 1L, retained, 0)).isEmpty();
+                        null, 1L, retained, 0, limit)).isEmpty();
                 assertThat(retained).containsExactly(large, small);
                 assertThat((List<?>) fit.invoke(engine, 1L, AppBlock.GENESIS_PREV_HASH,
-                        null, 1L, List.of(small, large, later), 0)).isEqualTo(List.of(small));
+                        null, 1L, List.of(small, large, later), 0, limit)).isEqualTo(List.of(small));
             } finally {
                 engine.close();
                 engine.closeCompletion().toCompletableFuture().get(5, TimeUnit.SECONDS);
@@ -599,7 +601,7 @@ class AppChainEngineIdentityValidationTest {
                             + "— rejecting", 5_000L, 2L);
             assertThat(voted.getCount()).isEqualTo(1);
 
-            // The same far-future value prepared at view 0 may be re-proposed at view 1.
+            // The same far-future value prepared at view 0 may be re-proposed, with its origin bytes, in view 1.
             AppBlock prepared = nextBlock(first, 200_000, proposer.publicKey());
             CertifiedConsensusCodec.QuorumCertificate preparedQc =
                     new CertifiedConsensusCodec.QuorumCertificate(
@@ -610,13 +612,14 @@ class AppChainEngineIdentityValidationTest {
                                             CertifiedConsensusCodec.Phase.PREPARE, 2, 0, context,
                                             AppBlockCodec.blockHash(prepared),
                                             AppBlockCodec.valueHash(prepared))))));
-            AppBlock recovery = atView(nextBlock(first, 200_000, follower.publicKey()), 1,
-                    newView(proposer, context, CertifiedConsensusCodec.encodeQc(preparedQc)));
-            engine.onConsensusMessage(proposal(follower, recovery, 2));
+            byte[] reproposal = CertifiedConsensusCodec.encodeRepropose(1,
+                    newView(proposer, context, CertifiedConsensusCodec.encodeQc(preparedQc)),
+                    AppBlockCodec.serialize(prepared));
+            engine.onConsensusMessage(signedMessage(follower, CHAIN, ConsensusCodec.TOPIC_REPROPOSE, reproposal, 2));
             assertThat(voted.await(5, TimeUnit.SECONDS)).isTrue();
 
             // Certified history is not re-judged against the voter's clock.
-            engine.onCertifiedBlocks(List.of(AppBlockCodec.serialize(certify(recovery, proposer))));
+            engine.onCertifiedBlocks(List.of(AppBlockCodec.serialize(certify(prepared, proposer))));
             awaitTip(ledger, 2);
         } finally {
             engine.close();
@@ -749,14 +752,14 @@ class AppChainEngineIdentityValidationTest {
     }
 
     private static AppBlock certify(AppBlock block, AppMessageSigner signer) {
-        byte[] hash = AppChainEngine.commitDigest(block);
+        byte[] hash = ConsensusDigests.commit(block, block.view());
         return block.withCert(new FinalityCert(FinalityCert.SCHEME_ED25519,
                 List.of(new FinalityCert.Signature(signer.publicKey(), signer.sign(hash)))));
     }
 
     private static List<FinalityCert> invalidCertificates(
             AppBlock block, AppMessageSigner signer, AppMessageSigner otherMember) {
-        byte[] hash = AppChainEngine.commitDigest(block);
+        byte[] hash = ConsensusDigests.commit(block, block.view());
         FinalityCert.Signature valid = new FinalityCert.Signature(
                 signer.publicKey(), signer.sign(hash));
         FinalityCert.Signature validOther = new FinalityCert.Signature(

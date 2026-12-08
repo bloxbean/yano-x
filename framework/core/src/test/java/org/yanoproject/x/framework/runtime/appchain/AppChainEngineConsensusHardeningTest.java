@@ -73,50 +73,7 @@ import static org.mockito.Mockito.verify;
  * view-0 proposer, so B leads view 1 and C leads view 2.
  */
 @Timeout(60)
-class AppChainEngineConsensusHardeningTest {
-
-    private static final String CHAIN = "consensus-hardening";
-    private static final long ROUND_TIMEOUT_MS = 300;
-    private static final int A = 0;
-    private static final int B = 1;
-    private static final int C = 2;
-    private static final String CONSUMED_ERROR = "Error handling consensus message on {} (errorType={})";
-
-    @TempDir
-    Path directory;
-
-    private final List<AppMessageSigner> signers = new ArrayList<>();
-    private final List<AppLedgerStore> ledgers = new ArrayList<>();
-    private final AppChainEngine[] engines = new AppChainEngine[3];
-    private final AppMsgPool[] pools = new AppMsgPool[3];
-    private final Logger[] loggers = new Logger[3];
-    /** Every envelope each member broadcast, in order. */
-    private final List<List<AppMessage>> outbox = List.of(
-            new CopyOnWriteArrayList<>(), new CopyOnWriteArrayList<>(), new CopyOnWriteArrayList<>());
-    private final AtomicLong sequence = new AtomicLong(1_000);
-    private Set<String> members;
-    private long blockMaxBytes;
-    /** Plugin settings every engine is created with. */
-    private Map<String, String> pluginSettings = Map.of();
-    /** Members whose next block commit fails right after its durable write, as a failed verification would. */
-    private final Set<Integer> failAfterDurableWrite = ConcurrentHashMap.newKeySet();
-    /** Members whose failing commit (above) also fails the engine's next tip read. */
-    private final Set<Integer> failTipReadAfterDurableWrite = ConcurrentHashMap.newKeySet();
-    /** Whether the state machine writes each block's view into state, so a value's root depends on its view. */
-    private boolean viewDependentState;
-
-    @AfterEach
-    void tearDown() throws Exception {
-        for (AppChainEngine engine : engines) {
-            if (engine != null) {
-                engine.close();
-                engine.closeCompletion().toCompletableFuture().get(5, TimeUnit.SECONDS);
-            }
-        }
-        for (AppLedgerStore ledger : ledgers) {
-            ledger.close();
-        }
-    }
+class AppChainEngineConsensusHardeningTest extends ThreeMemberEngineHarness {
 
     /** Fix 1a: the commit gate covers every higher view this member timed out at the height. */
     @Test
@@ -244,25 +201,30 @@ class AppChainEngineConsensusHardeningTest {
         await("B moves on to view 2", () -> currentView(B) == 2);
     }
 
-    /** Value-hash match (leader): a stored lower-view body of the certified value is proposed again. */
+    /**
+     * ADR-068 D3 (leader): a view-1 prepared QC certifies the origin bytes of X, so the view-2 leader re-proposes
+     * exactly those bytes in view 2.
+     */
     @Test
-    void leaderHoldingALowerViewBodyOfTheCertifiedValueProposesIt() throws Exception {
+    void leaderReProposesTheOriginBytesThatAHigherViewCertificateNames() throws Exception {
         AppBlock x = reachViewTwoWithAViewOneCertificate();
-        AppBlock proposed = awaitProposal(C);
-        assertThat(proposed.view()).isEqualTo(2);
-        assertThat(AppBlockCodec.valueHash(proposed)).isEqualTo(AppBlockCodec.valueHash(x));
+        CertifiedConsensusCodec.Repropose reproposal = awaitReproposal(C);
+        assertThat(reproposal.targetView()).isEqualTo(2);
+        assertThat(reproposal.blockBytes()).isEqualTo(AppBlockCodec.serialize(x));
+        assertThat(topics(C)).doesNotContain(ConsensusCodec.TOPIC_PROPOSE);
     }
 
-    /** Value-hash match (follower): a stored lower-view body does not veto a valid re-proposal. */
+    /** ADR-068 D3 (follower): a member that only prepared X in view 0 prepares its view-2 re-proposal. */
     @Test
-    void followerHoldingALowerViewBodyPreparesTheReProposal() throws Exception {
+    void followerHoldingTheViewZeroRoundPreparesTheReProposal() throws Exception {
         reachViewTwoWithAViewOneCertificate();
-        awaitProposal(C);
-        assertThat(storedPreparedValue(A).view()).as("A holds only the view-0 body").isZero();
+        awaitReproposal(C);
         int before = outbox.get(A).size();
-        deliverLast(C, A, ConsensusCodec.TOPIC_PROPOSE);
+        deliverLast(C, A, ConsensusCodec.TOPIC_REPROPOSE);
         await("A prepares the view-2 re-proposal",
                 () -> topicsSince(A, before).contains(ConsensusCodec.TOPIC_PREPARE));
+        assertThat(currentView(A)).as("the re-proposal's NewView moved A to view 2").isEqualTo(2L);
+        assertThat(ledgers.get(A).prepareVoteLock(1).orElseThrow().view()).isEqualTo(2L);
     }
 
     /** Value-hash match (leader): a stored body of another value counts as missing, so the leader times out. */
@@ -491,11 +453,11 @@ class AppChainEngineConsensusHardeningTest {
         assertThat(ledgers.get(B).metaBytes("consensus_prepared_value_1")).isNull();
         assertThat(ledgers.get(B).voteLockEnvelope(1)).isPresent();
 
-        AppBlock proposed = awaitProposal(B);
-        assertThat(proposed.view()).isEqualTo(1);
-        assertThat(AppBlockCodec.valueHash(proposed)).isEqualTo(AppBlockCodec.valueHash(x));
-        finalizeLeaderProposalWith(B, C);
-        assertThat(ledgers.get(C).block(1).orElseThrow().messages()).isEqualTo(x.messages());
+        CertifiedConsensusCodec.Repropose proposed = awaitReproposal(B);
+        assertThat(proposed.targetView()).isEqualTo(1);
+        assertThat(proposed.blockBytes()).isEqualTo(AppBlockCodec.serialize(x));
+        finalizeLeaderProposalWith(B, C, ConsensusCodec.TOPIC_REPROPOSE);
+        assertThat(ledgers.get(C).tipHash()).isEqualTo(AppBlockCodec.blockHash(x));
     }
 
 
@@ -560,17 +522,30 @@ class AppChainEngineConsensusHardeningTest {
                 + "member does not hold", 1L, 1L);
     }
 
-    /** A prepared value that re-executes to another value at the new view is not proposed; the leader times out. */
+    /**
+     * Gap issue #152 acceptance: a state machine that writes {@code context.block().view()} into state finalizes a
+     * value prepared in view 0 and re-proposed in view 1. The recovered value keeps its origin block, so it executes
+     * to the same root in either view (ADR-068 D2).
+     */
     @Test
-    void leaderWhosePreparedValueReExecutesToAnotherValueDoesNotProposeIt() throws Exception {
+    void stateWrittenFromTheBlockViewFinalizesAValueReProposedInALaterView() throws Exception {
         viewDependentState = true;
         startGroup();
-        proposeAndPrepare();
+        AppBlock x = proposeAndPrepare();
         deliver(A, B, ConsensusCodec.TOPIC_PREPARED);
         await("B records X", () -> storedPreparedValue(B) != null);
-        assertLeaderBSkipsViewOne();
-        verify(loggers[B]).warn("Not proposing at height {} view {}: the prepared value re-executes to another value "
-                + "at this view", 1L, 1L);
+        timeOutToward(A, 1);
+        timeOutToward(C, 1);
+        deliver(A, B, ConsensusCodec.TOPIC_TIMEOUT);
+        deliver(C, B, ConsensusCodec.TOPIC_TIMEOUT);
+        await("B installs view 1", () -> currentView(B) == 1);
+        CertifiedConsensusCodec.Repropose reproposal = awaitReproposal(B);
+        assertThat(reproposal.block().view()).isZero();
+        finalizeLeaderProposalWith(B, C, ConsensusCodec.TOPIC_REPROPOSE);
+        AppBlock finalized = ledgers.get(C).block(1).orElseThrow();
+        assertThat(AppBlockCodec.blockHash(finalized)).isEqualTo(AppBlockCodec.blockHash(x));
+        assertThat(finalized.stateRoot()).isEqualTo(x.stateRoot());
+        assertThat(finalized.cert().view()).isEqualTo(1L);
     }
 
     /** The timeout scan parses every positive long target and skips one beyond the range. */
@@ -622,440 +597,9 @@ class AppChainEngineConsensusHardeningTest {
         deliver(A, B, ConsensusCodec.TOPIC_TIMEOUT);
         deliver(C, B, ConsensusCodec.TOPIC_TIMEOUT);
         await("B installs view 1", () -> currentView(B) == 1);
-        AppBlock proposed = awaitProposal(B);
-        assertThat(AppBlockCodec.valueHash(proposed)).isEqualTo(AppBlockCodec.valueHash(x));
+        CertifiedConsensusCodec.Repropose proposed = awaitReproposal(B);
+        assertThat(proposed.blockBytes()).isEqualTo(AppBlockCodec.serialize(x));
         verify(loggers[B]).warn("The stored prepared value at height {} cannot be decoded; it is not used", 1L);
     }
 
-    // ------------------------------------------------------------------
-
-    /**
-     * A, B and C hold the view-0 value X. B re-proposes X in view 1 and forms its view-1 prepared certificate from
-     * B and C; C never learns that certificate, so its stored body stays the view-0 one. B and C then move to view
-     * 2, which C leads, with B's view-1 certificate as the highest.
-     */
-    private AppBlock reachViewTwoWithAViewOneCertificate() throws Exception {
-        startGroup();
-        AppBlock x = proposeAndPrepare();
-        deliver(A, B, ConsensusCodec.TOPIC_PREPARED);
-        deliver(A, C, ConsensusCodec.TOPIC_PREPARED);
-        await("B and C record X", () -> storedPreparedValue(B) != null && storedPreparedValue(C) != null);
-        timeOutToward(B, 1);
-        timeOutToward(C, 1);
-        deliverLast(B, C, ConsensusCodec.TOPIC_TIMEOUT);
-        deliverLast(C, B, ConsensusCodec.TOPIC_TIMEOUT);
-        await("B and C install view 1", () -> currentView(B) == 1 && currentView(C) == 1);
-        int fromB = outbox.get(B).size();
-        int fromC = outbox.get(C).size();
-        awaitProposal(B);
-        deliverLast(B, C, ConsensusCodec.TOPIC_PROPOSE);
-        await("C prepares X in view 1", () -> topicsSince(C, fromC).contains(ConsensusCodec.TOPIC_PREPARE));
-        deliverLast(C, B, ConsensusCodec.TOPIC_PREPARE);
-        await("B forms the view-1 prepared certificate",
-                () -> topicsSince(B, fromB).contains(ConsensusCodec.TOPIC_PREPARED));
-        timeOutToward(B, 2);
-        timeOutToward(C, 2);
-        assertThat(CertifiedConsensusCodec.decodeQc(lastTimeout(B).preparedQc()).view()).isEqualTo(1L);
-        deliverLast(B, C, ConsensusCodec.TOPIC_TIMEOUT);
-        await("C installs view 2", () -> currentView(C) == 2);
-        assertThat(storedPreparedValue(C).view()).as("C holds only the view-0 body").isZero();
-        return x;
-    }
-
-    /** The heights {@code member}'s finalized listener sees, in order. */
-    private List<Long> finalizedHeights(int member) {
-        List<Long> heights = new CopyOnWriteArrayList<>();
-        engines[member].setOnBlockFinalized((block, hash) -> heights.add(block.height()));
-        return heights;
-    }
-
-    /** A proposes a new message to C alone, and both finalize height {@code height}. */
-    private void finalizeNextHeightFromAWithC(long height) throws Exception {
-        pools[A].add(message(signers.get(A), "v" + height, height));
-        AppBlock block = awaitProposal(A);
-        assertThat(block.height()).isEqualTo(height);
-        finalizeLeaderProposalWith(A, C);
-    }
-
-    /**
-     * A's prepared certificate on X reaches B, the view-1 leader, through A's timeout. B installs view 1 with work
-     * pooled, proposes nothing in it and times out toward view 2.
-     */
-    private void assertLeaderBSkipsViewOne() throws Exception {
-        timeOutToward(A, 1);
-        timeOutToward(C, 1);
-        deliver(A, B, ConsensusCodec.TOPIC_TIMEOUT);
-        deliver(C, B, ConsensusCodec.TOPIC_TIMEOUT);
-        await("B installs view 1", () -> currentView(B) == 1);
-        pools[B].add(message(signers.get(B), "a fresh value", 2));
-        int sinceInstall = outbox.get(B).size();
-        timeOutToward(B, 2);
-        assertThat(topicsSince(B, sinceInstall)).as("B proposes nothing in view 1")
-                .doesNotContain(ConsensusCodec.TOPIC_PROPOSE);
-    }
-
-    /**
-     * B and C install view 1; B proposes y, both prepare and commit, and B finalizes height 1 from both commits. C
-     * holds the prepared certificate and its own commit but not B's.
-     */
-    private AppBlock reachViewOneWithACommitQuorumAtB() throws Exception {
-        startGroup();
-        installTogether(B, C, 1);
-        pools[B].add(message(signers.get(B), "y", 1));
-        pools[C].add(message(signers.get(B), "y", 1));
-        AppBlock y = awaitProposal(B);
-        int fromC = outbox.get(C).size();
-        deliverLast(B, C, ConsensusCodec.TOPIC_PROPOSE);
-        await("C prepares", () -> topicsSince(C, fromC).contains(ConsensusCodec.TOPIC_PREPARE));
-        deliverLast(C, B, ConsensusCodec.TOPIC_PREPARE);
-        await("B forms the prepared certificate and commits", () -> topics(B).contains(ConsensusCodec.TOPIC_COMMIT));
-        deliverLast(B, C, ConsensusCodec.TOPIC_PREPARED);
-        await("C commits", () -> topicsSince(C, fromC).contains(ConsensusCodec.TOPIC_COMMIT));
-        deliverLast(C, B, ConsensusCodec.TOPIC_COMMIT);
-        await("B finalizes", () -> engines[B].tipHeight() == 1);
-        assertThat(currentView(C)).isEqualTo(1L);
-        return y;
-    }
-
-    /** A catches up to height 1, then proposes height 2 to C alone, and both finalize it. */
-    private void finalizeHeightTwoWithAAndC() throws Exception {
-        engines[A].onCertifiedBlocks(List.of(AppBlockCodec.serialize(ledgers.get(B).block(1).orElseThrow())));
-        await("A catches up to height 1", () -> engines[A].tipHeight() == 1);
-        pools[A].add(message(signers.get(A), "z", 1));
-        AppBlock z = awaitProposal(A);
-        assertThat(z.height()).isEqualTo(2);
-        finalizeLeaderProposalWith(A, C);
-        assertThat(engines[C].tipHeight()).isEqualTo(2);
-    }
-
-    /** {@code leader}'s last proposal reaches {@code follower} only; the two of them finalize it. */
-    private void finalizeLeaderProposalWith(int leader, int follower) throws Exception {
-        long height = engines[leader].tipHeight() + 1;
-        int fromLeader = outbox.get(leader).size();
-        int fromFollower = outbox.get(follower).size();
-        deliverLast(leader, follower, ConsensusCodec.TOPIC_PROPOSE);
-        await("the follower prepares",
-                () -> topicsSince(follower, fromFollower).contains(ConsensusCodec.TOPIC_PREPARE));
-        deliverLast(follower, leader, ConsensusCodec.TOPIC_PREPARE);
-        await("the leader forms the prepared certificate and commits",
-                () -> topicsSince(leader, fromLeader).contains(ConsensusCodec.TOPIC_COMMIT));
-        deliverLast(leader, follower, ConsensusCodec.TOPIC_PREPARED);
-        await("the follower commits", () -> topicsSince(follower, fromFollower).contains(ConsensusCodec.TOPIC_COMMIT));
-        deliverLast(follower, leader, ConsensusCodec.TOPIC_COMMIT);
-        deliverLast(leader, follower, ConsensusCodec.TOPIC_COMMIT);
-        await("both finalize height " + height,
-                () -> engines[leader].tipHeight() == height && engines[follower].tipHeight() == height);
-        assertThat(ledgers.get(follower).tipHash()).isEqualTo(ledgers.get(leader).tipHash());
-    }
-
-    /** {@code first} and {@code second} time out toward {@code view} and exchange their votes, installing it. */
-    private void installTogether(int first, int second, long view) throws InterruptedException {
-        timeOutToward(first, view);
-        timeOutToward(second, view);
-        deliverLast(first, second, ConsensusCodec.TOPIC_TIMEOUT);
-        deliverLast(second, first, ConsensusCodec.TOPIC_TIMEOUT);
-        await("view " + view + " installs", () -> currentView(first) == view && currentView(second) == view);
-    }
-
-    /**
-     * Tick the leader {@code member} once and return the block it proposes. One tick suffices, and no further tick
-     * is left queued that could time the new round out before the test delivers its votes.
-     */
-    private AppBlock awaitProposal(int member) throws InterruptedException {
-        int before = outbox.get(member).size();
-        engines[member].proposeTick();
-        await("a proposal from " + member, () -> topicsSince(member, before).contains(ConsensusCodec.TOPIC_PROPOSE));
-        List<AppMessage> sent = outbox.get(member);
-        for (int index = sent.size() - 1; index >= before; index--) {
-            if (ConsensusCodec.TOPIC_PROPOSE.equals(sent.get(index).getTopic())) {
-                return AppBlockCodec.deserializeCanonical(sent.get(index).getBody(), blockMaxBytes);
-            }
-        }
-        throw new AssertionError("no proposal from " + member);
-    }
-
-    private AppBlock storedPreparedValue(int member) {
-        byte[] encoded = ledgers.get(member).metaBytes("consensus_prepared_value_1");
-        return encoded == null ? null : AppBlockCodec.deserializeCanonical(encoded, blockMaxBytes);
-    }
-
-    private CertifiedConsensusCodec.Timeout lastTimeout(int member) {
-        List<AppMessage> sent = outbox.get(member);
-        for (int index = sent.size() - 1; index >= 0; index--) {
-            if (ConsensusCodec.TOPIC_TIMEOUT.equals(sent.get(index).getTopic())) {
-                return CertifiedConsensusCodec.decodeTimeout(sent.get(index).getBody());
-            }
-        }
-        throw new AssertionError("no timeout from " + member);
-    }
-
-    private CertifiedConsensusCodec.SignedTimeout signedTimeout(int member, long targetView, byte[] context) {
-        byte[] digest = CertifiedConsensusCodec.timeoutSigningDigest(1, targetView, context, new byte[0], new byte[0]);
-        return new CertifiedConsensusCodec.SignedTimeout(signers.get(member).publicKey(),
-                new CertifiedConsensusCodec.Timeout(1, targetView, context, new byte[0], new byte[0],
-                        signers.get(member).sign(digest)));
-    }
-
-    private String ownHighWaterKey(int member) {
-        return "consensus_timeout_1_high_" + signers.get(member).publicKeyHex();
-    }
-
-    private void stop(int member) throws Exception {
-        engines[member].close();
-        engines[member].closeCompletion().toCompletableFuture().get(5, TimeUnit.SECONDS);
-    }
-
-    /** A proposes X to {@code follower} only, which prepares; A forms the prepared certificate and commits. */
-    private AppBlock proposeAndPrepareWith(int follower) throws Exception {
-        pools[A].add(message(signers.get(A), "x", 1));
-        engines[A].proposeTick();
-        await("A proposes", () -> topics(A).contains(ConsensusCodec.TOPIC_PROPOSE));
-        deliver(A, follower, ConsensusCodec.TOPIC_PROPOSE);
-        await("the follower prepares", () -> topics(follower).contains(ConsensusCodec.TOPIC_PREPARE));
-        deliver(follower, A, ConsensusCodec.TOPIC_PREPARE);
-        await("A forms the prepared certificate and commits",
-                () -> topics(A).contains(ConsensusCodec.TOPIC_PREPARED)
-                        && topics(A).contains(ConsensusCodec.TOPIC_COMMIT));
-        return AppBlockCodec.deserializeCanonical(outbox.get(A).stream()
-                .filter(envelope -> ConsensusCodec.TOPIC_PROPOSE.equals(envelope.getTopic())).findFirst()
-                .orElseThrow().getBody(), blockMaxBytes);
-    }
-
-    /** A proposes X; B and C prepare; A forms the prepared certificate from A and B and commits. */
-    private AppBlock proposeAndPrepare() throws Exception {
-        engines[A].proposeTick(); // nothing pooled yet: no block
-        pools[A].add(message(signers.get(A), "x", 1));
-        engines[A].proposeTick();
-        await("A proposes", () -> topics(A).contains(ConsensusCodec.TOPIC_PROPOSE));
-        deliver(A, B, ConsensusCodec.TOPIC_PROPOSE);
-        deliver(A, C, ConsensusCodec.TOPIC_PROPOSE);
-        await("B and C prepare", () -> topics(B).contains(ConsensusCodec.TOPIC_PREPARE)
-                && topics(C).contains(ConsensusCodec.TOPIC_PREPARE));
-        deliver(B, A, ConsensusCodec.TOPIC_PREPARE);
-        await("A forms the prepared certificate and commits",
-                () -> topics(A).contains(ConsensusCodec.TOPIC_PREPARED)
-                        && topics(A).contains(ConsensusCodec.TOPIC_COMMIT));
-        AppMessage proposal = outbox.get(A).stream()
-                .filter(envelope -> ConsensusCodec.TOPIC_PROPOSE.equals(envelope.getTopic())).findFirst().orElseThrow();
-        return AppBlockCodec.deserializeCanonical(proposal.getBody(), blockMaxBytes);
-    }
-
-    /** Tick {@code member} until it has broadcast a timeout toward {@code targetView}. */
-    private void timeOutToward(int member, long targetView) throws InterruptedException {
-        await("timeout from " + member + " toward view " + targetView, () -> {
-            if (sentTimeoutToward(member, targetView)) {
-                return true;
-            }
-            engines[member].proposeTick();
-            return false;
-        });
-    }
-
-    private boolean sentTimeoutToward(int member, long targetView) {
-        return outbox.get(member).stream()
-                .filter(envelope -> ConsensusCodec.TOPIC_TIMEOUT.equals(envelope.getTopic()))
-                .anyMatch(envelope -> CertifiedConsensusCodec.decodeTimeout(envelope.getBody()).targetView()
-                        == targetView);
-    }
-
-    /** Stop the engine, drop its persisted view install, and start it again on the same ledger. */
-    private void crashLosingTheViewInstall(int member) throws Exception {
-        stop(member);
-        AppLedgerStore ledger = ledgers.get(member);
-        ledger.metaDeleteSync("consensus_current_height");
-        ledger.metaDeleteSync("consensus_current_view");
-        ledger.metaDeleteSync("consensus_current_justification");
-        createEngine(member);
-    }
-
-    /** The member recorded the prepared certificate and its commit gate refused to sign in view 0. */
-    private void awaitCommitRefused(int member) throws InterruptedException {
-        await("prepared certificate recorded",
-                () -> ledgers.get(member).metaBytes("consensus_highest_prepared_1") != null);
-        verify(loggers[member], timeout(5_000)).info(
-                "Not signing a commit at height {} view {}: this member has timed out that view", 1L, 0L);
-    }
-
-    private String ownTimeoutKey(int member, long targetView) {
-        return "consensus_timeout_1_" + targetView + "_" + signers.get(member).publicKeyHex();
-    }
-
-    private long currentView(int member) {
-        return (Long) engines[member].sequencerStatus().get("currentView");
-    }
-
-    private void deliver(int from, int to, String topic) {
-        for (AppMessage envelope : outbox.get(from)) {
-            if (topic.equals(envelope.getTopic())) {
-                engines[to].onConsensusMessage(envelope);
-            }
-        }
-    }
-
-    private void deliverLast(int from, int to, String topic) {
-        List<AppMessage> sent = outbox.get(from);
-        for (int index = sent.size() - 1; index >= 0; index--) {
-            if (topic.equals(sent.get(index).getTopic())) {
-                engines[to].onConsensusMessage(sent.get(index));
-                return;
-            }
-        }
-        throw new AssertionError("no " + topic + " from " + from);
-    }
-
-    private int count(int member, String topic) {
-        return (int) outbox.get(member).stream().filter(envelope -> topic.equals(envelope.getTopic())).count();
-    }
-
-    private List<String> topics(int member) {
-        return outbox.get(member).stream().map(AppMessage::getTopic).toList();
-    }
-
-    private List<String> topicsSince(int member, int from) {
-        List<AppMessage> sent = outbox.get(member);
-        return sent.subList(from, sent.size()).stream().map(AppMessage::getTopic).toList();
-    }
-
-    private void startGroup() {
-        List<AppMessageSigner> created = List.of(signer(91), signer(92), signer(93));
-        signers.addAll(created.stream()
-                .sorted((left, right) -> left.publicKeyHex().compareTo(right.publicKeyHex())).toList());
-        members = new HashSet<>(signers.stream().map(AppMessageSigner::publicKeyHex).toList());
-        for (int member = 0; member < 3; member++) {
-            int self = member;
-            ledgers.add(new AppLedgerStore(directory.resolve("ledger-" + member).toString(), mock(Logger.class),
-                    TestStateCommitments.MPF, point -> {
-                        if (point == StateCommitFaultInjector.FaultPoint.AFTER_DURABLE_WRITE
-                                && failAfterDurableWrite.remove(self)) {
-                            if (failTipReadAfterDurableWrite.remove(self)) {
-                                Thread engineThread = Thread.currentThread();
-                                AtomicBoolean fired = new AtomicBoolean();
-                                ledgers.get(self).injectTipReadFault(() -> {
-                                    if (Thread.currentThread() == engineThread && fired.compareAndSet(false, true)) {
-                                        throw new IllegalStateException("disk unavailable");
-                                    }
-                                });
-                            }
-                            throw new IllegalStateException("commit verification failed");
-                        }
-                    }));
-            createEngine(member);
-        }
-    }
-
-    private void createEngine(int member) {
-        AppMessageSigner self = signers.get(member);
-        AppChainConfig config = AppChainConfig.builder(CHAIN)
-                .signingKeyHex(HexUtil.encodeHexString(seed(seedOf(self))))
-                .memberKeysHex(members)
-                .proposerKeyHex(signers.get(A).publicKeyHex())
-                .threshold(2)
-                .stateCommitmentIdentity(TestStateCommitments.MPF)
-                .pluginSettings(pluginSettings)
-                .build();
-        blockMaxBytes = config.blockMaxBytes();
-        pools[member] = new AppMsgPool(100);
-        loggers[member] = mock(Logger.class);
-        engines[member] = new AppChainEngine(config, ledgers.get(member), pools[member],
-                new Machine(viewDependentState), self,
-                new MemberGroup(members, 2), new FixedMode(), ROUND_TIMEOUT_MS, 10, config.blockMaxBytes(),
-                (topic, body) -> {
-                    AppMessage envelope = signed(self, topic, body, sequence.incrementAndGet());
-                    outbox.get(member).add(envelope);
-                    return envelope;
-                }, loggers[member]);
-    }
-
-    private static void await(String what, BooleanSupplier condition) throws InterruptedException {
-        long deadline = System.currentTimeMillis() + 10_000;
-        while (!condition.getAsBoolean()) {
-            if (System.currentTimeMillis() > deadline) {
-                throw new AssertionError("Timed out waiting for: " + what);
-            }
-            Thread.sleep(20);
-        }
-    }
-
-    private static AppMessage message(AppMessageSigner sender, String body, long sequence) {
-        return signed(sender, "orders", body.getBytes(StandardCharsets.UTF_8), sequence);
-    }
-
-    private static AppMessage signed(AppMessageSigner sender, String topic, byte[] body, long sequence) {
-        long expiresAt = System.currentTimeMillis() / 1_000 + 600;
-        byte[] signedBody = AppMessage.signedBodyBytes(CHAIN, topic, sender.publicKey(), sequence, expiresAt, body);
-        return AppMessage.builder()
-                .version(AppMessage.ENVELOPE_VERSION)
-                .messageId(AppMessage.computeMessageId(CHAIN, topic, sender.publicKey(), sequence, expiresAt, body))
-                .chainId(CHAIN)
-                .topic(topic)
-                .sender(sender.publicKey())
-                .senderSeq(sequence)
-                .expiresAt(expiresAt)
-                .body(body)
-                .authScheme(AuthScheme.ED25519.getValue())
-                .authProof(sender.sign(signedBody))
-                .build();
-    }
-
-    private static AppMessageSigner signer(int fill) {
-        return new AppMessageSigner(HexUtil.encodeHexString(seed(fill)));
-    }
-
-    private static int seedOf(AppMessageSigner signer) {
-        for (int fill = 91; fill <= 93; fill++) {
-            if (signer(fill).publicKeyHex().equals(signer.publicKeyHex())) {
-                return fill;
-            }
-        }
-        throw new IllegalStateException("unknown signer");
-    }
-
-    private static byte[] seed(int fill) {
-        byte[] bytes = new byte[32];
-        Arrays.fill(bytes, (byte) fill);
-        return bytes;
-    }
-
-    private static final class Machine implements AppStateMachine {
-        private final boolean viewDependent;
-
-        Machine(boolean viewDependent) {
-            this.viewDependent = viewDependent;
-        }
-
-        @Override
-        public String id() {
-            return "consensus-hardening";
-        }
-
-        @Override
-        public void apply(AppBlockExecutionContext context, AppStateWriter writer, AppEffectEmitter effects) {
-            if (viewDependent) {
-                writer.put("view".getBytes(StandardCharsets.UTF_8),
-                        Long.toString(context.block().view()).getBytes(StandardCharsets.UTF_8));
-            }
-        }
-    }
-
-    /** Deterministic leaders: view 0 is the configured proposer. */
-    private static final class FixedMode implements SequencerMode {
-        @Override
-        public String id() {
-            return "fixed";
-        }
-
-        @Override
-        public void init(SequencerContext context) {
-        }
-
-        @Override
-        public boolean shouldProposeNow(long height) {
-            return false;
-        }
-
-        @Override
-        public ProposalEligibility checkProposal(byte[] proposerKey, long height) {
-            return ProposalEligibility.ACCEPT;
-        }
-    }
 }

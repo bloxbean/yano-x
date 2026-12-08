@@ -338,12 +338,17 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
     }
 
 
-    private List<L1Observation> mandatoryObservationFacts(long stableSlot) {
+    /**
+     * The canonical mandatory observation prefix at {@code stableSlot}. Only the proposer consumes the queue
+     * ({@code consume}); validating a proposal reads it without side effects (ADR-068 D3).
+     */
+    private List<L1Observation> mandatoryObservationFacts(long stableSlot, boolean consume) {
         List<L1Observation> available = new ArrayList<>();
         L1ObservationService blockObservations = observationService;
         if (blockObservations != null) {
-            available.addAll(blockObservations.drainInjectable(stableSlot,
-                    config.maxBlockMessages(), Long.MAX_VALUE));
+            available.addAll(consume
+                    ? blockObservations.drainInjectable(stableSlot, config.maxBlockMessages(), Long.MAX_VALUE)
+                    : blockObservations.peekInjectable(stableSlot, config.maxBlockMessages(), Long.MAX_VALUE));
         }
         L1EpochObservationCoordinator epochObservations = epochObservationCoordinator;
         if (epochObservations != null) {
@@ -387,8 +392,14 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
     }
 
 
+    /**
+     * @param certifiedValue a re-proposal of exact QC-certified bytes (ADR-068 D3): each included observation is still
+     *                       checked for structure, order and real contradiction (MISMATCH), at the block's own L1
+     *                       reference; UNKNOWN is acceptable; completeness is not re-run, a quorum judged it when it
+     *                       prepared the bytes
+     */
     private AppChainEngine.L1RefVerdict verifyMandatoryObservationPrefix(
-            AppBlockExecutionContext executionContext) {
+            AppBlockExecutionContext executionContext, boolean certifiedValue, long freshLimit) {
         AppBlock block = executionContext.block();
         List<SequencedL1Observation> proposed = executionContext.l1Observations();
         long stableSlot = block.l1Slot();
@@ -396,24 +407,16 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
         if (blockObservations != null && blockObservations.newestSlot() < stableSlot) {
             return AppChainEngine.L1RefVerdict.AHEAD;
         }
-        for (SequencedL1Observation sequenced : proposed) {
-            L1Observation observation = sequenced.observation();
-            AppChainEngine.L1RefVerdict verdict;
-            if (observation.anchor() instanceof L1Observation.EpochAnchor) {
-                L1EpochObservationCoordinator coordinator = epochObservationCoordinator;
-                verdict = coordinator != null
-                        ? coordinator.verify(observation, false)
-                        : AppChainEngine.L1RefVerdict.MISMATCH;
-            } else {
-                verdict = blockObservations != null
-                        ? blockObservations.verify(sequenced)
-                        : AppChainEngine.L1RefVerdict.MISMATCH;
-            }
-            if (verdict != AppChainEngine.L1RefVerdict.OK) {
-                return verdict;
-            }
+        L1EpochObservationCoordinator coordinator = epochObservationCoordinator;
+        AppChainEngine.L1RefVerdict included = verifyIncludedObservations(proposed, certifiedValue,
+                sequenced -> blockObservations != null
+                        ? blockObservations.verify(sequenced) : AppChainEngine.L1RefVerdict.MISMATCH,
+                (observation, historical) -> coordinator != null
+                        ? coordinator.verify(observation, historical) : AppChainEngine.L1RefVerdict.MISMATCH);
+        if (included != AppChainEngine.L1RefVerdict.OK || certifiedValue) {
+            return included;
         }
-        List<L1Observation> expected = mandatoryObservationFacts(stableSlot);
+        List<L1Observation> expected = mandatoryObservationFacts(stableSlot, false);
         if (proposed.size() > expected.size()) {
             return AppChainEngine.L1RefVerdict.MISMATCH;
         }
@@ -436,13 +439,38 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
                     block.l1Slot(), block.l1BlockHash(), block.timestamp(),
                     AppBlockCodec.messagesRoot(extended), block.stateRoot(), extended,
                     block.proposer(), block.justification(), block.cert());
-            if (AppBlockCodec.serialize(withNext).length <= config.proposalMaxBytes()) {
+            // ADR-068 D11: the proposer trims to the fresh-value limit P - R(n), so completeness uses it too.
+            if (AppBlockCodec.serialize(withNext).length <= freshLimit) {
                 return AppChainEngine.L1RefVerdict.MISMATCH;
             }
         }
         return AppChainEngine.L1RefVerdict.OK;
     }
 
+
+    /**
+     * The per-observation part of the mandatory prefix check. For a re-proposed prepared value (ADR-068 D3) epoch
+     * facts are verified in certified-history mode, where a missing historical job is UNKNOWN; UNKNOWN is then
+     * accepted, and only contradicting local evidence is MISMATCH. A fresh proposal accepts only OK.
+     */
+    static AppChainEngine.L1RefVerdict verifyIncludedObservations(
+            List<SequencedL1Observation> proposed, boolean certifiedValue,
+            java.util.function.Function<SequencedL1Observation, AppChainEngine.L1RefVerdict> blockVerifier,
+            java.util.function.BiFunction<L1Observation, Boolean, AppChainEngine.L1RefVerdict> epochVerifier) {
+        for (SequencedL1Observation sequenced : proposed) {
+            L1Observation observation = sequenced.observation();
+            AppChainEngine.L1RefVerdict verdict = observation.anchor() instanceof L1Observation.EpochAnchor
+                    ? epochVerifier.apply(observation, certifiedValue)
+                    : blockVerifier.apply(sequenced);
+            if (certifiedValue && verdict == AppChainEngine.L1RefVerdict.UNKNOWN) {
+                continue;
+            }
+            if (verdict != AppChainEngine.L1RefVerdict.OK) {
+                return verdict;
+            }
+        }
+        return AppChainEngine.L1RefVerdict.OK;
+    }
 
     private AppMessage unsignedObservationInput(L1Observation observation, byte[] proposer) {
         String topic = observation.topic();
@@ -1178,10 +1206,10 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
                 observations.markInFlight(block);
             }
         });
-        chainEngine.setBlockPreparedHook(block -> {
+        chainEngine.setBlockPreparedHook((block, recoveredValue) -> {
             L1ObservationService observations = observationService;
             if (observations != null) {
-                observations.markPrepared(block);
+                observations.markPrepared(block, recoveredValue);
             }
         });
         if (observationService != null || epochObservationCoordinator != null) {
@@ -1191,11 +1219,12 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
         }
         if (observationService != null || epochObservationCoordinator != null) {
             chainEngine.setMandatoryInputProvider(reference ->
-                    mandatoryObservationFacts(reference != null ? reference.slot() : 0).stream()
+                    mandatoryObservationFacts(reference != null ? reference.slot() : 0, true).stream()
                             .map(this::buildDurableObservationInput)
                             .toList());
-            chainEngine.setObservationPrefixValidator(
-                    this::verifyMandatoryObservationPrefix);
+            chainEngine.setObservationPrefixValidator((executionContext, certifiedValue) ->
+                    verifyMandatoryObservationPrefix(executionContext, certifiedValue,
+                            chainEngine.freshProposalMaxBytes(executionContext.block().height())));
             chainEngine.setUnencodableMandatoryInputHandler(message ->
                     quarantineUnencodableObservation(
                             L1Observation.decode(message.getBody())));

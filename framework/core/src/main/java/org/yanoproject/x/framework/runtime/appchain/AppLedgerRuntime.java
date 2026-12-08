@@ -1194,6 +1194,10 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
         long bodyLimit = switch (topic == null ? "" : topic) {
             case ConsensusCodec.TOPIC_PROPOSE -> config.proposalMaxBytes();
+            // ADR-068 D11: a re-proposal is the origin block (at most P) plus its NewView and framing, within P + 64
+            // because fresh blocks leave the NewView reserve.
+            case ConsensusCodec.TOPIC_REPROPOSE ->
+                    config.proposalMaxBytes() + CertifiedConsensusCodec.REPROPOSE_FRAMING_BYTES;
             case ConsensusCodec.TOPIC_PREPARE, ConsensusCodec.TOPIC_COMMIT ->
                     CertifiedConsensusCodec.MAX_VOTE_BYTES;
             case ConsensusCodec.TOPIC_PREPARED -> CertifiedConsensusCodec.MAX_QC_BYTES;
@@ -3414,6 +3418,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         if (!observationSettings.admitsMembership(members, threshold)) {
             throw new IllegalArgumentException("Membership violates observation quorum or report bounds");
         }
+        requireReserveFloor(members.size());
         group.appendEpoch(ledgerStore.tipHeight() + 1, members, threshold);
         ledgerStore.metaPutString(META_MEMBER_EPOCHS, group.encode());
     }
@@ -3437,7 +3442,17 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
      * Activation applies the same rule deterministically; this check only
      * spares operators a command that would activate void.
      */
+    /** ADR-068 D11: a membership change that would break the floor is refused before it persists or is submitted. */
+    private void requireReserveFloor(int members) {
+        String violation = AppChainEngine.reserveFloorViolation(config, members);
+        if (violation != null) {
+            throw new MembershipChangeRejectedException(
+                    MembershipChangeRejectedException.REPROPOSE_RESERVE_EXCEEDS_BLOCK_BUDGET, violation);
+        }
+    }
+
     private void requireCertifiable(int members, int threshold) {
+        requireReserveFloor(members);
         int faults = MemberGroup.maxByzantineMembers(config);
         String violation = MemberGroup.quorumViolation(members, threshold, faults);
         if (violation != null) {
@@ -4438,8 +4453,22 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             // and a refused ledger must be left exactly as it was.
             byte[] genesisId = ledgerStore.stateBackend().identity().genesisId();
             byte[] observationProfileDigest = observationSettings.profile().digest();
+            // A changed consensus or observation profile also changes the tip's context; report it as the profile
+            // change it is, before the tip check would call the ledger corrupt. Both checks only read.
+            new ConsensusProfileGuard(consensusProfile).verifyRetained(ledgerStore, config.chainId());
+            new ObservationProfileGuard(observationSettings.profile()).verifyRetained(ledgerStore, config.chainId());
             verifyTipCert(ledgerStore, height -> AppChainEngine.consensusContextDigest(config, group, genesisId,
                     consensusProfile, observerProfileDigest, observationProfileDigest, height));
+            if (ledgerStore.tipHeight() == 0) {
+                // ADR-068 D11: creating a chain refuses to start when a fresh proposal, after the NewView reserve,
+                // leaves no room for one maximal message under its membership or any scheduled epoch.
+                for (MemberGroup.Epoch epoch : group.history()) {
+                    String violation = AppChainEngine.reserveFloorViolation(config, epoch.members().size());
+                    if (violation != null) {
+                        throw new IllegalStateException("App-chain '" + config.chainId() + "': " + violation);
+                    }
+                }
+            }
             // Own seq must stay above the finalized floor across restarts (I1.2)
             senderSeq.updateAndGet(v -> Math.max(v, ledgerStore.senderSeq(signer.publicKey())));
             senderSeq.updateAndGet(v -> Math.max(v, Math.max(
@@ -4884,8 +4913,8 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
         if (!java.util.Arrays.equals(tipBlock.consensusContextDigest(), expectedContext)) {
             throw new IllegalStateException("App-chain '" + config.chainId()
-                    + "': tip block consensus context differs from the context at its height"
-                    + " — corrupt or tampered ledger");
+                    + "': tip block consensus context differs from the context at its height (the membership, "
+                    + "its epochs or the observer settings differ from the chain's) — corrupt or tampered ledger");
         }
         byte[] commitDigest;
         try {
