@@ -874,7 +874,9 @@ public final class AppChainEngine implements AutoCloseable {
                 // The voters' fresh-value forward-skew rule, against this proposer's own clock: a clock that
                 // stepped back after stamping the parent must not sign a block its own vote rule would refuse.
                 // Checked first, before any input is gathered; the next tick or commit tries again.
-                if (parentAheadOfOwnClock(height, wallClock.getAsLong())) {
+                // The parent's timestamp is read once, from ledger metadata, and reused below.
+                long parentTimestamp = ledger.tipTimestamp();
+                if (parentAheadOfOwnClock(height, wallClock.getAsLong(), parentTimestamp)) {
                     return;
                 }
                 mandatoryInputs = List.copyOf(mandatoryInputProvider.inputs(l1Ref));
@@ -893,10 +895,10 @@ public final class AppChainEngine implements AutoCloseable {
                 // admission judges with the block's own time. The forward rule is
                 // checked again with the same sample.
                 long now = wallClock.getAsLong();
-                if (parentAheadOfOwnClock(height, now)) {
+                if (parentAheadOfOwnClock(height, now, parentTimestamp)) {
                     return;
                 }
-                timestamp = Math.max(now, timestampOf(tipBlock()));
+                timestamp = Math.max(now, parentTimestamp);
                 candidates = selectMessages(height, timestamp, mandatoryInputs, observationResults);
                 if (candidates.isEmpty()) {
                     return;
@@ -969,8 +971,8 @@ public final class AppChainEngine implements AutoCloseable {
      * True when a fresh block at {@code height}, stamped at least at its parent's time, would lead {@code now} by
      * more than the forward-skew bound; logged once per height.
      */
-    private boolean parentAheadOfOwnClock(long height, long now) {
-        if (timestampOf(tipBlock()) <= now + maxForwardSkewMs) {
+    private boolean parentAheadOfOwnClock(long height, long now, long parentTimestamp) {
+        if (parentTimestamp <= now + maxForwardSkewMs) {
             return false;
         }
         if (clockBehindLoggedHeight != height) {
