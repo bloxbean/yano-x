@@ -126,7 +126,7 @@ class AppChainSnapshotTest {
         // where that resolves to it.
         Path restoreBase = tempDir.resolve("restore");
         java.nio.file.Files.createDirectories(restoreBase);
-        copyDir(snapshotDir, restoreBase.resolve("snap-chain"));
+        restore(snapshotDir, restoreBase.resolve("snap-chain"));
 
         AppChainSubsystem restored = new AppChainSubsystem(config, 42, null, null,
                 restoreBase.toString(), null, log);
@@ -191,7 +191,7 @@ class AppChainSnapshotTest {
 
         Path restoreBase = tempDir.resolve("restore-fx");
         java.nio.file.Files.createDirectories(restoreBase);
-        copyDir(snapshotDir, restoreBase.resolve("snap-chain"));
+        restore(snapshotDir, restoreBase.resolve("snap-chain"), "source-fx");
 
         AppChainConfig targetConfig = AppChainConfig.builder("snap-chain")
                 .signingKeyHex(HexUtil.encodeHexString(KEY_A))
@@ -290,7 +290,7 @@ class AppChainSnapshotTest {
         Path restoreBase = tempDir.resolve("restore-t");
         java.nio.file.Files.createDirectories(restoreBase);
         Path ledgerDir = restoreBase.resolve("snap-chain");
-        copyDir(snapshotDir, ledgerDir);
+        restore(snapshotDir, ledgerDir);
 
         // Flip one byte in a non-empty snapshot data file covered by the manifest.
         // RocksDB checkpoints may contain zero-byte files, and Files.walk() does
@@ -323,7 +323,7 @@ class AppChainSnapshotTest {
         Path restoreBase = tempDir.resolve("restore-n");
         java.nio.file.Files.createDirectories(restoreBase);
         Path ledgerDir = restoreBase.resolve("snap-chain");
-        copyDir(snapshotDir, ledgerDir);
+        restore(snapshotDir, ledgerDir);
 
         // Re-sign the manifest with a key that is NOT in the member set
         byte[] rogueSeed = seed(152);
@@ -361,6 +361,25 @@ class AppChainSnapshotTest {
         String id = source.submit("t", "data".getBytes(StandardCharsets.UTF_8));
         awaitTrue("finalized", () -> source.messageHeight(HexUtil.decodeHexString(id)).isPresent());
         return config;
+    }
+
+    /**
+     * Restore as an operator does (user guide §14.3): copy the snapshot into the store path, then write the store's
+     * cutover marker from the donor's (ADR-068 D7).
+     */
+    private void restore(Path snapshotDir, Path ledgerDir) throws Exception {
+        restore(snapshotDir, ledgerDir, "source");
+    }
+
+    private void restore(Path snapshotDir, Path ledgerDir, String donorBase) throws Exception {
+        copyDir(snapshotDir, ledgerDir);
+        java.io.StringWriter err = new java.io.StringWriter();
+        int code = org.yanoproject.x.framework.runtime.appchain.AppChainCutover.run(new String[]{"adopt",
+                "--store", ledgerDir.toString(), "--from-marker",
+                tempDir.resolve(donorBase).resolve("snap-chain.cutover.json").toString(),
+                "--member", HexUtil.encodeHexString(KeyGenUtil.getPublicKeyFromPrivateKey(KEY_A))},
+                new java.io.PrintWriter(new java.io.StringWriter()), new java.io.PrintWriter(err));
+        assertThat(code).as(err.toString()).isZero();
     }
 
     private static void copyDir(Path src, Path dest) throws Exception {

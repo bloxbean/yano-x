@@ -27,14 +27,17 @@ final class ConsensusCodec {
                     MAX_CERT_NOTICE_BYTES, 4, 128, AppChainConfig.MAX_MEMBERS,
                     AppChainConfig.MAX_FINALITY_CERT_HEADROOM_BYTES);
     /**
-     * The largest body a persisted envelope carries: a re-proposal of a maximal block without its finality
-     * certificate, plus the re-proposal framing (ADR-068 D11, {@code P + 64}).
+     * The largest body a persisted envelope carries: the re-proposal of a cutover's legacy value (ADR-068 D7), a
+     * maximal block without its finality certificate plus a maximal NewView and the re-proposal framing,
+     * {@code P + R(n) + 64} at the largest profile. Every other re-proposal stays within {@code P + 64} (D11).
      */
-    static final int MAX_PERSISTED_PROPOSAL_BYTES = Math.toIntExact(AppChainConfig.MAX_BLOCK_BYTES)
-            - AppChainConfig.MAX_FINALITY_CERT_HEADROOM_BYTES + CertifiedConsensusCodec.REPROPOSE_FRAMING_BYTES;
+    static final int MAX_PERSISTED_PROPOSAL_BYTES = Math.toIntExact(AppChainConfig.MAX_BLOCK_BYTES
+            - AppChainConfig.MAX_FINALITY_CERT_HEADROOM_BYTES
+            + AppChainEngine.newViewReserve(AppChainConfig.MAX_MEMBERS)
+            + CertifiedConsensusCodec.REPROPOSE_FRAMING_BYTES);
     private static final CborStructurePreflight.Limits ENVELOPE_CBOR_LIMITS =
             new CborStructurePreflight.Limits(
-                    Math.toIntExact(AppChainConfig.MAX_BLOCK_BYTES),
+                    MAX_PERSISTED_PROPOSAL_BYTES + 1024,
                     4, 64, 16, MAX_PERSISTED_PROPOSAL_BYTES);
 
     static final String TOPIC_PROPOSE = "~consensus/propose";

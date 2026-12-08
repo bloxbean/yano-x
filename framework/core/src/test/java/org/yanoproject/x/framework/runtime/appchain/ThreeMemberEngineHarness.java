@@ -101,8 +101,29 @@ abstract class ThreeMemberEngineHarness {
             }
         }
         for (AppLedgerStore ledger : ledgers) {
-            ledger.close();
+            if (ledger != null) {
+                ledger.close();
+            }
         }
+    }
+
+    /** The directory of {@code member}'s store. */
+    protected Path storeDir(int member) {
+        return directory.resolve("ledger-" + member);
+    }
+
+    /** Stop {@code member}'s engine and close its store, as a stopped node leaves it. */
+    protected void stopAndClose(int member) throws Exception {
+        stop(member);
+        ledgers.get(member).close();
+        ledgers.set(member, null);
+    }
+
+    /** Open {@code member}'s store again and start a new engine on it (the new build after the cutover). */
+    protected void reopen(int member) {
+        ledgers.set(member, new AppLedgerStore(storeDir(member).toString(), mock(Logger.class),
+                TestStateCommitments.MPF));
+        createEngine(member);
     }
 
     // ------------------------------------------------------------------
@@ -482,6 +503,58 @@ abstract class ThreeMemberEngineHarness {
                     return envelope;
                 }, loggers[member]);
         engineSetup.accept(member, engines[member]);
+    }
+
+    /** The state root {@code member}'s engine computes for {@code block} (re-execution only; nothing is stored). */
+    protected AppBlock withStateRoot(AppBlock block, byte[] root) {
+        return new AppBlock(block.version(), block.chainId(), block.height(), block.consensusContextDigest(),
+                block.view(), block.prevHash(), block.l1Slot(), block.l1BlockHash(), block.timestamp(),
+                block.messagesRoot(), root, block.messages(), block.proposer(), block.justification(), block.cert());
+    }
+
+    protected byte[] stateRootAt(int member, AppBlock block) throws Exception {
+        java.lang.reflect.Method apply = AppChainEngine.class.getDeclaredMethod("applyBlock", AppBlock.class);
+        apply.setAccessible(true);
+        Object applied = apply.invoke(engines[member], block);
+        try {
+            java.lang.reflect.Field result = applied.getClass().getDeclaredField("block");
+            result.setAccessible(true);
+            return ((AppBlock) result.get(applied)).stateRoot();
+        } finally {
+            ((AutoCloseable) applied).close();
+        }
+    }
+
+    /** Messages from A, in pool order, whose height-1 view-0 block from A serializes to exactly {@code size}. */
+    protected List<AppMessage> messagesFillingBlock(long size) {
+        return messagesFillingBlock(size, 63_000);
+    }
+
+    /** As {@link #messagesFillingBlock(long)}, with nine fixed bodies of about {@code body} bytes. */
+    protected List<AppMessage> messagesFillingBlock(long size, int body) {
+        // Ten messages at most (the engine's block message count), each within the 64 KiB message limit.
+        List<AppMessage> fixed = new ArrayList<>();
+        for (int index = 1; index <= 9; index++) {
+            fixed.add(signed(signers.get(A), "orders", new byte[body + index], index));
+        }
+        int padding = 50_000;
+        for (int attempt = 0; attempt < 8; attempt++) {
+            List<AppMessage> all = new ArrayList<>(fixed);
+            all.add(signed(signers.get(A), "orders", new byte[padding], 10));
+            long actual = probeSize(all);
+            if (actual == size) {
+                return all;
+            }
+            padding += Math.toIntExact(size - actual);
+        }
+        throw new AssertionError("could not fill the block exactly");
+    }
+
+    protected long probeSize(List<AppMessage> messages) {
+        AppBlock probe = new AppBlock(AppBlock.BLOCK_VERSION, CHAIN, 1, new byte[32], 0, AppBlock.GENESIS_PREV_HASH,
+                0, new byte[0], System.currentTimeMillis(), AppBlockCodec.messagesRoot(messages), new byte[32],
+                messages, signers.get(A).publicKey(), new byte[0], FinalityCert.empty());
+        return AppBlockCodec.serialize(probe).length;
     }
 
     protected static void await(String what, BooleanSupplier condition) throws InterruptedException {
