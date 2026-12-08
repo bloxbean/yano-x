@@ -179,9 +179,9 @@ final class ObservationRuntime implements AutoCloseable {
     }
 
     /**
-     * Whether due slot-anchored work exists that a block carrying a tick at {@code stableSlot} could advance. A tick
-     * is admissible only above the committed high-water slot, so work at a slot the chain already reached waits for
-     * L1 to advance and is no reason to replace a leader. A committed-state read only.
+     * Whether due slot-anchored work counts against the leader at {@code stableSlot}. It counts only above the
+     * committed high-water slot, so a healthy leader is not voted out over residual work at a slot the chain has
+     * already reached; such work waits at most until the next stable L1 block. A committed-state read only.
      */
     boolean tickWorkDue(long stableSlot) {
         return stableSlot > reader.highWaterSlot() && heartbeatNeeded(stableSlot);

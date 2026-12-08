@@ -5350,7 +5350,10 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                     genericObservationRuntime.heartbeat(stable.slot(), body ->
                             buildDurableGenericObservationInput(ObservationTopics.TICK, body))
                             .ifPresent(message -> {
-                                if (pool.add(message) != AppMsgPool.AddResult.FULL) relay(message);
+                                AppMsgPool.AddResult added = pool.add(message);
+                                if (added != AppMsgPool.AddResult.FULL && added != AppMsgPool.AddResult.STALE) {
+                                    relay(message);
+                                }
                             });
                 } catch (RuntimeException failure) {
                     log.warn("Observation heartbeat deferred (errorType={})", failure.getClass().getName());

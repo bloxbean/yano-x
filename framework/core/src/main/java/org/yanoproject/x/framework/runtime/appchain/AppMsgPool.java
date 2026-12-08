@@ -32,16 +32,16 @@ final class AppMsgPool {
     private record TickEntry(long anchor, String messageId, long retainedUntil) { }
 
     /**
-     * Outcome of {@link #add} — callers surface FULL (backpressure) vs DUPLICATE; STALE only from
-     * {@link #addAboveFloor}.
+     * Outcome of {@link #add} — callers surface FULL (backpressure) vs DUPLICATE; STALE from
+     * {@link #addAboveFloor}, or for an observation tick at or below its sender's committed tick floor.
      */
     enum AddResult { ADDED, FULL, DUPLICATE, STALE }
 
     /**
      * Highest committed observation-tick seq per sender (lowercase hex), raised by {@link #removeFinalized}. Ticks
-     * keep their own replay domain; this lets {@link #addAboveFloor} refuse a tick a block already passed even when
-     * the caller's floor, read before the commit, is stale. Guarded by this pool's monitor; never read from the
-     * ledger here (I1.2c).
+     * keep their own replay domain; every tick insert ({@link #add} and {@link #addAboveFloor}, local heartbeats
+     * included) refuses a tick a block already passed, even when a caller's floor, read before the commit, is
+     * stale. Guarded by this pool's monitor; never read from the ledger here (I1.2c).
      */
     private final LinkedHashMap<String, Long> tickFloors = new LinkedHashMap<>(16, 0.75f, true) {
         @Override
@@ -113,6 +113,10 @@ final class AppMsgPool {
             return AddResult.FULL;
         }
         String sender = HexUtil.encodeHexString(message.getSender());
+        Long committed = tickFloors.get(sender);
+        if (committed != null && message.getSenderSeq() <= committed) {
+            return AddResult.STALE; // a block already carried this sender's tick at this seq or later
+        }
         TickEntry previous = ticksBySender.get(sender);
         // Only the latest hint per member is useful. Retain the dedup watermark
         // briefly after finalization too; changing the envelope seq is no escape.
@@ -161,11 +165,6 @@ final class AppMsgPool {
                 Long cached = floors.get(ByteBuffer.wrap(message.getSender()));
                 if (cached != null) {
                     floor = Math.max(floor, cached);
-                }
-            } else if (ObservationTopics.TICK.equals(message.getTopic()) && message.getSender() != null) {
-                Long committed = tickFloors.get(HexUtil.encodeHexString(message.getSender()));
-                if (committed != null) {
-                    floor = Math.max(floor, committed);
                 }
             }
             if (seq <= floor) {

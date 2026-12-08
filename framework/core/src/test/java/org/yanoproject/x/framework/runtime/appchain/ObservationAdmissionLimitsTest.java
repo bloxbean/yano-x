@@ -120,6 +120,9 @@ class ObservationAdmissionLimitsTest {
         assertThat(pool.addAboveFloor(tick(1, 11, 112), 5)).isEqualTo(AppMsgPool.AddResult.STALE);
         assertThat(pool.addAboveFloor(tick(1, 10, 113), 5)).isEqualTo(AppMsgPool.AddResult.STALE);
         assertThat(pool.addAboveFloor(tick(1, 12, 114), 5)).isEqualTo(AppMsgPool.AddResult.ADDED);
+        // The local heartbeat producer inserts with a plain add: the committed floor applies there too.
+        assertThat(pool.add(tick(1, 9, 116))).isEqualTo(AppMsgPool.AddResult.STALE);
+        assertThat(pool.add(tick(1, 13, 117))).isEqualTo(AppMsgPool.AddResult.ADDED);
         pool.clearFloors(); // a ledger was opened or restored: the committed floors are read again
         assertThat(pool.addAboveFloor(tick(2, 3, 115), 0)).isEqualTo(AppMsgPool.AddResult.ADDED);
     }
