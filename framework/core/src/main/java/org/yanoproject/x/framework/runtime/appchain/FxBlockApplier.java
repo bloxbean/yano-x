@@ -63,6 +63,9 @@ final class FxBlockApplier {
                     store.stateCommitmentIdentity());
             stateGuard.apply(block.height(), candidate);
             AppBlockExecutionContext context = AppBlockExecutionContext.fromValidatedBlock(block);
+            if (store.prefetches()) {
+                context = context.withPrefetch(candidate::prefetch);
+            }
             SystemInputKernel.Result result = kernel.apply(
                     machine, context, candidate, reader, store.observationReader());
             var prepared = candidate.prepare();

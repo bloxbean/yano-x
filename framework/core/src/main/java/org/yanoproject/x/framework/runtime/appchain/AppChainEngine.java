@@ -2246,8 +2246,11 @@ public final class AppChainEngine implements AutoCloseable {
             AuthenticatedSnapshotRuntime.BlockSession snapshotSession = authenticatedSnapshots.isPresent()
                     ? authenticatedSnapshots.orElseThrow().beginBlock(candidate) : null;
             AppStateWriter machineState = snapshotSession != null ? snapshotSession.writer() : candidate;
+            // ADR-067 D6: the machine's read-ahead reaches this block's candidate (advisory; threads > 0 only).
+            AppBlockExecutionContext machineContext = ledger.prefetches()
+                    ? executionContext.withPrefetch(candidate::prefetch) : executionContext;
             systemInputs[0] = systemInputKernel.apply(
-                    stateMachine, executionContext, machineState, fxReader, observationReader);
+                    stateMachine, machineContext, machineState, fxReader, observationReader);
             if (snapshotSession != null) {
                 snapshotSession.execute(batch, block.height());
             }

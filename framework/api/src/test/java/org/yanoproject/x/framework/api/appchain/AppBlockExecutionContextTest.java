@@ -43,6 +43,30 @@ class AppBlockExecutionContextTest {
     }
 
     @Test
+    void prefetchIsAnAdvisoryNoOpUntilTheRuntimeBindsIt() {
+        AppBlock source = block(message(1, "orders", new byte[]{1}), message(2, "documents", new byte[]{2}));
+        AppBlockExecutionContext plain = AppBlockExecutionContext.fromValidatedBlock(source);
+        assertThat(plain.prefetchAvailable()).isFalse();
+        plain.prefetch(List.of(new byte[]{1}));
+        assertThatThrownBy(() -> plain.prefetch(null)).isInstanceOf(NullPointerException.class);
+
+        List<List<byte[]>> seen = new java.util.ArrayList<>();
+        AppBlockExecutionContext bound = plain.withPrefetch(keys -> seen.add(List.copyOf(keys)));
+        assertThat(bound.prefetchAvailable()).isTrue();
+        bound.prefetch(List.of());
+        bound.prefetch(List.of(new byte[]{7}));
+        assertThat(seen).hasSize(1);
+        assertThat(seen.getFirst().getFirst()).isEqualTo(new byte[]{7});
+        // Kept by the runtime's own derivations; dropped by a routed view, whose keys a composite namespaces.
+        assertThat(bound.withOutcomes(new OutcomeBuffer(source.height()), "machine").prefetchAvailable()).isTrue();
+        assertThat(bound.withOutcomes(new OutcomeBuffer(source.height()), "machine").withOutcomeSource("component")
+                .prefetchAvailable()).isTrue();
+        assertThat(bound.withPayloadViews(Map.of()).prefetchAvailable()).isTrue();
+        assertThat(bound.routeToMessageIndexes(List.of(0)).prefetchAvailable()).isFalse();
+        assertThatThrownBy(() -> plain.withPrefetch(null)).isInstanceOf(NullPointerException.class);
+    }
+
+    @Test
     void routedViewRetainsOriginalBlockIdentityAndIndexes() {
         L1Observation observation = observation("epoch", 10, 2);
         AppBlock source = block(

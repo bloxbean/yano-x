@@ -1107,9 +1107,9 @@ yano:
 
 | Value | Effect |
 |---|---|
-| `0` (default) | Today's serial code. The MPF state flush applies a block's writes one key at a time. |
+| `0` (default) | Today's serial code. The MPF state flush applies a block's writes one key at a time, and nothing is read ahead. |
 | `1` | The parallel code paths run on the block's own thread only. |
-| `n > 1` | The MPF flush updates the state trie's 16 top-level subtrees on a pool of `n - 1` worker threads plus the block's own thread. Values above the host's processor count are capped at it. |
+| `n > 1` | The MPF flush updates the state trie's 16 top-level subtrees on a pool of `n - 1` worker threads plus the block's own thread. While a block runs, the pool's workers also read ahead the state keys the state machine says it will read (the payments ledger names each intent's accounts, balances, grant and used marker), so the machine finds them in memory. Values above the host's processor count are capped at it. |
 
 The setting is node-local. It is in no digest (consensus profile, settings,
 capability manifest, genesis), it changes no state root, proof or block, and

@@ -572,12 +572,16 @@ final class PaymentsHarness {
         AppBlock block = new AppBlock(AppBlock.BLOCK_VERSION, CHAIN, height, prevHash, 0, new byte[0], timestamp,
                 AppBlockCodec.messagesRoot(appMessages), new byte[32], appMessages, sender, FinalityCert.empty());
         prevHash = AppBlockCodec.blockHash(block);
-        AppBlockExecutionContext context = withOutcomes(AppBlockExecutionContext.fromValidatedBlock(block));
+        AppBlockExecutionContext outcomes = withOutcomes(AppBlockExecutionContext.fromValidatedBlock(block));
+        AppBlockExecutionContext context = prefetch == null ? outcomes : outcomes.withPrefetch(prefetch);
         run(context, appMessages, (target, writer, emitter) -> {
             target.apply(context, writer, emitter);
             if (componentMode && target == machine) decideIntents(target, context, writer, emitter, componentId);
         });
     }
+
+    /** ADR-067 D6: when set, each block's context binds read-ahead to it, as the runtime binds the candidate's. */
+    java.util.function.Consumer<java.util.Collection<byte[]>> prefetch;
 
     /** ADR-066 D8: a payments component's settings; its intents are decided by the kernel, as the workflow does. */
     final boolean componentMode;

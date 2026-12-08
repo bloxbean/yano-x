@@ -80,6 +80,7 @@ public final class StateMachineConformance {
     private final long restartAtHeight;
     private final long snapshotAtHeight;
     private final List<StateProbe> stateProbes;
+    private final int[] parallelThreads;
 
     /** Deterministic command generator: same (height, index, seeded random) → same body. */
     @FunctionalInterface
@@ -144,6 +145,7 @@ public final class StateMachineConformance {
         this.restartAtHeight = builder.restartAtHeight;
         this.snapshotAtHeight = builder.snapshotAtHeight;
         this.stateProbes = builder.stateProbes;
+        this.parallelThreads = builder.parallelThreads.clone();
     }
 
     public static Builder builder(AppStateMachineProvider provider) {
@@ -192,6 +194,7 @@ public final class StateMachineConformance {
         private long restartAtHeight = -1; // default: mid-corpus
         private long snapshotAtHeight = -1;
         private List<StateProbe> stateProbes = List.of();
+        private int[] parallelThreads = {0};
 
         private Builder(AppStateMachineProvider provider) {
             this.provider = provider;
@@ -222,6 +225,19 @@ public final class StateMachineConformance {
          * checkpoint as a fresh ledger, recreates the machine, and continues.
          */
         public Builder snapshotAtHeight(long value) { this.snapshotAtHeight = value; return this; }
+        /**
+         * ADR-067 parity: run {@code r} applies the corpus with {@code execution.parallel.threads =
+         * threads[r % threads.length]} (the parallel flush and read-ahead), so its outcomes are compared with runs at
+         * other thread counts. Default: every run at {@code 0}, today's serial paths.
+         */
+        public Builder parallelThreads(int... threads) {
+            if (threads.length == 0) throw new IllegalArgumentException("at least one thread count");
+            for (int count : threads) {
+                if (count < 0) throw new IllegalArgumentException("thread count must not be negative");
+            }
+            this.parallelThreads = threads.clone();
+            return this;
+        }
         /** Capture one exact state leaf after every commit and compare it across all runs. */
         public Builder stateProbe(String name, byte[] key) {
             List<StateProbe> updated = new ArrayList<>(stateProbes);
@@ -290,12 +306,12 @@ public final class StateMachineConformance {
                         : -1;
                 outcomesPerRun.add(applyCorpus(provider, settings, chainId, member, corpus,
                         workDir.resolve("run-" + run), restartAt, -1, stateProbes,
-                        messagesPerBlock));
+                        messagesPerBlock, parallelThreads[run % parallelThreads.length]));
             }
             if (snapshotAtHeight > 0) {
                 outcomesPerRun.add(applyCorpus(provider, settings, chainId, member, corpus,
                         workDir.resolve("snapshot-run"), -1, snapshotAtHeight, stateProbes,
-                        messagesPerBlock));
+                        messagesPerBlock, parallelThreads[runs % parallelThreads.length]));
             }
         } catch (Exception e) {
             throw new RuntimeException("Conformance harness failed", e);
@@ -398,12 +414,15 @@ public final class StateMachineConformance {
                                                         Path dir, long restartAt,
                                                         long snapshotAt,
                                                         List<StateProbe> stateProbes,
-                                                        int maxBlockMessages) throws Exception {
+                                                        int maxBlockMessages,
+                                                        int threads) throws Exception {
         Map<Long, HeightOutcome> outcomes = new LinkedHashMap<>();
+        ParallelExecution parallel = threads == 0 ? ParallelExecution.SERIAL : new ParallelExecution(threads);
         AppChainConsensusProfile profile = profileFor(
                 chainId, settings, Math.max(1, maxBlockMessages));
         StateCommitmentIdentity stateIdentity = StateCommitmentIdentity.fromSettings(settings);
         AppLedgerStore store = new AppLedgerStore(dir.toString(), log, stateIdentity);
+        store.useParallelExecution(parallel);
         try {
             new ConsensusProfileGuard(profile).verifyRetained(store, chainId);
             new StateCommitmentGuard(stateIdentity).verifyRetained(store, chainId);
@@ -415,6 +434,7 @@ public final class StateMachineConformance {
                     // Kill-and-reopen replay: crash recovery must not change roots
                     store.close();
                     store = new AppLedgerStore(dir.toString(), log, stateIdentity);
+                    store.useParallelExecution(parallel);
                     new ConsensusProfileGuard(profile).verifyRetained(store, chainId);
                     new StateCommitmentGuard(stateIdentity).verifyRetained(store, chainId);
                     machine = provider.create(
@@ -426,6 +446,7 @@ public final class StateMachineConformance {
                     store.createSnapshot(checkpoint.toString());
                     store.close();
                     store = new AppLedgerStore(checkpoint.toString(), log, stateIdentity);
+                    store.useParallelExecution(parallel);
                     new ConsensusProfileGuard(profile).verifyRetained(store, chainId);
                     new StateCommitmentGuard(stateIdentity).verifyRetained(store, chainId);
                     machine = provider.create(
@@ -438,6 +459,7 @@ public final class StateMachineConformance {
             }
         } finally {
             store.close();
+            if (parallel != ParallelExecution.SERIAL) parallel.close();
         }
         return outcomes;
     }
@@ -621,12 +643,12 @@ public final class StateMachineConformance {
                 Path workDir = Files.createTempDirectory("appchain-upgrade-conformance");
                 Map<Long, HeightOutcome> baseline = applyCorpus(oldProvider, baseSettings, chainId, member,
                         corpus, workDir.resolve("baseline"), -1, -1, List.of(),
-                        messagesPerBlock);
+                        messagesPerBlock, 0);
                 List<Map<Long, HeightOutcome>> newRuns = new ArrayList<>();
                 for (int run = 0; run < runs; run++) {
                     newRuns.add(applyCorpus(newProvider, upgraded, chainId, member, corpus,
                             workDir.resolve("upgraded-" + run), -1, -1, List.of(),
-                            messagesPerBlock));
+                            messagesPerBlock, 0));
                 }
                 // Exercise crash recovery on both sides of the boundary. A restart
                 // point is the last committed height before reopen, so A-1 reopens
@@ -642,7 +664,7 @@ public final class StateMachineConformance {
                 for (long restartAt : restartPoints) {
                     newRuns.add(applyCorpus(newProvider, upgraded, chainId, member, corpus,
                             workDir.resolve("upgraded-restart-" + restartRun++), restartAt, -1,
-                            List.of(), messagesPerBlock));
+                            List.of(), messagesPerBlock, 0));
                 }
                 // Replay stability below the activation: new version vs OLD baseline
                 List<Map<Long, HeightOutcome>> vsBaseline = new ArrayList<>();

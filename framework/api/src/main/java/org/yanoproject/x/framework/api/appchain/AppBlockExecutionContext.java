@@ -10,6 +10,7 @@ import org.yanoproject.x.framework.api.appchain.transition.AfterCommitEvents;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -17,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Consumer;
 
 /**
  * Immutable, block-scoped input to one deterministic state-machine transition.
@@ -40,6 +42,8 @@ public final class AppBlockExecutionContext {
     private final String outcomeSource;
     /** True once a composite re-scoped the source: a view can be re-scoped only once, from the runtime's. */
     private final boolean outcomeScoped;
+    /** ADR-067 D6: the block candidate's read-ahead, bound by the runtime when it reads ahead; null otherwise. */
+    private final Consumer<Collection<byte[]>> prefetcher;
 
     private AppBlockExecutionContext(
             AppBlock block,
@@ -49,7 +53,8 @@ public final class AppBlockExecutionContext {
             AfterCommitEvents.Subscription afterCommit,
             OutcomeBuffer outcomeBuffer,
             String outcomeSource,
-            boolean outcomeScoped
+            boolean outcomeScoped,
+            Consumer<Collection<byte[]>> prefetcher
     ) {
         // Only the full-view factory introduces a block. Routed views share
         // that already-snapshotted value and therefore cannot observe caller
@@ -84,6 +89,7 @@ public final class AppBlockExecutionContext {
         this.outcomeBuffer = outcomeBuffer;
         this.outcomeSource = outcomeSource;
         this.outcomeScoped = outcomeScoped;
+        this.prefetcher = prefetcher;
     }
 
     /**
@@ -110,7 +116,7 @@ public final class AppBlockExecutionContext {
             observations.add(new SequencedL1Observation(
                     index, message.getMessageId(), observation));
         }
-        return new AppBlockExecutionContext(safeBlock, indexes, observations, Map.of(), null, null, null, false);
+        return new AppBlockExecutionContext(safeBlock, indexes, observations, Map.of(), null, null, null, false, null);
     }
 
     /**
@@ -129,7 +135,7 @@ public final class AppBlockExecutionContext {
             copy.put(index, view);
         });
         return new AppBlockExecutionContext(block, visibleMessageIndexes, l1Observations, copy, afterCommit,
-                outcomeBuffer, outcomeSource, outcomeScoped);
+                outcomeBuffer, outcomeSource, outcomeScoped, prefetcher);
     }
 
     public AppBlock block() {
@@ -151,6 +157,8 @@ public final class AppBlockExecutionContext {
     /**
      * Create a restricted route over this same globally authenticated block.
      * Indexes are global, ordered, unique, and must already be visible here.
+     * A routed view starts without {@linkplain #prefetch prefetch}: a composite component's keys are namespaced, so
+     * the candidate's keys are not the ones it would name.
      */
     public AppBlockExecutionContext routeToMessageIndexes(List<Integer> originalIndexes) {
         List<Integer> indexes = List.copyOf(Objects.requireNonNull(
@@ -171,7 +179,7 @@ public final class AppBlockExecutionContext {
                         indexes, observation.originalMessageIndex()) >= 0)
                 .toList();
         return new AppBlockExecutionContext(block, indexes, observations, payloadViews, null,
-                outcomeBuffer, outcomeSource, outcomeScoped);
+                outcomeBuffer, outcomeSource, outcomeScoped, null);
     }
 
     /**
@@ -182,7 +190,8 @@ public final class AppBlockExecutionContext {
      */
     public AppBlockExecutionContext withAfterCommitSubscription(AfterCommitEvents.Subscription subscription) {
         return new AppBlockExecutionContext(block, visibleMessageIndexes, l1Observations, payloadViews,
-                Objects.requireNonNull(subscription, "subscription"), outcomeBuffer, outcomeSource, outcomeScoped);
+                Objects.requireNonNull(subscription, "subscription"), outcomeBuffer, outcomeSource, outcomeScoped,
+                prefetcher);
     }
 
     /**
@@ -214,7 +223,7 @@ public final class AppBlockExecutionContext {
             throw new IllegalArgumentException("outcome buffer height differs from the block height");
         }
         return new AppBlockExecutionContext(block, visibleMessageIndexes, l1Observations, payloadViews,
-                afterCommit, buffer, OutcomeRecordV1.requireSource(source), false);
+                afterCommit, buffer, OutcomeRecordV1.requireSource(source), false, prefetcher);
     }
 
     /**
@@ -230,7 +239,7 @@ public final class AppBlockExecutionContext {
             throw new IllegalStateException("outcome source already scoped to " + outcomeSource);
         }
         return new AppBlockExecutionContext(block, visibleMessageIndexes, l1Observations, payloadViews,
-                afterCommit, outcomeBuffer, OutcomeRecordV1.requireSource(source), true);
+                afterCommit, outcomeBuffer, OutcomeRecordV1.requireSource(source), true, prefetcher);
     }
 
     /** The after-commit subscriptions of this component and block; empty outside a subscribing composite. */
@@ -244,6 +253,38 @@ public final class AppBlockExecutionContext {
 
     public Optional<SequencedL1Observation> l1ObservationAt(int originalMessageIndex) {
         return Optional.ofNullable(l1ObservationsByIndex.get(originalMessageIndex));
+    }
+
+    /**
+     * ADR-067 D6: advises the state backend that this block is about to read {@code keys}, so it can read their base
+     * values ahead, in parallel with the machine. Advisory only: it need not wait for the reads, never fails the
+     * block, and never changes what a read returns, so a machine's outputs are the same whether it calls it or not.
+     * Without a backend that reads ahead (a context built outside the runtime, a routed view, or a node at
+     * {@code execution.parallel.threads = 0}) it does nothing. The keys are copied before it returns. Call it from
+     * {@code apply} on the thread that applies the block, like every read and write of the block's state.
+     */
+    public void prefetch(Collection<byte[]> keys) {
+        Objects.requireNonNull(keys, "keys");
+        if (prefetcher != null && !keys.isEmpty()) {
+            prefetcher.accept(keys);
+        }
+    }
+
+    /**
+     * Whether {@link #prefetch} reaches a backend that reads ahead. A machine may skip computing the keys when it
+     * does not; the answer is node-local and must never change a machine's outputs.
+     */
+    public boolean prefetchAvailable() {
+        return prefetcher != null;
+    }
+
+    /**
+     * Runtime only: the same view with {@link #prefetch} bound to the block's candidate state
+     * ({@code CandidateState.prefetch}).
+     */
+    public AppBlockExecutionContext withPrefetch(Consumer<Collection<byte[]>> prefetcher) {
+        return new AppBlockExecutionContext(block, visibleMessageIndexes, l1Observations, payloadViews, afterCommit,
+                outcomeBuffer, outcomeSource, outcomeScoped, Objects.requireNonNull(prefetcher, "prefetcher"));
     }
 
     private static AppBlock snapshot(AppBlock block) {

@@ -264,6 +264,16 @@ public final class AppLedgerStore implements AutoCloseable {
         }
     }
 
+    /** Whether this ledger's candidates read ahead on {@code prefetch} (ADR-067 D6): MPF with {@code threads > 0}. */
+    boolean prefetches() {
+        return stateBackend instanceof MpfAuthenticatedStateBackend mpf && mpf.prefetches();
+    }
+
+    /** {@code [keys queued, keys read ahead, reads a read cache answered]} of this ledger's MPF candidates. */
+    long[] prefetchCounts() {
+        return stateBackend instanceof MpfAuthenticatedStateBackend mpf ? mpf.prefetchCounts() : new long[3];
+    }
+
     /** {@code [batch flushes, flush fallbacks]} of this ledger's MPF candidates; zeros for other profiles. */
     long[] parallelFlushCounts() {
         return stateBackend instanceof MpfAuthenticatedStateBackend mpf
