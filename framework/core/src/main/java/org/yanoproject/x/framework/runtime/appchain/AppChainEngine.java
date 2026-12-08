@@ -956,20 +956,27 @@ public final class AppChainEngine implements AutoCloseable {
         }
         // Sender-seq replay floor (I1.2): drop stale seqs; with enforcement on,
         // also keep per-sender seqs strictly increasing WITHIN the block so an
-        // honest proposer never builds a block enforcing followers would reject
+        // honest proposer never builds a block enforcing followers would reject.
+        // Only the committed floor makes a message stale. A seq at or below a
+        // floor raised earlier in THIS block is merely deferred: it stays pooled,
+        // because the message that raised the floor may still be refused below.
+        Map<String, Long> committedFloor = new HashMap<>();
         Map<String, Long> senderFloor = new HashMap<>();
         candidates.removeIf(m -> {
             if (m.getSenderSeq() <= 0) {
                 return false;
             }
             String senderHex = AppLedgerStore.senderSeqDomain(m);
-            long floor = senderFloor.computeIfAbsent(senderHex,
+            long committed = committedFloor.computeIfAbsent(senderHex,
                     h -> ledger.senderSeq(m));
-            if (m.getSenderSeq() <= floor) {
+            if (m.getSenderSeq() <= committed) {
                 AppMessageLog.LOG.info("Message {} dropped: stale sender-seq {} (floor {})",
-                        m.getMessageIdHex(), m.getSenderSeq(), floor);
+                        m.getMessageIdHex(), m.getSenderSeq(), committed);
                 pool.remove(List.of(m));
                 return true;
+            }
+            if (m.getSenderSeq() <= senderFloor.getOrDefault(senderHex, committed)) {
+                return true; // deferred to a later block; not pruned from the pool
             }
             if (config.enforceSenderSeq()) {
                 senderFloor.put(senderHex, m.getSenderSeq());
