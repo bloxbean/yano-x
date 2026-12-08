@@ -848,6 +848,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         ProposalAdmission admission = chainEngine != null ? chainEngine.proposalAdmission() : null;
         status.put("admissionPrePasses", admission != null ? admission.prePasses() : 0L);
         status.put("admissionPrePassFailures", admission != null ? admission.prePassFailures() : 0L);
+        status.put("admissionReused", admission != null ? admission.reused() : 0L);
         status.put("workerTasks", parallel.workerTasks());
         status.put("rejectedTasks", parallel.rejectedTasks());
         return status;

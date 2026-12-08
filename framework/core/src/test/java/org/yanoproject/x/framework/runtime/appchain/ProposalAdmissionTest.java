@@ -42,6 +42,10 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.SplittableRandom;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -216,6 +220,13 @@ class ProposalAdmissionTest {
 
     @Test
     void aVerdictThatAlwaysThrowsThrowsAtTheSamePointAsSerial() {
+        alwaysThrowing("state");
+        alwaysThrowing("stack");
+    }
+
+    private void alwaysThrowing(String kind) {
+        // A StackOverflowError is a message's failure, not a JVM-fatal one: it is judged again at its serial position.
+        Class<? extends Throwable> type = kind.equals("state") ? IllegalStateException.class : StackOverflowError.class;
         SplittableRandom random = new SplittableRandom(69);
         List<AppMessage> candidates = candidates(random, 90);
         // The 20th message whose machine admission the serial loop reaches.
@@ -227,21 +238,105 @@ class ProposalAdmissionTest {
         AppMessage poisoned = reached.get(20);
         ProposalAdmission.Machine machine = message -> {
             if (Arrays.equals(message.getMessageId(), poisoned.getMessageId())) {
-                throw new IllegalStateException("state unavailable");
+                if (kind.equals("state")) {
+                    throw new IllegalStateException("state unavailable");
+                }
+                throw new StackOverflowError("state unavailable");
             }
             return machineVerdict(message);
         };
         List<Event> serialEvents = new ArrayList<>();
         assertThatThrownBy(() -> new ProposalAdmission(ParallelExecution.SERIAL)
                 .admit(new ArrayList<>(candidates), judge, machine, recorder(serialEvents)))
-                .isInstanceOf(IllegalStateException.class).hasMessage("state unavailable");
+                .isInstanceOf(type).hasMessage("state unavailable");
         for (int threads : THREADS) {
             List<Event> events = new ArrayList<>();
-            assertThatThrownBy(() -> new ProposalAdmission(pool(threads), 1)
-                    .admit(new ArrayList<>(candidates), judge, machine, recorder(events)))
-                    .isInstanceOf(IllegalStateException.class).hasMessage("state unavailable");
+            ProposalAdmission admission = new ProposalAdmission(pool(threads), 1);
+            assertThatThrownBy(() -> admission.admit(new ArrayList<>(candidates), judge, machine, recorder(events)))
+                    .isInstanceOf(type).hasMessage("state unavailable");
             assertThat(events).as("refusals before the failing candidate").isEqualTo(serialEvents);
+            assertThat(admission.prePassFailures()).as("counted as a pre-pass failure").isOne();
         }
+    }
+
+    @Test
+    void aStackOverflowInThePrePassIsJudgedAgainInPlace() {
+        List<AppMessage> candidates = candidates(new SplittableRandom(73), 100);
+        Selection reference = reference(candidates, ProposalAdmissionTest::machineVerdict);
+        for (int threads : THREADS) {
+            Set<String> overflowed = ConcurrentHashMap.newKeySet();
+            ProposalAdmission.Machine machine = message -> {
+                if (Math.floorMod(Arrays.hashCode(message.getMessageId()), 5) == 0
+                        && overflowed.add(message.getMessageIdHex())) {
+                    throw new StackOverflowError("deep message");
+                }
+                return machineVerdict(message);
+            };
+            ProposalAdmission admission = new ProposalAdmission(pool(threads), 1);
+            assertThat(select(admission, candidates, machine)).isEqualTo(reference);
+            assertThat(overflowed).isNotEmpty();
+            assertThat(admission.prePassFailures()).isEqualTo(overflowed.size());
+        }
+    }
+
+    /**
+     * Codex: a helper the pool accepted is joined even when a later submission fails (here an error creating the next
+     * thread). The failure propagates only once no helper is running, and no judge or machine call happens after.
+     */
+    @Test
+    void aFailedSubmissionJoinsTheAcceptedHelpersFirst() throws Exception {
+        failedSubmission("error");
+        failedSubmission("exception");
+    }
+
+    private void failedSubmission(String kind) throws Exception {
+        List<AppMessage> candidates = candidates(new SplittableRandom(74), 120);
+        AtomicInteger inFlight = new AtomicInteger();
+        AtomicInteger calls = new AtomicInteger();
+        CountDownLatch helperWorking = new CountDownLatch(1);
+        ProposalAdmission.Judge slowJudge = (message, earlier) -> {
+            inFlight.incrementAndGet();
+            calls.incrementAndGet();
+            helperWorking.countDown();
+            try {
+                Thread.sleep(20);
+                return judge.judge(message, earlier);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(interrupted);
+            } finally {
+                inFlight.decrementAndGet();
+            }
+        };
+        List<Thread> started = new ArrayList<>();
+        Executor acceptsOneThenFails = task -> {
+            if (!started.isEmpty()) {
+                if (kind.equals("error")) {
+                    throw new OutOfMemoryError("unable to create native thread");
+                }
+                throw new IllegalStateException("executor broken");
+            }
+            Thread helper = new Thread(task, "admission-test-helper");
+            started.add(helper);
+            helper.start();
+            try {
+                // The next submission fails while this helper is judging a candidate.
+                assertThat(helperWorking.await(5, TimeUnit.SECONDS)).isTrue();
+            } catch (InterruptedException interrupted) {
+                throw new IllegalStateException(interrupted);
+            }
+        };
+        ProposalAdmission admission = new ProposalAdmission(4, () -> acceptsOneThenFails, 1);
+        assertThatThrownBy(() -> admission.admit(new ArrayList<>(candidates), slowJudge,
+                ProposalAdmissionTest::machineVerdict, recorder(new ArrayList<>())))
+                .isInstanceOf(kind.equals("error") ? OutOfMemoryError.class : IllegalStateException.class);
+        assertThat(started).hasSize(1);
+        assertThat(inFlight).as("no verdict in flight once admit has thrown").hasValue(0);
+        int after = calls.get();
+        started.getFirst().join(5_000);
+        assertThat(started.getFirst().isAlive()).isFalse();
+        assertThat(calls).as("no claim after admit has thrown").hasValue(after);
+        assertThat(after).as("only the helper judged; the caller never claimed").isOne();
     }
 
     @Test

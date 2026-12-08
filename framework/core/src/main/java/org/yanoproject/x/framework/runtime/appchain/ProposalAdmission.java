@@ -39,12 +39,24 @@ import java.util.function.Supplier;
  *   <li>its statement is already in the block (the in-place judge refuses it as a replay);</li>
  *   <li>the pre-pass judge refused it and the block already holds statements (a replay refusal may come first).</li>
  * </ul>
- * <p>So the kept list, its order, the reported refusals and their codes are those of the serial path.</p>
+ * <p>So, for deterministic verdicts, the kept list, its order, the reported refusals and their codes are those of
+ * the serial path. A pre-pass verdict that threw (a transient state read failure, say) is not a verdict: the ordered
+ * loop computes it again in place, where a second failure propagates at the candidate's serial position. A failure that
+ * would have aborted a serial selection may therefore succeed on retry. A candidate judged in place after its pre-pass
+ * (a replayed write, say) costs one more judge and one more {@code validateForBlock} call, which the machine contract
+ * allows: admission is side-effect free.</p>
+ *
+ * <p>Admission verdicts are a selection-time snapshot, as on the serial path: each judges against the committed state
+ * and the machine's live view (membership, say) when it runs. Members re-validate in apply, so a verdict made stale by
+ * a change during selection at worst becomes a refusal there.</p>
  */
 final class ProposalAdmission {
     private static final Logger log = LoggerFactory.getLogger(ProposalAdmission.class);
 
-    /** Fewer eligible candidates than this are judged on the calling thread alone (ADR-067 D11 {@code min-run}). */
+    /**
+     * Fewer eligible candidates than this are judged on the calling thread alone (ADR-067 D11 {@code min-run}). A
+     * constant until {@code min-run} becomes a node setting.
+     */
     static final int MIN_CANDIDATES = 64;
 
     /** The topic judge against the parent state, given the statements kept earlier in the block. */
@@ -70,7 +82,10 @@ final class ProposalAdmission {
     private record Prejudged(TopicRegistryKernel.Verdict verdict, AdmissionResult machine) {
     }
 
-    private final ParallelExecution parallel;
+    /** Threads per pre-pass, the caller included; {@code 0} is serial. */
+    private final int threads;
+    /** The pool's executor at each pre-pass; it rejects a task when no worker is idle. */
+    private final Supplier<Executor> executor;
     private final int minCandidates;
     private final AtomicLong prePasses = new AtomicLong();
     private final AtomicLong prePassFailures = new AtomicLong();
@@ -81,15 +96,18 @@ final class ProposalAdmission {
     }
 
     ProposalAdmission(ParallelExecution parallel, int minCandidates) {
-        this.parallel = Objects.requireNonNull(parallel, "parallel");
-        if (minCandidates < 1) {
-            throw new IllegalArgumentException("minCandidates must be positive: " + minCandidates);
-        }
-        this.minCandidates = minCandidates;
+        this(Objects.requireNonNull(parallel, "parallel").threads(), parallel::executor, minCandidates);
     }
 
-    ParallelExecution parallel() {
-        return parallel;
+    /** With {@code executor} in place of the node's pool; a seam for submission-failure tests. */
+    ProposalAdmission(int threads, Supplier<Executor> executor, int minCandidates) {
+        if (threads < 0 || minCandidates < 1) {
+            throw new IllegalArgumentException("invalid admission bounds: threads " + threads + ", minCandidates "
+                    + minCandidates);
+        }
+        this.threads = threads;
+        this.executor = Objects.requireNonNull(executor, "executor");
+        this.minCandidates = minCandidates;
     }
 
     /** Blocks whose candidates went through the parallel pre-pass. */
@@ -113,7 +131,7 @@ final class ProposalAdmission {
      */
     void admit(List<AppMessage> candidates, Judge judge, Machine machine, Refusals refusals) {
         Set<String> statementsInBlock = new HashSet<>();
-        Prejudged[] prejudged = parallel.enabled() ? prePass(candidates, judge, machine) : null;
+        Prejudged[] prejudged = threads > 0 ? prePass(candidates, judge, machine) : null;
         if (prejudged == null) {
             candidates.removeIf(m -> !judgeInPlace(m, judge, machine, refusals, statementsInBlock));
             return;
@@ -192,8 +210,8 @@ final class ProposalAdmission {
 
     /**
      * The pre-pass over the eligible candidates on the node's pool, the calling thread included; null when there are
-     * too few of them. A candidate whose verdicts threw has no entry. A JVM-fatal error propagates once every helper
-     * has stopped.
+     * too few of them. A candidate whose verdicts threw has no entry. A JVM-fatal error, and a failure to submit a
+     * helper, propagate once every helper that was started has stopped.
      */
     private Prejudged[] prePass(List<AppMessage> candidates, Judge judge, Machine machine) {
         int[] eligible = new int[candidates.size()];
@@ -230,19 +248,24 @@ final class ProposalAdmission {
             }
         };
         List<FutureTask<Void>> helpers = new ArrayList<>();
-        Executor executor = parallel.executor();
-        for (int helper = 1; helper < parallel.threads() && helper < total; helper++) {
-            FutureTask<Void> task = new FutureTask<>(work, null);
-            try {
-                executor.execute(task);
-            } catch (RejectedExecutionException busy) {
-                break; // no idle worker: the calling thread keeps the rest
-            }
-            helpers.add(task);
-        }
+        boolean completed = false;
         try {
+            Executor pool = executor.get();
+            for (int helper = 1; helper < threads && helper < total; helper++) {
+                FutureTask<Void> task = new FutureTask<>(work, null);
+                try {
+                    pool.execute(task);
+                } catch (RejectedExecutionException busy) {
+                    break; // no idle worker: the calling thread keeps the rest
+                }
+                helpers.add(task); // accepted: joined below whatever happens next
+            }
             work.run();
+            completed = true;
         } finally {
+            if (!completed) {
+                stop.set(true); // a submission failed: no new claims, then wait for every accepted helper
+            }
             joinAll(helpers, stop);
         }
         Throwable fatalFailure = fatal.get();
@@ -283,8 +306,13 @@ final class ProposalAdmission {
         }
     }
 
+    /**
+     * A failure that ends the pre-pass. A {@link StackOverflowError} is not one: a message can cause it, and it depends
+     * on the thread's stack, so the candidate is judged again in place and throws, if at all, at its serial position.
+     */
     @SuppressWarnings("removal")
     private static boolean jvmFatal(Throwable failure) {
-        return failure instanceof VirtualMachineError || failure instanceof ThreadDeath;
+        return failure instanceof VirtualMachineError && !(failure instanceof StackOverflowError)
+                || failure instanceof ThreadDeath;
     }
 }
