@@ -100,6 +100,13 @@ public final class AppLedgerStore implements AutoCloseable {
     /** CCL's temporary MPF GC mark sets: {@code __vds_gc_marks_<digits>}, and 0.8.0-pre6's {@code marks_<nanoTime>}. */
     private static final List<String> CF_MPF_GC_MARKS_PREFIXES = List.of("__vds_gc_marks_", "marks_");
     private static final int STANDARD_COLUMN_FAMILY_COUNT = 21;
+    /**
+     * Total write-ahead-log size above which RocksDB flushes the column families that hold the oldest log. The 21
+     * column families share one log, and a log file is kept until every family with data in it has flushed, so a
+     * rarely written family would otherwise keep gigabytes of logs alive (RocksDB's default limit is four times the
+     * total memtable size).
+     */
+    static final long MAX_TOTAL_WAL_BYTES = 512L * 1024 * 1024;
 
     private static final byte[] KEY_TIP_HEIGHT = "tip_height".getBytes(StandardCharsets.UTF_8);
     private static final byte[] KEY_TIP_HASH = "tip_hash".getBytes(StandardCharsets.UTF_8);
@@ -168,7 +175,8 @@ public final class AppLedgerStore implements AutoCloseable {
         new File(path).mkdirs();
         DBOptions openedOptions = new DBOptions()
                 .setCreateIfMissing(true)
-                .setCreateMissingColumnFamilies(true);
+                .setCreateMissingColumnFamilies(true)
+                .setMaxTotalWalSize(MAX_TOTAL_WAL_BYTES);
         RocksDB openedDb;
         try (ColumnFamilyOptions defaultCfOptions = new ColumnFamilyOptions();
              ColumnFamilyOptions mpfCfOptions = new ColumnFamilyOptions()
