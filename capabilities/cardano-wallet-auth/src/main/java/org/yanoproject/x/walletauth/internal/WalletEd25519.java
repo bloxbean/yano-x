@@ -5,7 +5,9 @@ import com.bloxbean.cardano.client.crypto.api.impl.BouncyCastleEd25519Verifier;
 import com.bloxbean.cardano.client.crypto.api.impl.EdDSASigningProvider;
 
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Map;
+import java.util.function.Supplier;
 
 /**
  * The pinned Ed25519 acceptance rule for wallet and session signatures (ADR-059 D13 §1), the same
@@ -18,6 +20,17 @@ public final class WalletEd25519 {
     private static final SigningProvider ED25519 = new EdDSASigningProvider(new BouncyCastleEd25519Verifier());
     /** Outcomes of this rule computed ahead of the ordered checks, visible to {@link #verify} on the bound thread. */
     private static final ScopedValue<Map<Check, Boolean>> AHEAD = ScopedValue.newInstance();
+    /** Verdicts already computed inside {@link #verifyingEachOnce}, for the rest of that scope on the bound thread. */
+    private static final ScopedValue<Memo> MEMO = ScopedValue.newInstance();
+
+    /** One check of the rule; an exception is no verdict. */
+    @FunctionalInterface
+    public interface Verifier {
+        boolean verify(byte[] signature, byte[] message, byte[] publicKey);
+    }
+
+    private record Memo(Map<Check, Boolean> verdicts, Verifier verifier) {
+    }
 
     /**
      * One signature check, compared by the contents of its three byte arrays. Its order (lexicographic over the
@@ -51,7 +64,8 @@ public final class WalletEd25519 {
     /**
      * Whether the rule accepts the signature. Inside {@link #withOutcomes} an outcome computed ahead for exactly these
      * bytes is returned instead of computing it again; it is the same outcome, because the rule is a pure function of
-     * the bytes.
+     * the bytes. Inside {@link #verifyingEachOnce} a verdict computed earlier in the scope for exactly these bytes is
+     * returned the same way.
      */
     public static boolean verify(byte[] signature, byte[] message, byte[] publicKey) {
         if (signature == null || signature.length != 64 || message == null
@@ -62,7 +76,37 @@ public final class WalletEd25519 {
             Boolean ahead = AHEAD.get().get(new Check(signature, message, publicKey));
             if (ahead != null) return ahead;
         }
+        if (MEMO.isBound()) {
+            Memo memo = MEMO.get();
+            Check check = new Check(signature.clone(), message.clone(), publicKey.clone());
+            Boolean known = memo.verdicts().get(check);
+            if (known != null) return known;
+            boolean verdict;
+            try {
+                verdict = memo.verifier().verify(signature, message, publicKey);
+            } catch (Exception | LinkageError failure) {
+                return false; // as verifyNow; no verdict, so nothing is kept and a later check computes again
+            }
+            memo.verdicts().put(check, verdict);
+            return verdict;
+        }
         return verifyNow(signature, message, publicKey);
+    }
+
+    /**
+     * Runs {@code action} on this thread so that each signature {@link #verify} is asked about is verified once: a
+     * verdict, once returned, answers every later check of exactly the same bytes in the scope. Only returned verdicts
+     * are kept, never an exception. Whatever {@code action} throws propagates unchanged. Inside an enclosing scope the
+     * enclosing verdicts are used.
+     */
+    public static <T> T verifyingEachOnce(Supplier<T> action) {
+        return verifyingEachOnce(action, WalletEd25519::verifyOrThrow);
+    }
+
+    /** {@link #verifyingEachOnce(Supplier)} with the check computed by {@code verifier}, for tests. */
+    public static <T> T verifyingEachOnce(Supplier<T> action, Verifier verifier) {
+        if (MEMO.isBound()) return action.get();
+        return ScopedValue.where(MEMO, new Memo(new HashMap<>(), verifier)).call(action::get);
     }
 
     /**

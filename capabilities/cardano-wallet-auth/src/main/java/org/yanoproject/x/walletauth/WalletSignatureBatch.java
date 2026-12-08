@@ -6,6 +6,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
 /**
@@ -54,6 +55,16 @@ public final class WalletSignatureBatch {
     public void addSession(byte[] envelope, byte[] signature, byte[] sessionKey) {
         if (envelope == null || signature == null || sessionKey == null) return;
         checks.add(new WalletEd25519.Check(signature.clone(), envelope.clone(), sessionKey.clone()));
+    }
+
+    /**
+     * Runs {@code action} so that each wallet or session signature it checks is verified once, however many of its rules
+     * check the same bytes (an admission that checks a message's structure and then authorizes it, say). The outcome is
+     * the one of checking each time: the rule is a pure function of the bytes, and an exception is never kept as a
+     * verdict. Whatever {@code action} throws propagates unchanged.
+     */
+    public static <T> T verifyEachOnce(Supplier<T> action) {
+        return WalletEd25519.verifyingEachOnce(action);
     }
 
     public int size() {

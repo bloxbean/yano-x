@@ -435,6 +435,10 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
      */
     @Override
     public AdmissionResult validateForBlock(AppMessage message, AdmissionContext admission) {
+        if (AssetPaymentsContract.INTENT_TOPIC.equals(message.getTopic())) {
+            // validate() and admitIntent both check the intent's signatures: verify each signature once.
+            return WalletSignatureBatch.verifyEachOnce(() -> validateIntentForBlock(message, admission));
+        }
         AppStateReader committed = admission.committedState();
         AdmissionResult structural = validate(message);
         if (structural.isAccepted() && KycAttestationV1.TOPIC.equals(message.getTopic())) {
@@ -470,7 +474,13 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
                 return AdmissionResult.reject("INVALID_ISSUER_COMMAND");
             }
         }
-        if (!structural.isAccepted() || !AssetPaymentsContract.INTENT_TOPIC.equals(message.getTopic())) {
+        return structural;
+    }
+
+    /** The intent branch of {@link #validateForBlock}: the structural check, then the intent's admission. */
+    private AdmissionResult validateIntentForBlock(AppMessage message, AdmissionContext admission) {
+        AdmissionResult structural = validate(message);
+        if (!structural.isAccepted()) {
             return structural;
         }
         PaymentsMessageV1 decoded;
