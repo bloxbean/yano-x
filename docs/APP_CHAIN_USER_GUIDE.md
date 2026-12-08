@@ -1492,6 +1492,12 @@ every member; on an idle chain, every member reports the target tip with no
 work pending (submit one message to drive a block if you want to see one).
 The consensus guide §8.4 explains each check.
 
+**After the cutover.** Finalize one block past the target before you rotate a
+member key or change the membership with the admin API (§14.2). Until then the
+marker still binds each node to the member key and membership the cutover
+checked, and a direct admin membership, threshold or reset change is refused
+with `MEMBERSHIP_CUTOVER_TARGET_NOT_PASSED`.
+
 ## 15. Query surface
 
 Beyond `/proof` and single-block reads, the finalized ledger is directly

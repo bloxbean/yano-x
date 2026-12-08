@@ -481,13 +481,17 @@ the node runs.
 - **Legacy height**: a prepared certificate at `T + 1` that the old release
   left. The new release may resolve it only if every surviving commit vote at
   `T + 1`, on every store, names the block of the highest-view prepared
-  certificate there, and some store holds its bytes. It then re-proposes those
-  exact bytes: the block may be up to `P` (the old fresh limit), so its
-  re-proposal may need `P + R(n) + 64` bytes, which the transport limit, the
-  inbound validator and the topic check admit until that height finalizes. A
-  commit vote for any other block halts the chain: abandoning a prepared value
-  needs a consensus-context change. A prepare lock without a certificate is
-  not checked; it can only cost a view.
+  certificate there, and some store holds its bytes. When a NewView carries
+  that certificate, the leader re-proposes the value's exact bytes: the block
+  may be up to `P` (the old fresh limit), so its re-proposal may need
+  `P + R(n) + 64` bytes, which the transport limit, the inbound validator and
+  the topic check admit until that height finalizes. Otherwise (the members
+  holding the certificate are slow or down when the view changes) a fresh value
+  may finalize at `T + 1` instead; that is safe, because the check proved no
+  commit quorum ever formed for any other block. The marker's
+  `legacyBlockHash` is informational. A commit vote for any other block halts
+  the chain: abandoning a prepared value needs a consensus-context change. A
+  prepare lock without a certificate is not checked; it can only cost a view.
 - **Floor**: the membership after `T`, every scheduled epoch, and every
   member the legacy block's governed commands could add must pass the reserve
   floor.
