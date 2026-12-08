@@ -470,6 +470,46 @@ class AppChainEngineIdleTimerTest {
     }
 
     @Test
+    void restoredOwnVoteCompletesAQuorumWithAPeerVoteThatArrivedFirst() throws Exception {
+        start();
+        pool.add(message(proposer, "work", 1));
+        tickFor(ROUND_TIMEOUT_MS + 600);
+        assertThat(timeoutTargetViews).containsOnly(1L);
+        restartEngine(new AppMsgPool(100));
+        engine.onConsensusMessage(timeoutFrom(proposer, 1, 1)); // before the restored engine's first tick
+        Thread.sleep(100);
+        assertThat(engine.sequencerStatus().get("currentView")).as("one vote is no quorum").isEqualTo(0L);
+        engine.proposeTick(); // restores the own vote; no further inbound message
+        long deadline = System.currentTimeMillis() + ROUND_TIMEOUT_MS / 2;
+        while (!Long.valueOf(1).equals(engine.sequencerStatus().get("currentView"))
+                && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10);
+        }
+        assertThat(engine.sequencerStatus().get("currentView")).isEqualTo(1L);
+    }
+
+    @Test
+    void ownVoteRestoreRetriesAfterAFailedAttempt() throws Exception {
+        start();
+        pool.add(message(proposer, "work", 1));
+        tickFor(ROUND_TIMEOUT_MS + 600);
+        byte[] vote = timeoutBodies.getFirst();
+        restartEngine(new AppMsgPool(100));
+        AtomicInteger contextReads = new AtomicInteger();
+        engine.setConsensusContextProvider(height -> {
+            if (contextReads.getAndIncrement() == 0) {
+                throw new IllegalStateException("context not ready yet");
+            }
+            return new byte[32];
+        });
+        timeoutBodies.clear();
+        tickFor(ROUND_TIMEOUT_MS / 2);
+        assertThat(contextReads.get()).isGreaterThanOrEqualTo(2);
+        assertThat(timeoutBodies).as("restored on a later tick and re-sent").isNotEmpty()
+                .allSatisfy(body -> assertThat(body).isEqualTo(vote));
+    }
+
+    @Test
     void deadLeaderWithOnlyReplacingObservationTicksIsReplacedWithinAboutTwoTimeouts() throws Exception {
         startWithObservationTicks(ROUND_TIMEOUT_MS);
         long firstTick = System.currentTimeMillis();

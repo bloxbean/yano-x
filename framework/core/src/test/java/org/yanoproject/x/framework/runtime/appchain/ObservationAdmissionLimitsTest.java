@@ -111,6 +111,19 @@ class ObservationAdmissionLimitsTest {
         assertThat(pool.oldestAgeMillis(List.of(fresh))).isEqualTo(500);
     }
 
+    @Test
+    void committedTickFloorRefusesAStaleTickAdmittedWithAnOlderKnownFloor() {
+        AtomicLong time = new AtomicLong();
+        AppMsgPool pool = new AppMsgPool(16, 4, time::get);
+        pool.removeFinalized(List.of(tick(1, 11, 111)));
+        // The caller read its floor (5) before the commit raised it to 11.
+        assertThat(pool.addAboveFloor(tick(1, 11, 112), 5)).isEqualTo(AppMsgPool.AddResult.STALE);
+        assertThat(pool.addAboveFloor(tick(1, 10, 113), 5)).isEqualTo(AppMsgPool.AddResult.STALE);
+        assertThat(pool.addAboveFloor(tick(1, 12, 114), 5)).isEqualTo(AppMsgPool.AddResult.ADDED);
+        pool.clearFloors(); // a ledger was opened or restored: the committed floors are read again
+        assertThat(pool.addAboveFloor(tick(2, 3, 115), 0)).isEqualTo(AppMsgPool.AddResult.ADDED);
+    }
+
     private static AppMessage tick(int sender, long sequence, long anchor) {
         return message(sender, sequence, ObservationTopics.TICK,
                 new ObservationTick(1, ObservationAnchorType.VERIFIED_L1_SLOT, anchor).encode());

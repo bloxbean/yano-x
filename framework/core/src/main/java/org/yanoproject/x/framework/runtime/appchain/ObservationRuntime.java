@@ -178,6 +178,15 @@ final class ObservationRuntime implements AutoCloseable {
                             || committedHeight.getAsLong() >= round.absoluteMaxRoundHeight()));
     }
 
+    /**
+     * Whether due slot-anchored work exists that a block carrying a tick at {@code stableSlot} could advance. A tick
+     * is admissible only above the committed high-water slot, so work at a slot the chain already reached waits for
+     * L1 to advance and is no reason to replace a leader. A committed-state read only.
+     */
+    boolean tickWorkDue(long stableSlot) {
+        return stableSlot > reader.highWaterSlot() && heartbeatNeeded(stableSlot);
+    }
+
     void onFinalized() {
         if (!closed.get()) {
             submitCoordinator(this::safeTick);

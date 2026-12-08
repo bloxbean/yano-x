@@ -37,6 +37,19 @@ final class AppMsgPool {
      */
     enum AddResult { ADDED, FULL, DUPLICATE, STALE }
 
+    /**
+     * Highest committed observation-tick seq per sender (lowercase hex), raised by {@link #removeFinalized}. Ticks
+     * keep their own replay domain; this lets {@link #addAboveFloor} refuse a tick a block already passed even when
+     * the caller's floor, read before the commit, is stale. Guarded by this pool's monitor; never read from the
+     * ledger here (I1.2c).
+     */
+    private final LinkedHashMap<String, Long> tickFloors = new LinkedHashMap<>(16, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) {
+            return size() > FLOOR_CACHE_LIMIT;
+        }
+    };
+
     /** Bound of the per-sender floor cache; a sender it no longer holds is read from the ledger again. */
     static final int FLOOR_CACHE_LIMIT = 65_536;
 
@@ -149,6 +162,11 @@ final class AppMsgPool {
                 if (cached != null) {
                     floor = Math.max(floor, cached);
                 }
+            } else if (ObservationTopics.TICK.equals(message.getTopic()) && message.getSender() != null) {
+                Long committed = tickFloors.get(HexUtil.encodeHexString(message.getSender()));
+                if (committed != null) {
+                    floor = Math.max(floor, committed);
+                }
             }
             if (seq <= floor) {
                 return AddResult.STALE;
@@ -180,6 +198,7 @@ final class AppMsgPool {
     /** Forget every cached floor (a ledger was opened or restored). */
     synchronized void clearFloors() {
         floors.clear();
+        tickFloors.clear();
     }
 
     synchronized boolean contains(String messageIdHex) {
@@ -241,14 +260,16 @@ final class AppMsgPool {
      * next tick that replaces it.
      */
     synchronized void removeFinalized(List<AppMessage> blockMessages) {
-        Map<String, Long> tickFloors = new HashMap<>();
+        Map<String, Long> committedTicks = new HashMap<>();
         for (AppMessage message : blockMessages) {
             removePending(message.getMessageIdHex());
             if (ObservationTopics.TICK.equals(message.getTopic()) && message.getSender() != null) {
-                tickFloors.merge(HexUtil.encodeHexString(message.getSender()), message.getSenderSeq(), Math::max);
+                committedTicks.merge(HexUtil.encodeHexString(message.getSender()), message.getSenderSeq(),
+                        Math::max);
             }
         }
-        tickFloors.forEach((sender, floor) -> {
+        committedTicks.forEach((sender, floor) -> {
+            tickFloors.merge(sender, floor, Math::max);
             TickEntry entry = ticksBySender.get(sender);
             AppMessage pooled = entry != null ? pending.get(entry.messageId()) : null;
             if (pooled != null && pooled.getSenderSeq() <= floor) {

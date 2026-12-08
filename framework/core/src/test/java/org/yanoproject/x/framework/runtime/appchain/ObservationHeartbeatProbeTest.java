@@ -44,7 +44,56 @@ class ObservationHeartbeatProbeTest {
     private static final String CHAIN_ID = "heartbeat-probe";
 
     @Test
+    void dueWorkAtAnAlreadyCommittedSlotIsNoTickWork(@TempDir Path directory) throws Exception {
+        heartbeatScenario(directory, 1, (ledger, apply, runtime) -> {
+            apply.accept(2, 100L); // opens one due round; the per-block bound leaves the second due
+            assertThat(ledger.observationReader().highWaterSlot()).isEqualTo(100);
+            assertThat(runtime.heartbeatNeeded(100)).as("a subscription is still due at slot 100").isTrue();
+            assertThat(runtime.tickWorkDue(100)).as("but no tick at slot 100 is admissible").isFalse();
+            assertThat(runtime.tickWorkDue(101)).as("once L1 advances it is tick work again").isTrue();
+        });
+    }
+
+    @Test
     void heartbeatNeededMatchesTheHeartbeatAndIsReadOnly(@TempDir Path directory) throws Exception {
+        heartbeatScenario(directory, 10, (ledger, apply, runtime) -> {
+            Map<String, Long> before = runtime.status();
+            assertThat(runtime.heartbeatNeeded(99)).as("not yet due").isFalse();
+            for (int probe = 0; probe < 50; probe++) {
+                assertThat(runtime.heartbeatNeeded(100)).as("due at the stable slot").isTrue();
+                assertThat(runtime.tickWorkDue(100)).as("slot 100 is above the committed 90").isTrue();
+            }
+            assertThat(runtime.status()).as("the probe journals nothing").isEqualTo(before);
+
+            AtomicInteger envelopes = new AtomicInteger();
+            assertThat(runtime.heartbeat(99, body -> {
+                envelopes.incrementAndGet();
+                return null;
+            })).isEqualTo(Optional.empty());
+            Optional<AppMessage> tick = runtime.heartbeat(100, body -> {
+                envelopes.incrementAndGet();
+                return AppMessage.builder().chainId(CHAIN_ID).topic("~obs/tick/v1").body(body)
+                        .sender(new byte[32]).senderSeq(1).expiresAt(Long.MAX_VALUE)
+                        .messageId(new byte[32]).authScheme(0).authProof(new byte[64]).build();
+            });
+            assertThat(tick).as("the heartbeat agrees with the probe").isPresent();
+            assertThat(envelopes).hasValue(1);
+        });
+    }
+
+    private interface Scenario {
+        void run(AppLedgerStore ledger, BlockApplier apply, ObservationRuntime runtime) throws Exception;
+    }
+
+    private interface BlockApplier {
+        void accept(long height, long slot);
+    }
+
+    /**
+     * One member; block 1 at slot 90 watches two slot subscriptions due at 100. {@code roundsPerBlock} bounds how
+     * many due rounds one block opens.
+     */
+    private static void heartbeatScenario(Path directory, int roundsPerBlock, Scenario scenario) throws Exception {
         AppMessageSigner member = new AppMessageSigner(HexUtil.encodeHexString(filled(31)));
         AppMessageSigner attestor = new AppMessageSigner(HexUtil.encodeHexString(filled(32)));
         ObservationDefinition definition = new ObservationDefinition(1, "delivery", 1, filled(1), filled(2),
@@ -54,7 +103,8 @@ class ObservationHeartbeatProbeTest {
                 "identity-v1", ObservationSettings.ATTESTATION_EVIDENCE, ObservationSettings.EXACT_POLICY,
                 filled(6), filled(7), "one-source-v1", "source-version-v1", "digest-v1", 1, 1024, 1024, 1024, 1, 1);
         ObservationProfileV1 profile = new ObservationProfileV1(1, true, 1, 2, 1, 2, 2, 1, 1,
-                List.of(definition), 100, 10, 100, 10, 100, 1, 1, 4096, 1024, 8192, 10, 16_384, 1, 20, 3);
+                List.of(definition), 100, 10, 100, roundsPerBlock, 100, 1, 1, 4096, 1024, 8192, 10, 16_384, 1, 20,
+                3);
         AppChainConfig config = AppChainConfig.builder(CHAIN_ID)
                 .signingKeyHex(HexUtil.encodeHexString(filled(31)))
                 .memberKeysHex(Set.of(member.publicKeyHex())).proposerKeyHex(member.publicKeyHex())
@@ -79,45 +129,28 @@ class ObservationHeartbeatProbeTest {
             @Override public void apply(AppBlockExecutionContext context, AppStateWriter writer,
                                         AppEffectEmitter emitter, AppObservationEmitter observations) {
                 if (context.block().height() == 1) {
-                    observations.watch(new ObservationIntent("delivery", "slots", new byte[0],
-                            ObservationAnchorType.VERIFIED_L1_SLOT, 100, 105, 110, 10, 0));
+                    for (String key : List.of("slots-1", "slots-2")) {
+                        observations.watch(new ObservationIntent("delivery", key, new byte[0],
+                                ObservationAnchorType.VERIFIED_L1_SLOT, 100, 105, 110, 10, 0));
+                    }
                 }
             }
         };
         try (AppLedgerStore ledger = new AppLedgerStore(directory.resolve("ledger").toString(),
                 LoggerFactory.getLogger(ObservationHeartbeatProbeTest.class), TestStateCommitments.MPF)) {
-            AppBlock block = new AppBlock(AppBlock.BLOCK_VERSION, CHAIN_ID, 1, ledger.tipHash(), 90, new byte[32], 1,
-                    AppBlockCodec.messagesRoot(List.of()), new byte[32], List.of(), new byte[32],
-                    FinalityCert.empty());
-            FxBlockApplier.applyAndCommit(ledger, kernel, machine, block);
-            AtomicInteger diffused = new AtomicInteger();
+            BlockApplier apply = (height, slot) -> FxBlockApplier.applyAndCommit(ledger, kernel, machine,
+                    new AppBlock(AppBlock.BLOCK_VERSION, CHAIN_ID, height, ledger.tipHash(), slot,
+                            slot > 0 ? new byte[32] : new byte[0], height, AppBlockCodec.messagesRoot(List.of()),
+                            new byte[32], List.of(), new byte[32], FinalityCert.empty()));
+            apply.accept(1, 90);
             try (ObservationRuntime runtime = new ObservationRuntime(settings,
                     ObservationProviders.of(Map.of("delivery", request -> {
                         throw new AssertionError("no acquisition expected");
                     })), ledger, member, members, CHAIN_ID, TestStateCommitments.MPF.genesisId(),
-                    AppChainConsensusProfileCommitment.digest(consensus), (topic, body) -> diffused.incrementAndGet(),
-                    1, 100, 1024 * 1024, LoggerFactory.getLogger(ObservationHeartbeatProbeTest.class))) {
-                Map<String, Long> before = runtime.status();
-                assertThat(runtime.heartbeatNeeded(99)).as("not yet due").isFalse();
-                for (int probe = 0; probe < 50; probe++) {
-                    assertThat(runtime.heartbeatNeeded(100)).as("due at the stable slot").isTrue();
-                }
-                assertThat(runtime.status()).as("the probe journals nothing").isEqualTo(before);
-                assertThat(diffused).hasValue(0);
-
-                AtomicInteger envelopes = new AtomicInteger();
-                assertThat(runtime.heartbeat(99, body -> {
-                    envelopes.incrementAndGet();
-                    return null;
-                })).isEqualTo(Optional.empty());
-                Optional<AppMessage> tick = runtime.heartbeat(100, body -> {
-                    envelopes.incrementAndGet();
-                    return AppMessage.builder().chainId(CHAIN_ID).topic("~obs/tick/v1").body(body)
-                            .sender(member.publicKey()).senderSeq(1).expiresAt(Long.MAX_VALUE)
-                            .messageId(new byte[32]).authScheme(0).authProof(new byte[64]).build();
-                });
-                assertThat(tick).as("the heartbeat agrees with the probe").isPresent();
-                assertThat(envelopes).hasValue(1);
+                    AppChainConsensusProfileCommitment.digest(consensus), (topic, body) -> {
+                        throw new AssertionError("the probe diffuses nothing");
+                    }, 1, 100, 1024 * 1024, LoggerFactory.getLogger(ObservationHeartbeatProbeTest.class))) {
+                scenario.run(ledger, apply, runtime);
             }
         }
     }

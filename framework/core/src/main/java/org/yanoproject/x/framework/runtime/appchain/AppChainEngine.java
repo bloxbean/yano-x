@@ -1002,29 +1002,39 @@ public final class AppChainEngine implements AutoCloseable {
         if (ownTimeoutVoteRestoreChecked) {
             return;
         }
-        ownTimeoutVoteRestoreChecked = true;
         long height = ledger.tipHeight() + 1;
         long targetView = currentView + 1;
-        byte[] stored = ledger.metaBytes("consensus_timeout_" + height + "_" + targetView
-                + "_" + signer.publicKeyHex());
-        if (stored == null) {
-            return;
+        try {
+            byte[] stored = ledger.metaBytes("consensus_timeout_" + height + "_" + targetView
+                    + "_" + signer.publicKeyHex());
+            if (stored == null) {
+                ownTimeoutVoteRestoreChecked = true; // nothing to restore
+                return;
+            }
+            CertifiedConsensusCodec.Timeout timeout = CertifiedConsensusCodec.decodeTimeout(stored);
+            byte[] digest = CertifiedConsensusCodec.timeoutSigningDigest(timeout.height(), timeout.targetView(),
+                    timeout.contextDigest(), timeout.preparedQc(), timeout.finalityCertificate());
+            if (timeout.height() != height || timeout.targetView() != targetView
+                    || !Arrays.equals(timeout.contextDigest(), consensusContextProvider.apply(height))
+                    || !AppMessageSigner.verify(timeout.signature(), digest, signer.publicKey())) {
+                ownTimeoutVoteRestoreChecked = true; // decided: not this height, view or context
+                log.warn("Persisted own timeout vote at height {} for view {} does not match — not restored",
+                        height, targetView);
+                return;
+            }
+            timeoutVotes.computeIfAbsent(targetView, ignored -> new LinkedHashMap<>())
+                    .putIfAbsent(signer.publicKeyHex(), new CertifiedConsensusCodec.SignedTimeout(
+                            signer.publicKey(), timeout));
+            ownTimeoutVoteRestoreChecked = true;
+            ownTimeoutSentAt = 0; // re-sent on the next tick
+            log.info("Restored own timeout vote at height {} for view {}", height, targetView);
+            // Peer votes received before the restore may already complete the quorum with this one.
+            maybeInstallNewView(height, targetView);
+        } catch (Throwable failure) {
+            rethrowIfJvmFatal(failure);
+            log.warn("Could not restore own timeout vote at height {} for view {} yet (errorType={})",
+                    height, targetView, callbackFailureType(failure));
         }
-        CertifiedConsensusCodec.Timeout timeout = CertifiedConsensusCodec.decodeTimeout(stored);
-        byte[] digest = CertifiedConsensusCodec.timeoutSigningDigest(timeout.height(), timeout.targetView(),
-                timeout.contextDigest(), timeout.preparedQc(), timeout.finalityCertificate());
-        if (timeout.height() != height || timeout.targetView() != targetView
-                || !Arrays.equals(timeout.contextDigest(), consensusContextProvider.apply(height))
-                || !AppMessageSigner.verify(timeout.signature(), digest, signer.publicKey())) {
-            log.warn("Persisted own timeout vote at height {} for view {} does not match — not restored",
-                    height, targetView);
-            return;
-        }
-        timeoutVotes.computeIfAbsent(targetView, ignored -> new LinkedHashMap<>())
-                .putIfAbsent(signer.publicKeyHex(), new CertifiedConsensusCodec.SignedTimeout(signer.publicKey(),
-                        timeout));
-        ownTimeoutSentAt = 0; // re-sent on the next tick
-        log.info("Restored own timeout vote at height {} for view {}", height, targetView);
     }
 
     /** A valid timeout from another member for a view above the current one (join rule). */

@@ -7083,7 +7083,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         // Due slot-anchored work needs a block carrying a tick. Pooled ticks can be evicted and re-sent fresh
         // while a backed-off round timeout runs, so the due work itself keeps the timer going.
         AppChainEngine.L1Ref stable = stableL1Ref();
-        return stable != null && runtime.heartbeatNeeded(stable.slot());
+        return stable != null && runtime.tickWorkDue(stable.slot());
     }
 
     /**
