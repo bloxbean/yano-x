@@ -33,11 +33,14 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Consumer;
 
 /**
@@ -2503,16 +2506,44 @@ public final class AppLedgerStore implements AutoCloseable {
         this.metaWriteFault = fault != null ? fault : () -> { };
     }
 
+    /**
+     * The keyed form of {@link #metaWriteFault} for the consensus storage-failure tests, inert in production: it
+     * sees the keys of every batched or synchronous metadata write before the write and may throw to fail it.
+     */
+    private volatile Consumer<Set<String>> metaKeysWriteFault = keys -> { };
+
+    void injectMetaKeysWriteFault(Consumer<Set<String>> fault) {
+        this.metaKeysWriteFault = fault != null ? fault : keys -> { };
+    }
+
+    private void checkMetaKeysWriteFault(Set<String> keys) {
+        metaKeysWriteFault.accept(Collections.unmodifiableSet(keys));
+    }
+
     /** Atomically write a mixed group of long and byte-valued metadata. */
     public void metaPutAll(Map<String, Long> longValues, Map<String, byte[]> byteValues) {
+        writeMetaGroup(longValues, byteValues, false);
+    }
+
+    /** Like {@link #metaPutAll}, but the write is synced to disk before this method returns. */
+    void metaPutAllSync(Map<String, Long> longValues, Map<String, byte[]> byteValues) {
+        writeMetaGroup(longValues, byteValues, true);
+    }
+
+    private void writeMetaGroup(Map<String, Long> longValues, Map<String, byte[]> byteValues, boolean sync) {
         Objects.requireNonNull(longValues, "longValues");
         Objects.requireNonNull(byteValues, "byteValues");
         if (longValues.isEmpty() && byteValues.isEmpty()) {
             return;
         }
-        metaWriteFault.run();
+        if (!sync) {
+            metaWriteFault.run();
+        }
+        Set<String> keys = new LinkedHashSet<>(longValues.keySet());
+        keys.addAll(byteValues.keySet());
+        checkMetaKeysWriteFault(keys);
         try (WriteBatch batch = new WriteBatch();
-             WriteOptions writeOptions = new WriteOptions()) {
+             WriteOptions writeOptions = new WriteOptions().setSync(sync)) {
             for (var entry : longValues.entrySet()) {
                 batch.put(metaCf, entry.getKey().getBytes(StandardCharsets.UTF_8),
                         longBytes(entry.getValue()));
@@ -2541,6 +2572,7 @@ public final class AppLedgerStore implements AutoCloseable {
     }
 
     void metaPutBytesSync(String key, byte[] value) {
+        checkMetaKeysWriteFault(Set.of(key));
         try (WriteOptions options = new WriteOptions().setSync(true)) {
             db.put(metaCf, options, key.getBytes(StandardCharsets.UTF_8), value);
         } catch (RocksDBException e) {
@@ -2550,6 +2582,7 @@ public final class AppLedgerStore implements AutoCloseable {
 
     void metaPutBytesAllSync(Map<String, byte[]> values) {
         if (values.isEmpty()) return;
+        checkMetaKeysWriteFault(new LinkedHashSet<>(values.keySet()));
         try (WriteBatch batch = new WriteBatch(); WriteOptions options = new WriteOptions().setSync(true)) {
             for (var entry : values.entrySet()) {
                 batch.put(metaCf, entry.getKey().getBytes(StandardCharsets.UTF_8),
