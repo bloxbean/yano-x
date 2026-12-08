@@ -1319,11 +1319,14 @@ public final class AppChainEngine implements AutoCloseable {
         // Every message inside the block must be a valid, member-signed envelope
         // whose body is within the per-message limit (the DoS guard now lives
         // here so the transport frame limit can be relaxed for whole-block
-        // proposals — block-bytes fix).
+        // proposals — block-bytes fix). A re-proposed prepared value is exempt
+        // from message expiry, as from the clock-skew rules above: its messages
+        // were live when it was first voted, and a quorum certified it since.
         long now = System.currentTimeMillis() / 1000;
+        boolean checkExpiry = recovery != RecoveryProposal.PREPARED_VALUE;
         for (AppMessage message : block.messages()) {
             if (!validFinalizedMessageProfile(message)
-                    || !message.hasValidMessageId() || message.isExpired(now)
+                    || !message.hasValidMessageId() || (checkExpiry && message.isExpired(now))
                     || !verifyMemberSignature(message, block.height())) {
                 log.warn("Proposal contains an invalid message at height {} — rejecting block",
                         block.height());

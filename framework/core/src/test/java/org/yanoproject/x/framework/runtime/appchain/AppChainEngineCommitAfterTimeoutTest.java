@@ -191,6 +191,61 @@ class AppChainEngineCommitAfterTimeoutTest {
         assertThat(currentView(C)).as("C installs view 1 from the re-sent votes").isEqualTo(1L);
     }
 
+    @Test
+    void preparedValueWhoseMessageExpiredIsProposedAgainAndFinalizes() throws Exception {
+        startGroup();
+        long expiresAt = System.currentTimeMillis() / 1_000 + 2;
+        AppBlock x = proposeAndPrepare(signed(signers.get(A), "orders", "short-lived".getBytes(StandardCharsets.UTF_8),
+                1, expiresAt));
+        deliver(A, B, ConsensusCodec.TOPIC_PREPARED);
+        await("B commits X in view 0", () -> topics(B).contains(ConsensusCodec.TOPIC_COMMIT));
+        waitUntilExpired(expiresAt);
+        // A is gone before finalizing. B and C leave view 0; B's timeout carries X's prepared certificate.
+        timeOut(B);
+        timeOut(C);
+        assertThat(lastTimeout(B).preparedQc()).isNotEmpty();
+        int fromB = outbox.get(B).size() - 1;
+        int fromC = outbox.get(C).size() - 1;
+        long deadline = System.currentTimeMillis() + 10_000;
+        while (System.currentTimeMillis() < deadline && (engines[B].tipHeight() < 1 || engines[C].tipHeight() < 1)) {
+            engines[B].proposeTick();
+            engines[C].proposeTick();
+            Thread.sleep(25);
+            int sentB = outbox.get(B).size();
+            int sentC = outbox.get(C).size();
+            deliverSince(B, C, fromB);
+            deliverSince(C, B, fromC);
+            fromB = sentB;
+            fromC = sentC;
+        }
+        assertThat(engines[B].tipHeight()).as("B finalizes the re-proposed prepared value").isEqualTo(1);
+        assertThat(engines[C].tipHeight()).as("C accepts it although its message expired").isEqualTo(1);
+        AppBlock finalized = ledgers.get(C).block(1).orElseThrow();
+        assertThat(finalized.view()).isEqualTo(1);
+        assertThat(AppBlockCodec.valueHash(finalized)).isEqualTo(AppBlockCodec.valueHash(x));
+    }
+
+    @Test
+    void freshValueWithAnExpiredMessageIsStillRejected() throws Exception {
+        startGroup();
+        long expiresAt = System.currentTimeMillis() / 1_000 + 2;
+        engines[A].proposeTick();
+        poolOf(A).add(signed(signers.get(A), "orders", "short-lived".getBytes(StandardCharsets.UTF_8), 1, expiresAt));
+        engines[A].proposeTick();
+        await("A proposes", () -> topics(A).contains(ConsensusCodec.TOPIC_PROPOSE));
+        waitUntilExpired(expiresAt);
+        deliver(A, C, ConsensusCodec.TOPIC_PROPOSE); // arrives only after its message expired
+        verify(loggers[C], timeout(5_000)).warn("Proposal contains an invalid message at height {} — rejecting block",
+                1L);
+        assertThat(topics(C)).doesNotContain(ConsensusCodec.TOPIC_PREPARE);
+    }
+
+    private static void waitUntilExpired(long expiresAt) throws InterruptedException {
+        while (System.currentTimeMillis() / 1_000 <= expiresAt + 1) {
+            Thread.sleep(100);
+        }
+    }
+
     // ------------------------------------------------------------------
 
     private long currentView(int member) {
@@ -207,8 +262,12 @@ class AppChainEngineCommitAfterTimeoutTest {
 
     /** A proposes X; B and C prepare; A forms the prepared certificate from A and B and commits. */
     private AppBlock proposeAndPrepare() throws Exception {
+        return proposeAndPrepare(message(signers.get(A), "x", 1));
+    }
+
+    private AppBlock proposeAndPrepare(AppMessage value) throws Exception {
         engines[A].proposeTick(); // nothing pooled yet: no block
-        poolOf(A).add(message(signers.get(A), "x", 1));
+        poolOf(A).add(value);
         engines[A].proposeTick();
         await("A proposes", () -> topics(A).contains(ConsensusCodec.TOPIC_PROPOSE));
         deliver(A, B, ConsensusCodec.TOPIC_PROPOSE);
@@ -345,7 +404,11 @@ class AppChainEngineCommitAfterTimeoutTest {
     }
 
     private static AppMessage signed(AppMessageSigner sender, String topic, byte[] body, long sequence) {
-        long expiresAt = System.currentTimeMillis() / 1_000 + 600;
+        return signed(sender, topic, body, sequence, System.currentTimeMillis() / 1_000 + 600);
+    }
+
+    private static AppMessage signed(AppMessageSigner sender, String topic, byte[] body, long sequence,
+                                     long expiresAt) {
         byte[] signedBody = AppMessage.signedBodyBytes(CHAIN, topic, sender.publicKey(), sequence, expiresAt, body);
         return AppMessage.builder()
                 .version(AppMessage.ENVELOPE_VERSION)
