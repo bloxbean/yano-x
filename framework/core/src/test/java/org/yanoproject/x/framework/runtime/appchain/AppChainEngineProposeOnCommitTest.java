@@ -37,6 +37,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 
 /**
@@ -349,6 +350,44 @@ class AppChainEngineProposeOnCommitTest {
         engines[C].onConsensusMessage(genuine);
         await("C deferred the genuine proposal", () -> deferredProposals(C) == 2);
         assertThat(heldProposals(C)).isEqualTo(1);
+    }
+
+    /** The derived minimum follows any block interval; only an explicit minimum is bounded by 600,000 ms. */
+    @Test
+    void unsetMinIntervalFollowsABlockIntervalAboveTenMinutes() {
+        startGroup(2, 900_000, 0, Map.of());
+        assertThat(engines).doesNotContainNull();
+        assertThatThrownBy(() -> createEngine(A, 2, Map.of(AppChainEngine.MIN_INTERVAL_SETTING, "600001")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(AppChainEngine.MIN_INTERVAL_SETTING);
+    }
+
+    /**
+     * A leader stamps height 1 with a clock 3 s fast, then its clock steps back 6 s. The next block would carry the
+     * parent's stamp, more than the 5 s forward-skew bound ahead of the leader's own clock. The leader must not
+     * propose it, on the commit path or on a tick, until its clock is back within the bound.
+     */
+    @Test
+    void leaderWhoseClockSteppedBackDoesNotProposePastItsOwnForwardSkewBound() throws Exception {
+        startGroup(2, Map.of(AppChainEngine.MIN_INTERVAL_SETTING, "0"));
+        clockOffset[A].set(3_000);
+        onLeaderProposal = height -> {
+            if (height == 1) {
+                clockOffset[A].set(-3_000);
+            }
+        };
+        fill(A, 2 * MAX_BLOCK_MESSAGES);
+        engines[A].proposeTick();
+        awaitAll("height 1 finalizes", 1);
+        engines[A].proposeTick();
+        Thread.sleep(500);
+        assertThat(proposedAt).as("no proposal while the parent's stamp is past the leader's own bound")
+                .containsOnlyKeys(1L);
+
+        clockOffset[A].set(0);
+        engines[A].proposeTick();
+        awaitAll("the leader proposes once its clock is within the bound", 2);
+        sameChain();
     }
 
     private int heldProposals(int member) {

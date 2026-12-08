@@ -184,7 +184,9 @@ and handles it again as soon as that height commits, by consensus or by
 certified catch-up. A fresh proposal that is only past the voter's
 forward-skew bound (its parent was stamped by a faster clock) is retried within
 the bounded proposal retry, re-checking the bound each time, instead of being
-dropped.
+dropped. The leader applies the same bound to its own fresh block against its
+own clock before it gathers inputs or signs anything; if its clock has stepped
+back behind the parent's stamp, it does not propose until the clock catches up.
 
 ### 4.2 Follower validation — every check, in order
 

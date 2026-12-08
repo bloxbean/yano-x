@@ -106,6 +106,8 @@ public final class AppChainEngine implements AutoCloseable {
     private static final int MAX_NEXT_HEIGHT_PROPOSALS = 8;
     private final boolean proposeOnCommit;
     private final long minIntervalMs;
+    /** Height at which this proposer last logged that its own clock trails a fresh block's stamp; -1 = none. */
+    private long clockBehindLoggedHeight = -1;
     /** Partial rounds observed competing with our lock (008.2 §0 residual case). */
     private final java.util.concurrent.atomic.AtomicLong splitVotesObserved =
             new java.util.concurrent.atomic.AtomicLong();
@@ -496,10 +498,13 @@ public final class AppChainEngine implements AutoCloseable {
         }
         this.proposeOnCommit = parseBooleanSetting(config, PROPOSE_ON_COMMIT_SETTING, true);
         String minInterval = config.pluginSettings().get(MIN_INTERVAL_SETTING);
-        this.minIntervalMs = minInterval == null || minInterval.isBlank()
-                ? config.blockIntervalMs() : Long.parseLong(minInterval.trim());
-        if (minIntervalMs < 0 || minIntervalMs > MAX_MIN_INTERVAL_MS) {
-            throw new IllegalArgumentException(MIN_INTERVAL_SETTING + " must be 0.." + MAX_MIN_INTERVAL_MS);
+        if (minInterval == null || minInterval.isBlank()) {
+            this.minIntervalMs = config.blockIntervalMs(); // the derived default follows the interval, however long
+        } else {
+            this.minIntervalMs = Long.parseLong(minInterval.trim());
+            if (minIntervalMs < 0 || minIntervalMs > MAX_MIN_INTERVAL_MS) {
+                throw new IllegalArgumentException(MIN_INTERVAL_SETTING + " must be 0.." + MAX_MIN_INTERVAL_MS);
+            }
         }
         this.maxBlockMessages = maxBlockMessages;
         this.maxBlockBytes = maxBlockBytes;
@@ -866,6 +871,22 @@ public final class AppChainEngine implements AutoCloseable {
                         .toList();
                 timestamp = candidate.timestamp();
             } else {
+                // D12: never stamp below the parent, or a proposer whose clock
+                // trails the parent's would build an invalid block. Stamped before
+                // selection so topic admission judges with the block's own time.
+                long now = wallClock.getAsLong();
+                timestamp = Math.max(now, timestampOf(tipBlock()));
+                // The voters' fresh-value forward-skew rule, against this proposer's own clock: a clock that
+                // stepped back after stamping the parent must not sign a block its own vote rule would refuse.
+                // Nothing is gathered, selected, locked or signed; the next tick or commit tries again.
+                if (timestamp > now + maxForwardSkewMs) {
+                    if (clockBehindLoggedHeight != height) {
+                        clockBehindLoggedHeight = height;
+                        log.warn("Not proposing height {}: the parent's timestamp is more than {} ms ahead of "
+                                + "this node's clock", height, maxForwardSkewMs);
+                    }
+                    return;
+                }
                 mandatoryInputs = List.copyOf(mandatoryInputProvider.inputs(l1Ref));
                 int available = Math.max(0, maxBlockMessages - mandatoryInputs.size());
                 observationResults = List.copyOf(
@@ -875,10 +896,6 @@ public final class AppChainEngine implements AutoCloseable {
                     throw new IllegalStateException(
                             "Observation result provider returned invalid system inputs");
                 }
-                // D12: never stamp below the parent, or a proposer whose clock
-                // trails the parent's would build an invalid block. Stamped before
-                // selection so topic admission judges with the block's own time.
-                timestamp = Math.max(wallClock.getAsLong(), timestampOf(tipBlock()));
                 candidates = selectMessages(height, timestamp, mandatoryInputs, observationResults);
                 if (candidates.isEmpty()) {
                     return;
