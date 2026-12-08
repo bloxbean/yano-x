@@ -74,8 +74,35 @@ export function parseProofEnvelope(text: string): StateProofEnvelope {
     version: optionalNumberField(parsed, 'version'),
     blockHash: optionalStringField(parsed, 'blockHash'),
     block: objectField(parsed, 'block'),
-    finalityCertificate: objectField(parsed, 'finalityCertificate') as FinalityCertificate | undefined
+    finalityCertificate: certificateField(parsed, objectField(parsed, 'block'))
   };
+}
+
+/**
+ * A finality certificate is scheme 0 (no view) or scheme 1 (a view above the block header view,
+ * ADR-068 D5). Any other scheme or a misplaced view is refused at import.
+ */
+function certificateField(
+  parsed: Record<string, unknown>,
+  block: Record<string, unknown> | undefined
+): FinalityCertificate | undefined {
+  const certificate = objectField(parsed, 'finalityCertificate');
+  if (certificate === undefined) return undefined;
+  const { scheme, view } = certificate;
+  if (scheme !== 0 && scheme !== 1) {
+    throw new Error('Proof finality certificate scheme must be 0 or 1.');
+  }
+  if (scheme === 0 && view !== undefined) {
+    throw new Error('Proof finality certificate scheme 0 carries no view.');
+  }
+  if (scheme === 1) {
+    const headerView = block?.view;
+    if (typeof view !== 'number' || !Number.isSafeInteger(view) || view < 1
+      || (typeof headerView === 'number' && view <= headerView)) {
+      throw new Error('Proof finality certificate scheme 1 needs a view above the block header view.');
+    }
+  }
+  return certificate as FinalityCertificate;
 }
 
 export function assessProofBinding(

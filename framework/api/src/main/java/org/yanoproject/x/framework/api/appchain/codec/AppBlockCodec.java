@@ -262,12 +262,22 @@ public final class AppBlockCodec {
             throw invalid("Invalid finality certificate shape");
         }
         long view = certifiedView ? ((UnsignedInteger) certItems.get(1)).getValue().longValueExact() : 0;
+        List<DataItem> encodedSignatures = ((Array) certItems.get(certifiedView ? 2 : 1)).getDataItems();
+        if (encodedSignatures.size() > AppChainConfig.MAX_MEMBERS) {
+            throw invalid("Too many finality certificate signatures");
+        }
         List<FinalityCert.Signature> signatures = new ArrayList<>();
-        for (DataItem sigDI : ((Array) certItems.get(certifiedView ? 2 : 1)).getDataItems()) {
+        for (DataItem sigDI : encodedSignatures) {
             List<DataItem> sigItems = ((Array) sigDI).getDataItems();
-            signatures.add(new FinalityCert.Signature(
-                    ((ByteString) sigItems.get(0)).getBytes(),
-                    ((ByteString) sigItems.get(1)).getBytes()));
+            if (sigItems.size() != 2) {
+                throw invalid("Invalid finality certificate signature");
+            }
+            byte[] signer = ((ByteString) sigItems.get(0)).getBytes();
+            byte[] signature = ((ByteString) sigItems.get(1)).getBytes();
+            if (signer.length != 32 || signature.length != AppChainConfig.ED25519_SIGNATURE_BYTES) {
+                throw invalid("Invalid finality certificate signature");
+            }
+            signatures.add(new FinalityCert.Signature(signer, signature));
         }
         return new FinalityCert(scheme, view, signatures);
     }

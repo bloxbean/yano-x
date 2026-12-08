@@ -91,6 +91,30 @@ class AuthenticatedSnapshotProofBundleCodecTest {
         assertThat(decoded.bundleCommitment()).isNotEqualTo(schemeZero.bundleCommitment());
     }
 
+    @Test
+    void rejectsMoreFinalityCertificateSignaturesThanMembers() {
+        AuthenticatedSnapshotProofBundleV1 original = bundle();
+        for (int count : List.of(32, 33)) {
+            List<FinalityCert.Signature> signatures = new java.util.ArrayList<>();
+            for (int index = 1; index <= count; index++) {
+                signatures.add(new FinalityCert.Signature(repeated(index), repeated(8, 64)));
+            }
+            StateProofEnvelope envelope = original.descriptorProof();
+            var withCount = new AuthenticatedSnapshotProofBundleV1(1, original.descriptorBytes(),
+                    new StateProofEnvelope(envelope.proofSchemaVersion(), envelope.chainId(), envelope.blockHash(),
+                            envelope.proof(), new FinalityCert(FinalityCert.SCHEME_ED25519_CERTIFIED_VIEW, 1,
+                            signatures)), original.snapshotProof(), original.anchor());
+            byte[] encoded = withCount.canonicalBytes();
+            if (count == 32) {
+                assertThat(AuthenticatedSnapshotProofBundleCodec.decode(encoded).descriptorProof()
+                        .finalityCertificate().signatures()).hasSize(32);
+            } else {
+                assertThatThrownBy(() -> AuthenticatedSnapshotProofBundleCodec.decode(encoded))
+                        .isInstanceOf(IllegalArgumentException.class);
+            }
+        }
+    }
+
     private static AuthenticatedSnapshotProofBundleV1 bundle() {
         var profile = StateCommitmentProfiles.MPF;
         byte[] chainGeneration = repeated(1);

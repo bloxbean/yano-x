@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppBlockHeader;
+import org.yanoproject.x.framework.api.appchain.AppChainConfig;
 import org.yanoproject.x.framework.api.appchain.evidence.MessageInclusionProof;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationHashes;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationReport;
@@ -699,6 +700,10 @@ public final class AppChainClient {
                 || !outerBlockHash.equals(block.blockHashHex())) {
             throw new AppChainClientException("App-chain proof and certified block differ");
         }
+        // ADR-068 D5: a scheme-1 certificate certifies a view above the header view.
+        if (finality.scheme() == FinalityCertificate.SCHEME_CERTIFIED_VIEW && finality.view() <= block.view()) {
+            throw new AppChainClientException("Invalid app-chain finality certificate");
+        }
         Proof proof = new Proof(keyHex, resultChainId, rootHex, proofWireHex,
                 valueHex, finalizedAtHeight, committedHeight, proofSchemaVersion,
                 profile, backend, commitmentFormatId, formatFingerprint,
@@ -804,7 +809,7 @@ public final class AppChainClient {
                 && schemeNode.intValue() != FinalityCertificate.SCHEME_CERTIFIED_VIEW
                 || fields == CERTIFIED_VIEW_FINALITY_CERTIFICATE_FIELDS && (view == null || view < 1)
                 || !signaturesNode.isArray() || signaturesNode.isEmpty()
-                || signaturesNode.size() > 64) {
+                || signaturesNode.size() > AppChainConfig.MAX_MEMBERS) {
             throw new AppChainClientException("Invalid app-chain finality certificate");
         }
         List<FinalitySignature> signatures = new ArrayList<>(signaturesNode.size());

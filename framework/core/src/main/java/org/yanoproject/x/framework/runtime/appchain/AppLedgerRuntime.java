@@ -136,6 +136,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongFunction;
 import java.util.function.Supplier;
 
 /**
@@ -4428,9 +4429,6 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 log.info("Restored snapshot bound to manifest: height {}, chain '{}'",
                         tipH, config.chainId());
             }
-            // Strengthened integrity (I1.7): the tip block's recomputed hash and
-            // its finality cert must hold against membership-at-height
-            verifyTipCert(ledgerStore);
             // Own seq must stay above the finalized floor across restarts (I1.2)
             senderSeq.updateAndGet(v -> Math.max(v, ledgerStore.senderSeq(signer.publicKey())));
             senderSeq.updateAndGet(v -> Math.max(v, Math.max(
@@ -4458,6 +4456,14 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             this.engine = chainEngine;
             pluginProviders.registerContributionCleanup(
                     chainEngine.closeCompletion().toCompletableFuture());
+            // L1 observer identity is consensus-critical: it is part of every block's consensus context.
+            byte[] l1NetworkGenesisId = l1NetworkGenesisId();
+            byte[] observerProfileDigest = observerProfileDigest(l1NetworkGenesisId);
+            // Strengthened integrity (I1.7): the tip block's recomputed hash, its consensus context
+            // and its finality cert must hold against membership-at-height. Checked before any
+            // runtime starts or any observer-journal identity is persisted.
+            verifyTipCert(ledgerStore, height -> chainEngine.configuredConsensusContextDigest(
+                    height, observerProfileDigest));
             chainEngine.setOnBlockFinalized(this::onBlockFinalized);
             chainEngine.setL1RefSupplier(this::stableL1Ref);
             chainEngine.setL1RefValidator(this::checkL1Ref);
@@ -4507,8 +4513,6 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             }
             // L1 observations (008.4 I3.2) — misconfiguration fails start:
             // observers are consensus-critical and must match on all members
-            byte[] l1NetworkGenesisId = l1NetworkGenesisId();
-            byte[] observerProfileDigest = observerProfileDigest(l1NetworkGenesisId);
             byte[] observationIdentityContext = observationIdentityContext(
                     observerProfileDigest,
                     ledgerStore.stateCommitmentIdentity().genesisId(),
@@ -4850,7 +4854,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
      * threshold of valid member signatures at that height. Catches snapshots
      * whose stored roots merely agree with each other.
      */
-    private void verifyTipCert(AppLedgerStore ledgerStore) {
+    private void verifyTipCert(AppLedgerStore ledgerStore, LongFunction<byte[]> consensusContextAt) {
         long tipH = ledgerStore.tipHeight();
         if (tipH == 0) {
             return;
@@ -4861,6 +4865,14 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         if (!java.util.Arrays.equals(recomputed, ledgerStore.tipHash())) {
             throw new IllegalStateException("App-chain '" + config.chainId()
                     + "': tip block hash does not recompute — corrupt or tampered ledger");
+        }
+        // The header must carry the consensus context of its height (membership epoch, threshold,
+        // profiles), as catch-up requires; otherwise the members counted below are not the ones the
+        // header commits to.
+        if (!java.util.Arrays.equals(tipBlock.consensusContextDigest(), consensusContextAt.apply(tipH))) {
+            throw new IllegalStateException("App-chain '" + config.chainId()
+                    + "': tip block consensus context differs from the context at its height"
+                    + " — corrupt or tampered ledger");
         }
         byte[] commitDigest;
         try {

@@ -126,6 +126,38 @@ class ProofVerifierCertifiedViewTest {
         }
     }
 
+    @Test
+    void parserRefusesAnEqualOrLowerViewDuplicateSignersAndMoreSignaturesThanMembers() throws Exception {
+        ObjectNode envelope = recordedEnvelope();
+        // The parser binds the certificate to the header it arrives with (verification is separate).
+        ((ObjectNode) envelope.get("block")).put("view", 3);
+        String[] signature = sign(envelope, 4).getFirst();
+        for (long view : List.of(1L, 2L, 3L)) {
+            envelope.set("finalityCertificate", certificate(1, view, List.<String[]>of(signature)));
+            assertThatThrownBy(() -> decode(envelope)).as("view %d", view)
+                    .isInstanceOf(AppChainClient.AppChainClientException.class);
+        }
+        envelope.set("finalityCertificate", certificate(1, 4L, List.<String[]>of(signature)));
+        assertThat(decode(envelope).finalityCertificate().view()).isEqualTo(4);
+
+        envelope.set("finalityCertificate", certificate(1, 4L, List.of(signature, signature)));
+        assertThatThrownBy(() -> decode(envelope)).isInstanceOf(AppChainClient.AppChainClientException.class);
+
+        List<String[]> thirtyTwo = new java.util.ArrayList<>();
+        for (int index = 1; index <= 32; index++) {
+            thirtyTwo.add(new String[]{String.format("%02x", index).repeat(32), "00".repeat(64)});
+        }
+        envelope.set("finalityCertificate", certificate(0, null, thirtyTwo));
+        assertThat(decode(envelope).finalityCertificate().signatures()).hasSize(32);
+        List<String[]> thirtyThree = new java.util.ArrayList<>(thirtyTwo);
+        thirtyThree.add(new String[]{"21".repeat(32), "00".repeat(64)});
+        for (int scheme : List.of(0, 1)) {
+            envelope.set("finalityCertificate", certificate(scheme, scheme == 1 ? 4L : null, thirtyThree));
+            assertThatThrownBy(() -> decode(envelope)).as("scheme %d", scheme)
+                    .isInstanceOf(AppChainClient.AppChainClientException.class);
+        }
+    }
+
     private static ObjectNode recordedEnvelope() throws Exception {
         try (var input = ProofVerifierCertifiedViewTest.class.getResourceAsStream(
                 "/proofs/main-310b9f37b-certified-orders.json")) {

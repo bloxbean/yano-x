@@ -26,6 +26,29 @@ describe('proof envelope verification model', () => {
     }))).toThrow('bounded');
   });
 
+  it('accepts finality certificate schemes 0 and 1 only (ADR-068 D5)', () => {
+    const signatures = [{ signer: '22'.repeat(32), signature: '33'.repeat(64) }];
+    const block = { view: 2 };
+    expect(parseProofEnvelope(JSON.stringify({
+      ...proof, block, finalityCertificate: { scheme: 0, signatures }
+    })).finalityCertificate?.scheme).toBe(0);
+    expect(parseProofEnvelope(JSON.stringify({
+      ...proof, block, finalityCertificate: { scheme: 1, view: 3, signatures }
+    })).finalityCertificate?.view).toBe(3);
+    for (const finalityCertificate of [
+      { scheme: 2, signatures },
+      { scheme: '1', view: 3, signatures },
+      { signatures },
+      { scheme: 0, view: 3, signatures },
+      { scheme: 1, signatures },
+      { scheme: 1, view: 2, signatures },
+      { scheme: 1, view: 0, signatures }
+    ]) {
+      expect(() => parseProofEnvelope(JSON.stringify({ ...proof, block, finalityCertificate })))
+        .toThrow('certificate');
+    }
+  });
+
   it('keeps mathematical verification separate from root and height binding', () => {
     expect(assessProofBinding(proof, proof.stateRoot, 7))
       .toEqual({ rootMatches: true, heightMatches: true });

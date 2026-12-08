@@ -9,6 +9,7 @@ import org.yanoproject.x.framework.proof.MpfProofWirePreflight;
 import org.yanoproject.x.framework.api.appchain.AppAnchorCommitment;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppBlockHeader;
+import org.yanoproject.x.framework.api.appchain.AppChainConfig;
 import org.yanoproject.x.framework.api.appchain.snapshot.AuthenticatedSnapshotProofBundleCodec;
 import org.yanoproject.x.framework.api.appchain.snapshot.SnapshotCanonicalCodec;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentIdentity;
@@ -320,7 +321,7 @@ public final class ProofVerifier {
             AppChainClient.FinalityCertificate certificate = proof.finalityCertificate();
             Long certifyingView = certifyingView(certificate, header.view());
             if (certifyingView == null || certificate.signatures().isEmpty()
-                    || certificate.signatures().size() > MAX_MEMBERS) {
+                    || certificate.signatures().size() > AppChainConfig.MAX_MEMBERS) {
                 return false;
             }
             Set<String> seen = new HashSet<>();

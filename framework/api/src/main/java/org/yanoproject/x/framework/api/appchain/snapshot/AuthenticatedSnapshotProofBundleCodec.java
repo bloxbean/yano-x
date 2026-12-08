@@ -5,6 +5,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.cbor.CBORFactory;
 import org.yanoproject.x.framework.api.appchain.AppAnchorCommitment;
+import org.yanoproject.x.framework.api.appchain.AppChainConfig;
 import org.yanoproject.x.framework.api.appchain.FinalityCert;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentIdentity;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentProfiles;
@@ -138,7 +139,7 @@ public final class AuthenticatedSnapshotProofBundleCodec {
         }
         long view = certifiedView ? number(metadata.get(4)) : 0;
         List<?> signatures = list(metadata.get(certifiedView ? 5 : 4));
-        if (signatures.size() > 64 || certifiedView && view < 1) {
+        if (signatures.size() > AppChainConfig.MAX_MEMBERS || certifiedView && view < 1) {
             throw new IllegalArgumentException("invalid finality certificate");
         }
         List<FinalityCert.Signature> decodedSignatures = new ArrayList<>(signatures.size());

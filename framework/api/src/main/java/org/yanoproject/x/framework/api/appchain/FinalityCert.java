@@ -41,6 +41,11 @@ public record FinalityCert(int scheme, long view, List<Signature> signatures) {
             signatures = signatures.stream()
                     .sorted(Comparator.comparing(Signature::signer, Arrays::compareUnsigned))
                     .toList();
+            for (int index = 1; index < signatures.size(); index++) {
+                if (Arrays.equals(signatures.get(index - 1).signer(), signatures.get(index).signer())) {
+                    throw new IllegalArgumentException("Duplicate scheme-1 finality certificate signer");
+                }
+            }
         }
     }
 

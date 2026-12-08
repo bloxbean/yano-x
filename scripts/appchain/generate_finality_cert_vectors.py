@@ -142,4 +142,23 @@ add_invalid_cert("scheme2", enc([2, SIG]), "scheme 2 is not defined")
 add_invalid_cert("scheme7", enc([7, SIG]), "scheme 7 is not defined")
 add_invalid_block("scheme2-in-block", ORIGIN_VIEW_0, [2, SIG], "scheme 2 is not defined")
 
+# Scheme 1 has no duplicate signers; every scheme has 32-byte signers, 64-byte signatures and at most
+# 32 signatures (the v1 membership bound).
+DUPLICATE = [[bytes(SIGNERS[0].verify_key), bytes(64)]] * 2
+add_invalid_cert("scheme1-duplicate-signers", enc([1, 1, DUPLICATE]), "duplicate scheme-1 signer")
+add_invalid_block("scheme1-duplicate-signers-in-block", ORIGIN_VIEW_0, [1, 1, DUPLICATE],
+                  "duplicate scheme-1 signer")
+add_invalid_cert("scheme1-empty-signer-and-signature", bytes.fromhex("83010181824040"),
+                 "empty signer and signature")
+add_invalid_cert("scheme0-short-signer", enc([0, [[bytes(31), bytes(64)]]]), "31-byte signer")
+add_invalid_cert("scheme0-short-signature", enc([0, [[bytes(32), bytes(63)]]]), "63-byte signature")
+add_invalid_cert("scheme1-long-signature", enc([1, 1, [[bytes(32), bytes(65)]]]), "65-byte signature")
+add_invalid_block("scheme1-short-signer-in-block", ORIGIN_VIEW_0, [1, 1, [[bytes(31), bytes(64)]]],
+                  "31-byte signer")
+THIRTY_THREE = [[bytes([index]) * 32, bytes(64)] for index in range(1, 34)]
+add_invalid_cert("scheme0-33-signatures", enc([0, THIRTY_THREE]), "more signatures than members")
+add_invalid_cert("scheme1-33-signatures", enc([1, 1, THIRTY_THREE]), "more signatures than members")
+add_invalid_block("scheme1-33-signatures-in-block", ORIGIN_VIEW_0, [1, 1, THIRTY_THREE],
+                  "more signatures than members")
+
 print(json.dumps({"commitDomain": COMMIT_DOMAIN.hex(), "valid": valid, "invalid": invalid}, indent=2))

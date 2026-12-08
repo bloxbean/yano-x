@@ -86,7 +86,7 @@ class FinalityCertVectorsTest {
             }
             checked++;
         }
-        assertThat(checked).isEqualTo(16);
+        assertThat(checked).isEqualTo(26);
     }
 
     @Test
@@ -126,6 +126,9 @@ class FinalityCertVectorsTest {
                 .extracting(FinalityCert.Signature::signer).containsExactly(low, high);
         assertThat(FinalityCert.of(0, 0, descending).signatures()).extracting(FinalityCert.Signature::signer)
                 .containsExactly(high, low);
+        List<FinalityCert.Signature> duplicate = List.of(new FinalityCert.Signature(low, new byte[64]),
+                new FinalityCert.Signature(high, new byte[64]), new FinalityCert.Signature(low.clone(), new byte[64]));
+        assertThatThrownBy(() -> FinalityCert.of(0, 1, duplicate)).isInstanceOf(IllegalArgumentException.class);
         assertThat(AppBlockCodec.deserializeCertCanonical(AppBlockCodec.serializeCert(
                 FinalityCert.of(0, 0, descending))).signatures()).extracting(FinalityCert.Signature::signer)
                 .containsExactly(high, low);
