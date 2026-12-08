@@ -29,12 +29,15 @@ import java.util.TreeSet;
  *   <li>{@code cutover}: written by the offline cutover tool from a plan over every member's report. It records the
  *       member, the planned build, the floor inputs and membership at {@code T + 1}, the legacy height if any and
  *       the pruning hold while a member is below {@code T}.</li>
- *   <li>{@code join}: written by the tool for an empty store that joins a chain cut over at {@code T}.</li>
+ *   <li>{@code join}: written by the tool from a donor's marker, for an empty store that joins a chain cut over at
+ *       {@code T} or a restored snapshot. It carries the donor's legacy height, if any.</li>
  * </ul>
  *
- * <p>The node binds a {@code cutover} or {@code join} marker to its own configuration at start: the member key, the
- * floor inputs and, at or above {@code T}, the membership after {@code T} must be its own, and the block at
- * {@code T} must carry the target hash. Until its tip passes {@code T}, the build must be the planned one.</p>
+ * <p>The node binds a {@code cutover} or {@code join} marker to its own configuration at start. The floor inputs
+ * must be its own; at or above {@code T} the block at {@code T} must carry the target hash. The bindings that
+ * describe the cutover itself (the member key, the membership after {@code T} and, for a cutover member, the build)
+ * hold only while the tip is at or below {@code T}, so key rotation and membership changes after it work as
+ * usual.</p>
  */
 final class CutoverMarker {
     static final String FORMAT = "yano-x.app-chain.cutover-marker";
@@ -140,7 +143,7 @@ final class CutoverMarker {
         }
         boolean legacy = legacyHeight > 0;
         if (legacy && (legacyHeight != targetHeight + 1 || legacyBlockHash.length != 32
-                || legacyReproposeMaxBytes <= 0 || ORIGIN_JOIN.equals(origin))
+                || legacyReproposeMaxBytes <= 0)
                 || !legacy && (legacyBlockHash.length != 0 || legacyReproposeMaxBytes != 0)) {
             throw invalid("a legacy height is T + 1 with its block hash and bound");
         }
@@ -241,7 +244,14 @@ final class CutoverMarker {
             Files.createDirectories(path.getParent());
             Path temporary = Files.createTempFile(path.getParent(), path.getFileName().toString(), ".tmp");
             try {
-                Files.write(temporary, toJson());
+                try (java.nio.channels.FileChannel out = java.nio.channels.FileChannel.open(temporary,
+                        java.nio.file.StandardOpenOption.WRITE, java.nio.file.StandardOpenOption.TRUNCATE_EXISTING)) {
+                    java.nio.ByteBuffer bytes = java.nio.ByteBuffer.wrap(toJson());
+                    while (bytes.hasRemaining()) {
+                        out.write(bytes);
+                    }
+                    out.force(true);
+                }
                 try {
                     Files.move(temporary, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
                 } catch (AtomicMoveNotSupportedException unsupported) {
@@ -250,8 +260,19 @@ final class CutoverMarker {
             } finally {
                 Files.deleteIfExists(temporary);
             }
+            forceDirectory(path.getParent());
         } catch (IOException failure) {
             throw new IllegalStateException("Cannot write the cutover marker " + path, failure);
+        }
+    }
+
+    /** Make the rename durable: force the directory entry (a no-op where directories cannot be opened). */
+    private static void forceDirectory(Path directory) {
+        try (java.nio.channels.FileChannel channel = java.nio.channels.FileChannel.open(directory,
+                java.nio.file.StandardOpenOption.READ)) {
+            channel.force(true);
+        } catch (IOException | UnsupportedOperationException notSupported) {
+            // Some platforms cannot open a directory as a channel.
         }
     }
 

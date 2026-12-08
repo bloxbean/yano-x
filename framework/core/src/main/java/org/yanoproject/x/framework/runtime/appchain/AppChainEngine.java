@@ -191,6 +191,9 @@ public final class AppChainEngine implements AutoCloseable {
     /** ADR-068 D7: the one legacy height above {@code T}, and its re-proposal body bound {@code P + R(n) + 64}. */
     private volatile long legacyHeight;
     private volatile long legacyReproposeMaxBytes;
+    /** ADR-068 D7: the membership after {@code T} the cutover checked; empty for a chain created on this version. */
+    private volatile Set<String> membersAfterTarget = Set.of();
+    private volatile int thresholdAfterTarget;
     /** Engine thread: the cutover gate has opened (tip at or above T, on T's hash, D11 floor holds). */
     private boolean cutoverGateOpen = true;
     /** Engine thread: why the gate stays closed at or above T, logged once; null while it can still open. */
@@ -315,15 +318,27 @@ public final class AppChainEngine implements AutoCloseable {
      * prepared value the old build left at {@code T + 1}) admits its re-proposal up to {@code legacyMaxBytes}.
      */
     void setCutover(long targetHeight, byte[] targetHash, long legacyHeight, long legacyMaxBytes) {
+        setCutover(targetHeight, targetHash, legacyHeight, legacyMaxBytes, Set.of(), 0);
+    }
+
+    /**
+     * As {@link #setCutover(long, byte[], long, long)}, with the membership after {@code T} the cutover checked. The
+     * gate does not open while the membership in effect after {@code T} differs from it.
+     */
+    void setCutover(long targetHeight, byte[] targetHash, long legacyHeight, long legacyMaxBytes,
+                    Set<String> membersAfter, int thresholdAfter) {
         if (targetHeight < 0 || legacyHeight < 0 || legacyMaxBytes < 0
                 || legacyHeight > 0 && legacyHeight != targetHeight + 1) {
             throw new IllegalArgumentException("Invalid cutover target");
         }
+        Set<String> expectedMembers = Set.copyOf(membersAfter);
         executor.execute(() -> {
             cutoverTargetHeight = targetHeight;
             cutoverTargetHash = targetHash == null ? new byte[0] : targetHash.clone();
             this.legacyHeight = legacyHeight;
             legacyReproposeMaxBytes = legacyMaxBytes;
+            membersAfterTarget = expectedMembers;
+            thresholdAfterTarget = thresholdAfter;
             cutoverGateOpen = targetHeight == 0;
             cutoverHalt = null;
         });
@@ -347,6 +362,11 @@ public final class AppChainEngine implements AutoCloseable {
         if (!Arrays.equals(atTarget, cutoverTargetHash)) {
             halt = "the block at the cutover target height " + cutoverTargetHeight
                     + " is not the agreed target block";
+        } else if (!membersAfterTarget.isEmpty()
+                && (!membersAfterTarget.equals(group.membersAt(cutoverTargetHeight + 1))
+                || thresholdAfterTarget != group.thresholdAt(cutoverTargetHeight + 1))) {
+            halt = "the membership in effect after the cutover target height " + cutoverTargetHeight
+                    + " is not the one the cutover checked";
         } else {
             halt = floorViolationFrom(config, group, tip + 1);
         }

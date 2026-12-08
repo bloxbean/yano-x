@@ -69,7 +69,14 @@ public final class AppChainCutover {
     static final String CLASS_STRANDED = "c";
     static final String CLASS_NEEDS_SNAPSHOT = "b-needs-snapshot-resync";
     private static final int MAX_DOCUMENT_BYTES = 256 * 1024 * 1024;
-    private static final ObjectMapper JSON = new ObjectMapper().enable(SerializationFeature.INDENT_OUTPUT);
+    /**
+     * Reports and plans carry hex fields of up to {@code 2 * MAX_PERSISTED_PROPOSAL_BYTES} characters (a legacy
+     * re-proposal envelope), above Jackson's default string limit.
+     */
+    private static final ObjectMapper JSON = new ObjectMapper(com.fasterxml.jackson.core.JsonFactory.builder()
+            .streamReadConstraints(com.fasterxml.jackson.core.StreamReadConstraints.builder()
+                    .maxStringLength(2 * ConsensusCodec.MAX_PERSISTED_PROPOSAL_BYTES + 1_048_576).build())
+            .build()).enable(SerializationFeature.INDENT_OUTPUT);
     private static final String HIGHEST_PREPARED = "consensus_highest_prepared_";
     private static final String PREPARED_VALUE = "consensus_prepared_value_";
     private static final String COMMIT_VOTE = "consensus_commit_vote_";
@@ -137,11 +144,28 @@ public final class AppChainCutover {
         private final List<ColumnFamilyHandle> handles = new ArrayList<>();
         private final ColumnFamilyHandle blocks;
         private final ColumnFamilyHandle meta;
+        private final java.nio.channels.FileChannel lockChannel;
+        private final java.nio.channels.FileLock lock;
 
         StoreReader(Path storeDir) {
             if (!Files.isRegularFile(storeDir.resolve("CURRENT"))) {
                 throw new IllegalArgumentException("Not an app-chain store (no CURRENT file): " + storeDir);
             }
+            // A stopped store: the RocksDB LOCK a running node holds must be free, and stays held by this read so
+            // the node cannot start under it. A read-only open alone does not take it.
+            this.lockChannel = openLockFile(storeDir);
+            java.nio.channels.FileLock acquired;
+            try {
+                acquired = lockChannel.tryLock();
+            } catch (java.nio.channels.OverlappingFileLockException | IOException held) {
+                acquired = null;
+            }
+            if (acquired == null) {
+                closeQuietly(lockChannel);
+                throw new IllegalStateException("The store at " + storeDir + " is open in a running node (its "
+                        + "RocksDB LOCK is held); stop every member first");
+            }
+            this.lock = acquired;
             RocksDB.loadLibrary();
             this.options = new DBOptions();
             this.columnOptions = new ColumnFamilyOptions();
@@ -155,8 +179,8 @@ public final class AppChainCutover {
                 handles.forEach(ColumnFamilyHandle::close);
                 columnOptions.close();
                 options.close();
-                throw new IllegalStateException("Cannot open the store read-only at " + storeDir
-                        + " (is the node still running?)", failure);
+                releaseLock();
+                throw new IllegalStateException("Cannot open the store read-only at " + storeDir, failure);
             }
             this.blocks = handles.get(1);
             this.meta = handles.get(2);
@@ -188,9 +212,12 @@ public final class AppChainCutover {
             }
         }
 
-        /** Every meta record whose key starts with {@code prefix}, in key order. */
-        Map<String, byte[]> metaWithPrefix(String prefix) {
-            Map<String, byte[]> found = new TreeMap<>();
+        /**
+         * Each meta record under {@code prefix} whose key suffix starts with a height above {@code tip}, in key order.
+         * Per-height consensus records stay in the store after their height finalizes, so only the keys are scanned
+         * and a value is read only for a height above the tip.
+         */
+        void forEachAbove(String prefix, long tip, java.util.function.BiConsumer<String, byte[]> action) {
             byte[] start = prefix.getBytes(StandardCharsets.UTF_8);
             try (RocksIterator iterator = db.newIterator(meta)) {
                 for (iterator.seek(start); iterator.isValid(); iterator.next()) {
@@ -198,10 +225,13 @@ public final class AppChainCutover {
                     if (!key.startsWith(prefix)) {
                         break;
                     }
-                    found.put(key, iterator.value());
+                    String suffix = key.substring(prefix.length());
+                    int end = suffix.indexOf('_');
+                    if (parseHeight(end < 0 ? suffix : suffix.substring(0, end)) > tip) {
+                        action.accept(suffix, iterator.value());
+                    }
                 }
             }
-            return found;
         }
 
         @Override
@@ -210,6 +240,33 @@ public final class AppChainCutover {
             db.close();
             columnOptions.close();
             options.close();
+            releaseLock();
+        }
+
+        private void releaseLock() {
+            try {
+                lock.release();
+            } catch (IOException ignored) {
+                // closing the channel releases it
+            }
+            closeQuietly(lockChannel);
+        }
+
+        private static java.nio.channels.FileChannel openLockFile(Path storeDir) {
+            try {
+                return java.nio.channels.FileChannel.open(storeDir.resolve("LOCK"),
+                        java.nio.file.StandardOpenOption.READ, java.nio.file.StandardOpenOption.WRITE);
+            } catch (IOException failure) {
+                throw new IllegalStateException("Cannot open the store's RocksDB LOCK file in " + storeDir, failure);
+            }
+        }
+
+        private static void closeQuietly(java.nio.channels.FileChannel channel) {
+            try {
+                channel.close();
+            } catch (IOException ignored) {
+                // nothing to release
+            }
         }
     }
 
@@ -220,6 +277,9 @@ public final class AppChainCutover {
     /** The report of one stopped store, as JSON. Deterministic: the same store gives the same bytes. */
     static ObjectNode report(Path storeDir, String chainId, String member, BuildIdentity build) {
         String memberKey = requireKey(member, "member");
+        if (!Files.isRegularFile(storeDir.resolve("CURRENT")) && emptyOrMissing(storeDir)) {
+            return emptyReport(chainId, memberKey, build); // a member that never created its store: tip 0
+        }
         try (StoreReader store = new StoreReader(storeDir)) {
             long tip = store.tipHeight();
             ObjectNode report = JSON.createObjectNode();
@@ -242,37 +302,53 @@ public final class AppChainCutover {
             byte[] epochs = store.meta(MEMBER_EPOCHS);
             report.put("memberEpochs", epochs == null ? "" : new String(epochs, StandardCharsets.UTF_8));
             ArrayNode prepared = report.putArray("preparedCertificates");
-            store.metaWithPrefix(HIGHEST_PREPARED).forEach((key, value) -> {
-                long height = parseHeight(key.substring(HIGHEST_PREPARED.length()));
-                if (height > tip) {
-                    prepared.addObject().put("height", height).put("qc", HexUtil.encodeHexString(value));
-                }
-            });
+            store.forEachAbove(HIGHEST_PREPARED, tip, (suffix, value) -> prepared.addObject()
+                    .put("height", parseHeight(suffix)).put("qc", HexUtil.encodeHexString(value)));
             ArrayNode values = report.putArray("preparedValues");
-            store.metaWithPrefix(PREPARED_VALUE).forEach((key, value) -> {
-                long height = parseHeight(key.substring(PREPARED_VALUE.length()));
-                if (height > tip) {
-                    values.addObject().put("height", height).put("block", HexUtil.encodeHexString(value));
-                }
-            });
+            store.forEachAbove(PREPARED_VALUE, tip, (suffix, value) -> values.addObject()
+                    .put("height", parseHeight(suffix)).put("block", HexUtil.encodeHexString(value)));
             ArrayNode locked = report.putArray("voteLockedProposals");
-            store.metaWithPrefix(VOTE_LOCK_ENVELOPE).forEach((key, value) -> {
-                long height = parseHeight(key.substring(VOTE_LOCK_ENVELOPE.length()));
-                if (height > tip) {
-                    locked.addObject().put("height", height).put("envelope", HexUtil.encodeHexString(value));
-                }
-            });
+            store.forEachAbove(VOTE_LOCK_ENVELOPE, tip, (suffix, value) -> locked.addObject()
+                    .put("height", parseHeight(suffix)).put("envelope", HexUtil.encodeHexString(value)));
             ArrayNode commits = report.putArray("commitVotes");
-            store.metaWithPrefix(COMMIT_VOTE).forEach((key, value) -> {
-                String[] parts = key.substring(COMMIT_VOTE.length()).split("_", 2);
-                long height = parseHeight(parts[0]);
-                if (height > tip) {
-                    commits.addObject().put("height", height).put("view", parseHeight(parts[1]))
-                            .put("blockHash", HexUtil.encodeHexString(value));
-                }
+            store.forEachAbove(COMMIT_VOTE, tip, (suffix, value) -> {
+                String[] parts = suffix.split("_", 2);
+                commits.addObject().put("height", parseHeight(parts[0]))
+                        .put("view", parts.length > 1 ? parseHeight(parts[1]) : -1)
+                        .put("blockHash", HexUtil.encodeHexString(value));
             });
             return report;
         }
+    }
+
+    private static boolean emptyOrMissing(Path storeDir) {
+        if (!Files.exists(storeDir)) {
+            return true;
+        }
+        try (var entries = Files.list(storeDir)) {
+            return entries.findAny().isEmpty();
+        } catch (IOException unreadable) {
+            return false;
+        }
+    }
+
+    private static ObjectNode emptyReport(String chainId, String memberKey, BuildIdentity build) {
+        ObjectNode report = JSON.createObjectNode();
+        report.put("format", REPORT_FORMAT);
+        report.put("version", FORMAT_VERSION);
+        report.put("chainId", chainId);
+        report.put("member", memberKey);
+        report.set("build", build.toJson(JSON));
+        report.put("genesisId", "");
+        report.put("tipHeight", 0L);
+        report.put("tipHash", "");
+        report.put("tipBlock", "");
+        report.put("pruneCursor", 0L);
+        report.put("memberEpochs", "");
+        for (String list : List.of("preparedCertificates", "preparedValues", "voteLockedProposals", "commitVotes")) {
+            report.putArray(list);
+        }
+        return report;
     }
 
     // ==================================================================
@@ -377,6 +453,18 @@ public final class AppChainCutover {
             return;
         }
         String targetHash = targetHashes.iterator().next();
+        // Every store on T must agree on the membership history the checks below use.
+        Set<String> targetEpochs = new TreeSet<>();
+        for (JsonNode report : byMember.values()) {
+            if (report.path("tipHeight").asLong() == target) {
+                targetEpochs.add(report.path("memberEpochs").asText());
+            }
+        }
+        if (targetEpochs.size() > 1) {
+            halts.add("the members on the target tip hold different membership epochs; resolve them before the "
+                    + "cutover");
+            return;
+        }
         MemberGroup group = facts.group(targetReport.path("memberEpochs").asText());
 
         // Every member at T + 1 reports (a missing report halts the cutover).
@@ -388,7 +476,7 @@ public final class AppChainCutover {
 
         // Classification (a), (b), (c); (b) needs an (a) store that still holds every body above its tip.
         try (StoreReader reference = referenceStore == null ? null : new StoreReader(referenceStore)) {
-            if (reference != null && (reference.tipHeight() < target || !targetHash.equals(
+            if (reference != null && target > 0 && (reference.tipHeight() < target || !targetHash.equals(
                     HexUtil.encodeHexString(AppBlockCodec.blockHash(
                             AppBlockCodec.deserialize(reference.blockBytes(target))))))) {
                 halts.add("the reference store is not on the target tip " + target);
@@ -694,7 +782,8 @@ public final class AppChainCutover {
         String digest = digest(plan);
         if (existing != null && !digest.equals(existing.planDigest)) {
             throw new IllegalStateException("The store already has a cutover marker "
-                    + CutoverMarker.pathFor(storeDir) + " from another plan");
+                    + CutoverMarker.pathFor(storeDir) + " from another plan. To plan again, remove the markers "
+                    + "beside every stopped member's store, then report, plan and mark again");
         }
         Set<String> members = new TreeSet<>();
         plan.path("membersAfterTarget").forEach(node -> members.add(node.asText()));
@@ -734,8 +823,13 @@ public final class AppChainCutover {
                     throw new IllegalStateException("The store's tip " + tip + " is below the donor's target "
                             + donor.targetHeight + "; restore a snapshot at or above it, or start from an empty store");
                 }
-                byte[] atTarget = donor.targetHeight == 0 ? new byte[0]
-                        : AppBlockCodec.blockHash(AppBlockCodec.deserialize(store.blockBytes(donor.targetHeight)));
+                byte[] targetBlock = donor.targetHeight == 0 ? null : store.blockBytes(donor.targetHeight);
+                if (donor.targetHeight > 0 && targetBlock == null) {
+                    throw new IllegalStateException("The store holds no block at the donor's target height "
+                            + donor.targetHeight + "; restore a snapshot that includes it");
+                }
+                byte[] atTarget = targetBlock == null ? new byte[0]
+                        : AppBlockCodec.blockHash(AppBlockCodec.deserialize(targetBlock));
                 if (!Arrays.equals(atTarget, donor.targetHash)) {
                     throw new IllegalStateException("The store is not on the donor's target block");
                 }
@@ -745,9 +839,12 @@ public final class AppChainCutover {
         if (existing != null) {
             throw new IllegalStateException("The store already has a cutover marker " + CutoverMarker.pathFor(storeDir));
         }
+        // The legacy height carries over: a node joining before it finalizes needs its bound too. The node drops it
+        // once its tip reaches that height. A join holds no pruning hold.
         CutoverMarker marker = new CutoverMarker(donor.chainId, CutoverMarker.ORIGIN_JOIN, memberKey,
-                donor.targetHeight, donor.targetHash, 0, new byte[0], 0, -1, donor.membersAfterTarget,
-                donor.thresholdAfterTarget, donor.blockMaxBytes, donor.maxMessageBytes, donor.build, donor.planDigest);
+                donor.targetHeight, donor.targetHash, donor.legacyHeight, donor.legacyBlockHash,
+                donor.legacyReproposeMaxBytes, -1, donor.membersAfterTarget, donor.thresholdAfterTarget,
+                donor.blockMaxBytes, donor.maxMessageBytes, donor.build, donor.planDigest);
         marker.write(storeDir);
         return marker;
     }

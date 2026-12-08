@@ -80,6 +80,122 @@ class AppChainCutoverTest extends ThreeMemberEngineHarness {
         }
     }
 
+    /**
+     * T6(e). Stores holding prepared certificates from different views resolve to the highest view: A holds a view-0
+     * certificate for its own block, B and C the recorded rebuilt block's view-1 certificate.
+     */
+    @Test
+    void certificatesFromDifferentViewsResolveToTheHighestView() throws Exception {
+        startGroup();
+        pools[A].add(message(signers.get(A), "a view-0 value", 1));
+        AppBlock viewZero = awaitProposal(A);
+        stopAll();
+        AppBlock rebuilt = writeRebuiltValueRecords(false);
+        byte[] hash = AppBlockCodec.blockHash(viewZero);
+        byte[] valueHash = AppBlockCodec.valueHash(viewZero);
+        byte[] digest = CertifiedConsensusCodec.signingDigest(CertifiedConsensusCodec.Phase.PREPARE, 1, 0,
+                viewZero.consensusContextDigest(), hash, valueHash);
+        CertifiedConsensusCodec.QuorumCertificate lower = new CertifiedConsensusCodec.QuorumCertificate(
+                CertifiedConsensusCodec.Phase.PREPARE, 1, 0, viewZero.consensusContextDigest(), hash, valueHash,
+                List.of(new FinalityCert.Signature(signers.get(A).publicKey(), signers.get(A).sign(digest)),
+                        new FinalityCert.Signature(signers.get(B).publicKey(), signers.get(B).sign(digest))));
+        withClosedStore(A, store -> {
+            store.metaPutBytesSync("consensus_highest_prepared_1", CertifiedConsensusCodec.encodeQc(lower));
+            store.metaPutBytesSync("consensus_prepared_value_1", AppBlockCodec.serialize(viewZero));
+        });
+
+        JsonNode plan = planAll(null);
+
+        assertThat(plan.path("status").asText()).as(plan.path("halts").toString()).isEqualTo("READY");
+        assertThat(plan.path("legacyBlockHash").asText()).isEqualTo(hex(AppBlockCodec.blockHash(rebuilt)));
+    }
+
+    /** A join marker written by {@code adopt} carries the donor's legacy height, hash and bound (C3). */
+    @Test
+    void adoptCarriesTheLegacyHeight() throws Exception {
+        oldBuildLeavesTheRebuiltValuePrepared(false);
+        JsonNode plan = planAll(null);
+        CutoverMarker donor = AppChainCutover.mark(storeDir(A), plan, key(A), BUILD);
+        assertThat(donor.legacyHeight).isEqualTo(1);
+
+        CutoverMarker joined = AppChainCutover.adopt(directory.resolve("joiner"), donor, signer(5).publicKeyHex());
+
+        assertThat(joined.origin).isEqualTo(CutoverMarker.ORIGIN_JOIN);
+        assertThat(joined.legacyHeight).isEqualTo(donor.legacyHeight);
+        assertThat(joined.legacyBlockHash).isEqualTo(donor.legacyBlockHash);
+        assertThat(joined.legacyReproposeMaxBytes).isEqualTo(donor.legacyReproposeMaxBytes);
+        assertThat(joined.pruningHeld()).isFalse();
+    }
+
+    /**
+     * C1. A node that joins from an empty store with a static membership epoch exactly at {@code T + 1} that is not the
+     * one the cutover checked reaches {@code T} by catch-up and then stays silent: the gate does not open.
+     */
+    @Test
+    void emptyStoreJoinWithAnotherMembershipAfterTheTargetHaltsAtTheGate() throws Exception {
+        startGroup();
+        AppBlock one = finalizeHeightOneWithAAndC();
+        catchUpToOne(B);
+        stopAll();
+        JsonNode plan = planAll(null);
+        CutoverMarker donor = AppChainCutover.mark(storeDir(A), plan, key(A), BUILD);
+        for (int member : List.of(A, B)) {
+            AppChainCutover.mark(storeDir(member), plan, key(member), BUILD);
+            reopen(member);
+        }
+        // C joins from an empty store, with a static epoch at T + 1 raising the threshold to 3.
+        java.nio.file.Path joiner = directory.resolve("joiner");
+        CutoverMarker joined = AppChainCutover.adopt(joiner, donor, key(C));
+        ledgers.set(C, new AppLedgerStore(joiner.toString(), org.mockito.Mockito.mock(org.slf4j.Logger.class),
+                TestStateCommitments.MPF));
+        createEngine(C);
+        groups[C].appendEpoch(2, members, 3);
+        engines[C].setCutover(joined.targetHeight, joined.targetHash, 0, 0, joined.membersAfterTarget,
+                joined.thresholdAfterTarget);
+
+        engines[C].onCertifiedBlocks(List.of(AppBlockCodec.serialize(ledgers.get(A).block(1).orElseThrow())));
+        await("C reaches T", () -> engines[C].tipHeight() == 1);
+        assertThat(ledgers.get(C).tipHash()).isEqualTo(AppBlockCodec.blockHash(one));
+        int fromC = outbox.get(C).size();
+        pools[A].add(message(signers.get(A), "after T", 2));
+        awaitProposal(A);
+        deliverLast(A, C, ConsensusCodec.TOPIC_PROPOSE);
+        org.mockito.Mockito.verify(loggers[C], org.mockito.Mockito.timeout(5_000)).error(
+                org.mockito.ArgumentMatchers.eq("App-chain '{}': voting stays disabled at the cutover target: {}"),
+                org.mockito.ArgumentMatchers.eq(CHAIN),
+                org.mockito.ArgumentMatchers.contains("membership in effect after the cutover target"));
+        for (int tick = 0; tick < 3; tick++) {
+            engines[C].proposeTick();
+            Thread.sleep(ROUND_TIMEOUT_MS);
+        }
+        assertThat(topicsSince(C, fromC)).as("C never votes").isEmpty();
+    }
+
+    /** The members on the target must agree on the membership epochs the checks use. */
+    @Test
+    void differentMembershipEpochsOnTheTargetHalt() throws Exception {
+        startGroup();
+        finalizeHeightOneWithAAndC();
+        catchUpToOne(B);
+        stopAll();
+        withClosedStore(A, store -> store.metaPutString("member_epochs",
+                "0|2|" + String.join(",", new TreeSet<>(members)) + ";9|3|" + String.join(",", members)));
+
+        JsonNode plan = planAll(storeDir(A));
+
+        assertThat(plan.path("status").asText()).isEqualTo("HALTED");
+        assertThat(plan.path("halts").toString()).contains("hold different membership epochs");
+    }
+
+    /** A member that never created its store reports tip 0, not a missing report (Fable 3). */
+    @Test
+    void missingStoreReportsTipZero() {
+        JsonNode report = AppChainCutover.report(directory.resolve("never-created"), CHAIN, signer(5).publicKeyHex(),
+                BUILD);
+        assertThat(report.path("tipHeight").asLong()).isZero();
+        assertThat(report.path("preparedCertificates")).isEmpty();
+    }
+
     // ------------------------------------------------------------------
     // T6(b) a prepare lock above the tip, no certificate anywhere
     // ------------------------------------------------------------------
@@ -393,6 +509,10 @@ class AppChainCutoverTest extends ThreeMemberEngineHarness {
     private AppBlock oldBuildLeavesTheRebuiltValuePrepared(boolean commitVotes) throws Exception {
         startGroup();
         stopAll();
+        return writeRebuiltValueRecords(commitVotes);
+    }
+
+    private AppBlock writeRebuiltValueRecords(boolean commitVotes) throws Exception {
         AppBlock rebuilt = AppBlockCodec.deserializeCanonical(
                 HexFormat.of().parseHex(fixture().path("block").asText()), AppChainConfig.MAX_BLOCK_BYTES)
                 .withCert(FinalityCert.empty());

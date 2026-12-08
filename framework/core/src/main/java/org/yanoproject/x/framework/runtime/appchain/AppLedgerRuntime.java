@@ -1312,6 +1312,10 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
     }
 
+    /** Catch-up tick state: the peer the next request starts from, and the tip when the last request went out. */
+    private int catchUpStartPeer;
+    private long lastCatchUpRequestTip = -1;
+
     private void catchUpTick() {
         generationUseOrNoop(this::catchUpTickWithinGeneration);
     }
@@ -1322,10 +1326,23 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             return;
         }
         long tip = currentEngine.tipHeight();
-        for (AppPeerLink peerClient : peerClients) {
-            if (peerClient.isConnected()
-                    && peerClient.requestCatchUp(config.chainId(), tip + 1, tip + 50)) {
-                break; // one in-flight catch-up request at a time
+        // One in-flight catch-up request at a time. When the last request did not move the tip (its peer had
+        // nothing to serve, or is behind), start from the next peer, so one connected peer that cannot serve
+        // never holds catch-up up.
+        List<AppPeerLink> links = List.copyOf(peerClients);
+        if (!links.isEmpty()) {
+            if (tip == lastCatchUpRequestTip) {
+                catchUpStartPeer = (catchUpStartPeer + 1) % links.size();
+            }
+            lastCatchUpRequestTip = tip;
+            for (int offset = 0; offset < links.size(); offset++) {
+                int index = (catchUpStartPeer + offset) % links.size();
+                AppPeerLink peerClient = links.get(index);
+                if (peerClient.isConnected()
+                        && peerClient.requestCatchUp(config.chainId(), tip + 1, tip + 50)) {
+                    catchUpStartPeer = index;
+                    break;
+                }
             }
         }
         // Stall detection: a peer is ahead but we've made no progress in a while
@@ -3419,6 +3436,14 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     }
 
     private void applyEpoch(AppLedgerStore ledgerStore, Set<String> members, int threshold) {
+        CutoverMarker marker = cutoverMarker;
+        if (marker != null && !CutoverMarker.ORIGIN_GENESIS.equals(marker.origin)
+                && ledgerStore.tipHeight() <= marker.targetHeight) {
+            // ADR-068 D7: the membership after the target is the one every member's cutover checked.
+            throw new MembershipChangeRejectedException(MembershipChangeRejectedException.CUTOVER_TARGET_NOT_PASSED,
+                    "This chain is at its cutover target height " + marker.targetHeight + "; finalize one block "
+                            + "past the cutover target first");
+        }
         if (!observationSettings.admitsMembership(members, threshold)) {
             throw new IllegalArgumentException("Membership violates observation quorum or report bounds");
         }
@@ -4492,12 +4517,19 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             // Publish ownership immediately: AppChainEngine creates its own
             // executor in the constructor, and later configuration may fail.
             // Startup rollback must therefore be able to close it.
+            // Bound to the marker before anything can reach it through this.engine.
+            boolean legacyPending = marker.legacyHeight > 0 && ledgerStore.tipHeight() < marker.legacyHeight;
+            try {
+                chainEngine.setCutover(marker.targetHeight, marker.targetHash,
+                        legacyPending ? marker.legacyHeight : 0, legacyPending ? marker.legacyReproposeMaxBytes : 0,
+                        marker.membersAfterTarget, marker.thresholdAfterTarget);
+            } catch (RuntimeException | Error failure) {
+                chainEngine.close();
+                throw failure;
+            }
             this.engine = chainEngine;
             pluginProviders.registerContributionCleanup(
                     chainEngine.closeCompletion().toCompletableFuture());
-            boolean legacyPending = marker.legacyHeight > 0 && ledgerStore.tipHeight() < marker.legacyHeight;
-            chainEngine.setCutover(marker.targetHeight, marker.targetHash,
-                    legacyPending ? marker.legacyHeight : 0, legacyPending ? marker.legacyReproposeMaxBytes : 0);
             chainEngine.setOnBlockFinalized(this::onBlockFinalized);
             chainEngine.setL1RefSupplier(this::stableL1Ref);
             chainEngine.setL1RefValidator(this::checkL1Ref);
@@ -4906,8 +4938,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 throw new IllegalStateException("App-chain '" + config.chainId() + "': the store at " + storeDir
                         + " has no cutover marker beside it (" + CutoverMarker.pathFor(storeDir) + "). This build "
                         + "starts an existing store only after the stop-all cutover (ADR-068 D7): with every member "
-                        + "stopped, run 'yano.sh appchain cutover report', 'plan' and 'mark' on the stopped stores. A "
-                        + "store restored from a snapshot needs the donor's marker copied beside it.");
+                        + "stopped, run 'yano.sh appchain cutover report', 'plan' and 'mark' on the stopped stores. For "
+                        + "a store restored from a snapshot, write its marker from the donor's with 'yano.sh appchain "
+                        + "cutover adopt'.");
             }
             marker = CutoverMarker.genesis(config.chainId());
             marker.write(storeDir);
@@ -4917,8 +4950,6 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         String refusal = null;
         if (!marker.chainId.equals(config.chainId())) {
             refusal = "it was written for chain '" + marker.chainId + "'";
-        } else if (!marker.member.isEmpty() && !marker.member.equalsIgnoreCase(signer.publicKeyHex())) {
-            refusal = "it was written for member " + marker.member + ", not this node's key " + signer.publicKeyHex();
         } else if (marker.blockMaxBytes > 0 && (marker.blockMaxBytes != config.blockMaxBytes()
                 || marker.maxMessageBytes != config.maxMessageBytes())) {
             refusal = "the cutover checked block.max-bytes=" + marker.blockMaxBytes + " and max-message-bytes="
@@ -4945,7 +4976,11 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         String refusal = null;
         // The build binds the members that take part in the cutover; a node that joins later (a join marker) may
         // run a later release.
-        if (CutoverMarker.ORIGIN_CUTOVER.equals(marker.origin) && tip <= target
+        if (!marker.member.isEmpty() && tip <= target && !marker.member.equalsIgnoreCase(signer.publicKeyHex())) {
+            // Until the chain passes the target, the marker belongs to the member it was written for. After it,
+            // the documented key rotation changes this node's key.
+            refusal = "it was written for member " + marker.member + ", not this node's key " + signer.publicKeyHex();
+        } else if (CutoverMarker.ORIGIN_CUTOVER.equals(marker.origin) && tip <= target
                 && !marker.build.equals(BuildIdentity.current())) {
             refusal = "this build (" + BuildIdentity.current() + ") is not the build the cutover was planned with ("
                     + marker.build + ")";
@@ -4953,7 +4988,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 ledgerStore.block(target).map(AppBlockCodec::blockHash).orElse(null))) {
             refusal = "the block at the target height " + target + " is not the target block "
                     + HexUtil.encodeHexString(marker.targetHash);
-        } else if (tip >= target && !marker.membersAfterTarget.isEmpty()
+        } else if (tip == target && !marker.membersAfterTarget.isEmpty()
                 && (!marker.membersAfterTarget.equals(group.membersAt(target + 1))
                 || marker.thresholdAfterTarget != group.thresholdAt(target + 1))) {
             refusal = "the membership after the target height " + target + " is not the one the cutover checked";
@@ -4969,7 +5004,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             String violation = AppChainEngine.floorViolationFrom(config, group, tip + 1);
             if (violation != null) {
                 throw new IllegalStateException("App-chain '" + config.chainId() + "': " + violation
-                        + ". Raise block.max-bytes or lower max-message-bytes for every member.");
+                        + ". block.max-bytes and max-message-bytes are part of a chain's consensus profile: for a new "
+                        + "chain raise the first or lower the second on every member; an existing chain needs a "
+                        + "membership within the floor.");
             }
         }
         log.info("App-chain '{}': cutover marker {} (target height {}, tip {}{}{})", config.chainId(),

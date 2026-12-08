@@ -109,6 +109,73 @@ class CutoverStartupTest {
     }
 
     /**
+     * The member-key binding lapses past the target: after the documented key rotation (user guide §14.2) the node
+     * starts with its new key on a store cut over for the old one.
+     */
+    @Test
+    void keyRotationAfterTheTargetStarts() throws Exception {
+        Path base = directory.resolve("ledger");
+        AppChainConfig config = config(base, 0);
+        long tip = runToHeight(config, base, 2);
+        Path store = base.resolve(CHAIN_ID);
+        cutoverMarker(config, MEMBER, tip - 1, blockHash(store, tip - 1), -1, BuildIdentity.current()).write(store);
+        byte[] rotatedSeed = filled(77);
+        String rotated = HexFormat.of().formatHex(KeyGenUtil.getPublicKeyFromPrivateKey(rotatedSeed));
+        try (AppLedgerStore ledger = new AppLedgerStore(store.toString(), LoggerFactory.getLogger(getClass()),
+                identity)) {
+            ledger.metaPutString("member_epochs", "0|1|" + MEMBER + ";" + (tip + 1) + "|1|" + rotated);
+        }
+        AppChainConfig rotatedConfig = AppChainConfig.builder(CHAIN_ID)
+                .signingKeyHex(HexFormat.of().formatHex(rotatedSeed))
+                .memberKeysHex(Set.of(MEMBER, rotated))
+                .proposerKeyHex(rotated)
+                .threshold(1)
+                .blockIntervalMs(50)
+                .stateMachineId("cutover-start")
+                .stateCommitmentIdentity(TestStateCommitments.MPF)
+                .ledgerPath(base.toString())
+                .pluginSettings(Map.of(AppLedgerOperatingProfile.SETTING, AppLedgerOperatingProfile.STANDALONE.id()))
+                .build();
+
+        assertThat(runToHeight(rotatedConfig, base, tip + 1)).isGreaterThan(tip);
+
+        // At the target itself the marker still names the member it was written for.
+        cutoverMarker(config, MEMBER, tip + 1, blockHash(store, tip + 1), -1, BuildIdentity.current())
+                .write(store);
+        assertStartRefused(rotatedConfig, base, "it was written for member " + MEMBER);
+    }
+
+    /** A direct admin membership change waits until one block past the target (ADR-068 D7). */
+    @Test
+    void adminMembershipChangeAtTheTargetIsRefusedUntilOneBlockPast() throws Exception {
+        Path base = directory.resolve("ledger");
+        AppChainConfig config = config(base, 0);
+        long tip = runToHeight(config, base, 1);
+        Path store = base.resolve(CHAIN_ID);
+        cutoverMarker(config, MEMBER, tip, tipHash(store), -1, BuildIdentity.current()).write(store);
+
+        AppLedgerRuntime runtime = runtime(config, base);
+        try {
+            runtime.start();
+            assertThatThrownBy(runtime::resetMembers)
+                    .isInstanceOfSatisfying(org.yanoproject.x.framework.api.appchain.MembershipChangeRejectedException
+                            .class, rejected -> assertThat(rejected.code()).isEqualTo(
+                            org.yanoproject.x.framework.api.appchain.MembershipChangeRejectedException
+                                    .CUTOVER_TARGET_NOT_PASSED))
+                    .hasMessageContaining("finalize one block past the cutover target first");
+            runtime.submit("orders", "past".getBytes(StandardCharsets.UTF_8));
+            long deadline = System.currentTimeMillis() + 10_000;
+            while (runtime.tipHeight() <= tip && System.currentTimeMillis() < deadline) {
+                Thread.sleep(25);
+            }
+            assertThat(runtime.tipHeight()).isGreaterThan(tip);
+            runtime.resetMembers();
+        } finally {
+            runtime.close();
+        }
+    }
+
+    /**
      * An existing chain whose membership after the tip breaks the D11 floor (here an admin epoch the old build
      * applied without the check) is refused at start with the floor error, instead of trimming its pool away.
      */
