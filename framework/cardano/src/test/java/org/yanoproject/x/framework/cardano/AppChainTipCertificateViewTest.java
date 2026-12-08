@@ -142,6 +142,14 @@ class AppChainTipCertificateViewTest {
     }
 
     @Test
+    void refusesATipWhoseHeightHasNoValidQuorumInTheRetainedHistory() throws IOException {
+        // Three members at threshold 1: two quorums need not intersect, so no context exists there.
+        writeEpochs("0|1|" + String.join(",", MEMBERS) + ";" + (tip + 1) + "|1|" + MEMBER_A);
+        assertRefused("consensus context at the tip height cannot be computed");
+        assertRefused("corrupt or tampered ledger");
+    }
+
+    @Test
     void refusesSignaturesOfAnotherViewThanTheCertificateClaims() {
         rewriteTip(1, signed -> List.of(sign(KEY_A, signed), sign(KEY_B, signed)), 0);
         assertRefused(REFUSED);

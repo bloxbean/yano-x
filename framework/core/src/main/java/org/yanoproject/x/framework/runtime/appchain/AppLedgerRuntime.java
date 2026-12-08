@@ -4429,6 +4429,17 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 log.info("Restored snapshot bound to manifest: height {}, chain '{}'",
                         tipH, config.chainId());
             }
+            // L1 observer identity is consensus-critical: it is part of every block's consensus context.
+            byte[] l1NetworkGenesisId = l1NetworkGenesisId();
+            byte[] observerProfileDigest = observerProfileDigest(l1NetworkGenesisId);
+            // Strengthened integrity (I1.7): the tip block's recomputed hash, its consensus context
+            // and its finality cert must hold against membership-at-height. Checked before the engine
+            // is built: engine construction can reconcile snapshot state and write consensus records,
+            // and a refused ledger must be left exactly as it was.
+            byte[] genesisId = ledgerStore.stateBackend().identity().genesisId();
+            byte[] observationProfileDigest = observationSettings.profile().digest();
+            verifyTipCert(ledgerStore, height -> AppChainEngine.consensusContextDigest(config, group, genesisId,
+                    consensusProfile, observerProfileDigest, observationProfileDigest, height));
             // Own seq must stay above the finalized floor across restarts (I1.2)
             senderSeq.updateAndGet(v -> Math.max(v, ledgerStore.senderSeq(signer.publicKey())));
             senderSeq.updateAndGet(v -> Math.max(v, Math.max(
@@ -4456,14 +4467,6 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             this.engine = chainEngine;
             pluginProviders.registerContributionCleanup(
                     chainEngine.closeCompletion().toCompletableFuture());
-            // L1 observer identity is consensus-critical: it is part of every block's consensus context.
-            byte[] l1NetworkGenesisId = l1NetworkGenesisId();
-            byte[] observerProfileDigest = observerProfileDigest(l1NetworkGenesisId);
-            // Strengthened integrity (I1.7): the tip block's recomputed hash, its consensus context
-            // and its finality cert must hold against membership-at-height. Checked before any
-            // runtime starts or any observer-journal identity is persisted.
-            verifyTipCert(ledgerStore, height -> chainEngine.configuredConsensusContextDigest(
-                    height, observerProfileDigest));
             chainEngine.setOnBlockFinalized(this::onBlockFinalized);
             chainEngine.setL1RefSupplier(this::stableL1Ref);
             chainEngine.setL1RefValidator(this::checkL1Ref);
@@ -4869,7 +4872,17 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         // The header must carry the consensus context of its height (membership epoch, threshold,
         // profiles), as catch-up requires; otherwise the members counted below are not the ones the
         // header commits to.
-        if (!java.util.Arrays.equals(tipBlock.consensusContextDigest(), consensusContextAt.apply(tipH))) {
+        byte[] expectedContext;
+        try {
+            expectedContext = consensusContextAt.apply(tipH);
+        } catch (RuntimeException invalidContext) {
+            // For example a retained membership epoch whose quorum is invalid.
+            throw new IllegalStateException("App-chain '" + config.chainId()
+                    + "': the consensus context at the tip height cannot be computed ("
+                    + invalidContext.getClass().getSimpleName() + ") — corrupt or tampered ledger",
+                    invalidContext);
+        }
+        if (!java.util.Arrays.equals(tipBlock.consensusContextDigest(), expectedContext)) {
             throw new IllegalStateException("App-chain '" + config.chainId()
                     + "': tip block consensus context differs from the context at its height"
                     + " — corrupt or tampered ledger");
