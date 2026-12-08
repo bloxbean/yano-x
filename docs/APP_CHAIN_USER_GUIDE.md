@@ -1311,7 +1311,10 @@ membership, last anchor). Any mismatch refuses to start, and a refused restore
 is verified again on every later start. Only after binding succeeds does the
 node write a `.manifest-verified-v2` marker, which skips re-verification on
 later restarts. Legacy snapshots without a manifest still restore (integrity
-checks only).
+checks only). The manifest and markers protect against a corrupt, mismatched or
+incomplete restore; they do not protect against someone with write access to the
+ledger directory, who could equally remove the manifest. Keep that directory
+writable only by the node's operator.
 
 Older builds wrote a `.manifest-verified` marker before binding. A ledger that
 carries only that marker is checked again on its first start after an upgrade:
