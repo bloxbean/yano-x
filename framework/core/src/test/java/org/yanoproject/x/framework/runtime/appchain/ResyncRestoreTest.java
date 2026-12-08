@@ -150,6 +150,72 @@ class ResyncRestoreTest {
                 .hasMessageContaining("do not match the manifest");
     }
 
+    /**
+     * The export finds where the stranded store forked from the snapshot, and the restored member's sink resumes
+     * before that height, so its consumer receives the group's block there.
+     */
+    @Test
+    void exportFindsTheForkHeightAndTheSinkResumesBeforeIt() throws Exception {
+        Path donorBase = directory.resolve("donor");
+        runTo(donorBase, 1, "d");
+        Path atOne = directory.resolve("snapshot-at-one");
+        AppLedgerRuntime donor = runtime(donorBase, SEED);
+        try {
+            donor.start();
+            donor.snapshot(atOne.toString());
+        } finally {
+            donor.close();
+        }
+        // The stranded copy finalizes its own block at height 2; the donor finalizes another one.
+        Path strandedBase = directory.resolve("stranded");
+        Path stranded = strandedBase.resolve(CHAIN_ID);
+        copyTree(atOne, stranded);
+        AppChainCutover.adopt(stranded, CutoverMarker.genesis(CHAIN_ID), MEMBER);
+        runTo(strandedBase, 2, "forked");
+        try (AppLedgerStore ledger = open(stranded)) {
+            ledger.metaPutLong("sink_cursor_ab", 2);
+        }
+        runTo(donorBase, 2, "canonical");
+        Path snapshot = directory.resolve("snapshot");
+        AppChainCutover.snapshot(donorBase.resolve(CHAIN_ID), snapshot, CHAIN_ID,
+                new AppMessageSigner(HexFormat.of().formatHex(SEED)));
+
+        ResyncSidecar sidecar = AppChainCutover.exportSidecar(stranded, CHAIN_ID, MEMBER, snapshot);
+
+        assertThat(sidecar.aboveHeight).isEqualTo(2);
+        assertThat(sidecar.forkHeight).isEqualTo(2);
+        Path base = directory.resolve("member");
+        Path store = base.resolve(CHAIN_ID);
+        Files.createDirectories(base);
+        Files.move(ResyncSidecar.pathFor(stranded), ResyncSidecar.pathFor(store));
+        copyTree(snapshot, store);
+        AppChainCutover.adopt(store, CutoverMarker.genesis(CHAIN_ID), MEMBER);
+        start(base);
+        try (AppLedgerStore ledger = open(store)) {
+            assertThat(ledger.metaLong("sink_cursor_ab", -1)).as("before the fork height").isEqualTo(1);
+        }
+    }
+
+    /** Run (or resume) a runtime on {@code base} until its tip reaches {@code height}. */
+    private void runTo(Path base, long height, String label) throws Exception {
+        AppLedgerRuntime node = runtime(base, SEED);
+        try {
+            node.start();
+            identity = node.stateCommitmentIdentity().orElseThrow();
+            for (int message = 0; node.tipHeight() < height && message < 50; message++) {
+                node.submit("orders", (label + message).getBytes(StandardCharsets.UTF_8));
+                long next = node.tipHeight() + 1;
+                long deadline = System.currentTimeMillis() + 5_000;
+                while (node.tipHeight() < next && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(20);
+                }
+            }
+            assertThat(node.tipHeight()).isEqualTo(height);
+        } finally {
+            node.close();
+        }
+    }
+
     // ------------------------------------------------------------------
 
     /**

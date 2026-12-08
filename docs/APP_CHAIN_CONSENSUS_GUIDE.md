@@ -538,7 +538,9 @@ id, state root, membership epochs, last anchor).
 this member's; the stranded member's own promises must survive the resync.
 `appchain cutover export-sidecar` reads them from its stopped store, above the
 snapshot's tip, into a file beside the store directory, outside the manifest's
-file set (`<chain-id>.resync-sidecar.json`):
+file set (`<chain-id>.resync-sidecar.json`). Given the snapshot, it also
+records the fork height, the first height where its blocks differ from the
+snapshot's:
 
 - its `consensus_timeout_*` records (a member that timed out a view never
   commits in it) and its `vote_lock_*` records (never two prepares in one
@@ -557,8 +559,8 @@ file set (`<chain-id>.resync-sidecar.json`):
    records, its view at the open height, its observation journal, its sink
    cursors;
 4. **import** this member's own records from the sidecar. A sink cursor
-   resumes no later than the snapshot's tip, so blocks above it are delivered
-   again from this chain. A sidecar record that conflicts with a record the
+   resumes no later than the snapshot's tip and before the fork height, so the
+   group's blocks are delivered again from there. A sidecar record that conflicts with a record the
    store keeps (same key, another value) aborts the start, as does a sidecar
    for another chain or member, or one exported above the snapshot's tip;
 5. **write the verified marker.**

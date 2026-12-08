@@ -1543,16 +1543,17 @@ L1 `chainstate`, the member key or the genesis id. Paths below:
 
      The tool refuses a store a running node holds. It prints nothing about the
      key.
-3. **Export the stranded member's own records** from its stopped store, above
-   the snapshot's height (printed by the snapshot, or `height` in its
-   `snapshot-manifest.json`):
+3. **Export the stranded member's own records** from its stopped store,
+   against the snapshot that will replace it (a copy on this host):
 
    ```bash
    ./yano.sh appchain cutover export-sidecar --store <store> --chain <chain-id> \
-       --member <this member's public key> --above <snapshot height>
+       --member <this member's public key> --snapshot <snapshot directory>
    ```
 
-   It writes `<store>.resync-sidecar.json` beside the store. Then **move, do
+   It takes the records above the snapshot's height, finds the height where
+   the store's blocks first differ from the snapshot's (the fork height, which
+   it prints), and writes `<store>.resync-sidecar.json` beside the store. Then **move, do
    not delete**, the stranded store, its `<store>.cutover.json` marker, and the
    chain's `appchain-indexers` directory to an archive path; the indexers are
    derived and rebuild.
@@ -1587,9 +1588,10 @@ L1 `chainstate`, the member key or the genesis id. Paths below:
 **Observers and sinks.** The restored member keeps its own observation journal
 (from the sidecar; the donor's is bound to the donor's reporter key and is
 discarded) and its own sink cursors. Each sink resumes no later than the
-snapshot's height, so it delivers the canonical blocks from there again:
-consumers receive some heights twice and must treat a later delivery of a
-height as replacing the earlier one. A metadata anchor the stranded member
+snapshot's height, and before the fork height: the stranded member delivered
+a block at the fork height that the group never finalized, and the group's
+block there is delivered again. Consumers receive some heights twice and must
+treat a later delivery of a height as replacing the earlier one. A metadata anchor the stranded member
 submitted stays on L1; the next anchor supersedes it.
 
 Without a snapshot, a member can start from an empty store and catch up from

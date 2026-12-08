@@ -64,6 +64,11 @@ final class ResyncSidecar {
     final String member;
     /** The snapshot height these records were exported above. */
     final long aboveHeight;
+    /**
+     * The first height at which the stranded store's block differs from the snapshot's, or 0 when its blocks are a
+     * prefix of the snapshot's. Its sinks delivered a block there that the group never finalized.
+     */
+    final long forkHeight;
     /** Own consensus timeout and vote-lock records above {@link #aboveHeight}. */
     final Map<String, byte[]> meta;
     /** Own observation journal, key to value. */
@@ -73,12 +78,19 @@ final class ResyncSidecar {
 
     ResyncSidecar(String chainId, String member, long aboveHeight, Map<String, byte[]> meta,
                   Map<String, byte[]> observations, Map<String, Long> sinkCursors) {
+        this(chainId, member, aboveHeight, 0, meta, observations, sinkCursors);
+    }
+
+    ResyncSidecar(String chainId, String member, long aboveHeight, long forkHeight, Map<String, byte[]> meta,
+                  Map<String, byte[]> observations, Map<String, Long> sinkCursors) {
         this.chainId = Objects.requireNonNull(chainId, "chainId");
         this.member = Objects.requireNonNull(member, "member").toLowerCase(Locale.ROOT);
-        if (chainId.isBlank() || !this.member.matches("[0-9a-f]{64}") || aboveHeight < 0) {
+        if (chainId.isBlank() || !this.member.matches("[0-9a-f]{64}") || aboveHeight < 0 || forkHeight < 0
+                || forkHeight > aboveHeight + 1) {
             throw new IllegalArgumentException("Invalid resync sidecar");
         }
         this.aboveHeight = aboveHeight;
+        this.forkHeight = forkHeight;
         this.meta = Map.copyOf(meta);
         this.observations = Map.copyOf(observations);
         this.sinkCursors = Map.copyOf(sinkCursors);
@@ -109,6 +121,12 @@ final class ResyncSidecar {
      */
     static ResyncSidecar export(AppChainCutover.StoreReader store, String chainId, String member,
                                 long aboveHeight) {
+        return export(store, chainId, member, aboveHeight, 0);
+    }
+
+    /** As {@link #export(AppChainCutover.StoreReader, String, String, long)}, with the fork height. */
+    static ResyncSidecar export(AppChainCutover.StoreReader store, String chainId, String member,
+                                long aboveHeight, long forkHeight) {
         String own = member.toLowerCase(Locale.ROOT);
         Map<String, byte[]> meta = new TreeMap<>();
         store.forEachMeta(TIMEOUT, (key, value) -> {
@@ -125,7 +143,7 @@ final class ResyncSidecar {
         store.forEachMeta(SINK_CURSOR, (key, value) -> cursors.put(key, ByteBuffer.wrap(value.get()).getLong()));
         Map<String, byte[]> observations = new TreeMap<>();
         store.forEachObservation((key, value) -> observations.put(HexUtil.encodeHexString(key), value));
-        return new ResyncSidecar(chainId, own, aboveHeight, meta, observations, cursors);
+        return new ResyncSidecar(chainId, own, aboveHeight, forkHeight, meta, observations, cursors);
     }
 
     // ------------------------------------------------------------------ first start
@@ -175,8 +193,12 @@ final class ResyncSidecar {
                 metaPuts.put(entry.getKey(), entry.getValue());
             }
             for (Map.Entry<String, Long> cursor : sidecar.sinkCursors.entrySet()) {
-                // Never past the snapshot's tip: blocks above it are delivered again from this chain.
+                // Never past the snapshot's tip, nor past the last height before the fork: the group's blocks are
+                // delivered again from there (the sink delivered a block at the fork height the group never had).
                 long resume = Math.min(cursor.getValue(), tip);
+                if (sidecar.forkHeight > 0) {
+                    resume = Math.min(resume, sidecar.forkHeight - 1);
+                }
                 metaPuts.put(cursor.getKey(), ByteBuffer.allocate(Long.BYTES).putLong(resume).array());
             }
             sidecar.observations.forEach((key, value) -> observationPuts.add(
@@ -224,6 +246,7 @@ final class ResyncSidecar {
         root.put("chainId", chainId);
         root.put("member", member);
         root.put("aboveHeight", aboveHeight);
+        root.put("forkHeight", forkHeight);
         ObjectNode metaNode = root.putObject("meta");
         new TreeMap<>(meta).forEach((key, value) -> metaNode.put(key, HexUtil.encodeHexString(value)));
         ObjectNode observationNode = root.putObject("observations");
@@ -263,8 +286,11 @@ final class ResyncSidecar {
             }
             cursors.put(field.getKey(), field.getValue().asLong());
         });
+        if (!root.path("forkHeight").isIntegralNumber()) {
+            throw new IllegalArgumentException("Invalid resync sidecar: no fork height");
+        }
         return new ResyncSidecar(root.path("chainId").asText(), root.path("member").asText(),
-                root.path("aboveHeight").asLong(), meta, observations, cursors);
+                root.path("aboveHeight").asLong(), root.path("forkHeight").asLong(), meta, observations, cursors);
     }
 
     private static byte[] hex(JsonNode node) {

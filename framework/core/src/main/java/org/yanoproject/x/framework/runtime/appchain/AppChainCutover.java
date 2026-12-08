@@ -1071,6 +1071,33 @@ public final class AppChainCutover {
         return sidecar;
     }
 
+    /**
+     * As {@link #exportSidecar(Path, String, String, long)}, against the snapshot that will replace the store: the
+     * records above its tip, and the first height where the stranded store's block differs from the snapshot's (its
+     * sinks are delivered the group's blocks again from there).
+     */
+    static ResyncSidecar exportSidecar(Path storeDir, String chainId, String member, Path snapshotDir) {
+        String memberKey = requireKey(member, "member");
+        ResyncSidecar sidecar;
+        try (StoreReader store = new StoreReader(storeDir); StoreReader snapshot = new StoreReader(snapshotDir)) {
+            long above = snapshot.tipHeight();
+            long common = Math.min(store.tipHeight(), above);
+            long fork = 0;
+            for (long height = 1; height <= common; height++) {
+                byte[] own = store.blockBytes(height);
+                byte[] group = snapshot.blockBytes(height);
+                if (own == null || group == null || !Arrays.equals(AppBlockCodec.blockHash(
+                        AppBlockCodec.deserialize(own)), AppBlockCodec.blockHash(AppBlockCodec.deserialize(group)))) {
+                    fork = height;
+                    break;
+                }
+            }
+            sidecar = ResyncSidecar.export(store, chainId, memberKey, above, fork);
+        }
+        sidecar.write(storeDir);
+        return sidecar;
+    }
+
     static String digest(JsonNode document) {
         try {
             byte[] canonical = new ObjectMapper().writeValueAsBytes(document);
@@ -1121,8 +1148,10 @@ public final class AppChainCutover {
                                                       offline snapshot of a stopped (healthy) store
               verify-snapshot --store <copied snapshot> --chain <id> --members <hex,...>
                                                       check a copied snapshot before its first start
-              export-sidecar --store <dir> --chain <id> --member <hex> --above <snapshot height>
-                                                      the stranded member's own records, beside its store
+              export-sidecar --store <dir> --chain <id> --member <hex> --snapshot <snapshot dir>
+                                                      the stranded member's own records above the snapshot's
+                                                      tip, and its fork height, beside its store
+                                                      (--above <height> instead of --snapshot: no fork height)
 
             The members, threshold and sizes are the chain's genesis configuration. The node refuses to start on a
             marker whose member, sizes or build differ from its own.
@@ -1214,9 +1243,15 @@ public final class AppChainCutover {
                     out.println("Snapshot verified: height " + height + "; its manifest, files and contents agree");
                 }
                 case "export-sidecar" -> {
-                    ResyncSidecar sidecar = exportSidecar(Path.of(required(options, "store")),
-                            required(options, "chain"), required(options, "member"),
-                            Long.parseLong(required(options, "above")));
+                    ResyncSidecar sidecar = options.containsKey("snapshot")
+                            ? exportSidecar(Path.of(required(options, "store")), required(options, "chain"),
+                            required(options, "member"), Path.of(required(options, "snapshot")))
+                            : exportSidecar(Path.of(required(options, "store")), required(options, "chain"),
+                            required(options, "member"), Long.parseLong(required(options, "above")));
+                    if (sidecar.forkHeight > 0) {
+                        out.println("The store forked from the snapshot at height " + sidecar.forkHeight
+                                + "; its sinks resume before it");
+                    }
                     out.println("Sidecar written: " + ResyncSidecar.pathFor(Path.of(required(options, "store")))
                             + " (" + sidecar.meta.size() + " consensus records, " + sidecar.observations.size()
                             + " observation journal entries, " + sidecar.sinkCursors.size() + " sink cursors)");
