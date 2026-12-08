@@ -85,8 +85,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.math.BigInteger;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
@@ -97,6 +99,8 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.function.Consumer;
+import java.util.function.Function;
 
 /**
  * The #109 multi-asset payment ledger (ADR-059 D14): a genesis asset registry, accounts owned by
@@ -543,6 +547,11 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         pruneUsedIntents(state, block.timestamp(), pruneBudget);
         pruneUsedIssuerCommands(state, block.timestamp(), pruneBudget);
         List<AppMessage> messages = context.messages();
+        // ADR-067 D6, D13: the intents' predicted keys are read ahead while the loop below runs. Advisory: the
+        // outcome is the same with or without it, and a node at threads = 0 skips the prediction.
+        if (settings.componentId().isEmpty() && context.prefetchAvailable()) {
+            context.prefetch(predictedKeys(state, messages));
+        }
         // ADR-066 D8: only a composite component with a subscribing binding ever receives a subscription.
         AfterCommitEvents.Subscription after = context.afterCommitSubscription().orElse(null);
         // ADR-059 D13 §1: the block's wallet signatures are verified in parallel first; the loop still decides each
@@ -593,6 +602,41 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             }
             // Every other topic (framework '~' topics included) is not this ledger's.
         }
+    }
+
+    /**
+     * ADR-067 D13: the predicted keys of the block's intents ({@link AssetPaymentsKernel#predictedKeys}), each once,
+     * with the exit-mode flag and the used-intent queue metadata that every intent reads; empty for a block without
+     * intents. Each asset's vault is resolved once, against the state after the prologue. Reads only; a store failure
+     * here only shortens the list.
+     */
+    private List<byte[]> predictedKeys(AssetAccounts.Store state, List<AppMessage> messages) {
+        Map<AssetId, Optional<Hash32>> vaults = new HashMap<>();
+        Function<AssetId, Optional<Hash32>> resolve = asset -> vaults.computeIfAbsent(asset, unresolved -> {
+            try {
+                return intents.resolvedVault(state, unresolved);
+            } catch (RuntimeException unreadable) {
+                return Optional.empty();
+            }
+        });
+        Set<ByteBuffer> seen = new HashSet<>();
+        List<byte[]> keys = new ArrayList<>();
+        Consumer<byte[]> add = key -> {
+            if (seen.add(ByteBuffer.wrap(key))) keys.add(key);
+        };
+        for (AppMessage message : messages) {
+            if (!AssetPaymentsContract.INTENT_TOPIC.equals(message.getTopic())) continue;
+            if (keys.isEmpty()) {
+                add.accept(AssetPaymentsContract.exitModeKey());
+                add.accept(AssetPaymentsContract.usedQueueMetaKey());
+            }
+            try {
+                intents.predictedKeys(PaymentsMessageV1.decode(message.getBody()), resolve).forEach(add);
+            } catch (RuntimeException malformed) {
+                // Nothing to predict: the ordered rules refuse it.
+            }
+        }
+        return keys;
     }
 
     /**
