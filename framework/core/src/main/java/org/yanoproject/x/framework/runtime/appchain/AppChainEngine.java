@@ -153,6 +153,8 @@ public final class AppChainEngine implements AutoCloseable {
     private long currentView;
     private byte[] currentJustification = new byte[0];
     private long heightStartedAt = System.currentTimeMillis();
+    /** When this member last sent its own timeout vote, for re-gossip until the view installs. */
+    private long ownTimeoutSentAt;
     private final Map<Long, Map<String, CertifiedConsensusCodec.SignedTimeout>> timeoutVotes =
             new HashMap<>();
     private final Set<String> finalityResponses = new HashSet<>();
@@ -1453,7 +1455,16 @@ public final class AppChainEngine implements AutoCloseable {
         }
         Map<String, CertifiedConsensusCodec.SignedTimeout> collected =
                 timeoutVotes.computeIfAbsent(targetView, ignored -> new LinkedHashMap<>());
-        if (collected.containsKey(signer.publicKeyHex())) {
+        CertifiedConsensusCodec.SignedTimeout own = collected.get(signer.publicKeyHex());
+        if (own != null) {
+            // Until the view installs, re-send the same signed vote in a fresh envelope every round timeout:
+            // a peer that was away when it was first sent (its envelope since expired) still learns of it.
+            // Receivers keep one vote per member and target view, so a repeat never counts twice.
+            long now = System.currentTimeMillis();
+            if (now - ownTimeoutSentAt >= currentRoundTimeoutMs()) {
+                ownTimeoutSentAt = now;
+                broadcast.apply(ConsensusCodec.TOPIC_TIMEOUT, CertifiedConsensusCodec.encodeTimeout(own.timeout()));
+            }
             return;
         }
         byte[] prepared = highestPreparedEvidence(height);
@@ -1464,11 +1475,13 @@ public final class AppChainEngine implements AutoCloseable {
                 height, targetView, context, prepared, new byte[0], signer.sign(digest));
         CertifiedConsensusCodec.SignedTimeout signed =
                 new CertifiedConsensusCodec.SignedTimeout(signer.publicKey(), timeout);
-        collected.put(signer.publicKeyHex(), signed);
+        // Durable first: the commit gate reads this record, so the in-memory vote must never exist without it.
         ledger.metaPutBytesSync("consensus_timeout_" + height + "_" + targetView
                 + "_" + signer.publicKeyHex(), CertifiedConsensusCodec.encodeTimeout(timeout));
+        collected.put(signer.publicKeyHex(), signed);
         broadcast.apply(ConsensusCodec.TOPIC_TIMEOUT,
                 CertifiedConsensusCodec.encodeTimeout(timeout));
+        ownTimeoutSentAt = System.currentTimeMillis();
         maybeInstallNewView(height, targetView);
     }
 
