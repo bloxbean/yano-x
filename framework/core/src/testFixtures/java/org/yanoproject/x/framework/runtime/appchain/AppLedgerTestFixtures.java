@@ -63,6 +63,11 @@ public final class AppLedgerTestFixtures {
         return AppLedgerRuntime.effectRuntimeOwner(identity, types);
     }
 
+    /** Runs {@code hook} after a snapshot's RocksDB checkpoint is taken and before its manifest is built. */
+    public static void injectAfterSnapshotCheckpoint(AppLedgerRuntime runtime, Runnable hook) {
+        runtime.ledger.injectAfterSnapshotCheckpoint(hook);
+    }
+
     public static void verifySnapshotPostOpen(JsonNode manifest, long height, byte[] hash,
             byte[] root, byte[] memberEpochs, StateCommitmentIdentity identity) {
         SnapshotManifest.verifyPostOpen(manifest, height, hash, root, memberEpochs, identity);

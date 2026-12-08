@@ -1,5 +1,6 @@
 package org.yanoproject.x.framework.cardano;
 import static org.yanoproject.x.framework.runtime.appchain.AppLedgerTestFixtures.effectRuntimeOwner;
+import static org.yanoproject.x.framework.runtime.appchain.AppLedgerTestFixtures.injectAfterSnapshotCheckpoint;
 import static org.yanoproject.x.framework.runtime.appchain.AppLedgerTestFixtures.signer;
 import static org.yanoproject.x.framework.runtime.appchain.AppLedgerTestFixtures.verifySnapshotPostOpen;
 import org.yanoproject.x.framework.cardano.AppChainSubsystem;
@@ -148,6 +149,68 @@ class AppChainSnapshotTest {
             // Manifest was verified pre-open and marked (008.1 I1.7)
             assertThat(restoreBase.resolve("snap-chain").resolve(".manifest-verified"))
                     .exists();
+        } finally {
+            restored.close();
+        }
+    }
+
+    @Test
+    void snapshotManifest_describesCheckpointEvenWhenBlockCommitsDuringSnapshot() throws Exception {
+        AppChainConfig config = startSourceAndFinalize();
+        long checkpointTip = source.tipHeight();
+        byte[] checkpointRoot = source.stateRoot();
+        byte[] checkpointBlockHash = AppBlockCodec.blockHash(source.block(checkpointTip).orElseThrow());
+
+        // Commit one more block after the checkpoint is taken and before the
+        // manifest is built — the race a snapshot on an advancing member hits.
+        List<String> lateIds = new ArrayList<>();
+        injectAfterSnapshotCheckpoint(source, () -> {
+            String id = source.submit("t", "late".getBytes(StandardCharsets.UTF_8));
+            lateIds.add(id);
+            try {
+                awaitTrue("late block committed", () -> source.tipHeight() > checkpointTip);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
+        });
+        Path snapshotDir = tempDir.resolve("snapshot-race");
+        long snapHeight;
+        try {
+            snapHeight = source.snapshot(snapshotDir.toString());
+        } finally {
+            injectAfterSnapshotCheckpoint(source, null);
+        }
+        assertThat(lateIds).hasSize(1);
+        assertThat(source.tipHeight()).isGreaterThan(checkpointTip);
+
+        // The manifest attests the checkpoint's tip, not the advanced live tip
+        assertThat(snapHeight).isEqualTo(checkpointTip);
+        var manifest = new com.fasterxml.jackson.databind.ObjectMapper().readTree(
+                Files.readAllBytes(snapshotDir.resolve("snapshot-manifest.json")));
+        assertThat(manifest.path("height").asLong()).isEqualTo(checkpointTip);
+        assertThat(manifest.path("blockHash").asText())
+                .isEqualTo(HexUtil.encodeHexString(checkpointBlockHash));
+        assertThat(manifest.path("stateRoot").asText())
+                .isEqualTo(HexUtil.encodeHexString(checkpointRoot));
+        // Reading the checkpoint back left no RocksDB info log in it
+        try (var files = Files.list(snapshotDir)) {
+            assertThat(files.map(p -> p.getFileName().toString()))
+                    .noneMatch(name -> name.startsWith("LOG"));
+        }
+
+        // The restore binds: pre-open signature/hashes and post-open tip check pass
+        Path restoreBase = tempDir.resolve("restore-race");
+        Files.createDirectories(restoreBase);
+        copyDir(snapshotDir, restoreBase.resolve("snap-chain"));
+        AppChainSubsystem restored = new AppChainSubsystem(config, 42, null, null,
+                restoreBase.toString(), null, log);
+        restored.start();
+        try {
+            assertThat(restored.tipHeight()).isEqualTo(checkpointTip);
+            assertThat(restored.stateRoot()).isEqualTo(checkpointRoot);
+            assertThat(restored.messageHeight(HexUtil.decodeHexString(lateIds.getFirst()))).isEmpty();
+            assertThat(restoreBase.resolve("snap-chain").resolve(".manifest-verified")).exists();
         } finally {
             restored.close();
         }

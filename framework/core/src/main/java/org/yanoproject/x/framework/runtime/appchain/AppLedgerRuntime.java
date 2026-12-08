@@ -3655,23 +3655,19 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         if (currentLedger == null) {
             throw new IllegalStateException("App chain has no ledger (sequencing disabled)");
         }
-        currentLedger.createSnapshot(snapshotPath);
-        long tip = currentLedger.tipHeight();
-        // Signed manifest binds the checkpoint to this certified tip (008.1 I1.7)
-        byte[] tipHash = tip > 0
-                ? currentLedger.block(tip)
-                        .map(AppBlockCodec::blockHash)
-                        .orElse(null)
-                : null;
-        String epochsEncoded = currentLedger.metaString(META_MEMBER_EPOCHS);
+        // Signed manifest binds the checkpoint to its certified tip (008.1 I1.7).
+        // Tip, root, membership and anchor are read from the checkpoint itself:
+        // the live ledger may already have committed past it.
+        AppLedgerStore.CheckpointTip tip = currentLedger.createSnapshot(snapshotPath,
+                List.of(META_MEMBER_EPOCHS, "anchor_last_tx", "anchor_last_height"));
         SnapshotManifest.write(java.nio.file.Path.of(snapshotPath),
-                config.chainId(), tip, tipHash, currentLedger.stateRoot(),
-                epochsEncoded != null ? epochsEncoded.getBytes(java.nio.charset.StandardCharsets.UTF_8) : null,
-                currentLedger.metaString("anchor_last_tx"),
-                currentLedger.metaLong("anchor_last_height", 0L),
+                config.chainId(), tip.height(), tip.blockHash(), tip.stateRoot(),
+                tip.metaBytes(META_MEMBER_EPOCHS),
+                tip.metaString("anchor_last_tx"),
+                tip.metaLong("anchor_last_height", 0L),
                 stateCommitmentIdentity,
                 signer);
-        return tip;
+        return tip.height();
     }
 
     @Override
