@@ -1304,8 +1304,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     private void onCatchUpBlocksWithinGeneration(
             String peerId, List<byte[]> blocks, long serverTipHeight) {
         bestPeerTip = Math.max(bestPeerTip, serverTipHeight);
-        lastCatchUpReplyPeer = peerId;
-        lastCatchUpReplyBlocks = blocks.size();
+        lastCatchUpReply = new CatchUpReply(peerId, blocks.size());
         if (blocks.isEmpty()) {
             emptyCatchUpReplies.incrementAndGet();
         }
@@ -1318,14 +1317,45 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     }
 
     /** Catch-up replies, for status: the last replying peer, its block count, and how many replies held nothing. */
-    private volatile String lastCatchUpReplyPeer = "";
-    private volatile int lastCatchUpReplyBlocks;
+    private volatile CatchUpReply lastCatchUpReply = new CatchUpReply("", 0);
     private final java.util.concurrent.atomic.AtomicLong emptyCatchUpReplies =
             new java.util.concurrent.atomic.AtomicLong();
 
-    /** Catch-up tick state: the peer the next request starts from, and the tip when the last request went out. */
-    private int catchUpStartPeer;
-    private long lastCatchUpRequestTip = -1;
+    /** One catch-up reply: the peer and how many blocks it held. Read and written as one value. */
+    record CatchUpReply(String peer, int blocks) {
+    }
+
+    private final CatchUpSelection catchUpSelection = new CatchUpSelection();
+
+    /**
+     * Which peer the catch-up tick asks. One in-flight catch-up request at a time. When the last request did not
+     * move the tip (its peer had nothing to serve, or is behind), start from the next peer, so one connected peer
+     * that cannot serve never holds catch-up up. Used from the catch-up tick only.
+     */
+    static final class CatchUpSelection {
+        private int startPeer;
+        private long lastRequestTip = -1;
+
+        /** Ask one connected peer for the heights above {@code tip}; returns the peer asked, or null. */
+        AppPeerLink request(List<AppPeerLink> links, long tip, String chainId) {
+            if (links.isEmpty()) {
+                return null;
+            }
+            if (tip == lastRequestTip) {
+                startPeer = (startPeer + 1) % links.size();
+            }
+            lastRequestTip = tip;
+            for (int offset = 0; offset < links.size(); offset++) {
+                int index = (startPeer + offset) % links.size();
+                AppPeerLink peerClient = links.get(index);
+                if (peerClient.isConnected() && peerClient.requestCatchUp(chainId, tip + 1, tip + 50)) {
+                    startPeer = index;
+                    return peerClient;
+                }
+            }
+            return null;
+        }
+    }
 
     private void catchUpTick() {
         generationUseOrNoop(this::catchUpTickWithinGeneration);
@@ -1337,25 +1367,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             return;
         }
         long tip = currentEngine.tipHeight();
-        // One in-flight catch-up request at a time. When the last request did not move the tip (its peer had
-        // nothing to serve, or is behind), start from the next peer, so one connected peer that cannot serve
-        // never holds catch-up up.
-        List<AppPeerLink> links = List.copyOf(peerClients);
-        if (!links.isEmpty()) {
-            if (tip == lastCatchUpRequestTip) {
-                catchUpStartPeer = (catchUpStartPeer + 1) % links.size();
-            }
-            lastCatchUpRequestTip = tip;
-            for (int offset = 0; offset < links.size(); offset++) {
-                int index = (catchUpStartPeer + offset) % links.size();
-                AppPeerLink peerClient = links.get(index);
-                if (peerClient.isConnected()
-                        && peerClient.requestCatchUp(config.chainId(), tip + 1, tip + 50)) {
-                    catchUpStartPeer = index;
-                    break;
-                }
-            }
-        }
+        catchUpSelection.request(List.copyOf(peerClients), tip, config.chainId());
         // Stall detection: a peer is ahead but we've made no progress in a while
         long now = System.currentTimeMillis();
         if (bestPeerTip > tip && now - lastProgressAt > STALL_WINDOW_MS
@@ -4013,8 +4025,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
         status.put("peers", peers);
         status.put("peerTransports", peerTransports);
-        status.put("catchUp", Map.of("lastReplyPeer", lastCatchUpReplyPeer,
-                "lastReplyBlocks", lastCatchUpReplyBlocks, "emptyReplies", emptyCatchUpReplies.get()));
+        CatchUpReply reply = lastCatchUpReply;
+        status.put("catchUp", Map.of("lastReplyPeer", reply.peer(), "lastReplyBlocks", reply.blocks(),
+                "emptyReplies", emptyCatchUpReplies.get()));
         return status;
         }
     }

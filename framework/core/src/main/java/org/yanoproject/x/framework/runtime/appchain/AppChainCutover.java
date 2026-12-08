@@ -835,11 +835,10 @@ public final class AppChainCutover {
         String memberKey = requireKey(member, "member");
         if (CutoverMarker.ORIGIN_GENESIS.equals(donor.origin)) {
             // A chain created on this release: the marker names no member or target, so it travels as it is.
-            if (CutoverMarker.read(storeDir) != null) {
-                throw new IllegalStateException("The store already has a cutover marker "
-                        + CutoverMarker.pathFor(storeDir));
-            }
             CutoverMarker genesis = CutoverMarker.genesis(donor.chainId);
+            if (alreadyWritten(storeDir, genesis)) {
+                return genesis;
+            }
             genesis.write(storeDir);
             return genesis;
         }
@@ -862,18 +861,40 @@ public final class AppChainCutover {
                 }
             }
         }
-        CutoverMarker existing = CutoverMarker.read(storeDir);
-        if (existing != null) {
-            throw new IllegalStateException("The store already has a cutover marker " + CutoverMarker.pathFor(storeDir));
-        }
         // The legacy height carries over: a node joining before it finalizes needs its bound too. The node drops it
         // once its tip reaches that height. A join holds no pruning hold.
         CutoverMarker marker = new CutoverMarker(donor.chainId, CutoverMarker.ORIGIN_JOIN, memberKey,
                 donor.targetHeight, donor.targetHash, donor.legacyHeight, donor.legacyBlockHash,
                 donor.legacyReproposeMaxBytes, -1, donor.membersAfterTarget, donor.thresholdAfterTarget,
                 donor.blockMaxBytes, donor.maxMessageBytes, donor.build, donor.planDigest);
+        if (alreadyWritten(storeDir, marker)) {
+            return marker;
+        }
         marker.write(storeDir);
         return marker;
+    }
+
+    /**
+     * An {@code adopt} retried after a write that renamed its marker but failed to force the directory: the marker
+     * beside the store is exactly the one this call would write, so it is forced to disk again and kept. Any other
+     * marker there refuses.
+     */
+    private static boolean alreadyWritten(Path storeDir, CutoverMarker marker) {
+        Path path = CutoverMarker.pathFor(storeDir);
+        if (!Files.exists(path)) {
+            return false;
+        }
+        byte[] existing;
+        try {
+            existing = Files.readAllBytes(path);
+        } catch (IOException failure) {
+            throw new IllegalStateException("Cannot read the cutover marker " + path, failure);
+        }
+        if (!Arrays.equals(existing, marker.toJson())) {
+            throw new IllegalStateException("The store already has a different cutover marker " + path);
+        }
+        marker.forceExisting(storeDir);
+        return true;
     }
 
     /** Lift the body-pruning hold once every member is at or above the target (the operator checks status). */

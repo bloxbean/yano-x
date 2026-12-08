@@ -128,6 +128,35 @@ class AppChainCutoverTest extends ThreeMemberEngineHarness {
     }
 
     /**
+     * {@code adopt} is idempotent: a retry after a write that renamed the marker but failed to force the directory
+     * finds exactly its own marker and succeeds. A marker for another member or another donor still refuses.
+     */
+    @Test
+    void adoptIsIdempotentAndRefusesAnyOtherMarker() throws Exception {
+        oldBuildLeavesTheRebuiltValuePrepared(false);
+        JsonNode plan = planAll(null);
+        CutoverMarker donor = AppChainCutover.mark(storeDir(A), plan, key(A), BUILD);
+        java.nio.file.Path joiner = directory.resolve("joiner");
+        String member = signer(5).publicKeyHex();
+
+        CutoverMarker first = AppChainCutover.adopt(joiner, donor, member);
+        CutoverMarker again = AppChainCutover.adopt(joiner, donor, member);
+
+        assertThat(again.toJson()).isEqualTo(first.toJson());
+        assertThatThrownBy(() -> AppChainCutover.adopt(joiner, donor, signer(6).publicKeyHex()))
+                .hasMessageContaining("already has a different cutover marker");
+        assertThatThrownBy(() -> AppChainCutover.adopt(joiner, CutoverMarker.genesis(CHAIN), member))
+                .hasMessageContaining("already has a different cutover marker");
+
+        java.nio.file.Path genesisJoiner = directory.resolve("genesis-joiner");
+        AppChainCutover.adopt(genesisJoiner, CutoverMarker.genesis(CHAIN), member);
+        assertThat(AppChainCutover.adopt(genesisJoiner, CutoverMarker.genesis(CHAIN), member).origin)
+                .isEqualTo(CutoverMarker.ORIGIN_GENESIS);
+        assertThatThrownBy(() -> AppChainCutover.adopt(genesisJoiner, donor, member))
+                .hasMessageContaining("already has a different cutover marker");
+    }
+
+    /**
      * C1. A node that joins from an empty store with a static membership epoch exactly at {@code T + 1} that is not the
      * one the cutover checked reaches {@code T} by catch-up and then stays silent: the gate does not open.
      */

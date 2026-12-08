@@ -266,6 +266,20 @@ final class CutoverMarker {
         }
     }
 
+    /** Force the marker beside {@code storeDir} and its directory to disk again (a retried write that found it). */
+    void forceExisting(Path storeDir) {
+        Path path = pathFor(storeDir);
+        try {
+            try (java.nio.channels.FileChannel channel = java.nio.channels.FileChannel.open(path,
+                    java.nio.file.StandardOpenOption.READ)) {
+                channel.force(true);
+            }
+            forceDirectory(path.getParent());
+        } catch (IOException failure) {
+            throw new IllegalStateException("Cannot write the cutover marker " + path, failure);
+        }
+    }
+
     /**
      * Make the rename durable: force the directory entry. A platform that cannot open a directory as a channel
      * skips it; a failure to force an opened directory is a failure to write the marker.

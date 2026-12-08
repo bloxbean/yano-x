@@ -130,10 +130,10 @@ class AppChainCutoverJoinTest {
                 && n.longValue() >= 1 && String.valueOf(catchUp(c2).get("lastReplyPeer")).contains(":" + portG));
         assertThat(c2.tipHeight()).isZero();
 
-        // Now A is reachable: C's next request moves on from G to A, which serves the blocks.
+        // Now A is reachable: C's catch-up moves on from G, and A serves the blocks. (The peer selection itself is
+        // pinned by CatchUpSelectionTest; replies arrive asynchronously, so the last replying peer is not asserted.)
         AppChainSubsystem a2 = startNode("a", KEY_A, pubA, portA, List.of(portB, portC));
-        awaitTrue("C catches up to the target from A", () -> c2.tipHeight() >= target);
-        assertThat(String.valueOf(catchUp(c2).get("lastReplyPeer"))).contains(":" + portA);
+        awaitTrue("C catches up to the target", () -> c2.tipHeight() >= target);
         assertThat(AppBlockCodec.blockHash(ledger(c2).block(target).orElseThrow()))
                 .isEqualTo(AppBlockCodec.blockHash(ledger(a2).block(target).orElseThrow()));
         AppChainSubsystem b2 = startNode("b", KEY_B, pubA, portB, List.of(portA, portC));
