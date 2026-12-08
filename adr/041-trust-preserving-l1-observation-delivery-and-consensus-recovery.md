@@ -576,6 +576,14 @@ The safe-proposal rule must:
 A member may vote again in a higher certified view only under the cross-view locking rule. Old
 safety evidence is retained rather than deleted.
 
+**Amendment (2026-12-08): no commit after a higher-view timeout.** A member does not commit in view
+v after durably timing out any higher view at that height. A timeout may carry no prepared
+certificate, so a NewView built on it can admit a fresh value; a commit in an earlier view could then
+finalize a second value. The rule covers every higher view, not only v + 1: a member whose view
+install was lost restarts in an earlier view than the one it timed out. Each member therefore
+persists, in the same synchronous write as each timeout, the highest view it has timed out toward at
+that height, and persists a view install synchronously before it leaves its old view.
+
 ### 9.2 Durable observation journal
 
 Every validator maintains a bounded local delivery journal separate from authoritative app-chain
