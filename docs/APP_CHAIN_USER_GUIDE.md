@@ -1317,10 +1317,11 @@ file. On first start after a restore the node verifies — *before opening the
 database* — that the manifest is signed by a configured member key, names the
 configured chain id, and that every file hash matches. It then binds the
 opened ledger to the attested tip (height, block hash, chain id, state root,
-membership, last anchor). Any mismatch refuses to start, and a refused restore
-is verified again on every later start. Only after binding succeeds does the
-node write a `.manifest-verified-v2` marker, which skips re-verification on
-later restarts. Legacy snapshots without a manifest still restore (integrity
+membership, last anchor). Any mismatch refuses to start. Only after binding
+succeeds does the node write a `.manifest-verified-v2` marker, which skips
+re-verification on later restarts. A start that stopped after the store was
+opened but before that marker is refused on every later start until the
+snapshot is copied in again (below). Legacy snapshots without a manifest still restore (integrity
 checks only). The manifest and markers protect against a corrupt, mismatched or
 incomplete restore; they do not protect against someone with write access to the
 ledger directory, who could equally remove the manifest. Keep that directory
@@ -1340,8 +1341,9 @@ because the files have changed since that ledger was first opened. Then:
 
 Opening the database changes its files, so a restore must not be reused once
 its first start has begun. **If a restore is interrupted** (the node stops
-before it reports `Restored snapshot bound to manifest`), **re-copy the
-snapshot** into the ledger path and start again.
+before it reports `Restored snapshot bound to manifest`), move the
+half-restored ledger directory to an archive path, **copy the snapshot** into
+the ledger path again, and start again.
 
 Independently of manifests, **every** start now recomputes the tip block hash
 and verifies the tip's finality certificate against membership-at-height — a
@@ -1541,8 +1543,12 @@ L1 `chainstate`, the member key or the genesis id. Paths below:
          --signing-key-file <donor signing-key file> --out <new directory>
      ```
 
-     The tool refuses a store a running node holds. It prints nothing about the
-     key.
+     The tool refuses a store a running node holds, and a key file that does
+     not hold a 32-byte hex seed; it never prints the key file's contents. It
+     writes into `<new directory>.partial` and renames it once the manifest is
+     written. A donor whose signer is external (`scheme:reference`, no key
+     file) cannot take an offline snapshot: start it alone and use the running
+     snapshot above, or choose another donor.
 3. **Export the stranded member's own records** from its stopped store,
    against the snapshot that will replace it (a copy on this host):
 
@@ -1551,10 +1557,15 @@ L1 `chainstate`, the member key or the genesis id. Paths below:
        --member <this member's public key> --snapshot <snapshot directory>
    ```
 
-   It takes the records above the snapshot's height, finds the height where
-   the store's blocks first differ from the snapshot's (the fork height, which
-   it prints), and writes `<store>.resync-sidecar.json` beside the store. Then **move, do
-   not delete**, the stranded store, its `<store>.cutover.json` marker, and the
+   It takes the member's own records above the snapshot's height (timeouts,
+   vote locks, prepared certificates and values, commit votes), finds the
+   height where the store's blocks first differ from the snapshot's (the fork
+   height, which it prints), and writes `<store>.resync-sidecar.json` beside
+   the store, bound to the snapshot's height and tip hash. It refuses when a
+   sink would resume below the bodies the snapshot keeps (its pruning
+   horizon): let the stranded node's sinks deliver first, or take a snapshot
+   from a donor that keeps those bodies. Then **move, do not delete**, the
+   stranded store, its `<store>.cutover.json` marker, and the
    chain's `appchain-indexers` directory to an archive path; the indexers are
    derived and rebuild.
 4. **Place the snapshot.** Copy it unchanged into `<store>`, leaving the
@@ -1575,11 +1586,16 @@ L1 `chainstate`, the member key or the genesis id. Paths below:
    then marks the restore verified (consensus guide §8.5). Keep the original
    snapshot copy and the sidecar until the log shows `Restored snapshot bound
    to manifest`: if the first start stops before that, the next start refuses
-   with "A restore ... was interrupted"; copy the snapshot and sidecar into
-   place again and start again. A sidecar record that conflicts with the
-   restored store aborts the start; check the sidecar was exported by this
-   member, above this snapshot's height. The member then catches up over
-   protocol 103.
+   with "A restore ... was interrupted". Move the half-restored `<store>`
+   directory to an archive path, copy the snapshot into `<store>` again (the
+   sidecar stays beside it) and start again. A sidecar of another member, or
+   one exported against another snapshot, refuses the start: export it again
+   against this snapshot. A restore with no sidecar logs a WARN naming the
+   path it expected. The member then catches up over protocol 103.
+
+   Restoring a member's **own** snapshot (signed by its own key) keeps every
+   record in it: nothing is discarded and no sidecar is used (one beside it
+   refuses the start).
 6. **Success check.** For one height `k` at or above the fork height, every
    member's `GET /api/v1/app-chain/chains/{chainId}/state/proof/{keyHex}?height=k`
    names the same certified `blockHash`, and at `k+1` the block's `prevHash`

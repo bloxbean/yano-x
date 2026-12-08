@@ -536,18 +536,21 @@ id, state root, membership epochs, last anchor).
 
 **The sidecar.** The snapshot carries the donor's own promises, which are not
 this member's; the stranded member's own promises must survive the resync.
-`appchain cutover export-sidecar` reads them from its stopped store, above the
-snapshot's tip, into a file beside the store directory, outside the manifest's
-file set (`<chain-id>.resync-sidecar.json`). Given the snapshot, it also
-records the fork height, the first height where its blocks differ from the
-snapshot's:
+`appchain cutover export-sidecar` reads them from its stopped store, against
+the snapshot, above the snapshot's tip, into a file beside the store
+directory, outside the manifest's file set (`<chain-id>.resync-sidecar.json`).
+The file records the snapshot's tip height and hash, and the fork height, the
+first height where the member's blocks differ from the snapshot's:
 
 - its `consensus_timeout_*` records (a member that timed out a view never
-  commits in it) and its `vote_lock_*` records (never two prepares in one
-  view);
+  commits in it, and resends that timeout's signed bytes rather than signing
+  another), its `vote_lock_*` records (never two prepares in one view), and
+  its prepared certificates and values and commit votes (the certificate it
+  reports in its next timeout);
 - its observation journal, bound to its own reporter key (never two reports
   for one round);
-- its sink cursors, so its own consumers miss no block.
+- its sink cursors, so its own consumers miss no block. The export refuses
+  when a sink would resume below the snapshot's pruned bodies.
 
 **First start of the restored store**, in this order:
 
@@ -557,18 +560,28 @@ snapshot's:
    state root, membership, last anchor) and check the tip certificate;
 3. **discard** the donor's records above the tip: its consensus and vote-lock
    records, its view at the open height, its observation journal, its sink
-   cursors;
+   and webhook cursors and its pending anchor round;
 4. **import** this member's own records from the sidecar. A sink cursor
    resumes no later than the snapshot's tip and before the fork height, so the
-   group's blocks are delivered again from there. A sidecar record that conflicts with a record the
-   store keeps (same key, another value) aborts the start, as does a sidecar
-   for another chain or member, or one exported above the snapshot's tip;
-5. **write the verified marker.**
+   group's blocks are delivered again from there. A sidecar for another chain
+   or member, or one exported against another snapshot (another tip height or
+   hash), aborts the start; a restore with no sidecar logs a WARN naming the
+   path it expected;
+5. **write the verified marker**, forced to disk with its directory.
+
+A restore of the member's own snapshot (the manifest is signed by its own key)
+keeps every record in it and skips steps 3 and 4.
+
+A member restarted without its view install (a resync deletes the donor's)
+starts in view 0 at its open height. A vote lock there in a later view keeps
+it from proposing a fresh value as leader: it times out like a follower until
+the view catches up.
 
 Steps 3 and 4 are one synchronous batch. A start that stops after the store
 was opened but before the verified marker leaves files that no longer match
-the manifest: the next start refuses with "A restore ... was interrupted",
-and the operator copies the snapshot and sidecar into place again. A
+the manifest: the next start refuses with "A restore ... was interrupted".
+The operator moves the half-restored directory to an archive path, copies the
+snapshot into place again (the sidecar stays beside it) and starts again. A
 half-imported store never starts.
 
 **Success check.** For one height `k` at or above the old fork height, every
