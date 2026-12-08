@@ -4522,6 +4522,14 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             verifyTipCert(ledgerStore, height -> AppChainEngine.consensusContextDigest(config, group, genesisId,
                     consensusProfile, observerProfileDigest, observationProfileDigest, height));
             verifyCutoverMarker(ledgerStore, marker);
+            if (restored != null && !restored.legacyMarker()) {
+                // ADR-068 §8 first start, after verify and bind: discard the donor's records and import this
+                // member's own from its sidecar, in one batch, before the verified marker.
+                importResyncSidecar(ledgerStore);
+            } else if (ResyncSidecar.read(Path.of(ledgerPath)) != null) {
+                log.warn("App-chain '{}': a resync sidecar {} sits beside a store that is not being restored; it is "
+                        + "ignored", config.chainId(), ResyncSidecar.pathFor(Path.of(ledgerPath)));
+            }
             if (restored != null) {
                 // Only a ledger that passed its checks is marked; a refused one is checked again on every start
                 SnapshotManifest.markVerified(java.nio.file.Path.of(ledgerPath));
@@ -5058,6 +5066,51 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         log.info("App-chain '{}': cutover marker {} (target height {}, tip {}{}{})", config.chainId(),
                 marker.origin, target, tip, marker.legacyHeight > 0 ? ", legacy height " + marker.legacyHeight : "",
                 marker.pruningHeld() ? ", body pruning held at " + marker.pruningFloor : "");
+    }
+
+    /** Test hook between the sidecar import and the verified marker, inert in production. */
+    private volatile Runnable afterResyncImport = () -> { };
+
+    void injectAfterResyncImport(Runnable hook) {
+        this.afterResyncImport = hook != null ? hook : () -> { };
+    }
+
+    /**
+     * ADR-068 §8: the restored store holds the donor's promises (its consensus and vote-lock records above the tip,
+     * its observation journal) and its delivery progress. Replace them with this member's own records from the
+     * sidecar beside the store, when there is one. A sidecar for another chain or member, or one exported above
+     * the snapshot's tip, refuses the start.
+     */
+    private void importResyncSidecar(AppLedgerStore ledgerStore) {
+        Path storeDir = Path.of(ledgerPath);
+        ResyncSidecar sidecar;
+        try {
+            sidecar = ResyncSidecar.read(storeDir);
+        } catch (RuntimeException invalid) {
+            throw new IllegalStateException("App-chain '" + config.chainId() + "': the resync sidecar "
+                    + ResyncSidecar.pathFor(storeDir) + " is invalid (" + invalid.getMessage() + ")", invalid);
+        }
+        long tip = ledgerStore.tipHeight();
+        if (sidecar != null) {
+            String refusal = !sidecar.chainId.equals(config.chainId())
+                    ? "it was exported for chain '" + sidecar.chainId + "'"
+                    : !sidecar.member.equalsIgnoreCase(signer.publicKeyHex())
+                    ? "it holds member " + sidecar.member + "'s records, not this node's (" + signer.publicKeyHex() + ")"
+                    : sidecar.aboveHeight > tip
+                    ? "it was exported above height " + sidecar.aboveHeight + ", past this snapshot's tip " + tip
+                    : null;
+            if (refusal != null) {
+                throw new IllegalStateException("App-chain '" + config.chainId() + "': refusing the resync sidecar "
+                        + ResyncSidecar.pathFor(storeDir) + ": " + refusal);
+            }
+        }
+        ResyncSidecar.apply(ledgerStore, tip, sidecar);
+        afterResyncImport.run();
+        log.info("App-chain '{}': restored store at height {}: the donor's records above it discarded{}",
+                config.chainId(), tip, sidecar == null ? " (no resync sidecar)"
+                        : "; this member's own imported (" + sidecar.meta.size() + " consensus records, "
+                        + sidecar.observations.size() + " observation journal entries, "
+                        + sidecar.sinkCursors.size() + " sink cursors)");
     }
 
     /** The marker as last read: the startup copy, or a fresh read for limits needed before start. */

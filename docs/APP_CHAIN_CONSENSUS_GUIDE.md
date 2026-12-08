@@ -512,6 +512,76 @@ observation-journal and sink records, and votes from `T + 1`. While any member
 is below `T`, every member holds body pruning at the lowest laggard tip; the
 operator releases the hold once every member is at `T` or above.
 
+### 8.5 Recovering a stranded member (ADR-068 §8)
+
+A member that finalized a block the rest of the group never adopted is
+*stranded*: its state is internally correct, but its tip hash is not the
+group's, and it can no longer apply their blocks. This could happen with the
+release before ADR-068 (a recovered value rebuilt under a new hash); a
+stranded member is repaired by a resync from a healthy member, never
+automatically.
+
+**Detect.** Its tip stops at `h` while the others advance; its log repeats
+`Catch-up block prev-hash mismatch at height h+1` and `Proposal prev-hash
+mismatch`. Equal state roots do **not** rule a fork out: compare block hashes.
+
+**The snapshot.** Taken from a healthy member: with the donor running,
+`POST .../snapshot`; with every member stopped (the cutover's case (c), or a
+(b) member that needs a snapshot resync), `appchain cutover snapshot` takes it
+from the donor's stopped store. Both write the same manifest, built from the
+checkpoint itself (§8.3), signed by the donor's key. `appchain cutover
+verify-snapshot` checks a copy before its first start: signature, file hashes,
+and the copy opened read-only against the manifest (height, tip hash, chain
+id, state root, membership epochs, last anchor).
+
+**The sidecar.** The snapshot carries the donor's own promises, which are not
+this member's; the stranded member's own promises must survive the resync.
+`appchain cutover export-sidecar` reads them from its stopped store, above the
+snapshot's tip, into a file beside the store directory, outside the manifest's
+file set (`<chain-id>.resync-sidecar.json`):
+
+- its `consensus_timeout_*` records (a member that timed out a view never
+  commits in it) and its `vote_lock_*` records (never two prepares in one
+  view);
+- its observation journal, bound to its own reporter key (never two reports
+  for one round);
+- its sink cursors, so its own consumers miss no block.
+
+**First start of the restored store**, in this order:
+
+1. **verify** the manifest signature and every file hash before RocksDB opens
+   the store;
+2. **bind** the opened store to the manifest (tip height and hash, chain id,
+   state root, membership, last anchor) and check the tip certificate;
+3. **discard** the donor's records above the tip: its consensus and vote-lock
+   records, its view at the open height, its observation journal, its sink
+   cursors;
+4. **import** this member's own records from the sidecar. A sink cursor
+   resumes no later than the snapshot's tip, so blocks above it are delivered
+   again from this chain. A sidecar record that conflicts with a record the
+   store keeps (same key, another value) aborts the start, as does a sidecar
+   for another chain or member, or one exported above the snapshot's tip;
+5. **write the verified marker.**
+
+Steps 3 and 4 are one synchronous batch. A start that stops after the store
+was opened but before the verified marker leaves files that no longer match
+the manifest: the next start refuses with "A restore ... was interrupted",
+and the operator copies the snapshot and sidecar into place again. A
+half-imported store never starts.
+
+**Success check.** For one height `k` at or above the old fork height, every
+member's state proof at `k` names the same certified `blockHash`, and at
+`k+1` the block's `prevHash` equals it; `appchain status` shows `members
+agree`.
+
+**With the cutover (§8.4).** A stranded member is case (c): the plan halts.
+Resync it with every member stopped: take an offline snapshot of an (a)
+member's stopped store, export the stranded member's sidecar, replace its
+store, then report, plan and mark again; the restored member is now (a) or
+(b). A (b) member that needs a snapshot resync follows the same steps. With a
+running donor (after the cutover), write the restored store's marker from the
+donor's with `appchain cutover adopt`.
+
 ## 9. State machines — the SPI
 
 `org.yanoproject.x.framework.api.appchain.AppStateMachine`:

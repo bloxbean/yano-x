@@ -1521,6 +1521,82 @@ marker still binds each node to the member key and membership the cutover
 checked, and a direct admin membership, threshold or reset change is refused
 with `MEMBERSHIP_CUTOVER_TARGET_NOT_PASSED`.
 
+### 14.6 Resyncing a stranded member
+
+A member whose tip hash differs from the group's at the same height is
+stranded (consensus guide §8.5): it repeats `Catch-up block prev-hash mismatch`
+and falls behind. It is repaired from a healthy member's snapshot. Never touch
+L1 `chainstate`, the member key or the genesis id. Paths below:
+`<store>` is `<storage-path>/<chain-id>`.
+
+1. **Stop the stranded member** (stop preserves its stores).
+2. **Snapshot a healthy member (the donor).**
+   - Donor running: `POST /api/v1/app-chain[/chains/{id}]/snapshot` with
+     `{"path":"<new directory>"}` (§14.3).
+   - Every member stopped (a cutover that halted on case (c), or a member
+     that needs a snapshot resync): on the donor's host, from its stopped store,
+
+     ```bash
+     ./yano.sh appchain cutover snapshot --store <donor store> --chain <chain-id> \
+         --signing-key-file <donor signing-key file> --out <new directory>
+     ```
+
+     The tool refuses a store a running node holds. It prints nothing about the
+     key.
+3. **Export the stranded member's own records** from its stopped store, above
+   the snapshot's height (printed by the snapshot, or `height` in its
+   `snapshot-manifest.json`):
+
+   ```bash
+   ./yano.sh appchain cutover export-sidecar --store <store> --chain <chain-id> \
+       --member <this member's public key> --above <snapshot height>
+   ```
+
+   It writes `<store>.resync-sidecar.json` beside the store. Then **move, do
+   not delete**, the stranded store, its `<store>.cutover.json` marker, and the
+   chain's `appchain-indexers` directory to an archive path; the indexers are
+   derived and rebuild.
+4. **Place the snapshot.** Copy it unchanged into `<store>`, leaving the
+   sidecar beside it. Check the copy, then give the store its marker:
+
+   ```bash
+   ./yano.sh appchain cutover verify-snapshot --store <store> --chain <chain-id> \
+       --members <k1>,<k2>,...
+   ./yano.sh appchain cutover adopt --store <store> \
+       --from-marker <donor store>.cutover.json --member <this member's public key>
+   ```
+
+   With every member stopped during a cutover, do not adopt: report, plan and
+   mark every member again (§14.5); the restored member is now on the target
+   or a prefix of it.
+5. **Start the member.** Its first start verifies the manifest, binds the
+   store, discards the donor's records above the tip, imports the sidecar, and
+   then marks the restore verified (consensus guide §8.5). Keep the original
+   snapshot copy and the sidecar until the log shows `Restored snapshot bound
+   to manifest`: if the first start stops before that, the next start refuses
+   with "A restore ... was interrupted"; copy the snapshot and sidecar into
+   place again and start again. A sidecar record that conflicts with the
+   restored store aborts the start; check the sidecar was exported by this
+   member, above this snapshot's height. The member then catches up over
+   protocol 103.
+6. **Success check.** For one height `k` at or above the fork height, every
+   member's `GET /api/v1/app-chain/chains/{chainId}/state/proof/{keyHex}?height=k`
+   names the same certified `blockHash`, and at `k+1` the block's `prevHash`
+   equals it. `appchain status` shows `members agree`.
+
+**Observers and sinks.** The restored member keeps its own observation journal
+(from the sidecar; the donor's is bound to the donor's reporter key and is
+discarded) and its own sink cursors. Each sink resumes no later than the
+snapshot's height, so it delivers the canonical blocks from there again:
+consumers receive some heights twice and must treat a later delivery of a
+height as replacing the earlier one. A metadata anchor the stranded member
+submitted stays on L1; the next anchor supersedes it.
+
+Without a snapshot, a member can start from an empty store and catch up from
+height 1 if the others still serve the whole history and the chain has no
+static admin membership epochs; give the empty store its marker with `adopt`
+first. Archived directories stay until reviewed.
+
 ## 15. Query surface
 
 Beyond `/proof` and single-block reads, the finalized ledger is directly

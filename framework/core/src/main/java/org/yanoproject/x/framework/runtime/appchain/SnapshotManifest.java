@@ -43,6 +43,13 @@ final class SnapshotManifest {
      * verification; see {@link PreOpen#legacyMarker()}. Excluded from the file hashes.
      */
     static final String LEGACY_VERIFIED_MARKER = ".manifest-verified";
+    /**
+     * Written once a fresh restore's manifest verifies, before the store is opened; removed with the verified
+     * marker. A start that finds it without the verified marker meets a restore that was interrupted after
+     * opening: the files no longer match the manifest, and the operator re-copies the snapshot and its sidecar.
+     * Excluded from the file hashes.
+     */
+    static final String RESTORE_IN_PROGRESS = ".restore-in-progress";
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
@@ -117,11 +124,25 @@ final class SnapshotManifest {
      */
     static PreOpen verifyPreOpen(Path ledgerDir, Set<String> trustedKeysHex, String expectedChainId,
                                  Logger log) {
+        return verifyPreOpen(ledgerDir, trustedKeysHex, expectedChainId, log, true);
+    }
+
+    /**
+     * As {@link #verifyPreOpen(Path, Set, String, Logger)}; with {@code recordStart} false (the offline check of a
+     * copied snapshot) nothing is written into the directory.
+     */
+    static PreOpen verifyPreOpen(Path ledgerDir, Set<String> trustedKeysHex, String expectedChainId,
+                                 Logger log, boolean recordStart) {
         Path manifestPath = ledgerDir.resolve(MANIFEST_FILE);
         if (!Files.exists(manifestPath) || Files.exists(ledgerDir.resolve(VERIFIED_MARKER))) {
             return null;
         }
         boolean legacyMarker = Files.exists(ledgerDir.resolve(LEGACY_VERIFIED_MARKER));
+        if (Files.exists(ledgerDir.resolve(RESTORE_IN_PROGRESS))) {
+            throw new IllegalStateException("A restore of the snapshot in " + ledgerDir + " was interrupted after "
+                    + "the store was opened (ADR-068 §8 first start); its files no longer match the manifest. Copy "
+                    + "the snapshot (and its resync sidecar) into place again and start again");
+        }
         try {
             byte[] manifestBytes = Files.readAllBytes(manifestPath);
             JsonNode manifest = MAPPER.readTree(manifestBytes);
@@ -165,6 +186,10 @@ final class SnapshotManifest {
 
             log.info("Snapshot manifest VERIFIED: {} files, signer {}, height {}",
                     actual.size(), signerKey, manifest.path("height").asLong());
+            if (recordStart) {
+                Files.writeString(ledgerDir.resolve(RESTORE_IN_PROGRESS),
+                        "restore started " + System.currentTimeMillis());
+            }
             return new PreOpen(manifest, false);
         } catch (IllegalStateException e) {
             throw e;
@@ -246,6 +271,7 @@ final class SnapshotManifest {
         try {
             Files.writeString(ledgerDir.resolve(VERIFIED_MARKER),
                     "verified " + System.currentTimeMillis());
+            Files.deleteIfExists(ledgerDir.resolve(RESTORE_IN_PROGRESS));
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to record snapshot verification in " + ledgerDir, e);
         }
@@ -275,7 +301,8 @@ final class SnapshotManifest {
             paths.filter(Files::isRegularFile).forEach(file -> {
                 String relative = dir.relativize(file).toString();
                 if (MANIFEST_FILE.equals(relative) || SIG_FILE.equals(relative)
-                        || VERIFIED_MARKER.equals(relative) || LEGACY_VERIFIED_MARKER.equals(relative)) {
+                        || VERIFIED_MARKER.equals(relative) || LEGACY_VERIFIED_MARKER.equals(relative)
+                        || RESTORE_IN_PROGRESS.equals(relative)) {
                     return;
                 }
                 hashes.put(relative, sha256Hex(file));

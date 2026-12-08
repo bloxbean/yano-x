@@ -750,7 +750,7 @@ public final class AppLedgerStore implements AutoCloseable {
      * file (not even the info log), so the files the manifest hashes are exactly
      * the checkpoint's.
      */
-    private static CheckpointTip readCheckpointTip(String checkpointPath, Collection<String> metaKeys) {
+    static CheckpointTip readCheckpointTip(String checkpointPath, Collection<String> metaKeys) {
         List<ColumnFamilyHandle> handles = new ArrayList<>();
         try (Options listOptions = new Options();
              DBOptions options = new DBOptions();
@@ -2711,6 +2711,49 @@ public final class AppLedgerStore implements AutoCloseable {
             db.delete(metaCf, options, key.getBytes(StandardCharsets.UTF_8));
         } catch (RocksDBException e) {
             throw new RuntimeException("Failed to durably delete app ledger meta " + key, e);
+        }
+    }
+
+    /** Every meta key under {@code prefix}, in key order; values are not read. */
+    List<String> metaKeys(String prefix) {
+        byte[] keyPrefix = prefix.getBytes(StandardCharsets.UTF_8);
+        List<String> keys = new ArrayList<>();
+        try (RocksIterator iterator = db.newIterator(metaCf)) {
+            for (iterator.seek(keyPrefix); iterator.isValid() && startsWith(iterator.key(), keyPrefix);
+                 iterator.next()) {
+                keys.add(new String(iterator.key(), StandardCharsets.UTF_8));
+            }
+            iterator.status();
+            return keys;
+        } catch (RocksDBException failure) {
+            throw new RuntimeException("Failed to scan app ledger metadata keys", failure);
+        }
+    }
+
+    /**
+     * ADR-068 §8 first start of a restored store, as one synchronous batch: remove the donor's records (meta keys
+     * and its observation journal) and write this member's own from its sidecar. Either all of it reaches disk or
+     * none.
+     */
+    void resyncReplace(Collection<String> metaDeletes, Map<String, byte[]> metaPuts,
+                       Collection<byte[]> observationDeletes, List<ObservationRuntimeEntry> observationPuts) {
+        try (WriteBatch batch = new WriteBatch();
+             WriteOptions options = new WriteOptions().setSync(true)) {
+            for (String key : metaDeletes) {
+                batch.delete(metaCf, key.getBytes(StandardCharsets.UTF_8));
+            }
+            for (byte[] key : observationDeletes) {
+                batch.delete(observationRuntimeCf, key);
+            }
+            for (Map.Entry<String, byte[]> entry : metaPuts.entrySet()) {
+                batch.put(metaCf, entry.getKey().getBytes(StandardCharsets.UTF_8), entry.getValue());
+            }
+            for (ObservationRuntimeEntry entry : observationPuts) {
+                batch.put(observationRuntimeCf, entry.key(), entry.value());
+            }
+            db.write(options, batch);
+        } catch (RocksDBException failure) {
+            throw new RuntimeException("Failed to replace the donor's records with this member's own", failure);
         }
     }
 
