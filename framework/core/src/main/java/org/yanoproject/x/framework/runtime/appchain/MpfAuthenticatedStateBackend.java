@@ -394,12 +394,20 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
         return root != null ? root : EMPTY_ROOT.clone();
     }
 
+    /**
+     * A candidate's writes are kept in a buffer, last write per key, and reach the trie only when the root is needed
+     * ({@link #stateRoot()} or {@link #prepare()}). A key written many times in a block then costs one trie update
+     * instead of one per write. The root depends only on the final key set, so it is the same as applying every write
+     * as it comes; nothing about the commitment, its encoding or the genesis-selected configuration changes.
+     */
     private final class MpfCandidate implements CandidateState {
         private final long baseHeight;
         private final byte[] baseRoot;
         private final long targetHeight;
         private final OverlayNodeStore overlay;
         private final MpfTrie trie;
+        /** Pending writes in first-write order: a value, or {@code null} for a delete. */
+        private final LinkedHashMap<ByteKey, byte[]> pending = new LinkedHashMap<>();
         private long accessStamp;
         private boolean closed;
 
@@ -433,26 +441,52 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
         @Override
         public Optional<byte[]> get(byte[] key) {
             ensureOpen();
-            return Optional.ofNullable(trie.get(requireKey(key)));
+            ByteKey canonical = new ByteKey(requireKey(key));
+            if (pending.containsKey(canonical)) {
+                byte[] value = pending.get(canonical);
+                return value == null ? Optional.empty() : Optional.of(value.clone());
+            }
+            return Optional.ofNullable(trie.get(canonical.bytes()));
         }
 
         @Override
         public void put(byte[] key, byte[] value) {
             ensureOpen();
-            trie.put(requireKey(key), Objects.requireNonNull(value, "value"));
+            byte[] canonical = requireKey(key);
+            pending.put(new ByteKey(canonical), Objects.requireNonNull(value, "value").clone());
         }
 
         @Override
         public void delete(byte[] key) {
             ensureOpen();
-            trie.delete(requireKey(key));
+            pending.put(new ByteKey(requireKey(key)), null);
         }
 
         @Override
         public byte[] stateRoot() {
             ensureOpen();
+            flush();
             byte[] root = trie.getRootHash();
             return root != null ? root : EMPTY_ROOT.clone();
+        }
+
+        /**
+         * Applies every pending write to the trie, in first-write order, and only then forgets them: a failure part way
+         * leaves them all pending, and applying them again gives the same trie. A delete is always applied, whatever the
+         * key's current presence.
+         */
+        private void flush() {
+            if (pending.isEmpty()) {
+                return;
+            }
+            for (Map.Entry<ByteKey, byte[]> write : pending.entrySet()) {
+                if (write.getValue() == null) {
+                    trie.delete(write.getKey().bytes());
+                } else {
+                    trie.put(write.getKey().bytes(), write.getValue().clone());
+                }
+            }
+            pending.clear();
         }
 
         @Override
@@ -477,6 +511,7 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
         public void discard() {
             if (!closed) {
                 closed = true;
+                pending.clear();
                 overlay.clear();
                 releaseAccess();
             }
