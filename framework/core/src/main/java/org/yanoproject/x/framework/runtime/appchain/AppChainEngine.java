@@ -253,6 +253,21 @@ public final class AppChainEngine implements AutoCloseable {
     }
 
     public byte[] configuredConsensusContextDigest(long height, byte[] observerProfileDigest) {
+        return consensusContextDigest(config, group, stateBackend.identity().genesisId(),
+                consensusProfileGuard.profile(), observerProfileDigest,
+                systemInputKernel.observationProfileDigest(), height);
+    }
+
+    /**
+     * The consensus context digest of {@code height}: the membership epoch and threshold in effect at
+     * that height, the genesis id and the consensus, observer and observation profiles. The engine and
+     * the startup tip check both use this one computation, so a header is judged by the same rule live,
+     * in catch-up and at startup.
+     */
+    static byte[] consensusContextDigest(AppChainConfig config, MemberGroup group, byte[] genesisId,
+                                         AppChainConsensusProfile consensusProfile,
+                                         byte[] observerProfileDigest, byte[] observationProfileDigest,
+                                         long height) {
         MemberGroup.Epoch epoch = group.epochAt(height);
         List<byte[]> members = epoch.members().stream()
                 .sorted()
@@ -260,12 +275,10 @@ public final class AppChainEngine implements AutoCloseable {
                 .toList();
         ConsensusQuorum quorum = new ConsensusQuorum(epoch.members().size(),
                 epoch.threshold(), MemberGroup.maxByzantineMembers(config));
-        return AppLedgerOperatingProfile.from(config.pluginSettings()).bindContext(new ConsensusContext(3, config.chainId(),
-                stateBackend.identity().genesisId(), height, quorum, members,
-                AppChainConsensusProfileCommitment.digest(
-                        consensusProfileGuard.profile()),
-                observerProfileDigest,
-                systemInputKernel.observationProfileDigest()).digest());
+        return AppLedgerOperatingProfile.from(config.pluginSettings()).bindContext(new ConsensusContext(3,
+                config.chainId(), genesisId, height, quorum, members,
+                AppChainConsensusProfileCommitment.digest(consensusProfile),
+                observerProfileDigest, observationProfileDigest).digest());
     }
 
     public void setVotingHealth(BooleanSupplier votingHealth) {
@@ -2286,7 +2299,7 @@ public final class AppChainEngine implements AutoCloseable {
     }
 
     static byte[] commitDigest(AppBlock block) {
-        return ConsensusDigests.commit(block);
+        return ConsensusDigests.commit(block, block.view());
     }
 
     private void broadcastCertifiedVote(CertifiedConsensusCodec.Phase phase, AppBlock block) {

@@ -56,9 +56,29 @@ app-block-header = [
     timestamp, messages-root, state-root, proposer, justification-digest
 ]
 
-finality-cert = [
-    scheme     : uint,                ; 0 = Ed25519 signatures over commit digest
+; A finality certificate's signatures sign the commit digest at its certifying
+; view (ADR-068 D5, D6):
+;   commit-digest = blake2b-256( "yano-appchain-commit-v2" || 0x00
+;                                || u64be(height) || u64be(certifying-view)
+;                                || consensus-context-digest || block-hash || value-hash )
+; Scheme 0 certifies the header view. Scheme 1 carries the certifying view, for
+; a block whose header view is below the view its commit quorum voted in. Scheme 1 is
+; canonical only when view > header view; with an equal view it is rejected,
+; so every certificate has exactly one encoding. Different members may hold
+; different certificates (signer subsets, schemes) for the same block; nothing
+; may depend on certificate bytes. Verifiers that predate scheme 1 reject it.
+finality-cert = finality-cert-header-view / finality-cert-certified-view
+
+finality-cert-header-view = [
+    scheme     : 0,                   ; Ed25519 signatures, certifying view = header view
     signatures : [ *32 cert-signature ] ; empty only while proposed; finalized >= 1
+]
+
+finality-cert-certified-view = [
+    scheme     : 1,                   ; Ed25519 signatures, certifying view = view
+    view       : 1..9223372036854775807, ; > header view
+    ; signatures in ascending unsigned signer-byte order (scheme 0 keeps collection order)
+    signatures : [ *32 cert-signature ] ; finalized >= 1
 ]
 
 cert-signature = [

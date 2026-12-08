@@ -183,7 +183,7 @@ public final class AppBlockExecutionContext {
                 messages,
                 block.proposer().clone(),
                 block.justification().clone(),
-                new FinalityCert(block.cert().scheme(), signatures));
+                new FinalityCert(block.cert().scheme(), block.cert().view(), signatures));
     }
 
     private static AppMessage snapshot(AppMessage message) {

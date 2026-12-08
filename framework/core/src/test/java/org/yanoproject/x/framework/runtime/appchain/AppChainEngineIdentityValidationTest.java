@@ -279,8 +279,10 @@ class AppChainEngineIdentityValidationTest {
                     AppBlock.BLOCK_VERSION, CHAIN, List.of(), signer.publicKey()),
                     signer, AppChainConfig.MAX_MEMBERS + 1);
             engine.onCertifiedBlocks(List.of(AppBlockCodec.serialize(paddedCert)));
-            verify(logger, timeout(5_000)).warn(
-                    "Catch-up block cert verification FAILED at height {} — rejecting", 1L);
+            // More signatures than members is not a valid certificate encoding (ADR-068 M1).
+            verify(logger, timeout(5_000).times(2)).warn(
+                    "Catch-up block rejected (errorType={})",
+                    "java.lang.IllegalArgumentException");
             assertThat(ledger.tipHeight()).isZero();
 
             AppBlock certificateBase = block(AppBlock.BLOCK_VERSION, CHAIN,
@@ -290,8 +292,13 @@ class AppChainEngineIdentityValidationTest {
                 engine.onCertifiedBlocks(List.of(AppBlockCodec.serialize(
                         certificateBase.withCert(invalid))));
             }
-            verify(logger, timeout(5_000).times(5)).warn(
+            // Duplicate, non-member and invalid signatures fail verification; a 63-byte signature is
+            // not a valid certificate encoding and fails decoding.
+            verify(logger, timeout(5_000).times(3)).warn(
                     "Catch-up block cert verification FAILED at height {} — rejecting", 1L);
+            verify(logger, timeout(5_000).times(3)).warn(
+                    "Catch-up block rejected (errorType={})",
+                    "java.lang.IllegalArgumentException");
             assertThat(ledger.tipHeight()).isZero();
 
             AppBlock first = certify(withConsensusProfileRoot(block(
@@ -370,8 +377,13 @@ class AppChainEngineIdentityValidationTest {
                         ConsensusCodec.TOPIC_CERT, certNotice, sequence++));
             }
 
-            verify(logger, timeout(5_000).times(5)).warn(
+            // Duplicate, non-member and invalid signatures fail verification; a 63-byte signature and
+            // more signatures than members are not valid certificate encodings and fail decoding.
+            verify(logger, timeout(5_000).times(3)).warn(
                     "Cert verification FAILED for height {} — rejecting", 1L);
+            verify(logger, timeout(5_000).times(2)).error(
+                    "Error handling consensus message on {} (errorType={})",
+                    ConsensusCodec.TOPIC_CERT, "java.lang.IllegalArgumentException");
             assertThat(ledger.tipHeight()).isZero();
         } finally {
             engine.close();

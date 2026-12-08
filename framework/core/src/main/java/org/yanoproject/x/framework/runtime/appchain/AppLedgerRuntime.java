@@ -52,6 +52,7 @@ import org.yanoproject.x.framework.api.appchain.PoolFullException;
 import org.yanoproject.x.framework.api.appchain.ReceivedAppMessage;
 import org.yanoproject.x.framework.api.appchain.authmap.AuthenticatedMapValidatorResolver;
 import org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec;
+import org.yanoproject.x.framework.api.appchain.consensus.ConsensusDigests;
 import org.yanoproject.x.framework.api.appchain.effects.AppEffectEmitter;
 import org.yanoproject.x.framework.api.appchain.effects.AppEffectExecutor;
 import org.yanoproject.x.framework.api.appchain.effects.EffectExecution;
@@ -135,6 +136,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongFunction;
 import java.util.function.Supplier;
 
 /**
@@ -4427,9 +4429,17 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 log.info("Restored snapshot bound to manifest: height {}, chain '{}'",
                         tipH, config.chainId());
             }
-            // Strengthened integrity (I1.7): the tip block's recomputed hash and
-            // its finality cert must hold against membership-at-height
-            verifyTipCert(ledgerStore);
+            // L1 observer identity is consensus-critical: it is part of every block's consensus context.
+            byte[] l1NetworkGenesisId = l1NetworkGenesisId();
+            byte[] observerProfileDigest = observerProfileDigest(l1NetworkGenesisId);
+            // Strengthened integrity (I1.7): the tip block's recomputed hash, its consensus context
+            // and its finality cert must hold against membership-at-height. Checked before the engine
+            // is built: engine construction can reconcile snapshot state and write consensus records,
+            // and a refused ledger must be left exactly as it was.
+            byte[] genesisId = ledgerStore.stateBackend().identity().genesisId();
+            byte[] observationProfileDigest = observationSettings.profile().digest();
+            verifyTipCert(ledgerStore, height -> AppChainEngine.consensusContextDigest(config, group, genesisId,
+                    consensusProfile, observerProfileDigest, observationProfileDigest, height));
             // Own seq must stay above the finalized floor across restarts (I1.2)
             senderSeq.updateAndGet(v -> Math.max(v, ledgerStore.senderSeq(signer.publicKey())));
             senderSeq.updateAndGet(v -> Math.max(v, Math.max(
@@ -4506,8 +4516,6 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             }
             // L1 observations (008.4 I3.2) — misconfiguration fails start:
             // observers are consensus-critical and must match on all members
-            byte[] l1NetworkGenesisId = l1NetworkGenesisId();
-            byte[] observerProfileDigest = observerProfileDigest(l1NetworkGenesisId);
             byte[] observationIdentityContext = observationIdentityContext(
                     observerProfileDigest,
                     ledgerStore.stateCommitmentIdentity().genesisId(),
@@ -4849,7 +4857,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
      * threshold of valid member signatures at that height. Catches snapshots
      * whose stored roots merely agree with each other.
      */
-    private void verifyTipCert(AppLedgerStore ledgerStore) {
+    private void verifyTipCert(AppLedgerStore ledgerStore, LongFunction<byte[]> consensusContextAt) {
         long tipH = ledgerStore.tipHeight();
         if (tipH == 0) {
             return;
@@ -4861,17 +4869,47 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             throw new IllegalStateException("App-chain '" + config.chainId()
                     + "': tip block hash does not recompute — corrupt or tampered ledger");
         }
+        // The header must carry the consensus context of its height (membership epoch, threshold,
+        // profiles), as catch-up requires; otherwise the members counted below are not the ones the
+        // header commits to.
+        byte[] expectedContext;
+        try {
+            expectedContext = consensusContextAt.apply(tipH);
+        } catch (RuntimeException invalidContext) {
+            // For example a retained membership epoch whose quorum is invalid.
+            throw new IllegalStateException("App-chain '" + config.chainId()
+                    + "': the consensus context at the tip height cannot be computed ("
+                    + invalidContext.getClass().getSimpleName() + ") — corrupt or tampered ledger",
+                    invalidContext);
+        }
+        if (!java.util.Arrays.equals(tipBlock.consensusContextDigest(), expectedContext)) {
+            throw new IllegalStateException("App-chain '" + config.chainId()
+                    + "': tip block consensus context differs from the context at its height"
+                    + " — corrupt or tampered ledger");
+        }
+        byte[] commitDigest;
+        try {
+            // ADR-068 D6: the signatures sign the certificate's certifying view.
+            commitDigest = ConsensusDigests.certifiedCommit(tipBlock);
+        } catch (IllegalArgumentException unsupported) {
+            throw new IllegalStateException("App-chain '" + config.chainId()
+                    + "': tip finality cert has an unsupported scheme — corrupt or tampered ledger");
+        }
+        // Same rule as every other certificate verifier: one invalid, duplicate or non-member
+        // signature rejects the certificate. Membership is the epoch in effect at the tip's height
+        // (persisted epoch history, loaded above), so a signer removed later still counts here.
         int valid = 0;
         Set<String> seen = new HashSet<>();
         for (FinalityCert.Signature sig : tipBlock.cert().signatures()) {
             String signerHex = HexUtil.encodeHexString(sig.signer()).toLowerCase(Locale.ROOT);
-            if (!group.containsAt(signerHex, tipH) || !seen.add(signerHex)) {
-                continue;
+            if (sig.signer().length != 32 || sig.signature().length != AppChainConfig.ED25519_SIGNATURE_BYTES
+                    || !group.containsAt(signerHex, tipH) || !seen.add(signerHex)
+                    || !AppMessageSigner.verify(sig.signature(), commitDigest, sig.signer())) {
+                throw new IllegalStateException("App-chain '" + config.chainId()
+                        + "': tip finality cert has an invalid, duplicate or non-member signature "
+                        + "— corrupt or tampered ledger");
             }
-            if (AppMessageSigner.verify(sig.signature(),
-                    AppChainEngine.commitDigest(tipBlock), sig.signer())) {
-                valid++;
-            }
+            valid++;
         }
         if (valid < group.thresholdAt(tipH)) {
             throw new IllegalStateException("App-chain '" + config.chainId()

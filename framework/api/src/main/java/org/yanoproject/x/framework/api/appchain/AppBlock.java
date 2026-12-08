@@ -26,7 +26,8 @@ import java.util.Objects;
  * @param messages     ordered full message envelopes
  * @param proposer     proposer's Ed25519 public key
  * @param justification canonical new-view evidence (empty in view zero)
- * @param cert         finality certificate (empty signatures while proposed)
+ * @param cert         finality certificate (empty signatures while proposed); a scheme-1 certificate's
+ *                     view is greater than {@code view} (ADR-068 D5)
  */
 public record AppBlock(int version,
                        String chainId,
@@ -66,6 +67,9 @@ public record AppBlock(int version,
         proposer = proposer.clone();
         justification = justification != null ? justification.clone() : new byte[0];
         cert = cert != null ? cert : FinalityCert.empty();
+        if (!cert.canonicalFor(view)) {
+            throw new IllegalArgumentException("Scheme-1 certificate view must exceed the header view");
+        }
     }
 
     public AppBlock(int version,

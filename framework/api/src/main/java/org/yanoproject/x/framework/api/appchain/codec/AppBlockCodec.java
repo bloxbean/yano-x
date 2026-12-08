@@ -195,7 +195,11 @@ public final class AppBlockCodec {
         return parseCert((Array) CborSerializationUtil.deserializeOne(bytes));
     }
 
-    /** Bounded canonical decoder for an untrusted v1 finality certificate. */
+    /**
+     * Bounded canonical decoder for an untrusted finality certificate. A scheme-1 certificate is
+     * canonical only for a block whose header view is below its view; callers holding the header
+     * check that with {@link FinalityCert#certifyingView(long)} (a block decode checks it itself).
+     */
     public static FinalityCert deserializeCertCanonical(byte[] bytes) {
         int maximumBytes = AppChainConfig.MAX_FINALITY_CERT_HEADROOM_BYTES;
         var limits = new CborStructurePreflight.Limits(
@@ -235,6 +239,9 @@ public final class AppBlockCodec {
     private static Array certArray(FinalityCert cert) {
         Array certArr = new Array();
         certArr.add(new UnsignedInteger(cert.scheme()));
+        if (cert.scheme() == FinalityCert.SCHEME_ED25519_CERTIFIED_VIEW) {
+            certArr.add(new UnsignedInteger(cert.view()));
+        }
         Array sigsArr = new Array();
         for (FinalityCert.Signature signature : cert.signatures()) {
             Array sigArr = new Array();
@@ -248,15 +255,31 @@ public final class AppBlockCodec {
 
     private static FinalityCert parseCert(Array certArr) {
         List<DataItem> certItems = certArr.getDataItems();
-        int scheme = ((UnsignedInteger) certItems.get(0)).getValue().intValue();
-        List<FinalityCert.Signature> signatures = new ArrayList<>();
-        for (DataItem sigDI : ((Array) certItems.get(1)).getDataItems()) {
-            List<DataItem> sigItems = ((Array) sigDI).getDataItems();
-            signatures.add(new FinalityCert.Signature(
-                    ((ByteString) sigItems.get(0)).getBytes(),
-                    ((ByteString) sigItems.get(1)).getBytes()));
+        int scheme = ((UnsignedInteger) certItems.get(0)).getValue().intValueExact();
+        boolean certifiedView = scheme == FinalityCert.SCHEME_ED25519_CERTIFIED_VIEW;
+        if (scheme != FinalityCert.SCHEME_ED25519 && !certifiedView
+                || certItems.size() != (certifiedView ? 3 : 2)) {
+            throw invalid("Invalid finality certificate shape");
         }
-        return new FinalityCert(scheme, signatures);
+        long view = certifiedView ? ((UnsignedInteger) certItems.get(1)).getValue().longValueExact() : 0;
+        List<DataItem> encodedSignatures = ((Array) certItems.get(certifiedView ? 2 : 1)).getDataItems();
+        if (encodedSignatures.size() > AppChainConfig.MAX_MEMBERS) {
+            throw invalid("Too many finality certificate signatures");
+        }
+        List<FinalityCert.Signature> signatures = new ArrayList<>();
+        for (DataItem sigDI : encodedSignatures) {
+            List<DataItem> sigItems = ((Array) sigDI).getDataItems();
+            if (sigItems.size() != 2) {
+                throw invalid("Invalid finality certificate signature");
+            }
+            byte[] signer = ((ByteString) sigItems.get(0)).getBytes();
+            byte[] signature = ((ByteString) sigItems.get(1)).getBytes();
+            if (signer.length != 32 || signature.length != AppChainConfig.ED25519_SIGNATURE_BYTES) {
+                throw invalid("Invalid finality certificate signature");
+            }
+            signatures.add(new FinalityCert.Signature(signer, signature));
+        }
+        return new FinalityCert(scheme, view, signatures);
     }
 
     private static int boundedMaximum(long maximumBytes) {

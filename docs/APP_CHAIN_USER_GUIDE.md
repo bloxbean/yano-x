@@ -1292,6 +1292,11 @@ override and returns to the configured list).
 mode only when the deployment accepts this operator-coordinated procedure;
 new long-lived chains should prefer governed mode.
 
+Do not change membership by editing the configured `members` list of an existing
+chain: a node checks that its tip block carries the membership of its height, so
+a restart after such an edit is refused as a corrupt or tampered ledger. Use the
+static runbook above or governed mode instead.
+
 ### 14.3 Snapshots & member onboarding
 
 An atomic ledger snapshot lets a new member start without replaying history:
