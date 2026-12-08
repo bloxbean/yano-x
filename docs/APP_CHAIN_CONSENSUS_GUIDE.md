@@ -121,8 +121,8 @@ outside the hash, so it can be attached with `withCert`.
 
 ## 4. The consensus round
 
-Consensus messages are ordinary signed envelopes on `propose`, `prepare`,
-`prepared`, `commit`, `timeout`, `new-view`, and `cert` topics under
+Consensus messages are ordinary signed envelopes on `propose`, `repropose`,
+`prepare`, `prepared`, `commit`, `timeout`, `new-view`, and `cert` topics under
 `~consensus/`. Votes and certificates use canonical, bounded CBOR and
 domain-separated signatures.
 
@@ -198,9 +198,21 @@ append-only; there is no rollback path below finality.
 ### 4.4 Timeouts and partial rounds
 
 A timeout never deletes a lock. A quorum of signed timeout records forms a
-`NewViewCertificate`. The next leader must carry the highest valid PreparedQC
-value byte-for-byte; without one it may build a fresh deterministic value.
-Timeouts back off exponentially within configured bounds.
+`NewViewCertificate`. When it carries a PreparedQC, the next leader sends
+`~consensus/repropose` = `[target-view, NewView, block]`: the **exact origin
+bytes** of the highest prepared value, from its stored prepared value or its
+vote-locked envelope (ADR-068 D3). The block keeps its origin view, proposer
+and justification, so the value keeps its one block hash; the round votes in
+the target view, and the finality certificate (scheme 1) records that
+certifying view. A leader that holds neither copy proposes nothing and times
+out. Without a PreparedQC the leader may build a fresh value.
+
+Sizes (ADR-068 D11): a fresh proposal is at most `P - R(n)` bytes (`P` is
+`block.max-bytes` minus the certificate headroom, `R(n) = n * (9216 + 48) + 64`
+the NewView reserve), so a re-proposal fits `P + 64`. A chain refuses to start
+when `P - R(n)` leaves no room for one maximal message and its NewView
+(`REPROPOSE_RESERVE_EXCEEDS_BLOCK_BUDGET`), for its membership and every
+scheduled epoch. Timeouts back off exponentially within configured bounds.
 
 ## 5. Vote locks — the safety core
 
@@ -420,6 +432,9 @@ dedup/counters, pending anchor rounds.
 
 Startup re-verifies rather than trusts:
 
+0. the **cutover marker** beside the store (§8.4): an existing store without
+   one is refused, and the marker must be this chain's, this member's and this
+   configuration's — before RocksDB touches anything;
 1. snapshot manifest signatures/hashes (if restoring) — before RocksDB
    touches anything;
 2. ledger integrity: committed root equals the tip block's recorded root;
@@ -428,14 +443,74 @@ Startup re-verifies rather than trusts:
    AND its cert carries ≥ threshold valid member-at-height signatures — a
    snapshot whose contents merely self-agree is rejected;
 5. own sender-seq floor restored so a restarted member never reuses a
-   finalized sequence number.
+   finalized sequence number;
+6. at or above the cutover target: the block at the target is the target
+   block, and the reserve floor holds for the membership after the tip and
+   every scheduled epoch (§4.4).
 
 ### 8.3 Snapshots
 
 `POST .../snapshot` (body `{"path":"<fresh directory>"}`) produces a RocksDB checkpoint (hard links — cheap) with a
 member-signed manifest binding tip height/hash, state root and member
 epochs. New-member onboarding = copy checkpoint, verify manifest, start,
-catch up the delta (user guide §14.3).
+catch up the delta (user guide §14.3). The cutover marker is not part of the
+checkpoint: copy the donor's beside the snapshot and write the new member's own
+with `appchain cutover adopt` (§8.4).
+
+### 8.4 The stop-all cutover (ADR-068 D7)
+
+A release that changes consensus semantics cannot run beside the one before
+it. Under the previous release, a recovered prepared value was rebuilt under a
+new block hash, so a member that finalized the origin block and members that
+later certified the rebuilt one could hold different blocks at one height.
+This release never rebuilds; mixing the two could recreate that fork. Every
+existing chain therefore moves in one stop-all cutover (user guide §14.5), and
+the old release never runs again after the stop.
+
+**The offline check** reads every stopped store read-only
+(`appchain cutover report`) and plans over all of them (`cutover plan`). The
+tool runs from the node's own `yano.jar`, so the build it records is the one
+the node runs.
+
+- **Target tip `T`**: the highest tip whose block carries a valid certificate
+  for the membership at its height.
+- **Classes**: (a) on `T`; (b) a strict prefix of `T`'s chain; (c) on a
+  conflicting certified tip. Any (c) halts: a stranded member is repaired by a
+  resync from a healthy member's snapshot, never automatically. A (b) member
+  whose missing bodies every (a) store has pruned needs a snapshot resync too.
+- **Legacy height**: a prepared certificate at `T + 1` that the old release
+  left. The new release may resolve it only if every surviving commit vote at
+  `T + 1`, on every store, names the block of the highest-view prepared
+  certificate there, and some store holds its bytes. When a NewView carries
+  that certificate, the leader re-proposes the value's exact bytes: the block
+  may be up to `P` (the old fresh limit), so its re-proposal may need
+  `P + R(n) + 64` bytes, which the transport limit, the inbound validator and
+  the topic check admit until that height finalizes. Otherwise (the members
+  holding the certificate are slow or down when the view changes) a fresh value
+  may finalize at `T + 1` instead; that is safe, because the check proved no
+  commit quorum ever formed for any other block. The marker's
+  `legacyBlockHash` is informational. A commit vote for any other block halts
+  the chain: abandoning a prepared value needs a consensus-context change. A
+  prepare lock without a certificate is not checked; it can only cost a view.
+- **Floor**: the membership after `T`, every scheduled epoch, and every
+  member the legacy block's governed commands could add must pass the reserve
+  floor.
+- **Build**: every report names the same build, the planner's own.
+
+**The marker** (`<storage>/<chain-id>.cutover.json`, version 1) sits beside
+the store, outside the snapshot manifest's file set, and records `T` and its
+hash, the member, the planned build, the floor inputs and membership after
+`T`, the legacy height and its bound, and the pruning hold. A new store gets a
+genesis marker (`T = 0`) when it is created.
+
+**Voting below `T`.** Until its own tip is `T` and the block there is the
+target block, a member sends no proposal, re-proposal, vote, prepared
+certificate, timeout or NewView; it answers finality questions for heights it
+has finalized and serves catch-up. A (b) member reaches `T` by certified
+catch-up only, keeping its own store and its own consensus, vote-lock,
+observation-journal and sink records, and votes from `T + 1`. While any member
+is below `T`, every member holds body pruning at the lowest laggard tip; the
+operator releases the hold once every member is at `T` or above.
 
 ## 9. State machines — the SPI
 

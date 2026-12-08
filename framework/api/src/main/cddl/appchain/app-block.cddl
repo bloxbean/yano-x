@@ -98,7 +98,10 @@ cert-signature = [
 ; The leader of target-view re-proposes the exact origin bytes of the prepared
 ; value its NewView requires. The body is at most P + 64 bytes (P = block
 ; max-bytes minus the certificate headroom), because fresh proposals stay
-; within P - R(n), R(n) = n * (9216 + 48) + 64 (ADR-068 D11).
+; within P - R(n), R(n) = n * (9216 + 48) + 64 (ADR-068 D11). At the one legacy
+; height a stop-all cutover leaves (T + 1, a value the previous release
+; prepared with blocks up to P), the bound is P + R(n) + 64 until that height
+; finalizes (ADR-068 D7).
 repropose = [
     target-view   : uint,             ; >= 1, the view the round votes in
     justification : bstr,             ; canonical new-view certificate for target-view

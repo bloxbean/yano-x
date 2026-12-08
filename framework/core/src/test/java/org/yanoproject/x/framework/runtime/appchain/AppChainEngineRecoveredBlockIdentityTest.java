@@ -83,6 +83,67 @@ class AppChainEngineRecoveredBlockIdentityTest extends ThreeMemberEngineHarness 
         }
     }
 
+    // ------------------------------------------------------------------
+    // T7: stranded-member catch-up across a scheme-1 block
+    // ------------------------------------------------------------------
+
+    /** T7. A fresh member (empty store) catches up across the scheme-1 block and the height after it. */
+    @Test
+    void freshMemberCatchesUpAcrossASchemeOneBlock() throws Exception {
+        recoverHeightOneThenFinalizeHeightTwoWithBAndC();
+        restartWithEmptyLedger(A, "fresh");
+
+        engines[A].onCertifiedBlocks(List.of(AppBlockCodec.serialize(ledgers.get(B).block(1).orElseThrow()),
+                AppBlockCodec.serialize(ledgers.get(B).block(2).orElseThrow())));
+
+        await("the fresh member reaches height 2", () -> engines[A].tipHeight() == 2);
+        assertThat(ledgers.get(A).block(1).orElseThrow().cert().scheme())
+                .isEqualTo(FinalityCert.SCHEME_ED25519_CERTIFIED_VIEW);
+        assertThat(ledgers.get(A).tipHash()).isEqualTo(ledgers.get(B).tipHash());
+        assertThat(ledgers.get(A).stateRoot()).isEqualTo(ledgers.get(B).stateRoot());
+    }
+
+    /**
+     * T7. A member resynced (§8) from a checkpoint of a scheme-1 holder: the restored store's tip is the scheme-1
+     * block, and the member catches up the next height from another member.
+     */
+    @Test
+    void resyncedMemberCatchesUpFromASchemeOneTip() throws Exception {
+        recoverHeightOneThenFinalizeHeightTwoWithBAndC();
+        java.nio.file.Path checkpoint = directory.resolve("checkpoint-b");
+        // The donor's snapshot at height 1: a store holding B's scheme-1 block as its tip, checkpointed.
+        restartWithEmptyLedger(A, "donor-at-one");
+        engines[A].onCertifiedBlocks(List.of(AppBlockCodec.serialize(ledgers.get(B).block(1).orElseThrow())));
+        await("the donor copy holds the scheme-1 block", () -> engines[A].tipHeight() == 1);
+        ledgers.get(A).createSnapshot(checkpoint.toString());
+        stop(A);
+        ledgers.get(A).close();
+        ledgers.set(A, new AppLedgerStore(checkpoint.toString(), mock(Logger.class), TestStateCommitments.MPF));
+        createEngine(A);
+        assertThat(ledgers.get(A).block(1).orElseThrow().cert().scheme())
+                .isEqualTo(FinalityCert.SCHEME_ED25519_CERTIFIED_VIEW);
+
+        engines[A].onCertifiedBlocks(List.of(AppBlockCodec.serialize(ledgers.get(C).block(2).orElseThrow())));
+
+        await("the resynced member reaches height 2", () -> engines[A].tipHeight() == 2);
+        assertThat(ledgers.get(A).tipHash()).isEqualTo(ledgers.get(C).tipHash());
+        assertThat(ledgers.get(A).stateRoot()).isEqualTo(ledgers.get(C).stateRoot());
+    }
+
+    /** §1.2 recovery at height 1 (B and C hold scheme 1), then B and C finalize height 2 without A. */
+    private void recoverHeightOneThenFinalizeHeightTwoWithBAndC() throws Exception {
+        finalizeXAtAOnly();
+        installTogether(B, C, 1);
+        awaitReproposal(B);
+        finalizeLeaderProposalWith(B, C, ConsensusCodec.TOPIC_REPROPOSE);
+        installTogether(B, C, 1);
+        pools[B].add(message(signers.get(B), "after", 2));
+        awaitProposal(B);
+        finalizeLeaderProposalWith(B, C);
+        assertThat(ledgers.get(B).block(1).orElseThrow().cert().scheme())
+                .isEqualTo(FinalityCert.SCHEME_ED25519_CERTIFIED_VIEW);
+    }
+
     /**
      * T1 round-view gate (D10), first direction: B and C both timed out the origin view 0, yet both sign their
      * view-1 commits for the recovered block, and it finalizes.
@@ -771,53 +832,6 @@ class AppChainEngineRecoveredBlockIdentityTest extends ThreeMemberEngineHarness 
         ledgers.set(member, new AppLedgerStore(directory.resolve(name).toString(), mock(Logger.class),
                 TestStateCommitments.MPF));
         createEngine(member);
-    }
-
-    /** The state root {@code member}'s engine computes for {@code block} (re-execution only; nothing is stored). */
-    private AppBlock withStateRoot(AppBlock block, byte[] root) {
-        return new AppBlock(block.version(), block.chainId(), block.height(), block.consensusContextDigest(),
-                block.view(), block.prevHash(), block.l1Slot(), block.l1BlockHash(), block.timestamp(),
-                block.messagesRoot(), root, block.messages(), block.proposer(), block.justification(), block.cert());
-    }
-
-    private byte[] stateRootAt(int member, AppBlock block) throws Exception {
-        java.lang.reflect.Method apply = AppChainEngine.class.getDeclaredMethod("applyBlock", AppBlock.class);
-        apply.setAccessible(true);
-        Object applied = apply.invoke(engines[member], block);
-        try {
-            java.lang.reflect.Field result = applied.getClass().getDeclaredField("block");
-            result.setAccessible(true);
-            return ((AppBlock) result.get(applied)).stateRoot();
-        } finally {
-            ((AutoCloseable) applied).close();
-        }
-    }
-
-    /** Messages from A, in pool order, whose height-1 view-0 block from A serializes to exactly {@code size}. */
-    private List<AppMessage> messagesFillingBlock(long size) {
-        // Ten messages at most (the engine's block message count), each within the 64 KiB message limit.
-        List<AppMessage> fixed = new ArrayList<>();
-        for (int index = 1; index <= 9; index++) {
-            fixed.add(signed(signers.get(A), "orders", new byte[63_000 + index], index));
-        }
-        int padding = 50_000;
-        for (int attempt = 0; attempt < 8; attempt++) {
-            List<AppMessage> all = new ArrayList<>(fixed);
-            all.add(signed(signers.get(A), "orders", new byte[padding], 10));
-            long actual = probeSize(all);
-            if (actual == size) {
-                return all;
-            }
-            padding += Math.toIntExact(size - actual);
-        }
-        throw new AssertionError("could not fill the block exactly");
-    }
-
-    private long probeSize(List<AppMessage> messages) {
-        AppBlock probe = new AppBlock(AppBlock.BLOCK_VERSION, CHAIN, 1, new byte[32], 0, AppBlock.GENESIS_PREV_HASH,
-                0, new byte[0], System.currentTimeMillis(), AppBlockCodec.messagesRoot(messages), new byte[32],
-                messages, signers.get(A).publicKey(), new byte[0], FinalityCert.empty());
-        return AppBlockCodec.serialize(probe).length;
     }
 
     /** A block size whose reserve floor holds for three members and fails for four (1,024-byte messages). */

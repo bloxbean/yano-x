@@ -212,6 +212,8 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     /** Consensus mode (008.2): fixed | rotating | plugin-provided; null = diffusion-only. */
     private final SequencerMode sequencerMode;
     private final String ledgerPath;
+    /** ADR-068 D7: the cutover marker this generation started on. */
+    private volatile CutoverMarker cutoverMarker;
     /** Node-local readiness threshold for L1 delivery lag (ADR-038, D10); readiness only, never safety. */
     protected final long l1ReadinessMaxLagBlocks;
 
@@ -1114,7 +1116,8 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
 
     /** Transport config shared by inbound (server) and outbound (client) agents. */
     private AppMsgSubmissionConfig transportConfig() {
-        long limit = config.blockMaxBytes() + TRANSPORT_ENVELOPE_MARGIN;
+        // ADR-068 D7: until a cutover's legacy height finalizes, its re-proposal body may reach P + R(n) + 64.
+        long limit = Math.max(config.blockMaxBytes() + TRANSPORT_ENVELOPE_MARGIN, legacyReproposeBound());
         int maxSize = (int) Math.min(Integer.MAX_VALUE, Math.max(config.maxMessageBytes(), limit));
         return AppMsgSubmissionConfig.builder()
                 .chainIds(Set.of(config.chainId()))
@@ -1196,8 +1199,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             case ConsensusCodec.TOPIC_PROPOSE -> config.proposalMaxBytes();
             // ADR-068 D11: a re-proposal is the origin block (at most P) plus its NewView and framing, within P + 64
             // because fresh blocks leave the NewView reserve.
-            case ConsensusCodec.TOPIC_REPROPOSE ->
-                    config.proposalMaxBytes() + CertifiedConsensusCodec.REPROPOSE_FRAMING_BYTES;
+            case ConsensusCodec.TOPIC_REPROPOSE -> Math.max(
+                    config.proposalMaxBytes() + CertifiedConsensusCodec.REPROPOSE_FRAMING_BYTES,
+                    legacyReproposeBound());
             case ConsensusCodec.TOPIC_PREPARE, ConsensusCodec.TOPIC_COMMIT ->
                     CertifiedConsensusCodec.MAX_VOTE_BYTES;
             case ConsensusCodec.TOPIC_PREPARED -> CertifiedConsensusCodec.MAX_QC_BYTES;
@@ -1279,7 +1283,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             if (currentLedger == null) {
                 throw new IllegalStateException("App chain has no ledger (sequencing disabled)");
             }
-            return currentLedger.pruneBodiesBelow(horizon);
+            return currentLedger.pruneBodiesBelow(cutoverPruningCap(horizon));
         });
     }
 
@@ -1300,11 +1304,56 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     private void onCatchUpBlocksWithinGeneration(
             String peerId, List<byte[]> blocks, long serverTipHeight) {
         bestPeerTip = Math.max(bestPeerTip, serverTipHeight);
+        lastCatchUpReply = new CatchUpReply(peerId, blocks.size());
+        if (blocks.isEmpty()) {
+            emptyCatchUpReplies.incrementAndGet();
+        }
         AppChainEngine currentEngine = engine;
         if (currentEngine != null && !blocks.isEmpty()) {
             log.info("Catch-up: received {} block(s) from {} (peer tip: {})",
                     blocks.size(), peerId, serverTipHeight);
             currentEngine.onCertifiedBlocks(blocks);
+        }
+    }
+
+    /** Catch-up replies, for status: the last replying peer, its block count, and how many replies held nothing. */
+    private volatile CatchUpReply lastCatchUpReply = new CatchUpReply("", 0);
+    private final java.util.concurrent.atomic.AtomicLong emptyCatchUpReplies =
+            new java.util.concurrent.atomic.AtomicLong();
+
+    /** One catch-up reply: the peer and how many blocks it held. Read and written as one value. */
+    record CatchUpReply(String peer, int blocks) {
+    }
+
+    private final CatchUpSelection catchUpSelection = new CatchUpSelection();
+
+    /**
+     * Which peer the catch-up tick asks. One in-flight catch-up request at a time. When the last request did not
+     * move the tip (its peer had nothing to serve, or is behind), start from the next peer, so one connected peer
+     * that cannot serve never holds catch-up up. Used from the catch-up tick only.
+     */
+    static final class CatchUpSelection {
+        private int startPeer;
+        private long lastRequestTip = -1;
+
+        /** Ask one connected peer for the heights above {@code tip}; returns the peer asked, or null. */
+        AppPeerLink request(List<AppPeerLink> links, long tip, String chainId) {
+            if (links.isEmpty()) {
+                return null;
+            }
+            if (tip == lastRequestTip) {
+                startPeer = (startPeer + 1) % links.size();
+            }
+            lastRequestTip = tip;
+            for (int offset = 0; offset < links.size(); offset++) {
+                int index = (startPeer + offset) % links.size();
+                AppPeerLink peerClient = links.get(index);
+                if (peerClient.isConnected() && peerClient.requestCatchUp(chainId, tip + 1, tip + 50)) {
+                    startPeer = index;
+                    return peerClient;
+                }
+            }
+            return null;
         }
     }
 
@@ -1318,12 +1367,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             return;
         }
         long tip = currentEngine.tipHeight();
-        for (AppPeerLink peerClient : peerClients) {
-            if (peerClient.isConnected()
-                    && peerClient.requestCatchUp(config.chainId(), tip + 1, tip + 50)) {
-                break; // one in-flight catch-up request at a time
-            }
-        }
+        catchUpSelection.request(List.copyOf(peerClients), tip, config.chainId());
         // Stall detection: a peer is ahead but we've made no progress in a while
         long now = System.currentTimeMillis();
         if (bestPeerTip > tip && now - lastProgressAt > STALL_WINDOW_MS
@@ -3415,6 +3459,14 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     }
 
     private void applyEpoch(AppLedgerStore ledgerStore, Set<String> members, int threshold) {
+        CutoverMarker marker = cutoverMarker;
+        if (marker != null && !CutoverMarker.ORIGIN_GENESIS.equals(marker.origin)
+                && ledgerStore.tipHeight() <= marker.targetHeight) {
+            // ADR-068 D7: the membership after the target is the one every member's cutover checked.
+            throw new MembershipChangeRejectedException(MembershipChangeRejectedException.CUTOVER_TARGET_NOT_PASSED,
+                    "This chain is at its cutover target height " + marker.targetHeight + "; finalize one block "
+                            + "past the cutover target first");
+        }
         if (!observationSettings.admitsMembership(members, threshold)) {
             throw new IllegalArgumentException("Membership violates observation quorum or report bounds");
         }
@@ -3973,6 +4025,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
         status.put("peers", peers);
         status.put("peerTransports", peerTransports);
+        CatchUpReply reply = lastCatchUpReply;
+        status.put("catchUp", Map.of("lastReplyPeer", reply.peer(), "lastReplyBlocks", reply.blocks(),
+                "emptyReplies", emptyCatchUpReplies.get()));
         return status;
         }
     }
@@ -4406,6 +4461,11 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         logTransitionActivations();
 
         if (config.sequencingEnabled()) {
+            boolean existingStore = Files.exists(Path.of(ledgerPath, "CURRENT"));
+            // ADR-068 D7: an existing store starts only with the cutover marker beside it; a new store gets the
+            // genesis marker before it is created. Read and bound to this node's configuration before RocksDB opens.
+            CutoverMarker marker = requireCutoverMarker(existingStore);
+            this.cutoverMarker = marker;
             // Pre-open manifest verification (008.1 I1.7): a freshly restored
             // snapshot must carry a valid member-signed manifest and intact file
             // hashes BEFORE RocksDB mutates the files. No manifest = legacy
@@ -4413,7 +4473,6 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             com.fasterxml.jackson.databind.JsonNode restoredManifest =
                     SnapshotManifest.verifyPreOpen(java.nio.file.Path.of(ledgerPath),
                             group.members(), log);
-            boolean existingStore = Files.exists(Path.of(ledgerPath, "CURRENT"));
             AppLedgerStore ledgerStore = new AppLedgerStore(
                     ledgerPath, log, stateCommitmentIdentity);
             this.ledger = ledgerStore;
@@ -4459,16 +4518,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             new ObservationProfileGuard(observationSettings.profile()).verifyRetained(ledgerStore, config.chainId());
             verifyTipCert(ledgerStore, height -> AppChainEngine.consensusContextDigest(config, group, genesisId,
                     consensusProfile, observerProfileDigest, observationProfileDigest, height));
-            if (ledgerStore.tipHeight() == 0) {
-                // ADR-068 D11: creating a chain refuses to start when a fresh proposal, after the NewView reserve,
-                // leaves no room for one maximal message under its membership or any scheduled epoch.
-                for (MemberGroup.Epoch epoch : group.history()) {
-                    String violation = AppChainEngine.reserveFloorViolation(config, epoch.members().size());
-                    if (violation != null) {
-                        throw new IllegalStateException("App-chain '" + config.chainId() + "': " + violation);
-                    }
-                }
-            }
+            verifyCutoverMarker(ledgerStore, marker);
             // Own seq must stay above the finalized floor across restarts (I1.2)
             senderSeq.updateAndGet(v -> Math.max(v, ledgerStore.senderSeq(signer.publicKey())));
             senderSeq.updateAndGet(v -> Math.max(v, Math.max(
@@ -4493,6 +4543,20 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             // Publish ownership immediately: AppChainEngine creates its own
             // executor in the constructor, and later configuration may fail.
             // Startup rollback must therefore be able to close it.
+            // Bound to the marker before anything can reach it through this.engine.
+            boolean legacyPending = marker.legacyHeight > 0 && ledgerStore.tipHeight() < marker.legacyHeight;
+            // The membership-after-T check binds only a start at or below T (as at start, above): a node that
+            // crosses T by catch-up checks it there; a restart above T does not re-check history.
+            boolean atOrBelowTarget = ledgerStore.tipHeight() <= marker.targetHeight;
+            try {
+                chainEngine.setCutover(marker.targetHeight, marker.targetHash,
+                        legacyPending ? marker.legacyHeight : 0, legacyPending ? marker.legacyReproposeMaxBytes : 0,
+                        atOrBelowTarget ? marker.membersAfterTarget : Set.of(),
+                        atOrBelowTarget ? marker.thresholdAfterTarget : 0);
+            } catch (RuntimeException | Error failure) {
+                chainEngine.close();
+                throw failure;
+            }
             this.engine = chainEngine;
             pluginProviders.registerContributionCleanup(
                     chainEngine.closeCompletion().toCompletableFuture());
@@ -4764,6 +4828,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         for (SinkRunner runner : sinkRunners) {
             horizon = Math.min(horizon, runner.cursor());
         }
+        horizon = cutoverPruningCap(horizon);
         if (horizon > currentLedger.pruneCursor()) {
             try {
                 currentLedger.pruneBodiesBelow(horizon);
@@ -4878,6 +4943,150 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                         e.getClass().getName());
             }
         }
+    }
+
+    // ------------------------------------------------------------------
+    // ADR-068 D7 cutover marker
+    // ------------------------------------------------------------------
+
+    /**
+     * The cutover marker beside this chain's store. An existing store without one is refused: this build starts on
+     * retained state only after the stop-all cutover (D7), which writes it. A store this build creates gets the genesis
+     * marker first, so a later start never mistakes it for a store of the old build.
+     */
+    private CutoverMarker requireCutoverMarker(boolean existingStore) {
+        Path storeDir = Path.of(ledgerPath);
+        CutoverMarker marker;
+        try {
+            marker = CutoverMarker.read(storeDir);
+        } catch (RuntimeException invalid) {
+            throw new IllegalStateException("App-chain '" + config.chainId() + "': the cutover marker "
+                    + CutoverMarker.pathFor(storeDir) + " is invalid (" + invalid.getMessage() + ")", invalid);
+        }
+        if (marker == null) {
+            if (existingStore) {
+                throw new IllegalStateException("App-chain '" + config.chainId() + "': the store at " + storeDir
+                        + " has no cutover marker beside it (" + CutoverMarker.pathFor(storeDir) + "). This build "
+                        + "starts an existing store only after the stop-all cutover (ADR-068 D7): with every member "
+                        + "stopped, run 'yano.sh appchain cutover report', 'plan' and 'mark' on the stopped stores. For "
+                        + "a store restored from a snapshot, write its marker from the donor's with 'yano.sh appchain "
+                        + "cutover adopt'.");
+            }
+            marker = CutoverMarker.genesis(config.chainId());
+            marker.write(storeDir);
+            log.info("App-chain '{}': new store; wrote the genesis cutover marker {}", config.chainId(),
+                    CutoverMarker.pathFor(storeDir));
+        }
+        String refusal = null;
+        if (!marker.chainId.equals(config.chainId())) {
+            refusal = "it was written for chain '" + marker.chainId + "'";
+        } else if (marker.blockMaxBytes > 0 && (marker.blockMaxBytes != config.blockMaxBytes()
+                || marker.maxMessageBytes != config.maxMessageBytes())) {
+            refusal = "the cutover checked block.max-bytes=" + marker.blockMaxBytes + " and max-message-bytes="
+                    + marker.maxMessageBytes + ", but this node is configured with " + config.blockMaxBytes()
+                    + " and " + config.maxMessageBytes();
+        }
+        if (refusal != null) {
+            throw new IllegalStateException("App-chain '" + config.chainId() + "': refusing the cutover marker "
+                    + CutoverMarker.pathFor(storeDir) + ": " + refusal);
+        }
+        return marker;
+    }
+
+    /**
+     * Bind the opened store to its cutover marker (ADR-068 D7, D11). Until the tip passes the target {@code T}, a
+     * member that took part in the cutover runs the build the cutover planned with. At or above {@code T}: the block at {@code T} has the target
+     * hash, the membership after {@code T} is the one the plan checked, and the reserve floor holds for the
+     * membership after the tip and every scheduled epoch. Below {@code T} the engine checks the last two when it
+     * gets there, and votes only then.
+     */
+    private void verifyCutoverMarker(AppLedgerStore ledgerStore, CutoverMarker marker) {
+        long tip = ledgerStore.tipHeight();
+        long target = marker.targetHeight;
+        String refusal = null;
+        // The build binds the members that take part in the cutover; a node that joins later (a join marker) may
+        // run a later release.
+        if (!marker.member.isEmpty() && tip <= target && !marker.member.equalsIgnoreCase(signer.publicKeyHex())) {
+            // Until the chain passes the target, the marker belongs to the member it was written for. After it,
+            // the documented key rotation changes this node's key.
+            refusal = "it was written for member " + marker.member + ", not this node's key " + signer.publicKeyHex();
+        } else if (CutoverMarker.ORIGIN_CUTOVER.equals(marker.origin) && tip <= target
+                && !marker.build.equals(BuildIdentity.current())) {
+            refusal = "this build (" + BuildIdentity.current() + ") is not the build the cutover was planned with ("
+                    + marker.build + ")";
+        } else if (tip >= target && target > 0 && !java.util.Arrays.equals(marker.targetHash,
+                ledgerStore.block(target).map(AppBlockCodec::blockHash).orElse(null))) {
+            refusal = "the block at the target height " + target + " is not the target block "
+                    + HexUtil.encodeHexString(marker.targetHash);
+        } else if (tip == target && !marker.membersAfterTarget.isEmpty()
+                && (!marker.membersAfterTarget.equals(group.membersAt(target + 1))
+                || marker.thresholdAfterTarget != group.thresholdAt(target + 1))) {
+            refusal = "the membership after the target height " + target + " is not the one the cutover checked";
+        }
+        if (refusal != null) {
+            throw new IllegalStateException("App-chain '" + config.chainId() + "': refusing to start on the "
+                    + "cutover marker " + CutoverMarker.pathFor(Path.of(ledgerPath)) + ": " + refusal);
+        }
+        if (tip >= target) {
+            // ADR-068 D11: a fresh proposal, after the NewView reserve, must keep room for one maximal message.
+            // Creating a chain and starting at or above the cutover target refuse here; an existing chain below
+            // the floor would otherwise trim pooled messages away one per tick.
+            String violation = AppChainEngine.floorViolationFrom(config, group, tip + 1);
+            if (violation != null) {
+                throw new IllegalStateException("App-chain '" + config.chainId() + "': " + violation
+                        + ". block.max-bytes and max-message-bytes are part of a chain's consensus profile: for a new "
+                        + "chain raise the first or lower the second on every member; an existing chain needs a "
+                        + "membership within the floor.");
+            }
+        }
+        log.info("App-chain '{}': cutover marker {} (target height {}, tip {}{}{})", config.chainId(),
+                marker.origin, target, tip, marker.legacyHeight > 0 ? ", legacy height " + marker.legacyHeight : "",
+                marker.pruningHeld() ? ", body pruning held at " + marker.pruningFloor : "");
+    }
+
+    /** The marker as last read: the startup copy, or a fresh read for limits needed before start. */
+    private CutoverMarker currentCutoverMarker() {
+        CutoverMarker marker = cutoverMarker;
+        if (marker != null) {
+            return marker;
+        }
+        try {
+            return CutoverMarker.read(Path.of(ledgerPath));
+        } catch (RuntimeException invalid) {
+            return null; // start refuses it with the reason
+        }
+    }
+
+    /** ADR-068 D7: {@code P + R(n) + 64} until the cutover's legacy height finalizes, else 0. */
+    long legacyReproposeBound() {
+        CutoverMarker marker = currentCutoverMarker();
+        if (marker == null || marker.legacyHeight == 0) {
+            return 0;
+        }
+        AppLedgerStore currentLedger = ledger;
+        return currentLedger != null && currentLedger.tipHeight() >= marker.legacyHeight
+                ? 0 : marker.legacyReproposeMaxBytes;
+    }
+
+    /** The largest body admitted on a reserved {@code ~} topic before its per-topic check. */
+    long systemTopicMaxBytes() {
+        return Math.max(config.blockMaxBytes(), legacyReproposeBound());
+    }
+
+    /**
+     * ADR-068 D7 body-pruning hold: while a member is below the cutover target, keep every body above the lowest
+     * laggard tip so certified catch-up can serve it. Re-read on each pass, so the operator's release takes effect
+     * without a restart; an unreadable marker prunes nothing.
+     */
+    private long cutoverPruningCap(long horizon) {
+        CutoverMarker marker;
+        try {
+            marker = CutoverMarker.read(Path.of(ledgerPath));
+        } catch (RuntimeException unreadable) {
+            log.warn("App-chain '{}': cutover marker unreadable; holding body pruning", config.chainId());
+            return Long.MIN_VALUE;
+        }
+        return marker != null && marker.pruningHeld() ? Math.min(horizon, marker.pruningFloor) : horizon;
     }
 
     /**

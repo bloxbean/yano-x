@@ -181,6 +181,23 @@ public final class AppChainEngine implements AutoCloseable {
     private final Set<String> finalityResponses = new HashSet<>();
     /** Fail-closed readiness gate for deterministic external inputs used while voting. */
     private volatile BooleanSupplier votingHealth = () -> true;
+    /**
+     * ADR-068 D7 cutover target tip {@code T} and its block hash. Until its own tip reaches {@code T}, this member
+     * sends no proposal, re-proposal, vote, prepared certificate, timeout or NewView; it reaches {@code T} by
+     * certified catch-up only. Zero for a chain created on this version.
+     */
+    private volatile long cutoverTargetHeight;
+    private volatile byte[] cutoverTargetHash = new byte[0];
+    /** ADR-068 D7: the one legacy height above {@code T}, and its re-proposal body bound {@code P + R(n) + 64}. */
+    private volatile long legacyHeight;
+    private volatile long legacyReproposeMaxBytes;
+    /** ADR-068 D7: the membership after {@code T} the cutover checked; empty for a chain created on this version. */
+    private volatile Set<String> membersAfterTarget = Set.of();
+    private volatile int thresholdAfterTarget;
+    /** Engine thread: the cutover gate has opened (tip at or above T, on T's hash, D11 floor holds). */
+    private boolean cutoverGateOpen = true;
+    /** Engine thread: why the gate stays closed at or above T, logged once; null while it can still open. */
+    private String cutoverHalt;
     /** Proposals deferred because their l1-ref is ahead of the local L1 view: id → first deferral time. */
     private final Map<String, Long> deferredProposals = new HashMap<>();
 
@@ -292,6 +309,93 @@ public final class AppChainEngine implements AutoCloseable {
 
     public void setVotingHealth(BooleanSupplier votingHealth) {
         this.votingHealth = Objects.requireNonNull(votingHealth, "votingHealth");
+    }
+
+    /**
+     * ADR-068 D7: bind this engine to the cutover marker beside its store, before the first tick or message. With a
+     * target {@code T > 0}, voting stays disabled until the member's own tip is {@code T} and the block there has
+     * the agreed hash, and the D11 floor holds for the membership in effect after it. A legacy height (the one
+     * prepared value the old build left at {@code T + 1}) admits its re-proposal up to {@code legacyMaxBytes}.
+     */
+    void setCutover(long targetHeight, byte[] targetHash, long legacyHeight, long legacyMaxBytes) {
+        setCutover(targetHeight, targetHash, legacyHeight, legacyMaxBytes, Set.of(), 0);
+    }
+
+    /**
+     * As {@link #setCutover(long, byte[], long, long)}, with the membership after {@code T} the cutover checked. The
+     * gate does not open while the membership in effect after {@code T} differs from it.
+     */
+    void setCutover(long targetHeight, byte[] targetHash, long legacyHeight, long legacyMaxBytes,
+                    Set<String> membersAfter, int thresholdAfter) {
+        if (targetHeight < 0 || legacyHeight < 0 || legacyMaxBytes < 0
+                || legacyHeight > 0 && legacyHeight != targetHeight + 1) {
+            throw new IllegalArgumentException("Invalid cutover target");
+        }
+        Set<String> expectedMembers = Set.copyOf(membersAfter);
+        executor.execute(() -> {
+            cutoverTargetHeight = targetHeight;
+            cutoverTargetHash = targetHash == null ? new byte[0] : targetHash.clone();
+            this.legacyHeight = legacyHeight;
+            legacyReproposeMaxBytes = legacyMaxBytes;
+            membersAfterTarget = expectedMembers;
+            thresholdAfterTarget = thresholdAfter;
+            cutoverGateOpen = targetHeight == 0;
+            cutoverHalt = null;
+        });
+    }
+
+    /**
+     * ADR-068 D7/D11 gate on every vote this member could send: open once its tip has reached the cutover target
+     * {@code T}, the block at {@code T} carries the agreed hash, and the reserve floor holds for the membership in
+     * effect after the tip and for every scheduled epoch. Engine thread only.
+     */
+    private boolean votingAllowed() {
+        if (cutoverGateOpen) {
+            return true;
+        }
+        long tip = ledger.tipHeight();
+        if (tip < cutoverTargetHeight || cutoverHalt != null) {
+            return false;
+        }
+        byte[] atTarget = ledger.block(cutoverTargetHeight).map(AppBlockCodec::blockHash).orElse(null);
+        String halt = null;
+        if (!Arrays.equals(atTarget, cutoverTargetHash)) {
+            halt = "the block at the cutover target height " + cutoverTargetHeight
+                    + " is not the agreed target block";
+        } else if (!membersAfterTarget.isEmpty()
+                && (!membersAfterTarget.equals(group.membersAt(cutoverTargetHeight + 1))
+                || thresholdAfterTarget != group.thresholdAt(cutoverTargetHeight + 1))) {
+            halt = "the membership in effect after the cutover target height " + cutoverTargetHeight
+                    + " is not the one the cutover checked";
+        } else {
+            halt = floorViolationFrom(config, group, tip + 1);
+        }
+        if (halt != null) {
+            cutoverHalt = halt;
+            log.error("App-chain '{}': voting stays disabled at the cutover target: {}", config.chainId(), halt);
+            return false;
+        }
+        cutoverGateOpen = true;
+        log.info("App-chain '{}': reached the cutover target height {}; voting enabled", config.chainId(),
+                cutoverTargetHeight);
+        return true;
+    }
+
+    /**
+     * ADR-068 D11 floor for the membership in effect at {@code height} and every epoch scheduled after it, or null
+     * when it holds for all of them.
+     */
+    static String floorViolationFrom(AppChainConfig config, MemberGroup group, long height) {
+        MemberGroup.Epoch inEffect = group.epochAt(height);
+        for (MemberGroup.Epoch epoch : group.history()) {
+            if (epoch == inEffect || epoch.fromHeight() > height) {
+                String violation = reserveFloorViolation(config, epoch.members().size());
+                if (violation != null) {
+                    return violation + " (membership from height " + Math.max(epoch.fromHeight(), height) + ")";
+                }
+            }
+        }
+        return null;
     }
 
     public void setBlockCommitHook(BiConsumer<AppBlock, WriteBatch> hook) {
@@ -615,6 +719,7 @@ public final class AppChainEngine implements AutoCloseable {
         status.put("currentView", currentView);
         status.put("roundTimeoutMs", currentRoundTimeoutMs());
         status.put("leader", leaderFor(ledger.tipHeight() + 1, currentView));
+        status.put("cutoverTargetHeight", cutoverTargetHeight);
         return status;
     }
 
@@ -783,7 +888,7 @@ public final class AppChainEngine implements AutoCloseable {
     private void doProposeTick() {
         try {
             reconcileWithDurableTip();
-            if (!votingHealthy()) {
+            if (!votingAllowed() || !votingHealthy()) {
                 return;
             }
             if (pendingRound != null) {
@@ -1157,7 +1262,7 @@ public final class AppChainEngine implements AutoCloseable {
             if (ConsensusCodec.TOPIC_PROPOSE.equals(envelope.getTopic())) {
                 proposal = AppBlockCodec.deserializeCanonical(envelope.getBody(), proposalMaxBytes);
             } else if (ConsensusCodec.TOPIC_REPROPOSE.equals(envelope.getTopic())) {
-                proposal = CertifiedConsensusCodec.decodeRepropose(envelope.getBody(), reproposeMaxBytes(),
+                proposal = CertifiedConsensusCodec.decodeRepropose(envelope.getBody(), reproposeMaxBytes(height),
                         proposalMaxBytes).block();
             } else {
                 return null;
@@ -1199,9 +1304,14 @@ public final class AppChainEngine implements AutoCloseable {
         return breaking;
     }
 
-    /** ADR-068 D11: the largest re-proposal body, the origin block bound plus the framing {@code W}. */
-    private long reproposeMaxBytes() {
-        return proposalMaxBytes + CertifiedConsensusCodec.REPROPOSE_FRAMING_BYTES;
+    /**
+     * ADR-068 D11: the largest re-proposal body at {@code height}, the origin block bound plus the framing {@code W};
+     * at the one legacy height of a cutover (D7) the old build's value may need its full NewView on top,
+     * {@code P + R(n) + 64}.
+     */
+    private long reproposeMaxBytes(long height) {
+        long bound = proposalMaxBytes + CertifiedConsensusCodec.REPROPOSE_FRAMING_BYTES;
+        return height == legacyHeight ? Math.max(bound, legacyReproposeMaxBytes) : bound;
     }
 
     /** ADR-068 D11: the fresh-value limit at {@code height}, {@code P - R(n)} for its membership. */
@@ -1232,8 +1342,13 @@ public final class AppChainEngine implements AutoCloseable {
      * + (n * 192 + 64)}, so a fresh block at any view keeps room for one maximal message.
      */
     public static String reserveFloorViolation(AppChainConfig config, int members) {
-        long fresh = freshProposalMaxBytes(config.proposalMaxBytes(), members);
-        long required = (long) config.maxMessageBytes() + AppChainConfig.BLOCK_ENVELOPE_HEADROOM_BYTES
+        return reserveFloorViolation(config.proposalMaxBytes(), config.maxMessageBytes(), members);
+    }
+
+    /** {@link #reserveFloorViolation(AppChainConfig, int)} from the two sizes it depends on. */
+    static String reserveFloorViolation(long proposalMaxBytes, int maxMessageBytes, int members) {
+        long fresh = freshProposalMaxBytes(proposalMaxBytes, members);
+        long required = (long) maxMessageBytes + AppChainConfig.BLOCK_ENVELOPE_HEADROOM_BYTES
                 + qcLessNewViewBound(members);
         return fresh >= required ? null : "REPROPOSE_RESERVE_EXCEEDS_BLOCK_BUDGET: with " + members
                 + " member(s) a fresh proposal may use " + fresh + " bytes, below the " + required
@@ -1375,6 +1490,16 @@ public final class AppChainEngine implements AutoCloseable {
     private void doHandleConsensusMessage(AppMessage message) {
         try {
             reconcileWithDurableTip();
+            if (!votingAllowed()) {
+                // ADR-068 D7: below the cutover target this member only answers for heights it has finalized.
+                if (ConsensusCodec.TOPIC_TIMEOUT.equals(message.getTopic())) {
+                    CertifiedConsensusCodec.Timeout timeout = CertifiedConsensusCodec.decodeTimeout(message.getBody());
+                    if (timeout.height() <= ledger.tipHeight()) {
+                        respondWithKnownFinality(message, timeout);
+                    }
+                }
+                return;
+            }
             switch (message.getTopic()) {
                 case ConsensusCodec.TOPIC_PROPOSE -> handleProposal(message);
                 case ConsensusCodec.TOPIC_REPROPOSE -> handleRepropose(message);
@@ -1637,16 +1762,17 @@ public final class AppChainEngine implements AutoCloseable {
      * new), replaces a lower-view round, re-executes the origin block and votes in the target view.
      */
     private void handleRepropose(AppMessage envelope) {
-        // 1. Bounded canonical decode (D11: P + W).
+        // 1. Bounded canonical decode (D11: P + W; at the cutover's legacy height P + R(n) + 64, D7).
+        long bodyLimit = reproposeMaxBytes(ledger.tipHeight() + 1);
         if (envelope.getBody() == null || envelope.getBody().length == 0
-                || envelope.getBody().length > reproposeMaxBytes()) {
+                || envelope.getBody().length > bodyLimit) {
             oversizedProposalsRejected.incrementAndGet();
             log.warn("Re-proposal exceeds its byte budget ({} > {}) — rejecting",
-                    envelope.getBody() == null ? 0 : envelope.getBody().length, reproposeMaxBytes());
+                    envelope.getBody() == null ? 0 : envelope.getBody().length, bodyLimit);
             return;
         }
         CertifiedConsensusCodec.Repropose reproposal = CertifiedConsensusCodec.decodeRepropose(
-                envelope.getBody(), reproposeMaxBytes(), proposalMaxBytes);
+                envelope.getBody(), bodyLimit, proposalMaxBytes);
         AppBlock block = reproposal.block();
         long targetView = reproposal.targetView();
         if (!validBlockProfile(block, "Re-proposal", true)) {

@@ -1327,6 +1327,20 @@ ledger whose stored values merely agree with each other no longer passes.
 The restored node catches up from the snapshot height over protocol 103.
 Snapshots are also the onboarding path past a pruning horizon (§13).
 
+A store also needs its **cutover marker** beside it (§14.5): this release
+refuses to start an existing store without one. Copy the donor's
+`<chain-id>.cutover.json` next to the snapshot, then write the new member's own
+marker from it before the first start (the donor's names the donor's key):
+
+```bash
+./yano.sh appchain cutover adopt --store <storage-path>/<chain-id> \
+    --from-marker donor/<chain-id>.cutover.json --member <new member public key>
+```
+
+A node that joins from an empty store needs the same marker when the chain
+was cut over at a height above 0; without one it is treated as a new chain at
+height 0.
+
 ### 14.4 Metrics & health
 
 Standard Quarkus Prometheus endpoint `/q/metrics`, per-chain `chain` tag:
@@ -1393,6 +1407,96 @@ For operational alerting use the **health group**
 error, or paused submissions, with per-chain data fields.
 
 ---
+
+### 14.5 Upgrading an existing chain: the stop-all cutover
+
+This release changes how a recovered prepared value is re-proposed (ADR-068):
+the value keeps its block hash, and its finality certificate records the view
+that certified it. Members of one chain must never run different releases: an
+old member can finalize one block at a height where new members later certify
+the same value under another hash. Every existing chain therefore moves in one
+coordinated stop-all cutover, and **once the members are stopped, the old
+release is never started again.** Chains created on this release need nothing;
+their stores get a genesis marker when they are created.
+
+1. **Drain.** On every member, while the old release still runs:
+   `POST /api/v1/app-chain[/chains/{id}]/admin/pause` (§14.1; pauses local
+   submissions) and wait until the pool is empty (`status` shows
+   `poolSize: 0`); do not use `drain-pool`, which drops messages. Then stop
+   every member (stop preserves state).
+2. **Install** this release on every member. Do not start it.
+3. **Report** on every member, against its stopped store (read-only):
+
+   ```bash
+   ./yano.sh appchain cutover build          # version and digest of this node's yano.jar
+   ./yano.sh appchain cutover report --store <storage-path>/<chain-id> \
+       --chain <chain-id> --member <this member's public key> --out <member>.json
+   ```
+
+4. **Plan** once, with every member's report and the chain's genesis
+   configuration (members, threshold, `block.max-bytes`, `max-message-bytes`).
+   When the tips differ, run it on a member at the highest tip and pass its
+   stopped store as `--reference-store`:
+
+   ```bash
+   ./yano.sh appchain cutover plan --chain <chain-id> --members <k1>,<k2>,<k3> \
+       --threshold 2 --block-max-bytes 4194304 --max-message-bytes 65536 \
+       --reports a.json,b.json,c.json [--reference-store <storage-path>/<chain-id>] \
+       --out plan.json
+   ```
+
+   The plan is `READY` or `HALTED` (exit code 2, every reason listed). It
+   halts on a missing report, a report from another build, a member on a
+   conflicting certified tip (a stranded member: resync it first, §14.3 and the
+   consensus guide §8.4), a laggard whose missing bodies every up-to-date store
+   has pruned (resync it from a snapshot), a surviving commit vote at the next
+   height that names another block than the highest prepared certificate, a
+   prepared value no store can carry, or a membership (current, scheduled, or
+   from the pending value) that breaks the reserve floor
+   (`REPROPOSE_RESERVE_EXCEEDS_BLOCK_BUDGET`, §7 `block.max-bytes`). A halted
+   chain stays stopped; escalate.
+5. **Mark** every store with the same `plan.json`, then confirm the build on
+   every member (`cutover build` prints the same version and digest
+   everywhere) and start all members:
+
+   ```bash
+   ./yano.sh appchain cutover mark --store <storage-path>/<chain-id> \
+       --plan plan.json --member <this member's public key>
+   ```
+
+   `mark` re-reads the store and refuses if it changed since its report. It
+   writes `<storage-path>/<chain-id>.cutover.json`, beside the store and
+   outside the snapshot manifest's file set.
+
+**What the new release checks at start.** It refuses an existing store with
+no marker, a marker written for another member or chain, a marker whose sizes
+differ from this node's configuration, a store whose block at the target
+height is not the target block, a membership after the target that differs
+from the plan's, a build other than the planned one until the store passes
+the target, and a membership (now or scheduled) that breaks the reserve
+floor.
+
+**Members behind the target.** A member below the target height starts with
+voting disabled: it sends no proposal, vote, timeout or NewView, and reaches
+the target by certified catch-up, keeping its own store and records. While
+any member is below the target, body pruning on every member is held at the
+lowest laggard tip. Once `appchain status` shows every member at the target
+or above, release the hold on each member (no restart needed):
+
+```bash
+./yano.sh appchain cutover release-pruning-hold --store <storage-path>/<chain-id>
+```
+
+**Success.** The height advances past the target with equal block hashes on
+every member; on an idle chain, every member reports the target tip with no
+work pending (submit one message to drive a block if you want to see one).
+The consensus guide §8.4 explains each check.
+
+**After the cutover.** Finalize one block past the target before you rotate a
+member key or change the membership with the admin API (§14.2). Until then the
+marker still binds each node to the member key and membership the cutover
+checked, and a direct admin membership, threshold or reset change is refused
+with `MEMBERSHIP_CUTOVER_TARGET_NOT_PASSED`.
 
 ## 15. Query surface
 
