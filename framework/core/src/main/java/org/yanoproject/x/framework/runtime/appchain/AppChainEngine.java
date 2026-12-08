@@ -161,6 +161,15 @@ public final class AppChainEngine implements AutoCloseable {
     private long newViewResentAt;
     /** The (height, view) whose missing prepared value was last logged, so the leader logs it once per view. */
     private String missingPreparedValueLogged = "";
+    /** The (height, view) whose prepared value re-executed to another value here; the leader does not propose it. */
+    private String unusablePreparedValue = "";
+    /** The height whose undecodable vote-lock envelope was last logged. */
+    private long undecodableLockLogged = -1;
+    /**
+     * The height the view state above (view, justification, timeout votes, deferrals, round start) belongs to.
+     * It trails the durable tip only when a commit failed after its durable write; see reconcileWithDurableTip.
+     */
+    private long viewHeight;
     private final Map<Long, Map<String, CertifiedConsensusCodec.SignedTimeout>> timeoutVotes =
             new HashMap<>();
     private final Set<String> finalityResponses = new HashSet<>();
@@ -558,7 +567,8 @@ public final class AppChainEngine implements AutoCloseable {
             byte[] justification = ledger.metaBytes("consensus_current_justification");
             currentJustification = justification != null ? justification : new byte[0];
         }
-        restoreTimeoutHighWater(ledger.tipHeight() + 1);
+        viewHeight = ledger.tipHeight() + 1;
+        restoreTimeoutHighWater(viewHeight);
         if (effectsSettings.enabled()) {
             log.info("App-chain '{}': effects enabled (max-per-block={}, max-payload-bytes={}, "
                     + "default-gate={}, outcome-commitment={})", config.chainId(),
@@ -620,6 +630,7 @@ public final class AppChainEngine implements AutoCloseable {
         executor.execute(() -> {
             for (byte[] blockCbor : blockCbors) {
                 try {
+                    reconcileWithDurableTip();
                     if (blockCbor == null || blockCbor.length == 0
                             || blockCbor.length > config.blockMaxBytes()) {
                         log.warn("Catch-up block exceeds the configured v3 byte profile — "
@@ -730,20 +741,10 @@ public final class AppChainEngine implements AutoCloseable {
             ledger.commitBlock(block, blockHash, applied.stateCommit, applied.batch,
                     governanceWrites(block));
         } catch (RuntimeException | Error failure) {
-            leaveHeightIfDurable(block, blockHash, failure);
+            reconcileAfterFailedCommit(failure);
             throw failure;
         }
-        enterNextHeight(block);
-        BiConsumer<AppBlock, byte[]> callback = onBlockFinalized;
-        if (callback != null) {
-            try {
-                callback.accept(block, blockHash);
-            } catch (Throwable e) {
-                log.warn("onBlockFinalized callback failed (errorType={})",
-                        callbackFailureType(e));
-                rethrowIfJvmFatal(e);
-            }
-        }
+        finishHeight(block, blockHash);
         log.info("Catch-up: applied certified block at height {}", block.height());
         return true;
     }
@@ -754,6 +755,7 @@ public final class AppChainEngine implements AutoCloseable {
 
     private void doProposeTick() {
         try {
+            reconcileWithDurableTip();
             if (!votingHealthy()) {
                 return;
             }
@@ -788,7 +790,9 @@ public final class AppChainEngine implements AutoCloseable {
             boolean localLeader = currentView == 0 && usesCustomSequencerMode()
                     ? sequencerMode.shouldProposeNow(height)
                     : signer.publicKeyHex().equalsIgnoreCase(leaderFor(height, currentView));
-            if (localLeader && preparedValueMissing(height)) {
+            if (localLeader && unusablePreparedValue.equals(height + ":" + currentView)) {
+                localLeader = false; // logged when re-execution found it
+            } else if (localLeader && preparedValueMissing(height)) {
                 // The new view requires the prepared value, and only its certificate reached this member. A fresh
                 // value would be rejected by every follower, so the leader times out like a follower instead.
                 String logged = height + ":" + currentView;
@@ -820,6 +824,9 @@ public final class AppChainEngine implements AutoCloseable {
             byte[] prevHash = ledger.tipHash();
             AppBlock candidate = recoveryCandidate(height);
             boolean recoveringPreparedValue = candidate != null;
+            byte[] requiredValueHash = recoveringPreparedValue
+                    ? highestPrepared(CertifiedConsensusCodec.decodeNewView(currentJustification)).valueHash()
+                    : null;
             List<AppMessage> mandatoryInputs;
             List<AppMessage> observationResults = List.of();
             List<AppMessage> candidates;
@@ -881,6 +888,19 @@ public final class AppChainEngine implements AutoCloseable {
 
             AppliedBlock applied = applyBlock(candidate);
             AppBlock block = applied.block;
+            if (requiredValueHash != null
+                    && !Arrays.equals(AppBlockCodec.valueHash(block), requiredValueHash)) {
+                // Re-executed at this view the prepared value yields another value (a state machine that reads the
+                // block's view or proposer, say). Followers would reject it, so time out instead of proposing.
+                applied.close();
+                unusablePreparedValue = height + ":" + currentView;
+                log.warn("Not proposing at height {} view {}: the prepared value re-executes to another value at "
+                        + "this view", height, currentView);
+                if (System.currentTimeMillis() - heightStartedAt > currentRoundTimeoutMs()) {
+                    broadcastTimeout(height, currentView + 1);
+                }
+                return;
+            }
             byte[] blockHash;
             try {
                 blockHash = AppBlockCodec.blockHash(block);
@@ -1126,11 +1146,22 @@ public final class AppChainEngine implements AutoCloseable {
         if (locked.isEmpty()) {
             return null;
         }
-        AppMessage envelope = ConsensusCodec.decodeEnvelope(locked.get());
-        if (!ConsensusCodec.TOPIC_PROPOSE.equals(envelope.getTopic())) {
+        AppBlock proposal;
+        try {
+            AppMessage envelope = ConsensusCodec.decodeEnvelope(locked.get());
+            if (!ConsensusCodec.TOPIC_PROPOSE.equals(envelope.getTopic())) {
+                return null;
+            }
+            proposal = AppBlockCodec.deserializeCanonical(envelope.getBody(), proposalMaxBytes);
+        } catch (RuntimeException undecodable) {
+            // Not held: the leader times out rather than failing every tick on the same record.
+            if (undecodableLockLogged != height) {
+                undecodableLockLogged = height;
+                log.warn("The vote-locked proposal at height {} cannot be decoded; it is not used as the "
+                        + "prepared value", height);
+            }
             return null;
         }
-        AppBlock proposal = AppBlockCodec.deserializeCanonical(envelope.getBody(), proposalMaxBytes);
         return proposal.height() == height
                 && Arrays.equals(AppBlockCodec.valueHash(proposal), highest.valueHash()) ? proposal : null;
     }
@@ -1189,6 +1220,7 @@ public final class AppChainEngine implements AutoCloseable {
 
     private void doHandleConsensusMessage(AppMessage message) {
         try {
+            reconcileWithDurableTip();
             switch (message.getTopic()) {
                 case ConsensusCodec.TOPIC_PROPOSE -> handleProposal(message);
                 case ConsensusCodec.TOPIC_PREPARE -> handlePrepare(message);
@@ -2128,8 +2160,12 @@ public final class AppChainEngine implements AutoCloseable {
                     continue;
                 }
                 String target = key.substring(prefix.length(), key.length() - suffix.length());
-                if (!target.isEmpty() && target.chars().allMatch(Character::isDigit) && target.length() <= 18) {
-                    highest = Math.max(highest, Long.parseLong(target));
+                if (!target.isEmpty() && target.chars().allMatch(Character::isDigit)) {
+                    try {
+                        highest = Math.max(highest, Long.parseLong(target));
+                    } catch (NumberFormatException outOfRange) {
+                        // Above Long.MAX_VALUE: not a view this member could have timed out toward.
+                    }
                 }
             }
         } while (page.size() == pageSize);
@@ -2305,16 +2341,31 @@ public final class AppChainEngine implements AutoCloseable {
             ledger.commitBlock(finalBlock, round.blockHash, applied.stateCommit, applied.batch,
                     governanceWrites(finalBlock));
         } catch (RuntimeException | Error failure) {
-            leaveHeightIfDurable(finalBlock, round.blockHash, failure);
+            reconcileAfterFailedCommit(failure);
             throw failure;
         }
         // Only once the block is durable, as on the catch-up path: a failed write leaves this member in its view
         // with its timeout votes, so it can still time out toward a view a peer answers with the finality evidence.
-        enterNextHeight(finalBlock);
+        finishHeight(finalBlock, round.blockHash);
+    }
+
+    /**
+     * Finish {@code block}'s height once it is the durable tip: start the next height in view 0, with no
+     * justification, timeout votes or deferred proposals and without the block's messages in the pool, then tell
+     * the finalized listener. {@link #viewHeight} passes each height once, so the listener sees each block once.
+     */
+    private void finishHeight(AppBlock block, byte[] blockHash) {
+        deferredProposals.clear(); // height advances — held l1-ref deferrals are moot
+        currentView = 0;
+        currentJustification = new byte[0];
+        heightStartedAt = System.currentTimeMillis();
+        timeoutVotes.clear();
+        pool.remove(block.messages());
+        viewHeight = block.height() + 1;
         BiConsumer<AppBlock, byte[]> callback = onBlockFinalized;
         if (callback != null) {
             try {
-                callback.accept(finalBlock, round.blockHash);
+                callback.accept(block, blockHash);
             } catch (Throwable e) {
                 log.warn("onBlockFinalized callback failed (errorType={})",
                         callbackFailureType(e));
@@ -2324,28 +2375,33 @@ public final class AppChainEngine implements AutoCloseable {
     }
 
     /**
-     * Start the next height after {@code block} became the durable tip: view 0, no justification, no timeout votes
-     * or deferred proposals, and its messages leave the pool.
+     * Self-heal: finish every durable height the view state still belongs to. A commit can fail after its durable
+     * write (in its verification, say) and the check after it can fail too; left in the old height's view, this
+     * member would answer peers for a height it has finished and never join the next, and a redelivered block is
+     * skipped as already held. Runs before each tick, consensus message and catch-up block, and right after a
+     * failed commit.
      */
-    private void enterNextHeight(AppBlock block) {
-        deferredProposals.clear(); // height advances — held l1-ref deferrals are moot
-        currentView = 0;
-        currentJustification = new byte[0];
-        heightStartedAt = System.currentTimeMillis();
-        timeoutVotes.clear();
-        pool.remove(block.messages());
+    private void reconcileWithDurableTip() {
+        long tip = ledger.tipHeight();
+        if (viewHeight > tip) {
+            return;
+        }
+        if (pendingRound != null && pendingRound.block.height() <= tip) {
+            discardRound();
+        }
+        while (viewHeight <= tip) {
+            long height = viewHeight;
+            AppBlock block = ledger.block(height).orElseThrow(() ->
+                    new IllegalStateException("Finalized app block is unavailable at height " + height));
+            log.warn("Finishing height {}: its block is durable although its commit reported a failure", height);
+            finishHeight(block, AppBlockCodec.blockHash(block));
+        }
     }
 
-    /**
-     * A commit can fail after its durable write, in its verification for example. The tip then holds the block, so
-     * this member enters the next height as on success; left in the old height's view it would answer peers for a
-     * height it has finished and never join the next one. The caller rethrows {@code failure}.
-     */
-    private void leaveHeightIfDurable(AppBlock block, byte[] blockHash, Throwable failure) {
+    /** Reconcile right after a failed commit; the caller rethrows {@code failure}, which keeps any new failure. */
+    private void reconcileAfterFailedCommit(Throwable failure) {
         try {
-            if (ledger.tipHeight() == block.height() && Arrays.equals(ledger.tipHash(), blockHash)) {
-                enterNextHeight(block);
-            }
+            reconcileWithDurableTip();
         } catch (RuntimeException unreadable) {
             failure.addSuppressed(unreadable);
         }

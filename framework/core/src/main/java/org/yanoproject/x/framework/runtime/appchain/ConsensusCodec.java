@@ -26,10 +26,13 @@ final class ConsensusCodec {
             new CborStructurePreflight.Limits(
                     MAX_CERT_NOTICE_BYTES, 4, 128, AppChainConfig.MAX_MEMBERS,
                     AppChainConfig.MAX_FINALITY_CERT_HEADROOM_BYTES);
+    /** The largest proposal a persisted envelope carries: a maximal block without its finality certificate. */
+    static final int MAX_PERSISTED_PROPOSAL_BYTES = Math.toIntExact(AppChainConfig.MAX_BLOCK_BYTES)
+            - AppChainConfig.MAX_FINALITY_CERT_HEADROOM_BYTES;
     private static final CborStructurePreflight.Limits ENVELOPE_CBOR_LIMITS =
             new CborStructurePreflight.Limits(
                     Math.toIntExact(AppChainConfig.MAX_BLOCK_BYTES),
-                    4, 64, 16, AppChainConfig.MAX_MESSAGE_BYTES);
+                    4, 64, 16, MAX_PERSISTED_PROPOSAL_BYTES);
 
     static final String TOPIC_PROPOSE = "~consensus/propose";
     static final String TOPIC_PREPARE = "~consensus/prepare";

@@ -603,6 +603,7 @@ public final class AppLedgerStore implements AutoCloseable {
     }
 
     public long tipHeight() {
+        tipReadFault.run();
         byte[] value = getMeta(KEY_TIP_HEIGHT);
         return value != null ? ByteBuffer.wrap(value).getLong() : 0L;
     }
@@ -665,6 +666,7 @@ public final class AppLedgerStore implements AutoCloseable {
     }
 
     byte[] tipHash() {
+        tipReadFault.run();
         byte[] value = getMeta(KEY_TIP_HASH);
         return value != null ? value : AppBlock.GENESIS_PREV_HASH;
     }
@@ -2501,6 +2503,13 @@ public final class AppLedgerStore implements AutoCloseable {
      * other way to fail one write on demand.
      */
     private volatile Runnable metaWriteFault = () -> { };
+
+    /** Test seam, inert in production: runs before each tip height or hash read, which it may fail. */
+    private volatile Runnable tipReadFault = () -> { };
+
+    void injectTipReadFault(Runnable fault) {
+        this.tipReadFault = fault != null ? fault : () -> { };
+    }
 
     void injectMetaWriteFault(Runnable fault) {
         this.metaWriteFault = fault != null ? fault : () -> { };

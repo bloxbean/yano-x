@@ -30,6 +30,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 
@@ -37,6 +38,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 
@@ -61,6 +63,11 @@ import static org.mockito.Mockito.verify;
  * <p>And from the next review: a commit that fails after its durable write still moves the member to the next
  * height; a member re-sends its installed NewView with its own timeout; the startup timeout scan is paged; and a
  * leader re-proposes the certified value from its vote-locked proposal when it never received the prepared value.
+ *
+ * <p>And from the review of those: a member whose view state trails the durable tip finishes the height on its
+ * next tick, and the finalized listener sees every height; an undecodable vote lock or one on another value counts
+ * as not held; a prepared value that re-executes to another value is not proposed; and the timeout scan parses the
+ * full target range.
  *
  * <p>Three engines share an in-memory network whose deliveries each test chooses. A (sorted first) is the fixed
  * view-0 proposer, so B leads view 1 and C leads view 2.
@@ -93,6 +100,10 @@ class AppChainEngineConsensusHardeningTest {
     private Map<String, String> pluginSettings = Map.of();
     /** Members whose next block commit fails right after its durable write, as a failed verification would. */
     private final Set<Integer> failAfterDurableWrite = ConcurrentHashMap.newKeySet();
+    /** Members whose failing commit (above) also fails the engine's next tip read. */
+    private final Set<Integer> failTipReadAfterDurableWrite = ConcurrentHashMap.newKeySet();
+    /** Whether the state machine writes each block's view into state, so a value's root depends on its view. */
+    private boolean viewDependentState;
 
     @AfterEach
     void tearDown() throws Exception {
@@ -384,6 +395,7 @@ class AppChainEngineConsensusHardeningTest {
     @Test
     void commitFailingAfterItsDurableWriteStillMovesTheMemberToTheNextHeight() throws Exception {
         AppBlock y = reachViewOneWithACommitQuorumAtB();
+        List<Long> finalized = finalizedHeights(C);
         failAfterDurableWrite.add(C);
         deliverLast(B, C, ConsensusCodec.TOPIC_COMMIT); // C holds a commit quorum; the write lands, then fails
         verify(loggers[C], timeout(5_000)).error(eq(CONSUMED_ERROR), eq(ConsensusCodec.TOPIC_COMMIT), any());
@@ -393,18 +405,21 @@ class AppChainEngineConsensusHardeningTest {
         assertThat(pools[C].size()).as("y left C's pool").isZero();
         finalizeHeightTwoWithAAndC();
         assertThat(ledgers.get(C).block(1).orElseThrow().messages()).isEqualTo(y.messages());
+        assertThat(finalized).containsExactly(1L, 2L);
     }
 
     /** A commit that fails after its durable write still moves the member to the next height (catch-up path). */
     @Test
     void catchUpCommitFailingAfterItsDurableWriteStillMovesTheMemberToTheNextHeight() throws Exception {
         reachViewOneWithACommitQuorumAtB();
+        List<Long> finalized = finalizedHeights(C);
         failAfterDurableWrite.add(C);
         engines[C].onCertifiedBlocks(List.of(AppBlockCodec.serialize(ledgers.get(B).block(1).orElseThrow())));
         await("C's durable tip is block 1", () -> engines[C].tipHeight() == 1);
         assertThat(failAfterDurableWrite).as("the fault fired").isEmpty();
         await("C leaves height 1's view 1", () -> currentView(C) == 0);
         finalizeHeightTwoWithAAndC();
+        assertThat(finalized).containsExactly(1L, 2L);
     }
 
     /** A member re-sends its installed NewView with its own timeout, so an idle laggard past the lead catches up. */
@@ -483,6 +498,94 @@ class AppChainEngineConsensusHardeningTest {
         assertThat(ledgers.get(C).block(1).orElseThrow().messages()).isEqualTo(x.messages());
     }
 
+
+    /** Self-heal: when the check after a failed commit fails too, the member finishes the height on its next tick. */
+    @Test
+    void memberWhoseCommitAndTipCheckBothFailFinishesTheHeightOnItsNextTick() throws Exception {
+        reachViewOneWithACommitQuorumAtB();
+        List<Long> finalized = finalizedHeights(C);
+        failAfterDurableWrite.add(C);
+        failTipReadAfterDurableWrite.add(C);
+        deliverLast(B, C, ConsensusCodec.TOPIC_COMMIT); // the write lands, its verification and the tip read fail
+        verify(loggers[C], timeout(5_000)).error(eq(CONSUMED_ERROR), eq(ConsensusCodec.TOPIC_COMMIT), any());
+        assertThat(engines[C].tipHeight()).isEqualTo(1);
+        assertThat(currentView(C)).as("the check right after the commit could not run").isEqualTo(1L);
+        assertThat(finalized).isEmpty();
+
+        engines[C].proposeTick();
+        await("C finishes height 1 on its next tick", () -> currentView(C) == 0);
+        assertThat(finalized).containsExactly(1L);
+        finalizeHeightTwoWithAAndC();
+        assertThat(finalized).containsExactly(1L, 2L);
+    }
+
+    /** The finalized listener sees h-1, h and h+1 when the commit of h fails after its durable write. */
+    @Test
+    void finalizedListenerSeesEveryHeightAcrossACommitFailingAfterItsWrite() throws Exception {
+        startGroup();
+        List<Long> finalized = finalizedHeights(C);
+        finalizeNextHeightFromAWithC(1);
+        failAfterDurableWrite.add(C);
+        finalizeNextHeightFromAWithC(2);
+        verify(loggers[C], timeout(5_000)).error(eq(CONSUMED_ERROR), eq(ConsensusCodec.TOPIC_COMMIT), any());
+        finalizeNextHeightFromAWithC(3);
+        assertThat(finalized).containsExactly(1L, 2L, 3L);
+    }
+
+    /** An undecodable vote-lock envelope counts as not held: the leader times out and its ticks do not fail. */
+    @Test
+    void leaderWithAnUndecodableVoteLockTimesOutWithoutFailingItsTicks() throws Exception {
+        startGroup();
+        proposeAndPrepareWith(C);
+        ledgers.get(B).putVoteLockEnvelope(1, new byte[] {(byte) 0x8a, 0x01});
+        assertLeaderBSkipsViewOne();
+        verify(loggers[B], never()).error(eq("App-chain propose tick failed (errorType={})"), (Object) any());
+    }
+
+    /**
+     * A vote lock on another value than the certificate's counts as not held, before any re-execution: the leader
+     * times out.
+     */
+    @Test
+    void leaderWhoseVoteLockHoldsAnotherValueDoesNotProposeAndTimesOut() throws Exception {
+        startGroup();
+        AppBlock x = proposeAndPrepareWith(C);
+        AppBlock other = new AppBlock(AppBlock.BLOCK_VERSION, CHAIN, 1, x.consensusContextDigest(), 0, x.prevHash(),
+                x.l1Slot(), x.l1BlockHash(), x.timestamp() + 1, x.messagesRoot(), x.stateRoot(), x.messages(),
+                x.proposer(), new byte[0], FinalityCert.empty());
+        ledgers.get(B).putVoteLockEnvelope(1, ConsensusCodec.encodeEnvelope(signed(signers.get(A),
+                ConsensusCodec.TOPIC_PROPOSE, AppBlockCodec.serialize(other), sequence.incrementAndGet())));
+        assertLeaderBSkipsViewOne();
+        verify(loggers[B]).warn("Not proposing at height {} view {}: the new view requires a prepared value this "
+                + "member does not hold", 1L, 1L);
+    }
+
+    /** A prepared value that re-executes to another value at the new view is not proposed; the leader times out. */
+    @Test
+    void leaderWhosePreparedValueReExecutesToAnotherValueDoesNotProposeIt() throws Exception {
+        viewDependentState = true;
+        startGroup();
+        proposeAndPrepare();
+        deliver(A, B, ConsensusCodec.TOPIC_PREPARED);
+        await("B records X", () -> storedPreparedValue(B) != null);
+        assertLeaderBSkipsViewOne();
+        verify(loggers[B]).warn("Not proposing at height {} view {}: the prepared value re-executes to another value "
+                + "at this view", 1L, 1L);
+    }
+
+    /** The timeout scan parses every positive long target and skips one beyond the range. */
+    @Test
+    void ownTimeoutScanParsesTheFullTargetRange() throws Exception {
+        startGroup();
+        AppLedgerStore ledger = ledgers.get(C);
+        ledger.metaPutBytesSync(ownTimeoutKey(C, 7), new byte[] {1});
+        ledger.metaPutBytesSync(ownTimeoutKey(C, Long.MAX_VALUE), new byte[] {1});
+        ledger.metaPutBytesSync("consensus_timeout_1_99999999999999999999_" + signers.get(C).publicKeyHex(),
+                new byte[] {1});
+        assertThat(AppChainEngine.highestOwnTimeoutTarget(ledger, 1, signers.get(C).publicKeyHex(), 2))
+                .isEqualTo(Long.MAX_VALUE);
+    }
+
     // ------------------------------------------------------------------
 
     /**
@@ -516,6 +619,38 @@ class AppChainEngineConsensusHardeningTest {
         await("C installs view 2", () -> currentView(C) == 2);
         assertThat(storedPreparedValue(C).view()).as("C holds only the view-0 body").isZero();
         return x;
+    }
+
+    /** The heights {@code member}'s finalized listener sees, in order. */
+    private List<Long> finalizedHeights(int member) {
+        List<Long> heights = new CopyOnWriteArrayList<>();
+        engines[member].setOnBlockFinalized((block, hash) -> heights.add(block.height()));
+        return heights;
+    }
+
+    /** A proposes a new message to C alone, and both finalize height {@code height}. */
+    private void finalizeNextHeightFromAWithC(long height) throws Exception {
+        pools[A].add(message(signers.get(A), "v" + height, height));
+        AppBlock block = awaitProposal(A);
+        assertThat(block.height()).isEqualTo(height);
+        finalizeLeaderProposalWith(A, C);
+    }
+
+    /**
+     * A's prepared certificate on X reaches B, the view-1 leader, through A's timeout. B installs view 1 with work
+     * pooled, proposes nothing in it and times out toward view 2.
+     */
+    private void assertLeaderBSkipsViewOne() throws Exception {
+        timeOutToward(A, 1);
+        timeOutToward(C, 1);
+        deliver(A, B, ConsensusCodec.TOPIC_TIMEOUT);
+        deliver(C, B, ConsensusCodec.TOPIC_TIMEOUT);
+        await("B installs view 1", () -> currentView(B) == 1);
+        pools[B].add(message(signers.get(B), "a fresh value", 2));
+        int sinceInstall = outbox.get(B).size();
+        timeOutToward(B, 2);
+        assertThat(topicsSince(B, sinceInstall)).as("B proposes nothing in view 1")
+                .doesNotContain(ConsensusCodec.TOPIC_PROPOSE);
     }
 
     /**
@@ -751,6 +886,15 @@ class AppChainEngineConsensusHardeningTest {
                     TestStateCommitments.MPF, point -> {
                         if (point == StateCommitFaultInjector.FaultPoint.AFTER_DURABLE_WRITE
                                 && failAfterDurableWrite.remove(self)) {
+                            if (failTipReadAfterDurableWrite.remove(self)) {
+                                Thread engineThread = Thread.currentThread();
+                                AtomicBoolean fired = new AtomicBoolean();
+                                ledgers.get(self).injectTipReadFault(() -> {
+                                    if (Thread.currentThread() == engineThread && fired.compareAndSet(false, true)) {
+                                        throw new IllegalStateException("disk unavailable");
+                                    }
+                                });
+                            }
                             throw new IllegalStateException("commit verification failed");
                         }
                     }));
@@ -771,7 +915,8 @@ class AppChainEngineConsensusHardeningTest {
         blockMaxBytes = config.blockMaxBytes();
         pools[member] = new AppMsgPool(100);
         loggers[member] = mock(Logger.class);
-        engines[member] = new AppChainEngine(config, ledgers.get(member), pools[member], new Machine(), self,
+        engines[member] = new AppChainEngine(config, ledgers.get(member), pools[member],
+                new Machine(viewDependentState), self,
                 new MemberGroup(members, 2), new FixedMode(), ROUND_TIMEOUT_MS, 10, config.blockMaxBytes(),
                 (topic, body) -> {
                     AppMessage envelope = signed(self, topic, body, sequence.incrementAndGet());
@@ -831,6 +976,12 @@ class AppChainEngineConsensusHardeningTest {
     }
 
     private static final class Machine implements AppStateMachine {
+        private final boolean viewDependent;
+
+        Machine(boolean viewDependent) {
+            this.viewDependent = viewDependent;
+        }
+
         @Override
         public String id() {
             return "consensus-hardening";
@@ -838,6 +989,10 @@ class AppChainEngineConsensusHardeningTest {
 
         @Override
         public void apply(AppBlockExecutionContext context, AppStateWriter writer, AppEffectEmitter effects) {
+            if (viewDependent) {
+                writer.put("view".getBytes(StandardCharsets.UTF_8),
+                        Long.toString(context.block().view()).getBytes(StandardCharsets.UTF_8));
+            }
         }
     }
 
