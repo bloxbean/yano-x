@@ -279,6 +279,22 @@ class OutcomeCommitmentTest {
     }
 
     @Test
+    void aTipTimestampThatNoLongerMatchesTheTipBlockIsRepairedOnOpen(@TempDir Path dir) {
+        try (Pipeline chain = new Pipeline(dir, OptionalLong.empty(), Map.of())) {
+            chain.block(T0 + 42);
+            chain.block(T0 + 99);
+            // A tip committed by a build that did not keep the tip timestamp leaves an older value behind.
+            chain.store.metaPutLong("tip_timestamp", T0 + 42);
+            assertThat(chain.store.tipTimestamp()).isEqualTo(T0 + 42);
+        }
+        try (AppLedgerStore reopened = new AppLedgerStore(dir.toString(),
+                LoggerFactory.getLogger(OutcomeCommitmentTest.class))) {
+            assertThat(reopened.tipTimestamp()).isEqualTo(T0 + 99);
+            assertThat(reopened.captureCommittedState().tipTimestampMs()).isEqualTo(T0 + 99);
+        }
+    }
+
+    @Test
     void replayRebuildsIdenticalRootsAndRows(@TempDir Path dir) {
         try (Pipeline first = new Pipeline(dir.resolve("a"), OptionalLong.of(365 * DAY), Map.of());
              Pipeline replay = new Pipeline(dir.resolve("b"), OptionalLong.of(365 * DAY), Map.of())) {

@@ -661,14 +661,22 @@ public final class AppLedgerStore implements AutoCloseable {
         return value != null ? ByteBuffer.wrap(value).getLong() : 0L;
     }
 
-    /** Ledgers committed before the tip timestamp was kept get it once, from the tip block, on open. */
+    /**
+     * On open, the tip timestamp is made equal to the tip block's: written for ledgers committed before it was
+     * kept, and repaired when it no longer matches (a tip committed by a build that did not maintain it).
+     */
     private void backfillTipTimestamp() {
         long tip = tipHeight();
-        if (tip > 0 && getMeta(KEY_TIP_TIMESTAMP) == null) {
+        if (tip > 0) {
             AppBlock block = block(tip).orElseThrow(() -> new IllegalStateException(
                     "Committed app-chain tip block is unavailable at height " + tip));
+            byte[] stored = getMeta(KEY_TIP_TIMESTAMP);
+            byte[] expected = longBytes(Math.max(0L, block.timestamp()));
+            if (stored != null && Arrays.equals(stored, expected)) {
+                return;
+            }
             try (WriteOptions options = new WriteOptions().setSync(true)) {
-                db.put(metaCf, options, KEY_TIP_TIMESTAMP, longBytes(Math.max(0L, block.timestamp())));
+                db.put(metaCf, options, KEY_TIP_TIMESTAMP, expected);
             } catch (RocksDBException e) {
                 throw new RuntimeException("Failed to record the committed tip timestamp", e);
             }
