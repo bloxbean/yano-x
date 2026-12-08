@@ -14,7 +14,9 @@ import java.util.Objects;
  * @param chainId      app-chain identity
  * @param height       global per-chain sequence (genesis app block = 1)
  * @param consensusContextDigest digest binding chain, membership and profiles
- * @param view         certified-consensus view at this height
+ * @param view         certified-consensus view at this height. State machines must not let state depend on it,
+ *                     nor on {@code proposer} or {@code justification}: a prepared value can be re-proposed in a
+ *                     later view and must re-execute to the same value hash
  * @param prevHash     hash of the previous app block (32 zero bytes at height 1)
  * @param l1Slot       stable L1 reference slot observed by the proposer (0 if unavailable)
  * @param l1BlockHash  stable L1 reference block hash (empty if unavailable)

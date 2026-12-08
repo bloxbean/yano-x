@@ -743,7 +743,10 @@ is rejected (and your chain stalls at that height). Forbidden inside
 `apply()`: wall-clock time (use `context.block().timestamp()`), randomness, network or
 file I/O, environment reads, iteration over unordered collections
 (`HashMap`/`HashSet` — use ordered ones), and locale/charset-dependent or
-library-default serialization. Note that `validate()` runs at the proposer's
+library-default serialization. Nor may state depend on the block's `view`,
+`proposer` or `justification`: a prepared value can be re-proposed in a later
+view by another member, and it must re-execute to the same value hash
+(ADR-041 §9.1). Note that `validate()` runs at the proposer's
 admission only — any rule that must hold by consensus belongs in `apply()`.
 
 **Verify before deploying** with the conformance harness (in `yano-x-appchain-core`,

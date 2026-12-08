@@ -86,6 +86,8 @@ public final class AppChainEngine implements AutoCloseable {
     private final long roundTimeoutMs;
     private final int timeoutMaxExponent;
     private final long maxFutureViewLead;
+    /** Page size of the startup scan of this member's own timeout records at the open height. */
+    private static final int TIMEOUT_SCAN_PAGE_SIZE = 1_024;
     /** ADR app-layer/039 D12: how far a fresh proposal's timestamp may lead the voter's clock. */
     private final long maxForwardSkewMs;
     /** Wall clock for block timestamps and the D12 forward bound (replaceable in tests). */
@@ -155,6 +157,21 @@ public final class AppChainEngine implements AutoCloseable {
     private long heightStartedAt = System.currentTimeMillis();
     /** When this member last sent its own timeout vote, for re-gossip until the view installs. */
     private long ownTimeoutSentAt;
+    /** When this member last re-sent its installed NewView in reply to a stale timeout. */
+    private long newViewResentAt;
+    /** The (height, view) whose missing prepared value was last logged, so the leader logs it once per view. */
+    private String missingPreparedValueLogged = "";
+    /** The (height, view) whose prepared value re-executed to another value here; the leader does not propose it. */
+    private String unusablePreparedValue = "";
+    /** The height whose undecodable vote-lock envelope was last logged. */
+    private long undecodableLockLogged = -1;
+    /** The height whose undecodable stored prepared value was last logged. */
+    private long undecodablePreparedValueLogged = -1;
+    /**
+     * The height the view state above (view, justification, timeout votes, deferrals, round start) belongs to.
+     * It trails the durable tip only when a commit failed after its durable write; see reconcileWithDurableTip.
+     */
+    private long viewHeight;
     private final Map<Long, Map<String, CertifiedConsensusCodec.SignedTimeout>> timeoutVotes =
             new HashMap<>();
     private final Set<String> finalityResponses = new HashSet<>();
@@ -552,6 +569,8 @@ public final class AppChainEngine implements AutoCloseable {
             byte[] justification = ledger.metaBytes("consensus_current_justification");
             currentJustification = justification != null ? justification : new byte[0];
         }
+        viewHeight = ledger.tipHeight() + 1;
+        restoreTimeoutHighWater(viewHeight);
         if (effectsSettings.enabled()) {
             log.info("App-chain '{}': effects enabled (max-per-block={}, max-payload-bytes={}, "
                     + "default-gate={}, outcome-commitment={})", config.chainId(),
@@ -613,6 +632,7 @@ public final class AppChainEngine implements AutoCloseable {
         executor.execute(() -> {
             for (byte[] blockCbor : blockCbors) {
                 try {
+                    reconcileWithDurableTip();
                     if (blockCbor == null || blockCbor.length == 0
                             || blockCbor.length > config.blockMaxBytes()) {
                         log.warn("Catch-up block exceeds the configured v3 byte profile — "
@@ -722,22 +742,11 @@ public final class AppChainEngine implements AutoCloseable {
             blockCommitHook.accept(block, applied.batch);
             ledger.commitBlock(block, blockHash, applied.stateCommit, applied.batch,
                     governanceWrites(block));
+        } catch (RuntimeException | Error failure) {
+            reconcileAfterFailedCommit(failure);
+            throw failure;
         }
-        pool.remove(block.messages());
-        currentView = 0;
-        currentJustification = new byte[0];
-        heightStartedAt = System.currentTimeMillis();
-        timeoutVotes.clear();
-        BiConsumer<AppBlock, byte[]> callback = onBlockFinalized;
-        if (callback != null) {
-            try {
-                callback.accept(block, blockHash);
-            } catch (Throwable e) {
-                log.warn("onBlockFinalized callback failed (errorType={})",
-                        callbackFailureType(e));
-                rethrowIfJvmFatal(e);
-            }
-        }
+        finishHeight(block, blockHash);
         log.info("Catch-up: applied certified block at height {}", block.height());
         return true;
     }
@@ -748,6 +757,7 @@ public final class AppChainEngine implements AutoCloseable {
 
     private void doProposeTick() {
         try {
+            reconcileWithDurableTip();
             if (!votingHealthy()) {
                 return;
             }
@@ -782,6 +792,19 @@ public final class AppChainEngine implements AutoCloseable {
             boolean localLeader = currentView == 0 && usesCustomSequencerMode()
                     ? sequencerMode.shouldProposeNow(height)
                     : signer.publicKeyHex().equalsIgnoreCase(leaderFor(height, currentView));
+            if (localLeader && unusablePreparedValue.equals(height + ":" + currentView)) {
+                localLeader = false; // logged when re-execution found it
+            } else if (localLeader && preparedValueMissing(height)) {
+                // The new view requires the prepared value, and only its certificate reached this member. A fresh
+                // value would be rejected by every follower, so the leader times out like a follower instead.
+                String logged = height + ":" + currentView;
+                if (!logged.equals(missingPreparedValueLogged)) {
+                    missingPreparedValueLogged = logged;
+                    log.warn("Not proposing at height {} view {}: the new view requires a prepared value this "
+                            + "member does not hold", height, currentView);
+                }
+                localLeader = false;
+            }
             if (!localLeader) {
                 if (System.currentTimeMillis() - heightStartedAt > currentRoundTimeoutMs()) {
                     broadcastTimeout(height, currentView + 1);
@@ -803,6 +826,9 @@ public final class AppChainEngine implements AutoCloseable {
             byte[] prevHash = ledger.tipHash();
             AppBlock candidate = recoveryCandidate(height);
             boolean recoveringPreparedValue = candidate != null;
+            byte[] requiredValueHash = recoveringPreparedValue
+                    ? highestPrepared(CertifiedConsensusCodec.decodeNewView(currentJustification)).valueHash()
+                    : null;
             List<AppMessage> mandatoryInputs;
             List<AppMessage> observationResults = List.of();
             List<AppMessage> candidates;
@@ -864,6 +890,19 @@ public final class AppChainEngine implements AutoCloseable {
 
             AppliedBlock applied = applyBlock(candidate);
             AppBlock block = applied.block;
+            if (requiredValueHash != null
+                    && !Arrays.equals(AppBlockCodec.valueHash(block), requiredValueHash)) {
+                // Re-executed at this view the prepared value yields another value (a state machine that reads the
+                // block's view or proposer, say). Followers would reject it, so time out instead of proposing.
+                applied.close();
+                unusablePreparedValue = height + ":" + currentView;
+                log.warn("Not proposing at height {} view {}: the prepared value re-executes to another value at "
+                        + "this view", height, currentView);
+                if (System.currentTimeMillis() - heightStartedAt > currentRoundTimeoutMs()) {
+                    broadcastTimeout(height, currentView + 1);
+                }
+                return;
+            }
             byte[] blockHash;
             try {
                 blockHash = AppBlockCodec.blockHash(block);
@@ -1069,19 +1108,73 @@ public final class AppChainEngine implements AutoCloseable {
         if (highest == null) {
             return null;
         }
-        byte[] encoded = ledger.metaBytes("consensus_prepared_value_" + height);
-        if (encoded == null) {
-            return null;
-        }
-        AppBlock prepared = AppBlockCodec.deserializeCanonical(encoded, proposalMaxBytes);
-        if (!Arrays.equals(AppBlockCodec.blockHash(prepared), highest.blockHash())) {
-            throw new IllegalStateException("Persisted prepared value does not match new-view QC");
+        AppBlock prepared = heldPreparedValue(height, highest);
+        if (prepared == null) {
+            // doProposeTick skips proposing in this case; a fresh value here would violate the new view.
+            throw new IllegalStateException("New-view prepared value is not held locally");
         }
         return new AppBlock(AppBlock.BLOCK_VERSION, prepared.chainId(), prepared.height(),
                 prepared.consensusContextDigest(), currentView, prepared.prevHash(),
                 prepared.l1Slot(), prepared.l1BlockHash(), prepared.timestamp(),
                 prepared.messagesRoot(), prepared.stateRoot(), prepared.messages(),
                 signer.publicKey(), currentJustification, FinalityCert.empty());
+    }
+
+    /** Whether the installed new view certifies a prepared value this member does not hold. */
+    private boolean preparedValueMissing(long height) {
+        if (currentView == 0 || currentJustification.length == 0) {
+            return false;
+        }
+        CertifiedConsensusCodec.QuorumCertificate highest =
+                highestPrepared(CertifiedConsensusCodec.decodeNewView(currentJustification));
+        return highest != null && heldPreparedValue(height, highest) == null;
+    }
+
+    /**
+     * A held body of the certificate's value, else null: the stored prepared value, or else the proposal this member
+     * vote-locked. A member that voted for the value but missed its prepared certificate holds only the lock. Both
+     * are matched by value hash, not block hash: a body may come from a lower view than the certificate, and the
+     * re-proposal is rebuilt at the current view anyway, so view, proposer and justification do not matter.
+     */
+    private AppBlock heldPreparedValue(long height, CertifiedConsensusCodec.QuorumCertificate highest) {
+        byte[] encoded = ledger.metaBytes("consensus_prepared_value_" + height);
+        if (encoded != null) {
+            AppBlock prepared = null;
+            try {
+                prepared = AppBlockCodec.deserializeCanonical(encoded, proposalMaxBytes);
+            } catch (RuntimeException undecodable) {
+                // Not held, like an undecodable vote lock: fall through to the lock, else time out.
+                if (undecodablePreparedValueLogged != height) {
+                    undecodablePreparedValueLogged = height;
+                    log.warn("The stored prepared value at height {} cannot be decoded; it is not used", height);
+                }
+            }
+            if (prepared != null && Arrays.equals(AppBlockCodec.valueHash(prepared), highest.valueHash())) {
+                return prepared;
+            }
+        }
+        Optional<byte[]> locked = ledger.voteLockEnvelope(height);
+        if (locked.isEmpty()) {
+            return null;
+        }
+        AppBlock proposal;
+        try {
+            AppMessage envelope = ConsensusCodec.decodeEnvelope(locked.get());
+            if (!ConsensusCodec.TOPIC_PROPOSE.equals(envelope.getTopic())) {
+                return null;
+            }
+            proposal = AppBlockCodec.deserializeCanonical(envelope.getBody(), proposalMaxBytes);
+        } catch (RuntimeException undecodable) {
+            // Not held: the leader times out rather than failing every tick on the same record.
+            if (undecodableLockLogged != height) {
+                undecodableLockLogged = height;
+                log.warn("The vote-locked proposal at height {} cannot be decoded; it is not used as the "
+                        + "prepared value", height);
+            }
+            return null;
+        }
+        return proposal.height() == height
+                && Arrays.equals(AppBlockCodec.valueHash(proposal), highest.valueHash()) ? proposal : null;
     }
 
     /**
@@ -1138,6 +1231,7 @@ public final class AppChainEngine implements AutoCloseable {
 
     private void doHandleConsensusMessage(AppMessage message) {
         try {
+            reconcileWithDurableTip();
             switch (message.getTopic()) {
                 case ConsensusCodec.TOPIC_PROPOSE -> handleProposal(message);
                 case ConsensusCodec.TOPIC_PREPARE -> handlePrepare(message);
@@ -1280,11 +1374,14 @@ public final class AppChainEngine implements AutoCloseable {
         // Every message inside the block must be a valid, member-signed envelope
         // whose body is within the per-message limit (the DoS guard now lives
         // here so the transport frame limit can be relaxed for whole-block
-        // proposals — block-bytes fix).
+        // proposals — block-bytes fix). A re-proposed prepared value is exempt
+        // from message expiry, as from the clock-skew rules above: its messages
+        // were live when it was first voted, and a quorum certified it since.
         long now = System.currentTimeMillis() / 1000;
+        boolean checkExpiry = recovery != RecoveryProposal.PREPARED_VALUE;
         for (AppMessage message : block.messages()) {
             if (!validFinalizedMessageProfile(message)
-                    || !message.hasValidMessageId() || message.isExpired(now)
+                    || !message.hasValidMessageId() || (checkExpiry && message.isExpired(now))
                     || !verifyMemberSignature(message, block.height())) {
                 log.warn("Proposal contains an invalid message at height {} — rejecting block",
                         block.height());
@@ -1406,7 +1503,17 @@ public final class AppChainEngine implements AutoCloseable {
         if (stored.isEmpty()) {
             return; // pre-008.2 lock — nothing to re-gossip (legacy restart artifact)
         }
-        AppMessage envelope = ConsensusCodec.decodeEnvelope(stored.get());
+        AppMessage envelope;
+        try {
+            envelope = ConsensusCodec.decodeEnvelope(stored.get());
+        } catch (RuntimeException undecodable) {
+            // Skip the re-gossip but keep the lock; the caller's timeout check still runs, so the view can advance.
+            if (undecodableLockLogged != height) {
+                undecodableLockLogged = height;
+                log.warn("The vote-locked proposal at height {} cannot be decoded; it is not re-gossiped", height);
+            }
+            return;
+        }
         if (envelope.isExpired(System.currentTimeMillis() / 1000)) {
             log.warn("Locked proposal at height {} has expired — partial round cannot be "
                     + "re-gossiped (see the rotation runbook)", height);
@@ -1464,6 +1571,14 @@ public final class AppChainEngine implements AutoCloseable {
             if (now - ownTimeoutSentAt >= currentRoundTimeoutMs()) {
                 ownTimeoutSentAt = now;
                 broadcast.apply(ConsensusCodec.TOPIC_TIMEOUT, CertifiedConsensusCodec.encodeTimeout(own.timeout()));
+                // If the collected votes already form a quorum, an earlier install of this view failed (its write
+                // did not persist). Retry it here: no further vote may arrive when this member's own vote completed
+                // the quorum.
+                maybeInstallNewView(height, targetView);
+                // Also re-send the installed view's NewView. A member still in a view far behind drops this
+                // timeout beyond its future-view lead and, with no work of its own, sends no stale timeout that
+                // would draw the NewView in reply. The NewView itself may move it past the lead.
+                resendInstalledNewView();
             }
             return;
         }
@@ -1475,9 +1590,14 @@ public final class AppChainEngine implements AutoCloseable {
                 height, targetView, context, prepared, new byte[0], signer.sign(digest));
         CertifiedConsensusCodec.SignedTimeout signed =
                 new CertifiedConsensusCodec.SignedTimeout(signer.publicKey(), timeout);
-        // Durable first: the commit gate reads this record, so the in-memory vote must never exist without it.
-        ledger.metaPutBytesSync("consensus_timeout_" + height + "_" + targetView
-                + "_" + signer.publicKeyHex(), CertifiedConsensusCodec.encodeTimeout(timeout));
+        // Durable first: the commit gate reads these records, so the in-memory vote must never exist without them.
+        // The high-water mark of this member's timeout targets at this height is written in the same batch.
+        Map<String, byte[]> records = new LinkedHashMap<>();
+        records.put(timeoutKey(height, targetView), CertifiedConsensusCodec.encodeTimeout(timeout));
+        if (targetView > timeoutHighWater(height)) {
+            records.put(timeoutHighWaterKey(height), ByteBuffer.allocate(Long.BYTES).putLong(targetView).array());
+        }
+        ledger.metaPutBytesAllSync(records);
         collected.put(signer.publicKeyHex(), signed);
         broadcast.apply(ConsensusCodec.TOPIC_TIMEOUT,
                 CertifiedConsensusCodec.encodeTimeout(timeout));
@@ -1514,7 +1634,7 @@ public final class AppChainEngine implements AutoCloseable {
             respondWithKnownFinality(envelope, timeout);
             return;
         }
-        if (timeout.height() != expectedHeight || timeout.targetView() <= currentView
+        if (timeout.height() != expectedHeight
                 || timeout.targetView() > currentView + maxFutureViewLead
                 || !Arrays.equals(timeout.contextDigest(),
                 consensusContextProvider.apply(expectedHeight))) {
@@ -1530,6 +1650,12 @@ public final class AppChainEngine implements AutoCloseable {
                 || !validReferencedFinality(timeout)) {
             return;
         }
+        if (timeout.targetView() <= currentView) {
+            // The sender has not installed a view this member already has. Members stop re-sending their timeouts
+            // once their view installs, so without a reply it could stay behind for good.
+            resendInstalledNewView();
+            return;
+        }
         CertifiedConsensusCodec.QuorumCertificate finality = referencedFinality(timeout);
         if (finality != null && adoptFinality(finality)) {
             return;
@@ -1538,6 +1664,19 @@ public final class AppChainEngine implements AutoCloseable {
                 .putIfAbsent(voter,
                         new CertifiedConsensusCodec.SignedTimeout(envelope.getSender(), timeout));
         maybeInstallNewView(timeout.height(), timeout.targetView());
+    }
+
+    /** Re-broadcast the installed view's NewView certificate in a fresh envelope, at most once per round timeout. */
+    private void resendInstalledNewView() {
+        if (currentJustification.length == 0) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - newViewResentAt < currentRoundTimeoutMs()) {
+            return;
+        }
+        newViewResentAt = now;
+        broadcast.apply(ConsensusCodec.TOPIC_NEW_VIEW, currentJustification.clone());
     }
 
     private void respondWithKnownFinality(AppMessage envelope,
@@ -1650,7 +1789,11 @@ public final class AppChainEngine implements AutoCloseable {
     private void handleNewView(AppMessage envelope) {
         CertifiedConsensusCodec.NewViewCertificate certificate =
                 CertifiedConsensusCodec.decodeNewView(envelope.getBody());
-        if (validateNewView(certificate)) {
+        // A full NewView quorum certificate may advance this member past the future-view lead limit: a member that
+        // fell behind by more than the lead can only catch up this way. The limit still bounds single timeout votes
+        // and proposals, which no quorum vouches for.
+        if (certificate.height() == ledger.tipHeight() + 1 && certificate.targetView() >= currentView
+                && validateNewViewEvidence(certificate)) {
             CertifiedConsensusCodec.QuorumCertificate finality = highestFinality(certificate);
             if (finality != null) {
                 adoptFinality(finality);
@@ -1751,13 +1894,10 @@ public final class AppChainEngine implements AutoCloseable {
         if (highest == null) {
             return RecoveryProposal.FRESH_VALUE;
         }
-        boolean samePreparedValue = Arrays.equals(highest.valueHash(), AppBlockCodec.valueHash(block));
-        byte[] encoded = ledger.metaBytes("consensus_prepared_value_" + block.height());
-        if (encoded != null) {
-            AppBlock prepared = AppBlockCodec.deserializeCanonical(encoded, proposalMaxBytes);
-            samePreparedValue &= Arrays.equals(AppBlockCodec.blockHash(prepared), highest.blockHash());
-        }
-        return samePreparedValue ? RecoveryProposal.PREPARED_VALUE : RecoveryProposal.INVALID;
+        // The certificate is verified, so its value hash alone decides. A locally stored body may be from a lower
+        // view than the certificate and must not veto a valid re-proposal.
+        return Arrays.equals(highest.valueHash(), AppBlockCodec.valueHash(block))
+                ? RecoveryProposal.PREPARED_VALUE : RecoveryProposal.INVALID;
     }
 
     /** The chain generation id every topic statement binds (ADR app-layer/039 D7), lowercase hex. */
@@ -1852,13 +1992,15 @@ public final class AppChainEngine implements AutoCloseable {
             return;
         }
         CertifiedConsensusCodec.QuorumCertificate highest = highestPrepared(certificate);
+        // Durable first: if the write fails, this member keeps its old view and round, and retries on the next
+        // timeout or NewView. It never runs in a view that a restart would not restore.
+        ledger.metaPutAllSync(Map.of("consensus_current_height", certificate.height(),
+                        "consensus_current_view", certificate.targetView()),
+                Map.of("consensus_current_justification", encoded));
         discardRound();
         currentView = certificate.targetView();
         currentJustification = encoded.clone();
         heightStartedAt = System.currentTimeMillis();
-        ledger.metaPutAll(Map.of("consensus_current_height", certificate.height(),
-                        "consensus_current_view", currentView),
-                Map.of("consensus_current_justification", encoded));
         log.info("Installed certified app-chain view {} at height {}; leader={}",
                 currentView, certificate.height(), leaderFor(certificate.height(), currentView));
     }
@@ -1936,12 +2078,7 @@ public final class AppChainEngine implements AutoCloseable {
                 CertifiedConsensusCodec.Phase.PREPARE, height, pendingRound.block.view(),
                 pendingRound.block.consensusContextDigest(), pendingRound.blockHash,
                 AppBlockCodec.valueHash(pendingRound.block), signatures);
-        pendingRound.preparedQc = qc;
-        ledger.metaPutBytesSync("consensus_highest_prepared_" + height,
-                CertifiedConsensusCodec.encodeQc(qc));
-        ledger.metaPutBytesSync("consensus_prepared_value_" + height,
-                AppBlockCodec.serialize(pendingRound.block));
-        blockPreparedHook.accept(pendingRound.block);
+        recordPrepared(qc);
         broadcast.apply(ConsensusCodec.TOPIC_PREPARED, CertifiedConsensusCodec.encodeQc(qc));
         enterCommit(qc);
     }
@@ -1956,13 +2093,20 @@ public final class AppChainEngine implements AutoCloseable {
                 || !verifyQc(qc)) {
             return;
         }
-        pendingRound.preparedQc = qc;
-        ledger.metaPutBytesSync("consensus_highest_prepared_" + qc.height(),
-                CertifiedConsensusCodec.encodeQc(qc));
-        ledger.metaPutBytesSync("consensus_prepared_value_" + qc.height(),
-                AppBlockCodec.serialize(pendingRound.block));
-        blockPreparedHook.accept(pendingRound.block);
+        recordPrepared(qc);
         enterCommit(qc);
+    }
+
+    /**
+     * Persist the prepared certificate and its value in one synchronous batch, then record the certificate in the
+     * round. A failed write leaves neither: a certificate whose value is missing could not be re-proposed later.
+     */
+    private void recordPrepared(CertifiedConsensusCodec.QuorumCertificate qc) {
+        ledger.metaPutBytesAllSync(Map.of(
+                "consensus_highest_prepared_" + qc.height(), CertifiedConsensusCodec.encodeQc(qc),
+                "consensus_prepared_value_" + qc.height(), AppBlockCodec.serialize(pendingRound.block)));
+        pendingRound.preparedQc = qc;
+        blockPreparedHook.accept(pendingRound.block);
     }
 
     private void enterCommit(CertifiedConsensusCodec.QuorumCertificate qc) {
@@ -1971,8 +2115,8 @@ public final class AppChainEngine implements AutoCloseable {
             return;
         }
         if (timedOutView(round.block.height(), round.block.view())) {
-            // A timeout already signed for this view may carry no prepared certificate, so a NewView built on it
-            // can admit a fresh value. Committing here as well could finalize this value alongside that fresh one.
+            // A timeout already signed for this view or a later one may carry no prepared certificate, so a NewView
+            // built on it can admit a fresh value. Committing here as well could finalize this value alongside it.
             // The prepared certificate stays recorded; the round still finalizes from the other members' commits.
             log.info("Not signing a commit at height {} view {}: this member has timed out that view",
                     round.block.height(), round.block.view());
@@ -1987,10 +2131,78 @@ public final class AppChainEngine implements AutoCloseable {
         maybeFinalize();
     }
 
-    /** Whether this member has durably signed a timeout leaving {@code view} at {@code height}. */
+    /**
+     * Whether this member has durably signed a timeout at {@code height} for any view above {@code view}. A member
+     * whose view install was lost restarts in an earlier view, so checking only {@code view + 1} is not enough. The
+     * exact {@code view + 1} record also covers timeouts written before the high-water mark existed.
+     */
     private boolean timedOutView(long height, long view) {
-        return ledger.metaBytes("consensus_timeout_" + height + "_" + (view + 1)
-                + "_" + signer.publicKeyHex()) != null;
+        return timeoutHighWater(height) > view || ledger.metaBytes(timeoutKey(height, view + 1)) != null;
+    }
+
+    private String timeoutKey(long height, long targetView) {
+        return "consensus_timeout_" + height + "_" + targetView + "_" + signer.publicKeyHex();
+    }
+
+    /** Kept under the {@code consensus_timeout_<height>_} prefix, so a cleanup of that height's timeouts removes it. */
+    private String timeoutHighWaterKey(long height) {
+        return "consensus_timeout_" + height + "_high_" + signer.publicKeyHex();
+    }
+
+    /**
+     * Raise the high-water mark to the highest target among this member's own timeout records at the open height.
+     * A store written before the mark existed may hold a timeout toward a higher view with no record for
+     * {@code view + 1}; the commit gate would miss it. Runs at construction, before this member votes.
+     */
+    private void restoreTimeoutHighWater(long height) {
+        long highest = highestOwnTimeoutTarget(ledger, height, signer.publicKeyHex(), TIMEOUT_SCAN_PAGE_SIZE);
+        if (highest > timeoutHighWater(height)) {
+            ledger.metaPutBytesSync(timeoutHighWaterKey(height),
+                    ByteBuffer.allocate(Long.BYTES).putLong(highest).array());
+            log.info("Restored the timeout high-water mark at height {} to view {}", height, highest);
+        }
+    }
+
+    /**
+     * The highest target among {@code signerHex}'s timeout records at {@code height}, 0 when none. The records are
+     * scanned a page at a time, so no number of them at one open height can fail a restart.
+     */
+    static long highestOwnTimeoutTarget(AppLedgerStore ledger, long height, String signerHex, int pageSize) {
+        String prefix = "consensus_timeout_" + height + "_";
+        String suffix = "_" + signerHex;
+        long highest = 0;
+        String after = null;
+        Map<String, byte[]> page;
+        do {
+            page = ledger.metaEntriesAfter(prefix, after, pageSize);
+            for (String key : page.keySet()) {
+                after = key;
+                if (!key.endsWith(suffix)) {
+                    continue;
+                }
+                String target = key.substring(prefix.length(), key.length() - suffix.length());
+                if (!target.isEmpty() && target.chars().allMatch(Character::isDigit)) {
+                    try {
+                        highest = Math.max(highest, Long.parseLong(target));
+                    } catch (NumberFormatException outOfRange) {
+                        // Above Long.MAX_VALUE: not a view this member could have timed out toward.
+                    }
+                }
+            }
+        } while (page.size() == pageSize);
+        return highest;
+    }
+
+    /** The highest view this member has durably timed out toward at {@code height}; 0 when none. */
+    private long timeoutHighWater(long height) {
+        byte[] stored = ledger.metaBytes(timeoutHighWaterKey(height));
+        if (stored == null) {
+            return 0;
+        }
+        if (stored.length != Long.BYTES) {
+            throw new IllegalStateException("Invalid persisted timeout high-water mark at height " + height);
+        }
+        return ByteBuffer.wrap(stored).getLong();
     }
 
     private void handleCommit(AppMessage envelope) {
@@ -2143,28 +2355,78 @@ public final class AppChainEngine implements AutoCloseable {
             throw new IllegalStateException("Finalized app block exceeds block.max-bytes after cert");
         }
         pendingRound = null;
-        deferredProposals.clear(); // height advances — held l1-ref deferrals are moot
-        currentView = 0;
-        currentJustification = new byte[0];
-        heightStartedAt = System.currentTimeMillis();
-        timeoutVotes.clear();
         try (AppliedBlock applied = round.applied) {
             ledger.stageFx(applied.batch, finalBlock.height(), applied.systemInputs.effects());
             ledger.stageObservations(applied.batch, finalBlock.height(), applied.systemInputs.observations());
             blockCommitHook.accept(finalBlock, applied.batch);
             ledger.commitBlock(finalBlock, round.blockHash, applied.stateCommit, applied.batch,
                     governanceWrites(finalBlock));
+        } catch (RuntimeException | Error failure) {
+            reconcileAfterFailedCommit(failure);
+            throw failure;
         }
-        pool.remove(finalBlock.messages());
+        // Only once the block is durable, as on the catch-up path: a failed write leaves this member in its view
+        // with its timeout votes, so it can still time out toward a view a peer answers with the finality evidence.
+        finishHeight(finalBlock, round.blockHash);
+    }
+
+    /**
+     * Finish {@code block}'s height once it is the durable tip: start the next height in view 0, with no
+     * justification, timeout votes or deferred proposals and without the block's messages in the pool, then tell
+     * the finalized listener. {@link #viewHeight} passes each height once, so the listener sees each block once.
+     */
+    private void finishHeight(AppBlock block, byte[] blockHash) {
+        deferredProposals.clear(); // height advances — held l1-ref deferrals are moot
+        currentView = 0;
+        currentJustification = new byte[0];
+        heightStartedAt = System.currentTimeMillis();
+        timeoutVotes.clear();
+        pool.remove(block.messages());
+        viewHeight = block.height() + 1;
         BiConsumer<AppBlock, byte[]> callback = onBlockFinalized;
         if (callback != null) {
             try {
-                callback.accept(finalBlock, round.blockHash);
+                callback.accept(block, blockHash);
             } catch (Throwable e) {
                 log.warn("onBlockFinalized callback failed (errorType={})",
                         callbackFailureType(e));
                 rethrowIfJvmFatal(e);
             }
+        }
+    }
+
+    /**
+     * Self-heal: finish every durable height the view state still belongs to. A commit can fail after its durable
+     * write (in its verification, say) and the check after it can fail too; left in the old height's view, this
+     * member would answer peers for a height it has finished and never join the next, and a redelivered block is
+     * skipped as already held. Runs before each tick, consensus message and catch-up block, and right after a
+     * failed commit.
+     */
+    private void reconcileWithDurableTip() {
+        long tip = ledger.tipHeight();
+        // No hash comparison is needed: commitBlockWrites is the only writer of the tip, so a height at or below it
+        // is durable, and its stored block is the one finalized there.
+        if (viewHeight > tip) {
+            return;
+        }
+        if (pendingRound != null && pendingRound.block.height() <= tip) {
+            discardRound();
+        }
+        while (viewHeight <= tip) {
+            long height = viewHeight;
+            AppBlock block = ledger.block(height).orElseThrow(() ->
+                    new IllegalStateException("Finalized app block is unavailable at height " + height));
+            log.warn("Finishing height {}: its block is durable although its commit reported a failure", height);
+            finishHeight(block, AppBlockCodec.blockHash(block));
+        }
+    }
+
+    /** Reconcile right after a failed commit; the caller rethrows {@code failure}, which keeps any new failure. */
+    private void reconcileAfterFailedCommit(Throwable failure) {
+        try {
+            reconcileWithDurableTip();
+        } catch (RuntimeException unreadable) {
+            failure.addSuppressed(unreadable);
         }
     }
 

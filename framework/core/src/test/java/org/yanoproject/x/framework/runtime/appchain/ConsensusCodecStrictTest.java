@@ -1,5 +1,6 @@
 package org.yanoproject.x.framework.runtime.appchain;
 
+import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
 import org.junit.jupiter.api.Test;
 import org.yanoproject.x.framework.api.appchain.AppChainConfig;
 
@@ -33,6 +34,23 @@ class ConsensusCodecStrictTest {
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> ConsensusCodec.decodeCertNotice(
                 withNonMinimalFirstUnsigned(encoded)))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void persistedEnvelopeCarriesAMaximalProposal() {
+        byte[] body = new byte[ConsensusCodec.MAX_PERSISTED_PROPOSAL_BYTES];
+        assertThat(body.length).as("a maximal proposal exceeds the per-message limit")
+                .isGreaterThan(AppChainConfig.MAX_MESSAGE_BYTES);
+        AppMessage envelope = new AppMessage(AppMessage.ENVELOPE_VERSION, fill(32, 0x11), "chain",
+                ConsensusCodec.TOPIC_PROPOSE, fill(32, 0x22), 1, 2, body, 1, fill(64, 0x44));
+
+        AppMessage decoded = ConsensusCodec.decodeEnvelope(ConsensusCodec.encodeEnvelope(envelope));
+
+        assertThat(decoded.getBody()).hasSize(body.length);
+        AppMessage oversized = new AppMessage(AppMessage.ENVELOPE_VERSION, fill(32, 0x11), "chain",
+                ConsensusCodec.TOPIC_PROPOSE, fill(32, 0x22), 1, 2, new byte[body.length + 1], 1, fill(64, 0x44));
+        assertThatThrownBy(() -> ConsensusCodec.decodeEnvelope(ConsensusCodec.encodeEnvelope(oversized)))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
