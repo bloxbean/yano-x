@@ -2,8 +2,9 @@
 cel = "0.14.0"
 yaci = "0.5.0-pre17"
 cardano-client-lib = "0.8.0-pre8"
-# Temporary (ADR-067 M1b): the MPF batch update from cardano-client-lib PR #764, built locally, until CCL releases it.
-cardano-client-mpf-batch = "0.8.0-pre9-mpfbatch-SNAPSHOT"
+# Temporary (ADR-067 M1b): the MPF batch update (cardano-client-lib PR #764) from the BloxBean snapshot repository,
+# until a cardano-client-lib release contains it.
+cardano-client-mpf-batch = "0.8.0-pre9-SNAPSHOT"
 julc="0.1.0-pre22"
 zeroj = "0.1.0-pre13"
 bouncycastle = "1.84"
