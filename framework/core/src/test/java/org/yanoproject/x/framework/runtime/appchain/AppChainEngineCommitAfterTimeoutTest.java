@@ -186,10 +186,13 @@ class AppChainEngineCommitAfterTimeoutTest {
             engines[B].proposeTick();
             engines[C].proposeTick();
             Thread.sleep(50);
-            deliverSince(B, C, fromB);
-            deliverSince(C, B, fromC);
-            fromB = outbox.get(B).size();
-            fromC = outbox.get(C).size();
+            // Snapshot the ends first, so an envelope sent while delivering is picked up next round.
+            int toB = outbox.get(B).size();
+            int toC = outbox.get(C).size();
+            deliverRange(B, C, fromB, toB);
+            deliverRange(C, B, fromC, toC);
+            fromB = toB;
+            fromC = toC;
             leftB |= leftViewZero(B);
             leftC |= leftViewZero(C);
         }
@@ -265,6 +268,13 @@ class AppChainEngineCommitAfterTimeoutTest {
     }
 
     /** Everything {@code from} sent since {@code index}: delivery has resumed. */
+    private void deliverRange(int from, int to, int start, int end) {
+        List<AppMessage> sent = outbox.get(from);
+        for (AppMessage envelope : new ArrayList<>(sent.subList(start, end))) {
+            engines[to].onConsensusMessage(envelope);
+        }
+    }
+
     private void deliverSince(int from, int to, int index) {
         List<AppMessage> sent = outbox.get(from);
         for (AppMessage envelope : new ArrayList<>(sent.subList(index, sent.size()))) {
