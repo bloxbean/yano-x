@@ -162,6 +162,11 @@ public final class AppChainEngine implements AutoCloseable {
     private long newViewResentAt;
     /** The (height, view) whose missing prepared value was last logged, so the leader logs it once per view. */
     private String missingPreparedValueLogged = "";
+    /**
+     * The (height, view) whose recovered value failed locally at this leader (re-execution to another state root, or
+     * an execution failure). The leader does not retry it every tick; it times out like a follower.
+     */
+    private String faultedRecoveredValue = "";
     /** The height whose undecodable vote-lock envelope was last logged. */
     private long undecodableLockLogged = -1;
     /** The height whose undecodable stored prepared value was last logged. */
@@ -814,7 +819,9 @@ public final class AppChainEngine implements AutoCloseable {
                     : signer.publicKeyHex().equalsIgnoreCase(leaderFor(height, currentView));
             AppBlock reproposal = null;
             CertifiedConsensusCodec.QuorumCertificate requiredValue = localLeader ? installedPreparedQc() : null;
-            if (requiredValue != null) {
+            if (requiredValue != null && faultedRecoveredValue.equals(height + ":" + currentView)) {
+                localLeader = false; // logged when the fault occurred
+            } else if (requiredValue != null) {
                 // ADR-068 D3: the new view requires the prepared value, re-proposed with its exact origin bytes. A
                 // leader that holds neither the stored value nor its vote-locked proposal never builds a fresh value
                 // (every follower would reject it); it times out like a follower instead.
@@ -836,7 +843,10 @@ public final class AppChainEngine implements AutoCloseable {
                 return;
             }
             if (reproposal != null) {
-                repropose(height, reproposal);
+                if (!repropose(height, reproposal)
+                        && System.currentTimeMillis() - heightStartedAt > currentRoundTimeoutMs()) {
+                    broadcastTimeout(height, currentView + 1);
+                }
                 return;
             }
 
@@ -871,17 +881,18 @@ public final class AppChainEngine implements AutoCloseable {
                 return;
             }
             AppBlock candidate = buildCandidateBlock(height, prevHash, l1Ref, timestamp, candidates);
-            String floorViolation = governedFloorViolation(candidate);
-            if (floorViolation != null) {
-                // Every follower refuses such a block, so leave out the membership commands; the change never
-                // activates while it would break the floor.
-                List<AppMessage> governance = candidates.stream()
-                        .filter(message -> GovernedMembership.TOPIC.equals(message.getTopic())).toList();
-                pool.remove(governance);
-                log.warn("Dropping {} governed membership command(s) at height {}: the change would break the "
-                        + "reserve floor ({})", governance.size(), height, floorViolation);
-                candidates = candidates.stream()
-                        .filter(message -> !GovernedMembership.TOPIC.equals(message.getTopic())).toList();
+            // Every follower refuses a block activating a governed change that breaks the reserve floor, so leave out
+            // the approvals of exactly that command; other governance commands stay.
+            for (Set<String> breakingNow = floorBreakingCommands(candidate); !breakingNow.isEmpty();
+                 breakingNow = floorBreakingCommands(candidate)) {
+                Set<String> breaking = breakingNow;
+                List<AppMessage> dropped = candidates.stream().filter(message ->
+                        GovernedMembership.TOPIC.equals(message.getTopic())
+                                && breaking.contains(HexUtil.encodeHexString(message.getBody()))).toList();
+                pool.remove(dropped);
+                log.warn("Dropping {} approval(s) of {} governed membership command(s) at height {}: the change "
+                        + "would break the reserve floor", dropped.size(), breaking.size(), height);
+                candidates = candidates.stream().filter(message -> !dropped.contains(message)).toList();
                 if (candidates.isEmpty()) {
                     return;
                 }
@@ -1169,22 +1180,23 @@ public final class AppChainEngine implements AutoCloseable {
     }
 
     /**
-     * ADR-068 D11 live membership rule: the reserve-floor violation of a governed membership change {@code block}
-     * would activate, or null. Every member decides alike from the committed governance state and membership.
+     * ADR-068 D11 live membership rule: the governed membership commands (hex of their bodies) whose activation in
+     * {@code block} would break the reserve floor. Every member decides alike from the committed governance state and
+     * membership.
      */
-    private String governedFloorViolation(AppBlock block) {
+    private Set<String> floorBreakingCommands(AppBlock block) {
         GovernedMembership current = governance;
         if (current == null || block.messages().stream()
                 .noneMatch(message -> GovernedMembership.TOPIC.equals(message.getTopic()))) {
-            return null;
+            return Set.of();
         }
-        for (GovernedMembership.EpochEffect effect : current.simulateActivations(block)) {
-            String violation = reserveFloorViolation(config, effect.members().size());
-            if (violation != null) {
-                return violation;
+        Set<String> breaking = new java.util.LinkedHashSet<>();
+        for (GovernedMembership.Activation activation : current.simulateActivations(block)) {
+            if (reserveFloorViolation(config, activation.effect().members().size()) != null) {
+                breaking.add(activation.commandHex());
             }
         }
-        return null;
+        return breaking;
     }
 
     /** ADR-068 D11: the largest re-proposal body, the origin block bound plus the framing {@code W}. */
@@ -1233,7 +1245,11 @@ public final class AppChainEngine implements AutoCloseable {
      * the installed NewView. The round votes in the current view; the block keeps its origin view, proposer and
      * justification, so the value keeps its one block hash.
      */
-    private void repropose(long height, AppBlock block) {
+    /**
+     * @return true when the re-proposal went out; false when this leader does not re-propose this tick (its own
+     *         lock, its L1 view or a local fault), in which case it times out like a follower at the view deadline
+     */
+    private boolean repropose(long height, AppBlock block) {
         byte[] blockHash = AppBlockCodec.blockHash(block);
         Optional<AppLedgerStore.PrepareVoteLock> lock = ledger.prepareVoteLock(height);
         if (lock.isPresent() && (lock.get().view() > currentView || lock.get().view() == currentView
@@ -1241,18 +1257,43 @@ public final class AppChainEngine implements AutoCloseable {
             splitVotesObserved.incrementAndGet();
             log.warn("Not re-proposing at height {} view {}: durable lock at view {}", height, currentView,
                     lock.get().view());
-            return;
+            return false;
         }
-        AppliedBlock applied = applyBlock(block);
+        // The leader runs the exact-value L1 rules its followers run (ADR-068 D3) before it locks or signs:
+        // MISMATCH means it does not re-propose; AHEAD means it waits for its L1 view.
+        AppBlockExecutionContext executionContext = executionContext(block, "Re-proposal");
+        L1RefVerdict l1 = executionContext == null ? L1RefVerdict.MISMATCH
+                : recoveredValueL1Verdict(block, tipBlock(), executionContext);
+        if (l1 == L1RefVerdict.AHEAD) {
+            log.debug("Not re-proposing at height {} view {} yet: its L1 evidence is ahead of the local L1 view",
+                    height, currentView);
+            return false;
+        }
+        if (l1 == L1RefVerdict.MISMATCH) {
+            String logged = height + ":" + currentView;
+            if (!logged.equals(missingPreparedValueLogged)) {
+                missingPreparedValueLogged = logged;
+                log.warn("Not re-proposing at height {} view {}: the prepared value contradicts this member's L1 "
+                        + "view", height, currentView);
+            }
+            return false;
+        }
+        AppliedBlock applied;
+        try {
+            applied = applyBlock(block, executionContext);
+        } catch (RuntimeException failure) {
+            faultedRecoveredValue = height + ":" + currentView;
+            log.error("Not re-proposing at height {} view {}: re-executing the prepared value failed here "
+                    + "(errorType={})", height, currentView, callbackFailureType(failure));
+            return false;
+        }
         if (!Arrays.equals(applied.block.stateRoot(), block.stateRoot())) {
             // Execution never sees view, proposer or certificate of the recovered block, so this is a local fault.
             applied.close();
+            faultedRecoveredValue = height + ":" + currentView;
             log.error("Not re-proposing at height {} view {}: the prepared value re-executes to another state root "
                     + "here", height, currentView);
-            if (System.currentTimeMillis() - heightStartedAt > currentRoundTimeoutMs()) {
-                broadcastTimeout(height, currentView + 1);
-            }
-            return;
+            return false;
         }
         PendingRound round = publishPendingRound(block, blockHash, applied, currentView);
         blockInFlightHook.accept(block);
@@ -1270,6 +1311,7 @@ public final class AppChainEngine implements AutoCloseable {
                 height, currentView, block.view(), HexUtil.encodeHexString(blockHash));
         broadcastCertifiedVote(CertifiedConsensusCodec.Phase.PREPARE, round);
         maybePrepare();
+        return true;
     }
 
     /**
@@ -1471,7 +1513,7 @@ public final class AppChainEngine implements AutoCloseable {
                     + "— rejecting", maxForwardSkewMs, block.height());
             return;
         }
-        if (!verifyProposalL1Ref(envelope, block, parent, false)) {
+        if (!verifyProposalL1Ref(envelope, block, parent)) {
             return;
         }
         // Every message inside the block must be a valid, member-signed envelope
@@ -1495,16 +1537,16 @@ public final class AppChainEngine implements AutoCloseable {
         }
         AppBlock executionBlock = block.withCert(FinalityCert.empty());
         AppBlockExecutionContext executionContext = executionContext(executionBlock, "Proposal");
-        if (executionContext == null || !verifyProposalObservations(envelope, executionContext, false)) {
+        if (executionContext == null || !verifyProposalObservations(envelope, executionContext)) {
             return;
         }
         if (!verifySenderSeqs(block, "Proposal")) {
             return;
         }
-        String floorViolation = governedFloorViolation(block);
-        if (floorViolation != null) {
+        Set<String> floorBreaking = floorBreakingCommands(block);
+        if (!floorBreaking.isEmpty()) {
             log.warn("Proposal at height {} activates a governed membership change that breaks the reserve floor "
-                    + "— not voting ({})", block.height(), floorViolation);
+                    + "— not voting ({} command(s))", block.height(), floorBreaking.size());
             return;
         }
 
@@ -1684,12 +1726,19 @@ public final class AppChainEngine implements AutoCloseable {
         }
         // 8. L1 reference and observations, under the exact-value rules (no forward skew or expiry; UNKNOWN is
         // accepted on the strength of the prepared QC, AHEAD defers, MISMATCH rejects).
-        if (!verifyProposalL1Ref(envelope, block, parent, true)) {
-            return;
-        }
         AppBlock executionBlock = block.withCert(FinalityCert.empty());
         AppBlockExecutionContext executionContext = executionContext(executionBlock, "Re-proposal");
-        if (executionContext == null || !verifyProposalObservations(envelope, executionContext, true)) {
+        if (executionContext == null) {
+            return;
+        }
+        L1RefVerdict l1 = recoveredValueL1Verdict(block, parent, executionContext);
+        if (l1 == L1RefVerdict.AHEAD) {
+            deferAheadOfL1(envelope, block, "L1 evidence");
+            return;
+        }
+        if (l1 == L1RefVerdict.MISMATCH) {
+            deferredProposals.remove(envelope.getMessageIdHex());
+            log.warn("Re-proposal at height {} contradicts this member's L1 view — rejecting", height);
             return;
         }
         Optional<AppLedgerStore.PrepareVoteLock> lock = ledger.prepareVoteLock(height);
@@ -2998,8 +3047,7 @@ public final class AppChainEngine implements AutoCloseable {
      */
     private boolean verifyProposalObservations(
             AppMessage envelope,
-            AppBlockExecutionContext executionContext,
-            boolean certifiedValue
+            AppBlockExecutionContext executionContext
     ) {
         AppBlock block = executionContext.block();
         ObservationValidator validator = observationValidator;
@@ -3013,11 +3061,8 @@ public final class AppChainEngine implements AutoCloseable {
         }
         ObservationPrefixValidator prefixValidator = observationPrefixValidator;
         if (prefixValidator != null) {
-            L1RefVerdict prefixVerdict = prefixValidator.check(executionContext, certifiedValue);
-            if (certifiedValue && prefixVerdict == L1RefVerdict.AHEAD) {
-                return deferAheadOfL1(envelope, block, "mandatory observation prefix");
-            }
-            if (prefixVerdict != L1RefVerdict.OK && !(certifiedValue && prefixVerdict == L1RefVerdict.UNKNOWN)) {
+            L1RefVerdict prefixVerdict = prefixValidator.check(executionContext, false);
+            if (prefixVerdict != L1RefVerdict.OK) {
                 log.warn("Proposal at height {} has an incomplete or unverifiable mandatory "
                                 + "L1 observation prefix ({}) — not voting",
                         block.height(), prefixVerdict);
@@ -3057,10 +3102,6 @@ public final class AppChainEngine implements AutoCloseable {
             switch (verdict) {
                 case OK -> { /* independently verified */ }
                 case UNKNOWN -> {
-                    if (certifiedValue) {
-                        // ADR-068 D3: the prepared QC vouches for an observation outside the live window.
-                        continue;
-                    }
                     log.warn("Proposal observation {} is outside the independently verified "
                                     + "live window at height {} — not voting",
                             message.getMessageIdHex(), block.height());
@@ -3079,6 +3120,62 @@ public final class AppChainEngine implements AutoCloseable {
             }
         }
         return true;
+    }
+
+    /**
+     * ADR-068 D3 exact-value L1 rules for a re-proposed prepared value, shared by its leader and followers. The bytes
+     * are QC-certified, so forward skew and expiry do not apply and prefix completeness is not re-run; the L1
+     * reference and every included observation are checked against local evidence in certified-history mode, where a
+     * fact outside the local window (or a missing historical job) is UNKNOWN and accepted. AHEAD means the local L1
+     * view must advance; MISMATCH means local evidence contradicts the bytes.
+     *
+     * @return OK (UNKNOWN included), AHEAD or MISMATCH
+     */
+    private L1RefVerdict recoveredValueL1Verdict(AppBlock block, AppBlock parent,
+                                                 AppBlockExecutionContext executionContext) {
+        if (!AppLedgerOperatingProfile.from(config.pluginSettings()).accepts(block)) {
+            return L1RefVerdict.MISMATCH;
+        }
+        if (config.l1StabilityDepth() > 0) {
+            long prevSlot = parent != null ? parent.l1Slot() : 0L;
+            if (block.l1Slot() <= 0 || block.l1Slot() < prevSlot) {
+                return L1RefVerdict.MISMATCH;
+            }
+            L1RefValidator referenceValidator = l1RefValidator;
+            L1RefVerdict reference = referenceValidator != null
+                    ? referenceValidator.check(block.l1Slot(), block.l1BlockHash()) : L1RefVerdict.UNKNOWN;
+            if (reference == L1RefVerdict.MISMATCH || reference == L1RefVerdict.AHEAD) {
+                return reference;
+            }
+        }
+        List<SequencedL1Observation> observations = executionContext.l1Observations();
+        for (int index = 0; index < observations.size(); index++) {
+            if (observations.get(index).originalMessageIndex() != index) {
+                return L1RefVerdict.MISMATCH;
+            }
+        }
+        ObservationPrefixValidator prefixValidator = observationPrefixValidator;
+        if (prefixValidator != null) {
+            L1RefVerdict prefix = prefixValidator.check(executionContext, true);
+            if (prefix == L1RefVerdict.MISMATCH || prefix == L1RefVerdict.AHEAD) {
+                return prefix;
+            }
+        }
+        ObservationValidator validator = observationValidator;
+        Set<String> identities = new HashSet<>();
+        for (SequencedL1Observation sequenced : observations) {
+            var observation = sequenced.observation();
+            if (validator == null || observation.slot() > block.l1Slot()
+                    || !identities.add(HexUtil.encodeHexString(Blake2bUtil.blake2bHash256(observation.encode())))) {
+                return L1RefVerdict.MISMATCH;
+            }
+            // Certified-history mode: a missing historical job is UNKNOWN; only contradicting evidence is MISMATCH.
+            L1RefVerdict verdict = validator.check(sequenced, true);
+            if (verdict == L1RefVerdict.MISMATCH || verdict == L1RefVerdict.AHEAD) {
+                return verdict;
+            }
+        }
+        return L1RefVerdict.OK;
     }
 
     /** Bounded retry of a proposal whose L1 evidence is ahead of the local L1 view; always returns false. */
@@ -3154,8 +3251,7 @@ public final class AppChainEngine implements AutoCloseable {
      *
      * @return true to continue proposal processing; false = rejected or deferred
      */
-    private boolean verifyProposalL1Ref(AppMessage envelope, AppBlock block, AppBlock parent,
-                                        boolean certifiedValue) {
+    private boolean verifyProposalL1Ref(AppMessage envelope, AppBlock block, AppBlock parent) {
         if (!AppLedgerOperatingProfile.from(config.pluginSettings()).accepts(block)) return false;
         if (config.l1StabilityDepth() <= 0) {
             return true; // chain runs without L1 refs
@@ -3200,15 +3296,11 @@ public final class AppChainEngine implements AutoCloseable {
                 return false;
             }
             case UNKNOWN -> {
-                // ADR-068 D3: only an exact QC-certified value (a re-proposal) is exempt; a fresh value at any view
-                // gets the view-0 rule.
-                if (!certifiedValue) {
-                    log.warn("Proposal L1 ref (slot {}) is outside our independently verified "
-                            + "live window — not voting", block.l1Slot());
-                    return false;
-                }
-                log.info("Re-proposal L1 ref is outside the live window; relying on "
-                        + "the verified prepared certificate at height {}", block.height());
+                // ADR-068 D3: a fresh value at any view gets the view-0 rule; only a re-proposal of exact
+                // QC-certified bytes is exempt (recoveredValueL1Verdict).
+                log.warn("Proposal L1 ref (slot {}) is outside our independently verified "
+                        + "live window — not voting", block.l1Slot());
+                return false;
             }
         }
         return true;

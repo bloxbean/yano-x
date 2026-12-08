@@ -83,6 +83,8 @@ abstract class ThreeMemberEngineHarness {
     protected java.util.function.UnaryOperator<AppChainConfig.Builder> configCustomizer = builder -> builder;
     /** Wires each engine as it is created (validators, governance). */
     protected java.util.function.BiConsumer<Integer, AppChainEngine> engineSetup = (member, engine) -> { };
+    /** Members whose state machine fails while applying a block (a local execution fault). */
+    protected final boolean[] applyFails = new boolean[3];
     /** Each member's membership group, created with its engine. */
     protected final MemberGroup[] groups = new MemberGroup[3];
 
@@ -462,7 +464,7 @@ abstract class ThreeMemberEngineHarness {
         loggers[member] = mock(Logger.class);
         groups[member] = new MemberGroup(members, 2);
         engines[member] = new AppChainEngine(config, ledgers.get(member), pools[member],
-                new Machine(viewDependentState, certDependentState), self,
+                new Machine(viewDependentState, certDependentState, () -> applyFails[member]), self,
                 groups[member], new FixedMode(), ROUND_TIMEOUT_MS, 10, config.blockMaxBytes(),
                 (topic, body) -> {
                     AppMessage envelope = signed(self, topic, body, sequence.incrementAndGet());
@@ -525,10 +527,12 @@ abstract class ThreeMemberEngineHarness {
     protected static final class Machine implements AppStateMachine {
         private final boolean viewDependent;
         private final boolean certDependent;
+        private final BooleanSupplier fails;
 
-        Machine(boolean viewDependent, boolean certDependent) {
+        Machine(boolean viewDependent, boolean certDependent, BooleanSupplier fails) {
             this.viewDependent = viewDependent;
             this.certDependent = certDependent;
+            this.fails = fails;
         }
 
         @Override
@@ -538,6 +542,9 @@ abstract class ThreeMemberEngineHarness {
 
         @Override
         public void apply(AppBlockExecutionContext context, AppStateWriter writer, AppEffectEmitter effects) {
+            if (fails.getAsBoolean()) {
+                throw new IllegalStateException("local execution fault");
+            }
             if (viewDependent) {
                 writer.put("view".getBytes(StandardCharsets.UTF_8),
                         Long.toString(context.block().view()).getBytes(StandardCharsets.UTF_8));

@@ -286,6 +286,23 @@ final class L1ObservationJournal {
             byte[] key = recordKey(observation, observationId(observation));
             byte[] existing = ledger.epochSpoolGet(key);
             if (existing == null) {
+                // ADR-068 D3: a recovered value can finalize an observation this member accepted on its certificate
+                // (outside its window), before any prepared hook recorded it. Stage the finalized row, its source
+                // mapping and the observer cursor in the block's batch anyway, so a later L1 rollback below it is
+                // still caught.
+                byte[] sourceKey = sourceKey(observation);
+                byte[] observationId = observationId(observation);
+                byte[] source = ledger.epochSpoolGet(sourceKey);
+                if (source != null && !Arrays.equals(source, observationId)) {
+                    throw new IllegalStateException("CONFLICTING_L1_OBSERVATION_SOURCE");
+                }
+                if (source == null) {
+                    mutations.add(AppLedgerStore.EpochSpoolMutation.put(sourceKey, observationId));
+                    mutations.add(AppLedgerStore.EpochSpoolMutation.put(key,
+                            encodeRecord(new Record(State.FINALIZED, encoded))));
+                }
+                mutations.add(AppLedgerStore.EpochSpoolMutation.put(
+                        cursorKey(observation.observerId()), cursorValue(observation, identityContext)));
                 continue;
             }
             if (!Arrays.equals(decodeRecord(existing).observationBytes(), encoded)) {

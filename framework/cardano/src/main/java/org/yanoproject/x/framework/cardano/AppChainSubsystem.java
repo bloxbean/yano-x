@@ -407,28 +407,14 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
         if (blockObservations != null && blockObservations.newestSlot() < stableSlot) {
             return AppChainEngine.L1RefVerdict.AHEAD;
         }
-        for (SequencedL1Observation sequenced : proposed) {
-            L1Observation observation = sequenced.observation();
-            AppChainEngine.L1RefVerdict verdict;
-            if (observation.anchor() instanceof L1Observation.EpochAnchor) {
-                L1EpochObservationCoordinator coordinator = epochObservationCoordinator;
-                verdict = coordinator != null
-                        ? coordinator.verify(observation, false)
-                        : AppChainEngine.L1RefVerdict.MISMATCH;
-            } else {
-                verdict = blockObservations != null
-                        ? blockObservations.verify(sequenced)
-                        : AppChainEngine.L1RefVerdict.MISMATCH;
-            }
-            if (certifiedValue && verdict == AppChainEngine.L1RefVerdict.UNKNOWN) {
-                continue;
-            }
-            if (verdict != AppChainEngine.L1RefVerdict.OK) {
-                return verdict;
-            }
-        }
-        if (certifiedValue) {
-            return AppChainEngine.L1RefVerdict.OK;
+        L1EpochObservationCoordinator coordinator = epochObservationCoordinator;
+        AppChainEngine.L1RefVerdict included = verifyIncludedObservations(proposed, certifiedValue,
+                sequenced -> blockObservations != null
+                        ? blockObservations.verify(sequenced) : AppChainEngine.L1RefVerdict.MISMATCH,
+                (observation, historical) -> coordinator != null
+                        ? coordinator.verify(observation, historical) : AppChainEngine.L1RefVerdict.MISMATCH);
+        if (included != AppChainEngine.L1RefVerdict.OK || certifiedValue) {
+            return included;
         }
         List<L1Observation> expected = mandatoryObservationFacts(stableSlot, false);
         if (proposed.size() > expected.size()) {
@@ -461,6 +447,30 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
         return AppChainEngine.L1RefVerdict.OK;
     }
 
+
+    /**
+     * The per-observation part of the mandatory prefix check. For a re-proposed prepared value (ADR-068 D3) epoch
+     * facts are verified in certified-history mode, where a missing historical job is UNKNOWN; UNKNOWN is then
+     * accepted, and only contradicting local evidence is MISMATCH. A fresh proposal accepts only OK.
+     */
+    static AppChainEngine.L1RefVerdict verifyIncludedObservations(
+            List<SequencedL1Observation> proposed, boolean certifiedValue,
+            java.util.function.Function<SequencedL1Observation, AppChainEngine.L1RefVerdict> blockVerifier,
+            java.util.function.BiFunction<L1Observation, Boolean, AppChainEngine.L1RefVerdict> epochVerifier) {
+        for (SequencedL1Observation sequenced : proposed) {
+            L1Observation observation = sequenced.observation();
+            AppChainEngine.L1RefVerdict verdict = observation.anchor() instanceof L1Observation.EpochAnchor
+                    ? epochVerifier.apply(observation, certifiedValue)
+                    : blockVerifier.apply(sequenced);
+            if (certifiedValue && verdict == AppChainEngine.L1RefVerdict.UNKNOWN) {
+                continue;
+            }
+            if (verdict != AppChainEngine.L1RefVerdict.OK) {
+                return verdict;
+            }
+        }
+        return AppChainEngine.L1RefVerdict.OK;
+    }
 
     private AppMessage unsignedObservationInput(L1Observation observation, byte[] proposer) {
         String topic = observation.topic();

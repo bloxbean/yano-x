@@ -340,13 +340,9 @@ final class L1ObservationService {
         if (journal != null) {
             return journal.pending(stableSlot, maxCount, maxBytes);
         }
-        List<L1Observation> ready = new ArrayList<>();
-        var eligible = pendingInjection.headMap(stableSlot, true);
-        for (var iterator = eligible.entrySet().iterator(); iterator.hasNext(); ) {
-            ready.addAll(iterator.next().getValue());
-            iterator.remove();
-        }
-        return ready;
+        // Without a journal the proposer, like its followers, keeps a fact queued until a block finalizes it
+        // (stageFinalized): after a failed round it still expects the fact in the next leader's prefix.
+        return peekInjectable(stableSlot, maxCount, maxBytes);
     }
 
     /**

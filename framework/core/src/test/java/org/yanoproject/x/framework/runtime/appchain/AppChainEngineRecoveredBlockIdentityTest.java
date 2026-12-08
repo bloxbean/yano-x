@@ -18,6 +18,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 
@@ -446,6 +447,11 @@ class AppChainEngineRecoveredBlockIdentityTest extends ThreeMemberEngineHarness 
         List<AppMessage> approvals = List.of(signed(signers.get(A), GovernedMembership.TOPIC, command, 1),
                 signed(signers.get(B), GovernedMembership.TOPIC, command, 1),
                 signed(signers.get(C), GovernedMembership.TOPIC, command, 1));
+        // A harmless change in the same block: threshold 2 of the same three members.
+        byte[] threshold = GovernedMembership.encodeCommand(GovernedMembership.OP_SET_THRESHOLD, null, 2, 10);
+        List<AppMessage> harmless = List.of(signed(signers.get(A), GovernedMembership.TOPIC, threshold, 3),
+                signed(signers.get(B), GovernedMembership.TOPIC, threshold, 3),
+                signed(signers.get(C), GovernedMembership.TOPIC, threshold, 3));
         AppMessage ordinary = message(signers.get(A), "ordinary", 2);
 
         AppBlock crafted = new AppBlock(AppBlock.BLOCK_VERSION, CHAIN, 1, new byte[32], 0, AppBlock.GENESIS_PREV_HASH,
@@ -453,16 +459,19 @@ class AppChainEngineRecoveredBlockIdentityTest extends ThreeMemberEngineHarness 
                 new byte[32], approvals, signers.get(A).publicKey(), new byte[0], FinalityCert.empty());
         engines[B].onConsensusMessage(signed(signers.get(A), ConsensusCodec.TOPIC_PROPOSE,
                 AppBlockCodec.serialize(crafted), sequence.incrementAndGet()));
-        verify(loggers[B], timeout(5_000)).warn(eq("Proposal at height {} activates a governed membership change "
-                + "that breaks the reserve floor — not voting ({})"), eq(1L), (Object) any());
+        verify(loggers[B], timeout(5_000)).warn("Proposal at height {} activates a governed membership change "
+                + "that breaks the reserve floor — not voting ({} command(s))", 1L, 1);
         assertThat(topics(B)).doesNotContain(ConsensusCodec.TOPIC_PREPARE);
 
         approvals.forEach(pools[A]::add);
+        harmless.forEach(pools[A]::add);
         pools[A].add(ordinary);
         AppBlock proposed = awaitProposal(A);
-        assertThat(proposed.messages()).extracting(AppMessage::getTopic).containsExactly("orders");
-        assertThat(pools[A].size()).as("only the proposed ordinary message stays pooled until it finalizes")
-                .isEqualTo(1);
+        assertThat(proposed.messages()).as("only the floor-breaking command's approvals are left out")
+                .extracting(AppMessage::getMessageIdHex).containsExactlyInAnyOrderElementsOf(
+                        java.util.stream.Stream.concat(harmless.stream(), java.util.stream.Stream.of(ordinary))
+                                .map(AppMessage::getMessageIdHex).toList());
+        assertThat(pools[A].size()).as("the proposed messages stay pooled until they finalize").isEqualTo(4);
     }
 
     // ------------------------------------------------------------------
@@ -516,8 +525,8 @@ class AppChainEngineRecoveredBlockIdentityTest extends ThreeMemberEngineHarness 
         int fromA = outbox.get(A).size();
         verdicts.observation[A] = AppChainEngine.L1RefVerdict.MISMATCH;
         deliverLast(B, A, ConsensusCodec.TOPIC_REPROPOSE);
-        verify(loggers[A], timeout(5_000)).warn(eq("Proposal observation {} does not match our own L1 recomputation "
-                + "at height {} — rejecting (fail-closed)"), (Object) any(), eq(1L));
+        verify(loggers[A], timeout(5_000)).warn("Re-proposal at height {} contradicts this member's L1 view "
+                + "— rejecting", 1L);
         verdicts.observation[A] = AppChainEngine.L1RefVerdict.AHEAD;
         deliverLast(B, A, ConsensusCodec.TOPIC_REPROPOSE);
         Thread.sleep(300);
@@ -527,6 +536,87 @@ class AppChainEngineRecoveredBlockIdentityTest extends ThreeMemberEngineHarness 
                 () -> topicsSince(A, fromA).contains(ConsensusCodec.TOPIC_PREPARE));
     }
 
+    /**
+     * Fix round, Codex P1: a member whose epoch-observation jobs have a hole at the recovered value's epoch (it
+     * restarted with jobs before and after it) verifies the re-proposal in certified-history mode: the missing
+     * historical job is UNKNOWN, not MISMATCH, so it prepares and the height does not stall.
+     */
+    @Test
+    void reproposalWithAnEpochFactMissingFromTheLocalJobsIsVerifiedAsHistory() throws Exception {
+        L1Observation observation = L1Observation.transaction("observer", seed(61), 0, 50, seed(62), new byte[]{7});
+        L1Verdicts verdicts = withL1(List.of(observation));
+        startGroup();
+        proposeAndPrepare();
+        deliver(A, B, ConsensusCodec.TOPIC_PREPARED);
+        await("B records X", () -> storedPreparedValue(B) != null);
+        verdicts.historicalGap[C] = true;
+        installTogether(B, C, 1);
+        awaitReproposal(B);
+        int fromC = outbox.get(C).size();
+        deliverLast(B, C, ConsensusCodec.TOPIC_REPROPOSE);
+        await("C prepares the re-proposal", () -> topicsSince(C, fromC).contains(ConsensusCodec.TOPIC_PREPARE));
+    }
+
+    /**
+     * Fix round, Codex P1: the re-proposing leader runs the exact-value L1 checks before it locks or signs. AHEAD
+     * waits for its L1 view; once the view is OK it re-proposes.
+     */
+    @Test
+    void leaderWaitsForItsL1ViewBeforeReproposing() throws Exception {
+        L1Verdicts verdicts = withL1(List.of());
+        startGroup();
+        AppBlock x = proposeAndPrepare();
+        deliver(A, B, ConsensusCodec.TOPIC_PREPARED);
+        await("B records X", () -> storedPreparedValue(B) != null);
+        installTogether(B, C, 1);
+        verdicts.reference[B] = AppChainEngine.L1RefVerdict.AHEAD;
+        for (int tick = 0; tick < 3; tick++) {
+            engines[B].proposeTick();
+            Thread.sleep(50);
+        }
+        assertThat(topics(B)).as("B waits while its L1 view is behind").doesNotContain(ConsensusCodec.TOPIC_REPROPOSE);
+        assertThat(ledgers.get(B).prepareVoteLock(1).orElseThrow().view()).as("no view-1 lock yet").isZero();
+        verdicts.reference[B] = AppChainEngine.L1RefVerdict.OK;
+        assertThat(awaitReproposal(B).blockBytes()).isEqualTo(AppBlockCodec.serialize(x));
+    }
+
+    /**
+     * Fix round, Codex P1: a leader whose own L1 view contradicts the recovered value does not lock, sign or
+     * re-propose it; it times out like a follower.
+     */
+    @Test
+    void leaderWhoseL1ViewContradictsTheRecoveredValueTimesOut() throws Exception {
+        L1Verdicts verdicts = withL1(List.of());
+        startGroup();
+        proposeAndPrepare();
+        deliver(A, B, ConsensusCodec.TOPIC_PREPARED);
+        await("B records X", () -> storedPreparedValue(B) != null);
+        installTogether(B, C, 1);
+        verdicts.reference[B] = AppChainEngine.L1RefVerdict.MISMATCH;
+        timeOutToward(B, 2);
+        assertThat(topics(B)).doesNotContain(ConsensusCodec.TOPIC_REPROPOSE);
+        assertThat(ledgers.get(B).prepareVoteLock(1).orElseThrow().view()).as("no view-1 lock").isZero();
+    }
+
+    /**
+     * Fix round, Fable P3: when re-executing the recovered value fails locally, the leader remembers it for the view,
+     * does not re-execute on every tick, and times out like a follower.
+     */
+    @Test
+    void leaderWhoseReExecutionFailsLocallyTimesOut() throws Exception {
+        startGroup();
+        proposeAndPrepare();
+        deliver(A, B, ConsensusCodec.TOPIC_PREPARED);
+        await("B records X", () -> storedPreparedValue(B) != null);
+        installTogether(B, C, 1);
+        applyFails[B] = true;
+        timeOutToward(B, 2);
+        assertThat(topics(B)).doesNotContain(ConsensusCodec.TOPIC_REPROPOSE);
+        verify(loggers[B], timeout(5_000).times(1)).error(eq("Not re-proposing at height {} view {}: re-executing "
+                + "the prepared value failed here (errorType={})"), eq(1L), eq(1L), (Object) any());
+        verify(loggers[B], never()).error(eq("App-chain propose tick failed (errorType={})"), (Object) any());
+    }
+
     // ------------------------------------------------------------------
 
     /** Mutable per-member L1 verdicts the engines consult. */
@@ -534,6 +624,8 @@ class AppChainEngineRecoveredBlockIdentityTest extends ThreeMemberEngineHarness 
         final AppChainEngine.L1RefVerdict[] reference = filledVerdicts();
         final AppChainEngine.L1RefVerdict[] observation = filledVerdicts();
         final AppChainEngine.L1RefVerdict[] freshPrefix = filledVerdicts();
+        /** Members with a hole in their epoch-observation jobs: MISMATCH when fresh, UNKNOWN in history mode. */
+        final boolean[] historicalGap = new boolean[3];
         final int[] certifiedChecks = new int[3];
 
         private static AppChainEngine.L1RefVerdict[] filledVerdicts() {
@@ -550,7 +642,9 @@ class AppChainEngineRecoveredBlockIdentityTest extends ThreeMemberEngineHarness 
         engineSetup = (member, engine) -> {
             engine.setL1RefSupplier(() -> new AppChainEngine.L1Ref(100, seed(63)));
             engine.setL1RefValidator((slot, hash) -> verdicts.reference[member]);
-            engine.setObservationValidator((sequenced, catchUp) -> verdicts.observation[member]);
+            engine.setObservationValidator((sequenced, history) -> verdicts.historicalGap[member]
+                    ? (history ? AppChainEngine.L1RefVerdict.UNKNOWN : AppChainEngine.L1RefVerdict.MISMATCH)
+                    : verdicts.observation[member]);
             engine.setObservationPrefixValidator((context, certified) -> {
                 if (certified) {
                     verdicts.certifiedChecks[member]++;

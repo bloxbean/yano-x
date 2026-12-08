@@ -361,6 +361,25 @@ class L1ObservationJournalTest {
         }
     }
 
+    /**
+     * ADR-068 fix round (Codex P1): a recovered block can finalize an observation this member accepted outside its
+     * window, with no journal row, before any prepared hook ran. The block's commit batch still records the finalized
+     * row and the observer cursor, so a later L1 rollback below it is caught.
+     */
+    @Test
+    void finalizingAnObservationWithoutARowStillRecordsItsCursor() {
+        L1Observation observation = observation(10, 0, 7);
+        try (AppLedgerStore ledger = store()) {
+            L1ObservationJournal journal = new L1ObservationJournal(ledger, 1_000_000);
+            AppBlock block = blockWith(observation);
+            ledger.writeAtomically(batch -> journal.stageFinalized(block, batch));
+            journal.reloaded();
+            assertThat(journal.status().toString()).contains("FINALIZED=1").contains("cursors=1");
+            assertThatThrownBy(() -> journal.rollback(9))
+                    .hasMessageContaining("DEEP_L1_ROLLBACK_BELOW_FINALIZED_OBSERVATION");
+        }
+    }
+
     /** ADR-068 T11. Validating a proposal reads the journal: no SEEN_UNSTABLE -> STABLE_PENDING write. */
     @Test
     void validationReadLeavesTheJournalUnchanged() {

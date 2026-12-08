@@ -113,6 +113,13 @@ final class GovernedMembership {
     record EpochEffect(long fromHeight, Set<String> members, int threshold) {
     }
 
+    /** One activation a block would cause: the command (hex of its body) and its epoch effect. */
+    record Activation(String commandHex, EpochEffect effect) {
+    }
+
+    /** The commands the last {@link #processBlock} activated, in order (read by a dry run). */
+    private final List<String> activatedCommands = new ArrayList<>();
+
     GovernedMembership(MemberGroup group, String fixedProposerHex,
                        long approvalWindowBlocks, int maxByzantineMembers, Logger log) {
         this.group = Objects.requireNonNull(group, "group");
@@ -129,7 +136,7 @@ final class GovernedMembership {
      * group (a dry run on copies). A follower uses it to refuse a fresh proposal whose governed membership change
      * would break the ADR-068 D11 floor.
      */
-    List<EpochEffect> simulateActivations(AppBlock block) {
+    List<Activation> simulateActivations(AppBlock block) {
         MemberGroup scratch = new MemberGroup(group.members(), group.threshold());
         scratch.load(group.history());
         GovernedMembership dryRun = new GovernedMembership(scratch, fixedProposerHex, approvalWindowBlocks,
@@ -140,7 +147,12 @@ final class GovernedMembership {
             copy.approvers.addAll(entry.approvers);
             dryRun.pending.put(command, copy);
         });
-        return dryRun.processBlock(block).effects();
+        List<EpochEffect> effects = dryRun.processBlock(block).effects();
+        List<Activation> activations = new ArrayList<>(effects.size());
+        for (int index = 0; index < effects.size(); index++) {
+            activations.add(new Activation(dryRun.activatedCommands.get(index), effects.get(index)));
+        }
+        return activations;
     }
 
     /** Restore pending-approval state persisted with the last committed block. */
@@ -176,6 +188,7 @@ final class GovernedMembership {
     Result processBlock(AppBlock block) {
         boolean touched = false;
         List<EpochEffect> effects = new ArrayList<>();
+        activatedCommands.clear();
         long height = block.height();
 
         // Expire stale half-approved commands (window is in blocks)
@@ -209,6 +222,7 @@ final class GovernedMembership {
                 EpochEffect effect = activate(command, height);
                 if (effect != null) {
                     effects.add(effect);
+                    activatedCommands.add(commandHex);
                     // Later commands in the SAME block see the new epoch
                     group.appendEpoch(effect.fromHeight(), effect.members(), effect.threshold());
                 }
