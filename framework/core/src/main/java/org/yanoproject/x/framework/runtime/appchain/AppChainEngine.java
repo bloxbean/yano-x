@@ -163,6 +163,7 @@ public final class AppChainEngine implements AutoCloseable {
     private long poolWorkObservedAt = -1;
     /** When this member last sent its own timeout vote, for re-gossip until the view installs. */
     private long ownTimeoutSentAt;
+    private boolean ownTimeoutVoteRestoreChecked;
     private final Map<Long, Map<String, CertifiedConsensusCodec.SignedTimeout>> timeoutVotes =
             new HashMap<>();
     private final Set<String> finalityResponses = new HashSet<>();
@@ -743,7 +744,7 @@ public final class AppChainEngine implements AutoCloseable {
             ledger.commitBlock(block, blockHash, applied.stateCommit, applied.batch,
                     governanceWrites(block));
         }
-        pool.remove(block.messages());
+        pool.removeFinalized(block.messages());
         currentView = 0;
         currentJustification = new byte[0];
         heightStartedAt = System.currentTimeMillis();
@@ -768,6 +769,7 @@ public final class AppChainEngine implements AutoCloseable {
 
     private void doProposeTick() {
         try {
+            restoreOwnTimeoutVoteOnce();
             if (!votingHealthy()) {
                 return;
             }
@@ -969,7 +971,6 @@ public final class AppChainEngine implements AutoCloseable {
         int budget = pool.size();
         List<AppMessage> proposable = List.of();
         for (int attempt = 0; attempt < budget; attempt++) {
-            int before = pool.size();
             try {
                 long timestamp = Math.max(wallClock.getAsLong(), timestampOf(tipBlock()));
                 proposable = selectMessages(height, timestamp, List.of(), List.of());
@@ -979,8 +980,8 @@ public final class AppChainEngine implements AutoCloseable {
                         + "(errorType={})", height, callbackFailureType(failure));
                 return true;
             }
-            if (!proposable.isEmpty() || pool.size() == 0 || pool.size() >= before) {
-                break;
+            if (!proposable.isEmpty() || pool.size() == 0 || selectionPrunes == 0) {
+                break; // something to judge, nothing left, or nothing pruned this pass
             }
         }
         if (proposable.isEmpty()) {
@@ -990,6 +991,40 @@ public final class AppChainEngine implements AutoCloseable {
             return false;
         }
         return pool.oldestAgeMillis(proposable) >= timeoutMs;
+    }
+
+    /**
+     * After a restart, put this member's own persisted timeout vote for the current height and next view back
+     * among the collected votes, so it is re-sent until that view installs even when nothing else here is pending
+     * any more. Only a vote this member signed for exactly this height, view and consensus context is restored.
+     */
+    private void restoreOwnTimeoutVoteOnce() {
+        if (ownTimeoutVoteRestoreChecked) {
+            return;
+        }
+        ownTimeoutVoteRestoreChecked = true;
+        long height = ledger.tipHeight() + 1;
+        long targetView = currentView + 1;
+        byte[] stored = ledger.metaBytes("consensus_timeout_" + height + "_" + targetView
+                + "_" + signer.publicKeyHex());
+        if (stored == null) {
+            return;
+        }
+        CertifiedConsensusCodec.Timeout timeout = CertifiedConsensusCodec.decodeTimeout(stored);
+        byte[] digest = CertifiedConsensusCodec.timeoutSigningDigest(timeout.height(), timeout.targetView(),
+                timeout.contextDigest(), timeout.preparedQc(), timeout.finalityCertificate());
+        if (timeout.height() != height || timeout.targetView() != targetView
+                || !Arrays.equals(timeout.contextDigest(), consensusContextProvider.apply(height))
+                || !AppMessageSigner.verify(timeout.signature(), digest, signer.publicKey())) {
+            log.warn("Persisted own timeout vote at height {} for view {} does not match — not restored",
+                    height, targetView);
+            return;
+        }
+        timeoutVotes.computeIfAbsent(targetView, ignored -> new LinkedHashMap<>())
+                .putIfAbsent(signer.publicKeyHex(), new CertifiedConsensusCodec.SignedTimeout(signer.publicKey(),
+                        timeout));
+        ownTimeoutSentAt = 0; // re-sent on the next tick
+        log.info("Restored own timeout vote at height {} for view {}", height, targetView);
     }
 
     /** A valid timeout from another member for a view above the current one (join rule). */
@@ -1018,6 +1053,19 @@ public final class AppChainEngine implements AutoCloseable {
         }
     }
 
+    /** Messages the last {@link #selectMessages} call actually removed from the pool. */
+    private int selectionPrunes;
+
+    private void prunePooled(List<AppMessage> messages) {
+        selectionPrunes += pool.remove(messages);
+    }
+
+    /** Drop an already-finalized copy; always true, to filter in place. */
+    private boolean prunePooledFinalized(AppMessage message) {
+        selectionPrunes += pool.remove(List.of(message));
+        return true;
+    }
+
     private List<AppMessage> selectMessages(long candidateHeight,
                                             long blockTime,
                                             List<AppMessage> mandatoryInputs,
@@ -1025,6 +1073,7 @@ public final class AppChainEngine implements AutoCloseable {
         if (mandatoryInputs.size() > maxBlockMessages) {
             throw new IllegalStateException("OBSERVATION_PREFIX_EXCEEDS_BLOCK_COUNT");
         }
+        selectionPrunes = 0;
         // A sender whose membership epoch is scheduled but not yet active at
         // this height stays pooled (and does not crowd out others) until it is.
         List<AppMessage> candidates = pool.drainCandidates(
@@ -1038,7 +1087,7 @@ public final class AppChainEngine implements AutoCloseable {
                     || !message.getTopic().startsWith(L1Observation.TOPIC_PREFIX)) {
                 return false;
             }
-            pool.remove(List.of(message));
+            prunePooled(List.of(message));
             return true;
         });
         // Generic results have a separate durable ready journal. They never
@@ -1047,12 +1096,12 @@ public final class AppChainEngine implements AutoCloseable {
             if (!ObservationTopics.RESULT.equals(message.getTopic())) {
                 return false;
             }
-            pool.remove(List.of(message));
+            prunePooled(List.of(message));
             return true;
         });
         // Exclude anything already finalized (re-gossip after restart), and drop it from the pool: a seq-0 copy is
         // never purged by a floor and would otherwise hold the head of the pool
-        candidates.removeIf(m -> ledger.messageHeight(m.getMessageId()).isPresent() && pool.dropFinalized(m));
+        candidates.removeIf(m -> ledger.messageHeight(m.getMessageId()).isPresent() && prunePooledFinalized(m));
         // Apply the follower's per-message checks (consensus guide §4.2 item 10)
         // at the candidate height, so an honest leader never proposes a block
         // every follower must reject. What can never pass is dropped.
@@ -1068,7 +1117,7 @@ public final class AppChainEngine implements AutoCloseable {
             }
             AppMessageLog.LOG.info("Message {} dropped: invalid, expired or not member-signed for height {}",
                     m.getMessageIdHex(), candidateHeight);
-            pool.remove(List.of(m));
+            prunePooled(List.of(m));
             return true;
         });
         int ticks = 0;
@@ -1092,7 +1141,7 @@ public final class AppChainEngine implements AutoCloseable {
             if (m.getSenderSeq() <= floor) {
                 AppMessageLog.LOG.info("Message {} dropped: stale sender-seq {} (floor {})",
                         m.getMessageIdHex(), m.getSenderSeq(), floor);
-                pool.remove(List.of(m));
+                prunePooled(List.of(m));
                 return true;
             }
             if (config.enforceSenderSeq()) {
@@ -1109,7 +1158,7 @@ public final class AppChainEngine implements AutoCloseable {
             }
             AppMessageLog.LOG.info("Effect result {} dropped: sender is not designated by effects.result.signers",
                     m.getMessageIdHex());
-            pool.remove(List.of(m));
+            prunePooled(List.of(m));
             return true;
         });
         // Application-level admission — framework system topics (~governance/*)
@@ -1129,7 +1178,7 @@ public final class AppChainEngine implements AutoCloseable {
             if (!verdict.allowed()) {
                 AppMessageLog.LOG.info("Topic message {} refused ({}) — dropped", m.getMessageIdHex(),
                         verdict.refusal());
-                pool.remove(List.of(m));
+                prunePooled(List.of(m));
                 return true;
             }
             if (verdict.command() != null) {
@@ -1147,7 +1196,7 @@ public final class AppChainEngine implements AutoCloseable {
                 // copy a possibly secret-bearing reason into the default node
                 // log; the message id is sufficient to correlate rejection.
                 AppMessageLog.LOG.info("Message {} rejected by state machine", m.getMessageIdHex());
-                pool.remove(List.of(m));
+                prunePooled(List.of(m));
                 return true;
             }
             if (write.framed()) {
@@ -2277,7 +2326,7 @@ public final class AppChainEngine implements AutoCloseable {
             ledger.commitBlock(finalBlock, round.blockHash, applied.stateCommit, applied.batch,
                     governanceWrites(finalBlock));
         }
-        pool.remove(finalBlock.messages());
+        pool.removeFinalized(finalBlock.messages());
         BiConsumer<AppBlock, byte[]> callback = onBlockFinalized;
         if (callback != null) {
             try {

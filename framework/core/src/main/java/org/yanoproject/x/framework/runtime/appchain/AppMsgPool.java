@@ -223,17 +223,38 @@ final class AppMsgPool {
         return selected;
     }
 
-    /** Drop one message (a selection filter met it already finalized); always true, to filter in place. */
-    synchronized boolean dropFinalized(AppMessage message) {
-        removePending(message.getMessageIdHex());
-        return true;
+    /** Remove these messages by id. @return how many were pooled and are now removed */
+    synchronized int remove(List<AppMessage> messages) {
+        int removed = 0;
+        for (AppMessage message : messages) {
+            if (removePending(message.getMessageIdHex())) {
+                removed++;
+            }
+        }
+        return removed;
     }
 
-    /** Remove finalized messages (called after a block commits). */
-    synchronized void remove(List<AppMessage> messages) {
-        for (AppMessage message : messages) {
+    /**
+     * Remove a committed block's messages, and for each sender whose observation tick the block carries, that
+     * sender's still-pooled tick at or below the committed seq. Ticks have their own replay domain and are not
+     * purged by {@link #commitFloors}; an older tick left behind would otherwise hand its arrival time to the
+     * next tick that replaces it.
+     */
+    synchronized void removeFinalized(List<AppMessage> blockMessages) {
+        Map<String, Long> tickFloors = new HashMap<>();
+        for (AppMessage message : blockMessages) {
             removePending(message.getMessageIdHex());
+            if (ObservationTopics.TICK.equals(message.getTopic()) && message.getSender() != null) {
+                tickFloors.merge(HexUtil.encodeHexString(message.getSender()), message.getSenderSeq(), Math::max);
+            }
         }
+        tickFloors.forEach((sender, floor) -> {
+            TickEntry entry = ticksBySender.get(sender);
+            AppMessage pooled = entry != null ? pending.get(entry.messageId()) : null;
+            if (pooled != null && pooled.getSenderSeq() <= floor) {
+                removePending(entry.messageId());
+            }
+        });
     }
 
     /**
@@ -312,8 +333,8 @@ final class AppMsgPool {
         return oldest;
     }
 
-    private void removePending(String messageIdHex) {
-        pending.remove(messageIdHex);
+    private boolean removePending(String messageIdHex) {
         arrivedAt.remove(messageIdHex);
+        return pending.remove(messageIdHex) != null;
     }
 }

@@ -38,6 +38,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
@@ -63,6 +64,9 @@ class AppChainEngineIdleTimerTest {
     private final AtomicInteger resultProviderCalls = new AtomicInteger();
     private final AtomicBoolean rejectAll = new AtomicBoolean();
     private final AtomicBoolean selectionThrows = new AtomicBoolean();
+    private final AtomicReference<Runnable> onReject = new AtomicReference<>(() -> { });
+    private AppChainConfig startedConfig;
+    private long startedTimeoutMs;
     private final List<byte[]> timeoutBodies = new CopyOnWriteArrayList<>();
     private final List<Long> timeoutSentAt = new CopyOnWriteArrayList<>();
 
@@ -291,7 +295,8 @@ class AppChainEngineIdleTimerTest {
                 stores.add(store);
                 int index = stores.size() - 1;
                 engines.add(new AppChainEngine(config, store, new AppMsgPool(10),
-                        new Machine(rejectAll, selectionThrows), member, new MemberGroup(two, 2), new FixedMode(),
+                        new Machine(rejectAll, selectionThrows, onReject), member, new MemberGroup(two, 2),
+                        new FixedMode(),
                         ROUND_TIMEOUT_MS, 10, config.blockMaxBytes(), (topic, body) -> {
                             AppMessage envelope = signed(member, topic, body, sequence.incrementAndGet(),
                                     System.currentTimeMillis() / 1_000 + 600);
@@ -342,7 +347,7 @@ class AppChainEngineIdleTimerTest {
         tickFor(2 * ROUND_TIMEOUT_MS);
         engine.setSystemWorkProbe(() -> true);
         long probeOn = System.currentTimeMillis();
-        tickFor(ROUND_TIMEOUT_MS * 3 / 4);
+        tickFor(ROUND_TIMEOUT_MS / 2);
         assertThat(timeoutTargetViews).as("system work gets a full timeout of its own").isEmpty();
         tickFor(ROUND_TIMEOUT_MS + 600);
         assertThat(timeoutTargetViews).containsOnly(1L);
@@ -386,20 +391,87 @@ class AppChainEngineIdleTimerTest {
     }
 
     @Test
+    void tickLeftBehindByACommittedNewerTickHandsNoAgeToItsReplacement() throws Exception {
+        startWithObservationTicks(ROUND_TIMEOUT_MS);
+        pool.add(tick(viewOneLeader, 10));
+        Thread.sleep(ROUND_TIMEOUT_MS + 200); // seq 10 waits, unticked, longer than a round timeout
+        // A block commits the sender's seq 11 (the leader saw the newer hint); the engine purges seq 10 with it.
+        pool.removeFinalized(List.of(tick(viewOneLeader, 11)));
+        tickFor(ROUND_TIMEOUT_MS * 6 / 10);
+        pool.add(tick(viewOneLeader, 12));
+        tickFor(ROUND_TIMEOUT_MS * 7 / 10);
+        assertThat(timeoutTargetViews).as("seq 12 is new work, not seq 10's").isEmpty();
+        tickFor(ROUND_TIMEOUT_MS);
+        assertThat(timeoutTargetViews).as("a dead leader is still replaced once seq 12 aged").containsOnly(1L);
+    }
+
+    @Test
+    void dueObservationWorkKeepsTheTimerAcrossPooledTickEviction() throws Exception {
+        // Above ~60 s backed-off timeouts, a heartbeat tick at an unchanged slot is evicted and re-sent fresh, so
+        // no tick ever ages a full timeout. The due work itself (the read-only heartbeat predicate) keeps the timer.
+        startWithObservationTicks(ROUND_TIMEOUT_MS);
+        engine.setSystemWorkProbe(() -> true);
+        long due = System.currentTimeMillis();
+        long deadline = due + 3 * ROUND_TIMEOUT_MS;
+        long sequence = 1;
+        while (System.currentTimeMillis() < deadline && timeoutTargetViews.isEmpty()) {
+            AppMessage fresh = tick(viewOneLeader, sequence++);
+            pool.add(fresh);
+            for (int tick = 0; tick < ROUND_TIMEOUT_MS / 3 / 25; tick++) {
+                engine.proposeTick();
+                Thread.sleep(25);
+            }
+            pool.remove(List.of(fresh)); // evicted after its retention, then re-sent as a fresh tick
+        }
+        assertThat(timeoutTargetViews).containsOnly(1L);
+        assertThat(timeoutSentAt.getFirst() - due).isLessThan(ROUND_TIMEOUT_MS + 600);
+    }
+
+    @Test
+    void selectionThatPrunesWhileNewMessagesArriveKeepsGoingWithinTheTick() throws Exception {
+        long timeoutMs = 2_000;
+        start(1, timeoutMs, new AppMsgPool(200), Map.of());
+        for (int index = 1; index <= 20; index++) {
+            pool.add(message(proposer, "bad-" + index, index));
+        }
+        long expiresAt = System.currentTimeMillis() / 1_000 + 5;
+        pool.add(signed(proposer, "idle-timer", "valid".getBytes(StandardCharsets.UTF_8), 21, expiresAt));
+        // Every refusal coincides with a newly relayed (also refused) message: the pool size never drops.
+        AtomicInteger relayed = new AtomicInteger(100);
+        onReject.set(() -> {
+            if (relayed.get() < 140) {
+                pool.add(message(viewOneLeader, "bad-late-" + relayed.get(), relayed.getAndIncrement()));
+            }
+        });
+        long deadline = System.currentTimeMillis() + timeoutMs + 2_500;
+        while (System.currentTimeMillis() < deadline && timeoutTargetViews.isEmpty()) {
+            engine.proposeTick();
+            Thread.sleep(200);
+        }
+        assertThat(timeoutTargetViews).containsOnly(1L);
+        assertThat(timeoutSentAt.getFirst()).isLessThan(expiresAt * 1_000);
+    }
+
+    @Test
+    void unlockedFollowerRestartedWithAnEmptyPoolKeepsResendingItsVote() throws Exception {
+        start();
+        pool.add(message(proposer, "work", 1));
+        tickFor(ROUND_TIMEOUT_MS + 600);
+        assertThat(timeoutTargetViews).containsOnly(1L);
+        byte[] vote = timeoutBodies.getFirst();
+        restartEngine(new AppMsgPool(100));
+        timeoutBodies.clear();
+        timeoutTargetViews.clear();
+        tickFor(ROUND_TIMEOUT_MS / 2);
+        assertThat(timeoutBodies).as("re-sent promptly after the restart").isNotEmpty();
+        tickFor(2 * ROUND_TIMEOUT_MS);
+        assertThat(timeoutBodies).hasSizeGreaterThanOrEqualTo(3)
+                .allSatisfy(body -> assertThat(body).isEqualTo(vote));
+    }
+
+    @Test
     void deadLeaderWithOnlyReplacingObservationTicksIsReplacedWithinAboutTwoTimeouts() throws Exception {
-        AppMessageSigner attestor = signer(45);
-        ObservationDefinition definition = new ObservationDefinition(1, "delivery", 1, seed(1), seed(2),
-                seed(3), seed(4), ObservationReporterMode.ACTIVE_MEMBERS,
-                ObservationHashes.activeMemberRuleDigest(), 0, 2, 1, false, "fixture-attested-v1",
-                ObservationSourceConfiguration.attestedSourceDigest("source", List.of(attestor.publicKey())),
-                "identity-v1", ObservationSettings.ATTESTATION_EVIDENCE, ObservationSettings.EXACT_POLICY,
-                seed(6), seed(7), "one-source-v1", "source-version-v1", "digest-v1", 1, 1024, 1024, 1024, 3, 1);
-        ObservationProfileV1 profile = new ObservationProfileV1(1, true, 1, 2, 1, 2, 2, 1, 1,
-                List.of(definition), 100, 10, 100, 10, 100, 3, 1, 4096, 1024, 8192, 10, 16_384, 2, 20, 3);
-        start(10, ROUND_TIMEOUT_MS, new AppMsgPool(100, 4), Map.of(
-                "observations.profile-cbor-hex", HexUtil.encodeHexString(profile.encode()),
-                "observations.attestors.delivery", attestor.publicKeyHex(),
-                "observations.providers.delivery.source-id", "source"));
+        startWithObservationTicks(ROUND_TIMEOUT_MS);
         long firstTick = System.currentTimeMillis();
         long deadline = firstTick + 4 * ROUND_TIMEOUT_MS;
         long anchor = 1;
@@ -444,10 +516,24 @@ class AppChainEngineIdleTimerTest {
                 .build();
         Logger logger = mock(Logger.class);
         ledger = new AppLedgerStore(directory.resolve("ledger").toString(), logger);
-        pool = messages;
         group = new MemberGroup(members, 2);
-        engine = new AppChainEngine(config, ledger, pool, new Machine(rejectAll, selectionThrows), self, group,
-                new FixedMode(), roundTimeoutMs, maxBlockMessages, config.blockMaxBytes(),
+        startedConfig = config;
+        startedTimeoutMs = roundTimeoutMs;
+        createEngine(messages);
+    }
+
+    /** A fresh engine on the same ledger, as after a process restart. */
+    private void restartEngine(AppMsgPool messages) throws Exception {
+        engine.close();
+        engine.closeCompletion().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        createEngine(messages);
+    }
+
+    private void createEngine(AppMsgPool messages) {
+        AppChainConfig config = startedConfig;
+        pool = messages;
+        engine = new AppChainEngine(config, ledger, pool, new Machine(rejectAll, selectionThrows, onReject), self,
+                group, new FixedMode(), startedTimeoutMs, config.maxBlockMessages(), config.blockMaxBytes(),
                 (topic, body) -> {
                     broadcastTopics.add(topic);
                     if (ConsensusCodec.TOPIC_TIMEOUT.equals(topic)) {
@@ -456,7 +542,7 @@ class AppChainEngineIdleTimerTest {
                         timeoutSentAt.add(System.currentTimeMillis());
                     }
                     return null;
-                }, logger);
+                }, mock(Logger.class));
         engine.setMandatoryInputProvider(reference -> {
             mandatoryProviderCalls.incrementAndGet();
             return List.of();
@@ -465,6 +551,28 @@ class AppChainEngineIdleTimerTest {
             resultProviderCalls.incrementAndGet();
             return List.of();
         });
+    }
+
+    /** A member of a chain whose observation profile carries slot ticks (logical time v2). */
+    private void startWithObservationTicks(long roundTimeoutMs) {
+        AppMessageSigner attestor = signer(45);
+        ObservationDefinition definition = new ObservationDefinition(1, "delivery", 1, seed(1), seed(2),
+                seed(3), seed(4), ObservationReporterMode.ACTIVE_MEMBERS,
+                ObservationHashes.activeMemberRuleDigest(), 0, 2, 1, false, "fixture-attested-v1",
+                ObservationSourceConfiguration.attestedSourceDigest("source", List.of(attestor.publicKey())),
+                "identity-v1", ObservationSettings.ATTESTATION_EVIDENCE, ObservationSettings.EXACT_POLICY,
+                seed(6), seed(7), "one-source-v1", "source-version-v1", "digest-v1", 1, 1024, 1024, 1024, 3, 1);
+        ObservationProfileV1 profile = new ObservationProfileV1(1, true, 1, 2, 1, 2, 2, 1, 1,
+                List.of(definition), 100, 10, 100, 10, 100, 3, 1, 4096, 1024, 8192, 10, 16_384, 2, 20, 3);
+        start(10, roundTimeoutMs, new AppMsgPool(100, 4), Map.of(
+                "observations.profile-cbor-hex", HexUtil.encodeHexString(profile.encode()),
+                "observations.attestors.delivery", attestor.publicKeyHex(),
+                "observations.providers.delivery.source-id", "source"));
+    }
+
+    private static AppMessage tick(AppMessageSigner sender, long sequence) {
+        return signed(sender, ObservationTopics.TICK,
+                new ObservationTick(1, ObservationAnchorType.VERIFIED_L1_SLOT, sequence).encode(), sequence);
     }
 
     private void installViewOneFromPeers() throws Exception {
@@ -549,10 +657,12 @@ class AppChainEngineIdleTimerTest {
     private static final class Machine implements AppStateMachine {
         private final AtomicBoolean rejectAll;
         private final AtomicBoolean throwing;
+        private final AtomicReference<Runnable> onReject;
 
-        Machine(AtomicBoolean rejectAll, AtomicBoolean throwing) {
+        Machine(AtomicBoolean rejectAll, AtomicBoolean throwing, AtomicReference<Runnable> onReject) {
             this.rejectAll = rejectAll;
             this.throwing = throwing;
+            this.onReject = onReject;
         }
 
         @Override
@@ -567,7 +677,11 @@ class AppChainEngineIdleTimerTest {
             }
             boolean refused = rejectAll.get()
                     || new String(message.getBody(), StandardCharsets.UTF_8).startsWith("bad");
-            return refused ? AdmissionResult.reject("rejected at block time") : AdmissionResult.accept();
+            if (refused) {
+                onReject.get().run();
+                return AdmissionResult.reject("rejected at block time");
+            }
+            return AdmissionResult.accept();
         }
 
         @Override

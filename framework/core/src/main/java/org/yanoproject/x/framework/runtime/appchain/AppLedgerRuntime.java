@@ -7067,14 +7067,23 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     protected AppChainEngine.L1Ref l1TipPoint() { return null; }
 
     /**
-     * True while ready system inputs await a block: here certified generic observation results. A read only, run on
+     * True while ready system inputs await a block: certified generic observation results, or slot-anchored
+     * observation work due at the stable L1 slot. A read only, run on
      * the engine thread by a non-leader's round timer; it must never build, sign or sequence an input (the result
      * input provider takes an own sequence number). Integrations add their own durable inputs.
      */
     protected boolean systemWorkPending() {
         ObservationRuntime runtime = genericObservationRuntime;
-        return runtime != null && !proposableResultBodies(runtime, observationSettings.profile(),
-                config.maxBlockMessages()).isEmpty();
+        if (runtime == null) {
+            return false;
+        }
+        if (!proposableResultBodies(runtime, observationSettings.profile(), config.maxBlockMessages()).isEmpty()) {
+            return true;
+        }
+        // Due slot-anchored work needs a block carrying a tick. Pooled ticks can be evicted and re-sent fresh
+        // while a backed-off round timeout runs, so the due work itself keeps the timer going.
+        AppChainEngine.L1Ref stable = stableL1Ref();
+        return stable != null && runtime.heartbeatNeeded(stable.slot());
     }
 
     /**
