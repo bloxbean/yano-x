@@ -268,8 +268,9 @@ public final class AppChainPropertyRegistry {
                 "true", PropertyScope.NODE_LOCAL, ChangePolicy.RESTART_REQUIRED, true,
                 "Propose the next block as soon as one commits while messages wait"));
         definitions.add(bounded(AppChainPropertyKeys.BLOCK_MIN_INTERVAL_MS, PropertyType.LONG,
-                "0", 0L, 600_000L, PropertyScope.NODE_LOCAL, ChangePolicy.RESTART_REQUIRED,
-                "Earliest a block proposed on commit may follow its parent's timestamp"));
+                null, 0L, 600_000L, PropertyScope.NODE_LOCAL, ChangePolicy.RESTART_REQUIRED,
+                "Earliest a block proposed on commit follows its parent's timestamp (unset: block.interval-ms; "
+                        + "0: at once); the fixed tick ignores it"));
         definitions.add(bounded(AppChainPropertyKeys.BLOCK_MAX_MESSAGES,
                 PropertyType.INTEGER, Integer.toString(AppChainConfig.DEFAULT_MAX_BLOCK_MESSAGES),
                 null, (long) AppChainConfig.MAX_BLOCK_MESSAGES,

@@ -431,7 +431,7 @@ class AppChainEngineIdentityValidationTest {
                     nextBlock(first, 105_001, proposer.publicKey()), 2));
             verify(logger, timeout(5_000)).warn(
                     "Proposal timestamp is more than {} ms ahead of the local clock at height {} "
-                            + "— rejecting", 5_000L, 2L);
+                            + "— not voting yet", 5_000L, 2L);
             assertThat(voted.getCount()).isEqualTo(1);
             assertThat(ledger.tipHeight()).isEqualTo(1);
 
@@ -651,7 +651,7 @@ class AppChainEngineIdentityValidationTest {
             engine.onConsensusMessage(proposal(follower, fresh, 1));
             verify(logger, timeout(5_000)).warn(
                     "Proposal timestamp is more than {} ms ahead of the local clock at height {} "
-                            + "— rejecting", 5_000L, 2L);
+                            + "— not voting yet", 5_000L, 2L);
             assertThat(voted.getCount()).isEqualTo(1);
 
             // The same far-future value prepared at view 0 may be re-proposed at view 1.

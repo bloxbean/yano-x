@@ -18,6 +18,7 @@ import org.yanoproject.x.framework.api.appchain.effects.AppEffectEmitter;
 import org.yanoproject.x.framework.api.appchain.sequencer.SequencerContext;
 import org.yanoproject.x.framework.api.appchain.sequencer.SequencerMode;
 
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -29,6 +30,8 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
@@ -70,6 +73,9 @@ class AppChainEngineProposeOnCommitTest {
     /** Per member: height → nanoTime of its first prepare vote at that height. */
     private final List<Map<Long, Long>> preparedAt = List.of(
             new ConcurrentHashMap<>(), new ConcurrentHashMap<>(), new ConcurrentHashMap<>());
+    /** Per member: height → wall-clock ms at which the block finalized there (block time is wall-clock ms). */
+    private final List<Map<Long, Long>> finalizedAtMs = List.of(
+            new ConcurrentHashMap<>(), new ConcurrentHashMap<>(), new ConcurrentHashMap<>());
     /** A's proposals: height → nanoTime. */
     private final Map<Long, Long> proposedAt = new ConcurrentHashMap<>();
     private final AtomicInteger mandatoryProviderCalls = new AtomicInteger();
@@ -78,6 +84,14 @@ class AppChainEngineProposeOnCommitTest {
     private final List<Runnable> held = new CopyOnWriteArrayList<>();
     private volatile Route holdRule = (from, to, envelope) -> false;
     private volatile Route releaseRule = (from, to, envelope) -> false;
+    /** Deliveries matching this rule are lost. */
+    private volatile Route dropRule = (from, to, envelope) -> false;
+    /** Per member: added to the wall clock its engine stamps and judges block time with. */
+    private final AtomicLong[] clockOffset = {new AtomicLong(), new AtomicLong(), new AtomicLong()};
+    private long intervalMs = BLOCK_INTERVAL_MS;
+    private long applySleepMs;
+    /** Runs on A's engine thread as A broadcasts each proposal, before any member can vote on it. */
+    private volatile java.util.function.LongConsumer onLeaderProposal = height -> { };
     private Set<String> members;
     private long blockMaxBytes;
 
@@ -100,8 +114,8 @@ class AppChainEngineProposeOnCommitTest {
     }
 
     @Test
-    void backlogIsProposedBackToBackWithoutWaitingForTheTick() throws Exception {
-        startGroup(2, Map.of());
+    void explicitZeroMinIntervalProposesABacklogBackToBack() throws Exception {
+        startGroup(2, Map.of(AppChainEngine.MIN_INTERVAL_SETTING, "0"));
         fill(A, 3 * MAX_BLOCK_MESSAGES);
 
         engines[A].proposeTick(); // the only tick in this test
@@ -171,7 +185,7 @@ class AppChainEngineProposeOnCommitTest {
      */
     @Test
     void followerThatSeesTheNextProposalBeforeItCommitsPreparesAsSoonAsItCommits() throws Exception {
-        startGroup(3, Map.of());
+        startGroup(3, Map.of(AppChainEngine.MIN_INTERVAL_SETTING, "0"));
         holdRule = (from, to, envelope) -> from != C && to == C && heightOf(envelope) == 1
                 && (ConsensusCodec.TOPIC_COMMIT.equals(envelope.getTopic())
                 || ConsensusCodec.TOPIC_CERT.equals(envelope.getTopic()));
@@ -189,6 +203,174 @@ class AppChainEngineProposeOnCommitTest {
         assertThat(commitToPrepareMs).as("C prepares height 2 right after committing height 1")
                 .isLessThan(200);
         sameChain();
+    }
+
+    /** Unset, the minimum is block.interval-ms: under light load a backlog still gets about one block per interval. */
+    @Test
+    void defaultMinIntervalKeepsAboutOneBlockPerIntervalUnderLightLoad() throws Exception {
+        long interval = 300;
+        startGroup(2, interval, 0, Map.of());
+        fill(A, 3 * MAX_BLOCK_MESSAGES);
+        engines[A].proposeTick(); // the only tick: later blocks come from the commit path
+        awaitAll("all three heights finalize without another tick", 3);
+        List<AppBlock> blocks = blocks(A);
+        for (int index = 1; index < blocks.size(); index++) {
+            assertThat(blocks.get(index).timestamp() - blocks.get(index - 1).timestamp())
+                    .as("block %d follows its parent by about one interval", index + 1)
+                    .isBetween(interval - 2, interval + 250);
+        }
+        sameChain();
+    }
+
+    /** A cycle longer than the interval: the next block follows its parent's commit at once, not at a later tick. */
+    @Test
+    void defaultMinIntervalProposesAtOnceAfterACycleLongerThanTheInterval() throws Exception {
+        long interval = 300;
+        startGroup(2, interval, 400, Map.of()); // every member spends 400 ms applying a block
+        fill(A, 3 * MAX_BLOCK_MESSAGES);
+        engines[A].proposeTick();
+        awaitAll("all three heights finalize without another tick", 3);
+        for (long height = 1; height < 3; height++) {
+            // Block time is stamped when A starts the block, before its 400 ms of execution.
+            long startMs = ledgers.get(A).block(height + 1).orElseThrow().timestamp();
+            assertThat(startMs - finalizedAtMs.get(A).get(height))
+                    .as("A starts height %d right after committing height %d", height + 1, height)
+                    .isLessThan(150);
+        }
+        sameChain();
+    }
+
+    /**
+     * The parent's timestamp can lead this member's clock (another member's faster clock). The wait it implies is
+     * clamped to one block interval.
+     */
+    @Test
+    void waitAfterAParentStampedAheadIsClampedToOneInterval() throws Exception {
+        long interval = 300;
+        startGroup(2, interval, 0, Map.of());
+        clockOffset[A].set(3_000); // within the 5 s forward-skew bound of the other members
+        // A's clock is right again before height 1 can commit; the committed parent keeps the early stamp.
+        onLeaderProposal = height -> clockOffset[A].set(0);
+        fill(A, 2 * MAX_BLOCK_MESSAGES);
+        engines[A].proposeTick();
+        awaitAll("both heights finalize without another tick", 2);
+        long gapMs = TimeUnit.NANOSECONDS.toMillis(proposedAt.get(2L) - finalizedAt.get(A).get(1L));
+        assertThat(gapMs).as("the wait is at most one interval, not until the parent's stamp plus the interval")
+                .isLessThan(interval + 250);
+        sameChain();
+    }
+
+    /**
+     * Codex's schedule: A finalizes height 1 with B's commit and proposes height 2, then fails. B and C never commit
+     * height 1 themselves; they hold A's height-2 proposal and, once its deferral retry has given up, reach height 1
+     * by certified catch-up only. With nothing pooled their timers stay idle, so releasing the held proposal on
+     * catch-up is the only way they vote for it.
+     */
+    @Test
+    void heldProposalIsReleasedWhenTheTipAdvancesByCatchUp() throws Exception {
+        startGroup(2, Map.of(AppChainEngine.MIN_INTERVAL_SETTING, "0"));
+        AtomicBoolean crashed = new AtomicBoolean();
+        dropRule = (from, to, envelope) -> crashed.get() && from == A
+                || from == A && (ConsensusCodec.TOPIC_COMMIT.equals(envelope.getTopic())
+                || ConsensusCodec.TOPIC_CERT.equals(envelope.getTopic()))
+                || to == C && !ConsensusCodec.TOPIC_PROPOSE.equals(envelope.getTopic());
+        fill(A, 2 * MAX_BLOCK_MESSAGES);
+        engines[A].proposeTick();
+        await("A proposes height 2", () -> proposedAt.containsKey(2L));
+        crashed.set(true);
+        assertThat(engines[B].tipHeight()).isZero();
+        assertThat(engines[C].tipHeight()).isZero();
+        assertThat(heldProposals(B)).isEqualTo(1);
+        assertThat(heldProposals(C)).isEqualTo(1);
+
+        Thread.sleep(15_600); // the bounded deferral retry (15 s) gives up
+        assertThat(preparedAt.get(B)).doesNotContainKey(2L);
+        byte[] first = AppBlockCodec.serialize(ledgers.get(A).block(1).orElseThrow());
+        engines[B].onCertifiedBlocks(List.of(first));
+        engines[C].onCertifiedBlocks(List.of(first));
+        await("B and C prepare A's height-2 proposal after catching up",
+                () -> preparedAt.get(B).containsKey(2L) && preparedAt.get(C).containsKey(2L));
+        assertThat(heldProposals(B)).isZero();
+        assertThat(heldProposals(C)).isZero();
+    }
+
+    /** Certified catch-up clears deferral clocks, as a committed round does; nothing is left behind. */
+    @Test
+    void catchUpClearsDeferredProposals() throws Exception {
+        startGroup(2, Map.of(AppChainEngine.MIN_INTERVAL_SETTING, "0"));
+        dropRule = (from, to, envelope) -> to == C && !ConsensusCodec.TOPIC_PROPOSE.equals(envelope.getTopic());
+        fill(A, 2 * MAX_BLOCK_MESSAGES);
+        engines[A].proposeTick();
+        await("A and B finalize two heights", () -> engines[A].tipHeight() == 2 && engines[B].tipHeight() == 2);
+        await("C deferred the height-2 proposal", () -> deferredProposals(C) == 1);
+
+        engines[C].onCertifiedBlocks(List.of(AppBlockCodec.serialize(ledgers.get(A).block(1).orElseThrow()),
+                AppBlockCodec.serialize(ledgers.get(A).block(2).orElseThrow())));
+        await("C catches up", () -> engines[C].tipHeight() == 2);
+        Thread.sleep(700); // past the next deferral retry, which finds the proposal finalized
+        assertThat(deferredProposals(C)).isZero();
+        sameChain();
+    }
+
+    /**
+     * A's immediate next block carries its parent's early stamp. C's clock trails by more than the forward-skew
+     * bound for a moment: C must not vote yet, and must vote once its clock is within the bound, on the bounded
+     * retry, instead of dropping the proposal for good. All-of-three, so the chain needs C's vote.
+     */
+    @Test
+    void proposalAheadOfTheForwardSkewBoundIsRetriedUntilItPasses() throws Exception {
+        startGroup(3, Map.of(AppChainEngine.MIN_INTERVAL_SETTING, "0"));
+        clockOffset[C].set(-5_300); // 5 s bound: A's stamp is 300 ms past C's limit
+        fill(A, MAX_BLOCK_MESSAGES);
+        engines[A].proposeTick();
+        await("A proposes height 1", () -> proposedAt.containsKey(1L));
+        Thread.sleep(300);
+        assertThat(preparedAt.get(C)).as("no vote while the stamp is past the bound").doesNotContainKey(1L);
+        clockOffset[C].set(0);
+        awaitAll("C votes on a retry and the height finalizes", 1);
+        sameChain();
+    }
+
+    /** Only a proposal whose envelope sender is its proposer is held; another member cannot fill the hold. */
+    @Test
+    void onlyTheProposersOwnEnvelopeIsHeld() throws Exception {
+        startGroup(2, Map.of(AppChainEngine.MIN_INTERVAL_SETTING, "0"));
+        dropRule = (from, to, envelope) -> to == C;
+        fill(A, 2 * MAX_BLOCK_MESSAGES);
+        engines[A].proposeTick();
+        await("A and B finalize two heights", () -> engines[A].tipHeight() == 2 && engines[B].tipHeight() == 2);
+        AppMessage genuine = outbox.get(A).stream().filter(envelope -> ConsensusCodec.TOPIC_PROPOSE.equals(
+                envelope.getTopic()) && heightOf(envelope) == 2).findFirst().orElseThrow();
+        AppMessage relabelled = signed(signers.get(B), ConsensusCodec.TOPIC_PROPOSE, genuine.getBody(), 9_999);
+
+        engines[C].onConsensusMessage(relabelled);
+        await("C deferred the relabelled proposal", () -> deferredProposals(C) == 1);
+        assertThat(heldProposals(C)).as("B's envelope for A's block").isZero();
+        engines[C].onConsensusMessage(genuine);
+        await("C deferred the genuine proposal", () -> deferredProposals(C) == 2);
+        assertThat(heldProposals(C)).isEqualTo(1);
+    }
+
+    private int heldProposals(int member) {
+        return engineMapSize(member, "nextHeightProposals");
+    }
+
+    private int deferredProposals(int member) {
+        return engineMapSize(member, "deferredProposals");
+    }
+
+    /** Reads an event-loop map's size on the engine's own thread. */
+    private int engineMapSize(int member, String name) {
+        try {
+            Field field = AppChainEngine.class.getDeclaredField(name);
+            field.setAccessible(true);
+            Field executor = AppChainEngine.class.getDeclaredField("executor");
+            executor.setAccessible(true);
+            return ((ScheduledExecutorService) executor.get(engines[member]))
+                    .submit(() -> ((Map<?, ?>) field.get(engines[member])).size()).get(5, TimeUnit.SECONDS);
+        } catch (Exception failure) {
+            throw new IllegalStateException(failure);
+        }
     }
 
     private void awaitAll(String what, long height) throws InterruptedException {
@@ -233,6 +415,12 @@ class AppChainEngineProposeOnCommitTest {
         };
     }
 
+    private void startGroup(int threshold, long blockIntervalMs, long applySleep, Map<String, String> settings) {
+        intervalMs = blockIntervalMs;
+        applySleepMs = applySleep;
+        startGroup(threshold, settings);
+    }
+
     private void startGroup(int threshold, Map<String, String> settings) {
         List<AppMessageSigner> created = List.of(signer(91), signer(92), signer(93));
         signers.addAll(created.stream()
@@ -251,21 +439,26 @@ class AppChainEngineProposeOnCommitTest {
                 .memberKeysHex(members)
                 .proposerKeyHex(signers.get(A).publicKeyHex())
                 .threshold(threshold)
-                .blockIntervalMs(BLOCK_INTERVAL_MS)
+                .blockIntervalMs(intervalMs)
                 .pluginSettings(settings)
                 .stateCommitmentIdentity(TestStateCommitments.MPF)
                 .build();
         blockMaxBytes = config.blockMaxBytes();
         pools[member] = new AppMsgPool(100);
-        engines[member] = new AppChainEngine(config, ledgers.get(member), pools[member], new Machine(), self,
+        engines[member] = new AppChainEngine(config, ledgers.get(member), pools[member], new Machine(applySleepMs),
+                self,
                 new MemberGroup(members, threshold), new FixedMode(), ROUND_TIMEOUT_MS, MAX_BLOCK_MESSAGES,
                 config.blockMaxBytes(), (topic, body) -> {
                     AppMessage envelope = signed(self, topic, body, sequence.incrementAndGet());
                     sent(member, envelope);
                     return envelope;
                 }, mock(Logger.class));
+        engines[member].setWallClock(() -> System.currentTimeMillis() + clockOffset[member].get());
         engines[member].setOnBlockFinalized(
-                (block, hash) -> finalizedAt.get(member).putIfAbsent(block.height(), System.nanoTime()));
+                (block, hash) -> {
+                    finalizedAt.get(member).putIfAbsent(block.height(), System.nanoTime());
+                    finalizedAtMs.get(member).putIfAbsent(block.height(), System.currentTimeMillis());
+                });
         if (member == A) {
             engines[member].setMandatoryInputProvider(reference -> {
                 mandatoryProviderCalls.incrementAndGet();
@@ -281,6 +474,7 @@ class AppChainEngineProposeOnCommitTest {
         long height = heightOf(envelope);
         if (from == A && ConsensusCodec.TOPIC_PROPOSE.equals(envelope.getTopic())) {
             proposedAt.putIfAbsent(height, now);
+            onLeaderProposal.accept(height);
         }
         if (ConsensusCodec.TOPIC_PREPARE.equals(envelope.getTopic())) {
             preparedAt.get(from).putIfAbsent(height, now);
@@ -290,6 +484,9 @@ class AppChainEngineProposeOnCommitTest {
                 continue;
             }
             AppChainEngine target = engines[to];
+            if (dropRule.test(from, to, envelope)) {
+                continue;
+            }
             if (holdRule.test(from, to, envelope)) {
                 held.add(() -> target.onConsensusMessage(envelope));
                 continue;
@@ -352,7 +549,8 @@ class AppChainEngineProposeOnCommitTest {
         return bytes;
     }
 
-    private static final class Machine implements AppStateMachine {
+    /** Applies nothing, after {@code sleepMs} of simulated execution per block. */
+    private record Machine(long sleepMs) implements AppStateMachine {
         @Override
         public String id() {
             return "propose-on-commit";
@@ -360,6 +558,13 @@ class AppChainEngineProposeOnCommitTest {
 
         @Override
         public void apply(AppBlockExecutionContext context, AppStateWriter writer, AppEffectEmitter effects) {
+            if (sleepMs > 0) {
+                try {
+                    Thread.sleep(sleepMs);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
         }
     }
 

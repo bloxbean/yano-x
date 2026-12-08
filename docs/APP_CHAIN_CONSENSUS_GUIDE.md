@@ -167,17 +167,24 @@ leader from committed context on every node, so only that member proceeds:
 No pending messages → no block. An idle chain produces nothing.
 
 When a block commits while messages are still pooled, the view-0 leader of the
-next height runs these steps at once instead of waiting for its next tick
-(`block.propose-on-commit`, node-local, on by default; `block.min-interval-ms`
-can space such blocks by their timestamps). A backlog therefore drains in
-back-to-back blocks, each bounded by `block.max-bytes` and
-`block.max-messages`, while `block.interval-ms` stays the cadence of an idle or
-lightly loaded chain. This is only timing: members apply the same checks to
+next height runs these steps from the commit instead of waiting for its next
+tick (`block.propose-on-commit`, node-local, on by default). It waits until
+`block.min-interval-ms` after the committed block's timestamp, at most
+`block.interval-ms` in all; the minimum defaults to `block.interval-ms`, and `0`
+proposes back to back. The minimum applies only to this commit path; the fixed
+tick ignores it. A lightly loaded chain therefore keeps about one block per
+interval, and a block cycle longer than the interval is followed at once instead
+of at the second tick. Each block stays bounded by `block.max-bytes` and
+`block.max-messages`. This is only timing: members apply the same checks to
 the proposal whenever it arrives. No rule depends on the time since the parent
 block: a timestamp may equal its parent's, the skew bounds compare it with the
 voter's clock, and the L1 reference may repeat its parent's. A member that receives
 the next height's proposal before it has committed the current one holds it
-and handles it again as soon as that height commits.
+and handles it again as soon as that height commits, by consensus or by
+certified catch-up. A fresh proposal that is only past the voter's
+forward-skew bound (its parent was stamped by a faster clock) is retried within
+the bounded proposal retry, re-checking the bound each time, instead of being
+dropped.
 
 ### 4.2 Follower validation — every check, in order
 

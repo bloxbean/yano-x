@@ -96,7 +96,10 @@ public final class AppChainEngine implements AutoCloseable {
     private volatile LongSupplier wallClock = System::currentTimeMillis;
     /** Node-local: start the next block as soon as one commits while messages wait in the pool. */
     static final String PROPOSE_ON_COMMIT_SETTING = "block.propose-on-commit";
-    /** Node-local: earliest a block proposed on commit may follow its parent's timestamp; 0 = at once. */
+    /**
+     * Node-local: earliest a block proposed on commit may follow its parent's timestamp. Unset means
+     * {@code block.interval-ms}; 0 proposes at once. The fixed tick does not read it.
+     */
     static final String MIN_INTERVAL_SETTING = "block.min-interval-ms";
     static final long MAX_MIN_INTERVAL_MS = 600_000;
     /** Proposals for the height after the round in flight that one member holds at most. */
@@ -189,7 +192,10 @@ public final class AppChainEngine implements AutoCloseable {
      * Proposals for the height after the one this member has not committed yet, handled again as soon as it commits
      * (the bounded deferral retry stays the fallback). Holds at most {@link #MAX_NEXT_HEIGHT_PROPOSALS}.
      */
-    private final Map<String, AppMessage> nextHeightProposals = new LinkedHashMap<>();
+    private final Map<String, HeldProposal> nextHeightProposals = new LinkedHashMap<>();
+
+    private record HeldProposal(long height, AppMessage envelope) {
+    }
 
     public record L1Ref(long slot, byte[] blockHash) {
     }
@@ -489,7 +495,9 @@ public final class AppChainEngine implements AutoCloseable {
             throw new IllegalArgumentException("Invalid certified-consensus timeout bounds");
         }
         this.proposeOnCommit = parseBooleanSetting(config, PROPOSE_ON_COMMIT_SETTING, true);
-        this.minIntervalMs = Long.parseLong(config.pluginSettings().getOrDefault(MIN_INTERVAL_SETTING, "0").trim());
+        String minInterval = config.pluginSettings().get(MIN_INTERVAL_SETTING);
+        this.minIntervalMs = minInterval == null || minInterval.isBlank()
+                ? config.blockIntervalMs() : Long.parseLong(minInterval.trim());
         if (minIntervalMs < 0 || minIntervalMs > MAX_MIN_INTERVAL_MS) {
             throw new IllegalArgumentException(MIN_INTERVAL_SETTING + " must be 0.." + MAX_MIN_INTERVAL_MS);
         }
@@ -778,6 +786,8 @@ public final class AppChainEngine implements AutoCloseable {
                 rethrowIfJvmFatal(e);
             }
         }
+        deferredProposals.clear(); // height advanced — as in commitRound, held deferral clocks are moot
+        releaseNextHeightProposals();
         log.info("Catch-up: applied certified block at height {}", block.height());
         return true;
     }
@@ -946,18 +956,20 @@ public final class AppChainEngine implements AutoCloseable {
 
     /**
      * Backlog path of the proposer cadence. When a block commits while messages wait in the pool, the view-0 leader
-     * of the next height starts it at once, or {@code block.min-interval-ms} after the committed block's timestamp,
-     * instead of at the next fixed tick. The fixed tick stays the idle path and the safety net, and an empty pool
-     * schedules nothing. Block size still self-limits through {@code block.max-messages} and the byte cap. Timing
-     * is node-local: members judge the proposal by the same rules whenever it arrives.
+     * of the next height starts it {@code block.min-interval-ms} after the committed block's timestamp (by default
+     * {@code block.interval-ms}; 0 = at once), or at once if that time has passed, instead of at the next fixed
+     * tick. The delay never exceeds {@code block.interval-ms}: the parent's timestamp may come from another member's
+     * clock and run ahead of this one. The fixed tick stays the idle path and the safety net and does not read the
+     * minimum, and an empty pool schedules nothing. Block size still self-limits through {@code block.max-messages}
+     * and the byte cap. Timing is node-local: members judge the proposal by the same rules whenever it arrives.
      */
     private void scheduleProposalAfterCommit(AppBlock committed) {
         if (!proposeOnCommit || pool.size() == 0) {
             return;
         }
         long height = committed.height() + 1;
-        long delayMs = minIntervalMs == 0 ? 0
-                : Math.max(0, committed.timestamp() + minIntervalMs - wallClock.getAsLong());
+        long delayMs = minIntervalMs == 0 ? 0 : Math.clamp(
+                committed.timestamp() + minIntervalMs - wallClock.getAsLong(), 0, config.blockIntervalMs());
         Runnable task = () -> proposeAfterCommit(height);
         try {
             if (delayMs == 0) {
@@ -1438,8 +1450,8 @@ public final class AppChainEngine implements AutoCloseable {
             // The transport never re-delivers an acked message id in a session,
             // so dropping here would lose the proposal PERMANENTLY (catch-up
             // cannot fetch unfinalized heights) — defer and retry instead.
-            if (block.height() == expectedHeight + 1) {
-                holdNextHeightProposal(envelope);
+            if (block.height() == expectedHeight + 1 && Arrays.equals(block.proposer(), envelope.getSender())) {
+                holdNextHeightProposal(block.height(), envelope);
             }
             deferProposal(envelope, block, "ahead of local tip (expected " + expectedHeight + ")");
             return;
@@ -1530,10 +1542,14 @@ public final class AppChainEngine implements AutoCloseable {
         // D12 vote rule: a fresh value may lead this voter's clock by at most the
         // profile skew. A re-proposed prepared value keeps its original timestamp,
         // which already passed this bound when it was first voted.
+        // A fresh value only ahead of that bound goes to the bounded proposal retry: a parent stamped by a faster
+        // clock can put an immediate next block just past a slower voter's bound, which a moment later it is not.
+        // The bound itself is unchanged and is checked again on every retry, before any vote.
         if (block.timestamp() > wallClock.getAsLong() + maxForwardSkewMs
                 && recovery != RecoveryProposal.PREPARED_VALUE) {
             log.warn("Proposal timestamp is more than {} ms ahead of the local clock at height {} "
-                    + "— rejecting", maxForwardSkewMs, block.height());
+                    + "— not voting yet", maxForwardSkewMs, block.height());
+            deferProposal(envelope, block, "timestamp ahead of the local clock");
             return;
         }
         // ADR-059 framework addition 8 (opt-in): a fresh value may trail this voter's
@@ -2181,23 +2197,28 @@ public final class AppChainEngine implements AutoCloseable {
     }
 
     /** Keep a proposal for the height after the open one, to handle it again the moment that height commits. */
-    private void holdNextHeightProposal(AppMessage envelope) {
+    private void holdNextHeightProposal(long height, AppMessage envelope) {
         if (!nextHeightProposals.containsKey(envelope.getMessageIdHex())
                 && nextHeightProposals.size() >= MAX_NEXT_HEIGHT_PROPOSALS) {
             nextHeightProposals.remove(nextHeightProposals.keySet().iterator().next());
         }
-        nextHeightProposals.put(envelope.getMessageIdHex(), envelope);
+        nextHeightProposals.put(envelope.getMessageIdHex(), new HeldProposal(height, envelope));
     }
 
-    /** Hand held next-height proposals back to the event loop after a commit; stale ones are dropped there. */
+    /**
+     * After the tip advances (a committed round or a certified catch-up block), hand held proposals for the new
+     * next height back to the event loop, and drop every held entry, including those the tip has passed.
+     */
     private void releaseNextHeightProposals() {
         if (nextHeightProposals.isEmpty()) {
             return;
         }
-        List<AppMessage> held = List.copyOf(nextHeightProposals.values());
+        long next = ledger.tipHeight() + 1;
+        List<AppMessage> ready = nextHeightProposals.values().stream()
+                .filter(held -> held.height() == next).map(HeldProposal::envelope).toList();
         nextHeightProposals.clear();
         try {
-            for (AppMessage envelope : held) {
+            for (AppMessage envelope : ready) {
                 executor.execute(() -> doHandleConsensusMessage(envelope));
             }
         } catch (java.util.concurrent.RejectedExecutionException closing) {
