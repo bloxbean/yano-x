@@ -465,7 +465,8 @@ class CompositeRoutingAndEffectsTest {
             assertThat(block.messagesRoot()).isEqualTo(
                     AppBlockCodec.messagesRoot(block.messages()));
             assertThat(context.messages()).hasSize(1);
-            assertThat(block.cert().signatures()).hasSize(1);
+            // ADR-068 D2: execution never sees the finality certificate, whichever one the member holds.
+            assertThat(block.cert().signatures()).isEmpty();
             applied = true;
         }
     }

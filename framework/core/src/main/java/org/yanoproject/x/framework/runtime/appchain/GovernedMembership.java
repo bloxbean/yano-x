@@ -124,6 +124,25 @@ final class GovernedMembership {
         this.log = Objects.requireNonNull(log, "log");
     }
 
+    /**
+     * The epoch effects {@code block} would activate if it were committed now, without changing this instance or its
+     * group (a dry run on copies). A follower uses it to refuse a fresh proposal whose governed membership change
+     * would break the ADR-068 D11 floor.
+     */
+    List<EpochEffect> simulateActivations(AppBlock block) {
+        MemberGroup scratch = new MemberGroup(group.members(), group.threshold());
+        scratch.load(group.history());
+        GovernedMembership dryRun = new GovernedMembership(scratch, fixedProposerHex, approvalWindowBlocks,
+                maxByzantineMembers, org.slf4j.helpers.NOPLogger.NOP_LOGGER);
+        dryRun.epochGuard = epochGuard;
+        pending.forEach((command, entry) -> {
+            Pending copy = new Pending(entry.firstSeenHeight);
+            copy.approvers.addAll(entry.approvers);
+            dryRun.pending.put(command, copy);
+        });
+        return dryRun.processBlock(block).effects();
+    }
+
     /** Restore pending-approval state persisted with the last committed block. */
     void restore(AppLedgerStore ledger) {
         byte[] stored = ledger.metaBytes(META_PENDING);

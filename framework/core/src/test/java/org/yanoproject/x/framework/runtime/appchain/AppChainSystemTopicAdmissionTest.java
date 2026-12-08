@@ -77,7 +77,8 @@ class AppChainSystemTopicAdmissionTest {
                 .threshold(1)
                 .blockIntervalMs(200)
                 .maxMessageBytes(1_024)
-                .blockMaxBytes(8_192)
+                // ADR-068 D11: the smallest block whose fresh proposals keep room for a maximal message.
+                .blockMaxBytes(20_480)
                 .pluginSettings(Map.of("consensus.operating-profile", "standalone-v1"))
                 .stateCommitmentIdentity(TestStateCommitments.MPF)
                 .build();
@@ -90,6 +91,9 @@ class AppChainSystemTopicAdmissionTest {
 
         assertBodyBoundary(ConsensusCodec.TOPIC_PROPOSE,
                 Math.toIntExact(config.proposalMaxBytes()));
+        // ADR-068 D11: a re-proposal carries the origin block (at most P) plus its NewView, within P + 64.
+        assertBodyBoundary(ConsensusCodec.TOPIC_REPROPOSE,
+                Math.toIntExact(config.proposalMaxBytes()) + CertifiedConsensusCodec.REPROPOSE_FRAMING_BYTES);
         assertBodyBoundary(ConsensusCodec.TOPIC_PREPARE,
                 CertifiedConsensusCodec.MAX_VOTE_BYTES);
         assertBodyBoundary(ConsensusCodec.TOPIC_PREPARED,

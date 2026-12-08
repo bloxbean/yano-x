@@ -26,15 +26,20 @@ final class ConsensusCodec {
             new CborStructurePreflight.Limits(
                     MAX_CERT_NOTICE_BYTES, 4, 128, AppChainConfig.MAX_MEMBERS,
                     AppChainConfig.MAX_FINALITY_CERT_HEADROOM_BYTES);
-    /** The largest proposal a persisted envelope carries: a maximal block without its finality certificate. */
+    /**
+     * The largest body a persisted envelope carries: a re-proposal of a maximal block without its finality
+     * certificate, plus the re-proposal framing (ADR-068 D11, {@code P + 64}).
+     */
     static final int MAX_PERSISTED_PROPOSAL_BYTES = Math.toIntExact(AppChainConfig.MAX_BLOCK_BYTES)
-            - AppChainConfig.MAX_FINALITY_CERT_HEADROOM_BYTES;
+            - AppChainConfig.MAX_FINALITY_CERT_HEADROOM_BYTES + CertifiedConsensusCodec.REPROPOSE_FRAMING_BYTES;
     private static final CborStructurePreflight.Limits ENVELOPE_CBOR_LIMITS =
             new CborStructurePreflight.Limits(
                     Math.toIntExact(AppChainConfig.MAX_BLOCK_BYTES),
                     4, 64, 16, MAX_PERSISTED_PROPOSAL_BYTES);
 
     static final String TOPIC_PROPOSE = "~consensus/propose";
+    /** ADR-068 D3: a recovered prepared value, re-proposed with its origin block bytes. */
+    static final String TOPIC_REPROPOSE = "~consensus/repropose";
     static final String TOPIC_PREPARE = "~consensus/prepare";
     static final String TOPIC_PREPARED = "~consensus/prepared";
     static final String TOPIC_COMMIT = "~consensus/commit";

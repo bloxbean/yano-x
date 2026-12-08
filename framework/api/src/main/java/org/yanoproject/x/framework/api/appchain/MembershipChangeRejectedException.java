@@ -15,6 +15,12 @@ public final class MembershipChangeRejectedException extends IllegalArgumentExce
      */
     public static final String QUORUM_INVALID = "MEMBERSHIP_QUORUM_INVALID";
 
+    /**
+     * The resulting membership leaves a fresh proposal, after the NewView reserve, too little room for one maximal
+     * message (ADR-068 D11 floor).
+     */
+    public static final String REPROPOSE_RESERVE_EXCEEDS_BLOCK_BUDGET = "REPROPOSE_RESERVE_EXCEEDS_BLOCK_BUDGET";
+
     private final String code;
 
     public MembershipChangeRejectedException(String code, String message) {
