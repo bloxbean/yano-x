@@ -68,9 +68,11 @@ public final class AppLedgerTestFixtures {
         runtime.ledger.injectAfterSnapshotCheckpoint(hook);
     }
 
-    public static void verifySnapshotPostOpen(JsonNode manifest, long height, byte[] hash,
-            byte[] root, byte[] memberEpochs, StateCommitmentIdentity identity) {
-        SnapshotManifest.verifyPostOpen(manifest, height, hash, root, memberEpochs, identity);
+    public static void verifySnapshotPostOpen(JsonNode manifest, long height, byte[] hash, String chainId,
+            byte[] root, byte[] memberEpochs, String lastAnchorTx, long lastAnchorToHeight,
+            StateCommitmentIdentity identity) {
+        SnapshotManifest.verifyPostOpen(manifest, height, hash, chainId, root, memberEpochs,
+                lastAnchorTx, lastAnchorToHeight, identity);
     }
 
     public static AppMessage decodeConsensusEnvelope(byte[] bytes) { return ConsensusCodec.decodeEnvelope(bytes); }

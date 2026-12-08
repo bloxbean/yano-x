@@ -3665,6 +3665,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 tip.metaBytes(META_MEMBER_EPOCHS),
                 tip.metaString("anchor_last_tx"),
                 tip.metaLong("anchor_last_height", 0L),
+                tip.columnFamilies(),
                 stateCommitmentIdentity,
                 signer);
         return tip.height();
@@ -4391,7 +4392,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             // snapshot/normal dir; verified marker = already checked.
             com.fasterxml.jackson.databind.JsonNode restoredManifest =
                     SnapshotManifest.verifyPreOpen(java.nio.file.Path.of(ledgerPath),
-                            group.members(), log);
+                            group.members(), config.chainId(), log);
             boolean existingStore = Files.exists(Path.of(ledgerPath, "CURRENT"));
             AppLedgerStore ledgerStore = new AppLedgerStore(
                     ledgerPath, log, stateCommitmentIdentity);
@@ -4410,22 +4411,26 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             if (restoredManifest != null) {
                 String epochsEncoded = ledgerStore.metaString(META_MEMBER_EPOCHS);
                 long tipH = ledgerStore.tipHeight();
-                byte[] tipHash = tipH > 0
-                        ? ledgerStore.block(tipH)
-                                .map(AppBlockCodec::blockHash)
-                                .orElse(null)
-                        : null;
-                SnapshotManifest.verifyPostOpen(restoredManifest, tipH, tipHash,
+                Optional<AppBlock> tipBlock = tipH > 0 ? ledgerStore.block(tipH) : Optional.empty();
+                SnapshotManifest.verifyPostOpen(restoredManifest, tipH,
+                        tipBlock.map(AppBlockCodec::blockHash).orElse(null),
+                        tipBlock.map(AppBlock::chainId).orElse(null),
                         ledgerStore.stateRoot(),
                         epochsEncoded != null
                                 ? epochsEncoded.getBytes(java.nio.charset.StandardCharsets.UTF_8) : null,
+                        ledgerStore.metaString("anchor_last_tx"),
+                        ledgerStore.metaLong("anchor_last_height", 0L),
                         stateCommitmentIdentity);
-                log.info("Restored snapshot bound to manifest: height {}, chain '{}'",
-                        tipH, config.chainId());
             }
             // Strengthened integrity (I1.7): the tip block's recomputed hash and
             // its finality cert must hold against membership-at-height
             verifyTipCert(ledgerStore);
+            if (restoredManifest != null) {
+                // Only a fully bound restore is marked; a refused one is checked again on every start
+                SnapshotManifest.markVerified(java.nio.file.Path.of(ledgerPath));
+                log.info("Restored snapshot bound to manifest: height {}, chain '{}'",
+                        ledgerStore.tipHeight(), config.chainId());
+            }
             // Own seq must stay above the finalized floor across restarts (I1.2)
             senderSeq.updateAndGet(v -> Math.max(v, ledgerStore.senderSeq(signer.publicKey())));
             senderSeq.updateAndGet(v -> Math.max(v, Math.max(

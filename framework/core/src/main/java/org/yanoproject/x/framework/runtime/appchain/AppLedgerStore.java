@@ -747,8 +747,12 @@ public final class AppLedgerStore implements AutoCloseable {
      */
     private static CheckpointTip readCheckpointTip(String checkpointPath, Collection<String> metaKeys) {
         List<ColumnFamilyHandle> handles = new ArrayList<>();
-        try (DBOptions options = new DBOptions();
+        try (Options listOptions = new Options();
+             DBOptions options = new DBOptions();
              ColumnFamilyOptions cfOptions = new ColumnFamilyOptions()) {
+            List<String> columnFamilies = RocksDB.listColumnFamilies(listOptions, checkpointPath).stream()
+                    .map(name -> new String(name, StandardCharsets.UTF_8))
+                    .toList();
             // Read-only open may name a subset of the column families
             List<ColumnFamilyDescriptor> descriptors = List.of(
                     new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, cfOptions),
@@ -777,7 +781,7 @@ public final class AppLedgerStore implements AutoCloseable {
                     }
                 }
                 return new CheckpointTip(height, blockHash,
-                        checkpointDb.get(meta, KEY_STATE_ROOT), metaValues);
+                        checkpointDb.get(meta, KEY_STATE_ROOT), metaValues, columnFamilies);
             } finally {
                 handles.forEach(ColumnFamilyHandle::close);
                 checkpointDb.close();
@@ -787,10 +791,15 @@ public final class AppLedgerStore implements AutoCloseable {
         }
     }
 
-    /** Tip of a snapshot checkpoint; {@code blockHash} and {@code stateRoot} are null for an empty ledger. */
-    record CheckpointTip(long height, byte[] blockHash, byte[] stateRoot, Map<String, byte[]> meta) {
+    /**
+     * Tip of a snapshot checkpoint and the column families it carries;
+     * {@code blockHash} and {@code stateRoot} are null for an empty ledger.
+     */
+    record CheckpointTip(long height, byte[] blockHash, byte[] stateRoot, Map<String, byte[]> meta,
+                         List<String> columnFamilies) {
         CheckpointTip {
             meta = Map.copyOf(meta);
+            columnFamilies = List.copyOf(columnFamilies);
         }
 
         byte[] metaBytes(String key) {

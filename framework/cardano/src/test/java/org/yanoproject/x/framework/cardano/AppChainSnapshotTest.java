@@ -110,14 +110,23 @@ class AppChainSnapshotTest {
         assertThat(manifest.path("stateCommitmentProfile").asText())
                 .isEqualTo(StateCommitmentProfiles.MPF_BLAKE2B256_V1);
         assertThat(manifest.has("legacyStateCommitment")).isFalse();
+        // The signed column-family list is the checkpoint's own, not a fixed list
+        List<String> columnFamilies = new ArrayList<>();
+        manifest.path("columnFamilies").forEach(name -> columnFamilies.add(name.asText()));
+        assertThat(columnFamilies).contains("default", "app_blocks", "app_meta", "mpf_nodes")
+                .hasSizeGreaterThan(13)
+                .doesNotHaveDuplicates();
         StateCommitmentIdentity wrongIdentity = StateCommitmentIdentity.explicit(
                 StateCommitmentProfiles.MPF, seed(99));
         assertThatThrownBy(() -> verifySnapshotPostOpen(
                 manifest,
                 sourceTip,
                 AppBlockCodec.blockHash(source.block(sourceTip).orElseThrow()),
+                "snap-chain",
                 sourceRoot,
                 null,
+                null,
+                0L,
                 wrongIdentity))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("state commitment identity");
@@ -408,9 +417,122 @@ class AppChainSnapshotTest {
                 .hasMessageContaining("not a trusted member key");
     }
 
-    private AppChainConfig startSourceAndFinalize() throws Exception {
+    @Test
+    void mismatchedSnapshot_isRefusedOnEveryStartAndNeverMarked() throws Exception {
+        AppChainConfig config = startSourceAndFinalize();
+        Path snapshotDir = tempDir.resolve("snapshot-h");
+        long height = source.snapshot(snapshotDir.toString());
+        Path restoreBase = tempDir.resolve("restore-h");
+        Path ledgerDir = restoreBase.resolve("snap-chain");
+        copyDir(snapshotDir, ledgerDir);
+        resignManifest(ledgerDir, manifest -> manifest.put("height", height + 1));
+
+        assertRestoreRefused(config, restoreBase, "manifest height");
+        assertThat(ledgerDir.resolve(".manifest-verified")).doesNotExist();
+        // A second start must not skip verification
+        assertRestoreRefused(config, restoreBase, null);
+        assertThat(ledgerDir.resolve(".manifest-verified")).doesNotExist();
+    }
+
+    @Test
+    void snapshotOfAnotherChain_refusesToStart() throws Exception {
+        startSourceAndFinalize();
+        Path snapshotDir = tempDir.resolve("snapshot-c");
+        source.snapshot(snapshotDir.toString());
+        AppChainConfig otherChain = sourceConfig("other-chain");
+
+        // Signed chain id differs from the configured chain
+        Path restoreBase = tempDir.resolve("restore-c");
+        copyDir(snapshotDir, restoreBase.resolve("other-chain"));
+        assertRestoreRefused(otherChain, restoreBase, "chain id");
+
+        // Manifest re-signed for the configured chain: the stored tip block still names chain A
+        Path resignedBase = tempDir.resolve("restore-c2");
+        Path resignedDir = resignedBase.resolve("other-chain");
+        copyDir(snapshotDir, resignedDir);
+        resignManifest(resignedDir, manifest -> manifest.put("chainId", "other-chain"));
+        assertRestoreRefused(otherChain, resignedBase, "tip block chain id");
+        assertThat(resignedDir.resolve(".manifest-verified")).doesNotExist();
+    }
+
+    @Test
+    void anchorMismatch_refusesToStart() throws Exception {
+        AppChainConfig config = startSourceAndFinalize();
+        Path snapshotDir = tempDir.resolve("snapshot-a");
+        source.snapshot(snapshotDir.toString());
+        Path restoreBase = tempDir.resolve("restore-a");
+        Path ledgerDir = restoreBase.resolve("snap-chain");
+        copyDir(snapshotDir, ledgerDir);
+        resignManifest(ledgerDir, manifest -> {
+            manifest.put("lastAnchorTx", "ab".repeat(32));
+            manifest.put("lastAnchorToHeight", 1L);
+        });
+
+        assertRestoreRefused(config, restoreBase, "last anchor");
+        assertThat(ledgerDir.resolve(".manifest-verified")).doesNotExist();
+    }
+
+    @Test
+    void emptyLedgerSnapshot_bindsMembership() throws Exception {
+        AppChainConfig config = sourceConfig("snap-chain");
+        source = new AppChainSubsystem(config, 42, null, null,
+                tempDir.resolve("source").toString(), null, log);
+        source.start();
+        Path snapshotDir = tempDir.resolve("snapshot-0");
+        assertThat(source.snapshot(snapshotDir.toString())).isZero();
+
+        // Membership mismatch at height 0 is refused
+        Path tamperedBase = tempDir.resolve("restore-0-tampered");
+        Path tamperedDir = tamperedBase.resolve("snap-chain");
+        copyDir(snapshotDir, tamperedDir);
+        resignManifest(tamperedDir, manifest -> manifest.put("memberEpochsHash", "00".repeat(32)));
+        assertRestoreRefused(config, tamperedBase, "membership epochs");
+        assertThat(tamperedDir.resolve(".manifest-verified")).doesNotExist();
+
+        // The untouched empty snapshot restores and is marked
+        Path restoreBase = tempDir.resolve("restore-0");
+        copyDir(snapshotDir, restoreBase.resolve("snap-chain"));
+        AppChainSubsystem restored = new AppChainSubsystem(config, 42, null, null,
+                restoreBase.toString(), null, log);
+        restored.start();
+        try {
+            assertThat(restored.tipHeight()).isZero();
+            assertThat(restoreBase.resolve("snap-chain").resolve(".manifest-verified")).exists();
+        } finally {
+            restored.close();
+        }
+    }
+
+    private void assertRestoreRefused(AppChainConfig config, Path restoreBase, String message) {
+        AppChainSubsystem restored = new AppChainSubsystem(config, 42, null, null,
+                restoreBase.toString(), null, log);
+        try {
+            var refusal = assertThatThrownBy(restored::start).isInstanceOf(IllegalStateException.class);
+            if (message != null) {
+                refusal.hasMessageContaining(message);
+            }
+        } finally {
+            restored.close();
+        }
+    }
+
+    /** Edit the manifest and re-sign it with a member key, as a member could. */
+    private static void resignManifest(Path ledgerDir,
+                                       java.util.function.Consumer<com.fasterxml.jackson.databind.node.ObjectNode> edit)
+            throws Exception {
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var manifest = (com.fasterxml.jackson.databind.node.ObjectNode) mapper.readTree(
+                Files.readAllBytes(ledgerDir.resolve("snapshot-manifest.json")));
+        edit.accept(manifest);
+        byte[] bytes = mapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(manifest);
+        Files.write(ledgerDir.resolve("snapshot-manifest.json"), bytes);
+        Files.writeString(ledgerDir.resolve("snapshot-manifest.sig"),
+                HexUtil.encodeHexString(signer(HexUtil.encodeHexString(KEY_A)).sign(bytes)));
+    }
+
+    private static AppChainConfig sourceConfig(String chainId) {
         String pubA = HexUtil.encodeHexString(KeyGenUtil.getPublicKeyFromPrivateKey(KEY_A));
-        AppChainConfig config = AppChainConfig.builder("snap-chain")
+        return AppChainConfig.builder(chainId)
                 .signingKeyHex(HexUtil.encodeHexString(KEY_A))
                 .memberKeysHex(Set.of(pubA))
                 .proposerKeyHex(pubA)
@@ -418,6 +540,10 @@ class AppChainSnapshotTest {
                 .blockIntervalMs(300)
                 .stateCommitmentIdentity(TestStateCommitments.MPF)
                 .build();
+    }
+
+    private AppChainConfig startSourceAndFinalize() throws Exception {
+        AppChainConfig config = sourceConfig("snap-chain");
         source = new AppChainSubsystem(config, 42, null, null,
                 tempDir.resolve("source").toString(), null, log);
         source.start();
