@@ -2286,7 +2286,7 @@ public final class AppChainEngine implements AutoCloseable {
     }
 
     static byte[] commitDigest(AppBlock block) {
-        return ConsensusDigests.commit(block);
+        return ConsensusDigests.commit(block, block.view());
     }
 
     private void broadcastCertifiedVote(CertifiedConsensusCodec.Phase phase, AppBlock block) {

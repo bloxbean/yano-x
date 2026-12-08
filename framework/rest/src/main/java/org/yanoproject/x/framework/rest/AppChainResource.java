@@ -917,6 +917,11 @@ public class AppChainResource {
                         result.put("stateRoot", HexUtil.encodeHexString(b.stateRoot()));
                         result.put("proposer", HexUtil.encodeHexString(b.proposer()));
                         result.put("certSignatures", b.cert().signatures().size());
+                        // ADR-068 D8: proposer is the origin proposer; certifiedView is the view of the
+                        // certificate this node serves, which can differ between members.
+                        if (b.cert().supportedScheme()) {
+                            result.put("certifiedView", b.cert().certifyingView(b.view()));
+                        }
                         List<Map<String, Object>> msgs = new ArrayList<>();
                         for (var m : b.messages()) {
                             Map<String, Object> entry = new LinkedHashMap<>();
@@ -2445,6 +2450,9 @@ public class AppChainResource {
             }
             Map<String, Object> result = new LinkedHashMap<>();
             result.put("scheme", certificate.scheme());
+            if (certificate.scheme() == FinalityCert.SCHEME_ED25519_CERTIFIED_VIEW) {
+                result.put("view", certificate.view()); // ADR-068 D8: scheme-0 JSON is unchanged
+            }
             result.put("signatures", signatures);
             return result;
         }

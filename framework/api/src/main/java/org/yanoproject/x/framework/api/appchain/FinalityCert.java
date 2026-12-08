@@ -9,19 +9,75 @@ import java.util.Objects;
  * distinct group members. Every signature is verified against the membership
  * registry — no trust-by-mode shortcuts (ADR app-layer/005 D2).
  *
- * @param scheme     0 = Ed25519 threshold signatures over block-hash
+ * <p>The signatures sign {@code commit(height, certifyingView, context, blockHash, valueHash)}
+ * (ADR-068 D6). Scheme 0 certifies the view in the block header and carries no view. Scheme 1
+ * carries the view it was signed in, which must be greater than the header view: a recovered
+ * value keeps its origin block, so its header view is the origin view while the quorum that
+ * finalized it voted in a later view (ADR-068 D2, D5). Each certificate has exactly one
+ * encoding: scheme 1 is never used when the certifying view equals the header view.
+ *
+ * @param scheme     {@link #SCHEME_ED25519} or {@link #SCHEME_ED25519_CERTIFIED_VIEW}
+ * @param view       the certifying view for scheme 1; always 0 (not encoded) for any other scheme
  * @param signatures member signatures, deduplicated by signer
  */
-public record FinalityCert(int scheme, List<Signature> signatures) {
+public record FinalityCert(int scheme, long view, List<Signature> signatures) {
 
+    /** Ed25519 threshold signatures; the certifying view is the header view. */
     public static final int SCHEME_ED25519 = 0;
+    /** Ed25519 threshold signatures signed in {@link #view()}, which is greater than the header view. */
+    public static final int SCHEME_ED25519_CERTIFIED_VIEW = 1;
 
     public FinalityCert {
+        if (scheme == SCHEME_ED25519_CERTIFIED_VIEW ? view < 1 : view != 0) {
+            throw new IllegalArgumentException("Invalid finality certificate view for scheme " + scheme);
+        }
         signatures = signatures != null ? List.copyOf(signatures) : List.of();
+    }
+
+    /** A certificate of a scheme that carries no view. */
+    public FinalityCert(int scheme, List<Signature> signatures) {
+        this(scheme, 0, signatures);
     }
 
     public static FinalityCert empty() {
         return new FinalityCert(SCHEME_ED25519, List.of());
+    }
+
+    /**
+     * The canonical certificate for signatures signed in {@code certifyingView} over a block whose
+     * header view is {@code headerView}: scheme 0 when the views are equal, scheme 1 otherwise.
+     */
+    public static FinalityCert of(long headerView, long certifyingView, List<Signature> signatures) {
+        if (headerView < 0 || certifyingView < headerView) {
+            throw new IllegalArgumentException("Certifying view precedes the header view");
+        }
+        return certifyingView == headerView
+                ? new FinalityCert(SCHEME_ED25519, signatures)
+                : new FinalityCert(SCHEME_ED25519_CERTIFIED_VIEW, certifyingView, signatures);
+    }
+
+    /** True for the schemes this release verifies. */
+    public boolean supportedScheme() {
+        return scheme == SCHEME_ED25519 || scheme == SCHEME_ED25519_CERTIFIED_VIEW;
+    }
+
+    /** True when this certificate is canonical for a block whose header view is {@code headerView}. */
+    public boolean canonicalFor(long headerView) {
+        return scheme != SCHEME_ED25519_CERTIFIED_VIEW || view > headerView;
+    }
+
+    /**
+     * The view this certificate's signatures were signed in (ADR-068 D6): the header view for
+     * scheme 0, {@link #view()} for scheme 1.
+     *
+     * @throws IllegalArgumentException for an unsupported scheme, or a scheme-1 certificate whose
+     *                                  view does not exceed the header view
+     */
+    public long certifyingView(long headerView) {
+        if (!supportedScheme() || !canonicalFor(headerView)) {
+            throw new IllegalArgumentException("Finality certificate does not certify a view of this block");
+        }
+        return scheme == SCHEME_ED25519_CERTIFIED_VIEW ? view : headerView;
     }
 
     public record Signature(byte[] signer, byte[] signature) {

@@ -111,17 +111,34 @@ public final class AuthenticatedSnapshotProofBundleCodec {
                 boundedText(fields.get(6), 256, "anchor transaction hash"), number(fields.get(7)));
     }
 
+    /**
+     * Envelope metadata is {@code [proof-schema, chain-id, block-hash] ++ finality-cert fields}: scheme 0
+     * appends {@code scheme, signatures}; scheme 1 appends {@code scheme, view, signatures} (ADR-068 D5).
+     */
     private static List<Object> encodeEnvelope(StateProofEnvelope envelope) {
-        List<Object> signatures = envelope.finalityCertificate().signatures().stream()
+        FinalityCert certificate = envelope.finalityCertificate();
+        List<Object> signatures = certificate.signatures().stream()
                 .map(signature -> (Object) List.of(signature.signer(), signature.signature())).toList();
-        return List.of(List.of(envelope.proofSchemaVersion(), envelope.chainId(), envelope.blockHash(),
-                        envelope.finalityCertificate().scheme(), signatures), encodeProof(envelope.proof()));
+        List<Object> metadata = new ArrayList<>(List.of(envelope.proofSchemaVersion(), envelope.chainId(),
+                envelope.blockHash(), certificate.scheme()));
+        if (certificate.scheme() == FinalityCert.SCHEME_ED25519_CERTIFIED_VIEW) {
+            metadata.add(certificate.view());
+        }
+        metadata.add(signatures);
+        return List.of(metadata, encodeProof(envelope.proof()));
     }
 
     private static StateProofEnvelope decodeEnvelope(List<?> encoded) {
-        List<?> metadata = list(encoded.get(0), 5);
-        List<?> signatures = list(metadata.get(4));
-        if (signatures.size() > 64 || number(metadata.get(3)) != FinalityCert.SCHEME_ED25519) {
+        List<?> metadata = list(encoded.get(0));
+        long scheme = metadata.size() > 3 ? number(metadata.get(3)) : -1;
+        boolean certifiedView = scheme == FinalityCert.SCHEME_ED25519_CERTIFIED_VIEW;
+        if (scheme != FinalityCert.SCHEME_ED25519 && !certifiedView
+                || metadata.size() != (certifiedView ? 6 : 5)) {
+            throw new IllegalArgumentException("invalid finality certificate");
+        }
+        long view = certifiedView ? number(metadata.get(4)) : 0;
+        List<?> signatures = list(metadata.get(certifiedView ? 5 : 4));
+        if (signatures.size() > 64 || certifiedView && view < 1) {
             throw new IllegalArgumentException("invalid finality certificate");
         }
         List<FinalityCert.Signature> decodedSignatures = new ArrayList<>(signatures.size());
@@ -135,7 +152,7 @@ public final class AuthenticatedSnapshotProofBundleCodec {
                 boundedText(metadata.get(1), 128, "proof chain id"),
                 exactBytes(metadata.get(2), 32, "proof block hash"),
                 decodeProof(list(encoded.get(1), 10)),
-                new FinalityCert(Math.toIntExact(number(metadata.get(3))), decodedSignatures));
+                new FinalityCert(Math.toIntExact(scheme), view, decodedSignatures));
     }
 
     private static List<Object> encodeProof(StateProof proof) {

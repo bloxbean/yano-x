@@ -197,7 +197,8 @@ public final class EvidenceVerifier {
                     || block.l1Slot() > 0 && block.l1BlockHash().length != 32) {
                 return Result.fail("invalid app-block header profile");
             }
-            if (block.cert().scheme() != FinalityCert.SCHEME_ED25519) {
+            if (block.cert() == null || !block.cert().supportedScheme()
+                    || !block.cert().canonicalFor(block.view())) {
                 return Result.fail("unsupported finality certificate scheme");
             }
             for (AppMessage message : block.messages()) {
@@ -309,6 +310,13 @@ public final class EvidenceVerifier {
                 || cert.signatures().size() > AppChainConfig.MAX_MEMBERS) {
             return -1;
         }
+        byte[] commitDigest;
+        try {
+            // ADR-068 D6: every signature signs the certificate's certifying view.
+            commitDigest = ConsensusDigests.certifiedCommit(block);
+        } catch (IllegalArgumentException unsupported) {
+            return -1;
+        }
         Set<String> seen = new HashSet<>();
         int valid = 0;
         for (FinalityCert.Signature signature : cert.signatures()) {
@@ -325,8 +333,7 @@ public final class EvidenceVerifier {
             }
             try {
                 if (!CryptoConfiguration.INSTANCE.getSigningProvider()
-                        .verify(signature.signature(), ConsensusDigests.commit(block),
-                                signature.signer())) {
+                        .verify(signature.signature(), commitDigest, signature.signer())) {
                     return -1;
                 }
                 valid++;

@@ -1,4 +1,4 @@
-import type { StateProofEnvelope } from '$lib/api/types';
+import type { FinalityCertificate, StateProofEnvelope } from '$lib/api/types';
 import { STATE_KEY } from './verification';
 
 const SHA256 = /^[0-9a-f]{64}$/;
@@ -74,7 +74,7 @@ export function parseProofEnvelope(text: string): StateProofEnvelope {
     version: optionalNumberField(parsed, 'version'),
     blockHash: optionalStringField(parsed, 'blockHash'),
     block: objectField(parsed, 'block'),
-    finalityCertificate: objectField(parsed, 'finalityCertificate')
+    finalityCertificate: objectField(parsed, 'finalityCertificate') as FinalityCertificate | undefined
   };
 }
 

@@ -52,6 +52,7 @@ import org.yanoproject.x.framework.api.appchain.PoolFullException;
 import org.yanoproject.x.framework.api.appchain.ReceivedAppMessage;
 import org.yanoproject.x.framework.api.appchain.authmap.AuthenticatedMapValidatorResolver;
 import org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec;
+import org.yanoproject.x.framework.api.appchain.consensus.ConsensusDigests;
 import org.yanoproject.x.framework.api.appchain.effects.AppEffectEmitter;
 import org.yanoproject.x.framework.api.appchain.effects.AppEffectExecutor;
 import org.yanoproject.x.framework.api.appchain.effects.EffectExecution;
@@ -4861,6 +4862,14 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             throw new IllegalStateException("App-chain '" + config.chainId()
                     + "': tip block hash does not recompute — corrupt or tampered ledger");
         }
+        byte[] commitDigest;
+        try {
+            // ADR-068 D6: the signatures sign the certificate's certifying view.
+            commitDigest = ConsensusDigests.certifiedCommit(tipBlock);
+        } catch (IllegalArgumentException unsupported) {
+            throw new IllegalStateException("App-chain '" + config.chainId()
+                    + "': tip finality cert has an unsupported scheme — corrupt or tampered ledger");
+        }
         int valid = 0;
         Set<String> seen = new HashSet<>();
         for (FinalityCert.Signature sig : tipBlock.cert().signatures()) {
@@ -4868,8 +4877,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             if (!group.containsAt(signerHex, tipH) || !seen.add(signerHex)) {
                 continue;
             }
-            if (AppMessageSigner.verify(sig.signature(),
-                    AppChainEngine.commitDigest(tipBlock), sig.signer())) {
+            if (AppMessageSigner.verify(sig.signature(), commitDigest, sig.signer())) {
                 valid++;
             }
         }

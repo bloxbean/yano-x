@@ -318,12 +318,13 @@ public final class ProofVerifier {
                 return false;
             }
             AppChainClient.FinalityCertificate certificate = proof.finalityCertificate();
-            if (certificate.scheme() != 0 || certificate.signatures().isEmpty()
+            Long certifyingView = certifyingView(certificate, header.view());
+            if (certifyingView == null || certificate.signatures().isEmpty()
                     || certificate.signatures().size() > MAX_MEMBERS) {
                 return false;
             }
             Set<String> seen = new HashSet<>();
-            byte[] commitDigest = header.commitDigest();
+            byte[] commitDigest = header.commitDigest(certifyingView);
             int valid = 0;
             for (AppChainClient.FinalitySignature signature : certificate.signatures()) {
                 if (signature == null || !canonicalHex(signature.signerHex(), HASH_BYTES)
@@ -350,6 +351,20 @@ public final class ProofVerifier {
         } catch (Exception | StackOverflowError malformed) {
             return false;
         }
+    }
+
+    /**
+     * ADR-068 D6: the view the certificate's signatures sign. Scheme 0 certifies the header view and
+     * carries no view; scheme 1 carries a view greater than the header view. Anything else is null.
+     */
+    private static Long certifyingView(AppChainClient.FinalityCertificate certificate, long headerView) {
+        if (certificate.scheme() == AppChainClient.FinalityCertificate.SCHEME_HEADER_VIEW) {
+            return certificate.view() == null ? headerView : null;
+        }
+        if (certificate.scheme() == AppChainClient.FinalityCertificate.SCHEME_CERTIFIED_VIEW) {
+            return certificate.view() != null && certificate.view() > headerView ? certificate.view() : null;
+        }
+        return null;
     }
 
     /**
