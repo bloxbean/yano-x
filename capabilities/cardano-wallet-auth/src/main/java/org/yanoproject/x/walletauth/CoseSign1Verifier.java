@@ -67,6 +67,23 @@ public final class CoseSign1Verifier {
     }
 
     public static Verified verify(byte[] coseSign1, byte[] coseKey) {
+        Parsed parsed = parse(coseSign1, coseKey);
+        if (!WalletEd25519.verify(parsed.signature(), parsed.toVerify(), parsed.publicKey())) {
+            throw new WalletAuthException("signature does not verify");
+        }
+        return new Verified(parsed.credential(), parsed.address(), parsed.publicKey(), parsed.payload());
+    }
+
+    /** A {@code signData} result that passed every check of the profile but the signature's. */
+    record Parsed(CardanoCredential credential, byte[] address, byte[] publicKey, byte[] payload, byte[] signature,
+                  byte[] toVerify) {
+    }
+
+    /**
+     * Every check of {@link #verify} except the Ed25519 signature itself, in the same order, with the bytes that
+     * signature covers.
+     */
+    static Parsed parse(byte[] coseSign1, byte[] coseKey) {
         if (coseSign1 == null || coseKey == null
                 || (long) coseSign1.length + coseKey.length > StrictCbor.MAX_BYTES) {
             throw new WalletAuthException("signData result larger than 16 KiB in total");
@@ -100,11 +117,8 @@ public final class CoseSign1Verifier {
                 throw new WalletAuthException("key does not match the address credential");
             }
             byte[] payload = payloadItem.value();
-            byte[] toVerify = sigStructure(protectedBytes, payload);
-            if (!WalletEd25519.verify(signature, toVerify, publicKey)) {
-                throw new WalletAuthException("signature does not verify");
-            }
-            return new Verified(credential, address, publicKey, payload);
+            return new Parsed(credential, address, publicKey, payload, signature,
+                    sigStructure(protectedBytes, payload));
         } catch (StrictCbor.Malformed malformed) {
             throw new WalletAuthException("malformed COSE: " + malformed.getMessage());
         } catch (IllegalArgumentException invalid) {
