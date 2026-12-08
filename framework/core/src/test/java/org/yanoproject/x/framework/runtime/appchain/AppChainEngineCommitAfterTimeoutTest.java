@@ -34,6 +34,8 @@ import java.util.function.BooleanSupplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.verify;
 
 /**
  * A member that has signed a timeout for a view never signs a commit in that view. Without this, in a 2-of-3
@@ -85,7 +87,7 @@ class AppChainEngineCommitAfterTimeoutTest {
         assertThat(lastTimeout(B).preparedQc()).as("B timed out holding no prepared certificate").isEmpty();
 
         deliver(A, B, ConsensusCodec.TOPIC_PREPARED); // the late prepared certificate
-        settle();
+        awaitCommitDecision(B);
         assertThat(topics(B)).as("B signs no commit in the view it left").doesNotContain(ConsensusCodec.TOPIC_COMMIT);
 
         commitWithoutB();
@@ -105,7 +107,7 @@ class AppChainEngineCommitAfterTimeoutTest {
         await("B prepares again after the restart",
                 () -> topicsSince(B, before).contains(ConsensusCodec.TOPIC_PREPARE));
         deliver(A, B, ConsensusCodec.TOPIC_PREPARED);
-        settle();
+        awaitCommitDecision(B);
         assertThat(topicsSince(B, before)).as("the durable timeout still forbids a commit")
                 .doesNotContain(ConsensusCodec.TOPIC_COMMIT);
 
@@ -136,8 +138,13 @@ class AppChainEngineCommitAfterTimeoutTest {
                 x.l1Slot(), x.l1BlockHash(), x.timestamp(), AppBlockCodec.messagesRoot(List.of(other)),
                 x.stateRoot(), List.of(other), signers.get(B).publicKey(),
                 CertifiedConsensusCodec.encodeNewView(certificate), FinalityCert.empty());
-        assertThat(recoveryProposal(engines[C], y)).as("a fresh value cannot follow a prepared one")
-                .isNotEqualTo("FRESH_VALUE");
+        assertThat(recoveryProposal(engines[B], y)).as("a fresh value cannot follow a prepared one")
+                .isEqualTo("INVALID");
+        AppBlock xAgain = new AppBlock(AppBlock.BLOCK_VERSION, CHAIN, 1, x.consensusContextDigest(), 1, x.prevHash(),
+                x.l1Slot(), x.l1BlockHash(), x.timestamp(), x.messagesRoot(), x.stateRoot(), x.messages(),
+                signers.get(B).publicKey(), CertifiedConsensusCodec.encodeNewView(certificate), FinalityCert.empty());
+        assertThat(recoveryProposal(engines[B], xAgain)).as("the prepared value may be proposed again")
+                .isEqualTo("PREPARED_VALUE");
     }
 
     @Test
@@ -146,15 +153,69 @@ class AppChainEngineCommitAfterTimeoutTest {
         AppBlock x = proposeAndPrepare();
         timeOut(B);
         deliver(A, B, ConsensusCodec.TOPIC_PREPARED);
-        commitWithoutB();
+        awaitCommitDecision(B);
+        // A and C finalize X; B receives none of their commit votes.
+        deliver(A, C, ConsensusCodec.TOPIC_PREPARED);
+        await("C commits", () -> topics(C).contains(ConsensusCodec.TOPIC_COMMIT));
+        deliver(A, C, ConsensusCodec.TOPIC_COMMIT);
         await("C finalizes and publishes the certificate", () -> topics(C).contains(ConsensusCodec.TOPIC_CERT));
         assertThat(topics(B)).doesNotContain(ConsensusCodec.TOPIC_COMMIT);
-        deliver(C, B, ConsensusCodec.TOPIC_CERT);
+        assertThat(engines[B].tipHeight()).isZero();
+        deliver(C, B, ConsensusCodec.TOPIC_CERT); // the only finality evidence B ever receives
         await("B finalizes X from the certificate notice", () -> engines[B].tipHeight() == 1);
         assertThat(ledgers.get(B).tipHash()).isEqualTo(AppBlockCodec.blockHash(x));
     }
 
+    @Test
+    void survivorsWhoseFirstTimeoutsWereLostStillChangeViewOnceDeliveryResumes() throws Exception {
+        startGroup();
+        // A is gone with work pending. B and C each time out view 0; the network loses both first envelopes.
+        poolOf(B).add(message(signers.get(A), "pending", 1));
+        poolOf(C).add(message(signers.get(A), "pending", 1));
+        timeOut(B);
+        timeOut(C);
+        int fromB = outbox.get(B).size();
+        int fromC = outbox.get(C).size();
+        assertThat(currentView(B)).isZero();
+        assertThat(currentView(C)).isZero();
+        // Delivery resumes: every envelope sent from now on arrives.
+        boolean leftB = false;
+        boolean leftC = false;
+        long deadline = System.currentTimeMillis() + 3 * ROUND_TIMEOUT_MS + 2_000;
+        while (System.currentTimeMillis() < deadline && !(leftB && leftC)) {
+            engines[B].proposeTick();
+            engines[C].proposeTick();
+            Thread.sleep(50);
+            deliverSince(B, C, fromB);
+            deliverSince(C, B, fromC);
+            fromB = outbox.get(B).size();
+            fromC = outbox.get(C).size();
+            leftB |= leftViewZero(B);
+            leftC |= leftViewZero(C);
+        }
+        assertThat(leftB).as("B moves past view 0 on the re-sent votes").isTrue();
+        assertThat(leftC).as("C moves past view 0 on the re-sent votes").isTrue();
+    }
+
     // ------------------------------------------------------------------
+
+    /** In a later view now, or already finalized height 1 in one (a commit resets the view to 0). */
+    private boolean leftViewZero(int member) {
+        return currentView(member) >= 1
+                || ledgers.get(member).block(1).map(block -> block.view() >= 1).orElse(false);
+    }
+
+    private long currentView(int member) {
+        return (Long) engines[member].sequencerStatus().get("currentView");
+    }
+
+    /** Everything {@code from} sent since {@code index}: delivery has resumed. */
+    private void deliverSince(int from, int to, int index) {
+        List<AppMessage> sent = outbox.get(from);
+        for (AppMessage envelope : new ArrayList<>(sent.subList(index, sent.size()))) {
+            engines[to].onConsensusMessage(envelope);
+        }
+    }
 
     /** A proposes X; B and C prepare; A forms the prepared certificate from A and B and commits. */
     private AppBlock proposeAndPrepare() throws Exception {
@@ -186,8 +247,12 @@ class AppChainEngineCommitAfterTimeoutTest {
 
     private void timeOut(int member) throws Exception {
         Thread.sleep(ROUND_TIMEOUT_MS + 100);
-        engines[member].proposeTick();
-        await("timeout from " + member, () -> topics(member).contains(ConsensusCodec.TOPIC_TIMEOUT));
+        long deadline = System.currentTimeMillis() + 5_000;
+        while (!topics(member).contains(ConsensusCodec.TOPIC_TIMEOUT) && System.currentTimeMillis() < deadline) {
+            engines[member].proposeTick();
+            Thread.sleep(25);
+        }
+        assertThat(topics(member)).as("timeout from " + member).contains(ConsensusCodec.TOPIC_TIMEOUT);
     }
 
     private CertifiedConsensusCodec.Timeout lastTimeout(int member) {
@@ -242,6 +307,7 @@ class AppChainEngineCommitAfterTimeoutTest {
     }
 
     private final AppMsgPool[] pools = new AppMsgPool[3];
+    private final Logger[] loggers = new Logger[3];
     private long blockMaxBytes;
 
     private AppMsgPool poolOf(int member) {
@@ -259,17 +325,25 @@ class AppChainEngineCommitAfterTimeoutTest {
                 .build();
         blockMaxBytes = config.blockMaxBytes();
         pools[member] = new AppMsgPool(100);
+        loggers[member] = mock(Logger.class);
         engines[member] = new AppChainEngine(config, ledgers.get(member), pools[member], new Machine(), self,
                 new MemberGroup(members, 2), new FixedMode(), ROUND_TIMEOUT_MS, 10, config.blockMaxBytes(),
                 (topic, body) -> {
                     AppMessage envelope = signed(self, topic, body, sequence.incrementAndGet());
                     outbox.get(member).add(envelope);
                     return envelope;
-                }, mock(Logger.class));
+                }, loggers[member]);
     }
 
-    private static void settle() throws InterruptedException {
-        Thread.sleep(300);
+    /**
+     * B recorded the late prepared certificate and its engine reached the commit decision: the prepared record is
+     * written first, then the gate logs its refusal on the same engine thread.
+     */
+    private void awaitCommitDecision(int member) throws InterruptedException {
+        await("prepared certificate recorded",
+                () -> ledgers.get(member).metaBytes("consensus_highest_prepared_1") != null);
+        verify(loggers[member], timeout(5_000)).info(
+                "Not signing a commit at height {} view {}: this member has timed out that view", 1L, 0L);
     }
 
     private static void await(String what, BooleanSupplier condition) throws InterruptedException {

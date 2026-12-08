@@ -1670,9 +1670,10 @@ public final class AppChainEngine implements AutoCloseable {
                 height, targetView, context, prepared, new byte[0], signer.sign(digest));
         CertifiedConsensusCodec.SignedTimeout signed =
                 new CertifiedConsensusCodec.SignedTimeout(signer.publicKey(), timeout);
-        collected.put(signer.publicKeyHex(), signed);
+        // Durable first: the commit gate reads this record, so the in-memory vote must never exist without it.
         ledger.metaPutBytesSync("consensus_timeout_" + height + "_" + targetView
                 + "_" + signer.publicKeyHex(), CertifiedConsensusCodec.encodeTimeout(timeout));
+        collected.put(signer.publicKeyHex(), signed);
         broadcast.apply(ConsensusCodec.TOPIC_TIMEOUT,
                 CertifiedConsensusCodec.encodeTimeout(timeout));
         ownTimeoutSentAt = System.currentTimeMillis();
