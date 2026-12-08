@@ -776,8 +776,10 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
             keys.add(AssetPaymentsContract.frozenKey(vaultId, from));
             keys.add(AssetPaymentsContract.frozenKey(vaultId, to));
             grant.ifPresent(id -> keys.add(AssetPaymentsContract.usageKey(id, vaultId)));
-        } catch (RuntimeException undecodable) {
-            // Predicted no further: the ordered rules decide the message as always.
+        } catch (RuntimeException | StackOverflowError undecodable) {
+            // Predicted no further: the ordered rules decide the message as always. The prediction runs only on a
+            // node that reads ahead, so even a decoder's stack overflow on a hostile body stays a prediction failure
+            // here; the ordered rules then meet the same body on every node alike.
         }
         return keys;
     }

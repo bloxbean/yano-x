@@ -260,7 +260,8 @@ public final class AppBlockExecutionContext {
      * values ahead, in parallel with the machine. Advisory only: it need not wait for the reads, never fails the
      * block, and never changes what a read returns, so a machine's outputs are the same whether it calls it or not.
      * Without a backend that reads ahead (a context built outside the runtime, a routed view, or a node at
-     * {@code execution.parallel.threads = 0}) it does nothing. The keys are copied before it returns.
+     * {@code execution.parallel.threads = 0}) it does nothing. The keys are copied before it returns. Call it from
+     * {@code apply} on the thread that applies the block, like every read and write of the block's state.
      */
     public void prefetch(Collection<byte[]> keys) {
         Objects.requireNonNull(keys, "keys");

@@ -16,6 +16,7 @@ import org.yanoproject.x.framework.api.appchain.state.CandidateState;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -24,12 +25,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.SplittableRandom;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 /**
  * ADR-067 M1 prefetch gate. The MPF candidate's read-ahead (D6) against an incremental reference trie and against a
@@ -419,6 +424,199 @@ class MpfCandidatePrefetchTest {
             candidate.discard();
             assertThat(Thread.interrupted()).as("the interrupt is kept").isTrue();
         });
+    }
+
+    // ------------------------------------------------------------------ a fill held mid-read
+
+    /** A node store that holds every read-ahead read until {@link #release} (other reads pass straight through). */
+    private static final class HeldStore extends RocksDbNodeStore {
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final AtomicInteger fillsInFlight = new AtomicInteger();
+        final AtomicBoolean fillExited = new AtomicBoolean();
+
+        HeldStore(RocksDbNodeStore durable) {
+            super(durable.db(), durable.nodesHandle(), durable.keyPrefixer());
+        }
+
+        @Override
+        public boolean supportsConcurrentReads() {
+            return !isBatchSessionOpen();
+        }
+
+        @Override
+        public byte[] get(byte[] key) {
+            boolean fill = StackWalker.getInstance().walk(frames -> frames.anyMatch(frame ->
+                    frame.getClassName().endsWith("$Prefetch")));
+            if (!fill) return super.get(key);
+            fillsInFlight.incrementAndGet();
+            try {
+                entered.countDown();
+                release.await();
+                return super.get(key);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(interrupted);
+            } finally {
+                fillsInFlight.decrementAndGet();
+                fillExited.set(true);
+            }
+        }
+    }
+
+    private interface Held {
+        void run(MpfAuthenticatedStateBackend backend, HeldStore store, byte[] committed) throws Exception;
+    }
+
+    /** A base of {@code present} and {@code other}, read ahead by one worker ({@code threads = 2}), held. */
+    private static void withHeldStore(Path directory, Held body) throws Exception {
+        try (AppLedgerStore ledger = new AppLedgerStore(directory.resolve("ledger").toString(),
+                LoggerFactory.getLogger("prefetch"));
+             ParallelExecution pool = new ParallelExecution(2)) {
+            CandidateState base = begin(ledger);
+            base.put(bytes("present"), bytes("base"));
+            base.put(bytes("other"), bytes("base"));
+            byte[] committed = commit(ledger, base);
+            HeldStore store = new HeldStore(ledger.mpfNodeStore());
+            MpfAuthenticatedStateBackend backend = new MpfAuthenticatedStateBackend(ledger, store,
+                    ledger.stateCommitmentIdentity(), StateCommitFaultInjector.NONE);
+            backend.useParallelExecution(pool);
+            try {
+                body.run(backend, store, committed);
+            } finally {
+                store.release.countDown();
+            }
+        }
+    }
+
+    private static void awaitFilled(MpfAuthenticatedStateBackend backend, long filled) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (backend.prefetchCounts()[1] < filled && System.nanoTime() < deadline) Thread.onSpinWait();
+        assertThat(backend.prefetchCounts()[1]).as("fills published").isEqualTo(filled);
+    }
+
+    @Test
+    void aFillPublishedAfterTheBlockChangedItsKeyIsNeverRead(@TempDir Path directory) throws Exception {
+        withHeldStore(directory, (backend, store, committed) -> {
+            MpfTrie reference = new MpfTrie(new MapNodeStore());
+            reference.put(bytes("present"), bytes("base"));
+            reference.put(bytes("other"), bytes("base"));
+            CandidateState candidate = backend.beginCandidate(1, committed, 2);
+            try {
+                candidate.prefetch(List.of(bytes("present"), bytes("other"), bytes("absent")));
+                assertThat(store.entered.await(10, TimeUnit.SECONDS)).as("a fill is held").isTrue();
+                // The block overwrites, deletes and creates the keys whose base values are being read.
+                candidate.put(bytes("present"), bytes("mine"));
+                reference.put(bytes("present"), bytes("mine"));
+                candidate.delete(bytes("other"));
+                reference.delete(bytes("other"));
+                candidate.put(bytes("absent"), bytes("new"));
+                reference.put(bytes("absent"), bytes("new"));
+                store.release.countDown();
+                awaitFilled(backend, 3); // the stale base values are now in the cache
+                for (int pass = 0; pass < 2; pass++) {
+                    assertThat(candidate.get(bytes("present"))).hasValue(bytes("mine"));
+                    assertThat(candidate.get(bytes("other"))).isEmpty();
+                    assertThat(candidate.get(bytes("absent"))).hasValue(bytes("new"));
+                    // The second pass reads after a flush, from the flushed-value layer.
+                    assertThat(candidate.stateRoot()).isEqualTo(root(reference));
+                }
+                assertThat(backend.prefetchCounts()[2]).as("cache hits").isZero();
+            } finally {
+                if (!candidate.closed()) candidate.discard();
+            }
+        });
+    }
+
+    @Test
+    void anInterruptedDiscardWaitsForTheHeldFill(@TempDir Path directory) throws Exception {
+        withHeldStore(directory, (backend, store, committed) -> {
+            CandidateState candidate = backend.beginCandidate(1, committed, 2);
+            candidate.prefetch(List.of(bytes("present")));
+            assertThat(store.entered.await(10, TimeUnit.SECONDS)).as("a fill is held").isTrue();
+            AtomicBoolean fillExitedFirst = new AtomicBoolean();
+            AtomicBoolean interruptKept = new AtomicBoolean();
+            AtomicInteger inFlightAtReturn = new AtomicInteger(-1);
+            Thread engine = new Thread(() -> {
+                Thread.currentThread().interrupt();
+                candidate.discard();
+                fillExitedFirst.set(store.fillExited.get());
+                inFlightAtReturn.set(store.fillsInFlight.get());
+                interruptKept.set(Thread.currentThread().isInterrupted());
+            }, "engine");
+            engine.start();
+            engine.join(300);
+            assertThat(engine.isAlive()).as("discard still waits for the held fill").isTrue();
+            assertThat(engine.getState()).isEqualTo(Thread.State.WAITING);
+            store.release.countDown();
+            engine.join(TimeUnit.SECONDS.toMillis(10));
+            assertThat(engine.isAlive()).isFalse();
+            assertThat(fillExitedFirst).as("the fill ended before discard returned").isTrue();
+            assertThat(inFlightAtReturn).hasValue(0);
+            assertThat(interruptKept).as("the interrupt is kept").isTrue();
+            assertThat(candidate.closed()).isTrue();
+        });
+    }
+
+    // ------------------------------------------------------------------ a fill that cannot start
+
+    private interface Cleanup {
+        void run(CandidateState candidate);
+    }
+
+    /**
+     * An executor that cannot start a worker throws an {@link Error}: before running the fill, after running it inline,
+     * or for the second fill after the first started on its own thread. The Error reaches the caller, and every later
+     * flush, prepare or discard returns: no count is left for a fill that never ran, and none is released twice.
+     */
+    @Test
+    void aWorkerThatCannotStartLeavesNothingToWaitFor(@TempDir Path directory) {
+        List<java.util.function.Supplier<java.util.concurrent.Executor>> executors = List.of(
+                () -> task -> {
+                    throw new OutOfMemoryError("unable to create native thread");
+                },
+                () -> task -> {
+                    task.run();
+                    throw new OutOfMemoryError("unable to create native thread");
+                },
+                () -> {
+                    AtomicInteger calls = new AtomicInteger();
+                    return task -> {
+                        if (calls.getAndIncrement() > 0) throw new OutOfMemoryError("unable to create native thread");
+                        Thread.ofPlatform().daemon().start(task);
+                    };
+                });
+        List<Cleanup> cleanups = List.of(CandidateState::stateRoot, c -> c.prepare().close(), CandidateState::discard);
+        int run = 0;
+        for (var executor : executors) {
+            for (Cleanup cleanup : cleanups) {
+                String what = "cleanup after a failed fill start, case " + run;
+                Path at = directory.resolve("run-" + run++);
+                try (AppLedgerStore ledger = new AppLedgerStore(at.toString(), LoggerFactory.getLogger("prefetch"));
+                     ParallelExecution pool = new ParallelExecution(8, executor.get())) {
+                    List<byte[]> keys = new ArrayList<>();
+                    CandidateState base = begin(ledger);
+                    for (int i = 0; i < 200; i++) {
+                        keys.add(bytes("account-" + i));
+                        base.put(keys.getLast(), bytes("base-" + i));
+                    }
+                    commit(ledger, base);
+                    ledger.useParallelExecution(pool);
+                    // Bounded: a leaked fill count would block the cleanup forever.
+                    assertTimeoutPreemptively(Duration.ofSeconds(20), () -> {
+                        CandidateState candidate = begin(ledger);
+                        try {
+                            assertThatThrownBy(() -> candidate.prefetch(keys)).isInstanceOf(OutOfMemoryError.class);
+                            assertThat(candidate.get(keys.get(7))).hasValue(bytes("base-7"));
+                            candidate.put(keys.get(7), bytes("changed"));
+                            cleanup.run(candidate);
+                        } finally {
+                            if (!candidate.closed()) candidate.discard();
+                        }
+                    }, what);
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------ helpers

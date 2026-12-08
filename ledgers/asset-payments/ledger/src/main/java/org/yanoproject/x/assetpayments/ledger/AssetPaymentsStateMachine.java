@@ -615,7 +615,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         Function<AssetId, Optional<Hash32>> resolve = asset -> vaults.computeIfAbsent(asset, unresolved -> {
             try {
                 return intents.resolvedVault(state, unresolved);
-            } catch (RuntimeException unreadable) {
+            } catch (RuntimeException | StackOverflowError unreadable) {
                 return Optional.empty();
             }
         });
@@ -632,8 +632,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
             }
             try {
                 intents.predictedKeys(PaymentsMessageV1.decode(message.getBody()), resolve).forEach(add);
-            } catch (RuntimeException malformed) {
-                // Nothing to predict: the ordered rules refuse it.
+            } catch (RuntimeException | StackOverflowError malformed) {
+                // Nothing to predict: the ordered rules decide it, on every node alike (see predictedKeys).
             }
         }
         return keys;

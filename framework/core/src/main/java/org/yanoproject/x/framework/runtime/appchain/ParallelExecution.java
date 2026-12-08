@@ -33,6 +33,8 @@ public final class ParallelExecution implements AutoCloseable {
     public static final ParallelExecution SERIAL = new ParallelExecution(0);
 
     private final int threads;
+    /** Tests only: the executor every parallel step uses instead of the pool. */
+    private final Executor executorOverride;
     private final int poolId = POOL_IDS.incrementAndGet();
     private final AtomicLong workerTasks = new AtomicLong();
     private final AtomicLong callerTasks = new AtomicLong();
@@ -41,10 +43,16 @@ public final class ParallelExecution implements AutoCloseable {
     private boolean closed;
 
     ParallelExecution(int threads) {
+        this(threads, null);
+    }
+
+    /** Tests only: {@code threads} with every parallel step handed to {@code executor} instead of the pool. */
+    ParallelExecution(int threads, Executor executor) {
         if (threads < 0) {
             throw new IllegalArgumentException("parallel execution threads must not be negative: " + threads);
         }
         this.threads = threads;
+        this.executorOverride = executor;
     }
 
     /**
@@ -79,6 +87,9 @@ public final class ParallelExecution implements AutoCloseable {
      * {@code threads = 1}, and after {@link #close()}, it runs the task on the calling thread.
      */
     Executor executor() {
+        if (executorOverride != null) {
+            return executorOverride;
+        }
         if (threads <= 1) {
             return this::runOnCaller;
         }

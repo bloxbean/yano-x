@@ -4,6 +4,7 @@ import com.bloxbean.cardano.client.crypto.KeyGenUtil;
 import org.junit.jupiter.api.Test;
 import org.yanoproject.x.assetpayments.contracts.AssetPaymentsContract;
 import org.yanoproject.x.assetpayments.contracts.PaymentsBodies;
+import org.yanoproject.x.assetpayments.contracts.PaymentsMessageV1;
 import org.yanoproject.x.assetpayments.contracts.PaymentsRecords;
 import org.yanoproject.x.assets.contracts.Hash32;
 import org.yanoproject.x.walletauth.IntentEnvelopeV1;
@@ -108,6 +109,33 @@ class AssetPaymentsPrefetchTest {
         ledger.block(T0 + 3_000, intent(owner(alice, pay)));
         assertThat(ledger.receipt(pay).orElseThrow().outcome()).isEqualTo(PaymentsRecords.Outcome.ACCEPTED);
         assertThat(prefetched).isEmpty();
+    }
+
+    @Test
+    void aMalformedEnvelopeOrTransferBodyIsPredictedNoFurtherAndNeverThrows() {
+        chain.fund();
+        ledger.prefetch = this::record;
+        // A well-formed session wrapper around bytes that are no envelope: nothing of it can be predicted.
+        PaymentsMessageV1.Session garbage = new PaymentsMessageV1.Session(new byte[] {(byte) 0xa1, 1}, new byte[64]);
+        ledger.block(T0 + 2_000, intent(garbage));
+        assertThat(set(prefetched.getFirst())).containsExactlyInAnyOrder(
+                wrap(AssetPaymentsContract.exitModeKey()), wrap(AssetPaymentsContract.usedQueueMetaKey()));
+
+        // A signed, well-formed envelope whose body (the CBOR array [1]) is no transfer: its account and marker only.
+        prefetched.clear();
+        IntentEnvelopeV1 badBody = chain.env(alice, AssetPaymentsContract.TRANSFER, new byte[] {(byte) 0x81, 1});
+        ledger.block(T0 + 3_000, intent(owner(alice, badBody)));
+        assertThat(set(prefetched.getFirst())).containsExactlyInAnyOrder(
+                wrap(AssetPaymentsContract.exitModeKey()), wrap(AssetPaymentsContract.usedQueueMetaKey()),
+                wrap(AssetPaymentsContract.accountKey(alice.accountId())),
+                wrap(AssetPaymentsContract.usedKey(intentId(badBody))));
+        assertThat(ledger.receipt(badBody).orElseThrow().reason()).isEqualTo("BAD_BODY");
+    }
+
+    private static Set<ByteBuffer> set(List<byte[]> keys) {
+        Set<ByteBuffer> out = new HashSet<>();
+        keys.forEach(key -> out.add(ByteBuffer.wrap(key)));
+        return out;
     }
 
     private static ByteBuffer wrap(byte[] key) {

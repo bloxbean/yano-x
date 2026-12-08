@@ -33,6 +33,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
@@ -455,6 +456,12 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
      * value. Read-ahead is stopped and joined before every flush and before the candidate is prepared or discarded: no
      * new key is claimed and every in-flight read has ended, so no pool thread reads the node overlay while the flush
      * writes it, or after the candidate is released. Reads and roots are the same with read-ahead on or off.</p>
+     *
+     * <p>A fill reads at the trie's root when {@link #prefetch} was called, which after a mid-block flush is not the
+     * block's base root. That is equivalent: a key the block changed before the call is skipped, and one it changes
+     * later is answered above the cache; a key the block has not changed holds its base value at every intermediate
+     * root. Like every candidate method but the fills themselves, {@link #prefetch} runs on the engine thread: the
+     * write buffer, the flushed-value layer and the list of runs are plain fields.</p>
      */
     private final class MpfCandidate implements CandidateState {
         private final long baseHeight;
@@ -557,7 +564,7 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
                 }
                 prefetchQueued.add(wanted.size());
                 Prefetch run = new Prefetch(wanted, trie.getRootHash());
-                prefetches.add(run);
+                prefetches.add(run); // before any fill starts, so every stop joins it
                 run.start(parallel.executor(), Math.max(1, parallel.threads() - 1));
             } catch (RuntimeException failure) {
                 log.debug("Read-ahead of {} keys at height {} not started", keys.size(), targetHeight, failure);
@@ -590,21 +597,32 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
                 this.root = root;
             }
 
+            /**
+             * Submits up to {@code workers} fills. Each submission is counted before it is handed over and released
+             * exactly once, by the fill's own {@code finally} or, when the hand-over fails, here: an executor may run
+             * the fill inline and still throw. A rejection leaves the rest to the fills already started; an
+             * {@link Error} (a worker thread that cannot be created) is rethrown once its count is released, so a
+             * later stop never waits for a fill that was never started.
+             */
             private void start(Executor executor, int workers) {
                 int tasks = Math.min(workers, keys.size());
                 for (int i = 0; i < tasks && !stopped; i++) {
+                    AtomicBoolean released = new AtomicBoolean();
                     running.incrementAndGet();
                     try {
-                        executor.execute(this::fill);
+                        executor.execute(() -> fill(released));
                     } catch (RuntimeException rejected) {
                         // No idle worker (or the pool is closing): the threads already started read the rest.
-                        finished();
+                        release(released);
                         return;
+                    } catch (Error failure) {
+                        release(released);
+                        throw failure;
                     }
                 }
             }
 
-            private void fill() {
+            private void fill(AtomicBoolean released) {
                 try {
                     // A trie handle per thread: the candidate's own trie is the engine thread's.
                     MpfTrie reader = new MpfTrie(overlay, root);
@@ -619,12 +637,12 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
                     // Advisory: the keys left unread are read from the trie when the block asks for them.
                     log.debug("Read-ahead at height {} stopped early", targetHeight, failure);
                 } finally {
-                    finished();
+                    release(released);
                 }
             }
 
-            private void finished() {
-                if (running.decrementAndGet() == 0) {
+            private void release(AtomicBoolean released) {
+                if (released.compareAndSet(false, true) && running.decrementAndGet() == 0) {
                     synchronized (this) {
                         notifyAll();
                     }
