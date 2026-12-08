@@ -98,6 +98,11 @@ public final class AppChainPropertyKeys {
     /** Own orphans re-sequenced per finalized block at most (I1.2b); node-local. */
     public static final String MESSAGE_RESEQUENCE_MAX_PER_COMMIT =
             "yano.app-chain.message.resequence.max-per-commit";
+    /**
+     * Threads per parallel block-execution step, the calling thread included (ADR-067 D11); node-wide, node-local.
+     * {@code 0} (default) runs today's serial code; above that, at most the available processors.
+     */
+    public static final String EXECUTION_PARALLEL_THREADS = "yano.app-chain.execution.parallel.threads";
     /** Opt-in API-key authentication for READ/SUBMIT; PRIVILEGED always requires a full key. */
     public static final String API_AUTH_ENABLED = "yano.app-chain.api.auth.enabled";
     /**

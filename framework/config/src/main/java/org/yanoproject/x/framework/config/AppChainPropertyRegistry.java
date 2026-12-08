@@ -381,6 +381,10 @@ public final class AppChainPropertyRegistry {
         definitions.add(bounded(AppChainPropertyKeys.MESSAGE_RESEQUENCE_MAX_PER_COMMIT, PropertyType.INTEGER,
                 "256", 1L, null, PropertyScope.NODE_LOCAL, ChangePolicy.RESTART_REQUIRED,
                 "Own orphans sequenced again per finalized block at most"));
+        definitions.add(definition(AppChainPropertyKeys.EXECUTION_PARALLEL_THREADS, PropertyType.INTEGER, "0",
+                0L, 256L, null, null, null, Set.of(), PropertyScope.NODE_LOCAL, ChangePolicy.RESTART_REQUIRED,
+                false, false, ConstraintProvenance.PUBLIC_RUNTIME_DEFINITION,
+                "Threads per parallel block-execution step on this node, the caller included; 0 is serial"));
         definitions.add(plain(AppChainPropertyKeys.API_AUTH_ENABLED, PropertyType.BOOLEAN,
                 "false", PropertyScope.NODE_LOCAL, ChangePolicy.RESTART_REQUIRED, false,
                 "Enable broad READ/SUBMIT API-key authentication"));

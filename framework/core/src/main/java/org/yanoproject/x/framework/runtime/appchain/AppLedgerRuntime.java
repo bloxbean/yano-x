@@ -821,6 +821,17 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     private final java.util.function.Function<String, SequencerMode>
             builtinSequencers;
 
+    /** The node's parallel-execution pool (ADR-067 D11); serial unless the host selects one before {@link #start()}. */
+    private volatile ParallelExecution parallelExecution = ParallelExecution.SERIAL;
+
+    /**
+     * Selects the node's parallel-execution pool. The host calls this before {@link #start()}; the pool is node-owned,
+     * shared by every chain the node hosts, and closed by the host.
+     */
+    public void useParallelExecution(ParallelExecution parallel) {
+        this.parallelExecution = Objects.requireNonNull(parallel, "parallel");
+    }
+
     private void createPeerLinks() {
         AppPeerClient.CatchUpHandler catchUpHandler =
                 config.sequencingEnabled() ? this::onCatchUpBlocks : null;
@@ -5091,6 +5102,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             boolean existingStore = Files.exists(Path.of(ledgerPath, "CURRENT"));
             AppLedgerStore ledgerStore = new AppLedgerStore(
                     ledgerPath, log, stateCommitmentIdentity);
+            ledgerStore.useParallelExecution(parallelExecution);
             pool.clearFloors(); // floors cached from a previous (or restored-over) ledger must not be reused
             this.ledger = ledgerStore;
             verifyOperatingProfile(ledgerStore, existingStore);
