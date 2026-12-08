@@ -1,6 +1,6 @@
 # ADR-067 — Deterministic parallel execution of app-chain blocks
 
-- **Status:** Proposed (2026-12-08, r4). Design only; no production code. r2 answers the first design review; r3
+- **Status:** Proposed (2026-12-08, r5). Design only; no production code. r2 answers the first design review; r3
   folds in the second round; r4 applies Fable's rulings on the third (Fable: accepted); see the revision history.
 - **Prerequisite:** the MPF write-path overlay (`MpfCandidate` buffers a block's writes in a sorted map and flushes
   them once, in key order, at `stateRoot()` and `prepare()`), as designed in the block-burst latency note §3. This
@@ -18,8 +18,8 @@
 - **Risk:** high. It changes how every member computes the state root of a block. It changes no consensus format.
 
 **Notation.** D1–D16 are decisions (D5, D10 and D12 were withdrawn in r2 and keep their numbers), I1–I8 invariants,
-M1–M4 milestones, Q3–Q6 open questions (Q1, Q2, Q4 and Q7 are closed), and F*, P*, W* are audit items. Cite them
-elsewhere as 067-D4, 067-I1 and so on. Code paths are abbreviated: `engine/` is
+M1–M4 milestones, Q3, Q5 and Q6 open questions (Q1, Q2, Q4 and Q7 are closed), and F*, P*, W* are audit items.
+Cite them elsewhere as 067-D4, 067-I1 and so on. Code paths are abbreviated: `engine/` is
 `framework/core/src/main/java/org/yanoproject/x/framework/runtime/appchain/`, `api/` is
 `framework/api/src/main/java/org/yanoproject/x/framework/api/appchain/`, `payments/` is
 `ledgers/asset-payments/ledger/src/main/java/org/yanoproject/x/assetpayments/ledger/`, `walletauth/` is
@@ -283,8 +283,9 @@ For one run of tasks `t[0..n)` starting from the writer's state `B`:
 2. **Speculate.** Worker threads take non-dependent tasks in index order and execute each against a recording view
    over the frozen reader: the task sees `B`, plus its own writes. The view records every key read, absence included.
 3. **Commit, on one coordinator thread, in index order.** `dirty` is the key set of the candidate's mutable layer
-   opened at freeze (D6), compared by byte content, so a write by any path, including a framework kernel's captured
-   writer (F7 cancel), is in `dirty` before task `i + 1` is validated. For task `i`:
+   opened at freeze (D6), compared by byte content and read through `CandidateState.writtenSinceFreeze`, so a write
+   by any path, including a framework kernel's captured writer (F7 cancel), is in `dirty` before task `i + 1` is
+   validated. For task `i`:
    - a set poison flag aborts the attempt (D3), before anything else is checked;
    - if a speculative result exists, it is valid (below) and none of its read keys is in `dirty`, it is used;
    - otherwise (predicted dependent, invalid, conflicting, or not yet claimed by a worker) the coordinator executes
@@ -321,6 +322,10 @@ default void prefetch(Collection<byte[]> keys) { }
 /** A read-only view of this candidate as it stands now, safe for concurrent get() from many threads. It is not
  *  affected by later writes to the candidate. stateRoot() throws. Empty when the backend cannot provide one. (M2) */
 default Optional<AppStateReader> concurrentReader() { return Optional.empty(); }
+
+/** Whether any path (the machine's writer or a framework kernel's captured writer) has put or deleted this key in
+ *  the mutable layer opened by the last concurrentReader() call. Coordinator thread only. (M2) */
+default boolean writtenSinceFreeze(byte[] key) { throw new UnsupportedOperationException(); }
 ```
 
 **How the driver reaches it.** A machine sees only its `AppStateWriter` and its context, not the candidate. The
@@ -349,7 +354,9 @@ run:** the trie and the node overlay change only at a flush, the executor never 
 `stateRoot()` is refused, D3), and the coordinator's commits go to the new mutable layer. Values are returned as
 copies, so no task can change bytes another task sees.
 
-`AuthenticatedStateBackend` needs no new method: a backend opts in by returning a reader.
+`AuthenticatedStateBackend` needs no new method: a backend opts in by returning a reader, and then answers
+`writtenSinceFreeze` from the key set of the mutable layer it opened at that freeze. D4's validation reads `dirty`
+through it, so a write by any path counts.
 
 Hooks merge through the **writer the machine received**, not the candidate, so every wrapper still sees the writes
 in block order: the reserved-prefix guard (`engine/FxKernel.java:329-380`), the snapshot session's
@@ -601,7 +608,7 @@ handles it).
 | P3 | `:206-207`; `payments/AssetPaymentsKernel.java:93-97` | the kernels hold only final configuration | safe |
 | P4 | `:527`, `:695-736` | `ensureGenesis` writes genesis records on the first block | serial (prologue) |
 | P5 | `:530-532`, `:757-777`, `:785-806` | both prunes delete markers and queue entries and write the queue metas; budget from the block size | serial (prologue); the run's base includes their writes |
-| P6 | `:538-539`, `:593-626`; `walletauth/WalletSignatureBatch.java:67-86`; `walletauth/internal/WalletEd25519.java:20`, `:72-74` | verdict pre-pass; grants read from block-start state (`:615`); verdicts visible only on the thread that bound the `ScopedValue` | D13: pre-pass skipped in executor mode; returned verdicts shared, bound on the coordinator |
+| P6 | `:538-539`, `:593-626`; `walletauth/WalletSignatureBatch.java:67-86`; `walletauth/internal/WalletEd25519.java:20`, `:72-74` | verdict pre-pass; grants read from block-start state (`:615`); verdicts visible only on the thread that bound the `ScopedValue` | D13: predicted-dependent intents keep the ahead-of-time batch; speculated intents verify in their tasks; returned verdicts shared, bound on the coordinator |
 | P7 | `:550-571` | L1 observation handlers: deposits credit and write vault counters, payouts confirm claims, gate facts set exit mode | serial (prologue; always a block prefix) |
 | P8 | `:575-580` | governance, issuer and KYC commands write state every intent reads | serial barrier |
 | P9 | `payments/AssetPaymentsKernel.java:711-718` (from `:309` accepted, `:340` refused) | **global hot key**: every authenticated, unused intent reads and writes `usedQueueMetaKey` (`:713-717`), so every pair of intents conflicts | D13: append at merge in both modes; queue keys commit-only |
@@ -810,7 +817,8 @@ How to read it:
   against the existing standalone goldens. Attempts that abort and retry publish only the kept attempt's diagnostics.
 - **V3 Fault parity.** Injected store failures, guard rejections, budget overruns, verifier exceptions, pool
   rejections and interrupts during speculation, commit, the parallel flush, prefetch and the admission pre-pass: the
-  block's verdict (valid, invalid, or local failure, D7) and, when it succeeds, its outputs equal serial; JVM-fatal
+  block's verdict (valid or invalid) and, when it succeeds, its outputs equal serial; a local failure is not a verdict
+  (D7), so a parallel attempt may recover in the same round where a serial node retries at the next; JVM-fatal
   errors propagate; after every exit no worker or prefetch fill is still running (D4 step 5, D6).
 - **V4 Replay.** Apply a corpus with every parallel setting on, restart with `threads=0` and `mode=off`, replay from
   genesis: identical roots (I2); and the reverse.
@@ -900,7 +908,7 @@ How to read it:
   Q3 and Q5 to one sentence each.
 - **r3 (2026-12-08):** folds in the second review round (Fable: accepted, with three P2s and three P3s; Codex: yes,
   with fixes). D6: flushed keys stay shadowed by a sealed value layer above the read cache, tombstones included;
-  prefetch is stopped and joined before every flush and discard; the driver reaches prefetch through
+  prefetch is joined or cancelled before every flush and discard; the driver reaches prefetch through
   `AppBlockExecutionContext.prefetch`, an API and driver change in M1's separate prefetch PR. D14: partition by the
   first nibble of `Blake2b-256(key)`, hashed once, children updated from depth one; the fallback is decided after the
   subtree updates from the surviving children, discarding the batch result; `threads=0` keeps the per-key loop; the
@@ -932,3 +940,6 @@ How to read it:
   executor only. D13: predicted-dependent intents keep the ahead-of-time batch; the merge moves to the commit hook.
   I2, I4 and I7 reworded (I7: the exit amount depends on root correctness like every balance); §12 and the §13 risk
   row aligned.
+- **r5 (2026-12-08):** Codex's r4 review. D6 adds `CandidateState.writtenSinceFreeze(key)`, through which D4 reads
+  `dirty`, so writes by any path count. V3 checks verdict parity for valid and invalid blocks only; a local failure is
+  not a verdict. Audit row P6 matches D13's retained ahead-of-time batch. The notation line lists Q4 as closed.
