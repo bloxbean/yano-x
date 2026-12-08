@@ -33,6 +33,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -705,14 +706,114 @@ public final class AppLedgerStore implements AutoCloseable {
      * state (blocks, MPF trie, message index) with no replay. The new member
      * then catches up any blocks after the snapshot over protocol 103.
      *
+     * <p>The returned tip is read back from the checkpoint itself, not from the
+     * live ledger: blocks keep committing while the snapshot is taken, so only
+     * the checkpoint's own contents can describe it.
+     *
      * @param snapshotPath directory to create the checkpoint in (must not exist)
+     * @return the tip and state root the checkpoint holds
      */
-    void createSnapshot(String snapshotPath) {
-        try (org.rocksdb.Checkpoint checkpoint = org.rocksdb.Checkpoint.create(db)) {
+    CheckpointTip createSnapshot(String snapshotPath) {
+        return createSnapshot(snapshotPath, List.of());
+    }
+
+    /** As {@link #createSnapshot(String)}, also reading {@code metaKeys} from the checkpoint. */
+    CheckpointTip createSnapshot(String snapshotPath, Collection<String> metaKeys) {
+        try (Checkpoint checkpoint = Checkpoint.create(db)) {
             checkpoint.createCheckpoint(snapshotPath);
-            log.info("App-chain ledger snapshot created at {} (tip height {})", snapshotPath, tipHeight());
         } catch (RocksDBException e) {
             throw new RuntimeException("Failed to snapshot app ledger to " + snapshotPath, e);
+        }
+        afterSnapshotCheckpoint.run();
+        CheckpointTip tip = readCheckpointTip(snapshotPath, metaKeys);
+        log.info("App-chain ledger snapshot created at {} (tip height {})", snapshotPath, tip.height());
+        return tip;
+    }
+
+    /**
+     * Test hook between the checkpoint and reading it back, inert in production;
+     * it lets a test commit a block exactly inside that window.
+     */
+    private volatile Runnable afterSnapshotCheckpoint = () -> { };
+
+    void injectAfterSnapshotCheckpoint(Runnable hook) {
+        this.afterSnapshotCheckpoint = hook != null ? hook : () -> { };
+    }
+
+    /**
+     * Open a checkpoint read-only and read its tip. A read-only open writes no
+     * file (not even the info log), so the files the manifest hashes are exactly
+     * the checkpoint's.
+     */
+    private static CheckpointTip readCheckpointTip(String checkpointPath, Collection<String> metaKeys) {
+        List<ColumnFamilyHandle> handles = new ArrayList<>();
+        try (Options listOptions = new Options();
+             DBOptions options = new DBOptions();
+             ColumnFamilyOptions cfOptions = new ColumnFamilyOptions()) {
+            List<String> columnFamilies = RocksDB.listColumnFamilies(listOptions, checkpointPath).stream()
+                    .map(name -> new String(name, StandardCharsets.UTF_8))
+                    .toList();
+            // Read-only open may name a subset of the column families
+            List<ColumnFamilyDescriptor> descriptors = List.of(
+                    new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, cfOptions),
+                    new ColumnFamilyDescriptor(CF_BLOCKS, cfOptions),
+                    new ColumnFamilyDescriptor(CF_META, cfOptions));
+            RocksDB checkpointDb = RocksDB.openReadOnly(options, checkpointPath, descriptors, handles);
+            try {
+                ColumnFamilyHandle blocks = handles.get(1);
+                ColumnFamilyHandle meta = handles.get(2);
+                byte[] heightBytes = checkpointDb.get(meta, KEY_TIP_HEIGHT);
+                long height = heightBytes != null ? ByteBuffer.wrap(heightBytes).getLong() : 0L;
+                byte[] blockHash = null;
+                if (height > 0) {
+                    byte[] blockBytes = checkpointDb.get(blocks, heightKey(height));
+                    if (blockBytes == null) {
+                        throw new IllegalStateException(
+                                "Snapshot checkpoint has no block at its tip height " + height);
+                    }
+                    blockHash = AppBlockCodec.blockHash(AppBlockCodec.deserialize(blockBytes));
+                }
+                Map<String, byte[]> metaValues = new LinkedHashMap<>();
+                for (String key : metaKeys) {
+                    byte[] value = checkpointDb.get(meta, key.getBytes(StandardCharsets.UTF_8));
+                    if (value != null) {
+                        metaValues.put(key, value);
+                    }
+                }
+                return new CheckpointTip(height, blockHash,
+                        checkpointDb.get(meta, KEY_STATE_ROOT), metaValues, columnFamilies);
+            } finally {
+                handles.forEach(ColumnFamilyHandle::close);
+                checkpointDb.close();
+            }
+        } catch (RocksDBException e) {
+            throw new RuntimeException("Failed to read the tip of app ledger snapshot " + checkpointPath, e);
+        }
+    }
+
+    /**
+     * Tip of a snapshot checkpoint and the column families it carries;
+     * {@code blockHash} and {@code stateRoot} are null for an empty ledger.
+     */
+    record CheckpointTip(long height, byte[] blockHash, byte[] stateRoot, Map<String, byte[]> meta,
+                         List<String> columnFamilies) {
+        CheckpointTip {
+            meta = Map.copyOf(meta);
+            columnFamilies = List.copyOf(columnFamilies);
+        }
+
+        byte[] metaBytes(String key) {
+            return meta.get(key);
+        }
+
+        String metaString(String key) {
+            byte[] value = meta.get(key);
+            return value != null ? new String(value, StandardCharsets.UTF_8) : null;
+        }
+
+        long metaLong(String key, long defaultValue) {
+            byte[] value = meta.get(key);
+            return value != null ? ByteBuffer.wrap(value).getLong() : defaultValue;
         }
     }
 
