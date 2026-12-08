@@ -119,9 +119,10 @@ A UI served over HTTPS cannot call a service over plain HTTP. Either serve both 
 the UI behind the same reverse proxy as the service so they share an origin.
 
 **CPU.** `yano.app-chain.execution.parallel.threads` (default `0`, serial) lets a node apply a block's
-state writes on a bounded pool. It is node-local and changes no result, so members may differ. Give a
-node at most about half of its CPU share, for example `5` for each of three nodes on a 32-vCPU host.
-Enable it on a minority of members first. See the user guide §7.
+state writes, and read ahead the state it is about to read, on a bounded pool. It is node-local and
+changes no result, so members may differ. Give a node at most about half of its CPU share, for example
+`5` for each of three nodes on a 32-vCPU host. Enable it on a minority of members first. See the user
+guide §7.
 
 ## 5. Anchoring to Cardano
 
