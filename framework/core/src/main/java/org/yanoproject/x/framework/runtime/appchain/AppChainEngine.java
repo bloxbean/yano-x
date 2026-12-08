@@ -157,6 +157,10 @@ public final class AppChainEngine implements AutoCloseable {
     private long currentView;
     private byte[] currentJustification = new byte[0];
     private long heightStartedAt = System.currentTimeMillis();
+    /** When this non-leader first saw work at the current round; -1 while it knows of none. */
+    private long workObservedAt = -1;
+    /** When this member last sent its own timeout vote, for re-gossip until the view installs. */
+    private long ownTimeoutSentAt;
     private final Map<Long, Map<String, CertifiedConsensusCodec.SignedTimeout>> timeoutVotes =
             new HashMap<>();
     private final Set<String> finalityResponses = new HashSet<>();
@@ -913,32 +917,65 @@ public final class AppChainEngine implements AutoCloseable {
     /**
      * Pacemaker of a member that is not the current leader. The round timer runs only while this member knows of
      * work the leader has not finalized: a prepare lock at this height (any view), a peer's timeout for a higher
-     * view, ready system inputs, or pooled messages. An idle chain never times out its view, so the first block
-     * after an idle gap comes from the configured leader. When the timer expires with pooled messages as the only
-     * work, the member runs the leader's own selection first (which drops what no leader would propose); with
-     * nothing proposable left it restarts the timer instead of voting to replace the leader.
+     * view, ready system inputs, or pooled messages. It starts when the work is first seen (never before the round
+     * began), so an idle chain never times out its view and the first block after an idle gap comes from the
+     * configured leader.
+     *
+     * <p>With pooled messages as the only work, an expired timer is not yet a vote: on every tick the member runs
+     * the leader's own selection (which drops what no leader would propose) and votes only once the oldest
+     * proposable message has been pooled for a full round timeout. Messages the leader rightly refuses never
+     * delay a vote on valid work for long, and a message that only just arrived never counts against a live
+     * leader. A selection that fails leaves the pool as unresolved work, and the expired timer votes.
      */
     private void followerTimeoutTick(long height, boolean lockedAtHeight) {
         long now = System.currentTimeMillis();
         boolean otherWork = lockedAtHeight || peerTimeoutAboveCurrentView() || systemWorkPending();
         if (!otherWork && pool.size() == 0) {
-            heightStartedAt = now; // idle: nothing for the leader to propose
+            workObservedAt = -1; // idle: nothing for the leader to propose
             return;
         }
-        if (now - heightStartedAt <= currentRoundTimeoutMs()
-                || timeoutVotes.getOrDefault(currentView + 1, Map.of()).containsKey(signer.publicKeyHex())) {
-            return; // still the leader's turn, or this member already voted to replace it
+        if (workObservedAt < 0) {
+            workObservedAt = now;
         }
-        if (!otherWork) {
-            long timestamp = Math.max(wallClock.getAsLong(), timestampOf(tipBlock()));
-            if (selectMessages(height, timestamp, List.of(), List.of()).isEmpty()) {
-                heightStartedAt = now; // nothing a leader could propose: not a reason to replace it
-                return;
-            }
+        long timeoutMs = currentRoundTimeoutMs();
+        if (now - Math.max(heightStartedAt, workObservedAt) <= timeoutMs) {
+            return; // still the leader's turn
+        }
+        if (timeoutVotes.getOrDefault(currentView + 1, Map.of()).containsKey(signer.publicKeyHex())) {
+            broadcastTimeout(height, currentView + 1); // already voted: re-gossips the same vote when due
+            return;
+        }
+        if (!otherWork && !pooledWorkOverdue(height, timeoutMs)) {
+            return;
         }
         log.info("App-chain round at height {} view {}: no block after {} ms with work pending — voting for view {}",
-                height, currentView, currentRoundTimeoutMs(), currentView + 1);
+                height, currentView, timeoutMs, currentView + 1);
         broadcastTimeout(height, currentView + 1);
+    }
+
+    /**
+     * True when the leader's own selection, run here, leaves a message pooled for at least {@code timeoutMs}, or
+     * cannot be run. Pruning the pool empty makes the member idle again; a selection that comes back empty while
+     * messages remain (the batch limit stopped at refused ones) is retried on the next tick.
+     */
+    private boolean pooledWorkOverdue(long height, long timeoutMs) {
+        List<AppMessage> proposable;
+        try {
+            long timestamp = Math.max(wallClock.getAsLong(), timestampOf(tipBlock()));
+            proposable = selectMessages(height, timestamp, List.of(), List.of());
+        } catch (Throwable failure) {
+            rethrowIfJvmFatal(failure);
+            log.warn("Follower selection at height {} failed — pooled messages count as unresolved work "
+                    + "(errorType={})", height, callbackFailureType(failure));
+            return true;
+        }
+        if (proposable.isEmpty()) {
+            if (pool.size() == 0) {
+                workObservedAt = -1;
+            }
+            return false;
+        }
+        return pool.oldestAgeMillis(proposable) >= timeoutMs;
     }
 
     /** A valid timeout from another member for a view above the current one (join rule). */
@@ -1540,7 +1577,16 @@ public final class AppChainEngine implements AutoCloseable {
         }
         Map<String, CertifiedConsensusCodec.SignedTimeout> collected =
                 timeoutVotes.computeIfAbsent(targetView, ignored -> new LinkedHashMap<>());
-        if (collected.containsKey(signer.publicKeyHex())) {
+        CertifiedConsensusCodec.SignedTimeout own = collected.get(signer.publicKeyHex());
+        if (own != null) {
+            // Until the view installs, re-send the same signed vote in a fresh envelope every round timeout:
+            // a peer that was away when it was first sent (its envelope since expired) still learns of it.
+            // Receivers keep one vote per member and target view, so a repeat never counts twice.
+            long now = System.currentTimeMillis();
+            if (now - ownTimeoutSentAt >= currentRoundTimeoutMs()) {
+                ownTimeoutSentAt = now;
+                broadcast.apply(ConsensusCodec.TOPIC_TIMEOUT, CertifiedConsensusCodec.encodeTimeout(own.timeout()));
+            }
             return;
         }
         byte[] prepared = highestPreparedEvidence(height);
@@ -1556,6 +1602,7 @@ public final class AppChainEngine implements AutoCloseable {
                 + "_" + signer.publicKeyHex(), CertifiedConsensusCodec.encodeTimeout(timeout));
         broadcast.apply(ConsensusCodec.TOPIC_TIMEOUT,
                 CertifiedConsensusCodec.encodeTimeout(timeout));
+        ownTimeoutSentAt = System.currentTimeMillis();
         maybeInstallNewView(height, targetView);
     }
 

@@ -23,6 +23,8 @@ import java.util.function.Predicate;
  */
 final class AppMsgPool {
     private final LinkedHashMap<String, AppMessage> pending = new LinkedHashMap<>();
+    /** When each pending message entered this pool, on {@link #tickClock} (removed with the message). */
+    private final Map<String, Long> arrivedAt = new HashMap<>();
     private final int maxSize;
     private final int maxTicks;
     private final LongSupplier tickClock;
@@ -85,6 +87,7 @@ final class AppMsgPool {
             return AddResult.FULL;
         }
         pending.put(message.getMessageIdHex(), message);
+        arrivedAt.put(message.getMessageIdHex(), tickClock.getAsLong());
         return AddResult.ADDED;
     }
 
@@ -105,8 +108,9 @@ final class AppMsgPool {
         if (pending.size() >= maxSize && (previous == null || !pending.containsKey(previous.messageId()))) {
             return AddResult.FULL;
         }
-        if (previous != null) pending.remove(previous.messageId());
+        if (previous != null) removePending(previous.messageId());
         pending.put(message.getMessageIdHex(), message);
+        arrivedAt.put(message.getMessageIdHex(), tickClock.getAsLong());
         ticksBySender.put(sender, new TickEntry(tick.anchorValue(), message.getMessageIdHex(),
                 tickClock.getAsLong() + 60_000_000_000L));
         return AddResult.ADDED;
@@ -217,14 +221,14 @@ final class AppMsgPool {
 
     /** Drop one message (a selection filter met it already finalized); always true, to filter in place. */
     synchronized boolean dropFinalized(AppMessage message) {
-        pending.remove(message.getMessageIdHex());
+        removePending(message.getMessageIdHex());
         return true;
     }
 
     /** Remove finalized messages (called after a block commits). */
     synchronized void remove(List<AppMessage> messages) {
         for (AppMessage message : messages) {
-            pending.remove(message.getMessageIdHex());
+            removePending(message.getMessageIdHex());
         }
     }
 
@@ -251,6 +255,7 @@ final class AppMsgPool {
             Long floor = floorsBySender.get(ByteBuffer.wrap(message.getSender()));
             if (floor != null && message.getSenderSeq() <= floor) {
                 iterator.remove();
+                arrivedAt.remove(message.getMessageIdHex());
                 removed.add(message);
             }
         }
@@ -259,11 +264,17 @@ final class AppMsgPool {
 
     synchronized void sweepExpired() {
         long now = System.currentTimeMillis() / 1000;
-        pending.values().removeIf(m -> m.isExpired(now));
+        pending.values().removeIf(m -> {
+            if (!m.isExpired(now)) {
+                return false;
+            }
+            arrivedAt.remove(m.getMessageIdHex());
+            return true;
+        });
         long monotonicNow = tickClock.getAsLong();
         ticksBySender.values().removeIf(tick -> {
             if (monotonicNow - tick.retainedUntil() < 0) return false;
-            pending.remove(tick.messageId());
+            removePending(tick.messageId());
             return true;
         });
     }
@@ -272,11 +283,33 @@ final class AppMsgPool {
     synchronized int clear() {
         int dropped = pending.size();
         pending.clear();
+        arrivedAt.clear();
         ticksBySender.clear();
         return dropped;
     }
 
     synchronized int size() {
         return pending.size();
+    }
+
+    /**
+     * How long the longest-pooled of {@code messages} has been in this pool, in milliseconds; -1 when none of them
+     * is pooled. A follower's round timer uses it so a message that only just arrived never counts against a leader.
+     */
+    synchronized long oldestAgeMillis(List<AppMessage> messages) {
+        long now = tickClock.getAsLong();
+        long oldest = -1;
+        for (AppMessage message : messages) {
+            Long arrived = arrivedAt.get(message.getMessageIdHex());
+            if (arrived != null) {
+                oldest = Math.max(oldest, (now - arrived) / 1_000_000L);
+            }
+        }
+        return oldest;
+    }
+
+    private void removePending(String messageIdHex) {
+        pending.remove(messageIdHex);
+        arrivedAt.remove(messageIdHex);
     }
 }

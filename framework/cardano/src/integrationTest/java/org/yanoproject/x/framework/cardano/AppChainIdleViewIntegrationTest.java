@@ -103,7 +103,7 @@ class AppChainIdleViewIntegrationTest {
     }
 
     @Test
-    void deadLeaderWithPendingWorkIsReplacedWithinAboutTwoTimeouts() throws Exception {
+    void deadLeaderWithPendingWorkIsReplacedWithinThreeTimeouts() throws Exception {
         startCluster(100);
         AppChainSubsystem b = nodes.get("b");
         AppChainSubsystem c = nodes.get("c");
@@ -127,7 +127,8 @@ class AppChainIdleViewIntegrationTest {
         assertThat(recovered.justification()).isNotEmpty();
         assertThat(recovered.proposer()).isNotEqualTo(publicKey(KEY_A));
         assertThat(c.stateRoot()).isEqualTo(b.stateRoot());
-        assertThat(elapsed).as("view change within about two timeouts").isLessThan(4 * ROUND_TIMEOUT_MS);
+        assertThat(elapsed).as("a vote one timeout after the work arrived, then one round")
+                .isLessThan(3 * ROUND_TIMEOUT_MS);
     }
 
     @Test
@@ -151,7 +152,65 @@ class AppChainIdleViewIntegrationTest {
         assertThat(nodes.values()).allMatch(node -> currentView(node) == 0L);
     }
 
+    @Test
+    @Timeout(240)
+    void twoOfTwoLeaderRestartedWithALockReachesAPeerThatJoinsAfterItsFirstTimeoutExpired() throws Exception {
+        Set<String> members = Set.of(pubHex(KEY_A), pubHex(KEY_B));
+        int portA = freePort();
+        int portB = freePort();
+        Path dirA = tempDir.resolve("pair-a");
+        // A proposes alone (B down): its vote at height 1 view 0 is spent and durably locked.
+        AppChainSubsystem a = startPairNode("a", KEY_A, members, portA, portB, dirA);
+        a.submit("orders", bytes("locked alone"));
+        Thread.sleep(2_000);
+        assertThat(a.tipHeight()).isZero();
+        nodes.remove("a").close();
+        servers.remove("a").shutdown();
+        Thread.sleep(500);
+
+        // A restarts holding the lock and votes to leave view 0 while B is still away. Consensus envelopes
+        // live 60 s at least, so wait until A's first timeout envelope expired in its replay queue.
+        a = startPairNode("a", KEY_A, members, portA, portB, dirA);
+        Thread.sleep(PAIR_ENVELOPE_TTL_MS + 5_000);
+        assertThat(currentView(a)).isZero();
+
+        // B has no work of its own: only A's re-sent vote can bring it into the view change.
+        AppChainSubsystem b = startPairNode("b", KEY_B, members, portB, portA, tempDir.resolve("pair-b"));
+        AppChainSubsystem restartedA = a;
+        awaitTrue("view 1 installed on both", () -> currentView(restartedA) >= 1 && currentView(b) >= 1);
+    }
+
     // ------------------------------------------------------------------
+
+    private static final long PAIR_ENVELOPE_TTL_MS = 60_000;
+
+    private AppChainSubsystem startPairNode(String name, byte[] key, Set<String> members, int port, int peerPort,
+                                            Path ledger) throws Exception {
+        AppChainConfig config = AppChainConfig.builder(CHAIN_ID)
+                .signingKeyHex(HexUtil.encodeHexString(key))
+                .memberKeysHex(members)
+                .peers(List.of(new AppChainConfig.AppPeer("localhost", peerPort)))
+                .proposerKeyHex(pubHex(KEY_A))
+                .threshold(2)
+                .blockIntervalMs(300)
+                .maxTtlSeconds(PAIR_ENVELOPE_TTL_MS / 1_000)
+                .pluginSettings(Map.of("consensus.round-timeout-ms", Long.toString(ROUND_TIMEOUT_MS)))
+                .stateCommitmentIdentity(AppChainIntegrationFixtures.MPF)
+                .build();
+        AppChainSubsystem node = new AppChainSubsystem(config, MAGIC, null, new ClaimOnceMachine(),
+                ledger.toString(), log);
+        nodes.put(name, node);
+        NodeServer server = new NodeServer(port,
+                N2NVersionTableConstant.v11AndAboveWithAppLayer(MAGIC, false, 0, false),
+                new InMemoryChainState(), null, null, node.serverAgentFactories());
+        servers.put(name, server);
+        Thread thread = new Thread(server::start, "idle-view-pair-" + name);
+        thread.setDaemon(true);
+        thread.start();
+        Thread.sleep(800);
+        node.start();
+        return node;
+    }
 
     private void startCluster(int maxBlockMessages) throws Exception {
         Set<String> members = Set.of(pubHex(KEY_A), pubHex(KEY_B), pubHex(KEY_C));

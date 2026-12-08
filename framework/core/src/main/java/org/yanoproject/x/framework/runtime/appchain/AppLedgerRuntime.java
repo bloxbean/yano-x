@@ -5197,19 +5197,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 }
                 this.genericObservationRuntime = runtime;
                 chainEngine.setObservationResultInputProvider((height, limit) -> {
-                    int bounded = Math.min(limit,
-                            observationSettings.profile().maxResultsPerBlock());
-                    int bytes = 0;
                     List<AppMessage> inputs = new ArrayList<>();
-                    for (var certificate : runtime.readyCertificates(bounded)) {
-                        byte[] body = certificate.encode();
-                        if (bytes + body.length
-                                > observationSettings.profile().maxResultBytesPerBlock()) {
-                            break;
-                        }
-                        inputs.add(buildDurableGenericObservationInput(
-                                ObservationTopics.RESULT, body));
-                        bytes += body.length;
+                    for (byte[] body : proposableResultBodies(runtime, observationSettings.profile(), limit)) {
+                        inputs.add(buildDurableGenericObservationInput(ObservationTopics.RESULT, body));
                     }
                     return List.copyOf(inputs);
                 });
@@ -7083,7 +7073,30 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
      */
     protected boolean systemWorkPending() {
         ObservationRuntime runtime = genericObservationRuntime;
-        return runtime != null && !runtime.readyCertificates(1).isEmpty();
+        return runtime != null && !proposableResultBodies(runtime, observationSettings.profile(),
+                config.maxBlockMessages()).isEmpty();
+    }
+
+    /**
+     * The encoded certificates a proposer includes as observation results in a block with room for {@code limit}
+     * system inputs: the ready certificates within the profile's per-block count, cut at its per-block byte
+     * budget. Pure selection, shared by the proposer and by a follower's round timer: it signs nothing and takes
+     * no sequence number.
+     */
+    static List<byte[]> proposableResultBodies(ObservationRuntime runtime, ObservationProfileV1 profile,
+                                               int limit) {
+        int bounded = Math.min(limit, profile.maxResultsPerBlock());
+        int bytes = 0;
+        List<byte[]> bodies = new ArrayList<>();
+        for (var certificate : runtime.readyCertificates(bounded)) {
+            byte[] body = certificate.encode();
+            if (bytes + body.length > profile.maxResultBytesPerBlock()) {
+                break;
+            }
+            bodies.add(body);
+            bytes += body.length;
+        }
+        return bodies;
     }
     protected long stableAnchoredHeight() { return 0; }
 

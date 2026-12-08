@@ -20,6 +20,7 @@ import org.yanoproject.x.framework.api.appchain.sequencer.SequencerMode;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
@@ -52,6 +53,9 @@ class AppChainEngineIdleTimerTest {
     private final AtomicInteger mandatoryProviderCalls = new AtomicInteger();
     private final AtomicInteger resultProviderCalls = new AtomicInteger();
     private final AtomicBoolean rejectAll = new AtomicBoolean();
+    private final AtomicBoolean selectionThrows = new AtomicBoolean();
+    private final List<byte[]> timeoutBodies = new CopyOnWriteArrayList<>();
+    private final List<Long> timeoutSentAt = new CopyOnWriteArrayList<>();
 
     private AppMessageSigner proposer;
     private AppMessageSigner viewOneLeader;
@@ -101,8 +105,8 @@ class AppChainEngineIdleTimerTest {
         assertThat(broadcastTopics)
                 .as("a leader that has not acted for half a round is not replaced, however long the chain idled")
                 .doesNotContain(ConsensusCodec.TOPIC_TIMEOUT);
-        tickFor(ROUND_TIMEOUT_MS + 300);
-        assertThat(timeoutTargetViews).containsExactly(1L);
+        tickFor(ROUND_TIMEOUT_MS + 600);
+        assertThat(timeoutTargetViews).containsOnly(1L);
         assertThat(pool.size()).as("the selection keeps a proposable message").isEqualTo(1);
     }
 
@@ -113,7 +117,7 @@ class AppChainEngineIdleTimerTest {
         pool.add(message(proposer, "work", 1));
         engine.setSystemWorkProbe(() -> true);
         tickFor(2 * ROUND_TIMEOUT_MS);
-        assertThat(timeoutTargetViews).containsExactly(1L);
+        assertThat(timeoutTargetViews).containsOnly(1L);
         assertThat(mandatoryProviderCalls).hasValue(0);
         assertThat(resultProviderCalls).hasValue(0);
     }
@@ -124,8 +128,8 @@ class AppChainEngineIdleTimerTest {
         tickFor(2 * ROUND_TIMEOUT_MS);
         assertThat(broadcastTopics).doesNotContain(ConsensusCodec.TOPIC_TIMEOUT);
         engine.setSystemWorkProbe(() -> true);
-        tickFor(ROUND_TIMEOUT_MS + 300);
-        assertThat(timeoutTargetViews).containsExactly(1L);
+        tickFor(ROUND_TIMEOUT_MS + 600);
+        assertThat(timeoutTargetViews).containsOnly(1L);
     }
 
     @Test
@@ -135,8 +139,8 @@ class AppChainEngineIdleTimerTest {
         engine.onConsensusMessage(timeoutFrom(proposer, 1, 1));
         tickFor(ROUND_TIMEOUT_MS / 2);
         assertThat(timeoutTargetViews).as("joining waits for a full timeout").isEmpty();
-        tickFor(ROUND_TIMEOUT_MS + 300);
-        assertThat(timeoutTargetViews).containsExactly(1L);
+        tickFor(ROUND_TIMEOUT_MS + 600);
+        assertThat(timeoutTargetViews).containsOnly(1L);
         assertThat(broadcastTopics).contains(ConsensusCodec.TOPIC_NEW_VIEW);
         assertThat(engine.sequencerStatus().get("currentView")).isEqualTo(1L);
 
@@ -155,7 +159,7 @@ class AppChainEngineIdleTimerTest {
 
         pool.add(message(proposer, "work", 1));
         tickFor(2 * ROUND_TIMEOUT_MS + 400);
-        assertThat(timeoutTargetViews).containsExactly(2L);
+        assertThat(timeoutTargetViews).containsOnly(2L);
         engine.onConsensusMessage(timeoutFrom(proposer, 1, 2));
         awaitView(2);
     }
@@ -167,7 +171,7 @@ class AppChainEngineIdleTimerTest {
         installViewOneFromPeers();
         assertThat(pool.size()).isZero();
         tickFor(2 * ROUND_TIMEOUT_MS + 400);
-        assertThat(timeoutTargetViews).containsExactly(2L);
+        assertThat(timeoutTargetViews).containsOnly(2L);
     }
 
     @Test
@@ -175,7 +179,7 @@ class AppChainEngineIdleTimerTest {
         start();
         rejectAll.set(true);
         pool.add(message(proposer, "rejected-at-block-time", 1));
-        tickFor(2 * ROUND_TIMEOUT_MS + 300);
+        tickFor(2 * ROUND_TIMEOUT_MS + 600);
         assertThat(broadcastTopics).doesNotContain(ConsensusCodec.TOPIC_TIMEOUT);
         assertThat(pool.size()).as("dropped exactly as the leader drops it").isZero();
         assertThat(engine.sequencerStatus().get("currentView")).isEqualTo(0L);
@@ -189,31 +193,162 @@ class AppChainEngineIdleTimerTest {
         later.add(joining.publicKeyHex());
         group.appendEpoch(5, later, 2);
         pool.add(message(joining, "early", 1));
-        tickFor(2 * ROUND_TIMEOUT_MS + 300);
+        tickFor(2 * ROUND_TIMEOUT_MS + 600);
         assertThat(broadcastTopics).doesNotContain(ConsensusCodec.TOPIC_TIMEOUT);
         assertThat(pool.size()).as("a message awaiting its sender's epoch stays pooled").isEqualTo(1);
+    }
+
+    @Test
+    void validMessageArrivingBehindARefusedOneWaitsAFullTimeoutOfItsOwn() throws Exception {
+        start();
+        pool.add(message(proposer, "bad-refused", 1));
+        tickFor(ROUND_TIMEOUT_MS * 95 / 100);
+        long validArrived = System.currentTimeMillis();
+        pool.add(message(proposer, "valid", 2));
+        tickFor(ROUND_TIMEOUT_MS / 2);
+        assertThat(pool.size()).as("the refused message was pruned when the timer expired").isEqualTo(1);
+        assertThat(timeoutTargetViews).as("the valid message is too young to blame the leader").isEmpty();
+        tickFor(ROUND_TIMEOUT_MS);
+        assertThat(timeoutTargetViews).containsOnly(1L);
+        assertThat(timeoutSentAt.getFirst() - validArrived).isGreaterThanOrEqualTo(ROUND_TIMEOUT_MS);
+    }
+
+    @Test
+    void probeThatThrowsCountsAsWork() throws Exception {
+        start();
+        engine.setSystemWorkProbe(() -> {
+            throw new IllegalStateException("journal unreadable");
+        });
+        tickFor(ROUND_TIMEOUT_MS + 600);
+        assertThat(timeoutTargetViews).containsOnly(1L);
+    }
+
+    @Test
+    void selectionFailureLeavesThePoolAsWorkAndTheExpiredTimerVotes() throws Exception {
+        start();
+        selectionThrows.set(true);
+        pool.add(message(proposer, "unjudgeable", 1));
+        tickFor(ROUND_TIMEOUT_MS + 600);
+        assertThat(timeoutTargetViews).containsOnly(1L);
+        assertThat(pool.size()).as("the message is kept").isEqualTo(1);
+    }
+
+    @Test
+    void refusedBatchAheadOfValidWorkWithBlockLimitOneDoesNotDelayTheVote() throws Exception {
+        start(1);
+        for (int index = 1; index <= 8; index++) {
+            pool.add(message(proposer, "bad-" + index, index));
+        }
+        long expiresAt = System.currentTimeMillis() / 1_000 + 3;
+        pool.add(signed(proposer, "idle-timer", "valid".getBytes(StandardCharsets.UTF_8), 9, expiresAt));
+        tickFor(ROUND_TIMEOUT_MS + 800);
+        assertThat(timeoutTargetViews).as("voted before the valid message expires").containsOnly(1L);
+        assertThat(timeoutSentAt.getFirst()).isLessThan(expiresAt * 1_000);
+        assertThat(pool.size()).as("only the valid message is left").isEqualTo(1);
+    }
+
+    @Test
+    void ownTimeoutIsResentUnchangedEveryRoundTimeoutUntilTheViewInstalls() throws Exception {
+        start();
+        engine.setSystemWorkProbe(() -> true);
+        tickFor(ROUND_TIMEOUT_MS * 3 + 600);
+        assertThat(timeoutTargetViews).hasSizeGreaterThanOrEqualTo(3).containsOnly(1L);
+        assertThat(timeoutBodies).allSatisfy(body -> assertThat(body).isEqualTo(timeoutBodies.getFirst()));
+        engine.onConsensusMessage(timeoutFrom(proposer, 1, 1));
+        awaitView(1);
+        int sent = timeoutTargetViews.size();
+        engine.setSystemWorkProbe(() -> false);
+        tickFor(ROUND_TIMEOUT_MS * 3);
+        assertThat(timeoutTargetViews).as("no re-gossip once the view is installed").hasSize(sent);
+    }
+
+    @Test
+    void twoOfTwoLeaderWithALockReachesAPeerThatMissedItsFirstTimeout() throws Exception {
+        // B (this engine's peer here) was away when A first voted; the network lost that envelope for good.
+        List<AppMessageSigner> pair = List.of(proposer, self);
+        Set<String> two = new HashSet<>(pair.stream().map(AppMessageSigner::publicKeyHex).toList());
+        AtomicBoolean connected = new AtomicBoolean();
+        List<AppChainEngine> engines = new CopyOnWriteArrayList<>();
+        AtomicInteger sequence = new AtomicInteger(100);
+        List<AppLedgerStore> stores = new ArrayList<>();
+        try {
+            for (AppMessageSigner member : pair) {
+                AppChainConfig config = AppChainConfig.builder(CHAIN)
+                        .signingKeyHex(HexUtil.encodeHexString(seed(seedOf(member))))
+                        .memberKeysHex(two).proposerKeyHex(proposer.publicKeyHex()).threshold(2)
+                        .stateCommitmentIdentity(TestStateCommitments.MPF).build();
+                AppLedgerStore store = new AppLedgerStore(
+                        directory.resolve("pair-" + seedOf(member)).toString(), mock(Logger.class));
+                stores.add(store);
+                int index = stores.size() - 1;
+                engines.add(new AppChainEngine(config, store, new AppMsgPool(10),
+                        new Machine(rejectAll, selectionThrows), member, new MemberGroup(two, 2), new FixedMode(),
+                        ROUND_TIMEOUT_MS, 10, config.blockMaxBytes(), (topic, body) -> {
+                            AppMessage envelope = signed(member, topic, body, sequence.incrementAndGet(),
+                                    System.currentTimeMillis() / 1_000 + 600);
+                            if (connected.get()) {
+                                engines.get(1 - index).onConsensusMessage(envelope);
+                            }
+                            if (member == proposer && ConsensusCodec.TOPIC_TIMEOUT.equals(topic)) {
+                                timeoutTargetViews.add(CertifiedConsensusCodec.decodeTimeout(body).targetView());
+                            }
+                            return envelope;
+                        }, mock(Logger.class)));
+            }
+            stores.getFirst().putVoteLock(HEIGHT, 0, new byte[32]); // A restarted holding its view-0 lock
+            long deadline = System.currentTimeMillis() + ROUND_TIMEOUT_MS + 400;
+            while (System.currentTimeMillis() < deadline) {
+                engines.forEach(AppChainEngine::proposeTick);
+                Thread.sleep(25);
+            }
+            assertThat(timeoutTargetViews).as("A voted while B was away").containsOnly(1L);
+            connected.set(true);
+            deadline = System.currentTimeMillis() + 4 * ROUND_TIMEOUT_MS;
+            while (System.currentTimeMillis() < deadline
+                    && !engines.stream().allMatch(e -> Long.valueOf(1).equals(
+                            e.sequencerStatus().get("currentView")))) {
+                engines.forEach(AppChainEngine::proposeTick);
+                Thread.sleep(25);
+            }
+            assertThat(engines).allSatisfy(e -> assertThat(e.sequencerStatus().get("currentView")).isEqualTo(1L));
+        } finally {
+            for (AppChainEngine pairEngine : engines) {
+                pairEngine.close();
+                pairEngine.closeCompletion().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            }
+            for (AppLedgerStore store : stores) {
+                store.close();
+            }
+        }
     }
 
     // ------------------------------------------------------------------
 
     private void start() {
+        start(10);
+    }
+
+    private void start(int maxBlockMessages) {
         AppChainConfig config = AppChainConfig.builder(CHAIN)
                 .signingKeyHex(HexUtil.encodeHexString(seed(seedOf(self))))
                 .memberKeysHex(members)
                 .proposerKeyHex(proposer.publicKeyHex())
                 .threshold(2)
+                .maxBlockMessages(maxBlockMessages)
                 .stateCommitmentIdentity(TestStateCommitments.MPF)
                 .build();
         Logger logger = mock(Logger.class);
         ledger = new AppLedgerStore(directory.resolve("ledger").toString(), logger);
         pool = new AppMsgPool(100);
         group = new MemberGroup(members, 2);
-        engine = new AppChainEngine(config, ledger, pool, new Machine(rejectAll), self, group,
-                new FixedMode(), ROUND_TIMEOUT_MS, 10, config.blockMaxBytes(),
+        engine = new AppChainEngine(config, ledger, pool, new Machine(rejectAll, selectionThrows), self, group,
+                new FixedMode(), ROUND_TIMEOUT_MS, maxBlockMessages, config.blockMaxBytes(),
                 (topic, body) -> {
                     broadcastTopics.add(topic);
                     if (ConsensusCodec.TOPIC_TIMEOUT.equals(topic)) {
                         timeoutTargetViews.add(CertifiedConsensusCodec.decodeTimeout(body).targetView());
+                        timeoutBodies.add(body.clone());
+                        timeoutSentAt.add(System.currentTimeMillis());
                     }
                     return null;
                 }, logger);
@@ -267,7 +402,11 @@ class AppChainEngineIdleTimerTest {
     }
 
     private static AppMessage signed(AppMessageSigner sender, String topic, byte[] body, long sequence) {
-        long expiresAt = System.currentTimeMillis() / 1_000 + 600;
+        return signed(sender, topic, body, sequence, System.currentTimeMillis() / 1_000 + 600);
+    }
+
+    private static AppMessage signed(AppMessageSigner sender, String topic, byte[] body, long sequence,
+                                     long expiresAt) {
         byte[] signedBody = AppMessage.signedBodyBytes(CHAIN, topic, sender.publicKey(), sequence, expiresAt, body);
         return AppMessage.builder()
                 .version(AppMessage.ENVELOPE_VERSION)
@@ -304,9 +443,11 @@ class AppChainEngineIdleTimerTest {
 
     private static final class Machine implements AppStateMachine {
         private final AtomicBoolean rejectAll;
+        private final AtomicBoolean throwing;
 
-        Machine(AtomicBoolean rejectAll) {
+        Machine(AtomicBoolean rejectAll, AtomicBoolean throwing) {
             this.rejectAll = rejectAll;
+            this.throwing = throwing;
         }
 
         @Override
@@ -316,7 +457,12 @@ class AppChainEngineIdleTimerTest {
 
         @Override
         public AdmissionResult validateForBlock(AppMessage message, AdmissionContext context) {
-            return rejectAll.get() ? AdmissionResult.reject("rejected at block time") : AdmissionResult.accept();
+            if (throwing.get()) {
+                throw new IllegalStateException("admission backend unavailable");
+            }
+            boolean refused = rejectAll.get()
+                    || new String(message.getBody(), StandardCharsets.UTF_8).startsWith("bad");
+            return refused ? AdmissionResult.reject("rejected at block time") : AdmissionResult.accept();
         }
 
         @Override
