@@ -8,6 +8,8 @@ import com.bloxbean.cardano.vds.mpf.rocksdb.gc.GcReport;
 import com.bloxbean.cardano.vds.mpf.rocksdb.gc.strategy.OnDiskMarkSweepStrategy;
 import org.rocksdb.RocksDBException;
 import org.rocksdb.WriteBatch;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppStateReader;
 import org.yanoproject.x.framework.api.appchain.state.AuthenticatedStateBackend;
@@ -27,11 +29,13 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.StampedLock;
 
 /** CCL MPF adapter with side-effect-free candidates and external-batch preparation. */
 final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
     private static final byte[] EMPTY_ROOT = new byte[32];
+    private static final Logger log = LoggerFactory.getLogger(MpfAuthenticatedStateBackend.class);
 
     private final AppLedgerStore ledger;
     private final RocksDbNodeStore durableNodes;
@@ -41,6 +45,11 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
     private final StampedLock access = new StampedLock();
     /** Export leases (ADR-059 addition 14, design A.2): heights a running export reads, which pruning keeps. */
     private final Set<ExportLease> leases = ConcurrentHashMap.newKeySet();
+    /** The node's parallel-execution pool (ADR-067 D11); a candidate keeps the one it was opened with. */
+    private volatile ParallelExecution parallel = ParallelExecution.SERIAL;
+    /** Flushes applied as one batch, and batches that failed and were replayed by the per-key loop (D7). */
+    private final AtomicLong batchFlushes = new AtomicLong();
+    private final AtomicLong flushFallbacks = new AtomicLong();
 
     MpfAuthenticatedStateBackend(
             AppLedgerStore ledger,
@@ -66,6 +75,24 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
     @Override
     public StateCommitmentIdentity identity() {
         return identity;
+    }
+
+    /**
+     * Selects how later candidates flush their writes (ADR-067 D14): with {@code threads = 0} the per-key loop, as
+     * before; above that the trie's batch update over the node's pool. The root is the same either way.
+     */
+    void useParallelExecution(ParallelExecution parallel) {
+        this.parallel = Objects.requireNonNull(parallel, "parallel");
+    }
+
+    /** Flushes applied as one batch so far. */
+    long batchFlushes() {
+        return batchFlushes.get();
+    }
+
+    /** Batch flushes that failed and were replayed by the per-key loop so far. */
+    long flushFallbacks() {
+        return flushFallbacks.get();
     }
 
     @Override
@@ -406,6 +433,7 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
         private final long targetHeight;
         private final OverlayNodeStore overlay;
         private final MpfTrie trie;
+        private final ParallelExecution parallel;
         /** Pending writes in first-write order: a value, or {@code null} for a delete. */
         private final LinkedHashMap<ByteKey, byte[]> pending = new LinkedHashMap<>();
         private long accessStamp;
@@ -421,6 +449,8 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
             this.trie = baseHeight == 0 && Arrays.equals(baseRoot, EMPTY_ROOT)
                     ? new MpfTrie(overlay)
                     : new MpfTrie(overlay, baseRoot);
+            this.parallel = MpfAuthenticatedStateBackend.this.parallel;
+            this.trie.setParallelBatch(parallel.enabled());
         }
 
         @Override
@@ -474,9 +504,20 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
          * Applies every pending write to the trie, in first-write order, and only then forgets them: a failure part way
          * leaves them all pending, and applying them again gives the same trie. A delete is always applied, whatever the
          * key's current presence.
+         *
+         * <p>With parallel execution on (ADR-067 D14) the writes go to the trie as one batch: the subtrees under the
+         * root's children are updated on the node's pool, the calling thread included, and their new nodes are written
+         * to the overlay in nibble order. The overlay declares concurrent reads (it receives no writes while the
+         * subtrees are updated, and holds no thread-bound store session). When the batch fails, the fallback restores
+         * the root this flush started from and replays the buffered final values with the per-key loop (D7); applying
+         * final values again is idempotent, so the result is the same root.</p>
          */
         private void flush() {
             if (pending.isEmpty()) {
+                return;
+            }
+            if (parallel.enabled() && applyBatch()) {
+                pending.clear();
                 return;
             }
             for (Map.Entry<ByteKey, byte[]> write : pending.entrySet()) {
@@ -487,6 +528,28 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
                 }
             }
             pending.clear();
+        }
+
+        private boolean applyBatch() {
+            List<MpfTrie.Mutation> batch = new ArrayList<>(pending.size());
+            for (Map.Entry<ByteKey, byte[]> write : pending.entrySet()) {
+                byte[] key = write.getKey().bytes();
+                batch.add(write.getValue() == null
+                        ? MpfTrie.Mutation.delete(key)
+                        : MpfTrie.Mutation.put(key, write.getValue().clone()));
+            }
+            byte[] startRoot = trie.getRootHash();
+            try {
+                trie.applyBatch(batch, parallel.executor());
+                batchFlushes.incrementAndGet();
+                return true;
+            } catch (RuntimeException failure) {
+                flushFallbacks.incrementAndGet();
+                log.warn("Parallel MPF flush of {} writes at height {} failed; applying them one by one",
+                        batch.size(), targetHeight, failure);
+                trie.setRootHash(startRoot);
+                return false;
+            }
         }
 
         @Override
@@ -639,6 +702,16 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
         @Override
         public void delete(byte[] key) {
             mutations.put(new ByteKey(key), new Mutation(true, null));
+        }
+
+        /**
+         * Concurrent reads are safe while the overlay receives no writes: its map is only read, and the durable store
+         * answers every thread alike unless the calling thread holds a {@code withBatch} session, which it then
+         * reports (ADR-067 D14). Without this the batch update would run every subtree on the calling thread.
+         */
+        @Override
+        public boolean supportsConcurrentReads() {
+            return durable.supportsConcurrentReads();
         }
 
         private Map<ByteKey, Mutation> freeze() {

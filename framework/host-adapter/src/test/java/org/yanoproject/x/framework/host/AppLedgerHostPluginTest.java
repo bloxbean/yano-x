@@ -54,6 +54,21 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 
 class AppLedgerHostPluginTest {
     @Test
+    void parallelExecutionThreadsDefaultToSerialAndRejectInvalidValues() {
+        assertThat(AppLedgerHostPlugin.parallelThreads(null)).isZero();
+        assertThat(AppLedgerHostPlugin.parallelThreads(" ")).isZero();
+        assertThat(AppLedgerHostPlugin.parallelThreads("0")).isZero();
+        assertThat(AppLedgerHostPlugin.parallelThreads(" 5 ")).isEqualTo(5);
+        assertThat(AppLedgerHostPlugin.parallelThreads(8)).isEqualTo(8);
+        assertThatThrownBy(() -> AppLedgerHostPlugin.parallelThreads("-1"))
+                .hasMessageContaining("yano.app-chain.execution.parallel.threads");
+        assertThatThrownBy(() -> AppLedgerHostPlugin.parallelThreads("257"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> AppLedgerHostPlugin.parallelThreads("eight"))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void constructionFailureClosesPreviouslyConstructedChains() {
         Harness harness = new Harness();
         ProbePlugin plugin = new ProbePlugin();

@@ -220,6 +220,9 @@ public class AppChainGlobals implements RuntimeGlobalsContributor {
         }
         appConfig.getOptionalValue(AppChainPropertyKeys.NETWORK_MAGIC, String.class)
                 .ifPresent(value -> globals.put(AppChainPropertyKeys.NETWORK_MAGIC, value));
+        // Node-wide (ADR-067 D11), forwarded only when set: the runtime default is 0 (serial).
+        appConfig.getOptionalValue(AppChainPropertyKeys.EXECUTION_PARALLEL_THREADS, String.class)
+                .ifPresent(value -> globals.put(AppChainPropertyKeys.EXECUTION_PARALLEL_THREADS, value));
     }
 
     /**

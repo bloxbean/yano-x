@@ -151,6 +151,20 @@ class AppChainGlobalsTest {
         assertFalse(disabled.globals().containsKey("yano.app-chain.chains"));
     }
 
+    /** ADR-067 D11: the node-wide thread count is forwarded only when set; the runtime default is 0. */
+    @Test
+    void parallelExecutionThreadsAreForwardedOnlyWhenSet() throws Exception {
+        Map<String, String> indexed = Map.of("yano.app-chain.chains[0].chain-id", "orders");
+        Optional<String> required = Optional.of("org.yanoproject.x.app-ledger");
+        assertFalse(projection(indexed, required).globals()
+                .containsKey("yano.app-chain.execution.parallel.threads"));
+
+        Map<String, String> configured = new LinkedHashMap<>(indexed);
+        configured.put("yano.app-chain.execution.parallel.threads", "5");
+        assertEquals("5", projection(configured, required).globals()
+                .get("yano.app-chain.execution.parallel.threads"));
+    }
+
     /** The projection as CDI would inject it: annotated defaults, empty optionals. */
     private static AppChainGlobals projection(Map<String, String> properties, Optional<String> required)
             throws Exception {

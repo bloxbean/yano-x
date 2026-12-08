@@ -1094,6 +1094,48 @@ yano:
 Never restore this derived index root as part of either authoritative
 chainstate. It can be deleted and rebuilt from finalized app-chain blocks.
 
+Parallel block execution has one node-wide setting (ADR-067 D11). It is not
+per chain: every chain the node hosts shares one bounded thread pool.
+
+```yaml
+yano:
+  app-chain:
+    execution:
+      parallel:
+        threads: 0  # default: serial
+```
+
+| Value | Effect |
+|---|---|
+| `0` (default) | Today's serial code. The MPF state flush applies a block's writes one key at a time. |
+| `1` | The parallel code paths run on the block's own thread only. |
+| `n > 1` | The MPF flush updates the state trie's 16 top-level subtrees on a pool of `n - 1` worker threads plus the block's own thread. Values above the host's processor count are capped at it. |
+
+The setting is node-local. It is in no digest (consensus profile, settings,
+capability manifest, genesis), it changes no state root, proof or block, and
+members of one chain may use different values. Only the node's own speed
+changes. It applies to the MPF state profile; other profiles ignore it.
+Changing it needs a restart.
+
+Sizing: the pool competes with the engine, gossip, consensus and RocksDB
+threads, so give a node at most about half of its CPU share. ADR-067 suggests
+`min(8, cores / 2)` for a host that runs one node. On a host shared by several
+nodes, size by each node's share: three nodes on 32 vCPUs have about 10 cores
+each, so `threads: 5` keeps a node inside its share. Roll a new value out to
+a minority of members first, and use `threads: 0` to go back.
+
+To watch it, each chain's `status` has a `parallelExecution` object
+(`threads`, `batchFlushes`, `flushFallbacks`, `workerTasks`,
+`rejectedTasks`), and the node exports the same values as
+`yano_appchain_parallel_threads`,
+`yano_appchain_parallel_flush_total{outcome="batch"|"fallback"}` and
+`yano_appchain_parallel_pool_tasks_total{outcome="worker"|"rejected"}`. A
+fallback means a batch failed and the block's writes were applied one key at a
+time instead; the result is the same, but a fallback count that grows with
+every block means the node gets no speed-up and should be investigated.
+`workerTasks` and `rejectedTasks` count the node-wide pool (a rejected task is
+work the block's own thread kept because no worker was idle).
+
 Current v1 `effects.*` consensus settings—including `result.signers`, caps,
 commitment mode and root/record algorithms—are immutable after chain launch.
 Machine activation is implemented, but framework-level effect-setting epochs

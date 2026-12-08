@@ -254,6 +254,24 @@ public final class AppLedgerStore implements AutoCloseable {
     }
 
     /**
+     * Selects the node's parallel-execution pool for this ledger's later state candidates (ADR-067 D11, D14). Only the
+     * MPF profile has a parallel flush; the other profiles ignore it.
+     */
+    void useParallelExecution(ParallelExecution parallel) {
+        Objects.requireNonNull(parallel, "parallel");
+        if (stateBackend instanceof MpfAuthenticatedStateBackend mpf) {
+            mpf.useParallelExecution(parallel);
+        }
+    }
+
+    /** {@code [batch flushes, flush fallbacks]} of this ledger's MPF candidates; zeros for other profiles. */
+    long[] parallelFlushCounts() {
+        return stateBackend instanceof MpfAuthenticatedStateBackend mpf
+                ? new long[]{mpf.batchFlushes(), mpf.flushFallbacks()}
+                : new long[2];
+    }
+
+    /**
      * The exporter of this ledger's published state (ADR-059 addition 14): change sets, checkpoints and export
      * leases. Only the MPF profile publishes state.
      *
