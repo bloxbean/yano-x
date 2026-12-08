@@ -1957,6 +1957,14 @@ public final class AppChainEngine implements AutoCloseable {
         if (round == null || round.commits.containsKey(signer.publicKeyHex())) {
             return;
         }
+        if (timedOutView(round.block.height(), round.block.view())) {
+            // A timeout already signed for this view may carry no prepared certificate, so a NewView built on it
+            // can admit a fresh value. Committing here as well could finalize this value alongside that fresh one.
+            // The prepared certificate stays recorded; the round still finalizes from the other members' commits.
+            log.info("Not signing a commit at height {} view {}: this member has timed out that view",
+                    round.block.height(), round.block.view());
+            return;
+        }
         byte[] signature = signer.sign(certifiedVoteDigest(
                 CertifiedConsensusCodec.Phase.COMMIT, round.block));
         ledger.metaPutBytesSync("consensus_commit_vote_" + round.block.height()
@@ -1964,6 +1972,12 @@ public final class AppChainEngine implements AutoCloseable {
         round.commits.put(signer.publicKeyHex(), signature);
         broadcastCertifiedVote(CertifiedConsensusCodec.Phase.COMMIT, round.block);
         maybeFinalize();
+    }
+
+    /** Whether this member has durably signed a timeout leaving {@code view} at {@code height}. */
+    private boolean timedOutView(long height, long view) {
+        return ledger.metaBytes("consensus_timeout_" + height + "_" + (view + 1)
+                + "_" + signer.publicKeyHex()) != null;
     }
 
     private void handleCommit(AppMessage envelope) {
