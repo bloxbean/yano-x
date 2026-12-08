@@ -121,15 +121,22 @@ class AppChainCutoverJoinTest {
         Files.delete(Path.of(store("c") + ".cutover.json"));
         cli("adopt", "--store", store("c"), "--from-marker", store("a") + ".cutover.json", "--member", pubC);
 
-        AppChainSubsystem a2 = startNode("a", KEY_A, pubA, portA, List.of(portB, portC));
-        AppChainSubsystem b2 = startNode("b", KEY_B, pubA, portB, List.of(portA, portC));
-        // G has no peers: it stays at tip 0 with voting off, connected but with nothing to serve.
+        // G has no peers: it stays at tip 0 with voting off, connected but with nothing to serve. C's first peer is
+        // G; A and B are not up yet, so G is the only peer C can reach, and C sees G answer with nothing.
         startNode("g", KEY_G, pubA, portG, List.of());
-        // C's first peer is G.
         AppChainSubsystem c2 = startNode("c", KEY_C, pubA, portC, List.of(portG, portA, portB));
-        awaitTrue("C catches up to the target from another peer", () -> c2.tipHeight() >= target);
+        awaitTrue("C connected to G", () -> peerConnected(c2, portG));
+        awaitTrue("C saw an empty catch-up reply from G", () -> catchUp(c2).get("emptyReplies") instanceof Number n
+                && n.longValue() >= 1 && String.valueOf(catchUp(c2).get("lastReplyPeer")).contains(":" + portG));
+        assertThat(c2.tipHeight()).isZero();
+
+        // Now A is reachable: C's next request moves on from G to A, which serves the blocks.
+        AppChainSubsystem a2 = startNode("a", KEY_A, pubA, portA, List.of(portB, portC));
+        awaitTrue("C catches up to the target from A", () -> c2.tipHeight() >= target);
+        assertThat(String.valueOf(catchUp(c2).get("lastReplyPeer"))).contains(":" + portA);
         assertThat(AppBlockCodec.blockHash(ledger(c2).block(target).orElseThrow()))
                 .isEqualTo(AppBlockCodec.blockHash(ledger(a2).block(target).orElseThrow()));
+        AppChainSubsystem b2 = startNode("b", KEY_B, pubA, portB, List.of(portA, portC));
 
         // Threshold 3 of A, B and C: the chain goes past the target only with C's votes.
         a2.submit("t", "past the target".getBytes(StandardCharsets.UTF_8));
@@ -215,6 +222,18 @@ class AppChainCutoverJoinTest {
         Thread.sleep(800);
         subsystem.start();
         return subsystem;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static java.util.Map<String, Object> catchUp(AppChainSubsystem node) {
+        Object value = node.status().get("catchUp");
+        return value instanceof java.util.Map<?, ?> map ? (java.util.Map<String, Object>) map : java.util.Map.of();
+    }
+
+    private static boolean peerConnected(AppChainSubsystem node, int port) {
+        return node.status().get("peers") instanceof java.util.Map<?, ?> peers && peers.entrySet().stream()
+                .anyMatch(entry -> String.valueOf(entry.getKey()).contains(":" + port)
+                        && Boolean.TRUE.equals(entry.getValue()));
     }
 
     private static boolean connected(AppChainSubsystem subsystem) {

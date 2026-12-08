@@ -1304,6 +1304,11 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     private void onCatchUpBlocksWithinGeneration(
             String peerId, List<byte[]> blocks, long serverTipHeight) {
         bestPeerTip = Math.max(bestPeerTip, serverTipHeight);
+        lastCatchUpReplyPeer = peerId;
+        lastCatchUpReplyBlocks = blocks.size();
+        if (blocks.isEmpty()) {
+            emptyCatchUpReplies.incrementAndGet();
+        }
         AppChainEngine currentEngine = engine;
         if (currentEngine != null && !blocks.isEmpty()) {
             log.info("Catch-up: received {} block(s) from {} (peer tip: {})",
@@ -1311,6 +1316,12 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             currentEngine.onCertifiedBlocks(blocks);
         }
     }
+
+    /** Catch-up replies, for status: the last replying peer, its block count, and how many replies held nothing. */
+    private volatile String lastCatchUpReplyPeer = "";
+    private volatile int lastCatchUpReplyBlocks;
+    private final java.util.concurrent.atomic.AtomicLong emptyCatchUpReplies =
+            new java.util.concurrent.atomic.AtomicLong();
 
     /** Catch-up tick state: the peer the next request starts from, and the tip when the last request went out. */
     private int catchUpStartPeer;
@@ -4002,6 +4013,8 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
         status.put("peers", peers);
         status.put("peerTransports", peerTransports);
+        status.put("catchUp", Map.of("lastReplyPeer", lastCatchUpReplyPeer,
+                "lastReplyBlocks", lastCatchUpReplyBlocks, "emptyReplies", emptyCatchUpReplies.get()));
         return status;
         }
     }
@@ -4519,10 +4532,14 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             // Startup rollback must therefore be able to close it.
             // Bound to the marker before anything can reach it through this.engine.
             boolean legacyPending = marker.legacyHeight > 0 && ledgerStore.tipHeight() < marker.legacyHeight;
+            // The membership-after-T check binds only a start at or below T (as at start, above): a node that
+            // crosses T by catch-up checks it there; a restart above T does not re-check history.
+            boolean atOrBelowTarget = ledgerStore.tipHeight() <= marker.targetHeight;
             try {
                 chainEngine.setCutover(marker.targetHeight, marker.targetHash,
                         legacyPending ? marker.legacyHeight : 0, legacyPending ? marker.legacyReproposeMaxBytes : 0,
-                        marker.membersAfterTarget, marker.thresholdAfterTarget);
+                        atOrBelowTarget ? marker.membersAfterTarget : Set.of(),
+                        atOrBelowTarget ? marker.thresholdAfterTarget : 0);
             } catch (RuntimeException | Error failure) {
                 chainEngine.close();
                 throw failure;

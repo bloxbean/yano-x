@@ -266,13 +266,19 @@ final class CutoverMarker {
         }
     }
 
-    /** Make the rename durable: force the directory entry (a no-op where directories cannot be opened). */
-    private static void forceDirectory(Path directory) {
-        try (java.nio.channels.FileChannel channel = java.nio.channels.FileChannel.open(directory,
-                java.nio.file.StandardOpenOption.READ)) {
+    /**
+     * Make the rename durable: force the directory entry. A platform that cannot open a directory as a channel
+     * skips it; a failure to force an opened directory is a failure to write the marker.
+     */
+    private static void forceDirectory(Path directory) throws IOException {
+        java.nio.channels.FileChannel channel;
+        try {
+            channel = java.nio.channels.FileChannel.open(directory, java.nio.file.StandardOpenOption.READ);
+        } catch (IOException | UnsupportedOperationException cannotOpen) {
+            return;
+        }
+        try (channel) {
             channel.force(true);
-        } catch (IOException | UnsupportedOperationException notSupported) {
-            // Some platforms cannot open a directory as a channel.
         }
     }
 

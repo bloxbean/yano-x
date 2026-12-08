@@ -144,6 +144,7 @@ public final class AppChainCutover {
         private final List<ColumnFamilyHandle> handles = new ArrayList<>();
         private final ColumnFamilyHandle blocks;
         private final ColumnFamilyHandle meta;
+        /** Null for a store nothing has opened read-write (a checkpoint has no LOCK file). */
         private final java.nio.channels.FileChannel lockChannel;
         private final java.nio.channels.FileLock lock;
 
@@ -152,20 +153,27 @@ public final class AppChainCutover {
                 throw new IllegalArgumentException("Not an app-chain store (no CURRENT file): " + storeDir);
             }
             // A stopped store: the RocksDB LOCK a running node holds must be free, and stays held by this read so
-            // the node cannot start under it. A read-only open alone does not take it.
-            this.lockChannel = openLockFile(storeDir);
-            java.nio.channels.FileLock acquired;
-            try {
-                acquired = lockChannel.tryLock();
-            } catch (java.nio.channels.OverlappingFileLockException | IOException held) {
-                acquired = null;
+            // the node cannot start under it. A read-only open alone does not take it. A checkpoint that nothing
+            // has opened yet has no LOCK file; it is read as it is, and no LOCK is created (a restored snapshot's
+            // manifest hashes every file in the directory).
+            if (Files.exists(storeDir.resolve("LOCK"))) {
+                this.lockChannel = openLockFile(storeDir);
+                java.nio.channels.FileLock acquired;
+                try {
+                    acquired = lockChannel.tryLock();
+                } catch (java.nio.channels.OverlappingFileLockException | IOException held) {
+                    acquired = null;
+                }
+                if (acquired == null) {
+                    closeQuietly(lockChannel);
+                    throw new IllegalStateException("The store at " + storeDir + " is open in a running node (its "
+                            + "RocksDB LOCK is held); stop every member first");
+                }
+                this.lock = acquired;
+            } else {
+                this.lockChannel = null;
+                this.lock = null;
             }
-            if (acquired == null) {
-                closeQuietly(lockChannel);
-                throw new IllegalStateException("The store at " + storeDir + " is open in a running node (its "
-                        + "RocksDB LOCK is held); stop every member first");
-            }
-            this.lock = acquired;
             RocksDB.loadLibrary();
             this.options = new DBOptions();
             this.columnOptions = new ColumnFamilyOptions();
@@ -244,6 +252,9 @@ public final class AppChainCutover {
         }
 
         private void releaseLock() {
+            if (lockChannel == null) {
+                return;
+            }
             try {
                 lock.release();
             } catch (IOException ignored) {
@@ -251,6 +262,7 @@ public final class AppChainCutover {
             }
             closeQuietly(lockChannel);
         }
+
 
         private static java.nio.channels.FileChannel openLockFile(Path storeDir) {
             try {
@@ -453,16 +465,18 @@ public final class AppChainCutover {
             return;
         }
         String targetHash = targetHashes.iterator().next();
-        // Every store on T must agree on the membership history the checks below use.
-        Set<String> targetEpochs = new TreeSet<>();
+        // Every store on T must agree on the membership the checks below use: the epoch in effect after T and
+        // every epoch scheduled after it. The encoding's member order, and a past epoch's start height (static
+        // admin epochs start at each node's own tip), may differ between stores.
+        Set<String> targetMemberships = new TreeSet<>();
         for (JsonNode report : byMember.values()) {
             if (report.path("tipHeight").asLong() == target) {
-                targetEpochs.add(report.path("memberEpochs").asText());
+                targetMemberships.add(membershipFrom(facts.group(report.path("memberEpochs").asText()), target + 1));
             }
         }
-        if (targetEpochs.size() > 1) {
-            halts.add("the members on the target tip hold different membership epochs; resolve them before the "
-                    + "cutover");
+        if (targetMemberships.size() > 1) {
+            halts.add("the members on the target tip hold different memberships after it (in effect at T + 1 or "
+                    + "scheduled later); resolve them before the cutover");
             return;
         }
         MemberGroup group = facts.group(targetReport.path("memberEpochs").asText());
@@ -636,6 +650,19 @@ public final class AppChainCutover {
             plan.put("legacyBlockHash", "");
             plan.put("legacyReproposeMaxBytes", 0L);
         }
+    }
+
+    /** The membership in effect at {@code height} and every epoch scheduled after it, in a canonical form. */
+    private static String membershipFrom(MemberGroup group, long height) {
+        StringBuilder canonical = new StringBuilder();
+        canonical.append(group.thresholdAt(height)).append('|').append(new TreeSet<>(group.membersAt(height)));
+        for (MemberGroup.Epoch epoch : group.history()) {
+            if (epoch.fromHeight() > height) {
+                canonical.append(';').append(epoch.fromHeight()).append('|').append(epoch.threshold()).append('|')
+                        .append(new TreeSet<>(epoch.members()));
+            }
+        }
+        return canonical.toString();
     }
 
     /** Why a report's tip is not a certified tip of this chain, or null. */
@@ -939,9 +966,12 @@ public final class AppChainCutover {
             switch (args[0]) {
                 case "build" -> out.println(JSON.writeValueAsString(build.toJson(JSON)));
                 case "report" -> {
-                    ObjectNode report = report(Path.of(required(options, "store")), required(options, "chain"),
-                            required(options, "member"), build);
+                    Path store = Path.of(required(options, "store"));
+                    ObjectNode report = report(store, required(options, "chain"), required(options, "member"), build);
                     writeDocument(Path.of(required(options, "out")), report);
+                    if (!Files.isRegularFile(store.resolve("CURRENT"))) {
+                        out.println("No store at " + store + ": reported as tip 0");
+                    }
                     out.println("Report written: tip " + report.path("tipHeight").asLong() + ", "
                             + report.path("preparedCertificates").size() + " prepared certificate(s) and "
                             + report.path("commitVotes").size() + " commit vote(s) above the tip");

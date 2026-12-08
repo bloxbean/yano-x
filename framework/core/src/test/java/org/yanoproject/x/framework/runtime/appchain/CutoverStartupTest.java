@@ -109,6 +109,103 @@ class CutoverStartupTest {
     }
 
     /**
+     * A checkpoint that no node has opened has no RocksDB LOCK file. The tool reads it as it is and creates nothing in
+     * it: a restored snapshot's manifest hashes every file in its directory.
+     */
+    @Test
+    void reportReadsACheckpointWithoutChangingIt() throws Exception {
+        Path base = directory.resolve("ledger");
+        AppChainConfig config = config(base, 0);
+        long tip = runToHeight(config, base, 2);
+        Path snapshot = directory.resolve("snapshot");
+        AppLedgerRuntime donor = runtime(config, base);
+        try {
+            donor.start();
+            donor.snapshot(snapshot.toString());
+        } finally {
+            donor.close();
+        }
+        assertThat(Files.exists(snapshot.resolve("LOCK"))).as("a checkpoint has no LOCK file").isFalse();
+        Map<String, String> before = files(snapshot);
+
+        assertThat(AppChainCutover.report(snapshot, CHAIN_ID, MEMBER, BuildIdentity.current())
+                .path("tipHeight").asLong()).isGreaterThanOrEqualTo(tip);
+
+        assertThat(files(snapshot)).isEqualTo(before);
+    }
+
+    /**
+     * §14.3 onboarding from a cut-over donor: copy its snapshot, write the new store's marker from the donor's with
+     * {@code adopt}, start. The snapshot's manifest still verifies and the node binds to it.
+     */
+    @Test
+    void adoptFromACutoverDonorOntoACopiedCheckpointThenTheNodeStarts() throws Exception {
+        Path base = directory.resolve("ledger");
+        AppChainConfig config = config(base, 0);
+        long tip = runToHeight(config, base, 2);
+        Path store = base.resolve(CHAIN_ID);
+        // The donor was cut over at its tip (a cutover marker, not a genesis one).
+        CutoverMarker donorMarker = cutoverMarker(config, MEMBER, tip, tipHash(store), -1, BuildIdentity.current());
+        donorMarker.write(store);
+        Path snapshot = directory.resolve("snapshot");
+        AppLedgerRuntime donor = runtime(config, base);
+        try {
+            donor.start();
+            donor.snapshot(snapshot.toString());
+        } finally {
+            donor.close();
+        }
+        Path restoredBase = directory.resolve("restored");
+        Path restored = restoredBase.resolve(CHAIN_ID);
+        copyTree(snapshot, restored);
+
+        CutoverMarker joined = AppChainCutover.adopt(restored, donorMarker, MEMBER);
+
+        assertThat(joined.origin).isEqualTo(CutoverMarker.ORIGIN_JOIN);
+        assertThat(Files.exists(restored.resolve("LOCK"))).as("adopt creates nothing in the store").isFalse();
+        AppLedgerRuntime node = runtime(config(restoredBase, 0), restoredBase);
+        try {
+            node.start();
+            assertThat(Files.exists(restored.resolve(SnapshotManifest.VERIFIED_MARKER)))
+                    .as("the snapshot manifest verified").isTrue();
+            assertThat(node.tipHeight()).isEqualTo(tip);
+        } finally {
+            node.close();
+        }
+    }
+
+    /**
+     * A restart above the target does not re-check the membership after it: a store whose history at {@code T + 1}
+     * differs from what its marker recorded still votes once past {@code T}.
+     */
+    @Test
+    void restartAboveTheTargetOpensTheGateWhateverTheMembershipAtTPlusOne() throws Exception {
+        Path base = directory.resolve("ledger");
+        AppChainConfig config = config(base, 0);
+        long tip = runToHeight(config, base, 3);
+        Path store = base.resolve(CHAIN_ID);
+        String other = HexFormat.of().formatHex(KeyGenUtil.getPublicKeyFromPrivateKey(filled(5)));
+        new CutoverMarker(CHAIN_ID, CutoverMarker.ORIGIN_CUTOVER, MEMBER, 1, blockHash(store, 1), 0, new byte[0], 0,
+                -1, Set.of(MEMBER, other), 2, config.blockMaxBytes(), config.maxMessageBytes(),
+                BuildIdentity.current(), "").write(store);
+
+        assertThat(runToHeight(config, base, tip + 1)).isGreaterThan(tip);
+    }
+
+    private static void copyTree(Path source, Path target) throws Exception {
+        try (Stream<Path> paths = Files.walk(source)) {
+            for (Path path : paths.toList()) {
+                Path destination = target.resolve(source.relativize(path).toString());
+                if (Files.isDirectory(path)) {
+                    Files.createDirectories(destination);
+                } else {
+                    Files.copy(path, destination);
+                }
+            }
+        }
+    }
+
+    /**
      * The member-key binding lapses past the target: after the documented key rotation (user guide §14.2) the node
      * starts with its new key on a store cut over for the old one.
      */

@@ -171,7 +171,42 @@ class AppChainCutoverTest extends ThreeMemberEngineHarness {
         assertThat(topicsSince(C, fromC)).as("C never votes").isEmpty();
     }
 
-    /** The members on the target must agree on the membership epochs the checks use. */
+    /** The same membership history written in another member order is one membership. */
+    @Test
+    void theSameEpochsInAnotherMemberOrderAreReady() throws Exception {
+        startGroup();
+        finalizeHeightOneWithAAndC();
+        catchUpToOne(B);
+        stopAll();
+        List<String> sorted = new ArrayList<>(new TreeSet<>(members));
+        List<String> reversed = new ArrayList<>(sorted);
+        java.util.Collections.reverse(reversed);
+        withClosedStore(A, store -> store.metaPutString("member_epochs", "0|2|" + String.join(",", sorted)));
+        withClosedStore(B, store -> store.metaPutString("member_epochs", "0|2|" + String.join(",", reversed)));
+
+        JsonNode plan = planAll(storeDir(A));
+
+        assertThat(plan.path("status").asText()).as(plan.path("halts").toString()).isEqualTo("READY");
+    }
+
+    /** Static admin epochs start at each node's own tip, so a past epoch's start height may differ. */
+    @Test
+    void aPastEpochAtAnotherHeightIsReady() throws Exception {
+        startGroup();
+        finalizeHeightOneWithAAndC();
+        catchUpToOne(B);
+        stopAll();
+        String keys = String.join(",", new TreeSet<>(members));
+        withClosedStore(A, store -> store.metaPutString("member_epochs", "0|2|" + keys + ";1|2|" + keys));
+        withClosedStore(B, store -> store.metaPutString("member_epochs", "0|2|" + keys + ";2|2|" + keys));
+        withClosedStore(C, store -> store.metaPutString("member_epochs", "0|2|" + keys));
+
+        JsonNode plan = planAll(storeDir(A));
+
+        assertThat(plan.path("status").asText()).as(plan.path("halts").toString()).isEqualTo("READY");
+    }
+
+    /** The members on the target must agree on the membership scheduled after it. */
     @Test
     void differentMembershipEpochsOnTheTargetHalt() throws Exception {
         startGroup();
@@ -184,7 +219,7 @@ class AppChainCutoverTest extends ThreeMemberEngineHarness {
         JsonNode plan = planAll(storeDir(A));
 
         assertThat(plan.path("status").asText()).isEqualTo("HALTED");
-        assertThat(plan.path("halts").toString()).contains("hold different membership epochs");
+        assertThat(plan.path("halts").toString()).contains("hold different memberships after it");
     }
 
     /** A member that never created its store reports tip 0, not a missing report (Fable 3). */
@@ -192,7 +227,9 @@ class AppChainCutoverTest extends ThreeMemberEngineHarness {
     void missingStoreReportsTipZero() {
         JsonNode report = AppChainCutover.report(directory.resolve("never-created"), CHAIN, signer(5).publicKeyHex(),
                 BUILD);
-        assertThat(report.path("tipHeight").asLong()).isZero();
+        JsonNode tip = report.required("tipHeight");
+        assertThat(tip.isIntegralNumber()).isTrue();
+        assertThat(tip.asLong()).isZero();
         assertThat(report.path("preparedCertificates")).isEmpty();
     }
 
