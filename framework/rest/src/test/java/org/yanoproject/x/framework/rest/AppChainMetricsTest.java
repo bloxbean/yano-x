@@ -287,7 +287,8 @@ class AppChainMetricsTest {
     void parallelExecutionCountersComeFromTheStatusSnapshot() {
         AppChainGateway gateway = gateway("chain-parallel", Map::of, () -> Map.of(
                 "parallelExecution", Map.of("threads", 8, "batchFlushes", 120L, "flushFallbacks", 2L,
-                        "workerTasks", 700L, "rejectedTasks", 5L)));
+                        "workerTasks", 700L, "rejectedTasks", 5L, "admissionPrePasses", 40L,
+                        "admissionPrePassFailures", 1L, "admissionReused", 2_500L)));
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
         try {
             AppChainMetrics metrics = metrics(registry, gateway);
@@ -303,6 +304,12 @@ class AppChainMetricsTest {
                         .tags("chain", "chain-parallel", "outcome", "worker").functionCounter().count());
                 assertEquals(5d, registry.get("yano.appchain.parallel.pool.tasks")
                         .tags("chain", "chain-parallel", "outcome", "rejected").functionCounter().count());
+                assertEquals(40d, registry.get("yano.appchain.parallel.admission")
+                        .tags("chain", "chain-parallel", "outcome", "prepass").functionCounter().count());
+                assertEquals(1d, registry.get("yano.appchain.parallel.admission")
+                        .tags("chain", "chain-parallel", "outcome", "failure").functionCounter().count());
+                assertEquals(2_500d, registry.get("yano.appchain.parallel.admission")
+                        .tags("chain", "chain-parallel", "outcome", "reused").functionCounter().count());
             } finally {
                 metrics.onStop(null);
             }

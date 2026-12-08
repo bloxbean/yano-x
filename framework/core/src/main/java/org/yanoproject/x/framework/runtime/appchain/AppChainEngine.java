@@ -40,7 +40,6 @@ import org.yanoproject.x.framework.api.appchain.topics.TopicKeys;
 import org.yanoproject.x.framework.api.appchain.topics.TopicState;
 import org.yanoproject.x.framework.api.appchain.topics.TopicWire;
 import org.yanoproject.x.framework.api.appchain.topics.TopicWireCodec;
-import org.yanoproject.x.framework.api.appchain.topics.TopicWriteRules;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -162,6 +161,8 @@ public final class AppChainEngine implements AutoCloseable {
     private final Set<String> finalityResponses = new HashSet<>();
     /** Fail-closed readiness gate for deterministic external inputs used while voting. */
     private volatile BooleanSupplier votingHealth = () -> true;
+    /** The proposer's admission of its candidates, serial until the node's parallel pool is selected (ADR-067 D9.1). */
+    private volatile ProposalAdmission admission = new ProposalAdmission(ParallelExecution.SERIAL);
     /** Proposals deferred because their l1-ref is ahead of the local L1 view: id → first deferral time. */
     private final Map<String, Long> deferredProposals = new HashMap<>();
 
@@ -271,6 +272,19 @@ public final class AppChainEngine implements AutoCloseable {
 
     public void setFrameworkStateHook(BiConsumer<AppBlock, AppStateWriter> hook) {
         this.frameworkStateHook = Objects.requireNonNull(hook, "hook");
+    }
+
+    /**
+     * Selects the node's parallel-execution pool for proposal admission (ADR-067 D9.1, D11). With {@code threads = 0}
+     * the candidates are judged one by one in block order, as before.
+     */
+    void useParallelExecution(ParallelExecution parallel) {
+        this.admission = new ProposalAdmission(parallel);
+    }
+
+    /** The proposer's admission, for its counters. */
+    ProposalAdmission proposalAdmission() {
+        return admission;
     }
 
     AuthenticatedSnapshotPage
@@ -1005,41 +1019,32 @@ public final class AppChainEngine implements AutoCloseable {
         TopicState parentTopics = new TopicState(new CommittedStateReader(),
                 consensusProfileGuard.profile().maxMessageBytes());
         String generation = generationId();
-        Set<String> statementsInBlock = new HashSet<>();
         // ADR-059 addition 16: proposal selection admits against the parent block's timestamp.
         long parentTimestamp = ledger.tipTimestamp();
-        candidates.removeIf(m -> {
-            TopicRegistryKernel.Verdict verdict = TopicRegistryKernel.judge(m, config.chainId(), generation,
-                    blockTime, parentTopics, statementsInBlock);
-            if (!verdict.allowed()) {
-                AppMessageLog.LOG.info("Topic message {} refused ({}) — dropped", m.getMessageIdHex(),
-                        verdict.refusal());
-                pool.remove(List.of(m));
-                return true;
-            }
-            if (verdict.command() != null) {
-                statementsInBlock.add(verdict.command()); // a registry command is single-use (D9)
-            }
-            if (m.getTopic() != null && m.getTopic().startsWith("~")) {
-                return false;
-            }
-            TopicWriteRules.Result write = verdict.write();
-            AppStateMachine.AdmissionResult result = stateMachine.validateForBlock(
-                    verdict.machineMessage(), new AdmissionContext(
-                            candidateHeight, new CommittedStateReader(), parentTimestamp));
-            if (!result.isAccepted()) {
-                // Admission reasons are plugin-controlled free text. Do not
-                // copy a possibly secret-bearing reason into the default node
-                // log; the message id is sufficient to correlate rejection.
-                AppMessageLog.LOG.info("Message {} rejected by state machine", m.getMessageIdHex());
-                pool.remove(List.of(m));
-                return true;
-            }
-            if (write.framed()) {
-                statementsInBlock.add(write.statementHash()); // only kept messages count (D9)
-            }
-            return false;
-        });
+        // ADR-067 D9.1: with parallel execution on, the verdicts are computed on the node's pool first; the
+        // ordered loop keeps the serial order, rules and refusals.
+        admission.admit(candidates,
+                (m, earlierStatements) -> TopicRegistryKernel.judge(m, config.chainId(), generation, blockTime,
+                        parentTopics, earlierStatements),
+                machineMessage -> stateMachine.validateForBlock(machineMessage, new AdmissionContext(
+                        candidateHeight, new CommittedStateReader(), parentTimestamp)),
+                new ProposalAdmission.Refusals() {
+                    @Override
+                    public void topic(AppMessage m, TopicRegistryKernel.Verdict verdict) {
+                        AppMessageLog.LOG.info("Topic message {} refused ({}) — dropped", m.getMessageIdHex(),
+                                verdict.refusal());
+                        pool.remove(List.of(m));
+                    }
+
+                    @Override
+                    public void machine(AppMessage m, AppStateMachine.AdmissionResult result) {
+                        // Admission reasons are plugin-controlled free text. Do not
+                        // copy a possibly secret-bearing reason into the default node
+                        // log; the message id is sufficient to correlate rejection.
+                        AppMessageLog.LOG.info("Message {} rejected by state machine", m.getMessageIdHex());
+                        pool.remove(List.of(m));
+                    }
+                });
         List<AppMessage> selected = new ArrayList<>(mandatoryInputs.size()
                 + observationResults.size() + candidates.size());
         selected.addAll(mandatoryInputs);

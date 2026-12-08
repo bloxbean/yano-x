@@ -56,6 +56,7 @@ import java.util.concurrent.TimeUnit;
  *   yano_appchain_parallel_threads{chain}    gauge (execution.parallel.threads in effect; 0 = serial)
  *   yano_appchain_parallel_flush_total{chain,outcome} function counter (batch, fallback; ADR-067 D14)
  *   yano_appchain_parallel_pool_tasks_total{chain,outcome} function counter (worker, rejected; node-wide pool)
+ *   yano_appchain_parallel_admission_total{chain,outcome} function counter (prepass, reused, failure; ADR-067 D9.1)
  *   yano_appchain_admission_rejected_total{chain,code} function counter (APPLICATION_REJECTED)
  *   yano_appchain_admission_unavailable_total{chain,code} function counter (CALLBACK_FAILED, STATE_UNAVAILABLE)
  *   yano_appchain_blocks_finalized_total     counter
@@ -282,6 +283,17 @@ public class AppChainMetrics {
                     .tag("outcome", task[0])
                     .description("Node-wide parallel pool: helper tasks run by a worker, or rejected because no"
                             + " worker was idle (the calling thread kept that work)")
+                    .register(registry);
+        }
+        for (String[] admission : new String[][]{{"prepass", "admissionPrePasses"},
+                {"reused", "admissionReused"}, {"failure", "admissionPrePassFailures"}}) {
+            FunctionCounter.builder("yano.appchain.parallel.admission", snapshot,
+                            s -> s.nested("parallelExecution", admission[1]))
+                    .tag("chain", chain)
+                    .tag("outcome", admission[0])
+                    .description("Proposals whose candidates went through the parallel admission pre-pass;"
+                            + " candidates whose pre-pass verdicts were used as computed; candidates whose pre-pass"
+                            + " failed and were judged in order instead")
                     .register(registry);
         }
         registerAdmissionCounter(chain, snapshot, "rejected", "admissionRejections", "APPLICATION_REJECTED");

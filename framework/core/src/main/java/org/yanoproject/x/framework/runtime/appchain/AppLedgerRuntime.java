@@ -844,6 +844,11 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         status.put("threads", parallel.threads());
         status.put("batchFlushes", flushes[0]);
         status.put("flushFallbacks", flushes[1]);
+        AppChainEngine chainEngine = engine;
+        ProposalAdmission admission = chainEngine != null ? chainEngine.proposalAdmission() : null;
+        status.put("admissionPrePasses", admission != null ? admission.prePasses() : 0L);
+        status.put("admissionPrePassFailures", admission != null ? admission.prePassFailures() : 0L);
+        status.put("admissionReused", admission != null ? admission.reused() : 0L);
         status.put("workerTasks", parallel.workerTasks());
         status.put("rejectedTasks", parallel.rejectedTasks());
         return status;
@@ -5188,6 +5193,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             // executor in the constructor, and later configuration may fail.
             // Startup rollback must therefore be able to close it.
             this.engine = chainEngine;
+            chainEngine.useParallelExecution(parallelExecution);
             pluginProviders.registerContributionCleanup(
                     chainEngine.closeCompletion().toCompletableFuture());
             chainEngine.setOnBlockFinalized(this::onBlockFinalized);

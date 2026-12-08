@@ -1109,7 +1109,7 @@ yano:
 |---|---|
 | `0` (default) | Today's serial code. The MPF state flush applies a block's writes one key at a time. |
 | `1` | The parallel code paths run on the block's own thread only. |
-| `n > 1` | The MPF flush updates the state trie's 16 top-level subtrees on a pool of `n - 1` worker threads plus the block's own thread. Values above the host's processor count are capped at it. |
+| `n > 1` | The MPF flush updates the state trie's 16 top-level subtrees on a pool of `n - 1` worker threads plus the block's own thread, and a proposer with at least 64 candidates computes their topic and state-machine admission verdicts on the same pool before it selects them in order. Values above the host's processor count are capped at it. |
 
 The setting is node-local. It is in no digest (consensus profile, settings,
 capability manifest, genesis), it changes no state root, proof or block, and
@@ -1125,14 +1125,23 @@ each, so `threads: 5` keeps a node inside its share. Roll a new value out to
 a minority of members first, and use `threads: 0` to go back.
 
 To watch it, each chain's `status` has a `parallelExecution` object
-(`threads`, `batchFlushes`, `flushFallbacks`, `workerTasks`,
-`rejectedTasks`), and the node exports the same values as
-`yano_appchain_parallel_threads`,
-`yano_appchain_parallel_flush_total{outcome="batch"|"fallback"}` and
+(`threads`, `batchFlushes`, `flushFallbacks`, `admissionPrePasses`,
+`admissionReused`, `admissionPrePassFailures`, `workerTasks`,
+`rejectedTasks`), and the node
+exports the same values as `yano_appchain_parallel_threads`,
+`yano_appchain_parallel_flush_total{outcome="batch"|"fallback"}`,
+`yano_appchain_parallel_admission_total{outcome="prepass"|"reused"|"failure"}` and
 `yano_appchain_parallel_pool_tasks_total{outcome="worker"|"rejected"}`. A
 fallback means a batch failed and the block's writes were applied one key at a
 time instead; the result is the same, but a fallback count that grows with
-every block means the node gets no speed-up and should be investigated.
+every block means the node gets no speed-up and should be investigated. An
+admission `prepass` counts proposals that used the pre-pass, `reused` the
+candidates whose pre-pass verdicts were used as computed, and `failure` the
+candidates whose verdict threw in the pre-pass; the proposer then judged
+those in order, as with `threads: 0`. For deterministic state-machine
+admission the proposer selects exactly what `threads: 0` would; a transient
+failure (a state read that fails once, say) during the pre-pass is retried in
+order instead of aborting that proposal attempt.
 `workerTasks` and `rejectedTasks` count the node-wide pool (a rejected task is
 work the block's own thread kept because no worker was idle).
 
