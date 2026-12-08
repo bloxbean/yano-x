@@ -165,6 +165,8 @@ public final class AppChainEngine implements AutoCloseable {
     private String unusablePreparedValue = "";
     /** The height whose undecodable vote-lock envelope was last logged. */
     private long undecodableLockLogged = -1;
+    /** The height whose undecodable stored prepared value was last logged. */
+    private long undecodablePreparedValueLogged = -1;
     /**
      * The height the view state above (view, justification, timeout votes, deferrals, round start) belongs to.
      * It trails the durable tip only when a commit failed after its durable write; see reconcileWithDurableTip.
@@ -1137,8 +1139,17 @@ public final class AppChainEngine implements AutoCloseable {
     private AppBlock heldPreparedValue(long height, CertifiedConsensusCodec.QuorumCertificate highest) {
         byte[] encoded = ledger.metaBytes("consensus_prepared_value_" + height);
         if (encoded != null) {
-            AppBlock prepared = AppBlockCodec.deserializeCanonical(encoded, proposalMaxBytes);
-            if (Arrays.equals(AppBlockCodec.valueHash(prepared), highest.valueHash())) {
+            AppBlock prepared = null;
+            try {
+                prepared = AppBlockCodec.deserializeCanonical(encoded, proposalMaxBytes);
+            } catch (RuntimeException undecodable) {
+                // Not held, like an undecodable vote lock: fall through to the lock, else time out.
+                if (undecodablePreparedValueLogged != height) {
+                    undecodablePreparedValueLogged = height;
+                    log.warn("The stored prepared value at height {} cannot be decoded; it is not used", height);
+                }
+            }
+            if (prepared != null && Arrays.equals(AppBlockCodec.valueHash(prepared), highest.valueHash())) {
                 return prepared;
             }
         }
@@ -1492,7 +1503,17 @@ public final class AppChainEngine implements AutoCloseable {
         if (stored.isEmpty()) {
             return; // pre-008.2 lock — nothing to re-gossip (legacy restart artifact)
         }
-        AppMessage envelope = ConsensusCodec.decodeEnvelope(stored.get());
+        AppMessage envelope;
+        try {
+            envelope = ConsensusCodec.decodeEnvelope(stored.get());
+        } catch (RuntimeException undecodable) {
+            // Skip the re-gossip but keep the lock; the caller's timeout check still runs, so the view can advance.
+            if (undecodableLockLogged != height) {
+                undecodableLockLogged = height;
+                log.warn("The vote-locked proposal at height {} cannot be decoded; it is not re-gossiped", height);
+            }
+            return;
+        }
         if (envelope.isExpired(System.currentTimeMillis() / 1000)) {
             log.warn("Locked proposal at height {} has expired — partial round cannot be "
                     + "re-gossiped (see the rotation runbook)", height);
@@ -2383,6 +2404,8 @@ public final class AppChainEngine implements AutoCloseable {
      */
     private void reconcileWithDurableTip() {
         long tip = ledger.tipHeight();
+        // No hash comparison is needed: commitBlockWrites is the only writer of the tip, so a height at or below it
+        // is durable, and its stored block is the one finalized there.
         if (viewHeight > tip) {
             return;
         }

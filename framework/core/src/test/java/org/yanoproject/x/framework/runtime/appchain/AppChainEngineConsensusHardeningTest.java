@@ -67,7 +67,7 @@ import static org.mockito.Mockito.verify;
  * <p>And from the review of those: a member whose view state trails the durable tip finishes the height on its
  * next tick, and the finalized listener sees every height; an undecodable vote lock or one on another value counts
  * as not held; a prepared value that re-executes to another value is not proposed; and the timeout scan parses the
- * full target range.
+ * full target range. Finally: an undecodable lock or stored prepared value never stops a tick before its timeout.
  *
  * <p>Three engines share an in-memory network whose deliveries each test chooses. A (sorted first) is the fixed
  * view-0 proposer, so B leads view 1 and C leads view 2.
@@ -584,6 +584,47 @@ class AppChainEngineConsensusHardeningTest {
                 new byte[] {1});
         assertThat(AppChainEngine.highestOwnTimeoutTarget(ledger, 1, signers.get(C).publicKeyHex(), 2))
                 .isEqualTo(Long.MAX_VALUE);
+    }
+
+
+    /** An undecodable vote lock in the current view skips the re-gossip, not the timeout: the view advances. */
+    @Test
+    void undecodableCurrentViewLockStillLetsTheMemberTimeOut() throws Exception {
+        startGroup();
+        pools[A].add(message(signers.get(A), "x", 1));
+        awaitProposal(A); // A vote-locks X at view 0
+        stop(A);
+        ledgers.get(A).putVoteLockEnvelope(1, new byte[] {(byte) 0x8a, 0x01});
+        createEngine(A);
+        // Ticks further apart than the round timeout, so each one is due to re-gossip the lock.
+        long deadline = System.currentTimeMillis() + 10_000;
+        while (!sentTimeoutToward(A, 1)) {
+            if (System.currentTimeMillis() > deadline) {
+                throw new AssertionError("A never timed out toward view 1");
+            }
+            engines[A].proposeTick();
+            Thread.sleep(ROUND_TIMEOUT_MS + 100);
+        }
+        assertThat(ledgers.get(A).prepareVoteLock(1)).as("the lock is kept").isPresent();
+        timeOutToward(B, 1);
+        deliverLast(A, B, ConsensusCodec.TOPIC_TIMEOUT);
+        await("B installs view 1 from A's and its own timeout", () -> currentView(B) == 1);
+    }
+
+    /** An undecodable stored prepared value counts as not held: the leader falls back to its vote lock. */
+    @Test
+    void undecodableStoredPreparedValueFallsBackToTheVoteLock() throws Exception {
+        startGroup();
+        AppBlock x = proposeAndPrepare(); // B voted for X
+        ledgers.get(B).metaPutBytesSync("consensus_prepared_value_1", new byte[] {(byte) 0x8a, 0x01});
+        timeOutToward(A, 1);
+        timeOutToward(C, 1);
+        deliver(A, B, ConsensusCodec.TOPIC_TIMEOUT);
+        deliver(C, B, ConsensusCodec.TOPIC_TIMEOUT);
+        await("B installs view 1", () -> currentView(B) == 1);
+        AppBlock proposed = awaitProposal(B);
+        assertThat(AppBlockCodec.valueHash(proposed)).isEqualTo(AppBlockCodec.valueHash(x));
+        verify(loggers[B]).warn("The stored prepared value at height {} cannot be decoded; it is not used", 1L);
     }
 
     // ------------------------------------------------------------------
