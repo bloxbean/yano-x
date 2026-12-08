@@ -617,6 +617,48 @@ class AppChainEngineRecoveredBlockIdentityTest extends ThreeMemberEngineHarness 
         verify(loggers[B], never()).error(eq("App-chain propose tick failed (errorType={})"), (Object) any());
     }
 
+    /**
+     * Final M2 round (Fable): an observation source that turns unhealthy while the leader re-executes the recovered
+     * value stops the leader before it locks, signs or publishes; the view deadline still times it out.
+     */
+    @Test
+    void leaderThatTurnsUnhealthyDuringReExecutionDoesNotPublishAndTimesOut() throws Exception {
+        startGroup();
+        proposeAndPrepare();
+        deliver(A, B, ConsensusCodec.TOPIC_PREPARED);
+        await("B records X", () -> storedPreparedValue(B) != null);
+        installTogether(B, C, 1);
+        java.util.concurrent.atomic.AtomicBoolean healthy = new java.util.concurrent.atomic.AtomicBoolean(true);
+        engines[B].setVotingHealth(healthy::get);
+        onApply[B] = () -> healthy.set(false);
+        Thread.sleep(2 * ROUND_TIMEOUT_MS + 100); // the view-1 deadline has passed when B re-executes
+        int fromB = outbox.get(B).size();
+        engines[B].proposeTick();
+        await("B times out toward view 2", () -> sentTimeoutToward(B, 2));
+        assertThat(topicsSince(B, fromB)).doesNotContain(ConsensusCodec.TOPIC_REPROPOSE)
+                .doesNotContain(ConsensusCodec.TOPIC_PREPARE);
+        assertThat(ledgers.get(B).prepareVoteLock(1).orElseThrow().view()).as("no view-1 lock").isZero();
+    }
+
+    /**
+     * Final M2 round (Fable): a non-fatal {@link Error} while the leader re-executes the recovered value is a local
+     * fault like an exception: logged once, never re-executed every tick, and the leader times out.
+     */
+    @Test
+    void leaderWhoseReExecutionFailsWithAnErrorTimesOutOnce() throws Exception {
+        startGroup();
+        proposeAndPrepare();
+        deliver(A, B, ConsensusCodec.TOPIC_PREPARED);
+        await("B records X", () -> storedPreparedValue(B) != null);
+        installTogether(B, C, 1);
+        applyFailsWithError[B] = true;
+        timeOutToward(B, 2);
+        assertThat(topics(B)).doesNotContain(ConsensusCodec.TOPIC_REPROPOSE);
+        verify(loggers[B], timeout(5_000).times(1)).error(eq("Not re-proposing at height {} view {}: re-executing "
+                + "the prepared value failed here (errorType={})"), eq(1L), eq(1L), eq("java.lang.AssertionError"));
+        verify(loggers[B], never()).error(eq("App-chain propose tick failed (errorType={})"), (Object) any());
+    }
+
     // ------------------------------------------------------------------
 
     /** Mutable per-member L1 verdicts the engines consult. */

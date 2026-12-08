@@ -1281,7 +1281,8 @@ public final class AppChainEngine implements AutoCloseable {
         AppliedBlock applied;
         try {
             applied = applyBlock(block, executionContext);
-        } catch (RuntimeException failure) {
+        } catch (RuntimeException | Error failure) {
+            rethrowIfJvmFatal(failure);
             faultedRecoveredValue = height + ":" + currentView;
             log.error("Not re-proposing at height {} view {}: re-executing the prepared value failed here "
                     + "(errorType={})", height, currentView, callbackFailureType(failure));
@@ -1293,6 +1294,11 @@ public final class AppChainEngine implements AutoCloseable {
             faultedRecoveredValue = height + ":" + currentView;
             log.error("Not re-proposing at height {} view {}: the prepared value re-executes to another state root "
                     + "here", height, currentView);
+            return false;
+        }
+        if (!votingHealthy()) {
+            // An external observation source became unhealthy during re-execution: do not lock, sign or publish.
+            applied.close();
             return false;
         }
         PendingRound round = publishPendingRound(block, blockHash, applied, currentView);

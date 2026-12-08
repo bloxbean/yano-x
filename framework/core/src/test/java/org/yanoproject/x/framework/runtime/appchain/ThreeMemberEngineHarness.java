@@ -85,6 +85,10 @@ abstract class ThreeMemberEngineHarness {
     protected java.util.function.BiConsumer<Integer, AppChainEngine> engineSetup = (member, engine) -> { };
     /** Members whose state machine fails while applying a block (a local execution fault). */
     protected final boolean[] applyFails = new boolean[3];
+    /** Members whose state machine fails with an {@link AssertionError} (a non-fatal {@link Error}). */
+    protected final boolean[] applyFailsWithError = new boolean[3];
+    /** Called whenever a member's state machine applies a block. */
+    protected final Runnable[] onApply = {() -> { }, () -> { }, () -> { }};
     /** Each member's membership group, created with its engine. */
     protected final MemberGroup[] groups = new MemberGroup[3];
 
@@ -464,7 +468,13 @@ abstract class ThreeMemberEngineHarness {
         loggers[member] = mock(Logger.class);
         groups[member] = new MemberGroup(members, 2);
         engines[member] = new AppChainEngine(config, ledgers.get(member), pools[member],
-                new Machine(viewDependentState, certDependentState, () -> applyFails[member]), self,
+                new Machine(viewDependentState, certDependentState, () -> {
+                    onApply[member].run();
+                    if (applyFailsWithError[member]) {
+                        throw new AssertionError("local execution fault");
+                    }
+                    return applyFails[member];
+                }), self,
                 groups[member], new FixedMode(), ROUND_TIMEOUT_MS, 10, config.blockMaxBytes(),
                 (topic, body) -> {
                     AppMessage envelope = signed(self, topic, body, sequence.incrementAndGet());
