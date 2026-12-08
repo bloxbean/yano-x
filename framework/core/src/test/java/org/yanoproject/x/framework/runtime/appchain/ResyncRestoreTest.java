@@ -6,18 +6,27 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.slf4j.LoggerFactory;
 import org.yanoproject.runtime.plugins.PluginProviderRegistry;
+import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
 import org.yanoproject.x.framework.api.appchain.AppChainConfig;
 import org.yanoproject.x.framework.api.appchain.AppLedgerOperatingProfile;
 import org.yanoproject.x.framework.api.appchain.AppStateMachine;
 import org.yanoproject.x.framework.api.appchain.AppStateWriter;
+import org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec;
 import org.yanoproject.x.framework.api.appchain.effects.AppEffectEmitter;
+import org.yanoproject.x.framework.api.appchain.sink.FinalizedStreamSink;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentIdentity;
 
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Stream;
@@ -26,72 +35,114 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * ADR-068 §8 resync on real runtimes and stores. A healthy donor store is snapshotted offline; a stranded store of
- * the same member is replaced by that snapshot, with its own records exported to a sidecar first. The first start of K2's restored store verifies the manifest, binds the store, discards K1's
- * records above the tip, imports K2's own from its sidecar, and only then writes the verified marker.
+ * ADR-068 §8 resync on real runtimes and stores. A healthy donor's stopped store is snapshotted offline and signed
+ * with the donor's key; a stranded member (another key) exports its own records against that snapshot, its store is
+ * replaced by the snapshot, and the first start verifies the manifest, binds the store, discards the donor's records
+ * above the tip, imports the member's own from its sidecar, and only then writes the verified marker.
+ *
+ * <p>The member set hands over from the donor to the member after the snapshot's tip ({@code member_epochs}), so
+ * one runtime certifies the donor's blocks alone and both keys are configured, trusted members.
  */
 @Timeout(120)
 class ResyncRestoreTest {
     private static final String CHAIN_ID = "resync";
     private static final long MAGIC = 424244;
-    /** One member: the healthy donor store and the stranded member's restored seat are the same key. */
-    private static final byte[] SEED = filled(31);
-    private static final String MEMBER = key(SEED);
+    private static final byte[] DONOR_SEED = filled(31);
+    private static final String DONOR = key(DONOR_SEED);
+    private static final byte[] MEMBER_SEED = filled(32);
+    private static final String MEMBER = key(MEMBER_SEED);
     private static final String OTHER = key(filled(33));
     private static final byte[] DONOR_OBSERVATION = "donor-journal".getBytes(StandardCharsets.UTF_8);
     private static final byte[] OWN_OBSERVATION = "own-journal".getBytes(StandardCharsets.UTF_8);
+    private static final String SINK = "audit";
 
     @TempDir
     Path directory;
     private StateCommitmentIdentity identity;
 
     /**
-     * The restored store passes manifest verification with the sidecar beside it; the donor's records above the tip
-     * are gone, the member's own are in, and its sink resumes no later than the snapshot's tip.
+     * A member restores a donor's snapshot: the donor's records above the tip (its promises, delivery cursors and
+     * pending anchor round) are gone; the member's own (its timeout, vote lock and prepared certificate, its journal,
+     * its sink cursor no later than the tip) are in, and the store passes verification.
      */
     @Test
-    void restoredStoreKeepsOnlyItsOwnRecordsAndPassesVerification() throws Exception {
+    void crossMemberRestoreKeepsOnlyTheMembersOwnRecords() throws Exception {
         Path snapshot = donorSnapshotWithPromises();
         Path base = directory.resolve("member");
-        Path store = strandedStoreReplacedBySnapshot(base, snapshot, 2);
+        Path store = strandedStoreReplacedBySnapshot(base, snapshot);
 
-        assertThat(AppChainCutover.verifySnapshot(store, CHAIN_ID, Set.of(MEMBER))).isEqualTo(2);
-        start(base);
+        assertThat(AppChainCutover.verifySnapshot(store, CHAIN_ID, Set.of(DONOR, MEMBER))).isEqualTo(2);
+        start(base, MEMBER_SEED);
 
         assertThat(store.resolve(SnapshotManifest.VERIFIED_MARKER)).exists();
         assertThat(store.resolve(SnapshotManifest.RESTORE_IN_PROGRESS)).doesNotExist();
         try (AppLedgerStore ledger = open(store)) {
             // The donor's promises and progress above the tip: gone.
             assertThat(ledger.metaBytes("vote_lock_3")).isNull();
-            assertThat(ledger.metaBytes("consensus_highest_prepared_3")).isNull();
+            assertThat(ledger.metaBytes("consensus_timeout_3_1_" + DONOR)).isNull();
             assertThat(ledger.observationRuntimeGet(DONOR_OBSERVATION)).isNull();
+            assertThat(ledger.metaBytes("webhook_cursor_hook")).isNull();
+            assertThat(ledger.metaBytes("anchor_pending_v1")).isNull();
             // This member's own, from its sidecar.
-            assertThat(ledger.metaBytes("consensus_timeout_3_1_" + MEMBER)).as("the stranded store's own, not the donor's")
-                    .isEqualTo(new byte[]{7});
+            assertThat(ledger.metaBytes("consensus_timeout_3_1_" + MEMBER)).isEqualTo(new byte[]{7});
             assertThat(ledger.metaBytes("vote_lock_4")).isEqualTo(new byte[]{8});
+            assertThat(ledger.metaBytes("consensus_highest_prepared_3")).as("its own, not the donor's")
+                    .isEqualTo(new byte[]{10});
             assertThat(ledger.observationRuntimeGet(OWN_OBSERVATION)).isEqualTo(new byte[]{9});
-            assertThat(ledger.metaLong("sink_cursor_ab", -1)).as("own cursor 5, never past the tip").isEqualTo(2);
+            assertThat(ledger.metaLong(SinkRunner.cursorKeyFor(SINK), -1)).as("own cursor 5, never past the tip")
+                    .isEqualTo(2);
         }
     }
 
-    /** A sidecar record that conflicts with a record the restored store keeps aborts the start. */
+    /** A restore of this member's own snapshot keeps its records: nothing is discarded or imported. */
     @Test
-    void conflictingSidecarRecordAbortsTheStartAndTheRetryNeedsAFreshCopy() throws Exception {
+    void ownSnapshotRestoreKeepsItsLock() throws Exception {
+        Path snapshot = donorSnapshotWithPromises();
+        Path base = directory.resolve("donor-again");
+        Path store = base.resolve(CHAIN_ID);
+        copyTree(snapshot, store);
+        AppChainCutover.adopt(store, CutoverMarker.genesis(CHAIN_ID), DONOR);
+
+        start(base, DONOR_SEED);
+
+        assertThat(store.resolve(SnapshotManifest.VERIFIED_MARKER)).exists();
+        try (AppLedgerStore ledger = open(store)) {
+            assertThat(ledger.metaBytes("vote_lock_3")).as("its own lock").isEqualTo(new byte[]{1});
+            assertThat(ledger.metaBytes("consensus_timeout_3_1_" + DONOR)).isEqualTo(new byte[]{2});
+            assertThat(ledger.observationRuntimeGet(DONOR_OBSERVATION)).isEqualTo(new byte[]{5});
+        }
+
+        // A sidecar beside its own snapshot would be ignored: the start refuses instead.
+        recopy(snapshot, store);
+        new ResyncSidecar(CHAIN_ID, DONOR, 2, tipHash(snapshot), 0, Map.of(), Map.of(), Map.of()).write(store);
+        assertStartRefused(base, DONOR_SEED, "this is a restore of this member's own snapshot");
+    }
+
+    /** A sidecar of another member, or exported against another snapshot, refuses the start. */
+    @Test
+    void sidecarOfAnotherMemberOrAnotherSnapshotIsRefused() throws Exception {
         Path snapshot = donorSnapshotWithPromises();
         Path base = directory.resolve("member");
-        // Exported against a lower height: it carries a record at height 2, where the donor holds another value.
-        Path store = strandedStoreReplacedBySnapshot(base, snapshot, 1);
+        Path store = strandedStoreReplacedBySnapshot(base, snapshot);
+        byte[] tipHash = tipHash(snapshot);
 
-        assertStartRefused(base, "conflicts with a record the restored store holds");
-        assertThat(store.resolve(SnapshotManifest.VERIFIED_MARKER)).doesNotExist();
-        assertStartRefused(base, "was interrupted after the store was opened");
+        replaceSidecar(snapshot, store, new ResyncSidecar(CHAIN_ID, OTHER, 2, tipHash, 0, Map.of(), Map.of(),
+                Map.of()));
+        assertStartRefused(base, MEMBER_SEED, "holds member " + OTHER + "'s records");
 
-        // The operator copies the snapshot again with a sidecar exported above the snapshot's tip.
-        recopy(snapshot, store);
-        Files.delete(ResyncSidecar.pathFor(store));
-        exportFrom(strandedStore(), 2, store);
-        start(base);
-        assertThat(store.resolve(SnapshotManifest.VERIFIED_MARKER)).exists();
+        replaceSidecar(snapshot, store, new ResyncSidecar(CHAIN_ID, MEMBER, 1, new byte[32], 0, Map.of(), Map.of(),
+                Map.of()));
+        assertStartRefused(base, MEMBER_SEED, "exported against another snapshot (height 1)");
+
+        byte[] otherHash = tipHash.clone();
+        otherHash[0] ^= 1;
+        replaceSidecar(snapshot, store, new ResyncSidecar(CHAIN_ID, MEMBER, 2, otherHash, 0, Map.of(), Map.of(),
+                Map.of()));
+        assertStartRefused(base, MEMBER_SEED, "exported against another snapshot (height 2)");
+
+        replaceSidecar(snapshot, store, new ResyncSidecar(CHAIN_ID, MEMBER, 2, tipHash, 0, Map.of(), Map.of(),
+                Map.of()));
+        start(base, MEMBER_SEED);
     }
 
     /** A crash after the import reached disk, before the verified marker: the next start refuses clearly. */
@@ -99,9 +150,9 @@ class ResyncRestoreTest {
     void crashBetweenTheImportAndTheVerifiedMarkerIsRefusedUntilRecopied() throws Exception {
         Path snapshot = donorSnapshotWithPromises();
         Path base = directory.resolve("member");
-        Path store = strandedStoreReplacedBySnapshot(base, snapshot, 2);
+        Path store = strandedStoreReplacedBySnapshot(base, snapshot);
 
-        AppLedgerRuntime crashing = runtime(base);
+        AppLedgerRuntime crashing = runtime(base, MEMBER_SEED);
         crashing.injectAfterResyncImport(() -> {
             throw new IllegalStateException("crash after the import");
         });
@@ -111,27 +162,11 @@ class ResyncRestoreTest {
             crashing.close();
         }
         assertThat(store.resolve(SnapshotManifest.VERIFIED_MARKER)).doesNotExist();
-        assertStartRefused(base, "Copy the snapshot (and its resync sidecar) into place again");
+        assertStartRefused(base, MEMBER_SEED, "Move this half-restored directory to an archive path");
 
         recopy(snapshot, store);
-        start(base);
+        start(base, MEMBER_SEED);
         assertThat(store.resolve(SnapshotManifest.VERIFIED_MARKER)).exists();
-    }
-
-    /** A sidecar of another member, or one exported above the snapshot's tip, refuses the start. */
-    @Test
-    void sidecarOfAnotherMemberOrAboveTheTipIsRefused() throws Exception {
-        Path snapshot = donorSnapshotWithPromises();
-        Path base = directory.resolve("member");
-        Path store = strandedStoreReplacedBySnapshot(base, snapshot, 2);
-        Files.delete(ResyncSidecar.pathFor(store));
-        new ResyncSidecar(CHAIN_ID, OTHER, 2, Map.of(), Map.of(), Map.of()).write(store);
-        assertStartRefused(base, "holds member " + OTHER + "'s records");
-
-        recopy(snapshot, store);
-        Files.delete(ResyncSidecar.pathFor(store));
-        new ResyncSidecar(CHAIN_ID, MEMBER, 5, Map.of(), Map.of(), Map.of()).write(store);
-        assertStartRefused(base, "past this snapshot's tip 2");
     }
 
     /** A copied snapshot whose file was changed fails the offline check before any start. */
@@ -146,39 +181,40 @@ class ResyncRestoreTest {
             Files.write(sst, new byte[]{1}, java.nio.file.StandardOpenOption.APPEND);
         }
 
-        assertThatThrownBy(() -> AppChainCutover.verifySnapshot(copy, CHAIN_ID, Set.of(MEMBER)))
+        assertThatThrownBy(() -> AppChainCutover.verifySnapshot(copy, CHAIN_ID, Set.of(DONOR, MEMBER)))
                 .hasMessageContaining("do not match the manifest");
     }
 
     /**
-     * The export finds where the stranded store forked from the snapshot, and the restored member's sink resumes
-     * before that height, so its consumer receives the group's block there.
+     * The export finds where the stranded store forked from the snapshot. After the restore, the member's sink
+     * resumes before that height: the first block it delivers is the group's block at the fork height.
      */
     @Test
-    void exportFindsTheForkHeightAndTheSinkResumesBeforeIt() throws Exception {
+    void sinkReplaysTheCanonicalBlockAtTheForkHeight() throws Exception {
         Path donorBase = directory.resolve("donor");
         runTo(donorBase, 1, "d");
         Path atOne = directory.resolve("snapshot-at-one");
-        AppLedgerRuntime donor = runtime(donorBase, SEED);
+        AppLedgerRuntime donor = runtime(donorBase, DONOR_SEED);
         try {
             donor.start();
             donor.snapshot(atOne.toString());
         } finally {
             donor.close();
         }
-        // The stranded copy finalizes its own block at height 2; the donor finalizes another one.
+        // The stranded copy finalized another block at height 2, and its sink delivered it.
         Path strandedBase = directory.resolve("stranded");
         Path stranded = strandedBase.resolve(CHAIN_ID);
         copyTree(atOne, stranded);
-        AppChainCutover.adopt(stranded, CutoverMarker.genesis(CHAIN_ID), MEMBER);
+        AppChainCutover.adopt(stranded, CutoverMarker.genesis(CHAIN_ID), DONOR);
         runTo(strandedBase, 2, "forked");
         try (AppLedgerStore ledger = open(stranded)) {
-            ledger.metaPutLong("sink_cursor_ab", 2);
+            ledger.metaPutLong(SinkRunner.cursorKeyFor(SINK), 2);
         }
         runTo(donorBase, 2, "canonical");
+        handOverAfterTheTip(donorBase.resolve(CHAIN_ID));
         Path snapshot = directory.resolve("snapshot");
         AppChainCutover.snapshot(donorBase.resolve(CHAIN_ID), snapshot, CHAIN_ID,
-                new AppMessageSigner(HexFormat.of().formatHex(SEED)));
+                new AppMessageSigner(HexFormat.of().formatHex(DONOR_SEED)));
 
         ResyncSidecar sidecar = AppChainCutover.exportSidecar(stranded, CHAIN_ID, MEMBER, snapshot);
 
@@ -190,15 +226,79 @@ class ResyncRestoreTest {
         Files.move(ResyncSidecar.pathFor(stranded), ResyncSidecar.pathFor(store));
         copyTree(snapshot, store);
         AppChainCutover.adopt(store, CutoverMarker.genesis(CHAIN_ID), MEMBER);
-        start(base);
-        try (AppLedgerStore ledger = open(store)) {
-            assertThat(ledger.metaLong("sink_cursor_ab", -1)).as("before the fork height").isEqualTo(1);
+        start(base, MEMBER_SEED);
+
+        byte[] canonical;
+        try (AppLedgerStore group = open(donorBase.resolve(CHAIN_ID))) {
+            canonical = AppBlockCodec.blockHash(group.block(2).orElseThrow());
         }
+        List<AppBlock> delivered = new ArrayList<>();
+        try (AppLedgerStore ledger = open(store)) {
+            SinkRunner runner = new SinkRunner(new Recording(delivered), SINK, ledger,
+                    LoggerFactory.getLogger(getClass()));
+            SinkRunner.initializeCursors(ledger, List.of(runner));
+            runner.deliveryTick();
+            runner.requestShutdown();
+        }
+        assertThat(delivered).isNotEmpty();
+        AppBlock first = delivered.getFirst();
+        assertThat(first.height()).isEqualTo(2);
+        assertThat(AppBlockCodec.blockHash(first)).as("the group's block, not the stranded one")
+                .isEqualTo(canonical);
+        assertThat(new String(first.messages().getFirst().getBody(), StandardCharsets.UTF_8))
+                .startsWith("canonical");
     }
 
-    /** Run (or resume) a runtime on {@code base} until its tip reaches {@code height}. */
+    /** The export refuses a sink that would resume below the bodies the snapshot keeps. */
+    @Test
+    void exportRefusesASinkBelowThePrunedBodies() throws Exception {
+        Path snapshot = donorSnapshotWithPromises(2);
+        Path stranded = strandedStore();
+        try (AppLedgerStore ledger = open(stranded)) {
+            ledger.metaPutLong(SinkRunner.cursorKeyFor(SINK), 1);
+        }
+
+        assertThatThrownBy(() -> AppChainCutover.exportSidecar(stranded, CHAIN_ID, MEMBER, snapshot))
+                .hasMessageContaining("Let the stranded node's sinks deliver first");
+        assertThat(ResyncSidecar.pathFor(stranded)).doesNotExist();
+    }
+
+    /** A signing-key file that is not a 32-byte hex seed is refused, and its text appears in no output. */
+    @Test
+    void snapshotRefusesAKeyFileThatIsNotASeedWithoutEchoingIt() throws Exception {
+        String text = "c0ffee".repeat(10) + "abc"; // 63 hex characters
+        Path keyFile = directory.resolve("donor.skey");
+        Files.writeString(keyFile, text + "\n");
+        StringWriter out = new StringWriter();
+        StringWriter err = new StringWriter();
+        ByteArrayOutputStream stdout = new ByteArrayOutputStream();
+        ByteArrayOutputStream stderr = new ByteArrayOutputStream();
+        PrintStream originalOut = System.out;
+        PrintStream originalErr = System.err;
+        int code;
+        System.setOut(new PrintStream(stdout, true, StandardCharsets.UTF_8));
+        System.setErr(new PrintStream(stderr, true, StandardCharsets.UTF_8));
+        try {
+            code = AppChainCutover.run(new String[]{"snapshot", "--store", directory.resolve("none").toString(),
+                    "--out", directory.resolve("snap").toString(), "--chain", CHAIN_ID,
+                    "--signing-key-file", keyFile.toString()}, new PrintWriter(out, true), new PrintWriter(err, true));
+        } finally {
+            System.setOut(originalOut);
+            System.setErr(originalErr);
+        }
+
+        assertThat(code).isNotZero();
+        assertThat(err.toString()).contains("the signing-key file does not hold a 32-byte hex seed");
+        for (String output : List.of(out.toString(), err.toString(), stdout.toString(StandardCharsets.UTF_8),
+                stderr.toString(StandardCharsets.UTF_8))) {
+            assertThat(output).doesNotContain(text).doesNotContain(text.substring(0, 12));
+        }
+        assertThat(directory.resolve("snap")).doesNotExist();
+    }
+
+    /** Run (or resume) the donor's runtime on {@code base} until its tip reaches {@code height}. */
     private void runTo(Path base, long height, String label) throws Exception {
-        AppLedgerRuntime node = runtime(base, SEED);
+        AppLedgerRuntime node = runtime(base, DONOR_SEED);
         try {
             node.start();
             identity = node.stateCommitmentIdentity().orElseThrow();
@@ -218,45 +318,46 @@ class ResyncRestoreTest {
 
     // ------------------------------------------------------------------
 
-    /**
-     * The donor runs to height 2, stops, holds records above its tip (its promises: a vote lock, its own timeout, a
-     * prepared certificate, its view and a record at the tip that a lower export would collide with), its
-     * observation journal and a sink cursor; then an offline snapshot of its stopped store.
-     */
     private Path donorSnapshotWithPromises() throws Exception {
+        return donorSnapshotWithPromises(0);
+    }
+
+    /**
+     * The donor runs to height 2, stops, and holds records above its tip (its promises: a vote lock, its own timeout,
+     * a prepared certificate), its observation journal, delivery cursors and a pending anchor round; then the member
+     * set hands over to the member at height 3 and an offline snapshot of the stopped store is signed by the donor.
+     */
+    private Path donorSnapshotWithPromises(long prunedThrough) throws Exception {
         Path donorBase = directory.resolve("donor");
-        AppLedgerRuntime donor = runtime(donorBase, SEED);
-        try {
-            donor.start();
-            identity = donor.stateCommitmentIdentity().orElseThrow();
-            for (int message = 0; donor.tipHeight() < 2 && message < 50; message++) {
-                donor.submit("orders", ("m" + message).getBytes(StandardCharsets.UTF_8));
-                long next = donor.tipHeight() + 1;
-                long deadline = System.currentTimeMillis() + 5_000;
-                while (donor.tipHeight() < next && System.currentTimeMillis() < deadline) {
-                    Thread.sleep(20);
-                }
-            }
-            assertThat(donor.tipHeight()).isEqualTo(2);
-        } finally {
-            donor.close();
-        }
+        runTo(donorBase, 2, "m");
         Path donorStore = donorBase.resolve(CHAIN_ID);
         try (AppLedgerStore ledger = open(donorStore)) {
             ledger.metaPutBytesSync("vote_lock_3", new byte[]{1});
-            ledger.metaPutBytesSync("consensus_timeout_3_1_" + MEMBER, new byte[]{2});
+            ledger.metaPutBytesSync("consensus_timeout_3_1_" + DONOR, new byte[]{2});
             ledger.metaPutBytesSync("consensus_highest_prepared_3", new byte[]{3});
-            ledger.metaPutBytesSync("vote_lock_2", new byte[]{4});
-            ledger.metaPutLong("sink_cursor_ab", 2);
+            ledger.metaPutLong(SinkRunner.cursorKeyFor(SINK), 2);
+            ledger.metaPutLong("webhook_cursor_hook", 2);
+            ledger.metaPutBytesSync("anchor_pending_v1", new byte[]{4});
             ledger.observationRuntimePutSync(DONOR_OBSERVATION, new byte[]{5});
+            if (prunedThrough > 0) {
+                ledger.metaPutLong("prune_body_cursor", prunedThrough);
+            }
         }
+        handOverAfterTheTip(donorStore);
         Path snapshot = directory.resolve("snapshot");
         AppChainCutover.snapshot(donorStore, snapshot, CHAIN_ID, new AppMessageSigner(
-                HexFormat.of().formatHex(SEED)));
+                HexFormat.of().formatHex(DONOR_SEED)));
         return snapshot;
     }
 
-    /** The stranded member's stopped store, with its own records. */
+    /** The member set: the donor through height 2, the member from height 3. */
+    private void handOverAfterTheTip(Path store) {
+        try (AppLedgerStore ledger = open(store)) {
+            ledger.metaPutString("member_epochs", "0|1|" + DONOR + ";3|1|" + MEMBER);
+        }
+    }
+
+    /** The stranded member's stopped store, with its own records above the snapshot's tip. */
     private Path strandedStore() throws Exception {
         Path stranded = directory.resolve("stranded-original").resolve(CHAIN_ID);
         if (!Files.exists(stranded)) {
@@ -264,8 +365,9 @@ class ResyncRestoreTest {
                     TestStateCommitments.MPF)) {
                 ledger.metaPutBytesSync("consensus_timeout_3_1_" + MEMBER, new byte[]{7});
                 ledger.metaPutBytesSync("vote_lock_4", new byte[]{8});
-                ledger.metaPutBytesSync("vote_lock_2", new byte[]{6}); // collides with the donor's below its tip
-                ledger.metaPutLong("sink_cursor_ab", 5);
+                ledger.metaPutBytesSync("vote_lock_2", new byte[]{6}); // at the tip: not exported
+                ledger.metaPutBytesSync("consensus_highest_prepared_3", new byte[]{10});
+                ledger.metaPutLong(SinkRunner.cursorKeyFor(SINK), 5);
                 ledger.observationRuntimePutSync(OWN_OBSERVATION, new byte[]{9});
             }
         }
@@ -273,22 +375,26 @@ class ResyncRestoreTest {
     }
 
     /**
-     * §8 steps 3 and 4: export the stranded member's own records above {@code above}, move its store aside, copy the
-     * snapshot into the store path with the sidecar beside it, and adopt the donor's (genesis) marker.
+     * §8 steps 3 and 4: export the stranded member's own records against the snapshot, copy the snapshot into the
+     * store path with the sidecar beside it, and adopt the donor's (genesis) marker.
      */
-    private Path strandedStoreReplacedBySnapshot(Path base, Path snapshot, long above) throws Exception {
+    private Path strandedStoreReplacedBySnapshot(Path base, Path snapshot) throws Exception {
         Path store = base.resolve(CHAIN_ID);
-        exportFrom(strandedStore(), above, store);
+        Path stranded = strandedStore();
+        ResyncSidecar sidecar = AppChainCutover.exportSidecar(stranded, CHAIN_ID, MEMBER, snapshot);
+        assertThat(sidecar.member).isEqualTo(MEMBER);
+        assertThat(sidecar.meta).doesNotContainKey("vote_lock_2");
+        Files.createDirectories(base);
+        Files.move(ResyncSidecar.pathFor(stranded), ResyncSidecar.pathFor(store));
         copyTree(snapshot, store);
         AppChainCutover.adopt(store, CutoverMarker.genesis(CHAIN_ID), MEMBER);
         return store;
     }
 
-    private void exportFrom(Path strandedStore, long above, Path restoredStore) throws Exception {
-        ResyncSidecar sidecar = AppChainCutover.exportSidecar(strandedStore, CHAIN_ID, MEMBER, above);
-        Files.createDirectories(ResyncSidecar.pathFor(restoredStore).getParent());
-        Files.move(ResyncSidecar.pathFor(strandedStore), ResyncSidecar.pathFor(restoredStore));
-        assertThat(sidecar.member).isEqualTo(MEMBER);
+    private void replaceSidecar(Path snapshot, Path store, ResyncSidecar sidecar) throws Exception {
+        recopy(snapshot, store);
+        Files.deleteIfExists(ResyncSidecar.pathFor(store));
+        sidecar.write(store);
     }
 
     private void recopy(Path snapshot, Path store) throws Exception {
@@ -300,8 +406,14 @@ class ResyncRestoreTest {
         copyTree(snapshot, store);
     }
 
-    private void start(Path base) throws Exception {
-        AppLedgerRuntime member = runtime(base);
+    private byte[] tipHash(Path store) {
+        try (AppChainCutover.StoreReader reader = new AppChainCutover.StoreReader(store)) {
+            return reader.tipHash();
+        }
+    }
+
+    private void start(Path base, byte[] seed) throws Exception {
+        AppLedgerRuntime member = runtime(base, seed);
         try {
             member.start();
             assertThat(member.tipHeight()).isEqualTo(2);
@@ -310,8 +422,8 @@ class ResyncRestoreTest {
         }
     }
 
-    private void assertStartRefused(Path base, String reason) {
-        AppLedgerRuntime member = runtime(base);
+    private void assertStartRefused(Path base, byte[] seed, String reason) {
+        AppLedgerRuntime member = runtime(base, seed);
         try {
             assertThatThrownBy(member::start).hasStackTraceContaining(reason);
         } finally {
@@ -320,18 +432,20 @@ class ResyncRestoreTest {
     }
 
     private AppLedgerStore open(Path store) {
-        return new AppLedgerStore(store.toString(), LoggerFactory.getLogger(getClass()), identity);
+        return new AppLedgerStore(store.toString(), LoggerFactory.getLogger(getClass()),
+                identity == null ? TestStateCommitments.MPF : identity);
     }
 
-    private AppLedgerRuntime runtime(Path base) {
-        return runtime(base, SEED);
-    }
-
+    /**
+     * The donor alone certifies through height 2. The member's node configures both keys, so the donor's manifest
+     * signature is trusted there.
+     */
     private AppLedgerRuntime runtime(Path base, byte[] seed) {
+        String self = key(seed);
         AppChainConfig config = AppChainConfig.builder(CHAIN_ID)
                 .signingKeyHex(HexFormat.of().formatHex(seed))
-                .memberKeysHex(Set.of(MEMBER))
-                .proposerKeyHex(MEMBER)
+                .memberKeysHex(self.equals(DONOR) ? Set.of(DONOR) : Set.of(DONOR, MEMBER))
+                .proposerKeyHex(self)
                 .threshold(1)
                 .blockIntervalMs(50)
                 .stateMachineId("resync")
@@ -364,6 +478,20 @@ class ResyncRestoreTest {
         byte[] bytes = new byte[32];
         java.util.Arrays.fill(bytes, (byte) fill);
         return bytes;
+    }
+
+    /** A configured sink that records each delivered block. */
+    private record Recording(List<AppBlock> delivered) implements FinalizedStreamSink {
+        @Override
+        public String id() {
+            return SINK;
+        }
+
+        @Override
+        public boolean deliver(AppBlock block) {
+            delivered.add(block);
+            return true;
+        }
     }
 
     private static final class Machine implements AppStateMachine {

@@ -140,8 +140,9 @@ final class SnapshotManifest {
         boolean legacyMarker = Files.exists(ledgerDir.resolve(LEGACY_VERIFIED_MARKER));
         if (Files.exists(ledgerDir.resolve(RESTORE_IN_PROGRESS))) {
             throw new IllegalStateException("A restore of the snapshot in " + ledgerDir + " was interrupted after "
-                    + "the store was opened (ADR-068 §8 first start); its files no longer match the manifest. Copy "
-                    + "the snapshot (and its resync sidecar) into place again and start again");
+                    + "the store was opened (ADR-068 §8 first start); its files no longer match the manifest. Move "
+                    + "this half-restored directory to an archive path, copy the snapshot into place again (keep "
+                    + "the resync sidecar beside it) and start again");
         }
         try {
             byte[] manifestBytes = Files.readAllBytes(manifestPath);
@@ -266,14 +267,42 @@ final class SnapshotManifest {
         }
     }
 
-    /** Record a completed restore verification so later starts skip it. */
+    /**
+     * Record a completed restore verification so later starts skip it. Until then a restore is not complete: a start
+     * that stopped before this marker finds {@link #RESTORE_IN_PROGRESS} and refuses until the snapshot is copied in
+     * again. The marker and its directory are forced to disk before the in-progress file is removed.
+     */
     static void markVerified(Path ledgerDir) {
         try {
-            Files.writeString(ledgerDir.resolve(VERIFIED_MARKER),
-                    "verified " + System.currentTimeMillis());
+            Path marker = ledgerDir.resolve(VERIFIED_MARKER);
+            try (java.nio.channels.FileChannel out = java.nio.channels.FileChannel.open(marker,
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE,
+                    java.nio.file.StandardOpenOption.TRUNCATE_EXISTING)) {
+                java.nio.ByteBuffer bytes = java.nio.ByteBuffer.wrap(
+                        ("verified " + System.currentTimeMillis()).getBytes(StandardCharsets.UTF_8));
+                while (bytes.hasRemaining()) {
+                    out.write(bytes);
+                }
+                out.force(true);
+            }
+            forceDirectory(ledgerDir);
             Files.deleteIfExists(ledgerDir.resolve(RESTORE_IN_PROGRESS));
+            forceDirectory(ledgerDir);
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to record snapshot verification in " + ledgerDir, e);
+        }
+    }
+
+    /** Force a directory's entries to disk; a platform that cannot open a directory as a channel skips it. */
+    private static void forceDirectory(Path directory) throws IOException {
+        java.nio.channels.FileChannel channel;
+        try {
+            channel = java.nio.channels.FileChannel.open(directory, java.nio.file.StandardOpenOption.READ);
+        } catch (IOException | UnsupportedOperationException cannotOpen) {
+            return;
+        }
+        try (channel) {
+            channel.force(true);
         }
     }
 

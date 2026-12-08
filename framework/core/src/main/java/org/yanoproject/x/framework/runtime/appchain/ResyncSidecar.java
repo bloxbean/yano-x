@@ -32,15 +32,17 @@ import java.util.TreeMap;
  *
  * <ul>
  *   <li>Its own {@code consensus_timeout_*} records above the snapshot's tip (D10: a member that timed out a view
- *       never commits in it) and its {@code vote_lock_*} records above the tip (never two prepares in one
- *       view).</li>
+ *       never commits in it), its {@code vote_lock_*} records (never two prepares in one view), and its prepared
+ *       certificates and values and commit votes (a member that prepared still reports that certificate, so no
+ *       fresh value can be proposed beside it).</li>
  *   <li>Its observation journal, bound to its own reporter key (it never signs two reports for one round).</li>
  *   <li>Its webhook and stream sink cursors, so its own consumers miss no block.</li>
  * </ul>
  *
  * <p>On the first start of a restored store, after the manifest is verified and bound, {@link #apply} removes the
  * donor's counterparts (its consensus and vote-lock records above the tip, its observation journal, its sink
- * cursors: the donor's promises and progress, not this member's) and writes this member's own, in one synchronous
+ * cursors and legacy webhook cursors, its pending anchor round: the donor's promises and progress, not this
+ * member's) and writes this member's own, in one synchronous
  * batch, before the verified marker is written.</p>
  */
 final class ResyncSidecar {
@@ -50,6 +52,11 @@ final class ResyncSidecar {
     private static final String TIMEOUT = "consensus_timeout_";
     private static final String VOTE_LOCK = "vote_lock_";
     private static final String SINK_CURSOR = "sink_cursor_";
+    /** Earlier delivery cursors and the pending anchor round: the donor's own progress, never this member's. */
+    private static final String WEBHOOK_CURSOR = "webhook_cursor_";
+    private static final String ANCHOR_PENDING = "anchor_pending_v1";
+    private static final List<String> OWN_ROUND = List.of("consensus_highest_prepared_",
+            "consensus_prepared_value_", "consensus_commit_vote_");
     private static final List<String> HEIGHTED_CONSENSUS = List.of("consensus_highest_prepared_",
             "consensus_prepared_value_", "consensus_commit_vote_", TIMEOUT);
     private static final List<String> VIEW_STATE = List.of("consensus_current_height", "consensus_current_view",
@@ -62,31 +69,29 @@ final class ResyncSidecar {
 
     final String chainId;
     final String member;
-    /** The snapshot height these records were exported above. */
+    /** The snapshot these records were exported against: its tip height (the records lie above it) and tip hash. */
     final long aboveHeight;
+    final byte[] aboveHash;
     /**
      * The first height at which the stranded store's block differs from the snapshot's, or 0 when its blocks are a
      * prefix of the snapshot's. Its sinks delivered a block there that the group never finalized.
      */
     final long forkHeight;
-    /** Own consensus timeout and vote-lock records above {@link #aboveHeight}. */
+    /** Own round records above {@link #aboveHeight}: timeouts, vote locks, prepared certificates and values, commit votes. */
     final Map<String, byte[]> meta;
     /** Own observation journal, key to value. */
     final Map<String, byte[]> observations;
     /** Own sink cursors (the last height each sink delivered). */
     final Map<String, Long> sinkCursors;
 
-    ResyncSidecar(String chainId, String member, long aboveHeight, Map<String, byte[]> meta,
-                  Map<String, byte[]> observations, Map<String, Long> sinkCursors) {
-        this(chainId, member, aboveHeight, 0, meta, observations, sinkCursors);
-    }
-
-    ResyncSidecar(String chainId, String member, long aboveHeight, long forkHeight, Map<String, byte[]> meta,
-                  Map<String, byte[]> observations, Map<String, Long> sinkCursors) {
+    ResyncSidecar(String chainId, String member, long aboveHeight, byte[] aboveHash, long forkHeight,
+                  Map<String, byte[]> meta, Map<String, byte[]> observations, Map<String, Long> sinkCursors) {
         this.chainId = Objects.requireNonNull(chainId, "chainId");
         this.member = Objects.requireNonNull(member, "member").toLowerCase(Locale.ROOT);
+        this.aboveHash = aboveHash == null ? new byte[0] : aboveHash.clone();
         if (chainId.isBlank() || !this.member.matches("[0-9a-f]{64}") || aboveHeight < 0 || forkHeight < 0
-                || forkHeight > aboveHeight + 1) {
+                || forkHeight > aboveHeight + 1 || (aboveHeight > 0 ? this.aboveHash.length != 32
+                : this.aboveHash.length != 0)) {
             throw new IllegalArgumentException("Invalid resync sidecar");
         }
         this.aboveHeight = aboveHeight;
@@ -96,7 +101,8 @@ final class ResyncSidecar {
         this.sinkCursors = Map.copyOf(sinkCursors);
         for (String key : this.meta.keySet()) {
             long height = recordHeight(key);
-            if (height <= aboveHeight || !(key.startsWith(VOTE_LOCK) || key.startsWith(TIMEOUT)
+            boolean ownRound = OWN_ROUND.stream().anyMatch(key::startsWith);
+            if (height <= aboveHeight || !(key.startsWith(VOTE_LOCK) || ownRound || key.startsWith(TIMEOUT)
                     && key.endsWith("_" + this.member))) {
                 throw new IllegalArgumentException("Invalid resync sidecar record " + key);
             }
@@ -116,41 +122,85 @@ final class ResyncSidecar {
     // ------------------------------------------------------------------ export (offline, stopped store)
 
     /**
-     * The stranded member's own records from its stopped store: its timeouts (keys end with its key) and vote locks
-     * above {@code aboveHeight}, its whole observation journal, its sink cursors.
+     * The stranded member's own records from its stopped store, against the snapshot that will replace it: its
+     * timeouts (keys end with its key), vote locks, prepared certificates and values and commit votes above the
+     * snapshot's tip, its whole observation journal and its sink cursors; with the snapshot's tip hash and the fork
+     * height (the first height where the store's block differs from the snapshot's).
+     *
+     * @throws IllegalStateException when a sink would resume below the bodies the snapshot keeps
      */
-    static ResyncSidecar export(AppChainCutover.StoreReader store, String chainId, String member,
-                                long aboveHeight) {
-        return export(store, chainId, member, aboveHeight, 0);
-    }
-
-    /** As {@link #export(AppChainCutover.StoreReader, String, String, long)}, with the fork height. */
-    static ResyncSidecar export(AppChainCutover.StoreReader store, String chainId, String member,
-                                long aboveHeight, long forkHeight) {
+    static ResyncSidecar export(AppChainCutover.StoreReader store, AppChainCutover.StoreReader snapshot,
+                                String chainId, String member) {
         String own = member.toLowerCase(Locale.ROOT);
+        long above = snapshot.tipHeight();
+        byte[] aboveHash = above == 0 ? new byte[0] : snapshot.tipHash();
+        long common = Math.min(store.tipHeight(), above);
+        long fork = 0;
+        for (long height = 1; height <= common; height++) {
+            byte[] mine = store.blockBytes(height);
+            byte[] group = snapshot.blockBytes(height);
+            if (mine == null || group == null || !Arrays.equals(blockHash(mine), blockHash(group))) {
+                fork = height;
+                break;
+            }
+        }
         Map<String, byte[]> meta = new TreeMap<>();
         store.forEachMeta(TIMEOUT, (key, value) -> {
-            if (key.endsWith("_" + own) && recordHeight(key) > aboveHeight) {
+            if (key.endsWith("_" + own) && recordHeight(key) > above) {
                 meta.put(key, value.get());
             }
         });
+        for (String prefix : OWN_ROUND) {
+            store.forEachMeta(prefix, (key, value) -> {
+                if (recordHeight(key) > above) {
+                    meta.put(key, value.get());
+                }
+            });
+        }
         store.forEachMeta(VOTE_LOCK, (key, value) -> {
-            if (recordHeight(key) > aboveHeight) {
+            if (recordHeight(key) > above) {
                 meta.put(key, value.get());
             }
         });
         Map<String, Long> cursors = new TreeMap<>();
         store.forEachMeta(SINK_CURSOR, (key, value) -> cursors.put(key, ByteBuffer.wrap(value.get()).getLong()));
+        byte[] pruned = snapshot.meta("prune_body_cursor");
+        long prunedThrough = pruned == null ? 0 : ByteBuffer.wrap(pruned).getLong();
+        for (Map.Entry<String, Long> cursor : cursors.entrySet()) {
+            long resume = resumeHeight(cursor.getValue(), above, fork);
+            if (resume < prunedThrough) {
+                throw new IllegalStateException("The sink " + cursor.getKey() + " would resume after height "
+                        + resume + ", but the snapshot keeps message bodies only above height " + prunedThrough
+                        + ": its consumer would receive blocks without bodies. Let the stranded node's sinks deliver "
+                        + "first (start it alone until they have caught up), or take a snapshot from a donor that "
+                        + "keeps those bodies, then export again");
+            }
+        }
         Map<String, byte[]> observations = new TreeMap<>();
         store.forEachObservation((key, value) -> observations.put(HexUtil.encodeHexString(key), value));
-        return new ResyncSidecar(chainId, own, aboveHeight, forkHeight, meta, observations, cursors);
+        return new ResyncSidecar(chainId, own, above, aboveHash, fork, meta, observations, cursors);
+    }
+
+    /**
+     * Where a sink resumes after the restore: never past the snapshot's tip, nor past the last height before the
+     * fork (the sink delivered a block at the fork height that the group never finalized).
+     */
+    static long resumeHeight(long ownCursor, long tip, long forkHeight) {
+        long resume = Math.min(ownCursor, tip);
+        return forkHeight > 0 ? Math.min(resume, forkHeight - 1) : resume;
+    }
+
+    private static byte[] blockHash(byte[] block) {
+        return org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec.blockHash(
+                org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec.deserialize(block));
     }
 
     // ------------------------------------------------------------------ first start
 
     /**
      * Discard the donor's records and import this member's own, as one synchronous batch. Nothing is written when
-     * a sidecar record conflicts with a record the store keeps (same key, other value): the start aborts.
+     * a sidecar record conflicts with a record the store keeps (same key, other value): the start aborts. (A
+     * sidecar bound to this snapshot carries only keys above its tip, which this step discards first.)
      *
      * @param sidecar this member's sidecar, or null when it brings none (a member with no stranded state)
      */
@@ -174,6 +224,10 @@ final class ResyncSidecar {
             }
         }
         metaDeletes.addAll(ledger.metaKeys(SINK_CURSOR));
+        metaDeletes.addAll(ledger.metaKeys(WEBHOOK_CURSOR));
+        if (ledger.metaBytes(ANCHOR_PENDING) != null) {
+            metaDeletes.add(ANCHOR_PENDING);
+        }
         List<byte[]> observationDeletes = new ArrayList<>();
         for (AppLedgerStore.ObservationRuntimeEntry entry : ledger.observationRuntimeScan(new byte[0],
                 Integer.MAX_VALUE)) {
@@ -193,12 +247,7 @@ final class ResyncSidecar {
                 metaPuts.put(entry.getKey(), entry.getValue());
             }
             for (Map.Entry<String, Long> cursor : sidecar.sinkCursors.entrySet()) {
-                // Never past the snapshot's tip, nor past the last height before the fork: the group's blocks are
-                // delivered again from there (the sink delivered a block at the fork height the group never had).
-                long resume = Math.min(cursor.getValue(), tip);
-                if (sidecar.forkHeight > 0) {
-                    resume = Math.min(resume, sidecar.forkHeight - 1);
-                }
+                long resume = resumeHeight(cursor.getValue(), tip, sidecar.forkHeight);
                 metaPuts.put(cursor.getKey(), ByteBuffer.allocate(Long.BYTES).putLong(resume).array());
             }
             sidecar.observations.forEach((key, value) -> observationPuts.add(
@@ -246,6 +295,7 @@ final class ResyncSidecar {
         root.put("chainId", chainId);
         root.put("member", member);
         root.put("aboveHeight", aboveHeight);
+        root.put("aboveHash", HexUtil.encodeHexString(aboveHash));
         root.put("forkHeight", forkHeight);
         ObjectNode metaNode = root.putObject("meta");
         new TreeMap<>(meta).forEach((key, value) -> metaNode.put(key, HexUtil.encodeHexString(value)));
@@ -290,7 +340,8 @@ final class ResyncSidecar {
             throw new IllegalArgumentException("Invalid resync sidecar: no fork height");
         }
         return new ResyncSidecar(root.path("chainId").asText(), root.path("member").asText(),
-                root.path("aboveHeight").asLong(), root.path("forkHeight").asLong(), meta, observations, cursors);
+                root.path("aboveHeight").asLong(), hex(root.path("aboveHash")), root.path("forkHeight").asLong(),
+                meta, observations, cursors);
     }
 
     private static byte[] hex(JsonNode node) {

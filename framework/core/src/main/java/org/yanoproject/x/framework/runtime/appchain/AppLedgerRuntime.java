@@ -4522,11 +4522,16 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             verifyTipCert(ledgerStore, height -> AppChainEngine.consensusContextDigest(config, group, genesisId,
                     consensusProfile, observerProfileDigest, observationProfileDigest, height));
             verifyCutoverMarker(ledgerStore, marker);
+            boolean sidecarPresent = Files.exists(ResyncSidecar.pathFor(Path.of(ledgerPath)));
             if (restored != null && !restored.legacyMarker()) {
                 // ADR-068 §8 first start, after verify and bind: discard the donor's records and import this
                 // member's own from its sidecar, in one batch, before the verified marker.
-                importResyncSidecar(ledgerStore);
-            } else if (ResyncSidecar.read(Path.of(ledgerPath)) != null) {
+                importResyncSidecar(ledgerStore, restored);
+            } else if (restored != null && sidecarPresent) {
+                throw new IllegalStateException("App-chain '" + config.chainId() + "': a resync sidecar "
+                        + ResyncSidecar.pathFor(Path.of(ledgerPath)) + " sits beside a store an earlier build "
+                        + "restored; this restore would ignore it. Copy the snapshot into place again");
+            } else if (sidecarPresent) {
                 log.warn("App-chain '{}': a resync sidecar {} sits beside a store that is not being restored; it is "
                         + "ignored", config.chainId(), ResyncSidecar.pathFor(Path.of(ledgerPath)));
             }
@@ -5078,11 +5083,24 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     /**
      * ADR-068 §8: the restored store holds the donor's promises (its consensus and vote-lock records above the tip,
      * its observation journal) and its delivery progress. Replace them with this member's own records from the
-     * sidecar beside the store, when there is one. A sidecar for another chain or member, or one exported above
-     * the snapshot's tip, refuses the start.
+     * sidecar beside the store, when there is one. A sidecar for another chain or member, or one exported against
+     * another snapshot (another tip height or hash), refuses the start. A restore of this member's own snapshot keeps
+     * its records: nothing is discarded or imported.
      */
-    private void importResyncSidecar(AppLedgerStore ledgerStore) {
+    private void importResyncSidecar(AppLedgerStore ledgerStore, SnapshotManifest.PreOpen restored) {
         Path storeDir = Path.of(ledgerPath);
+        if (restored.manifest().path("signerKey").asText("").equalsIgnoreCase(signer.publicKeyHex())) {
+            // This member's own snapshot: its records are its own promises. Keep them; nothing to discard.
+            if (Files.exists(ResyncSidecar.pathFor(storeDir))) {
+                throw new IllegalStateException("App-chain '" + config.chainId() + "': this is a restore of this "
+                        + "member's own snapshot, which keeps its records; the resync sidecar "
+                        + ResyncSidecar.pathFor(storeDir) + " would be ignored. Remove it, or restore a donor's "
+                        + "snapshot");
+            }
+            log.info("App-chain '{}': restored this member's own snapshot at height {}; its records are kept",
+                    config.chainId(), ledgerStore.tipHeight());
+            return;
+        }
         ResyncSidecar sidecar;
         try {
             sidecar = ResyncSidecar.read(storeDir);
@@ -5096,8 +5114,10 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                     ? "it was exported for chain '" + sidecar.chainId + "'"
                     : !sidecar.member.equalsIgnoreCase(signer.publicKeyHex())
                     ? "it holds member " + sidecar.member + "'s records, not this node's (" + signer.publicKeyHex() + ")"
-                    : sidecar.aboveHeight > tip
-                    ? "it was exported above height " + sidecar.aboveHeight + ", past this snapshot's tip " + tip
+                    : sidecar.aboveHeight != tip || !java.util.Arrays.equals(sidecar.aboveHash,
+                    tip == 0 ? new byte[0] : ledgerStore.tipHash())
+                    ? "it was exported against another snapshot (height " + sidecar.aboveHeight + "), not this one "
+                    + "(height " + tip + "); export it again against this snapshot"
                     : null;
             if (refusal != null) {
                 throw new IllegalStateException("App-chain '" + config.chainId() + "': refusing the resync sidecar "
@@ -5106,11 +5126,17 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
         ResyncSidecar.apply(ledgerStore, tip, sidecar);
         afterResyncImport.run();
-        log.info("App-chain '{}': restored store at height {}: the donor's records above it discarded{}",
-                config.chainId(), tip, sidecar == null ? " (no resync sidecar)"
-                        : "; this member's own imported (" + sidecar.meta.size() + " consensus records, "
-                        + sidecar.observations.size() + " observation journal entries, "
-                        + sidecar.sinkCursors.size() + " sink cursors)");
+        if (sidecar == null) {
+            log.warn("App-chain '{}': restored a donor's snapshot at height {} with no resync sidecar at {}: the "
+                    + "donor's records above it were discarded and none of this member's were imported. A member "
+                    + "that was stranded must export its sidecar before its store is replaced", config.chainId(),
+                    tip, ResyncSidecar.pathFor(storeDir));
+        } else {
+            log.info("App-chain '{}': restored store at height {}: the donor's records above it discarded; this "
+                            + "member's own imported ({} consensus records, {} observation journal entries, {} sink "
+                            + "cursors)", config.chainId(), tip, sidecar.meta.size(), sidecar.observations.size(),
+                    sidecar.sinkCursors.size());
+        }
     }
 
     /** The marker as last read: the startup copy, or a fresh read for limits needed before start. */
