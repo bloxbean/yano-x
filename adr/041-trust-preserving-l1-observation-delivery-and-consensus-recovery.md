@@ -576,13 +576,19 @@ The safe-proposal rule must:
 A member may vote again in a higher certified view only under the cross-view locking rule. Old
 safety evidence is retained rather than deleted.
 
-**Amendment (2026-12-08): no commit after a higher-view timeout.** A member does not commit in view
-v after durably timing out any higher view at that height. A timeout may carry no prepared
-certificate, so a NewView built on it can admit a fresh value; a commit in an earlier view could then
-finalize a second value. The rule covers every higher view, not only v + 1: a member whose view
-install was lost restarts in an earlier view than the one it timed out. Each member therefore
-persists, in the same synchronous write as each timeout, the highest view it has timed out toward at
-that height, and persists a view install synchronously before it leaves its old view.
+**Amendment (2026-12-08): no commit vote after a higher-view timeout.** A member does not sign a
+commit vote in view v after durably timing out toward any higher view at that height; it still
+finalizes from a quorum of other members' commits. A timeout may carry no prepared certificate, so a
+NewView built on it can admit a fresh value; a commit in an earlier view could then finalize a second
+value. The rule covers every higher view, not only v + 1: a member whose view install was lost
+restarts in an earlier view than the one it timed out toward. Each member therefore persists, in the
+same synchronous write as each timeout, the highest view it has timed out toward at that height, and
+persists a view install synchronously before it leaves its old view.
+
+A member that has installed a view answers a timeout toward that view or an earlier one with its
+stored NewView certificate, at most once per round timeout, so a member that missed the NewView can
+still catch up. A leader whose new view requires a prepared value it does not hold (matched by value
+hash) does not propose a fresh value; it times out like a follower.
 
 ### 9.2 Durable observation journal
 
