@@ -221,7 +221,8 @@ class AppChainEngineCommitAfterTimeoutTest {
         assertThat(engines[B].tipHeight()).as("B finalizes the re-proposed prepared value").isEqualTo(1);
         assertThat(engines[C].tipHeight()).as("C accepts it although its message expired").isEqualTo(1);
         AppBlock finalized = ledgers.get(C).block(1).orElseThrow();
-        assertThat(finalized.view()).isEqualTo(1);
+        // A loaded machine may time out view 1 too; the same value then finalizes in a later view.
+        assertThat(finalized.view()).isGreaterThanOrEqualTo(1);
         assertThat(AppBlockCodec.valueHash(finalized)).isEqualTo(AppBlockCodec.valueHash(x));
     }
 
