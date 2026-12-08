@@ -911,6 +911,15 @@ public final class AppChainEngine implements AutoCloseable {
             // finalizes, and never VOTE for a competing block.
             Optional<AppLedgerStore.PrepareVoteLock> existingLock =
                     ledger.prepareVoteLock(height);
+            if (existingLock.isPresent() && existingLock.get().view() > currentView) {
+                // This member already voted in a later view at this height (its view install was lost, or a resync
+                // restored the lock without it). It never leads a fresh value below that view: it times out like a
+                // follower until the view catches up, as the follower and re-proposal paths refuse.
+                if (System.currentTimeMillis() - heightStartedAt > currentRoundTimeoutMs()) {
+                    broadcastTimeout(height, currentView + 1);
+                }
+                return;
+            }
             if (existingLock.isPresent() && existingLock.get().view() == currentView) {
                 regossipLockedProposal(height, existingLock.get().blockHash());
                 if (System.currentTimeMillis() - heightStartedAt > currentRoundTimeoutMs()) {
@@ -2041,6 +2050,17 @@ public final class AppChainEngine implements AutoCloseable {
             }
             return;
         }
+        CertifiedConsensusCodec.Timeout durable = durableOwnTimeout(height, targetView);
+        if (durable != null) {
+            // Signed before a restart or a resync: send those exact bytes again; never sign a second timeout for
+            // this height and target view.
+            collected.put(signer.publicKeyHex(),
+                    new CertifiedConsensusCodec.SignedTimeout(signer.publicKey(), durable));
+            broadcast.apply(ConsensusCodec.TOPIC_TIMEOUT, CertifiedConsensusCodec.encodeTimeout(durable));
+            ownTimeoutSentAt = System.currentTimeMillis();
+            maybeInstallNewView(height, targetView);
+            return;
+        }
         byte[] prepared = highestPreparedEvidence(height);
         byte[] context = consensusContextProvider.apply(height);
         byte[] digest = CertifiedConsensusCodec.timeoutSigningDigest(
@@ -2062,6 +2082,20 @@ public final class AppChainEngine implements AutoCloseable {
                 CertifiedConsensusCodec.encodeTimeout(timeout));
         ownTimeoutSentAt = System.currentTimeMillis();
         maybeInstallNewView(height, targetView);
+    }
+
+    /** This member's durable signed timeout for {@code (height, targetView)}, or null when it has none. */
+    private CertifiedConsensusCodec.Timeout durableOwnTimeout(long height, long targetView) {
+        byte[] stored = ledger.metaBytes(timeoutKey(height, targetView));
+        if (stored == null) {
+            return null;
+        }
+        try {
+            CertifiedConsensusCodec.Timeout timeout = CertifiedConsensusCodec.decodeTimeout(stored);
+            return timeout.height() == height && timeout.targetView() == targetView ? timeout : null;
+        } catch (RuntimeException undecodable) {
+            return null; // only a record that is not one; a valid one is never replaced
+        }
     }
 
     private byte[] highestPreparedEvidence(long height) {
