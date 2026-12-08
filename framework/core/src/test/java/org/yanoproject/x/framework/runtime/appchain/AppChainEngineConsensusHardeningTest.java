@@ -25,7 +25,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -56,6 +58,10 @@ import static org.mockito.Mockito.verify;
  * NewView may move a member past the future-view lead limit; a failed install completed by the member's own vote
  * is retried; and a failed finalized-block write keeps the member's view.
  *
+ * <p>And from the next review: a commit that fails after its durable write still moves the member to the next
+ * height; a member re-sends its installed NewView with its own timeout; the startup timeout scan is paged; and a
+ * leader re-proposes the certified value from its vote-locked proposal when it never received the prepared value.
+ *
  * <p>Three engines share an in-memory network whose deliveries each test chooses. A (sorted first) is the fixed
  * view-0 proposer, so B leads view 1 and C leads view 2.
  */
@@ -83,6 +89,10 @@ class AppChainEngineConsensusHardeningTest {
     private final AtomicLong sequence = new AtomicLong(1_000);
     private Set<String> members;
     private long blockMaxBytes;
+    /** Plugin settings every engine is created with. */
+    private Map<String, String> pluginSettings = Map.of();
+    /** Members whose next block commit fails right after its durable write, as a failed verification would. */
+    private final Set<Integer> failAfterDurableWrite = ConcurrentHashMap.newKeySet();
 
     @AfterEach
     void tearDown() throws Exception {
@@ -202,7 +212,7 @@ class AppChainEngineConsensusHardeningTest {
     @Test
     void leaderWithoutThePreparedValueDoesNotProposeAndTheViewAdvances() throws Exception {
         startGroup();
-        proposeAndPrepare(); // only A holds the prepared certificate and its value
+        proposeAndPrepareWith(C); // only A holds the prepared certificate and its value; B never saw X
         timeOutToward(A, 1);
         timeOutToward(C, 1);
         deliver(A, B, ConsensusCodec.TOPIC_TIMEOUT);
@@ -211,6 +221,7 @@ class AppChainEngineConsensusHardeningTest {
         await("B and C install view 1", () -> currentView(B) == 1 && currentView(C) == 1);
         assertThat(ledgers.get(B).metaBytes("consensus_prepared_value_1"))
                 .as("B, the view-1 leader, never received the prepared value").isNull();
+        assertThat(ledgers.get(B).voteLockEnvelope(1)).as("nor voted for it").isEmpty();
         pools[B].add(message(signers.get(B), "a fresh value", 2));
         int sinceInstall = outbox.get(B).size();
 
@@ -247,7 +258,7 @@ class AppChainEngineConsensusHardeningTest {
     @Test
     void leaderHoldingABodyOfAnotherValueDoesNotProposeAndTimesOut() throws Exception {
         startGroup();
-        AppBlock x = proposeAndPrepare();
+        AppBlock x = proposeAndPrepareWith(C); // B holds no vote lock on X to fall back to
         AppBlock other = new AppBlock(AppBlock.BLOCK_VERSION, CHAIN, 1, x.consensusContextDigest(), 0, x.prevHash(),
                 x.l1Slot(), x.l1BlockHash(), x.timestamp() + 1, x.messagesRoot(), x.stateRoot(), x.messages(),
                 x.proposer(), new byte[0], FinalityCert.empty());
@@ -368,6 +379,110 @@ class AppChainEngineConsensusHardeningTest {
         assertThat(ledgers.get(C).block(1).orElseThrow().messages()).isEqualTo(y.messages());
     }
 
+
+    /** A commit that fails after its durable write still moves the member to the next height (finalize path). */
+    @Test
+    void commitFailingAfterItsDurableWriteStillMovesTheMemberToTheNextHeight() throws Exception {
+        AppBlock y = reachViewOneWithACommitQuorumAtB();
+        failAfterDurableWrite.add(C);
+        deliverLast(B, C, ConsensusCodec.TOPIC_COMMIT); // C holds a commit quorum; the write lands, then fails
+        verify(loggers[C], timeout(5_000)).error(eq(CONSUMED_ERROR), eq(ConsensusCodec.TOPIC_COMMIT), any());
+        assertThat(engines[C].tipHeight()).isEqualTo(1);
+        assertThat(ledgers.get(C).tipHash()).isEqualTo(AppBlockCodec.blockHash(ledgers.get(B).block(1).orElseThrow()));
+        assertThat(currentView(C)).as("C leaves height 1's view 1").isZero();
+        assertThat(pools[C].size()).as("y left C's pool").isZero();
+        finalizeHeightTwoWithAAndC();
+        assertThat(ledgers.get(C).block(1).orElseThrow().messages()).isEqualTo(y.messages());
+    }
+
+    /** A commit that fails after its durable write still moves the member to the next height (catch-up path). */
+    @Test
+    void catchUpCommitFailingAfterItsDurableWriteStillMovesTheMemberToTheNextHeight() throws Exception {
+        reachViewOneWithACommitQuorumAtB();
+        failAfterDurableWrite.add(C);
+        engines[C].onCertifiedBlocks(List.of(AppBlockCodec.serialize(ledgers.get(B).block(1).orElseThrow())));
+        await("C's durable tip is block 1", () -> engines[C].tipHeight() == 1);
+        assertThat(failAfterDurableWrite).as("the fault fired").isEmpty();
+        await("C leaves height 1's view 1", () -> currentView(C) == 0);
+        finalizeHeightTwoWithAAndC();
+    }
+
+    /** A member re-sends its installed NewView with its own timeout, so an idle laggard past the lead catches up. */
+    @Test
+    void idleLaggardBeyondTheLeadInstallsTheNewViewResentWithATimeout() throws Exception {
+        // All views time out after one base round timeout, and a member accepts a lone vote one view ahead only.
+        pluginSettings = Map.of("consensus.max-future-view-lead", "1", "consensus.timeout-max-exponent", "0");
+        startGroup();
+        pools[A].add(message(signers.get(A), "a", 1)); // an idle leader never times out; A's view-0 round does
+        installTogether(A, C, 1);
+        installTogether(A, C, 2);
+        stop(A);
+        // B has no work and sends nothing; it never received a NewView. C leads view 2 and times out toward 3.
+        pools[C].add(message(signers.get(C), "c", 1));
+        awaitProposal(C);
+        timeOutToward(C, 3);
+        deliverLast(C, B, ConsensusCodec.TOPIC_TIMEOUT);
+        assertThat(currentView(B)).as("B drops a lone vote beyond its lead").isZero();
+        int newViews = count(C, ConsensusCodec.TOPIC_NEW_VIEW);
+        await("C re-sends its view-2 NewView with its timeout", () -> {
+            engines[C].proposeTick();
+            return count(C, ConsensusCodec.TOPIC_NEW_VIEW) > newViews;
+        });
+        deliverLast(C, B, ConsensusCodec.TOPIC_NEW_VIEW);
+        await("B installs view 2", () -> currentView(B) == 2);
+
+        // C timed out view 2, so the height finalizes in view 4, which B leads (A leads view 3 and is down).
+        timeOutToward(B, 3);
+        deliverLast(C, B, ConsensusCodec.TOPIC_TIMEOUT);
+        deliverLast(B, C, ConsensusCodec.TOPIC_TIMEOUT);
+        await("B and C install view 3", () -> currentView(B) == 3 && currentView(C) == 3);
+        installTogether(B, C, 4);
+        pools[B].add(message(signers.get(B), "b", 1));
+        AppBlock block = awaitProposal(B);
+        assertThat(block.view()).isEqualTo(4);
+        finalizeLeaderProposalWith(B, C);
+        assertThat(ledgers.get(C).block(1).orElseThrow().messages()).isEqualTo(block.messages());
+    }
+
+    /** The startup scan of the own timeout records is paged and keeps the highest target across pages. */
+    @Test
+    void ownTimeoutScanPagesPastItsPageSize() throws Exception {
+        startGroup();
+        AppLedgerStore ledger = ledgers.get(C);
+        for (long target = 1; target <= 7; target++) {
+            ledger.metaPutBytesSync(ownTimeoutKey(C, target), new byte[] {1});
+        }
+        ledger.metaPutBytesSync(ownTimeoutKey(B, 9), new byte[] {1}); // another member's key is not counted
+        ledger.metaPutBytesSync(ownHighWaterKey(C), new byte[Long.BYTES]);
+        assertThat(AppChainEngine.highestOwnTimeoutTarget(ledger, 1, signers.get(C).publicKeyHex(), 2))
+                .isEqualTo(7L);
+        assertThat(AppChainEngine.highestOwnTimeoutTarget(ledger, 1, signers.get(C).publicKeyHex(), 1))
+                .isEqualTo(7L);
+        assertThat(AppChainEngine.highestOwnTimeoutTarget(ledger, 2, signers.get(C).publicKeyHex(), 2)).isZero();
+    }
+
+    /** A leader holding only its vote lock on the certified value re-proposes it while the value's holder is down. */
+    @Test
+    void leaderHoldingOnlyItsVoteLockReProposesTheCertifiedValue() throws Exception {
+        startGroup();
+        AppBlock x = proposeAndPrepare(); // B and C voted for X; only A holds its prepared certificate and value
+        timeOutToward(A, 1);
+        timeOutToward(C, 1);
+        deliver(A, B, ConsensusCodec.TOPIC_TIMEOUT);
+        deliver(C, B, ConsensusCodec.TOPIC_TIMEOUT);
+        deliver(A, C, ConsensusCodec.TOPIC_TIMEOUT);
+        await("B and C install view 1", () -> currentView(B) == 1 && currentView(C) == 1);
+        stop(A);
+        assertThat(ledgers.get(B).metaBytes("consensus_prepared_value_1")).isNull();
+        assertThat(ledgers.get(B).voteLockEnvelope(1)).isPresent();
+
+        AppBlock proposed = awaitProposal(B);
+        assertThat(proposed.view()).isEqualTo(1);
+        assertThat(AppBlockCodec.valueHash(proposed)).isEqualTo(AppBlockCodec.valueHash(x));
+        finalizeLeaderProposalWith(B, C);
+        assertThat(ledgers.get(C).block(1).orElseThrow().messages()).isEqualTo(x.messages());
+    }
+
     // ------------------------------------------------------------------
 
     /**
@@ -401,6 +516,69 @@ class AppChainEngineConsensusHardeningTest {
         await("C installs view 2", () -> currentView(C) == 2);
         assertThat(storedPreparedValue(C).view()).as("C holds only the view-0 body").isZero();
         return x;
+    }
+
+    /**
+     * B and C install view 1; B proposes y, both prepare and commit, and B finalizes height 1 from both commits. C
+     * holds the prepared certificate and its own commit but not B's.
+     */
+    private AppBlock reachViewOneWithACommitQuorumAtB() throws Exception {
+        startGroup();
+        installTogether(B, C, 1);
+        pools[B].add(message(signers.get(B), "y", 1));
+        pools[C].add(message(signers.get(B), "y", 1));
+        AppBlock y = awaitProposal(B);
+        int fromC = outbox.get(C).size();
+        deliverLast(B, C, ConsensusCodec.TOPIC_PROPOSE);
+        await("C prepares", () -> topicsSince(C, fromC).contains(ConsensusCodec.TOPIC_PREPARE));
+        deliverLast(C, B, ConsensusCodec.TOPIC_PREPARE);
+        await("B forms the prepared certificate and commits", () -> topics(B).contains(ConsensusCodec.TOPIC_COMMIT));
+        deliverLast(B, C, ConsensusCodec.TOPIC_PREPARED);
+        await("C commits", () -> topicsSince(C, fromC).contains(ConsensusCodec.TOPIC_COMMIT));
+        deliverLast(C, B, ConsensusCodec.TOPIC_COMMIT);
+        await("B finalizes", () -> engines[B].tipHeight() == 1);
+        assertThat(currentView(C)).isEqualTo(1L);
+        return y;
+    }
+
+    /** A catches up to height 1, then proposes height 2 to C alone, and both finalize it. */
+    private void finalizeHeightTwoWithAAndC() throws Exception {
+        engines[A].onCertifiedBlocks(List.of(AppBlockCodec.serialize(ledgers.get(B).block(1).orElseThrow())));
+        await("A catches up to height 1", () -> engines[A].tipHeight() == 1);
+        pools[A].add(message(signers.get(A), "z", 1));
+        AppBlock z = awaitProposal(A);
+        assertThat(z.height()).isEqualTo(2);
+        finalizeLeaderProposalWith(A, C);
+        assertThat(engines[C].tipHeight()).isEqualTo(2);
+    }
+
+    /** {@code leader}'s last proposal reaches {@code follower} only; the two of them finalize it. */
+    private void finalizeLeaderProposalWith(int leader, int follower) throws Exception {
+        long height = engines[leader].tipHeight() + 1;
+        int fromLeader = outbox.get(leader).size();
+        int fromFollower = outbox.get(follower).size();
+        deliverLast(leader, follower, ConsensusCodec.TOPIC_PROPOSE);
+        await("the follower prepares",
+                () -> topicsSince(follower, fromFollower).contains(ConsensusCodec.TOPIC_PREPARE));
+        deliverLast(follower, leader, ConsensusCodec.TOPIC_PREPARE);
+        await("the leader forms the prepared certificate and commits",
+                () -> topicsSince(leader, fromLeader).contains(ConsensusCodec.TOPIC_COMMIT));
+        deliverLast(leader, follower, ConsensusCodec.TOPIC_PREPARED);
+        await("the follower commits", () -> topicsSince(follower, fromFollower).contains(ConsensusCodec.TOPIC_COMMIT));
+        deliverLast(follower, leader, ConsensusCodec.TOPIC_COMMIT);
+        deliverLast(leader, follower, ConsensusCodec.TOPIC_COMMIT);
+        await("both finalize height " + height,
+                () -> engines[leader].tipHeight() == height && engines[follower].tipHeight() == height);
+        assertThat(ledgers.get(follower).tipHash()).isEqualTo(ledgers.get(leader).tipHash());
+    }
+
+    /** {@code first} and {@code second} time out toward {@code view} and exchange their votes, installing it. */
+    private void installTogether(int first, int second, long view) throws InterruptedException {
+        timeOutToward(first, view);
+        timeOutToward(second, view);
+        deliverLast(first, second, ConsensusCodec.TOPIC_TIMEOUT);
+        deliverLast(second, first, ConsensusCodec.TOPIC_TIMEOUT);
+        await("view " + view + " installs", () -> currentView(first) == view && currentView(second) == view);
     }
 
     /**
@@ -449,6 +627,22 @@ class AppChainEngineConsensusHardeningTest {
     private void stop(int member) throws Exception {
         engines[member].close();
         engines[member].closeCompletion().toCompletableFuture().get(5, TimeUnit.SECONDS);
+    }
+
+    /** A proposes X to {@code follower} only, which prepares; A forms the prepared certificate and commits. */
+    private AppBlock proposeAndPrepareWith(int follower) throws Exception {
+        pools[A].add(message(signers.get(A), "x", 1));
+        engines[A].proposeTick();
+        await("A proposes", () -> topics(A).contains(ConsensusCodec.TOPIC_PROPOSE));
+        deliver(A, follower, ConsensusCodec.TOPIC_PROPOSE);
+        await("the follower prepares", () -> topics(follower).contains(ConsensusCodec.TOPIC_PREPARE));
+        deliver(follower, A, ConsensusCodec.TOPIC_PREPARE);
+        await("A forms the prepared certificate and commits",
+                () -> topics(A).contains(ConsensusCodec.TOPIC_PREPARED)
+                        && topics(A).contains(ConsensusCodec.TOPIC_COMMIT));
+        return AppBlockCodec.deserializeCanonical(outbox.get(A).stream()
+                .filter(envelope -> ConsensusCodec.TOPIC_PROPOSE.equals(envelope.getTopic())).findFirst()
+                .orElseThrow().getBody(), blockMaxBytes);
     }
 
     /** A proposes X; B and C prepare; A forms the prepared certificate from A and B and commits. */
@@ -552,7 +746,14 @@ class AppChainEngineConsensusHardeningTest {
                 .sorted((left, right) -> left.publicKeyHex().compareTo(right.publicKeyHex())).toList());
         members = new HashSet<>(signers.stream().map(AppMessageSigner::publicKeyHex).toList());
         for (int member = 0; member < 3; member++) {
-            ledgers.add(new AppLedgerStore(directory.resolve("ledger-" + member).toString(), mock(Logger.class)));
+            int self = member;
+            ledgers.add(new AppLedgerStore(directory.resolve("ledger-" + member).toString(), mock(Logger.class),
+                    TestStateCommitments.MPF, point -> {
+                        if (point == StateCommitFaultInjector.FaultPoint.AFTER_DURABLE_WRITE
+                                && failAfterDurableWrite.remove(self)) {
+                            throw new IllegalStateException("commit verification failed");
+                        }
+                    }));
             createEngine(member);
         }
     }
@@ -565,6 +766,7 @@ class AppChainEngineConsensusHardeningTest {
                 .proposerKeyHex(signers.get(A).publicKeyHex())
                 .threshold(2)
                 .stateCommitmentIdentity(TestStateCommitments.MPF)
+                .pluginSettings(pluginSettings)
                 .build();
         blockMaxBytes = config.blockMaxBytes();
         pools[member] = new AppMsgPool(100);
