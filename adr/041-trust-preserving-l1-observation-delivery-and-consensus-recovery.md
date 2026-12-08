@@ -587,8 +587,11 @@ persists a view install synchronously before it leaves its old view.
 
 A member that has installed a view answers a timeout toward that view or an earlier one with its
 stored NewView certificate, at most once per round timeout, so a member that missed the NewView can
-still catch up. A leader whose new view requires a prepared value it does not hold (matched by value
-hash) does not propose a fresh value; it times out like a follower.
+still catch up. It also re-sends that NewView whenever it re-sends its own timeout, under the same
+limit: a member behind by more than the future-view lead drops the timeout, and if it has no work it
+sends no stale timeout to answer. A leader whose new view requires a prepared value takes it from its
+stored prepared value or, failing that, from the proposal it vote-locked, matching either by value
+hash. A leader that holds neither does not propose a fresh value; it times out like a follower.
 
 ### 9.2 Durable observation journal
 
