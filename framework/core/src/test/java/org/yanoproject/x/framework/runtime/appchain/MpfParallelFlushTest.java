@@ -27,7 +27,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.SplittableRandom;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -198,9 +200,9 @@ class MpfParallelFlushTest {
             }
             byte[] committedRoot = commit(ledger, base);
 
-            // The store refuses a worker's first read: the batch fails, and the loop on the caller succeeds.
+            // One read of a root child fails, on whichever thread updates that subtree: the batch fails, and the
+            // per-key loop from the flush's starting root succeeds.
             FlakyStore store = new FlakyStore(ledger.mpfNodeStore());
-            store.workerFailures.set(1);
             MpfAuthenticatedStateBackend backend = new MpfAuthenticatedStateBackend(ledger, store,
                     ledger.stateCommitmentIdentity(), StateCommitFaultInjector.NONE);
             backend.useParallelExecution(pool);
@@ -211,9 +213,10 @@ class MpfParallelFlushTest {
             }
             candidate.delete(bytes("k1"));
             reference.delete(bytes("k1"));
+            store.failOnce(path(ledger, committedRoot, bytes("k3")).get(1)); // k3's root child
             assertThat(candidate.stateRoot()).isEqualTo(reference.getRootHash());
-            assertThat(store.workerFailures.get()).as("a worker read was refused").isZero();
-            assertThat(store.workerReads.get()).isPositive();
+            assertThat(store.failed.get()).as("the one-shot read failure fired").isTrue();
+            assertThat(backend.flushFallbacks()).isEqualTo(1);
             candidate.discard();
 
             // A store that fails on every thread: the flush throws, keeps every write, and a retry agrees.
@@ -231,6 +234,45 @@ class MpfParallelFlushTest {
             assertThat(failing.stateRoot()).isEqualTo(expected.getRootHash());
             failing.discard();
             assertThat(ledger.stateRoot()).isEqualTo(committedRoot);
+        }
+    }
+
+    /**
+     * Two keys whose hashed paths share their first nibble make an extension root, so the batch runs the per-key loop
+     * itself. A read failure on the second key's leaf leaves that loop part way; the fallback restores the flush's
+     * starting root and replays both final values.
+     */
+    @Test
+    void aBatchFailingPartWayThroughItsOwnLoopFallsBackFromTheStartingRoot(@TempDir Path directory) {
+        byte[] first = bytes("k0");
+        byte[] second = bytes("k2");
+        assertThat(firstNibble(first)).as("an extension root").isEqualTo(firstNibble(second));
+        try (AppLedgerStore ledger = open(directory);
+             ParallelExecution pool = new ParallelExecution(4)) {
+            CandidateState base = begin(ledger);
+            base.put(first, bytes("a"));
+            base.put(second, bytes("b"));
+            byte[] committedRoot = commit(ledger, base);
+
+            FlakyStore store = new FlakyStore(ledger.mpfNodeStore());
+            MpfAuthenticatedStateBackend backend = new MpfAuthenticatedStateBackend(ledger, store,
+                    ledger.stateCommitmentIdentity(), StateCommitFaultInjector.NONE);
+            backend.useParallelExecution(pool);
+            CandidateState candidate = backend.beginCandidate(1, committedRoot, 2);
+            candidate.put(first, bytes("a2"));
+            candidate.put(second, bytes("b2"));
+            List<byte[]> secondPath = path(ledger, committedRoot, second);
+            store.failOnce(secondPath.getLast()); // the second key's durable leaf
+
+            MpfTrie serial = new MpfTrie(new MapNodeStore());
+            serial.put(first, bytes("a2"));
+            serial.put(second, bytes("b2"));
+            assertThat(candidate.stateRoot()).isEqualTo(serial.getRootHash());
+            assertThat(store.failed.get()).isTrue();
+            assertThat(backend.flushFallbacks()).isEqualTo(1);
+            assertThat(candidate.get(first)).hasValue(bytes("a2"));
+            assertThat(candidate.get(second)).hasValue(bytes("b2"));
+            candidate.discard();
         }
     }
 
@@ -416,29 +458,52 @@ class MpfParallelFlushTest {
         return out.toArray(new byte[0][]);
     }
 
-    /** Fails reads: {@code readsLeft} counts down on every thread; {@code workerFailures} refuses worker reads. */
+    /** Fails reads: {@code readsLeft} counts down on every thread; {@link #failOnce} fails one node's next read. */
     private static final class FlakyStore extends RocksDbNodeStore {
         final AtomicInteger readsLeft = new AtomicInteger(Integer.MAX_VALUE);
-        final AtomicInteger workerFailures = new AtomicInteger();
-        final AtomicInteger workerReads = new AtomicInteger();
+        final AtomicReference<String> failNode = new AtomicReference<>();
+        final AtomicBoolean failed = new AtomicBoolean();
 
         FlakyStore(RocksDbNodeStore durable) {
             super(durable.db(), durable.nodesHandle(), durable.keyPrefixer());
         }
 
+        void failOnce(byte[] nodeHash) {
+            failNode.set(HexFormat.of().formatHex(nodeHash));
+        }
+
         @Override
         public byte[] get(byte[] key) {
-            if (Thread.currentThread().getName().startsWith("appchain-parallel-")) {
-                workerReads.incrementAndGet();
-                if (workerFailures.getAndUpdate(n -> n > 0 ? n - 1 : n) > 0) {
-                    throw new IllegalStateException("worker read refused");
-                }
+            String target = failNode.get();
+            if (target != null && target.equals(HexFormat.of().formatHex(key)) && failNode.compareAndSet(target, null)) {
+                failed.set(true);
+                throw new IllegalStateException("node read refused once");
             }
             if (readsLeft.getAndUpdate(n -> n == Integer.MAX_VALUE ? n : n - 1) <= 0) {
                 throw new IllegalStateException("node store unavailable");
             }
             return super.get(key);
         }
+    }
+
+    /** The durable node hashes read, in order, to look {@code key} up from {@code root}: the root first. */
+    private static List<byte[]> path(AppLedgerStore ledger, byte[] root, byte[] key) {
+        RocksDbNodeStore durable = ledger.mpfNodeStore();
+        List<byte[]> read = new ArrayList<>();
+        NodeStore recording = new NodeStore() {
+            @Override public byte[] get(byte[] hash) {
+                read.add(hash.clone());
+                return durable.get(hash);
+            }
+            @Override public void put(byte[] hash, byte[] value) { throw new UnsupportedOperationException(); }
+            @Override public void delete(byte[] hash) { throw new UnsupportedOperationException(); }
+        };
+        assertThat(new MpfTrie(recording, root).get(key)).isNotNull();
+        return read;
+    }
+
+    private static int firstNibble(byte[] key) {
+        return (Blake2bUtil.blake2bHash256(key)[0] >> 4) & 0x0f;
     }
 
     private static AppLedgerStore open(Path directory) {

@@ -29,6 +29,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.StampedLock;
 
 /** CCL MPF adapter with side-effect-free candidates and external-batch preparation. */
@@ -46,6 +47,9 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
     private final Set<ExportLease> leases = ConcurrentHashMap.newKeySet();
     /** The node's parallel-execution pool (ADR-067 D11); a candidate keeps the one it was opened with. */
     private volatile ParallelExecution parallel = ParallelExecution.SERIAL;
+    /** Flushes applied as one batch, and batches that failed and were replayed by the per-key loop (D7). */
+    private final AtomicLong batchFlushes = new AtomicLong();
+    private final AtomicLong flushFallbacks = new AtomicLong();
 
     MpfAuthenticatedStateBackend(
             AppLedgerStore ledger,
@@ -79,6 +83,16 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
      */
     void useParallelExecution(ParallelExecution parallel) {
         this.parallel = Objects.requireNonNull(parallel, "parallel");
+    }
+
+    /** Flushes applied as one batch so far. */
+    long batchFlushes() {
+        return batchFlushes.get();
+    }
+
+    /** Batch flushes that failed and were replayed by the per-key loop so far. */
+    long flushFallbacks() {
+        return flushFallbacks.get();
     }
 
     @Override
@@ -494,8 +508,9 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
          * <p>With parallel execution on (ADR-067 D14) the writes go to the trie as one batch: the subtrees under the
          * root's children are updated on the node's pool, the calling thread included, and their new nodes are written
          * to the overlay in nibble order. The overlay declares concurrent reads (it receives no writes while the
-         * subtrees are updated, and holds no thread-bound store session). When the batch fails, the trie keeps its root
-         * and the per-key loop runs from it with the same writes (D7).</p>
+         * subtrees are updated, and holds no thread-bound store session). When the batch fails, the fallback restores
+         * the root this flush started from and replays the buffered final values with the per-key loop (D7); applying
+         * final values again is idempotent, so the result is the same root.</p>
          */
         private void flush() {
             if (pending.isEmpty()) {
@@ -523,12 +538,16 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
                         ? MpfTrie.Mutation.delete(key)
                         : MpfTrie.Mutation.put(key, write.getValue().clone()));
             }
+            byte[] startRoot = trie.getRootHash();
             try {
                 trie.applyBatch(batch, parallel.executor());
+                batchFlushes.incrementAndGet();
                 return true;
             } catch (RuntimeException failure) {
+                flushFallbacks.incrementAndGet();
                 log.warn("Parallel MPF flush of {} writes at height {} failed; applying them one by one",
                         batch.size(), targetHeight, failure);
+                trie.setRootHash(startRoot);
                 return false;
             }
         }

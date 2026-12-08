@@ -1124,6 +1124,18 @@ nodes, size by each node's share: three nodes on 32 vCPUs have about 10 cores
 each, so `threads: 5` keeps a node inside its share. Roll a new value out to
 a minority of members first, and use `threads: 0` to go back.
 
+To watch it, each chain's `status` has a `parallelExecution` object
+(`threads`, `batchFlushes`, `flushFallbacks`, `workerTasks`,
+`rejectedTasks`), and the node exports the same values as
+`yano_appchain_parallel_threads`,
+`yano_appchain_parallel_flush_total{outcome="batch"|"fallback"}` and
+`yano_appchain_parallel_pool_tasks_total{outcome="worker"|"rejected"}`. A
+fallback means a batch failed and the block's writes were applied one key at a
+time instead; the result is the same, but a fallback count that grows with
+every block means the node gets no speed-up and should be investigated.
+`workerTasks` and `rejectedTasks` count the node-wide pool (a rejected task is
+work the block's own thread kept because no worker was idle).
+
 Current v1 `effects.*` consensus settings—including `result.signers`, caps,
 commitment mode and root/record algorithms—are immutable after chain launch.
 Machine activation is implemented, but framework-level effect-setting epochs
