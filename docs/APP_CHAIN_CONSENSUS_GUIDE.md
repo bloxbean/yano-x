@@ -166,6 +166,19 @@ leader from committed context on every node, so only that member proceeds:
 
 No pending messages → no block. An idle chain produces nothing.
 
+When a block commits while messages are still pooled, the view-0 leader of the
+next height runs these steps at once instead of waiting for its next tick
+(`block.propose-on-commit`, node-local, on by default; `block.min-interval-ms`
+can space such blocks by their timestamps). A backlog therefore drains in
+back-to-back blocks, each bounded by `block.max-bytes` and
+`block.max-messages`, while `block.interval-ms` stays the cadence of an idle or
+lightly loaded chain. This is only timing: members apply the same checks to
+the proposal whenever it arrives. No rule depends on the time since the parent
+block: a timestamp may equal its parent's, the skew bounds compare it with the
+voter's clock, and the L1 reference may repeat its parent's. A member that receives
+the next height's proposal before it has committed the current one holds it
+and handles it again as soon as that height commits.
+
 ### 4.2 Follower validation — every check, in order
 
 A member votes for a proposal only after ALL of:

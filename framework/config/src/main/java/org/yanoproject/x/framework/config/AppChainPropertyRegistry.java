@@ -264,6 +264,12 @@ public final class AppChainPropertyRegistry {
                 Long.toString(AppChainConfig.DEFAULT_BLOCK_INTERVAL_MS),
                 PropertyScope.CONSENSUS_SHARED, ChangePolicy.NEW_CHAIN_REQUIRED, true,
                 "Sequencer proposal interval in milliseconds"));
+        definitions.add(plain(AppChainPropertyKeys.BLOCK_PROPOSE_ON_COMMIT, PropertyType.BOOLEAN,
+                "true", PropertyScope.NODE_LOCAL, ChangePolicy.RESTART_REQUIRED, true,
+                "Propose the next block as soon as one commits while messages wait"));
+        definitions.add(bounded(AppChainPropertyKeys.BLOCK_MIN_INTERVAL_MS, PropertyType.LONG,
+                "0", 0L, 600_000L, PropertyScope.NODE_LOCAL, ChangePolicy.RESTART_REQUIRED,
+                "Earliest a block proposed on commit may follow its parent's timestamp"));
         definitions.add(bounded(AppChainPropertyKeys.BLOCK_MAX_MESSAGES,
                 PropertyType.INTEGER, Integer.toString(AppChainConfig.DEFAULT_MAX_BLOCK_MESSAGES),
                 null, (long) AppChainConfig.MAX_BLOCK_MESSAGES,

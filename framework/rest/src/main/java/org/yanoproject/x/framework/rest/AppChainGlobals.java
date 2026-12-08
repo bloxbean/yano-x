@@ -233,6 +233,7 @@ public class AppChainGlobals implements RuntimeGlobalsContributor {
                 "chain-id", "signing-key", "members", "peers",
                 "sequencer.proposer", "threshold",
                 "block.interval-ms", "block.max-messages", "block.max-bytes",
+                "block.propose-on-commit", "block.min-interval-ms",
                 "state-machine",
                 "max-message-bytes", "max-ttl-seconds", "default-ttl-seconds",
                 "anchor.enabled", "anchor.signing-key", "anchor.every-blocks",
@@ -270,11 +271,12 @@ public class AppChainGlobals implements RuntimeGlobalsContributor {
 
     private static final List<String> APP_CHAIN_DYNAMIC_PREFIXES = AppChainConfigParser.dynamicPrefixes();
 
-    /** Node-local accepted-message settings (ADR 008.1.1 I1.2b), forwarded only when set: the runtime has defaults. */
+    /** Node-local pool, re-sequencing and proposal-timing settings, forwarded only when set (runtime defaults). */
     void forwardAcceptedMessageKeys(Map<String, Object> globals) {
         for (String key : List.of(AppChainPropertyKeys.POOL_LOCAL_SUBMIT_LIMIT_PERCENT,
                 AppChainPropertyKeys.MESSAGE_RESEQUENCE_MAX_ATTEMPTS,
-                AppChainPropertyKeys.MESSAGE_RESEQUENCE_MAX_PER_COMMIT)) {
+                AppChainPropertyKeys.MESSAGE_RESEQUENCE_MAX_PER_COMMIT,
+                AppChainPropertyKeys.BLOCK_PROPOSE_ON_COMMIT, AppChainPropertyKeys.BLOCK_MIN_INTERVAL_MS)) {
             appConfig.getOptionalValue(key, String.class).ifPresent(value -> globals.put(key, value));
         }
     }
