@@ -23,7 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.SplittableRandom;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -281,13 +281,16 @@ class MpfCandidateWriteBufferTest {
                 reference.put(bytes("k" + i), bytes("v" + i));
             }
             byte[] committedRoot = commit(ledger, base);
-            AtomicBoolean failing = new AtomicBoolean();
+            // Reads left before the node store fails; MAX_VALUE means it never fails.
+            AtomicInteger readsLeft = new AtomicInteger(Integer.MAX_VALUE);
             RocksDbNodeStore durable = ledger.mpfNodeStore();
             RocksDbNodeStore flaky = new RocksDbNodeStore(durable.db(), durable.nodesHandle(),
                     durable.keyPrefixer()) {
                 @Override
                 public byte[] get(byte[] key) {
-                    if (failing.get()) throw new IllegalStateException("node store unavailable");
+                    if (readsLeft.getAndUpdate(n -> n == Integer.MAX_VALUE ? n : n - 1) <= 0) {
+                        throw new IllegalStateException("node store unavailable");
+                    }
                     return super.get(key);
                 }
             };
@@ -301,9 +304,10 @@ class MpfCandidateWriteBufferTest {
             }
             candidate.delete(bytes("k3"));
             reference.delete(bytes("k3"));
-            failing.set(true);
+            // Fail part-way through the flush, after some buffered entries have reached the trie.
+            readsLeft.set(5);
             assertThatThrownBy(candidate::stateRoot).hasStackTraceContaining("node store unavailable");
-            failing.set(false);
+            readsLeft.set(Integer.MAX_VALUE);
             assertThat(candidate.get(bytes("k4"))).hasValue(bytes("w4"));
             assertThat(candidate.get(bytes("k3"))).isEmpty();
             assertThat(candidate.stateRoot()).isEqualTo(reference.getRootHash());
@@ -312,9 +316,9 @@ class MpfCandidateWriteBufferTest {
             CandidateState abandoned = backend.beginCandidate(1, committedRoot, 2);
             candidate.discard();
             abandoned.put(bytes("k0"), bytes("never"));
-            failing.set(true);
+            readsLeft.set(0);
             assertThatThrownBy(abandoned::prepare).hasStackTraceContaining("node store unavailable");
-            failing.set(false);
+            readsLeft.set(Integer.MAX_VALUE);
             abandoned.discard();
             assertThat(ledger.tipHeight()).isEqualTo(1);
             assertThat(ledger.stateRoot()).isEqualTo(committedRoot);
