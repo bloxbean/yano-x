@@ -76,7 +76,8 @@ finality-cert-header-view = [
 
 finality-cert-certified-view = [
     scheme     : 1,                   ; Ed25519 signatures, certifying view = view
-    view       : uint,                ; > header view
+    view       : 1..9223372036854775807, ; > header view
+    ; signatures in ascending unsigned signer-byte order (scheme 0 keeps collection order)
     signatures : [ *32 cert-signature ] ; finalized >= 1
 ]
 

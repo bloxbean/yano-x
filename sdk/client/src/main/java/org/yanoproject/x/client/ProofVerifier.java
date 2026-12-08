@@ -355,14 +355,16 @@ public final class ProofVerifier {
 
     /**
      * ADR-068 D6: the view the certificate's signatures sign. Scheme 0 certifies the header view and
-     * carries no view; scheme 1 carries a view greater than the header view. Anything else is null.
+     * carries no view; scheme 1 carries a view greater than the header view and its signers in ascending
+     * order. Anything else is null.
      */
     private static Long certifyingView(AppChainClient.FinalityCertificate certificate, long headerView) {
         if (certificate.scheme() == AppChainClient.FinalityCertificate.SCHEME_HEADER_VIEW) {
             return certificate.view() == null ? headerView : null;
         }
         if (certificate.scheme() == AppChainClient.FinalityCertificate.SCHEME_CERTIFIED_VIEW) {
-            return certificate.view() != null && certificate.view() > headerView ? certificate.view() : null;
+            return certificate.view() != null && certificate.view() > headerView
+                    && certificate.canonicalSignerOrder() ? certificate.view() : null;
         }
         return null;
     }

@@ -1,5 +1,7 @@
 package org.yanoproject.x.framework.api.appchain;
 
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 
@@ -18,7 +20,7 @@ import java.util.Objects;
  *
  * @param scheme     {@link #SCHEME_ED25519} or {@link #SCHEME_ED25519_CERTIFIED_VIEW}
  * @param view       the certifying view for scheme 1; always 0 (not encoded) for any other scheme
- * @param signatures member signatures, deduplicated by signer
+ * @param signatures member signatures, deduplicated by signer; scheme 1 orders them by unsigned signer bytes
  */
 public record FinalityCert(int scheme, long view, List<Signature> signatures) {
 
@@ -32,6 +34,14 @@ public record FinalityCert(int scheme, long view, List<Signature> signatures) {
             throw new IllegalArgumentException("Invalid finality certificate view for scheme " + scheme);
         }
         signatures = signatures != null ? List.copyOf(signatures) : List.of();
+        if (scheme == SCHEME_ED25519_CERTIFIED_VIEW) {
+            // Scheme 1 has one signature order: ascending unsigned signer bytes, as quorum certificates
+            // carry them. A decoder re-encodes in this order, so other orders are not canonical. Scheme 0
+            // keeps the order each member collected, as every stored v3 block has it.
+            signatures = signatures.stream()
+                    .sorted(Comparator.comparing(Signature::signer, Arrays::compareUnsigned))
+                    .toList();
+        }
     }
 
     /** A certificate of a scheme that carries no view. */

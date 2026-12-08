@@ -800,6 +800,8 @@ public final class AppChainClient {
         Long view = fields == CERTIFIED_VIEW_FINALITY_CERTIFICATE_FIELDS
                 ? optionalNonNegativeLong(certificate, "view") : null;
         if (!schemeNode.isIntegralNumber() || !schemeNode.canConvertToInt()
+                || schemeNode.intValue() != FinalityCertificate.SCHEME_HEADER_VIEW
+                && schemeNode.intValue() != FinalityCertificate.SCHEME_CERTIFIED_VIEW
                 || fields == CERTIFIED_VIEW_FINALITY_CERTIFICATE_FIELDS && (view == null || view < 1)
                 || !signaturesNode.isArray() || signaturesNode.isEmpty()
                 || signaturesNode.size() > 64) {
@@ -815,7 +817,11 @@ public final class AppChainClient {
                     requiredCanonicalBoundedHex(signature, "signer", 32, 32),
                     requiredCanonicalBoundedHex(signature, "signature", 64, 64)));
         }
-        return new FinalityCertificate(schemeNode.intValue(), view, signatures);
+        FinalityCertificate parsed = new FinalityCertificate(schemeNode.intValue(), view, signatures);
+        if (parsed.scheme() == FinalityCertificate.SCHEME_CERTIFIED_VIEW && !parsed.canonicalSignerOrder()) {
+            throw new AppChainClientException("Invalid app-chain finality certificate");
+        }
+        return parsed;
     }
 
     private static int requiredPositiveInt(JsonNode object, String field) {
@@ -2399,6 +2405,22 @@ public final class AppChainClient {
         /** A certificate of a scheme that carries no view. */
         public FinalityCertificate(int scheme, List<FinalitySignature> signatures) {
             this(scheme, null, signatures);
+        }
+
+        /**
+         * True when the signers are in strictly ascending order of their canonical lowercase hex, which
+         * is ascending unsigned signer-byte order: the only order of a scheme-1 certificate.
+         */
+        public boolean canonicalSignerOrder() {
+            for (int index = 1; index < signatures.size(); index++) {
+                FinalitySignature previous = signatures.get(index - 1);
+                FinalitySignature next = signatures.get(index);
+                if (previous == null || next == null || previous.signerHex() == null || next.signerHex() == null
+                        || previous.signerHex().compareTo(next.signerHex()) >= 0) {
+                    return false;
+                }
+            }
+            return true;
         }
     }
 

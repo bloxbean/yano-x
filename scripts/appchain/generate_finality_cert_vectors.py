@@ -133,4 +133,13 @@ add_invalid_block("scheme1-view-below-header-view", ORIGIN_VIEW_2, [1, 1, SIG],
                   "scheme 1 whose view is below the header view")
 add_invalid_block("scheme1-extra-item-in-block", ORIGIN_VIEW_0, [1, 1, SIG, 0], "extra certificate item")
 
+# Scheme 1 has one signature order: ascending unsigned signer bytes. Scheme 0 keeps collection order.
+SORTED = sorted([[bytes(key.verify_key), bytes(64)] for key in SIGNERS[:2]], key=lambda pair: pair[0])
+add_invalid_cert("scheme1-descending-signers", enc([1, 1, SORTED[::-1]]), "scheme-1 signers out of order")
+add_invalid_block("scheme1-descending-signers-in-block", ORIGIN_VIEW_0, [1, 1, SORTED[::-1]],
+                  "scheme-1 signers out of order")
+add_invalid_cert("scheme2", enc([2, SIG]), "scheme 2 is not defined")
+add_invalid_cert("scheme7", enc([7, SIG]), "scheme 7 is not defined")
+add_invalid_block("scheme2-in-block", ORIGIN_VIEW_0, [2, SIG], "scheme 2 is not defined")
+
 print(json.dumps({"commitDomain": COMMIT_DOMAIN.hex(), "valid": valid, "invalid": invalid}, indent=2))

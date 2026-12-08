@@ -86,7 +86,7 @@ class FinalityCertVectorsTest {
             }
             checked++;
         }
-        assertThat(checked).isEqualTo(11);
+        assertThat(checked).isEqualTo(16);
     }
 
     @Test
@@ -109,6 +109,26 @@ class FinalityCertVectorsTest {
         assertThatThrownBy(() -> equalView.certifyingView(2)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new FinalityCert(7, signatures).certifyingView(0))
                 .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> AppBlockCodec.deserializeCertCanonical(
+                AppBlockCodec.serializeCert(new FinalityCert(2, signatures))))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        // Scheme 1 has one signature order (ascending unsigned signer bytes); scheme 0 keeps its order.
+        byte[] high = new byte[32];
+        high[0] = (byte) 0x80;
+        byte[] low = new byte[32];
+        low[0] = 0x7f;
+        List<FinalityCert.Signature> descending = List.of(new FinalityCert.Signature(high, new byte[64]),
+                new FinalityCert.Signature(low, new byte[64]));
+        assertThat(FinalityCert.of(0, 1, descending).signatures()).extracting(FinalityCert.Signature::signer)
+                .containsExactly(low, high);
+        assertThat(FinalityCert.of(0, 1, descending.reversed()).signatures())
+                .extracting(FinalityCert.Signature::signer).containsExactly(low, high);
+        assertThat(FinalityCert.of(0, 0, descending).signatures()).extracting(FinalityCert.Signature::signer)
+                .containsExactly(high, low);
+        assertThat(AppBlockCodec.deserializeCertCanonical(AppBlockCodec.serializeCert(
+                FinalityCert.of(0, 0, descending))).signatures()).extracting(FinalityCert.Signature::signer)
+                .containsExactly(high, low);
         AppBlock viewTwo = new AppBlock(block.version(), block.chainId(), block.height(),
                 block.consensusContextDigest(), 2, block.prevHash(), block.l1Slot(), block.l1BlockHash(),
                 block.timestamp(), block.messagesRoot(), block.stateRoot(), List.of(), block.proposer(),

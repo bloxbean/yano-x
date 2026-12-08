@@ -4870,16 +4870,21 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             throw new IllegalStateException("App-chain '" + config.chainId()
                     + "': tip finality cert has an unsupported scheme — corrupt or tampered ledger");
         }
+        // Same rule as every other certificate verifier: one invalid, duplicate or non-member
+        // signature rejects the certificate. Membership is the epoch in effect at the tip's height
+        // (persisted epoch history, loaded above), so a signer removed later still counts here.
         int valid = 0;
         Set<String> seen = new HashSet<>();
         for (FinalityCert.Signature sig : tipBlock.cert().signatures()) {
             String signerHex = HexUtil.encodeHexString(sig.signer()).toLowerCase(Locale.ROOT);
-            if (!group.containsAt(signerHex, tipH) || !seen.add(signerHex)) {
-                continue;
+            if (sig.signer().length != 32 || sig.signature().length != AppChainConfig.ED25519_SIGNATURE_BYTES
+                    || !group.containsAt(signerHex, tipH) || !seen.add(signerHex)
+                    || !AppMessageSigner.verify(sig.signature(), commitDigest, sig.signer())) {
+                throw new IllegalStateException("App-chain '" + config.chainId()
+                        + "': tip finality cert has an invalid, duplicate or non-member signature "
+                        + "— corrupt or tampered ledger");
             }
-            if (AppMessageSigner.verify(sig.signature(), commitDigest, sig.signer())) {
-                valid++;
-            }
+            valid++;
         }
         if (valid < group.thresholdAt(tipH)) {
             throw new IllegalStateException("App-chain '" + config.chainId()

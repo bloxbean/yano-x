@@ -257,7 +257,8 @@ public final class AppBlockCodec {
         List<DataItem> certItems = certArr.getDataItems();
         int scheme = ((UnsignedInteger) certItems.get(0)).getValue().intValueExact();
         boolean certifiedView = scheme == FinalityCert.SCHEME_ED25519_CERTIFIED_VIEW;
-        if (certItems.size() != (certifiedView ? 3 : 2)) {
+        if (scheme != FinalityCert.SCHEME_ED25519 && !certifiedView
+                || certItems.size() != (certifiedView ? 3 : 2)) {
             throw invalid("Invalid finality certificate shape");
         }
         long view = certifiedView ? ((UnsignedInteger) certItems.get(1)).getValue().longValueExact() : 0;

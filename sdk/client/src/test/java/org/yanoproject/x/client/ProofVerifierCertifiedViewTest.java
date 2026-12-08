@@ -88,6 +88,44 @@ class ProofVerifierCertifiedViewTest {
         assertThat(decode(envelope).finalityCertificate().view()).isNull();
     }
 
+    @Test
+    void schemeOneAcceptsOnlyAscendingSignersAndOnlySchemesZeroAndOneParse() throws Exception {
+        ObjectNode envelope = recordedEnvelope();
+        long view = envelope.path("block").path("view").asLong() + 1;
+        byte[] secondSeed = filled(8);
+        String second = Hex.encode(KeyGenUtil.getPublicKeyFromPrivateKey(secondSeed));
+        List<String[]> ascending = new java.util.ArrayList<>(List.of(sign(envelope, view).getFirst(),
+                sign(envelope, view, secondSeed, second)));
+        ascending.sort(java.util.Comparator.comparing(pair -> pair[0]));
+        var trust = new ProofVerifier.FinalityTrustContext(envelope.path("chainId").asText(),
+                envelope.path("profile").asText(), envelope.path("genesisId").asText(), Set.of(MEMBER, second), 2,
+                envelope.path("block").path("consensusContextDigest").asText());
+
+        envelope.set("finalityCertificate", certificate(1, view, ascending));
+        AppChainClient.Proof sorted = decode(envelope);
+        assertThat(ProofVerifier.verifyCertified(sorted, trust)).isTrue();
+
+        envelope.set("finalityCertificate", certificate(1, view, ascending.reversed()));
+        assertThatThrownBy(() -> decode(envelope)).isInstanceOf(AppChainClient.AppChainClientException.class);
+        AppChainClient.Proof descending = withCertificate(sorted, new AppChainClient.FinalityCertificate(1, view,
+                sorted.finalityCertificate().signatures().reversed()));
+        assertThat(ProofVerifier.verifyCertified(descending, trust)).isFalse();
+
+        // Scheme 0 keeps the order its holder collected.
+        long headerView = view - 1;
+        List<String[]> headerViewSignatures = new java.util.ArrayList<>(List.of(sign(envelope, headerView).getFirst(),
+                sign(envelope, headerView, secondSeed, second)));
+        headerViewSignatures.sort(java.util.Comparator.comparing((String[] pair) -> pair[0]).reversed());
+        envelope.set("finalityCertificate", certificate(0, null, headerViewSignatures));
+        assertThat(ProofVerifier.verifyCertified(decode(envelope), trust)).isTrue();
+
+        for (int scheme : List.of(2, 7)) {
+            envelope.set("finalityCertificate", certificate(scheme, null, ascending));
+            assertThatThrownBy(() -> decode(envelope)).as("scheme %d", scheme)
+                    .isInstanceOf(AppChainClient.AppChainClientException.class);
+        }
+    }
+
     private static ObjectNode recordedEnvelope() throws Exception {
         try (var input = ProofVerifierCertifiedViewTest.class.getResourceAsStream(
                 "/proofs/main-310b9f37b-certified-orders.json")) {
@@ -100,10 +138,13 @@ class ProofVerifierCertifiedViewTest {
     }
 
     private static List<String[]> sign(ObjectNode envelope, long view) throws Exception {
+        return List.<String[]>of(sign(envelope, view, SEED, MEMBER));
+    }
+
+    private static String[] sign(ObjectNode envelope, long view, byte[] seed, String member) throws Exception {
         AppChainClient.Proof proof = decode(withSchemeZeroPlaceholder(envelope));
         byte[] digest = proof.block().canonicalHeader(proof.chainId()).commitDigest(view);
-        byte[] signature = CryptoConfiguration.INSTANCE.getSigningProvider().sign(digest, SEED);
-        return List.<String[]>of(new String[]{MEMBER, Hex.encode(signature)});
+        return new String[]{member, Hex.encode(CryptoConfiguration.INSTANCE.getSigningProvider().sign(digest, seed))};
     }
 
     private static ObjectNode withSchemeZeroPlaceholder(ObjectNode envelope) {
