@@ -5162,6 +5162,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                     chainEngine.closeCompletion().toCompletableFuture());
             chainEngine.setOnBlockFinalized(this::onBlockFinalized);
             chainEngine.setL1RefSupplier(this::stableL1Ref);
+            chainEngine.setSystemWorkProbe(this::systemWorkPending);
             chainEngine.setL1RefValidator(this::checkL1Ref);
             OptionalLong clockOffset = DevnetClockOffset.from(config.pluginSettings(), protocolMagic);
             if (clockOffset.isPresent()) {
@@ -5196,19 +5197,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 }
                 this.genericObservationRuntime = runtime;
                 chainEngine.setObservationResultInputProvider((height, limit) -> {
-                    int bounded = Math.min(limit,
-                            observationSettings.profile().maxResultsPerBlock());
-                    int bytes = 0;
                     List<AppMessage> inputs = new ArrayList<>();
-                    for (var certificate : runtime.readyCertificates(bounded)) {
-                        byte[] body = certificate.encode();
-                        if (bytes + body.length
-                                > observationSettings.profile().maxResultBytesPerBlock()) {
-                            break;
-                        }
-                        inputs.add(buildDurableGenericObservationInput(
-                                ObservationTopics.RESULT, body));
-                        bytes += body.length;
+                    for (byte[] body : proposableResultBodies(runtime, observationSettings.profile(), limit)) {
+                        inputs.add(buildDurableGenericObservationInput(ObservationTopics.RESULT, body));
                     }
                     return List.copyOf(inputs);
                 });
@@ -5359,7 +5350,10 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                     genericObservationRuntime.heartbeat(stable.slot(), body ->
                             buildDurableGenericObservationInput(ObservationTopics.TICK, body))
                             .ifPresent(message -> {
-                                if (pool.add(message) != AppMsgPool.AddResult.FULL) relay(message);
+                                AppMsgPool.AddResult added = pool.add(message);
+                                if (added != AppMsgPool.AddResult.FULL && added != AppMsgPool.AddResult.STALE) {
+                                    relay(message);
+                                }
                             });
                 } catch (RuntimeException failure) {
                     log.warn("Observation heartbeat deferred (errorType={})", failure.getClass().getName());
@@ -7074,6 +7068,48 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     }
     protected AppChainEngine.L1Ref stableL1Ref() { return null; }
     protected AppChainEngine.L1Ref l1TipPoint() { return null; }
+
+    /**
+     * True while ready system inputs await a block: certified generic observation results, or slot-anchored
+     * observation work due at the stable L1 slot. A read only, run on
+     * the engine thread by a non-leader's round timer; it must never build, sign or sequence an input (the result
+     * input provider takes an own sequence number). Integrations add their own durable inputs.
+     */
+    protected boolean systemWorkPending() {
+        ObservationRuntime runtime = genericObservationRuntime;
+        if (runtime == null) {
+            return false;
+        }
+        if (!proposableResultBodies(runtime, observationSettings.profile(), config.maxBlockMessages()).isEmpty()) {
+            return true;
+        }
+        // Due slot-anchored work needs a block carrying a tick. Pooled ticks can be evicted and re-sent fresh
+        // while a backed-off round timeout runs, so the due work itself keeps the timer going.
+        AppChainEngine.L1Ref stable = stableL1Ref();
+        return stable != null && runtime.tickWorkDue(stable.slot());
+    }
+
+    /**
+     * The encoded certificates a proposer includes as observation results in a block with room for {@code limit}
+     * system inputs: the ready certificates within the profile's per-block count, cut at its per-block byte
+     * budget. Pure selection, shared by the proposer and by a follower's round timer: it signs nothing and takes
+     * no sequence number.
+     */
+    static List<byte[]> proposableResultBodies(ObservationRuntime runtime, ObservationProfileV1 profile,
+                                               int limit) {
+        int bounded = Math.min(limit, profile.maxResultsPerBlock());
+        int bytes = 0;
+        List<byte[]> bodies = new ArrayList<>();
+        for (var certificate : runtime.readyCertificates(bounded)) {
+            byte[] body = certificate.encode();
+            if (bytes + body.length > profile.maxResultBytesPerBlock()) {
+                break;
+            }
+            bodies.add(body);
+            bytes += body.length;
+        }
+        return bodies;
+    }
     protected long stableAnchoredHeight() { return 0; }
 
     /**

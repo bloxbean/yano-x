@@ -1065,6 +1065,22 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
         return delivery != null ? delivery.stablePoint() : null;
     }
 
+    /**
+     * Also true while stable L1 observations await their block: the same journal read the mandatory-input provider
+     * makes, without building or signing the inputs.
+     */
+    @Override
+    protected boolean systemWorkPending() {
+        if (super.systemWorkPending()) {
+            return true;
+        }
+        if (observationService == null && epochObservationCoordinator == null) {
+            return false;
+        }
+        AppChainEngine.L1Ref reference = stableL1Ref();
+        return !mandatoryObservationFacts(reference != null ? reference.slot() : 0).isEmpty();
+    }
+
 
     /**
      * The node's newest applied L1 block, read from chain state and unfenced: the sequencer's slot clock, anchor TTL

@@ -157,11 +157,23 @@ public final class AppChainEngine implements AutoCloseable {
     private long currentView;
     private byte[] currentJustification = new byte[0];
     private long heightStartedAt = System.currentTimeMillis();
+    /** When this non-leader first saw non-pool work (a lock, a peer's timeout, system inputs); -1 while none. */
+    private long otherWorkObservedAt = -1;
+    /** When this non-leader first saw pooled messages; -1 while its pool is empty. */
+    private long poolWorkObservedAt = -1;
+    /** When this member last sent its own timeout vote, for re-gossip until the view installs. */
+    private long ownTimeoutSentAt;
+    private boolean ownTimeoutVoteRestoreChecked;
     private final Map<Long, Map<String, CertifiedConsensusCodec.SignedTimeout>> timeoutVotes =
             new HashMap<>();
     private final Set<String> finalityResponses = new HashSet<>();
     /** Fail-closed readiness gate for deterministic external inputs used while voting. */
     private volatile BooleanSupplier votingHealth = () -> true;
+    /**
+     * True while ready system inputs (stable L1 observations, certified observation results) await a block. Reads
+     * only: it must never build, sign or sequence an input. Consulted by a non-leader's round timer.
+     */
+    private volatile BooleanSupplier systemWorkProbe = () -> false;
     /** Proposals deferred because their l1-ref is ahead of the local L1 view: id → first deferral time. */
     private final Map<String, Long> deferredProposals = new HashMap<>();
 
@@ -255,6 +267,10 @@ public final class AppChainEngine implements AutoCloseable {
 
     public void setVotingHealth(BooleanSupplier votingHealth) {
         this.votingHealth = Objects.requireNonNull(votingHealth, "votingHealth");
+    }
+
+    public void setSystemWorkProbe(BooleanSupplier probe) {
+        this.systemWorkProbe = Objects.requireNonNull(probe, "probe");
     }
 
     public void setBlockCommitHook(BiConsumer<AppBlock, WriteBatch> hook) {
@@ -728,7 +744,7 @@ public final class AppChainEngine implements AutoCloseable {
             ledger.commitBlock(block, blockHash, applied.stateCommit, applied.batch,
                     governanceWrites(block));
         }
-        pool.remove(block.messages());
+        pool.removeFinalized(block.messages());
         currentView = 0;
         currentJustification = new byte[0];
         heightStartedAt = System.currentTimeMillis();
@@ -753,6 +769,7 @@ public final class AppChainEngine implements AutoCloseable {
 
     private void doProposeTick() {
         try {
+            restoreOwnTimeoutVoteOnce();
             if (!votingHealthy()) {
                 return;
             }
@@ -788,9 +805,7 @@ public final class AppChainEngine implements AutoCloseable {
                     ? sequencerMode.shouldProposeNow(height)
                     : signer.publicKeyHex().equalsIgnoreCase(leaderFor(height, currentView));
             if (!localLeader) {
-                if (System.currentTimeMillis() - heightStartedAt > currentRoundTimeoutMs()) {
-                    broadcastTimeout(height, currentView + 1);
-                }
+                followerTimeoutTick(height, existingLock.isPresent());
                 return;
             }
 
@@ -903,6 +918,171 @@ public final class AppChainEngine implements AutoCloseable {
         }
     }
 
+    /**
+     * Pacemaker of a member that is not the current leader. The round timer runs only while this member knows of
+     * work the leader has not finalized: a prepare lock at this height (any view), a peer's timeout for a higher
+     * view, ready system inputs, or pooled messages. Pooled and non-pool work each start their own timer when first
+     * seen (never before the round began), so an idle chain never times out its view and the first block after an
+     * idle gap comes from the configured leader. Once this member has voted, it re-sends that vote every round
+     * timeout until the view installs, whether or not its own work has drained since.
+     *
+     * <p>With pooled messages as the only work, an expired timer is not yet a vote: on every tick the member runs
+     * the leader's own selection (which drops what no leader would propose) and votes only once the oldest
+     * proposable message has been pooled for a full round timeout. Messages the leader rightly refuses never
+     * delay a vote on valid work for long, and a message that only just arrived never counts against a live
+     * leader. A selection that fails leaves the pool as unresolved work, and the expired timer votes.
+     */
+    private void followerTimeoutTick(long height, boolean lockedAtHeight) {
+        long now = System.currentTimeMillis();
+        boolean otherWork = lockedAtHeight || peerTimeoutAboveCurrentView() || systemWorkPending();
+        otherWorkObservedAt = otherWork ? (otherWorkObservedAt < 0 ? now : otherWorkObservedAt) : -1;
+        boolean poolWork = pool.size() > 0;
+        poolWorkObservedAt = poolWork ? (poolWorkObservedAt < 0 ? now : poolWorkObservedAt) : -1;
+        if (timeoutVotes.getOrDefault(currentView + 1, Map.of()).containsKey(signer.publicKeyHex())) {
+            // Already voted at this height: keep re-sending the same vote until the view installs, even if the
+            // work that prompted it has drained from this member since.
+            broadcastTimeout(height, currentView + 1);
+            return;
+        }
+        if (!otherWork && !poolWork) {
+            return; // idle: nothing for the leader to propose
+        }
+        long timeoutMs = currentRoundTimeoutMs();
+        // Each kind of work has its own clock: pooled messages that no leader can propose yet must not leave an
+        // expired timer that later system work or a peer's vote would act on at once.
+        boolean overdue = (otherWork && now - Math.max(heightStartedAt, otherWorkObservedAt) > timeoutMs)
+                || (poolWork && now - Math.max(heightStartedAt, poolWorkObservedAt) > timeoutMs
+                && pooledWorkOverdue(height, timeoutMs));
+        if (!overdue) {
+            return; // still the leader's turn
+        }
+        log.info("App-chain round at height {} view {}: no block after {} ms with work pending — voting for view {}",
+                height, currentView, timeoutMs, currentView + 1);
+        broadcastTimeout(height, currentView + 1);
+    }
+
+    /**
+     * True when the leader's own selection, run here, leaves a message pooled for at least {@code timeoutMs}, or
+     * cannot be run. Within one call the selection is repeated while it only prunes (the batch limit stopped at
+     * refused messages), at most once per message pooled at the start, so valid work behind many refused messages
+     * is reached in one tick. Pruning the pool empty makes the member idle again.
+     */
+    private boolean pooledWorkOverdue(long height, long timeoutMs) {
+        int budget = pool.size();
+        List<AppMessage> proposable = List.of();
+        for (int attempt = 0; attempt < budget; attempt++) {
+            try {
+                long timestamp = Math.max(wallClock.getAsLong(), timestampOf(tipBlock()));
+                proposable = selectMessages(height, timestamp, List.of(), List.of());
+            } catch (Throwable failure) {
+                rethrowIfJvmFatal(failure);
+                log.warn("Follower selection at height {} failed — pooled messages count as unresolved work "
+                        + "(errorType={})", height, callbackFailureType(failure));
+                return true;
+            }
+            if (!proposable.isEmpty() || pool.size() == 0 || selectionPrunes == 0) {
+                break; // something to judge, nothing left, or nothing pruned this pass
+            }
+        }
+        if (proposable.isEmpty()) {
+            if (pool.size() == 0) {
+                poolWorkObservedAt = -1;
+            }
+            return false;
+        }
+        return pool.oldestAgeMillis(proposable) >= timeoutMs;
+    }
+
+    /**
+     * After a restart, put this member's own persisted timeout vote for the current height and next view back
+     * among the collected votes, so it is re-sent until that view installs even when nothing else here is pending
+     * any more. Only a vote this member signed for exactly this height, view and consensus context is restored.
+     */
+    private void restoreOwnTimeoutVoteOnce() {
+        if (ownTimeoutVoteRestoreChecked) {
+            return;
+        }
+        long height = ledger.tipHeight() + 1;
+        long targetView = currentView + 1;
+        try {
+            byte[] stored = ledger.metaBytes("consensus_timeout_" + height + "_" + targetView
+                    + "_" + signer.publicKeyHex());
+            if (stored == null) {
+                ownTimeoutVoteRestoreChecked = true; // nothing to restore
+                return;
+            }
+            CertifiedConsensusCodec.Timeout timeout = CertifiedConsensusCodec.decodeTimeout(stored);
+            byte[] digest = CertifiedConsensusCodec.timeoutSigningDigest(timeout.height(), timeout.targetView(),
+                    timeout.contextDigest(), timeout.preparedQc(), timeout.finalityCertificate());
+            if (timeout.height() != height || timeout.targetView() != targetView
+                    || !Arrays.equals(timeout.contextDigest(), consensusContextProvider.apply(height))
+                    || !AppMessageSigner.verify(timeout.signature(), digest, signer.publicKey())) {
+                ownTimeoutVoteRestoreChecked = true; // decided: not this height, view or context
+                log.warn("Persisted own timeout vote at height {} for view {} does not match — not restored",
+                        height, targetView);
+                return;
+            }
+            timeoutVotes.computeIfAbsent(targetView, ignored -> new LinkedHashMap<>())
+                    .putIfAbsent(signer.publicKeyHex(), new CertifiedConsensusCodec.SignedTimeout(
+                            signer.publicKey(), timeout));
+            ownTimeoutVoteRestoreChecked = true;
+            ownTimeoutSentAt = 0; // re-sent on the next tick
+            log.info("Restored own timeout vote at height {} for view {}", height, targetView);
+        } catch (Throwable failure) {
+            rethrowIfJvmFatal(failure);
+            log.warn("Could not restore own timeout vote at height {} for view {} yet (errorType={})",
+                    height, targetView, callbackFailureType(failure));
+            return;
+        }
+        try {
+            // Peer votes received before the restore may already complete the quorum with this one.
+            maybeInstallNewView(height, targetView);
+        } catch (Throwable failure) {
+            rethrowIfJvmFatal(failure);
+            log.warn("Restored own timeout vote at height {} for view {}, but the quorum check failed "
+                    + "(errorType={})", height, targetView, callbackFailureType(failure));
+        }
+    }
+
+    /** A valid timeout from another member for a view above the current one (join rule). */
+    private boolean peerTimeoutAboveCurrentView() {
+        String self = signer.publicKeyHex();
+        for (Map.Entry<Long, Map<String, CertifiedConsensusCodec.SignedTimeout>> votes : timeoutVotes.entrySet()) {
+            if (votes.getKey() > currentView) {
+                for (String voter : votes.getValue().keySet()) {
+                    if (!voter.equalsIgnoreCase(self)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean systemWorkPending() {
+        try {
+            return systemWorkProbe.getAsBoolean();
+        } catch (Throwable failure) {
+            // Fail toward liveness: an unreadable probe keeps the round timer running.
+            log.warn("System-work probe failed (errorType={})", callbackFailureType(failure));
+            rethrowIfJvmFatal(failure);
+            return true;
+        }
+    }
+
+    /** Messages the last {@link #selectMessages} call actually removed from the pool. */
+    private int selectionPrunes;
+
+    private void prunePooled(List<AppMessage> messages) {
+        selectionPrunes += pool.remove(messages);
+    }
+
+    /** Drop an already-finalized copy; always true, to filter in place. */
+    private boolean prunePooledFinalized(AppMessage message) {
+        selectionPrunes += pool.remove(List.of(message));
+        return true;
+    }
+
     private List<AppMessage> selectMessages(long candidateHeight,
                                             long blockTime,
                                             List<AppMessage> mandatoryInputs,
@@ -910,6 +1090,7 @@ public final class AppChainEngine implements AutoCloseable {
         if (mandatoryInputs.size() > maxBlockMessages) {
             throw new IllegalStateException("OBSERVATION_PREFIX_EXCEEDS_BLOCK_COUNT");
         }
+        selectionPrunes = 0;
         // A sender whose membership epoch is scheduled but not yet active at
         // this height stays pooled (and does not crowd out others) until it is.
         List<AppMessage> candidates = pool.drainCandidates(
@@ -923,7 +1104,7 @@ public final class AppChainEngine implements AutoCloseable {
                     || !message.getTopic().startsWith(L1Observation.TOPIC_PREFIX)) {
                 return false;
             }
-            pool.remove(List.of(message));
+            prunePooled(List.of(message));
             return true;
         });
         // Generic results have a separate durable ready journal. They never
@@ -932,12 +1113,12 @@ public final class AppChainEngine implements AutoCloseable {
             if (!ObservationTopics.RESULT.equals(message.getTopic())) {
                 return false;
             }
-            pool.remove(List.of(message));
+            prunePooled(List.of(message));
             return true;
         });
         // Exclude anything already finalized (re-gossip after restart), and drop it from the pool: a seq-0 copy is
         // never purged by a floor and would otherwise hold the head of the pool
-        candidates.removeIf(m -> ledger.messageHeight(m.getMessageId()).isPresent() && pool.dropFinalized(m));
+        candidates.removeIf(m -> ledger.messageHeight(m.getMessageId()).isPresent() && prunePooledFinalized(m));
         // Apply the follower's per-message checks (consensus guide §4.2 item 10)
         // at the candidate height, so an honest leader never proposes a block
         // every follower must reject. What can never pass is dropped.
@@ -953,7 +1134,7 @@ public final class AppChainEngine implements AutoCloseable {
             }
             AppMessageLog.LOG.info("Message {} dropped: invalid, expired or not member-signed for height {}",
                     m.getMessageIdHex(), candidateHeight);
-            pool.remove(List.of(m));
+            prunePooled(List.of(m));
             return true;
         });
         int ticks = 0;
@@ -977,7 +1158,7 @@ public final class AppChainEngine implements AutoCloseable {
             if (m.getSenderSeq() <= floor) {
                 AppMessageLog.LOG.info("Message {} dropped: stale sender-seq {} (floor {})",
                         m.getMessageIdHex(), m.getSenderSeq(), floor);
-                pool.remove(List.of(m));
+                prunePooled(List.of(m));
                 return true;
             }
             if (config.enforceSenderSeq()) {
@@ -994,7 +1175,7 @@ public final class AppChainEngine implements AutoCloseable {
             }
             AppMessageLog.LOG.info("Effect result {} dropped: sender is not designated by effects.result.signers",
                     m.getMessageIdHex());
-            pool.remove(List.of(m));
+            prunePooled(List.of(m));
             return true;
         });
         // Application-level admission — framework system topics (~governance/*)
@@ -1014,7 +1195,7 @@ public final class AppChainEngine implements AutoCloseable {
             if (!verdict.allowed()) {
                 AppMessageLog.LOG.info("Topic message {} refused ({}) — dropped", m.getMessageIdHex(),
                         verdict.refusal());
-                pool.remove(List.of(m));
+                prunePooled(List.of(m));
                 return true;
             }
             if (verdict.command() != null) {
@@ -1032,7 +1213,7 @@ public final class AppChainEngine implements AutoCloseable {
                 // copy a possibly secret-bearing reason into the default node
                 // log; the message id is sufficient to correlate rejection.
                 AppMessageLog.LOG.info("Message {} rejected by state machine", m.getMessageIdHex());
-                pool.remove(List.of(m));
+                prunePooled(List.of(m));
                 return true;
             }
             if (write.framed()) {
@@ -1300,12 +1481,15 @@ public final class AppChainEngine implements AutoCloseable {
         // Every message inside the block must be a valid, member-signed envelope
         // whose body is within the per-message limit (the DoS guard now lives
         // here so the transport frame limit can be relaxed for whole-block
-        // proposals — block-bytes fix).
+        // proposals — block-bytes fix). A re-proposed prepared value is exempt
+        // from message expiry, as from the clock-skew rules above: its messages
+        // were live when it was first voted, and a quorum certified it since.
         long now = System.currentTimeMillis() / 1000;
+        boolean checkExpiry = recovery != RecoveryProposal.PREPARED_VALUE;
         Set<AppMessage> signed = signedEnvelopes(block.messages());
         for (AppMessage message : block.messages()) {
             if (!validFinalizedMessageProfile(message)
-                    || !message.hasValidMessageId() || message.isExpired(now)
+                    || !message.hasValidMessageId() || (checkExpiry && message.isExpired(now))
                     || !verifyMemberSignature(message, block.height(), signed.contains(message))) {
                 log.warn("Proposal contains an invalid message at height {} — rejecting block",
                         block.height());
@@ -1476,7 +1660,16 @@ public final class AppChainEngine implements AutoCloseable {
         }
         Map<String, CertifiedConsensusCodec.SignedTimeout> collected =
                 timeoutVotes.computeIfAbsent(targetView, ignored -> new LinkedHashMap<>());
-        if (collected.containsKey(signer.publicKeyHex())) {
+        CertifiedConsensusCodec.SignedTimeout own = collected.get(signer.publicKeyHex());
+        if (own != null) {
+            // Until the view installs, re-send the same signed vote in a fresh envelope every round timeout:
+            // a peer that was away when it was first sent (its envelope since expired) still learns of it.
+            // Receivers keep one vote per member and target view, so a repeat never counts twice.
+            long now = System.currentTimeMillis();
+            if (now - ownTimeoutSentAt >= currentRoundTimeoutMs()) {
+                ownTimeoutSentAt = now;
+                broadcast.apply(ConsensusCodec.TOPIC_TIMEOUT, CertifiedConsensusCodec.encodeTimeout(own.timeout()));
+            }
             return;
         }
         byte[] prepared = highestPreparedEvidence(height);
@@ -1487,11 +1680,13 @@ public final class AppChainEngine implements AutoCloseable {
                 height, targetView, context, prepared, new byte[0], signer.sign(digest));
         CertifiedConsensusCodec.SignedTimeout signed =
                 new CertifiedConsensusCodec.SignedTimeout(signer.publicKey(), timeout);
-        collected.put(signer.publicKeyHex(), signed);
+        // Durable first: the commit gate reads this record, so the in-memory vote must never exist without it.
         ledger.metaPutBytesSync("consensus_timeout_" + height + "_" + targetView
                 + "_" + signer.publicKeyHex(), CertifiedConsensusCodec.encodeTimeout(timeout));
+        collected.put(signer.publicKeyHex(), signed);
         broadcast.apply(ConsensusCodec.TOPIC_TIMEOUT,
                 CertifiedConsensusCodec.encodeTimeout(timeout));
+        ownTimeoutSentAt = System.currentTimeMillis();
         maybeInstallNewView(height, targetView);
     }
 
@@ -1980,6 +2175,14 @@ public final class AppChainEngine implements AutoCloseable {
         if (round == null || round.commits.containsKey(signer.publicKeyHex())) {
             return;
         }
+        if (timedOutView(round.block.height(), round.block.view())) {
+            // A timeout already signed for this view may carry no prepared certificate, so a NewView built on it
+            // can admit a fresh value. Committing here as well could finalize this value alongside that fresh one.
+            // The prepared certificate stays recorded; the round still finalizes from the other members' commits.
+            log.info("Not signing a commit at height {} view {}: this member has timed out that view",
+                    round.block.height(), round.block.view());
+            return;
+        }
         byte[] signature = signer.sign(certifiedVoteDigest(
                 CertifiedConsensusCodec.Phase.COMMIT, round.block));
         ledger.metaPutBytesSync("consensus_commit_vote_" + round.block.height()
@@ -1987,6 +2190,12 @@ public final class AppChainEngine implements AutoCloseable {
         round.commits.put(signer.publicKeyHex(), signature);
         broadcastCertifiedVote(CertifiedConsensusCodec.Phase.COMMIT, round.block);
         maybeFinalize();
+    }
+
+    /** Whether this member has durably signed a timeout leaving {@code view} at {@code height}. */
+    private boolean timedOutView(long height, long view) {
+        return ledger.metaBytes("consensus_timeout_" + height + "_" + (view + 1)
+                + "_" + signer.publicKeyHex()) != null;
     }
 
     private void handleCommit(AppMessage envelope) {
@@ -2152,7 +2361,7 @@ public final class AppChainEngine implements AutoCloseable {
             ledger.commitBlock(finalBlock, round.blockHash, applied.stateCommit, applied.batch,
                     governanceWrites(finalBlock));
         }
-        pool.remove(finalBlock.messages());
+        pool.removeFinalized(finalBlock.messages());
         BiConsumer<AppBlock, byte[]> callback = onBlockFinalized;
         if (callback != null) {
             try {
