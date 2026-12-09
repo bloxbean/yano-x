@@ -94,6 +94,20 @@ public final class AppChainEngine implements AutoCloseable {
     private final long maxBackwardSkewMs;
     /** Wall clock for block timestamps and the D12 forward bound (replaceable in tests). */
     private volatile LongSupplier wallClock = System::currentTimeMillis;
+    /** Node-local: start the next block as soon as one commits while messages wait in the pool. */
+    static final String PROPOSE_ON_COMMIT_SETTING = "block.propose-on-commit";
+    /**
+     * Node-local: earliest a block proposed on commit may follow its parent's timestamp. Unset means
+     * {@code block.interval-ms}; 0 proposes at once. The fixed tick does not read it.
+     */
+    static final String MIN_INTERVAL_SETTING = "block.min-interval-ms";
+    static final long MAX_MIN_INTERVAL_MS = 600_000;
+    /** Proposals for the height after the round in flight that one member holds at most. */
+    private static final int MAX_NEXT_HEIGHT_PROPOSALS = 8;
+    private final boolean proposeOnCommit;
+    private final long minIntervalMs;
+    /** Height at which this proposer last logged that its own clock trails a fresh block's stamp; -1 = none. */
+    private long clockBehindLoggedHeight = -1;
     /** Partial rounds observed competing with our lock (008.2 §0 residual case). */
     private final java.util.concurrent.atomic.AtomicLong splitVotesObserved =
             new java.util.concurrent.atomic.AtomicLong();
@@ -176,6 +190,14 @@ public final class AppChainEngine implements AutoCloseable {
     private volatile BooleanSupplier systemWorkProbe = () -> false;
     /** Proposals deferred because their l1-ref is ahead of the local L1 view: id → first deferral time. */
     private final Map<String, Long> deferredProposals = new HashMap<>();
+    /**
+     * Proposals for the height after the one this member has not committed yet, handled again as soon as it commits
+     * (the bounded deferral retry stays the fallback). Holds at most {@link #MAX_NEXT_HEIGHT_PROPOSALS}.
+     */
+    private final Map<String, HeldProposal> nextHeightProposals = new LinkedHashMap<>();
+
+    private record HeldProposal(long height, AppMessage envelope) {
+    }
 
     public record L1Ref(long slot, byte[] blockHash) {
     }
@@ -474,6 +496,16 @@ public final class AppChainEngine implements AutoCloseable {
                 || maxFutureViewLead < 1 || maxFutureViewLead > 64) {
             throw new IllegalArgumentException("Invalid certified-consensus timeout bounds");
         }
+        this.proposeOnCommit = parseBooleanSetting(config, PROPOSE_ON_COMMIT_SETTING, true);
+        String minInterval = config.pluginSettings().get(MIN_INTERVAL_SETTING);
+        if (minInterval == null || minInterval.isBlank()) {
+            this.minIntervalMs = config.blockIntervalMs(); // the derived default follows the interval, however long
+        } else {
+            this.minIntervalMs = Long.parseLong(minInterval.trim());
+            if (minIntervalMs < 0 || minIntervalMs > MAX_MIN_INTERVAL_MS) {
+                throw new IllegalArgumentException(MIN_INTERVAL_SETTING + " must be 0.." + MAX_MIN_INTERVAL_MS);
+            }
+        }
         this.maxBlockMessages = maxBlockMessages;
         this.maxBlockBytes = maxBlockBytes;
         this.proposalMaxBytes = maxBlockBytes - config.finalityCertHeadroomBytes();
@@ -759,7 +791,12 @@ public final class AppChainEngine implements AutoCloseable {
                 rethrowIfJvmFatal(e);
             }
         }
+        deferredProposals.clear(); // height advanced — as in commitRound, held deferral clocks are moot
+        releaseNextHeightProposals();
         log.info("Catch-up: applied certified block at height {}", block.height());
+        // As after a live commit. A multi-block batch queues one task per height; each runs only if its height is
+        // still tip + 1, so only the last one can propose.
+        scheduleProposalAfterCommit(block);
         return true;
     }
 
@@ -837,6 +874,14 @@ public final class AppChainEngine implements AutoCloseable {
                         .toList();
                 timestamp = candidate.timestamp();
             } else {
+                // The voters' fresh-value forward-skew rule, against this proposer's own clock: a clock that
+                // stepped back after stamping the parent must not sign a block its own vote rule would refuse.
+                // Checked first, before any input is gathered; the next tick or commit tries again.
+                // The parent's timestamp is read once, from ledger metadata, and reused below.
+                long parentTimestamp = ledger.tipTimestamp();
+                if (parentAheadOfOwnClock(height, wallClock.getAsLong(), parentTimestamp)) {
+                    return;
+                }
                 mandatoryInputs = List.copyOf(mandatoryInputProvider.inputs(l1Ref));
                 int available = Math.max(0, maxBlockMessages - mandatoryInputs.size());
                 observationResults = List.copyOf(
@@ -847,9 +892,16 @@ public final class AppChainEngine implements AutoCloseable {
                             "Observation result provider returned invalid system inputs");
                 }
                 // D12: never stamp below the parent, or a proposer whose clock
-                // trails the parent's would build an invalid block. Stamped before
-                // selection so topic admission judges with the block's own time.
-                timestamp = Math.max(wallClock.getAsLong(), timestampOf(tipBlock()));
+                // trails the parent's would build an invalid block. Stamped after the
+                // inputs are gathered (time spent there must not age the block against
+                // the voters' backward-skew bound) and before selection, so topic
+                // admission judges with the block's own time. The forward rule is
+                // checked again with the same sample.
+                long now = wallClock.getAsLong();
+                if (parentAheadOfOwnClock(height, now, parentTimestamp)) {
+                    return;
+                }
+                timestamp = Math.max(now, parentTimestamp);
                 candidates = selectMessages(height, timestamp, mandatoryInputs, observationResults);
                 if (candidates.isEmpty()) {
                     return;
@@ -916,6 +968,73 @@ public final class AppChainEngine implements AutoCloseable {
                     callbackFailureType(outcome));
             rethrowIfJvmFatal(outcome);
         }
+    }
+
+    /**
+     * True when a fresh block at {@code height}, stamped at least at its parent's time, would lead {@code now} by
+     * more than the forward-skew bound; logged once per height.
+     */
+    private boolean parentAheadOfOwnClock(long height, long now, long parentTimestamp) {
+        if (parentTimestamp <= now + maxForwardSkewMs) {
+            return false;
+        }
+        if (clockBehindLoggedHeight != height) {
+            clockBehindLoggedHeight = height;
+            log.warn("Not proposing height {}: the parent's timestamp is more than {} ms ahead of this node's clock",
+                    height, maxForwardSkewMs);
+        }
+        return true;
+    }
+
+    /** True when this member proposes at {@code height} in the current view (the proposer tick's rule). */
+    private boolean localLeader(long height) {
+        return currentView == 0 && usesCustomSequencerMode()
+                ? sequencerMode.shouldProposeNow(height)
+                : signer.publicKeyHex().equalsIgnoreCase(leaderFor(height, currentView));
+    }
+
+    /**
+     * Backlog path of the proposer cadence. When a block commits while messages wait in the pool, the view-0 leader
+     * of the next height starts it {@code block.min-interval-ms} after the committed block's timestamp (by default
+     * {@code block.interval-ms}; 0 = at once), or at once if that time has passed, instead of at the next fixed
+     * tick. The delay never exceeds {@code block.interval-ms}: the parent's timestamp may come from another member's
+     * clock and run ahead of this one. The fixed tick stays the idle path and the safety net and does not read the
+     * minimum, and an empty pool schedules nothing. Block size still self-limits through {@code block.max-messages}
+     * and the byte cap. Timing is node-local: members judge the proposal by the same rules whenever it arrives.
+     */
+    private void scheduleProposalAfterCommit(AppBlock committed) {
+        if (!proposeOnCommit || pool.size() == 0) {
+            return;
+        }
+        long height = committed.height() + 1;
+        long delayMs = minIntervalMs == 0 ? 0 : Math.clamp(
+                committed.timestamp() + minIntervalMs - wallClock.getAsLong(), 0, config.blockIntervalMs());
+        Runnable task = () -> proposeAfterCommit(height);
+        try {
+            if (delayMs == 0) {
+                executor.execute(task);
+            } else {
+                executor.schedule(task, delayMs, TimeUnit.MILLISECONDS);
+            }
+        } catch (java.util.concurrent.RejectedExecutionException closing) {
+            // The engine is stopping; nothing to propose.
+        }
+    }
+
+    /** Runs the proposer tick for {@code height} if nothing has moved since the commit and this member leads. */
+    private void proposeAfterCommit(long height) {
+        try {
+            if (ledger.tipHeight() + 1 != height || pendingRound != null || currentView != 0
+                    || pool.size() == 0 || !localLeader(height)) {
+                return; // another path already moved on, or this member is not the next leader
+            }
+        } catch (Throwable failure) {
+            log.warn("Proposal after commit at height {} skipped (errorType={})", height,
+                    callbackFailureType(failure));
+            rethrowIfJvmFatal(failure);
+            return;
+        }
+        doProposeTick();
     }
 
     /**
@@ -1370,6 +1489,9 @@ public final class AppChainEngine implements AutoCloseable {
             // The transport never re-delivers an acked message id in a session,
             // so dropping here would lose the proposal PERMANENTLY (catch-up
             // cannot fetch unfinalized heights) — defer and retry instead.
+            if (block.height() == expectedHeight + 1 && Arrays.equals(block.proposer(), envelope.getSender())) {
+                holdNextHeightProposal(block.height(), envelope);
+            }
             deferProposal(envelope, block, "ahead of local tip (expected " + expectedHeight + ")");
             return;
         }
@@ -1459,10 +1581,14 @@ public final class AppChainEngine implements AutoCloseable {
         // D12 vote rule: a fresh value may lead this voter's clock by at most the
         // profile skew. A re-proposed prepared value keeps its original timestamp,
         // which already passed this bound when it was first voted.
+        // A fresh value only ahead of that bound goes to the bounded proposal retry: a parent stamped by a faster
+        // clock can put an immediate next block just past a slower voter's bound, which a moment later it is not.
+        // The bound itself is unchanged and is checked again on every retry, before any vote.
         if (block.timestamp() > wallClock.getAsLong() + maxForwardSkewMs
                 && recovery != RecoveryProposal.PREPARED_VALUE) {
             log.warn("Proposal timestamp is more than {} ms ahead of the local clock at height {} "
-                    + "— rejecting", maxForwardSkewMs, block.height());
+                    + "— not voting yet", maxForwardSkewMs, block.height());
+            deferProposal(envelope, block, "timestamp ahead of the local clock");
             return;
         }
         // ADR-059 framework addition 8 (opt-in): a fresh value may trail this voter's
@@ -2005,6 +2131,18 @@ public final class AppChainEngine implements AutoCloseable {
                 new IllegalStateException("Committed app-chain tip block is unavailable at height " + tip));
     }
 
+    private static boolean parseBooleanSetting(AppChainConfig config, String key, boolean defaultValue) {
+        String value = config.pluginSettings().get(key);
+        if (value == null || value.isBlank()) {
+            return defaultValue;
+        }
+        return switch (value.trim().toLowerCase(Locale.ROOT)) {
+            case "true" -> true;
+            case "false" -> false;
+            default -> throw new IllegalArgumentException(key + " must be true or false");
+        };
+    }
+
     /** D12 parent timestamp: genesis (no parent) is 0. */
     private static long timestampOf(AppBlock parent) {
         return parent != null ? parent.timestamp() : 0L;
@@ -2095,6 +2233,36 @@ public final class AppChainEngine implements AutoCloseable {
 
     private boolean usesCustomSequencerMode() {
         return !"fixed".equals(sequencerMode.id()) && !"rotating".equals(sequencerMode.id());
+    }
+
+    /** Keep a proposal for the height after the open one, to handle it again the moment that height commits. */
+    private void holdNextHeightProposal(long height, AppMessage envelope) {
+        if (!nextHeightProposals.containsKey(envelope.getMessageIdHex())
+                && nextHeightProposals.size() >= MAX_NEXT_HEIGHT_PROPOSALS) {
+            nextHeightProposals.remove(nextHeightProposals.keySet().iterator().next());
+        }
+        nextHeightProposals.put(envelope.getMessageIdHex(), new HeldProposal(height, envelope));
+    }
+
+    /**
+     * After the tip advances (a committed round or a certified catch-up block), hand held proposals for the new
+     * next height back to the event loop, and drop every held entry, including those the tip has passed.
+     */
+    private void releaseNextHeightProposals() {
+        if (nextHeightProposals.isEmpty()) {
+            return;
+        }
+        long next = ledger.tipHeight() + 1;
+        List<AppMessage> ready = nextHeightProposals.values().stream()
+                .filter(held -> held.height() == next).map(HeldProposal::envelope).toList();
+        nextHeightProposals.clear();
+        try {
+            for (AppMessage envelope : ready) {
+                executor.execute(() -> doHandleConsensusMessage(envelope));
+            }
+        } catch (java.util.concurrent.RejectedExecutionException closing) {
+            // The engine is stopping.
+        }
     }
 
     /** Bounded retry for proposals we cannot judge yet (tip/clock/l1 not ready). */
@@ -2372,6 +2540,8 @@ public final class AppChainEngine implements AutoCloseable {
                 rethrowIfJvmFatal(e);
             }
         }
+        releaseNextHeightProposals();
+        scheduleProposalAfterCommit(finalBlock);
     }
 
     private void discardRound() {

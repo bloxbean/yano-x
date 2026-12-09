@@ -36,6 +36,8 @@ class AppChainConfigParserTest {
         values.put("pool.local-submit-limit-percent", 60);
         values.put("message.resequence.max-attempts", "5");
         values.put("message.resequence.max-per-commit", "32");
+        values.put("block.propose-on-commit", false);
+        values.put("block.min-interval-ms", "250");
         Map<String, Object> flat = new LinkedHashMap<>();
         values.forEach((key, value) -> flat.put("yano.app-chain." + key, value));
         for (AppChainConfig config : List.of(AppChainConfigParser.parseChains(flat, false).getFirst(),
@@ -44,7 +46,9 @@ class AppChainConfigParserTest {
             assertThat(config.pluginSettings())
                     .containsEntry("pool.local-submit-limit-percent", "60")
                     .containsEntry("message.resequence.max-attempts", "5")
-                    .containsEntry("message.resequence.max-per-commit", "32");
+                    .containsEntry("message.resequence.max-per-commit", "32")
+                    .containsEntry("block.propose-on-commit", "false")
+                    .containsEntry("block.min-interval-ms", "250");
         }
     }
 

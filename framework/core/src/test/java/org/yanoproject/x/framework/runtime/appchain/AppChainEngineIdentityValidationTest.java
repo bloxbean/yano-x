@@ -431,7 +431,7 @@ class AppChainEngineIdentityValidationTest {
                     nextBlock(first, 105_001, proposer.publicKey()), 2));
             verify(logger, timeout(5_000)).warn(
                     "Proposal timestamp is more than {} ms ahead of the local clock at height {} "
-                            + "— rejecting", 5_000L, 2L);
+                            + "— not voting yet", 5_000L, 2L);
             assertThat(voted.getCount()).isEqualTo(1);
             assertThat(ledger.tipHeight()).isEqualTo(1);
 
@@ -595,11 +595,17 @@ class AppChainEngineIdentityValidationTest {
             engine.onCertifiedBlocks(List.of(AppBlockCodec.serialize(first)));
             awaitTip(ledger, 1);
 
-            engine.setWallClock(() -> 40_000);
+            // 10 s behind the parent: past this proposer's own 5 s forward-skew bound, so it does not propose.
+            AtomicLong clock = new AtomicLong(40_000);
+            engine.setWallClock(clock::get);
             assertThat(pool.add(signedMessage(proposer, CHAIN, "payload", 1)))
                     .isEqualTo(AppMsgPool.AddResult.ADDED);
             engine.proposeTick();
+            assertThat(published.await(300, TimeUnit.MILLISECONDS)).isFalse();
 
+            // 4 s behind: within the bound, it proposes, stamped at the parent's time.
+            clock.set(46_000);
+            engine.proposeTick();
             assertThat(published.await(5, TimeUnit.SECONDS)).isTrue();
             assertThat(proposed.get().height()).isEqualTo(2);
             assertThat(proposed.get().timestamp()).isEqualTo(50_000);
@@ -651,7 +657,7 @@ class AppChainEngineIdentityValidationTest {
             engine.onConsensusMessage(proposal(follower, fresh, 1));
             verify(logger, timeout(5_000)).warn(
                     "Proposal timestamp is more than {} ms ahead of the local clock at height {} "
-                            + "— rejecting", 5_000L, 2L);
+                            + "— not voting yet", 5_000L, 2L);
             assertThat(voted.getCount()).isEqualTo(1);
 
             // The same far-future value prepared at view 0 may be re-proposed at view 1.

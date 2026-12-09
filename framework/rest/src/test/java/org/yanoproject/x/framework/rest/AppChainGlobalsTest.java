@@ -62,7 +62,9 @@ class AppChainGlobalsTest {
         Map<String, String> settings = Map.of(
                 "pool.local-submit-limit-percent", "60",
                 "message.resequence.max-attempts", "5",
-                "message.resequence.max-per-commit", "32");
+                "message.resequence.max-per-commit", "32",
+                "block.propose-on-commit", "false",
+                "block.min-interval-ms", "250");
         Map<String, String> flatProperties = new LinkedHashMap<>();
         Map<String, String> indexedProperties = new LinkedHashMap<>();
         settings.forEach((key, value) -> {
