@@ -159,7 +159,10 @@ final class ResyncSidecar {
         if (fork == 0 && store.tipHeight() >= above) {
             throw new IllegalStateException("This store is not forked from or behind this snapshot (its tip "
                     + store.tipHeight() + ", the snapshot's " + above + ", the same blocks up to the snapshot's "
-                    + "tip): restart the member, or choose a donor at or above its tip");
+                    + "tip). On a chain that has already cut over: restart the member, or choose a donor at or above "
+                    + "its tip. During a stop-all cutover: leave the member stopped and go on with report, plan and "
+                    + "mark (it is on the target or a prefix of it); if the donor's snapshot may predate a suspected "
+                    + "divergence, take one from a donor at or above this store's tip");
         }
         Map<String, byte[]> meta = new TreeMap<>();
         store.forEachMeta(TIMEOUT, (key, value) -> {

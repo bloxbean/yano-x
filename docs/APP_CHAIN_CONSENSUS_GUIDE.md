@@ -554,9 +554,16 @@ first height where the member's blocks differ from the snapshot's:
 
 The export refuses a store that is neither forked from the snapshot nor
 behind it: a member at or above the snapshot's tip on the same branch is not
-stranded, and a restart, or a donor at or above its tip, is the remedy. The
-offline snapshot refuses a signing key other than the member its store's
+stranded. On a chain that has already cut over, the remedy is a restart, or a
+donor at or above its tip. During a stop-all cutover, leave the member
+stopped and go on with report, plan and mark (it is on the target or a
+prefix of it); if the donor's snapshot may predate a suspected divergence,
+take one from a donor at or above this store's tip.
+
+The offline snapshot refuses a signing key other than the member its store's
 cutover marker names, since the signature decides own snapshot or donor's.
+The check applies when the marker names a member and the store's tip is at
+or below the marker's target; a genesis marker names no member.
 
 **First start of the restored store**, in this order:
 
@@ -600,10 +607,10 @@ agree`.
 Resync it with every member stopped: take an offline snapshot of an (a)
 member's stopped store, export the stranded member's sidecar, replace its
 store, then report, plan and mark again; the restored member is now (a) or
-(b). A (b) member that needs a snapshot resync follows the same steps. A
-stranded member's sidecar carries no certificate the cutover plan needs: the
-group never signed a prepared certificate or commit on its branch above the
-fork. With a
+(b). A (b) member that needs a snapshot resync follows the same steps. With
+intersecting quorums, a stranded member cannot hold a prepared certificate or
+commit vote above its fork. If its sidecar export reports one, two quorums
+have diverged: stop, do not resync, and investigate. With a
 running donor (after the cutover), write the restored store's marker from the
 donor's with `appchain cutover adopt`.
 

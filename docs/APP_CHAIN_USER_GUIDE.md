@@ -1547,8 +1547,9 @@ L1 `chainstate`, the member key or the genesis id. Paths below:
      signature decides, on the restored node, whether it restores its own
      snapshot or a donor's. The tool refuses a store a running node holds, a
      key file that does not hold a 32-byte hex seed, and a key other than the
-     member the store's cutover marker names; it never prints the key file's
-     contents. It writes into `<new directory>.partial` and renames it once
+     member the store's cutover marker names (checked when the marker names a
+     member and the store's tip is at or below the marker's target; a genesis
+     marker names no member); it never prints the key file's contents. It writes into `<new directory>.partial` and renames it once
      the manifest is written. A donor whose signer is external
      (`scheme:reference`, no key file) cannot take an offline snapshot. During
      a stop-all cutover, choose a donor with a key file; on a chain that has
@@ -1568,9 +1569,19 @@ L1 `chainstate`, the member key or the genesis id. Paths below:
    height, which it prints), and writes `<store>.resync-sidecar.json` beside
    the store, bound to the snapshot's height and tip hash.
 
+   If the export reports a prepared certificate or commit vote (a
+   `consensus_highest_prepared_*` or `consensus_commit_vote_*` key under the
+   sidecar's `meta`, for example `jq '.meta | keys' <store>.resync-sidecar.json`),
+   stop: with intersecting quorums a stranded member cannot hold one above its
+   fork, so two quorums have diverged. Do not resync; investigate.
+
    It refuses a store that is neither forked from the snapshot nor behind it
    (the same blocks up to the snapshot's tip, and at or above it): that member
-   is not stranded. Restart it, or choose a donor at or above its tip.
+   is not stranded. On a chain that has already cut over, restart it, or
+   choose a donor at or above its tip. During a stop-all cutover, leave it
+   stopped and go on with report, plan and mark (§14.5; it is on the target
+   or a prefix of it); if the donor's snapshot may predate a suspected
+   divergence, take one from a donor at or above this store's tip.
 
    It also refuses when a sink would resume below the bodies the snapshot
    keeps (its pruning horizon). Take the snapshot from a donor that keeps
