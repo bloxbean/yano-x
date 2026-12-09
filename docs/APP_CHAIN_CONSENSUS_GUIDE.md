@@ -552,6 +552,12 @@ first height where the member's blocks differ from the snapshot's:
 - its sink cursors, so its own consumers miss no block. The export refuses
   when a sink would resume below the snapshot's pruned bodies.
 
+The export refuses a store that is neither forked from the snapshot nor
+behind it: a member at or above the snapshot's tip on the same branch is not
+stranded, and a restart, or a donor at or above its tip, is the remedy. The
+offline snapshot refuses a signing key other than the member its store's
+cutover marker names, since the signature decides own snapshot or donor's.
+
 **First start of the restored store**, in this order:
 
 1. **verify** the manifest signature and every file hash before RocksDB opens
@@ -570,7 +576,8 @@ first height where the member's blocks differ from the snapshot's:
 5. **write the verified marker**, forced to disk with its directory.
 
 A restore of the member's own snapshot (the manifest is signed by its own key)
-keeps every record in it and skips steps 3 and 4.
+keeps every record in it and skips steps 3 and 4. An older own snapshot drops
+the promises the member made after it was taken.
 
 A member restarted without its view install (a resync deletes the donor's)
 starts in view 0 at its open height. A vote lock there in a later view keeps
@@ -593,7 +600,10 @@ agree`.
 Resync it with every member stopped: take an offline snapshot of an (a)
 member's stopped store, export the stranded member's sidecar, replace its
 store, then report, plan and mark again; the restored member is now (a) or
-(b). A (b) member that needs a snapshot resync follows the same steps. With a
+(b). A (b) member that needs a snapshot resync follows the same steps. A
+stranded member's sidecar carries no certificate the cutover plan needs: the
+group never signed a prepared certificate or commit on its branch above the
+fork. With a
 running donor (after the cutover), write the restored store's marker from the
 donor's with `appchain cutover adopt`.
 

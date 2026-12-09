@@ -1543,12 +1543,17 @@ L1 `chainstate`, the member key or the genesis id. Paths below:
          --signing-key-file <donor signing-key file> --out <new directory>
      ```
 
-     The tool refuses a store a running node holds, and a key file that does
-     not hold a 32-byte hex seed; it never prints the key file's contents. It
-     writes into `<new directory>.partial` and renames it once the manifest is
-     written. A donor whose signer is external (`scheme:reference`, no key
-     file) cannot take an offline snapshot: start it alone and use the running
-     snapshot above, or choose another donor.
+     The key file must be the donor's own signing key: the snapshot's
+     signature decides, on the restored node, whether it restores its own
+     snapshot or a donor's. The tool refuses a store a running node holds, a
+     key file that does not hold a 32-byte hex seed, and a key other than the
+     member the store's cutover marker names; it never prints the key file's
+     contents. It writes into `<new directory>.partial` and renames it once
+     the manifest is written. A donor whose signer is external
+     (`scheme:reference`, no key file) cannot take an offline snapshot. During
+     a stop-all cutover, choose a donor with a key file; on a chain that has
+     already cut over, the donor can instead be started alone and snapshotted
+     with the running snapshot above.
 3. **Export the stranded member's own records** from its stopped store,
    against the snapshot that will replace it (a copy on this host):
 
@@ -1561,10 +1566,21 @@ L1 `chainstate`, the member key or the genesis id. Paths below:
    vote locks, prepared certificates and values, commit votes), finds the
    height where the store's blocks first differ from the snapshot's (the fork
    height, which it prints), and writes `<store>.resync-sidecar.json` beside
-   the store, bound to the snapshot's height and tip hash. It refuses when a
-   sink would resume below the bodies the snapshot keeps (its pruning
-   horizon): let the stranded node's sinks deliver first, or take a snapshot
-   from a donor that keeps those bodies. Then **move, do not delete**, the
+   the store, bound to the snapshot's height and tip hash.
+
+   It refuses a store that is neither forked from the snapshot nor behind it
+   (the same blocks up to the snapshot's tip, and at or above it): that member
+   is not stranded. Restart it, or choose a donor at or above its tip.
+
+   It also refuses when a sink would resume below the bodies the snapshot
+   keeps (its pruning horizon). Take the snapshot from a donor that keeps
+   those bodies; on a chain that has already cut over, the stranded node can
+   instead be started alone until its sinks have delivered. The refusal names
+   the sink's cursor key. A cursor left by a sink that is no longer configured
+   on this node has no consumer to protect: leave it out with
+   `--drop-sink-cursor <key>` (comma-separated for several) and export again.
+
+   Then **move, do not delete**, the
    stranded store, its `<store>.cutover.json` marker, and the
    chain's `appchain-indexers` directory to an archive path; the indexers are
    derived and rebuild.
@@ -1594,8 +1610,12 @@ L1 `chainstate`, the member key or the genesis id. Paths below:
    path it expected. The member then catches up over protocol 103.
 
    Restoring a member's **own** snapshot (signed by its own key) keeps every
-   record in it: nothing is discarded and no sidecar is used (one beside it
-   refuses the start).
+   record in it: nothing is discarded and no sidecar is used. A sidecar beside
+   it refuses the start, because a sidecar goes with the donor's snapshot it
+   was exported against: place that snapshot instead. An older own snapshot
+   holds only the promises made before it was taken: the timeouts, votes and
+   locks the member signed after it are dropped, so restore an own snapshot
+   only when the member signed nothing at the heights above it.
 6. **Success check.** For one height `k` at or above the fork height, every
    member's `GET /api/v1/app-chain/chains/{chainId}/state/proof/{keyHex}?height=k`
    names the same certified `blockHash`, and at `k+1` the block's `prevHash`
