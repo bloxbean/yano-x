@@ -297,6 +297,32 @@ class AppChainEngineProposeOnCommitTest {
         assertThat(heldProposals(C)).isZero();
     }
 
+    /**
+     * The leader misses live finality for height 1: B and C finalize it, but nothing reaches A after its proposal.
+     * A reaches height 1 by certified catch-up with a backlog still pooled, and must propose height 2 at once, as
+     * after a live commit, instead of waiting for the fixed tick (never run here).
+     */
+    @Test
+    void leaderThatCatchesUpACertifiedBlockProposesTheNextHeightAtOnce() throws Exception {
+        startGroup(2, Map.of(AppChainEngine.MIN_INTERVAL_SETTING, "0"));
+        AtomicBoolean isolated = new AtomicBoolean(true);
+        dropRule = (from, to, envelope) -> isolated.get() && to == A;
+        fill(A, 2 * MAX_BLOCK_MESSAGES);
+        engines[A].proposeTick(); // the only tick in this test
+        await("B and C finalize height 1", () -> engines[B].tipHeight() == 1 && engines[C].tipHeight() == 1);
+        assertThat(engines[A].tipHeight()).as("A missed live finality").isZero();
+        assertThat(proposedAt).containsOnlyKeys(1L);
+
+        isolated.set(false);
+        engines[A].onCertifiedBlocks(List.of(AppBlockCodec.serialize(ledgers.get(B).block(1).orElseThrow())));
+        await("A proposes height 2 after catching up height 1, without a tick", () -> proposedAt.containsKey(2L));
+        long gapMs = TimeUnit.NANOSECONDS.toMillis(proposedAt.get(2L) - finalizedAt.get(A).get(1L));
+        assertThat(gapMs).as("A proposes height 2 right after its catch-up commit").isLessThan(BLOCK_INTERVAL_MS / 4);
+        awaitAll("height 2 finalizes on every member", 2);
+        assertThat(pools[A].size()).isZero();
+        sameChain();
+    }
+
     /** Certified catch-up clears deferral clocks, as a committed round does; nothing is left behind. */
     @Test
     void catchUpClearsDeferredProposals() throws Exception {

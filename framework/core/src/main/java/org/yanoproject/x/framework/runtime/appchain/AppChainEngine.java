@@ -794,6 +794,9 @@ public final class AppChainEngine implements AutoCloseable {
         deferredProposals.clear(); // height advanced — as in commitRound, held deferral clocks are moot
         releaseNextHeightProposals();
         log.info("Catch-up: applied certified block at height {}", block.height());
+        // As after a live commit. A multi-block batch queues one task per height; each runs only if its height is
+        // still tip + 1, so only the last one can propose.
+        scheduleProposalAfterCommit(block);
         return true;
     }
 
