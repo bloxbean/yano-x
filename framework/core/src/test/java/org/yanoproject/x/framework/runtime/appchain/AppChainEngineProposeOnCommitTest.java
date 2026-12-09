@@ -298,27 +298,69 @@ class AppChainEngineProposeOnCommitTest {
     }
 
     /**
-     * The leader misses live finality for height 1: B and C finalize it, but nothing reaches A after its proposal.
-     * A reaches height 1 by certified catch-up with a backlog still pooled, and must propose height 2 at once, as
-     * after a live commit, instead of waiting for the fixed tick (never run here).
+     * The leader misses live finality for height 1: B and C finalize it, but no height-1 traffic ever reaches A, so
+     * a late certificate cannot commit A's own round. A reaches height 1 by certified catch-up with a backlog still
+     * pooled, and must propose height 2 at once, as after a live commit, instead of waiting for the fixed tick
+     * (never run here).
      */
     @Test
     void leaderThatCatchesUpACertifiedBlockProposesTheNextHeightAtOnce() throws Exception {
         startGroup(2, Map.of(AppChainEngine.MIN_INTERVAL_SETTING, "0"));
-        AtomicBoolean isolated = new AtomicBoolean(true);
-        dropRule = (from, to, envelope) -> isolated.get() && to == A;
+        dropRule = (from, to, envelope) -> to == A && heightOf(envelope) == 1;
         fill(A, 2 * MAX_BLOCK_MESSAGES);
         engines[A].proposeTick(); // the only tick in this test
         await("B and C finalize height 1", () -> engines[B].tipHeight() == 1 && engines[C].tipHeight() == 1);
         assertThat(engines[A].tipHeight()).as("A missed live finality").isZero();
         assertThat(proposedAt).containsOnlyKeys(1L);
 
-        isolated.set(false);
         engines[A].onCertifiedBlocks(List.of(AppBlockCodec.serialize(ledgers.get(B).block(1).orElseThrow())));
         await("A proposes height 2 after catching up height 1, without a tick", () -> proposedAt.containsKey(2L));
         long gapMs = TimeUnit.NANOSECONDS.toMillis(proposedAt.get(2L) - finalizedAt.get(A).get(1L));
         assertThat(gapMs).as("A proposes height 2 right after its catch-up commit").isLessThan(BLOCK_INTERVAL_MS / 4);
         awaitAll("height 2 finalizes on every member", 2);
+        // The finalization callback runs after the finalized messages leave the pool.
+        await("A finalizes height 2", () -> finalizedAt.get(A).containsKey(2L));
+        assertThat(pools[A].size()).isZero();
+        sameChain();
+    }
+
+    /**
+     * A restarts on an empty ledger, two heights behind the others, with a backlog. One catch-up batch applies both
+     * heights. Only the last applied height proposes: the task queued after height 1 finds the tip moved on.
+     */
+    @Test
+    void leaderThatCatchesUpSeveralBlocksProposesOnlyAfterTheLast() throws Exception {
+        Map<String, String> settings = Map.of(AppChainEngine.MIN_INTERVAL_SETTING, "0");
+        startGroup(2, settings);
+        fill(A, 2 * MAX_BLOCK_MESSAGES);
+        engines[A].proposeTick();
+        awaitAll("two heights finalize live", 2);
+        await("A finalizes height 2", () -> finalizedAt.get(A).containsKey(2L));
+        assertThat(pools[A].size()).isZero();
+
+        engines[A].close();
+        engines[A].closeCompletion().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        ledgers.get(A).close();
+        ledgers.set(A, new AppLedgerStore(directory.resolve("ledger-a-restarted").toString(), mock(Logger.class)));
+        createEngine(A, 2, settings);
+        proposedAt.clear();
+        finalizedAt.get(A).clear();
+        int sentBefore = outbox.get(A).size();
+        for (int index = 0; index < MAX_BLOCK_MESSAGES / 2; index++) {
+            assertThat(pools[A].add(message(signers.get(A), "after-restart" + index, 100 + index)))
+                    .isEqualTo(AppMsgPool.AddResult.ADDED);
+        }
+
+        engines[A].onCertifiedBlocks(List.of(AppBlockCodec.serialize(ledgers.get(B).block(1).orElseThrow()),
+                AppBlockCodec.serialize(ledgers.get(B).block(2).orElseThrow())));
+        awaitAll("height 3 finalizes on every member without a tick", 3);
+        await("A finalizes height 3", () -> finalizedAt.get(A).containsKey(3L));
+        assertThat(finalizedAt.get(A)).containsOnlyKeys(1L, 2L, 3L);
+        assertThat(proposedAt).as("only the last caught-up height proposes").containsOnlyKeys(3L);
+        assertThat(outbox.get(A).subList(sentBefore, outbox.get(A).size()).stream()
+                .filter(envelope -> ConsensusCodec.TOPIC_PROPOSE.equals(envelope.getTopic()))
+                .map(this::heightOf).toList())
+                .as("one proposal, for height 3").containsExactly(3L);
         assertThat(pools[A].size()).isZero();
         sameChain();
     }
