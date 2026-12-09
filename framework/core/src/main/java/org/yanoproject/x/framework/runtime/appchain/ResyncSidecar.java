@@ -131,6 +131,18 @@ final class ResyncSidecar {
      */
     static ResyncSidecar export(AppChainCutover.StoreReader store, AppChainCutover.StoreReader snapshot,
                                 String chainId, String member) {
+        return export(store, snapshot, chainId, member, java.util.Set.of());
+    }
+
+    /**
+     * As {@link #export(AppChainCutover.StoreReader, AppChainCutover.StoreReader, String, String)}, leaving out the
+     * named sink cursors (sinks that are no longer configured).
+     *
+     * @throws IllegalStateException when the store is neither forked from the snapshot nor behind it: a member at or
+     *                               above the snapshot's tip on the same branch is not stranded and needs no resync
+     */
+    static ResyncSidecar export(AppChainCutover.StoreReader store, AppChainCutover.StoreReader snapshot,
+                                String chainId, String member, java.util.Set<String> droppedSinkCursors) {
         String own = member.toLowerCase(Locale.ROOT);
         long above = snapshot.tipHeight();
         byte[] aboveHash = above == 0 ? new byte[0] : snapshot.tipHash();
@@ -143,6 +155,11 @@ final class ResyncSidecar {
                 fork = height;
                 break;
             }
+        }
+        if (fork == 0 && store.tipHeight() >= above) {
+            throw new IllegalStateException("This store is not forked from or behind this snapshot (its tip "
+                    + store.tipHeight() + ", the snapshot's " + above + ", the same blocks up to the snapshot's "
+                    + "tip): restart the member, or choose a donor at or above its tip");
         }
         Map<String, byte[]> meta = new TreeMap<>();
         store.forEachMeta(TIMEOUT, (key, value) -> {
@@ -163,7 +180,11 @@ final class ResyncSidecar {
             }
         });
         Map<String, Long> cursors = new TreeMap<>();
-        store.forEachMeta(SINK_CURSOR, (key, value) -> cursors.put(key, ByteBuffer.wrap(value.get()).getLong()));
+        store.forEachMeta(SINK_CURSOR, (key, value) -> {
+            if (!droppedSinkCursors.contains(key)) {
+                cursors.put(key, ByteBuffer.wrap(value.get()).getLong());
+            }
+        });
         byte[] pruned = snapshot.meta("prune_body_cursor");
         long prunedThrough = pruned == null ? 0 : ByteBuffer.wrap(pruned).getLong();
         for (Map.Entry<String, Long> cursor : cursors.entrySet()) {
@@ -171,9 +192,11 @@ final class ResyncSidecar {
             if (resume < prunedThrough) {
                 throw new IllegalStateException("The sink " + cursor.getKey() + " would resume after height "
                         + resume + ", but the snapshot keeps message bodies only above height " + prunedThrough
-                        + ": its consumer would receive blocks without bodies. Let the stranded node's sinks deliver "
-                        + "first (start it alone until they have caught up), or take a snapshot from a donor that "
-                        + "keeps those bodies, then export again");
+                        + ": its consumer would receive blocks without bodies. Take the snapshot from a donor that "
+                        + "keeps those bodies; on a chain that has already cut over, the stranded node can instead "
+                        + "be started alone until its sinks have delivered. A cursor of a sink that is no longer "
+                        + "configured can be left out with --drop-sink-cursor " + cursor.getKey() + ". Then export "
+                        + "again");
             }
         }
         Map<String, byte[]> observations = new TreeMap<>();
@@ -246,8 +269,15 @@ final class ResyncSidecar {
                 }
                 metaPuts.put(entry.getKey(), entry.getValue());
             }
+            long prunedThrough = ledger.pruneCursor();
             for (Map.Entry<String, Long> cursor : sidecar.sinkCursors.entrySet()) {
                 long resume = resumeHeight(cursor.getValue(), tip, sidecar.forkHeight);
+                if (resume < prunedThrough) {
+                    throw new IllegalStateException("The resync sidecar's sink " + cursor.getKey() + " would resume "
+                            + "after height " + resume + ", but the restored store keeps message bodies only above "
+                            + "height " + prunedThrough + "; the start is aborted. Export the sidecar again against "
+                            + "this snapshot");
+                }
                 metaPuts.put(cursor.getKey(), ByteBuffer.allocate(Long.BYTES).putLong(resume).array());
             }
             sidecar.observations.forEach((key, value) -> observationPuts.add(

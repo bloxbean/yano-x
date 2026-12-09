@@ -990,9 +990,8 @@ public final class AppChainCutover {
      * its info log, an earlier restore's manifest and markers, or a file an operator left there) is not copied.
      */
     private static boolean rocksDbFile(String name) {
-        return name.equals("CURRENT") || name.equals("IDENTITY") || name.startsWith("MANIFEST-")
-                || name.startsWith("OPTIONS-") || name.endsWith(".sst") || name.endsWith(".log")
-                || name.endsWith(".blob");
+        return name.equals("CURRENT") || name.equals("IDENTITY") || name.matches("MANIFEST-[0-9]+")
+                || name.matches("OPTIONS-[0-9]+") || name.matches("[0-9]+\\.(sst|log|blob)");
     }
 
     /**
@@ -1015,6 +1014,15 @@ public final class AppChainCutover {
         }
         StateCommitmentIdentity identity;
         try (StoreReader store = new StoreReader(storeDir)) {
+            // The marker binds the store to its member until the tip passes the target (as the node's start does;
+            // a documented key rotation after the target changes the key). A genesis marker names no member.
+            CutoverMarker marker = CutoverMarker.read(storeDir);
+            if (marker != null && !marker.member.isEmpty() && store.tipHeight() <= marker.targetHeight
+                    && !marker.member.equalsIgnoreCase(signer.publicKeyHex())) {
+                throw new IllegalArgumentException("The store's cutover marker names member " + marker.member
+                        + ", not the signing key's " + signer.publicKeyHex() + ": an offline snapshot is signed "
+                        + "with the key of the member whose store it is");
+            }
             identity = store.stateCommitmentIdentity();
             try (var files = Files.list(storeDir)) {
                 Files.createDirectories(partial);
@@ -1076,10 +1084,16 @@ public final class AppChainCutover {
      * replace it (the records above its tip, its tip hash, the fork height), into the sidecar beside the store.
      */
     static ResyncSidecar exportSidecar(Path storeDir, String chainId, String member, Path snapshotDir) {
+        return exportSidecar(storeDir, chainId, member, snapshotDir, Set.of());
+    }
+
+    /** As {@link #exportSidecar(Path, String, String, Path)}, leaving out the named sink cursors. */
+    static ResyncSidecar exportSidecar(Path storeDir, String chainId, String member, Path snapshotDir,
+                                       Set<String> droppedSinkCursors) {
         String memberKey = requireKey(member, "member");
         ResyncSidecar sidecar;
         try (StoreReader store = new StoreReader(storeDir); StoreReader snapshot = new StoreReader(snapshotDir)) {
-            sidecar = ResyncSidecar.export(store, snapshot, chainId, memberKey);
+            sidecar = ResyncSidecar.export(store, snapshot, chainId, memberKey, droppedSinkCursors);
         }
         sidecar.write(storeDir);
         return sidecar;
@@ -1136,8 +1150,10 @@ public final class AppChainCutover {
               verify-snapshot --store <copied snapshot> --chain <id> --members <hex,...>
                                                       check a copied snapshot before its first start
               export-sidecar --store <dir> --chain <id> --member <hex> --snapshot <snapshot dir>
+                             [--drop-sink-cursor <key>[,<key>...]]
                                                       the stranded member's own records above the snapshot's
-                                                      tip, and its fork height, beside its store
+                                                      tip, and its fork height, beside its store (a cursor
+                                                      of a sink no longer configured can be left out)
 
             The members, threshold and sizes are the chain's genesis configuration. The node refuses to start on a
             marker whose member, sizes or build differ from its own.
@@ -1229,9 +1245,11 @@ public final class AppChainCutover {
                     out.println("Snapshot verified: height " + height + "; its manifest, files and contents agree");
                 }
                 case "export-sidecar" -> {
+                    String dropped = options.getOrDefault("drop-sink-cursor", "");
                     ResyncSidecar sidecar = exportSidecar(Path.of(required(options, "store")),
                             required(options, "chain"), required(options, "member"),
-                            Path.of(required(options, "snapshot")));
+                            Path.of(required(options, "snapshot")), dropped.isBlank() ? Set.of()
+                                    : Set.of(dropped.split(",")));
                     if (sidecar.forkHeight > 0) {
                         out.println("The store forked from the snapshot at height " + sidecar.forkHeight
                                 + "; its sinks resume before it");

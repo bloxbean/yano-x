@@ -89,6 +89,11 @@ abstract class ThreeMemberEngineHarness {
     protected final boolean[] applyFailsWithError = new boolean[3];
     /** Called whenever a member's state machine applies a block. */
     protected final Runnable[] onApply = {() -> { }, () -> { }, () -> { }};
+    /** The state-commitment identity every member's store is opened with. */
+    protected org.yanoproject.x.framework.api.appchain.state.StateCommitmentIdentity storeIdentity =
+            TestStateCommitments.MPF;
+    /** When set, the state machine each member's engine runs instead of {@link Machine}. */
+    protected java.util.function.IntFunction<AppStateMachine> stateMachineFactory;
     /** Each member's membership group, created with its engine. */
     protected final MemberGroup[] groups = new MemberGroup[3];
 
@@ -121,8 +126,7 @@ abstract class ThreeMemberEngineHarness {
 
     /** Open {@code member}'s store again and start a new engine on it (the new build after the cutover). */
     protected void reopen(int member) {
-        ledgers.set(member, new AppLedgerStore(storeDir(member).toString(), mock(Logger.class),
-                TestStateCommitments.MPF));
+        ledgers.set(member, new AppLedgerStore(storeDir(member).toString(), mock(Logger.class), storeIdentity));
         createEngine(member);
     }
 
@@ -455,7 +459,7 @@ abstract class ThreeMemberEngineHarness {
         for (int member = 0; member < 3; member++) {
             int self = member;
             ledgers.add(new AppLedgerStore(directory.resolve("ledger-" + member).toString(), mock(Logger.class),
-                    TestStateCommitments.MPF, point -> {
+                    storeIdentity, point -> {
                         if (point == StateCommitFaultInjector.FaultPoint.AFTER_DURABLE_WRITE
                                 && failAfterDurableWrite.remove(self)) {
                             if (failTipReadAfterDurableWrite.remove(self)) {
@@ -488,14 +492,15 @@ abstract class ThreeMemberEngineHarness {
         pools[member] = new AppMsgPool(100);
         loggers[member] = mock(Logger.class);
         groups[member] = new MemberGroup(members, 2);
-        engines[member] = new AppChainEngine(config, ledgers.get(member), pools[member],
-                new Machine(viewDependentState, certDependentState, () -> {
+        AppStateMachine machine = stateMachineFactory != null ? stateMachineFactory.apply(member)
+                : new Machine(viewDependentState, certDependentState, () -> {
                     onApply[member].run();
                     if (applyFailsWithError[member]) {
                         throw new AssertionError("local execution fault");
                     }
                     return applyFails[member];
-                }), self,
+                });
+        engines[member] = new AppChainEngine(config, ledgers.get(member), pools[member], machine, self,
                 groups[member], new FixedMode(), ROUND_TIMEOUT_MS, 10, config.blockMaxBytes(),
                 (topic, body) -> {
                     AppMessage envelope = signed(self, topic, body, sequence.incrementAndGet());

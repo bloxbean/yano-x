@@ -2092,7 +2092,10 @@ public final class AppChainEngine implements AutoCloseable {
         }
         try {
             CertifiedConsensusCodec.Timeout timeout = CertifiedConsensusCodec.decodeTimeout(stored);
-            return timeout.height() == height && timeout.targetView() == targetView ? timeout : null;
+            // Signed under another consensus context (membership at this height changed since): peers would
+            // reject it, so a fresh one is signed.
+            return timeout.height() == height && timeout.targetView() == targetView
+                    && Arrays.equals(timeout.contextDigest(), consensusContextProvider.apply(height)) ? timeout : null;
         } catch (RuntimeException undecodable) {
             return null; // only a record that is not one; a valid one is never replaced
         }

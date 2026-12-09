@@ -4529,8 +4529,10 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 importResyncSidecar(ledgerStore, restored);
             } else if (restored != null && sidecarPresent) {
                 throw new IllegalStateException("App-chain '" + config.chainId() + "': a resync sidecar "
-                        + ResyncSidecar.pathFor(Path.of(ledgerPath)) + " sits beside a store an earlier build "
-                        + "restored; this restore would ignore it. Copy the snapshot into place again");
+                        + ResyncSidecar.pathFor(Path.of(ledgerPath)) + " sits beside a store that an earlier build "
+                        + "restored without importing sidecars; this start would ignore it. If this member is "
+                        + "stranded, resync it again: a fresh snapshot, the sidecar exported against that snapshot, "
+                        + "then this start. If the sidecar belongs to an earlier resync, move it to an archive path");
             } else if (sidecarPresent) {
                 log.warn("App-chain '{}': a resync sidecar {} sits beside a store that is not being restored; it is "
                         + "ignored", config.chainId(), ResyncSidecar.pathFor(Path.of(ledgerPath)));
@@ -5094,8 +5096,8 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             if (Files.exists(ResyncSidecar.pathFor(storeDir))) {
                 throw new IllegalStateException("App-chain '" + config.chainId() + "': this is a restore of this "
                         + "member's own snapshot, which keeps its records; the resync sidecar "
-                        + ResyncSidecar.pathFor(storeDir) + " would be ignored. Remove it, or restore a donor's "
-                        + "snapshot");
+                        + ResyncSidecar.pathFor(storeDir) + " would be ignored. A sidecar goes with a donor's "
+                        + "snapshot: place the donor's snapshot it was exported against");
             }
             log.info("App-chain '{}': restored this member's own snapshot at height {}; its records are kept",
                     config.chainId(), ledgerStore.tipHeight());

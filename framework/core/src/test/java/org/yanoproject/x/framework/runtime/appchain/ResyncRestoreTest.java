@@ -55,6 +55,8 @@ class ResyncRestoreTest {
     private static final byte[] DONOR_OBSERVATION = "donor-journal".getBytes(StandardCharsets.UTF_8);
     private static final byte[] OWN_OBSERVATION = "own-journal".getBytes(StandardCharsets.UTF_8);
     private static final String SINK = "audit";
+    private static final String OTHER_SINK = "ledger-export";
+    private static final byte[] DONOR_LOCK_HASH = filled(44);
 
     @TempDir
     Path directory;
@@ -79,6 +81,7 @@ class ResyncRestoreTest {
         try (AppLedgerStore ledger = open(store)) {
             // The donor's promises and progress above the tip: gone.
             assertThat(ledger.metaBytes("vote_lock_3")).isNull();
+            assertThat(ledger.prepareVoteLock(3)).isEmpty();
             assertThat(ledger.metaBytes("consensus_timeout_3_1_" + DONOR)).isNull();
             assertThat(ledger.observationRuntimeGet(DONOR_OBSERVATION)).isNull();
             assertThat(ledger.metaBytes("webhook_cursor_hook")).isNull();
@@ -89,8 +92,10 @@ class ResyncRestoreTest {
             assertThat(ledger.metaBytes("consensus_highest_prepared_3")).as("its own, not the donor's")
                     .isEqualTo(new byte[]{10});
             assertThat(ledger.observationRuntimeGet(OWN_OBSERVATION)).isEqualTo(new byte[]{9});
-            assertThat(ledger.metaLong(SinkRunner.cursorKeyFor(SINK), -1)).as("own cursor 5, never past the tip")
-                    .isEqualTo(2);
+            assertThat(ledger.metaLong(SinkRunner.cursorKeyFor(SINK), -1))
+                    .as("own cursor 5, never past the tip 2; not the donor's 1").isEqualTo(2);
+            assertThat(ledger.metaLong(SinkRunner.cursorKeyFor(OTHER_SINK), -1))
+                    .as("own cursor 1; not the tip 2 nor the donor's 0").isEqualTo(1);
         }
     }
 
@@ -107,7 +112,10 @@ class ResyncRestoreTest {
 
         assertThat(store.resolve(SnapshotManifest.VERIFIED_MARKER)).exists();
         try (AppLedgerStore ledger = open(store)) {
-            assertThat(ledger.metaBytes("vote_lock_3")).as("its own lock").isEqualTo(new byte[]{1});
+            AppLedgerStore.PrepareVoteLock lock = ledger.prepareVoteLock(3).orElseThrow(
+                    () -> new AssertionError("its own lock is gone"));
+            assertThat(lock.view()).isEqualTo(1L);
+            assertThat(lock.blockHash()).hasSize(32).isEqualTo(DONOR_LOCK_HASH);
             assertThat(ledger.metaBytes("consensus_timeout_3_1_" + DONOR)).isEqualTo(new byte[]{2});
             assertThat(ledger.observationRuntimeGet(DONOR_OBSERVATION)).isEqualTo(new byte[]{5});
         }
@@ -115,7 +123,7 @@ class ResyncRestoreTest {
         // A sidecar beside its own snapshot would be ignored: the start refuses instead.
         recopy(snapshot, store);
         new ResyncSidecar(CHAIN_ID, DONOR, 2, tipHash(snapshot), 0, Map.of(), Map.of(), Map.of()).write(store);
-        assertStartRefused(base, DONOR_SEED, "this is a restore of this member's own snapshot");
+        assertStartRefused(base, DONOR_SEED, "A sidecar goes with a donor's snapshot");
     }
 
     /** A sidecar of another member, or exported against another snapshot, refuses the start. */
@@ -130,7 +138,7 @@ class ResyncRestoreTest {
                 Map.of()));
         assertStartRefused(base, MEMBER_SEED, "holds member " + OTHER + "'s records");
 
-        replaceSidecar(snapshot, store, new ResyncSidecar(CHAIN_ID, MEMBER, 1, new byte[32], 0, Map.of(), Map.of(),
+        replaceSidecar(snapshot, store, new ResyncSidecar(CHAIN_ID, MEMBER, 1, tipHash, 0, Map.of(), Map.of(),
                 Map.of()));
         assertStartRefused(base, MEMBER_SEED, "exported against another snapshot (height 1)");
 
@@ -256,11 +264,50 @@ class ResyncRestoreTest {
         Path stranded = strandedStore();
         try (AppLedgerStore ledger = open(stranded)) {
             ledger.metaPutLong(SinkRunner.cursorKeyFor(SINK), 1);
+            ledger.metaPutLong(SinkRunner.cursorKeyFor(OTHER_SINK), 2);
         }
 
         assertThatThrownBy(() -> AppChainCutover.exportSidecar(stranded, CHAIN_ID, MEMBER, snapshot))
-                .hasMessageContaining("Let the stranded node's sinks deliver first");
+                .hasMessageContaining("Take the snapshot from a donor that keeps those bodies")
+                .hasMessageContaining("--drop-sink-cursor " + SinkRunner.cursorKeyFor(SINK));
         assertThat(ResyncSidecar.pathFor(stranded)).doesNotExist();
+
+        // A sink that is no longer configured: its cursor is left out (OTHER_SINK's resumes at 1, kept bodies).
+        ResyncSidecar sidecar = AppChainCutover.exportSidecar(stranded, CHAIN_ID, MEMBER, snapshot,
+                Set.of(SinkRunner.cursorKeyFor(SINK)));
+        assertThat(sidecar.sinkCursors).doesNotContainKey(SinkRunner.cursorKeyFor(SINK));
+    }
+
+    /** A store on the snapshot's own branch, at or above its tip, is not stranded: the export refuses it. */
+    @Test
+    void exportRefusesAStoreThatIsNeitherForkedNorBehind() throws Exception {
+        Path snapshot = donorSnapshotWithPromises();
+        Path sameBranch = directory.resolve("same-branch").resolve(CHAIN_ID);
+        copyTree(snapshot, sameBranch);
+
+        assertThatThrownBy(() -> AppChainCutover.exportSidecar(sameBranch, CHAIN_ID, MEMBER, snapshot))
+                .hasMessageContaining("not forked from or behind this snapshot")
+                .hasMessageContaining("restart the member, or choose a donor at or above its tip");
+        assertThat(ResyncSidecar.pathFor(sameBranch)).doesNotExist();
+    }
+
+    /** An offline snapshot signed with a key other than the one the store's cutover marker names is refused. */
+    @Test
+    void offlineSnapshotRefusesAnotherMembersKey() throws Exception {
+        Path donorBase = directory.resolve("donor");
+        runTo(donorBase, 2, "m");
+        Path donorStore = donorBase.resolve(CHAIN_ID);
+        // The stop-all cutover marked the donor's store for the donor, with the target at its tip.
+        new CutoverMarker(CHAIN_ID, CutoverMarker.ORIGIN_CUTOVER, DONOR, 2, tipHash(donorStore), 0, new byte[0], 0,
+                -1, Set.of(DONOR), 1, 4_194_304, 65_536, BuildIdentity.current(), "").write(donorStore);
+
+        assertThatThrownBy(() -> AppChainCutover.snapshot(donorStore, directory.resolve("signed-by-member"),
+                CHAIN_ID, new AppMessageSigner(HexFormat.of().formatHex(MEMBER_SEED))))
+                .hasMessageContaining("cutover marker names member " + DONOR);
+        assertThat(directory.resolve("signed-by-member")).doesNotExist();
+        assertThat(directory.resolve("signed-by-member.partial")).doesNotExist();
+        assertThat(AppChainCutover.snapshot(donorStore, directory.resolve("signed-by-donor"), CHAIN_ID,
+                new AppMessageSigner(HexFormat.of().formatHex(DONOR_SEED)))).isEqualTo(2);
     }
 
     /** A signing-key file that is not a 32-byte hex seed is refused, and its text appears in no output. */
@@ -332,10 +379,11 @@ class ResyncRestoreTest {
         runTo(donorBase, 2, "m");
         Path donorStore = donorBase.resolve(CHAIN_ID);
         try (AppLedgerStore ledger = open(donorStore)) {
-            ledger.metaPutBytesSync("vote_lock_3", new byte[]{1});
+            ledger.putVoteLock(3, 1, DONOR_LOCK_HASH);
             ledger.metaPutBytesSync("consensus_timeout_3_1_" + DONOR, new byte[]{2});
             ledger.metaPutBytesSync("consensus_highest_prepared_3", new byte[]{3});
-            ledger.metaPutLong(SinkRunner.cursorKeyFor(SINK), 2);
+            ledger.metaPutLong(SinkRunner.cursorKeyFor(SINK), 1);
+            ledger.metaPutLong(SinkRunner.cursorKeyFor(OTHER_SINK), 0);
             ledger.metaPutLong("webhook_cursor_hook", 2);
             ledger.metaPutBytesSync("anchor_pending_v1", new byte[]{4});
             ledger.observationRuntimePutSync(DONOR_OBSERVATION, new byte[]{5});
@@ -368,6 +416,7 @@ class ResyncRestoreTest {
                 ledger.metaPutBytesSync("vote_lock_2", new byte[]{6}); // at the tip: not exported
                 ledger.metaPutBytesSync("consensus_highest_prepared_3", new byte[]{10});
                 ledger.metaPutLong(SinkRunner.cursorKeyFor(SINK), 5);
+                ledger.metaPutLong(SinkRunner.cursorKeyFor(OTHER_SINK), 1);
                 ledger.observationRuntimePutSync(OWN_OBSERVATION, new byte[]{9});
             }
         }
