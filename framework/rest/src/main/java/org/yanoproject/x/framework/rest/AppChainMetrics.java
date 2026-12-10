@@ -67,6 +67,12 @@ import java.util.concurrent.TimeUnit;
  *   yano_appchain_effects_execution_latency_seconds function timer (tag: type)
  *   yano_appchain_effects_executor_readiness  gauge (tags: executor, slot, state)
  *   yano_appchain_effects_executor_attempts_total function counter
+ *   yano_appchain_speculation_{attempts,built,hits,published,divergence}_total{chain} function counters
+ *   yano_appchain_speculation_barrier_total{chain,reason}   function counter (ADR-069 D4, D3a, D2 reasons)
+ *   yano_appchain_speculation_discarded_total{chain,reason} function counter (ADR-069 D7, D6d reasons)
+ *   yano_appchain_speculation_lane_{exec,wait}_milliseconds_total{chain} function counters (ADR-069 D8)
+ *   yano_appchain_speculation_active{chain}  gauge (0/1: configured and not tripped)
+ *   yano_appchain_speculation_publication_records{chain} gauge (outstanding, ADR-069 D6a rule 8)
  * </pre>
  *
  * Status-backed gauges read ONE memoized {@code status()} snapshot (~1s TTL)
@@ -108,6 +114,18 @@ public class AppChainMetrics {
     /** Fixed terminal outcomes exposed by the runtime's monotonic counters. */
     private static final List<String> EFFECT_OUTCOMES = List.of(
             "confirmed", "failed", "parked");
+    /** ADR-069 D11: the speculation barrier reasons the engine reports; any other stays in status only. */
+    private static final List<String> SPECULATION_BARRIERS = List.of(
+            "backend", "machine", "sequencer-mode", "snapshot-session", "effects", "observation-records",
+            "observation-inputs", "system-work", "parent-governance", "topic-registry", "handoff", "sender-floor",
+            "governance", "lock", "gates", "not-own-round", "parent", "not-leader", "record", "l1-ref", "clock",
+            "empty", "size", "failed");
+    /** ADR-069 D11: the speculation discard reasons the engine reports; any other stays in status only. */
+    private static final List<String> SPECULATION_DISCARDS = List.of(
+            "round-discarded", "view-change", "proposal", "reproposal", "catch-up", "reconcile", "failure",
+            "shutdown", "commit-failed", "engine-execution", "tripped", "stale", "no-work", "gates", "parent",
+            "lane-failed", "lock", "leader", "context", "size", "system-work", "clock", "age-out", "ttl", "pool",
+            "l1-ref", "profile", "sender-seq");
     /** Fixed executor readiness values from ADR-013.1. */
     private static final List<String> EXECUTOR_READINESS = List.of(
             "ready", "degraded", "unavailable", "unknown");
@@ -259,6 +277,7 @@ public class AppChainMetrics {
                 .tag("chain", chain)
                 .description("Messages this node accepted that are not final, expired or dropped yet")
                 .register(registry);
+        registerSpeculationMetrics(chain, snapshot);
         registerAdmissionCounter(chain, snapshot, "rejected", "admissionRejections", "APPLICATION_REJECTED");
         registerAdmissionCounter(chain, snapshot, "unavailable", "admissionUnavailable", "CALLBACK_FAILED");
         registerAdmissionCounter(chain, snapshot, "unavailable", "admissionUnavailable", "STATE_UNAVAILABLE");
@@ -305,6 +324,54 @@ public class AppChainMetrics {
     }
 
     /** Registers only host-defined codes; neither status keys nor plugin prose create tags. */
+    /** ADR-069 D11: leader speculation, from {@code status.sequencer.speculation}; reasons from fixed lists. */
+    private void registerSpeculationMetrics(String chain, StatusSnapshot snapshot) {
+        for (String counter : List.of("attempts", "built", "hits", "published", "divergence")) {
+            FunctionCounter.builder("yano.appchain.speculation." + counter, snapshot,
+                            s -> s.speculation(counter))
+                    .tag("chain", chain)
+                    .description("Leader speculation (ADR-069): " + counter)
+                    .register(registry);
+        }
+        for (String reason : SPECULATION_BARRIERS) {
+            FunctionCounter.builder("yano.appchain.speculation.barrier", snapshot,
+                            s -> s.speculationReason("barrier", reason))
+                    .tag("chain", chain)
+                    .tag("reason", reason)
+                    .description("Speculative builds not started, by reason")
+                    .register(registry);
+        }
+        for (String reason : SPECULATION_DISCARDS) {
+            FunctionCounter.builder("yano.appchain.speculation.discarded", snapshot,
+                            s -> s.speculationReason("discarded", reason))
+                    .tag("chain", chain)
+                    .tag("reason", reason)
+                    .description("Speculative blocks discarded instead of published, by reason")
+                    .register(registry);
+        }
+        FunctionCounter.builder("yano.appchain.speculation.lane.exec", snapshot, s -> s.speculation("laneExecMs"))
+                .tag("chain", chain)
+                .baseUnit("milliseconds")
+                .description("Time the execution lane spent executing speculative blocks")
+                .register(registry);
+        FunctionCounter.builder("yano.appchain.speculation.lane.wait", snapshot, s -> s.speculation("laneWaitMs"))
+                .tag("chain", chain)
+                .baseUnit("milliseconds")
+                .description("Time the engine thread waited for the execution lane")
+                .register(registry);
+        Gauge.builder("yano.appchain.speculation.active", snapshot,
+                        s -> Boolean.TRUE.equals(s.speculationValue("active")) ? 1d : 0d)
+                .tag("chain", chain)
+                .description("1 while block.speculation is on and has not tripped off")
+                .register(registry);
+        Gauge.builder("yano.appchain.speculation.publication.records", snapshot,
+                        s -> s.speculationValue("publicationRecords") instanceof List<?> records
+                                ? records.size() : 0d)
+                .tag("chain", chain)
+                .description("Outstanding publication records; a leader is not downgraded while any exist")
+                .register(registry);
+    }
+
     private void registerAdmissionCounter(String chain, StatusSnapshot snapshot,
                                           String outcome, String statusKey, String code) {
         FunctionCounter.builder("yano.appchain.admission." + outcome, snapshot,
@@ -586,6 +653,20 @@ public class AppChainMetrics {
                 return n.doubleValue();
             }
             return 0d;
+        }
+
+        Object speculationValue(String key) {
+            return get().get("sequencer") instanceof Map<?, ?> sequencer
+                    && sequencer.get("speculation") instanceof Map<?, ?> speculation ? speculation.get(key) : null;
+        }
+
+        double speculation(String key) {
+            return speculationValue(key) instanceof Number number ? number.doubleValue() : 0d;
+        }
+
+        double speculationReason(String group, String reason) {
+            return speculationValue(group) instanceof Map<?, ?> reasons && reasons.get(reason) instanceof Number n
+                    ? n.doubleValue() : 0d;
         }
 
         double nestedBoolean(String outer, String key) {

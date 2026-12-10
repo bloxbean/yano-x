@@ -283,6 +283,52 @@ class AppChainMetricsTest {
         metrics.onStop(null);
     }
 
+    /** ADR-069 D11: speculation counters and gauges from the sequencer status, with fixed reason tags only. */
+    @Test
+    void registersSpeculationMetersFromTheSequencerStatus() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        AppChainGateway base = gateway("chain-speculating", Map.of());
+        AppChainGateway speculating = (AppChainGateway) Proxy.newProxyInstance(
+                AppChainGateway.class.getClassLoader(),
+                new Class<?>[]{AppChainGateway.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "chainId" -> "chain-speculating";
+                    case "tipHeight" -> 8L;
+                    case "status" -> Map.of("poolSize", 0, "peers", Map.of(), "drops", Map.of(), "stalled", false,
+                            "sequencer", Map.of("speculation", Map.ofEntries(
+                                    Map.entry("active", true), Map.entry("attempts", 9L), Map.entry("built", 7L),
+                                    Map.entry("hits", 6L), Map.entry("published", 6L), Map.entry("divergence", 0L),
+                                    Map.entry("laneExecMs", 1_234L), Map.entry("laneWaitMs", 5L),
+                                    Map.entry("barrier", Map.of("observation-inputs", 2L, "free text", 9L)),
+                                    Map.entry("discarded", Map.of("age-out", 1L)),
+                                    Map.entry("publicationRecords", List.of(9L)))));
+                    case "effectStats" -> Map.of();
+                    case "subscribeFinalized" -> (AutoCloseable) () -> { };
+                    case "toString" -> base.toString();
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == args[0];
+                    default -> defaultValue(method.getReturnType());
+                });
+        AppChainMetrics metrics = metrics(registry, speculating);
+        metrics.onStart(null);
+        assertEquals(6d, registry.get("yano.appchain.speculation.published")
+                .tag("chain", "chain-speculating").functionCounter().count(), 0.0001d);
+        assertEquals(2d, registry.get("yano.appchain.speculation.barrier")
+                .tags("chain", "chain-speculating", "reason", "observation-inputs").functionCounter().count(),
+                0.0001d);
+        assertEquals(1d, registry.get("yano.appchain.speculation.discarded")
+                .tags("chain", "chain-speculating", "reason", "age-out").functionCounter().count(), 0.0001d);
+        assertEquals(1_234d, registry.get("yano.appchain.speculation.lane.exec")
+                .tag("chain", "chain-speculating").functionCounter().count(), 0.0001d);
+        assertEquals(1d, registry.get("yano.appchain.speculation.active")
+                .tag("chain", "chain-speculating").gauge().value(), 0.0001d);
+        assertEquals(1d, registry.get("yano.appchain.speculation.publication.records")
+                .tag("chain", "chain-speculating").gauge().value(), 0.0001d);
+        assertTrue(registry.getMeters().stream().flatMap(meter -> meter.getId().getTags().stream())
+                .noneMatch(tag -> tag.getValue().equals("free text")));
+        metrics.onStop(null);
+    }
+
     @Test
     void registersBoundedCompositeGovernanceGaugesFromStatusSnapshot() {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
