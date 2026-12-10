@@ -491,7 +491,7 @@ public final class AppChainPropertyRegistry {
                 ConstraintProvenance.RUNTIME_PARSER_TEST, ValidationCoverage.FULL, description);
     }
 
-    /** A node-local effect execution setting of one chain: no digest, members may differ, read at start. */
+    /** A node-local effect execution setting of one chain: not in the genesis id, members may differ, read at start. */
     private static AppChainPropertyDefinition executorLocal(
             String suffix, PropertyType type, String defaultValue, String description) {
         return new AppChainPropertyDefinition(

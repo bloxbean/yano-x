@@ -31,7 +31,7 @@ public final class AppChainSealResolver {
 
         /**
          * Node-local settings, relative to the chain prefix, that every node starts with and may change in its own
-         * configuration. They are checked with the sealed settings but are in no digest and not in the genesis id.
+         * configuration. They are checked with the sealed settings but are not in the genesis id (the file fingerprint covers them).
          */
         default Map<String, String> nodeSettings(String chainId) {
             return Map.of();
