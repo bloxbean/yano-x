@@ -132,6 +132,8 @@ public final class AppChainEngine implements AutoCloseable {
      * child is not yet published (depth 1, D2). Null when none is held.
      */
     private HeldSpeculation heldSpeculation;
+    /** The engine's event-loop thread, once created. */
+    private volatile Thread engineThread;
     /** The lane's current task, so a stopping engine can finish one the lane dropped (D3a rule 4). */
     private volatile SpeculativeTask<AppliedBlock> laneTask;
     /** Engine thread: the {@code height:hash} of a publication record whose serial re-execution failed (D6a rule 4). */
@@ -775,6 +777,7 @@ public final class AppChainEngine implements AutoCloseable {
         this.executor = new ScheduledThreadPoolExecutor(1, r -> {
             Thread t = new Thread(r, "app-chain-engine-" + config.chainId());
             t.setDaemon(true);
+            engineThread = t;
             return t;
         }) {
             @Override
@@ -866,6 +869,15 @@ public final class AppChainEngine implements AutoCloseable {
 
     SpeculationMetrics speculationMetrics() {
         return speculationMetrics;
+    }
+
+    /**
+     * True on this engine's event-loop thread, where finalized-block listeners run. Work that waits for the state
+     * backend's write lock must not run there: a speculative child may hold a read stamp that only this thread can
+     * release (ADR-069 D3a).
+     */
+    boolean onEngineThread() {
+        return Thread.currentThread() == engineThread;
     }
 
     long splitVotesObserved() {
@@ -2559,22 +2571,40 @@ public final class AppChainEngine implements AutoCloseable {
                 recordUnpublishable(height, "execution");
                 return true;
             }
-            if (Arrays.equals(applied.block.stateRoot(), block.stateRoot())) {
-                // D6d again after the serial execution, before anything is signed or relayed.
-                String fresh = freshnessRecheck(block);
-                if (fresh != null) {
-                    applied.close();
-                    recordUnpublishable(height, fresh);
+            boolean handedOver = false;
+            try {
+                if (Arrays.equals(applied.block.stateRoot(), block.stateRoot())) {
+                    // D6d again after the serial execution, before anything is signed or relayed. A recheck that
+                    // fails (an unreadable store) is rule 5 too.
+                    String fresh;
+                    try {
+                        fresh = freshnessRecheck(block);
+                    } catch (RuntimeException | Error recheckFailure) {
+                        rethrowIfJvmFatal(recheckFailure);
+                        fresh = "recheck-failed";
+                    }
+                    if (fresh != null) {
+                        recordUnpublishable(height, fresh);
+                        return true;
+                    }
+                    handedOver = true; // proposeApplied owns applied from here on
+                    if (proposeApplied(block, applied, record, true, false)) {
+                        log.info("Proposed the recorded speculative block at height {} (publication record)",
+                                height);
+                    } else {
+                        recordUnpublishable(height, "gates");
+                    }
                     return true;
                 }
-                if (proposeApplied(block, applied, record, true, false)) {
-                    log.info("Proposed the recorded speculative block at height {} (publication record)", height);
-                } else {
-                    recordUnpublishable(height, "gates");
+            } finally {
+                if (!handedOver) {
+                    Throwable closeFailure = closeQuietly(applied, null);
+                    if (closeFailure != null) {
+                        log.warn("Closing the replayed recorded block failed (errorType={})",
+                                callbackFailureType(closeFailure));
+                    }
                 }
-                return true;
             }
-            applied.close();
             unpublishableRecord = key;
             speculationMetrics.divergence();
             tripSpeculation("the recorded block at height " + height + " re-executes to another state root");
@@ -2615,7 +2645,10 @@ public final class AppChainEngine implements AutoCloseable {
             log.warn("App-chain '{}': not proposing at height {} view 0: its publication record cannot be published "
                     + "({}); the view will time out", config.chainId(), height, reason);
         }
-        if (System.currentTimeMillis() - heightStartedAt > currentRoundTimeoutMs()) {
+        // A closed gate signs nothing, a timeout included: the deadline check resumes on the first tick that finds
+        // voting healthy again (the record stays).
+        if (System.currentTimeMillis() - heightStartedAt > currentRoundTimeoutMs()
+                && votingAllowed() && votingHealthy()) {
             broadcastTimeout(height, currentView + 1);
         }
     }

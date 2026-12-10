@@ -513,6 +513,8 @@ final class SpeculationCluster implements AutoCloseable {
         volatile boolean optedIn = true;
         /** Runs at the start of every lane execution. */
         volatile Runnable onLane = () -> { };
+        /** Runs at the start of every engine-thread execution. */
+        volatile Runnable onEngine = () -> { };
 
         Machine(int member) {
             this.member = member;
@@ -539,6 +541,7 @@ final class SpeculationCluster implements AutoCloseable {
                     onLane.run();
                 } else {
                     engineExecutions.incrementAndGet();
+                    onEngine.run();
                     if (failOnEngine) {
                         throw new IllegalStateException("injected local execution fault");
                     }

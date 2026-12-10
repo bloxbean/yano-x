@@ -160,6 +160,74 @@ class SpeculationRecoveryTest {
         cluster.machines[A].failOnEngine = false;
     }
 
+    /** A record without its vote lock (D6a's crash window), with idle followers; A restarts on it. */
+    private void recordWithoutLockAndIdleFollowers() throws Exception {
+        publishHeightTwoToNobody();
+        cluster.stop(A);
+        AppLedgerStore ledger = cluster.ledgers.get(A);
+        ledger.metaDeleteSync("vote_lock_2");
+        ledger.metaDeleteSync("vote_lock_view_2");
+        ledger.metaDeleteSync("vote_lock_env_2");
+        cluster.dropRule = (from, to, envelope) -> false;
+        for (int member : new int[]{B, C}) {
+            cluster.pools[member].clear();
+        }
+    }
+
+    /**
+     * Codex follow-up 1: the gate closes while the recorded block replays, past the round deadline. The record
+     * stays and A signs nothing, not even a timeout, while voting is unhealthy; once healthy, the height goes on.
+     */
+    @Test
+    void aGateThatClosesDuringTheReplaySignsNoTimeoutUntilHealthy() throws Exception {
+        cluster("leader", 600, false);
+        recordWithoutLockAndIdleFollowers();
+        cluster.machines[A].engineSleepMs = 800; // the replay outlasts the 600 ms round deadline
+        cluster.machines[A].onEngine = () -> cluster.healthy[A].set(false);
+        cluster.ledgers.get(A).close();
+        cluster.openLedger(A);
+        cluster.createEngine(A);
+        int sentBefore = cluster.sent.size();
+        cluster.startTicking(40);
+        await("the replay ran into the closed gate", () -> cluster.metrics(A).discardedCount("record-gates") == 1);
+        cluster.machines[A].onEngine = () -> { };
+        cluster.machines[A].engineSleepMs = 0;
+        Thread.sleep(1_000);
+        assertThat(cluster.sent.subList(sentBefore, cluster.sent.size())).as("nothing signed while unhealthy")
+                .noneMatch(record -> record.from() == A);
+        assertThat(PublicationRecord.read(cluster.ledgers.get(A), 2)).isPresent();
+        cluster.healthy[A].set(true);
+        cluster.awaitAll("height 2 finalizes once A is healthy (the recorded bytes, or a later view)", 2);
+    }
+
+    /**
+     * Codex follow-up 2: a store failure in the freshness recheck after a successful replay is rule 5, and the
+     * replayed block (its prepared commit, stamp and batch) is closed, not leaked.
+     */
+    @Test
+    void aRecheckFailureAfterTheReplayClosesTheReplayedBlock() throws Exception {
+        cluster("leader", 600, false);
+        recordWithoutLockAndIdleFollowers();
+        java.util.concurrent.atomic.AtomicBoolean replayed = new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.atomic.AtomicBoolean fired = new java.util.concurrent.atomic.AtomicBoolean();
+        cluster.machines[A].onEngine = () -> replayed.set(true);
+        cluster.ledgers.get(A).close();
+        cluster.openLedger(A);
+        cluster.createEngine(A);
+        cluster.engines[A].setWallClock(() -> {
+            if (replayed.get() && fired.compareAndSet(false, true)) {
+                throw new IllegalStateException("clock source unavailable");
+            }
+            return System.currentTimeMillis();
+        });
+        cluster.startTicking(40);
+        await("the recheck failed and was handled as rule 5",
+                () -> cluster.metrics(A).discardedCount("record-recheck-failed") == 1);
+        cluster.machines[A].onEngine = () -> { };
+        cluster.awaitAll("height 2 finalizes on a later attempt", 2);
+        // tearDown checks that every batch, the replayed block's included, is closed.
+    }
+
     /**
      * Item 3 (Codex 2): in shadow the child's result, and its read stamp, are released before the serial candidate
      * opens, so the serial execution never waits behind a pruner queued for that stamp. A prune is queued while the
