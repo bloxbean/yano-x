@@ -199,7 +199,9 @@ class BlockExecutorFaultTest {
 
         MapCandidate invalidating = candidate(4);
         invalidating.failValidation = true;
-        assertThat(catchThrowable(() -> executor(invalidating, pool(3), 3, 1,
+        // An inline pool runs the worker at submission, so every task has a speculative result to validate: with a
+        // real pool the applying thread may claim every task before a worker starts, and then nothing is validated.
+        assertThat(catchThrowable(() -> executor(invalidating, Runnable::run, 3, 1,
                 BlockExecutor.Hooks.NONE).run(invalidating, copies(4), recording(new ArrayList<>()))))
                 .isInstanceOf(ParallelExecutionAbortedException.class).hasMessageContaining("validate");
 
