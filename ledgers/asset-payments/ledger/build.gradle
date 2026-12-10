@@ -36,6 +36,8 @@ dependencies {
     testImplementation rootProject.ext.yanoModule('yano-runtime')
     // Yano's runtime no longer re-exports the X framework (ADR-064 D1).
     testImplementation project(':framework:core')
+    // ADR-069 T1: the chained-against-serial parity harness, run on this ledger before it opts in to speculation.
+    testImplementation testFixtures(project(':framework:core'))
     // ADR-059 D8g §7 (r28): the startup checks run from init() inside a real AppChainSubsystem, whose L1 wiring
     // decides whether the node co-signs.
     testImplementation project(':framework:cardano')

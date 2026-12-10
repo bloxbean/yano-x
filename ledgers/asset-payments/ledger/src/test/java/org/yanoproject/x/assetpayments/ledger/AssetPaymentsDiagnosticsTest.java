@@ -149,4 +149,55 @@ class AssetPaymentsDiagnosticsTest {
         assertThat(diagnostics.snapshot().get("paidLatencyMs")).isEqualTo(Map.of("count", 1L, "sum", 70L,
                 "max", 70L));
     }
+
+    /**
+     * ADR-069 D9 audit: the leader executes height 5, then height 6 speculatively; a view change at 5 discards 6 and
+     * height 5 executes again. The discarded execution of 6 leaves no count, latency, backlog or status behind, and
+     * height 5 is counted once.
+     */
+    @Test
+    void aDiscardedSpeculativeExecutionLeavesNothingBehind() {
+        LedgerDiagnostics diagnostics = new LedgerDiagnostics();
+        diagnostics.begin(4);
+        diagnostics.count("intents.accepted");
+        diagnostics.end(Map.of("v", "at-4"), "ACTIVE");
+        diagnostics.begin(5);
+        diagnostics.count("intents.accepted");
+        diagnostics.end(Map.of("v", "at-5"), "ACTIVE");
+        diagnostics.begin(6); // speculative
+        diagnostics.count("intents.accepted");
+        diagnostics.count("dropped.intent");
+        diagnostics.paidAfter(500);
+        diagnostics.end(Map.of("v", "speculative-6"), "WINDING_DOWN");
+        diagnostics.begin(5); // the speculation is discarded; height 5 runs again
+        diagnostics.count("intents.accepted");
+        diagnostics.end(Map.of("v", "again-5"), "ACTIVE");
+        Map<String, Object> afterDiscard = diagnostics.snapshot();
+        assertThat(afterDiscard.get("counters")).isEqualTo(Map.of("intents.accepted", 2L));
+        assertThat(afterDiscard.get("paidLatencyMs")).isEqualTo(Map.of("count", 0L, "sum", 0L, "max", 0L));
+        assertThat(afterDiscard.get("vaults")).isEqualTo(Map.of("v", "again-5"));
+        assertThat(afterDiscard.get("domainStatus")).isEqualTo("ACTIVE");
+        assertThat(afterDiscard.get("height")).isEqualTo(5L);
+
+        diagnostics.begin(6); // the serial height 6
+        diagnostics.count("intents.accepted");
+        diagnostics.end(Map.of("v", "at-6"), "ACTIVE");
+        diagnostics.begin(7);
+        diagnostics.begin(8); // heights 4 to 6 are final and fold into the totals
+        assertThat(diagnostics.snapshot().get("counters")).isEqualTo(Map.of("intents.accepted", 3L));
+        assertThat(diagnostics.snapshot().get("vaults")).isEqualTo(Map.of("v", "at-6"));
+    }
+
+    /** An effect result before {@code apply} and {@code apply} itself count into one execution of the height. */
+    @Test
+    void oneExecutionContinuesAcrossItsOwnSteps() {
+        LedgerDiagnostics diagnostics = new LedgerDiagnostics();
+        diagnostics.begin(3);
+        diagnostics.count("settlement.closed");
+        diagnostics.begin(3);
+        diagnostics.count("intents.accepted");
+        diagnostics.end(Map.of(), "ACTIVE");
+        assertThat(diagnostics.snapshot().get("counters"))
+                .isEqualTo(Map.of("settlement.closed", 1L, "intents.accepted", 1L));
+    }
 }

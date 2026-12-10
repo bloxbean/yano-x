@@ -281,6 +281,28 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     }
 
     /**
+     * ADR-069 D9: a node may execute this ledger's blocks speculatively. The M2 audit of {@code apply} (and of
+     * {@code onEffectResult}, which shares its diagnostics):
+     *
+     * <ul>
+     *   <li>it reads state only through the writer and the execution context it is handed: settings, controls, the
+     *       kernels, the authorizer, the view helpers and the dedicated vault ids are fixed at construction, and the
+     *       membership view reads the framework's immutable epoch snapshots;</li>
+     *   <li>it keeps no cache, memo or static state;</li>
+     *   <li>its one piece of instance state is {@link LedgerDiagnostics}, which is node-local, never read by a
+     *       transition, and keyed by height: a discarded speculative execution of N+1 is dropped when N, or N+1,
+     *       executes again, so it leaves nothing behind.</li>
+     * </ul>
+     *
+     * <p>T1 on this ledger ({@code AssetPaymentsChainedParityTest}) compares chained and serial execution block by
+     * block. A composite that embeds this ledger stays serial (ADR-067 D15).</p>
+     */
+    @Override
+    public boolean speculativeExecution() {
+        return true;
+    }
+
+    /**
      * ADR-066 D8 (Codex N18): the after-commit queue header ({@code ~after/head}, canonical scalars), or empty when the
      * ledger never queued an event, for the doctor's check of dropped events.
      */
