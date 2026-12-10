@@ -1756,4 +1756,9 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
         L1DeliveryLoop delivery = l1Delivery;
         return delivery != null ? l1DeliveryReadinessProblem(delivery) : null;
     }
+
+    /** Tests only (ADR-069 T12): inbound consensus messages on {@code topics} no longer reach the engine. */
+    void withholdInboundConsensusForTesting(Set<String> topics) {
+        withholdConsensusForTesting(topics);
+    }
 }

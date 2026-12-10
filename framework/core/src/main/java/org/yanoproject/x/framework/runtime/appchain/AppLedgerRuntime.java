@@ -273,6 +273,8 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     private final ReentrantLock[] inboundSenderOrder = newStripes(64);
     /** Test seam: runs on an inbound thread after first sighting, under the sender stripe. */
     volatile Consumer<AppMessage> afterInboundSightingForTesting = ignored -> { };
+    /** Tests only: inbound consensus messages this selects are kept back from the engine (never released). */
+    private volatile java.util.function.Predicate<AppMessage> withheldConsensusForTesting = ignored -> false;
     protected volatile AppLedgerStore ledger;
     protected volatile AppChainEngine engine;
     private final AppStateMachine stateMachine;
@@ -1428,6 +1430,12 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     }
 
     /** Test seam for retention policy without leaking a ledger past its generation lease. */
+    /** Tests only: inbound consensus messages on {@code topics} no longer reach this node's engine. */
+    protected final void withholdConsensusForTesting(Set<String> topics) {
+        Set<String> withheld = Set.copyOf(topics);
+        withheldConsensusForTesting = message -> withheld.contains(message.getTopic());
+    }
+
     int pruneBodiesBelowForTesting(long horizon) {
         return requireGenerationUse(() -> {
             AppLedgerStore currentLedger = ledger;
@@ -1811,6 +1819,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     private void route(AppMessage message, ReceivedAppMessage.Source source) {
         String topic = message.getTopic() != null ? message.getTopic() : "";
         if (topic.startsWith(AppChainSystemTopics.CONSENSUS_DIFFUSION_PREFIX)) {
+            if (withheldConsensusForTesting.test(message)) {
+                return;
+            }
             AppChainEngine currentEngine = engine;
             if (currentEngine != null) {
                 currentEngine.onConsensusMessage(message);

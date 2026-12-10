@@ -189,10 +189,19 @@ class AppChainSpeculationClusterIntegrationTest {
         assertThat(nested(speculation(nodes.get("c")), "preExecution", "built")).as("c executes serially")
                 .isZero();
 
+        // b gets no more commit votes or certificates, so the round it holds stays open: the next early block it
+        // pre-executes is a child of that open round, still held when b is closed (finality is never released).
         long builtBefore = nested(memberStatus, "preExecution", "built");
+        long tipBefore = nodes.get("b").tipHeight();
+        nodes.get("b").withholdInboundConsensusForTesting(Set.of("~consensus/commit", "~consensus/cert"));
         List<String> during = submitBacklog("member-restart", 120);
-        awaitTrue("b pre-executes during the backlog", () ->
+        awaitTrue("b pre-executes the child of a round it cannot finalize", () ->
                 nested(speculation(nodes.get("b")), "preExecution", "built") > builtBefore);
+        long tipAtClose = nodes.get("b").tipHeight();
+        awaitTrue("a finalizes b's open round while b cannot", () -> nodes.get("a").tipHeight() > tipAtClose);
+        assertThat(nodes.get("b").tipHeight()).as("b's parent round is still open").isEqualTo(tipAtClose);
+        log.info("full: b closed at tip {} (before the backlog {}) holding a pre-executed block; a at {}", tipAtClose,
+                tipBefore, nodes.get("a").tipHeight());
         nodes.remove("b").close();
         servers.remove("b").shutdown();
         startNode("b");
