@@ -22,6 +22,7 @@ import org.yanoproject.runtime.kernel.SubsystemHealth;
 import org.yanoproject.runtime.plugins.PluginProviderRegistry;
 import org.yanoproject.runtime.util.LifecycleFailures;
 import org.yanoproject.x.framework.api.appchain.AdmissionContext;
+import org.yanoproject.x.framework.api.appchain.parallel.ParallelExecutionSupport;
 import org.yanoproject.x.framework.api.appchain.AppAnchorCommitment;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
@@ -1149,6 +1150,12 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             @Override
             public AppCapabilityManifest capabilityManifest() {
                 return delegate.capabilityManifest();
+            }
+
+            /** ADR-067 M3: the machine's parallel-executor opt-in and commit-only prefixes reach the engine. */
+            @Override
+            public ParallelExecutionSupport parallelExecution() {
+                return delegate.parallelExecution();
             }
 
             @Override

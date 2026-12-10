@@ -2,6 +2,7 @@ package org.yanoproject.x.framework.api.appchain.transition;
 
 import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
 import org.yanoproject.x.framework.api.appchain.AdmissionContext;
+import org.yanoproject.x.framework.api.appchain.parallel.ParallelExecutionSupport;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
 import org.yanoproject.x.framework.api.appchain.AppCapabilityIds;
 import org.yanoproject.x.framework.api.appchain.AppCapabilityManifest;
@@ -133,6 +134,15 @@ public final class FinalizedBlockMessageRootIndexedStateMachine implements AppSt
                         FinalizedBlockMessageRootIndex.SUBJECT_ID, 1, "",
                         FinalizedBlockMessageRootIndex.LOGICAL_NAMESPACE, "state-proof",
                         FinalizedBlockMessagesProofSubjectProvider.DESCRIPTOR.descriptorDigest())) : manifest;
+    }
+
+    /**
+     * ADR-067 M3: the wrapped machine's opt-in to the parallel executor, and its commit-only prefixes. The finalized block-message index
+     * writes only after the machine's {@code apply} returns, so it holds no writes across a run.
+     */
+    @Override
+    public ParallelExecutionSupport parallelExecution() {
+        return delegate.parallelExecution();
     }
 
     @Override
