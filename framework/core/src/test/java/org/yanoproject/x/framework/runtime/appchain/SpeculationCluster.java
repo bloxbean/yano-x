@@ -120,6 +120,8 @@ final class SpeculationCluster implements AutoCloseable {
     volatile Consumer<Sent> onSend = ignored -> { };
     /** A signed envelope this is true for is not relayed: the send fails after signing, like a crash before relay. */
     volatile Route failSend = (from, to, envelope) -> false;
+    /** True to keep the D2 fast-commit barrier's own timing decision (r9); false lets speculation always start. */
+    boolean timedSpeculation;
     long roundTimeoutMs = 10_000;
     long blockIntervalMs = 2_000;
     int maxBlockMessages = 10;
@@ -198,6 +200,15 @@ final class SpeculationCluster implements AutoCloseable {
                     return batch;
                 });
         engines[member].setWallClock(() -> System.currentTimeMillis() + clockOffset[member].get());
+        if (!timedSpeculation) {
+            // These tests exercise speculation itself: the D2 fast-commit barrier always lets it start.
+            engines[member].setFastCommitGate(new FastCommitGate() {
+                @Override
+                synchronized boolean speculate() {
+                    return true;
+                }
+            });
+        }
         engines[member].setSystemWorkProbe(() -> systemWorkPending.contains(member));
         engines[member].setMandatoryInputDue(slot -> mandatoryInputDue.contains(member));
         engines[member].setEnvelopeRelay(envelope -> {
