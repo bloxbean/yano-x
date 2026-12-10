@@ -272,6 +272,7 @@ final class ResyncSidecar {
                 }
                 metaPuts.put(entry.getKey(), entry.getValue());
             }
+            metaPuts.putAll(timeoutHighWaterMarks(sidecar));
             long prunedThrough = ledger.pruneCursor();
             for (Map.Entry<String, Long> cursor : sidecar.sinkCursors.entrySet()) {
                 long resume = resumeHeight(cursor.getValue(), tip, sidecar.forkHeight);
@@ -287,6 +288,47 @@ final class ResyncSidecar {
                     new AppLedgerStore.ObservationRuntimeEntry(HexUtil.decodeHexString(key), value)));
         }
         ledger.resyncReplace(metaDeletes, metaPuts, observationDeletes, observationPuts);
+    }
+
+    /**
+     * The timeout high-water record of every height the sidecar carries own timeouts for: the highest target view
+     * among them, and never below a mark the sidecar itself carries. The engine restores the mark only for its open
+     * height when it starts, and its commit gate reads the mark, so an imported timeout toward view 2 or above with
+     * no record for view 1 (as an earlier build left it) must still forbid a view-0 commit at a height that catch-up
+     * opens later.
+     */
+    static Map<String, byte[]> timeoutHighWaterMarks(ResyncSidecar sidecar) {
+        String suffix = "_" + sidecar.member;
+        Map<Long, Long> highest = new TreeMap<>();
+        for (Map.Entry<String, byte[]> entry : sidecar.meta.entrySet()) {
+            String key = entry.getKey();
+            if (!key.startsWith(TIMEOUT) || !key.endsWith(suffix)) {
+                continue;
+            }
+            long height = recordHeight(key);
+            String middle = key.substring(TIMEOUT.length() + Long.toString(height).length() + 1,
+                    key.length() - suffix.length());
+            long target;
+            if (middle.equals("high")) {
+                if (entry.getValue() == null || entry.getValue().length != Long.BYTES) {
+                    continue;
+                }
+                target = ByteBuffer.wrap(entry.getValue()).getLong();
+            } else if (!middle.isEmpty() && middle.chars().allMatch(Character::isDigit)) {
+                try {
+                    target = Long.parseLong(middle);
+                } catch (NumberFormatException outOfRange) {
+                    continue; // above Long.MAX_VALUE: not a view this member could have timed out toward
+                }
+            } else {
+                continue;
+            }
+            highest.merge(height, target, Math::max);
+        }
+        Map<String, byte[]> marks = new LinkedHashMap<>();
+        highest.forEach((height, target) -> marks.put(TIMEOUT + height + "_high" + suffix,
+                ByteBuffer.allocate(Long.BYTES).putLong(target).array()));
+        return marks;
     }
 
     /**

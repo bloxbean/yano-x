@@ -202,6 +202,52 @@ class ResyncConsensusRecordsTest extends ThreeMemberEngineHarness {
         assertThat(CertifiedConsensusCodec.decodeQc(next.preparedQc()).view()).isZero();
     }
 
+    /**
+     * C's store is restored at the snapshot's tip (genesis) with a sidecar whose only own timeout, at height 2, targets
+     * view 2: an earlier build wrote no view-1 record and no high-water mark. The engine restores the mark only for
+     * its open height when it starts, so the import itself must write it: once catch-up opens height 2, C still
+     * refuses to commit there in view 0.
+     */
+    @Test
+    void legacyTimeoutAboveTheSnapshotTipForbidsAViewZeroCommitAfterCatchUp() throws Exception {
+        startGroup();
+        stop(C);
+        String self = signers.get(C).publicKeyHex();
+        byte[] context = new byte[32]; // the harness engines' consensus context at every height
+        CertifiedConsensusCodec.Timeout legacy = new CertifiedConsensusCodec.Timeout(2, 2, context, new byte[0],
+                new byte[0], signers.get(C).sign(CertifiedConsensusCodec.timeoutSigningDigest(2, 2, context,
+                new byte[0], new byte[0])));
+        ResyncSidecar sidecar = new ResyncSidecar(CHAIN, self, 0, new byte[0], 0,
+                Map.of("consensus_timeout_2_2_" + self, CertifiedConsensusCodec.encodeTimeout(legacy)),
+                Map.of(), Map.of());
+        ResyncSidecar.apply(ledgers.get(C), 0, sidecar);
+        createEngine(C);
+
+        // Height 1 finalizes without C, which catches it up: its open height is now 2.
+        pools[A].add(message(signers.get(A), "one", 1));
+        awaitProposal(A);
+        finalizeLeaderProposalWith(A, B);
+        engines[C].onCertifiedBlocks(List.of(org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec
+                .serialize(ledgers.get(B).block(1).orElseThrow())));
+        await("C catches up height 1", () -> engines[C].tipHeight() == 1);
+
+        // Height 2, view 0: C prepares A's value and then receives A's prepared certificate.
+        pools[A].add(message(signers.get(A), "two", 2));
+        awaitProposal(A);
+        int fromA = outbox.get(A).size();
+        int fromC = outbox.get(C).size();
+        deliverLast(A, C, ConsensusCodec.TOPIC_PROPOSE);
+        await("C prepares", () -> topicsSince(C, fromC).contains(ConsensusCodec.TOPIC_PREPARE));
+        deliverLast(C, A, ConsensusCodec.TOPIC_PREPARE);
+        await("A forms the prepared certificate", () -> topicsSince(A, fromA).contains(ConsensusCodec.TOPIC_PREPARED));
+        deliverLast(A, C, ConsensusCodec.TOPIC_PREPARED);
+        await("C records the prepared certificate",
+                () -> ledgers.get(C).metaBytes("consensus_highest_prepared_2") != null);
+        org.mockito.Mockito.verify(loggers[C], org.mockito.Mockito.timeout(5_000)).info(
+                "Not signing a commit at height {} view {}: this member has timed out that view", 2L, 0L);
+        assertThat(topicsSince(C, fromC)).doesNotContain(ConsensusCodec.TOPIC_COMMIT);
+    }
+
     /** The state machine {@code runtime} runs (the application's, wrapped with the runtime's indexes). */
     private static AppStateMachine runtimeStateMachine(AppLedgerRuntime runtime) {
         try {
