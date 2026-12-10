@@ -3066,8 +3066,8 @@ public final class AppChainEngine implements AutoCloseable {
 
     /**
      * The lane's execution of {@code announced}, handed over to the caller, when it is exactly the recorded
-     * {@code block} on the committed parent: the same block hash and bytes, its parent the committed tip with the
-     * committed root, and speculation still active. Otherwise null, with the held speculation discarded, so the
+     * {@code block} on the committed parent: the same block hash and root (the record was written from this result),
+     * its parent the committed tip with the committed root, and speculation still active. Otherwise null, with the held speculation discarded, so the
      * caller executes the recorded bytes serially (rule 4).
      */
     private AppliedBlock takeAnnouncedExecution(HeldSpeculation announced, AppBlock block, byte[] blockHash) {
@@ -3093,8 +3093,9 @@ public final class AppChainEngine implements AutoCloseable {
             speculationMetrics.discarded(announced.task.failure() != null ? "lane-failed" : "lock");
             return null;
         }
+        // The record's bytes were serialized from this very result, so its hash and root identify it.
         if (!Arrays.equals(AppBlockCodec.blockHash(applied.block), blockHash)
-                || !Arrays.equals(AppBlockCodec.serialize(applied.block), AppBlockCodec.serialize(block))) {
+                || !Arrays.equals(applied.block.stateRoot(), block.stateRoot())) {
             Throwable closeFailure = closeQuietly(applied, null);
             if (closeFailure != null) {
                 log.warn("Closing a speculative execution failed (errorType={})", callbackFailureType(closeFailure));
