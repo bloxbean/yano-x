@@ -256,6 +256,22 @@ class MpfNodeCacheTest {
     }
 
     @Test
+    void aCompletedShrinkToZeroLeavesNothingBehind() {
+        CountingStore durable = new CountingStore();
+        byte[] key = hash(13);
+        durable.put(key, branch(13));
+        MpfNodeCache cache = new MpfNodeCache(durable, 1 << 20);
+        // The resize runs between the admission's copy and its segment lock, and completes before the lock is taken.
+        cache.beforeAdmitLock = () -> cache.resize(0);
+
+        assertThat(cache.get(key)).isEqualTo(branch(13));
+
+        assertThat(cache.contains(key)).isFalse();
+        assertThat(cache.stats().entries()).isZero();
+        assertThat(cache.stats().bytes()).isZero();
+    }
+
+    @Test
     void leafNodesAreNeverCached() {
         CountingStore durable = new CountingStore();
         byte[] leafKey = hash(9);

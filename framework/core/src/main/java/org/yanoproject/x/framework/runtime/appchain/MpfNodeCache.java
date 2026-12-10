@@ -180,7 +180,7 @@ final class MpfNodeCache implements NodeStore {
         long startedAt = epoch.get();
         byte[] value = committed.get(hash);
         if (value != null && cacheable(value)) {
-            admit(key, value.clone(), startedAt);
+            admit(key, value, startedAt);
         }
         return value;
     }
@@ -193,20 +193,29 @@ final class MpfNodeCache implements NodeStore {
         if (maxBytes == 0 || !cacheable(value)) {
             return;
         }
-        admit(new Key(hash), value.clone(), epoch.get());
+        admit(new Key(hash), value, epoch.get());
     }
 
-    private void admit(Key key, byte[] value, long startedAt) {
-        long budget = segmentBudget();
-        Entry entry = new Entry(key, value);
-        if (entry.weight > budget) {
+    /** Tests only: runs between an admission's copy and its segment lock. */
+    volatile Runnable beforeAdmitLock;
+
+    /** Admits a copy of {@code source}: an oversized node is refused before it is copied. */
+    private void admit(Key key, byte[] source, long startedAt) {
+        if (weight(key.bytes.length, source.length) > segmentBudget()) {
             return;
+        }
+        Entry entry = new Entry(key, source.clone());
+        Runnable hook = beforeAdmitLock;
+        if (hook != null) {
+            hook.run();
         }
         Segment segment = segment(key);
         synchronized (segment) {
             // Under the segment lock: a clear takes every segment lock after bumping the epoch, so either it sees
-            // this entry and drops it, or this check sees its epoch.
-            if (epoch.get() != startedAt) {
+            // this entry and drops it, or this check sees its epoch. The budget is read here too, so a resize that
+            // has passed this segment is seen and a completed resize(0) leaves nothing behind.
+            long budget = segmentBudget();
+            if (epoch.get() != startedAt || entry.weight > budget) {
                 return;
             }
             Entry present = segment.map.putIfAbsent(key, entry);
@@ -364,6 +373,10 @@ final class MpfNodeCache implements NodeStore {
         }
     }
 
+    private static long weight(int keyLength, int valueLength) {
+        return (long) keyLength + valueLength + ENTRY_OVERHEAD_BYTES;
+    }
+
     private long segmentBudget() {
         return maxBytes / SEGMENTS;
     }
@@ -383,7 +396,7 @@ final class MpfNodeCache implements NodeStore {
         private Entry(Key key, byte[] value) {
             this.key = key;
             this.value = value;
-            this.weight = (long) key.bytes.length + value.length + ENTRY_OVERHEAD_BYTES;
+            this.weight = weight(key.bytes.length, value.length);
         }
     }
 
