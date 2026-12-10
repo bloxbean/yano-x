@@ -1213,17 +1213,29 @@ tasks run inside the plugin's callback scope and class loader on its workers.
 
 Measured on one 16-core host (blocks of 1,000 owner-signed transfers;
 `AssetPaymentsExecutorBenchmark` and `AssetPaymentsExecutorStoreBenchmark` in
-the ledger's tests): on the in-memory harness, `mode: on` at 4 or 8 threads
-cut the applying thread's CPU per payment by about a quarter with distinct
-senders and recipients and by about a tenth with 40% of the payments to one
-merchant, and cost about 15% more at 1 thread. Through the MPF store with the
-signatures already verified, at 8 threads the applying thread's CPU per
-payment fell from about 51 to 37 µs (distinct senders) and from 49 to 41 µs
-(40% to one merchant), and wall time from about 59 to 52 µs; at 4 threads CPU
-fell by a quarter with no change in wall time; at 1 thread the node binds no
-executor (above), so `on` runs the serial path. Under the executor the ledger skips its read-ahead and its tasks
-predict no keys; the remaining wall time is bound by cold MPF trie reads on
-the workers. Keep `mode: off` unless your own measurement shows a gain.
+the ledger's tests). On the in-memory harness, `mode: on` at 4 or 8 threads cut
+the applying thread's CPU per payment by about a quarter with distinct senders
+and recipients and by about a tenth with 40% of the payments to one merchant.
+Through the MPF store, with the signatures already verified (µs per payment,
+medians of 5 to 7 samples, applying-thread CPU in brackets):
+
+| Load | threads | `off` | `on` |
+|---|---|---|---|
+| distinct senders | 4 | 75.3 (66.0) | 77.8 (46.6) |
+| distinct senders | 8 | 60.2 (50.5) | 54.6 (35.9) |
+| 40% to one merchant | 4 | 70.2 (61.3) | 70.1 (48.3) |
+| 40% to one merchant | 8 | 57.5 (49.5) | 51.3 (38.5) |
+| every payment to one merchant | 4 | 59.4 (51.8) | 60.9 (49.5) |
+| every payment to one merchant | 8 | 52.4 (44.8) | 48.9 (40.7) |
+
+At 1 thread the node binds no executor (above), so `on` runs the serial path.
+Under the executor the ledger skips its read-ahead and its tasks predict no
+keys; the remaining wall time is bound by cold MPF trie reads on the workers.
+Each sample is the difference of three timed passes, so one slow pass (a GC
+pause or a RocksDB compaction) moves it by more than 100 µs either way (one
+4-thread sample read 153.7, others below zero); the medians above are
+unaffected, and the 4-thread `on` samples stayed within 74.9 to 79.6. Keep
+`mode: off` unless your own measurement shows a gain.
 
 Current v1 `effects.*` consensus settings—including `result.signers`, caps,
 commitment mode and root/record algorithms—are immutable after chain launch.
