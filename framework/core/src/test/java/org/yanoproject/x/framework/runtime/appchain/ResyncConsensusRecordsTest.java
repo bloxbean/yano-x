@@ -223,6 +223,32 @@ class ResyncConsensusRecordsTest extends ThreeMemberEngineHarness {
         ResyncSidecar.apply(ledgers.get(C), 0, sidecar);
         createEngine(C);
 
+        assertViewZeroCommitRefusedAtHeightTwo();
+    }
+
+    /**
+     * A store written by an earlier build (resynced by one, say) holds, at height 2, only a timeout toward view 2: no
+     * view-1 record and no high-water mark. The member starts at tip 0, so its startup repair covers height 1 only.
+     * Once catch-up opens height 2 the mark is repaired before any vote there, and C refuses a view-0 commit.
+     */
+    @Test
+    void timeoutWithoutAMarkAtALaterHeightForbidsAViewZeroCommitOnceItOpens() throws Exception {
+        startGroup();
+        stop(C);
+        byte[] context = new byte[32]; // the harness engines' consensus context at every height
+        CertifiedConsensusCodec.Timeout legacy = new CertifiedConsensusCodec.Timeout(2, 2, context, new byte[0],
+                new byte[0], signers.get(C).sign(CertifiedConsensusCodec.timeoutSigningDigest(2, 2, context,
+                new byte[0], new byte[0])));
+        ledgers.get(C).metaPutBytesSync("consensus_timeout_2_2_" + signers.get(C).publicKeyHex(),
+                CertifiedConsensusCodec.encodeTimeout(legacy));
+        createEngine(C);
+        assertThat(ledgers.get(C).metaBytes("consensus_timeout_2_high_" + signers.get(C).publicKeyHex()))
+                .as("not repaired at startup: height 2 is not open yet").isNull();
+        assertViewZeroCommitRefusedAtHeightTwo();
+    }
+
+    /** Height 1 finalizes without C, which catches it up; at height 2 C prepares in view 0 but refuses to commit. */
+    private void assertViewZeroCommitRefusedAtHeightTwo() throws Exception {
         // Height 1 finalizes without C, which catches it up: its open height is now 2.
         pools[A].add(message(signers.get(A), "one", 1));
         awaitProposal(A);

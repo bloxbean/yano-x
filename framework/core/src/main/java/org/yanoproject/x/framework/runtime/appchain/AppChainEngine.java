@@ -3087,7 +3087,8 @@ public final class AppChainEngine implements AutoCloseable {
     /**
      * Raise the high-water mark to the highest target among this member's own timeout records at the open height.
      * A store written before the mark existed may hold a timeout toward a higher view with no record for
-     * {@code view + 1}; the commit gate would miss it. Runs at construction, before this member votes.
+     * {@code view + 1}; the commit gate would miss it. Runs whenever a height becomes open (at construction, and
+     * when a commit, a catch-up block or a reconciled height opens the next one), before this member votes there.
      */
     private void restoreTimeoutHighWater(long height) {
         long highest = highestOwnTimeoutTarget(ledger, height, signer.publicKeyHex(), TIMEOUT_SCAN_PAGE_SIZE);
@@ -3314,6 +3315,10 @@ public final class AppChainEngine implements AutoCloseable {
      * task. {@link #viewHeight} passes each height once, so the listener sees each block once.
      */
     private void finishHeight(AppBlock block, byte[] blockHash) {
+        // Before the next height opens, and so before any vote there: a store written by an earlier build (or
+        // resynced by one) may hold a timeout toward a higher view at that height without the mark. If the repair
+        // fails, viewHeight has not moved, so reconcileWithDurableTip finishes this height again first.
+        restoreTimeoutHighWater(block.height() + 1);
         deferredProposals.clear(); // height advances — held l1-ref deferrals are moot
         currentView = 0;
         currentJustification = new byte[0];
