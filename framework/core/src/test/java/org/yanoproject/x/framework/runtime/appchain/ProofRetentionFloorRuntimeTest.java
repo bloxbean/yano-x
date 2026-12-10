@@ -130,6 +130,40 @@ class ProofRetentionFloorRuntimeTest {
         }
     }
 
+    /**
+     * ADR-069 D3a (Codex follow-up 3): a finalized-block listener runs on the engine thread, where a speculative
+     * child's read stamp may be held that only this thread can release. A state-proof prune requested there is
+     * refused with a clear message instead of waiting for the write lock; from another thread it runs.
+     */
+    @Test
+    void aPruneRequestedFromAFinalizedListenerIsRefused() throws Exception {
+        FlooredLog machine = new FlooredLog();
+        SimpleEventBus events = new SimpleEventBus();
+        AppLedgerRuntime runtime = runtime(machine, events, "listener", Map.of());
+        java.util.concurrent.atomic.AtomicReference<Throwable> refused =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        try {
+            runtime.start();
+            submit(runtime, 2);
+            try (AutoCloseable ignored = runtime.subscribeFinalized((block, hash) -> {
+                try {
+                    runtime.pruneStateProofsBefore(1);
+                } catch (RuntimeException failure) {
+                    refused.compareAndSet(null, failure);
+                }
+            })) {
+                runtime.submit("history", "while subscribed".getBytes(StandardCharsets.UTF_8));
+                await(() -> refused.get() != null);
+            }
+            assertThat(refused.get()).isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("engine thread");
+            assertThat(runtime.pruneStateProofsBefore(2)).isGreaterThanOrEqualTo(0);
+        } finally {
+            runtime.close();
+            events.close();
+        }
+    }
+
     @Test
     void operatorPruningIsClampedToTheFloor() throws Exception {
         FlooredLog machine = new FlooredLog();

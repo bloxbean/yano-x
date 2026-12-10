@@ -3194,6 +3194,13 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
      */
     @Override
     public int pruneStateProofsBefore(long retainFromHeight) {
+        AppChainEngine currentEngine = engine;
+        if (currentEngine != null && currentEngine.onEngineThread()) {
+            // ADR-069 D3a: the prune waits for the backend's write lock, which a speculative child's read stamp can
+            // hold until this very thread publishes or discards it. Refused, never queued behind it.
+            throw new IllegalStateException("State-proof pruning cannot be requested from the app-chain engine thread "
+                    + "(for example from a finalized-block listener); request it from another thread");
+        }
         return requireGenerationUse(() -> {
             AppLedgerStore currentLedger = ledger;
             if (currentLedger == null) {
