@@ -93,7 +93,16 @@ final class FxBlockApplier {
                     applied -> applied.applied.stateRoot());
             prepared = attempt.applied();
             if (attempt.executor()) {
-                prepared.executor.keep(); // ADR-067 D13 P1: the machine publishes this attempt's diagnostics
+                try {
+                    prepared.executor.keep(); // ADR-067 D13 P1: the machine publishes this attempt's diagnostics
+                } catch (Error fatal) {
+                    try {
+                        prepared.close(); // a JVM-fatal action never leaks the batch or the read lock
+                    } catch (Throwable cleanup) {
+                        fatal.addSuppressed(cleanup);
+                    }
+                    throw fatal;
+                }
             }
         }
         try (prepared) {

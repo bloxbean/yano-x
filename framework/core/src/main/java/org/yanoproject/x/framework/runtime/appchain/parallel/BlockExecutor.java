@@ -110,8 +110,9 @@ public final class BlockExecutor implements ParallelExecutor {
 
     /**
      * Runtime only: the runtime keeps this attempt as the block's result (ADR-067 D13, P1). Runs the
-     * {@link #onAttemptKept} actions once, in order, on the calling thread; a failing action is logged and skipped.
-     * Never called for an aborted attempt.
+     * {@link #onAttemptKept} actions once, in order, on the calling thread. An action that fails, with an exception or
+     * an ordinary {@link Error}, is logged and skipped, and the rest still run; a JVM-fatal error propagates at once,
+     * and the caller closes the attempt's prepared result. Nothing runs for an aborted attempt.
      */
     public void keep() {
         List<Runnable> actions;
@@ -125,7 +126,11 @@ public final class BlockExecutor implements ParallelExecutor {
         for (Runnable action : actions) {
             try {
                 action.run();
-            } catch (RuntimeException failure) {
+            } catch (RuntimeException | Error failure) {
+                Error fatal = ParallelBlockExecution.fatalCause(failure);
+                if (fatal != null) {
+                    throw fatal;
+                }
                 log.warn("An attempt-kept action of block attempt {} failed ({}); ignored", attempt,
                         failure.toString());
             }

@@ -404,6 +404,9 @@ class BlockExecutorFaultTest {
         kept.onAttemptKept(() -> {
             throw new IllegalStateException("a diagnostics action fails");
         });
+        kept.onAttemptKept(() -> {
+            throw new AssertionError("an ordinary error in a diagnostics action");
+        });
         kept.onAttemptKept(() -> ran.add("third"));
         kept.run(state, copies(2), recording(new ArrayList<>()));
         kept.keep();
@@ -419,6 +422,17 @@ class BlockExecutorFaultTest {
                 .isInstanceOf(ParallelExecutionAbortedException.class);
         aborted.keep();
         assertThat(ran).doesNotContain("aborted");
+
+        // A JVM-fatal error propagates at once (the runtime then closes the prepared result).
+        MapCandidate fatalState = candidate(3);
+        BlockExecutor fatal = node.executor(fatalState, SUPPORT, Runnable::run, 1);
+        fatal.onAttemptKept(() -> {
+            throw new TestFatalError();
+        });
+        fatal.onAttemptKept(() -> ran.add("after fatal"));
+        fatal.run(fatalState, copies(2), recording(new ArrayList<>()));
+        assertThat(catchThrowable(fatal::keep)).isInstanceOf(TestFatalError.class);
+        assertThat(ran).doesNotContain("after fatal");
     }
 
     @Test

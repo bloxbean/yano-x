@@ -895,7 +895,7 @@ public final class AppChainEngine implements AutoCloseable {
                 return;
             }
 
-            AppliedBlock applied = applyBlock(candidate);
+            AppliedBlock applied = keep(applyBlock(candidate));
             AppBlock block = applied.block;
             byte[] blockHash;
             try {
@@ -2269,9 +2269,8 @@ public final class AppChainEngine implements AutoCloseable {
         ParallelBlockExecution.Attempt<AppliedBlock> attempt = parallel.apply(block.height(),
                 path -> applyBlock(block, executionContext, path), applied -> applied.block.stateRoot());
         attempt.applied().producedByExecutor = attempt.executor();
-        if (attempt.executor()) {
-            attempt.applied().executor.keep(); // D13 P1: the machine publishes this attempt's diagnostics
-        }
+        // D13 P1: an executor result is kept (its diagnostics published) only once its caller has picked it: a
+        // member's or a catch-up's after the D8 recheck (recheckParallelMismatch), a proposer's at once (keep).
         return attempt.applied();
     }
 
@@ -2283,13 +2282,29 @@ public final class AppChainEngine implements AutoCloseable {
     private AppliedBlock recheckParallelMismatch(AppliedBlock applied, AppBlock block,
                                                  AppBlockExecutionContext executionContext, byte[] expectedRoot) {
         if (!applied.producedByExecutor || Arrays.equals(applied.block.stateRoot(), expectedRoot)) {
-            return applied;
+            return keep(applied);
         }
         log.warn("Parallel state root differs from the block at height {}; re-executing it serially",
                 block.height());
         return parallelBlocks.recheckSerially(block.height(), applied, expectedRoot,
                 path -> applyBlock(block, executionContext, ExecutionPath.SERIAL),
                 serial -> serial.block.stateRoot());
+    }
+
+    /**
+     * ADR-067 D13 P1: the runtime keeps {@code applied}, so an executor attempt's machine publishes its diagnostics
+     * now. A JVM-fatal error from an attempt-kept action propagates once the prepared result is closed, so it never
+     * leaks the write batch or the store's read lock.
+     */
+    private static AppliedBlock keep(AppliedBlock applied) {
+        if (applied.producedByExecutor && applied.executor != null) {
+            try {
+                applied.executor.keep();
+            } catch (Error fatal) {
+                throw closeAppliedAfterFailure(applied, fatal); // rethrows the Error once closed
+            }
+        }
+        return applied;
     }
 
     /**
@@ -2308,8 +2323,10 @@ public final class AppChainEngine implements AutoCloseable {
                     || ledger.tipHeight() != failedRound.block.height() - 1) {
                 return;
             }
+            // Verification only: the machine publishes no diagnostics for it (D13 P1).
             try (AppliedBlock serial = applyBlock(failedRound.block,
-                    AppBlockExecutionContext.fromValidatedBlock(failedRound.block), ExecutionPath.SERIAL)) {
+                    AppBlockExecutionContext.fromValidatedBlock(failedRound.block).withVerificationReplay(),
+                    ExecutionPath.SERIAL)) {
                 if (!Arrays.equals(serial.block.stateRoot(), failedRound.block.stateRoot())) {
                     parallelBlocks.recordDivergence(failedRound.block.height(),
                             "the serial root differs from the root this node proposed");

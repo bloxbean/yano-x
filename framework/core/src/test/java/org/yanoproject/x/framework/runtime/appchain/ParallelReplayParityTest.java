@@ -20,6 +20,7 @@ import java.util.Map;
 import java.util.Random;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * V4 (ADR-067 §11): a corpus applied with the executor on replays with every parallel setting off to identical roots
@@ -82,6 +83,47 @@ class ParallelReplayParityTest {
         assertThat(oneThread.roots).isEqualTo(serial.roots);
         assertThat(oneThread.executorRuns).as("executor runs at threads = 1").isZero();
         assertThat(oneThread.executor).containsEntry("runs", 0L).containsEntry("serialRetries", 0L);
+    }
+
+    /**
+     * D13 P1 (Codex review): an attempt-kept action that fails with an ordinary {@link Error} is skipped and the later
+     * actions still run; a JVM-fatal one propagates, and the prepared result is closed first, so the next block of the
+     * same store applies (a leaked prepared commit would hold the store's read lock and block it).
+     */
+    @Test
+    @Timeout(60)
+    void aFailingAttemptKeptActionNeverLeaksThePreparedResult(@TempDir Path directory) {
+        List<AppBlock> corpus = corpus(new Random(0x0670_0006L));
+        ParallelReferenceMachine machine = new ParallelReferenceMachine();
+        FxKernel kernel = new FxKernel(EffectsSettings.fromSettings(Map.of()));
+        try (ParallelExecution pool = new ParallelExecution(4);
+             AppLedgerStore store = new AppLedgerStore(directory.toString(), LoggerFactory.getLogger("kept"))) {
+            store.useParallelExecution(pool);
+            ParallelBlockExecution executor = ParallelBlockExecution.configured(ParallelExecutionMode.ON, 8);
+            machine.keptFailure = new AssertionError("an ordinary error in a diagnostics action");
+            FxBlockApplier.Applied first = FxBlockApplier.applyAndCommit(store, kernel, machine,
+                    withPrev(corpus.get(0), AppBlock.GENESIS_PREV_HASH), executor);
+            assertThat(machine.keptAttempts).as("the later action still ran").hasSize(1);
+            machine.keptFailure = new FatalForTest();
+            AppBlock second = withPrev(corpus.get(1), first.blockHash());
+            assertThatThrownBy(() -> FxBlockApplier.applyAndCommit(store, kernel, machine, second, executor))
+                    .isInstanceOf(FatalForTest.class);
+            // A leaked prepared commit would still hold the backend's read lock: a prune (its write lock) would block.
+            java.util.concurrent.CompletableFuture<Integer> prune = java.util.concurrent.CompletableFuture.supplyAsync(
+                    () -> store.pruneStateProofsBefore(1));
+            assertThat(prune).succeedsWithin(java.time.Duration.ofSeconds(10));
+            machine.keptFailure = null;
+            FxBlockApplier.Applied retried = FxBlockApplier.applyAndCommit(store, kernel, machine, second, executor);
+            assertThat(retried.block().height()).isEqualTo(2);
+            assertThat(store.tipHeight()).isEqualTo(2);
+        }
+    }
+
+    /** A JVM-fatal error for the test. */
+    private static final class FatalForTest extends VirtualMachineError {
+        FatalForTest() {
+            super("fatal for the test");
+        }
     }
 
     private record RunResult(List<String> roots, Map<String, Object> executor, int executorRuns) {
