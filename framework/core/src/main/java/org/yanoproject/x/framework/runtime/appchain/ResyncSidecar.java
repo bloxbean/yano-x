@@ -26,7 +26,7 @@ import java.util.Objects;
 import java.util.TreeMap;
 
 /**
- * ADR-068 §8 resync sidecar, version 1: the stranded member's own signer-specific records, carried across a resync
+ * ADR-068 §8 resync sidecar, version 2: the stranded member's own signer-specific records, carried across a resync
  * from a healthy member's snapshot. It sits beside the store directory, outside the snapshot manifest's file set,
  * like the cutover marker.
  *
@@ -48,13 +48,16 @@ import java.util.TreeMap;
  */
 final class ResyncSidecar {
     static final String FORMAT = "yano-x.app-chain.resync-sidecar";
-    static final int VERSION = 1;
+    /** Version 2 adds the required own-sequence mark ({@code ownSeqMark}). */
+    static final int VERSION = 2;
     static final String SUFFIX = ".resync-sidecar.json";
     private static final String TIMEOUT = "consensus_timeout_";
     private static final String VOTE_LOCK = "vote_lock_";
     private static final String SINK_CURSOR = "sink_cursor_";
     /** The durable own-sequence allocation mark (the highest own seq this member may have signed). */
     static final String OWN_SEQ_MARK = "own_seq_mark_";
+    private static final String REEXPORT = "export the sidecar again from the stranded member's stopped store "
+            + "with this build (appchain cutover export-sidecar)";
     /** Earlier delivery cursors and the pending anchor round: the donor's own progress, never this member's. */
     private static final String WEBHOOK_CURSOR = "webhook_cursor_";
     private static final String ANCHOR_PENDING = "anchor_pending_v1";
@@ -421,6 +424,11 @@ final class ResyncSidecar {
         } catch (IOException malformed) {
             throw new IllegalArgumentException("Invalid resync sidecar: not JSON");
         }
+        if (root != null && FORMAT.equals(root.path("format").asText()) && root.path("version").isIntegralNumber()
+                && root.path("version").asInt() < VERSION) {
+            throw new IllegalArgumentException("Invalid resync sidecar: version " + root.path("version").asInt()
+                    + " carries no own-sequence mark; " + REEXPORT);
+        }
         if (root == null || !FORMAT.equals(root.path("format").asText())
                 || !root.path("version").isIntegralNumber() || root.path("version").asInt() != VERSION
                 || !root.path("aboveHeight").isIntegralNumber()) {
@@ -444,12 +452,13 @@ final class ResyncSidecar {
             throw new IllegalArgumentException("Invalid resync sidecar: no fork height");
         }
         JsonNode mark = root.path("ownSeqMark");
-        if (!mark.isMissingNode() && !mark.isIntegralNumber()) {
-            throw new IllegalArgumentException("Invalid resync sidecar own-sequence mark");
+        if (!mark.isIntegralNumber() || mark.asLong() < 0) {
+            throw new IllegalArgumentException("Invalid resync sidecar: no valid own-sequence mark (ownSeqMark); "
+                    + REEXPORT);
         }
         return new ResyncSidecar(root.path("chainId").asText(), root.path("member").asText(),
                 root.path("aboveHeight").asLong(), hex(root.path("aboveHash")), root.path("forkHeight").asLong(),
-                meta, observations, cursors, mark.asLong(0L));
+                meta, observations, cursors, mark.asLong());
     }
 
     private static byte[] hex(JsonNode node) {
