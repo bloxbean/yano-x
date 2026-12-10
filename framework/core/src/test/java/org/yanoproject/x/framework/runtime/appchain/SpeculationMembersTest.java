@@ -223,6 +223,42 @@ class SpeculationMembersTest {
         cluster.sameChain();
     }
 
+    /**
+     * D6c (review, Codex 2): a pre-executed block whose deferral runs out is a terminal outcome. B pre-executes A's
+     * height 2, commits height 1 and then cannot judge height 2 (its voting health is down) for longer than the
+     * bounded proposal retry; when the retry gives up, the entry and its read stamp and batch go at once, although the
+     * chain sits idle at that height on B. A live deferral keeps it.
+     */
+    @Test
+    void anExhaustedDeferralReleasesThePreExecution() throws Exception {
+        cluster().start();
+        cluster.holdRule = (from, to, envelope) -> to == B && cluster.heightOf(envelope) == 1
+                && (ConsensusCodec.TOPIC_COMMIT.equals(envelope.getTopic())
+                || ConsensusCodec.TOPIC_CERT.equals(envelope.getTopic()));
+        cluster.dropRule = (from, to, envelope) -> to == B && cluster.heightOf(envelope) >= 2
+                && !ConsensusCodec.TOPIC_PROPOSE.equals(envelope.getTopic());
+        cluster.fill(1, 20);
+        cluster.engines[A].proposeTick();
+        await("B pre-executes height 2", () -> cluster.metrics(B).preExecutionBuiltCount() == 1);
+        cluster.healthy[B].set(false);
+        cluster.holdRule = (from, to, envelope) -> false;
+        cluster.releaseHeld();
+        await("B commits height 1", () -> cluster.engines[B].tipHeight() == 1);
+        java.util.function.BooleanSupplier laneBatchOpen = () -> cluster.batches.get(B).stream()
+                .anyMatch(batch -> batch.createdOnLane && batch.isOwningHandle());
+        Thread.sleep(2_000);
+        assertThat(laneBatchOpen.getAsBoolean()).as("a live deferral keeps the entry").isTrue();
+        await("the bounded retry gives up and the entry goes", 30_000, () -> !laneBatchOpen.getAsBoolean());
+        assertThat(cluster.engines[B].tipHeight()).isEqualTo(1);
+        assertThat(cluster.metrics(B).cacheHits()).isZero();
+        cluster.healthy[B].set(true);
+        cluster.close();
+        cluster.assertOneExecutionAtATime();
+        cluster.assertEveryBatchClosed();
+        cluster.assertVotesAttestCommittedParents();
+        cluster = null; // B never finalized height 2 here (no catch-up in this cluster)
+    }
+
     /** T7: an early block whose parent is not B's open round is neither held nor pre-executed. */
     @Test
     void anEarlyProposalOnAnotherParentIsNotPreExecuted() throws Exception {

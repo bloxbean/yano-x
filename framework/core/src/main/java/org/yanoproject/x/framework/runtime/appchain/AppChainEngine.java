@@ -3539,8 +3539,9 @@ public final class AppChainEngine implements AutoCloseable {
     }
 
     /**
-     * Judges a proposal. ADR-069 D6c: a block whose proposer signed its envelope and that then fails a check (not a
-     * deferral) never uses its pre-executed result, and that entry is discarded at once.
+     * Judges a proposal. ADR-069 D6c: once a block decodes at the open height in an envelope its proposer sent, every
+     * outcome except a live deferral (a rejection, an exhausted deferral, a vote with a serial execution) leaves no
+     * pre-execution entry for its bytes, so none keeps its read stamp on an idle chain.
      */
     private void handleProposal(AppMessage envelope) {
         long deferrals = proposalDeferrals;
@@ -3597,6 +3598,10 @@ public final class AppChainEngine implements AutoCloseable {
             deferProposal(envelope, block, "ahead of local tip (expected " + expectedHeight + ")");
             return;
         }
+        if (Arrays.equals(block.proposer(), envelope.getSender())) {
+            // ADR-069 D6c: from here every outcome but a live deferral ends this block's pre-execution entry.
+            authenticProposal = block;
+        }
         // ADR-068 D11: followers enforce the fresh-value limit P - R(n) in place of P, so every value a quorum can
         // prepare still fits its later re-proposal. Judged only at the open height: the membership of a later height
         // is final only once its parent commits (a governed change can take effect there).
@@ -3630,7 +3635,6 @@ public final class AppChainEngine implements AutoCloseable {
             log.warn("Proposal envelope sender does not match the block proposer — rejecting");
             return;
         }
-        authenticProposal = block;
         if (block.view() > currentView + maxFutureViewLead) {
             log.warn("Proposal at height {} is too far ahead of view {} — rejecting",
                     block.height(), currentView);
@@ -4717,10 +4721,10 @@ public final class AppChainEngine implements AutoCloseable {
     /** Bounded retry for proposals we cannot judge yet (tip/clock/l1 not ready). */
     private void deferProposal(AppMessage envelope, AppBlock block, String reason) {
         long waitMs = Math.max(config.blockIntervalMs() * 4, 15_000);
-        proposalDeferrals++;
         long firstDeferred = deferredProposals.computeIfAbsent(
                 envelope.getMessageIdHex(), id -> System.currentTimeMillis());
         if (System.currentTimeMillis() - firstDeferred < waitMs) {
+            proposalDeferrals++; // a live deferral; an exhausted one is terminal
             log.debug("Proposal at height {} deferred: {}", block.height(), reason);
             executor.schedule(() -> doHandleConsensusMessage(envelope), 500, TimeUnit.MILLISECONDS);
         } else {
@@ -5713,10 +5717,10 @@ public final class AppChainEngine implements AutoCloseable {
     /** Bounded retry of a proposal whose L1 evidence is ahead of the local L1 view; always returns false. */
     private boolean deferAheadOfL1(AppMessage envelope, AppBlock block, String what) {
         long waitMs = Math.max(config.blockIntervalMs() * 2, 5_000);
-        proposalDeferrals++;
         long firstDeferred = deferredProposals.computeIfAbsent(
                 envelope.getMessageIdHex(), id -> System.currentTimeMillis());
         if (System.currentTimeMillis() - firstDeferred < waitMs) {
+            proposalDeferrals++; // a live deferral; an exhausted one is terminal
             log.debug("Proposal {} ahead of local L1 view — deferring height {}", what, block.height());
             executor.schedule(() -> doHandleConsensusMessage(envelope), 500, TimeUnit.MILLISECONDS);
         } else {
@@ -5817,6 +5821,7 @@ public final class AppChainEngine implements AutoCloseable {
                 long firstDeferred = deferredProposals.computeIfAbsent(
                         envelope.getMessageIdHex(), id -> System.currentTimeMillis());
                 if (System.currentTimeMillis() - firstDeferred < waitMs) {
+                    proposalDeferrals++; // a live deferral; an exhausted one is terminal
                     log.debug("Proposal L1 ref (slot {}) ahead of local L1 view — deferring height {}",
                             block.l1Slot(), block.height());
                     executor.schedule(() -> doHandleConsensusMessage(envelope), 500, TimeUnit.MILLISECONDS);
