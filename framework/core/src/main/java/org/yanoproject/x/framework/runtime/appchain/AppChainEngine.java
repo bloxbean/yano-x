@@ -1359,6 +1359,8 @@ public final class AppChainEngine implements AutoCloseable {
         if (!resent) {
             proposalEnvelope = sendProposal(block, bytes);
         }
+        round.sentCompact = proposalEnvelope != null
+                && ConsensusCodec.TOPIC_PROPOSE_COMPACT.equals(proposalEnvelope.getTopic());
         if (proposalEnvelope != null) {
             // Enables re-gossip of the partial round across timeouts/restarts.
             byte[] encodedEnvelope = ConsensusCodec.encodeEnvelope(proposalEnvelope);
@@ -3980,6 +3982,8 @@ public final class AppChainEngine implements AutoCloseable {
         final long view;
         final byte[] blockHash;
         final CompactRebuilder rebuilder;
+        /** D5 step 1: this member's durable locked bytes at the height, read once per rebuild. */
+        final Function<byte[], AppMessage> durable;
         final long arrivedAtMs = System.currentTimeMillis();
         final long arrivedNanos = System.nanoTime();
         CompactState state = CompactState.WAITING;
@@ -3988,7 +3992,9 @@ public final class AppChainEngine implements AutoCloseable {
         boolean polling;
         boolean firstLookupRecorded;
 
-        CompactRound(AppMessage envelope, CompactProposalCodec.Compact compact, byte[] blockHash) {
+        CompactRound(AppMessage envelope, CompactProposalCodec.Compact compact, byte[] blockHash,
+                     Function<byte[], AppMessage> durable) {
+            this.durable = durable;
             this.envelope = envelope;
             this.envelopeId = envelope.getMessageIdHex();
             this.height = compact.header().height();
@@ -4067,18 +4073,20 @@ public final class AppChainEngine implements AutoCloseable {
         if (refused != null) {
             if (proposalDeferrals == deferrals) {
                 compactMetrics.rejected(refused);
+                discardPreExecutionAt(header.height()); // ADR-069 D6c: a terminal outcome
             }
             return;
         }
         if (!compact.rootMatchesIds()) {
             log.warn("Compact proposal messages-root mismatch at height {} — rejecting", header.height());
             compactMetrics.rejected("messages-root");
+            discardPreExecutionAt(header.height());
             return;
         }
         if (current != null) {
             endCompactRound(current); // another height or view: that rebuild has ended
         }
-        CompactRound round = new CompactRound(envelope, compact, blockHash);
+        CompactRound round = new CompactRound(envelope, compact, blockHash, durableSource(header.height()));
         compactRound = round;
         compactMetrics.received();
         // D4: the prepares, commits and prepared certificate other members send for this block while it is rebuilt.
@@ -4168,7 +4176,7 @@ public final class AppChainEngine implements AutoCloseable {
 
     /** D5 steps 1–3: durable copies, then the pool (read only); inline envelopes are held from the start. */
     private void attemptRebuild(CompactRound round) {
-        CompactRebuilder.Result result = round.rebuilder.attempt(List.of(durableSource(round.height),
+        CompactRebuilder.Result result = round.rebuilder.attempt(List.of(round.durable,
                 id -> pool.get(HexUtil.encodeHexString(id))));
         if (!round.firstLookupRecorded && result.outcome() != CompactRebuilder.Outcome.INVALID) {
             round.firstLookupRecorded = true;
@@ -4197,6 +4205,7 @@ public final class AppChainEngine implements AutoCloseable {
                 round.state = CompactState.REJECTED;
                 compactMetrics.rejected(result.reason());
                 prepareBuffer.release(round.height, round.blockHash);
+                discardPreExecutionAt(round.height); // ADR-069 D6c: a terminal outcome
                 log.warn("Compact proposal at height {} view {} is inconsistent ({}) — not voting", round.height,
                         round.view, result.reason());
             }
@@ -4255,8 +4264,9 @@ public final class AppChainEngine implements AutoCloseable {
         if (round.state == CompactState.WAITING) {
             attemptRebuild(round);
         }
-        if (compactRound == round && round.state == CompactState.WAITING && !round.needFullSent
-                && System.currentTimeMillis() - round.arrivedAtMs >= gossipWaitMs()) {
+        if (compactRound == round && !round.needFullSent && (round.state == CompactState.WAITING_FULL
+                || round.state == CompactState.WAITING
+                && System.currentTimeMillis() - round.arrivedAtMs >= gossipWaitMs())) {
             sendNeedFull(round);
         }
         if (compactRound == round && (round.state == CompactState.WAITING
@@ -4273,13 +4283,13 @@ public final class AppChainEngine implements AutoCloseable {
 
     /** D8 and I10: one flooded {@code ~consensus/need-full} per {@code (height, view, blockHash)}. */
     private void sendNeedFull(CompactRound round) {
+        if (!votingAllowed()) {
+            return; // nothing is consumed: the poll asks again once the gate opens
+        }
         round.needFullSent = true;
         CompactProposalCodec.NeedFull request =
                 new CompactProposalCodec.NeedFull(round.height, round.view, round.blockHash);
         if (!needFullSent.add(request.key())) {
-            return;
-        }
-        if (!votingAllowed()) {
             return;
         }
         broadcast.apply(ConsensusCodec.TOPIC_NEED_FULL, CompactProposalCodec.encodeNeedFull(request));
@@ -4294,6 +4304,15 @@ public final class AppChainEngine implements AutoCloseable {
             compactRound = null;
         }
         prepareBuffer.release(round.height, round.blockHash);
+        discardPreExecutionAt(round.height); // ADR-069 D6c: no round will take it; release its read stamp now
+    }
+
+    /** ADR-069 D6c: a terminal outcome at {@code height} ends that height's pre-execution, if any. */
+    private void discardPreExecutionAt(long height) {
+        PreExecution entry = preExecutions.remove(height);
+        if (entry != null) {
+            discardPreExecution(entry, null);
+        }
     }
 
     /**
@@ -4362,21 +4381,34 @@ public final class AppChainEngine implements AutoCloseable {
         if (round != null && round.proposedHere && round.block.height() == request.height()
                 && round.block.view() == request.view() && Arrays.equals(round.blockHash, request.blockHash())
                 && Arrays.equals(round.block.proposer(), signer.publicKey())) {
-            return AppBlockCodec.serialize(round.block);
+            // Only a block this node sent compact is answered; a full proposal (or the full fallback) already went
+            // out whole and is never broadcast again.
+            return round.sentCompact ? AppBlockCodec.serialize(round.block) : null;
         }
         byte[] locked = ledger.metaBytes(AppLedgerStore.lockedValueKey(request.height()));
-        if (ownBlock(locked, request)) {
+        if (ownBlock(locked, request) && lockedEnvelopeIsCompact(request.height())) {
             return locked;
         }
         try {
             Optional<PublicationRecord> record = PublicationRecord.read(ledger, request.height());
-            if (record.isPresent() && ownBlock(record.get().block(), request)) {
+            if (record.isPresent() && ownBlock(record.get().block(), request)
+                    && recordedEnvelopeIsCompact(record.get())) {
                 return record.get().block();
             }
         } catch (RuntimeException undecodable) {
             // Not held.
         }
         return null;
+    }
+
+    /** The envelope vote-locked at {@code height} is a compact proposal. */
+    private boolean lockedEnvelopeIsCompact(long height) {
+        try {
+            return ledger.voteLockEnvelope(height).map(ConsensusCodec::decodeEnvelope)
+                    .map(envelope -> ConsensusCodec.TOPIC_PROPOSE_COMPACT.equals(envelope.getTopic())).orElse(false);
+        } catch (RuntimeException undecodable) {
+            return false;
+        }
     }
 
     private boolean ownBlock(byte[] bytes, CompactProposalCodec.NeedFull request) {
@@ -6780,6 +6812,8 @@ public final class AppChainEngine implements AutoCloseable {
         final long startedAt = System.currentTimeMillis();
         /** This node proposed or re-proposed the round's block in the round view (ADR-069 D2 item 2). */
         boolean proposedHere;
+        /** ADR-070 D8: this node sent the round's block as a compact proposal, so a need-full may be answered. */
+        boolean sentCompact;
         /** The block's state root came from a speculative execution on the lane (ADR-069 D9). */
         boolean speculative;
 

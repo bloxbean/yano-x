@@ -229,9 +229,12 @@ final class CompactProposalCodec {
                 ids.add(id);
             }
             long[] sizes = new long[sizeItems.size()];
+            long total = 0;
             for (int index = 0; index < sizes.length; index++) {
                 sizes[index] = uint(sizeItems.get(index));
-                if (sizes[index] < 1 || sizes[index] > maximumBytes) {
+                total += sizes[index];
+                // The block holds every envelope, so their sizes together cannot exceed the bound either.
+                if (sizes[index] < 1 || sizes[index] > maximumBytes || total > maximumBytes) {
                     throw invalid("Invalid message size");
                 }
             }

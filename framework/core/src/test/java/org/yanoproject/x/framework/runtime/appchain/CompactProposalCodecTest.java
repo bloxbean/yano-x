@@ -97,6 +97,21 @@ class CompactProposalCodecTest {
         assertThat(compact.prefilled()).hasSize(2);
     }
 
+    /** The sizes together are bounded too: a list whose sum exceeds the budget is refused at decode. */
+    @Test
+    void summedSizesAboveTheBudgetAreRefusedAtDecode() {
+        AppBlock block = block(List.of(message(A, "orders", "one", 1), message(B, "orders", "two", 2)));
+        Array root = (Array) CborSerializationUtil.deserializeOne(CompactProposalCodec.encode(block, m -> false));
+        Array sizes = new Array();
+        sizes.add(new UnsignedInteger(600_000));
+        sizes.add(new UnsignedInteger(600_000)); // each within 1 MiB, together above it
+        root.getDataItems().set(5, sizes);
+        byte[] body = CborSerializationUtil.serialize(root);
+        assertThatThrownBy(() -> CompactProposalCodec.decode(body, 1 << 20))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(CompactProposalCodec.decode(body, 2 << 20).totalSizes()).isEqualTo(1_200_000);
+    }
+
     @Test
     void anotherFormatIsRefused() {
         AppBlock block = block(List.of(message(A, "orders", "one", 1)));

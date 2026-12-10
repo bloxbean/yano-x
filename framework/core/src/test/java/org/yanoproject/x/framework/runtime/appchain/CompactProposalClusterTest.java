@@ -171,6 +171,95 @@ class CompactProposalClusterTest {
         assertSameStoredBlocks();
     }
 
+    /** I10: a member whose need-full is never answered asks exactly once per block, however long it waits. */
+    @Test
+    void aMemberAsksOncePerBlock() throws Exception {
+        compactCluster();
+        cluster.threshold = 3;
+        cluster.roundTimeoutMs = 4_000;
+        cluster.set(AppChainEngine.GOSSIP_WAIT_PERCENT_SETTING, "10");
+        cluster.start();
+        put(1, 3, A, B, C);
+        put(4, 1, A, B);
+        cluster.dropRule = (from, to, envelope) -> to == C && FULL.equals(envelope.getTopic());
+        cluster.engines[A].proposeTick();
+        await("C asks", () -> sentBy(C, NEED_FULL).size() == 1);
+        Thread.sleep(1_500); // about 30 more polls
+        assertThat(sentBy(C, NEED_FULL)).as("exactly one need-full from C").hasSize(1);
+        assertThat(sentBy(B, NEED_FULL)).isEmpty();
+        assertThat(compactStatus(C).get("needFullSent")).isEqualTo(1L);
+    }
+
+    /**
+     * D8: only a block sent compact is answered. A leads on {@code full}; a need-full naming its open round's block
+     * is not answered, so the full proposal is never broadcast twice.
+     */
+    @Test
+    void aFullProposalIsNeverRebroadcastForANeedFull() throws Exception {
+        cluster = new SpeculationCluster(directory);
+        cluster.threshold = 3;
+        cluster.set(AppChainEngine.MIN_INTERVAL_SETTING, "0");
+        cluster.start();
+        put(1, 3, A, B, C);
+        cluster.dropRule = (from, to, envelope) -> from == C || to == C;
+        cluster.engines[A].proposeTick();
+        await("A proposed in full", () -> sentBy(A, FULL).size() == 1);
+        byte[] blockHash = AppBlockCodec.blockHash(AppBlockCodec.deserializeCanonical(
+                sentBy(A, FULL).getFirst().getBody(), cluster.blockMaxBytes));
+        cluster.engines[A].onConsensusMessage(injected(B, NEED_FULL, CompactProposalCodec.encodeNeedFull(
+                new CompactProposalCodec.NeedFull(1, 0, blockHash))));
+        await("A saw the request", () -> compactStatus(A).get("needFullReceived").equals(1L));
+        Thread.sleep(200);
+        assertThat(sentBy(A, FULL)).as("no second full broadcast").hasSize(1);
+        assertThat(compactStatus(A).get("needFullAnswered")).isEqualTo(0L);
+    }
+
+    /**
+     * ADR-069 D6c with a compact proposal: B pre-executes A's held compact block, then cannot rebuild it at its round
+     * (its pool emptied and the full answer never reaches it), and the view changes. Ending the rebuild ends the
+     * pre-execution at once: its lane batch (and read stamp) is released before anything commits at that height.
+     */
+    @Test
+    void anEndedRebuildReleasesThePreExecution() throws Exception {
+        compactCluster();
+        cluster.deliveryDelayMs = 20;
+        cluster.roundTimeoutMs = 1_500;
+        cluster.set("block.speculation", "full", A, B);
+        cluster.set("block.speculation", "leader", C);
+        cluster.start();
+        cluster.holdRule = (from, to, envelope) -> to == B && cluster.heightOf(envelope) == 1
+                && (ConsensusCodec.TOPIC_COMMIT.equals(envelope.getTopic())
+                || ConsensusCodec.TOPIC_CERT.equals(envelope.getTopic()));
+        // C takes no part at height 2, B never gets the full answer, and B's own view-1 proposal goes nowhere: nothing
+        // commits at height 2, so only the end of the rebuild can release the pre-execution.
+        cluster.dropRule = (from, to, envelope) -> cluster.heightOf(envelope) >= 2
+                && (from == C || to == C || to == B && FULL.equals(envelope.getTopic())
+                || from == B && (FULL.equals(envelope.getTopic()) || COMPACT.equals(envelope.getTopic())));
+        put(1, 20, A, B, C);
+        cluster.engines[A].proposeTick();
+        await("B pre-executes height 2", () -> cluster.metrics(B).preExecutionBuiltCount() == 1);
+        AppBlock early = AppBlockCodec.deserializeCanonical(
+                PublicationRecord.read(cluster.ledgers.get(A), 2).orElseThrow().block(), cluster.blockMaxBytes);
+        cluster.pools[B].remove(List.of(early.messages().getFirst()));
+        // B leads view 1; with nothing pooled it builds (and executes) nothing there.
+        cluster.pools[B].remove(new ArrayList<>(cluster.pools[B].drainCandidates(1_000, 1L << 30, m -> true)));
+        java.util.function.BooleanSupplier laneBatchOpen = () -> cluster.batches.get(B).stream()
+                .anyMatch(batch -> batch.createdOnLane && batch.isOwningHandle());
+        assertThat(laneBatchOpen.getAsBoolean()).isTrue();
+        cluster.holdRule = (from, to, envelope) -> false;
+        cluster.releaseHeld();
+        await("B commits height 1", () -> cluster.engines[B].tipHeight() == 1);
+        cluster.startTicking(50);
+        await("B leaves view 0 at height 2", 15_000, () -> cluster.currentView(B) >= 1);
+        await("the pre-execution is released", 2_000, () -> !laneBatchOpen.getAsBoolean());
+        assertThat(cluster.engines[B].tipHeight()).isEqualTo(1);
+        assertThat(cluster.metrics(B).cacheHits()).isZero();
+        cluster.close();
+        cluster.assertOneExecutionAtATime();
+        cluster.assertEveryBatchClosed();
+        cluster = null;
+    }
+
     /** I11: the proposer answers a second need-full for the same block (from another member) not again. */
     @Test
     void theProposerAnswersEachBlockOnce() throws Exception {
