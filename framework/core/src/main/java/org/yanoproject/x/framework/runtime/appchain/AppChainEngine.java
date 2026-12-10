@@ -1849,15 +1849,6 @@ public final class AppChainEngine implements AutoCloseable {
         if (!validBlockProfile(block, "Proposal", true)) {
             return;
         }
-        // ADR-068 D11: followers enforce the fresh-value limit P - R(n) in place of P, so every value a quorum can
-        // prepare still fits its later re-proposal.
-        long freshLimit = freshProposalMaxBytes(block.height());
-        if (envelope.getBody().length > freshLimit) {
-            oversizedProposalsRejected.incrementAndGet();
-            log.warn("Proposal exceeds the fresh proposal limit ({} > {}) at height {} — rejecting",
-                    envelope.getBody().length, freshLimit, block.height());
-            return;
-        }
         long expectedHeight = ledger.tipHeight() + 1;
 
         if (block.height() <= ledger.tipHeight()) {
@@ -1872,6 +1863,16 @@ public final class AppChainEngine implements AutoCloseable {
                 holdNextHeightProposal(block.height(), envelope);
             }
             deferProposal(envelope, block, "ahead of local tip (expected " + expectedHeight + ")");
+            return;
+        }
+        // ADR-068 D11: followers enforce the fresh-value limit P - R(n) in place of P, so every value a quorum can
+        // prepare still fits its later re-proposal. Judged only at the open height: the membership of a later height
+        // is final only once its parent commits (a governed change can take effect there).
+        long freshLimit = freshProposalMaxBytes(block.height());
+        if (envelope.getBody().length > freshLimit) {
+            oversizedProposalsRejected.incrementAndGet();
+            log.warn("Proposal exceeds the fresh proposal limit ({} > {}) at height {} — rejecting",
+                    envelope.getBody().length, freshLimit, block.height());
             return;
         }
         if (!votingHealthy()) {

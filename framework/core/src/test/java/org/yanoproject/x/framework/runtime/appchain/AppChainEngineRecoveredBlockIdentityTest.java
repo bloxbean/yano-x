@@ -426,6 +426,35 @@ class AppChainEngineRecoveredBlockIdentityTest extends ThreeMemberEngineHarness 
     // ------------------------------------------------------------------
 
     /**
+     * D11: the fresh limit is judged at the open height only, whose membership is final. A proposal for a height
+     * above it, whose parent has not committed here, is deferred like any ahead-of-tip proposal, even when it is
+     * above the limit the current membership gives that height.
+     */
+    @Test
+    void proposalAheadOfTheTipIsDeferredBeforeTheFreshLimitIsJudged() throws Exception {
+        long blockBytes = 9 * 70_000L + AppChainEngine.newViewReserve(3)
+                + AppChainConfig.MAX_FINALITY_CERT_HEADROOM_BYTES;
+        configCustomizer = builder -> builder.blockMaxBytes(blockBytes);
+        startGroup();
+        long proposalBytes = blockBytes - AppChainConfig.MAX_FINALITY_CERT_HEADROOM_BYTES;
+        long limit = engines[C].freshProposalMaxBytes(2);
+        List<AppMessage> oversized = messagesFillingBlock(limit + 1);
+        AppBlock ahead = new AppBlock(AppBlock.BLOCK_VERSION, CHAIN, 2, new byte[32], 0, new byte[32], 0,
+                new byte[0], System.currentTimeMillis(), AppBlockCodec.messagesRoot(oversized), new byte[32],
+                oversized, signers.get(A).publicKey(), new byte[0], FinalityCert.empty());
+        int size = AppBlockCodec.serialize(ahead).length;
+        assertThat((long) size).isGreaterThan(limit).isLessThanOrEqualTo(proposalBytes);
+
+        engines[C].onConsensusMessage(signed(signers.get(A), ConsensusCodec.TOPIC_PROPOSE,
+                AppBlockCodec.serialize(ahead), sequence.incrementAndGet()));
+        verify(loggers[C], timeout(5_000)).debug("Proposal at height {} deferred: {}", 2L,
+                "ahead of local tip (expected 1)");
+        assertThat(engines[C].oversizedProposalsRejected()).as("not judged before its parent commits").isZero();
+        verify(loggers[C], never()).warn(eq("Proposal exceeds the fresh proposal limit ({} > {}) at height {} "
+                + "— rejecting"), any(Object[].class));
+    }
+
+    /**
      * T10. A fresh block of exactly {@code P - R(n)} bytes is prepared, recovered through a re-proposal within
      * {@code P + 64}, re-gossiped after a restart and finalized; one byte more is rejected by followers.
      */
