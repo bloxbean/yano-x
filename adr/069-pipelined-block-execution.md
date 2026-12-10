@@ -1,0 +1,1173 @@
+# ADR-069 — Pipelined block execution: build the next block while members verify this one
+
+- **Status:** Proposed (2026-12-10, r3). Design only; no production code. r2 answers the r1 review and r3 the r2
+  review (Fable decides, ready for PR at r2; Codex); see the revision history.
+- **Prerequisites.** Every one of these must be merged before M2 starts (M1's entry gate lists them again):
+  - #144: no commit after a timeout.
+  - #145: run a follower's view timer only while work is pending.
+  - #146: ADR-068, accepted.
+  - #148: consensus hardening.
+  - ADR-068 M1–M3: #154, #159 and #163 (the round view, `~consensus/repropose` and the cutover voting gate).
+  - #155: propose-on-commit, which holds a proposal for the height after the open one.
+  - The M4a line, `feat/m4a-integ` (#130): the backward-skew bound, the outcome staging and the admission timestamp.
+- **Builds on:** ADR-036 (certified view change), ADR-068 (one block hash per height), ADR-067 (parallel execution,
+  its D2 capability flag and D8 serial rechecks), and ADR-025 (authenticated state backends and candidates).
+- **Evidence base.** Line numbers hold only at the commit they are cited at. The merged engine will differ, and
+  re-deriving D2's inputs and D4's barrier on it is an M1 entry task (D2c).
+  - Engine: `origin/feat/adr-068-m0-runbook` at `17eae9ed1`, the top of the ADR-068 stack. It contains #144, #148,
+    #154, #159 and #163. Unqualified line numbers are in `engine/AppChainEngine.java` at that commit.
+  - Propose-on-commit: `origin/perf/propose-on-commit` at `174a0420d`, cited as `poc:<line>`.
+  - M4a line: `origin/feat/m4a-integ` at `5f6db4da2`, cited as `m4a:<line>` (same file).
+  - Measurements: WAN run 6, local branch `perf/m4a-wan-cluster-run6` at `0f9cc2f71`
+    (`qa/harness/asset-gateway/WAN_CLUSTER_PILOT.md`, "Sixth run"), and the evidence directory
+    `yano-x-drill-evidence/m4a/wan-cluster/run6/`. Every derived figure comes from
+    `console/adr069-phase-shares.py` in that directory. Its output is saved beside it as `adr069-phase-shares.out`.
+  - `origin/main` is at `00274933b`.
+- **Numbering note:** Yano X uses 057–061 and 065–068 (067 is PR #140, 068 is PR #146). Core Yano uses up to 064.
+  069 is unused in both repositories, in every open pull request and in every remote branch (checked 2026-12-10).
+- **Risk:** high. It changes when a node executes a block and on which state. It changes no wire message, block
+  header, block hash, vote, certificate, state root, consensus context, genesis or anchor datum.
+
+**Notation.** D1–D11 are decisions; r2 adds D2a–D2c, D3a and D6a–D6d. I1–I12 are invariants (I11 and I12 are new in
+r2), T1–T16 tests (T13–T15 new in r2, T16 in r3), V1–V3 WAN measurements, M1–M4 milestones and Q1–Q8
+questions (all answered in r2). Cite them as 069-D3 and so on.
+
+Paths are abbreviated:
+
+- `engine/` is `framework/core/src/main/java/org/yanoproject/x/framework/runtime/appchain/`;
+- `api/` is `framework/api/src/main/java/org/yanoproject/x/framework/api/appchain/`.
+
+**N** is the block in the open round and **N+1** the next one. B, P and R are the three serial phases of §1.1.
+
+## 1. Context
+
+### 1.1 One block cycle is three serial phases
+
+Every block passes through three phases, one after another:
+
+1. **Build (B), on the leader.** `doProposeTick` (`:888-1070`) selects messages from the pool (`selectMessages`,
+   `:1072-1211`), executes them on a candidate of the committed state (`applyBlock`, `:1036`, `:3007-3068`) and
+   writes the state root into the header. Only then does it lock, sign its prepare and broadcast the proposal
+   (`:1048-1062`).
+2. **Prepare (P), on the members.** `handleProposal` (`:1530-1766`):
+   - checks the proposal against the committed tip (`prevHash == tipHash`, `:1604`);
+   - checks every message's profile, TTL and member signature (`:1663-1677`);
+   - re-executes the block (`:1714`) and compares the root byte for byte (`:1722`);
+   - locks and votes (`:1741-1749`).
+
+   A prepared QC follows (`maybePrepare`, `:2569-2591`).
+3. **Commit (R).** Commit votes (`enterCommit`, `:2619-2640`), the certificate (`maybeFinalize`, `:2727-2749`) and the
+   durable write (`commitRound`, `:2860-2880`).
+
+The proposal for N+1 can start only once N commits. With propose-on-commit (#155), the leader starts N+1 right after
+the commit (`scheduleProposalAfterCommit`, `poc:1005`, called at `poc:2544`). Before #155 it waited for the next fixed
+tick (`engine/AppLedgerRuntime.java:4736-4737`). So the B, P and R of consecutive blocks never overlap. All consensus
+work, and all execution, runs on one thread per chain (`app-chain-engine-<chain>`, a `ScheduledThreadPoolExecutor(1)`,
+`:668-669`).
+
+### 1.2 What WAN run 6 measured
+
+These are run-6 figures, mostly from the 3-node `vmprop3` chain in the `on250` phase. Every derived number comes from
+`console/adr069-phase-shares.py`.
+
+- **One large block.** Height 3,597 (1,918 payments): build 876 ms, prepare quorum 846 ms after the proposal, commit
+  residual 189 ms and wait 10 ms, for a cycle of 1,921 ms.
+- **Idle engine threads.** Over the 58,775 ms JFR window of the sustained 1,140/s step (`gate.json`):
+  - the proposer built for 25,124 ms (0.427 of the window);
+  - the members' prepare quorum took 24,340 ms (0.414).
+
+  The proposer's engine thread waits during the members' prepare, and a member's waits during the build, so each is
+  idle about 40% of the time on this path.
+- **Phase shares of the sustained interval.** Build 0.348, prepare quorum 0.328, commit residual 0.141, wait 0.183.
+  The 5-node `on250` sustained step gives 0.374, 0.344, 0.158 and 0.123. These are wall-time shares of the block
+  interval. They are not the README's `f_stm` figures (0.345 and 0.334, the state machine's share of engine CPU),
+  which measure something else.
+- **The prepare phase is not all execution.** It includes the member's validation: message profiles, TTLs and
+  member signatures (`:1663-1677`), plus the L1 and observation checks. In M3 that validation still runs after the
+  parent commits (D6c). Only execution moves earlier. V1 and V2 measure the two parts separately (D11).
+- **Long gaps.** The 2–9 s gaps are large-block cycles of 3,100–3,700 messages: build 1.2–1.9 s, prepare quorum
+  1.0–1.7 s and commit residual 0.27–0.93 s. A long cycle lets the backlog grow, so the next block is larger
+  (run-6 README).
+- **Propose-on-commit is already in.** Against the `off` control it raised the last good step ×1.04–1.13 (run-6
+  README).
+- **The leader signs almost every certificate.** The leader `c` signed all but 2 of the 7,715 certificates in the
+  block breakdowns of all eight phases. Both exceptions are in an `offb` phase.
+- **The ordered log.** It is not execution-free: `OrderedLogKernel` writes a `FinalizedMessageIndex` record and a tip
+  record per message into the MPF state (`api/transition/OrderedLogKernel.java`, `decide`). From the node logs of
+  `orders3` (437 full blocks of 5,000 messages, all phases), the p50 figures are:
+  - from commit to the next proposal: 1,066 ms (the build, plus the tick wait in `off`);
+  - from the proposal to member `d` prepared: 787 ms;
+  - from prepared to commit: 206 ms;
+  - the whole cycle: 2,050 ms.
+
+### 1.3 Modelled ceilings (estimates, not measurements)
+
+**Every figure in this section is modelled.** The script replays each recorded block's B, P and R through the
+dependency rules of an option and compares the result with the recorded serial work path. The model assumes that:
+
+- the leader always has work waiting;
+- blocks keep their recorded size;
+- per-block costs do not change;
+- overlapped work gets its own core;
+- the whole prepare phase can move before the parent's commit.
+
+None of these holds exactly. Blocks shrink when cycles shrink, fixed costs then weigh more, and the validation part
+of P stays after the commit (§1.2). The real gains will be lower.
+
+| Option (§3) | Cycle model | All 29 `on`/`on250` steps | The 4 sustained steps | Height 3,597 |
+|---|---|---|---|---|
+| Serial (today) | B + P + R | 1 | 1 | 1,911 ms |
+| (d) M2: the leader builds N+1 during N's prepare and commit | max(B, P + R) | ×1.67–1.87 | ×1.74–1.78 | 1,039 ms |
+| (d) M3: members also pre-execute N+1 (depth 1) | ≈ max(B, P, R) | ×1.82–1.98 | ×1.96–1.97 | 960 ms |
+| (d) at depth 2 (rejected, D2) | ≈ max(B, P, R) | ×2.10–2.37 | ×2.26–2.31 | 881 ms |
+| (b) stream the body before the root | max(B, P) + R | ×1.60–1.74 | ×1.63–1.65 | — |
+| (a) chained votes, or (c) decoupled execution | ≈ max(B, P) | ×2.12–2.44 | ×2.25–2.32 | — |
+
+The ordered log's work path gives ×1.88 under the M2 model.
+
+The "about ×1.7" in this ADR is the M2 row. It is **modelled, not measured**.
+
+**ADR-067 and ADR-069 gains are not additive.** ADR-067 shortens B and P by running parts of them on a thread pool;
+this ADR overlaps B with P and R. Both draw on the same executor pool and the same cores, and a shorter B and P leaves
+less to overlap. V1 runs with run 6's `threads` settings, so its result already includes ADR-067's M1 paths.
+
+## 2. Goals and non-goals
+
+**Goals:**
+
+- Overlap the leader's build of N+1 with the members' prepare and commit of N.
+- Later, also overlap the members' execution of N+1 with the commit of N.
+- Keep the consensus protocol unchanged. That includes:
+  - what a vote attests;
+  - every wire message and format;
+  - ADR-068's identity guarantees;
+  - the commit-after-timeout rule.
+- Make the change node-local, so that it can be switched off on any node at any time.
+
+**Non-goals:**
+
+- Changing the fault model, the per-height three-phase protocol, the leader rotation, or what a header commits to.
+- Lowering the latency of one block on an idle chain. Option (d) cuts queueing under load, not the B + P + R of a
+  single block.
+- Speculating for composites or execution-backed machines (ADR-067 D15 keeps them serial).
+
+## 3. Options
+
+### 3.1 (a) Chained, HotStuff-style votes on an uncertified parent
+
+The leader proposes N+1 on N's uncommitted candidate, and members vote for N+1 before N has a certificate. A vote for
+N+1 then also vouches for N, and the commit of N follows from QCs on its descendants.
+
+- **What a vote attests.** "This block extends a chain whose uncertified prefix I accept." That is a new meaning.
+- **Safety.** A new commit rule. It must be proved again against:
+  - ADR-036's view change;
+  - ADR-068 D3: a prepared value is re-proposed with its exact bytes, and a fresh value is allowed only without a
+    prepared QC;
+  - the #144 gate.
+
+  A NewView would carry a chain of prepared values, and the gate would have to cover descendants.
+- **Liveness.** A view change at N invalidates every uncertified descendant.
+- **Wire and format.** Either the header gains a justify field, which means `BLOCK_VERSION` 4
+  (`api/AppBlock.java:50`), or the vote format changes. Either way, the consensus context moves to protocol 4:
+  `ConsensusContext` accepts only protocol version 3 (`api/consensus/ConsensusContext.java`, constructor).
+- **Versioning.** Protocol 4 at an activation height, through an ADR-068-style stop-all cutover.
+- **Complexity.** The highest of the four options.
+- **Gain.** The highest modelled ceiling (×2.12–2.44), about ×1.1–1.2 above (d) M3 (modelled).
+
+### 3.2 (b) Stream the ordered body before the root
+
+The leader sends the selected messages first, and the header with the state root later. Members execute while the
+leader is still executing.
+
+- **What a vote attests.** Unchanged: votes are on the header.
+- **Wire.** New: a body message, a header message, and their binding through the messages root.
+- **Gain.** It overlaps two executions of the same block, which cuts the latency of a single block. Its throughput
+  ceiling is the lowest (×1.60–1.74): the commit phase stays serial, and N+1 still waits for N's commit.
+- **Complexity.** Medium, plus a wire version.
+
+### 3.3 (c) Decouple ordering from execution (Aptos, Monad)
+
+Consensus orders block bodies only, and execution and state roots follow k blocks later. Monad's proposals
+"don't include the merkle root of the state trie"; they carry the root from "`D` blocks ago", with `D` set to 3
+(§13 R2). For Yano X this means:
+
+- **Header and identity.** The state root leaves N's value (`AppBlockCodec.valueHash`,
+  `api/codec/AppBlockCodec.java:71-83`), or becomes the root of N−k. That needs `BLOCK_VERSION` 4, a new meaning for
+  `valueHash`, and an activation height in every verifier.
+- **Proofs.** A state proof at height h is checked against a root first certified at h+k. Every proof subject,
+  `ProofVerifier`, `EvidenceVerifier`, snapshot proof bundles, the on-chain proof libraries and the SDKs change: every
+  row of ADR-068 §5.2 except the cert notice.
+- **Receipts and outcome records.** A "final" payment is ordered but not executed for k more blocks. Its receipt, and
+  the DA outcome-root receipts of ADR-059 M4a, wait k blocks. Clients and the exit app need a second notion of
+  finality.
+- **Anchors** can name only an executed root, so they lag k blocks, and the datum's meaning changes.
+- **Effects.** Effects such as L1 settlements lag k blocks.
+- **Divergence after finality.** Members that compute different roots for an ordered block cannot revise the order,
+  so the chain halts. Today a divergent root never reaches a prepare quorum.
+- **The trustless exit** keeps working, but every exit waits k more blocks.
+- **Gain.** About the same as (a). Execution throughput is still bounded by each node's own serial execution.
+
+### 3.4 (d) Speculate locally, vote only on committed parents
+
+The leader builds N+1 on a candidate chained on N's prepared candidate while N is being voted. Later, members also
+pre-execute N+1 on their own prepared N.
+
+**No signature is ever produced for a block whose parent is not the signer's committed tip.** Speculation is a
+node-local cache of execution results, keyed by the exact inputs. Every check and every vote runs at the same point,
+against the same committed parent, as today.
+
+- **What a vote attests.** Unchanged (D5, I1).
+- **Wire, format, versioning.** None change. Members that do not speculate see ordinary proposals. In M3 a proposal
+  may arrive before its parent commits; #155 already holds such proposals (`poc:1493`, `poc:2239-2265`), and D6b
+  buffers the early votes.
+- **Safety.** Unchanged: the protocol is unchanged and speculation signs nothing. A result is reused only when its
+  inputs are the serial inputs (D4, D6c, I3). Once a block has been announced, the leader proposes only its bytes
+  (D6a, I5).
+- **Liveness.** A wrong speculation costs at most a serial re-execution. An announced block that later fails its
+  publication checks costs one view change (D6a).
+- **Complexity.** Contained in the engine, the MPF backend and one SPI flag.
+- **Gain.** Modelled at ×1.74–1.78 (M2) and ×1.96–1.97 (M3) for the sustained steps.
+
+Zaptos describes the members' half of this idea for Aptos: "optimistically running the execution stage" when the
+proposal arrives. If the block is not ordered, "the computed block state becomes obsolete" (§13 R3). Option (d) keeps
+Yano's stronger rule: a vote waits for the committed parent.
+
+### 3.5 Comparison
+
+| | (a) chained votes | (b) streamed body | (c) decoupled | (d) local speculation |
+|---|---|---|---|---|
+| What a vote attests | new: an uncertified prefix | unchanged | the ordered body only | unchanged |
+| Wire change | yes | yes | yes | no |
+| Header and `BLOCK_VERSION` | 4 | 3 | 4 | 3 |
+| Consensus context protocol | 4 | 3 | 4 | 3 |
+| Proofs, anchors, receipts, effects | unchanged | unchanged | all lag k blocks | unchanged |
+| Rollout on an existing chain | stop-all cutover | a mixed-version design | stop-all cutover plus SDKs | node-local setting |
+| ADR-068 interplay | new chain-recovery rules | none | identity redefined | bound by block bytes (D6a, D7) |
+| Modelled ceiling, sustained (§1.3) | ×2.25–2.32 | ×1.63–1.65 | ×2.25–2.32 | ×1.74–1.78 (M2), ×1.96–1.97 (M3) |
+
+### D1. Choice: option (d), in two steps
+
+Option (d) gets most of the modelled gap without changing the protocol. It ships in two steps:
+
+- **M2 (the leader only)** targets the modelled ×1.7. It changes nothing on the members, which still execute serially,
+  so they reject any wrong block from a leader speculation bug.
+- **M3 (members pre-execute)** adds the rest. It ships behind its own setting, after M2's shadow evidence, and its
+  first release needs one serial member per chain (D10).
+
+Options (a) and (c) are rejected for now (§12); V3 has a numeric trigger for revisiting (a). Option (b) is deferred:
+it addresses single-block latency, not throughput.
+
+## 4. Threat model and trust assumptions
+
+- **Members.** Permissioned and known (ADR-008.x). The design target is crash faults and honest nodes with bugs.
+  Up to `max-byzantine-members` Byzantine members are tolerated as today, and no quorum rule changes. Clients trust
+  their own organization's node. Funds must never be locked, and the trustless exit must keep working.
+- **A faulty leader** can publish blocks that are wrong for their parent:
+  - Members execute on their committed parent (M2) or reuse only an execution whose inputs are exact (M3), so a wrong
+    block gets no prepare quorum.
+  - A leader that sends two different fresh proposals at one height and view is equivocating. Honest leaders cannot
+    do this under I5. Against a faulty leader, members' vote locks keep it safe, as today.
+- **A faulty member** in M3 can send early proposals that name itself as proposer, or early votes. D6 pre-executes
+  only proposals from the next height's view-0 leader. D6b buffers at most one vote per member, and only for the
+  node's own held block. The worst case is wasted work.
+- **Secrets.** Nothing new. Speculation signs nothing and persists no secret.
+- **The trust boundary that moves.** Today a member's vote rests on a fresh execution on its committed state. In M3
+  it may rest on an execution done earlier, on a prepared parent that has since become the committed tip. The two
+  are identical only under D4's and D6c's exactness conditions.
+  - **The risk:** a correlated bug in which the leader's and the members' speculative executions agree on a root that
+    serial execution would not produce.
+  - **Detection:** catch-up and replay always run serially (I7), and the required serial member in M3's first
+    release raises an alert (D10). Such a bug would surface as a block that the serial member rejects, or as a
+    certified block that a replaying node rejects (§11).
+
+## 5. Decisions
+
+### D2. The leader speculates one block ahead, off the engine thread
+
+Speculation starts only when all of these hold:
+
+1. **Settings.** The node's `block.speculation` is `leader`, `full` or `shadow` (D10), and `block.propose-on-commit`
+   is on.
+2. **The leader is idle on N.** The open round N is its own fresh proposal or re-proposal, in the current view.
+3. **It leads N+1.** The node is `leaderFor(N+1, 0)`, computed with N's block hash as the parent seed. Today
+   `leaderFor` reads `ledger.tipHash()` (`:2522-2538`, seed at `:2530`); it gains a parent-hash parameter. Custom
+   sequencer modes at view 0 (`shouldProposeNow`, `:931-933`) are excluded.
+4. **The gates are open.** `votingAllowed()` (`:352`) and `votingHealthy()` hold. Speculation never runs below an
+   ADR-068 cutover target.
+5. **The parent is plain.** N passes the barrier (D4).
+6. **There is work.** The pool holds selectable messages beyond N's.
+7. **No contention.** The child can take its backend read stamp without waiting (D3a).
+8. **No announcement yet.** No publication record exists for `(N+1, 0)` (D6a).
+
+**When it starts.** At `max(N proposed, N.timestamp + block.min-interval-ms)` (Q1, answered). The default of
+`block.min-interval-ms` equals `block.interval-ms` (`poc:500-507`), which on run 6's chains is 1,000 ms. Since
+`N.timestamp` is stamped before N's build, that default overlaps only the part of N's cycle after
+`N.timestamp + 1,000 ms`. Real gains need a low explicit value, such as run 6's `on250` (250 ms). The user guide says
+so (M4).
+
+**Depth is 1.** A leader speculates only on the open round, never on a speculative block. D3's operation is written
+so that longer parent chains remain possible (Q5, answered).
+
+**It runs on a separate execution lane (D8), not on the engine thread.** Height 3,597's build took 876 ms, and the
+leader's own commit vote is in all but 2 of 7,715 run-6 certificates (§1.2). A build on the engine thread would
+delay N's commit by the whole build.
+
+**Inputs.** The build is `doProposeTick`'s fresh-value path (`:967-1034`) with these inputs replaced. The rows marked
+M4a are present only on the M4a line. D2c re-derives the whole table on the merged engine.
+
+| Input today | Speculative input |
+|---|---|
+| `prevHash = ledger.tipHash()` (`:978`) | `blockHash(N)` |
+| the parent timestamp from the tip (`:991`; `ledger.tipTimestamp()` at `m4a:1009`) | `N.timestamp` |
+| the L1 reference from `l1RefSupplier` (`:967-977`) | sampled at build time, and at least N's `l1Slot`: followers require a monotonic reference (`verifyProposalL1Ref`, `m4a:2617`) |
+| a candidate on the committed state (`:3016`) | a candidate chained on N's prepared commit (D3) |
+| `CommittedStateReader` for topic admission and `validateForBlock` (`:1170`, `:1190-1191`) | a read-only view of the chained candidate before any write, which is the state after N |
+| M4a: `validateForBlock(..., committed reader, parentTimestamp)` (`m4a:1026-1028`) | `N.timestamp` as `parentTimestamp` |
+| the finalized-message dedupe (`ledger.messageHeight`, `:1106`) | also excludes N's message ids |
+| the sender-seq floor (`ledger.senderSeq`, `:1141`) | the maximum of the committed floor and N's highest seq per domain |
+| the pool, mutated during selection (D2a) | a read-only scan; removals deferred to publication |
+| mandatory inputs and observation results (`:979-987`) | none: the barrier requires none (D4) |
+| the fresh limit `P − R(n)` at N+1 (`freshProposalMaxBytes`, `:1327`) | unchanged: the membership at N+1 is fixed (D4) |
+| the header view and justification (`currentView`, `currentJustification`, `:1221`, `:1230`) | view 0 and an empty justification, passed explicitly (D2b) |
+| the timestamp `max(now, parent)` | `max(now, N.timestamp)`, sampled after inputs are gathered, as #155 does |
+| M4a: outcome records staged at commit (`ledger.stageOutcomes`, `m4a:2149`) | D2c decides whether N+1's validation or execution reads them. If it does, the reader overlays N's in-memory `systemInputs.outcomes()`; otherwise they need no row. |
+
+`validateForBlock` is specified as "side-effect free and safe for concurrent invocation", over "the committed state at
+`candidateHeight - 1`" (`api/AppStateMachine.java`). The state after N is that state; it is only not yet durable.
+
+The result is a **speculative block**: an `AppliedBlock` (`:3702`), its hash, the parent hash and root it was built
+on, and the deferred pool removals (D2a). It is held in memory only. Building it writes nothing durable, takes no vote
+lock, signs nothing and broadcasts nothing.
+
+### D2a. Speculation never mutates the pool or the observation queues (new in r2; F3, C5)
+
+`selectMessages` removes rejected messages from the pool as it goes. This happens:
+
+- for L1 observation and result topics (`:1088-1104`);
+- for invalid, expired or non-member messages (`:1111-1123`);
+- in the sender-seq floor loop (`:1135-1152`);
+- for unauthorized results (`:1156-1164`);
+- for topic and admission refusals (`:1174-1204`).
+
+`drainCandidates` leaves the messages it selects in the pool, but it first calls `sweepExpired()`, which removes
+expired messages (`AppMsgPool.java:108-110`, `:137`, on both the ADR-068 stack and the M4a line). It therefore
+mutates the pool too. The speculative path:
+
+- **Scans without removing (r3: genuinely read-only).** It uses a new pool operation that takes the pool's monitor,
+  copies a bounded snapshot of the pending messages in pool order, and returns. It calls neither `sweepExpired()` nor
+  `remove()`. Expired messages in the snapshot are skipped, not removed. The scan excludes N's message ids
+  **before** applying the count and byte limits, so N's messages do not use up N+1's budget.
+- **Collects removals.** It records the removals that the serial path would make. They are applied only at
+  publication (D6), and only for messages still pooled.
+- **Peeks at observations.** The mandatory-input provider drains its queue
+  (`mandatoryObservationFacts(..., true)` → `drainInjectable`, `cardano/AppChainSubsystem.java:345-351`, `:1222`).
+  The speculative path does not call it; it checks readiness with the peek variant (`peekInjectable`, `:351`, the
+  path validation already uses at `:419`). If anything is ready, the barrier applies (D4.2).
+- **Does not call the result provider.** The observation result provider allocates sequence numbers and signs
+  envelopes (`buildDurableGenericObservationInput`, `engine/AppLedgerRuntime.java:4622-4637`). The speculative path
+  never calls it. If results are ready, the barrier applies.
+
+A discarded speculation therefore leaves the pool, the observation queue and the journal exactly as they were (I11).
+
+### D2b. A child carries view 0 and no justification (new in r2; C3)
+
+`buildCandidateBlock` takes the header view and justification from `currentView` and `currentJustification`
+(`:1221`, `:1230`). Suppose N was re-proposed in view 1 (ADR-068 D3). While N's round is open, `currentView` is 1 and
+`currentJustification` is N's NewView, and a child built from those fields would be invalid at N+1.
+
+The speculative build therefore passes view 0 and an empty justification explicitly. At N+1 the view resets to 0 in
+`finishHeight` (`:2889-2890`), so this is the header an ordinary fresh view-0 proposal has. T14 checks that the child
+passes ordinary fresh-proposal validation.
+
+### D2c. Re-derive the inputs on the merged engine (new in r2; F5)
+
+D2's input table and D4's barrier were derived from the ADR-068 stack (with #155 and the M4a line read beside it), not
+from the engine that will be merged. **M1's entry task** is to re-derive both on the merged engine, which is the
+ADR-068 stack plus the M4a line plus #155. The task:
+
+- lists every read that `doProposeTick`, `selectMessages`, `handleProposal` and `applyBlock` make outside the
+  candidate;
+- lists every write that `commitRound` makes outside the candidate, including `ledger.stageOutcomes`;
+- shows that each pair is either overlaid on the parent or listed as a barrier condition.
+
+The result goes into this ADR as a revision before M2 starts.
+
+### D3. A candidate chained on a prepared parent (MPF only)
+
+`MpfAuthenticatedStateBackend.beginCandidate` refuses any base other than the finalized head ("candidate base differs
+from the finalized MPF head", `MpfAuthenticatedStateBackend.java:73`). The classic JMT backend does the same (`:66`)
+and also takes an exclusive update lease.
+
+M1 adds a backend operation that opens a candidate whose base is a prepared, uncommitted commit. The parent may itself
+be chained, so depth 1 is a policy of D2, not a limit of the API. The name is illustrative:
+
+```text
+CandidateState beginCandidateOn(PreparedStateCommit parent, long targetHeight)  // targetHeight = parent.targetHeight + 1
+```
+
+- **Reads.** The child's overlay reads its own mutations, then each ancestor's prepared mutation map, nearest first,
+  then the durable node store. Nodes are addressed by hash, so a node read from any layer has the same bytes.
+- **The parent's map stays valid.** Today `MpfPreparedCommit.close()` clears its mutation map (`:427`). Under D3 the
+  map is immutable once prepared and shared by reference. Closing the parent drops its reference without clearing
+  the map, so a child keeps reading it after the parent closes, whether the parent committed or was discarded.
+- **Prepare.** The child's prepared commit records base height N and base root `root(N)`. Once N commits, that is the
+  finalized head, so the child stages and commits through the unchanged path (`commitRound`, `:2867-2872`).
+- **Exactness (I3).** The child's root, its mutation set and everything persisted when it commits must equal what a
+  serial candidate opened on the committed N produces. T1 checks this.
+- **The classic JMT backend** does not get the operation, so chains on it run with speculation off (like ADR-067 D2
+  item 3).
+
+### D3a. Lock order and resource release (new in r2; F4, C6)
+
+The backend's `StampedLock` (`:38`) is taken for reading by every candidate (`:68`) and prepared commit, and for
+writing by proof pruning (`pruneBefore`, `:174`). A chained child must never wait behind a queued writer while that
+writer waits for the parent's stamp, and the parent's commit waits for the lane to drain. That cycle is a deadlock.
+The rules are:
+
+1. **The child never blocks.** It takes its read stamp with `tryReadLock`. If that fails, or a prune is pending (a
+   flag the pruner sets before it requests the write lock), the child is not opened: speculation is skipped for this
+   block and counted (`speculation.barrier{lock}`).
+2. **Discard order.** Every discard closes the parent round first (`discardRound`, which releases the parent's
+   stamp), then cancels and joins the lane, then closes the child. A pending pruner therefore always makes progress
+   after a discard.
+3. **Every path releases native resources.** Every discard, failure and shutdown path closes each `AppliedBlock` it
+   owns, including the child's prepared commit, its stamp and its native `WriteBatch`. This is ADR-068's
+   `closeAppliedAfterFailure` and `discardRoundAfterFailure` discipline, applied to the lane (I12).
+4. **Shutdown.** `close()` stops the lane before the engine executor terminates, then closes any held speculative
+   block.
+
+### D4. The pipeline barrier: speculate only across a plain parent
+
+Some of N's effects on N+1 are not in the MPF state, so a speculative N+1 could read stale data for them. The rule is
+exact: **N is plain only if its commit changes nothing outside the MPF state that the next block's validation or
+execution reads.** Concretely, N is plain when all of these hold:
+
+1. **No effects or observation records.** N's system inputs staged no effect records and no observation records. Both
+   are staged at commit (`ledger.stageFx`, `ledger.stageObservations`, `:2868-2869`) and read by the next block's
+   system-input kernel through `fxReader` and `observationReader` (`:653-654`, `:3024`).
+2. **No observation facts or results.** N carries no L1 observation, mandatory input or observation result, and
+   nothing is ready for N+1 (checked by peeking, D2a). The observation journal moves these at commit
+   (`blockCommitHook`, `AppChainSubsystem.java:1197-1202`), and the prefix completeness rule depends on that.
+3. **No governance or topic-registry message.** N carries no `~governance/*` message and no topic-registry command.
+   A governed activation takes effect `max(1, activation-lag)` blocks later (`GovernedMembership.java:248`), so it can
+   change the membership, the threshold and the consensus context at N+1.
+4. **No authenticated snapshot session** is configured. Its writes go into the block batch (`:3020-3027`), not into
+   the candidate.
+5. **No custom sequencer mode** at view 0.
+6. **Outcome records, per D2c.** Whatever M1 decides for `ledger.stageOutcomes` (`m4a:2149`): either an overlay, or a
+   barrier condition here.
+
+A block that is not plain is not an error. The leader builds N+1 after N commits, as today, and the reason is
+counted (D11). Payments and the ordered log are plain in the common case. Deposits, withdrawals and exits carry
+observations or effects and serialize their own cycle. The barrier stays conservative (Q4, answered), and V1 reports
+the barred rate on the gateway chain.
+
+### D5. What a vote attests: unchanged, and stated
+
+A prepare vote for `(h, view, ctx, blockHash, valueHash)` attests that the voter:
+
+- has durably committed height `h − 1` with hash `prevHash`;
+- has checked the proposal against that committed tip by every rule of `handleProposal` (`:1530-1706`) or
+  `handleRepropose`;
+- has an execution of exactly these canonical block bytes, without the certificate, on exactly that committed state,
+  and its root equals the header's;
+- holds no conflicting lock (`:1694-1706`).
+
+A commit vote attests that the voter holds the round's prepared QC and has not timed out the round view (#144,
+`:2619-2632`, with the high-water mark at `:2647-2649`).
+
+Speculation changes only how the voter obtained the execution in the third point (D6c, I3).
+
+### D6. Publication, and the members' pre-execution cache
+
+**M2: publish at the parent's commit.** When N commits on the leader (`commitRound` → `finishHeight` →
+`scheduleProposalAfterCommit`, `poc:2543-2544`), a held speculative N+1 goes through the publication rechecks (D6d).
+If they pass:
+
+1. the deferred pool removals are applied (D2a);
+2. the unchanged tail of `doProposeTick` runs: publish the pending round (`:1045`), persist the lock (`:1048`), sign
+   the prepare, and broadcast and persist the envelope (`:1053-1058`).
+
+If the rechecks fail, the speculative block is discarded and `doProposeTick` builds serially, as today. Members see a
+normal proposal whose parent is their tip.
+
+**M3: announce early, and pre-execute.** Under `block.speculation = full`, the leader runs every D6d check it can run
+before N commits. If they all pass, it announces N+1 (D6a) as soon as the block is built. Announcing means writing
+the publication record and sending the proposal envelope. The leader does not sign a prepare, take a vote lock or join
+the round. At its own commit of N, it reruns D6d against the committed parent and then runs the M2 steps on the same
+bytes.
+
+A member handles an early proposal for `tip + 2` in this order:
+
+1. **Hold it.** #155 holds it (`poc:1489-1495`, at most 8) and replays it through `handleProposal` once N commits
+   (`releaseNextHeightProposals`, `poc:2251`). Every vote check therefore runs, unchanged, against the committed
+   parent.
+2. **Pre-execute it.** The member pre-executes the block on the lane (D8) when all of these hold:
+   - its own `block.speculation` is `full`;
+   - it holds a pending round for N that it has executed;
+   - the early block's `prevHash` equals that round's block hash;
+   - its sender is `leaderFor(N+1, 0)`, seeded with that hash.
+
+   The pre-execution runs on a candidate chained on the member's own prepared N (D3), under the D4 barrier applied to
+   its own N. The result goes into the pre-execution cache (D6c), which holds at most one entry per height and two in
+   total.
+3. **Buffer early votes** (D6b).
+4. **Use the cache.** When `handleProposal` or `handleRepropose` reaches execution (`:1714`), it may take the cached
+   result under D6c. A root mismatch on a cached result discards the entry and re-executes serially before any
+   verdict. That is ADR-067 D8's member rule applied to speculation, so speculation never causes a rejection (I4).
+
+A member with speculation off, or on an older build with #155, behaves as it does today: it holds the proposal and
+validates it after the commit.
+
+### D6a. Once announced, those bytes or nothing (new in r2; F1, C1)
+
+Today `doProposeTick` builds a fresh value whenever no round is open, and `broadcast.apply` signs and relays in one
+call (`buildAndDiffuse`, `engine/AppLedgerRuntime.java:1691-1696`). The envelope is persisted only afterwards
+(`:1053-1058`). With early announcement, a restart, a tick, a catch-up or a discard could otherwise lead the same
+leader to send a second, different fresh proposal at `(N+1, 0)`. The rules are:
+
+1. **The record is written before signing.** Before `buildAndDiffuse` signs and relays an announced block, the leader
+   durably writes a **publication record** under `(N+1, view 0)` with the canonical block bytes (certificate empty)
+   and its `prevHash`. After the relay it adds the returned envelope to the same record.
+2. **The record is authoritative.** While a record for `(tip + 1, 0)` exists and its `prevHash` equals the committed
+   tip hash, the only proposal the leader may make at `(tip + 1, 0)` is the recorded bytes. This applies on every path
+   that can propose at that height and view:
+   - the propose tick and the propose-on-commit path;
+   - after catch-up of N;
+   - after a restart;
+   - after `block.speculation` changes, including to `off`;
+   - after an ADR-068 re-proposal of N, which keeps N's block hash, so the record still names a valid child;
+   - after a D7 discard of the in-memory speculation;
+   - after an age-out under the skew bound.
+3. **Re-sending.** To send the block again, the leader re-sends the stored envelope. Only when the stored envelope is
+   missing (a crash between the write and the relay) or has expired (the engine's broadcast uses a TTL of
+   `max(60, maxTtlSeconds / 6)` seconds, `AppLedgerRuntime.java:4570`) does it sign a new envelope over the
+   **same** bytes. It never re-signs over different bytes.
+4. **Executing the recorded bytes, and checking the root (r3).** If the in-memory speculation is gone, the leader
+   executes the recorded bytes serially on the committed N. It compares the resulting root with the recorded
+   header's **before it signs anything**. The block is deterministic, so the roots should be equal. On a mismatch, the
+   leader:
+   - signs nothing;
+   - trips speculation to `off` and raises the divergence alert;
+   - keeps the publication restriction, so rule 5 applies.
+5. **Those bytes or nothing (r3: what "nothing" means).** If the recorded bytes fail a D6d recheck at publication (an
+   age-out, an L1 or TTL change) or rule 4's root check, the leader proposes nothing at `(N+1, 0)`. "Nothing" means
+   the leader **signs no prepare** for those bytes and sends no other fresh value at `(N+1, 0)`.
+   - **If the other members finalize the bytes anyway** (they passed the members' own checks), the leader still tracks
+     that round from their votes, or takes the certified block by catch-up, as any member does.
+   - **Otherwise the view times out**, and view 1 proceeds under ADR-068: a fresh value if no prepared QC exists.
+
+   This costs one view, which is why every check runs before the announcement.
+
+   **No stall (r3).** An unpublishable record is **pending pacemaker work**. Once the announced messages expire before
+   anyone prepares, the leader has no open round and no lock, and #145's idle followers might never start a timer.
+   So, while such a record exists for `(tip + 1, 0)`:
+   - the leader's tick treats the height as having work;
+   - at the round deadline (`heightStartedAt` + `currentRoundTimeoutMs()`), the leader broadcasts its normal timeout
+     for view 1 (`broadcastTimeout`, `:2027`), with whatever prepared evidence it holds (none, in this case);
+   - followers then see a peer's timeout for a higher view, which is pending work under #145's rule, and join.
+6. **When the record becomes void (r3: precisely).** The record is void only once a block N′ at height N, whose hash
+   differs from the record's `prevHash`, is **durably committed** on this node. That happens when a fresh N′ finalized
+   after a view change. Until N′ is durable, the record binds. No member can ever vote for the recorded bytes once N′
+   is committed (D5: `prevHash` must equal the voter's tip), and ADR-068 I1 allows one block hash per height. Once the
+   record is void:
+   - leadership of `(N+1, 0)` is **recomputed with N′'s hash** as the seed (`leaderFor`, `:2522-2538`);
+   - only if this node leads under N′ may it propose a fresh child of N′.
+
+   This proposal has a different `prevHash`, so it lies outside I5.
+7. **Cleanup.** The record is deleted when N+1 commits, or when it becomes void, together with that height's consensus
+   records.
+8. **Downgrade (r3).** A binary without this ADR ignores the record and could send a second fresh proposal with the
+   same `prevHash`. The runbook therefore requires that no publication record is outstanding before a leader is
+   downgraded:
+   - `block.speculation=off` stops new announcements;
+   - the operator waits until the record's height has committed or the record is void;
+   - the node exposes the outstanding record in its status, and the offline store tool refuses the downgrade while
+     one exists.
+
+I5 states the guarantee, and T13 tests these failure paths:
+
+- a crash between the record write and the relay;
+- a recheck failure after the announcement;
+- a root mismatch on re-execution;
+- an expired, unpublishable record, which must still lead to a view change.
+
+### D6b. Buffer prepare votes for the next height (new in r2; F2)
+
+`acceptCertifiedVote` rejects a vote unless it matches the open `pendingRound` (`:2751-2767`), and `handlePrepare`
+drops it (`:2559-2563`). In M3, members that commit N vote for N+1 immediately. A node whose own commit of N, or
+whose own publication of N+1, comes a moment later drops those votes, and the round then waits for re-sends.
+
+Each node therefore keeps a **next-height prepare buffer**:
+
+- **What is buffered.** At most one prepare vote per member for height `tip + 2` (or `tip + 1` while that round is not
+  yet open), and only when the vote's block hash equals the block this node holds for that height: its own announced
+  or speculative block on the leader, or its #155-held early proposal on a member.
+- **What is not.** A vote for any other hash is not buffered.
+- **Replay.** When the round for that height opens, the buffered votes go through the unchanged
+  `acceptCertifiedVote`, including the signature check at the round view, and the buffer is cleared.
+- **Clearing (r3).** Committing N is a height change, but it must not drop the N+1 prepares that this buffer exists
+  for. At N's commit, entries are kept if their height is N+1, their parent is the newly committed N, and their block
+  hash is the held child's. They stay until that child's round opens and they are replayed. Every other entry is
+  cleared at a height change. All entries for a held block are cleared when that block is discarded or its record
+  becomes void.
+
+The buffer adds nothing a vote does not already carry.
+
+### D6c. The cache is bound to the exact execution bytes, and validation stays (new in r2; C2)
+
+`blockHash` covers the header, the proposer and the justification digest. The header's `messagesRoot` commits only
+to the ordered message ids (`AppBlockCodec.java:22-29`, `messagesRoot`, `:90-111`). Early pre-execution runs before
+`handleProposal`'s body, id and signature checks (`:1663-1677`). So the cache key binds the full input, not only the
+hash:
+
+- **The key** is `(parent blockHash, parent state root, blockHash, digest of the canonical certificate-free block
+  bytes)`. The entry also keeps those bytes.
+- **On reuse**, `handleProposal` or `handleRepropose` compares the stored bytes with the canonical certificate-free
+  bytes of the block it is validating (`block.withCert(FinalityCert.empty())`, the bytes D2 of ADR-068 executes). Any
+  difference is a cache miss.
+- **No check is skipped.** Every validation step runs in its normal order: the profile, the size limits, the leader,
+  `prevHash`, the messages root, the context, the view and justification, timestamps, the L1 reference and
+  observations, each message's profile, TTL and member signature, result signers, sender seqs, the reserve floor and
+  the lock. The cache replaces only the `applyBlock` call at `:1714` (and its counterpart in `handleRepropose`).
+- **A failed check discards the entry.** A block that fails validation never reaches the cache, and its entry is
+  discarded.
+
+### D6d. Publication rechecks against the committed parent (new in r2; C4)
+
+Before the leader locks and signs a speculative or announced block, it reruns the fresh-value checks its members will
+run, against the committed parent:
+
+- `prevHash` equals the tip hash, and the base root equals the tip root;
+- the node is in view 0 at N+1 and leads it with the real tip;
+- `votingAllowed()` and `votingHealthy()` hold;
+- the height-specific consensus context, `consensusContextProvider.apply(N+1)`, equals the block's;
+- the timestamp is at least N's, the forward-skew bound holds (`:1651`), and the backward-skew bound holds with a
+  margin where the chain has one (M4a line, `m4a:1289-1294`; Q2);
+- every message is unexpired (the TTL rule, `:1663-1667`);
+- the L1 reference is at least N's slot and in the local stable window, as `verifyProposalL1Ref` requires (`m4a:2617`),
+  and its mandatory prefix is empty, per D4.2;
+- the block is within the ADR-068 D11 fresh limit `P − R(n)` at N+1.
+
+In M3, the checks that do not depend on N's commit run before the announcement. After the announcement, a failed
+recheck means D6a rule 5: those bytes or nothing.
+
+### D7. View changes, catch-up and restarts mid-pipeline
+
+| Event | Speculative state |
+|---|---|
+| N's round is discarded (`installNewView` → `discardRound`, `:2507`, or any other `discardRound`) | The leader's speculative N+1 and the members' cache entries derived from N are discarded, in D3a's order. A speculation never outlives its parent's `AppliedBlock`. A publication record (D6a) survives. |
+| The NewView carries N's prepared QC, and N is re-proposed with the same bytes (ADR-068 D3, `:1376-1445`) | N's block hash is unchanged. If a publication record exists, its bytes stay the only view-0 proposal for N+1 (D6a). Otherwise a new speculation may start on the re-executed N under D2, with D2b's explicit view 0. |
+| The NewView carries no prepared QC, and a fresh N′ is proposed | The in-memory speculation is gone. Once N′ commits, a publication record for N's child is void (D6a rule 6). No honest member ever votes for its bytes. |
+| A view change at N+1, after N commits | Normal rules. A re-proposal of a prepared N+1 carries the same bytes (ADR-068 D3). A member's cache entry, if still present, matches by D6c's key and **is consumed on first use**. A fresh value misses and executes serially. |
+| A certified block arrives by catch-up (`onCertifiedBlocks`, `:758-785`) | Speculation and cache entries are discarded before `applyCertifiedBlock` (`:787`), which always executes serially (I7). A publication record survives and binds if N's hash matches. |
+| N's commit fails (`reconcileAfterFailedCommit`, `:2934`) | Discarded in D3a's order. |
+| Restart | Only the publication record survives (D6a, I5). The prepare buffer and the cache are in memory and empty after a restart. |
+| The proposal was sent, got no quorum, and the view changed (`:894-900`) | The leader re-applies its proposed block serially, per ADR-067 D8's proposer rule. A differing root trips it to `off` (D9). |
+| Shutdown | The lane stops before the engine executor, and everything held is closed (D3a rule 4). |
+
+**ADR-068's identity guarantees are kept.** Pipelining never builds a second block for a value. It only builds the
+child of a value whose bytes are fixed, and an announced child is itself fixed (D6a). The leader's re-proposal path
+(`repropose`) is never speculative.
+
+**The commit-after-timeout rule (#144, ADR-068 D10) is kept.** Speculation signs no timeout, prepare or commit.
+`enterCommit`'s gate (`:2625`) and the durable timeout records and high-water mark (`:2647-2714`) are untouched.
+Buffered votes (D6b) are replayed only into an open round, through the normal checks. A held early proposal does not
+start or extend a view timer (#145).
+
+### D8. One execution lane per node
+
+At most one state-machine execution runs at a time on a node. It is one of:
+
+- `applyBlock` on the engine thread;
+- a speculative build;
+- a member pre-execution.
+
+Speculation runs on a dedicated lane thread (`app-chain-exec-<chain>`). Before any engine-thread execution (a
+proposal, a re-proposal, catch-up, or a serial fallback), the engine cancels the lane's queued work and waits for any
+running execution to finish, then discards it, in D3a's order.
+
+A state machine's `apply` loops over the block itself (ADR-067 §1.1), so an execution cannot be interrupted
+mid-block. The wait is therefore at most one block's execution, and it happens only off the happy path. Committing
+(staging and writing a batch) does not take the lane. The ADR-067 executor pool is shared with the lane, as it is
+with the engine thread today (§1.3).
+
+### D9. State machines opt in
+
+A machine is speculated only if it declares two things about its `apply`:
+
+- it reads state only through the writer and context it is handed;
+- it carries no instance state from one call to the next that a discarded execution could leave behind.
+
+The flag is a separate default-`false` boolean method (Q7, answered). Like ADR-067's `parallelExecution()`, it is not
+part of `capabilityManifest()`. The ordered log and the payments ledger opt in first. Composites and execution-backed
+machines stay serial (ADR-067 D15).
+
+A leader trips to `off` when its speculative block is rejected (no quorum, then a view change) and its serial
+re-application gives another root, as in ADR-067 D8. Any node in `shadow` mode trips to `off` when it sees a mismatch.
+
+### D10. Settings and rollout
+
+`block.speculation` is a node-local setting, read at start. It is not part of the consensus profile, the genesis or
+the capability manifest.
+
+| Value | Behaviour |
+|---|---|
+| `off` (default through M4, Q3) | Today's engine. A publication record left from an earlier run still binds (D6a). |
+| `shadow` | Speculates as `full` would, and also executes serially at the normal point. It always uses the serial result, compares the two, counts divergence, and trips to `off` on a mismatch. It does not announce early. |
+| `leader` | M2: speculative build, published at the parent's commit. |
+| `full` | M3: `leader`, plus early announcement, member pre-execution and the vote buffer. |
+
+**Start-time refusals.** The node refuses to start:
+
+- with any value other than `off` when `block.propose-on-commit` is off;
+- with `full` when the chain's consensus profile sets `block-time.max-backward-skew-ms` above 0 (Q2, answered). The
+  setting exists only on the M4a line and #155's lineage (`AppChainConsensusProfile.java:72`, minimum 1,000 ms at
+  `:76`).
+
+**No versioning or genesis change.** No consensus context, header, certificate or wire format changes, and the
+ADR-068 M3 cutover marker is untouched.
+
+**Existing chains.**
+
+- The chain must already have completed the ADR-068 M3 cutover and run past its target `T`. Until then
+  `votingAllowed()` keeps speculation off.
+- Values are then changed by rolling restart, using today's stop and start.
+- Nodes with different values interoperate, because each signs exactly what it would sign with `off`.
+- Turning speculation off is always safe; a remaining publication record keeps binding until its height commits
+  (D6a).
+
+**Requirements for `full`:**
+
+- every member runs a build with #155's hold; otherwise early proposals go through the older 500 ms deferral
+  (`deferProposal`, `:2545-2557`);
+- for M3's first release, every chain keeps at least one member on `leader` (a serial verifier), with an alert on any
+  root mismatch it sees (Q6, answered).
+
+**Rolling back** to a build without this ADR ignores the publication record, so such a leader could send a second
+fresh value with the same `prevHash`. D6a rule 8 therefore refuses a leader's downgrade while a record is
+outstanding. If that rule is bypassed, members' vote locks still keep it safe, and it costs at most a view (§11).
+
+### D11. Observability
+
+Engine status and metrics carry these counters:
+
+- `speculation.built`, `.announced`, `.published`, `.discarded{reason}`, `.barrier{reason}` (including `lock`),
+  `.cache.hit`, `.cache.miss`, `.divergence`, `.votes.buffered`, `.votes.replayed` and `.lane.waitMs`;
+- per block: the speculative build's start and end, the announcement and publication times, whether the member's
+  execution was a cache hit, and the member's validation time and execution time recorded separately.
+
+The last pair splits P into the part M3 can move before the commit (execution) and the part it cannot (validation),
+for V1 and V2.
+
+## 6. Compatibility
+
+- **Wire.** No new topic or message format. In M3 a proposal, and the prepare votes for it, can arrive before its
+  parent commits. Members on any build hold or defer the proposal; older members drop early votes, as they do
+  today.
+- **Formats.** The block header, `blockHash`, `valueHash`, state root, finality certificate (schemes 0 and 1), votes,
+  QCs, NewView and repropose are unchanged. `BLOCK_VERSION` stays 3, and the consensus context protocol stays 3.
+- **Storage.** One new meta record: the leader's publication record for `(h, 0)` (D6a). It is deleted when `h`
+  commits, together with that height's consensus records.
+- **API.** Additive only: the backend operation of D3 (core-internal) and the opt-in boolean of D9 on
+  `AppStateMachine`, default `false`. No REST, SDK, console or sink change.
+- **Proofs, anchors, receipts, effects, outcome records and exits** read committed blocks only (`onBlockFinalized`,
+  `AppLedgerRuntime.java:5855-5893`; ADR-068 §5.2), and do not change.
+- **Derived indexes** (`appchain-indexers`) read committed blocks only and never advance beyond authoritative state.
+
+## 7. Invariants
+
+- **I1 Votes attest committed parents.** No prepare, commit or timeout is signed for height `h` unless the signer's
+  durable tip is `h − 1` with hash `prevHash` (for votes), and every check of D5 has passed against that tip.
+  (D5, D6, D6b)
+- **I2 Consensus is unchanged.** With any `block.speculation` value, every message a node signs and sends has the
+  format and meaning it has with `off`. The only observable difference is that, in M3, a proposal and its prepare
+  votes can arrive before the parent commits. (D1, D10)
+- **I3 Exact reuse.** A speculative result is used for a vote or a proposal only when all of these hold:
+  - the parent block hash and the parent state root equal the committed tip's;
+  - its canonical certificate-free block bytes equal the block's;
+  - the parent passed the D4 barrier;
+  - the machine opted in (D9).
+
+  Its root, staged mutations, system-input results, outcome records and batch bytes then equal those of a serial
+  execution of the same bytes on the committed parent. (D3, D4, D6c)
+- **I4 Speculation never rejects.** A cache miss, or a root mismatch on a cached result, falls back to a serial
+  execution on the committed parent before any verdict. (D6, ADR-067 D8)
+- **I5 No two fresh proposals with the same `prevHash` (reworded in r3).** A leader never sends two different fresh
+  blocks at `(h, 0)` that have the same `prevHash`. Once it has announced or published one, every later send at
+  `(h, 0)` with that `prevHash` carries the identical block bytes, and a re-signed envelope only wraps those bytes.
+  This holds across ticks, catch-up, restarts, setting changes, ADR-068 re-proposals of the parent, discards,
+  age-outs and a root mismatch on re-execution.
+
+  A fresh child of a different committed parent N′ (D6a rule 6) has another `prevHash`, so it falls outside I5.
+  (D6a)
+- **I6 One execution lane.** At most one state-machine execution runs at a time on a node. (D8)
+- **I7 Catch-up and replay are serial.** `applyCertifiedBlock` never uses a speculative result, and certified history
+  replays to identical roots on any node, with any setting. (D7)
+- **I8 Nothing durable from speculation.** Speculation writes no store record, vote lock, timeout or prepared value.
+  The only exception is the publication record, which holds block bytes and an envelope but no vote. (D2, D6a)
+- **I9 ADR-068 and #144 hold.** ADR-068 I1–I8, the commit-after-timeout gate and its high-water mark hold with any
+  setting. A speculation never outlives its parent's round. (D7)
+- **I10 Funds and downstream data.** No state root, anchor datum, validator, MPF proof, receipt, effect, outcome or
+  exit path changes. Funds are never locked by this change, and the trustless exit keeps working. (§6)
+- **I11 No side effects before publication** (new in r2; r3: the scan is genuinely read-only). A speculative build
+  calls no pool operation that removes or sweeps messages; it does not call `drainCandidates`, `sweepExpired` or
+  `remove`. A speculative build that is discarded leaves the pool, the observation queues, the observation journal
+  and the result runtime exactly as concurrent ingress and finalization alone would have left them. (D2a)
+- **I12 No deadlock and no leak** (new in r2). A speculation never waits on a backend lock, and every discard,
+  failure and shutdown path releases every stamp and closes every `AppliedBlock` and native batch it owns. A pending
+  prune completes after any discard. (D3a)
+
+## 8. Rollout and versioning
+
+1. **Order.** M1, then M2 (`leader`, after `shadow` on the cluster), then M3 (`full`, after `shadow` evidence).
+2. **Defaults.** The default stays `off` through M4 (Q3, answered). Changing it afterwards is a separate decision that
+   needs V1 and V2 evidence.
+3. **Existing chains.** On an existing chain:
+   1. run the ADR-068 M3 stop-all cutover;
+   2. let the chain run past `T`;
+   3. run `shadow` on all nodes for at least one WAN run;
+   4. switch to `leader` by rolling restart;
+   5. switch to `full` once every member has #155, keeping one `leader` member per chain for M3's first release.
+4. **New chains** start with ADR-068 applied, and can enable a value from the start.
+
+## 9. Verification
+
+### 9.1 Tests
+
+Execution parity is checked against an independent reference: a serial execution of the same bytes, committed on a
+fresh store. It is never checked against values derived from the speculative path.
+
+- **T1 Chained-candidate parity (strengthened in r2, C7).** Over random and recorded payment and ordered-log pairs
+  (N, N+1), **commit both paths**: chained (N+1 opened on N's prepared commit, then N and N+1 committed) and serial
+  (N committed, then N+1 opened and committed). Compare:
+  - the persisted state roots, the MPF node sets and the block records;
+  - the persisted receipts, effect records, observation records and outcome records (M4a line);
+  - not only the prepared roots.
+
+  The pairs include one that reads and writes the same key in N and N+1. Repeat with N's prepared commit closed in
+  the middle of the child's reads (D3).
+
+  The two retention mechanisms are tested separately (r3):
+
+  - **(a) Proof pruning.** The child's prepared commit holds an MPF read stamp. A prune of the proof history is queued
+    while it is held, the test asserts that the prune does not run while the stamp is held and completes after the
+    child is committed or discarded, and the chained and serial stores agree on every retained root afterwards.
+  - **(b) Outcome indexes (M4a line).** The same outcome lookup key is repeated across N, N+1 and later blocks, and the
+    sequence crosses that key's timestamp-based expiry. The test compares the persisted index lookups and deletions on
+    the chained and the serial path. This exercises `ledger.stageOutcomes`' first-record and expiry behaviour
+    (`m4a:2149`).
+- **T2 Barrier.** One case per D4 condition. Each condition stops the build, the build then happens after the commit,
+  and the counter names the reason. A plain block speculates.
+- **T3 Leader M2.** Three engines over the in-memory network of `AppChainEngineCommitAfterTimeoutTest` (#144). The
+  speculative N+1 is published at N's commit, and members (with speculation `off`) prepare it on a fresh execution.
+  The leader's commit vote for N is not delayed by the build: its timing is asserted against a build stub that
+  sleeps.
+- **T4 Discards and locks (extended in r2, F4).** Each of these cases discards the speculation:
+  - a view change at N with a prepared QC (an ADR-068 re-proposal);
+  - a view change without one (a fresh N′);
+  - catch-up of a certified N;
+  - a failed commit of N;
+  - a leader restart;
+  - a **queued writer**: a prune that requests the write lock while a parent and a child are open;
+  - catch-up arriving while the lane is executing;
+  - **shutdown** while the lane is executing.
+
+  In every case: the speculation is discarded in D3a's order, **the prune completes after the discard**, every native
+  batch is closed (an instrumented `WriteBatch` factory counts open batches), nothing is signed for a child of a block
+  that did not commit, and all nodes agree on height, hash and root.
+- **T5 Votes.** A stub transport records every signed message. Under `leader` and `full`, no prepare or commit for `h`
+  is signed before the signer's durable tip is `h − 1` (I1). The #144 cases still produce no commit: an empty timeout,
+  then a late QC.
+- **T6 Lane.** A proposal that arrives while a speculative build runs waits for the lane and is decided correctly. Two
+  executions never overlap (instrumented). The wait is bounded by one block's execution.
+- **T7 Members M3 (extended in r2, F2).** An early proposal is held, pre-executed, and used as a cache hit after the
+  parent commits, and the resulting vote equals a fresh-execution vote. Each of these is checked:
+  - A cache root mismatch (fault injected) re-executes serially, still votes correctly, and does not reject.
+  - An early proposal from a non-leader, or with a `prevHash` that is not the pending round's hash, is not
+    pre-executed.
+  - **Early prepare votes** for the held block arrive before the node's own round opens: they are buffered (one per
+    member), replayed when it opens, and complete the QC without re-sends.
+  - Votes for another hash are not buffered.
+  - A second vote from the same member replaces nothing.
+  - **(r3)** The prepares for N+1 that arrive before N's commit on this node **survive** that commit, which is a
+    height change. They are replayed when N+1's round opens. Entries for any other parent or hash are cleared at the
+    commit.
+- **T8 Restart and I5.** The leader announces N+1, restarts before N commits, and after N commits re-sends the stored
+  envelope: identical bytes, and no new signature unless the envelope expired. With the record deleted (a rollback
+  simulation), members' locks prevent two prepares in that view.
+- **T9 Shadow and trips.** Injected divergence trips `shadow` to `off`. A rejected speculative leader block trips the
+  leader (D9). The required `leader` member raises the mismatch alert (D10).
+- **T10 Time rules.** Under the M4a line's backward-skew bound (1,000 ms) with `leader`:
+  - a speculative block whose parent commits after half the bound is discarded, and a serial block is proposed
+    instead; voters do not reject it;
+  - `full` refuses to start on that chain;
+  - the forward-skew and parent-timestamp rules pass for speculative blocks.
+- **T11 Size and membership.** A speculative N+1 respects `P − R(n)` at N+1. A block carrying a governed membership
+  change with activation lag 1 is not speculated across (D4.3).
+- **T12 Cluster** (AGENTS.md). On a real multi-node devnet cluster, with each setting:
+  - identical height, root, profile, genesis and capability-manifest digest;
+  - finality certificates and proof retrieval;
+  - catch-up after a restart;
+  - anchor advance;
+  - a forced view change mid-pipeline;
+  - and, for `full`, a member restarted while it holds a pre-executed block.
+- **T13 Announcement failures (new in r2, F1, C1).**
+  1. **A crash after the record and before the relay.** On restart the leader signs one envelope over the recorded
+     bytes and never builds another fresh value at `(N+1, 0)`. A test transport asserts that no second distinct block
+     is ever signed at that height and view. This includes after `block.speculation` is set to `off`, after catch-up
+     of N, and after an ADR-068 re-proposal of N.
+  2. **A recheck failure after the announcement.** An L1 or TTL recheck fails, or the block ages out at the skew
+     margin. The leader proposes nothing at `(N+1, 0)`, the view times out, and view 1 finalizes a block.
+  3. **A void record.** A fresh N′ commits durably. Only then is the record void, and only the node that leads
+     `(N+1, 0)` under N′'s hash proposes a child of N′. Before N′ is durable (it is prepared but not committed), the
+     record still binds.
+  4. **(r3) Root mismatch on re-execution.** A fault is injected so that serial re-execution of the recorded bytes
+     gives another root. The leader signs nothing, trips to `off`, keeps the restriction, and the view changes.
+  5. **(r3) An expired, unpublishable record.** The announced messages expire before anyone prepares. The leader
+     holds no round and no lock, and every follower is idle under #145. The leader's tick treats the record as
+     pending work and broadcasts its view-1 timeout at the deadline, and the chain finalizes at view 1.
+  6. **(r3) "Nothing" still finalizes.** The other members prepare the recorded bytes, but the leader's recheck
+     fails. The leader signs no prepare, and the block finalizes from the other members' votes. The leader commits it
+     from their votes or by catch-up.
+  7. **(r3) Downgrade refused.** While a publication record is outstanding, the store tool refuses the downgrade, and
+     node status reports the record.
+- **T14 Child header (new in r2, C3).** N is re-proposed in view 1 and commits. The child built during that round
+  carries view 0 and an empty justification, and passes ordinary fresh-proposal validation on a member with
+  speculation `off`.
+- **T15 Cache binding (new in r2, C2).** An early block whose bytes differ from the later proposal's, with the same
+  `blockHash` construction inputs except message bodies or signatures, is a cache miss. A block that fails a member
+  signature check is rejected by the normal validation even though its pre-execution succeeded.
+- **T16 Pool untouched (new in r3).** Concurrent ingress, block finalization and repeated speculative builds that are
+  discarded run against a pool instrumented to record every mutation and its caller. No mutation comes from the
+  speculative path, including no `sweepExpired`. The pool's final contents equal those of a run without speculation
+  under the same ingress and finalization (I11).
+
+**M3 exit gate (new in r2, C8).** T5 is re-run at M3 with four extra cases:
+
+1. an actual cache hit;
+2. a closed cutover gate (`votingAllowed()` false, nothing signed);
+3. a recovered block whose origin view and round view differ;
+4. after a restart, a late QC: `enterCommit` still honours the durable timeout high-water mark for the round view.
+
+### 9.2 WAN measurement plan against run 6
+
+The setup is run 6's cluster layout and harness:
+
+- `wan-vmprop3`, `wan-vmprop5`, the gateway chain with deposits and effects, and the ordered log, with fresh seed
+  salts;
+- VM-only ingress;
+- `threads=8` (3 nodes), 5/4 (5 nodes);
+- `block.propose-on-commit=true` with `block.min-interval-ms=250`;
+- 90 s step-up until finalized falls below 90% of offered or the drain exceeds 30 s, then 300 s sustained;
+- JFR on `c` and `d` during the sustained step;
+- the run-6 measurement rules (finalized/s from the proposer's commits inside the window, and the drain rule).
+
+| | Phases | What is compared | Pass |
+|---|---|---|---|
+| **V1** | `off` (control, same run), then `shadow`, `leader`, and `offb` (bracket) | last good step; sustained finalized/s at 1,140 / 960 and at the new knee; p50 and p95; 429s; the cycle breakdown (B, P split into validation and execution, R, and the overlap); engine and lane CPU; lane wait; the barred rate by reason on the gateway chain | zero divergence in `shadow`; for `leader`, last good step ≥ ×1.25 against **both** `off` and `offb` (Q3); all audits `FINAL`; parity at every restart |
+| **V2** | `leader` (control), then `full` | as V1, plus the cache hit rate, the vote-buffer hits, and the member's reusable-execution share of P | cache hit rate ≥ 90% of plain blocks; the gain over `leader` reported (no fixed threshold) |
+| **V3** | `full` at the knee | the remaining serial part per block: the cycle minus max(B, P) | trigger for revisiting (a) |
+
+**V3 trigger.** Option (a) is revisited if, at the V3 knee, the median of (cycle − max(B, P)) is **25% or more of the
+median cycle**. That is the share that only chained votes could remove (§1.3).
+
+Each phase also runs the ordered log at 3,000–6,000/s. Run 6's figures are the baseline: 2,300–2,650/s, in full
+5,000-message blocks every 1.8–2.1 s. Gains are reported against run 6 and against the same run's control, because
+state size drifts across phases (run-6 problem 2).
+
+## 10. Milestones
+
+- **M1 Chained candidate, input derivation and exactness harness.**
+  - **Entry:** this ADR accepted. Merged to `main`: #144, #145, #148, ADR-068 M1–M3 (#154, #159, #163), #155 and the
+    M4a line (#130). D2c's re-derivation of D2's inputs and D4's barrier on the merged engine is done and added to
+    this ADR as a revision.
+  - **Scope:** D3 and D3a in the MPF backend; the D9 opt-in flag; the D4 barrier predicate as a pure function; D2a's
+    read-only selection and observation peek; the serial reference harness for T1.
+  - **Exit:** T1, T2, T16; `verifyArtifactInventory`; v3 goldens unchanged.
+- **M2 Leader speculation.**
+  - **Entry:** M1.
+  - **Scope:** D2, D2b, D6 (M2 publication), D6d, D7, D8; D10 (`off`, `shadow`, `leader`); D11.
+  - **Exit:** T3–T6, T9–T11, T14; `integrationTest`; T12 with `shadow` and `leader`; V1 run and reported.
+- **M3 Early announcement and member pre-execution.**
+  - **Entry:** M2, and V1 showed zero divergence in `shadow`.
+  - **Scope:** D6 (M3), D6a, D6b, D6c, `full`, and the `leader`-member alert.
+  - **Exit:** T7, T8, T13, T15; the M3 exit gate (T5 re-run with its four cases); T12 with `full`; V2 run and
+    reported.
+- **M4 Qualification and docs.**
+  - **Entry:** M3.
+  - **Scope:**
+    - the consensus guide (§4.1 cadence and a new speculation section);
+    - the user guide: the settings, and that `block.min-interval-ms` defaults to `block.interval-ms`, so gains need a
+      low explicit value;
+    - the cluster release-QA ids (`appchain-cluster`, `appchain-extensions`), each run once with `leader` and once
+      with `full`;
+    - the showcase script and distribution contracts;
+    - the smoke-release ZIP gate.
+  - **Exit:** all of the above green. The default stays `off`.
+
+## 11. Risks
+
+- **A correlated speculative bug (M3).** If the leader's and the members' speculative executions agree on a root that
+  serial execution would not produce, a quorum certifies it. A node that replays serially (I7) then rejects the
+  certified block, and joining nodes halt. Mitigations:
+  - I3, D6c and T1;
+  - `shadow` as M3's gate;
+  - M3 behind its own setting;
+  - one `leader` member per chain, with its alert, for M3's first release (D10);
+  - M2 keeps every member serial.
+- **Barrier rate.** On chains with frequent effects, observations, governance or outcome records, few blocks are
+  plain, and the gain shrinks. D11 counts it, and V1 reports it for the gateway chain.
+- **CPU contention.** Run 6 co-locates the quorum on one VM, so overlapping puts the leader's build and the members'
+  prepare on the same host at the same time. The model in §1.3 assumes idle cores. The host's idle capacity was last
+  measured in run 4 (6–12% user CPU of 32 vCPUs); V1 records it again.
+- **Backward-skew chains.** The bound exists only on the M4a line and #155's lineage (D10). A speculative block is
+  stamped at the start of its build, so under `leader` a parent that commits late makes it age out at half the bound
+  (Q2). `full` refuses to start on such chains.
+- **min-interval.** With the default (equal to `block.interval-ms`), much of the overlap is lost (D2). Operators must
+  set a low value.
+- **Rotating sequencer.** The next leader may be another member, which can build N+1 only after its own prepare of N,
+  so only R is overlapped. The run-6 chains use a fixed proposer.
+- **An announcement that cannot be published** costs one view (D6a rule 5). D6d moves every check it can before the
+  announcement, and V2 counts these events.
+- **Restart and rollback.** D6a rule 8 refuses a leader's downgrade while a publication record is outstanding. A
+  bypassed refusal can cost one view (D10). It is never a safety issue, because of the vote locks.
+- **Engine size.** `AppChainEngine.java` is 3,763 lines on the stack. Speculation adds state that every path in D7's
+  table must discard; T4 enumerates those paths.
+- **Hold eviction.** #155 holds 8 proposals and evicts the oldest first. In M3 a faulty member can push the leader's
+  early proposal out. The member then validates the leader's proposal after the commit, from its re-gossip (liveness
+  only).
+
+## 12. Alternatives considered
+
+- **(a) Chained votes.** Rejected for now. It needs a new vote meaning, a new commit rule (proved against ADR-036,
+  ADR-068 D3 and #144), a header or vote format change, and protocol 4 with a stop-all cutover, for a modelled
+  ×1.1–1.2 over (d) M3. It is revisited on the V3 trigger.
+- **(b) Streamed body.** Deferred, on demand (Q8, answered). It needs a wire change for the lowest ceiling, and it is
+  the right tool only if single-block latency becomes the goal.
+- **(c) Decoupled ordering and execution.** Rejected. It redefines block identity, every proof subject, and the
+  timing of receipts, anchors and effects, and it allows divergence after finality.
+- **Speculation at depth 2 or more.** Rejected for now (D2, Q5). D3's API keeps it possible.
+- **Members pre-execute, but the leader does not speculate.** Rejected: the members' execution of N+1 starts only
+  after the leader has built it.
+- **Layered effect and observation readers in place of the barrier.** Deferred (Q4). Exactness is harder to show, and
+  V1 measures the barred rate first.
+- **The leader builds on the engine thread.** Rejected: the leader's commit vote is in all but 2 of 7,715 run-6
+  certificates (D2).
+- **A blocking read lock for the child.** Rejected in r2 (D3a): it can deadlock behind a queued prune.
+- **Re-sign a fresh envelope on every re-send.** Rejected in r2 (D6a): it risks sending different bytes. Re-sending
+  stores and reuses the envelope, and a new envelope may only carry the same bytes.
+- **Carry a speculation across N's view change when N is re-proposed with the same bytes.** Rejected for simplicity
+  (D7). A publication record already carries an announced child across.
+- **A rule that each quorum includes a serial verifier.** Rejected (Q6, answered): the protocol cannot enforce it.
+  The first-release operating rule of D10 is used instead.
+
+## 13. Pinned references
+
+- **R1 HotStuff.** M. Yin, D. Malkhi, M. K. Reiter, G. Golan Gueta, I. Abraham, "HotStuff: BFT Consensus in the Lens
+  of Blockchain", arXiv:1803.05069v6, 23 Jul 2019 (a shorter version appeared at PODC 2019). Title, authors and
+  version were fetched from the arXiv abstract page on 2026-12-10. **Nothing is quoted from it.** Its Chained
+  HotStuff section and commit rule are **unverified**, because the PDF could not be read here. Option (a) is
+  described from the general idea, not from a quoted section.
+- **R2 Monad.** "Asynchronous Execution", `docs.monad.xyz/monad-arch/consensus/asynchronous-execution`, fetched
+  2026-12-10 (the page shows no date). Quoted:
+  - "moving execution out of the hot path of consensus into a separate, slightly-lagged swim lane";
+  - "block proposals don't include the merkle root of the state trie";
+  - proposals carry the merkle root from "`D` blocks ago";
+  - "`D` is a systemwide parameter (currently set in testnet and mainnet to `3`)".
+- **R3 Aptos pipeline (Zaptos).** Z. Xiang, Z. Li, B. Arun, T. Zhang, A. Spiegelman, "Zaptos: Towards Optimal
+  Blockchain Latency", arXiv:2501.10612v1, 18 Jan 2025. The HTML version (`arxiv.org/html/2501.10612v1`) was
+  downloaded on 2026-12-10, and these phrases were matched verbatim in its text:
+  - §1.1 "Technical overview": "Once a block advances to the next stage, the subsequent block can begin the current
+    stage."
+  - §4.1 "Optimistic Execution": "by optimistically running the execution stage".
+  - §4.5 "Discussion", paragraph "Unhappy Path": "the computed block state becomes obsolete".
+
+  Aptos's own documentation of decoupled execution was not fetched and is **unverified**.
+
+## 14. Questions (answered in r2 by Fable)
+
+- **Q1 Start time and min-interval.** Honour `block.min-interval-ms`. Document that it defaults to
+  `block.interval-ms`, so gains need a low explicit value (D2, M4).
+- **Q2 Backward-skew chains.** Under `leader`, discard the speculative block at half the skew bound. Under `full`,
+  refuse to start on chains whose bound is above 0 (D6d, D10, T10).
+- **Q3 Default and pass threshold.** The default stays `off` through M4. V1 passes at ×1.25 against both `off` and
+  `offb` (§8, §9.2).
+- **Q4 Barrier scope.** Keep the conservative barrier, and measure the barred rate on the gateway chain, with its
+  deposits and effects (D4, V1).
+- **Q5 Depth.** Depth 1, with D3's `beginCandidateOn` written so that longer parent chains stay possible (D2, D3).
+- **Q6 A serial verifier per quorum.** No per-quorum rule. For M3's first release, require one serial (`leader`)
+  member per chain, with an alert on root mismatch (D10).
+- **Q7 Opt-in.** A separate boolean (D9).
+- **Q8 Option (b).** On demand (§12).
+
+## 15. Related findings (out of scope)
+
+- **#155's hold does not check leadership.** It keeps a `tip + 2` proposal when the envelope sender equals the block's
+  proposer (`poc:1493`), without checking that the proposer leads that height, and evicts the oldest of 8. A member
+  can therefore evict another member's held proposal (liveness only). D6 adds the leader check for pre-execution,
+  and the hold itself could adopt it.
+- **Today's prepare votes can also race their proposal.** A vote that arrives before its proposal is dropped
+  (`:2751-2767`), even without pipelining. D6b's buffer covers the next height only.
+- **The ordered log's 8 s first gap after a restart** (run-6 problem 3) is unrelated to pipelining.
+
+## Revision history
+
+- **r1 (2026-12-10):** initial proposal.
+- **r2 (2026-12-10; answers the r1 review, Fable F1–F5 and Codex C1–C9, Fable deciding):** option (d) kept; IDs
+  stable, new IDs added.
+  - **F1 + C1, equivocation** → new D6a. A durable publication record is written before `buildAndDiffuse` signs and
+    relays. It is authoritative across ticks, catch-up, restarts, setting changes, ADR-068 re-proposals, discards and
+    age-outs, and is void only when another block commits at the parent height. The stored envelope is re-sent, and a
+    new signature may only cover the same bytes. "Those bytes or nothing." Every check runs before the announcement.
+    I5 tightened; T13 added (both failure paths, plus the void case); §3.4, D2 item 8, D7, D10, §11 and §12 updated.
+  - **F2, early prepares dropped** → new D6b: a next-height prepare buffer (one vote per member, own held block hash
+    only), replayed when the round opens. T7 extended; §15 notes the existing race.
+  - **F3 + C5, pool mutation** → new D2a: a read-only scan that excludes N's messages before the limits; removals
+    deferred to publication; peek instead of `drainInjectable`; the result provider is never called. New I11.
+  - **F4 + C6, lock order** → new D3a: `tryReadLock`, skip on contention or a pending prune, close the parent round
+    before joining the lane, and close every `AppliedBlock` and batch on every path. New I12; T4 adds a queued
+    writer, catch-up and shutdown, and asserts that the prune completes.
+  - **F5, inputs on the merged engine** → new D2c, now an M1 entry task. D2's table gains rows for the L1 reference,
+    `ledger.stageOutcomes` and `validateForBlock`'s `parentTimestamp`; D4 gains item 6.
+  - **C2, cache key** → new D6c: entries bound to the canonical certificate-free bytes and compared on reuse; all
+    validation kept. I3 and D5 updated; T15 added.
+  - **C3, child view** → new D2b: view 0 and an empty justification passed explicitly. T14 added.
+  - **C4, publication rechecks** → new D6d: both clock bounds, TTL, L1 reference and prefix, height context and the
+    D11 reserve rerun against the committed parent; after an announcement, D6a applies.
+  - **C7, T1** → T1 commits both paths, repeats a key across N and N+1, crosses a retention boundary, and compares
+    persisted receipts, effects, observations, outcomes and roots.
+  - **C8, M3 exit gate** → T5 re-run at M3 with a cache hit, a closed cutover gate, a recovered block with differing
+    origin and round views, and a late QC after a restart against the high-water mark.
+  - **C9, phrasing** → ×1.7 is called modelled everywhere. §1.2 and D11 split P into validation and reusable
+    execution, measured in V1 and V2.
+  - **Rulings Q1–Q8** recorded in §14 and applied in D2, D3, D4, D6d, D9, D10, §8, §9.2 and §12. V3 gains a numeric
+    trigger for revisiting (a). §1.3 states that the gains of ADR-067 and ADR-069 are not additive.
+  - **Factual fixes:**
+    - prerequisites now list #144, #145, #146, #148 and the M4a line, and line numbers are stated to hold only at the
+      cited commits (now three, including `m4a`);
+    - the phase shares are recomputed by `console/adr069-phase-shares.py` (committed to the evidence directory with
+      its output) and distinguished from the README's `f_stm`;
+    - the §1.3 ranges are restated from that script;
+    - D7 row 4: a cache entry is consumed on first use;
+    - R3's quotes are verified verbatim against the HTML, with section numbers; R1 quotes nothing;
+    - the skew bound's lineage is noted in D6d, D10, T10 and §11.
+- **r3 (2026-12-10; answers the r2 review: Fable, ready for PR, with clarifications; Codex):** both reviewers
+  accepted D6a rule 6.
+  - **Fable 1** → D6a rule 5: "nothing" means the leader signs no prepare; if the other members finalize the bytes,
+    the leader tracks the round or takes the certificate by catch-up. T13.6.
+  - **Fable 2** → I5 reworded as "no two fresh proposals with the same `prevHash`"; a child of N′ is visibly outside
+    it.
+  - **Codex 3** → D6a rule 6: void only once N′ is durably committed, with leadership recomputed using N′'s hash;
+    T13.3.
+  - **Codex 4** → D6a rule 4: compare the re-executed root with the recorded header before signing; on a mismatch,
+    trip to `off` and keep the restriction (T13.4). New rule 8: the runbook drains outstanding publication records
+    before a leader is downgraded, and the store tool refuses the downgrade while one exists (T13.7).
+  - **Codex 5** → D6a rule 5: an unpublishable record is pending pacemaker work, and the leader broadcasts its normal
+    timeout at the deadline (T13.5).
+  - **Codex 6** → D6b: the commit of N keeps the entries for the newly committed parent's held child until its round
+    opens; T7 extended.
+  - **Codex 7** → D2a and I11: `drainCandidates` calls `sweepExpired()`, so the speculative scan is a new read-only
+    pool snapshot; new T16 (no pool mutation under concurrent ingress and finalization); M1 exit.
+  - **Codex 8** → T1 splits retention into (a) proof pruning held off by the child's read stamp and (b) outcome-index
+    lookups, deletions and expiry across a repeated key.
