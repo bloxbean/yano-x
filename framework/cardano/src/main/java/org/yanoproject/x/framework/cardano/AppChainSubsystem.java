@@ -1761,4 +1761,9 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
     void withholdInboundConsensusForTesting(Set<String> topics) {
         withholdConsensusForTesting(topics);
     }
+
+    /** Tests only (ADR-070): inbound ordinary messages {@code which} selects never reach this node's pool. */
+    void dropInboundMessagesForTesting(java.util.function.Predicate<AppMessage> which) {
+        dropInboundForTesting(which);
+    }
 }
