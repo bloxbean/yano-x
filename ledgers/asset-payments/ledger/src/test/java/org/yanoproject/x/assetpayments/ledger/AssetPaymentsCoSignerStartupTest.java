@@ -8,8 +8,10 @@ import org.junit.jupiter.api.io.TempDir;
 import org.slf4j.LoggerFactory;
 import org.yanoproject.runtime.plugins.PluginProviderRegistry;
 import org.yanoproject.x.assetpayments.contracts.AssetPaymentsContract;
+import org.yanoproject.x.assets.cardano.gateway.AssetVaultDepositObserverProvider;
 import org.yanoproject.x.framework.api.appchain.AppChainConfig;
 import org.yanoproject.x.framework.api.appchain.AppStateMachineProvider;
+import org.yanoproject.x.framework.api.appchain.l1view.L1ObserverProvider;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentIdentity;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentProfiles;
 import org.yanoproject.x.framework.cardano.AppChainSubsystem;
@@ -49,7 +51,11 @@ class AssetPaymentsCoSignerStartupTest {
         Arrays.fill(leader, (byte) 52);
         String self = HexUtil.encodeHexString(KeyGenUtil.getPublicKeyFromPrivateKey(key));
         String proposer = HexUtil.encodeHexString(KeyGenUtil.getPublicKeyFromPrivateKey(leader));
-        // A non-leading member with the default follower configuration: no anchor or publication settings.
+        // A non-leading member with the default follower configuration: no anchor or publication settings. A node
+        // with L1 observers must name its L1 network: the startup tip check computes the observer profile digest
+        // from it before the engine (and the ledger's own startup checks) is built.
+        settings = new LinkedHashMap<>(settings);
+        settings.putIfAbsent("observation.l1-network-genesis-id", "ab".repeat(32));
         AppChainConfig config = AppChainConfig.builder(PaymentsHarness.CHAIN)
                 .signingKeyHex(HexUtil.encodeHexString(key)).memberKeysHex(Set.of(self, proposer))
                 .proposerKeyHex(proposer).threshold(1).l1StabilityDepth(1)
@@ -57,16 +63,24 @@ class AssetPaymentsCoSignerStartupTest {
                 .stateCommitmentIdentity(StateCommitmentIdentity.explicit(StateCommitmentProfiles.MPF, new byte[32]))
                 .build();
         AppStateMachineProvider payments = new AssetPaymentsStateMachineProvider();
+        // The deposit observer the settings configure, as the installed gateway bundle provides it.
+        L1ObserverProvider deposits = new AssetVaultDepositObserverProvider();
         PluginProviderRegistry registry = new PluginProviderRegistry() {
             @Override
             public <P> Optional<P> find(Class<P> type, String selector) {
-                return type == AppStateMachineProvider.class && AssetPaymentsContract.STATE_MACHINE_ID.equals(selector)
-                        ? Optional.of(type.cast(payments)) : Optional.empty();
+                if (type == AppStateMachineProvider.class && AssetPaymentsContract.STATE_MACHINE_ID.equals(selector)) {
+                    return Optional.of(type.cast(payments));
+                }
+                if (type == L1ObserverProvider.class && AssetVaultDepositObserverProvider.TYPE.equals(selector)) {
+                    return Optional.of(type.cast(deposits));
+                }
+                return Optional.empty();
             }
 
             @Override
             public <P> List<String> names(Class<P> type) {
-                return List.of(AssetPaymentsContract.STATE_MACHINE_ID);
+                return type == L1ObserverProvider.class ? List.of(AssetVaultDepositObserverProvider.TYPE)
+                        : List.of(AssetPaymentsContract.STATE_MACHINE_ID);
             }
         };
         node = new AppChainSubsystem(config, 42, null, null, tempDir.resolve("ledger").toString(), null, registry,
