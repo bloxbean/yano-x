@@ -25,7 +25,7 @@ public final class WalletEd25519 {
     private static final SigningProvider ED25519 = new EdDSASigningProvider(new BouncyCastleEd25519Verifier());
     private static final Verifier PINNED = ED25519::verify;
     private static final SignatureVerdicts VERDICTS = new SignatureVerdicts(VERDICT_CAPACITY);
-    /** A verifier and a memory of a test's own, in place of the node's, on the bound thread. */
+    /** A verifier and a memory (or none) of a test's own, in place of the node's, on the binding thread only. */
     private static final ScopedValue<Verdicts> TEST_SCOPE = ScopedValue.newInstance();
 
     /** One check of the rule; an exception is no verdict. */
@@ -34,7 +34,12 @@ public final class WalletEd25519 {
         boolean verify(byte[] signature, byte[] message, byte[] publicKey);
     }
 
-    private record Verdicts(SignatureVerdicts memory, Verifier verifier) {
+    /** A test's verifier; {@code memory} null computes every check; only {@code owner} uses it. */
+    private record Verdicts(SignatureVerdicts memory, Verifier verifier, Thread owner) {
+        boolean verify(byte[] signature, byte[] message, byte[] publicKey) {
+            return memory == null ? verifier.verify(signature, message, publicKey)
+                    : memory.verify(signature, message, publicKey, verifier);
+        }
     }
 
     private WalletEd25519() {
@@ -63,9 +68,9 @@ public final class WalletEd25519 {
         byte[] signatureCopy = signature.clone();
         byte[] messageCopy = message.clone();
         byte[] keyCopy = publicKey.clone();
-        if (TEST_SCOPE.isBound()) {
-            Verdicts scope = TEST_SCOPE.get();
-            return scope.memory().verify(signatureCopy, messageCopy, keyCopy, scope.verifier());
+        if (TEST_SCOPE.isBound() && TEST_SCOPE.get().owner() == Thread.currentThread()) {
+            // A scope's binding is inherited by structured child threads; only the binding thread uses it.
+            return TEST_SCOPE.get().verify(signatureCopy, messageCopy, keyCopy);
         }
         return VERDICTS.verify(signatureCopy, messageCopy, keyCopy, PINNED);
     }
@@ -77,11 +82,23 @@ public final class WalletEd25519 {
 
     /**
      * Runs {@code action} on this thread with each check computed by {@code verifier} and kept in a fresh memory of
-     * its own, instead of the node's. This seam exists for tests only; other threads keep using the node's.
+     * its own, instead of the node's. This seam exists for tests only; every other thread, a child thread that
+     * inherits the binding included, keeps using the node's.
      */
     public static <T> T withVerifier(Verifier verifier, Supplier<T> action) {
-        return ScopedValue.where(TEST_SCOPE, new Verdicts(new SignatureVerdicts(VERDICT_CAPACITY), verifier))
-                .call(action::get);
+        return within(new Verdicts(new SignatureVerdicts(VERDICT_CAPACITY), verifier, Thread.currentThread()), action);
+    }
+
+    /**
+     * {@link #withVerifier}, with no memory at all: {@code verifier} computes every check on this thread. A baseline
+     * for tests that compare an outcome with the memory against one without it.
+     */
+    public static <T> T withVerifierUncached(Verifier verifier, Supplier<T> action) {
+        return within(new Verdicts(null, verifier, Thread.currentThread()), action);
+    }
+
+    private static <T> T within(Verdicts verdicts, Supplier<T> action) {
+        return ScopedValue.where(TEST_SCOPE, verdicts).call(action::get);
     }
 
     /**

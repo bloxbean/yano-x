@@ -91,12 +91,13 @@ class WalletSignatureBatchTest {
     }
 
     @Test
-    void bytesNotQueuedAreVerifiedInOrderAndQueuedBytesCannotBeChangedAfterwards() {
+    void bytesNotQueuedAreVerifiedInOrderAndChangingQueuedBytesChangesNoOutcome() {
         WalletSignatureBatch batch = new WalletSignatureBatch();
         byte[] message = "queued".getBytes(StandardCharsets.US_ASCII);
         byte[] signature = WalletEd25519.sign(message, SEED);
         for (int i = 0; i < WalletSignatureBatch.PARALLEL_THRESHOLD; i++) batch.addSession(message, signature, KEY);
-        // The caller's arrays are copied: changing them later cannot turn a queued outcome into another one's.
+        // The caller changes a queued array: the check ahead verifies what it then holds, and each outcome is still
+        // the one of the bytes the ordered rules verify.
         signature[0] ^= 1;
         byte[] other = "not queued".getBytes(StandardCharsets.US_ASCII);
         byte[] otherSignature = WalletEd25519.sign(other, SEED);

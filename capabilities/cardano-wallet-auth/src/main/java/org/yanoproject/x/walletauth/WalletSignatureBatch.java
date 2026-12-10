@@ -50,10 +50,13 @@ public final class WalletSignatureBatch {
         }
     }
 
-    /** Queues a session signature over an intent envelope under the grant's session key. */
+    /**
+     * Queues a session signature over an intent envelope under the grant's session key. The arrays are not copied:
+     * the check ahead verifies a snapshot of whatever they hold then, and the ordered rules decide the outcome.
+     */
     public void addSession(byte[] envelope, byte[] signature, byte[] sessionKey) {
         if (envelope == null || signature == null || sessionKey == null) return;
-        checks.add(new Check(signature.clone(), envelope.clone(), sessionKey.clone()));
+        checks.add(new Check(signature, envelope, sessionKey));
     }
 
     public int size() {

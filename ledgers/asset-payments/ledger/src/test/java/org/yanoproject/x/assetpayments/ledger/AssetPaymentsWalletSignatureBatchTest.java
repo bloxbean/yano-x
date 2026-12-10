@@ -83,14 +83,16 @@ class AssetPaymentsWalletSignatureBatchTest {
 
     @Test
     void reusedVerdictsDecideTheBlockAsComputingEverySignatureInOrder() {
-        // The ordered rules on this thread compute every verdict with a verifier and a memory of their own, so they
-        // read nothing the node verified before (the checks ahead run on other threads, with the node's memory).
+        // Every check on this thread (admission, the ordered rules, the harness's parity reference) calls the pinned
+        // verifier itself, with no memory at all, so the baseline reads no kept verdict (the checks ahead run on other
+        // threads, with the node's memory, and the ordered rules here never read it).
         AtomicInteger computed = new AtomicInteger();
-        Scenario inOrder = WalletEd25519.withVerifier((signature, message, key) -> {
+        Scenario inOrder = WalletEd25519.withVerifierUncached((signature, message, key) -> {
             computed.incrementAndGet();
             return WalletEd25519.verifyUncached(signature, message, key);
         }, () -> new Scenario(30_000, false));
-        assertThat(computed.get()).isPositive();
+        // More checks than distinct signatures: each was computed again wherever a rule checked it.
+        assertThat(computed.get()).isGreaterThan(inOrder.admittedSignatures + inOrder.underTheLaterGrant);
         // The same bytes on another ledger, every verdict admitted first and then read back from the node's memory.
         Scenario reused = new Scenario(30_000, true);
         assertThat(reused.applyComputed).isLessThanOrEqualTo(reused.underTheLaterGrant);

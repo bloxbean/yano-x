@@ -8,6 +8,7 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Supplier;
 
 /**
  * A bounded, node-local memory of the verdicts {@link WalletEd25519}'s pinned rule returned, so that a signature the
@@ -19,14 +20,17 @@ import java.util.concurrent.atomic.LongAdder;
  * length-prefixed, after a random salt drawn once per instance: a caller cannot choose bytes whose digest matches
  * another check's. The memory is least-recently-used per shard, at most {@code capacity} verdicts in all. It is not
  * consensus state: what it holds, and its salt, differ between nodes and restarts, and change only how often the rule
- * is computed.</p>
+ * is computed. A failure of the memory itself (computing a key, a lookup) is never a verdict either: the check is then
+ * computed by the verifier, as without the memory.</p>
  */
 final class SignatureVerdicts {
     private static final int MAX_SHARDS = 16;
     private static final int SALT_BYTES = 32;
 
     private final Shard[] shards;
-    private final MessageDigest salted;
+    private final byte[] salt = new byte[SALT_BYTES];
+    /** A fresh SHA-256 digest for each key; a seam for tests that make it fail. */
+    private final Supplier<MessageDigest> digests;
     private final LongAdder computed = new LongAdder();
 
     /** At most {@code capacity} verdicts, in up to 16 shards of equal size. */
@@ -36,30 +40,45 @@ final class SignatureVerdicts {
 
     /** At most {@code capacity} verdicts in {@code shards} shards (a power of two) of equal size. */
     SignatureVerdicts(int capacity, int shards) {
+        this(capacity, shards, SignatureVerdicts::sha256);
+    }
+
+    /** With {@code digests} in place of the JDK's SHA-256, for tests that make key construction fail. */
+    SignatureVerdicts(int capacity, int shards, Supplier<MessageDigest> digests) {
         if (shards < 1 || Integer.bitCount(shards) != 1 || capacity < shards) {
             throw new IllegalArgumentException("invalid verdict memory bounds: capacity " + capacity + ", shards "
                     + shards);
         }
         this.shards = new Shard[shards];
         for (int i = 0; i < shards; i++) this.shards[i] = new Shard(capacity / shards);
-        byte[] salt = new byte[SALT_BYTES];
+        this.digests = digests;
         new SecureRandom().nextBytes(salt);
-        salted = sha256();
-        salted.update(salt);
     }
 
     /**
      * The verdict on these exact bytes: the one kept, or else {@code verifier}'s, which is then kept. What
-     * {@code verifier} throws propagates and nothing is kept. The caller must not change the arrays during the call.
+     * {@code verifier} throws propagates and nothing is kept. When the memory itself fails, {@code verifier} decides
+     * the check alone. The caller must not change the arrays during the call.
      */
     boolean verify(byte[] signature, byte[] message, byte[] publicKey, WalletEd25519.Verifier verifier) {
-        Key key = key(signature, message, publicKey);
-        Shard shard = shards[key.shard(shards.length)];
-        Boolean known = shard.get(key);
+        Key key;
+        Shard shard;
+        Boolean known;
+        try {
+            key = key(signature, message, publicKey);
+            shard = shards[key.shard(shards.length)];
+            known = shard.get(key);
+        } catch (RuntimeException | LinkageError memoryFailure) {
+            return verifier.verify(signature, message, publicKey); // never a verdict of the memory's own
+        }
         if (known != null) return known;
         boolean verdict = verifier.verify(signature, message, publicKey);
         computed.increment();
-        shard.put(key, verdict);
+        try {
+            shard.put(key, verdict);
+        } catch (RuntimeException | LinkageError memoryFailure) {
+            // Not kept: a later check computes it again.
+        }
         return verdict;
     }
 
@@ -81,12 +100,8 @@ final class SignatureVerdicts {
     }
 
     private Key key(byte[] signature, byte[] message, byte[] publicKey) {
-        MessageDigest digest;
-        try {
-            digest = (MessageDigest) salted.clone();
-        } catch (CloneNotSupportedException notCloneable) {
-            throw new IllegalStateException("SHA-256 digest cannot be copied", notCloneable);
-        }
+        MessageDigest digest = digests.get();
+        digest.update(salt);
         ByteBuffer length = ByteBuffer.allocate(Integer.BYTES);
         for (byte[] part : new byte[][] {signature, message, publicKey}) {
             digest.update(length.putInt(0, part.length).array());
@@ -103,7 +118,10 @@ final class SignatureVerdicts {
         }
     }
 
-    /** A 32-byte salted digest; its leading bytes, uniformly distributed, are its hash. */
+    /**
+     * A 32-byte salted digest. Its four leading bytes are its hash in a shard's map, and its last byte picks the shard;
+     * the two are independent, and both uniformly distributed.
+     */
     private record Key(byte[] digest) {
         int shard(int shards) {
             return (digest[digest.length - 1] & 0xFF) & (shards - 1);

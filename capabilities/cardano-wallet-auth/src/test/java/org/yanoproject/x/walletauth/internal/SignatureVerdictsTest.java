@@ -93,6 +93,59 @@ class SignatureVerdictsTest {
     }
 
     @Test
+    void aFailingKeyIsNoVerdictAndThePinnedVerifierDecides() {
+        AtomicInteger digests = new AtomicInteger();
+        SignatureVerdicts failing = new SignatureVerdicts(64, 16, () -> {
+            digests.incrementAndGet();
+            throw new IllegalStateException("no SHA-256");
+        });
+        byte[] signature = WalletEd25519.sign(message(1), SEED);
+        byte[] forged = signature.clone();
+        forged[9] ^= 1;
+        AtomicInteger calls = new AtomicInteger();
+        for (int round = 0; round < 2; round++) {
+            assertThat(failing.verify(signature, message(1), KEY, counting(calls)))
+                    .isEqualTo(WalletEd25519.verifyUncached(signature, message(1), KEY)).isTrue();
+            assertThat(failing.verify(forged, message(1), KEY, counting(calls)))
+                    .isEqualTo(WalletEd25519.verifyUncached(forged, message(1), KEY)).isFalse();
+        }
+        assertThat(digests.get()).isEqualTo(4);
+        assertThat(calls.get()).isEqualTo(4); // computed every time: nothing could be kept
+        assertThat(failing.size()).isZero();
+        // The verifier's own exception still propagates.
+        RuntimeException unavailable = new IllegalStateException("verifier unavailable");
+        assertThatThrownBy(() -> failing.verify(signature, message(1), KEY, (s, m, k) -> {
+            throw unavailable;
+        })).isSameAs(unavailable);
+
+        // A digest that fails part-way (after the salt) is no verdict either.
+        SignatureVerdicts partWay = new SignatureVerdicts(64, 16, () -> new java.security.MessageDigest("broken") {
+            int updates;
+
+            @Override
+            protected void engineUpdate(byte input) {
+            }
+
+            @Override
+            protected void engineUpdate(byte[] input, int offset, int length) {
+                if (++updates > 1) throw new IllegalStateException("digest failed");
+            }
+
+            @Override
+            protected byte[] engineDigest() {
+                return new byte[32];
+            }
+
+            @Override
+            protected void engineReset() {
+            }
+        });
+        assertThat(partWay.verify(forged, message(1), KEY, counting(calls))).isFalse();
+        assertThat(partWay.verify(signature, message(1), KEY, counting(calls))).isTrue();
+        assertThat(partWay.size()).isZero();
+    }
+
+    @Test
     void theMemoryStaysWithinItsBoundAndForgetsTheLeastRecentlyUsed() {
         SignatureVerdicts verdicts = new SignatureVerdicts(4); // four shards of one
         assertThat(verdicts.capacity()).isEqualTo(4);
