@@ -1,8 +1,8 @@
 # ADR-069 — Pipelined block execution: build the next block while members verify this one
 
-- **Status:** Proposed (2026-12-10, r5). Design only; no production code. r2 answers the r1 review and r3 the r2
-  review (Fable decides, ready for PR at r2; Codex). r4 records D2c, M1's entry task, done on the merged engine,
-  and r5 answers its review; see the revision history.
+- **Status:** Proposed (2026-12-10, r6). r2 answers the r1 review and r3 the r2 review (Fable decides, ready for
+  PR at r2; Codex). r4 records D2c, M1's entry task, done on the merged engine, and r5 answers its review. r6
+  records M1 as built (branch `feat/adr-069-m1`) and its review; see the revision history.
 - **Prerequisites.** Every one of these must be merged before M2 starts (M1's entry gate lists them again):
   - #144: no commit after a timeout.
   - #145: run a follower's view timer only while work is pending.
@@ -387,6 +387,23 @@ The speculative path:
 
 A discarded speculation therefore leaves the pool, the observation queue and the journal exactly as they were (I11).
 
+**r6: as built in M1** (`AppChainEngine.selectSpeculative`, `AppMsgPool.snapshotCandidates`):
+
+- **Governance stays in the window.** A `~governance/*` message is not skipped before the limits. It goes through
+  the same checks as on the serial path; if the serial selection would keep it, the scan selects nothing and
+  reports `speculation.barrier{governance}`. The outcome is the rule above, and the window is exactly the serial
+  one.
+- **Expired messages are skipped, not collected.** The serial path's sweep removes them at its next drain, so they
+  are not among the deferred removals.
+- **N's floor purge is applied read-only, before the limits.** At N's commit the runtime's finalized callback
+  (`reconcilePoolAfterCommit` → `commitFloors`) removes pooled copies at or below N's highest seq per sender. The
+  scan leaves those out before the count and byte limits, as it does N's own messages, so stale copies never use up
+  window budget and the scan reaches the message the serial selection would.
+- **An empty selection means no speculation** (D2 item 6): nothing is built or held, and N+1 is built after N
+  commits.
+- **Refusals log at DEBUG** on the speculative path; it removes nothing.
+- **Thread (M2):** the selection runs on the engine thread; only the execution goes on the lane (D8).
+
 ### D2b. A child carries view 0 and no justification (new in r2; C3)
 
 `buildCandidateBlock` takes the header view and justification from `currentView` and `currentJustification`
@@ -501,6 +518,16 @@ CandidateState beginCandidateOn(PreparedStateCommit parent, long targetHeight)  
 - **The classic JMT backend** does not get the operation, so chains on it run with speculation off (like ADR-067 D2
   item 3).
 
+**r6: as built in M1** (`MpfAuthenticatedStateBackend.tryBeginCandidateOn`):
+
+- **A closed parent opens no child.** The operation returns "not opened" (counted as `lock`) instead of failing:
+  the engine discarding N just as the lane reaches N+1 is a normal race.
+- **Durable layers are dropped.** A layer whose height and root are the committed tip, and every older one, is in
+  the node store. Once N commits, its promoted child N+1 therefore parents N+2 at depth 1, so consecutive heights
+  chain under the depth policy.
+- **The layer list is published through a volatile reference** and read without the prepared commit's monitor,
+  which staging holds across native batch writes, so a child holding a stamp never waits for its parent's staging.
+
 ### D3a. Lock order and resource release (new in r2; F4, C6)
 
 The backend's `StampedLock` (`:38`) is taken for reading by every candidate (`:68`) and prepared commit, and for
@@ -520,6 +547,16 @@ The rules are:
 4. **Shutdown.** `close()` stops the lane before the engine executor terminates, then closes any held speculative
    block.
 
+**r6: lock behaviour on current JDKs.** On current JDKs `StampedLock.readLock` barges past a queued writer while
+the lock is in read mode, so the deadlock above does not reproduce with a plain `readLock`. That behaviour is
+unspecified, so rule 1 stays normative: `tryReadLock` plus the prune-pending counter. The counter also prevents
+pruner starvation, which barging readers would otherwise cause. `tryReadLock` matters in the race where the parent
+has closed and a prune holds the write lock.
+
+**r6: the lane never closes a result** (`SpeculativeTask`). It deposits what the work produced and signals
+completion, also once a discard has begun; the discarder closes the parent round, joins, closes the result, and
+reports any close failure. So the child is always closed after the parent (rule 2), and no failure is swallowed.
+
 ### D4. The pipeline barrier: speculate only across a plain parent
 
 Some of N's effects on N+1 are not in the MPF state, so a speculative N+1 could read stale data for them. The rule is
@@ -534,7 +571,8 @@ execution reads.** Concretely, N is plain when all of these hold:
    `AppChainSubsystem.java:1251-1256`), and the prefix completeness rule depends on that. **(r4)** "Nothing is
    ready" is the #145 system-work probe (`AppChainSubsystem.java:1102-1110`, `AppLedgerRuntime.java:7467-7478`):
    it peeks the L1 journal with `consume = false` and checks generic results and due ticks, and signs or drains
-   nothing (D2a).
+   nothing (D2a). **(r6)** Observation ticks (`~obs/tick/v1`) carried in N are a barrier too: everything under
+   `~l1/` and `~obs/` is.
 3. **No governance or topic-registry message, and no pending handoff.** N carries no `~governance/*` message and no
    topic-registry command. A governed activation takes effect `max(1, activation-lag)` blocks later
    (`GovernedMembership.java:367`), so it can change the membership, the threshold and the consensus context at
@@ -800,6 +838,9 @@ The flag is a separate default-`false` boolean method (Q7, answered). Like ADR-0
 part of `capabilityManifest()`. The ordered log and the payments ledger opt in first. Composites and execution-backed
 machines stay serial (ADR-067 D15).
 
+**r6:** M1 opts in the ordered log only. The payments ledger opts in during M2, gated on T1 passing on the payments
+ledger and an audit that its `apply` leaves no instance state behind after a discard.
+
 A leader trips to `off` when its speculative block is rejected (no quorum, then a view change) and its serial
 re-application gives another root, as in ADR-067 D8. Any node in `shadow` mode trips to `off` when it sees a mismatch.
 
@@ -814,6 +855,10 @@ the capability manifest.
 | `shadow` | Speculates as `full` would, and also executes serially at the normal point. It always uses the serial result, compares the two, counts divergence, and trips to `off` on a mismatch. It does not announce early. |
 | `leader` | M2: speculative build, published at the parent's commit. |
 | `full` | M3: `leader`, plus early announcement, member pre-execution and the vote buffer. |
+
+**r6: the catalog lists exactly what the build runs:** `off` in M1; `off`, `shadow` and `leader` in M2; `full` added
+in M3. The runtime parses all four values and applies the refusals below; a value the build does not run is refused
+at start.
 
 **Start-time refusals.** The node refuses to start:
 
@@ -1085,6 +1130,9 @@ state size drifts across phases (run-6 problem 2).
 - **M2 Leader speculation.**
   - **Entry:** M1.
   - **Scope:** D2, D2b, D6 (M2 publication), D6d, D7, D8; D10 (`off`, `shadow`, `leader`); D11.
+  - **Carried over from M1 (r6):** the payments ledger opts in (D9), gated on T1 on the payments ledger and an audit
+    that `apply` leaves no instance state after a discard; the speculative selection runs on the engine thread and
+    only execution goes on the lane.
   - **Exit:** T3–T6, T9–T11, T14; `integrationTest`; T12 with `shadow` and `leader`; V1 run and reported.
 - **M3 Early announcement and member pre-execution.**
   - **Entry:** M2, and V1 showed zero divergence in `shadow`.
@@ -1292,3 +1340,18 @@ state size drifts across phases (run-6 problem 2).
     block re-cited on the base branch.
   - **D5, D6:** re-cited on the base branch; the D6 `poc:` citations are gone.
   - **Evidence base:** `base:` stays `fef9960ec`; D3, D3a and D6a–D7 still cite `17eae9ed1`.
+- **r6 (2026-12-10; M1 as built on `feat/adr-069-m1`, and its review: Fable approved, Codex items):** IDs stable.
+  - **D2a:** governance stays in the scan window and bars when the serial selection would keep it; expired messages
+    are skipped, not collected; N's commit-time floor purge is applied read-only before the limits (Codex 1); an
+    empty selection means no speculation; refusals log at DEBUG on the speculative path; the selection runs on the
+    engine thread in M2.
+  - **D3:** a closed parent opens no child; durable ancestor layers are dropped, so a promoted child parents the
+    next height at depth 1 (Codex 2); the layer list is a volatile publication read without the staging monitor
+    (Codex 3).
+  - **D3a:** current JDKs let `readLock` barge past a queued writer, so the deadlock does not reproduce; this is
+    unspecified, and `tryReadLock` plus the prune-pending counter stay normative and prevent pruner starvation. The
+    lane deposits its result and the discarder closes it after the parent round, reporting failures (Codex 4).
+  - **D4.2:** observation ticks in N are named as a barrier.
+  - **D9, M2:** the payments ledger opts in during M2, gated on T1 on the payments ledger and an apply audit.
+  - **D10:** the catalog lists exactly the values the build runs (`off` in M1; `shadow` and `leader` in M2; `full` in
+    M3).
