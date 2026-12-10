@@ -101,6 +101,7 @@ final class MpfNodeCache implements NodeStore {
     public byte[] get(byte[] hash) {
         Objects.requireNonNull(hash, "hash");
         if (maxBytes == 0) {
+            misses.increment(); // disabled: every read is a store read
             return durable.get(hash);
         }
         Key key = new Key(hash);
