@@ -2,6 +2,8 @@ package org.yanoproject.x.framework.runtime.appchain;
 
 import com.bloxbean.cardano.vds.core.api.NodeStore;
 import com.bloxbean.cardano.vds.core.nibbles.Nibbles;
+import com.bloxbean.cardano.vds.mpf.rocksdb.RocksDbNodeStore;
+import org.rocksdb.RocksDBException;
 
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
@@ -24,7 +26,8 @@ import java.util.concurrent.atomic.LongAdder;
  * <ul>
  *   <li>only branch and extension nodes are cached; leaf nodes are not cached, so the cache always mirrors the store's
  *   current bytes for every key;</li>
- *   <li>it is filled only with what the durable store returned for the exact key asked for, or, through
+ *   <li>it is filled only with what the store holds, committed, for the exact key asked for (never bytes staged in
+ *   a batch session), or, through
  *   {@link #admitCommitted}, with nodes a block wrote, after the block's batch is durable;</li>
  *   <li>it never caches an absence, so a node written later is always seen;</li>
  *   <li>it is read-only: a candidate's new nodes stay in the candidate's overlay above it and never reach it;</li>
@@ -51,6 +54,8 @@ final class MpfNodeCache implements NodeStore {
     private static final MethodHandle CONCURRENT_READS = concurrentReadsHandle();
 
     private final NodeStore durable;
+    /** Reads committed nodes only: what a miss reads and admits. */
+    private final NodeStore committed;
     private final Segment[] segments = new Segment[SEGMENTS];
     private volatile long maxBytes;
     /** Bumped by {@link #clear}; a fill admits its node only if no clear happened since its durable read began. */
@@ -94,8 +99,43 @@ final class MpfNodeCache implements NodeStore {
         return value;
     }
 
+    /**
+     * A cache over a RocksDB node store whose misses read the node column family directly: committed state only,
+     * never a thread's open {@code withBatch} session, so bytes staged in a batch that may still be discarded never
+     * enter the cache.
+     */
+    static MpfNodeCache overCommitted(RocksDbNodeStore store, long maxBytes) {
+        NodeStore committed = new NodeStore() {
+            @Override
+            public byte[] get(byte[] hash) {
+                try {
+                    return store.db().get(store.nodesHandle(), store.keyPrefixer().prefix(hash));
+                } catch (RocksDBException failure) {
+                    throw new RuntimeException("Failed to read committed MPF node", failure);
+                }
+            }
+
+            @Override
+            public void put(byte[] hash, byte[] nodeBytes) {
+                throw new UnsupportedOperationException("committed reads only");
+            }
+
+            @Override
+            public void delete(byte[] hash) {
+                throw new UnsupportedOperationException("committed reads only");
+            }
+        };
+        return new MpfNodeCache(store, committed, maxBytes);
+    }
+
+    /** A cache whose misses read {@code durable}; tests over a store without batch sessions. */
     MpfNodeCache(NodeStore durable, long maxBytes) {
+        this(durable, durable, maxBytes);
+    }
+
+    private MpfNodeCache(NodeStore durable, NodeStore committed, long maxBytes) {
         this.durable = Objects.requireNonNull(durable, "durable");
+        this.committed = Objects.requireNonNull(committed, "committed");
         for (int i = 0; i < SEGMENTS; i++) {
             segments[i] = new Segment();
         }
@@ -138,7 +178,7 @@ final class MpfNodeCache implements NodeStore {
         }
         misses.increment();
         long startedAt = epoch.get();
-        byte[] value = durable.get(hash);
+        byte[] value = committed.get(hash);
         if (value != null && cacheable(value)) {
             admit(key, value.clone(), startedAt);
         }

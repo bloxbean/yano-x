@@ -1,6 +1,7 @@
 package org.yanoproject.x.framework.runtime.appchain;
 
 import com.bloxbean.cardano.vds.mpf.MpfTrie;
+import com.bloxbean.cardano.vds.mpf.rocksdb.RocksDbNodeStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.rocksdb.WriteBatch;
@@ -166,6 +167,29 @@ class MpfNodeCacheLedgerTest {
             assertThat(ledger.stateBackend().get(2, bytes("key-2"))).isEmpty();
             assertThat(ledger.stateBackend().prove(2, bytes("key-2"))).isEmpty();
             assertThat(ledger.stateBackend().get(8, bytes("key-8"))).contains(bytes("value-8"));
+        }
+    }
+
+    @Test
+    void bytesStagedInABatchSessionNeverEnterTheCache(@TempDir Path directory) throws Exception {
+        try (AppLedgerStore ledger = open(directory, MpfNodeCache.DEFAULT_MAX_BYTES)) {
+            commit(ledger, write(begin(ledger, 1), 1), 1);
+            MpfNodeCache cache = ledger.mpfNodeCache().orElseThrow();
+            RocksDbNodeStore store = ledger.mpfNodeStore();
+            byte[] key = MpfNodeCacheTest.hash(77);
+            byte[] staged = MpfNodeCacheTest.branch(77);
+            try (WriteBatch batch = new WriteBatch()) {
+                store.withBatch(batch, () -> {
+                    store.put(key, staged);
+                    assertThat(store.get(key)).as("the session sees its staged node").isEqualTo(staged);
+                    assertThat(cache.get(key)).as("the cache reads committed nodes only").isNull();
+                    return null;
+                });
+                // The batch is discarded, never written.
+            }
+            assertThat(store.get(key)).isNull();
+            assertThat(cache.contains(key)).isFalse();
+            assertThat(cache.get(key)).isNull();
         }
     }
 
