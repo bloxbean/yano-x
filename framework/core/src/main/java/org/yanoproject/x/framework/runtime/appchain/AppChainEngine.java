@@ -2261,6 +2261,9 @@ public final class AppChainEngine implements AutoCloseable {
         ParallelBlockExecution.Attempt<AppliedBlock> attempt = parallel.apply(block.height(),
                 path -> applyBlock(block, executionContext, path), applied -> applied.block.stateRoot());
         attempt.applied().producedByExecutor = attempt.executor();
+        if (attempt.executor()) {
+            attempt.applied().executor.keep(); // D13 P1: the machine publishes this attempt's diagnostics
+        }
         return attempt.applied();
     }
 
@@ -2363,7 +2366,9 @@ public final class AppChainEngine implements AutoCloseable {
                     block.l1Slot(), block.l1BlockHash(), block.timestamp(),
                     block.messagesRoot(), effectiveRoot, block.messages(), block.proposer(),
                     block.justification(), block.cert());
-            return new AppliedBlock(applied, stateCommit, batch, systemInputs[0]);
+            AppliedBlock result = new AppliedBlock(applied, stateCommit, batch, systemInputs[0]);
+            result.executor = parallelExecutor;
+            return result;
         } catch (Throwable failure) {
             Throwable outcome = failure;
             if (stateCommit != null) {
@@ -2994,6 +2999,8 @@ public final class AppChainEngine implements AutoCloseable {
         final SystemInputKernel.Result systemInputs;
         /** ADR-067 D8: whether the parallel executor produced this result (mode = on). */
         boolean producedByExecutor;
+        /** The executor of this attempt, or null on a serial path; kept once the attempt rules choose it (D13 P1). */
+        BlockExecutor executor;
         private boolean closed;
 
         AppliedBlock(AppBlock block, StagedStateCommit stateCommit,

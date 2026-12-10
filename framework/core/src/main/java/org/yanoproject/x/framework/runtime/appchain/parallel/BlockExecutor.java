@@ -1,5 +1,7 @@
 package org.yanoproject.x.framework.runtime.appchain.parallel;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.yanoproject.x.framework.api.appchain.AppStateCapabilities;
 import org.yanoproject.x.framework.api.appchain.AppStateReader;
 import org.yanoproject.x.framework.api.appchain.AppStateWriter;
@@ -52,6 +54,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * JVM-fatal errors propagate as they are.</p>
  */
 public final class BlockExecutor implements ParallelExecutor {
+    private static final Logger log = LoggerFactory.getLogger(BlockExecutor.class);
     private static final int UNCLAIMED = 0;
     private static final int SPECULATING = 1;
     private static final int COORDINATOR = 2;
@@ -64,11 +67,19 @@ public final class BlockExecutor implements ParallelExecutor {
     private final ParallelBlockExecution.Counters counters;
     private final Hooks hooks;
     private final Thread coordinator;
+    private final long attempt;
+    /** {@link #onAttemptKept} actions, run once by {@link #keep()}; null once kept. */
+    private List<Runnable> keptActions = new ArrayList<>();
     private volatile boolean aborted;
     private boolean running;
 
     BlockExecutor(CandidateState candidate, ParallelExecutionSupport support, Executor pool, int threads, int minRun,
                   ParallelBlockExecution.Counters counters, Hooks hooks) {
+        this(candidate, support, pool, threads, minRun, counters, hooks, 0);
+    }
+
+    BlockExecutor(CandidateState candidate, ParallelExecutionSupport support, Executor pool, int threads, int minRun,
+                  ParallelBlockExecution.Counters counters, Hooks hooks, long attempt) {
         this.candidate = Objects.requireNonNull(candidate, "candidate");
         this.support = Objects.requireNonNull(support, "support");
         this.pool = Objects.requireNonNull(pool, "pool");
@@ -80,6 +91,45 @@ public final class BlockExecutor implements ParallelExecutor {
         this.counters = Objects.requireNonNull(counters, "counters");
         this.hooks = Objects.requireNonNull(hooks, "hooks");
         this.coordinator = Thread.currentThread();
+        this.attempt = attempt;
+    }
+
+    @Override
+    public long attempt() {
+        return attempt;
+    }
+
+    @Override
+    public synchronized void onAttemptKept(Runnable action) {
+        Objects.requireNonNull(action, "action");
+        if (keptActions == null) {
+            throw new IllegalStateException("the attempt was already kept");
+        }
+        keptActions.add(action);
+    }
+
+    /**
+     * Runtime only: the runtime keeps this attempt as the block's result (ADR-067 D13, P1). Runs the
+     * {@link #onAttemptKept} actions once, in order, on the calling thread; a failing action is logged and skipped.
+     * Never called for an aborted attempt.
+     */
+    public void keep() {
+        List<Runnable> actions;
+        synchronized (this) {
+            actions = keptActions;
+            keptActions = null;
+        }
+        if (actions == null || aborted) {
+            return;
+        }
+        for (Runnable action : actions) {
+            try {
+                action.run();
+            } catch (RuntimeException failure) {
+                log.warn("An attempt-kept action of block attempt {} failed ({}); ignored", attempt,
+                        failure.toString());
+            }
+        }
     }
 
     /** Whether a run of this attempt aborted; the runtime then discards the attempt whatever the machine did. */

@@ -43,4 +43,22 @@ public interface ParallelExecutor {
      * @throws ParallelExecutionAbortedException when the attempt aborted (D7)
      */
     <R> void run(AppStateWriter writer, List<? extends ParallelTask<R>> tasks, CommitHook<R> onCommit);
+
+    /**
+     * The node-local number of this block attempt (ADR-067 D13, P1): the same for every callback of the attempt (its
+     * effect-result callbacks and {@code apply}) and different from every other attempt on the node. It is in no
+     * digest and must never change a machine's outputs.
+     */
+    long attempt();
+
+    /**
+     * Runs {@code action} on the thread that applies the block once the runtime keeps this attempt as the block's
+     * result, and never when it discards the attempt: an attempt that aborted and is applied again serially, or the
+     * parallel attempt of {@code shadow} mode, which only the serial attempt follows (ADR-067 D13, P1). For node-local
+     * diagnostics only: a machine buffers the counters and log events of an attempt and publishes them here, so a
+     * discarded attempt is never counted. A kept attempt whose root a member later rechecks serially (D8) is followed
+     * by that serial attempt, which runs the height again. Actions run once, in registration order; one that throws is
+     * logged and does not stop the others or the block.
+     */
+    void onAttemptKept(Runnable action);
 }

@@ -82,6 +82,15 @@ class AppBlockExecutionContextTest {
             public <R> void run(AppStateWriter writer, List<? extends ParallelTask<R>> tasks,
                                 CommitHook<R> onCommit) {
             }
+
+            @Override
+            public long attempt() {
+                return 1;
+            }
+
+            @Override
+            public void onAttemptKept(Runnable action) {
+            }
         };
         AppBlockExecutionContext bound = plain.withParallelExecutor(executor);
         assertThat(bound.parallelExecutor()).containsSame(executor);
