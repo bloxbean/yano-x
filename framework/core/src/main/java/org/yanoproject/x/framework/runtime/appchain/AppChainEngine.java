@@ -1429,12 +1429,6 @@ public final class AppChainEngine implements AutoCloseable {
         selectionPrunes += pool.remove(messages);
     }
 
-    /** Drop an already-finalized copy; always true, to filter in place. */
-    private boolean prunePooledFinalized(AppMessage message) {
-        selectionPrunes += pool.remove(List.of(message));
-        return true;
-    }
-
     private List<AppMessage> selectMessages(long candidateHeight,
                                             long blockTime,
                                             List<AppMessage> mandatoryInputs,
@@ -1449,6 +1443,75 @@ public final class AppChainEngine implements AutoCloseable {
         List<AppMessage> candidates = pool.drainCandidates(
                 maxBlockMessages - mandatoryInputs.size() - observationResults.size(),
                 blockBytes, message -> !awaitsMembership(message, candidateHeight));
+        filterSelectable(candidates, candidateHeight, blockTime, committedSelectionView());
+        List<AppMessage> selected = new ArrayList<>(mandatoryInputs.size()
+                + observationResults.size() + candidates.size());
+        selected.addAll(mandatoryInputs);
+        selected.addAll(observationResults);
+        selected.addAll(candidates);
+        return selected;
+    }
+
+    /**
+     * What the selection filters read outside the pool, and where a message the selection refuses goes. The serial
+     * selection reads the committed tip and removes refused messages from the pool at once; the speculative one
+     * (ADR-069 D2a) reads the state after the open round's block and only collects them.
+     */
+    private interface SelectionView {
+        /** The message is already finalized. */
+        boolean finalized(AppMessage message);
+
+        /** The sender-seq floor of the message's domain. */
+        long senderFloor(AppMessage message);
+
+        /** The parent state topic and machine admission read. */
+        AppStateReader parentState();
+
+        /** The parent block's timestamp, for machine admission (ADR-059 addition 16). */
+        long parentTimestamp();
+
+        /** A message every leader refuses at this height. */
+        void refuse(AppMessage message);
+    }
+
+    /** The serial selection's view: the committed tip, and refused messages leave the pool now. */
+    private SelectionView committedSelectionView() {
+        return new SelectionView() {
+            @Override
+            public boolean finalized(AppMessage message) {
+                return ledger.messageHeight(message.getMessageId()).isPresent();
+            }
+
+            @Override
+            public long senderFloor(AppMessage message) {
+                return ledger.senderSeq(message);
+            }
+
+            @Override
+            public AppStateReader parentState() {
+                return new CommittedStateReader();
+            }
+
+            @Override
+            public long parentTimestamp() {
+                return ledger.tipTimestamp();
+            }
+
+            @Override
+            public void refuse(AppMessage message) {
+                prunePooled(List.of(message));
+            }
+        };
+    }
+
+    /**
+     * The follower's per-message checks and admission (consensus guide §4.2 item 10), applied in place to
+     * {@code candidates} at {@code candidateHeight}, so an honest leader never proposes a block every follower must
+     * reject. What can never pass goes to {@link SelectionView#refuse}. Shared by the serial selection and the
+     * speculative one, so both judge a message alike.
+     */
+    private void filterSelectable(List<AppMessage> candidates, long candidateHeight, long blockTime,
+                                  SelectionView view) {
         // L1 observations have one framework-owned durable ingress. Stale
         // preview-era copies in the ordinary pool may never compete with or
         // duplicate the mandatory prefix.
@@ -1457,7 +1520,7 @@ public final class AppChainEngine implements AutoCloseable {
                     || !message.getTopic().startsWith(L1Observation.TOPIC_PREFIX)) {
                 return false;
             }
-            prunePooled(List.of(message));
+            view.refuse(message);
             return true;
         });
         // Generic results have a separate durable ready journal. They never
@@ -1466,12 +1529,18 @@ public final class AppChainEngine implements AutoCloseable {
             if (!ObservationTopics.RESULT.equals(message.getTopic())) {
                 return false;
             }
-            prunePooled(List.of(message));
+            view.refuse(message);
             return true;
         });
         // Exclude anything already finalized (re-gossip after restart), and drop it from the pool: a seq-0 copy is
         // never purged by a floor and would otherwise hold the head of the pool
-        candidates.removeIf(m -> ledger.messageHeight(m.getMessageId()).isPresent() && prunePooledFinalized(m));
+        candidates.removeIf(m -> {
+            if (!view.finalized(m)) {
+                return false;
+            }
+            view.refuse(m);
+            return true;
+        });
         // Apply the follower's per-message checks (consensus guide §4.2 item 10)
         // at the candidate height, so an honest leader never proposes a block
         // every follower must reject. What can never pass is dropped.
@@ -1487,7 +1556,7 @@ public final class AppChainEngine implements AutoCloseable {
             }
             AppMessageLog.LOG.info("Message {} dropped: invalid, expired or not member-signed for height {}",
                     m.getMessageIdHex(), candidateHeight);
-            prunePooled(List.of(m));
+            view.refuse(m);
             return true;
         });
         int ticks = 0;
@@ -1507,11 +1576,11 @@ public final class AppChainEngine implements AutoCloseable {
             }
             String senderHex = AppLedgerStore.senderSeqDomain(m);
             long floor = senderFloor.computeIfAbsent(senderHex,
-                    h -> ledger.senderSeq(m));
+                    h -> view.senderFloor(m));
             if (m.getSenderSeq() <= floor) {
                 AppMessageLog.LOG.info("Message {} dropped: stale sender-seq {} (floor {})",
                         m.getMessageIdHex(), m.getSenderSeq(), floor);
-                prunePooled(List.of(m));
+                view.refuse(m);
                 return true;
             }
             if (config.enforceSenderSeq()) {
@@ -1528,7 +1597,7 @@ public final class AppChainEngine implements AutoCloseable {
             }
             AppMessageLog.LOG.info("Effect result {} dropped: sender is not designated by effects.result.signers",
                     m.getMessageIdHex());
-            prunePooled(List.of(m));
+            view.refuse(m);
             return true;
         });
         // Application-level admission — framework system topics (~governance/*)
@@ -1536,19 +1605,19 @@ public final class AppChainEngine implements AutoCloseable {
         // they skip these opaque bodies deterministically in apply(). Topic
         // registry commands get the framework's own admission (ADR-039 I19):
         // a block carrying an inadmissible one is invalid.
-        TopicState parentTopics = new TopicState(new CommittedStateReader(),
+        TopicState parentTopics = new TopicState(view.parentState(),
                 consensusProfileGuard.profile().maxMessageBytes());
         String generation = generationId();
         Set<String> statementsInBlock = new HashSet<>();
         // ADR-059 addition 16: proposal selection admits against the parent block's timestamp.
-        long parentTimestamp = ledger.tipTimestamp();
+        long parentTimestamp = view.parentTimestamp();
         candidates.removeIf(m -> {
             TopicRegistryKernel.Verdict verdict = TopicRegistryKernel.judge(m, config.chainId(), generation,
                     blockTime, parentTopics, statementsInBlock);
             if (!verdict.allowed()) {
                 AppMessageLog.LOG.info("Topic message {} refused ({}) — dropped", m.getMessageIdHex(),
                         verdict.refusal());
-                prunePooled(List.of(m));
+                view.refuse(m);
                 return true;
             }
             if (verdict.command() != null) {
@@ -1560,13 +1629,13 @@ public final class AppChainEngine implements AutoCloseable {
             TopicWriteRules.Result write = verdict.write();
             AppStateMachine.AdmissionResult result = stateMachine.validateForBlock(
                     verdict.machineMessage(), new AdmissionContext(
-                            candidateHeight, new CommittedStateReader(), parentTimestamp));
+                            candidateHeight, view.parentState(), parentTimestamp));
             if (!result.isAccepted()) {
                 // Admission reasons are plugin-controlled free text. Do not
                 // copy a possibly secret-bearing reason into the default node
                 // log; the message id is sufficient to correlate rejection.
                 AppMessageLog.LOG.info("Message {} rejected by state machine", m.getMessageIdHex());
-                prunePooled(List.of(m));
+                view.refuse(m);
                 return true;
             }
             if (write.framed()) {
@@ -1574,12 +1643,101 @@ public final class AppChainEngine implements AutoCloseable {
             }
             return false;
         });
-        List<AppMessage> selected = new ArrayList<>(mandatoryInputs.size()
-                + observationResults.size() + candidates.size());
-        selected.addAll(mandatoryInputs);
-        selected.addAll(observationResults);
-        selected.addAll(candidates);
-        return selected;
+    }
+
+    /**
+     * ADR-069 D2a: the speculative selection for the child of {@code parent}, the open round's block, as the serial
+     * selection would make it once {@code parent} commits. It is a separate path from {@link #selectMessages}, which
+     * the follower's pacemaker also runs (#145), and it is read-only (I11):
+     *
+     * <ul>
+     *   <li>it scans a bounded snapshot of the pool ({@link AppMsgPool#snapshotCandidates}), which neither sweeps
+     *       nor removes; {@code parent}'s messages are left out before the count and byte limits;</li>
+     *   <li>the messages the serial selection would remove are collected, to be removed only at publication;</li>
+     *   <li>it reads the state after {@code parent} ({@code stateAfterParent}), {@code parent}'s timestamp, its
+     *       message ids as finalized, and its highest sender seq per domain as the floor;</li>
+     *   <li>it never calls the mandatory-input or observation-result provider: D4.2 bars a parent while anything is
+     *       ready, judged by the read-only probe ({@link #speculationBarrier});</li>
+     *   <li>it never selects a {@code ~governance/*} message: when the serial selection would take one, it reports
+     *       {@link PipelineBarrier.Reason#GOVERNANCE} and selects nothing, so the child is built serially (r5).</li>
+     * </ul>
+     */
+    SpeculativeSelection selectSpeculative(AppBlock parent, AppStateReader stateAfterParent, long blockTime,
+                                           long blockBytes) {
+        Objects.requireNonNull(parent, "parent");
+        Objects.requireNonNull(stateAfterParent, "stateAfterParent");
+        long candidateHeight = Math.addExact(parent.height(), 1);
+        Set<String> parentIds = new HashSet<>();
+        Map<String, Long> parentFloors = new HashMap<>();
+        for (AppMessage message : parent.messages()) {
+            parentIds.add(message.getMessageIdHex());
+            if (message.getSenderSeq() > 0) {
+                parentFloors.merge(AppLedgerStore.senderSeqDomain(message), message.getSenderSeq(), Math::max);
+            }
+        }
+        List<AppMessage> candidates = pool.snapshotCandidates(maxBlockMessages, blockBytes,
+                System.currentTimeMillis() / 1000,
+                message -> !parentIds.contains(message.getMessageIdHex())
+                        && !awaitsMembership(message, candidateHeight));
+        List<AppMessage> refused = new ArrayList<>();
+        filterSelectable(candidates, candidateHeight, blockTime, new SelectionView() {
+            @Override
+            public boolean finalized(AppMessage message) {
+                return parentIds.contains(message.getMessageIdHex())
+                        || ledger.messageHeight(message.getMessageId()).isPresent();
+            }
+
+            @Override
+            public long senderFloor(AppMessage message) {
+                return Math.max(ledger.senderSeq(message),
+                        parentFloors.getOrDefault(AppLedgerStore.senderSeqDomain(message), 0L));
+            }
+
+            @Override
+            public AppStateReader parentState() {
+                return stateAfterParent;
+            }
+
+            @Override
+            public long parentTimestamp() {
+                return parent.timestamp();
+            }
+
+            @Override
+            public void refuse(AppMessage message) {
+                refused.add(message);
+            }
+        });
+        if (candidates.stream().anyMatch(PipelineBarrier::governance)) {
+            return new SpeculativeSelection(List.of(), refused, Optional.of(PipelineBarrier.Reason.GOVERNANCE));
+        }
+        return new SpeculativeSelection(candidates, refused, Optional.empty());
+    }
+
+    /**
+     * ADR-069 D2a: a speculative selection. {@code deferredRemovals} are applied only at publication, and only for
+     * messages still pooled; a discarded selection leaves the pool as it was.
+     */
+    record SpeculativeSelection(List<AppMessage> selected, List<AppMessage> deferredRemovals,
+                                Optional<PipelineBarrier.Reason> barrier) {
+        SpeculativeSelection {
+            selected = List.copyOf(selected);
+            deferredRemovals = List.copyOf(deferredRemovals);
+            Objects.requireNonNull(barrier, "barrier");
+        }
+    }
+
+    /**
+     * ADR-069 D4 for {@code parent}, the open round's block, with the facts this engine samples now: the backend, the
+     * machine's opt-in (D9), the sequencer mode, the snapshot session, the pending handoff and the read-only
+     * system-work probe (#145), which peeks at the L1 journal and the result runtime and never drains or signs.
+     */
+    Optional<PipelineBarrier.Reason> speculationBarrier(AppBlock parent, SystemInputKernel.Result parentInputs) {
+        GovernedMembership current = governance;
+        return PipelineBarrier.check(new PipelineBarrier.Parent(parent, parentInputs,
+                stateBackend instanceof MpfAuthenticatedStateBackend, stateMachine.speculativeExecution(),
+                usesCustomSequencerMode(), authenticatedSnapshots.isPresent(), systemWorkPending(),
+                current != null && current.pendingHandoff().isPresent()));
     }
 
     /** Build an unapplied candidate block (state-root placeholder) for the given messages. */

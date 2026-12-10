@@ -8,10 +8,13 @@ import org.yanoproject.x.framework.api.appchain.observation.ObservationTopics;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
+import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 
@@ -66,8 +69,25 @@ final class AppMsgPool {
         }
     };
 
+    /**
+     * Test seam (ADR-069 T16): told the name of every operation that mutates this pool or sweeps it, on the calling
+     * thread. Null in production.
+     */
+    private volatile Consumer<String> mutationListener;
+
     AppMsgPool(int maxSize) {
         this(maxSize, 0);
+    }
+
+    void setMutationListener(Consumer<String> listener) {
+        this.mutationListener = listener;
+    }
+
+    private void mutated(String operation) {
+        Consumer<String> listener = mutationListener;
+        if (listener != null) {
+            listener.accept(operation);
+        }
     }
 
     AppMsgPool(int maxSize, int maxTicks) {
@@ -99,6 +119,7 @@ final class AppMsgPool {
         if (pending.size() >= Math.min(limit, maxSize)) {
             return AddResult.FULL;
         }
+        mutated("add");
         pending.put(message.getMessageIdHex(), message);
         arrivedAt.put(message.getMessageIdHex(), tickClock.getAsLong());
         return AddResult.ADDED;
@@ -130,6 +151,7 @@ final class AppMsgPool {
         Long inherited = previous != null && pending.containsKey(previous.messageId())
                 ? arrivedAt.get(previous.messageId()) : null;
         if (previous != null) removePending(previous.messageId());
+        mutated("addTick");
         pending.put(message.getMessageIdHex(), message);
         arrivedAt.put(message.getMessageIdHex(), inherited != null ? inherited : tickClock.getAsLong());
         ticksBySender.put(sender, new TickEntry(tick.anchorValue(), message.getMessageIdHex(),
@@ -149,6 +171,7 @@ final class AppMsgPool {
 
     /** Remember a floor read from the ledger; a cached floor never goes down. */
     synchronized void rememberFloor(byte[] sender, long floor) {
+        mutated("rememberFloor");
         floors.merge(ByteBuffer.wrap(sender.clone()), floor, Math::max);
     }
 
@@ -184,6 +207,7 @@ final class AppMsgPool {
      * @return the removed messages, oldest first
      */
     synchronized List<AppMessage> commitFloors(Map<ByteBuffer, Long> blockMaxBySender) {
+        mutated("commitFloors");
         Map<ByteBuffer, Long> raised = new HashMap<>();
         blockMaxBySender.forEach((sender, max) -> {
             // Only a cached floor is raised: on a miss the next admission reads the durable floor, which a block
@@ -196,6 +220,7 @@ final class AppMsgPool {
 
     /** Forget every cached floor (a ledger was opened or restored). */
     synchronized void clearFloors() {
+        mutated("clearFloors");
         floors.clear();
         tickFloors.clear();
     }
@@ -241,6 +266,41 @@ final class AppMsgPool {
         return selected;
     }
 
+    /**
+     * ADR-069 D2a: {@link #drainCandidates} without any mutation, for a speculative selection. It neither sweeps
+     * nor removes: expired messages (at {@code nowSeconds}) and observation ticks whose retention has run out are
+     * skipped, as a sweep would have removed them, and left where they are. {@code selectable} is applied before the
+     * count and byte limits.
+     */
+    synchronized List<AppMessage> snapshotCandidates(int maxMessages, long maxBytes, long nowSeconds,
+                                                     Predicate<AppMessage> selectable) {
+        long monotonicNow = tickClock.getAsLong();
+        Set<String> retiredTicks = new HashSet<>();
+        for (TickEntry tick : ticksBySender.values()) {
+            if (monotonicNow - tick.retainedUntil() >= 0) {
+                retiredTicks.add(tick.messageId());
+            }
+        }
+        List<AppMessage> selected = new ArrayList<>();
+        long bytes = 0;
+        for (AppMessage message : pending.values()) {
+            if (selected.size() >= maxMessages) {
+                break;
+            }
+            if (message.isExpired(nowSeconds) || retiredTicks.contains(message.getMessageIdHex())
+                    || !selectable.test(message)) {
+                continue;
+            }
+            long cost = message.getSize() + ENVELOPE_OVERHEAD_BYTES;
+            if (bytes + cost > maxBytes && !selected.isEmpty()) {
+                break;
+            }
+            selected.add(message);
+            bytes += cost;
+        }
+        return selected;
+    }
+
     /** Remove these messages by id. @return how many were pooled and are now removed */
     synchronized int remove(List<AppMessage> messages) {
         int removed = 0;
@@ -259,6 +319,7 @@ final class AppMsgPool {
      * next tick that replaces it.
      */
     synchronized void removeFinalized(List<AppMessage> blockMessages) {
+        mutated("removeFinalized");
         Map<String, Long> committedTicks = new HashMap<>();
         for (AppMessage message : blockMessages) {
             removePending(message.getMessageIdHex());
@@ -299,6 +360,7 @@ final class AppMsgPool {
             }
             Long floor = floorsBySender.get(ByteBuffer.wrap(message.getSender()));
             if (floor != null && message.getSenderSeq() <= floor) {
+                mutated("remove");
                 iterator.remove();
                 arrivedAt.remove(message.getMessageIdHex());
                 removed.add(message);
@@ -308,6 +370,7 @@ final class AppMsgPool {
     }
 
     synchronized void sweepExpired() {
+        mutated("sweepExpired");
         long now = System.currentTimeMillis() / 1000;
         pending.values().removeIf(m -> {
             if (!m.isExpired(now)) {
@@ -326,6 +389,7 @@ final class AppMsgPool {
 
     /** Drop everything pending (admin drain, ADR 006 E5.4). @return dropped count */
     synchronized int clear() {
+        mutated("clear");
         int dropped = pending.size();
         pending.clear();
         arrivedAt.clear();
@@ -354,6 +418,7 @@ final class AppMsgPool {
     }
 
     private boolean removePending(String messageIdHex) {
+        mutated("remove");
         arrivedAt.remove(messageIdHex);
         return pending.remove(messageIdHex) != null;
     }
