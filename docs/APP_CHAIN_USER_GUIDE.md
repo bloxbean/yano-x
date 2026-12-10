@@ -1216,9 +1216,13 @@ the ledger's tests): on the in-memory harness, `mode: on` at 4 or 8 threads
 cut the applying thread's CPU per payment by about a quarter with distinct
 senders and recipients and by about a tenth with 40% of the payments to one
 merchant, and cost about 15% more at 1 thread. Through the MPF store with the
-signatures already verified, there was no gain: the applying thread spent
-about 17 to 19 µs per payment with `off` and 19 to 20 µs with `on`. Keep
-`mode: off` unless your own measurement shows a gain.
+signatures already verified, at 8 threads the applying thread's CPU per
+payment fell from about 51 to 37 µs (distinct senders) and from 49 to 41 µs
+(40% to one merchant), and wall time from about 59 to 52 µs; at 4 threads CPU
+fell by a quarter with no change in wall time, and at 1 thread `on` was about
+20% slower. Under the executor the ledger skips its read-ahead and its tasks
+predict no keys; the remaining wall time is bound by cold MPF trie reads on
+the workers. Keep `mode: off` unless your own measurement shows a gain.
 
 Current v1 `effects.*` consensus settings—including `result.signers`, caps,
 commitment mode and root/record algorithms—are immutable after chain launch.
