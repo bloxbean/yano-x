@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
@@ -388,6 +389,36 @@ class BlockExecutorFaultTest {
         assertThat(catchThrowable(() -> outer.run(nested, copies(2), reentering)))
                 .isInstanceOf(ParallelExecutionAbortedException.class);
         assertThat(outer.aborted()).isTrue();
+    }
+
+    /** ADR-067 D13 P1: the attempt-kept signal runs once, in order, past a failing action, never for an abort. */
+    @Test
+    void aKeptAttemptRunsItsActionsOnceAndAnAbortedOneNever() {
+        ParallelBlockExecution node = ParallelBlockExecution.configured(ParallelExecutionMode.ON, 1);
+        MapCandidate state = candidate(3);
+        BlockExecutor kept = node.executor(state, SUPPORT, Runnable::run, 1);
+        BlockExecutor other = node.executor(candidate(3), SUPPORT, Runnable::run, 1);
+        assertThat(kept.attempt()).isPositive().isNotEqualTo(other.attempt());
+        List<String> ran = new ArrayList<>();
+        kept.onAttemptKept(() -> ran.add("first"));
+        kept.onAttemptKept(() -> {
+            throw new IllegalStateException("a diagnostics action fails");
+        });
+        kept.onAttemptKept(() -> ran.add("third"));
+        kept.run(state, copies(2), recording(new ArrayList<>()));
+        kept.keep();
+        kept.keep();
+        assertThat(ran).containsExactly("first", "third");
+        assertThatThrownBy(() -> kept.onAttemptKept(() -> { })).isInstanceOf(IllegalStateException.class);
+
+        MapCandidate failing = candidate(3);
+        failing.failLiveRead = key -> true;
+        BlockExecutor aborted = node.executor(failing, SUPPORT, Runnable::run, 1);
+        aborted.onAttemptKept(() -> ran.add("aborted"));
+        assertThat(catchThrowable(() -> aborted.run(failing, copies(2), recording(new ArrayList<>()))))
+                .isInstanceOf(ParallelExecutionAbortedException.class);
+        aborted.keep();
+        assertThat(ran).doesNotContain("aborted");
     }
 
     @Test

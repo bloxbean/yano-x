@@ -46,6 +46,8 @@ final class ParallelReferenceMachine implements AppStateMachine {
     volatile boolean errorWithoutExecutor;
     final AtomicInteger executorRuns = new AtomicInteger();
     final AtomicInteger serialRuns = new AtomicInteger();
+    /** The executor attempts the runtime kept (ADR-067 D13 P1), each recorded by its attempt-kept action. */
+    final List<Long> keptAttempts = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     @Override
     public String id() {
@@ -64,6 +66,7 @@ final class ParallelReferenceMachine implements AppStateMachine {
         if (executor.isEmpty() && errorWithoutExecutor) {
             throw new AssertionError("serial application fails");
         }
+        executor.ifPresent(attempt -> attempt.onAttemptKept(() -> keptAttempts.add(attempt.attempt())));
         int index = 0;
         while (index < messages.size()) {
             AppMessage message = messages.get(index);

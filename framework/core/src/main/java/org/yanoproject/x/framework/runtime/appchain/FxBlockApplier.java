@@ -88,9 +88,13 @@ final class FxBlockApplier {
         } else if (!parallel.engages(machine) || !store.supportsParallelExecutor()) {
             prepared = prepare(store, kernel, machine, block, ExecutionPath.DEFAULT, parallel);
         } else {
-            prepared = parallel.apply(block.height(),
+            ParallelBlockExecution.Attempt<Prepared> attempt = parallel.apply(block.height(),
                     path -> prepare(store, kernel, machine, block, path, parallel),
-                    attempt -> attempt.applied.stateRoot()).applied();
+                    applied -> applied.applied.stateRoot());
+            prepared = attempt.applied();
+            if (attempt.executor()) {
+                prepared.executor.keep(); // ADR-067 D13 P1: the machine publishes this attempt's diagnostics
+            }
         }
         try (prepared) {
             store.stageFx(prepared.batch, block.height(), prepared.result.effects());
@@ -153,7 +157,7 @@ final class FxBlockApplier {
                     block.l1Slot(), block.l1BlockHash(), block.timestamp(),
                     block.messagesRoot(), effectiveRoot, block.messages(), block.proposer(),
                     block.justification(), block.cert());
-            return new Prepared(applied, stateCommit, batch, result);
+            return new Prepared(applied, stateCommit, batch, result, executor);
         } catch (Throwable failure) {
             if (stateCommit != null) {
                 stateCommit.close();
@@ -170,7 +174,7 @@ final class FxBlockApplier {
 
     /** One applied, uncommitted attempt. */
     private record Prepared(AppBlock applied, StagedStateCommit stateCommit, WriteBatch batch,
-                            SystemInputKernel.Result result) implements AutoCloseable {
+                            SystemInputKernel.Result result, BlockExecutor executor) implements AutoCloseable {
         @Override
         public void close() {
             try {

@@ -16,6 +16,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Function;
 
@@ -50,6 +51,8 @@ public final class ParallelBlockExecution {
     private final ParallelExecutionMode mode;
     private final int minRun;
     private final AtomicBoolean tripped = new AtomicBoolean();
+    /** Numbers the node's executor attempts ({@code ParallelExecutor.attempt()}); node-local. */
+    private final AtomicLong attempts = new AtomicLong();
     private final Counters counters = new Counters();
 
     private ParallelBlockExecution(ParallelExecutionMode mode, int minRun) {
@@ -99,15 +102,20 @@ public final class ParallelBlockExecution {
     /** The executor of one block attempt, bound to its candidate; {@code threads} counts the calling thread. */
     public BlockExecutor executor(CandidateState candidate, ParallelExecutionSupport support, Executor pool,
                                   int threads) {
-        return new BlockExecutor(candidate, support, pool, threads, minRun, counters, BlockExecutor.Hooks.NONE);
+        return new BlockExecutor(candidate, support, pool, threads, minRun, counters, BlockExecutor.Hooks.NONE,
+                attempts.incrementAndGet());
     }
 
     BlockExecutor executor(CandidateState candidate, ParallelExecutionSupport support, Executor pool, int threads,
                            BlockExecutor.Hooks hooks) {
-        return new BlockExecutor(candidate, support, pool, threads, minRun, counters, hooks);
+        return new BlockExecutor(candidate, support, pool, threads, minRun, counters, hooks,
+                attempts.incrementAndGet());
     }
 
-    /** The kept attempt of a block, and whether the executor produced it (D8 applies only then). */
+    /**
+     * The kept attempt of a block, and whether the executor produced it (D8 applies only then). When it did, the caller
+     * calls that attempt's {@link BlockExecutor#keep()} (ADR-067 D13, P1).
+     */
     public record Attempt<A>(A applied, boolean executor) {
     }
 

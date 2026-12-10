@@ -141,6 +141,8 @@ class ParallelExecutorEngineTest {
         assertThat(member.executor.status()).containsEntry("divergences", 0L).containsEntry("serialRetries", 0L)
                 .containsEntry("tripped", false);
         assertThat((Long) member.executor.status().get("speculativeCommits")).isPositive();
+        // D13 P1: the executor's attempt was kept, so its attempt-kept action ran exactly once.
+        assertThat(member.machine.keptAttempts).hasSize(1);
     }
 
     @Test
@@ -215,6 +217,7 @@ class ParallelExecutorEngineTest {
         assertThat(buggy.serialRuns.get()).isPositive();
         assertThat(member.executor.status()).containsEntry("shadowMismatches", 1L).containsEntry("divergences", 0L)
                 .containsEntry("tripped", false);
+        assertThat(buggy.keptAttempts).as("shadow keeps only the serial attempt").isEmpty();
     }
 
     @Test
@@ -229,6 +232,7 @@ class ParallelExecutorEngineTest {
         assertThat(member.ledger.stateRoot()).isEqualTo(block.stateRoot());
         assertThat(member.executor.status()).containsEntry("serialRetries", 1L).containsEntry("divergences", 0L)
                 .containsEntry("tripped", false);
+        assertThat(member.machine.keptAttempts).as("an aborted attempt is never kept").isEmpty();
     }
 
     @Test
