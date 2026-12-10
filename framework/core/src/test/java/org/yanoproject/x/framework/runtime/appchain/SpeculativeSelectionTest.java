@@ -96,9 +96,9 @@ class SpeculativeSelectionTest {
         Engine serial = engine("serial", new Accepting(true), new Fixed("fixed"));
         pooled.forEach(message -> assertThat(serial.pool.add(message)).isEqualTo(AppMsgPool.AddResult.ADDED));
         serial.engine.proposeTick();
-        MpfChainedCandidateTest.awaitTrue(() -> serial.ledger.tipHeight() == 1);
+        serial.awaitFinished(1);
         serial.engine.proposeTick();
-        MpfChainedCandidateTest.awaitTrue(() -> serial.ledger.tipHeight() == 2);
+        serial.awaitFinished(2);
         AppBlock parent = serial.ledger.block(1).orElseThrow();
         AppBlock child = serial.ledger.block(2).orElseThrow();
         assertThat(ids(parent.messages())).isEqualTo(ids(pooled.subList(0, MAX_BLOCK_MESSAGES)));
@@ -175,11 +175,11 @@ class SpeculativeSelectionTest {
         Engine serial = engine("purge-serial", new Accepting(true), new Fixed("fixed"), 2);
         pooled.forEach(serial.pool::add);
         serial.engine.proposeTick();
-        MpfChainedCandidateTest.awaitTrue(() -> serial.ledger.tipHeight() == 1);
+        serial.awaitFinished(1);
         assertThat(contents(serial.pool)).as("the commit's floor purge removed the stale copy")
                 .doesNotContain(stale.getMessageIdHex());
         serial.engine.proposeTick();
-        MpfChainedCandidateTest.awaitTrue(() -> serial.ledger.tipHeight() == 2);
+        serial.awaitFinished(2);
         AppBlock parent = serial.ledger.block(1).orElseThrow();
         assertThat(ids(serial.ledger.block(2).orElseThrow().messages())).as("the serial selection reaches it")
                 .containsExactly(payment.getMessageIdHex(), approval.getMessageIdHex());
@@ -189,6 +189,35 @@ class SpeculativeSelectionTest {
         AppEngineSelection selection = select(speculating, parent, readerAt(serial.ledger, 1));
         assertThat(selection.barrier()).contains(PipelineBarrier.Reason.GOVERNANCE);
         assertThat(contents(speculating.pool)).as("nothing purged").contains(stale.getMessageIdHex());
+    }
+
+    /**
+     * A parent carrying a seq below its sender's durable floor (sender-seq enforcement off) makes the commit's floor
+     * purge reach that floor, which the parent's own seqs do not show; the scan must not speculate. Otherwise, with a
+     * limit of 2, the stale seq 75 takes a window slot and the scan misses the approval serial selection reaches.
+     */
+    @Test
+    void aParentBelowItsSendersDurableFloorIsNotSpeculatedAcross() throws Exception {
+        long now = System.currentTimeMillis() / 1_000;
+        Engine speculating = engine("sender-floor", new Accepting(true), new Fixed("fixed"), 2);
+        speculating.pool.add(signed(member, "orders", "floor", 100, now + 600));
+        speculating.engine.proposeTick();
+        speculating.awaitFinished(1);
+        assertThat(speculating.ledger.senderSeq(signed(member, "orders", "probe", 1, now + 600))).isEqualTo(100);
+
+        AppMessage low = signed(member, "orders", "low", 50, now + 600);
+        List<AppMessage> parentMessages = List.of(low);
+        AppBlock parent = new AppBlock(AppBlock.BLOCK_VERSION, CHAIN, 2, speculating.ledger.tipHash(), 0, new byte[0],
+                System.currentTimeMillis(), AppBlockCodec.messagesRoot(parentMessages), new byte[32], parentMessages,
+                member.publicKey(), FinalityCert.empty());
+        speculating.pool.add(low);
+        speculating.pool.add(signed(member, "orders", "stale", 75, now + 600));
+        speculating.pool.add(signed(member, "orders", "payment", 101, now + 600));
+        speculating.pool.add(signed(member, GovernedMembership.TOPIC, "approval", 102, now + 600));
+
+        AppEngineSelection selection = select(speculating, parent, committedReader(speculating.ledger));
+        assertThat(selection.barrier()).contains(PipelineBarrier.Reason.SENDER_FLOOR);
+        assertThat(selection.selected()).isEmpty();
     }
 
     /** Review item 7: an empty speculative selection means no speculation. */
@@ -382,7 +411,12 @@ class SpeculativeSelectionTest {
         };
     }
 
-    private record Engine(AppChainEngine engine, AppLedgerStore ledger, AppMsgPool pool) {
+    /** {@code finalized}: heights whose finished-height callback (and so its pool purges) has run. */
+    private record Engine(AppChainEngine engine, AppLedgerStore ledger, AppMsgPool pool, Set<Long> finalized) {
+        /** Waits until {@code height} is finished, not only durable: its pool purges have run. */
+        void awaitFinished(long height) throws InterruptedException {
+            MpfChainedCandidateTest.awaitTrue(() -> finalized.contains(height));
+        }
     }
 
     private Engine engine(String name, AppStateMachine machine, SequencerMode mode) {
@@ -422,8 +456,12 @@ class SpeculativeSelectionTest {
             return systemWorkReady;
         });
         // The runtime's finalized callback: its floor purge (AppLedgerRuntime.reconcilePoolAfterCommit).
-        engine.setOnBlockFinalized((block, hash) -> pool.commitFloors(AppMsgPool.commitFloorsOf(block.messages())));
-        return new Engine(engine, ledger, pool);
+        Set<Long> finalized = ConcurrentHashMap.newKeySet();
+        engine.setOnBlockFinalized((block, hash) -> {
+            pool.commitFloors(AppMsgPool.commitFloorsOf(block.messages()));
+            finalized.add(block.height());
+        });
+        return new Engine(engine, ledger, pool, finalized);
     }
 
     /** Admits everything; {@code optIn} is its D9 declaration. */

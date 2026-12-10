@@ -238,8 +238,9 @@ final class AppMsgPool {
     /**
      * ADR-069 D2a: without mutating anything, whether {@link #commitFloors} of a block whose floors are
      * {@code blockMax} ({@link #commitFloorsOf}) would remove {@code message}. It uses the block's own seq as the
-     * floor: a cached floor never exceeds the durable floor, which the block's highest seq of a sender it carries
-     * already exceeds, so the raised floor is the block's seq.
+     * floor. That is the raised floor only when the block's seq is not below the sender's durable floor (a cached
+     * floor never exceeds the durable one); the caller refuses to speculate otherwise
+     * ({@link PipelineBarrier.Reason#SENDER_FLOOR}).
      */
     static boolean purgedByCommitFloors(AppMessage message, Map<ByteBuffer, Long> blockMax) {
         if (blockMax.isEmpty() || message.getSenderSeq() <= 0 || message.getSender() == null

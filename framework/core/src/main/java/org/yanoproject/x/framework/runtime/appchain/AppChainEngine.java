@@ -1692,6 +1692,17 @@ public final class AppChainEngine implements AutoCloseable {
         // The parent's messages and what its commit's floor purge removes (the runtime's finalized callback) never
         // reach the serial window, so they are left out before the limits here too.
         Map<java.nio.ByteBuffer, Long> purgeFloors = AppMsgPool.commitFloorsOf(parent.messages());
+        // With sender-seq enforcement off a valid parent may carry a seq below its sender's durable floor; the
+        // commit's purge then reaches that floor, which the predicate below cannot see. Build serially instead.
+        for (AppMessage message : parent.messages()) {
+            Long parentMax = message.getSender() == null ? null
+                    : purgeFloors.get(java.nio.ByteBuffer.wrap(message.getSender()));
+            if (parentMax != null && AppLedgerStore.ordinarySeqDomain(message.getTopic())
+                    && parentMax < ledger.senderSeq(message)) {
+                return new SpeculativeSelection(List.of(), List.of(),
+                        Optional.of(PipelineBarrier.Reason.SENDER_FLOOR));
+            }
+        }
         List<AppMessage> candidates = pool.snapshotCandidates(maxBlockMessages, blockBytes,
                 System.currentTimeMillis() / 1000,
                 message -> !parentIds.contains(message.getMessageIdHex())

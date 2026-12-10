@@ -44,6 +44,12 @@ final class PipelineBarrier {
         TOPIC_REGISTRY("topic-registry"),
         /** D4.3 (r4): a membership handoff is pending, which the block's commit can activate (ADR-059 D8b). */
         HANDOFF("handoff"),
+        /**
+         * D2a: a sender's highest seq in the parent is below that sender's durable floor (possible with sender-seq
+         * enforcement off). The commit's floor purge then removes more than the parent's own seqs show, so the
+         * speculative window cannot reproduce the serial one.
+         */
+        SENDER_FLOOR("sender-floor"),
         /** D2a (r5): the serial selection would take a governance message, so the next block is built serially. */
         GOVERNANCE("governance"),
         /** D3a rule 1: the chained candidate could not take its read stamp without waiting, or a prune is pending. */
