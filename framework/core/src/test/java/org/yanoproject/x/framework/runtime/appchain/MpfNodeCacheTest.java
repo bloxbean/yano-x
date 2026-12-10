@@ -29,13 +29,13 @@ class MpfNodeCacheTest {
         byte[] key = hash(1);
         byte[] neighbour = key.clone();
         neighbour[31] ^= 1; // same hash code prefix bytes, one bit apart
-        durable.put(key, bytes("node-a"));
-        durable.put(neighbour, bytes("node-b"));
+        durable.put(key, branch(1));
+        durable.put(neighbour, branch(2));
         MpfNodeCache cache = new MpfNodeCache(durable, 1 << 20);
 
-        assertThat(cache.get(key)).isEqualTo(bytes("node-a"));
-        assertThat(cache.get(neighbour)).isEqualTo(bytes("node-b"));
-        assertThat(cache.get(key)).isEqualTo(bytes("node-a"));
+        assertThat(cache.get(key)).isEqualTo(branch(1));
+        assertThat(cache.get(neighbour)).isEqualTo(branch(2));
+        assertThat(cache.get(key)).isEqualTo(branch(1));
         assertThat(cache.get(hash(2))).isNull();
         assertThat(durable.reads.get()).as("only the two misses and the absent key reach the store").isEqualTo(3);
     }
@@ -47,27 +47,27 @@ class MpfNodeCacheTest {
         byte[] key = hash(3);
 
         assertThat(cache.get(key)).isNull();
-        durable.put(key, bytes("written-later"));
+        durable.put(key, branch(3));
 
-        assertThat(cache.get(key)).isEqualTo(bytes("written-later"));
+        assertThat(cache.get(key)).isEqualTo(branch(3));
     }
 
     @Test
     void noCallerCanChangeACachedNode() {
         CountingStore durable = new CountingStore();
         byte[] key = hash(4);
-        durable.put(key, bytes("original"));
+        durable.put(key, branch(4));
         MpfNodeCache cache = new MpfNodeCache(durable, 1 << 20);
 
         cache.get(key)[0] = 'X'; // the miss's own result
         cache.get(key)[0] = 'Y'; // a hit's result
-        byte[] committed = bytes("committed");
+        byte[] committed = branch(5);
         byte[] other = hash(5);
         cache.admitCommitted(other, committed);
         committed[0] = 'Z';
 
-        assertThat(cache.get(key)).isEqualTo(bytes("original"));
-        assertThat(cache.get(other)).isEqualTo(bytes("committed"));
+        assertThat(cache.get(key)).isEqualTo(branch(4));
+        assertThat(cache.get(other)).isEqualTo(branch(5));
     }
 
     @Test
@@ -77,7 +77,7 @@ class MpfNodeCacheTest {
         NodeStore clearingStore = new NodeStore() {
             @Override public byte[] get(byte[] hash) {
                 holder.get().clear(); // a prune finishes while this read is in flight
-                return bytes("swept-node");
+                return branch(6);
             }
             @Override public void put(byte[] hash, byte[] nodeBytes) { }
             @Override public void delete(byte[] hash) { }
@@ -85,7 +85,7 @@ class MpfNodeCacheTest {
         MpfNodeCache cache = new MpfNodeCache(clearingStore, 1 << 20);
         holder.set(cache);
 
-        assertThat(cache.get(key)).isEqualTo(bytes("swept-node"));
+        assertThat(cache.get(key)).isEqualTo(branch(6));
         assertThat(cache.contains(key)).isFalse();
         assertThat(cache.stats().admitted()).isZero();
     }
@@ -104,7 +104,7 @@ class MpfNodeCacheTest {
         List<byte[]> keys = new ArrayList<>();
         for (int i = 0; i < 4_000; i++) {
             byte[] key = hash(i);
-            durable.put(key, new byte[1 + random.nextInt(700)]);
+            durable.put(key, BRANCHES.get(random.nextInt(BRANCHES.size())));
             keys.add(key);
         }
         long bound = 128 * 1024;
@@ -133,11 +133,11 @@ class MpfNodeCacheTest {
     void aHotNodeSurvivesAStreamOfColdNodes() {
         CountingStore durable = new CountingStore();
         byte[] hot = hash(-1);
-        durable.put(hot, new byte[200]);
+        durable.put(hot, branch(7));
         List<byte[]> cold = new ArrayList<>();
         for (int i = 0; i < 20_000; i++) {
             byte[] key = hash(i);
-            durable.put(key, new byte[200]);
+            durable.put(key, BRANCHES.get(i % BRANCHES.size()));
             cold.add(key);
         }
         AtomicInteger hotReads = new AtomicInteger();
@@ -163,10 +163,10 @@ class MpfNodeCacheTest {
     void aNodeLargerThanASegmentIsServedButNotCached() {
         CountingStore durable = new CountingStore();
         byte[] key = hash(8);
-        durable.put(key, new byte[4_096]);
-        MpfNodeCache cache = new MpfNodeCache(durable, 64 * 1024); // 1 KiB per segment
+        durable.put(key, branch(16)); // a full branch
+        MpfNodeCache cache = new MpfNodeCache(durable, 16 * 1024); // 256 bytes per segment
 
-        assertThat(cache.get(key)).hasSize(4_096);
+        assertThat(cache.get(key)).isEqualTo(branch(16));
         assertThat(cache.contains(key)).isFalse();
         assertThat(cache.stats().bytes()).isZero();
     }
@@ -177,7 +177,7 @@ class MpfNodeCacheTest {
         List<byte[]> keys = new ArrayList<>();
         for (int i = 0; i < 3_000; i++) {
             byte[] key = hash(i);
-            durable.put(key, bytes("node-" + i + "-" + "x".repeat(i % 300)));
+            durable.put(key, BRANCHES.get(i % BRANCHES.size()));
             keys.add(key);
         }
         long bound = 256 * 1024;
@@ -253,6 +253,53 @@ class MpfNodeCacheTest {
                 .mapToLong(entry -> entry.getKey().length + entry.getValue().length
                         + MpfNodeCache.ENTRY_OVERHEAD_BYTES)
                 .sum();
+    }
+
+    @Test
+    void leafNodesAreNeverCached() {
+        CountingStore durable = new CountingStore();
+        byte[] leafKey = hash(9);
+        byte[] branchKey = hash(10);
+        durable.put(leafKey, leaf(9));
+        durable.put(branchKey, branch(10));
+        MpfNodeCache cache = new MpfNodeCache(durable, 1 << 20);
+
+        assertThat(cache.get(leafKey)).isEqualTo(leaf(9));
+        assertThat(cache.get(branchKey)).isEqualTo(branch(10));
+        cache.admitCommitted(hash(11), leaf(11));
+        cache.admitCommitted(hash(12), branch(12));
+
+        assertThat(cache.contains(leafKey)).as("a leaf read from the store").isFalse();
+        assertThat(cache.contains(hash(11))).as("a committed leaf").isFalse();
+        assertThat(cache.contains(branchKey)).isTrue();
+        assertThat(cache.contains(hash(12))).isTrue();
+        assertThat(MpfNodeCache.cacheable(new byte[0])).isFalse();
+        assertThat(MpfNodeCache.cacheable(bytes("not a node"))).isFalse();
+        for (int seed = 0; seed < 200; seed++) {
+            assertThat(MpfNodeCache.cacheable(leaf(seed))).isFalse();
+            assertThat(MpfNodeCache.cacheable(branch(seed))).isTrue();
+        }
+    }
+
+    /** Branch and extension nodes of varied sizes: roots of tries of 2 to 16 keys. */
+    private static final List<byte[]> BRANCHES = java.util.stream.IntStream.range(0, 120)
+            .mapToObj(MpfNodeCacheTest::branch).toList();
+
+    /** The root of a trie of 2 to 16 keys: a branch, or an extension above one. */
+    static byte[] branch(int seed) {
+        return root(2 + Math.floorMod(seed, 15), seed);
+    }
+
+    /** The root of a trie of one key: a leaf. */
+    static byte[] leaf(int seed) {
+        return root(1, seed);
+    }
+
+    private static byte[] root(int keys, int seed) {
+        CountingStore nodes = new CountingStore();
+        com.bloxbean.cardano.vds.mpf.MpfTrie trie = new com.bloxbean.cardano.vds.mpf.MpfTrie(nodes);
+        for (int i = 0; i < keys; i++) trie.put(bytes("key-" + seed + "-" + i), bytes("value-" + i));
+        return nodes.get(trie.getRootHash());
     }
 
     static byte[] hash(int seed) {

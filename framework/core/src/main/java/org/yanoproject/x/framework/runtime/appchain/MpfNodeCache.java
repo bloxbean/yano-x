@@ -1,6 +1,7 @@
 package org.yanoproject.x.framework.runtime.appchain;
 
 import com.bloxbean.cardano.vds.core.api.NodeStore;
+import com.bloxbean.cardano.vds.core.nibbles.Nibbles;
 
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
@@ -18,10 +19,11 @@ import java.util.concurrent.atomic.LongAdder;
  * A node-local, byte-bounded cache of committed MPF trie nodes that lives across blocks, read through by every trie the
  * MPF backend opens over its durable node store.
  *
- * <p>CCL stores an MPF node under its commitment, a Blake2b-256 hash that binds the node's content, and never rewrites
- * or deletes a node it wrote; only the backend's reachability pruning deletes nodes. So the bytes of a key never change
- * while it is stored, and a cached copy needs no invalidation on commit. The cache keeps that true by construction:</p>
+ * <p>CCL stores an MPF node under its hash and never deletes a node it wrote; only the backend's reachability pruning
+ * deletes nodes. The cache mirrors the store's current bytes for every key it holds:</p>
  * <ul>
+ *   <li>only branch and extension nodes are cached; leaf nodes are not cached, so the cache always mirrors the store's
+ *   current bytes for every key;</li>
  *   <li>it is filled only with what the durable store returned for the exact key asked for, or, through
  *   {@link #admitCommitted}, with nodes a block wrote, after the block's batch is durable;</li>
  *   <li>it never caches an absence, so a node written later is always seen;</li>
@@ -137,7 +139,7 @@ final class MpfNodeCache implements NodeStore {
         misses.increment();
         long startedAt = epoch.get();
         byte[] value = durable.get(hash);
-        if (value != null) {
+        if (value != null && cacheable(value)) {
             admit(key, value.clone(), startedAt);
         }
         return value;
@@ -148,7 +150,7 @@ final class MpfNodeCache implements NodeStore {
      * the committing thread while it still holds the backend's read lock, so no prune runs in between.
      */
     void admitCommitted(byte[] hash, byte[] value) {
-        if (maxBytes == 0) {
+        if (maxBytes == 0 || !cacheable(value)) {
             return;
         }
         admit(new Key(hash), value.clone(), epoch.get());
@@ -169,7 +171,7 @@ final class MpfNodeCache implements NodeStore {
             }
             Entry present = segment.map.putIfAbsent(key, entry);
             if (present != null) {
-                // The same key holds the same node (content-addressed): keep the cached one.
+                // Already cached from the store under this key: keep it.
                 present.referenced = true;
                 return;
             }
@@ -177,6 +179,43 @@ final class MpfNodeCache implements NodeStore {
             segment.bytes += entry.weight;
             admitted.increment();
             segment.evictTo(budget);
+        }
+    }
+
+    /**
+     * Whether {@code node} is a branch or an extension node, the only kinds cached; its kind is read the way CCL's
+     * {@code TrieEncoding.decode} reads it. Anything else, leaf nodes and anything unrecognised included, is not cached.
+     */
+    static boolean cacheable(byte[] node) {
+        if (node.length < 3) {
+            return false;
+        }
+        int head = node[0] & 0xFF;
+        if (head == 0x91) {
+            return true; // a 17-item array: a branch
+        }
+        if (head != 0x82) {
+            return false;
+        }
+        int item = node[1] & 0xFF;
+        if ((item & 0xE0) != 0x40) {
+            return false;
+        }
+        int length = item & 0x1F;
+        int offset = 2;
+        if (length == 24) {
+            length = node[2] & 0xFF;
+            offset = 3;
+        } else if (length > 24) {
+            return false;
+        }
+        if (length == 0 || offset + length > node.length) {
+            return false;
+        }
+        try {
+            return !Nibbles.unpackHP(Arrays.copyOfRange(node, offset, offset + length)).isLeaf;
+        } catch (RuntimeException unrecognised) {
+            return false;
         }
     }
 
