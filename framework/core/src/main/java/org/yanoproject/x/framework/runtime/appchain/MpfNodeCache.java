@@ -166,7 +166,7 @@ final class MpfNodeCache implements NodeStore {
     public byte[] get(byte[] hash) {
         Objects.requireNonNull(hash, "hash");
         if (maxBytes == 0) {
-            misses.increment(); // disabled: every read is a store read
+            misses.increment(); // disabled: exactly the store read the backend did before this cache existed
             return durable.get(hash);
         }
         Key key = new Key(hash);
@@ -180,7 +180,7 @@ final class MpfNodeCache implements NodeStore {
         }
         misses.increment();
         long startedAt = epoch.get();
-        byte[] value = committed.get(hash);
+        byte[] value = committed.get(key.bytes); // the key's own copy: what is read is what is admitted under it
         if (value != null && cacheable(value)) {
             admit(key, value, startedAt);
         }
