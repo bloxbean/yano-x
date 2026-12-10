@@ -38,10 +38,13 @@ import java.util.concurrent.atomic.LongAdder;
  * disables the cache and every read goes to the store.</p>
  */
 final class MpfNodeCache implements NodeStore {
-    /** Default bound, node-local ({@code state.mpf-node-cache.max-bytes}). */
+    /** Largest default bound, node-local ({@code state.mpf-node-cache.max-bytes}); see {@link #defaultMaxBytes()}. */
     static final long DEFAULT_MAX_BYTES = 256L * 1024 * 1024;
-    /** Estimated heap per entry beyond its key and value bytes: map entry, key object, two array headers. */
-    static final int ENTRY_OVERHEAD_BYTES = 96;
+    /**
+     * Estimated heap per entry beyond its key and value bytes: the map node, the entry and key objects, two array
+     * headers and the clock slot.
+     */
+    static final int ENTRY_OVERHEAD_BYTES = 136;
     private static final int SEGMENTS = 64;
     private static final MethodHandle CONCURRENT_READS = concurrentReadsHandle();
 
@@ -59,11 +62,23 @@ final class MpfNodeCache implements NodeStore {
     /** The node-local chain setting that bounds the cache, in bytes. */
     static final String MAX_BYTES_SETTING = "state.mpf-node-cache.max-bytes";
 
-    /** The configured bound: {@link #DEFAULT_MAX_BYTES} when unset; a malformed or negative value fails startup. */
+    /** The bound when the setting is unset: {@link #DEFAULT_MAX_BYTES}, or an eighth of the heap if that is less. */
+    static long defaultMaxBytes() {
+        return defaultMaxBytes(Runtime.getRuntime().maxMemory());
+    }
+
+    static long defaultMaxBytes(long maxHeapBytes) {
+        return Math.min(DEFAULT_MAX_BYTES, Math.max(0, maxHeapBytes / 8));
+    }
+
+    /**
+     * The configured bound, per chain: {@link #defaultMaxBytes()} when unset, an explicit value as given; a malformed
+     * or negative value fails startup.
+     */
     static long maxBytes(Map<String, String> settings) {
         String configured = settings.get(MAX_BYTES_SETTING);
         if (configured == null || configured.isBlank()) {
-            return DEFAULT_MAX_BYTES;
+            return defaultMaxBytes();
         }
         long value;
         try {

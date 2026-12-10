@@ -221,13 +221,24 @@ class MpfNodeCacheTest {
 
     @Test
     void readsItsBoundFromTheNodeLocalSetting() {
-        assertThat(MpfNodeCache.maxBytes(Map.of())).isEqualTo(MpfNodeCache.DEFAULT_MAX_BYTES);
+        assertThat(MpfNodeCache.maxBytes(Map.of())).isEqualTo(MpfNodeCache.defaultMaxBytes());
+        assertThat(MpfNodeCache.maxBytes(Map.of(MpfNodeCache.MAX_BYTES_SETTING, "1073741824")))
+                .as("an explicit value stays as given").isEqualTo(1L << 30);
         assertThat(MpfNodeCache.maxBytes(Map.of(MpfNodeCache.MAX_BYTES_SETTING, "0"))).isZero();
         assertThat(MpfNodeCache.maxBytes(Map.of(MpfNodeCache.MAX_BYTES_SETTING, " 1048576 "))).isEqualTo(1 << 20);
         assertThatThrownBy(() -> MpfNodeCache.maxBytes(Map.of(MpfNodeCache.MAX_BYTES_SETTING, "-1")))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> MpfNodeCache.maxBytes(Map.of(MpfNodeCache.MAX_BYTES_SETTING, "256MB")))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void theDefaultIsAnEighthOfTheHeapAtMost256MiB() {
+        assertThat(MpfNodeCache.defaultMaxBytes(16L << 30)).isEqualTo(256L << 20);
+        assertThat(MpfNodeCache.defaultMaxBytes(1L << 30)).as("a 1 GiB heap").isEqualTo(128L << 20);
+        assertThat(MpfNodeCache.defaultMaxBytes(512L << 20)).isEqualTo(64L << 20);
+        assertThat(MpfNodeCache.defaultMaxBytes()).isEqualTo(
+                Math.min(256L << 20, Runtime.getRuntime().maxMemory() / 8));
     }
 
     @Test

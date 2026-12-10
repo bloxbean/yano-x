@@ -315,7 +315,8 @@ public final class AppChainPropertyRegistry {
         definitions.add(bounded(AppChainPropertyKeys.STATE_MPF_NODE_CACHE_MAX_BYTES,
                 PropertyType.LONG, "268435456", 0L, null, PropertyScope.NODE_LOCAL,
                 ChangePolicy.RESTART_REQUIRED,
-                "Bytes of committed MPF trie nodes kept in memory across blocks; 0 disables the cache"));
+                "Bytes of committed MPF trie nodes kept in memory across blocks, per chain; unset, the default or "
+                        + "an eighth of the JVM heap if that is less; 0 disables the cache"));
         definitions.add(plain(AppChainPropertyKeys.ANCHOR_ENABLED, PropertyType.BOOLEAN,
                 "false", PropertyScope.CONSENSUS_SHARED, ChangePolicy.GOVERNED_ACTIVATION, true,
                 "Enable Cardano L1 anchoring"));

@@ -55,7 +55,7 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
     ) {
         this.ledger = Objects.requireNonNull(ledger, "ledger");
         this.durableNodes = Objects.requireNonNull(durableNodes, "durableNodes");
-        this.nodeCache = new MpfNodeCache(durableNodes, MpfNodeCache.DEFAULT_MAX_BYTES);
+        this.nodeCache = new MpfNodeCache(durableNodes, MpfNodeCache.defaultMaxBytes());
         this.identity = Objects.requireNonNull(identity, "identity");
         this.faults = Objects.requireNonNull(faults, "faults");
         if (!StateCommitmentProfiles.MPF.equals(identity.profile())) {
