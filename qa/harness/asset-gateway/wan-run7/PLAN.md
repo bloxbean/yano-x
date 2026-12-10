@@ -4,7 +4,8 @@ Status: **plan only. Nothing is built for the run, deployed or started.** The ru
 control master and the build decision under "Build".
 
 V1 (ADR-069 §9.2) measures M2: the leader builds N+1 on its execution lane while N is voted, and publishes it at N's
-commit when it is still exact. Members are unchanged.
+commit when it is still exact. Members are unchanged. V2, M3's `full` phase, is planned in `../wan-run8/PLAN.md` and
+runs after this run.
 
 ## The shadow rule (user's rule, binding)
 
