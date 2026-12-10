@@ -89,6 +89,14 @@ final class SpeculationCluster implements AutoCloseable {
     final List<List<TrackedBatch>> batches = List.of(new CopyOnWriteArrayList<>(), new CopyOnWriteArrayList<>(),
             new CopyOnWriteArrayList<>());
     final List<Closed> closeOrder = new CopyOnWriteArrayList<>();
+    /** Every batch creation and close per member, in order: {@code create:<order>[:lane]}, {@code close:<order>}. */
+    final List<List<String>> batchEvents = List.of(new CopyOnWriteArrayList<>(), new CopyOnWriteArrayList<>(),
+            new CopyOnWriteArrayList<>());
+    /** Envelopes a member relayed as they were (a stored envelope re-sent, never newly signed), per member. */
+    final List<List<AppMessage>> relayed = List.of(new CopyOnWriteArrayList<>(), new CopyOnWriteArrayList<>(),
+            new CopyOnWriteArrayList<>());
+    /** Per member: the voting-health gate (true = healthy). */
+    final AtomicBoolean[] healthy = {new AtomicBoolean(true), new AtomicBoolean(true), new AtomicBoolean(true)};
     /** Per member: height → nanoTime at which the block finalized there. */
     final List<Map<Long, Long>> finalizedAt = List.of(new ConcurrentHashMap<>(), new ConcurrentHashMap<>(),
             new ConcurrentHashMap<>());
@@ -173,7 +181,11 @@ final class SpeculationCluster implements AutoCloseable {
                 });
         engines[member].setWallClock(() -> System.currentTimeMillis() + clockOffset[member].get());
         engines[member].setSystemWorkProbe(() -> systemWorkPending.contains(member));
-        engines[member].setEnvelopeRelay(envelope -> deliverToOthers(member, envelope));
+        engines[member].setEnvelopeRelay(envelope -> {
+            relayed.get(member).add(envelope);
+            deliverToOthers(member, envelope);
+        });
+        engines[member].setVotingHealth(healthy[member]::get);
         engines[member].setOnBlockFinalized((block, hash) ->
                 finalizedAt.get(member).putIfAbsent(block.height(), System.nanoTime()));
     }
@@ -439,12 +451,14 @@ final class SpeculationCluster implements AutoCloseable {
         TrackedBatch(int member, long order) {
             this.member = member;
             this.order = order;
+            batchEvents.get(member).add("create:" + order + (createdOnLane ? ":lane" : ""));
         }
 
         @Override
         public void close() {
             if (isOwningHandle()) {
                 closeOrder.add(new Closed(member, Thread.currentThread().getName(), order, createdOnLane));
+                batchEvents.get(member).add("close:" + order);
             }
             super.close();
         }
@@ -494,6 +508,8 @@ final class SpeculationCluster implements AutoCloseable {
         volatile long engineSleepMs;
         volatile boolean divergeOnLane;
         volatile boolean divergeOnEngine;
+        /** Every execution on the engine thread fails (a local fault), while set. */
+        volatile boolean failOnEngine;
         volatile boolean optedIn = true;
         /** Runs at the start of every lane execution. */
         volatile Runnable onLane = () -> { };
@@ -523,6 +539,9 @@ final class SpeculationCluster implements AutoCloseable {
                     onLane.run();
                 } else {
                     engineExecutions.incrementAndGet();
+                    if (failOnEngine) {
+                        throw new IllegalStateException("injected local execution fault");
+                    }
                 }
                 long sleep = lane ? laneSleepMs : engineSleepMs;
                 if (sleep > 0) {

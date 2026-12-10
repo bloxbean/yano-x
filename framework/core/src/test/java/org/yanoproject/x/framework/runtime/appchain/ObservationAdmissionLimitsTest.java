@@ -127,6 +127,27 @@ class ObservationAdmissionLimitsTest {
         assertThat(pool.addAboveFloor(tick(2, 3, 115), 0)).isEqualTo(AppMsgPool.AddResult.ADDED);
     }
 
+    /**
+     * ADR-069 D6d (Codex 6): at publication a speculative child is rechecked against the pool with the serial sweep's
+     * own monotonic-clock predicate, so it never carries a tick that a serial drain would sweep, nor a message that
+     * left the pool. The check removes nothing.
+     */
+    @Test
+    void publicationRecheckSeesATickWhoseRetentionRanOut() {
+        AtomicLong time = new AtomicLong();
+        AppMsgPool pool = new AppMsgPool(16, 4, time::get);
+        AppMessage tick = tick(1, 1, 100);
+        AppMessage ordinary = message(2, 1, "orders", new byte[]{1});
+        assertThat(pool.add(tick)).isEqualTo(AppMsgPool.AddResult.ADDED);
+        assertThat(pool.add(ordinary)).isEqualTo(AppMsgPool.AddResult.ADDED);
+        assertThat(pool.firstUnselectable(List.of(tick, ordinary))).isNull();
+        time.addAndGet(60_000_000_000L); // the tick's retention has run out; nothing swept it yet
+        assertThat(pool.firstUnselectable(List.of(ordinary, tick))).isEqualTo(tick.getMessageIdHex());
+        assertThat(pool.size()).as("read-only").isEqualTo(2);
+        pool.remove(List.of(ordinary));
+        assertThat(pool.firstUnselectable(List.of(ordinary))).isEqualTo(ordinary.getMessageIdHex());
+    }
+
     private static AppMessage tick(int sender, long sequence, long anchor) {
         return message(sender, sequence, ObservationTopics.TICK,
                 new ObservationTick(1, ObservationAnchorType.VERIFIED_L1_SLOT, anchor).encode());

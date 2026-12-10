@@ -263,6 +263,28 @@ final class AppMsgPool {
     }
 
     /**
+     * ADR-069 D6d, read-only: the id of the first of {@code messages} that the serial selection could not take now,
+     * or null when it could take them all: one that is no longer pending, or an observation tick whose retention has
+     * run out by the same monotonic-clock predicate {@link #sweepExpired} uses (a serial drain would sweep it).
+     */
+    synchronized String firstUnselectable(List<AppMessage> messages) {
+        long monotonicNow = tickClock.getAsLong();
+        Set<String> retiredTicks = new HashSet<>();
+        for (TickEntry tick : ticksBySender.values()) {
+            if (monotonicNow - tick.retainedUntil() >= 0) {
+                retiredTicks.add(tick.messageId());
+            }
+        }
+        for (AppMessage message : messages) {
+            String id = message.getMessageIdHex();
+            if (!pending.containsKey(id) || retiredTicks.contains(id)) {
+                return id;
+            }
+        }
+        return null;
+    }
+
+    /**
      * Per-message serialized-envelope overhead beyond the body (message-id 32B,
      * sender 32B, auth proof 64B, chain-id, topic, seqs, CBOR framing). Used to
      * ESTIMATE the serialized block size so selection tracks the wire size, not

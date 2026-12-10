@@ -1072,6 +1072,13 @@ public final class AppChainEngine implements AutoCloseable {
             // finalizes, and never VOTE for a competing block.
             Optional<AppLedgerStore.PrepareVoteLock> existingLock =
                     ledger.prepareVoteLock(height);
+            if (currentView == 0 && existingLock.isPresent() && existingLock.get().view() == 0
+                    && publicationRecordNames(height, existingLock.get().blockHash())) {
+                // ADR-069 D6a: this leader's own speculative block, locked before a restart. Its record decides:
+                // the root and every D6d check again before its stored envelope is sent, or nothing and a timeout.
+                proposeUnderPublicationRecord(height);
+                return;
+            }
             if (existingLock.isPresent() && existingLock.get().view() > currentView) {
                 // This member already voted in a later view at this height (its view install was lost, or a resync
                 // restored the lock without it). It never leads a fresh value below that view: it times out like a
@@ -1131,8 +1138,8 @@ public final class AppChainEngine implements AutoCloseable {
                     return;
                 }
                 // ADR-069 D6 (M2): a speculative child of the block that just committed, if it is still exact.
-                if (publishSpeculation(height)) {
-                    return;
+                if (publishSpeculation(height) != Publication.BUILD_SERIALLY) {
+                    return; // published, or a closed gate stops this tick: nothing serial is built or signed
                 }
             }
 
@@ -1225,8 +1232,8 @@ public final class AppChainEngine implements AutoCloseable {
      *                    envelope, while unexpired, is re-sent instead of a newly signed one (D6a rule 3)
      * @param speculative true when the block's state root came from the lane, for the D9 recheck of a rejected round
      */
-    private void proposeApplied(AppBlock block, AppliedBlock applied, PublicationRecord record, boolean recorded,
-                                boolean speculative) {
+    private boolean proposeApplied(AppBlock block, AppliedBlock applied, PublicationRecord record, boolean recorded,
+                                   boolean speculative) {
         long height = block.height();
         byte[] blockHash;
         try {
@@ -1237,6 +1244,11 @@ public final class AppChainEngine implements AutoCloseable {
         PendingRound round = publishPendingRound(block, blockHash, applied, currentView);
         round.proposedHere = true;
         round.speculative = speculative;
+        if (!votingAllowed() || !votingHealthy()) {
+            // ADR-069 D6d: a gate that closed while the block executed. Nothing is written, locked or signed.
+            discardRound("gates");
+            return false;
+        }
         if (record != null && !recorded) {
             // ADR-069 D6a rule 1: durable before anything is signed or relayed.
             record.writeSync(ledger);
@@ -1268,15 +1280,20 @@ public final class AppChainEngine implements AutoCloseable {
         broadcastCertifiedVote(CertifiedConsensusCodec.Phase.PREPARE, round);
         maybePrepare();
         scheduleSpeculation(round);
+        return true;
     }
 
     /**
-     * ADR-069 D6a rule 3: the record's stored envelope, relayed again as it is, or null when it is missing, expired
-     * or cannot be relayed; the caller then signs a new envelope over the same bytes.
+     * ADR-069 D6a rule 3: the record's stored envelope (or the vote lock's, when it carries the same bytes), relayed
+     * again as it is, or null when it is missing, expired or cannot be relayed; the caller then signs a new envelope
+     * over the same bytes. Called only after the root check and the D6d rechecks have passed.
      */
     private AppMessage resendRecordedEnvelope(PublicationRecord record) {
         Consumer<AppMessage> relay = envelopeRelay;
         Optional<byte[]> stored = record.storedEnvelope();
+        if (stored.isEmpty()) {
+            stored = ledger.voteLockEnvelope(record.height()); // the record's own copy was not written yet
+        }
         if (relay == null || stored.isEmpty()) {
             return null;
         }
@@ -2082,6 +2099,9 @@ public final class AppChainEngine implements AutoCloseable {
             // the discard, as it was never handed over.
             speculative.task = SpeculativeTask.start(lane, () -> executeSpeculation(speculative));
             laneTask = speculative.task;
+            if (lane.isShutdown()) {
+                speculative.task.abandonIfNotStarted(); // close() stopped the lane between the submit and here
+            }
             heldSpeculation = speculative;
             held = true;
         } finally {
@@ -2184,11 +2204,12 @@ public final class AppChainEngine implements AutoCloseable {
      * plain serial apply path; the parallel block executor, when a node configures one, is never engaged on the lane.
      */
     private AppliedBlock executeSpeculation(HeldSpeculation held) {
+        // Before the hand-over: if this fails, the candidate is still the engine's, and its discard closes it.
+        AppBlockExecutionContext context = AppBlockExecutionContext.fromValidatedBlock(held.block);
         held.handedOver.set(true);
         long start = System.nanoTime();
         try {
-            AppliedBlock applied = applyOn(held.block, AppBlockExecutionContext.fromValidatedBlock(held.block),
-                    held.candidate);
+            AppliedBlock applied = applyOn(held.block, context, held.candidate);
             held.executionNanos = System.nanoTime() - start;
             speculationMetrics.built(held.executionNanos);
             return applied;
@@ -2267,14 +2288,14 @@ public final class AppChainEngine implements AutoCloseable {
      * @return true when a proposal went out; false when nothing was held or it was discarded, and the caller then
      *         builds serially, as without speculation
      */
-    private boolean publishSpeculation(long height) {
+    private Publication publishSpeculation(long height) {
         HeldSpeculation held = heldSpeculation;
         if (held == null) {
-            return false;
+            return Publication.BUILD_SERIALLY;
         }
         if (held.height != height || !Arrays.equals(held.parentHash, ledger.tipHash()) || !speculationActive()) {
             discardSpeculation(speculationActive() ? "parent" : "tripped", null);
-            return false;
+            return Publication.BUILD_SERIALLY;
         }
         heldSpeculation = null; // the engine takes it over
         long waitStart = System.nanoTime();
@@ -2292,7 +2313,7 @@ public final class AppChainEngine implements AutoCloseable {
                 log.warn("App-chain '{}': speculative execution of height {} failed (errorType={}); building it "
                         + "serially", config.chainId(), height, callbackFailureType(laneFailure));
             }
-            return false;
+            return Publication.BUILD_SERIALLY;
         }
         AppliedBlock serial = null;
         try {
@@ -2300,35 +2321,49 @@ public final class AppChainEngine implements AutoCloseable {
             if (recheck != null) {
                 speculationMetrics.discarded(recheck);
                 log.debug("Speculative block at height {} not published: {}", height, recheck);
-                return false;
+                // A closed gate stops the tick: a serial build would sign behind it.
+                return "gates".equals(recheck) ? Publication.STOP : Publication.BUILD_SERIALLY;
             }
-            AppliedBlock published;
-            boolean fromLane;
-            if (speculation == BlockSpeculation.SHADOW) {
+            boolean fromLane = speculation != BlockSpeculation.SHADOW;
+            if (!fromLane) {
+                // Capture what is compared, then release the child (its read stamp) before the serial candidate
+                // opens, so the serial execution never waits behind a pruner queued for the child's stamp.
+                byte[] speculativeRoot = applied.block.stateRoot().clone();
+                byte[] speculativeInputs = stagedSystemInputs(applied);
+                AppliedBlock lane = applied;
+                applied = null;
+                lane.close();
                 // The same bytes executed serially on the committed parent, at the normal point. The lane is idle.
                 serial = applyBlock(held.block);
-                if (sameExecution(serial, applied)) {
+                if (Arrays.equals(serial.block.stateRoot(), speculativeRoot)
+                        && Arrays.equals(stagedSystemInputs(serial), speculativeInputs)) {
                     speculationMetrics.hit();
                 } else {
                     speculationMetrics.divergence();
                     tripSpeculation("shadow: the speculative execution of height " + height
                             + " differs from its serial execution");
                 }
-                published = serial;
-                serial = null;
-                fromLane = false;
+                // D6d again after the serial execution, immediately before publication.
+                String fresh = freshnessRecheck(serial.block);
+                if (fresh != null) {
+                    speculationMetrics.discarded(fresh);
+                    return Publication.BUILD_SERIALLY;
+                }
             } else {
                 speculationMetrics.hit();
-                published = applied;
-                applied = null;
-                fromLane = true;
             }
-            // D2a: the removals the serial selection would have made, for messages still pooled.
-            selectionPrunes += pool.remove(held.deferredRemovals);
+            AppliedBlock published = fromLane ? applied : serial;
             AppBlock block = published.block;
             PublicationRecord record = new PublicationRecord(height, block.prevHash(),
                     AppBlockCodec.serialize(block), null);
-            proposeApplied(block, published, record, false, fromLane); // owns published from here on
+            // D2a: the removals the serial selection would have made, for messages still pooled.
+            selectionPrunes += pool.remove(held.deferredRemovals);
+            // Ownership moves to proposeApplied only now: until here, a failure closes it in the finally below.
+            applied = null;
+            serial = null;
+            if (!proposeApplied(block, published, record, false, fromLane)) {
+                return Publication.STOP;
+            }
             speculationMetrics.published(height);
             // D11, per block: when the build started relative to now, how long the lane executed, how long the
             // engine waited for it, and whether shadow's serial execution replaced the speculative result.
@@ -2337,12 +2372,38 @@ public final class AppChainEngine implements AutoCloseable {
                     TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - held.startedNanos),
                     TimeUnit.NANOSECONDS.toMillis(Math.max(0, held.executionNanos)),
                     TimeUnit.NANOSECONDS.toMillis(waitNanos));
-            return true;
+            return Publication.PUBLISHED;
         } finally {
             Throwable failure = closeQuietly(serial, closeQuietly(applied, null));
             if (failure != null) {
                 log.warn("Closing a speculative execution failed (errorType={})", callbackFailureType(failure));
             }
+        }
+    }
+
+    /** What {@link #publishSpeculation} did, and whether the tick may go on to build the height serially. */
+    private enum Publication {
+        /** The held child went out. */
+        PUBLISHED,
+        /** Nothing was held, or it was discarded: build serially, as without speculation. */
+        BUILD_SERIALLY,
+        /** A gate is closed (or closed during execution): nothing more this tick. */
+        STOP
+    }
+
+    /**
+     * D10 shadow: the canonical writes the block's system inputs stage at its commit (effect, observation and
+     * outcome rows), as RocksDB records them in a batch. Staged into a scratch batch only; nothing is written.
+     */
+    private byte[] stagedSystemInputs(AppliedBlock applied) {
+        try (WriteBatch scratch = new WriteBatch()) {
+            long height = applied.block.height();
+            ledger.stageFx(scratch, height, applied.systemInputs.effects());
+            ledger.stageObservations(scratch, height, applied.systemInputs.observations());
+            ledger.stageOutcomes(scratch, height, applied.systemInputs.outcomes());
+            return scratch.data();
+        } catch (org.rocksdb.RocksDBException failure) {
+            throw new IllegalStateException("Failed to stage system inputs for comparison", failure);
         }
     }
 
@@ -2358,27 +2419,6 @@ public final class AppChainEngine implements AutoCloseable {
         }
     }
 
-    /** D10 {@code shadow}: the two executions agree on the state root and on every staged system input. */
-    private static boolean sameExecution(AppliedBlock serial, AppliedBlock speculative) {
-        if (!Arrays.equals(serial.block.stateRoot(), speculative.block.stateRoot())) {
-            return false;
-        }
-        OutcomeKernel.Result serialOutcomes = serial.systemInputs.outcomes();
-        OutcomeKernel.Result speculativeOutcomes = speculative.systemInputs.outcomes();
-        if (serialOutcomes.records().size() != speculativeOutcomes.records().size()
-                || !Objects.equals(serialOutcomes.root(), speculativeOutcomes.root())
-                || !serialOutcomes.prunedHeights().equals(speculativeOutcomes.prunedHeights())) {
-            return false;
-        }
-        for (int index = 0; index < serialOutcomes.records().size(); index++) {
-            if (!Arrays.equals(serialOutcomes.records().get(index).encode(),
-                    speculativeOutcomes.records().get(index).encode())) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     /**
      * D6 and D6d: what a speculative or recorded block must still satisfy at publication, against the committed
      * parent; null when it may be published, else the reason it may not (a {@code discarded} label).
@@ -2390,6 +2430,30 @@ public final class AppChainEngine implements AutoCloseable {
      * own choices (timestamp, L1 reference) are judged by the rechecks its members will run: the forward and backward
      * clock bounds (the backward one at half the bound, Q2), TTL, and the L1 reference and window.</p>
      */
+    /**
+     * The time-sensitive part of D6d, run again after any serial execution and immediately before publication: no
+     * mandatory or result input became ready, both clock bounds (the backward one at half the bound, Q2), and TTL.
+     */
+    private String freshnessRecheck(AppBlock block) {
+        if (systemWorkPending()) {
+            return "system-work";
+        }
+        long now = wallClock.getAsLong();
+        if (block.timestamp() < timestampOf(tipBlock()) || block.timestamp() > now + maxForwardSkewMs) {
+            return "clock";
+        }
+        if (maxBackwardSkewMs > 0 && block.timestamp() < now - maxBackwardSkewMs / 2) {
+            return "age-out";
+        }
+        long nowSeconds = System.currentTimeMillis() / 1000;
+        for (AppMessage message : block.messages()) {
+            if (message.isExpired(nowSeconds)) {
+                return "ttl";
+            }
+        }
+        return null;
+    }
+
     private String publicationRecheck(AppBlock block, byte[] expectedParentRoot, boolean requirePooled) {
         long height = block.height();
         if (ledger.tipHeight() + 1 != height || !Arrays.equals(block.prevHash(), ledger.tipHash())) {
@@ -2414,26 +2478,14 @@ public final class AppChainEngine implements AutoCloseable {
         if (AppBlockCodec.serialize(block).length > freshProposalMaxBytes(height)) {
             return "size";
         }
-        if (systemWorkPending()) {
-            return "system-work";
+        String fresh = freshnessRecheck(block);
+        if (fresh != null) {
+            return fresh;
+        }
+        if (requirePooled && pool.firstUnselectable(block.messages()) != null) {
+            return "pool"; // gone from the pool, or an observation tick a serial drain would sweep now
         }
         AppBlock parent = tipBlock();
-        long now = wallClock.getAsLong();
-        if (block.timestamp() < timestampOf(parent) || block.timestamp() > now + maxForwardSkewMs) {
-            return "clock";
-        }
-        if (maxBackwardSkewMs > 0 && block.timestamp() < now - maxBackwardSkewMs / 2) {
-            return "age-out";
-        }
-        long nowSeconds = System.currentTimeMillis() / 1000;
-        for (AppMessage message : block.messages()) {
-            if (message.isExpired(nowSeconds)) {
-                return "ttl";
-            }
-            if (requirePooled && !pool.contains(message.getMessageIdHex())) {
-                return "pool";
-            }
-        }
         if (config.l1StabilityDepth() > 0) {
             L1RefValidator validator = l1RefValidator;
             L1RefVerdict verdict = validator != null
@@ -2495,10 +2547,31 @@ public final class AppChainEngine implements AutoCloseable {
         if (failure == null) {
             // Rule 4: the in-memory speculation is gone; execute the recorded bytes serially on the committed parent
             // and compare the root with the recorded header's before anything is signed.
-            AppliedBlock applied = applyBlock(block);
+            AppliedBlock applied;
+            try {
+                applied = applyBlock(block);
+            } catch (RuntimeException | Error executionFailure) {
+                rethrowIfJvmFatal(executionFailure);
+                // Rule 5: the record stays; this tick proposes nothing, and the deadline check below runs on every
+                // failed attempt, so the view still times out.
+                log.warn("Re-executing the recorded block at height {} failed (errorType={})", height,
+                        callbackFailureType(executionFailure));
+                recordUnpublishable(height, "execution");
+                return true;
+            }
             if (Arrays.equals(applied.block.stateRoot(), block.stateRoot())) {
-                proposeApplied(block, applied, record, true, false);
-                log.info("Proposed the recorded speculative block at height {} (publication record)", height);
+                // D6d again after the serial execution, before anything is signed or relayed.
+                String fresh = freshnessRecheck(block);
+                if (fresh != null) {
+                    applied.close();
+                    recordUnpublishable(height, fresh);
+                    return true;
+                }
+                if (proposeApplied(block, applied, record, true, false)) {
+                    log.info("Proposed the recorded speculative block at height {} (publication record)", height);
+                } else {
+                    recordUnpublishable(height, "gates");
+                }
                 return true;
             }
             applied.close();
@@ -2509,6 +2582,24 @@ public final class AppChainEngine implements AutoCloseable {
         }
         recordUnpublishable(height, failure);
         return true;
+    }
+
+    /**
+     * True when a publication record at {@code height} names the committed tip as its parent and carries the block
+     * whose hash is {@code blockHash}. An unreadable record counts as not naming it.
+     */
+    private boolean publicationRecordNames(long height, byte[] blockHash) {
+        byte[] stored = ledger.metaBytes(PublicationRecord.key(height));
+        if (stored == null) {
+            return false;
+        }
+        try {
+            PublicationRecord record = PublicationRecord.decode(stored);
+            return Arrays.equals(record.prevHash(), ledger.tipHash()) && Arrays.equals(AppBlockCodec.blockHash(
+                    AppBlockCodec.deserializeCanonical(record.block(), proposalMaxBytes)), blockHash);
+        } catch (RuntimeException undecodable) {
+            return false;
+        }
     }
 
     /**
@@ -2943,6 +3034,14 @@ public final class AppChainEngine implements AutoCloseable {
                 && pendingRound.view == block.view()
                 && Arrays.equals(pendingRound.blockHash, AppBlockCodec.blockHash(block))) {
             return; // already tracking this exact round (own proposal / re-gossip echo), ADR-068 D3 step 4
+        }
+        if (block.view() == 0 && currentView == 0 && pendingRound == null
+                && Arrays.equals(block.proposer(), signer.publicKey())
+                && publicationRecordNames(block.height(), AppBlockCodec.blockHash(block))) {
+            // ADR-069 D6a: an echo of this leader's own recorded block is never voted on as a member would; the
+            // record recovery rechecks it first.
+            proposeUnderPublicationRecord(block.height());
+            return;
         }
         // Authenticity: the envelope must be signed by the block's claimed
         // proposer — nobody can inject a block in another member's name
