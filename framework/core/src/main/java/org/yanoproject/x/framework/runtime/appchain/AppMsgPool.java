@@ -262,6 +262,11 @@ final class AppMsgPool {
         return pending.containsKey(messageIdHex);
     }
 
+    /** ADR-070 D5: the pending message with this id, or null. A read: nothing is removed. */
+    synchronized AppMessage get(String messageIdHex) {
+        return pending.get(messageIdHex);
+    }
+
     /**
      * ADR-069 D6d, read-only: the id of the first of {@code messages} that the serial selection could not take now,
      * or null when it could take them all: one that is no longer pending, or an observation tick whose retention has

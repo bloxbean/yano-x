@@ -41,6 +41,10 @@ final class ConsensusCodec {
                     4, 64, 16, MAX_PERSISTED_PROPOSAL_BYTES);
 
     static final String TOPIC_PROPOSE = "~consensus/propose";
+    /** ADR-070 D2: a proposal carrying the header, ordered message ids, sizes and auth digest, and inline inputs. */
+    static final String TOPIC_PROPOSE_COMPACT = "~consensus/propose-compact";
+    /** ADR-070 D8: a member that cannot rebuild a compact proposal asks its proposer for the full proposal. */
+    static final String TOPIC_NEED_FULL = "~consensus/need-full";
     /** ADR-068 D3: a recovered prepared value, re-proposed with its origin block bytes. */
     static final String TOPIC_REPROPOSE = "~consensus/repropose";
     static final String TOPIC_PREPARE = "~consensus/prepare";

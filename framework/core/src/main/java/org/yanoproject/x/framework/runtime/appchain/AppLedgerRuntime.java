@@ -275,6 +275,8 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     volatile Consumer<AppMessage> afterInboundSightingForTesting = ignored -> { };
     /** Tests only: inbound consensus messages this selects are kept back from the engine (never released). */
     private volatile java.util.function.Predicate<AppMessage> withheldConsensusForTesting = ignored -> false;
+    /** Tests only (ADR-070): inbound ordinary messages this selects never reach this node's pool or its relay. */
+    private volatile java.util.function.Predicate<AppMessage> droppedInboundForTesting = ignored -> false;
     protected volatile AppLedgerStore ledger;
     protected volatile AppChainEngine engine;
     private final AppStateMachine stateMachine;
@@ -1349,7 +1351,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             }
         }
         long bodyLimit = switch (topic == null ? "" : topic) {
-            case ConsensusCodec.TOPIC_PROPOSE -> config.proposalMaxBytes();
+            // ADR-070 D2: a compact proposal is never larger than its block; a need-full request is three fields.
+            case ConsensusCodec.TOPIC_PROPOSE, ConsensusCodec.TOPIC_PROPOSE_COMPACT -> config.proposalMaxBytes();
+            case ConsensusCodec.TOPIC_NEED_FULL -> CompactProposalCodec.MAX_NEED_FULL_BYTES;
             // ADR-068 D11: a re-proposal is the origin block (at most P) plus its NewView and framing, within P + 64
             // because fresh blocks leave the NewView reserve.
             case ConsensusCodec.TOPIC_REPROPOSE -> Math.max(
@@ -1434,6 +1438,11 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     protected final void withholdConsensusForTesting(Set<String> topics) {
         Set<String> withheld = Set.copyOf(topics);
         withheldConsensusForTesting = message -> withheld.contains(message.getTopic());
+    }
+
+    /** Tests only (ADR-070): inbound ordinary messages {@code which} selects are dropped before the pool. */
+    protected final void dropInboundForTesting(java.util.function.Predicate<AppMessage> which) {
+        droppedInboundForTesting = which;
     }
 
     int pruneBodiesBelowForTesting(long horizon) {
@@ -1689,6 +1698,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
      * released.
      */
     private void onInboundPooledMessage(AppMessage message) {
+        if (droppedInboundForTesting.test(message)) {
+            return;
+        }
         String messageIdHex = message.getMessageIdHex();
         if (seenMessageIds.contains(messageIdHex)) {
             duplicateCount.incrementAndGet();

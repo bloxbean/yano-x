@@ -64,6 +64,7 @@ import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.LongFunction;
 import java.util.function.LongPredicate;
 import java.util.function.LongSupplier;
@@ -114,6 +115,34 @@ public final class AppChainEngine implements AutoCloseable {
     static final long MAX_MIN_INTERVAL_MS = 600_000;
     /** Proposals for the height after the round in flight that one member holds at most. */
     private static final int MAX_NEXT_HEIGHT_PROPOSALS = 8;
+    /**
+     * ADR-070 D13, node-local, leader side: {@code full} (the default) sends today's full-body proposal; {@code compact}
+     * sends {@code ~consensus/propose-compact}. Every node accepts both formats at all times (I12); switch to
+     * {@code compact} only after every node runs a build that accepts it.
+     */
+    static final String PROPOSAL_FORMAT_SETTING = "block.proposal-format";
+    /** ADR-070 D8, node-local, member side: the gossip wait W, in percent of the round timeout (default 25). */
+    static final String GOSSIP_WAIT_PERCENT_SETTING = "block.compact.gossip-wait-percent";
+    static final int DEFAULT_GOSSIP_WAIT_PERCENT = 25;
+    /** ADR-070: how often a member looks again for the bodies a rebuild still misses. */
+    private static final long REBUILD_POLL_MS = 50;
+    /** ADR-070 I11: need-full answers remembered, so each (height, view, block) is answered at most once. */
+    private static final int MAX_NEED_FULL_ANSWERS = 64;
+    /** ADR-070 D13: this node sends compact proposals when it leads. */
+    private final boolean compactProposals;
+    /** ADR-070 D8: the gossip wait W in percent of the round timeout. */
+    private final int gossipWaitPercent;
+    /** ADR-070 D14: compact-proposal counters, read from any thread. */
+    private final CompactProposalMetrics compactMetrics = new CompactProposalMetrics();
+    /**
+     * ADR-070 D4, engine thread: the open height's compact proposal this member is rebuilding or has rebuilt; at most
+     * one per {@code (height, view)}. Null when none.
+     */
+    private CompactRound compactRound;
+    /** ADR-070 D8 and I10, engine thread: the {@code (height, view, block)} keys this member sent need-full for. */
+    private final Set<String> needFullSent = new LinkedHashSet<>();
+    /** ADR-070 D8 and I11, engine thread: the {@code (height, view, block)} keys this proposer answered. */
+    private final Set<String> needFullAnswered = new LinkedHashSet<>();
     private final boolean proposeOnCommit;
     private final long minIntervalMs;
     /** ADR-069 D10: node-local, read at start, excluded from every digest (off, shadow, leader or full). */
@@ -751,6 +780,8 @@ public final class AppChainEngine implements AutoCloseable {
         this.maxBackwardSkewMs = resolvedConsensus.profile().blockMaxBackwardSkewMs();
         this.speculation = BlockSpeculation.fromSettings(config.pluginSettings(), proposeOnCommit,
                 maxBackwardSkewMs);
+        this.compactProposals = parseProposalFormat(config);
+        this.gossipWaitPercent = parseGossipWaitPercent(config);
         this.consensusProfileGuard = new ConsensusProfileGuard(
                 resolvedConsensus.profile());
         this.consensusProfileGuard.verifyRetained(ledger, config.chainId());
@@ -879,6 +910,7 @@ public final class AppChainEngine implements AutoCloseable {
         status.put("leader", leaderFor(ledger.tipHeight() + 1, currentView));
         status.put("cutoverTargetHeight", cutoverTargetHeight);
         status.put("speculation", speculationStatus());
+        status.put("compactProposals", compactMetrics.snapshot(compactProposals ? "compact" : "full"));
         return status;
     }
 
@@ -906,6 +938,11 @@ public final class AppChainEngine implements AutoCloseable {
 
     SpeculationMetrics speculationMetrics() {
         return speculationMetrics;
+    }
+
+    /** ADR-070 D14: the compact-proposal counters. */
+    CompactProposalMetrics compactMetrics() {
+        return compactMetrics;
     }
 
     /**
@@ -1304,8 +1341,15 @@ public final class AppChainEngine implements AutoCloseable {
             record.writeSync(ledger);
         }
         blockInFlightHook.accept(block);
-        // Persist before signing: at most one prepare for this height/view.
-        ledger.putVoteLock(height, round.view, blockHash);
+        byte[] bytes = AppBlockCodec.serialize(block);
+        // Persist before signing: at most one prepare for this height/view. ADR-070 D10: a leader that may send a
+        // compact envelope (its format, or a recorded compact envelope it re-sends) writes its lock and the full bytes
+        // in one synced batch before the broadcast, so it can answer need-full after a restart.
+        if (compactProposals || recorded && recordedEnvelopeIsCompact(record)) {
+            ledger.putVoteLockWithValue(height, round.view, blockHash, null, bytes);
+        } else {
+            ledger.putVoteLock(height, round.view, blockHash);
+        }
         byte[] signature = signer.sign(certifiedVoteDigest(
                 CertifiedConsensusCodec.Phase.PREPARE, round));
         round.prepares.put(signer.publicKeyHex(), signature);
@@ -1313,7 +1357,7 @@ public final class AppChainEngine implements AutoCloseable {
         AppMessage proposalEnvelope = recorded ? resendRecordedEnvelope(record) : null;
         boolean resent = proposalEnvelope != null;
         if (!resent) {
-            proposalEnvelope = broadcast.apply(ConsensusCodec.TOPIC_PROPOSE, AppBlockCodec.serialize(block));
+            proposalEnvelope = sendProposal(block, bytes);
         }
         if (proposalEnvelope != null) {
             // Enables re-gossip of the partial round across timeouts/restarts.
@@ -1350,14 +1394,32 @@ public final class AppChainEngine implements AutoCloseable {
         }
         try {
             AppMessage envelope = ConsensusCodec.decodeEnvelope(stored.get());
-            if (!ConsensusCodec.TOPIC_PROPOSE.equals(envelope.getTopic()) || !record.sameBlock(envelope.getBody())
-                    || envelope.isExpired(System.currentTimeMillis() / 1000)) {
+            // ADR-070 §8: a stored compact envelope is the same block when it describes the recorded bytes exactly.
+            boolean sameBlock = ConsensusCodec.TOPIC_PROPOSE.equals(envelope.getTopic())
+                    ? record.sameBlock(envelope.getBody())
+                    : ConsensusCodec.TOPIC_PROPOSE_COMPACT.equals(envelope.getTopic())
+                    && CompactProposalCodec.describes(envelope.getBody(), record.block(), proposalMaxBytes);
+            if (!sameBlock || envelope.isExpired(System.currentTimeMillis() / 1000)) {
                 return null;
             }
             relay.accept(envelope);
             return envelope;
         } catch (RuntimeException undecodable) {
             return null;
+        }
+    }
+
+    /** ADR-070 §8: the envelope a recorded block would be re-sent with (D6a rule 3) is a compact one. */
+    private boolean recordedEnvelopeIsCompact(PublicationRecord record) {
+        Optional<byte[]> stored = record.storedEnvelope();
+        if (stored.isEmpty()) {
+            stored = ledger.voteLockEnvelope(record.height());
+        }
+        try {
+            return stored.isPresent() && ConsensusCodec.TOPIC_PROPOSE_COMPACT.equals(
+                    ConsensusCodec.decodeEnvelope(stored.get()).getTopic());
+        } catch (RuntimeException undecodable) {
+            return false;
         }
     }
 
@@ -1456,7 +1518,8 @@ public final class AppChainEngine implements AutoCloseable {
      */
     private void followerTimeoutTick(long height, boolean lockedAtHeight) {
         long now = System.currentTimeMillis();
-        boolean otherWork = lockedAtHeight || peerTimeoutAboveCurrentView() || systemWorkPending();
+        boolean otherWork = lockedAtHeight || peerTimeoutAboveCurrentView() || systemWorkPending()
+                || compactWorkPending(height);
         otherWorkObservedAt = otherWork ? (otherWorkObservedAt < 0 ? now : otherWorkObservedAt) : -1;
         boolean poolWork = pool.size() > 0;
         poolWorkObservedAt = poolWork ? (poolWorkObservedAt < 0 ? now : poolWorkObservedAt) : -1;
@@ -2102,8 +2165,15 @@ public final class AppChainEngine implements AutoCloseable {
     }
 
     private void startPreExecution(PendingRound round, HeldProposal held) {
+        // ADR-070 §8: a held compact proposal is pre-executed only once it is rebuilt from the pool and its inline
+        // envelopes, and D3's checks pass; its round still rebuilds it again against the envelope it judges.
+        boolean compact = ConsensusCodec.TOPIC_PROPOSE_COMPACT.equals(held.envelope().getTopic());
+        byte[] heldBytes = compact ? rebuildHeld(held.envelope()) : held.envelope().getBody();
+        if (heldBytes == null) {
+            return; // not rebuilt yet: tried again on the next event, and never counted as an attempt
+        }
         speculationMetrics.preExecutionAttempt();
-        AppBlock block = AppBlockCodec.deserializeCanonical(held.envelope().getBody(), proposalMaxBytes);
+        AppBlock block = AppBlockCodec.deserializeCanonical(heldBytes, proposalMaxBytes);
         long height = block.height();
         if (block.view() != 0 || block.justification().length != 0 || !block.cert().signatures().isEmpty()
                 || !HexUtil.encodeHexString(block.proposer()).equalsIgnoreCase(leaderFor(height, 0, round.blockHash))) {
@@ -2481,7 +2551,7 @@ public final class AppChainEngine implements AutoCloseable {
         record.writeSync(ledger);
         held.announced = true;
         prepareBuffer.hold(held.height, blockHash, held.parentHash); // D6b: members' early votes for it
-        AppMessage envelope = broadcast.apply(ConsensusCodec.TOPIC_PROPOSE, bytes);
+        AppMessage envelope = sendProposal(block, bytes); // ADR-070 §8: the record keeps the full bytes
         if (envelope != null) {
             // The relayed envelope joins the record (rule 3 re-sends it). Not synced: a lost copy only means a new
             // envelope is signed over the same bytes.
@@ -3278,6 +3348,13 @@ public final class AppChainEngine implements AutoCloseable {
             AppMessage envelope = ConsensusCodec.decodeEnvelope(locked.get());
             if (ConsensusCodec.TOPIC_PROPOSE.equals(envelope.getTopic())) {
                 proposal = AppBlockCodec.deserializeCanonical(envelope.getBody(), proposalMaxBytes);
+            } else if (ConsensusCodec.TOPIC_PROPOSE_COMPACT.equals(envelope.getTopic())) {
+                // ADR-070 D10: a compact vote lock keeps the full bytes it voted for, checked against its envelope.
+                byte[] value = ledger.metaBytes(AppLedgerStore.lockedValueKey(height));
+                if (value == null || !CompactProposalCodec.describes(envelope.getBody(), value, proposalMaxBytes)) {
+                    return null;
+                }
+                proposal = AppBlockCodec.deserializeCanonical(value, proposalMaxBytes);
             } else if (ConsensusCodec.TOPIC_REPROPOSE.equals(envelope.getTopic())) {
                 proposal = CertifiedConsensusCodec.decodeRepropose(envelope.getBody(), reproposeMaxBytes(height),
                         proposalMaxBytes).block();
@@ -3522,7 +3599,9 @@ public final class AppChainEngine implements AutoCloseable {
                 return;
             }
             switch (message.getTopic()) {
-                case ConsensusCodec.TOPIC_PROPOSE -> handleProposal(message);
+                case ConsensusCodec.TOPIC_PROPOSE -> handleProposal(message, message.getBody());
+                case ConsensusCodec.TOPIC_PROPOSE_COMPACT -> handleCompactProposal(message);
+                case ConsensusCodec.TOPIC_NEED_FULL -> handleNeedFull(message);
                 case ConsensusCodec.TOPIC_REPROPOSE -> handleRepropose(message);
                 case ConsensusCodec.TOPIC_PREPARE -> handlePrepare(message);
                 case ConsensusCodec.TOPIC_PREPARED -> handlePrepared(message);
@@ -3544,11 +3623,11 @@ public final class AppChainEngine implements AutoCloseable {
      * outcome except a live deferral (a rejection, an exhausted deferral, a vote with a serial execution) leaves no
      * pre-execution entry for its bytes, so none keeps its read stamp on an idle chain.
      */
-    private void handleProposal(AppMessage envelope) {
+    private void handleProposal(AppMessage envelope, byte[] blockBytes) {
         long deferrals = proposalDeferrals;
         authenticProposal = null;
         try {
-            judgeProposal(envelope);
+            judgeProposal(envelope, blockBytes);
         } finally {
             AppBlock judged = authenticProposal;
             authenticProposal = null;
@@ -3565,18 +3644,25 @@ public final class AppChainEngine implements AutoCloseable {
     /** Engine thread: the open-height proposal {@link #judgeProposal} found authentic, until it returns. */
     private AppBlock authenticProposal;
 
-    private void judgeProposal(AppMessage envelope) {
+    /**
+     * Today's proposal path. {@code blockBytes} is the full block: the envelope's body for {@code ~consensus/propose},
+     * or the block rebuilt from a compact envelope (ADR-070 D4 step 4), which is then the proposer's envelope: the
+     * one deferred, persisted with the vote lock and re-gossiped.
+     */
+    private void judgeProposal(AppMessage envelope, byte[] blockBytes) {
         long judgeStart = System.nanoTime();
-        if (envelope.getBody() == null || envelope.getBody().length == 0
-                || envelope.getBody().length > proposalMaxBytes) {
+        boolean compact = ConsensusCodec.TOPIC_PROPOSE_COMPACT.equals(envelope.getTopic());
+        // ADR-070 I9: for a compact envelope these limits apply to the rebuilt block, not to the compact body.
+        if (blockBytes == null || blockBytes.length == 0 || blockBytes.length > proposalMaxBytes) {
             oversizedProposalsRejected.incrementAndGet();
             log.warn("Proposal exceeds the v3 proposal byte budget ({} > {}) — rejecting",
-                    envelope.getBody() == null ? 0 : envelope.getBody().length,
-                    proposalMaxBytes);
+                    blockBytes == null ? 0 : blockBytes.length, proposalMaxBytes);
+            if (compact) {
+                compactMetrics.rejected("size");
+            }
             return;
         }
-        AppBlock block = AppBlockCodec.deserializeCanonical(
-                envelope.getBody(), proposalMaxBytes);
+        AppBlock block = AppBlockCodec.deserializeCanonical(blockBytes, proposalMaxBytes);
         if (!validBlockProfile(block, "Proposal", true)) {
             return;
         }
@@ -3584,6 +3670,9 @@ public final class AppChainEngine implements AutoCloseable {
 
         if (block.height() <= ledger.tipHeight()) {
             return; // already finalized
+        }
+        if (block.height() != expectedHeight && compact) {
+            return; // ADR-070: only the open height is rebuilt; the compact handler holds and defers the envelope
         }
         if (block.height() != expectedHeight) {
             // Ahead of our tip: our commit of height-1 may simply be in flight.
@@ -3607,10 +3696,13 @@ public final class AppChainEngine implements AutoCloseable {
         // prepare still fits its later re-proposal. Judged only at the open height: the membership of a later height
         // is final only once its parent commits (a governed change can take effect there).
         long freshLimit = freshProposalMaxBytes(block.height());
-        if (envelope.getBody().length > freshLimit) {
+        if (blockBytes.length > freshLimit) {
             oversizedProposalsRejected.incrementAndGet();
             log.warn("Proposal exceeds the fresh proposal limit ({} > {}) at height {} — rejecting",
-                    envelope.getBody().length, freshLimit, block.height());
+                    blockBytes.length, freshLimit, block.height());
+            if (compact) {
+                compactMetrics.rejected("fresh-limit");
+            }
             return;
         }
         if (!votingHealthy()) {
@@ -3815,13 +3907,21 @@ public final class AppChainEngine implements AutoCloseable {
             return;
         }
 
+        CompactRound rebuilt = compact ? compactRound : null;
         PendingRound round = publishPendingRound(block, blockHash, applied, block.view());
         try {
             blockInFlightHook.accept(block);
-            ledger.putVoteLock(block.height(), round.view, blockHash);
-            // Persist the original proposer-signed envelope for partial-round
-            // re-gossip (ADR 008.2 §2.3)
-            ledger.putVoteLockEnvelope(block.height(), ConsensusCodec.encodeEnvelope(envelope));
+            if (compact) {
+                // ADR-070 D10: the lock, the compact envelope and the full bytes in one synced batch, before the
+                // prepare leaves.
+                ledger.putVoteLockWithValue(block.height(), round.view, blockHash,
+                        ConsensusCodec.encodeEnvelope(envelope), blockBytes);
+            } else {
+                ledger.putVoteLock(block.height(), round.view, blockHash);
+                // Persist the original proposer-signed envelope for partial-round
+                // re-gossip (ADR 008.2 §2.3)
+                ledger.putVoteLockEnvelope(block.height(), ConsensusCodec.encodeEnvelope(envelope));
+            }
 
             byte[] signature = signer.sign(certifiedVoteDigest(
                     CertifiedConsensusCodec.Phase.PREPARE, round));
@@ -3830,6 +3930,9 @@ public final class AppChainEngine implements AutoCloseable {
             log.info("Prepared app block: height={}, view={}, hash={}", block.height(),
                     block.view(),
                     HexUtil.encodeHexString(blockHash));
+            if (rebuilt != null && rebuilt.height == block.height() && Arrays.equals(rebuilt.blockHash, blockHash)) {
+                compactMetrics.prepared(block.height(), System.nanoTime() - rebuilt.arrivedNanos);
+            }
             if (releasedHeldProposals.remove(envelope.getMessageIdHex())) {
                 speculationMetrics.heldHit();
             }
@@ -3847,6 +3950,486 @@ public final class AppChainEngine implements AutoCloseable {
                 throw runtime;
             }
             throw new IllegalStateException("Failed to handle app-chain proposal", failure);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // ADR-070: compact proposals (D2–D11)
+    // ------------------------------------------------------------------
+
+    /** ADR-070 D4: a member's rebuild of one compact proposal at the open height. */
+    private enum CompactState {
+        /** Bodies are missing; the member looks again as gossip delivers them, then asks for the full proposal. */
+        WAITING,
+        /** Only a full proposal can complete it (an auth-digest mismatch): no more lookups. */
+        WAITING_FULL,
+        /** Rebuilt; the unchanged proposal path runs on the bytes (or deferred them, and runs again on the retry). */
+        REBUILT,
+        /** The compact proposal or its rebuilt block was rejected: no vote on it. */
+        REJECTED
+    }
+
+    /**
+     * ADR-070 D4: the open height's compact proposal this member is rebuilding. Bound to one signed envelope: the
+     * rebuilt bytes are the block that envelope describes (I1), and they are judged only with that envelope.
+     */
+    private static final class CompactRound {
+        final AppMessage envelope;
+        final String envelopeId;
+        final long height;
+        final long view;
+        final byte[] blockHash;
+        final CompactRebuilder rebuilder;
+        final long arrivedAtMs = System.currentTimeMillis();
+        final long arrivedNanos = System.nanoTime();
+        CompactState state = CompactState.WAITING;
+        byte[] rebuiltBytes;
+        boolean needFullSent;
+        boolean polling;
+        boolean firstLookupRecorded;
+
+        CompactRound(AppMessage envelope, CompactProposalCodec.Compact compact, byte[] blockHash) {
+            this.envelope = envelope;
+            this.envelopeId = envelope.getMessageIdHex();
+            this.height = compact.header().height();
+            this.view = compact.header().view();
+            this.blockHash = blockHash;
+            this.rebuilder = new CompactRebuilder(compact);
+        }
+    }
+
+    /**
+     * ADR-070 D4 on {@code ~consensus/propose-compact}: the checks that need no bodies (step 1, read-only but for
+     * today's certified-view install), the messages root over the ids (step 2), then the rebuild (step 3), and on the
+     * rebuilt bytes today's unchanged proposal path (step 4). A compact proposal for {@code tip + 2} goes to the #155
+     * hold as a full one does.
+     */
+    private void handleCompactProposal(AppMessage envelope) {
+        byte[] body = envelope.getBody();
+        if (body == null || body.length == 0 || body.length > proposalMaxBytes) {
+            oversizedProposalsRejected.incrementAndGet();
+            log.warn("Compact proposal exceeds the v3 proposal byte budget — rejecting");
+            compactMetrics.rejected("size");
+            return;
+        }
+        CompactProposalCodec.Compact compact;
+        try {
+            compact = CompactProposalCodec.decode(body, proposalMaxBytes);
+        } catch (IllegalArgumentException malformed) {
+            log.warn("Compact proposal is not a bounded canonical encoding — rejecting");
+            compactMetrics.rejected("decode");
+            return;
+        }
+        AppBlock header = compact.header();
+        if (!validBlockProfile(header, "Compact proposal", true)
+                || compact.messageCount() > config.maxBlockMessages()) {
+            compactMetrics.rejected("profile");
+            return;
+        }
+        long expected = ledger.tipHeight() + 1;
+        if (header.height() < expected) {
+            return; // already finalized
+        }
+        if (header.height() != expected) {
+            if (header.height() == expected + 1 && Arrays.equals(header.proposer(), envelope.getSender())
+                    && !Arrays.equals(header.proposer(), signer.publicKey()) && leadsHeldHeight(header)) {
+                holdNextHeightProposal(header, envelope); // #155, as for a full proposal (D11)
+                maybePreExecute();
+            }
+            deferProposal(envelope, header, "ahead of local tip (expected " + expected + ")");
+            return;
+        }
+        byte[] blockHash = AppBlockCodec.blockHash(header);
+        if (pendingRound != null && pendingRound.block.height() == header.height()
+                && pendingRound.view == header.view() && Arrays.equals(pendingRound.blockHash, blockHash)) {
+            return; // the echo guard: already tracking this exact round
+        }
+        CompactRound current = compactRound;
+        if (current != null && current.height == header.height() && current.view == header.view()) {
+            // D4: one rebuild per (height, view). The same envelope again (a deferral's retry, a re-gossip) resumes it.
+            if (current.envelopeId.equals(envelope.getMessageIdHex())) {
+                if (current.state == CompactState.REBUILT) {
+                    judgeRebuilt(current);
+                } else if (current.state == CompactState.WAITING) {
+                    attemptRebuild(current);
+                }
+            }
+            return;
+        }
+        if (header.view() == 0 && currentView == 0 && pendingRound == null
+                && Arrays.equals(header.proposer(), signer.publicKey())
+                && publicationRecordNames(header.height(), blockHash)) {
+            proposeUnderPublicationRecord(header.height()); // ADR-069 D6a: an echo of this leader's recorded block
+            return;
+        }
+        long deferrals = proposalDeferrals;
+        String refused = compactHeaderRefusal(envelope, header);
+        if (refused != null) {
+            if (proposalDeferrals == deferrals) {
+                compactMetrics.rejected(refused);
+            }
+            return;
+        }
+        if (!compact.rootMatchesIds()) {
+            log.warn("Compact proposal messages-root mismatch at height {} — rejecting", header.height());
+            compactMetrics.rejected("messages-root");
+            return;
+        }
+        if (current != null) {
+            endCompactRound(current); // another height or view: that rebuild has ended
+        }
+        CompactRound round = new CompactRound(envelope, compact, blockHash);
+        compactRound = round;
+        compactMetrics.received();
+        // D4: the prepares, commits and prepared certificate other members send for this block while it is rebuilt.
+        prepareBuffer.holdForRebuild(round.height, blockHash, ledger.tipHash());
+        attemptRebuild(round);
+    }
+
+    /**
+     * D4 step 1: the checks of today's proposal path that need no bodies, in its order. Null when the compact proposal
+     * is eligible at the open height in the current view; otherwise a fixed reason (a deferral is {@code "deferred"}).
+     * Running them again in step 4 is harmless.
+     */
+    private String compactHeaderRefusal(AppMessage envelope, AppBlock header) {
+        if (!Arrays.equals(header.proposer(), envelope.getSender())) {
+            log.warn("Compact proposal envelope sender does not match the block proposer — rejecting");
+            return "sender";
+        }
+        if (header.view() > currentView + maxFutureViewLead) {
+            return "view";
+        }
+        if (header.view() == 0 && usesCustomSequencerMode()) {
+            SequencerMode.ProposalEligibility eligibility =
+                    sequencerMode.checkProposal(header.proposer(), header.height());
+            if (eligibility == SequencerMode.ProposalEligibility.DEFER) {
+                deferProposal(envelope, header, "custom sequencer is not ready");
+                return "deferred";
+            }
+            if (eligibility == SequencerMode.ProposalEligibility.REJECT) {
+                return "leader";
+            }
+        } else if (!HexUtil.encodeHexString(header.proposer()).equalsIgnoreCase(
+                leaderFor(header.height(), header.view()))) {
+            log.warn("Compact proposal at height {} view {} is not from the deterministic leader — rejecting",
+                    header.height(), header.view());
+            return "leader";
+        }
+        if (!Arrays.equals(header.prevHash(), ledger.tipHash())) {
+            return "prev-hash";
+        }
+        if (!Arrays.equals(header.consensusContextDigest(), consensusContextProvider.apply(header.height()))) {
+            return "context";
+        }
+        if (header.view() > currentView && header.justification().length > 0) {
+            try {
+                CertifiedConsensusCodec.NewViewCertificate certificate =
+                        CertifiedConsensusCodec.decodeNewView(header.justification());
+                if (validateNewView(certificate)) {
+                    installNewView(certificate, header.justification()); // unchanged certified-view install
+                }
+            } catch (RuntimeException malformedOrConflicting) {
+                return "justification";
+            }
+        }
+        if (header.view() != currentView
+                || header.view() == 0 && header.justification().length != 0
+                || header.view() > 0 && header.justification().length == 0) {
+            return "view";
+        }
+        if (header.view() > 0 && !freshValueAdmitted(header)) {
+            return "prepared-value";
+        }
+        if (header.timestamp() < timestampOf(tipBlock())) {
+            return "timestamp";
+        }
+        if (header.timestamp() > wallClock.getAsLong() + maxForwardSkewMs) {
+            deferProposal(envelope, header, "timestamp ahead of the local clock");
+            return "deferred";
+        }
+        return null;
+    }
+
+    /** D5: the member's own durable copy of the block it locked at {@code height}, by message id; a candidate only. */
+    private Function<byte[], AppMessage> durableSource(long height) {
+        Map<String, AppMessage> byId = new HashMap<>();
+        byte[] locked = ledger.metaBytes(AppLedgerStore.lockedValueKey(height));
+        if (locked != null) {
+            try {
+                for (AppMessage message : AppBlockCodec.deserializeCanonical(locked, proposalMaxBytes).messages()) {
+                    byId.put(message.getMessageIdHex(), message);
+                }
+            } catch (RuntimeException undecodable) {
+                // Not a source: the rebuild looks elsewhere.
+            }
+        }
+        return id -> byId.isEmpty() ? null : byId.get(HexUtil.encodeHexString(id));
+    }
+
+    /** D5 steps 1–3: durable copies, then the pool (read only); inline envelopes are held from the start. */
+    private void attemptRebuild(CompactRound round) {
+        CompactRebuilder.Result result = round.rebuilder.attempt(List.of(durableSource(round.height),
+                id -> pool.get(HexUtil.encodeHexString(id))));
+        if (!round.firstLookupRecorded && result.outcome() != CompactRebuilder.Outcome.INVALID) {
+            round.firstLookupRecorded = true;
+            compactMetrics.firstLookup(round.height, round.view, round.rebuilder.compact().messageCount(),
+                    round.rebuilder.missingAtFirstLookup(), round.rebuilder.missingBytesAtFirstLookup());
+        }
+        switch (result.outcome()) {
+            case COMPLETE -> {
+                round.state = CompactState.REBUILT;
+                round.rebuiltBytes = result.bytes();
+                compactMetrics.rebuilt(round.height, round.rebuilder.missingAtFirstLookup(),
+                        System.nanoTime() - round.arrivedNanos);
+                judgeRebuilt(round);
+            }
+            case MISSING -> pollRebuild(round);
+            case AUTH_MISMATCH -> {
+                // D3: some held body's signature bytes differ from the proposal's: only the full proposal will do.
+                round.state = CompactState.WAITING_FULL;
+                compactMetrics.authDigestMismatch();
+                log.info("Compact proposal at height {} view {}: auth digest differs from the held bodies — asking "
+                        + "for the full proposal", round.height, round.view);
+                sendNeedFull(round);
+                pollRebuild(round);
+            }
+            case INVALID -> {
+                round.state = CompactState.REJECTED;
+                compactMetrics.rejected(result.reason());
+                prepareBuffer.release(round.height, round.blockHash);
+                log.warn("Compact proposal at height {} view {} is inconsistent ({}) — not voting", round.height,
+                        round.view, result.reason());
+            }
+        }
+    }
+
+    /**
+     * D4 step 4: today's {@code handleProposal} on the rebuilt bytes, with the compact envelope as the proposer's. A
+     * deferral keeps the bytes for its retry; a rejection ends the rebuild without a vote.
+     */
+    private void judgeRebuilt(CompactRound round) {
+        long deferrals = proposalDeferrals;
+        handleProposal(round.envelope, round.rebuiltBytes);
+        if (compactRound == round && proposalDeferrals == deferrals) {
+            round.state = CompactState.REJECTED;
+            compactMetrics.rejected("judged");
+            prepareBuffer.release(round.height, round.blockHash);
+        }
+    }
+
+    /** D8: looks for the missing bodies every {@link #REBUILD_POLL_MS}; after W, asks for the full proposal once. */
+    private void pollRebuild(CompactRound round) {
+        if (round.polling) {
+            return;
+        }
+        round.polling = true;
+        scheduleRebuildPoll(round);
+    }
+
+    private void scheduleRebuildPoll(CompactRound round) {
+        try {
+            executor.schedule(() -> {
+                try {
+                    rebuildPoll(round);
+                } catch (Throwable failure) {
+                    rethrowIfJvmFatal(failure);
+                    log.warn("Compact rebuild at height {} failed (errorType={})", round.height,
+                            callbackFailureType(failure));
+                }
+            }, REBUILD_POLL_MS, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException stopping) {
+            // The engine is stopping.
+        }
+    }
+
+    private void rebuildPoll(CompactRound round) {
+        reconcileWithDurableTip();
+        if (compactRound != round || round.state != CompactState.WAITING
+                && round.state != CompactState.WAITING_FULL) {
+            return;
+        }
+        if (ledger.tipHeight() + 1 != round.height || currentView != round.view) {
+            endCompactRound(round); // its view or height ended: no vote on it (I6)
+            return;
+        }
+        if (round.state == CompactState.WAITING) {
+            attemptRebuild(round);
+        }
+        if (compactRound == round && round.state == CompactState.WAITING && !round.needFullSent
+                && System.currentTimeMillis() - round.arrivedAtMs >= gossipWaitMs()) {
+            sendNeedFull(round);
+        }
+        if (compactRound == round && (round.state == CompactState.WAITING
+                || round.state == CompactState.WAITING_FULL)) {
+            scheduleRebuildPoll(round);
+        }
+    }
+
+    /** D8: W, a fixed fraction of the current round timeout, counted from the compact proposal's arrival. */
+    private long gossipWaitMs() {
+        long timeout = currentRoundTimeoutMs();
+        return timeout > Long.MAX_VALUE / 100 ? timeout / 100 * gossipWaitPercent : timeout * gossipWaitPercent / 100;
+    }
+
+    /** D8 and I10: one flooded {@code ~consensus/need-full} per {@code (height, view, blockHash)}. */
+    private void sendNeedFull(CompactRound round) {
+        round.needFullSent = true;
+        CompactProposalCodec.NeedFull request =
+                new CompactProposalCodec.NeedFull(round.height, round.view, round.blockHash);
+        if (!needFullSent.add(request.key())) {
+            return;
+        }
+        if (!votingAllowed()) {
+            return;
+        }
+        broadcast.apply(ConsensusCodec.TOPIC_NEED_FULL, CompactProposalCodec.encodeNeedFull(request));
+        compactMetrics.needFullSent(round.height);
+        log.info("Compact proposal at height {} view {}: {} bodies still missing — asked for the full proposal",
+                round.height, round.view, round.rebuilder.compact().messageCount() - round.rebuilder.held());
+    }
+
+    /** The rebuild ended without a round: its early votes go, and the pacemaker no longer counts it. */
+    private void endCompactRound(CompactRound round) {
+        if (compactRound == round) {
+            compactRound = null;
+        }
+        prepareBuffer.release(round.height, round.blockHash);
+    }
+
+    /**
+     * A round opened at {@code height}: the rebuild there has ended. When it opened on the rebuild's block before the
+     * rebuild completed, a full proposal completed it (D4 step 3, the fallback).
+     */
+    private void compactRoundOpened(long height, byte[] blockHash) {
+        CompactRound round = compactRound;
+        if (round == null || round.height != height) {
+            return;
+        }
+        compactRound = null;
+        if (Arrays.equals(round.blockHash, blockHash)) {
+            if (round.state == CompactState.WAITING || round.state == CompactState.WAITING_FULL) {
+                compactMetrics.completedByFull(height);
+            }
+            // The round's own replay takes this block's early votes.
+        } else {
+            prepareBuffer.release(round.height, round.blockHash);
+        }
+    }
+
+    /** D8 and I6: an eligible compact proposal not yet rebuilt is pacemaker work until its view ends. */
+    private boolean compactWorkPending(long height) {
+        CompactRound round = compactRound;
+        return round != null && round.height == height && round.view == currentView
+                && (round.state == CompactState.WAITING || round.state == CompactState.WAITING_FULL);
+    }
+
+    /**
+     * D8 and I11, the proposer: the first valid need-full for a block this node proposed and still holds in full (its
+     * open round, its vote lock's full bytes, or its ADR-069 publication record) is answered with today's full
+     * {@code ~consensus/propose} over the same bytes, once per {@code (height, view, blockHash)}.
+     */
+    private void handleNeedFull(AppMessage envelope) {
+        CompactProposalCodec.NeedFull request = CompactProposalCodec.decodeNeedFull(envelope.getBody());
+        if (Arrays.equals(envelope.getSender(), signer.publicKey())) {
+            return;
+        }
+        long tip = ledger.tipHeight();
+        if (request.height() <= tip || request.height() > tip + 2) {
+            return;
+        }
+        compactMetrics.needFullReceived();
+        String key = request.key();
+        if (needFullAnswered.contains(key)) {
+            return; // answered once already (Q10)
+        }
+        byte[] bytes = fullBytesProposedHere(request);
+        if (bytes == null) {
+            return;
+        }
+        needFullAnswered.add(key);
+        while (needFullAnswered.size() > MAX_NEED_FULL_ANSWERS) {
+            needFullAnswered.remove(needFullAnswered.iterator().next());
+        }
+        broadcast.apply(ConsensusCodec.TOPIC_PROPOSE, bytes);
+        compactMetrics.needFullAnswered(request.height(), bytes.length);
+        log.info("Answered need-full at height {} view {} with the full proposal ({} bytes)", request.height(),
+                request.view(), bytes.length);
+    }
+
+    /** The full bytes of the block {@code request} names, when this node proposed it and still holds it. */
+    private byte[] fullBytesProposedHere(CompactProposalCodec.NeedFull request) {
+        PendingRound round = pendingRound;
+        if (round != null && round.proposedHere && round.block.height() == request.height()
+                && round.block.view() == request.view() && Arrays.equals(round.blockHash, request.blockHash())
+                && Arrays.equals(round.block.proposer(), signer.publicKey())) {
+            return AppBlockCodec.serialize(round.block);
+        }
+        byte[] locked = ledger.metaBytes(AppLedgerStore.lockedValueKey(request.height()));
+        if (ownBlock(locked, request)) {
+            return locked;
+        }
+        try {
+            Optional<PublicationRecord> record = PublicationRecord.read(ledger, request.height());
+            if (record.isPresent() && ownBlock(record.get().block(), request)) {
+                return record.get().block();
+            }
+        } catch (RuntimeException undecodable) {
+            // Not held.
+        }
+        return null;
+    }
+
+    private boolean ownBlock(byte[] bytes, CompactProposalCodec.NeedFull request) {
+        if (bytes == null) {
+            return false;
+        }
+        try {
+            AppBlock block = AppBlockCodec.deserializeCanonical(bytes, proposalMaxBytes);
+            return block.height() == request.height() && block.view() == request.view()
+                    && block.cert().signatures().isEmpty() && Arrays.equals(block.proposer(), signer.publicKey())
+                    && Arrays.equals(AppBlockCodec.blockHash(block), request.blockHash());
+        } catch (RuntimeException undecodable) {
+            return false;
+        }
+    }
+
+    /**
+     * Sends a fresh proposal of {@code block} ({@code bytes} its canonical form) in this node's format (D13): the
+     * compact form when it is configured and smaller than the block (D2), else today's full proposal. The leader
+     * prefills every message its own pool does not hold: the L1 inputs and observation results it built for this
+     * block, and anything else members cannot have from gossip (D12).
+     */
+    private AppMessage sendProposal(AppBlock block, byte[] bytes) {
+        if (!compactProposals) {
+            return broadcast.apply(ConsensusCodec.TOPIC_PROPOSE, bytes);
+        }
+        long[] prefilledBytes = {0};
+        byte[] compactBody = CompactProposalCodec.encode(block, message -> {
+            boolean inline = !pool.contains(message.getMessageIdHex());
+            if (inline) {
+                prefilledBytes[0] += CompactProposalCodec.envelopeSize(message);
+            }
+            return inline;
+        });
+        if (compactBody.length >= bytes.length) {
+            compactMetrics.formatFallback();
+            return broadcast.apply(ConsensusCodec.TOPIC_PROPOSE, bytes);
+        }
+        AppMessage envelope = broadcast.apply(ConsensusCodec.TOPIC_PROPOSE_COMPACT, compactBody);
+        compactMetrics.sent(block.height(), block.view(), block.messages().size(), compactBody.length,
+                prefilledBytes[0], bytes.length);
+        return envelope;
+    }
+
+    /** ADR-070: a held compact proposal's full bytes, rebuilt from the pool and its inline envelopes; or null. */
+    private byte[] rebuildHeld(AppMessage envelope) {
+        try {
+            CompactProposalCodec.Compact compact = CompactProposalCodec.decode(envelope.getBody(), proposalMaxBytes);
+            CompactRebuilder.Result result = new CompactRebuilder(compact).attempt(
+                    List.of(id -> pool.get(HexUtil.encodeHexString(id))));
+            return result.outcome() == CompactRebuilder.Outcome.COMPLETE ? result.bytes() : null;
+        } catch (RuntimeException invalid) {
+            return null;
         }
     }
 
@@ -4539,6 +5122,32 @@ public final class AppChainEngine implements AutoCloseable {
                 new IllegalStateException("Committed app-chain tip block is unavailable at height " + tip));
     }
 
+    /** ADR-070 D13: {@code block.proposal-format}, {@code full} (default) or {@code compact}; true for compact. */
+    static boolean parseProposalFormat(AppChainConfig config) {
+        String value = config.pluginSettings().get(PROPOSAL_FORMAT_SETTING);
+        if (value == null || value.isBlank()) {
+            return false;
+        }
+        return switch (value.trim().toLowerCase(Locale.ROOT)) {
+            case "full" -> false;
+            case "compact" -> true;
+            default -> throw new IllegalArgumentException(PROPOSAL_FORMAT_SETTING + " must be full or compact");
+        };
+    }
+
+    /** ADR-070 D8: {@code block.compact.gossip-wait-percent}, 0 to 100 of the round timeout (default 25). */
+    static int parseGossipWaitPercent(AppChainConfig config) {
+        String value = config.pluginSettings().get(GOSSIP_WAIT_PERCENT_SETTING);
+        if (value == null || value.isBlank()) {
+            return DEFAULT_GOSSIP_WAIT_PERCENT;
+        }
+        int percent = Integer.parseInt(value.trim());
+        if (percent < 0 || percent > 100) {
+            throw new IllegalArgumentException(GOSSIP_WAIT_PERCENT_SETTING + " must be 0..100");
+        }
+        return percent;
+    }
+
     private static boolean parseBooleanSetting(AppChainConfig config, String key, boolean defaultValue) {
         String value = config.pluginSettings().get(key);
         if (value == null || value.isBlank()) {
@@ -4610,6 +5219,10 @@ public final class AppChainEngine implements AutoCloseable {
                 Map.of("consensus_current_justification", encoded));
         PendingRound failedRound = pendingRound;
         discardRound("view-change");
+        CompactRound rebuilding = compactRound;
+        if (rebuilding != null && rebuilding.view < certificate.targetView()) {
+            endCompactRound(rebuilding); // ADR-070 I6: its view ended without it; no vote on it
+        }
         currentView = certificate.targetView();
         currentJustification = encoded.clone();
         heightStartedAt = System.currentTimeMillis();
@@ -4753,9 +5366,9 @@ public final class AppChainEngine implements AutoCloseable {
      * verified here, the replay runs the unchanged checks.
      */
     private void bufferNextHeightPrepare(AppMessage envelope, CertifiedConsensusCodec.Vote vote) {
-        if (vote.phase() != CertifiedConsensusCodec.Phase.PREPARE || vote.view() != 0
-                || envelope.getSender() == null) {
-            return;
+        if (vote.phase() != CertifiedConsensusCodec.Phase.PREPARE || envelope.getSender() == null
+                || vote.view() != 0 && !prepareBuffer.rebuilding(vote.height(), vote.blockHash())) {
+            return; // ADR-070 D4: a block being rebuilt may be at any view
         }
         long tip = ledger.tipHeight();
         boolean next = vote.height() == tip + 1 && pendingRound == null;
@@ -4772,6 +5385,9 @@ public final class AppChainEngine implements AutoCloseable {
         }
         if (prepareBuffer.offer(vote.height(), vote.blockHash(), voter, envelope)) {
             speculationMetrics.votesBuffered();
+            if (prepareBuffer.rebuilding(vote.height(), vote.blockHash())) {
+                compactMetrics.earlyVoteBuffered();
+            }
         }
     }
 
@@ -4791,6 +5407,17 @@ public final class AppChainEngine implements AutoCloseable {
                 heldCertNotice = null; // another block's round opened at that height
             }
         }
+        // ADR-070 D4: the prepared certificate and commits buffered while this block was rebuilt go through the
+        // unchanged handlers once this round's own steps are done, signature checks included.
+        List<AppMessage> certified = prepareBuffer.takeCertified(round.block.height(), round.blockHash);
+        for (AppMessage early : certified) {
+            try {
+                executor.execute(() -> doHandleConsensusMessage(early));
+            } catch (RejectedExecutionException closing) {
+                break; // the engine is stopping
+            }
+        }
+        compactMetrics.earlyVotesReplayed(certified.size());
         List<AppMessage> buffered = prepareBuffer.open(round.block.height(), round.blockHash);
         int replayed = 0;
         for (AppMessage envelope : buffered) {
@@ -4803,6 +5430,31 @@ public final class AppChainEngine implements AutoCloseable {
             }
         }
         speculationMetrics.votesReplayed(replayed);
+    }
+
+    /**
+     * ADR-070 D4: a prepared certificate that arrives while this member has no round, for the block it is rebuilding,
+     * is kept (one per block) and handled by the unchanged {@link #handlePrepared} once the round opens.
+     */
+    private void bufferEarlyPrepared(AppMessage envelope) {
+        CertifiedConsensusCodec.QuorumCertificate qc = CertifiedConsensusCodec.decodeQc(envelope.getBody());
+        if (qc.phase() == CertifiedConsensusCodec.Phase.PREPARE && qc.height() == ledger.tipHeight() + 1
+                && prepareBuffer.offerPrepared(qc.height(), qc.blockHash(), envelope)) {
+            compactMetrics.earlyVoteBuffered();
+        }
+    }
+
+    /** ADR-070 D4: as {@link #bufferEarlyPrepared}, for commits: at most one per member of the height. */
+    private void bufferEarlyCommit(AppMessage envelope, CertifiedConsensusCodec.Vote vote) {
+        if (vote.phase() != CertifiedConsensusCodec.Phase.COMMIT || envelope.getSender() == null
+                || vote.height() != ledger.tipHeight() + 1) {
+            return;
+        }
+        String voter = HexUtil.encodeHexString(envelope.getSender()).toLowerCase(Locale.ROOT);
+        if (!voter.equals(signer.publicKeyHex().toLowerCase(Locale.ROOT)) && group.containsAt(voter, vote.height())
+                && prepareBuffer.offerCommit(vote.height(), vote.blockHash(), voter, envelope)) {
+            compactMetrics.earlyVoteBuffered();
+        }
     }
 
     private void maybePrepare() {
@@ -4831,6 +5483,7 @@ public final class AppChainEngine implements AutoCloseable {
 
     private void handlePrepared(AppMessage envelope) {
         if (pendingRound == null) {
+            bufferEarlyPrepared(envelope);
             return;
         }
         CertifiedConsensusCodec.QuorumCertificate qc =
@@ -4955,6 +5608,10 @@ public final class AppChainEngine implements AutoCloseable {
 
     private void handleCommit(AppMessage envelope) {
         CertifiedConsensusCodec.Vote vote = CertifiedConsensusCodec.decodeVote(envelope.getBody());
+        if (pendingRound == null) {
+            bufferEarlyCommit(envelope, vote);
+            return;
+        }
         if (!acceptCertifiedVote(envelope, vote, CertifiedConsensusCodec.Phase.COMMIT)
                 || pendingRound.preparedQc == null) {
             return;
@@ -5185,6 +5842,7 @@ public final class AppChainEngine implements AutoCloseable {
         timeoutVotes.clear();
         pool.removeFinalized(block.messages());
         viewHeight = block.height() + 1;
+        finishCompactHeight(block.height());
         BiConsumer<AppBlock, byte[]> callback = onBlockFinalized;
         if (callback != null) {
             try {
@@ -5226,6 +5884,24 @@ public final class AppChainEngine implements AutoCloseable {
                     // The engine is stopping.
                 }
             }
+        }
+    }
+
+    /** ADR-070: the committed height's rebuild, need-full keys and compact vote lock's full bytes are done with. */
+    private void finishCompactHeight(long height) {
+        CompactRound round = compactRound;
+        if (round != null && round.height <= height) {
+            endCompactRound(round);
+        }
+        needFullSent.removeIf(key -> Long.parseLong(key.substring(0, key.indexOf(':'))) <= height);
+        needFullAnswered.removeIf(key -> Long.parseLong(key.substring(0, key.indexOf(':'))) <= height);
+        try {
+            if (ledger.metaBytes(AppLedgerStore.lockedValueKey(height)) != null) {
+                ledger.metaDelete(AppLedgerStore.lockedValueKey(height)); // local cleanup a crash may lose harmlessly
+            }
+        } catch (RuntimeException failure) {
+            log.warn("Locked-value cleanup after height {} failed (errorType={})", height,
+                    callbackFailureType(failure));
         }
     }
 
@@ -5289,6 +5965,7 @@ public final class AppChainEngine implements AutoCloseable {
         try {
             PendingRound round = new PendingRound(block, blockHash, applied, view);
             pendingRound = round;
+            compactRoundOpened(block.height(), blockHash);
             return round;
         } catch (Throwable failure) {
             throw closeAppliedAfterFailure(applied, failure);

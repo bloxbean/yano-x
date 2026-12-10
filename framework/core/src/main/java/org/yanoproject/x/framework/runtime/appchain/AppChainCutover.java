@@ -391,6 +391,10 @@ public final class AppChainCutover {
             ArrayNode values = report.putArray("preparedValues");
             store.forEachAbove(PREPARED_VALUE, tip, (suffix, value) -> values.addObject()
                     .put("height", parseHeight(suffix)).put("block", HexUtil.encodeHexString(value)));
+            // ADR-070 D10: the full bytes a compact vote lock voted for.
+            ArrayNode lockedValues = report.putArray("lockedValues");
+            store.forEachAbove(AppLedgerStore.LOCKED_VALUE_PREFIX, tip, (suffix, value) -> lockedValues.addObject()
+                    .put("height", parseHeight(suffix)).put("block", HexUtil.encodeHexString(value)));
             ArrayNode locked = report.putArray("voteLockedProposals");
             store.forEachAbove(VOTE_LOCK_ENVELOPE, tip, (suffix, value) -> locked.addObject()
                     .put("height", parseHeight(suffix)).put("envelope", HexUtil.encodeHexString(value)));
@@ -416,6 +420,23 @@ public final class AppChainCutover {
         try (StoreReader store = new StoreReader(storeDir)) {
             List<Long> heights = new ArrayList<>();
             store.forEachAbove(PublicationRecord.KEY_PREFIX, store.tipHeight(),
+                    (suffix, value) -> heights.add(parseHeight(suffix)));
+            return List.copyOf(heights);
+        }
+    }
+
+    /**
+     * ADR-070 §9: the heights above the committed tip that hold a compact vote lock's full bytes
+     * ({@code consensus_locked_value_<h>}), in a stopped store (read-only). A build without ADR-070 cannot decode a
+     * compact vote-lock envelope as a block, so a downgrade waits until these heights commit.
+     */
+    static List<Long> outstandingCompactVoteLocks(Path storeDir) {
+        if (!Files.isRegularFile(storeDir.resolve("CURRENT"))) {
+            return List.of();
+        }
+        try (StoreReader store = new StoreReader(storeDir)) {
+            List<Long> heights = new ArrayList<>();
+            store.forEachAbove(AppLedgerStore.LOCKED_VALUE_PREFIX, store.tipHeight(),
                     (suffix, value) -> heights.add(parseHeight(suffix)));
             return List.copyOf(heights);
         }
@@ -830,11 +851,13 @@ public final class AppChainCutover {
     private static AppBlock heldValue(Iterable<JsonNode> reports, CertifiedConsensusCodec.QuorumCertificate qc,
                                       long proposalMaxBytes) {
         for (JsonNode report : reports) {
-            for (JsonNode entry : report.path("preparedValues")) {
-                AppBlock block = decodeHeld(() -> AppBlockCodec.deserializeCanonical(
-                        HexUtil.decodeHexString(entry.path("block").asText()), proposalMaxBytes));
-                if (block != null && certifies(qc, block)) {
-                    return block;
+            for (String values : List.of("preparedValues", "lockedValues")) {
+                for (JsonNode entry : report.path(values)) {
+                    AppBlock block = decodeHeld(() -> AppBlockCodec.deserializeCanonical(
+                            HexUtil.decodeHexString(entry.path("block").asText()), proposalMaxBytes));
+                    if (block != null && certifies(qc, block)) {
+                        return block;
+                    }
                 }
             }
             for (JsonNode entry : report.path("voteLockedProposals")) {
@@ -1198,7 +1221,9 @@ public final class AppChainCutover {
             Leader downgrade (ADR-069 D6a rule 8), the store stopped:
               downgrade-check --store <dir>           exit 2 while a publication record is outstanding: a build
                                                       without ADR-069 would ignore it and could propose other bytes
-                                                      at that height; wait until its height commits
+                                                      at that height; wait until its height commits. Also exit 2
+                                                      while a compact vote lock is outstanding (ADR-070 §9): set
+                                                      block.proposal-format=full everywhere and wait for it to commit
 
             The members, threshold and sizes are the chain's genesis configuration. The node refuses to start on a
             marker whose member, sizes or build differ from its own.
@@ -1308,6 +1333,13 @@ public final class AppChainCutover {
                     if (!outstanding.isEmpty()) {
                         err.println("Downgrade REFUSED: publication record(s) outstanding at height(s) " + outstanding
                                 + " (ADR-069 D6a); set block.speculation=off, restart, and wait until they commit");
+                        return 2;
+                    }
+                    List<Long> compactLocks = outstandingCompactVoteLocks(Path.of(required(options, "store")));
+                    if (!compactLocks.isEmpty()) {
+                        err.println("Downgrade REFUSED: compact vote lock(s) outstanding at height(s) " + compactLocks
+                                + " (ADR-070); set block.proposal-format=full on every node, restart, and wait until "
+                                + "they commit");
                         return 2;
                     }
                     out.println("No publication record outstanding: a downgrade cannot send a second fresh block");

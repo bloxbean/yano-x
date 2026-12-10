@@ -125,6 +125,9 @@ final class SpeculationCluster implements AutoCloseable {
     int maxBlockMessages = 10;
     int threshold = 2;
     java.util.function.UnaryOperator<AppChainConfig.Builder> configCustomizer = builder -> builder;
+    /** Per member, after {@link #configCustomizer} (ADR-070 tests give one member other block bounds). */
+    java.util.function.BiFunction<Integer, AppChainConfig.Builder, AppChainConfig.Builder> memberConfig =
+            (member, builder) -> builder;
     private final ScheduledExecutorService ticker = Executors.newSingleThreadScheduledExecutor(runnable -> {
         Thread thread = new Thread(runnable, "speculation-cluster-ticker");
         thread.setDaemon(true);
@@ -172,16 +175,16 @@ final class SpeculationCluster implements AutoCloseable {
 
     void createEngine(int member) {
         AppMessageSigner self = signers.get(member);
-        AppChainConfig config = configCustomizer.apply(AppChainConfig.builder(CHAIN)
+        AppChainConfig config = memberConfig.apply(member, configCustomizer.apply(AppChainConfig.builder(CHAIN)
                         .signingKeyHex(HexUtil.encodeHexString(seed(seedOf(self))))
                         .memberKeysHex(members)
                         .proposerKeyHex(signers.get(A).publicKeyHex())
                         .threshold(threshold)
                         .blockIntervalMs(blockIntervalMs)
                         .pluginSettings(new HashMap<>(settings.get(member)))
-                        .stateCommitmentIdentity(TestStateCommitments.MPF))
+                        .stateCommitmentIdentity(TestStateCommitments.MPF)))
                 .build();
-        blockMaxBytes = config.blockMaxBytes();
+        blockMaxBytes = Math.max(blockMaxBytes, config.blockMaxBytes());
         pools[member] = new AppMsgPool(1_000);
         engines[member] = new AppChainEngine(config, ledgers.get(member), pools[member], machines[member], self,
                 new MemberGroup(members, threshold), new FixedMode(), roundTimeoutMs, maxBlockMessages,
@@ -245,6 +248,10 @@ final class SpeculationCluster implements AutoCloseable {
             long height = heightOf(envelope);
             recorded = PublicationRecord.read(ledger, height).map(stored -> stored.sameBlock(envelope.getBody()))
                     .orElse(false);
+        } else if (ConsensusCodec.TOPIC_PROPOSE_COMPACT.equals(envelope.getTopic())) {
+            long height = heightOf(envelope);
+            recorded = PublicationRecord.read(ledger, height).map(stored -> CompactProposalCodec.describes(
+                    envelope.getBody(), stored.block(), blockMaxBytes)).orElse(false);
         }
         Sent record = new Sent(from, envelope, ledger.tipHeight(), ledger.tipHash(), System.nanoTime(), recorded);
         sent.add(record);
@@ -318,6 +325,9 @@ final class SpeculationCluster implements AutoCloseable {
         return switch (envelope.getTopic()) {
             case ConsensusCodec.TOPIC_PROPOSE ->
                     AppBlockCodec.deserializeCanonical(envelope.getBody(), blockMaxBytes).height();
+            case ConsensusCodec.TOPIC_PROPOSE_COMPACT ->
+                    CompactProposalCodec.decode(envelope.getBody(), blockMaxBytes).header().height();
+            case ConsensusCodec.TOPIC_NEED_FULL -> CompactProposalCodec.decodeNeedFull(envelope.getBody()).height();
             case ConsensusCodec.TOPIC_PREPARE, ConsensusCodec.TOPIC_COMMIT ->
                     CertifiedConsensusCodec.decodeVote(envelope.getBody()).height();
             case ConsensusCodec.TOPIC_CERT -> ConsensusCodec.decodeCertNotice(envelope.getBody()).height();
@@ -347,6 +357,13 @@ final class SpeculationCluster implements AutoCloseable {
         return sent.stream().filter(record -> record.from() == member && topic.equals(record.envelope().getTopic())
                         && heightOf(record.envelope()) == height && viewOf(record.envelope()) == view)
                 .mapToLong(Sent::nanos).min().orElse(-1);
+    }
+
+    /** The block (full) or its header (compact, ADR-070) a fresh proposal envelope carries. */
+    AppBlock proposedHeader(AppMessage envelope) {
+        return ConsensusCodec.TOPIC_PROPOSE_COMPACT.equals(envelope.getTopic())
+                ? CompactProposalCodec.decode(envelope.getBody(), blockMaxBytes).header()
+                : AppBlockCodec.deserializeCanonical(envelope.getBody(), blockMaxBytes);
     }
 
     /** The proposals {@code member} sent, decoded, in send order. */
@@ -404,8 +421,9 @@ final class SpeculationCluster implements AutoCloseable {
                     || ConsensusCodec.TOPIC_TIMEOUT.equals(topic)) {
                 assertThat(record.tipAtSend()).as("%s from %d at height %d", topic, record.from(),
                         heightOf(record.envelope())).isEqualTo(heightOf(record.envelope()) - 1);
-            } else if (ConsensusCodec.TOPIC_PROPOSE.equals(topic)) {
-                AppBlock block = AppBlockCodec.deserializeCanonical(record.envelope().getBody(), blockMaxBytes);
+            } else if (ConsensusCodec.TOPIC_PROPOSE.equals(topic)
+                    || ConsensusCodec.TOPIC_PROPOSE_COMPACT.equals(topic)) {
+                AppBlock block = proposedHeader(record.envelope());
                 if (record.tipAtSend() == block.height() - 2) {
                     assertThat(block.view()).as("an early proposal is a fresh view-0 block").isZero();
                     assertThat(block.justification()).isEmpty();
@@ -431,10 +449,11 @@ final class SpeculationCluster implements AutoCloseable {
             int self = member;
             sent.stream().filter(record -> record.from() == self).map(Sent::envelope).forEach(envelopes::add);
             for (AppMessage envelope : envelopes) {
-                if (!ConsensusCodec.TOPIC_PROPOSE.equals(envelope.getTopic())) {
+                if (!ConsensusCodec.TOPIC_PROPOSE.equals(envelope.getTopic())
+                        && !ConsensusCodec.TOPIC_PROPOSE_COMPACT.equals(envelope.getTopic())) {
                     continue;
                 }
-                AppBlock block = AppBlockCodec.deserializeCanonical(envelope.getBody(), blockMaxBytes);
+                AppBlock block = proposedHeader(envelope);
                 if (block.view() != 0) {
                     continue;
                 }

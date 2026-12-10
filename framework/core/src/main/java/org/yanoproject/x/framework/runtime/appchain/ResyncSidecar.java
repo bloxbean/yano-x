@@ -61,10 +61,11 @@ final class ResyncSidecar {
     /** Earlier delivery cursors and the pending anchor round: the donor's own progress, never this member's. */
     private static final String WEBHOOK_CURSOR = "webhook_cursor_";
     private static final String ANCHOR_PENDING = "anchor_pending_v1";
+    /** ADR-070 D10: {@code consensus_locked_value_<h>}, the full bytes of a compact vote lock, travels with the lock. */
     private static final List<String> OWN_ROUND = List.of("consensus_highest_prepared_",
-            "consensus_prepared_value_", "consensus_commit_vote_");
+            "consensus_prepared_value_", "consensus_commit_vote_", AppLedgerStore.LOCKED_VALUE_PREFIX);
     private static final List<String> HEIGHTED_CONSENSUS = List.of("consensus_highest_prepared_",
-            "consensus_prepared_value_", "consensus_commit_vote_", TIMEOUT);
+            "consensus_prepared_value_", "consensus_commit_vote_", AppLedgerStore.LOCKED_VALUE_PREFIX, TIMEOUT);
     private static final List<String> VIEW_STATE = List.of("consensus_current_height", "consensus_current_view",
             "consensus_current_justification");
     /** Vote-locked envelopes carry a proposal; the hex of the largest is far above Jackson's default limit. */
