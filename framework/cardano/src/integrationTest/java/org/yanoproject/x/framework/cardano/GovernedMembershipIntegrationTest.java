@@ -145,6 +145,55 @@ class GovernedMembershipIntegrationTest {
         assertThat(nodeC.members()).containsExactlyInAnyOrderElementsOf(nodeA.members());
     }
 
+    /**
+     * ADR-069 T11 (D4.3) under {@code block.speculation=leader}: a governed member-add with activation lag 1 commits
+     * while the leader speculates. The leader never builds a child across the block that carries the approvals (the
+     * barrier names it), and the membership changes identically on both members.
+     */
+    @Test
+    void governedChangeWithActivationLagOneIsNotSpeculatedAcross() throws Exception {
+        String pubA = pubHex(KEY_A);
+        String pubB = pubHex(KEY_B);
+        String pubC = pubHex(KEY_C);
+        Set<String> genesis = Set.of(pubA, pubB);
+        int portA = freePort();
+        int portB = freePort();
+        Map<String, String> speculation = Map.of("block.speculation", "leader", "block.min-interval-ms", "0");
+        AppChainSubsystem nodeA = start("spec-a", KEY_A, genesis, portA, List.of(peer(portB)), 600, speculation);
+        AppChainSubsystem nodeB = start("spec-b", KEY_B, genesis, portB, List.of(peer(portA)), 600, speculation);
+        awaitTrue("A/B connected", () -> connected(nodeA) && connected(nodeB));
+
+        List<String> before = new ArrayList<>();
+        for (int index = 0; index < 60; index++) {
+            before.add(nodeB.submit("t", ("before-" + index).getBytes(StandardCharsets.UTF_8)));
+        }
+        byte[] add = governanceCommand(OP_ADD, HexUtil.decodeHexString(pubC), 0, 1);
+        submitGovernance(nodeA, GOVERNANCE_TOPIC, add);
+        submitGovernance(nodeB, GOVERNANCE_TOPIC, add);
+        List<String> after = new ArrayList<>();
+        for (int index = 0; index < 60; index++) {
+            after.add(nodeB.submit("t", ("after-" + index).getBytes(StandardCharsets.UTF_8)));
+        }
+        awaitTrue("add-C activated on both", () -> nodeA.members().contains(pubC) && nodeB.members().contains(pubC));
+        for (String id : after) {
+            awaitTrue("finalized " + id, () -> nodeA.messageHeight(HexUtil.decodeHexString(id)).isPresent()
+                    && nodeB.messageHeight(HexUtil.decodeHexString(id)).isPresent());
+        }
+        awaitTrue("tips agree", () -> nodeA.tipHeight() == nodeB.tipHeight());
+        assertThat(nodeB.stateRoot()).isEqualTo(nodeA.stateRoot());
+        assertThat(nodeB.members()).containsExactlyInAnyOrderElementsOf(nodeA.members());
+
+        Map<?, ?> status = (Map<?, ?>) ((Map<?, ?>) nodeA.status().get("sequencer")).get("speculation");
+        Map<?, ?> barriers = (Map<?, ?>) status.get("barrier");
+        long governed = 0;
+        for (String reason : List.of("parent-governance", "governance")) {
+            governed += barriers.get(reason) instanceof Number count ? count.longValue() : 0L;
+        }
+        assertThat(governed).as("the governance block is never speculated across: %s", status).isPositive();
+        assertThat(((Number) status.get("attempts")).longValue()).as("the leader tried: %s", status).isPositive();
+        assertThat(status.get("divergence")).isEqualTo(0L);
+    }
+
     @Test
     void guardRail_invalidThreshold_isVoidDeterministically() throws Exception {
         String pubA = pubHex(KEY_A);
