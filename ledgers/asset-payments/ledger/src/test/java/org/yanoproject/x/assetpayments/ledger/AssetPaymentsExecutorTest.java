@@ -120,6 +120,25 @@ class AssetPaymentsExecutorTest {
     }
 
     /**
+     * Under the executor the ledger asks for no read-ahead: the speculating workers read the intents' keys
+     * themselves, and a read-ahead would hold the very pool workers the executor needs (measured: every run then
+     * found no idle worker and executed in order). With the executor off it reads ahead as before.
+     */
+    @Test
+    void theLedgerReadsAheadOnlyWithoutTheExecutor() {
+        ControlsFixture.Ledger ledger = funded(4, ALICE, BOB);
+        AtomicInteger prefetches = new AtomicInteger();
+        ledger.ledger.prefetch = keys -> prefetches.incrementAndGet();
+        ledger.block(ledger.chain.owner(ALICE, ledger.transfer(ALICE, USDM, BOB, 1)),
+                ledger.chain.owner(BOB, ledger.transfer(BOB, USDM, ALICE, 2)));
+        assertThat(machine(ledger.ledger).parallelRuns()).isPositive();
+        assertThat(prefetches.get()).isZero();
+        ledger.ledger.executorThreads = 0;
+        ledger.block(ledger.chain.owner(ALICE, ledger.transfer(ALICE, USDM, BOB, 3)));
+        assertThat(prefetches.get()).isEqualTo(1);
+    }
+
+    /**
      * D13: a queue tail at {@code Long.MAX_VALUE} cannot advance, so every intent that would be recorded is dropped
      * whole, with no write and no receipt, exactly as before, on the serial path and under the executor.
      */

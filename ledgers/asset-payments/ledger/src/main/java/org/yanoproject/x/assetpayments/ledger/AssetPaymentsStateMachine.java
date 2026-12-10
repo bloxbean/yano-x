@@ -572,16 +572,18 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         pruneUsedIssuerCommands(state, block.timestamp(), pruneBudget);
         List<AppMessage> messages = context.messages();
         // ADR-067 D6, D13: the intents' predicted keys are read ahead while the loop below runs. Advisory: the
-        // outcome is the same with or without it, and a node at threads = 0 skips the prediction.
-        if (settings.componentId().isEmpty() && context.prefetchAvailable()) {
+        // outcome is the same with or without it, and a node at threads = 0 skips the prediction. Under the parallel
+        // executor the speculating workers read the keys themselves and the executor reads ahead the dependent
+        // tasks' keys: a read-ahead here would only hold the pool's workers the executor needs.
+        Optional<ParallelExecutor> executor = AssetPaymentsParallelDriver.executor(context,
+                settings.componentId().isEmpty());
+        if (settings.componentId().isEmpty() && context.prefetchAvailable() && executor.isEmpty()) {
             context.prefetch(predictedKeys(state, messages));
         }
         // ADR-066 D8: only a composite component with a subscribing binding ever receives a subscription.
         AfterCommitEvents.Subscription after = context.afterCommitSubscription().orElse(null);
         // ADR-059 D13 §1: the block's wallet signatures are verified in parallel first; the loop still decides each
         // message in order, with the same outcome (WalletSignatureBatch).
-        Optional<ParallelExecutor> executor = AssetPaymentsParallelDriver.executor(context,
-                settings.componentId().isEmpty());
         walletSignatures(state, messages, block.timestamp()).verifyThenRun(() -> {
             if (executor.isPresent()) {
                 parallel.applyMessages(context, executor.get(), writer, state, block, messages, after); // ADR-067 D13
