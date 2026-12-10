@@ -4,6 +4,10 @@ import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
 import org.junit.jupiter.api.Test;
 import org.yanoproject.x.framework.api.appchain.l1view.L1Observation;
 import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeBuffer;
+import org.yanoproject.x.framework.api.appchain.parallel.CommitHook;
+import org.yanoproject.x.framework.api.appchain.parallel.ParallelExecutionSupport;
+import org.yanoproject.x.framework.api.appchain.parallel.ParallelExecutor;
+import org.yanoproject.x.framework.api.appchain.parallel.ParallelTask;
 import org.yanoproject.x.framework.api.appchain.topics.TopicMessageView;
 import org.yanoproject.x.framework.api.appchain.topics.TopicPayloadMessage;
 import org.yanoproject.x.framework.api.appchain.topics.TopicWire.EffectiveOutcome;
@@ -11,10 +15,12 @@ import org.yanoproject.x.framework.api.appchain.topics.TopicWire.OutcomeKind;
 import org.yanoproject.x.framework.api.appchain.topics.TopicWire.ResolvedPolicy;
 import org.yanoproject.x.framework.api.appchain.topics.TopicWire.Writers;
 import org.yanoproject.x.framework.api.appchain.topics.TopicWriteRules;
+import org.yanoproject.x.framework.api.appchain.transition.AfterCommitEvents;
 
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -64,6 +70,49 @@ class AppBlockExecutionContextTest {
         assertThat(bound.withPayloadViews(Map.of()).prefetchAvailable()).isTrue();
         assertThat(bound.routeToMessageIndexes(List.of(0)).prefetchAvailable()).isFalse();
         assertThatThrownBy(() -> plain.withPrefetch(null)).isInstanceOf(NullPointerException.class);
+    }
+
+    @Test
+    void theParallelExecutorIsBoundOnlyByTheRuntimeAndNeverReachesAComposite() {
+        AppBlock source = block(message(1, "orders", new byte[]{1}), message(2, "documents", new byte[]{2}));
+        AppBlockExecutionContext plain = AppBlockExecutionContext.fromValidatedBlock(source);
+        assertThat(plain.parallelExecutor()).isEmpty();
+        ParallelExecutor executor = new ParallelExecutor() {
+            @Override
+            public <R> void run(AppStateWriter writer, List<? extends ParallelTask<R>> tasks,
+                                CommitHook<R> onCommit) {
+            }
+        };
+        AppBlockExecutionContext bound = plain.withParallelExecutor(executor);
+        assertThat(bound.parallelExecutor()).containsSame(executor);
+        // Kept by the runtime's own derivations (D2) ...
+        AppBlockExecutionContext withOutcomes = bound.withOutcomes(new OutcomeBuffer(source.height()), "machine");
+        assertThat(withOutcomes.parallelExecutor()).containsSame(executor);
+        assertThat(bound.withPayloadViews(Map.of()).parallelExecutor()).containsSame(executor);
+        assertThat(bound.withPrefetch(keys -> { }).parallelExecutor()).containsSame(executor);
+        // ... and dropped by every view a composite hands a component (D15).
+        assertThat(bound.routeToMessageIndexes(List.of(0)).parallelExecutor()).isEmpty();
+        assertThat(withOutcomes.withOutcomeSource("component").parallelExecutor()).isEmpty();
+        assertThat(bound.withAfterCommitSubscription(new AfterCommitEvents.Subscription(Set.of("event"), 1))
+                .parallelExecutor()).isEmpty();
+        assertThatThrownBy(() -> plain.withParallelExecutor(null)).isInstanceOf(NullPointerException.class);
+    }
+
+    @Test
+    void aMachineIsSerialUnlessItOptsIn() {
+        AppStateMachine machine = new AppStateMachine() {
+            @Override
+            public String id() {
+                return "serial";
+            }
+
+            @Override
+            public void apply(AppBlockExecutionContext context, AppStateWriter writer,
+                              org.yanoproject.x.framework.api.appchain.effects.AppEffectEmitter effects) {
+            }
+        };
+        assertThat(machine.parallelExecution()).isSameAs(ParallelExecutionSupport.SERIAL);
+        assertThat(machine.parallelExecution().parallel()).isFalse();
     }
 
     @Test
