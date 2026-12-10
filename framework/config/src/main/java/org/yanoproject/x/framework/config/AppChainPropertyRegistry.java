@@ -312,6 +312,10 @@ public final class AppChainPropertyRegistry {
                 PropertyType.BOOLEAN, "false", PropertyScope.NODE_LOCAL,
                 ChangePolicy.RESTART_REQUIRED, true,
                 "Keep proofs from the latest L1-stable anchor height (ADR-059 framework addition 2)"));
+        definitions.add(bounded(AppChainPropertyKeys.STATE_MPF_NODE_CACHE_MAX_BYTES,
+                PropertyType.LONG, "268435456", 0L, null, PropertyScope.NODE_LOCAL,
+                ChangePolicy.RESTART_REQUIRED,
+                "Bytes of committed MPF trie nodes kept in memory across blocks; 0 disables the cache"));
         definitions.add(plain(AppChainPropertyKeys.ANCHOR_ENABLED, PropertyType.BOOLEAN,
                 "false", PropertyScope.CONSENSUS_SHARED, ChangePolicy.GOVERNED_ACTIVATION, true,
                 "Enable Cardano L1 anchoring"));
