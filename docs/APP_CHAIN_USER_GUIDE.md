@@ -1150,7 +1150,8 @@ work the block's own thread kept because no worker was idle).
 `mode` switches the parallel block executor (ADR-067 M2), which runs a block's
 messages speculatively on the same pool and commits them in block order. Only
 a state machine that opts in (`AppStateMachine.parallelExecution()`) is
-affected; no stock state machine opts in yet. `off` (the default) runs today's
+affected; of the stock machines only the standalone payments ledger opts in
+(below). `off` (the default) runs today's
 code; `shadow` executes each block both ways, votes the serial result and
 counts mismatches; `on` uses the executor. The executor needs `threads` of at
 least 1. With `on`, a failed parallel attempt is discarded and the block is
@@ -1192,6 +1193,32 @@ A trip is per node, and a member whose parallel root differs from the serial
 root counts a divergence even when the block is rejected anyway. A task's view
 expires when the task returns, and a store read failure that a task absorbs
 aborts the attempt; both fall back to the serial attempt.
+
+*The payments ledger (ADR-067 M3).* A standalone `asset-payments` chain opts
+in; a composite's payments component stays serial. With `mode: off` it runs
+exactly as before. Under the executor each run of consecutive intents is one
+executor run, and every other message of the ledger (L1 observations,
+governance, issuer and KYC commands) is applied serially between runs, since
+it writes what every intent reads. An intent's decision runs as a task and its
+merge, in block order, appends its used-intent queue entry, commits its writes
+and emits its receipt; the serial path runs the same two steps, so the bytes
+are the same either way. Only the used-intent queue keys are commit-only. The
+ledger's node-local diagnostics (`operationalStatus`) count only the attempt
+the node keeps: an attempt that aborts, and the parallel attempt of `shadow`,
+are not counted, and their WARN lines are not logged.
+
+The opt-in reaches the engine through the plugin facade, and the executor's
+tasks run inside the plugin's callback scope and class loader on its workers.
+
+Measured on one 16-core host (blocks of 1,000 owner-signed transfers;
+`AssetPaymentsExecutorBenchmark` and `AssetPaymentsExecutorStoreBenchmark` in
+the ledger's tests): on the in-memory harness, `mode: on` at 4 or 8 threads
+cut the applying thread's CPU per payment by about a quarter with distinct
+senders and recipients and by about a tenth with 40% of the payments to one
+merchant, and cost about 15% more at 1 thread. Through the MPF store with the
+signatures already verified, there was no gain: the applying thread spent
+about 17 to 19 µs per payment with `off` and 19 to 20 µs with `on`. Keep
+`mode: off` unless your own measurement shows a gain.
 
 Current v1 `effects.*` consensus settings—including `result.signers`, caps,
 commitment mode and root/record algorithms—are immutable after chain launch.

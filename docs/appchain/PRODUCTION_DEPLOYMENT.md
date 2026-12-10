@@ -127,7 +127,9 @@ for state machines that opt in; run it as `shadow` (votes the serial result, cou
 trips) before `on`, and keep serial voters in every quorum while it is qualified (ADR-067 §9). With `on`, a
 divergence trips the whole node to serial execution until restart. Keep
 `yano.app-chain.execution.parallel.min-run` at its default (64): a very low value with many short runs
-costs near-quadratic time in a block's writes. See the user guide §7 ("as shipped in M2").
+costs near-quadratic time in a block's writes. See the user guide §7 ("as shipped in M2"). The standalone
+payments ledger opts in (M3); measured through the MPF store it showed no gain, so leave `mode` at `off`
+unless your own measurement shows one (user guide §7, "The payments ledger").
 
 ## 5. Anchoring to Cardano
 
