@@ -30,7 +30,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * ADR-069 T12 on a real three-node cluster (N2N transport, the ordered log, fixed proposer {@code a}, threshold 2),
- * once with {@code block.speculation=shadow} and once with {@code leader} on every node:
+ * once with {@code block.speculation=shadow} and once with {@code leader} on every node, and once with {@code full} on
+ * {@code a} and {@code b} and {@code leader} on {@code c} (M3's first release keeps one serial member):
  *
  * <ul>
  *   <li>a backlog finalizes with blocks the leader built on its lane, and every node holds the same height, block
@@ -39,7 +40,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  *       speculative block has an inclusion proof on every node;</li>
  *   <li>a forced view change mid-pipeline: the leader stops while its lane holds a child, the others change view
  *       and go on;</li>
- *   <li>catch-up after a restart: the leader comes back, catches up and speculates again.</li>
+ *   <li>catch-up after a restart: the leader comes back, catches up and speculates again;</li>
+ *   <li>with {@code full}: the leader announces blocks early, {@code b} votes with pre-executed blocks, the serial
+ *       member {@code c} raises no alert, and {@code b} is restarted while it holds a pre-executed block.</li>
  * </ul>
  *
  * <p>Anchoring needs an L1 and is not part of this harness; the release-QA cluster ids cover it (M4).</p>
@@ -61,7 +64,7 @@ class AppChainSpeculationClusterIntegrationTest {
     private final Map<String, AppChainSubsystem> nodes = new LinkedHashMap<>();
     private final Map<String, NodeServer> servers = new LinkedHashMap<>();
     private final Map<String, Integer> ports = new LinkedHashMap<>();
-    private String mode;
+    private Map<String, String> modes = Map.of();
 
     @AfterEach
     void tearDown() {
@@ -89,8 +92,15 @@ class AppChainSpeculationClusterIntegrationTest {
         speculativeClusterAgreesSurvivesALeaderStopAndCatchesUp("leader");
     }
 
+    /** M3: a and b on full, c on leader, the serial verifier of the first release. */
+    @Test
+    void full() throws Exception {
+        speculativeClusterAgreesSurvivesALeaderStopAndCatchesUp("full");
+    }
+
     private void speculativeClusterAgreesSurvivesALeaderStopAndCatchesUp(String speculation) throws Exception {
-        mode = speculation;
+        modes = "full".equals(speculation) ? Map.of("a", "full", "b", "full", "c", "leader")
+                : Map.of("a", speculation, "b", speculation, "c", speculation);
         for (String name : List.of("a", "b", "c")) {
             ports.put(name, freePort());
         }
@@ -115,6 +125,9 @@ class AppChainSpeculationClusterIntegrationTest {
                 assertThat(node.stateProof(HexUtil.decodeHexString(id))).as("inclusion proof of %s", id)
                         .isPresent();
             }
+        }
+        if ("full".equals(speculation)) {
+            fullModeAndAMemberRestartWithAPreExecutedBlock();
         }
 
         // A forced view change mid-pipeline: the leader stops while it builds the next block on its lane.
@@ -155,6 +168,45 @@ class AppChainSpeculationClusterIntegrationTest {
         assertThat(speculation(a).get("tripped")).isEqualTo("");
         assertThat(speculation(a).get("publicationRecords")).isEqualTo(List.of());
         assertSameChainAndIdentity();
+    }
+
+    /**
+     * M3: early announcements happened, b voted with pre-executed blocks, c (leader) raised no alert. Then b is
+     * restarted while it holds a pre-executed block: its cache and prepare buffer are in memory only, so it comes
+     * back empty, catches up, and the next backlog finalizes everywhere with the same chain.
+     */
+    private void fullModeAndAMemberRestartWithAPreExecutedBlock() throws Exception {
+        Map<String, Object> leaderStatus = speculation(nodes.get("a"));
+        Map<String, Object> memberStatus = speculation(nodes.get("b"));
+        log.info("full: leader {}; member {}; serial member {}", leaderStatus, memberStatus,
+                speculation(nodes.get("c")));
+        assertThat((Long) leaderStatus.get("announced")).as("a announced blocks early").isPositive();
+        assertThat(nested(memberStatus, "preExecution", "built")).as("b pre-executed early blocks").isPositive();
+        assertThat(nested(memberStatus, "preExecution", "hit")).as("b voted with them").isPositive();
+        assertThat(nested(memberStatus, "preExecution", "mismatch")).isZero();
+        assertThat(memberStatus.get("divergence")).isEqualTo(0L);
+        assertThat(speculation(nodes.get("c")).get("serialVerifierAlerts")).isEqualTo(0L);
+        assertThat(nested(speculation(nodes.get("c")), "preExecution", "built")).as("c executes serially")
+                .isZero();
+
+        long builtBefore = nested(memberStatus, "preExecution", "built");
+        List<String> during = submitBacklog("member-restart", 120);
+        awaitTrue("b pre-executes during the backlog", () ->
+                nested(speculation(nodes.get("b")), "preExecution", "built") > builtBefore);
+        nodes.remove("b").close();
+        servers.remove("b").shutdown();
+        startNode("b");
+        AppChainSubsystem b = nodes.get("b");
+        awaitTrue("full mesh after b's restart", () -> nodes.values().stream().allMatch(this::fullyConnected));
+        awaitTrue("the backlog finalizes everywhere after b's restart", () -> allFinalized(during));
+        awaitTrue("tips agree after b's restart", this::tipsAgree);
+        assertThat(speculation(b).get("tripped")).isEqualTo("");
+        assertSameChainAndIdentity();
+    }
+
+    private static long nested(Map<String, Object> status, String group, String key) {
+        return status.get(group) instanceof Map<?, ?> values && values.get(key) instanceof Number number
+                ? number.longValue() : 0L;
     }
 
     private static List<String> blocksAfter(AppChainSubsystem node, long height) {
@@ -233,7 +285,7 @@ class AppChainSpeculationClusterIntegrationTest {
                 .maxBlockMessages(20)
                 .pluginSettings(Map.of(
                         "consensus.round-timeout-ms", Long.toString(ROUND_TIMEOUT_MS),
-                        "block.speculation", mode,
+                        "block.speculation", modes.get(name),
                         "block.min-interval-ms", "0"))
                 .stateCommitmentIdentity(AppChainIntegrationFixtures.MPF)
                 .build();
