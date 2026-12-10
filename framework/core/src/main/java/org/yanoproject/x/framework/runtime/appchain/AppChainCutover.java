@@ -711,15 +711,22 @@ public final class AppChainCutover {
                 halts.add(violation);
             }
         }
-        // A pending anchor handoff (ADR-059 D8b) activates without a floor check once its anchor is final.
-        JsonNode handoff = targetReport.path("pendingHandoff");
-        if (handoff.isObject()) {
+        // A pending anchor handoff (ADR-059 D8b) activates without a floor check once its anchor is final. Every
+        // store on T is checked: any one that holds a floor-breaking handoff halts the plan.
+        Set<String> handoffHalts = new TreeSet<>();
+        for (JsonNode report : byMember.values()) {
+            JsonNode handoff = report.path("pendingHandoff");
+            if (report.path("tipHeight").asLong() != target || !handoff.isObject()) {
+                continue;
+            }
             String violation = AppChainEngine.reserveFloorViolation(facts.proposalMaxBytes(), facts.maxMessageBytes(),
                     handoff.path("members").asInt());
             if (violation != null) {
-                halts.add(AppChainEngine.pendingHandoffHalt(violation, handoff.path("committedHeight").asLong()));
+                handoffHalts.add(AppChainEngine.pendingHandoffHalt(violation,
+                        handoff.path("committedHeight").asLong()));
             }
         }
+        handoffHalts.forEach(halts::add);
 
         plan.put("targetHeight", target);
         plan.put("targetHash", target == 0 ? "" : targetHash);

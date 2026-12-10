@@ -467,6 +467,38 @@ class AppChainCutoverTest extends ThreeMemberEngineHarness {
         for (int member : List.of(A, B, C)) {
             withClosedStore(member, store -> store.metaPutBytesSync(GovernedMembership.META_HANDOFF, handoff));
         }
+        assertPendingHandoffHalts();
+    }
+
+    /**
+     * Every store on T is checked for a floor-breaking pending handoff, not only one: with two of three stores holding
+     * one and the third none, the plan still halts, whichever report it reads last.
+     */
+    @Test
+    void pendingHandoffOnSomeStoresOnlyStillHalts() throws Exception {
+        startGroup();
+        finalizeHeightOneWithAAndC();
+        catchUpToOne(B);
+        stopAll();
+        Set<String> eight = new TreeSet<>(members);
+        for (int fill = 1; fill <= 5; fill++) {
+            eight.add(signer(fill).publicKeyHex());
+        }
+        byte[] handoff = GovernedMembership.encodeHandoff(
+                new org.yanoproject.x.framework.api.appchain.membership.MembershipHandoff(1, eight, 5, 1));
+        // Reports are read in member-key order; the store without the handoff is the last one read.
+        List<Integer> order = new ArrayList<>(List.of(A, B, C));
+        order.sort(java.util.Comparator.comparing(this::key));
+        for (int member : order.subList(0, 2)) {
+            withClosedStore(member, store -> store.metaPutBytesSync(GovernedMembership.META_HANDOFF, handoff));
+        }
+        AppChainCutover.ChainFacts tight = new AppChainCutover.ChainFacts(CHAIN, members, 2, 64 * 1024, 8 * 1024);
+        JsonNode plan = AppChainCutover.plan(tight, reports(), storeDir(A), BUILD);
+        assertThat(plan.path("status").asText()).as(plan.path("halts").toString()).isEqualTo("HALTED");
+        assertThat(plan.path("halts").toString()).contains("anchor handoff committed at height 1");
+    }
+
+    private void assertPendingHandoffHalts() throws Exception {
         AppChainCutover.ChainFacts tight = new AppChainCutover.ChainFacts(CHAIN, members, 2, 64 * 1024, 8 * 1024);
         assertThat(AppChainEngine.reserveFloorViolation(tight.proposalMaxBytes(), tight.maxMessageBytes(), 3))
                 .isNull();
