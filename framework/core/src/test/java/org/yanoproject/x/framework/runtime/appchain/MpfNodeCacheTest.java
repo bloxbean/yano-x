@@ -1,0 +1,246 @@
+package org.yanoproject.x.framework.runtime.appchain;
+
+import com.bloxbean.cardano.vds.core.api.NodeStore;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.SplittableRandom;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** The node cache alone, over an in-memory store: each safety rule, the byte bound and concurrent use. */
+class MpfNodeCacheTest {
+
+    @Test
+    void answersOnlyTheExactKeyItCached() {
+        CountingStore durable = new CountingStore();
+        byte[] key = hash(1);
+        byte[] neighbour = key.clone();
+        neighbour[31] ^= 1; // same hash code prefix bytes, one bit apart
+        durable.put(key, bytes("node-a"));
+        durable.put(neighbour, bytes("node-b"));
+        MpfNodeCache cache = new MpfNodeCache(durable, 1 << 20);
+
+        assertThat(cache.get(key)).isEqualTo(bytes("node-a"));
+        assertThat(cache.get(neighbour)).isEqualTo(bytes("node-b"));
+        assertThat(cache.get(key)).isEqualTo(bytes("node-a"));
+        assertThat(cache.get(hash(2))).isNull();
+        assertThat(durable.reads.get()).as("only the two misses and the absent key reach the store").isEqualTo(3);
+    }
+
+    @Test
+    void neverCachesAnAbsence() {
+        CountingStore durable = new CountingStore();
+        MpfNodeCache cache = new MpfNodeCache(durable, 1 << 20);
+        byte[] key = hash(3);
+
+        assertThat(cache.get(key)).isNull();
+        durable.put(key, bytes("written-later"));
+
+        assertThat(cache.get(key)).isEqualTo(bytes("written-later"));
+    }
+
+    @Test
+    void noCallerCanChangeACachedNode() {
+        CountingStore durable = new CountingStore();
+        byte[] key = hash(4);
+        durable.put(key, bytes("original"));
+        MpfNodeCache cache = new MpfNodeCache(durable, 1 << 20);
+
+        cache.get(key)[0] = 'X'; // the miss's own result
+        cache.get(key)[0] = 'Y'; // a hit's result
+        byte[] committed = bytes("committed");
+        byte[] other = hash(5);
+        cache.admitCommitted(other, committed);
+        committed[0] = 'Z';
+
+        assertThat(cache.get(key)).isEqualTo(bytes("original"));
+        assertThat(cache.get(other)).isEqualTo(bytes("committed"));
+    }
+
+    @Test
+    void aFillThatRacedAClearIsDropped() {
+        AtomicReference<MpfNodeCache> holder = new AtomicReference<>();
+        byte[] key = hash(6);
+        NodeStore clearingStore = new NodeStore() {
+            @Override public byte[] get(byte[] hash) {
+                holder.get().clear(); // a prune finishes while this read is in flight
+                return bytes("swept-node");
+            }
+            @Override public void put(byte[] hash, byte[] nodeBytes) { }
+            @Override public void delete(byte[] hash) { }
+        };
+        MpfNodeCache cache = new MpfNodeCache(clearingStore, 1 << 20);
+        holder.set(cache);
+
+        assertThat(cache.get(key)).isEqualTo(bytes("swept-node"));
+        assertThat(cache.contains(key)).isFalse();
+        assertThat(cache.stats().admitted()).isZero();
+    }
+
+    @Test
+    void isReadOnly() {
+        MpfNodeCache cache = new MpfNodeCache(new CountingStore(), 1 << 20);
+        assertThatThrownBy(() -> cache.put(hash(7), bytes("x"))).isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(() -> cache.delete(hash(7))).isInstanceOf(UnsupportedOperationException.class);
+    }
+
+    @Test
+    void staysWithinItsByteBoundAndCountsEvictions() {
+        CountingStore durable = new CountingStore();
+        SplittableRandom random = new SplittableRandom(67);
+        List<byte[]> keys = new ArrayList<>();
+        for (int i = 0; i < 4_000; i++) {
+            byte[] key = hash(i);
+            durable.put(key, new byte[1 + random.nextInt(700)]);
+            keys.add(key);
+        }
+        long bound = 128 * 1024;
+        MpfNodeCache cache = new MpfNodeCache(durable, bound);
+        for (int i = 0; i < 20_000; i++) {
+            cache.get(keys.get(random.nextInt(keys.size())));
+            MpfNodeCache.Stats stats = cache.stats();
+            assertThat(stats.bytes()).isLessThanOrEqualTo(bound);
+        }
+        MpfNodeCache.Stats stats = cache.stats();
+        assertThat(stats.evictions()).isPositive();
+        assertThat(stats.bytes()).isEqualTo(weights(cache));
+        assertThat(stats.entries()).isEqualTo(cache.entries().size());
+
+        cache.resize(bound / 4);
+        assertThat(cache.stats().bytes()).isLessThanOrEqualTo(bound / 4).isEqualTo(weights(cache));
+        cache.resize(0);
+        assertThat(cache.stats().entries()).isZero();
+        long reads = durable.reads.get();
+        cache.get(keys.getFirst());
+        cache.get(keys.getFirst());
+        assertThat(durable.reads.get()).as("disabled: every read goes to the store").isEqualTo(reads + 2);
+    }
+
+    @Test
+    void aNodeLargerThanASegmentIsServedButNotCached() {
+        CountingStore durable = new CountingStore();
+        byte[] key = hash(8);
+        durable.put(key, new byte[4_096]);
+        MpfNodeCache cache = new MpfNodeCache(durable, 64 * 1024); // 1 KiB per segment
+
+        assertThat(cache.get(key)).hasSize(4_096);
+        assertThat(cache.contains(key)).isFalse();
+        assertThat(cache.stats().bytes()).isZero();
+    }
+
+    @Test
+    void concurrentReadersSeeTheStoreAndKeepTheBound() throws Exception {
+        CountingStore durable = new CountingStore();
+        List<byte[]> keys = new ArrayList<>();
+        for (int i = 0; i < 3_000; i++) {
+            byte[] key = hash(i);
+            durable.put(key, bytes("node-" + i + "-" + "x".repeat(i % 300)));
+            keys.add(key);
+        }
+        long bound = 256 * 1024;
+        MpfNodeCache cache = new MpfNodeCache(durable, bound);
+        int threads = 8;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        try {
+            List<Future<Integer>> results = new ArrayList<>();
+            for (int t = 0; t < threads; t++) {
+                int seed = t;
+                results.add(pool.submit(() -> {
+                    start.await();
+                    SplittableRandom random = new SplittableRandom(seed);
+                    int checked = 0;
+                    for (int i = 0; i < 50_000; i++) {
+                        int index = random.nextInt(keys.size());
+                        if (random.nextInt(500) == 0) {
+                            cache.clear();
+                        } else if (random.nextInt(50) == 0) {
+                            cache.admitCommitted(keys.get(index), durable.get(keys.get(index)));
+                        }
+                        assertThat(cache.get(keys.get(index))).isEqualTo(durable.get(keys.get(index)));
+                        checked++;
+                    }
+                    return checked;
+                }));
+            }
+            start.countDown();
+            for (Future<Integer> result : results) {
+                assertThat(result.get(60, TimeUnit.SECONDS)).isEqualTo(50_000);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        MpfNodeCache.Stats stats = cache.stats();
+        assertThat(stats.bytes()).isLessThanOrEqualTo(bound).isEqualTo(weights(cache));
+        assertThat(stats.hits()).isPositive();
+        cache.entries().forEach((key, value) -> assertThat(value).isEqualTo(durable.get(key)));
+    }
+
+    @Test
+    void readsItsBoundFromTheNodeLocalSetting() {
+        assertThat(MpfNodeCache.maxBytes(Map.of())).isEqualTo(MpfNodeCache.DEFAULT_MAX_BYTES);
+        assertThat(MpfNodeCache.maxBytes(Map.of(MpfNodeCache.MAX_BYTES_SETTING, "0"))).isZero();
+        assertThat(MpfNodeCache.maxBytes(Map.of(MpfNodeCache.MAX_BYTES_SETTING, " 1048576 "))).isEqualTo(1 << 20);
+        assertThatThrownBy(() -> MpfNodeCache.maxBytes(Map.of(MpfNodeCache.MAX_BYTES_SETTING, "-1")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> MpfNodeCache.maxBytes(Map.of(MpfNodeCache.MAX_BYTES_SETTING, "256MB")))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void statusCarriesEveryCounter() {
+        MpfNodeCache cache = new MpfNodeCache(new CountingStore(), 1 << 20);
+        assertThat(cache.stats().toStatus()).containsKeys("enabled", "maxBytes", "bytes", "entries", "hits",
+                "misses", "hitRate", "evictions", "admitted", "clears");
+    }
+
+    private static long weights(MpfNodeCache cache) {
+        return cache.entries().entrySet().stream()
+                .mapToLong(entry -> entry.getKey().length + entry.getValue().length
+                        + MpfNodeCache.ENTRY_OVERHEAD_BYTES)
+                .sum();
+    }
+
+    static byte[] hash(int seed) {
+        byte[] hash = new byte[32];
+        new SplittableRandom(seed * 7919L + 13).nextBytes(hash);
+        return hash;
+    }
+
+    private static byte[] bytes(String value) {
+        return value.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    /** A thread-safe map store that counts reads. */
+    static final class CountingStore implements NodeStore {
+        private final Map<String, byte[]> nodes = new ConcurrentHashMap<>();
+        final AtomicInteger reads = new AtomicInteger();
+
+        @Override public byte[] get(byte[] key) {
+            reads.incrementAndGet();
+            byte[] value = nodes.get(HexFormat.of().formatHex(key));
+            return value != null ? value.clone() : null;
+        }
+
+        @Override public void put(byte[] key, byte[] value) {
+            nodes.put(HexFormat.of().formatHex(key), value.clone());
+        }
+
+        @Override public void delete(byte[] key) {
+            nodes.remove(HexFormat.of().formatHex(key));
+        }
+    }
+}
