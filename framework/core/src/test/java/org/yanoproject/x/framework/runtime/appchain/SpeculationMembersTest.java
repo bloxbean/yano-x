@@ -191,6 +191,38 @@ class SpeculationMembersTest {
         cluster.sameChain();
     }
 
+    /**
+     * D7 and I6/I7 (T4 for members): a certified block arrives by catch-up while B's lane is still pre-executing it.
+     * The catch-up executes serially only after the lane's execution has ended and been discarded, so two executions
+     * never overlap, and every batch is closed.
+     */
+    @Test
+    void catchUpWhileTheLanePreExecutesWaitsForTheLane() throws Exception {
+        cluster().start();
+        java.util.concurrent.atomic.AtomicBoolean laneStarted = new java.util.concurrent.atomic.AtomicBoolean();
+        cluster.machines[B].onLane = () -> laneStarted.set(true);
+        cluster.machines[B].laneSleepMs = 1_500;
+        cluster.holdRule = (from, to, envelope) -> to == B && cluster.heightOf(envelope) == 1
+                && (ConsensusCodec.TOPIC_COMMIT.equals(envelope.getTopic())
+                || ConsensusCodec.TOPIC_CERT.equals(envelope.getTopic()));
+        cluster.fill(1, 20);
+        cluster.engines[A].proposeTick();
+        await("B's lane pre-executes height 2", laneStarted::get);
+        cluster.healthy[B].set(false); // B defers its released height 2, so its entry stays
+        cluster.holdRule = (from, to, envelope) -> false;
+        cluster.releaseHeld();
+        await("A finalizes height 2", () -> cluster.engines[A].tipHeight() >= 2 && cluster.engines[B].tipHeight() >= 1);
+        assertThat(cluster.metrics(B).preExecutionBuiltCount()).as("the lane is still executing").isZero();
+        cluster.engines[B].onCertifiedBlocks(List.of(AppBlockCodec.serialize(
+                cluster.ledgers.get(A).block(2).orElseThrow())));
+        await("B applies height 2 by catch-up", () -> cluster.engines[B].tipHeight() >= 2);
+        cluster.machines[B].laneSleepMs = 0;
+        cluster.healthy[B].set(true);
+        assertThat(cluster.machines[B].maxConcurrent.get()).as("the catch-up waited for the lane").isEqualTo(1);
+        assertThat(cluster.metrics(B).cacheHits()).isZero();
+        cluster.sameChain();
+    }
+
     /** T7: an early block whose parent is not B's open round is neither held nor pre-executed. */
     @Test
     void anEarlyProposalOnAnotherParentIsNotPreExecuted() throws Exception {
