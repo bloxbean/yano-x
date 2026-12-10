@@ -103,6 +103,13 @@ public final class AppChainPropertyKeys {
      * {@code 0} (default) runs today's serial code; above that, at most the available processors.
      */
     public static final String EXECUTION_PARALLEL_THREADS = "yano.app-chain.execution.parallel.threads";
+    /**
+     * The parallel block executor (ADR-067 D11): {@code off} (default), {@code shadow} or {@code on}; node-wide,
+     * node-local, in no digest. Only state machines that opt in are affected.
+     */
+    public static final String EXECUTION_PARALLEL_MODE = "yano.app-chain.execution.parallel.mode";
+    /** Shortest run of eligible messages the executor speculates (ADR-067 D11); shorter runs execute in order. */
+    public static final String EXECUTION_PARALLEL_MIN_RUN = "yano.app-chain.execution.parallel.min-run";
     /** Opt-in API-key authentication for READ/SUBMIT; PRIVILEGED always requires a full key. */
     public static final String API_AUTH_ENABLED = "yano.app-chain.api.auth.enabled";
     /**

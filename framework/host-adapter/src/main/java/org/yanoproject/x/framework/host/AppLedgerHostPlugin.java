@@ -20,6 +20,8 @@ import org.yanoproject.x.framework.config.AppChainStoragePaths;
 import org.yanoproject.x.framework.runtime.appchain.AppLedgerManager;
 import org.yanoproject.x.framework.runtime.appchain.AppLedgerRuntime;
 import org.yanoproject.x.framework.runtime.appchain.ParallelExecution;
+import org.yanoproject.x.framework.runtime.appchain.parallel.ParallelBlockExecution;
+import org.yanoproject.x.framework.runtime.appchain.parallel.ParallelExecutionMode;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -131,6 +133,10 @@ public class AppLedgerHostPlugin implements NodePlugin {
         String storage = enabled ? storageRoot(node, globals.get(AppChainPropertyKeys.STORAGE_PATH)) : null;
         int parallelThreads = enabled ? parallelThreads(globals.get(AppChainPropertyKeys.EXECUTION_PARALLEL_THREADS))
                 : 0;
+        ParallelBlockExecution parallelBlocks = enabled
+                ? parallelBlockExecution(globals.get(AppChainPropertyKeys.EXECUTION_PARALLEL_MODE),
+                        globals.get(AppChainPropertyKeys.EXECUTION_PARALLEL_MIN_RUN))
+                : ParallelBlockExecution.OFF;
         if (standalone) host.n2n().requireAppOnlyNetwork(magic);
         if (enabled) context.logger().info("App-chain storage root: {}", storage);
 
@@ -145,11 +151,17 @@ public class AppLedgerHostPlugin implements NodePlugin {
                 if (parallel.enabled()) created.add(parallel);
                 context.logger().info("App-chain parallel execution: threads={} (configured {})",
                         parallel.threads(), parallelThreads);
+                if (parallelBlocks.enabled()) {
+                    context.logger().info("App-chain parallel executor: mode={}, min-run={}{}",
+                            parallelBlocks.mode().settingValue(), parallelBlocks.minRun(),
+                            parallel.enabled() ? "" : " (inactive: execution.parallel.threads is 0)");
+                }
                 for (AppChainConfig configuration : configurations) {
                     requireOpen();
                     AppLedgerRuntime chain = createChain(configuration, magic, storage, node, host, context);
                     chains.add(Objects.requireNonNull(chain, "application-ledger runtime"));
                     chain.useParallelExecution(parallel);
+                    chain.useParallelBlockExecution(parallelBlocks);
                     requireOpen();
                     wireChain(chain, node, context);
                     requireOpen();
@@ -271,6 +283,31 @@ public class AppLedgerHostPlugin implements NodePlugin {
                     + " must be between 0 and 256: " + threads);
         }
         return threads;
+    }
+
+    /** The node's parallel block executor (ADR-067 M2): mode {@code off} by default, min-run 64. */
+    static ParallelBlockExecution parallelBlockExecution(Object mode, Object minRun) {
+        ParallelExecutionMode parsed;
+        try {
+            parsed = ParallelExecutionMode.parse(mode);
+        } catch (IllegalArgumentException invalid) {
+            throw new IllegalArgumentException(AppChainPropertyKeys.EXECUTION_PARALLEL_MODE
+                    + " must be off, shadow or on: " + mode);
+        }
+        int run = ParallelBlockExecution.DEFAULT_MIN_RUN;
+        if (minRun != null && !String.valueOf(minRun).isBlank()) {
+            try {
+                run = Integer.parseInt(String.valueOf(minRun).trim());
+            } catch (NumberFormatException invalid) {
+                throw new IllegalArgumentException(AppChainPropertyKeys.EXECUTION_PARALLEL_MIN_RUN
+                        + " must be an integer between 1 and 1000000: " + minRun);
+            }
+            if (run < 1 || run > 1_000_000) {
+                throw new IllegalArgumentException(AppChainPropertyKeys.EXECUTION_PARALLEL_MIN_RUN
+                        + " must be between 1 and 1000000: " + run);
+            }
+        }
+        return ParallelBlockExecution.configured(parsed, run);
     }
 
     private static String storageRoot(YanoConfig node, Object configured) {

@@ -1094,7 +1094,7 @@ yano:
 Never restore this derived index root as part of either authoritative
 chainstate. It can be deleted and rebuilt from finalized app-chain blocks.
 
-Parallel block execution has one node-wide setting (ADR-067 D11). It is not
+Parallel block execution has node-wide settings (ADR-067 D11). They are not
 per chain: every chain the node hosts shares one bounded thread pool.
 
 ```yaml
@@ -1102,7 +1102,9 @@ yano:
   app-chain:
     execution:
       parallel:
-        threads: 0  # default: serial
+        threads: 0    # default: serial
+        mode: off     # default: the block executor is off
+        min-run: 64   # default
 ```
 
 | Value | Effect |
@@ -1133,6 +1135,23 @@ To watch it, each chain's `status` has a `parallelExecution` object
 fallback means a batch failed and the block's writes were applied one key at a
 time instead; the result is the same, but a fallback count that grows with
 every block means the node gets no speed-up and should be investigated.
+
+`mode` switches the parallel block executor (ADR-067 M2), which runs a block's
+messages speculatively on the same pool and commits them in block order. Only
+a state machine that opts in (`AppStateMachine.parallelExecution()`) is
+affected; no stock state machine opts in yet. `off` (the default) runs today's
+code; `shadow` executes each block both ways, votes the serial result and
+counts mismatches; `on` uses the executor. The executor needs `threads` of at
+least 1. With `on`, a failed parallel attempt is discarded and the block is
+applied again serially, and a member whose parallel root differs from a block's
+re-executes it serially before rejecting it; if the serial root matches, the
+node counts a divergence and runs every later block serially until restart.
+`min-run` is the shortest run of eligible messages the executor speculates;
+shorter runs execute in order. Like `threads`, both settings are node-local,
+in no digest, and need a restart; `mode: on` is never a default. The counters
+are in each chain's `status`, under `parallelExecution.executor`
+(`runs`, `speculativeCommits`, `reexecutions`, `aborts`, `serialRetries`,
+`shadowMismatches`, `divergences`, `tripped`).
 `workerTasks` and `rejectedTasks` count the node-wide pool (a rejected task is
 work the block's own thread kept because no worker was idle).
 
