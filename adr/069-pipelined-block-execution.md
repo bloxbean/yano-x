@@ -1,9 +1,10 @@
 # ADR-069 — Pipelined block execution: build the next block while members verify this one
 
-- **Status:** Proposed (2026-12-10, r7). r2 answers the r1 review and r3 the r2 review (Fable decides, ready for
+- **Status:** Proposed (2026-12-10, r8). r2 answers the r1 review and r3 the r2 review (Fable decides, ready for
   PR at r2; Codex). r4 records D2c, M1's entry task, done on the merged engine, and r5 answers its review. r6
   records M1 as built (branch `feat/adr-069-m1`) and its review. r7 records M2 as built (branch
-  `feat/adr-069-m2`) and its review; see the revision history.
+  `feat/adr-069-m2`) and its review. r8 records M3 as built (branch `feat/adr-069-m3`) and its review; see the
+  revision history.
 - **Prerequisites.** Every one of these must be merged before M2 starts (M1's entry gate lists them again):
   - #144: no commit after a timeout.
   - #145: run a follower's view timer only while work is pending.
@@ -747,6 +748,41 @@ relayed. The review added:
 - **Rule 8** is the store tool `appchain cutover downgrade-check --store <dir>` (exit 2 while a record is
   outstanding), the status field `sequencer.speculation.publicationRecords`, and a metric.
 
+**r8: D6 and D6a in M3, as built** (`AppChainEngine.announceSpeculation`, `announcementRecheck`,
+`takeAnnouncedExecution`, `adoptRecordedBlockCertificate`):
+
+- **When the leader announces.** Under `full`, the lane's completion hands the built child to the engine thread.
+  It is announced only while its parent's round is still open; otherwise the M2 publication at the parent's commit
+  applies. `announcementRecheck` runs every D6d check that does not need the parent's commit, against the open
+  parent round: parent hash and root, view-0 leadership seeded with the parent's hash, both gates, the height's
+  context, the fresh-value limit, no ready system work, the clock bounds, the pool, the L1 reference and window,
+  the operating profile and sender seqs. A check that fails announces nothing (`announceRefused{reason}`), and the
+  child waits for the M2 path.
+- **The TTL horizon.** At the announcement every message must be unexpired one round timeout ahead
+  (`now + consensus.round-timeout-ms`). A block whose messages would expire before its parent is likely to commit is
+  not announced, since a TTL failure after the announcement costs a view (rule 5).
+- **Record, then send.** The record is written durably, and only then is the envelope signed and sent. The leader
+  signs no prepare, takes no vote lock and opens no round. Its own echo of the early proposal is not held: the
+  record publishes it.
+- **At the parent's commit.** The record path publishes the lane's result without a second execution when the held
+  speculation is the recorded block on the committed parent (same hash and root). Otherwise it replays the
+  recorded bytes (rule 4).
+- **The re-send (reading accepted, Fable ruling).** At publication the stored envelope is relayed again (rule 3), so
+  a member that restarted, or lost its hold, still gets the block. This costs a second upload of the block from the
+  proposer. M3 keeps it; V2 reports the proposer's uplink bytes per block.
+- **Inputs on the record path (changed after review, Fable 1).** A recorded block is refused (rule 5) only when a
+  mandatory L1 input is due at or below its own L1 reference, read without draining
+  (`mandatoryObservationFacts(slot, false)`): the rule its members apply. Ready system work no longer refuses it.
+  An input that becomes ready after the announcement goes into the next block, which the D4.2 barrier builds
+  serially. Without this, every deposit-bearing L1 block on a payments chain would cost a view.
+  `announcementRecheck` and the unannounced M2 publication keep `systemWorkPending()`, where a discard is free.
+- **"Keeps tracking the round" (rule 5), read as certificate adoption.** A leader that signs nothing for its
+  recorded block opens no round. If the other members finalize the bytes, the leader takes their certificate notice
+  for its recorded block and commits it through the catch-up checks (`applyCertifiedBlock`: every check and a
+  serial execution, I7). Catch-up remains the fallback.
+- **Not taken (Codex 1).** At publication the announced block is not required to still be pooled. Pool membership
+  is the leader's policy; members judge TTL and sender seqs, and the record path checks both.
+
 ### D6b. Buffer prepare votes for the next height (new in r2; F2)
 
 `acceptCertifiedVote` rejects a vote unless it matches the open `pendingRound` (`:2751-2767`), and `handlePrepare`
@@ -769,6 +805,22 @@ Each node therefore keeps a **next-height prepare buffer**:
 
 The buffer adds nothing a vote does not already carry.
 
+**r8: as built** (`NextHeightPrepareBuffer`):
+
+- **Mode.** The buffer runs in every mode (reading accepted). It changes no signed message: buffered votes are
+  replayed through the unchanged checks.
+- **Targets.** A member's targets are its #155-held proposals. The leader's are its announced block, and its record
+  at the next height after a restart.
+- **The held certificate notice.** One certificate notice for a held block is kept in two cases, and handled again
+  later:
+  - **at `tip + 2`:** the notice is handled again once the parent commits. With a threshold below the membership,
+    the other members can finalize the child before this node commits the parent; its commit votes are then lost to
+    this node.
+  - **at `tip + 1` (review, Codex 3):** no round is open yet, because the released proposal is still queued. The
+    notice is handled again once that round opens, after its buffered prepares.
+
+  Either way the node commits without a view timeout.
+
 ### D6c. The cache is bound to the exact execution bytes, and validation stays (new in r2; C2)
 
 `blockHash` covers the header, the proposer and the justification digest. The header's `messagesRoot` commits only
@@ -787,6 +839,25 @@ hash:
   the lock. The cache replaces only the `applyBlock` call at `:1714` (and its counterpart in `handleRepropose`).
 - **A failed check discards the entry.** A block that fails validation never reaches the cache, and its entry is
   discarded.
+
+**r8: as built** (`PreExecution`, `maybePreExecute`, `takePreExecution`, `executeForVote`):
+
+- **The key on use.** The entry's parent hash and root are compared with the committed tip, then its block hash,
+  then the Blake2b-256 digest of the certificate-free bytes, then the bytes themselves. A difference is a miss. A
+  cached root that differs from the header's is discarded, and the block executes serially before any verdict (I4).
+  If the serial root then differs from the cached one, the lane diverged and speculation trips (D9).
+- **Discards.** An entry is consumed on first use. It is discarded:
+  - with its parent round, after that round (D3a);
+  - at every height change, except a child of the committed block;
+  - before any engine-thread execution (I6);
+  - on a trip;
+  - at shutdown;
+  - on every outcome of judging its block except a live deferral (review, Codex 2). That covers a rejection, an
+    exhausted deferral and a vote with a serial execution. The block counts as judged once it decodes at the open
+    height in an envelope its proposer sent, so an entry never keeps its read stamp on an idle chain.
+- **`shadow` members (D10).** A `shadow` member pre-executes as `full` does, and also executes serially at the normal
+  point. It compares the root and the staged system-input writes, uses the serial result, and trips on a
+  difference. The qualification phase pairs a `full` leader with `shadow` members.
 
 ### D6d. Publication rechecks against the committed parent (new in r2; C4)
 
@@ -829,6 +900,8 @@ recheck means D6a rule 5: those bytes or nothing.
   the serial execution never waits behind a pruner queued for the child's stamp.
 - **Ownership until the hand-over.** The record is built and the deferred removals applied while the engine still
   owns the result; only then is it handed to the proposal tail, so a failure on the way closes it.
+
+**r8:** on the record path the input check is the members' L1-prefix rule (D6a r8), not ready system work.
 
 ### D7. View changes, catch-up and restarts mid-pipeline
 
@@ -932,6 +1005,14 @@ ADR-068 M3 cutover marker is untouched.
 **Rolling back** to a build without this ADR ignores the publication record, so such a leader could send a second
 fresh value with the same `prevHash`. D6a rule 8 therefore refuses a leader's downgrade while a record is
 outstanding. If that rule is bypassed, members' vote locks still keep it safe, and it costs at most a view (§11).
+
+**r8: as built.**
+
+- `full` runs. It is refused at start on a chain with a backward-skew bound (Q2), and a `full` node warns at start
+  that its chain needs a serial member.
+- A `leader` member raises the serial-verifier alert, logged at ERROR and counted in `serialVerifierAlerts`, on any
+  state-root mismatch in a proposal, a re-proposal or a catch-up block.
+- Every node counts `rootMismatches`.
 
 ### D11. Observability
 
@@ -1293,6 +1374,10 @@ state size drifts across phases (run-6 problem 2).
 
 ## 15. Related findings (out of scope)
 
+- **(r8: fixed in M3)** The hold now keeps a `tip + 2` proposal only from `leaderFor(h, view, block.prevHash)`, and
+  while a round is open only on that round's block. Custom sequencer modes at view 0 are held as before. That
+  leaves hold occupancy under a custom mode open (Codex 4, not taken): it is liveness only, it needs a faulty member,
+  and custom modes are barred from speculation (D4.5).
 - **#155's hold does not check leadership.** It keeps a `tip + 2` proposal when the envelope sender equals the block's
   proposer (`poc:1493`), without checking that the proposer leads that height, and evicts the oldest of 8. A member
   can therefore evict another member's held proposal (liveness only). D6 adds the leader check for pre-execution,
@@ -1414,3 +1499,22 @@ state size drifts across phases (run-6 problem 2).
     root and the canonical staged system-input writes; a closed gate stops the tick, and every publication path
     checks the gates before it locks or signs; the freshness checks repeat after any serial execution; a tick is
     rechecked with the serial sweep's monotonic predicate.
+- **r8 (2026-12-10; M3 as built on `feat/adr-069-m3`, and its review: Fable found no safety issue and triaged
+  Codex):** IDs stable.
+  - **D6, D6a:** the announcement point, the pre-announcement checks and the TTL horizon of one round timeout. The
+    lane's result is published from the record path. Rule 5's "keeps tracking" is read as certificate adoption.
+  - **D6a, Fable 1 (changed):** on the record path a recorded block is refused only for a mandatory L1 input due at
+    or below its own L1 reference, not for ready system work.
+  - **Readings and rulings:**
+    - keep the re-send at publication in M3, and have V2 report the proposer's uplink bytes per block;
+    - the buffer and the hold check run in every mode (accepted).
+  - **D6b:** the held certificate notice at `tip + 2`, and at `tip + 1` until the round opens (Codex 3).
+  - **D6c:** the entry ends on every outcome but a live deferral (Codex 2). A `shadow` member pre-executes and
+    compares.
+  - **D10:** `full` runs, and a `leader` member raises the serial-verifier alert.
+  - **§15:** the hold checks leadership.
+  - **Not taken:**
+    - Codex 1 (pool check at publication): pool membership is leader policy, and members judge TTL and sender seqs.
+    - Codex 4 (custom-sequencer hold occupancy): liveness only, a faulty member, and custom modes are barred from
+      speculation.
+  - **T12 (Codex 5):** the member restart now really holds a pre-execution.
