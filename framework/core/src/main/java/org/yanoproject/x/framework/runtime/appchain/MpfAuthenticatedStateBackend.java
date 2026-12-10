@@ -583,13 +583,16 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
             faults.at(StateCommitFaultInjector.FaultPoint.BEFORE_PREPARE);
             byte[] root = stateRoot();
             Map<ByteKey, Mutation> mutations = overlay.freeze();
-            closed = true;
+            // The candidate keeps its stamp until the prepared commit exists: a failed construction leaves it with
+            // this open candidate, whose discard releases it (I12).
             StagedStateCommit prepared = new MpfPreparedCommit(
-                    baseHeight, baseRoot, targetHeight, root, mutations, ancestors, takeAccessStamp());
+                    baseHeight, baseRoot, targetHeight, root, mutations, ancestors, accessStamp);
+            closed = true;
+            accessStamp = 0; // ownership moves to the prepared commit
             try {
                 faults.at(StateCommitFaultInjector.FaultPoint.AFTER_PREPARE);
                 return prepared;
-            } catch (RuntimeException failure) {
+            } catch (RuntimeException | Error failure) {
                 prepared.close();
                 throw failure;
             }

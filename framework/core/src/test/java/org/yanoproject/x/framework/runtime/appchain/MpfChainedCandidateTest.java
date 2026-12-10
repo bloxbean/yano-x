@@ -210,6 +210,42 @@ class MpfChainedCandidateTest {
         }
     }
 
+    /**
+     * I12: an Error from the after-prepare hook closes the prepared commit it built, so its read stamp is released
+     * and a prune still runs.
+     */
+    @Test
+    void anErrorAfterPrepareReleasesTheStamp() throws Exception {
+        java.util.concurrent.atomic.AtomicBoolean armed = new java.util.concurrent.atomic.AtomicBoolean();
+        StateCommitFaultInjector failAfterPrepare = point -> {
+            if (point == StateCommitFaultInjector.FaultPoint.AFTER_PREPARE && armed.get()) {
+                throw new AssertionError("after-prepare hook failed");
+            }
+        };
+        ExecutorService pruner = Executors.newSingleThreadExecutor();
+        AppLedgerStore store = new AppLedgerStore(directory.resolve("after-prepare").toString(),
+                LoggerFactory.getLogger(MpfChainedCandidateTest.class), IDENTITY, failAfterPrepare);
+        try {
+            for (int height = 1; height <= 3; height++) {
+                commit(store, open(store), Map.of("k" + height, "v"));
+            }
+            CandidateState candidate = open(store);
+            candidate.put(bytes("x"), bytes("y"));
+            armed.set(true);
+            assertThatThrownBy(candidate::prepare).isInstanceOf(AssertionError.class);
+            candidate.discard(); // what every caller does after a failed prepare
+            armed.set(false);
+            Future<Integer> prune = pruner.submit(() -> store.pruneStateProofsBefore(2));
+            assertThat(prune.get(5, TimeUnit.SECONDS)).as("no stamp is left unowned").isNotNegative();
+        } finally {
+            pruner.shutdown();
+            // A leaked stamp would block the prune forever: never close the store under it.
+            if (pruner.awaitTermination(5, TimeUnit.SECONDS)) {
+                store.close();
+            }
+        }
+    }
+
     @Test
     void theChildRefusesAParentOfAnotherBackendOrHeight() {
         try (AppLedgerStore store = ledger("refusals"); AppLedgerStore other = ledger("other")) {
