@@ -119,7 +119,7 @@ public class AppChainMetrics {
             "backend", "machine", "sequencer-mode", "snapshot-session", "effects", "observation-records",
             "observation-inputs", "system-work", "parent-governance", "topic-registry", "handoff", "sender-floor",
             "governance", "lock", "gates", "not-own-round", "parent", "not-leader", "record", "l1-ref", "clock",
-            "empty", "size", "failed");
+            "empty", "size", "failed", "fast-commit");
     /** ADR-069 D11: the speculation discard reasons the engine reports; any other stays in status only. */
     private static final List<String> SPECULATION_DISCARDS = List.of(
             "round-discarded", "view-change", "proposal", "reproposal", "catch-up", "reconcile", "failure",
