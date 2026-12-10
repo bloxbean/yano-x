@@ -1,8 +1,8 @@
 # ADR-069 — Pipelined block execution: build the next block while members verify this one
 
-- **Status:** Proposed (2026-12-10, r4). Design only; no production code. r2 answers the r1 review and r3 the r2
-  review (Fable decides, ready for PR at r2; Codex). r4 records D2c, M1's entry task, done on the merged engine;
-  see the revision history.
+- **Status:** Proposed (2026-12-10, r5). Design only; no production code. r2 answers the r1 review and r3 the r2
+  review (Fable decides, ready for PR at r2; Codex). r4 records D2c, M1's entry task, done on the merged engine,
+  and r5 answers its review; see the revision history.
 - **Prerequisites.** Every one of these must be merged before M2 starts (M1's entry gate lists them again):
   - #144: no commit after a timeout.
   - #145: run a follower's view timer only while work is pending.
@@ -14,12 +14,14 @@
 - **Builds on:** ADR-036 (certified view change), ADR-068 (one block hash per height), ADR-067 (parallel execution,
   its D2 capability flag and D8 serial rechecks), and ADR-025 (authenticated state backends and candidates).
 - **Evidence base.** Line numbers hold only at the commit they are cited at. D2c re-derived D2's inputs and D4's
-  barrier on the merged engine in r4; D2, D2c, D4 and D6 cite it as `base:<line>`.
+  barrier on the merged engine in r4; D2, D2a, D2c, D4, D5 and D6 cite it as `base:<line>` (r5 completed D2 items
+  3–4, D2a, D5 and D6). D3, D3a and D6a–D7 still cite the ADR-068 stack at `17eae9ed1`.
   - **Merged engine (r4):** local branch `feat/adr-069-base` at `fef9960ec`: `origin/feat/adr-068-m0-runbook`
     (`17eae9ed1`) with `origin/perf/propose-on-commit` (`174a0420d`, which carries #145 and the M4a line) merged
     into it. `base:<line>` is `engine/AppChainEngine.java` at that commit; other files at that commit are cited by
     path. The merge commit message lists every conflict and its resolution. It pins Yano `0.1.0-pre22` (the
-    ADR-068 stack pinned `0.1.0-pre20-9370f5a-SNAPSHOT`).
+    ADR-068 stack pinned `0.1.0-pre20-9370f5a-SNAPSHOT`). `base:` always means `fef9960ec`, also after the review
+    fixes committed on that branch since.
   - Engine: `origin/feat/adr-068-m0-runbook` at `17eae9ed1`, the top of the ADR-068 stack. It contains #144, #148,
     #154, #159 and #163. Unqualified line numbers are in `engine/AppChainEngine.java` at that commit.
   - Propose-on-commit: `origin/perf/propose-on-commit` at `174a0420d`, cited as `poc:<line>`.
@@ -296,17 +298,17 @@ Speculation starts only when all of these hold:
    is on.
 2. **The leader is idle on N.** The open round N is its own fresh proposal or re-proposal, in the current view.
 3. **It leads N+1.** The node is `leaderFor(N+1, 0)`, computed with N's block hash as the parent seed. Today
-   `leaderFor` reads `ledger.tipHash()` (`:2522-2538`, seed at `:2530`); it gains a parent-hash parameter. Custom
-   sequencer modes at view 0 (`shouldProposeNow`, `:931-933`) are excluded.
-4. **The gates are open.** `votingAllowed()` (`:352`) and `votingHealthy()` hold. Speculation never runs below an
-   ADR-068 cutover target.
+   `leaderFor` reads `ledger.tipHash()` (`base:2863-2878`, seed at `base:2871`); it gains a parent-hash parameter.
+   Custom sequencer modes at view 0 (`shouldProposeNow`, `base:988-990`) are excluded.
+4. **The gates are open.** `votingAllowed()` (`base:388-418`) and `votingHealthy()` (`base:2277-2286`) hold.
+   Speculation never runs below an ADR-068 cutover target.
 5. **The parent is plain.** N passes the barrier (D4).
 6. **There is work.** The pool holds selectable messages beyond N's.
 7. **No contention.** The child can take its backend read stamp without waiting (D3a).
 8. **No announcement yet.** No publication record exists for `(N+1, 0)` (D6a).
 
 **When it starts.** At `max(N proposed, N.timestamp + block.min-interval-ms)` (Q1, answered). The default of
-`block.min-interval-ms` equals `block.interval-ms` (`poc:500-507`), which on run 6's chains is 1,000 ms. Since
+`block.min-interval-ms` equals `block.interval-ms` (`base:642-651`), which on run 6's chains is 1,000 ms. Since
 `N.timestamp` is stamped before N's build, that default overlaps only the part of N's cycle after
 `N.timestamp + 1,000 ms`. Real gains need a low explicit value, such as run 6's `on250` (250 ms). The user guide says
 so (M4).
@@ -336,13 +338,13 @@ full table (r4) lists every input with its class; these are the ones the specula
 | the fresh limit `P − R(n)` at N+1 (`freshProposalMaxBytes`, `base:1635-1637`, read at `base:1063` and `base:1088`) | unchanged: the membership at N+1 is fixed (D4.3) |
 | the header view and justification (`currentView`, `currentJustification`, `base:1529`, `base:1538`) | view 0 and an empty justification, passed explicitly (D2b) |
 | the timestamp `max(now, parent)` (`base:1057-1061`) | `max(now, N.timestamp)`, sampled after inputs are gathered, as #155 does |
-| the floor-breaking governance filter (`floorBreakingCommands`, `base:1070-1084`, `base:1609-1621`) | not reached: N+1 is speculated only when N is plain (D4.3), and a governance message in N+1 itself is built as today |
+| the floor-breaking governance filter (`floorBreakingCommands`, `base:1070-1084`, `base:1609-1621`) | not reached: the scan leaves `~governance/*` messages out, and a pending one makes N+1 build serially (D2a, r5) |
 | outcome records staged at N's commit (`ledger.stageOutcomes`, `base:3241`) | no row needed (r4, D2c): N+1's validation and execution never read `app_outcomes` |
 
 `validateForBlock` is specified as "side-effect free and safe for concurrent invocation", over "the committed state at
 `candidateHeight - 1`" (`api/AppStateMachine.java`). The state after N is that state; it is only not yet durable.
 
-The result is a **speculative block**: an `AppliedBlock` (`:3702`), its hash, the parent hash and root it was built
+The result is a **speculative block**: an `AppliedBlock` (`base:4108`), its hash, the parent hash and root it was built
 on, and the deferred pool removals (D2a). It is held in memory only. Building it writes nothing durable, takes no vote
 lock, signs nothing and broadcasts nothing.
 
@@ -350,28 +352,37 @@ lock, signs nothing and broadcasts nothing.
 
 `selectMessages` removes rejected messages from the pool as it goes. This happens:
 
-- for L1 observation and result topics (`:1088-1104`);
-- for invalid, expired or non-member messages (`:1111-1123`);
-- in the sender-seq floor loop (`:1135-1152`);
-- for unauthorized results (`:1156-1164`);
-- for topic and admission refusals (`:1174-1204`).
+- for L1 observation and result topics (`base:1391-1407`);
+- for already finalized messages (`base:1410`);
+- for invalid, expired or non-member messages (`base:1416-1428`);
+- in the sender-seq floor loop (`base:1440-1457`);
+- for unauthorized results (`base:1461-1469`);
+- for topic and admission refusals (`base:1481-1511`);
+- for the approvals of a floor-breaking governed command, after selection (`base:1070-1084`).
 
 `drainCandidates` leaves the messages it selects in the pool, but it first calls `sweepExpired()`, which removes
-expired messages (`AppMsgPool.java:108-110`, `:137`, on both the ADR-068 stack and the M4a line). It therefore
-mutates the pool too. The speculative path:
+expired messages (`AppMsgPool.java:222-224`; `sweepExpired` at `:310`, also called from `add` at `:108`). It
+therefore mutates the pool too. `selectMessages` is also the follower's pacemaker judgement since #145
+(`pooledWorkOverdue`, `base:1258-1282`), so the read-only scan is a separate path, not a mode of `selectMessages`.
+The speculative path:
 
 - **Scans without removing (r3: genuinely read-only).** It uses a new pool operation that takes the pool's monitor,
   copies a bounded snapshot of the pending messages in pool order, and returns. It calls neither `sweepExpired()` nor
   `remove()`. Expired messages in the snapshot are skipped, not removed. The scan excludes N's message ids
   **before** applying the count and byte limits, so N's messages do not use up N+1's budget.
+- **Leaves governance out (r5).** The scan skips every `~governance/*` message. If the serial selection would take
+  one, speculation stops for N+1 (`speculation.barrier{governance}`) and N+1 is built serially after N commits.
+  Whether such a message is kept depends on the pending approvals, which every commit rewrites (D2c row 21), so a
+  governance message never rides in a speculative block.
 - **Collects removals.** It records the removals that the serial path would make. They are applied only at
   publication (D6), and only for messages still pooled.
 - **Peeks at observations.** The mandatory-input provider drains its queue
-  (`mandatoryObservationFacts(..., true)` → `drainInjectable`, `cardano/AppChainSubsystem.java:345-351`, `:1222`).
-  The speculative path does not call it; it checks readiness with the peek variant (`peekInjectable`, `:351`, the
-  path validation already uses at `:419`). If anything is ready, the barrier applies (D4.2).
+  (`mandatoryObservationFacts(..., true)` → `drainInjectable`, `cardano/AppChainSubsystem.java:382-396`, `:1276`).
+  The speculative path does not call it; it checks readiness with the peek variant (`consume = false`, `:388`, the
+  path validation already uses at `:456` and the #145 probe at `:1110`). If anything is ready, the barrier applies
+  (D4.2).
 - **Does not call the result provider.** The observation result provider allocates sequence numbers and signs
-  envelopes (`buildDurableGenericObservationInput`, `engine/AppLedgerRuntime.java:4622-4637`). The speculative path
+  envelopes (`buildDurableGenericObservationInput`, `engine/AppLedgerRuntime.java:2041-2060`). The speculative path
   never calls it. If results are ready, the barrier applies.
 
 A discarded speculation therefore leaves the pool, the observation queue and the journal exactly as they were (I11).
@@ -429,7 +440,7 @@ The result goes into this ADR as a revision before M2 starts.
 | 18 | Consensus context `consensusContextProvider.apply(N+1)` | `base:1528`, `base:1924`, `base:329-341` | Fixed when row 17 is | — |
 | 19 | Leader of `(N+1, 0)`: `leaderFor` seeds non-fixed modes with `ledger.tipHash()` | `base:2863-2878`, seed `base:2871` | Changes (tip hash) | `blockHash(N)` as seed (D2 item 3) |
 | 20 | D11 fresh limit `P − R(n)` | `base:1635-1637` | Fixed when row 17 is | — |
-| 21 | Governance simulation for the floor filter (pending approvals) | `base:1609-1621`, `GovernedMembership.java:198` | Changes if N carries governance | D4.3 |
+| 21 | Governance simulation for the floor filter (pending approvals) | `base:1609-1621`, `GovernedMembership.java:198` | Changes (expiry at every commit: `processBlock` drops approvals past their window and rewrites `gov_pending`, `GovernedMembership.java:281-283`) | Not reached: the scan leaves `~governance/*` messages out (D2a, r5) |
 | 22 | Effects: `fxReader` (`app_fx_records`) in execution, and effect-result admission | `base:704`, `base:3402-3403`, `base:1462` | Changes (`stageFx`, `base:3239`) | D4.1 |
 | 23 | Generic observations: `observationReader` (`app_observation_runtime`) | `base:705`, `base:3402-3403` | Changes (`stageObservations`, `base:3240`) | D4.1 |
 | 24 | Outcome retention and the expiry queue (MPF keys, read from the parent state) | `SystemInputKernel.java:93`, `OutcomeKernel.java:112-176` | Changes (MPF) | D3 chained candidate |
@@ -549,14 +560,14 @@ the barred rate on the gateway chain.
 A prepare vote for `(h, view, ctx, blockHash, valueHash)` attests that the voter:
 
 - has durably committed height `h − 1` with hash `prevHash`;
-- has checked the proposal against that committed tip by every rule of `handleProposal` (`:1530-1706`) or
-  `handleRepropose`;
+- has checked the proposal against that committed tip by every rule of `handleProposal` (`base:1838-2034`) or
+  `handleRepropose` (`base:2100-2224`);
 - has an execution of exactly these canonical block bytes, without the certificate, on exactly that committed state,
   and its root equals the header's;
-- holds no conflicting lock (`:1694-1706`).
+- holds no conflicting lock (`base:2020-2033`).
 
 A commit vote attests that the voter holds the round's prepared QC and has not timed out the round view (#144,
-`:2619-2632`, with the high-water mark at `:2647-2649`).
+`base:2990-3004`, with the high-water mark at `base:3018-3020`).
 
 Speculation changes only how the voter obtained the execution in the third point (D6c, I3).
 
@@ -570,8 +581,8 @@ round, a non-empty pool and leadership, and publication runs inside it.
 If they pass:
 
 1. the deferred pool removals are applied (D2a);
-2. the unchanged tail of `doProposeTick` runs: publish the pending round (`:1045`), persist the lock (`:1048`), sign
-   the prepare, and broadcast and persist the envelope (`:1053-1058`).
+2. the unchanged tail of `doProposeTick` runs: publish the pending round (`base:1115`), persist the lock
+   (`base:1118`), sign the prepare, and broadcast and persist the envelope (`base:1119-1128`).
 
 If the rechecks fail, the speculative block is discarded and `doProposeTick` builds serially, as today. Members see a
 normal proposal whose parent is their tip.
@@ -584,9 +595,9 @@ bytes.
 
 A member handles an early proposal for `tip + 2` in this order:
 
-1. **Hold it.** #155 holds it (`poc:1489-1495`, at most 8) and replays it through `handleProposal` once N commits
-   (`releaseNextHeightProposals`, `poc:2251`). Every vote check therefore runs, unchanged, against the committed
-   parent.
+1. **Hold it.** #155 holds it (`base:1871-1873`, at most 8, `base:108`) and replays it through `handleProposal` once
+   N commits (`releaseNextHeightProposals`, `base:2898-2914`, called from `finishHeight`). Every vote check
+   therefore runs, unchanged, against the committed parent.
 2. **Pre-execute it.** The member pre-executes the block on the lane (D8) when all of these hold:
    - its own `block.speculation` is `full`;
    - it holds a pending round for N that it has executed;
@@ -597,9 +608,10 @@ A member handles an early proposal for `tip + 2` in this order:
    its own N. The result goes into the pre-execution cache (D6c), which holds at most one entry per height and two in
    total.
 3. **Buffer early votes** (D6b).
-4. **Use the cache.** When `handleProposal` or `handleRepropose` reaches execution (`:1714`), it may take the cached
-   result under D6c. A root mismatch on a cached result discards the entry and re-executes serially before any
-   verdict. That is ADR-067 D8's member rule applied to speculation, so speculation never causes a rejection (I4).
+4. **Use the cache.** When `handleProposal` or `handleRepropose` reaches execution (`base:2041`, `base:2232`), it
+   may take the cached result under D6c. A root mismatch on a cached result discards the entry and re-executes
+   serially before any verdict. That is ADR-067 D8's member rule applied to speculation, so speculation never
+   causes a rejection (I4).
 
 A member with speculation off, or on an older build with #155, behaves as it does today: it holds the proposal and
 validates it after the commit.
@@ -1270,3 +1282,13 @@ state size drifts across phases (run-6 problem 2).
   - **D4.6:** resolved: outcome records need neither an overlay nor a barrier condition.
   - **D6:** publication hooks into `finishHeight`, which on the merged engine schedules propose-on-commit after a live
     commit, a catch-up block and a reconciled height.
+- **r5 (2026-12-10; answers the review of r4 and of `fef9960ec`, Fable deciding):** IDs stable.
+  - **D2a:** the speculative scan leaves `~governance/*` messages out; a pending one stops speculation and N+1 is
+    built serially. The list of pool mutations is re-cited and gains the finalized-message drop and the floor filter.
+    The scan is a separate path, because `selectMessages` is also #145's follower judgement.
+  - **D2c row 21:** reclassified: the pending approvals change at every commit (approval-window expiry rewrites
+    `gov_pending`), and the row is not reached because governance messages are out of the scan.
+  - **D2:** the floor-filter cell no longer contradicts itself; items 3–4, "When it starts" and the speculative
+    block re-cited on the base branch.
+  - **D5, D6:** re-cited on the base branch; the D6 `poc:` citations are gone.
+  - **Evidence base:** `base:` stays `fef9960ec`; D3, D3a and D6a–D7 still cite `17eae9ed1`.
