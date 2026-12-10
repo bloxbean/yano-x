@@ -18,6 +18,8 @@ import org.yanoproject.x.framework.api.appchain.FinalityCert;
 import org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationProfileV1;
 import org.yanoproject.x.framework.api.appchain.state.CandidateState;
+import org.yanoproject.x.framework.api.appchain.state.StateCommitmentIdentity;
+import org.yanoproject.x.framework.api.appchain.state.StateCommitmentProfiles;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -33,7 +35,6 @@ import java.util.TreeMap;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
-import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * ADR-069 T1 serial reference harness. Two ledgers execute the same blocks through the production system-input
@@ -50,10 +51,15 @@ import static org.assertj.core.api.Assertions.assertThat;
  * never against values the chained path derived ({@code §9.1}). {@link #closeAndCompareStores()} compares every
  * column family of the two databases byte for byte: MPF nodes, blocks, tip metadata, message and query indexes,
  * effect, observation and outcome rows.
+ *
+ * <p>A test fixture, so a state machine's own module can run T1 on its machine (the payments ledger does, ADR-069
+ * D9): the public API takes the machine and each block's messages; the rest is for the framework's own tests.</p>
  */
-final class ChainedExecutionHarness implements AutoCloseable {
+public final class ChainedExecutionHarness implements AutoCloseable {
 
-    static final String CHAIN = "chained-parity";
+    public static final String CHAIN = "chained-parity";
+    private static final StateCommitmentIdentity MPF = StateCommitmentIdentity.explicit(
+            StateCommitmentProfiles.MPF, new byte[32]);
     /** The ledger's MPF node column family. */
     static final String MPF_NODES = "mpf_nodes";
     private static final byte[] SENDER = Arrays.copyOf("sender".getBytes(StandardCharsets.UTF_8), 32);
@@ -81,8 +87,8 @@ final class ChainedExecutionHarness implements AutoCloseable {
     private final Path chainedPath;
     private boolean closed;
 
-    ChainedExecutionHarness(Path directory, Supplier<? extends AppStateMachine> machines,
-                            Map<String, String> settings) {
+    public ChainedExecutionHarness(Path directory, Supplier<? extends AppStateMachine> machines,
+                                   Map<String, String> settings) {
         this(directory, machines, settings, Chain::defaultKernel);
     }
 
@@ -101,6 +107,24 @@ final class ChainedExecutionHarness implements AutoCloseable {
         chained.commitSerially(chained.next(timestamp, bodies));
     }
 
+    /** Both chains commit one block of {@code messages} serially. */
+    public void block(long timestamp, List<AppMessage> messages) {
+        serial.commitSerially(serial.next(timestamp, messages));
+        chained.commitSerially(chained.next(timestamp, messages));
+    }
+
+    /**
+     * The serial chain commits N then N+1; the chained chain builds N+1 on N's prepared commit when N is plain.
+     *
+     * @return the D4 reason label N was not plain, or empty when the pair ran chained
+     */
+    public Optional<String> pair(long parentTime, List<AppMessage> parent, long childTime, List<AppMessage> child) {
+        serial.commitSerially(serial.next(parentTime, parent));
+        serial.commitSerially(serial.next(childTime, child));
+        return chained.chainedPair(parentTime, parent, childTime, child, MidRead.NONE)
+                .map(PipelineBarrier.Reason::label);
+    }
+
     /**
      * The serial chain commits N then N+1; the chained chain builds N+1 on N's prepared commit when N is plain.
      *
@@ -108,9 +132,12 @@ final class ChainedExecutionHarness implements AutoCloseable {
      */
     Optional<PipelineBarrier.Reason> pair(long parentTime, String[] parentBodies, long childTime,
                                          String[] childBodies, MidRead midRead) {
+        // Each chain numbers its own messages; both number them alike.
         serial.commitSerially(serial.next(parentTime, parentBodies));
         serial.commitSerially(serial.next(childTime, childBodies));
-        return chained.chainedPair(parentTime, parentBodies, childTime, childBodies, midRead);
+        List<AppMessage> parent = chained.messages(parentBodies);
+        List<AppMessage> child = chained.messages(childBodies);
+        return chained.chainedPair(parentTime, parent, childTime, child, midRead);
     }
 
     Optional<PipelineBarrier.Reason> pair(long parentTime, String[] parentBodies, long childTime,
@@ -118,35 +145,80 @@ final class ChainedExecutionHarness implements AutoCloseable {
         return pair(parentTime, parentBodies, childTime, childBodies, MidRead.NONE);
     }
 
+    /** A key of the serial chain's committed state, the independent reference (while open). */
+    public Optional<byte[]> serialState(byte[] key) {
+        return serial.store.stateGet(key);
+    }
+
     /** Persisted per-height facts both chains must agree on while open. */
-    void assertSameHeights() {
-        assertThat(chained.store.tipHeight()).isEqualTo(serial.store.tipHeight());
+    public void assertSameHeights() {
+        check(chained.store.tipHeight() == serial.store.tipHeight(), "tip heights differ");
         for (long height = 1; height <= serial.store.tipHeight(); height++) {
             AppBlock expected = serial.store.block(height).orElseThrow();
             AppBlock actual = chained.store.block(height).orElseThrow();
-            assertThat(AppBlockCodec.serialize(actual)).as("block bytes at %d", height)
-                    .isEqualTo(AppBlockCodec.serialize(expected));
-            assertThat(chained.store.outcomeRecordsAt(height)).as("outcome records at %d", height)
-                    .isEqualTo(serial.store.outcomeRecordsAt(height));
+            check(Arrays.equals(AppBlockCodec.serialize(actual), AppBlockCodec.serialize(expected)),
+                    "block bytes differ at height " + height);
+            check(sameRecords(chained.store.outcomeRecordsAt(height), serial.store.outcomeRecordsAt(height)),
+                    "outcome records differ at height " + height);
         }
-        assertThat(chained.store.stateRoot()).isEqualTo(serial.store.stateRoot());
-        assertThat(chained.store.tipHash()).isEqualTo(serial.store.tipHash());
+        check(Arrays.equals(chained.store.stateRoot(), serial.store.stateRoot()), "state roots differ");
+        check(Arrays.equals(chained.store.tipHash(), serial.store.tipHash()), "tip hashes differ");
         // Per block, every operation the commit staged into its batch, in order (review item 5).
-        assertThat(chained.stagedOperations.keySet()).isEqualTo(serial.stagedOperations.keySet());
-        serial.stagedOperations.forEach((height, operations) -> assertThat(chained.stagedOperations.get(height))
-                .as("operations staged at height %d", height).isEqualTo(operations));
+        check(chained.stagedOperations.keySet().equals(serial.stagedOperations.keySet()),
+                "the chains committed different heights");
+        serial.stagedOperations.forEach((height, operations) -> check(
+                operations.equals(chained.stagedOperations.get(height)),
+                "operations staged at height " + height + " differ"));
     }
 
     /** Closes both ledgers and compares every column family of the two databases, key by key. */
-    void closeAndCompareStores() {
+    public void closeAndCompareStores() {
         close();
         Map<String, Map<String, String>> expected = dump(serialPath);
         Map<String, Map<String, String>> actual = dump(chainedPath);
-        assertThat(actual.keySet()).isEqualTo(expected.keySet());
+        check(actual.keySet().equals(expected.keySet()), "the stores have different column families");
         for (String family : expected.keySet()) {
-            assertThat(actual.get(family)).as("column family %s", family).isEqualTo(expected.get(family));
+            Map<String, String> want = expected.get(family);
+            Map<String, String> got = actual.get(family);
+            if (!want.equals(got)) {
+                String key = firstDifference(want, got);
+                throw new AssertionError("column family " + family + " differs at key " + key + ": serial "
+                        + want.get(key) + ", chained " + got.get(key));
+            }
         }
-        assertThat(expected.get(MPF_NODES)).as("the comparison covers the MPF node set").isNotEmpty();
+        check(!expected.get(MPF_NODES).isEmpty(), "the comparison covers the MPF node set");
+    }
+
+    private static boolean sameRecords(List<?> left, List<?> right) {
+        return String.valueOf(encodeAll(left)).equals(String.valueOf(encodeAll(right)));
+    }
+
+    private static List<String> encodeAll(List<?> records) {
+        List<String> encoded = new ArrayList<>();
+        for (Object record : records) {
+            encoded.add(record instanceof byte[] bytes ? HexFormat.of().formatHex(bytes)
+                    : record instanceof org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1 outcome
+                    ? HexFormat.of().formatHex(outcome.encode()) : String.valueOf(record));
+        }
+        return encoded;
+    }
+
+    private static String firstDifference(Map<String, String> want, Map<String, String> got) {
+        TreeMap<String, String> keys = new TreeMap<>();
+        want.keySet().forEach(key -> keys.put(key, key));
+        got.keySet().forEach(key -> keys.put(key, key));
+        for (String key : keys.keySet()) {
+            if (!java.util.Objects.equals(want.get(key), got.get(key))) {
+                return key;
+            }
+        }
+        return "<none>";
+    }
+
+    static void check(boolean condition, String failure) {
+        if (!condition) {
+            throw new AssertionError(failure);
+        }
     }
 
     @Override
@@ -219,7 +291,7 @@ final class ChainedExecutionHarness implements AutoCloseable {
                     .memberKeysHex(Set.of(member))
                     .proposerKeyHex(member)
                     .maxBlockMessages(100)
-                    .stateCommitmentIdentity(TestStateCommitments.MPF)
+                    .stateCommitmentIdentity(MPF)
                     .pluginSettings(new LinkedHashMap<>(settings))
                     .build();
             this.kernel = kernels.apply(config);
@@ -234,15 +306,20 @@ final class ChainedExecutionHarness implements AutoCloseable {
 
         /** The next unexecuted block (state root placeholder) on this chain's current parent. */
         AppBlock next(long timestamp, String... bodies) {
-            return unexecuted(++height, prevHash, timestamp, bodies);
+            return next(timestamp, messages(bodies));
+        }
+
+        AppBlock next(long timestamp, List<AppMessage> messages) {
+            return unexecuted(++height, prevHash, timestamp, messages);
         }
 
         /** The next unexecuted block on {@code parent}, which is executed but not yet committed. */
         AppBlock childOf(Executed parent, long timestamp, String... bodies) {
-            return unexecuted(++height, parent.hash(), timestamp, bodies);
+            return unexecuted(++height, parent.hash(), timestamp, messages(bodies));
         }
 
-        private AppBlock unexecuted(long blockHeight, byte[] parentHash, long timestamp, String... bodies) {
+        /** Messages of topic {@code t} from one sender, numbered by this chain's own sequence. */
+        List<AppMessage> messages(String... bodies) {
             List<AppMessage> messages = new ArrayList<>();
             for (String body : bodies) {
                 long seq = ++sequence;
@@ -252,6 +329,10 @@ final class ChainedExecutionHarness implements AutoCloseable {
                         .senderSeq(seq).expiresAt(4_000_000_000L).body(payload).authScheme(0)
                         .authProof(new byte[64]).build());
             }
+            return messages;
+        }
+
+        private AppBlock unexecuted(long blockHeight, byte[] parentHash, long timestamp, List<AppMessage> messages) {
             return new AppBlock(AppBlock.BLOCK_VERSION, CHAIN, blockHeight, parentHash, 0, new byte[0], timestamp,
                     AppBlockCodec.messagesRoot(messages), new byte[32], messages, new byte[32],
                     FinalityCert.empty());
@@ -311,9 +392,10 @@ final class ChainedExecutionHarness implements AutoCloseable {
             prevHash = executed.hash();
         }
 
-        Optional<PipelineBarrier.Reason> chainedPair(long parentTime, String[] parentBodies, long childTime,
-                                                    String[] childBodies, MidRead midRead) {
-            AppBlock parentBlock = next(parentTime, parentBodies);
+        Optional<PipelineBarrier.Reason> chainedPair(long parentTime, List<AppMessage> parentMessages,
+                                                    long childTime, List<AppMessage> childMessages,
+                                                    MidRead midRead) {
+            AppBlock parentBlock = next(parentTime, parentMessages);
             Executed parent = execute(parentBlock, committedCandidate(parentBlock.height()));
             Optional<PipelineBarrier.Reason> barrier = PipelineBarrier.check(new PipelineBarrier.Parent(
                     parent.block(), parent.inputs(), true, machine.speculativeExecution(), false, false, false,
@@ -321,11 +403,11 @@ final class ChainedExecutionHarness implements AutoCloseable {
             if (barrier.isPresent()) {
                 commit(parent);
                 prevHash = parent.hash();
-                commitSerially(next(childTime, childBodies));
+                commitSerially(next(childTime, childMessages));
                 return barrier;
             }
             MpfAuthenticatedStateBackend backend = (MpfAuthenticatedStateBackend) store.stateBackend();
-            AppBlock childBlock = unexecuted(++height, parent.hash(), childTime, childBodies);
+            AppBlock childBlock = unexecuted(++height, parent.hash(), childTime, childMessages);
             CandidateState child = backend.tryBeginCandidateOn(parent.commit(), childBlock.height())
                     .orElseThrow(() -> new AssertionError("a chained candidate must open without contention"));
             boolean[] parentCommitted = {false};
@@ -345,7 +427,7 @@ final class ChainedExecutionHarness implements AutoCloseable {
                 hook = () -> { };
             }
             if (midRead == MidRead.COMMIT_PARENT) {
-                assertThat(parentCommitted[0]).as("the child carried an h: body").isTrue();
+                check(parentCommitted[0], "the child carried an h: body");
             } else {
                 commit(parent);
             }
