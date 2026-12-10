@@ -301,7 +301,14 @@ class AppChainMetricsTest {
                                     Map.entry("laneExecMs", 1_234L), Map.entry("laneWaitMs", 5L),
                                     Map.entry("barrier", Map.of("observation-inputs", 2L, "free text", 9L)),
                                     Map.entry("discarded", Map.of("age-out", 1L)),
-                                    Map.entry("publicationRecords", List.of(9L)))));
+                                    Map.entry("publicationRecords", List.of(9L)),
+                                    Map.entry("announced", 4L), Map.entry("rootMismatches", 1L),
+                                    Map.entry("serialVerifierAlerts", 1L),
+                                    Map.entry("announceRefused", Map.of("ttl", 2L)),
+                                    Map.entry("held", Map.of("hit", 3L, "miss", 1L)),
+                                    Map.entry("preExecution", Map.of("hit", 5L, "mismatch", 1L,
+                                            "barrier", Map.of("lock", 2L))),
+                                    Map.entry("votes", Map.of("buffered", 7L, "replayed", 6L)))));
                     case "effectStats" -> Map.of();
                     case "subscribeFinalized" -> (AutoCloseable) () -> { };
                     case "toString" -> base.toString();
@@ -326,6 +333,23 @@ class AppChainMetricsTest {
                 .tag("chain", "chain-speculating").gauge().value(), 0.0001d);
         assertTrue(registry.getMeters().stream().flatMap(meter -> meter.getId().getTags().stream())
                 .noneMatch(tag -> tag.getValue().equals("free text")));
+        // ADR-069 M3
+        assertEquals(4d, registry.get("yano.appchain.speculation.announced")
+                .tag("chain", "chain-speculating").functionCounter().count(), 0.0001d);
+        assertEquals(1d, registry.get("yano.appchain.speculation.serial.verifier.alerts")
+                .tag("chain", "chain-speculating").functionCounter().count(), 0.0001d);
+        assertEquals(2d, registry.get("yano.appchain.speculation.announce.refused")
+                .tags("chain", "chain-speculating", "reason", "ttl").functionCounter().count(), 0.0001d);
+        assertEquals(3d, registry.get("yano.appchain.speculation.held.hit")
+                .tag("chain", "chain-speculating").functionCounter().count(), 0.0001d);
+        assertEquals(5d, registry.get("yano.appchain.speculation.preexecution.hit")
+                .tag("chain", "chain-speculating").functionCounter().count(), 0.0001d);
+        assertEquals(1d, registry.get("yano.appchain.speculation.preexecution.mismatch")
+                .tag("chain", "chain-speculating").functionCounter().count(), 0.0001d);
+        assertEquals(2d, registry.get("yano.appchain.speculation.preexecution.barrier")
+                .tags("chain", "chain-speculating", "reason", "lock").functionCounter().count(), 0.0001d);
+        assertEquals(6d, registry.get("yano.appchain.speculation.votes.replayed")
+                .tag("chain", "chain-speculating").functionCounter().count(), 0.0001d);
         metrics.onStop(null);
     }
 

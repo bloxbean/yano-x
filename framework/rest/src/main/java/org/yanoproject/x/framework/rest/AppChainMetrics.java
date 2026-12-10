@@ -73,6 +73,12 @@ import java.util.concurrent.TimeUnit;
  *   yano_appchain_speculation_lane_{exec,wait}_milliseconds_total{chain} function counters (ADR-069 D8)
  *   yano_appchain_speculation_active{chain}  gauge (0/1: configured and not tripped)
  *   yano_appchain_speculation_publication_records{chain} gauge (outstanding, ADR-069 D6a rule 8)
+ *   yano_appchain_speculation_{announced,root_mismatches,serial_verifier_alerts}_total{chain} (ADR-069 M3, D10)
+ *   yano_appchain_speculation_announce_refused_total{chain,reason} function counter (ADR-069 D6d before D6a)
+ *   yano_appchain_speculation_held_{hit,miss}_total{chain}  function counters (#155 hold, ADR-069 D11)
+ *   yano_appchain_speculation_preexecution_{attempts,built,hit,miss,none,mismatch}_total{chain} (ADR-069 D6c)
+ *   yano_appchain_speculation_preexecution_barrier_total{chain,reason} function counter (ADR-069 D6, D4)
+ *   yano_appchain_speculation_votes_{buffered,replayed}_total{chain} function counters (ADR-069 D6b)
  * </pre>
  *
  * Status-backed gauges read ONE memoized {@code status()} snapshot (~1s TTL)
@@ -125,7 +131,16 @@ public class AppChainMetrics {
             "round-discarded", "view-change", "proposal", "reproposal", "catch-up", "reconcile", "failure",
             "shutdown", "commit-failed", "engine-execution", "tripped", "stale", "no-work", "gates", "parent",
             "lane-failed", "lock", "leader", "context", "size", "system-work", "clock", "age-out", "ttl", "pool",
+            "l1-ref", "profile", "sender-seq", "record");
+    /** ADR-069 D6d before an early announcement (D6a): why a built block was not announced. */
+    private static final List<String> SPECULATION_ANNOUNCE_REFUSALS = List.of(
+            "parent", "leader", "gates", "context", "size", "system-work", "clock", "backward-skew", "ttl", "pool",
             "l1-ref", "profile", "sender-seq");
+    /** ADR-069 D6: why a member did not pre-execute a held early block. */
+    private static final List<String> SPECULATION_PREEXECUTION_BARRIERS = List.of(
+            "backend", "machine", "sequencer-mode", "snapshot-session", "effects", "observation-records",
+            "observation-inputs", "system-work", "parent-governance", "topic-registry", "handoff", "lock", "gates",
+            "not-leader", "invalid", "failed");
     /** Fixed executor readiness values from ADR-013.1. */
     private static final List<String> EXECUTOR_READINESS = List.of(
             "ready", "degraded", "unavailable", "unknown");
@@ -359,6 +374,57 @@ public class AppChainMetrics {
                 .baseUnit("milliseconds")
                 .description("Time the engine thread waited for the execution lane")
                 .register(registry);
+        FunctionCounter.builder("yano.appchain.speculation.announced", snapshot, s -> s.speculation("announced"))
+                .tag("chain", chain)
+                .description("Speculative blocks announced before their parent committed (ADR-069 D6a)")
+                .register(registry);
+        FunctionCounter.builder("yano.appchain.speculation.root.mismatches", snapshot,
+                        s -> s.speculation("rootMismatches"))
+                .tag("chain", chain)
+                .description("Proposals, re-proposals and catch-up blocks whose state root this node does not compute")
+                .register(registry);
+        FunctionCounter.builder("yano.appchain.speculation.serial.verifier.alerts", snapshot,
+                        s -> s.speculation("serialVerifierAlerts"))
+                .tag("chain", chain)
+                .description("Root mismatches a block.speculation=leader member alerted on (ADR-069 D10)")
+                .register(registry);
+        for (String reason : SPECULATION_ANNOUNCE_REFUSALS) {
+            FunctionCounter.builder("yano.appchain.speculation.announce.refused", snapshot,
+                            s -> s.speculationReason("announceRefused", reason))
+                    .tag("chain", chain)
+                    .tag("reason", reason)
+                    .description("Built blocks not announced early, by the check that kept them back")
+                    .register(registry);
+        }
+        for (String key : List.of("hit", "miss")) {
+            FunctionCounter.builder("yano.appchain.speculation.held." + key, snapshot,
+                            s -> s.speculationNested("held", key))
+                    .tag("chain", chain)
+                    .description("Held next-height proposals that opened this node's round (hit) or did not (miss)")
+                    .register(registry);
+        }
+        for (String key : List.of("attempts", "built", "hit", "miss", "none", "mismatch")) {
+            FunctionCounter.builder("yano.appchain.speculation.preexecution." + key, snapshot,
+                            s -> s.speculationNested("preExecution", key))
+                    .tag("chain", chain)
+                    .description("Member pre-execution of early blocks (ADR-069 D6c): " + key)
+                    .register(registry);
+        }
+        for (String reason : SPECULATION_PREEXECUTION_BARRIERS) {
+            FunctionCounter.builder("yano.appchain.speculation.preexecution.barrier", snapshot,
+                            s -> s.speculationNestedReason("preExecution", "barrier", reason))
+                    .tag("chain", chain)
+                    .tag("reason", reason)
+                    .description("Held early blocks not pre-executed, by reason")
+                    .register(registry);
+        }
+        for (String key : List.of("buffered", "replayed")) {
+            FunctionCounter.builder("yano.appchain.speculation.votes." + key, snapshot,
+                            s -> s.speculationNested("votes", key))
+                    .tag("chain", chain)
+                    .description("Next-height prepare votes " + key + " (ADR-069 D6b)")
+                    .register(registry);
+        }
         Gauge.builder("yano.appchain.speculation.active", snapshot,
                         s -> Boolean.TRUE.equals(s.speculationValue("active")) ? 1d : 0d)
                 .tag("chain", chain)
@@ -662,6 +728,16 @@ public class AppChainMetrics {
 
         double speculation(String key) {
             return speculationValue(key) instanceof Number number ? number.doubleValue() : 0d;
+        }
+
+        double speculationNested(String group, String key) {
+            return speculationValue(group) instanceof Map<?, ?> values && values.get(key) instanceof Number n
+                    ? n.doubleValue() : 0d;
+        }
+
+        double speculationNestedReason(String group, String nested, String reason) {
+            return speculationValue(group) instanceof Map<?, ?> values && values.get(nested) instanceof Map<?, ?> m
+                    && m.get(reason) instanceof Number n ? n.doubleValue() : 0d;
         }
 
         double speculationReason(String group, String reason) {
