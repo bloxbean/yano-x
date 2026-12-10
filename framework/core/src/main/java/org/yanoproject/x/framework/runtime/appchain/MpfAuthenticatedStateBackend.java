@@ -652,10 +652,10 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
     }
 
     private static final class OverlayNodeStore implements NodeStore {
-        private final NodeStore durable;
+        private final MpfNodeCache durable;
         private final LinkedHashMap<ByteKey, Mutation> mutations = new LinkedHashMap<>();
 
-        private OverlayNodeStore(NodeStore durable) {
+        private OverlayNodeStore(MpfNodeCache durable) {
             this.durable = durable;
         }
 
@@ -665,8 +665,8 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
             if (mutation != null) {
                 return mutation.delete() ? null : mutation.value();
             }
-            byte[] value = durable.get(key);
-            return value != null ? value.clone() : null;
+            // The node cache returns a fresh array: a copy of a cached node, or the store's own read.
+            return durable.get(key);
         }
 
         @Override

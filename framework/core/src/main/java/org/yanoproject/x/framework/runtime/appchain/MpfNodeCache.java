@@ -41,6 +41,8 @@ import java.util.concurrent.atomic.LongAdder;
  * the back, an unreferenced one is evicted. An entry evicted while a reader holds it is still the right node: values
  * are never changed. The bound counts each entry's key and value bytes plus {@link #ENTRY_OVERHEAD_BYTES}; {@code 0}
  * disables the cache and every read goes to the store.</p>
+ * <p>Every reader through the cache holds the backend's read stamp or runs under a candidate's stamp, so no prune
+ * runs while it reads.</p>
  */
 final class MpfNodeCache implements NodeStore {
     /** Largest default bound, node-local ({@code state.mpf-node-cache.max-bytes}); see {@link #defaultMaxBytes()}. */
