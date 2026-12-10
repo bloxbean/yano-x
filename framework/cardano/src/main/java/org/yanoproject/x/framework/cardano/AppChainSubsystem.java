@@ -429,18 +429,42 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
             }
             AppMessage next = unsignedObservationInput(
                     expected.get(proposed.size()), block.proposer());
-            List<AppMessage> extended = new ArrayList<>(block.messages());
-            extended.add(next);
-            AppBlock withNext = new AppBlock(block.version(), block.chainId(), block.height(),
-                    block.consensusContextDigest(), block.view(), block.prevHash(),
-                    block.l1Slot(), block.l1BlockHash(), block.timestamp(),
-                    AppBlockCodec.messagesRoot(extended), block.stateRoot(), extended,
-                    block.proposer(), block.justification(), block.cert());
-            if (AppBlockCodec.serialize(withNext).length <= config.proposalMaxBytes()) {
+            if (proposalFitsWith(block, next, config.proposalMaxBytes())) {
                 return AppChainEngine.L1RefVerdict.MISMATCH;
             }
         }
         return AppChainEngine.L1RefVerdict.OK;
+    }
+
+
+    /**
+     * Whether the proposal, extended by {@code next}, still fits {@code proposalMaxBytes}. The execution context
+     * passes only signed message fields, so {@code block} carries empty {@code authProof}s; every valid block
+     * message has an Ed25519 proof, so a 64-byte placeholder restores the proposer's wire size.
+     */
+    static boolean proposalFitsWith(AppBlock block, AppMessage next, long proposalMaxBytes) {
+        List<AppMessage> extended = new ArrayList<>(block.messages().size() + 1);
+        for (AppMessage message : block.messages()) {
+            extended.add(AppMessage.builder()
+                    .version(message.getVersion())
+                    .messageId(message.getMessageId())
+                    .chainId(message.getChainId())
+                    .topic(message.getTopic())
+                    .sender(message.getSender())
+                    .senderSeq(message.getSenderSeq())
+                    .expiresAt(message.getExpiresAt())
+                    .body(message.getBody())
+                    .authScheme(message.getAuthScheme())
+                    .authProof(new byte[AppChainConfig.ED25519_SIGNATURE_BYTES])
+                    .build());
+        }
+        extended.add(next);
+        AppBlock withNext = new AppBlock(block.version(), block.chainId(), block.height(),
+                block.consensusContextDigest(), block.view(), block.prevHash(),
+                block.l1Slot(), block.l1BlockHash(), block.timestamp(),
+                AppBlockCodec.messagesRoot(extended), block.stateRoot(), extended,
+                block.proposer(), block.justification(), block.cert());
+        return AppBlockCodec.serialize(withNext).length <= proposalMaxBytes;
     }
 
 
