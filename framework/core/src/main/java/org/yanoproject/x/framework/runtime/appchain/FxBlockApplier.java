@@ -95,13 +95,19 @@ final class FxBlockApplier {
             if (attempt.executor()) {
                 try {
                     prepared.executor.keep(); // ADR-067 D13 P1: the machine publishes this attempt's diagnostics
-                } catch (Error fatal) {
+                } catch (Throwable failure) { // whatever escapes never leaks the batch or the read lock
                     try {
-                        prepared.close(); // a JVM-fatal action never leaks the batch or the read lock
+                        prepared.close();
                     } catch (Throwable cleanup) {
-                        fatal.addSuppressed(cleanup);
+                        failure.addSuppressed(cleanup);
                     }
-                    throw fatal;
+                    if (failure instanceof Error error) {
+                        throw error;
+                    }
+                    if (failure instanceof RuntimeException runtime) {
+                        throw runtime;
+                    }
+                    throw new IllegalStateException("an attempt-kept action failed", failure);
                 }
             }
         }

@@ -409,6 +409,21 @@ class BlockExecutorFaultTest {
         kept.onAttemptKept(() -> {
             throw new AssertionError("an ordinary error in a diagnostics action");
         });
+        // A checked exception (a Kotlin plugin can throw one) and an exception whose toString() throws as it is logged.
+        kept.onAttemptKept(() -> sneakyThrow(new java.io.IOException("checked")));
+        kept.onAttemptKept(() -> {
+            throw new IllegalStateException() {
+                @Override
+                public String toString() {
+                    throw new IllegalArgumentException("toString fails");
+                }
+
+                @Override
+                public String getMessage() {
+                    throw new IllegalArgumentException("getMessage fails");
+                }
+            };
+        });
         kept.onAttemptKept(() -> ran.add("third"));
         kept.run(state, copies(2), recording(new ArrayList<>()));
         kept.keep();
@@ -624,6 +639,11 @@ class BlockExecutorFaultTest {
             }
         }).run(candidate, tasks, recordingHook);
         assertThat(results).containsExactly("zero", "ok:[42]");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> void sneakyThrow(Throwable failure) throws T {
+        throw (T) failure;
     }
 
     private static final class TestFatalError extends VirtualMachineError {

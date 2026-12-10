@@ -55,4 +55,36 @@ class LedgerDiagnosticsAttemptTest {
         assertThat(logged).containsExactly("serial WARN", "kept attempt's WARN");
         assertThat(diagnostics.snapshot()).containsEntry("height", 6L);
     }
+
+    /**
+     * ADR-067 D13 (P1, Codex review): a verification replay's diagnostic updates are discarded, and nothing of the
+     * replay (no event, no context) is held: an idle chain keeps no replayed block in memory.
+     */
+    @Test
+    void aVerificationReplayDiscardsItsUpdatesAndHoldsNothing() throws Exception {
+        LedgerDiagnostics diagnostics = new LedgerDiagnostics();
+        diagnostics.begin(4);
+        diagnostics.count("intents.accepted.TRANSFER");
+        diagnostics.end(Map.of(), "ACTIVE");
+        diagnostics.beginSuppressed();
+        diagnostics.count("intents.accepted.TRANSFER");
+        diagnostics.paidAfter(5);
+        List<String> logged = new ArrayList<>();
+        Runnable event = () -> logged.add("replay WARN");
+        java.lang.ref.WeakReference<Runnable> held = new java.lang.ref.WeakReference<>(event);
+        diagnostics.event(event);
+        event = null;
+        diagnostics.end(Map.of("vault", "replayed"), "HALTED");
+        assertThat(counters(diagnostics)).containsEntry("intents.accepted.TRANSFER", 1L);
+        assertThat(diagnostics.snapshot()).containsEntry("domainStatus", "ACTIVE");
+        assertThat(logged).isEmpty();
+        for (int i = 0; i < 50 && held.get() != null; i++) {
+            System.gc();
+            Thread.sleep(10);
+        }
+        assertThat(held.get()).as("the replay's event is not held").isNull();
+        diagnostics.begin(5);
+        diagnostics.count("intents.accepted.TRANSFER");
+        assertThat(counters(diagnostics)).containsEntry("intents.accepted.TRANSFER", 2L);
+    }
 }

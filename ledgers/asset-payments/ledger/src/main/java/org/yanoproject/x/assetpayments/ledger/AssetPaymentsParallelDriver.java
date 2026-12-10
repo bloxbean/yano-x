@@ -85,7 +85,7 @@ final class AssetPaymentsParallelDriver {
     static void beginDiagnostics(LedgerDiagnostics diagnostics, AppBlockExecutionContext context, long height,
                                  boolean standalone) {
         if (context.verificationReplay()) {
-            diagnostics.beginSuppressed(height, context); // a verification replay publishes nothing
+            diagnostics.beginSuppressed(); // a verification replay publishes nothing
             return;
         }
         Optional<ParallelExecutor> executor = executor(context, standalone);

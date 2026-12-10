@@ -37,21 +37,26 @@ final class LedgerDiagnostics {
     private String domainStatus = "UNKNOWN";
     /** The executor attempt being recorded, until the runtime keeps it; null while an attempt records directly. */
     private Attempt recording;
+    /**
+     * ADR-067 D13 (P1): the current application is a verification-only replay, whose diagnostic updates are discarded:
+     * nothing of it (no count, no event, no context) is kept.
+     */
+    private boolean suppressed;
     /** Log events run so far (published), for tests. */
     private long eventsRun;
 
     /** One executor attempt's diagnostics, held back until the runtime keeps the attempt. */
     private static final class Attempt {
         final long height;
-        /** The attempt's identity: its executor attempt number, or the context of a verification replay. */
-        final Object id;
+        /** The executor attempt number. */
+        final long id;
         final TreeMap<String, Long> counts = new TreeMap<>();
         final long[] latency = new long[3];
         final List<Runnable> events = new ArrayList<>();
         Map<String, Object> vaults;
         String domain;
 
-        Attempt(long height, Object id) {
+        Attempt(long height, long id) {
             this.height = height;
             this.id = id;
         }
@@ -63,6 +68,7 @@ final class LedgerDiagnostics {
      */
     synchronized void begin(long height) {
         recording = null;
+        suppressed = false;
         beginHeight(height);
     }
 
@@ -71,7 +77,8 @@ final class LedgerDiagnostics {
      * diagnostics are published when the runtime keeps it, through the action this registers with {@code whenKept}.
      */
     synchronized void beginAttempt(long height, long attempt, Consumer<Runnable> whenKept) {
-        if (recording != null && recording.id instanceof Long same && same == attempt) {
+        suppressed = false;
+        if (recording != null && recording.id == attempt) {
             return; // the same attempt: its effect-result callbacks, then apply
         }
         Attempt started = new Attempt(height, attempt);
@@ -80,14 +87,12 @@ final class LedgerDiagnostics {
     }
 
     /**
-     * ADR-067 D13 (P1): starts, or continues, recording an attempt that is never published: the runtime's
-     * verification-only replay of a block (its context, {@code replay}, identifies it across its callbacks).
+     * ADR-067 D13 (P1): the runtime's verification-only replay of a block begins (or continues): every diagnostic
+     * update is discarded until the next application begins. Nothing of the replay is held.
      */
-    synchronized void beginSuppressed(long height, Object replay) {
-        if (recording != null && recording.id == replay) {
-            return;
-        }
-        recording = new Attempt(height, replay);
+    synchronized void beginSuppressed() {
+        recording = null;
+        suppressed = true;
     }
 
     /** The runtime kept {@code kept}: its diagnostics count as the attempt's height running, and its events run. */
@@ -111,6 +116,9 @@ final class LedgerDiagnostics {
     /** A node-local log event of the current attempt: run now, or with the attempt's publication. */
     void event(Runnable event) {
         synchronized (this) {
+            if (suppressed) {
+                return;
+            }
             if (recording != null) {
                 recording.events.add(event);
                 return;
@@ -138,6 +146,9 @@ final class LedgerDiagnostics {
 
     /** The block finished; its backlog and domain status as of its end. */
     synchronized void end(Map<String, Object> vaultBacklog, String domain) {
+        if (suppressed) {
+            return;
+        }
         if (recording != null) {
             recording.vaults = Map.copyOf(vaultBacklog);
             recording.domain = domain;
@@ -149,10 +160,16 @@ final class LedgerDiagnostics {
     }
 
     synchronized void count(String key) {
+        if (suppressed) {
+            return;
+        }
         (recording != null ? recording.counts : pending).merge(key, 1L, Long::sum);
     }
 
     synchronized void paidAfter(long latencyMs) {
+        if (suppressed) {
+            return;
+        }
         long latency = Math.max(0, latencyMs);
         long[] into = recording != null ? recording.latency : latencyPending;
         into[0]++;

@@ -2293,15 +2293,15 @@ public final class AppChainEngine implements AutoCloseable {
 
     /**
      * ADR-067 D13 P1: the runtime keeps {@code applied}, so an executor attempt's machine publishes its diagnostics
-     * now. A JVM-fatal error from an attempt-kept action propagates once the prepared result is closed, so it never
-     * leaks the write batch or the store's read lock.
+     * now. Whatever escapes {@code keep()} (a JVM-fatal error from an attempt-kept action) propagates once the prepared
+     * result is closed, so it never leaks the write batch or the store's read lock.
      */
     private static AppliedBlock keep(AppliedBlock applied) {
         if (applied.producedByExecutor && applied.executor != null) {
             try {
                 applied.executor.keep();
-            } catch (Error fatal) {
-                throw closeAppliedAfterFailure(applied, fatal); // rethrows the Error once closed
+            } catch (Throwable failure) { // whatever escapes, the prepared result is closed first
+                throw closeAppliedAfterFailure(applied, failure); // an Error is rethrown as it is
             }
         }
         return applied;
