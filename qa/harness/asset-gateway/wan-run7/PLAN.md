@@ -25,18 +25,24 @@ order (shadow on all nodes before leader) still holds: Q runs before the `leader
 | ZIP | `./gradlew :distribution:jvm:build verifyYanoXJvmDistribution -PyanoVersion=0.1.0-pre22`; record its sha256 in `zip.sha256` |
 | Settings under test | `yano.app-chain.block.speculation` = `off`, `shadow` (Q only) or `leader` (node-local, restart-required); `block.propose-on-commit=true` and `block.min-interval-ms=250` in every phase (run 6's `on250`, which speculation needs to overlap anything, D2) |
 
-**Decision needed before the run (ADR-067 paths).** §9.2 runs V1 with run 6's `threads` settings, so its result
-includes ADR-067's M1 paths. Run 6's build carried the `parallel-exec/*` line (`execution.parallel.threads`), which
-`feat/adr-069-m2` does not. Choose one and record it in `STATUS.md`:
+**Prerequisite: the V1 integration branch (decided).** V1 is built from an integration branch that the coordinator
+creates: `feat/adr-069-m2` plus the parallel-exec line (#168, #169, #170, #172), so V1 keeps run 6's
+`PARALLEL_THREADS` (8 on 3 nodes; 5 on the VM, 4 on the laptop on 5 nodes) in every phase, as §9.2 assumes. On that
+branch the speculative lane needs an **explicit serial switch, with a test**: the lane's execution passes the plain
+serial path (`ExecutionPath.SERIAL` or equivalent) and never engages the ADR-067 block executor, while
+engine-thread executions keep the configured executor mode. Record the branch head and the ZIP's sha256 in
+`STATUS.md` before the first deployment.
 
-1. **Preferred:** build V1 from an integration branch, `feat/adr-069-m2` plus the run-6 `parallel-exec` line, and
-   keep run 6's `PARALLEL_THREADS` (8 on 3 nodes; 5 on the VM, 4 on the laptop on 5 nodes) in every phase.
-2. Otherwise run every phase, the control included, with `threads` unset, and say in the report that ADR-067's paths
-   are absent, so the ×1.25 is not comparable with run 6's absolute figures.
+The ADR-067 executor mode (`execution.parallel.mode`) is `off` or `on` in every throughput phase, the same in `off`,
+`leader` and `offb`, and **never `shadow`** outside Q; `deploy7.sh` and `restart7.sh` refuse it.
 
-If the ADR-067 block executor (#169/#170) is in the build, its mode is `off` or `on` in every throughput phase, the
-same in `off`, `leader` and `offb`, and never `shadow`. With both configured, the lane always runs the plain serial
-apply path (M2 precedence); the executor applies only to engine-thread executions.
+## Pre-flight: the backward-skew bound
+
+Record each chain's consensus profile `blockMaxBackwardSkewMs` (status `consensusProfile`) in `STATUS.md`. Under
+`leader`, a speculative child is discarded when its timestamp is more than **half** that bound old at publication
+(Q2). With a small bound, for example 1,000 ms, the age-out discards most children at run-6 cycle times (a 0.8-2 s
+cycle stamps the child at the start of the parent's prepare), so the `leader` phase measures little speculation.
+Say so in the report when it applies, and report `discarded{age-out}` against `built` for every step.
 
 ## Layout (as run 6, new identities)
 
@@ -59,12 +65,14 @@ Copy `qa/harness/asset-gateway/wan-run6/*` and `qa/harness/asset-gateway/wan-clu
 1. `wan-cluster-pilot.sh`, next to the `propose-on-commit` line (run 6: line 288):
    `[ -n "${SPECULATION:-}" ] && echo "-D$1.block.speculation=$SPECULATION"`.
 2. `deploy7.sh` and `restart7.sh` (in this directory) take the speculation value as a sixth argument and grep it with
-   the other settings, so each phase's arguments are checked before its first step.
+   the other settings, so each phase's arguments are checked before its first step. Both refuse `shadow` (for
+   `block.speculation`, and `PARALLEL_MODE=shadow` for `execution.parallel.mode`) outside phase Q. If the harness
+   passes the executor mode under another variable, map it to `PARALLEL_MODE` there.
 3. `pstat` already saves every node's `/status` per step; the speculation counters are in
    `sequencer.speculation`. Add to `analyze6.py` (as `analyze7.py`) per step and phase, from the before/after status
    pair: `attempts`, `built`, `hits`, `published`, `divergence`, `barrier{reason}`, `discarded{reason}`,
    `laneExecMs`, `laneWaitMs`, and the member split `member.validationMs` / `member.executionMs` /
-   `member.proposalsJudged` on `d`.
+   `member.proposalsJudged` on `d`. `discarded{age-out}` is reported per step beside `built` (see the pre-flight).
 4. `bd7vm.sh` / `wan-block-breakdown.py`: on `c`, the `Published speculative app block` line gives per block the
    build's start (`startedMsAgo` before publication), `laneExecMs` and `laneWaitMs`. With speculation, "build" is no
    longer between the timestamp and the `Proposed` line: report B as `laneExecMs`, the overlap as
@@ -119,7 +127,7 @@ reasons, and the restarts' parity. No Q figure appears in the throughput section
 
 ## Before starting (needs the user)
 
-1. The build decision above, and the ZIP built and verified.
+1. The integration branch above, its lane serial switch with its test, and the ZIP built and verified.
 2. VM access: `ssh -fN -o ControlMaster=yes -o ControlPath=~/.ssh/cm/bvm7 -o ControlPersist=yes benchmark-vm`.
 3. Go-ahead to deploy under `/home/app/yano-x/m4a-wan7` (new directory; nothing else on the VM is touched); check the
    VM's free disk first.
