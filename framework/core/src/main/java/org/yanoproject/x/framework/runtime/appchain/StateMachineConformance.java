@@ -21,6 +21,8 @@ import org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationProfileV1;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentIdentity;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentProfiles;
+import org.yanoproject.x.framework.runtime.appchain.parallel.ParallelBlockExecution;
+import org.yanoproject.x.framework.runtime.appchain.parallel.ParallelExecutionMode;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -81,6 +83,8 @@ public final class StateMachineConformance {
     private final long snapshotAtHeight;
     private final List<StateProbe> stateProbes;
     private final int[] parallelThreads;
+    private final ParallelExecutionMode[] parallelModes;
+    private final int parallelMinRun;
 
     /** Deterministic command generator: same (height, index, seeded random) → same body. */
     @FunctionalInterface
@@ -146,6 +150,8 @@ public final class StateMachineConformance {
         this.snapshotAtHeight = builder.snapshotAtHeight;
         this.stateProbes = builder.stateProbes;
         this.parallelThreads = builder.parallelThreads.clone();
+        this.parallelModes = builder.parallelModes.clone();
+        this.parallelMinRun = builder.parallelMinRun;
     }
 
     public static Builder builder(AppStateMachineProvider provider) {
@@ -195,6 +201,8 @@ public final class StateMachineConformance {
         private long snapshotAtHeight = -1;
         private List<StateProbe> stateProbes = List.of();
         private int[] parallelThreads = {0};
+        private ParallelExecutionMode[] parallelModes = {ParallelExecutionMode.OFF};
+        private int parallelMinRun = ParallelBlockExecution.DEFAULT_MIN_RUN;
 
         private Builder(AppStateMachineProvider provider) {
             this.provider = provider;
@@ -236,6 +244,23 @@ public final class StateMachineConformance {
                 if (count < 0) throw new IllegalArgumentException("thread count must not be negative");
             }
             this.parallelThreads = threads.clone();
+            return this;
+        }
+        /**
+         * ADR-067 M2 parity mode: run {@code r} applies the corpus with {@code execution.parallel.mode =
+         * modes[r % modes.length]}, so a machine that opts in to the parallel executor is compared with and without
+         * it. The executor runs only in a run whose {@link #parallelThreads} is at least 1. Default: {@code off}.
+         */
+        public Builder parallelModes(ParallelExecutionMode... modes) {
+            if (modes.length == 0) throw new IllegalArgumentException("at least one mode");
+            for (ParallelExecutionMode mode : modes) Objects.requireNonNull(mode, "mode");
+            this.parallelModes = modes.clone();
+            return this;
+        }
+        /** {@code execution.parallel.min-run} for the parity mode's runs (default 64). */
+        public Builder parallelMinRun(int value) {
+            if (value < 1) throw new IllegalArgumentException("min-run must be at least 1");
+            this.parallelMinRun = value;
             return this;
         }
         /** Capture one exact state leaf after every commit and compare it across all runs. */
@@ -306,12 +331,12 @@ public final class StateMachineConformance {
                         : -1;
                 outcomesPerRun.add(applyCorpus(provider, settings, chainId, member, corpus,
                         workDir.resolve("run-" + run), restartAt, -1, stateProbes,
-                        messagesPerBlock, parallelThreads[run % parallelThreads.length]));
+                        messagesPerBlock, parallelThreads[run % parallelThreads.length], executor(run)));
             }
             if (snapshotAtHeight > 0) {
                 outcomesPerRun.add(applyCorpus(provider, settings, chainId, member, corpus,
                         workDir.resolve("snapshot-run"), -1, snapshotAtHeight, stateProbes,
-                        messagesPerBlock, parallelThreads[runs % parallelThreads.length]));
+                        messagesPerBlock, parallelThreads[runs % parallelThreads.length], executor(runs)));
             }
         } catch (Exception e) {
             throw new RuntimeException("Conformance harness failed", e);
@@ -405,7 +430,11 @@ public final class StateMachineConformance {
         return corpus;
     }
 
-    /** Apply the corpus through the real ledger commit path; returns outcome per height. */
+    /** Run {@code run}'s parallel executor (a fresh one per run: its D8 trip is node state). */
+    private ParallelBlockExecution executor(int run) {
+        return ParallelBlockExecution.configured(parallelModes[run % parallelModes.length], parallelMinRun);
+    }
+
     private static Map<Long, HeightOutcome> applyCorpus(AppStateMachineProvider provider,
                                                         Map<String, String> settings,
                                                         String chainId,
@@ -416,6 +445,22 @@ public final class StateMachineConformance {
                                                         List<StateProbe> stateProbes,
                                                         int maxBlockMessages,
                                                         int threads) throws Exception {
+        return applyCorpus(provider, settings, chainId, member, corpus, dir, restartAt, snapshotAt, stateProbes,
+                maxBlockMessages, threads, ParallelBlockExecution.OFF);
+    }
+
+    /** Apply the corpus through the real ledger commit path; returns outcome per height. */
+    private static Map<Long, HeightOutcome> applyCorpus(AppStateMachineProvider provider,
+                                                        Map<String, String> settings,
+                                                        String chainId,
+                                                        String member,
+                                                        List<AppBlock> corpus,
+                                                        Path dir, long restartAt,
+                                                        long snapshotAt,
+                                                        List<StateProbe> stateProbes,
+                                                        int maxBlockMessages,
+                                                        int threads,
+                                                        ParallelBlockExecution executor) throws Exception {
         Map<Long, HeightOutcome> outcomes = new LinkedHashMap<>();
         ParallelExecution parallel = threads == 0 ? ParallelExecution.SERIAL : new ParallelExecution(threads);
         AppChainConsensusProfile profile = profileFor(
@@ -455,7 +500,7 @@ public final class StateMachineConformance {
                 }
                 outcomes.put(block.height(), applyAndCommit(
                         store, machine, settings, profile, stateIdentity, member, block, stateProbes,
-                        maxBlockMessages));
+                        maxBlockMessages, executor));
             }
         } finally {
             store.close();
@@ -472,14 +517,15 @@ public final class StateMachineConformance {
                                                 String member,
                                                 AppBlock block,
                                                 List<StateProbe> stateProbes,
-                                                int maxBlockMessages) {
+                                                int maxBlockMessages,
+                                                ParallelBlockExecution executor) {
         TopicRegistryKernel topics = TopicRegistryKernel.forChain(block.chainId(), settings,
                 () -> HexUtil.encodeHexString(stateIdentity.digest()), new MemberGroup(Set.of(member), 1),
                 profile.maxMessageBytes(), Math.max(1, maxBlockMessages));
         SystemInputKernel kernel = new SystemInputKernel(
                 EffectsSettings.fromSettings(settings), new ConsensusProfileGuard(profile),
                 new ObservationProfileGuard(ObservationProfileV1.disabled()), null, topics);
-        FxBlockApplier.Applied applied = FxBlockApplier.applyAndCommit(store, kernel, machine, block);
+        FxBlockApplier.Applied applied = FxBlockApplier.applyAndCommit(store, kernel, machine, block, executor);
         List<String> effectHashes = new ArrayList<>(applied.fx().emitted().size());
         for (FxKernel.StagedEffect staged : applied.fx().emitted()) {
             effectHashes.add(HexUtil.encodeHexString(staged.effectHash()));
