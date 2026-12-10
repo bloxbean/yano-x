@@ -5,6 +5,7 @@ import org.yanoproject.x.framework.api.appchain.l1view.L1Observation;
 import org.yanoproject.x.framework.api.appchain.outcomes.AppOutcomeEmitter;
 import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeBuffer;
 import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1;
+import org.yanoproject.x.framework.api.appchain.parallel.ParallelExecutor;
 import org.yanoproject.x.framework.api.appchain.topics.TopicPayloadMessage;
 import org.yanoproject.x.framework.api.appchain.transition.AfterCommitEvents;
 
@@ -44,6 +45,8 @@ public final class AppBlockExecutionContext {
     private final boolean outcomeScoped;
     /** ADR-067 D6: the block candidate's read-ahead, bound by the runtime when it reads ahead; null otherwise. */
     private final Consumer<Collection<byte[]>> prefetcher;
+    /** ADR-067 D2: the block's parallel executor, bound by the runtime only for a machine that opts in; else null. */
+    private final ParallelExecutor parallelExecutor;
 
     private AppBlockExecutionContext(
             AppBlock block,
@@ -54,7 +57,8 @@ public final class AppBlockExecutionContext {
             OutcomeBuffer outcomeBuffer,
             String outcomeSource,
             boolean outcomeScoped,
-            Consumer<Collection<byte[]>> prefetcher
+            Consumer<Collection<byte[]>> prefetcher,
+            ParallelExecutor parallelExecutor
     ) {
         // Only the full-view factory introduces a block. Routed views share
         // that already-snapshotted value and therefore cannot observe caller
@@ -90,6 +94,7 @@ public final class AppBlockExecutionContext {
         this.outcomeSource = outcomeSource;
         this.outcomeScoped = outcomeScoped;
         this.prefetcher = prefetcher;
+        this.parallelExecutor = parallelExecutor;
     }
 
     /**
@@ -116,7 +121,8 @@ public final class AppBlockExecutionContext {
             observations.add(new SequencedL1Observation(
                     index, message.getMessageId(), observation));
         }
-        return new AppBlockExecutionContext(safeBlock, indexes, observations, Map.of(), null, null, null, false, null);
+        return new AppBlockExecutionContext(safeBlock, indexes, observations, Map.of(), null, null, null, false, null,
+                null);
     }
 
     /**
@@ -135,7 +141,7 @@ public final class AppBlockExecutionContext {
             copy.put(index, view);
         });
         return new AppBlockExecutionContext(block, visibleMessageIndexes, l1Observations, copy, afterCommit,
-                outcomeBuffer, outcomeSource, outcomeScoped, prefetcher);
+                outcomeBuffer, outcomeSource, outcomeScoped, prefetcher, parallelExecutor);
     }
 
     public AppBlock block() {
@@ -158,7 +164,7 @@ public final class AppBlockExecutionContext {
      * Create a restricted route over this same globally authenticated block.
      * Indexes are global, ordered, unique, and must already be visible here.
      * A routed view starts without {@linkplain #prefetch prefetch}: a composite component's keys are namespaced, so
-     * the candidate's keys are not the ones it would name.
+     * the candidate's keys are not the ones it would name. Nor does it carry a parallel executor (ADR-067 D15).
      */
     public AppBlockExecutionContext routeToMessageIndexes(List<Integer> originalIndexes) {
         List<Integer> indexes = List.copyOf(Objects.requireNonNull(
@@ -179,19 +185,20 @@ public final class AppBlockExecutionContext {
                         indexes, observation.originalMessageIndex()) >= 0)
                 .toList();
         return new AppBlockExecutionContext(block, indexes, observations, payloadViews, null,
-                outcomeBuffer, outcomeSource, outcomeScoped, null);
+                outcomeBuffer, outcomeSource, outcomeScoped, null, null);
     }
 
     /**
      * ADR-066 D8, framework item 7: the same view carrying the active profile's after-commit subscriptions for one
      * composite component. Only a composite sets it, per block and per component, and only when some binding of the
      * active profile subscribes to one of the component's after-commit events; a standalone machine never sees one.
-     * A routed view ({@link #routeToMessageIndexes}) starts without subscriptions.
+     * A routed view ({@link #routeToMessageIndexes}) starts without subscriptions. The view carries no parallel
+     * executor: a composite component stays serial (ADR-067 D15).
      */
     public AppBlockExecutionContext withAfterCommitSubscription(AfterCommitEvents.Subscription subscription) {
         return new AppBlockExecutionContext(block, visibleMessageIndexes, l1Observations, payloadViews,
                 Objects.requireNonNull(subscription, "subscription"), outcomeBuffer, outcomeSource, outcomeScoped,
-                prefetcher);
+                prefetcher, null);
     }
 
     /**
@@ -223,14 +230,14 @@ public final class AppBlockExecutionContext {
             throw new IllegalArgumentException("outcome buffer height differs from the block height");
         }
         return new AppBlockExecutionContext(block, visibleMessageIndexes, l1Observations, payloadViews,
-                afterCommit, buffer, OutcomeRecordV1.requireSource(source), false, prefetcher);
+                afterCommit, buffer, OutcomeRecordV1.requireSource(source), false, prefetcher, parallelExecutor);
     }
 
     /**
      * Composite dispatcher only: the same view whose {@link #outcomes()} stamps {@code source} (the component id) on
      * its records, into the same block buffer. A view can be re-scoped once, from the source the runtime attached;
      * the composite hands components the re-scoped view, so a component can never re-scope its own records. Outside
-     * the runtime the view stays without outcomes.
+     * the runtime the view stays without outcomes. The view carries no parallel executor (ADR-067 D15).
      *
      * @throws IllegalStateException when this view was already re-scoped
      */
@@ -239,7 +246,7 @@ public final class AppBlockExecutionContext {
             throw new IllegalStateException("outcome source already scoped to " + outcomeSource);
         }
         return new AppBlockExecutionContext(block, visibleMessageIndexes, l1Observations, payloadViews,
-                afterCommit, outcomeBuffer, OutcomeRecordV1.requireSource(source), true, prefetcher);
+                afterCommit, outcomeBuffer, OutcomeRecordV1.requireSource(source), true, prefetcher, null);
     }
 
     /** The after-commit subscriptions of this component and block; empty outside a subscribing composite. */
@@ -284,7 +291,25 @@ public final class AppBlockExecutionContext {
      */
     public AppBlockExecutionContext withPrefetch(Consumer<Collection<byte[]>> prefetcher) {
         return new AppBlockExecutionContext(block, visibleMessageIndexes, l1Observations, payloadViews, afterCommit,
-                outcomeBuffer, outcomeSource, outcomeScoped, Objects.requireNonNull(prefetcher, "prefetcher"));
+                outcomeBuffer, outcomeSource, outcomeScoped, Objects.requireNonNull(prefetcher, "prefetcher"),
+                parallelExecutor);
+    }
+
+    /**
+     * ADR-067 D2: the block's deterministic parallel executor. Present only when every condition holds: the machine
+     * opted in ({@code AppStateMachine.parallelExecution()}), the node runs {@code execution.parallel.mode} {@code on}
+     * or {@code shadow} and has not tripped to serial, the state backend serves concurrent reads, and the machine is
+     * driven standalone. A routed view or a composite component's view never carries one (D15). The answer is
+     * node-local and must never change a machine's outputs.
+     */
+    public Optional<ParallelExecutor> parallelExecutor() {
+        return Optional.ofNullable(parallelExecutor);
+    }
+
+    /** Runtime only: the same view with {@link #parallelExecutor()} bound to the block's executor. */
+    public AppBlockExecutionContext withParallelExecutor(ParallelExecutor executor) {
+        return new AppBlockExecutionContext(block, visibleMessageIndexes, l1Observations, payloadViews, afterCommit,
+                outcomeBuffer, outcomeSource, outcomeScoped, prefetcher, Objects.requireNonNull(executor, "executor"));
     }
 
     private static AppBlock snapshot(AppBlock block) {

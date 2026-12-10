@@ -27,6 +27,7 @@ import org.yanoproject.x.framework.api.appchain.consensus.ConsensusQuorum;
 import org.yanoproject.x.framework.api.appchain.effects.FxResultBody;
 import org.yanoproject.x.framework.api.appchain.l1view.L1Observation;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationTopics;
+import org.yanoproject.x.framework.api.appchain.parallel.ParallelExecutionAbortedException;
 import org.yanoproject.x.framework.api.appchain.sequencer.SequencerMode;
 import org.yanoproject.x.framework.api.appchain.signer.SignerProvider;
 import org.yanoproject.x.framework.api.appchain.snapshot.AuthenticatedSnapshotPage;
@@ -41,6 +42,9 @@ import org.yanoproject.x.framework.api.appchain.topics.TopicState;
 import org.yanoproject.x.framework.api.appchain.topics.TopicWire;
 import org.yanoproject.x.framework.api.appchain.topics.TopicWireCodec;
 import org.yanoproject.x.framework.api.appchain.topics.TopicWriteRules;
+import org.yanoproject.x.framework.runtime.appchain.parallel.BlockExecutor;
+import org.yanoproject.x.framework.runtime.appchain.parallel.ExecutionPath;
+import org.yanoproject.x.framework.runtime.appchain.parallel.ParallelBlockExecution;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -113,6 +117,8 @@ public final class AppChainEngine implements AutoCloseable {
     private final ObservationKernel.Reader observationReader;
     private final int maxObservationTicks;
     private final Supplier<WriteBatch> writeBatchFactory;
+    /** ADR-067 M2: the node's parallel block executor; {@code mode = off} unless the host selects one. */
+    private volatile ParallelBlockExecution parallelBlocks = ParallelBlockExecution.OFF;
     /** Sends a body on a system topic to the group (via the subsystem's diffusion). */
     private final BiFunction<String, byte[], AppMessage> broadcast;
     private final Logger log;
@@ -567,6 +573,11 @@ public final class AppChainEngine implements AutoCloseable {
         this.onBlockFinalized = callback;
     }
 
+    /** Selects the node's parallel block executor (ADR-067 M2); before the first block, like the pool. */
+    void useParallelBlockExecution(ParallelBlockExecution parallel) {
+        this.parallelBlocks = Objects.requireNonNull(parallel, "parallel");
+    }
+
     /** Mode-specific observability (window/proposer/etc.). */
     Map<String, Object> sequencerStatus() {
         Map<String, Object> status = new java.util.LinkedHashMap<>(sequencerMode.status());
@@ -716,7 +727,8 @@ public final class AppChainEngine implements AutoCloseable {
             discardRound();
         }
 
-        try (AppliedBlock applied = applyBlock(block, executionContext)) {
+        try (AppliedBlock applied = recheckParallelMismatch(
+                applyBlock(block, executionContext), block, executionContext, block.stateRoot())) {
             if (!Arrays.equals(applied.block.stateRoot(), block.stateRoot())) {
                 log.warn("Catch-up block state-root mismatch at height {} — rejecting", block.height());
                 return false;
@@ -1347,7 +1359,8 @@ public final class AppChainEngine implements AutoCloseable {
         }
         AppliedBlock applied;
         try {
-            applied = applyBlock(executionBlock, executionContext);
+            applied = recheckParallelMismatch(applyBlock(executionBlock, executionContext), executionBlock,
+                    executionContext, block.stateRoot());
         } catch (RuntimeException failure) {
             // D11: a proposal carrying a refused topic message is invalid, like an unauthorized result message
             TopicRefusedException refused = TopicRefusedException.causeOf(failure).orElseThrow(() -> failure);
@@ -1862,6 +1875,7 @@ public final class AppChainEngine implements AutoCloseable {
             return;
         }
         CertifiedConsensusCodec.QuorumCertificate highest = highestPrepared(certificate);
+        PendingRound failedRound = pendingRound;
         discardRound();
         currentView = certificate.targetView();
         currentJustification = encoded.clone();
@@ -1871,6 +1885,8 @@ public final class AppChainEngine implements AutoCloseable {
                 Map.of("consensus_current_justification", encoded));
         log.info("Installed certified app-chain view {} at height {}; leader={}",
                 currentView, certificate.height(), leaderFor(certificate.height(), currentView));
+        // ADR-067 D8 (proposer): after the view is installed and persisted, so the check never delays it.
+        recheckOwnParallelProposal(failedRound);
     }
 
     private long currentRoundTimeoutMs() {
@@ -2231,6 +2247,76 @@ public final class AppChainEngine implements AutoCloseable {
     }
 
     private AppliedBlock applyBlock(AppBlock block, AppBlockExecutionContext executionContext) {
+        ParallelBlockExecution parallel = parallelBlocks;
+        if (!parallel.enabled()) {
+            return applyBlock(block, executionContext, ExecutionPath.DEFAULT); // mode = off: today's path
+        }
+        // ADR-067 M2 (D2, D7, D8, shadow): the executor's attempt rules, isolated in ParallelBlockExecution.
+        if (parallel.tripped()) {
+            return applyBlock(block, executionContext, ExecutionPath.SERIAL);
+        }
+        if (!parallel.engages(stateMachine) || !ledger.supportsParallelExecutor()) {
+            return applyBlock(block, executionContext, ExecutionPath.DEFAULT);
+        }
+        ParallelBlockExecution.Attempt<AppliedBlock> attempt = parallel.apply(block.height(),
+                path -> applyBlock(block, executionContext, path), applied -> applied.block.stateRoot());
+        attempt.applied().producedByExecutor = attempt.executor();
+        if (attempt.executor()) {
+            attempt.applied().executor.keep(); // D13 P1: the machine publishes this attempt's diagnostics
+        }
+        return attempt.applied();
+    }
+
+    /**
+     * ADR-067 D8 (member and catch-up): a result the executor produced whose root differs from the block's is applied
+     * again on the explicit serial path before the block is judged; a serial match counts the divergence and trips
+     * the node to serial execution. Any other result is returned as it is.
+     */
+    private AppliedBlock recheckParallelMismatch(AppliedBlock applied, AppBlock block,
+                                                 AppBlockExecutionContext executionContext, byte[] expectedRoot) {
+        if (!applied.producedByExecutor || Arrays.equals(applied.block.stateRoot(), expectedRoot)) {
+            return applied;
+        }
+        log.warn("Parallel state root differs from the block at height {}; re-executing it serially",
+                block.height());
+        return parallelBlocks.recheckSerially(block.height(), applied, expectedRoot,
+                path -> applyBlock(block, executionContext, ExecutionPath.SERIAL),
+                serial -> serial.block.stateRoot());
+    }
+
+    /**
+     * ADR-067 D8 (proposer): a round this node proposed with the executor ended without a certificate. Re-applies the
+     * proposed block on the explicit serial path; a different root counts the divergence and trips the node to serial
+     * execution, so a faulty proposer costs at most one view change. Local failures only skip the check.
+     */
+    private void recheckOwnParallelProposal(PendingRound failedRound) {
+        if (failedRound == null || !failedRound.applied.producedByExecutor) {
+            return;
+        }
+        // Everything below is local and advisory: no failure here may reach the caller, which is judging a proposal
+        // or a new-view certificate.
+        try {
+            if (!Arrays.equals(failedRound.block.proposer(), signer.publicKey())
+                    || ledger.tipHeight() != failedRound.block.height() - 1) {
+                return;
+            }
+            try (AppliedBlock serial = applyBlock(failedRound.block,
+                    AppBlockExecutionContext.fromValidatedBlock(failedRound.block), ExecutionPath.SERIAL)) {
+                if (!Arrays.equals(serial.block.stateRoot(), failedRound.block.stateRoot())) {
+                    parallelBlocks.recordDivergence(failedRound.block.height(),
+                            "the serial root differs from the root this node proposed");
+                }
+            }
+        } catch (RuntimeException | Error failure) {
+            if (ParallelBlockExecution.jvmFatal(failure)) {
+                throw failure;
+            }
+            log.warn("Serial recheck of the failed proposal at height {} did not complete ({})",
+                    failedRound.block.height(), failure.getClass().getSimpleName());
+        }
+    }
+
+    private AppliedBlock applyBlock(AppBlock block, AppBlockExecutionContext executionContext, ExecutionPath path) {
         WriteBatch batch = Objects.requireNonNull(
                 writeBatchFactory.get(), "writeBatchFactory returned null");
         CandidateState candidate = null;
@@ -2239,18 +2325,30 @@ public final class AppChainEngine implements AutoCloseable {
             long committedHeight = ledger.tipHeight();
             byte[] committedRoot = ledger.stateRoot();
             byte[] baseRoot = committedRoot != null ? committedRoot : new byte[32];
-            candidate = stateBackend.beginCandidate(
-                    committedHeight, baseRoot, block.height());
+            candidate = path == ExecutionPath.SERIAL
+                    ? ledger.beginSerialCandidate(committedHeight, baseRoot, block.height())
+                    : stateBackend.beginCandidate(committedHeight, baseRoot, block.height());
             stateCommitmentGuard.apply(block.height(), candidate);
             SystemInputKernel.Result[] systemInputs = new SystemInputKernel.Result[1];
             AuthenticatedSnapshotRuntime.BlockSession snapshotSession = authenticatedSnapshots.isPresent()
                     ? authenticatedSnapshots.orElseThrow().beginBlock(candidate) : null;
             AppStateWriter machineState = snapshotSession != null ? snapshotSession.writer() : candidate;
             // ADR-067 D6: the machine's read-ahead reaches this block's candidate (advisory; threads > 0 only).
-            AppBlockExecutionContext machineContext = ledger.prefetches()
+            AppBlockExecutionContext machineContext = path != ExecutionPath.SERIAL && ledger.prefetches()
                     ? executionContext.withPrefetch(candidate::prefetch) : executionContext;
+            BlockExecutor parallelExecutor = null;
+            if (path == ExecutionPath.EXECUTOR) {
+                ParallelExecution pool = ledger.parallelExecution();
+                parallelExecutor = parallelBlocks.executor(candidate, stateMachine.parallelExecution(),
+                        pool.executor(), pool.threads());
+                machineContext = machineContext.withParallelExecutor(parallelExecutor);
+            }
             systemInputs[0] = systemInputKernel.apply(
                     stateMachine, machineContext, machineState, fxReader, observationReader);
+            if (parallelExecutor != null && parallelExecutor.aborted()) {
+                // D7: latched, so a machine that caught the abort cannot keep this attempt.
+                throw new ParallelExecutionAbortedException("a parallel run of block " + block.height() + " aborted");
+            }
             if (snapshotSession != null) {
                 snapshotSession.execute(batch, block.height());
             }
@@ -2268,7 +2366,9 @@ public final class AppChainEngine implements AutoCloseable {
                     block.l1Slot(), block.l1BlockHash(), block.timestamp(),
                     block.messagesRoot(), effectiveRoot, block.messages(), block.proposer(),
                     block.justification(), block.cert());
-            return new AppliedBlock(applied, stateCommit, batch, systemInputs[0]);
+            AppliedBlock result = new AppliedBlock(applied, stateCommit, batch, systemInputs[0]);
+            result.executor = parallelExecutor;
+            return result;
         } catch (Throwable failure) {
             Throwable outcome = failure;
             if (stateCommit != null) {
@@ -2897,6 +2997,10 @@ public final class AppChainEngine implements AutoCloseable {
         final StagedStateCommit stateCommit;
         final WriteBatch batch;
         final SystemInputKernel.Result systemInputs;
+        /** ADR-067 D8: whether the parallel executor produced this result (mode = on). */
+        boolean producedByExecutor;
+        /** The executor of this attempt, or null on a serial path; kept once the attempt rules choose it (D13 P1). */
+        BlockExecutor executor;
         private boolean closed;
 
         AppliedBlock(AppBlock block, StagedStateCommit stateCommit,

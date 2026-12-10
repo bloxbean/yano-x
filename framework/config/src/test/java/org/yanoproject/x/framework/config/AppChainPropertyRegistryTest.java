@@ -48,6 +48,19 @@ class AppChainPropertyRegistryTest {
         assertThat(storagePath.indexed()).isFalse();
         assertThat(storagePath.scope()).isEqualTo(PropertyScope.NODE_LOCAL);
 
+        // ADR-067 D11/I3: the parallel-execution settings are node-local, so they are in no consensus digest.
+        for (String key : java.util.List.of(AppChainPropertyKeys.EXECUTION_PARALLEL_THREADS,
+                AppChainPropertyKeys.EXECUTION_PARALLEL_MODE, AppChainPropertyKeys.EXECUTION_PARALLEL_MIN_RUN)) {
+            AppChainPropertyDefinition parallel = registry.find(key).orElseThrow().definition();
+            assertThat(parallel.scope()).as(key).isEqualTo(PropertyScope.NODE_LOCAL);
+            assertThat(parallel.indexed()).as(key).isFalse();
+        }
+        assertThat(registry.find(AppChainPropertyKeys.EXECUTION_PARALLEL_MODE).orElseThrow().definition()
+                .defaultValue()).isEqualTo("off");
+        assertThat(registry.find(AppChainPropertyKeys.EXECUTION_PARALLEL_MIN_RUN).orElseThrow().definition()
+                .description()).as("the cost of a very low min-run is documented on the setting")
+                .contains("near-quadratic");
+
         assertThat(registry.dynamicNamespaces()).extracting(DynamicNamespaceDefinition::prefix)
                 .containsExactly("anchor-profile.", "anchor.publication.", "block-time.", "capabilities.",
                         "consensus.", "effects.", "effects.result.",

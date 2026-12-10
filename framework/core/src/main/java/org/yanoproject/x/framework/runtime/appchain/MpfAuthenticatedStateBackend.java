@@ -32,6 +32,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -61,6 +62,12 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
     private final LongAdder prefetchQueued = new LongAdder();
     private final LongAdder prefetchFilled = new LongAdder();
     private final LongAdder prefetchHits = new LongAdder();
+    /**
+     * Value bytes the frozen readers of one candidate may add to its read cache (ADR-067 D6, M2): node-local; past
+     * it a trie read is answered but not cached, which costs only speed.
+     */
+    static final long FROZEN_READ_CACHE_BUDGET_BYTES = 64L * 1024 * 1024;
+    private volatile long frozenReadCacheBudgetBytes = FROZEN_READ_CACHE_BUDGET_BYTES;
 
     MpfAuthenticatedStateBackend(
             AppLedgerStore ledger,
@@ -106,6 +113,11 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
         return flushFallbacks.get();
     }
 
+    /** Tests only: the per-candidate byte budget of frozen-reader cache fills. */
+    void frozenReadCacheBudgetBytes(long bytes) {
+        this.frozenReadCacheBudgetBytes = bytes;
+    }
+
     /** Whether later candidates read ahead on {@link CandidateState#prefetch} ({@code threads > 0}). */
     boolean prefetches() {
         return parallel.enabled();
@@ -118,6 +130,15 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
 
     @Override
     public CandidateState beginCandidate(long baseHeight, byte[] baseRoot, long targetHeight) {
+        return beginCandidate(baseHeight, baseRoot, targetHeight, parallel);
+    }
+
+    /**
+     * A candidate that flushes and reads ahead with {@code parallel} instead of the backend's pool: the explicit
+     * serial path ({@link ParallelExecution#SERIAL}) of an ADR-067 D7 retry or a D8 recheck.
+     */
+    CandidateState beginCandidate(long baseHeight, byte[] baseRoot, long targetHeight, ParallelExecution parallel) {
+        Objects.requireNonNull(parallel, "parallel");
         long stamp = access.readLock();
         try {
             byte[] expectedRoot = committedRoot();
@@ -130,7 +151,7 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
                         "candidate target height must immediately follow its base");
             }
             MpfCandidate candidate = new MpfCandidate(
-                    baseHeight, expectedRoot, targetHeight, stamp);
+                    baseHeight, expectedRoot, targetHeight, stamp, parallel);
             faults.at(StateCommitFaultInjector.FaultPoint.AFTER_CANDIDATE_OPEN);
             return candidate;
         } catch (RuntimeException | Error failure) {
@@ -478,11 +499,18 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
         private final ConcurrentHashMap<ByteKey, Optional<byte[]>> readCache = new ConcurrentHashMap<>();
         /** Read-ahead runs started since the last stop; engine thread only. */
         private final List<Prefetch> prefetches = new ArrayList<>();
+        /** Value bytes frozen readers have added to the read cache; bounded by the backend's budget. */
+        private final AtomicLong frozenCacheBytes = new AtomicLong();
+        private final long frozenCacheBudget = frozenReadCacheBudgetBytes;
+        /** ADR-067 D6 (M2): keys put or deleted since the last {@link #concurrentReader()}; null until one opens. */
+        private Set<ByteKey> sinceFreeze;
+        /** The reader opened last; retired before the trie, the node overlay or the flushed-value layer changes. */
+        private FrozenReader frozen;
         private long accessStamp;
         private boolean closed;
 
         private MpfCandidate(long baseHeight, byte[] baseRoot, long targetHeight,
-                             long accessStamp) {
+                             long accessStamp, ParallelExecution parallel) {
             this.baseHeight = baseHeight;
             this.baseRoot = baseRoot.clone();
             this.targetHeight = targetHeight;
@@ -491,7 +519,7 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
             this.trie = baseHeight == 0 && Arrays.equals(baseRoot, EMPTY_ROOT)
                     ? new MpfTrie(overlay)
                     : new MpfTrie(overlay, baseRoot);
-            this.parallel = MpfAuthenticatedStateBackend.this.parallel;
+            this.parallel = parallel;
             this.trie.setParallelBatch(parallel.enabled());
         }
 
@@ -674,20 +702,153 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
         @Override
         public void put(byte[] key, byte[] value) {
             ensureOpen();
-            byte[] canonical = requireKey(key);
-            pending.put(new ByteKey(canonical), Objects.requireNonNull(value, "value").clone());
+            ByteKey canonical = new ByteKey(requireKey(key));
+            pending.put(canonical, Objects.requireNonNull(value, "value").clone());
+            if (sinceFreeze != null) {
+                sinceFreeze.add(canonical);
+            }
         }
 
         @Override
         public void delete(byte[] key) {
             ensureOpen();
-            pending.put(new ByteKey(requireKey(key)), null);
+            ByteKey canonical = new ByteKey(requireKey(key));
+            pending.put(canonical, null);
+            if (sinceFreeze != null) {
+                sinceFreeze.add(canonical);
+            }
+        }
+
+        /**
+         * ADR-067 D6 (M2). Seals the write buffer as it stands now into the reader (a copy of its entries; the values
+         * are never mutated) and starts tracking the keys written after it, which {@link #writtenSinceFreeze} answers.
+         * The reader answers from the sealed writes, the flushed-value layer, the read cache and the trie at the root
+         * of the last flush, through a trie handle per reading thread over the durable store and the node overlay.
+         * Nothing writes the overlay, the trie or the flushed-value layer while the reader is live: every root
+         * computation, prepare and discard retires it first, waiting for reads in flight; a later read throws.
+         */
+        @Override
+        public Optional<AppStateReader> concurrentReader() {
+            ensureOpen();
+            // A calling thread inside a store batch session must keep its reads; then there is no concurrent reader.
+            if (!overlay.supportsConcurrentReads()) {
+                return Optional.empty();
+            }
+            retireFrozen();
+            FrozenReader reader = new FrozenReader(new HashMap<>(pending), trie.getRootHash());
+            frozen = reader;
+            sinceFreeze = new HashSet<>();
+            return Optional.of(reader);
+        }
+
+        @Override
+        public boolean writtenSinceFreeze(byte[] key) {
+            ensureOpen();
+            if (sinceFreeze == null) {
+                throw new IllegalStateException("no concurrent reader was opened on this candidate");
+            }
+            return sinceFreeze.contains(new ByteKey(requireKey(key)));
+        }
+
+        private void retireFrozen() {
+            FrozenReader reader = frozen;
+            if (reader != null) {
+                frozen = null;
+                reader.retire();
+            }
+        }
+
+        /** A read-only view of the candidate at one moment, for concurrent reads (ADR-067 D6). */
+        private final class FrozenReader implements AppStateReader {
+            private final Map<ByteKey, byte[]> sealed;
+            private final byte[] root;
+            /** Trie handles not in use; a handle is used by one thread at a time. */
+            private final ConcurrentLinkedQueue<MpfTrie> handles = new ConcurrentLinkedQueue<>();
+            private final AtomicInteger inFlight = new AtomicInteger();
+            private volatile boolean retired;
+
+            private FrozenReader(Map<ByteKey, byte[]> sealed, byte[] root) {
+                this.sealed = sealed;
+                this.root = root;
+            }
+
+            @Override
+            public Optional<byte[]> get(byte[] key) {
+                ByteKey canonical = new ByteKey(requireKey(key));
+                inFlight.incrementAndGet();
+                try {
+                    if (retired) {
+                        throw new IllegalStateException("concurrent reader retired: the candidate has moved on");
+                    }
+                    if (sealed.containsKey(canonical)) {
+                        byte[] value = sealed.get(canonical);
+                        return value == null ? Optional.empty() : Optional.of(value.clone());
+                    }
+                    if (flushed.containsKey(canonical)) {
+                        byte[] value = flushed.get(canonical);
+                        return value == null ? Optional.empty() : Optional.of(value.clone());
+                    }
+                    Optional<byte[]> cached = readCache.get(canonical);
+                    if (cached != null) {
+                        prefetchHits.increment();
+                        return cached.map(byte[]::clone);
+                    }
+                    MpfTrie handle = handles.poll();
+                    if (handle == null) {
+                        handle = new MpfTrie(overlay, root);
+                    }
+                    byte[] value = handle.get(canonical.bytes());
+                    handles.offer(handle);
+                    // Not in the block's writes when frozen, so this is still the key's base value: it warms the
+                    // read cache the calling thread consults below them, as a read-ahead fill would. A later write
+                    // shadows it there; a flush retires this reader before anything moves.
+                    if (admitToReadCache(value) && readCache.putIfAbsent(canonical, Optional.ofNullable(value)) == null) {
+                        prefetchFilled.increment();
+                    }
+                    return value == null ? Optional.empty() : Optional.of(value.clone());
+                } finally {
+                    inFlight.decrementAndGet();
+                }
+            }
+
+            @Override
+            public byte[] stateRoot() {
+                throw new UnsupportedOperationException("a concurrent candidate reader has no state root");
+            }
+
+            @Override
+            public long committedHeight() {
+                return baseHeight;
+            }
+
+            /** Reserves room for one value in the block's read cache, or refuses when the budget is spent. */
+            private boolean admitToReadCache(byte[] value) {
+                long size = 64L + (value != null ? value.length : 0);
+                long used;
+                do {
+                    used = frozenCacheBytes.get();
+                    if (used + size > frozenCacheBudget) {
+                        return false;
+                    }
+                } while (!frozenCacheBytes.compareAndSet(used, used + size));
+                return true;
+            }
+
+            /** Refuses later reads and waits until no read is in flight. */
+            private void retire() {
+                retired = true;
+                while (inFlight.get() > 0) {
+                    Thread.onSpinWait();
+                }
+                handles.clear();
+            }
         }
 
         @Override
         public byte[] stateRoot() {
             ensureOpen();
             stopPrefetch();
+            retireFrozen();
             flush();
             byte[] root = trie.getRootHash();
             return root != null ? root : EMPTY_ROOT.clone();
@@ -770,6 +931,7 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
             if (!closed) {
                 // Joined first: no read of the overlay may outlive the candidate or its read lock.
                 stopPrefetch();
+                retireFrozen();
                 closed = true;
                 pending.clear();
                 releaseReads();

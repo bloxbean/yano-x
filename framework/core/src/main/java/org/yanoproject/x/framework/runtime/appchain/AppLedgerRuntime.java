@@ -119,6 +119,7 @@ import org.yanoproject.x.framework.api.events.AppChainStalledEvent;
 import org.yanoproject.x.framework.api.events.AppMessageReceivedEvent;
 import org.yanoproject.x.framework.config.AppChainConfigSemantics;
 import org.yanoproject.x.framework.config.AppChainStoragePaths;
+import org.yanoproject.x.framework.runtime.appchain.parallel.ParallelBlockExecution;
 import org.yanoproject.x.framework.runtime.plugins.CatalogAuthenticatedMapValidatorResolver;
 
 import java.io.ByteArrayOutputStream;
@@ -832,6 +833,17 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         this.parallelExecution = Objects.requireNonNull(parallel, "parallel");
     }
 
+    /** The node's parallel block executor (ADR-067 M2); {@code mode = off} unless the host selects one. */
+    private volatile ParallelBlockExecution parallelBlockExecution = ParallelBlockExecution.OFF;
+
+    /**
+     * Selects the node's parallel block executor (ADR-067 M2). The host calls this before {@link #start()}; one
+     * instance is shared by every chain the node hosts, so a divergence trips them all (D8).
+     */
+    public void useParallelBlockExecution(ParallelBlockExecution parallel) {
+        this.parallelBlockExecution = Objects.requireNonNull(parallel, "parallel");
+    }
+
     /**
      * ADR-067 D11/D14 counters: this chain's batch flushes and fallbacks, and the node-wide pool's helper tasks run by
      * a worker or rejected because none was idle. A node whose fallbacks grow with every block is visible here.
@@ -846,6 +858,10 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         status.put("flushFallbacks", flushes[1]);
         status.put("workerTasks", parallel.workerTasks());
         status.put("rejectedTasks", parallel.rejectedTasks());
+        ParallelBlockExecution executor = parallelBlockExecution;
+        if (executor.enabled()) {
+            status.put("executor", executor.status());
+        }
         return status;
     }
 
@@ -5188,6 +5204,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             // executor in the constructor, and later configuration may fail.
             // Startup rollback must therefore be able to close it.
             this.engine = chainEngine;
+            chainEngine.useParallelBlockExecution(parallelBlockExecution);
             pluginProviders.registerContributionCleanup(
                     chainEngine.closeCompletion().toCompletableFuture());
             chainEngine.setOnBlockFinalized(this::onBlockFinalized);
