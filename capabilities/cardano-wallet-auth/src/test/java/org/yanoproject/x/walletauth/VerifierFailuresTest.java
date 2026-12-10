@@ -54,7 +54,8 @@ class VerifierFailuresTest {
         boolean[] verdicts = VerifierFailures.reportingTo(reported::incrementAndGet, () -> {
             byte[] bad = signature.clone();
             bad[0] ^= 1;
-            return new boolean[] {WalletEd25519.verify(signature, message, key), WalletEd25519.verify(bad, message, key)};
+            return new boolean[] {WalletEd25519.verify(signature, message, key),
+                    WalletEd25519.verify(bad, message, key)};
         });
         assertThat(verdicts).containsExactly(true, false);
         assertThat(reported.get()).isZero();

@@ -288,8 +288,9 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
      * {@link StagedStore.StoreFailure} escapes. An approved plan consumes only the intent's single-use marker
      * ({@code used/<IntentId>}): in a composite the pruning queue's entry and metadata are ordinary mutations, so two
      * intents in one cascade never conflict over the shared queue keys. The standalone driver's plan holds the marker
-     * alone: the driver appends the queue entry at merge, against the live queue ({@link #appendUsed}, ADR-067 D13). The replay check reads only that marker (ADR-059
-     * D14, r28): a marker is deleted only once every later block refuses the intent as expired.
+     * alone: the driver appends the queue entry at merge, against the live queue ({@link #appendUsed}, ADR-067
+     * D13). The replay check reads only that marker (ADR-059 D14, r28): a marker is deleted only once every later
+     * block refuses the intent as expired.
      */
     private Decided decideIntent(TransitionContext context, WalletAuthorizer.Authorized authorized,
                                  AssetAccounts.Store state) {

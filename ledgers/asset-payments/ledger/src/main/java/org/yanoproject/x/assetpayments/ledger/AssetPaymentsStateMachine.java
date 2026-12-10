@@ -65,6 +65,8 @@ import org.yanoproject.x.framework.api.appchain.effects.ResultPolicy;
 import org.yanoproject.x.framework.api.appchain.l1view.L1Observation;
 import org.yanoproject.x.framework.api.appchain.outcomes.AppOutcomeEmitter;
 import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeKeys;
+import org.yanoproject.x.framework.api.appchain.parallel.ParallelExecutionSupport;
+import org.yanoproject.x.framework.api.appchain.parallel.ParallelExecutor;
 import org.yanoproject.x.framework.api.appchain.publication.DisclosureRule;
 import org.yanoproject.x.framework.api.appchain.transition.AfterCommitEvents;
 import org.yanoproject.x.framework.api.appchain.transition.StateMutation;
@@ -210,6 +212,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     /** ADR-066 D7: the intents' kernel as the standalone driver runs it, and as a composite component runs it. */
     private final AssetPaymentsKernel intents;
     private final AssetPaymentsKernel componentKernel;
+    /** ADR-067 M3: the opt-in to the parallel executor; used only when the runtime binds one. */
+    private final AssetPaymentsParallelDriver parallel;
     /**
      * ADR-059 D8g §7 (r28): this node's data-availability startup check, run from {@link #init}: whether the node
      * co-signs is known only once the runtime has wired its L1 access, after construction.
@@ -253,6 +257,26 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         this.intents = new AssetPaymentsKernel(this, settings, authorizer, false, (height, failure) -> { });
         this.componentKernel = new AssetPaymentsKernel(this, settings, authorizer, true,
                 (height, failure) -> dropped("intent", height, failure));
+        this.parallel = new AssetPaymentsParallelDriver(this, intents);
+    }
+
+    /**
+     * ADR-067 D13: the standalone ledger opts in to the parallel executor, with the used-intent queue keys
+     * commit-only; a composite component stays serial (D15). Node-local: in no manifest or digest.
+     */
+    @Override
+    public ParallelExecutionSupport parallelExecution() {
+        return AssetPaymentsParallelDriver.support(settings.componentId().isEmpty());
+    }
+
+    /** The executor runs the driver handed over (tests and benchmarks). */
+    long parallelRuns() {
+        return parallel.runs();
+    }
+
+    /** The WARN events this node logged for its blocks (tests). */
+    long diagnosticEventsRun() {
+        return diagnostics.eventsRun();
     }
 
     /**
@@ -538,7 +562,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     @Override
     public void apply(AppBlockExecutionContext context, AppStateWriter writer, AppEffectEmitter effects) {
         AppBlock block = context.block();
-        diagnostics.begin(block.height());
+        AssetPaymentsParallelDriver.beginDiagnostics(diagnostics, context, settings.componentId().isEmpty());
         AssetAccounts.Store state = StagedStore.over(writer);
         ensureGenesis(state, block);
         // ADR-059 D14 (r28): the sweep budget comes from the full block, which a component's routed view keeps, so
@@ -556,8 +580,15 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         AfterCommitEvents.Subscription after = context.afterCommitSubscription().orElse(null);
         // ADR-059 D13 §1: the block's wallet signatures are verified in parallel first; the loop still decides each
         // message in order, with the same outcome (WalletSignatureBatch).
-        walletSignatures(state, messages, block.timestamp())
-                .verifyThenRun(() -> applyMessages(context, state, block, messages, after));
+        Optional<ParallelExecutor> executor = AssetPaymentsParallelDriver.executor(context,
+                settings.componentId().isEmpty());
+        walletSignatures(state, messages, block.timestamp()).verifyThenRun(() -> {
+            if (executor.isPresent()) {
+                parallel.applyMessages(context, executor.get(), writer, state, block, messages, after); // ADR-067 D13
+            } else {
+                applyMessages(context, state, block, messages, after);
+            }
+        });
         flushSettlementBatches(state, block, effects);
         recordBacklog(state);
     }
@@ -761,8 +792,9 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     /** A transition dropped an unexpected exception: count it and say so, never silently (D15a). */
     private void dropped(String path, long height, RuntimeException failure) {
         diagnostics.count("dropped." + path);
-        LOG.warn("asset-payments dropped a {} transition at height {} (its staged writes are discarded): {}", path,
-                height, failure.toString());
+        diagnostics.event(() -> LOG.warn(
+                "asset-payments dropped a {} transition at height {} (its staged writes are discarded): {}", path,
+                height, failure.toString()));
     }
 
     private void ensureGenesis(AssetAccounts.Store state, AppBlock block) {
@@ -2079,7 +2111,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         if (!SettlementBatchV1.EFFECT_TYPE.equals(result.type())) return;
         long sequence = SettlementBatchV1.sequenceOf(result.scope());
         if (sequence < 0) return;
-        diagnostics.begin(context.block().height());
+        AssetPaymentsParallelDriver.beginDiagnostics(diagnostics, context, settings.componentId().isEmpty());
         AssetAccounts.Store state = StagedStore.over(writer);
         StagedStore staged = new StagedStore(StagedStore.guarded(state));
         try {

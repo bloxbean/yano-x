@@ -77,6 +77,18 @@ tasks.named('compileJava') {
     options.compilerArgs.removeAll { it.startsWith('-Aproject=') }
 }
 
+// ADR-067 M3 (V2): the whole ledger suite again, with every harness block applied under the framework's parallel
+// executor (4 threads, min-run 1; an aborted attempt is applied again serially) and compared, block by block, with the
+// legacy machine. Not part of check; run it with the payments executor gates.
+tasks.register('executorParityTest', Test) {
+    group = 'verification'
+    description = 'Runs the asset-payments ledger suite with every harness block under the parallel executor'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    systemProperty 'payments.executor.threads', '4'
+    systemProperty 'payments.executor.min-run', '1'
+}
+
 tasks.named('shadowJar') {
     archiveBaseName.set(rootProject.ext.artifactByPath[project.path].artifactId.toString())
     archiveClassifier.set('bundle')
