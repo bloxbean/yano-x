@@ -1948,6 +1948,10 @@ public final class AppChainEngine implements AutoCloseable {
         final List<AppMessage> deferredRemovals;
         final CandidateState candidate;
         final AtomicBoolean handedOver = new AtomicBoolean();
+        /** When the build started on the engine thread (D11). */
+        final long startedNanos = System.nanoTime();
+        /** The lane's execution time, once it finished (D11). */
+        volatile long executionNanos = -1;
         SpeculativeTask<AppliedBlock> task;
 
         HeldSpeculation(PendingRound parentRound, AppBlock block, List<AppMessage> deferredRemovals,
@@ -2183,7 +2187,8 @@ public final class AppChainEngine implements AutoCloseable {
         try {
             AppliedBlock applied = applyOn(held.block, AppBlockExecutionContext.fromValidatedBlock(held.block),
                     held.candidate);
-            speculationMetrics.built(System.nanoTime() - start);
+            held.executionNanos = System.nanoTime() - start;
+            speculationMetrics.built(held.executionNanos);
             return applied;
         } catch (RuntimeException | Error failure) {
             speculationMetrics.laneFailed(System.nanoTime() - start);
@@ -2272,7 +2277,8 @@ public final class AppChainEngine implements AutoCloseable {
         heldSpeculation = null; // the engine takes it over
         long waitStart = System.nanoTime();
         AppliedBlock applied = held.task.awaitAndTake();
-        speculationMetrics.laneWait(System.nanoTime() - waitStart);
+        long waitNanos = System.nanoTime() - waitStart;
+        speculationMetrics.laneWait(waitNanos);
         if (applied == null) {
             Throwable laneFailure = held.task.failure();
             held.task.discard(null);
@@ -2322,6 +2328,13 @@ public final class AppChainEngine implements AutoCloseable {
                     AppBlockCodec.serialize(block), null);
             proposeApplied(block, published, record, false, fromLane); // owns published from here on
             speculationMetrics.published(height);
+            // D11, per block: when the build started relative to now, how long the lane executed, how long the
+            // engine waited for it, and whether shadow's serial execution replaced the speculative result.
+            log.info("Published speculative app block: height={}, mode={}, msgs={}, startedMsAgo={}, laneExecMs={}, "
+                            + "laneWaitMs={}", height, speculation.value(), block.messages().size(),
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - held.startedNanos),
+                    TimeUnit.NANOSECONDS.toMillis(Math.max(0, held.executionNanos)),
+                    TimeUnit.NANOSECONDS.toMillis(waitNanos));
             return true;
         } finally {
             Throwable failure = closeQuietly(serial, closeQuietly(applied, null));
