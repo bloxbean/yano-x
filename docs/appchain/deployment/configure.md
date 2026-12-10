@@ -169,7 +169,9 @@ chains:
   a running application in `config/local.yaml` rather than by sealing again.
   `seal` refuses a setting of the whole node, such as `storage.path`; an
   operator's connector (`effects.executors.*`, `sinks.*`, `webhooks`), which
-  each operator sets in `config/local.yaml`; and any secret.
+  each operator sets in `config/local.yaml`; and any secret. On a devnet, a
+  chain with L1 observers (`observers.*`) gets `l1.stability-depth: 2` unless
+  its settings choose a depth; on the public networks `seal` uses 36.
 
 Send `supply.draft.yaml` to every operator, including yourself, or hand out
 join links instead (next section). Once operators have made cards, do not run

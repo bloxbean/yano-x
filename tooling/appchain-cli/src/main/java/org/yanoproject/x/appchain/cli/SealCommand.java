@@ -33,6 +33,9 @@ final class SealCommand {
     private static final Set<String> RESERVED = Set.of("chain-id", "members", "threshold", "signing-key", "peers",
             "state-machine", "state.genesis-id", "state.format-fingerprint", "state.commitment-profile");
 
+    /** The L1 stability depth a devnet chain with observers gets unless its draft sets one. */
+    static final int DEVNET_OBSERVER_STABILITY_DEPTH = 2;
+
     private final Terminal terminal;
     private final Distribution distribution;
 
@@ -217,7 +220,12 @@ final class SealCommand {
     private static Map<String, String> overrides(Draft draft, Draft.Chain chain, Map<String, MemberCard> cards,
                                                  String devnetTtl) {
         Map<String, String> values = new TreeMap<>();
-        if (!"devnet".equals(draft.network())) values.put("l1.stability-depth", "36");
+        if (!"devnet".equals(draft.network())) {
+            values.put("l1.stability-depth", "36");
+        } else if (chain.settings().keySet().stream().anyMatch(key -> key.startsWith("observers."))) {
+            // An observer needs a stable L1 reference, which depth 0 turns off; two blocks are enough on a devnet.
+            values.put("l1.stability-depth", Integer.toString(DEVNET_OBSERVER_STABILITY_DEPTH));
+        }
         if (devnetTtl != null) values.put("anchor.validity-slots", devnetTtl);
         if (chain.anchor() != null) {
             values.put("anchor.mode", chain.anchor().mode());
