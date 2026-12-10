@@ -47,7 +47,7 @@ public final class AppChainPropertyKeys {
     public static final String BLOCK_MIN_INTERVAL_MS = "yano.app-chain.block.min-interval-ms";
     /**
      * Pipelined block execution (ADR-069 D10); node-local, read at start and excluded from every digest:
-     * {@code off}, {@code shadow} or {@code leader}.
+     * {@code off}, {@code shadow}, {@code leader} or {@code full}.
      */
     public static final String BLOCK_SPECULATION = "yano.app-chain.block.speculation";
     /** Primary block-size cap in bytes (serialized block/proposal). */

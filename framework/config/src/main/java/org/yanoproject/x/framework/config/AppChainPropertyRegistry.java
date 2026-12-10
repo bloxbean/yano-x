@@ -271,10 +271,12 @@ public final class AppChainPropertyRegistry {
                 null, 0L, 600_000L, PropertyScope.NODE_LOCAL, ChangePolicy.RESTART_REQUIRED,
                 "Earliest a block proposed on commit follows its parent's timestamp (unset: block.interval-ms; "
                         + "0: at once); the fixed tick ignores it"));
-        definitions.add(enumerated(AppChainPropertyKeys.BLOCK_SPECULATION, "off", Set.of("off", "shadow", "leader"),
-                PropertyScope.NODE_LOCAL, ChangePolicy.RESTART_REQUIRED,
-                "Pipelined block execution (ADR-069): off, shadow (speculate, publish the serial result, compare) "
-                        + "or leader (publish the speculative result when exact); needs block.propose-on-commit"));
+        definitions.add(enumerated(AppChainPropertyKeys.BLOCK_SPECULATION, "off",
+                Set.of("off", "shadow", "leader", "full"), PropertyScope.NODE_LOCAL, ChangePolicy.RESTART_REQUIRED,
+                "Pipelined block execution (ADR-069): off, shadow (speculate, publish the serial result, compare), "
+                        + "leader (publish the speculative result when exact) or full (leader, plus early "
+                        + "announcement and member pre-execution; refused with a backward-skew bound; keep one "
+                        + "leader member per chain); needs block.propose-on-commit"));
         definitions.add(bounded(AppChainPropertyKeys.BLOCK_MAX_MESSAGES,
                 PropertyType.INTEGER, Integer.toString(AppChainConfig.DEFAULT_MAX_BLOCK_MESSAGES),
                 null, (long) AppChainConfig.MAX_BLOCK_MESSAGES,
