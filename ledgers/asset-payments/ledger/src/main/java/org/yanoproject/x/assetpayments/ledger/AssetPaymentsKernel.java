@@ -137,7 +137,7 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
     }
 
     /** The intent envelope's bytes, read without verifying any signature. */
-    static byte[] unverifiedEnvelope(PaymentsMessageV1 message) {
+    private static byte[] unverifiedEnvelope(PaymentsMessageV1 message) {
         return switch (message) {
             case PaymentsMessageV1.Owner owner -> CoseSign1Verifier.unverifiedPayload(owner.coseSign1());
             case PaymentsMessageV1.Session session -> session.envelope();

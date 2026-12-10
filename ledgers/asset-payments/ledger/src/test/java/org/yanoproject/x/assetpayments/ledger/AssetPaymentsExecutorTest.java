@@ -139,6 +139,40 @@ class AssetPaymentsExecutorTest {
     }
 
     /**
+     * The intents' tasks predict no keys: every task of a run is speculated, and those that conflict (here, payments to
+     * one merchant) fail validation and execute again in order, and the block equals the legacy machine's.
+     */
+    @Test
+    void everyIntentIsSpeculatedAndAConflictReExecutes() {
+        List<TestWallet> wallets = new ArrayList<>();
+        for (int i = 0; i < 12; i++) wallets.add(TestWallet.of(0x30 + i));
+        ControlsFixture.Ledger ledger = funded(4, wallets.toArray(TestWallet[]::new));
+        List<Message> payments = new ArrayList<>();
+        for (int i = 1; i < wallets.size(); i++) {
+            payments.add(ledger.chain.owner(wallets.get(i), ledger.transfer(wallets.get(i), USDM, wallets.getFirst(),
+                    i)));
+        }
+        long[] before = executions(ledger.ledger);
+        ledger.block(payments.toArray(Message[]::new));
+        long[] after = executions(ledger.ledger);
+        long inOrder = after[0] - before[0];
+        long reexecuted = after[1] - before[1];
+        assertThat(reexecuted).as("merchant credits conflict").isPositive();
+        // With predicted keys all but the first payment would be predicted dependent, never speculated; without,
+        // only a task the applying thread reaches before a worker claims it runs in order unspeculated.
+        assertThat(inOrder - reexecuted).as("in order without a speculation first").isLessThan(payments.size() / 2);
+        assertThat(counters(ledger.ledger)).containsEntry("intents.accepted.TRANSFER", (long) payments.size());
+        assertThat(ledger.ledger.parityBlocks).isEqualTo(ledger.ledger.height);
+    }
+
+    /** The executor's in-order executions and re-executions so far. */
+    private static long[] executions(PaymentsHarness harness) {
+        Map<String, Object> status = harness.executorNode == null ? Map.of() : harness.executorNode.status();
+        return new long[] {(Long) status.getOrDefault("inOrderExecutions", 0L),
+                (Long) status.getOrDefault("reexecutions", 0L)};
+    }
+
+    /**
      * D13: a queue tail at {@code Long.MAX_VALUE} cannot advance, so every intent that would be recorded is dropped
      * whole, with no write and no receipt, exactly as before, on the serial path and under the executor.
      */

@@ -2,15 +2,9 @@ package org.yanoproject.x.assetpayments.ledger;
 
 import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
 import org.yanoproject.x.assetpayments.contracts.AssetPaymentsContract;
-import org.yanoproject.x.assetpayments.contracts.PaymentsBodies;
-import org.yanoproject.x.assetpayments.contracts.PaymentsMessageV1;
 import org.yanoproject.x.assets.contracts.AssetAccounts;
-import org.yanoproject.x.assets.contracts.AssetId;
-import org.yanoproject.x.assets.contracts.GatewayIds;
-import org.yanoproject.x.assets.contracts.Hash32;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
-import org.yanoproject.x.framework.api.appchain.AppStateReader;
 import org.yanoproject.x.framework.api.appchain.AppStateWriter;
 import org.yanoproject.x.framework.api.appchain.outcomes.AppOutcomeEmitter;
 import org.yanoproject.x.framework.api.appchain.parallel.CommitHook;
@@ -20,17 +14,12 @@ import org.yanoproject.x.framework.api.appchain.parallel.ParallelTask;
 import org.yanoproject.x.framework.api.appchain.parallel.TaskOutput;
 import org.yanoproject.x.framework.api.appchain.parallel.TaskView;
 import org.yanoproject.x.framework.api.appchain.transition.AfterCommitEvents;
-import org.yanoproject.x.walletauth.IntentEnvelopeV1;
 import org.yanoproject.x.walletauth.VerifierFailures;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.List;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.Optional;
-import java.util.function.Function;
 
 /**
  * The payments ledger's opt-in to the framework's parallel block executor (ADR-067 D13, milestone M3). Node-local and
@@ -38,7 +27,8 @@ import java.util.function.Function;
  * and a block's outputs are the serial driver's, byte for byte. Everything the opt-in adds lives here; removing this
  * class and its three call sites in {@link AssetPaymentsStateMachine} leaves the serial ledger.
  *
- * <p><b>The block.</b> The serial prologue (genesis, the marker prunes, the read-ahead, the wallet signature pass) and
+ * <p><b>The block.</b> The serial prologue (genesis, the marker prunes, the wallet signature pass; no read-ahead, which
+ * would hold the pool's workers) and
  * the serial epilogue (the settlement flush, the backlog) are the machine's own. Between them, the messages run in
  * block order: a maximal sequence of consecutive {@code asset-intent} messages is one executor run (the executor runs a
  * run shorter than {@code min-run} in order); every other message of this ledger (an L1 observation, a governance,
@@ -54,6 +44,12 @@ import java.util.function.Function;
  * merge drops the intent. The claim sequence, balances, markers and every other key stay ordinary: a task's writes
  * depend on them.</p>
  *
+ * <p><b>No predicted keys.</b> A task predicts nothing, so every task of a run is speculated, and one that conflicts
+ * with an earlier one (a merchant credited many times, a sender paying twice) fails validation and executes again in
+ * order. Measured through the MPF store, predicting each intent's keys on the applying thread (an envelope decode per
+ * intent) cost more there than it saved: a predicted-dependent task waits to be read ahead until the workers finish
+ * speculating, so it reads its keys cold on the applying thread.</p>
+ *
  * <p><b>Speculation.</b> An authorization that absorbs a verifier exception as a rejection marks its task's result as
  * unusable speculatively ({@link VerifierFailures}), so the executor runs that intent again in order. A decision that
  * overflows the stack is carried to the merge, which throws it where the serial driver would.</p>
@@ -65,13 +61,11 @@ final class AssetPaymentsParallelDriver {
             AssetPaymentsContract.usedQueueMetaKey());
 
     private final AssetPaymentsStateMachine machine;
-    private final AssetPaymentsKernel intents;
     /** Executor runs this driver handed over, for tests and the benchmark; node-local. */
     private long runs;
 
-    AssetPaymentsParallelDriver(AssetPaymentsStateMachine machine, AssetPaymentsKernel intents) {
+    AssetPaymentsParallelDriver(AssetPaymentsStateMachine machine) {
         this.machine = machine;
-        this.intents = intents;
     }
 
     /** The opt-in a standalone ledger declares; a composite component stays serial (ADR-067 D15). */
@@ -124,11 +118,10 @@ final class AssetPaymentsParallelDriver {
                 continue;
             }
             List<IntentTask> run = new ArrayList<>();
-            Map<AssetId, Optional<Hash32>> vaults = new ConcurrentHashMap<>();
             for (; visible < messages.size(); visible++) {
                 AppMessage message = messages.get(visible);
                 if (AssetPaymentsContract.INTENT_TOPIC.equals(message.getTopic())) {
-                    run.add(new IntentTask(message, context.originalMessageIndex(visible), block, vaults));
+                    run.add(new IntentTask(message, context.originalMessageIndex(visible), block));
                 } else if (machine.handles(message.getTopic())) {
                     break;
                 }
@@ -143,14 +136,11 @@ final class AssetPaymentsParallelDriver {
         private final AppMessage message;
         private final int originalIndex;
         private final AppBlock block;
-        /** Each asset's vault at the run's start, shared by the run's predictions. */
-        private final Map<AssetId, Optional<Hash32>> vaults;
 
-        IntentTask(AppMessage message, int originalIndex, AppBlock block, Map<AssetId, Optional<Hash32>> vaults) {
+        IntentTask(AppMessage message, int originalIndex, AppBlock block) {
             this.message = message;
             this.originalIndex = originalIndex;
             this.block = block;
-            this.vaults = vaults;
         }
 
         @Override
@@ -165,67 +155,7 @@ final class AssetPaymentsParallelDriver {
                 return TaskOutput.of(new AssetPaymentsStateMachine.IntentDecision.Overflowed(overflow));
             }
         }
-
-        @Override
-        public Collection<byte[]> predictedKeys(AppStateReader base) {
-            AssetAccounts.Store store = StagedStore.readOnly(base);
-            Function<AssetId, Optional<Hash32>> resolve = asset -> vaults.computeIfAbsent(asset, unresolved -> {
-                try {
-                    return intents.resolvedVault(store, unresolved);
-                } catch (RuntimeException | StackOverflowError unreadable) {
-                    return Optional.empty();
-                }
-            });
-            try {
-                return dependencyKeys(PaymentsMessageV1.decode(message.getBody()), resolve);
-            } catch (RuntimeException | StackOverflowError malformed) {
-                return List.of(); // the task decides it as the serial driver does
-            }
-        }
     }
-
-    /**
-     * ADR-067 D13: the keys through which {@code message} may depend on an earlier intent of its run, from its
-     * unverified envelope: the sender's account record and the intent's used marker; for a session intent, the grant;
-     * for a transfer, the sender's and the recipient's exit leaves under the resolved vault and a session's usage key;
-     * for a withdrawal, the claim sequence. It leaves out keys that many intents only read (registry, controls, holds),
-     * which would make every intent depend on the first. Advice only: a wrong or missing key changes no outcome.
-     */
-    static List<byte[]> dependencyKeys(PaymentsMessageV1 message, Function<AssetId, Optional<Hash32>> vaults) {
-        List<byte[]> keys = new ArrayList<>(7);
-        try {
-            byte[] envelopeBytes = AssetPaymentsKernel.unverifiedEnvelope(message);
-            IntentEnvelopeV1 envelope = IntentEnvelopeV1.decode(envelopeBytes);
-            byte[] from = envelope.accountId();
-            keys.add(AssetPaymentsContract.accountKey(from));
-            keys.add(AssetPaymentsContract.usedKey(GatewayIds.intentId(envelopeBytes)));
-            Optional<Hash32> grant = envelope.authorizer() instanceof IntentEnvelopeV1.Session session
-                    ? Optional.of(session.grantId()) : Optional.empty();
-            grant.ifPresent(id -> keys.add(AssetPaymentsContract.grantKey(id)));
-            if (AssetPaymentsContract.REQUEST_WITHDRAWAL.equals(envelope.action())) {
-                keys.add(AssetPaymentsContract.claimSequenceKey());
-            } else if (AssetPaymentsContract.TRANSFER.equals(envelope.action())) {
-                PaymentsBodies.Transfer body = PaymentsBodies.Transfer.decode(envelope.body());
-                Optional<Hash32> vault = vaults.apply(body.asset());
-                if (vault.isPresent()) {
-                    keys.add(KEYS.exitLeafKey(vault.get(), from));
-                    keys.add(KEYS.exitLeafKey(vault.get(), body.toAccount()));
-                    grant.ifPresent(id -> keys.add(AssetPaymentsContract.usageKey(id, vault.get())));
-                }
-            }
-        } catch (RuntimeException | StackOverflowError undecodable) {
-            // Predicted no further: the task decides the message as the serial driver does.
-        }
-        return keys;
-    }
-
-    /** Key derivation only: {@link AssetAccounts} key functions never read their store. */
-    private static final AssetAccounts KEYS = new AssetAccounts(AssetPaymentsContract.PREFIX,
-            new AssetAccounts.Store() {
-                @Override public Optional<byte[]> get(byte[] key) { throw new UnsupportedOperationException(); }
-                @Override public void put(byte[] key, byte[] value) { throw new UnsupportedOperationException(); }
-                @Override public void delete(byte[] key) { throw new UnsupportedOperationException(); }
-            });
 
     private static byte[] concat(byte[] prefix, String suffix) {
         byte[] tail = suffix.getBytes(StandardCharsets.US_ASCII);

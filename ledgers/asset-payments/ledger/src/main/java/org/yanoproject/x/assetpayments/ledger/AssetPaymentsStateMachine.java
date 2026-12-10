@@ -257,7 +257,7 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         this.intents = new AssetPaymentsKernel(this, settings, authorizer, false, (height, failure) -> { });
         this.componentKernel = new AssetPaymentsKernel(this, settings, authorizer, true,
                 (height, failure) -> dropped("intent", height, failure));
-        this.parallel = new AssetPaymentsParallelDriver(this, intents);
+        this.parallel = new AssetPaymentsParallelDriver(this);
     }
 
     /**
