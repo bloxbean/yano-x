@@ -42,6 +42,8 @@ final class ParallelReferenceMachine implements AppStateMachine {
 
     volatile boolean divergentUnderExecutor;
     volatile boolean swallowAborts;
+    /** Fails every serial application with an ordinary {@link Error} (not JVM-fatal). */
+    volatile boolean errorWithoutExecutor;
     final AtomicInteger executorRuns = new AtomicInteger();
     final AtomicInteger serialRuns = new AtomicInteger();
 
@@ -59,6 +61,9 @@ final class ParallelReferenceMachine implements AppStateMachine {
     public void apply(AppBlockExecutionContext context, AppStateWriter writer, AppEffectEmitter effects) {
         List<AppMessage> messages = context.messages();
         Optional<ParallelExecutor> executor = context.parallelExecutor();
+        if (executor.isEmpty() && errorWithoutExecutor) {
+            throw new AssertionError("serial application fails");
+        }
         int index = 0;
         while (index < messages.size()) {
             AppMessage message = messages.get(index);

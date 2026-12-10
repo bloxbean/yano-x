@@ -192,16 +192,20 @@ public final class ParallelBlockExecution {
 
     /**
      * D8: {@code applied}, produced by the executor, has a root other than {@code expectedRoot}. Closes it and applies
-     * the block again on the serial path. If the serial root matches, the divergence is counted and the node trips
-     * to the serial path. Returns the serial result, which the caller judges as before.
+     * the block again on the serial path. Whenever the serial root differs from the executor's, the executor
+     * diverged from serial execution: the divergence is counted and the node trips to the serial path, whether or not
+     * the serial root matches the block's. Returns the serial result, which the caller judges as before.
      */
     public <A extends AutoCloseable> A recheckSerially(long height, A applied, byte[] expectedRoot,
                                                        Function<ExecutionPath, A> attempt,
                                                        Function<A, byte[]> root) {
+        byte[] executorRoot = root.apply(applied).clone();
         close(applied);
         A serial = attempt.apply(ExecutionPath.SERIAL);
-        if (Arrays.equals(root.apply(serial), expectedRoot)) {
-            recordDivergence(height, "the serial root matches the expected root");
+        byte[] serialRoot = root.apply(serial);
+        if (!Arrays.equals(serialRoot, executorRoot)) {
+            recordDivergence(height, Arrays.equals(serialRoot, expectedRoot)
+                    ? "the serial root matches the block" : "the serial root differs from the block too");
         }
         return serial;
     }
@@ -216,14 +220,23 @@ public final class ParallelBlockExecution {
     }
 
     /** JVM-fatal errors propagate and are never retried (ADR-067 D7). */
-    @SuppressWarnings("removal")
     public static boolean jvmFatal(Throwable failure) {
-        for (Throwable cause = failure; cause != null; cause = cause.getCause() == cause ? null : cause.getCause()) {
+        return fatalCause(failure) != null;
+    }
+
+    /** The JVM-fatal error in {@code failure}'s cause chain ({@code failure} itself included), or null. */
+    @SuppressWarnings("removal")
+    public static Error fatalCause(Throwable failure) {
+        int depth = 0;
+        for (Throwable cause = failure; cause != null && depth < 64; cause = cause.getCause(), depth++) {
             if (cause instanceof VirtualMachineError || cause instanceof ThreadDeath) {
-                return true;
+                return (Error) cause;
+            }
+            if (cause.getCause() == cause) {
+                break;
             }
         }
-        return false;
+        return null;
     }
 
     /** Node-local counters for status and metrics. */

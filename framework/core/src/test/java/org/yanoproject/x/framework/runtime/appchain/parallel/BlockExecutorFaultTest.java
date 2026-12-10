@@ -413,7 +413,118 @@ class BlockExecutorFaultTest {
             }
         }).run(candidate, tasks, recording(new ArrayList<>()));
         assertThat(speculative.get(1)).isZero();
-        assertThat(candidate.prefetches).hasValue(1);
+    }
+
+    @Test
+    void readAheadBelongsToTheRunAndNothingReadsAfterItReturns() {
+        // Codex finding 4: a backend fill started by the run must not outlive it. The run reads ahead itself, on its
+        // own joined workers, and never hands keys to an unjoinable backend read-ahead.
+        for (int round = 0; round < 5; round++) {
+            MapCandidate candidate = candidate(8);
+            candidate.asynchronousPrefetch = true;
+            List<CopyTask> tasks = new ArrayList<>();
+            for (int i = 0; i < 8; i++) {
+                tasks.add(new CopyTask("k/" + (i % 2), "w/" + i, null)); // all but two predicted dependent
+            }
+            List<String> results = new ArrayList<>();
+            executor(candidate, pool(4), 4, 1, BlockExecutor.Hooks.NONE).run(candidate, tasks, recording(results));
+            candidate.runFinished.set(true);
+            java.util.concurrent.locks.LockSupport.parkNanos(120_000_000);
+            assertThat(candidate.lateReads).as("frozen reads after the run returned").hasValue(0);
+            assertThat(results).isEqualTo(serialResults(candidate(8), tasks, recording(new ArrayList<>())));
+        }
+    }
+
+    @Test
+    void aDeferredReadThroughAnExpiredViewAbortsEvenIfTheHookCatchesIt() {
+        // Codex finding 1: a lazy result reading its view after execute() returned would see frozen state on the
+        // speculative path and live state in order. The view expires when the task returns.
+        for (int threads : new int[]{1, 3}) {
+            MapCandidate candidate = candidate(4);
+            List<ParallelTask<java.util.function.Supplier<String>>> tasks = new ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                String read = "k/" + i;
+                tasks.add(view -> TaskOutput.of(() -> Arrays.toString(view.get(key(read)).orElseThrow())));
+            }
+            List<String> seen = new ArrayList<>();
+            CommitHook<java.util.function.Supplier<String>> hook = (index, writes, result, writer) -> {
+                try {
+                    seen.add(result.get());
+                } catch (RuntimeException swallowed) {
+                    seen.add("refused");
+                }
+            };
+            BlockExecutor executor = executor(candidate, pool(threads), threads, 1, BlockExecutor.Hooks.NONE);
+            assertThat(catchThrowable(() -> executor.run(candidate, tasks, hook))).as("threads " + threads)
+                    .isInstanceOf(ParallelExecutionAbortedException.class)
+                    .hasMessageContaining("used after its task returned");
+            assertThat(seen).containsExactly("refused");
+            assertThat(executor.aborted()).isTrue();
+        }
+    }
+
+    @Test
+    void anInOrderStoreFailureTheTaskAbsorbsAborts() {
+        // Codex finding 2: a coordinator-executed task that turns a transient read failure into "dropped" must not
+        // commit it; the attempt aborts and the serial attempt decides (D7).
+        MapCandidate candidate = candidate(4);
+        candidate.failLiveRead = k -> new String(k, StandardCharsets.UTF_8).equals("k/2");
+        List<String> results = new ArrayList<>();
+        BlockExecutor executor = executor(candidate, Runnable::run, 1, 1, BlockExecutor.Hooks.NONE);
+        assertThat(catchThrowable(() -> executor.run(candidate, copies(4), recording(results))))
+                .isInstanceOf(ParallelExecutionAbortedException.class)
+                .hasMessageContaining("absorbed a store read failure");
+        assertThat(results).containsExactly("ok:[0]", "ok:[1]");
+    }
+
+    @Test
+    void aJvmFatalErrorWrappedInAnExceptionPropagatesUnwrapped() {
+        // Codex finding 3: CompletionException(fatal) must surface the fatal error itself, never a cast failure.
+        for (int threads : new int[]{1, 3}) {
+            MapCandidate candidate = candidate(3);
+            List<ParallelTask<String>> tasks = new ArrayList<>(copies(3));
+            TestFatalError fatal = new TestFatalError();
+            tasks.set(1, view -> {
+                throw new java.util.concurrent.CompletionException(fatal);
+            });
+            Throwable thrown = catchThrowable(() -> executor(candidate, pool(threads), threads, 1,
+                    BlockExecutor.Hooks.NONE).run(candidate, tasks, recording(new ArrayList<>())));
+            assertThat(thrown).as("threads " + threads).isSameAs(fatal);
+        }
+    }
+
+    @Test
+    void anExceptionOnStaleStateIsDecidedByTheInOrderExecution() {
+        // Fable's reading 3: a speculation that threw on state a later commit changed is executed again in order;
+        // that execution decides. Task 1 throws while k/9 holds its base value; task 0's hook changes k/9.
+        for (boolean throwsInOrderToo : new boolean[]{false, true}) {
+            MapCandidate candidate = candidate(10);
+            CountDownLatch speculated = new CountDownLatch(1);
+            AtomicIntegerArray executions = new AtomicIntegerArray(2);
+            List<ParallelTask<String>> tasks = List.of(gate(speculated), view -> {
+                byte[] value = view.get(key("k/9")).orElseThrow();
+                if (value[0] == 9 || throwsInOrderToo) {
+                    throw new IllegalStateException("fails on this state");
+                }
+                return TaskOutput.of("ok:" + value[0]);
+            });
+            List<String> results = new ArrayList<>();
+            CommitHook<String> hook = (index, writes, result, writer) -> {
+                results.add(result);
+                if (index == 0) writer.put(key("k/9"), new byte[]{42});
+            };
+            BlockExecutor executor = executor(candidate, pool(2), 2, 1, speculateFirst(1, speculated, executions));
+            Throwable thrown = catchThrowable(() -> executor.run(candidate, tasks, hook));
+            assertThat(executions.get(1)).as("speculated, then executed in order").isEqualTo(2);
+            if (throwsInOrderToo) {
+                assertThat(thrown).isInstanceOf(ParallelExecutionAbortedException.class)
+                        .hasMessageContaining("task 1 failed");
+                assertThat(results).containsExactly("gate");
+            } else {
+                assertThat(thrown).isNull();
+                assertThat(results).containsExactly("gate", "ok:42");
+            }
+        }
     }
 
     @Test

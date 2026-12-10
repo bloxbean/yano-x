@@ -1877,7 +1877,6 @@ public final class AppChainEngine implements AutoCloseable {
         CertifiedConsensusCodec.QuorumCertificate highest = highestPrepared(certificate);
         PendingRound failedRound = pendingRound;
         discardRound();
-        recheckOwnParallelProposal(failedRound);
         currentView = certificate.targetView();
         currentJustification = encoded.clone();
         heightStartedAt = System.currentTimeMillis();
@@ -1886,6 +1885,8 @@ public final class AppChainEngine implements AutoCloseable {
                 Map.of("consensus_current_justification", encoded));
         log.info("Installed certified app-chain view {} at height {}; leader={}",
                 currentView, certificate.height(), leaderFor(certificate.height(), currentView));
+        // ADR-067 D8 (proposer): after the view is installed and persisted, so the check never delays it.
+        recheckOwnParallelProposal(failedRound);
     }
 
     private long currentRoundTimeoutMs() {
@@ -2297,7 +2298,10 @@ public final class AppChainEngine implements AutoCloseable {
                 parallelBlocks.recordDivergence(failedRound.block.height(),
                         "the serial root differs from the root this node proposed");
             }
-        } catch (RuntimeException failure) {
+        } catch (RuntimeException | Error failure) {
+            if (ParallelBlockExecution.jvmFatal(failure)) {
+                throw failure;
+            }
             log.warn("Serial recheck of the failed proposal at height {} did not complete ({})",
                     failedRound.block.height(), failure.getClass().getSimpleName());
         }

@@ -10,6 +10,7 @@ import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -27,6 +28,7 @@ final class MapCandidate implements CandidateState {
     private Set<String> sinceFreeze;
     final AtomicInteger freezes = new AtomicInteger();
     final AtomicInteger prefetches = new AtomicInteger();
+    final AtomicInteger frozenReads = new AtomicInteger();
     /** Reads of a frozen reader that started after {@link #runFinished} was set: a worker outlived its run. */
     final AtomicInteger lateReads = new AtomicInteger();
     final AtomicBoolean runFinished = new AtomicBoolean();
@@ -36,6 +38,9 @@ final class MapCandidate implements CandidateState {
     volatile Predicate<byte[]> failLiveRead = key -> false;
     volatile boolean failFreeze;
     volatile boolean noReader;
+    /** Like a backend whose read-ahead fills run on their own threads: each prefetch reads the frozen state later. */
+    volatile boolean asynchronousPrefetch;
+    private volatile AppStateReader lastReader;
     volatile boolean failValidation;
 
     MapCandidate(Map<String, byte[]> base) {
@@ -83,9 +88,11 @@ final class MapCandidate implements CandidateState {
         TreeMap<byte[], byte[]> copy = new TreeMap<>(Arrays::compareUnsigned);
         state.forEach((key, value) -> copy.put(key.clone(), value.clone()));
         sinceFreeze = new HashSet<>();
-        return Optional.of(new AppStateReader() {
+        AtomicInteger frozenReadCount = frozenReads;
+        AppStateReader reader = new AppStateReader() {
             @Override
             public Optional<byte[]> get(byte[] key) {
+                frozenReadCount.incrementAndGet();
                 if (runFinished.get()) {
                     lateReads.incrementAndGet();
                 }
@@ -105,7 +112,9 @@ final class MapCandidate implements CandidateState {
             public long committedHeight() {
                 return 7;
             }
-        });
+        };
+        lastReader = reader;
+        return Optional.of(reader);
     }
 
     @Override
@@ -119,6 +128,16 @@ final class MapCandidate implements CandidateState {
     @Override
     public void prefetch(Collection<byte[]> keys) {
         prefetches.incrementAndGet();
+        AppStateReader reader = lastReader;
+        if (asynchronousPrefetch && reader != null) {
+            List<byte[]> copy = keys.stream().map(byte[]::clone).toList();
+            Thread fill = new Thread(() -> {
+                java.util.concurrent.locks.LockSupport.parkNanos(50_000_000);
+                copy.forEach(reader::get);
+            });
+            fill.setDaemon(true);
+            fill.start();
+        }
     }
 
     @Override

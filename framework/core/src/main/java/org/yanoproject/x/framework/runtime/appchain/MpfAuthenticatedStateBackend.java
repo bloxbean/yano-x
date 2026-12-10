@@ -785,6 +785,12 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
                     }
                     byte[] value = handle.get(canonical.bytes());
                     handles.offer(handle);
+                    // Not in the block's writes when frozen, so this is still the key's base value: it warms the
+                    // read cache the calling thread consults below them, as a read-ahead fill would. A later write
+                    // shadows it there; a flush retires this reader before anything moves.
+                    if (readCache.putIfAbsent(canonical, Optional.ofNullable(value)) == null) {
+                        prefetchFilled.increment();
+                    }
                     return value == null ? Optional.empty() : Optional.of(value.clone());
                 } finally {
                     inFlight.decrementAndGet();

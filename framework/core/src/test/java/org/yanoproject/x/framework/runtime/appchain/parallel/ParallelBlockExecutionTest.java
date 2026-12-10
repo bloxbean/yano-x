@@ -168,13 +168,22 @@ class ParallelBlockExecutionTest {
         MachineOptingIn machine = new MachineOptingIn();
         assertThat(node.engages(machine)).as("a tripped node never engages").isFalse();
 
+        // Fable finding 5: the executor differs from serial execution even when the block is rejected anyway.
         ParallelBlockExecution other = node(ParallelExecutionMode.ON);
         Attempt wrong = new Attempt(ExecutionPath.EXECUTOR, new byte[]{1});
         Attempt alsoWrong = other.recheckSerially(5, wrong, new byte[]{7},
                 attempts(new ArrayList<>(), Map.of(ExecutionPath.SERIAL, new byte[]{8}), Map.of()),
                 attempt -> attempt.root);
         alsoWrong.close();
-        assertThat(other.tripped()).as("a block the serial path rejects too is no divergence").isFalse();
+        assertThat(other.tripped()).as("serial 8 differs from the executor's 1").isTrue();
+
+        // An executor that agrees with serial execution on a block both reject is no divergence.
+        ParallelBlockExecution agreeing = node(ParallelExecutionMode.ON);
+        Attempt invalid = new Attempt(ExecutionPath.EXECUTOR, new byte[]{8});
+        agreeing.recheckSerially(5, invalid, new byte[]{7},
+                attempts(new ArrayList<>(), Map.of(ExecutionPath.SERIAL, new byte[]{8}), Map.of()),
+                attempt -> attempt.root).close();
+        assertThat(agreeing.tripped()).isFalse();
     }
 
     @Test

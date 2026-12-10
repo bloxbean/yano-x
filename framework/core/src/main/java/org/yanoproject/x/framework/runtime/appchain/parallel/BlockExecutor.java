@@ -34,7 +34,8 @@ import java.util.concurrent.atomic.AtomicReference;
  * <ol>
  *     <li><b>Freeze.</b> {@link CandidateState#concurrentReader()} gives a read-only view of {@code B}. Each task's
  *     predicted keys are computed against it; a task that predicts a key an earlier task of the run also predicts
- *     is <em>predicted dependent</em>, and its keys are read ahead for its in-order execution.</li>
+ *     is <em>predicted dependent</em>, and its keys are read ahead by the run's workers (through the frozen
+ *     reader) for its in-order execution.</li>
  *     <li><b>Speculate.</b> Up to {@code threads - 1} workers claim the other tasks and execute each against a
  *     recording view over the frozen reader.</li>
  *     <li><b>Commit</b>, on the calling thread, in index order. A latched refusal aborts first. A speculative result
@@ -122,8 +123,12 @@ public final class BlockExecutor implements ParallelExecutor {
         return new ParallelExecutionAbortedException(message, cause);
     }
 
-    static boolean jvmFatal(Throwable failure) {
-        return ParallelBlockExecution.jvmFatal(failure);
+    /** A task view was used after its task returned (D3): the attempt aborts, whatever catches the exception. */
+    private void latchLateAccess() {
+        if (!aborted) {
+            aborted = true;
+            counters.aborts.increment();
+        }
     }
 
     /** One {@link #run} call. */
@@ -140,7 +145,10 @@ public final class BlockExecutor implements ParallelExecutor {
         private volatile boolean stopped;
         private final AtomicInteger activeWorkers = new AtomicInteger();
         private final Object joinLock = new Object();
-        private final AtomicReference<Throwable> fatal = new AtomicReference<>();
+        private final AtomicReference<Error> fatal = new AtomicReference<>();
+        /** Keys of the predicted-dependent tasks, read ahead by the workers once nothing is left to speculate. */
+        private final List<byte[]> readAhead = new ArrayList<>();
+        private final AtomicInteger readAheadCursor = new AtomicInteger();
         private AppStateReader frozen;
 
         private Run(AppStateWriter writer, List<? extends ParallelTask<R>> tasks, CommitHook<R> hook) {
@@ -166,24 +174,25 @@ public final class BlockExecutor implements ParallelExecutor {
                 primary = failure;
             }
             stopAndJoin();
-            Throwable workerFatal = fatal.get();
+            Error workerFatal = fatal.get();
             if (workerFatal != null) {
                 if (primary != null && primary != workerFatal) {
                     workerFatal.addSuppressed(primary);
                 }
-                throw (Error) workerFatal;
+                throw workerFatal;
+            }
+            Error primaryFatal = ParallelBlockExecution.fatalCause(primary);
+            if (primaryFatal != null) {
+                throw primaryFatal;
             }
             if (primary instanceof ParallelExecutionAbortedException abort) {
                 throw abort;
             }
-            if (primary instanceof Error error) {
-                if (!jvmFatal(error)) {
-                    throw abort("executor failure", error);
-                }
-                throw error;
-            }
             if (primary != null) {
                 throw abort("executor failure", primary);
+            }
+            if (aborted) {
+                throw new ParallelExecutionAbortedException("a task view was used after its task returned");
             }
         }
 
@@ -203,7 +212,6 @@ public final class BlockExecutor implements ParallelExecutor {
             frozen = reader.get();
             AppStateReader base = new PredictionView(frozen);
             Set<Key> predicted = new HashSet<>();
-            List<byte[]> readAhead = new ArrayList<>();
             Set<Key> queued = new HashSet<>();
             boolean[] dependent = new boolean[size];
             for (int index = 0; index < size; index++) {
@@ -253,24 +261,17 @@ public final class BlockExecutor implements ParallelExecutor {
                     throw failure;
                 }
             }
-            // Speculating tasks read their keys on the workers; read ahead only those of the tasks that will execute
-            // in order. After the workers are started, so the read-ahead takes only workers they left idle.
-            if (!readAhead.isEmpty()) {
-                try {
-                    candidate.prefetch(readAhead);
-                } catch (RuntimeException advisory) {
-                    // Read-ahead is advisory: the keys are read when a task asks for them.
-                }
-            }
         }
 
         private Collection<byte[]> predictedKeys(ParallelTask<R> task, AppStateReader base) {
             try {
                 Collection<byte[]> keys = task.predictedKeys(base);
                 return keys != null ? keys : List.of();
-            } catch (VirtualMachineError fatalError) {
-                throw fatalError;
             } catch (Throwable advisory) {
+                Error fatalError = ParallelBlockExecution.fatalCause(advisory);
+                if (fatalError != null) {
+                    throw fatalError;
+                }
                 return List.of(); // advice only: a failed prediction predicts nothing
             }
         }
@@ -292,17 +293,24 @@ public final class BlockExecutor implements ParallelExecutor {
                         slot.done.countDown();
                     }
                 }
-            } catch (Throwable unexpected) {
-                if (jvmFatal(unexpected)) {
-                    fatal.compareAndSet(null, unexpected);
+                // Read ahead the keys the in-order tasks will read: the frozen reader warms the backend's read cache.
+                // Owned by the run, so stopped and joined on every exit like speculation.
+                while (!stopped && (position = readAheadCursor.getAndIncrement()) < readAhead.size()) {
+                    frozen.get(readAhead.get(position));
                 }
+            } catch (Throwable unexpected) {
+                Error fatalError = ParallelBlockExecution.fatalCause(unexpected);
+                if (fatalError != null) {
+                    fatal.compareAndSet(null, fatalError);
+                }
+                // Anything else ends this worker's read-ahead, which is advisory.
             } finally {
                 release(released);
             }
         }
 
         private Speculation<R> speculate(int index) {
-            SpeculativeView view = new SpeculativeView(frozen, support, height);
+            SpeculativeView view = new SpeculativeView(frozen, support, height, BlockExecutor.this::latchLateAccess);
             TaskOutput<R> output = null;
             Throwable failure = null;
             try {
@@ -313,9 +321,12 @@ public final class BlockExecutor implements ParallelExecutor {
                 }
             } catch (Throwable thrown) {
                 failure = thrown;
-                if (jvmFatal(thrown)) {
-                    fatal.compareAndSet(null, thrown);
+                Error fatalError = ParallelBlockExecution.fatalCause(thrown);
+                if (fatalError != null) {
+                    fatal.compareAndSet(null, fatalError);
                 }
+            } finally {
+                view.expire();
             }
             hooks.executed(index, true);
             return new Speculation<>(output, failure, view.reads(), view.poisoned(), view.invalid());
@@ -331,8 +342,9 @@ public final class BlockExecutor implements ParallelExecutor {
                 if (speculation.poisoned()) {
                     throw abort("task " + index + " made a refused read or called stateRoot()", speculation.failure());
                 }
-                if (speculation.failure() != null && jvmFatal(speculation.failure())) {
-                    throw (Error) speculation.failure();
+                Error fatalError = ParallelBlockExecution.fatalCause(speculation.failure());
+                if (fatalError != null) {
+                    throw fatalError;
                 }
                 if (!speculation.invalid() && !anyWrittenSinceFreeze(speculation.reads())) {
                     if (speculation.failure() != null) {
@@ -375,24 +387,30 @@ public final class BlockExecutor implements ParallelExecutor {
         }
 
         private TaskOutput<R> executeInOrder(int index) {
-            InOrderView view = new InOrderView(writer, support, height);
+            InOrderView view = new InOrderView(writer, support, height, BlockExecutor.this::latchLateAccess);
             TaskOutput<R> output;
             try {
                 output = tasks.get(index).execute(view);
             } catch (Throwable failure) {
-                if (jvmFatal(failure)) {
-                    throw failure;
+                Error fatalError = ParallelBlockExecution.fatalCause(failure);
+                if (fatalError != null) {
+                    throw fatalError;
                 }
                 if (view.poisoned()) {
                     throw abort("task " + index + " made a refused read or called stateRoot()", failure);
                 }
                 throw abort("task " + index + " failed", failure);
             } finally {
+                view.expire();
                 hooks.executed(index, false);
             }
             counters.inOrderExecutions.increment();
             if (view.poisoned()) {
                 throw abort("task " + index + " made a refused read or called stateRoot()", null);
+            }
+            if (view.readFailed()) {
+                // A local store failure the task absorbed is not an outcome: the serial attempt decides (D7).
+                throw abort("task " + index + " absorbed a store read failure", null);
             }
             if (output == null) {
                 throw abort("task " + index + " returned no output", null);
@@ -405,13 +423,19 @@ public final class BlockExecutor implements ParallelExecutor {
             try {
                 hook.committed(index, output.writes(), output.result(), hookWriter);
             } catch (Throwable failure) {
-                if (jvmFatal(failure)) {
-                    throw failure;
+                Error fatalError = ParallelBlockExecution.fatalCause(failure);
+                if (fatalError != null) {
+                    throw fatalError;
                 }
                 throw abort("commit hook failed at task " + index, failure);
             }
             if (hookWriter.refused) {
                 throw abort("commit hook called stateRoot() during a run at task " + index, null);
+            }
+            if (aborted) {
+                // A task view was used after its task returned (a deferred read); latched, so not catchable away.
+                throw new ParallelExecutionAbortedException("a task view was used after its task returned, at task "
+                        + index);
             }
         }
 
@@ -462,15 +486,31 @@ public final class BlockExecutor implements ParallelExecutor {
     private abstract static class LatchingView implements TaskView {
         private final ParallelExecutionSupport support;
         private final long height;
+        private final Runnable lateAccess;
         private boolean poisoned;
+        /** Set when the task returns: a deferred read through this view would see another path's state. */
+        private volatile boolean expired;
 
-        LatchingView(ParallelExecutionSupport support, long height) {
+        LatchingView(ParallelExecutionSupport support, long height, Runnable lateAccess) {
             this.support = support;
             this.height = height;
+            this.lateAccess = lateAccess;
+        }
+
+        final void expire() {
+            expired = true;
+        }
+
+        private void requireLive() {
+            if (expired) {
+                lateAccess.run();
+                throw new IllegalStateException("a task view was used after its task returned (ADR-067 D3)");
+            }
         }
 
         @Override
         public final Optional<byte[]> get(byte[] key) {
+            requireLive();
             Objects.requireNonNull(key, "key");
             if (support.commitOnly(key)) {
                 poisoned = true;
@@ -483,6 +523,7 @@ public final class BlockExecutor implements ParallelExecutor {
 
         @Override
         public final byte[] stateRoot() {
+            requireLive();
             poisoned = true;
             throw new IllegalStateException("a parallel task must not read the state root (ADR-067 D3.5)");
         }
@@ -504,8 +545,8 @@ public final class BlockExecutor implements ParallelExecutor {
         private final List<byte[]> reads = new ArrayList<>();
         private boolean invalid;
 
-        SpeculativeView(AppStateReader frozen, ParallelExecutionSupport support, long height) {
-            super(support, height);
+        SpeculativeView(AppStateReader frozen, ParallelExecutionSupport support, long height, Runnable lateAccess) {
+            super(support, height, lateAccess);
             this.frozen = frozen;
         }
 
@@ -541,16 +582,26 @@ public final class BlockExecutor implements ParallelExecutor {
     /** The calling thread's view: the live writer, which holds exactly the serial state before this task. */
     private static final class InOrderView extends LatchingView {
         private final AppStateWriter writer;
+        private boolean readFailed;
 
-        InOrderView(AppStateWriter writer, ParallelExecutionSupport support, long height) {
-            super(support, height);
+        InOrderView(AppStateWriter writer, ParallelExecutionSupport support, long height, Runnable lateAccess) {
+            super(support, height, lateAccess);
             this.writer = writer;
         }
 
         @Override
         Optional<byte[]> read(byte[] key) {
-            Optional<byte[]> value = writer.get(key);
-            return value != null ? value : Optional.empty();
+            try {
+                Optional<byte[]> value = writer.get(key);
+                return value != null ? value : Optional.empty();
+            } catch (RuntimeException failure) {
+                readFailed = true; // latched: the task may absorb it, the attempt may not
+                throw failure;
+            }
+        }
+
+        boolean readFailed() {
+            return readFailed;
         }
 
         @Override

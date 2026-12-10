@@ -287,6 +287,32 @@ class ParallelExecutorEngineTest {
         }
     }
 
+    @Test
+    void aProposerRecheckThatFailsWithAnOrdinaryErrorIsSkipped(@TempDir Path directory) throws Exception {
+        // Fable finding 6: a non-fatal Error in the serial recheck must not escape the view change.
+        AppMsgPool pool = new AppMsgPool(400);
+        long sequence = 1;
+        for (String body : transfers(40, 11)) {
+            pool.add(signed(proposer, ParallelReferenceMachine.TRANSFER, body.getBytes(StandardCharsets.UTF_8),
+                    sequence++));
+        }
+        ParallelReferenceMachine machine = new ParallelReferenceMachine();
+        Node node = node(directory, proposer, 2, 4, ParallelExecutionMode.ON, machine, pool);
+        node.engine.proposeTick();
+        await(() -> node.broadcasts.stream().anyMatch(message ->
+                ConsensusCodec.TOPIC_PROPOSE.equals(message.getTopic())));
+        machine.errorWithoutExecutor = true;
+        onEngineThread(node.engine, () -> {
+            Object round = field(node.engine, "pendingRound");
+            invoke(node.engine, "discardRound");
+            Method recheck = AppChainEngine.class.getDeclaredMethod("recheckOwnParallelProposal", round.getClass());
+            recheck.setAccessible(true);
+            recheck.invoke(node.engine, round);
+            return null;
+        });
+        assertThat(node.executor.tripped()).isFalse();
+    }
+
     private interface EngineCall {
         Object call() throws Exception;
     }
