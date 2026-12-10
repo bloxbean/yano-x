@@ -1,7 +1,8 @@
 # ADR-069 — Pipelined block execution: build the next block while members verify this one
 
-- **Status:** Proposed (2026-12-10, r3). Design only; no production code. r2 answers the r1 review and r3 the r2
-  review (Fable decides, ready for PR at r2; Codex); see the revision history.
+- **Status:** Proposed (2026-12-10, r4). Design only; no production code. r2 answers the r1 review and r3 the r2
+  review (Fable decides, ready for PR at r2; Codex). r4 records D2c, M1's entry task, done on the merged engine;
+  see the revision history.
 - **Prerequisites.** Every one of these must be merged before M2 starts (M1's entry gate lists them again):
   - #144: no commit after a timeout.
   - #145: run a follower's view timer only while work is pending.
@@ -12,8 +13,13 @@
   - The M4a line, `feat/m4a-integ` (#130): the backward-skew bound, the outcome staging and the admission timestamp.
 - **Builds on:** ADR-036 (certified view change), ADR-068 (one block hash per height), ADR-067 (parallel execution,
   its D2 capability flag and D8 serial rechecks), and ADR-025 (authenticated state backends and candidates).
-- **Evidence base.** Line numbers hold only at the commit they are cited at. The merged engine will differ, and
-  re-deriving D2's inputs and D4's barrier on it is an M1 entry task (D2c).
+- **Evidence base.** Line numbers hold only at the commit they are cited at. D2c re-derived D2's inputs and D4's
+  barrier on the merged engine in r4; D2, D2c, D4 and D6 cite it as `base:<line>`.
+  - **Merged engine (r4):** local branch `feat/adr-069-base` at `fef9960ec`: `origin/feat/adr-068-m0-runbook`
+    (`17eae9ed1`) with `origin/perf/propose-on-commit` (`174a0420d`, which carries #145 and the M4a line) merged
+    into it. `base:<line>` is `engine/AppChainEngine.java` at that commit; other files at that commit are cited by
+    path. The merge commit message lists every conflict and its resolution. It pins Yano `0.1.0-pre22` (the
+    ADR-068 stack pinned `0.1.0-pre20-9370f5a-SNAPSHOT`).
   - Engine: `origin/feat/adr-068-m0-runbook` at `17eae9ed1`, the top of the ADR-068 stack. It contains #144, #148,
     #154, #159 and #163. Unqualified line numbers are in `engine/AppChainEngine.java` at that commit.
   - Propose-on-commit: `origin/perf/propose-on-commit` at `174a0420d`, cited as `poc:<line>`.
@@ -312,25 +318,26 @@ so that longer parent chains remain possible (Q5, answered).
 leader's own commit vote is in all but 2 of 7,715 run-6 certificates (§1.2). A build on the engine thread would
 delay N's commit by the whole build.
 
-**Inputs.** The build is `doProposeTick`'s fresh-value path (`:967-1034`) with these inputs replaced. The rows marked
-M4a are present only on the M4a line. D2c re-derives the whole table on the merged engine.
+**Inputs.** The build is `doProposeTick`'s fresh-value path (`base:1022-1104`) with these inputs replaced. D2c's
+full table (r4) lists every input with its class; these are the ones the speculative build replaces.
 
-| Input today | Speculative input |
+| Input on the merged engine | Speculative input |
 |---|---|
-| `prevHash = ledger.tipHash()` (`:978`) | `blockHash(N)` |
-| the parent timestamp from the tip (`:991`; `ledger.tipTimestamp()` at `m4a:1009`) | `N.timestamp` |
-| the L1 reference from `l1RefSupplier` (`:967-977`) | sampled at build time, and at least N's `l1Slot`: followers require a monotonic reference (`verifyProposalL1Ref`, `m4a:2617`) |
-| a candidate on the committed state (`:3016`) | a candidate chained on N's prepared commit (D3) |
-| `CommittedStateReader` for topic admission and `validateForBlock` (`:1170`, `:1190-1191`) | a read-only view of the chained candidate before any write, which is the state after N |
-| M4a: `validateForBlock(..., committed reader, parentTimestamp)` (`m4a:1026-1028`) | `N.timestamp` as `parentTimestamp` |
-| the finalized-message dedupe (`ledger.messageHeight`, `:1106`) | also excludes N's message ids |
-| the sender-seq floor (`ledger.senderSeq`, `:1141`) | the maximum of the committed floor and N's highest seq per domain |
-| the pool, mutated during selection (D2a) | a read-only scan; removals deferred to publication |
-| mandatory inputs and observation results (`:979-987`) | none: the barrier requires none (D4) |
-| the fresh limit `P − R(n)` at N+1 (`freshProposalMaxBytes`, `:1327`) | unchanged: the membership at N+1 is fixed (D4) |
-| the header view and justification (`currentView`, `currentJustification`, `:1221`, `:1230`) | view 0 and an empty justification, passed explicitly (D2b) |
-| the timestamp `max(now, parent)` | `max(now, N.timestamp)`, sampled after inputs are gathered, as #155 does |
-| M4a: outcome records staged at commit (`ledger.stageOutcomes`, `m4a:2149`) | D2c decides whether N+1's validation or execution reads them. If it does, the reader overlays N's in-memory `systemInputs.outcomes()`; otherwise they need no row. |
+| `prevHash = ledger.tipHash()` (`base:1033`) | `blockHash(N)` |
+| the parent timestamp `ledger.tipTimestamp()`, tip metadata, read twice: the proposer's forward-skew self-check (`base:1038-1041`, `base:1057-1060`) and `validateForBlock`'s `parentTimestamp` (`base:1480`) | `N.timestamp`, for both reads |
+| the L1 reference from `l1RefSupplier` (`base:1022-1032`) | sampled at build time, and at least N's `l1Slot`: followers require a monotonic reference (`verifyProposalL1Ref`, `base:3829-3876`, parent slot at `base:3839`) |
+| a candidate on the committed state (`stateBackend.beginCandidate`, `base:3395`) | a candidate chained on N's prepared commit (D3) |
+| `CommittedStateReader` (`base:4152-4168`) for topic admission (`TopicState`, `base:1475`) and `validateForBlock` (`base:1497-1499`) | a read-only view of the chained candidate before any write, which is the state after N |
+| `validateForBlock(..., new AdmissionContext(height, committed reader, parentTimestamp))` (`base:1497-1499`) | the chained view and `N.timestamp` |
+| the finalized-message dedupe (`ledger.messageHeight`, `base:1410`) | also excludes N's message ids |
+| the sender-seq floor (`ledger.senderSeq`, `base:1446`) | the maximum of the committed floor and N's highest seq per domain (ticks included: `AppLedgerStore.senderSeqDomain`) |
+| the pool, mutated during selection (`pool.drainCandidates` and `prunePooled`, `base:1385-1516`) | a read-only scan; removals deferred to publication (D2a) |
+| mandatory inputs (`base:1042`, which drains with `consume = true`) and observation results (`base:1044-1050`) | none: the barrier requires none ready (D4.2), checked with the read-only probe |
+| the fresh limit `P − R(n)` at N+1 (`freshProposalMaxBytes`, `base:1635-1637`, read at `base:1063` and `base:1088`) | unchanged: the membership at N+1 is fixed (D4.3) |
+| the header view and justification (`currentView`, `currentJustification`, `base:1529`, `base:1538`) | view 0 and an empty justification, passed explicitly (D2b) |
+| the timestamp `max(now, parent)` (`base:1057-1061`) | `max(now, N.timestamp)`, sampled after inputs are gathered, as #155 does |
+| the floor-breaking governance filter (`floorBreakingCommands`, `base:1070-1084`, `base:1609-1621`) | not reached: N+1 is speculated only when N is plain (D4.3), and a governance message in N+1 itself is built as today |
+| outcome records staged at N's commit (`ledger.stageOutcomes`, `base:3241`) | no row needed (r4, D2c): N+1's validation and execution never read `app_outcomes` |
 
 `validateForBlock` is specified as "side-effect free and safe for concurrent invocation", over "the committed state at
 `candidateHeight - 1`" (`api/AppStateMachine.java`). The state after N is that state; it is only not yet durable.
@@ -392,6 +399,72 @@ ADR-068 stack plus the M4a line plus #155. The task:
 
 The result goes into this ADR as a revision before M2 starts.
 
+**r4: the result.** Done on `feat/adr-069-base` (Evidence base). Two classes:
+
+- **Fixed:** fixed once N's bytes are known. Either it is a pure function of N's bytes, or it is a function of
+  N's bytes and of node configuration that a running node does not change.
+- **Changes:** can change between N prepared and N committed: it is written at N's commit, or it is node-local and
+  moves with time or ingress. Every such row is overlaid on the parent, made a barrier condition (D4), or rechecked
+  at publication (D6d).
+
+| # | Input of the leader's build of N+1 | Read at | Class | Speculative treatment |
+|---|---|---|---|---|
+| 1 | Parent hash and height: `ledger.tipHash()`, `ledger.tipHeight()` | `base:1033`, `base:963` | Changes (tip meta, `AppLedgerStore.java:1329`) | Overlay: `blockHash(N)`, `N.height` |
+| 2 | Parent state: the candidate base and every `AppStateReader` read in execution | `base:3392-3396` | Changes (MPF, at N's commit) | D3 chained candidate |
+| 3 | Parent state for admission: `CommittedStateReader` in `TopicState` and `validateForBlock` | `base:1475`, `base:1497-1499`, `base:4152-4168` | Changes | The chained view before any write |
+| 4 | Parent timestamp: `ledger.tipTimestamp()` (meta `tip_timestamp`) | `base:1038`, `base:1480`; `AppLedgerStore.java:663`, written at `:1330` | Changes | Overlay: `N.timestamp` |
+| 5 | Block timestamp `max(now, parent)`, stamped after inputs are gathered | `base:1057-1061` | Changes (wall clock) | Sampled at build; rechecked at publication (D6d) |
+| 6 | Forward-skew bound: the proposer's self-check and the voter's rule, which now defers instead of rejecting (#155) | `base:1146-1157`, `base:1965-1970` | Changes (both clocks) | Self-check on `N.timestamp`; D6d recheck |
+| 7 | Backward-skew bound (M4a, opt-in) | `base:1975-1980` | Changes (the voter's clock at vote time) | D6d recheck with a margin; `full` refused (D10) |
+| 8 | L1 reference: the stable point from `l1RefSupplier` | `base:1022-1032` | Changes (node-local L1 view) | Sampled at build, at least `N.l1Slot` (`base:3839`); D6d recheck |
+| 9 | L1 window verdict of the reference (`l1RefValidator.check`) | `base:3846-3848` | Changes (window moves) | D6d recheck |
+| 10 | Mandatory L1 prefix: `mandatoryInputProvider.inputs`, `consume = true` writes journal state | `base:1042`; `cardano/AppChainSubsystem.java:1275-1278`, `:382-396` | Changes (journal moves at N's commit, `blockCommitHook` → `stageFinalized`, `base:3242`) | Never called; D4.2 with the read-only peek (`consume = false`, `AppChainSubsystem.java:388`) |
+| 11 | Observation results (signed with a fresh own seq) | `base:1044-1050`; `AppLedgerRuntime.java:5333-5339`, `:2041-2060` | Changes | Never called; D4.2 |
+| 12 | Readiness of either (the #145 system-work probe: a read-only L1 peek and generic results or due ticks) | `AppChainSubsystem.java:1102-1110`; `AppLedgerRuntime.java:7467-7478` | Changes | The D4.2 check: speculation starts only while it reports nothing |
+| 13 | Pool contents (ingress at any time; `removeFinalized` and tick floors at N's commit; `commitFloors` purge in the finalized callback) | `base:1385`; `AppMsgPool.java:222-243`, `:261-277`, `:186`; `base:3266`; `AppLedgerRuntime.java:6785` | Changes | Read-only scan (D2a) excluding N's ids; removals deferred |
+| 14 | Message TTL (`isExpired(now)`) | `base:1420`, `base:1993` | Changes (clock) | Skipped in the scan; D6d recheck |
+| 15 | Finalized-message dedupe (`app_msgs`) | `base:1410`; written `AppLedgerStore.java:1336` | Changes | Overlay: N's ids |
+| 16 | Sender-seq floors (meta) | `base:1446`, `base:3891-3920`; written `AppLedgerStore.java:1356` | Changes | Overlay: max with N's seqs per domain |
+| 17 | Membership, threshold and epochs at N+1 (the in-memory `MemberGroup`, mutated by `governanceWrites` → `processBlock` → `appendEpoch` at N's commit) | `group` reads at `base:1385`, `base:1420`, `base:1635`, `base:2863-2878`, `base:329-341`; `GovernedMembership.java:259-341` | Changes only if N's commit activates an epoch at N+1 | D4.3, extended in r4 to a pending handoff |
+| 18 | Consensus context `consensusContextProvider.apply(N+1)` | `base:1528`, `base:1924`, `base:329-341` | Fixed when row 17 is | — |
+| 19 | Leader of `(N+1, 0)`: `leaderFor` seeds non-fixed modes with `ledger.tipHash()` | `base:2863-2878`, seed `base:2871` | Changes (tip hash) | `blockHash(N)` as seed (D2 item 3) |
+| 20 | D11 fresh limit `P − R(n)` | `base:1635-1637` | Fixed when row 17 is | — |
+| 21 | Governance simulation for the floor filter (pending approvals) | `base:1609-1621`, `GovernedMembership.java:198` | Changes if N carries governance | D4.3 |
+| 22 | Effects: `fxReader` (`app_fx_records`) in execution, and effect-result admission | `base:704`, `base:3402-3403`, `base:1462` | Changes (`stageFx`, `base:3239`) | D4.1 |
+| 23 | Generic observations: `observationReader` (`app_observation_runtime`) | `base:705`, `base:3402-3403` | Changes (`stageObservations`, `base:3240`) | D4.1 |
+| 24 | Outcome retention and the expiry queue (MPF keys, read from the parent state) | `SystemInputKernel.java:93`, `OutcomeKernel.java:112-176` | Changes (MPF) | D3 chained candidate |
+| 25 | Outcome records and lookup index (`app_outcomes`) | read only by `stageOutcomes` at the block's own commit, `AppLedgerStore.java:1501-1541` | Changes (`base:3241`), but N+1 reads it only at its own commit, after N's batch is durable | None (D4.6) |
+| 26 | Authenticated snapshot session: writes into the block batch | `base:3399-3406` | Changes | D4.4 |
+| 27 | Framework state hook (L1 cursors into MPF), state-commitment, consensus-profile and observation-profile guards | `base:3397`, `base:3407`; `L1ObservationJournal.java:593`; `SystemInputKernel.java:94-95` | Changes (MPF) | D3 chained candidate |
+| 28 | Header view and justification | `base:1529`, `base:1538` | Changes (view change at N) | D2b |
+| 29 | Gates: `votingAllowed()` (tip vs cutover target) and `votingHealthy()` (L1 delivery health) | `base:388-417`, `base:2277-2286` | Changes | Checked at start (D2 item 4) and again at publication (D6d) |
+| 30 | Operating profile (`AppLedgerOperatingProfile.accepts`, context binding) | `base:3830`, `base:340` | Fixed (node configuration) | — |
+| 31 | Custom sequencer mode at view 0 | `base:988-990` | Changes (mode-defined) | D4.5 |
+| 32 | `block.propose-on-commit` and `block.min-interval-ms` | `base:1174-1192` | Fixed (read at start) | D2 item 1 and "When it starts" |
+
+**Commit writes, paired with their readers.** `commitRound` (`base:3231-3252`) and the catch-up path
+(`base:920-932`) both end in `finishHeight` (`base:3260-3284`), which on the merged engine is the one place that
+removes N's messages from the pool, calls the finalized listener, releases held next-height proposals and schedules
+the propose-on-commit task:
+
+| Write at N's commit | Who reads it for N+1 | Resolution |
+|---|---|---|
+| `stageFx` (`base:3239`) | the execution's `fxReader`; effect-result admission | D4.1 |
+| `stageObservations` (`base:3240`) | the execution's `observationReader` | D4.1 |
+| `stageOutcomes` (`base:3241`) | nothing before N+1's own commit | none (D4.6) |
+| `blockCommitHook` → `L1ObservationService.stageFinalized` (`base:3242`, `AppChainSubsystem.java:1251-1256`) | the mandatory prefix expected for N+1 | D4.2 |
+| `governanceWrites` → `processBlock` (`base:3244`, `base:2343-2354`): epochs, approvals, the pending handoff | rows 17–21 | D4.3 |
+| `commitBlock` tip hash, height, timestamp, state root (`AppLedgerStore.java:1325-1331`) | rows 1, 2, 4, 19 | overlay or D3 |
+| `commitBlock` `app_msgs` and sender-seq floors (`AppLedgerStore.java:1336`, `:1356`) | rows 15, 16 | overlay |
+| `commitBlock` query index | no validation or execution read | none |
+| `finishHeight`: `pool.removeFinalized`, view reset, `onBlockFinalized` (pool `commitFloors`, orphan re-sequencing, effect and observation runtimes) | rows 12, 13, 28 | D2a scan; D4.2 for ready results; D2b |
+
+**What r4 changed in D2 and D4.** Row 25 needs no overlay and no barrier, so D4.6 is resolved. Row 17 found a
+membership change that D4.3 missed: on a handoff-gated chain (ADR-059 D8b), `processBlock` activates a pending
+handoff when the gate accepts N (`GovernedMembership.java:267-279`), even when N carries no `~governance/*` message.
+D4.3 now covers it. Row 12 gives D4.2 its read-only check: the #145 probe already peeks without draining. Row 6
+records that #155 made the voter defer a block ahead of its clock rather than reject it.
+
 ### D3. A candidate chained on a prepared parent (MPF only)
 
 `MpfAuthenticatedStateBackend.beginCandidate` refuses any base other than the finalized head ("candidate base differs
@@ -443,19 +516,28 @@ exact: **N is plain only if its commit changes nothing outside the MPF state tha
 execution reads.** Concretely, N is plain when all of these hold:
 
 1. **No effects or observation records.** N's system inputs staged no effect records and no observation records. Both
-   are staged at commit (`ledger.stageFx`, `ledger.stageObservations`, `:2868-2869`) and read by the next block's
-   system-input kernel through `fxReader` and `observationReader` (`:653-654`, `:3024`).
+   are staged at commit (`ledger.stageFx`, `ledger.stageObservations`, `base:3239-3240`) and read by the next
+   block's system-input kernel through `fxReader` and `observationReader` (`base:704-705`, `base:3402-3403`).
 2. **No observation facts or results.** N carries no L1 observation, mandatory input or observation result, and
-   nothing is ready for N+1 (checked by peeking, D2a). The observation journal moves these at commit
-   (`blockCommitHook`, `AppChainSubsystem.java:1197-1202`), and the prefix completeness rule depends on that.
-3. **No governance or topic-registry message.** N carries no `~governance/*` message and no topic-registry command.
-   A governed activation takes effect `max(1, activation-lag)` blocks later (`GovernedMembership.java:248`), so it can
-   change the membership, the threshold and the consensus context at N+1.
-4. **No authenticated snapshot session** is configured. Its writes go into the block batch (`:3020-3027`), not into
-   the candidate.
+   nothing is ready for N+1. The observation journal moves these at commit (`blockCommitHook`, `base:3242`;
+   `AppChainSubsystem.java:1251-1256`), and the prefix completeness rule depends on that. **(r4)** "Nothing is
+   ready" is the #145 system-work probe (`AppChainSubsystem.java:1102-1110`, `AppLedgerRuntime.java:7467-7478`):
+   it peeks the L1 journal with `consume = false` and checks generic results and due ticks, and signs or drains
+   nothing (D2a).
+3. **No governance or topic-registry message, and no pending handoff.** N carries no `~governance/*` message and no
+   topic-registry command. A governed activation takes effect `max(1, activation-lag)` blocks later
+   (`GovernedMembership.java:367`), so it can change the membership, the threshold and the consensus context at
+   N+1. **(r4)** On a chain with the anchor handoff gate (ADR-059 D8b), no membership handoff is pending: the gate
+   can finalize one at N's commit with no governance message in N (`GovernedMembership.java:267-279`), and the
+   epoch starts `activation-lag` blocks later. All of these act through `governanceWrites` at commit
+   (`base:3244`), which mutates the in-memory `MemberGroup` that every membership read for N+1 uses (D2c row 17).
+4. **No authenticated snapshot session** is configured. Its writes go into the block batch (`base:3399-3406`), not
+   into the candidate.
 5. **No custom sequencer mode** at view 0.
-6. **Outcome records, per D2c.** Whatever M1 decides for `ledger.stageOutcomes` (`m4a:2149`): either an overlay, or a
-   barrier condition here.
+6. **Outcome records: no condition (resolved in r4).** N+1's validation and execution read no `app_outcomes` row:
+   the outcome kernel reads only MPF keys from the parent state (D2c row 24), which the chained candidate provides.
+   `stageOutcomes` reads the durable index and pruned rows only while staging its own block (D2c row 25), and the
+   child stages after N's batch is durable (D3). T1(b) still checks the persisted result.
 
 A block that is not plain is not an error. The leader builds N+1 after N commits, as today, and the reason is
 counted (D11). Payments and the ordered log are plain in the common case. Deposits, withdrawals and exits carry
@@ -481,7 +563,10 @@ Speculation changes only how the voter obtained the execution in the third point
 ### D6. Publication, and the members' pre-execution cache
 
 **M2: publish at the parent's commit.** When N commits on the leader (`commitRound` → `finishHeight` →
-`scheduleProposalAfterCommit`, `poc:2543-2544`), a held speculative N+1 goes through the publication rechecks (D6d).
+`scheduleProposalAfterCommit`; on the merged engine `finishHeight`, `base:3260-3284`, schedules it after a live
+commit, a certified catch-up block and a reconciled height alike), a held speculative N+1 goes through the
+publication rechecks (D6d). The task's own gate (`proposeAfterCommit`, `base:1194-1207`) requires view 0, no open
+round, a non-empty pool and leadership, and publication runs inside it.
 If they pass:
 
 1. the deferred pool removals are applied (D2a);
@@ -1171,3 +1256,17 @@ state size drifts across phases (run-6 problem 2).
     pool snapshot; new T16 (no pool mutation under concurrent ingress and finalization); M1 exit.
   - **Codex 8** → T1 splits retention into (a) proof pruning held off by the child's read stamp and (b) outcome-index
     lookups, deletions and expiry across a repeated key.
+- **r4 (2026-12-10; D2c, M1's entry task):** D2's inputs and D4's barrier re-derived on the merged engine,
+  `feat/adr-069-base` at `fef9960ec` (the ADR-068 stack with #155, #145 and the M4a line merged in). IDs stable.
+  - **Evidence base:** the merged engine added, cited as `base:<line>`.
+  - **D2:** the input table re-cited on the merged engine. New rows: the two reads of the tip-timestamp metadata
+    (the proposer's forward-skew self-check and `validateForBlock`), the floor-breaking governance filter, and the
+    outcome row resolved.
+  - **D2c:** the result added: 32 inputs, each marked fixed once N's bytes are known or able to change between N
+    prepared and N committed, and every commit write paired with its readers.
+  - **D4.2:** "nothing is ready" is the read-only #145 system-work probe.
+  - **D4.3:** extended to a pending membership handoff on a handoff-gated chain (ADR-059 D8b), which can change the
+    membership at N+1 with no governance message in N.
+  - **D4.6:** resolved: outcome records need neither an overlay nor a barrier condition.
+  - **D6:** publication hooks into `finishHeight`, which on the merged engine schedules propose-on-commit after a live
+    commit, a catch-up block and a reconciled height.
