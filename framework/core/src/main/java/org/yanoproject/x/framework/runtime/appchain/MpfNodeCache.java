@@ -5,16 +5,17 @@ import com.bloxbean.cardano.vds.core.api.NodeStore;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.util.ArrayDeque;
 import java.util.Arrays;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 
 /**
- * A node-local, byte-bounded LRU of committed MPF trie nodes that lives across blocks, read through by every trie the
+ * A node-local, byte-bounded cache of committed MPF trie nodes that lives across blocks, read through by every trie the
  * MPF backend opens over its durable node store.
  *
  * <p>CCL stores an MPF node under its commitment, a Blake2b-256 hash that binds the node's content, and never rewrites
@@ -28,8 +29,13 @@ import java.util.concurrent.atomic.LongAdder;
  *   <li>every read returns a copy, so no caller can change a cached node;</li>
  *   <li>{@link #clear} (after a prune that deleted nodes) also drops any fill whose durable read started before it.</li>
  * </ul>
- * <p>Thread-safe: segments are locked independently, and counters are adders. The bound counts each entry's key and
- * value bytes plus {@link #ENTRY_OVERHEAD_BYTES}; {@code 0} disables the cache and every read goes to the store.</p>
+ * <p>Thread-safe, and a read takes no lock: every lookup visits the root and the top levels, so a lock per read made
+ * the hottest segments a point of contention for the read-ahead and executor workers. Entries live in a
+ * {@link ConcurrentHashMap} per segment; a hit only sets the entry's referenced bit. Eviction is CLOCK (second chance),
+ * run under the segment's lock by the thread that admits an entry: a referenced entry has its bit cleared and goes to
+ * the back, an unreferenced one is evicted. An entry evicted while a reader holds it is still the right node: values
+ * are never changed. The bound counts each entry's key and value bytes plus {@link #ENTRY_OVERHEAD_BYTES}; {@code 0}
+ * disables the cache and every read goes to the store.</p>
  */
 final class MpfNodeCache implements NodeStore {
     /** Default bound, node-local ({@code state.mpf-node-cache.max-bytes}). */
@@ -105,14 +111,13 @@ final class MpfNodeCache implements NodeStore {
             return durable.get(hash);
         }
         Key key = new Key(hash);
-        Segment segment = segment(key);
-        byte[] cached;
-        synchronized (segment) {
-            cached = segment.map.get(key);
-        }
+        Entry cached = segment(key).map.get(key);
         if (cached != null) {
+            if (!cached.referenced) {
+                cached.referenced = true; // written only when clear: hot entries stay read-only for other cores
+            }
             hits.increment();
-            return cached.clone();
+            return cached.value.clone();
         }
         misses.increment();
         long startedAt = epoch.get();
@@ -136,8 +141,8 @@ final class MpfNodeCache implements NodeStore {
 
     private void admit(Key key, byte[] value, long startedAt) {
         long budget = segmentBudget();
-        long weight = weight(key, value);
-        if (weight > budget) {
+        Entry entry = new Entry(key, value);
+        if (entry.weight > budget) {
             return;
         }
         Segment segment = segment(key);
@@ -147,11 +152,14 @@ final class MpfNodeCache implements NodeStore {
             if (epoch.get() != startedAt) {
                 return;
             }
-            byte[] previous = segment.map.put(key, value);
-            segment.bytes += weight;
-            if (previous != null) {
-                segment.bytes -= weight(key, previous);
+            Entry present = segment.map.putIfAbsent(key, entry);
+            if (present != null) {
+                // The same key holds the same node (content-addressed): keep the cached one.
+                present.referenced = true;
+                return;
             }
+            segment.clock.addLast(entry);
+            segment.bytes += entry.weight;
             admitted.increment();
             segment.evictTo(budget);
         }
@@ -163,6 +171,7 @@ final class MpfNodeCache implements NodeStore {
         for (Segment segment : segments) {
             synchronized (segment) {
                 segment.map.clear();
+                segment.clock.clear();
                 segment.bytes = 0;
             }
         }
@@ -210,10 +219,7 @@ final class MpfNodeCache implements NodeStore {
     /** Whether {@code hash} is cached now; tests and diagnostics only. */
     boolean contains(byte[] hash) {
         Key key = new Key(hash);
-        Segment segment = segment(key);
-        synchronized (segment) {
-            return segment.map.containsKey(key);
-        }
+        return segment(key).map.containsKey(key);
     }
 
     /** Every cached entry, copied; tests only. */
@@ -221,7 +227,7 @@ final class MpfNodeCache implements NodeStore {
         Map<byte[], byte[]> copy = new LinkedHashMap<>();
         for (Segment segment : segments) {
             synchronized (segment) {
-                segment.map.forEach((key, value) -> copy.put(key.bytes.clone(), value.clone()));
+                segment.map.forEach((key, entry) -> copy.put(key.bytes.clone(), entry.value.clone()));
             }
         }
         return copy;
@@ -272,21 +278,39 @@ final class MpfNodeCache implements NodeStore {
         return segments[Math.floorMod(key.hashCode, SEGMENTS)];
     }
 
-    private static long weight(Key key, byte[] value) {
-        return (long) key.bytes.length + value.length + ENTRY_OVERHEAD_BYTES;
+    /** One cached node; its value is never changed. */
+    private static final class Entry {
+        private final Key key;
+        private final byte[] value;
+        private final long weight;
+        /** Set by a hit, cleared by the clock hand: one more pass before eviction. */
+        private volatile boolean referenced;
+
+        private Entry(Key key, byte[] value) {
+            this.key = key;
+            this.value = value;
+            this.weight = (long) key.bytes.length + value.length + ENTRY_OVERHEAD_BYTES;
+        }
     }
 
-    /** One independently locked LRU; guarded by its own monitor. */
+    /** One segment: a lock-free map for reads, and a clock whose hand and byte count its monitor guards. */
     private final class Segment {
-        private final LinkedHashMap<Key, byte[]> map = new LinkedHashMap<>(256, 0.75f, true);
+        private final ConcurrentHashMap<Key, Entry> map = new ConcurrentHashMap<>(256);
+        private final ArrayDeque<Entry> clock = new ArrayDeque<>();
         private long bytes;
 
+        /** CLOCK: second chance for a referenced entry; after two full turns the hand evicts regardless. */
         private void evictTo(long budget) {
-            Iterator<Map.Entry<Key, byte[]>> eldest = map.entrySet().iterator();
-            while (bytes > budget && eldest.hasNext()) {
-                Map.Entry<Key, byte[]> entry = eldest.next();
-                bytes -= weight(entry.getKey(), entry.getValue());
-                eldest.remove();
+            long turns = 2L * clock.size() + 1;
+            while (bytes > budget && !clock.isEmpty()) {
+                Entry entry = clock.pollFirst();
+                if (entry.referenced && turns-- > 0) {
+                    entry.referenced = false;
+                    clock.addLast(entry);
+                    continue;
+                }
+                map.remove(entry.key, entry);
+                bytes -= entry.weight;
                 evictions.increment();
             }
         }

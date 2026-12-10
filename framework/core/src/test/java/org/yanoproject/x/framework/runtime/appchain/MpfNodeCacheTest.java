@@ -130,6 +130,36 @@ class MpfNodeCacheTest {
     }
 
     @Test
+    void aHotNodeSurvivesAStreamOfColdNodes() {
+        CountingStore durable = new CountingStore();
+        byte[] hot = hash(-1);
+        durable.put(hot, new byte[200]);
+        List<byte[]> cold = new ArrayList<>();
+        for (int i = 0; i < 20_000; i++) {
+            byte[] key = hash(i);
+            durable.put(key, new byte[200]);
+            cold.add(key);
+        }
+        AtomicInteger hotReads = new AtomicInteger();
+        NodeStore counting = new NodeStore() {
+            @Override public byte[] get(byte[] key) {
+                if (java.util.Arrays.equals(key, hot)) hotReads.incrementAndGet();
+                return durable.get(key);
+            }
+            @Override public void put(byte[] key, byte[] value) { }
+            @Override public void delete(byte[] key) { }
+        };
+        MpfNodeCache cache = new MpfNodeCache(counting, 64 * 1024); // a handful of entries per segment
+        for (int i = 0; i < cold.size(); i++) {
+            if (i % 4 == 0) cache.get(hot); // every lookup passes the root
+            cache.get(cold.get(i));
+        }
+        assertThat(cache.stats().evictions()).isGreaterThan(10_000);
+        assertThat(hotReads.get()).as("second chance keeps the node every lookup reads").isEqualTo(1);
+        assertThat(cache.contains(hot)).isTrue();
+    }
+
+    @Test
     void aNodeLargerThanASegmentIsServedButNotCached() {
         CountingStore durable = new CountingStore();
         byte[] key = hash(8);
