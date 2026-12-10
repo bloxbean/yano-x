@@ -52,7 +52,20 @@ final class SignatureVerdicts {
         this.shards = new Shard[shards];
         for (int i = 0; i < shards; i++) this.shards[i] = new Shard(capacity / shards);
         this.digests = digests;
-        new SecureRandom().nextBytes(salt);
+        drawSalt(salt);
+    }
+
+    /**
+     * The salt only spreads keys; correctness rests on the digest binding all three byte strings. So a random source
+     * that fails must not stop the class from loading (every check would then fail): the salt falls back to the clock.
+     */
+    private static void drawSalt(byte[] salt) {
+        try {
+            new SecureRandom().nextBytes(salt);
+        } catch (RuntimeException | LinkageError unavailable) {
+            ByteBuffer.wrap(salt).putLong(System.nanoTime()).putLong(System.currentTimeMillis())
+                    .putInt(System.identityHashCode(salt));
+        }
     }
 
     /**
