@@ -169,6 +169,8 @@ public final class AppChainEngine implements AutoCloseable {
     private volatile BooleanSupplier votingHealth = () -> true;
     /** The proposer's admission of its candidates, serial until the node's parallel pool is selected (ADR-067 D9.1). */
     private volatile ProposalAdmission admission = new ProposalAdmission(ParallelExecution.SERIAL);
+    /** The serial admission a node uses once a D8 divergence tripped it to {@code threads = 0} (ADR-067 D8, D9.1). */
+    private final ProposalAdmission serialAdmission = new ProposalAdmission(ParallelExecution.SERIAL);
     /** Proposals deferred because their l1-ref is ahead of the local L1 view: id → first deferral time. */
     private final Map<String, Long> deferredProposals = new HashMap<>();
 
@@ -1034,8 +1036,9 @@ public final class AppChainEngine implements AutoCloseable {
         // ADR-059 addition 16: proposal selection admits against the parent block's timestamp.
         long parentTimestamp = ledger.tipTimestamp();
         // ADR-067 D9.1: with parallel execution on, the verdicts are computed on the node's pool first; the
-        // ordered loop keeps the serial order, rules and refusals.
-        admission.admit(candidates,
+        // ordered loop keeps the serial order, rules and refusals. A node a D8 divergence tripped to threads = 0
+        // judges them in order only.
+        (parallelBlocks.tripped() ? serialAdmission : admission).admit(candidates,
                 (m, earlierStatements) -> TopicRegistryKernel.judge(m, config.chainId(), generation, blockTime,
                         parentTopics, earlierStatements),
                 machineMessage -> stateMachine.validateForBlock(machineMessage, new AdmissionContext(

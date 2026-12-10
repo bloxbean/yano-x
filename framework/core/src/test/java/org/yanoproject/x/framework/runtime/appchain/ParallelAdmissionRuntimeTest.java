@@ -8,6 +8,8 @@ import org.slf4j.LoggerFactory;
 import org.yanoproject.runtime.plugins.PluginProviderRegistry;
 import org.yanoproject.x.framework.api.appchain.AppChainConfig;
 import org.yanoproject.x.framework.api.appchain.AppLedgerOperatingProfile;
+import org.yanoproject.x.framework.runtime.appchain.parallel.ParallelBlockExecution;
+import org.yanoproject.x.framework.runtime.appchain.parallel.ParallelExecutionMode;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -28,6 +30,21 @@ class ParallelAdmissionRuntimeTest {
 
     @Test
     void aProposerWithAPoolAdmitsALargeBlockThroughThePrePass() throws Exception {
+        admitALargeBlock(null);
+    }
+
+    /** ADR-067 D8 (Codex review): a node a divergence tripped to threads = 0 admits in order, with no pre-pass. */
+    @Test
+    void aTrippedNodeAdmitsInOrderWithoutThePrePass() throws Exception {
+        ParallelBlockExecution tripped =
+                ParallelBlockExecution.configured(
+                        ParallelExecutionMode.ON, 64);
+        tripped.recordDivergence(1, "test");
+        admitALargeBlock(tripped);
+    }
+
+    private void admitALargeBlock(ParallelBlockExecution tripped)
+            throws Exception {
         byte[] seed = new byte[32];
         Arrays.fill(seed, (byte) 81);
         String self = HexFormat.of().formatHex(KeyGenUtil.getPublicKeyFromPrivateKey(seed));
@@ -45,6 +62,7 @@ class ParallelAdmissionRuntimeTest {
                     LoggerFactory.getLogger(ParallelAdmissionRuntimeTest.class));
             try {
                 runtime.useParallelExecution(parallel);
+                if (tripped != null) runtime.useParallelBlockExecution(tripped);
                 runtime.start();
                 // Hold proposals until every message is pooled, so one proposal has them all (no vacuous pass).
                 AtomicBoolean proposalsOpen = new AtomicBoolean();
@@ -64,8 +82,8 @@ class ParallelAdmissionRuntimeTest {
                 @SuppressWarnings("unchecked")
                 Map<String, Object> status = (Map<String, Object>) runtime.status().get("parallelExecution");
                 assertThat(status).containsEntry("threads", 4).containsEntry("admissionPrePassFailures", 0L);
-                assertThat(status.get("admissionPrePasses")).isEqualTo(1L);
-                assertThat(status.get("admissionReused")).isEqualTo((long) ids.size());
+                assertThat(status.get("admissionPrePasses")).isEqualTo(tripped == null ? 1L : 0L);
+                assertThat(status.get("admissionReused")).isEqualTo(tripped == null ? (long) ids.size() : 0L);
                 assertThat(ids.stream().map(id -> runtime.messageHeight(HexFormat.of().parseHex(id)).orElseThrow())
                         .distinct()).as("one block").hasSize(1);
             } finally {
