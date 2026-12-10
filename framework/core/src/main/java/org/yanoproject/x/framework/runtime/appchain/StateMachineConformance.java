@@ -466,8 +466,11 @@ public final class StateMachineConformance {
         AppChainConsensusProfile profile = profileFor(
                 chainId, settings, Math.max(1, maxBlockMessages));
         StateCommitmentIdentity stateIdentity = StateCommitmentIdentity.fromSettings(settings);
+        // Node-local, as on a node: state.mpf-node-cache.max-bytes bounds the MPF node cache; it changes no root.
+        long nodeCacheBytes = MpfNodeCache.maxBytes(settings);
         AppLedgerStore store = new AppLedgerStore(dir.toString(), log, stateIdentity);
         store.useParallelExecution(parallel);
+        store.mpfNodeCacheMaxBytes(nodeCacheBytes);
         try {
             new ConsensusProfileGuard(profile).verifyRetained(store, chainId);
             new StateCommitmentGuard(stateIdentity).verifyRetained(store, chainId);
@@ -480,6 +483,7 @@ public final class StateMachineConformance {
                     store.close();
                     store = new AppLedgerStore(dir.toString(), log, stateIdentity);
                     store.useParallelExecution(parallel);
+                    store.mpfNodeCacheMaxBytes(nodeCacheBytes);
                     new ConsensusProfileGuard(profile).verifyRetained(store, chainId);
                     new StateCommitmentGuard(stateIdentity).verifyRetained(store, chainId);
                     machine = provider.create(
@@ -492,6 +496,7 @@ public final class StateMachineConformance {
                     store.close();
                     store = new AppLedgerStore(checkpoint.toString(), log, stateIdentity);
                     store.useParallelExecution(parallel);
+                    store.mpfNodeCacheMaxBytes(nodeCacheBytes);
                     new ConsensusProfileGuard(profile).verifyRetained(store, chainId);
                     new StateCommitmentGuard(stateIdentity).verifyRetained(store, chainId);
                     machine = provider.create(

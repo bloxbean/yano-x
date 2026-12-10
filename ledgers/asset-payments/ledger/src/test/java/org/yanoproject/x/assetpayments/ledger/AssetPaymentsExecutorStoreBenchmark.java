@@ -21,7 +21,9 @@ import static org.yanoproject.x.assetpayments.ledger.PaymentsHarness.*;
  * wall time is the pass's minus an off-off pass's. Only wall time: the conformance harness applies on the calling
  * thread but also opens and closes the stores. Not a test; run {@code main} with the test runtime class path and
  * {@code -Dpayments.parity=false}. Arguments: messages per block (1,000), payment blocks (6), merchant share in
- * percent, repetitions (3).
+ * percent, repetitions (3). {@code -Dpayments.bench.threads=8} measures only the given thread counts (comma separated;
+ * default 1, 4 and 8); {@code -Dpayments.bench.node-cache-bytes=0} sets the node-local MPF node cache bound
+ * ({@code state.mpf-node-cache.max-bytes}; default: the node's default).
  */
 public final class AssetPaymentsExecutorStoreBenchmark {
     /** Inside {@code max-intent-ttl-ms} (600 s) of the conformance blocks' times (1.7e12 + height x 1,000). */
@@ -44,7 +46,11 @@ public final class AssetPaymentsExecutorStoreBenchmark {
                         + " the second run of each pass finds the signatures verified%n", blocks, messages,
                 merchantShare == 0 ? "distinct senders and recipients" : merchantShare + "% to one merchant",
                 repetitions);
-        for (int threads : new int[] {1, 4, 8}) {
+        int[] threadCounts = java.util.Arrays.stream(System.getProperty("payments.bench.threads", "1,4,8").split(","))
+                .map(String::trim).mapToInt(Integer::parseInt).toArray();
+        String nodeCache = System.getProperty("payments.bench.node-cache-bytes");
+        System.out.printf("MPF node cache: %s%n", nodeCache == null ? "default bound" : nodeCache + " bytes");
+        for (int threads : threadCounts) {
             List<Double> off = new ArrayList<>();
             List<Double> on = new ArrayList<>();
             List<Double> offCpu = new ArrayList<>();
@@ -123,7 +129,7 @@ public final class AssetPaymentsExecutorStoreBenchmark {
         StateMachineConformance.Result result = StateMachineConformance.builder(
                         new AssetPaymentsIngressConformanceTest.StableChainProvider())
                 .chainId(CHAIN)
-                .settings(PaymentsHarness.settings())
+                .settings(settings())
                 .blocks(script.size())
                 .messagesPerBlock(largest)
                 .runs(2)
@@ -142,6 +148,17 @@ public final class AssetPaymentsExecutorStoreBenchmark {
         if (!result.deterministic()) throw new IllegalStateException(result.describeDivergence());
         requirePaid(result, script.size());
         return new double[] {elapsed / 1e6, callerCpu / 1e6};
+    }
+
+    /** The harness settings, with the node cache bound of {@code -Dpayments.bench.node-cache-bytes} when given. */
+    private static java.util.Map<String, String> settings() {
+        java.util.Map<String, String> settings = PaymentsHarness.settings();
+        String nodeCache = System.getProperty("payments.bench.node-cache-bytes");
+        if (nodeCache != null) {
+            settings = new java.util.LinkedHashMap<>(settings);
+            settings.put("state.mpf-node-cache.max-bytes", nodeCache.trim());
+        }
+        return settings;
     }
 
     /** The payments were made: a recipient was paid (and, with a merchant share, the merchant). */
