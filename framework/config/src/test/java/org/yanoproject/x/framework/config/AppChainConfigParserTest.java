@@ -38,6 +38,7 @@ class AppChainConfigParserTest {
         values.put("message.resequence.max-per-commit", "32");
         values.put("block.propose-on-commit", false);
         values.put("block.min-interval-ms", "250");
+        values.put("block.speculation", "off");
         Map<String, Object> flat = new LinkedHashMap<>();
         values.forEach((key, value) -> flat.put("yano.app-chain." + key, value));
         for (AppChainConfig config : List.of(AppChainConfigParser.parseChains(flat, false).getFirst(),
@@ -48,7 +49,8 @@ class AppChainConfigParserTest {
                     .containsEntry("message.resequence.max-attempts", "5")
                     .containsEntry("message.resequence.max-per-commit", "32")
                     .containsEntry("block.propose-on-commit", "false")
-                    .containsEntry("block.min-interval-ms", "250");
+                    .containsEntry("block.min-interval-ms", "250")
+                    .containsEntry("block.speculation", "off");
         }
     }
 

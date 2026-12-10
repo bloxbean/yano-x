@@ -45,6 +45,11 @@ public final class AppChainPropertyKeys {
     public static final String BLOCK_PROPOSE_ON_COMMIT = "yano.app-chain.block.propose-on-commit";
     /** Earliest a block proposed on commit follows its parent's timestamp; node-local, unset = block.interval-ms. */
     public static final String BLOCK_MIN_INTERVAL_MS = "yano.app-chain.block.min-interval-ms";
+    /**
+     * Pipelined block execution (ADR-069 D10); node-local, read at start and excluded from every digest. Only
+     * {@code off} is available until the speculative paths ship.
+     */
+    public static final String BLOCK_SPECULATION = "yano.app-chain.block.speculation";
     /** Primary block-size cap in bytes (serialized block/proposal). */
     public static final String BLOCK_MAX_BYTES = "yano.app-chain.block.max-bytes";
     /** Built-in state machine id; default "ordered-log". */

@@ -109,6 +109,8 @@ public final class AppChainEngine implements AutoCloseable {
     private static final int MAX_NEXT_HEIGHT_PROPOSALS = 8;
     private final boolean proposeOnCommit;
     private final long minIntervalMs;
+    /** ADR-069 D10: node-local, read at start, excluded from every digest; only {@code off} runs in this build. */
+    private final BlockSpeculation speculation;
     /** Height at which this proposer last logged that its own clock trails a fresh block's stamp; -1 = none. */
     private long clockBehindLoggedHeight = -1;
     /** Partial rounds observed competing with our lock (008.2 §0 residual case). */
@@ -686,6 +688,8 @@ public final class AppChainEngine implements AutoCloseable {
         this.effectsSettings = resolvedConsensus.settings();
         this.maxForwardSkewMs = resolvedConsensus.profile().blockMaxForwardSkewMs();
         this.maxBackwardSkewMs = resolvedConsensus.profile().blockMaxBackwardSkewMs();
+        this.speculation = BlockSpeculation.fromSettings(config.pluginSettings(), proposeOnCommit,
+                maxBackwardSkewMs);
         this.consensusProfileGuard = new ConsensusProfileGuard(
                 resolvedConsensus.profile());
         this.consensusProfileGuard.verifyRetained(ledger, config.chainId());
@@ -809,6 +813,11 @@ public final class AppChainEngine implements AutoCloseable {
 
     long tipHeight() {
         return ledger.tipHeight();
+    }
+
+    /** The {@code block.speculation} value this engine started with (ADR-069 D10). */
+    BlockSpeculation speculation() {
+        return speculation;
     }
 
     // ------------------------------------------------------------------
