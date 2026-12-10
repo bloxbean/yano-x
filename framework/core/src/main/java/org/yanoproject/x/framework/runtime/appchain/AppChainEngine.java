@@ -1033,7 +1033,9 @@ public final class AppChainEngine implements AutoCloseable {
                 }
             }
             if (!localLeader) {
-                followerTimeoutTick(height, existingLock.isPresent());
+                // A leader whose view requires a prepared value it does not hold has work: a quorum prepared that
+                // value, so the height is not idle; it times out like a follower and never builds a fresh value.
+                followerTimeoutTick(height, existingLock.isPresent() || requiredValue != null);
                 return;
             }
             if (reproposal != null) {
@@ -1084,29 +1086,15 @@ public final class AppChainEngine implements AutoCloseable {
                 return;
             }
             long timestamp = Math.max(now, parentTimestamp);
-            List<AppMessage> candidates = selectMessages(height, timestamp, mandatoryInputs, observationResults,
-                    freshProposalMaxBytes(height));
+            L1Ref ref = l1Ref;
+            List<AppMessage> candidates = withoutFloorBreakingApprovals(height,
+                    selectMessages(height, timestamp, mandatoryInputs, observationResults,
+                            freshProposalMaxBytes(height)),
+                    messages -> buildCandidateBlock(height, prevHash, ref, timestamp, messages));
             if (candidates.isEmpty()) {
                 return;
             }
             AppBlock candidate = buildCandidateBlock(height, prevHash, l1Ref, timestamp, candidates);
-            // Every follower refuses a block activating a governed change that breaks the reserve floor, so leave out
-            // the approvals of exactly that command; other governance commands stay.
-            for (Set<String> breakingNow = floorBreakingCommands(candidate); !breakingNow.isEmpty();
-                 breakingNow = floorBreakingCommands(candidate)) {
-                Set<String> breaking = breakingNow;
-                List<AppMessage> dropped = candidates.stream().filter(message ->
-                        GovernedMembership.TOPIC.equals(message.getTopic())
-                                && breaking.contains(HexUtil.encodeHexString(message.getBody()))).toList();
-                pool.remove(dropped);
-                log.warn("Dropping {} approval(s) of {} governed membership command(s) at height {}: the change "
-                        + "would break the reserve floor", dropped.size(), breaking.size(), height);
-                candidates = candidates.stream().filter(message -> !dropped.contains(message)).toList();
-                if (candidates.isEmpty()) {
-                    return;
-                }
-                candidate = buildCandidateBlock(height, prevHash, l1Ref, timestamp, candidates);
-            }
             // Trim so the serialized block fits the fresh-value limit P - R(n) (ADR-068 D11): its re-proposal,
             // with a NewView of up to R(n) bytes, must still fit the transport. Deferred messages stay pooled for
             // the next block (block-bytes fix).
@@ -1233,8 +1221,9 @@ public final class AppChainEngine implements AutoCloseable {
 
     /**
      * Pacemaker of a member that is not the current leader. The round timer runs only while this member knows of
-     * work the leader has not finalized: a prepare lock at this height (any view), a peer's timeout for a higher
-     * view, ready system inputs, or pooled messages. Pooled and non-pool work each start their own timer when first
+     * work the leader has not finalized: a prepare lock at this height (any view), a prepared value its view
+     * requires (passed as {@code lockedAtHeight}), a peer's timeout for a higher view, ready system inputs, or
+     * pooled messages. Pooled and non-pool work each start their own timer when first
      * seen (never before the round began), so an idle chain never times out its view and the first block after an
      * idle gap comes from the configured leader. Once this member has voted, it re-sends that vote every round
      * timeout until the view installs, whether or not its own work has drained since.
@@ -1286,7 +1275,9 @@ public final class AppChainEngine implements AutoCloseable {
         for (int attempt = 0; attempt < budget; attempt++) {
             try {
                 long timestamp = Math.max(wallClock.getAsLong(), timestampOf(tipBlock()));
-                proposable = selectMessages(height, timestamp, List.of(), List.of(), freshProposalMaxBytes(height));
+                proposable = withoutFloorBreakingApprovals(height,
+                        selectMessages(height, timestamp, List.of(), List.of(), freshProposalMaxBytes(height)),
+                        messages -> buildCandidateBlock(height, ledger.tipHash(), null, timestamp, messages));
             } catch (Throwable failure) {
                 rethrowIfJvmFatal(failure);
                 log.warn("Follower selection at height {} failed — pooled messages count as unresolved work "
@@ -1381,6 +1372,45 @@ public final class AppChainEngine implements AutoCloseable {
             rethrowIfJvmFatal(failure);
             return true;
         }
+    }
+
+    /**
+     * {@code selected} without the approvals of each governed membership command whose activation in the block would
+     * break the reserve floor: every follower refuses such a block (ADR-068 D11). Other governance commands stay, and
+     * the dropped approvals leave the pool. The leader's proposal and a follower judging the leader's selection
+     * (#145) both run it, so a follower never times out a leader for approvals no leader may propose.
+     *
+     * @param blockOf the block {@code selected} would form at this height (only its messages are judged)
+     */
+    private List<AppMessage> withoutFloorBreakingApprovals(long height, List<AppMessage> selected,
+                                                           java.util.function.Function<List<AppMessage>, AppBlock>
+                                                                   blockOf) {
+        List<AppMessage> kept = selected;
+        while (!kept.isEmpty()) {
+            Set<String> breaking = floorBreakingCommands(kept, blockOf);
+            if (breaking.isEmpty()) {
+                break;
+            }
+            List<AppMessage> dropped = kept.stream().filter(message ->
+                    GovernedMembership.TOPIC.equals(message.getTopic())
+                            && breaking.contains(HexUtil.encodeHexString(message.getBody()))).toList();
+            prunePooled(dropped);
+            log.warn("Dropping {} approval(s) of {} governed membership command(s) at height {}: the change "
+                    + "would break the reserve floor", dropped.size(), breaking.size(), height);
+            List<AppMessage> current = kept;
+            kept = current.stream().filter(message -> !dropped.contains(message)).toList();
+        }
+        return kept;
+    }
+
+    /** {@link #floorBreakingCommands(AppBlock)} of the block {@code messages} form, built only if they hold governance. */
+    private Set<String> floorBreakingCommands(List<AppMessage> messages,
+                                              java.util.function.Function<List<AppMessage>, AppBlock> blockOf) {
+        if (governance == null || messages.stream()
+                .noneMatch(message -> GovernedMembership.TOPIC.equals(message.getTopic()))) {
+            return Set.of();
+        }
+        return floorBreakingCommands(blockOf.apply(messages));
     }
 
     /** Messages the last {@link #selectMessages} call actually removed from the pool. */
