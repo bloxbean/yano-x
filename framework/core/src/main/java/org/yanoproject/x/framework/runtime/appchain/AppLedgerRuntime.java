@@ -4364,6 +4364,16 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
         status.put("peers", peers);
         status.put("peerTransports", peerTransports);
+        // ADR-060: per-peer outbound queue depths (agent ordinary lane, priority lane, held back, replay cache).
+        Map<String, Object> peerQueues = new LinkedHashMap<>();
+        for (AppPeerLink peerClient : peerClients) {
+            try {
+                peerQueues.put(peerClient.peerId(), peerClient.queueStatus().toStatus());
+            } catch (RuntimeException failure) {
+                peerQueues.put(peerClient.peerId(), AppPeerLink.QueueStatus.EMPTY.toStatus());
+            }
+        }
+        status.put("peerQueues", peerQueues);
         return status;
         }
     }
@@ -4392,6 +4402,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         status.put("submissionsPaused", submissionsPaused.get());
         status.put("peers", Map.of());
         status.put("peerTransports", Map.of());
+        status.put("peerQueues", Map.of());
         // Consensus-affecting configuration remains observable before the
         // first start and between generations. This branch must stay
         // resource-free because the ledger and plugin products may already be

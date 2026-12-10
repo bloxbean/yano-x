@@ -284,6 +284,40 @@ class AppChainMetricsTest {
     }
 
     @Test
+    void peerQueueGaugesComeFromTheStatusAndPeersAppearingLaterAreRegistered() throws Exception {
+        AtomicReference<Map<String, Object>> status = new AtomicReference<>(Map.of("peerQueues", Map.of(
+                "10.0.0.2:13337", Map.of("agentQueue", 812, "priorityLane", 3, "heldBack", 40, "replayQueue", 9_000,
+                        "rejectedQueueFull", 7L))));
+        AppChainGateway gateway = gateway("chain-peers", Map::of, status::get);
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        try {
+            AppChainMetrics metrics = metrics(registry, gateway);
+            metrics.onStart(null);
+            try {
+                assertEquals(812d, registry.get("yano.appchain.peer.agent.queue")
+                        .tags("chain", "chain-peers", "peer", "10.0.0.2:13337").gauge().value(), 0.0001d);
+                assertEquals(3d, registry.get("yano.appchain.peer.priority.queue")
+                        .tags("chain", "chain-peers", "peer", "10.0.0.2:13337").gauge().value(), 0.0001d);
+                assertEquals(40d, registry.get("yano.appchain.peer.held.back")
+                        .tags("chain", "chain-peers", "peer", "10.0.0.2:13337").gauge().value(), 0.0001d);
+
+                status.set(Map.of("peerQueues", Map.of(
+                        "10.0.0.2:13337", Map.of("agentQueue", 0, "priorityLane", 0, "heldBack", 0),
+                        "10.0.0.3:13337", Map.of("agentQueue", 5, "priorityLane", 1, "heldBack", 0))));
+                Thread.sleep(1_050); // past the status cache
+                metrics.refreshExecutorMeters();
+                assertEquals(1d, registry.get("yano.appchain.peer.priority.queue")
+                        .tags("chain", "chain-peers", "peer", "10.0.0.3:13337").gauge().value(), 0.0001d);
+                assertEquals(0d, registry.get("yano.appchain.peer.agent.queue")
+                        .tags("chain", "chain-peers", "peer", "10.0.0.2:13337").gauge().value(), 0.0001d);
+            } finally {
+                metrics.onStop(null);
+            }
+        } finally {
+            registry.close();
+        }
+    }
+    @Test
     void registersBoundedCompositeGovernanceGaugesFromStatusSnapshot() {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
         AppChainGateway gateway = gateway("chain-governed", Map.of());

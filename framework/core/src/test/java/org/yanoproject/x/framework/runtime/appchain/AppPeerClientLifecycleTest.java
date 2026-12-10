@@ -320,6 +320,11 @@ class AppPeerClientLifecycleTest {
             assertThat(factory.appMsgAgent.getPriorityQueueSize()).as("accepted at once, not held back").isOne();
             assertThat(queuedSeqs(factory.appMsgAgent)).containsExactly(1L, 2L, 3L);
             assertThat(AgentOffer.ordinaryQueueSize(factory.appMsgAgent)).isEqualTo(3);
+            AppPeerLink.QueueStatus queues = client.queueStatus();
+            assertThat(queues.agentQueue()).isEqualTo(3);
+            assertThat(queues.priorityLane()).isOne();
+            assertThat(queues.heldBack()).isEqualTo(2);
+            assertThat(queues.replayQueue()).isEqualTo(6);
 
             reconnect(factory);
 

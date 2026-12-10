@@ -572,6 +572,18 @@ final class AppPeerClient implements AppPeerLink {
         }
     }
 
+    @Override
+    public QueueStatus queueStatus() {
+        AppMsgSubmissionAgent current = agent;
+        int heldBack;
+        int replay;
+        synchronized (replayQueue) {
+            heldBack = unoffered.size();
+            replay = replayQueue.size();
+        }
+        return QueueStatus.ofAgent(current, heldBack, replay);
+    }
+
     /** Periodic keep-alive heartbeat; no-op when disconnected. */
     @Override
     public void keepAliveTick() {

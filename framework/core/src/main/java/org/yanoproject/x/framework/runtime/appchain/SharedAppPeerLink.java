@@ -243,6 +243,22 @@ final class SharedAppPeerLink implements AppPeerLink {
     }
 
     @Override
+    public QueueStatus queueStatus() {
+        int heldBack;
+        synchronized (replayQueue) {
+            heldBack = replayQueue.size();
+        }
+        AppPeerLink current = fallback;
+        if (!transport.isUp(endpointKey) && current != null) {
+            QueueStatus dedicated = current.queueStatus();
+            return new QueueStatus(dedicated.agentQueue(), dedicated.priorityLane(), heldBack + dedicated.heldBack(),
+                    dedicated.replayQueue(), dedicated.rejectedQueueFull());
+        }
+        // The shared agent carries every chain on the session: its depths are the session's, not this chain's.
+        return QueueStatus.ofAgent(transport.isUp(endpointKey) ? transport.agent(endpointKey) : null, heldBack, 0);
+    }
+
+    @Override
     public String transport() {
         if (transport.isUp(endpointKey)) {
             return "shared";
