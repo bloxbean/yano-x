@@ -43,6 +43,8 @@ import java.util.concurrent.TimeUnit;
  *   yano_appchain_state_oldest_provable_height{chain,profile,backend} gauge
  *   yano_appchain_pool_size{chain}           gauge
  *   yano_appchain_peers_connected{chain}     gauge
+ *   yano_appchain_engine_slow_tasks_total{chain} function counter (engine tasks over 1 s, each logged at WARN)
+ *   yano_appchain_engine_slowest_task_ms{chain} gauge
  *   yano_appchain_stalled{chain}             gauge (0/1 — peer ahead, no progress)
  *   yano_appchain_anchor_lag_blocks{chain}   gauge (tip − last anchored height)
  *   yano_appchain_sink_lag_blocks{chain,sink} gauge (tip − sink cursor)
@@ -250,6 +252,16 @@ public class AppChainMetrics {
                     .description("Messages dropped before sequencing, by reason")
                     .register(registry);
         }
+        FunctionCounter.builder("yano.appchain.engine.slow.tasks", snapshot,
+                        s -> s.nested("sequencer", "slowTasks"))
+                .tag("chain", chain)
+                .description("Engine tasks that ran longer than one second (each also logged at WARN)")
+                .register(registry);
+        Gauge.builder("yano.appchain.engine.slowest.task.ms", snapshot,
+                        s -> s.nested("sequencer", "slowestTaskMs"))
+                .tag("chain", chain)
+                .description("The longest engine task since start, in milliseconds, once one exceeded one second")
+                .register(registry);
         FunctionCounter.builder("yano.appchain.messages.resequenced", snapshot,
                         s -> s.nested("ownMessages", "resequenced"))
                 .tag("chain", chain)

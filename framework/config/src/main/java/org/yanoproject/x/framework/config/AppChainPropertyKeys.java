@@ -45,6 +45,8 @@ public final class AppChainPropertyKeys {
     public static final String BLOCK_PROPOSE_ON_COMMIT = "yano.app-chain.block.propose-on-commit";
     /** Earliest a block proposed on commit follows its parent's timestamp; node-local, unset = block.interval-ms. */
     public static final String BLOCK_MIN_INTERVAL_MS = "yano.app-chain.block.min-interval-ms";
+    /** Node-local cap on the messages this node selects as proposer for one block; at most block.max-messages. */
+    public static final String BLOCK_PROPOSER_MAX_MESSAGES = "yano.app-chain.block.proposer-max-messages";
     /** Primary block-size cap in bytes (serialized block/proposal). */
     public static final String BLOCK_MAX_BYTES = "yano.app-chain.block.max-bytes";
     /** Built-in state machine id; default "ordered-log". */

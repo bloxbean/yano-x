@@ -104,6 +104,12 @@ public final class AppChainEngine implements AutoCloseable {
      * {@code block.interval-ms}; 0 proposes at once. The fixed tick does not read it.
      */
     static final String MIN_INTERVAL_SETTING = "block.min-interval-ms";
+    /**
+     * Node-local cap on the messages this node selects as proposer for one block (run-7 diagnosis). At most
+     * {@code block.max-messages}, which stays the consensus validity bound for every block a member accepts.
+     */
+    static final String PROPOSER_MAX_MESSAGES_SETTING = "block.proposer-max-messages";
+    static final int DEFAULT_PROPOSER_MAX_MESSAGES = 2_000;
     static final long MAX_MIN_INTERVAL_MS = 600_000;
     /** Proposals for the height after the round in flight that one member holds at most. */
     private static final int MAX_NEXT_HEIGHT_PROPOSALS = 8;
@@ -118,6 +124,8 @@ public final class AppChainEngine implements AutoCloseable {
     private final java.util.concurrent.atomic.AtomicLong oversizedProposalsRejected =
             new java.util.concurrent.atomic.AtomicLong();
     private final int maxBlockMessages;
+    /** {@link #PROPOSER_MAX_MESSAGES_SETTING}: what this node selects as proposer, at most {@link #maxBlockMessages}. */
+    private final int proposerMaxMessages;
     private final long maxBlockBytes;
     private final long proposalMaxBytes;
     private final EffectsSettings effectsSettings;
@@ -135,6 +143,16 @@ public final class AppChainEngine implements AutoCloseable {
     private final Logger log;
 
     private final ScheduledExecutorService executor;
+    /**
+     * Run-7 diagnosis: one engine task running longer than this is logged at WARN with its type, the open height and
+     * the view, and counted ({@link #slowTasks}). Node-local; it changes nothing the engine does.
+     */
+    static final long SLOW_TASK_NANOS = TimeUnit.SECONDS.toNanos(1);
+    private final java.util.concurrent.atomic.AtomicLong slowTasks = new java.util.concurrent.atomic.AtomicLong();
+    private volatile long slowestTaskMs;
+    /** Engine thread only: when the running task started, and the type it named itself (null: unnamed). */
+    private long taskStartedNanos;
+    private String taskLabel;
     /**
      * Terminal engine-lifetime signal. Unlike {@link #close()}, this does not
      * complete until the serial event loop has stopped and its staged round
@@ -675,6 +693,7 @@ public final class AppChainEngine implements AutoCloseable {
             }
         }
         this.maxBlockMessages = maxBlockMessages;
+        this.proposerMaxMessages = proposerMaxMessages(config.pluginSettings(), maxBlockMessages);
         this.maxBlockBytes = maxBlockBytes;
         this.proposalMaxBytes = maxBlockBytes - config.finalityCertHeadroomBytes();
         if (proposalMaxBytes <= 0) {
@@ -747,8 +766,16 @@ public final class AppChainEngine implements AutoCloseable {
             return t;
         }) {
             @Override
+            protected void beforeExecute(Thread thread, Runnable task) {
+                super.beforeExecute(thread, task);
+                taskStartedNanos = System.nanoTime();
+                taskLabel = null;
+            }
+
+            @Override
             protected void afterExecute(Runnable task, Throwable failure) {
                 super.afterExecute(task, failure);
+                noteTaskDuration(System.nanoTime() - taskStartedNanos);
                 // ScheduledThreadPoolExecutor wraps even execute(Runnable) in a
                 // FutureTask. Without inspecting it, a VM-fatal plugin failure
                 // is retained by a discarded Future and never reaches the
@@ -796,7 +823,36 @@ public final class AppChainEngine implements AutoCloseable {
         status.put("roundTimeoutMs", currentRoundTimeoutMs());
         status.put("leader", leaderFor(ledger.tipHeight() + 1, currentView));
         status.put("cutoverTargetHeight", cutoverTargetHeight);
+        status.put("proposerMaxMessages", proposerMaxMessages);
+        status.put("slowTasks", slowTasks.get());
+        status.put("slowestTaskMs", slowestTaskMs);
         return status;
+    }
+
+    /**
+     * Engine thread, after each task: a task longer than {@link #SLOW_TASK_NANOS} is counted and logged with the type
+     * it named ({@link #taskLabel}), the open height and the view. Diagnostics only: a failure here is swallowed.
+     */
+    private void noteTaskDuration(long nanos) {
+        if (nanos <= SLOW_TASK_NANOS) {
+            return;
+        }
+        try {
+            long millis = TimeUnit.NANOSECONDS.toMillis(nanos);
+            slowTasks.incrementAndGet();
+            if (millis > slowestTaskMs) {
+                slowestTaskMs = millis;
+            }
+            log.warn("App-chain '{}': slow engine task: type={}, height={}, view={}, durationMs={}", config.chainId(),
+                    taskLabel != null ? taskLabel : "engine-task", ledger.tipHeight() + 1, currentView, millis);
+        } catch (RuntimeException ignored) {
+            // Diagnostics never fail the engine thread.
+        }
+    }
+
+    /** Engine tasks that ran longer than {@link #SLOW_TASK_NANOS}, since start. */
+    long slowTasks() {
+        return slowTasks.get();
     }
 
     long splitVotesObserved() {
@@ -833,6 +889,7 @@ public final class AppChainEngine implements AutoCloseable {
      */
     void onCertifiedBlocks(List<byte[]> blockCbors) {
         executor.execute(() -> {
+            taskLabel = "catch-up " + blockCbors.size() + " block(s)";
             for (byte[] blockCbor : blockCbors) {
                 try {
                     reconcileWithDurableTip();
@@ -964,6 +1021,9 @@ public final class AppChainEngine implements AutoCloseable {
     // ------------------------------------------------------------------
 
     private void doProposeTick() {
+        if (taskLabel == null) {
+            taskLabel = "propose-tick";
+        }
         try {
             reconcileWithDurableTip();
             if (!votingAllowed()) {
@@ -1067,7 +1127,8 @@ public final class AppChainEngine implements AutoCloseable {
                 return;
             }
             List<AppMessage> mandatoryInputs = List.copyOf(mandatoryInputProvider.inputs(l1Ref));
-            int available = Math.max(0, maxBlockMessages - mandatoryInputs.size());
+            // The mandatory L1 prefix is always included; the proposer-local cap bounds what is selected after it.
+            int available = Math.max(0, proposerMaxMessages - mandatoryInputs.size());
             List<AppMessage> observationResults = List.copyOf(
                     observationResultInputProvider.inputs(height, available));
             if (observationResults.size() > available || observationResults.stream()
@@ -1205,6 +1266,7 @@ public final class AppChainEngine implements AutoCloseable {
 
     /** Runs the proposer tick for {@code height} if nothing has moved since the commit and this member leads. */
     private void proposeAfterCommit(long height) {
+        taskLabel = "propose-after-commit";
         try {
             if (ledger.tipHeight() + 1 != height || pendingRound != null || currentView != 0
                     || pool.size() == 0 || !localLeader(height)) {
@@ -1438,7 +1500,7 @@ public final class AppChainEngine implements AutoCloseable {
         // A sender whose membership epoch is scheduled but not yet active at
         // this height stays pooled (and does not crowd out others) until it is.
         List<AppMessage> candidates = pool.drainCandidates(
-                maxBlockMessages - mandatoryInputs.size() - observationResults.size(),
+                Math.max(0, proposerMaxMessages - mandatoryInputs.size() - observationResults.size()),
                 blockBytes, message -> !awaitsMembership(message, candidateHeight));
         // L1 observations have one framework-owned durable ingress. Stale
         // preview-era copies in the ordinary pool may never compete with or
@@ -1860,6 +1922,7 @@ public final class AppChainEngine implements AutoCloseable {
     // ------------------------------------------------------------------
 
     private void doHandleConsensusMessage(AppMessage message) {
+        taskLabel = "consensus " + message.getTopic();
         try {
             reconcileWithDurableTip();
             if (!votingAllowed()) {
@@ -2830,6 +2893,34 @@ public final class AppChainEngine implements AutoCloseable {
         }
         return ledger.block(tip).orElseThrow(() ->
                 new IllegalStateException("Committed app-chain tip block is unavailable at height " + tip));
+    }
+
+    /**
+     * {@link #PROPOSER_MAX_MESSAGES_SETTING}: unset, {@link #DEFAULT_PROPOSER_MAX_MESSAGES} or {@code block.max-messages}
+     * if that is less; set, 1..{@code block.max-messages}, refused above it.
+     */
+    static int proposerMaxMessages(Map<String, String> settings, int blockMaxMessages) {
+        String configured = settings.get(PROPOSER_MAX_MESSAGES_SETTING);
+        if (configured == null || configured.isBlank()) {
+            return Math.min(DEFAULT_PROPOSER_MAX_MESSAGES, blockMaxMessages);
+        }
+        long value;
+        try {
+            value = Long.parseLong(configured.trim());
+        } catch (NumberFormatException malformed) {
+            throw new IllegalArgumentException(PROPOSER_MAX_MESSAGES_SETTING + " must be a whole number: "
+                    + configured);
+        }
+        if (value < 1 || value > blockMaxMessages) {
+            throw new IllegalArgumentException(PROPOSER_MAX_MESSAGES_SETTING + " must be 1.." + blockMaxMessages
+                    + " (block.max-messages): " + configured);
+        }
+        return (int) value;
+    }
+
+    /** The messages this node selects as proposer for one block ({@link #PROPOSER_MAX_MESSAGES_SETTING}). */
+    int proposerMaxMessages() {
+        return proposerMaxMessages;
     }
 
     private static boolean parseBooleanSetting(AppChainConfig config, String key, boolean defaultValue) {
