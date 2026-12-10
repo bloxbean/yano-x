@@ -14,6 +14,7 @@ import org.yanoproject.x.framework.api.appchain.FinalityCert;
 import org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec;
 import org.yanoproject.x.framework.api.appchain.sequencer.SequencerContext;
 import org.yanoproject.x.framework.api.appchain.sequencer.SequencerMode;
+import org.yanoproject.x.framework.api.appchain.signer.SignerProvider;
 import org.yanoproject.x.framework.runtime.appchain.parallel.ParallelBlockExecution;
 import org.yanoproject.x.framework.runtime.appchain.parallel.ParallelExecutionMode;
 
@@ -73,6 +74,11 @@ class ParallelExecutorEngineTest {
 
     private Node node(Path directory, AppMessageSigner self, int threshold, int threads, ParallelExecutionMode mode,
                       ParallelReferenceMachine machine, AppMsgPool pool) {
+        return node(directory, self, self, threshold, threads, mode, machine, pool);
+    }
+
+    private Node node(Path directory, AppMessageSigner self, SignerProvider engineSigner, int threshold, int threads,
+                      ParallelExecutionMode mode, ParallelReferenceMachine machine, AppMsgPool pool) {
         AppLedgerStore ledger = new AppLedgerStore(directory.toString(), LoggerFactory.getLogger("parallel-engine"));
         open.add(ledger);
         ParallelExecution parallel = threads == 0 ? ParallelExecution.SERIAL : new ParallelExecution(threads);
@@ -80,7 +86,7 @@ class ParallelExecutorEngineTest {
         ledger.useParallelExecution(parallel);
         AppChainConfig config = config(self, threshold);
         List<AppMessage> broadcasts = new java.util.concurrent.CopyOnWriteArrayList<>();
-        AppChainEngine engine = new AppChainEngine(config, ledger, pool, machine, self,
+        AppChainEngine engine = new AppChainEngine(config, ledger, pool, machine, engineSigner,
                 new MemberGroup(members, threshold), new AlwaysSequencer(), 60_000, 400, config.blockMaxBytes(),
                 (topic, body) -> {
                     AppMessage envelope = signed(self, topic, body, broadcasts.size() + 1_000_000L);
@@ -308,6 +314,52 @@ class ParallelExecutorEngineTest {
             Method recheck = AppChainEngine.class.getDeclaredMethod("recheckOwnParallelProposal", round.getClass());
             recheck.setAccessible(true);
             recheck.invoke(node.engine, round);
+            return null;
+        });
+        assertThat(node.executor.tripped()).isFalse();
+    }
+
+    @Test
+    void aLocalFailureBeforeTheProposerRecheckNeverEscapes(@TempDir Path directory) throws Exception {
+        // Codex follow-up 2: the recheck's own reads (signer, tip) fail locally; the view change must not see it.
+        AppMsgPool pool = new AppMsgPool(400);
+        long sequence = 1;
+        for (String body : transfers(40, 12)) {
+            pool.add(signed(proposer, ParallelReferenceMachine.TRANSFER, body.getBytes(StandardCharsets.UTF_8),
+                    sequence++));
+        }
+        java.util.concurrent.atomic.AtomicBoolean failKey = new java.util.concurrent.atomic.AtomicBoolean();
+        SignerProvider flaky = new SignerProvider() {
+            @Override
+            public byte[] sign(byte[] message) {
+                return proposer.sign(message);
+            }
+
+            @Override
+            public byte[] publicKey() {
+                if (failKey.get()) {
+                    throw new IllegalStateException("transient key-store failure");
+                }
+                return proposer.publicKey();
+            }
+        };
+        Node node = node(directory, proposer, flaky, 2, 4, ParallelExecutionMode.ON, new ParallelReferenceMachine(),
+                pool);
+        node.engine.proposeTick();
+        await(() -> node.broadcasts.stream().anyMatch(message ->
+                ConsensusCodec.TOPIC_PROPOSE.equals(message.getTopic())));
+        onEngineThread(node.engine, () -> {
+            Object round = field(node.engine, "pendingRound");
+            invoke(node.engine, "discardRound");
+            failKey.set(true);
+            try {
+                Method recheck = AppChainEngine.class.getDeclaredMethod("recheckOwnParallelProposal",
+                        round.getClass());
+                recheck.setAccessible(true);
+                recheck.invoke(node.engine, round);
+            } finally {
+                failKey.set(false);
+            }
             return null;
         });
         assertThat(node.executor.tripped()).isFalse();

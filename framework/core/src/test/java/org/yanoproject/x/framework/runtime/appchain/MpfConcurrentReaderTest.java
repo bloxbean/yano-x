@@ -138,6 +138,30 @@ class MpfConcurrentReaderTest {
     }
 
     @Test
+    void frozenReadsFillTheReadCacheOnlyWithinTheirByteBudget(@TempDir Path directory) {
+        // Codex follow-up 1: trie misses read by frozen readers are cached, but never past a byte budget.
+        try (AppLedgerStore ledger = ledger(directory, 4)) {
+            Map<String, byte[]> base = new TreeMap<>();
+            for (int i = 0; i < 50; i++) base.put("big-" + i, new byte[1_000]);
+            seed(ledger, base);
+            MpfAuthenticatedStateBackend backend = (MpfAuthenticatedStateBackend) ledger.stateBackend();
+            backend.frozenReadCacheBudgetBytes(5_000);
+            CandidateState candidate = begin(ledger);
+            AppStateReader reader = candidate.concurrentReader().orElseThrow();
+            long filled = ledger.prefetchCounts()[1];
+            for (int i = 0; i < 50; i++) {
+                assertThat(reader.get(bytes("big-" + i))).as("answered past the budget too").isPresent();
+            }
+            long cached = ledger.prefetchCounts()[1] - filled;
+            assertThat(cached).as("values cached within 5,000 bytes").isBetween(1L, 4L);
+            for (int i = 0; i < 50; i++) {
+                assertThat(candidate.get(bytes("big-" + i))).isPresent();
+            }
+            candidate.discard();
+        }
+    }
+
+    @Test
     void concurrentReadsFromManyThreadsAnswerTheFrozenState(@TempDir Path directory) throws Exception {
         try (AppLedgerStore ledger = ledger(directory, 4)) {
             Map<String, byte[]> base = new TreeMap<>();
