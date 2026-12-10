@@ -12,6 +12,7 @@ import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppStateReader;
 import org.yanoproject.x.framework.api.appchain.state.AuthenticatedStateBackend;
 import org.yanoproject.x.framework.api.appchain.state.CandidateState;
+import org.yanoproject.x.framework.api.appchain.state.PreparedStateCommit;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentIdentity;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentProfiles;
 import org.yanoproject.x.framework.api.appchain.state.StateIntegrityReport;
@@ -20,6 +21,7 @@ import org.yanoproject.x.framework.api.appchain.state.StateSnapshot;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -27,11 +29,17 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.StampedLock;
 
 /** CCL MPF adapter with side-effect-free candidates and external-batch preparation. */
 final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
     private static final byte[] EMPTY_ROOT = new byte[32];
+    /**
+     * ADR-069 D2 and Q5: speculation chains at most one candidate on a prepared parent. The operation itself takes
+     * any parent chain; this policy, not the API, limits the depth.
+     */
+    static final int SPECULATION_DEPTH = 1;
 
     private final AppLedgerStore ledger;
     private final RocksDbNodeStore durableNodes;
@@ -41,6 +49,13 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
     private final StampedLock access = new StampedLock();
     /** Export leases (ADR-059 addition 14, design A.2): heights a running export reads, which pruning keeps. */
     private final Set<ExportLease> leases = ConcurrentHashMap.newKeySet();
+    /**
+     * ADR-069 D3a rule 1: pruners that are waiting for or holding the write lock. Raised before the write lock is
+     * requested, so a chained child never joins the readers a queued pruner waits for.
+     */
+    private final AtomicInteger prunesPending = new AtomicInteger();
+    /** The longest parent chain a chained candidate may have (ADR-069 D2: {@link #SPECULATION_DEPTH}). */
+    private final int maxChainDepth;
 
     MpfAuthenticatedStateBackend(
             AppLedgerStore ledger,
@@ -48,6 +63,21 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
             StateCommitmentIdentity identity,
             StateCommitFaultInjector faults
     ) {
+        this(ledger, durableNodes, identity, faults, SPECULATION_DEPTH);
+    }
+
+    /** With another chain-depth policy: only tests use a depth above {@link #SPECULATION_DEPTH}. */
+    MpfAuthenticatedStateBackend(
+            AppLedgerStore ledger,
+            RocksDbNodeStore durableNodes,
+            StateCommitmentIdentity identity,
+            StateCommitFaultInjector faults,
+            int maxChainDepth
+    ) {
+        if (maxChainDepth < 1) {
+            throw new IllegalArgumentException("chained-candidate depth must be positive");
+        }
+        this.maxChainDepth = maxChainDepth;
         this.ledger = Objects.requireNonNull(ledger, "ledger");
         this.durableNodes = Objects.requireNonNull(durableNodes, "durableNodes");
         this.identity = Objects.requireNonNull(identity, "identity");
@@ -82,13 +112,69 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
                         "candidate target height must immediately follow its base");
             }
             MpfCandidate candidate = new MpfCandidate(
-                    baseHeight, expectedRoot, targetHeight, stamp);
+                    baseHeight, expectedRoot, targetHeight, stamp, List.of());
             faults.at(StateCommitFaultInjector.FaultPoint.AFTER_CANDIDATE_OPEN);
             return candidate;
         } catch (RuntimeException | Error failure) {
             access.unlockRead(stamp);
             throw failure;
         }
+    }
+
+    /**
+     * ADR-069 D3: a candidate for {@code targetHeight} whose base is {@code parent}, a prepared but uncommitted commit
+     * of this backend, or empty when it cannot be opened without waiting (D3a rule 1).
+     *
+     * <p>The candidate reads its own writes, then each ancestor's prepared node map, nearest first, then the durable
+     * node store. A prepared map is immutable and shared, so the candidate keeps reading it after its parent closes,
+     * whether the parent committed or was discarded. Its prepared commit records the parent's target height and root
+     * as its base: once the parent is the finalized head, it stages and commits through the unchanged ledger path,
+     * which refuses it while its base is not the committed tip.
+     *
+     * <p>It never blocks on the backend lock: it takes its read stamp with {@code tryReadLock}, and is not opened
+     * (empty) while the write lock is held, while a pruner waits for it, or once the parent has closed. A parent
+     * chain longer than the depth policy (ADR-069 D2) is refused.
+     *
+     * @throws IllegalArgumentException when {@code parent} is not a prepared commit of this backend, or
+     *                                  {@code targetHeight} does not follow it
+     * @throws IllegalStateException    when the chain would exceed the depth policy
+     */
+    Optional<CandidateState> tryBeginCandidateOn(PreparedStateCommit parent, long targetHeight) {
+        if (!(parent instanceof MpfPreparedCommit prepared) || prepared.owner() != this) {
+            throw new IllegalArgumentException("chained candidate parent is not a prepared commit of this backend");
+        }
+        if (targetHeight != Math.addExact(prepared.targetHeight(), 1)) {
+            throw new IllegalArgumentException(
+                    "candidate target height must immediately follow its base");
+        }
+        // The stamp first: a parent that closed meanwhile may have let a pruner take the write lock.
+        long stamp = access.tryReadLock();
+        if (stamp == 0) {
+            return Optional.empty();
+        }
+        try {
+            List<Map<ByteKey, Mutation>> ancestors = prepared.layers();
+            if (prunesPending.get() > 0 || ancestors == null) {
+                access.unlockRead(stamp); // a prune is pending, or the parent closed: no child (D3a rule 1)
+                return Optional.empty();
+            }
+            if (ancestors.size() > maxChainDepth) {
+                throw new IllegalStateException("chained candidate exceeds the speculation depth of "
+                        + maxChainDepth);
+            }
+            MpfCandidate candidate = new MpfCandidate(prepared.targetHeight(), prepared.stateRoot(), targetHeight,
+                    stamp, ancestors);
+            faults.at(StateCommitFaultInjector.FaultPoint.AFTER_CANDIDATE_OPEN);
+            return Optional.of(candidate);
+        } catch (RuntimeException | Error failure) {
+            access.unlockRead(stamp);
+            throw failure;
+        }
+    }
+
+    /** True while a pruner waits for or holds the write lock (ADR-069 D3a rule 1). */
+    boolean prunePending() {
+        return prunesPending.get() > 0;
     }
 
     @Override
@@ -193,7 +279,15 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
      * allows, and prunes nothing when it allows nothing or only heights already pruned.
      */
     int pruneBefore(long requestedHeight, LockedRetention recheck) {
-        long stamp = access.writeLock();
+        // ADR-069 D3a rule 1: announce the pruner before it queues, so no chained child joins the readers it waits for.
+        prunesPending.incrementAndGet();
+        long stamp;
+        try {
+            stamp = access.writeLock();
+        } catch (RuntimeException | Error failure) {
+            prunesPending.decrementAndGet();
+            throw failure;
+        }
         int deleted;
         long retainFromHeight = requestedHeight;
         try {
@@ -262,6 +356,7 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
                     ? Integer.MAX_VALUE : Math.toIntExact(report.deleted);
         } finally {
             access.unlockWrite(stamp);
+            prunesPending.decrementAndGet();
         }
         // RocksDB compaction is concurrency-safe and need not extend the exclusive
         // candidate/proof pause imposed by the reachability mark-and-sweep itself.
@@ -398,18 +493,21 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
         private final long baseHeight;
         private final byte[] baseRoot;
         private final long targetHeight;
+        /** The prepared node maps of the uncommitted parents, nearest first; empty on the finalized head. */
+        private final List<Map<ByteKey, Mutation>> ancestors;
         private final OverlayNodeStore overlay;
         private final MpfTrie trie;
         private long accessStamp;
         private boolean closed;
 
         private MpfCandidate(long baseHeight, byte[] baseRoot, long targetHeight,
-                             long accessStamp) {
+                             long accessStamp, List<Map<ByteKey, Mutation>> ancestors) {
             this.baseHeight = baseHeight;
             this.baseRoot = baseRoot.clone();
             this.targetHeight = targetHeight;
             this.accessStamp = accessStamp;
-            this.overlay = new OverlayNodeStore(durableNodes);
+            this.ancestors = ancestors;
+            this.overlay = new OverlayNodeStore(durableNodes, ancestors);
             this.trie = baseHeight == 0 && Arrays.equals(baseRoot, EMPTY_ROOT)
                     ? new MpfTrie(overlay)
                     : new MpfTrie(overlay, baseRoot);
@@ -463,7 +561,7 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
             Map<ByteKey, Mutation> mutations = overlay.freeze();
             closed = true;
             StagedStateCommit prepared = new MpfPreparedCommit(
-                    baseHeight, baseRoot, targetHeight, root, mutations, takeAccessStamp());
+                    baseHeight, baseRoot, targetHeight, root, mutations, ancestors, takeAccessStamp());
             try {
                 faults.at(StateCommitFaultInjector.FaultPoint.AFTER_PREPARE);
                 return prepared;
@@ -512,7 +610,13 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
         private final byte[] baseRoot;
         private final long targetHeight;
         private final byte[] stateRoot;
+        /**
+         * Immutable once prepared and shared by reference with any chained child (ADR-069 D3): closing drops this
+         * reference and never clears the map, so a child keeps reading it.
+         */
         private Map<ByteKey, Mutation> mutations;
+        /** This commit's own uncommitted parents' maps, nearest first (ADR-069 D3). */
+        private final List<Map<ByteKey, Mutation>> ancestors;
         private final int mutationCount;
         private long accessStamp;
         private boolean staged;
@@ -520,14 +624,30 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
 
         private MpfPreparedCommit(long baseHeight, byte[] baseRoot, long targetHeight,
                                   byte[] stateRoot, Map<ByteKey, Mutation> mutations,
-                                  long accessStamp) {
+                                  List<Map<ByteKey, Mutation>> ancestors, long accessStamp) {
             this.baseHeight = baseHeight;
             this.baseRoot = baseRoot.clone();
             this.targetHeight = targetHeight;
             this.stateRoot = stateRoot.clone();
-            this.mutations = mutations;
+            this.mutations = Collections.unmodifiableMap(mutations);
+            this.ancestors = ancestors;
             this.mutationCount = mutations.size();
             this.accessStamp = accessStamp;
+        }
+
+        private MpfAuthenticatedStateBackend owner() {
+            return MpfAuthenticatedStateBackend.this;
+        }
+
+        /** The layers a child reads below its own writes, nearest first; null once closed. */
+        private synchronized List<Map<ByteKey, Mutation>> layers() {
+            if (closed || mutations == null) {
+                return null;
+            }
+            List<Map<ByteKey, Mutation>> layers = new ArrayList<>(ancestors.size() + 1);
+            layers.add(mutations);
+            layers.addAll(ancestors);
+            return List.copyOf(layers);
         }
 
         @Override public StateCommitmentIdentity identity() { return identity; }
@@ -539,7 +659,7 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
         @Override public boolean staged() { return staged; }
 
         @Override
-        public void stage(WriteBatch batch) {
+        public synchronized void stage(WriteBatch batch) {
             Objects.requireNonNull(batch, "batch");
             if (closed || staged) {
                 throw new IllegalStateException("prepared MPF commit is already consumed");
@@ -563,13 +683,11 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
         }
 
         @Override
-        public void close() {
+        public synchronized void close() {
             if (!closed) {
                 closed = true;
-                if (mutations != null) {
-                    mutations.clear();
-                    mutations = null;
-                }
+                // ADR-069 D3: drop the reference only; a chained child may still read this map.
+                mutations = null;
                 if (accessStamp != 0) {
                     access.unlockRead(accessStamp);
                     accessStamp = 0;
@@ -580,15 +698,21 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
 
     private static final class OverlayNodeStore implements NodeStore {
         private final NodeStore durable;
+        private final List<Map<ByteKey, Mutation>> ancestors;
         private final LinkedHashMap<ByteKey, Mutation> mutations = new LinkedHashMap<>();
 
-        private OverlayNodeStore(NodeStore durable) {
+        private OverlayNodeStore(NodeStore durable, List<Map<ByteKey, Mutation>> ancestors) {
             this.durable = durable;
+            this.ancestors = ancestors;
         }
 
         @Override
         public byte[] get(byte[] key) {
-            Mutation mutation = mutations.get(new ByteKey(key));
+            ByteKey lookup = new ByteKey(key);
+            Mutation mutation = mutations.get(lookup);
+            for (int layer = 0; mutation == null && layer < ancestors.size(); layer++) {
+                mutation = ancestors.get(layer).get(lookup); // nearest uncommitted parent first (ADR-069 D3)
+            }
             if (mutation != null) {
                 return mutation.delete() ? null : mutation.value();
             }
