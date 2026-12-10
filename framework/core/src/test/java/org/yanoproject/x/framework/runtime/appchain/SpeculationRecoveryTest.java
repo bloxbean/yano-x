@@ -71,7 +71,7 @@ class SpeculationRecoveryTest {
     }
 
     private boolean aSignedOrRelayedAtHeightTwoViewZero(int sentBefore) {
-        boolean signed = cluster.sent.subList(sentBefore, cluster.sent.size()).stream().anyMatch(record ->
+        boolean signed = cluster.sentSince(sentBefore).stream().anyMatch(record ->
                 record.from() == A && cluster.heightOf(record.envelope()) == 2
                         && (ConsensusCodec.TOPIC_PROPOSE.equals(record.envelope().getTopic())
                         || ConsensusCodec.TOPIC_PREPARE.equals(record.envelope().getTopic())
@@ -193,7 +193,7 @@ class SpeculationRecoveryTest {
         cluster.machines[A].onEngine = () -> { };
         cluster.machines[A].engineSleepMs = 0;
         Thread.sleep(1_000);
-        assertThat(cluster.sent.subList(sentBefore, cluster.sent.size())).as("nothing signed while unhealthy")
+        assertThat(cluster.sentSince(sentBefore)).as("nothing signed while unhealthy")
                 .noneMatch(record -> record.from() == A);
         assertThat(PublicationRecord.read(cluster.ledgers.get(A), 2)).isPresent();
         cluster.healthy[A].set(true);

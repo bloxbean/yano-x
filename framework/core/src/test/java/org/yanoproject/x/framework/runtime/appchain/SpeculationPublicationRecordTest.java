@@ -94,7 +94,7 @@ class SpeculationPublicationRecordTest {
         cluster.engines[A].proposeTick();
         cluster.awaitAll("height 2 finalizes", 2);
 
-        List<AppBlock> afterRestart = cluster.sent.subList(before, cluster.sent.size()).stream()
+        List<AppBlock> afterRestart = cluster.sentSince(before).stream()
                 .filter(record -> record.from() == A
                         && ConsensusCodec.TOPIC_PROPOSE.equals(record.envelope().getTopic())
                         && cluster.heightOf(record.envelope()) == 2)
@@ -129,7 +129,7 @@ class SpeculationPublicationRecordTest {
         cluster.startTicking(40);
         await("view 1 installs on every member", 30_000,
                 () -> cluster.currentView(A) >= 1 && cluster.currentView(B) >= 1 && cluster.currentView(C) >= 1);
-        List<SpeculationCluster.Sent> since = List.copyOf(cluster.sent.subList(before, cluster.sent.size()));
+        List<SpeculationCluster.Sent> since = cluster.sentSince(before);
         assertThat(since).as("A signs nothing at height 2 in view 0").noneMatch(record -> record.from() == A
                 && (ConsensusCodec.TOPIC_PROPOSE.equals(record.envelope().getTopic())
                 || ConsensusCodec.TOPIC_PREPARE.equals(record.envelope().getTopic())));

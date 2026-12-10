@@ -283,14 +283,35 @@ final class SpeculationCluster implements AutoCloseable {
         pending.forEach(Runnable::run);
     }
 
-    /** Adds {@code count} messages from A to every member's pool, numbered from {@code first}. */
+    /**
+     * The expiry of every message {@link #fill} makes, fixed per cluster. A message's id covers its expiry, so with a
+     * wall-clock expiry two fills of the same index a second apart (a pool refilled after a restart) made two messages
+     * with one sender seq: the followers kept the stale copy, which this harness never purges (the runtime's
+     * finalized callback does), and their pools never drained.
+     */
+    private final long fillExpiresAt = System.currentTimeMillis() / 1_000 + 600;
+
+    /**
+     * Adds {@code count} messages from A to every member's pool, numbered from {@code first}. The same index is always
+     * the same message.
+     */
     void fill(int first, int count) {
         for (int index = first; index < first + count; index++) {
-            AppMessage message = message(signers.get(A), "m" + index, index);
+            AppMessage message = signed(signers.get(A), "orders", ("m" + index).getBytes(StandardCharsets.UTF_8),
+                    index, fillExpiresAt);
             for (AppMsgPool pool : pools) {
                 pool.add(message);
             }
         }
+    }
+
+    /**
+     * The sends from index {@code from} on, as a snapshot. The engines keep appending to {@link #sent} on their own
+     * threads, so a live sub-list view of it throws {@link java.util.ConcurrentModificationException} once one does.
+     */
+    List<Sent> sentSince(int from) {
+        List<Sent> snapshot = List.copyOf(sent);
+        return snapshot.subList(Math.min(from, snapshot.size()), snapshot.size());
     }
 
     long heightOf(AppMessage envelope) {
