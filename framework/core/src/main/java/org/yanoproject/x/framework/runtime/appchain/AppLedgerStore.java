@@ -32,6 +32,7 @@ import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeProofLookup;
 import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1;
 import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRootV1;
 import org.yanoproject.x.framework.api.appchain.state.AuthenticatedStateBackend;
+import org.yanoproject.x.framework.api.appchain.state.CandidateState;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentIdentity;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentProfiles;
 import org.yanoproject.x.framework.api.appchain.state.StateProof;
@@ -139,6 +140,8 @@ public final class AppLedgerStore implements AutoCloseable {
     private final SharedRocksDbJmtStore jmtStore;
     private final StateCommitmentIdentity stateCommitmentIdentity;
     private final AuthenticatedStateBackend stateBackend;
+    /** The node's parallel-execution pool (ADR-067 D11), as selected by {@link #useParallelExecution}. */
+    private volatile ParallelExecution parallelExecution = ParallelExecution.SERIAL;
     private final StateCommitFaultInjector stateCommitFaults;
     private final Logger log;
     /** The last committed height whose block root was resolved; see {@link #committedStateRoot(long)}. */
@@ -259,9 +262,33 @@ public final class AppLedgerStore implements AutoCloseable {
      */
     void useParallelExecution(ParallelExecution parallel) {
         Objects.requireNonNull(parallel, "parallel");
+        this.parallelExecution = parallel;
         if (stateBackend instanceof MpfAuthenticatedStateBackend mpf) {
             mpf.useParallelExecution(parallel);
         }
+    }
+
+    /** The node's parallel-execution pool selected for this ledger ({@link ParallelExecution#SERIAL} by default). */
+    ParallelExecution parallelExecution() {
+        return parallelExecution;
+    }
+
+    /**
+     * Whether this ledger's candidates serve concurrent reads to the ADR-067 executor (D2 condition 3, D6): the MPF
+     * profile with a parallel pool ({@code threads > 0}). The ClassicJmt backend cannot.
+     */
+    boolean supportsParallelExecutor() {
+        return stateBackend instanceof MpfAuthenticatedStateBackend && parallelExecution.enabled();
+    }
+
+    /**
+     * A candidate on the explicit serial path (ADR-067 D7, D8: {@code threads = 0}, so the per-key flush and no
+     * read-ahead), whatever pool the ledger uses. Other profiles have no parallel path and open their usual candidate.
+     */
+    CandidateState beginSerialCandidate(long baseHeight, byte[] baseRoot, long targetHeight) {
+        return stateBackend instanceof MpfAuthenticatedStateBackend mpf
+                ? mpf.beginCandidate(baseHeight, baseRoot, targetHeight, ParallelExecution.SERIAL)
+                : stateBackend.beginCandidate(baseHeight, baseRoot, targetHeight);
     }
 
     /** Whether this ledger's candidates read ahead on {@code prefetch} (ADR-067 D6): MPF with {@code threads > 0}. */
