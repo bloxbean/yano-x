@@ -336,6 +336,82 @@ class AppPeerClientLifecycleTest {
         }
     }
 
+    /**
+     * Reconnect replay (Fable/Codex, run 7): the newest priority envelopes that fit the count and the lane's byte
+     * budget are re-offered oldest first, so a round's proposal reaches the peer ahead of its prepare and commit.
+     */
+    @Test
+    void reconnectReplaysPriorityEnvelopesOldestFirstWithinTheLanesByteBudget() throws Exception {
+        AppMessage propose = message(201, "~consensus/propose", new byte[2_000]);
+        AppMessage prepare = message(202, "~consensus/prepare", new byte[100]);
+        AppMessage commit = message(203, "~consensus/commit", new byte[100]);
+        for (long budget : new long[]{1 << 20, prepare.getSize() + commit.getSize() + 10L}) {
+            CapturingTransportFactory factory = new CapturingTransportFactory();
+            AppPeerClient client = new AppPeerClient(new AppChainConfig.AppPeer("127.0.0.1", 3001), 42,
+                    AppMsgSubmissionConfig.builder().chainIds(Set.of("c1")).maxPendingMessages(100)
+                            .maxPendingPriorityMessages(100).maxPendingPriorityBytes(budget)
+                            .priority(message -> AppChainSystemTopics.isPriorityDiffusion(message.getTopic()))
+                            .build(),
+                    null, LOG, factory, () -> { }, () -> { });
+            try {
+                client.ensureConnected();
+                negotiate(factory);
+                client.enqueue(propose);
+                client.enqueue(prepare);
+                client.enqueue(commit);
+
+                reconnect(factory);
+
+                List<String> replayed = priorityTopics(factory.appMsgAgent);
+                if (budget > (1 << 19)) {
+                    assertThat(replayed).as("the proposal precedes its votes")
+                            .containsExactly("~consensus/propose", "~consensus/prepare", "~consensus/commit");
+                } else {
+                    assertThat(replayed).as("the newest that fit the byte budget, oldest first")
+                            .containsExactly("~consensus/prepare", "~consensus/commit");
+                }
+            } finally {
+                client.shutdown();
+            }
+        }
+        assertThat(AppPeerClient.replayedPriority(List.of(propose, prepare, commit), 0))
+                .containsExactly(propose, prepare, commit);
+    }
+
+    /** Run 7: the dedicated hold-back shares the replay cache's byte bound (64 MiB), as in run 6. */
+    @Test
+    void theHoldBackSharesTheReplayCachesByteBound() {
+        CapturingTransportFactory factory = new CapturingTransportFactory();
+        AppPeerClient client = client(factory, () -> { });
+        client.agentQueueLimit = 1;
+        try {
+            client.ensureConnected();
+            negotiate(factory);
+            int size = message(0, 60_000).getSize();
+            int fit = (int) (AppPeerClient.REPLAY_QUEUE_MAX_BYTES / size);
+            for (int i = 0; i < fit + 50; i++) {
+                client.enqueue(message(i, 60_000));
+            }
+            AppPeerLink.QueueStatus queues = client.queueStatus();
+            assertThat(queues.replayQueue()).isEqualTo(fit);
+            assertThat(queues.heldBack()).as("held-back messages are cached messages: the same 64 MiB")
+                    .isLessThanOrEqualTo(fit).isGreaterThan(fit - 2);
+            assertThat(queues.agentQueue()).isOne();
+        } finally {
+            client.shutdown();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<String> priorityTopics(AppMsgSubmissionAgent agent) throws Exception {
+        var field = AppMsgSubmissionAgent.class.getDeclaredField("pendingPriority");
+        field.setAccessible(true);
+        synchronized (agent) {
+            return ((java.util.Map<Object, AppMessage>) field.get(agent)).values().stream()
+                    .map(AppMessage::getTopic).toList();
+        }
+    }
+
     /** The agent's ordinary lane (the gossip Yaci keeps priority and ordinary lanes apart). */
     @SuppressWarnings("unchecked")
     private static java.util.Map<Object, AppMessage> agentQueue(AppMsgSubmissionAgent agent) throws Exception {
