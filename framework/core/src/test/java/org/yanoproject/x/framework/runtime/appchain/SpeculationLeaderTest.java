@@ -78,13 +78,16 @@ class SpeculationLeaderTest {
     }
 
     /**
-     * T3 timing: a build stub that sleeps 800 ms on the lane does not delay the leader's commit vote for N; on the
-     * engine thread it would. The members' executions do not sleep.
+     * T3 timing: a build stub that sleeps 800 ms does not delay the leader's commit vote for N, because it runs on
+     * the lane; on the engine thread it would.
      */
     @Test
     void theLeadersCommitVoteIsNotDelayedByTheBuild() throws Exception {
         cluster("leader").start();
+        // Every execution on A takes 800 ms, wherever it runs: on the lane, the build overlaps N's votes; on the
+        // engine thread it would delay them. The members' executions do not sleep.
         cluster.machines[A].laneSleepMs = 800;
+        cluster.machines[A].engineSleepMs = 800;
         cluster.fill(1, 20);
         cluster.engines[A].proposeTick();
         cluster.awaitAll("two heights finalize", 2);

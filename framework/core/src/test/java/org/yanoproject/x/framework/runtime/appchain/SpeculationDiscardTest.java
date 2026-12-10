@@ -39,8 +39,8 @@ class SpeculationDiscardTest {
     void tearDown() throws Exception {
         if (cluster != null) {
             cluster.close();
-            cluster.assertEveryBatchClosed();
             cluster.assertOneExecutionAtATime();
+            cluster.assertEveryBatchClosed();
             cluster.assertChildrenClosedAfterTheirParents(A);
             cluster.assertVotesAttestCommittedParents();
         }
@@ -207,6 +207,49 @@ class SpeculationDiscardTest {
         assertThat(prunedAt.get()).isGreaterThan(discardRequested);
         assertThat(cluster.metrics(A).discardedCount("catch-up")).isEqualTo(1);
         cluster.machines[A].laneSleepMs = 0;
+        cluster.sameChain();
+    }
+
+    /**
+     * T4 and I12 (D3a rules 2 and 3): a speculation discarded before the lane ever started it still releases its
+     * chained candidate's read stamp, which the engine opened: a prune queued after the discard completes. The lane
+     * is held busy, so the child's task waits in its queue when catch-up discards it.
+     */
+    @Test
+    void aChildDiscardedBeforeTheLaneStartedReleasesItsStamp() throws Exception {
+        leaderCluster(10_000);
+        cluster.dropRule = (from, to, envelope) -> to == A && cluster.heightOf(envelope) == 1;
+        java.lang.reflect.Field laneField = AppChainEngine.class.getDeclaredField("lane");
+        laneField.setAccessible(true);
+        java.util.concurrent.ExecutorService lane =
+                (java.util.concurrent.ExecutorService) laneField.get(cluster.engines[A]);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        lane.execute(() -> {
+            try {
+                release.await();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        cluster.fill(1, 30);
+        cluster.engines[A].proposeTick();
+        await("A holds a queued child", () -> (Long) cluster.engines[A].speculationStatus().get("attempts") == 1
+                && ((Map<?, ?>) cluster.engines[A].speculationStatus().get("barrier")).isEmpty());
+        await("B and C finalize height 1", () -> cluster.engines[B].tipHeight() == 1
+                && cluster.engines[C].tipHeight() == 1);
+        cluster.engines[A].onCertifiedBlocks(List.of(AppBlockCodec.serialize(
+                cluster.ledgers.get(B).block(1).orElseThrow())));
+        await("A catches up", () -> cluster.engines[A].tipHeight() == 1);
+        assertThat(cluster.metrics(A).discardedCount("catch-up")).isEqualTo(1);
+        assertThat(cluster.machines[A].laneExecutions.get()).as("the child never executed").isZero();
+        MpfAuthenticatedStateBackend backend =
+                (MpfAuthenticatedStateBackend) cluster.ledgers.get(A).stateBackend();
+        CompletableFuture<Integer> prune = CompletableFuture.supplyAsync(() -> backend.pruneBefore(1));
+        try {
+            prune.get(5, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+        }
         cluster.sameChain();
     }
 
