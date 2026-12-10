@@ -41,7 +41,7 @@ class CompactProposalClusterTest {
 
     private SpeculationCluster cluster;
     private final long expiresAt = System.currentTimeMillis() / 1_000 + 600;
-    private final AtomicLong forgedSequence = new AtomicLong(900_000);
+    private final AtomicLong injectedSequence = new AtomicLong(900_000);
 
     @AfterEach
     void tearDown() throws Exception {
@@ -187,9 +187,9 @@ class CompactProposalClusterTest {
                 cluster.blockMaxBytes);
         byte[] request = CompactProposalCodec.encodeNeedFull(
                 new CompactProposalCodec.NeedFull(1, 0, compact.blockHash()));
-        cluster.engines[A].onConsensusMessage(forged(B, NEED_FULL, request));
-        cluster.engines[A].onConsensusMessage(forged(C, NEED_FULL, request));
-        cluster.engines[A].onConsensusMessage(forged(B, NEED_FULL, request));
+        cluster.engines[A].onConsensusMessage(injected(B, NEED_FULL, request));
+        cluster.engines[A].onConsensusMessage(injected(C, NEED_FULL, request));
+        cluster.engines[A].onConsensusMessage(injected(B, NEED_FULL, request));
         await("A answered", () -> compactStatus(A).get("needFullReceived").equals(3L));
         assertThat(sentBy(A, FULL)).as("one answer for three requests").hasSize(1);
         assertThat(compactStatus(A).get("needFullAnswered")).isEqualTo(1L);
@@ -242,7 +242,7 @@ class CompactProposalClusterTest {
         await("C waits for a body", () -> compactStatus(C).get("received").equals(1L));
         byte[] full = cluster.ledgers.get(A).metaBytes(AppLedgerStore.lockedValueKey(1));
         assertThat(full).isNotNull();
-        cluster.engines[C].onConsensusMessage(forged(A, FULL, full));
+        cluster.engines[C].onConsensusMessage(injected(A, FULL, full));
         cluster.awaitAll("height 1 finalizes", 1);
         assertThat(compactStatus(C).get("completedByFull")).isEqualTo(1L);
         assertThat(sentBy(C, NEED_FULL)).isEmpty();
@@ -272,7 +272,7 @@ class CompactProposalClusterTest {
                 other.view(), other.prevHash(), other.l1Slot(), other.l1BlockHash(), other.timestamp(),
                 AppBlockCodec.messagesRoot(other.messages()), other.stateRoot(), other.messages(), other.proposer(),
                 other.justification(), FinalityCert.empty());
-        cluster.engines[C].onConsensusMessage(forged(A, COMPACT, CompactProposalCodec.encode(other, m -> false)));
+        cluster.engines[C].onConsensusMessage(injected(A, COMPACT, CompactProposalCodec.encode(other, m -> false)));
         Thread.sleep(300);
         assertThat(compactStatus(C).get("received")).as("the second compact proposal was not rebuilt").isEqualTo(1L);
         cluster.pools[C].add(message(4));
@@ -669,8 +669,8 @@ class CompactProposalClusterTest {
         return cluster.signers.get(member);
     }
 
-    private AppMessage forged(int from, String topic, byte[] body) {
-        return SpeculationCluster.signed(signer(from), topic, body, forgedSequence.incrementAndGet());
+    private AppMessage injected(int from, String topic, byte[] body) {
+        return SpeculationCluster.signed(signer(from), topic, body, injectedSequence.incrementAndGet());
     }
 
     private List<AppMessage> sentBy(int member, String topic) {
