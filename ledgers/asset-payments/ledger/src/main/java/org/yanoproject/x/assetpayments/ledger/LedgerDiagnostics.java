@@ -43,14 +43,15 @@ final class LedgerDiagnostics {
     /** One executor attempt's diagnostics, held back until the runtime keeps the attempt. */
     private static final class Attempt {
         final long height;
-        final long id;
+        /** The attempt's identity: its executor attempt number, or the context of a verification replay. */
+        final Object id;
         final TreeMap<String, Long> counts = new TreeMap<>();
         final long[] latency = new long[3];
         final List<Runnable> events = new ArrayList<>();
         Map<String, Object> vaults;
         String domain;
 
-        Attempt(long height, long id) {
+        Attempt(long height, Object id) {
             this.height = height;
             this.id = id;
         }
@@ -70,12 +71,23 @@ final class LedgerDiagnostics {
      * diagnostics are published when the runtime keeps it, through the action this registers with {@code whenKept}.
      */
     synchronized void beginAttempt(long height, long attempt, Consumer<Runnable> whenKept) {
-        if (recording != null && recording.id == attempt) {
+        if (recording != null && recording.id instanceof Long same && same == attempt) {
             return; // the same attempt: its effect-result callbacks, then apply
         }
         Attempt started = new Attempt(height, attempt);
         recording = started;
         whenKept.accept(() -> publish(started));
+    }
+
+    /**
+     * ADR-067 D13 (P1): starts, or continues, recording an attempt that is never published: the runtime's
+     * verification-only replay of a block (its context, {@code replay}, identifies it across its callbacks).
+     */
+    synchronized void beginSuppressed(long height, Object replay) {
+        if (recording != null && recording.id == replay) {
+            return;
+        }
+        recording = new Attempt(height, replay);
     }
 
     /** The runtime kept {@code kept}: its diagnostics count as the attempt's height running, and its events run. */

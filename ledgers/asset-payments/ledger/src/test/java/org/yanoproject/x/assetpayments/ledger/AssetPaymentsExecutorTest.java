@@ -278,6 +278,26 @@ class AssetPaymentsExecutorTest {
         assertThat(parallel).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("outcome");
     }
 
+    /**
+     * D13 P1 (Codex review): the runtime's verification-only replay of a block publishes no diagnostics, neither
+     * counts nor WARN lines; the same block applied normally does.
+     */
+    @Test
+    void aVerificationReplayPublishesNoDiagnostics() {
+        ControlsFixture.Ledger ledger = funded(0, ALICE, BOB);
+        ledger.ledger.state.put(HexFormat.of().formatHex(AssetPaymentsContract.usedQueueMetaKey()),
+                PaymentsRecords.encodeU64s(Long.MAX_VALUE, Long.MAX_VALUE)); // the intent is dropped, with a WARN
+        List<Message> intent = List.of(ledger.chain.owner(ALICE, ledger.transfer(ALICE, USDM, BOB, 1)));
+        Map<String, Long> before = Map.copyOf(counters(ledger.ledger));
+        long events = machine(ledger.ledger).diagnosticEventsRun();
+        apply(ledger, intent, null, -1, true);
+        assertThat(counters(ledger.ledger)).isEqualTo(before);
+        assertThat(machine(ledger.ledger).diagnosticEventsRun()).isEqualTo(events);
+        apply(ledger, intent, null, -1, false);
+        assertThat(counters(ledger.ledger)).containsEntry("dropped.intent", 1L);
+        assertThat(machine(ledger.ledger).diagnosticEventsRun()).isEqualTo(events + 1);
+    }
+
     // ------------------------------------------------------------------ direct application
 
     private static void apply(ControlsFixture.Ledger ledger, List<Message> messages, ParallelExecutor executor) {
@@ -291,6 +311,11 @@ class AssetPaymentsExecutorTest {
      */
     private static void apply(ControlsFixture.Ledger ledger, List<Message> messages, ParallelExecutor executor,
                               int room) {
+        apply(ledger, messages, executor, room, false);
+    }
+
+    private static void apply(ControlsFixture.Ledger ledger, List<Message> messages, ParallelExecutor executor,
+                              int room, boolean verificationReplay) {
         PaymentsHarness harness = ledger.ledger;
         List<AppMessage> appMessages = new ArrayList<>();
         long sequence = 10_000;
@@ -317,6 +342,7 @@ class AssetPaymentsExecutorTest {
         AppBlockExecutionContext context = AppBlockExecutionContext.fromValidatedBlock(block)
                 .withOutcomes(buffer, harness.machine.id());
         if (executor != null) context = context.withParallelExecutor(executor);
+        if (verificationReplay) context = context.withVerificationReplay();
         TreeMap<String, byte[]> state = new TreeMap<>(harness.state);
         harness.machine.apply(context, writer(state), null);
     }

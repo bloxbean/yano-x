@@ -562,7 +562,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     @Override
     public void apply(AppBlockExecutionContext context, AppStateWriter writer, AppEffectEmitter effects) {
         AppBlock block = context.block();
-        AssetPaymentsParallelDriver.beginDiagnostics(diagnostics, context, settings.componentId().isEmpty());
+        AssetPaymentsParallelDriver.beginDiagnostics(diagnostics, context, block.height(),
+                settings.componentId().isEmpty());
         AssetAccounts.Store state = StagedStore.over(writer);
         ensureGenesis(state, block);
         // ADR-059 D14 (r28): the sweep budget comes from the full block, which a component's routed view keeps, so
@@ -2113,7 +2114,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
         if (!SettlementBatchV1.EFFECT_TYPE.equals(result.type())) return;
         long sequence = SettlementBatchV1.sequenceOf(result.scope());
         if (sequence < 0) return;
-        AssetPaymentsParallelDriver.beginDiagnostics(diagnostics, context, settings.componentId().isEmpty());
+        AssetPaymentsParallelDriver.beginDiagnostics(diagnostics, context, context.block().height(),
+                settings.componentId().isEmpty());
         AssetAccounts.Store state = StagedStore.over(writer);
         StagedStore staged = new StagedStore(StagedStore.guarded(state));
         try {

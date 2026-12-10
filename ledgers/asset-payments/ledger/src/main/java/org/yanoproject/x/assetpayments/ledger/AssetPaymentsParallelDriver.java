@@ -82,8 +82,12 @@ final class AssetPaymentsParallelDriver {
      * ADR-067 D13 (P1): starts this attempt's diagnostics. An executor attempt's are buffered until the runtime keeps
      * it; every other attempt records as before.
      */
-    static void beginDiagnostics(LedgerDiagnostics diagnostics, AppBlockExecutionContext context, boolean standalone) {
-        long height = context.block().height();
+    static void beginDiagnostics(LedgerDiagnostics diagnostics, AppBlockExecutionContext context, long height,
+                                 boolean standalone) {
+        if (context.verificationReplay()) {
+            diagnostics.beginSuppressed(height, context); // a verification replay publishes nothing
+            return;
+        }
         Optional<ParallelExecutor> executor = executor(context, standalone);
         if (executor.isPresent()) {
             diagnostics.beginAttempt(height, executor.get().attempt(), executor.get()::onAttemptKept);
