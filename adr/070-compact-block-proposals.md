@@ -1,7 +1,7 @@
 # ADR-070 — Compact block proposals: send message IDs, not bodies
 
-- **Status:** Proposed (2026-12-11, r2). Design only; no production code. r2 answers the r1 review; see the
-  revision history.
+- **Status:** Proposed (2026-12-11, r3). r2 answers the r1 review; r3 records the first release as built
+  (`feat/adr-070-compact-proposals`, §17); see the revision history.
 - **Builds on:** ADR-060 (app-message gossip throughput and the protocol-100 priority lane), ADR-068 (a recovered
   value keeps its block identity; `~consensus/repropose`; the D11 size bounds), ADR-069 (pipelined execution: the
   publication record, early announcement and member pre-execution), ADR-036 (certified view change).
@@ -765,6 +765,24 @@ reported, not gated: run 7 suggests execution and gossip also limit it.
 - **Yaci** `0.5.0-pre18-gossip-31cf9ff-SNAPSHOT` (`AppMessage`, the protocol-100 agents), and Yaci ADR 0019 as
   summarized in ADR-060.
 
+## 17. As built: the first release (r3)
+
+The first release (M1, M2, M3 and the M4 parts listed here) is on `feat/adr-070-compact-proposals`. It follows D2–D6,
+D8–D11, D13 and D14, with these deviations:
+
+- **W is an integer percent.** The setting is `block.compact.gossip-wait-percent` (0–100, default 25), because the
+  property registry has no fractional type. The D13 names were illustrative.
+- **No need-full for a #155-held block until its release.** A member holding a compact proposal for `tip + 2` does
+  not send need-full while it is held (D11). After the parent commits, the released proposal is rebuilt and the
+  normal wait W and need-full apply. The proposer side already answers need-full for `tip + 2` from its publication
+  record.
+- **The W overlap for held blocks is deferred to V3.** A held compact block is rebuilt from the pool, and
+  pre-executed, only when the pool already holds every body; the gossip wait does not yet run during the hold (§8).
+  V3 measures whether it is needed.
+- **need-full is not answered after commit.** The proposer answers only while the height is open or held
+  (`tip + 1`, `tip + 2`). A member that asks after the quorum has committed recovers through catch-up (protocol 103),
+  as a lagging member does today.
+
 ## Revision history
 
 - **r1** (2026-12-11): initial proposal.
@@ -784,3 +802,6 @@ reported, not gated: run 7 suggests execution and gossip also limit it.
   the answer (D11, §8); the D11 reserve is judged on the rebuilt size (D4, T14 new case); the rollout switches only
   after every node reports the new build, and older relays drop large compact proposals (§9); §14's per-link note kept
   as a neutral performance note; new Q10.
+- **r3** (2026-12-11): §17 records the first release as built: W as an integer percent, no need-full for a
+  #155-held block until its release, the W overlap for held blocks deferred to V3, and need-full not answered after
+  commit (catch-up covers it).
