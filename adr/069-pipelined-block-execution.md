@@ -315,6 +315,10 @@ Speculation starts only when all of these hold:
 `N.timestamp + 1,000 ms`. Real gains need a low explicit value, such as run 6's `on250` (250 ms). The user guide says
 so (M4).
 
+**r9: fast-commit start barrier.** The leader speculates only while the mean proposal-to-commit time of its own last
+8 rounds exceeds the mean lane-path build time (selection plus lane execution; until measured, 2× the serial build),
+counted as `speculation.barrier{fast-commit}`. Documented operating rule: keep `off` on low-latency clusters.
+
 **Depth is 1.** A leader speculates only on the open round, never on a speculative block. D3's operation is written
 so that longer parent chains remain possible (Q5, answered).
 
@@ -1016,7 +1020,7 @@ outstanding. If that rule is bypassed, members' vote locks still keep it safe, a
 
 ### D11. Observability
 
-Engine status and metrics carry these counters:
+Engine status and metrics carry these counters (r9: `.barrier{fast-commit}` counts the D2 start barrier):
 
 - `speculation.built`, `.announced`, `.published`, `.discarded{reason}`, `.barrier{reason}` (including `lock`),
   `.cache.hit`, `.cache.miss`, `.divergence`, `.votes.buffered`, `.votes.replayed` and `.lane.waitMs`;
@@ -1518,3 +1522,6 @@ state size drifts across phases (run-6 problem 2).
     - Codex 4 (custom-sequencer hold occupancy): liveness only, a faulty member, and custom modes are barred from
       speculation.
   - **T12 (Codex 5):** the member restart now really holds a pre-execution.
+- **r9 (2026-12-11; WAN run 7: `leader` slowed a low-latency cluster, Fable's option (b)):** IDs stable. D2 gains the
+  `fast-commit` start barrier: the leader speculates only when the commit round-trip exceeds the lane build time
+  (D11 counts it). Documented operating rule: keep `off` on low-latency clusters.
