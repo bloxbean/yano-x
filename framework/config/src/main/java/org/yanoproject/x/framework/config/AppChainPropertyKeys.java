@@ -50,6 +50,13 @@ public final class AppChainPropertyKeys {
      * {@code off}, {@code shadow}, {@code leader} or {@code full}.
      */
     public static final String BLOCK_SPECULATION = "yano.app-chain.block.speculation";
+    /**
+     * ADR-070 D13: the format this node's proposals take when it leads; node-local: {@code full} (default) or
+     * {@code compact}. Every node accepts both; switch to {@code compact} only once every node runs a build with it.
+     */
+    public static final String BLOCK_PROPOSAL_FORMAT = "yano.app-chain.block.proposal-format";
+    /** ADR-070 D8: how long a member waits for gossip before it asks for a full proposal, in % of the round timeout. */
+    public static final String BLOCK_COMPACT_GOSSIP_WAIT_PERCENT = "yano.app-chain.block.compact.gossip-wait-percent";
     /** Primary block-size cap in bytes (serialized block/proposal). */
     public static final String BLOCK_MAX_BYTES = "yano.app-chain.block.max-bytes";
     /** Built-in state machine id; default "ordered-log". */

@@ -277,6 +277,15 @@ public final class AppChainPropertyRegistry {
                         + "leader (publish the speculative result when exact) or full (leader, plus early "
                         + "announcement and member pre-execution; refused with a backward-skew bound; keep one "
                         + "leader member per chain); needs block.propose-on-commit"));
+        definitions.add(enumerated(AppChainPropertyKeys.BLOCK_PROPOSAL_FORMAT, "full",
+                Set.of("full", "compact"), PropertyScope.NODE_LOCAL, ChangePolicy.RESTART_REQUIRED,
+                "Proposal format when this node leads (ADR-070): full, or compact (header, ordered message ids and "
+                        + "inline leader-built inputs; members rebuild from their pools). Every node accepts both; "
+                        + "switch to compact only after every node runs a build that accepts it"));
+        definitions.add(bounded(AppChainPropertyKeys.BLOCK_COMPACT_GOSSIP_WAIT_PERCENT, PropertyType.INTEGER,
+                "25", 0L, 100L, PropertyScope.NODE_LOCAL, ChangePolicy.RESTART_REQUIRED,
+                "How long a member rebuilding a compact proposal waits for gossip before it asks the proposer for "
+                        + "the full proposal, in percent of the round timeout (ADR-070 D8)"));
         definitions.add(bounded(AppChainPropertyKeys.BLOCK_MAX_MESSAGES,
                 PropertyType.INTEGER, Integer.toString(AppChainConfig.DEFAULT_MAX_BLOCK_MESSAGES),
                 null, (long) AppChainConfig.MAX_BLOCK_MESSAGES,

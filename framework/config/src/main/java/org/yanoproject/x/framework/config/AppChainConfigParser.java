@@ -31,13 +31,14 @@ public final class AppChainConfigParser {
             "retention.keep-blocks", "pool.max-messages",
             "message.enforce-sender-seq", "pool.local-submit-limit-percent",
             "message.resequence.max-attempts", "message.resequence.max-per-commit",
-            "block.propose-on-commit", "block.min-interval-ms", "block.speculation");
+            "block.propose-on-commit", "block.min-interval-ms", "block.speculation",
+            "block.proposal-format", "block.compact.gossip-wait-percent");
 
     /** Node-local framework keys the runtime reads from its forwarded settings (ADR 008.1.1 I1.2b). */
     private static final Set<String> FORWARDED_FRAMEWORK_SUFFIXES = Set.of(
             "pool.local-submit-limit-percent", "message.resequence.max-attempts",
             "message.resequence.max-per-commit", "block.propose-on-commit", "block.min-interval-ms",
-            "block.speculation");
+            "block.speculation", "block.proposal-format", "block.compact.gossip-wait-percent");
 
     /**
      * Chain-wide script-anchor profile (ADR-059 framework additions 3 and 5): read by every

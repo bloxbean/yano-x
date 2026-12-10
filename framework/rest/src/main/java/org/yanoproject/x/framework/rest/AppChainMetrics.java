@@ -79,6 +79,14 @@ import java.util.concurrent.TimeUnit;
  *   yano_appchain_speculation_preexecution_{attempts,built,hit,miss,none,mismatch}_total{chain} (ADR-069 D6c)
  *   yano_appchain_speculation_preexecution_barrier_total{chain,reason} function counter (ADR-069 D6, D4)
  *   yano_appchain_speculation_votes_{buffered,replayed}_total{chain} function counters (ADR-069 D6b)
+ *   yano_appchain_compact_{received,rebuilt,bodies_missing,bodies_missing_bytes,bodies_arrived_during_wait,
+ *       auth_digest_mismatches,need_full_sent,completed_by_full,prepares,sent,format_fallbacks,
+ *       egress_compact_bytes,egress_prefilled_bytes,egress_need_full_bytes,need_full_received,
+ *       need_full_answered}_total{chain} function counters (ADR-070 D14)
+ *   yano_appchain_compact_{rebuild,proposal_to_prepare}_milliseconds_total{chain} function counters (ADR-070 D14)
+ *   yano_appchain_compact_rejected_total{chain,reason} function counter (ADR-070 D3, D4)
+ *   yano_appchain_compact_early_votes_{buffered,replayed}_total{chain} function counters (ADR-070 D4)
+ *   yano_appchain_compact_last_block_{bodies_missing,rebuild_milliseconds}{chain} gauges (ADR-070 D14, per block)
  * </pre>
  *
  * Status-backed gauges read ONE memoized {@code status()} snapshot (~1s TTL)
@@ -293,6 +301,7 @@ public class AppChainMetrics {
                 .description("Messages this node accepted that are not final, expired or dropped yet")
                 .register(registry);
         registerSpeculationMetrics(chain, snapshot);
+        registerCompactProposalMetrics(chain, snapshot);
         registerAdmissionCounter(chain, snapshot, "rejected", "admissionRejections", "APPLICATION_REJECTED");
         registerAdmissionCounter(chain, snapshot, "unavailable", "admissionUnavailable", "CALLBACK_FAILED");
         registerAdmissionCounter(chain, snapshot, "unavailable", "admissionUnavailable", "STATE_UNAVAILABLE");
@@ -437,6 +446,64 @@ public class AppChainMetrics {
                 .description("Outstanding publication records; a leader is not downgraded while any exist")
                 .register(registry);
     }
+
+    /** ADR-070 D14: the compact-proposal counters, from {@code status.sequencer.compactProposals}. */
+    private void registerCompactProposalMetrics(String chain, StatusSnapshot snapshot) {
+        Map<String, String> counters = new java.util.LinkedHashMap<>();
+        counters.put("received", "received");
+        counters.put("rebuilt", "rebuilt");
+        counters.put("bodies.missing", "bodiesMissing");
+        counters.put("bodies.missing.bytes", "bodiesMissingBytes");
+        counters.put("bodies.arrived.during.wait", "bodiesArrivedDuringWait");
+        counters.put("auth.digest.mismatches", "authDigestMismatches");
+        counters.put("need.full.sent", "needFullSent");
+        counters.put("completed.by.full", "completedByFull");
+        counters.put("prepares", "prepares");
+        counters.put("sent", "sent");
+        counters.put("format.fallbacks", "formatFallbacks");
+        counters.put("egress.compact.bytes", "egressCompactBytes");
+        counters.put("egress.prefilled.bytes", "egressPrefilledBytes");
+        counters.put("egress.need.full.bytes", "egressNeedFullBytes");
+        counters.put("need.full.received", "needFullReceived");
+        counters.put("need.full.answered", "needFullAnswered");
+        counters.put("rebuild.milliseconds", "rebuildMs");
+        counters.put("proposal.to.prepare.milliseconds", "proposalToPrepareMs");
+        counters.forEach((name, key) -> FunctionCounter.builder("yano.appchain.compact." + name, snapshot,
+                        s -> s.compact(key))
+                .tag("chain", chain)
+                .description("Compact block proposals (ADR-070 D14): " + key)
+                .register(registry));
+        for (String reason : COMPACT_REJECTION_REASONS) {
+            FunctionCounter.builder("yano.appchain.compact.rejected", snapshot,
+                            s -> s.compactNested("rejected", reason))
+                    .tag("chain", chain)
+                    .tag("reason", reason)
+                    .description("Compact proposals not voted on, by reason (ADR-070 D3, D4)")
+                    .register(registry);
+        }
+        for (String key : List.of("buffered", "replayed")) {
+            FunctionCounter.builder("yano.appchain.compact.early.votes." + key, snapshot,
+                            s -> s.compactNested("earlyVotes", key))
+                    .tag("chain", chain)
+                    .description("Votes and prepared certificates for a block being rebuilt, " + key + " (ADR-070 D4)")
+                    .register(registry);
+        }
+        Gauge.builder("yano.appchain.compact.last.block.bodies.missing", snapshot,
+                        s -> s.compactNested("lastBlock", "bodiesMissing"))
+                .tag("chain", chain)
+                .description("Bodies missing after the pool lookup, for the last compact proposal (ADR-070 D14)")
+                .register(registry);
+        Gauge.builder("yano.appchain.compact.last.block.rebuild.milliseconds", snapshot,
+                        s -> s.compactNested("lastBlock", "rebuildMs"))
+                .tag("chain", chain)
+                .description("Compact proposal to rebuilt, for the last block (ADR-070 D14)")
+                .register(registry);
+    }
+
+    /** ADR-070: the rejection reasons the engine reports; any other stays in status only. */
+    static final List<String> COMPACT_REJECTION_REASONS = List.of("size", "decode", "profile", "sender", "view",
+            "leader", "prev-hash", "context", "justification", "prepared-value", "timestamp", "messages-root",
+            "prefilled-id", "fresh-limit", "judged");
 
     private void registerAdmissionCounter(String chain, StatusSnapshot snapshot,
                                           String outcome, String statusKey, String code) {
@@ -728,6 +795,20 @@ public class AppChainMetrics {
 
         double speculation(String key) {
             return speculationValue(key) instanceof Number number ? number.doubleValue() : 0d;
+        }
+
+        Object compactValue(String key) {
+            return get().get("sequencer") instanceof Map<?, ?> sequencer
+                    && sequencer.get("compactProposals") instanceof Map<?, ?> compact ? compact.get(key) : null;
+        }
+
+        double compact(String key) {
+            return compactValue(key) instanceof Number number ? number.doubleValue() : 0d;
+        }
+
+        double compactNested(String group, String key) {
+            return compactValue(group) instanceof Map<?, ?> values && values.get(key) instanceof Number n
+                    ? n.doubleValue() : 0d;
         }
 
         double speculationNested(String group, String key) {
