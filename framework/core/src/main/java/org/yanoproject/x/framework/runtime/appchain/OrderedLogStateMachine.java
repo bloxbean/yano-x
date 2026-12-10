@@ -39,6 +39,15 @@ public final class OrderedLogStateMachine implements AppStateMachine {
         return ID;
     }
 
+    /**
+     * ADR-069 D9: the ordered log reads state only through the writer it is handed and keeps no instance state
+     * (its kernel is a stateless constant).
+     */
+    @Override
+    public boolean speculativeExecution() {
+        return true;
+    }
+
     @Override
     public AppCapabilityManifest capabilityManifest() {
         FinalizedMessageIndex.Config config = FinalizedMessageIndex.Config.allMessages();

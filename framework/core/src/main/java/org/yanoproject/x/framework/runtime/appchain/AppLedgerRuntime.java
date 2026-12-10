@@ -1100,6 +1100,11 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             }
 
             @Override
+            public boolean speculativeExecution() {
+                return delegate.speculativeExecution();
+            }
+
+            @Override
             public int requiredEffectsPerBlock() {
                 return delegate.requiredEffectsPerBlock();
             }

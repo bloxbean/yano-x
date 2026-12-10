@@ -219,6 +219,25 @@ public interface AppStateMachine {
         return 0;
     }
 
+    /**
+     * ADR-069 D9: whether a node may execute a block of this machine speculatively, on a candidate chained on its
+     * uncommitted parent, and keep the result when its inputs turn out to be exactly the serial ones. A machine that
+     * returns true declares two things about {@link #apply}:
+     *
+     * <ul>
+     *   <li>it reads state only through the writer and the execution context it is handed;</li>
+     *   <li>it carries no instance state from one call to the next that a discarded execution could leave
+     *       behind.</li>
+     * </ul>
+     *
+     * <p>False by default. The value is node-local behaviour, not consensus: it is not part of
+     * {@link #capabilityManifest()} or of any digest, and a node that speculates signs exactly what it would sign
+     * without speculation. Composites and execution-backed machines stay false (ADR-067 D15).</p>
+     */
+    default boolean speculativeExecution() {
+        return false;
+    }
+
     /** Immutable application/composition discovery data; never used as mutable health state. */
     default AppCapabilityManifest capabilityManifest() {
         return AppCapabilityManifest.application(id());

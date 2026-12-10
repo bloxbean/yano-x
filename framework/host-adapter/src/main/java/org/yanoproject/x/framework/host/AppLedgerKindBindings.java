@@ -842,6 +842,12 @@ public final class AppLedgerKindBindings {
             return scope.call(delegate::retainsCustody);
         }
 
+        /** ADR-069 D9: the plugin's own declaration that its execution may be speculated. */
+        @Override
+        public boolean speculativeExecution() {
+            return scope.call(delegate::speculativeExecution);
+        }
+
         /** ADR-066 D8 item 5: the effects per block the plugin needs, checked against its component quota. */
         @Override
         public int requiredEffectsPerBlock() {
