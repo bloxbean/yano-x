@@ -1,0 +1,576 @@
+package org.yanoproject.x.framework.runtime.appchain;
+
+import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
+import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AuthScheme;
+import com.bloxbean.cardano.yaci.core.util.HexUtil;
+import org.rocksdb.WriteBatch;
+import org.slf4j.Logger;
+import org.yanoproject.x.framework.api.appchain.AppBlock;
+import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
+import org.yanoproject.x.framework.api.appchain.AppChainConfig;
+import org.yanoproject.x.framework.api.appchain.AppStateMachine;
+import org.yanoproject.x.framework.api.appchain.AppStateWriter;
+import org.yanoproject.x.framework.api.appchain.codec.AppBlockCodec;
+import org.yanoproject.x.framework.api.appchain.effects.AppEffectEmitter;
+import org.yanoproject.x.framework.api.appchain.sequencer.SequencerContext;
+import org.yanoproject.x.framework.api.appchain.sequencer.SequencerMode;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+
+/**
+ * ADR-069 M2 test cluster: three engines over an in-memory network that delivers every broadcast to the other two,
+ * unless a rule drops, holds or delays it. A (sorted first) is the fixed view-0 proposer, so B leads view 1 and C view
+ * 2. Every member's {@code block.speculation} can differ.
+ *
+ * <p>Instrumented for the M2 invariants: every signed send is recorded with the signer's durable tip at that moment
+ * (I1); the state machine counts concurrent executions per member (I6) and can sleep or diverge on the execution lane
+ * only; every native write batch is tracked, so a test can require that all are closed (I12) and see the order in
+ * which they closed (D3a).</p>
+ */
+final class SpeculationCluster implements AutoCloseable {
+    static final String CHAIN = "speculation-m2";
+    static final int A = 0;
+    static final int B = 1;
+    static final int C = 2;
+    static final String LANE_PREFIX = "app-chain-exec-";
+
+    /** One signed send, with the signer's durable tip and tip hash when it sent it. */
+    record Sent(int from, AppMessage envelope, long tipAtSend, byte[] tipHashAtSend, long nanos) {
+    }
+
+    /** A native write batch closed, in close order: its member, creation order and whether the lane created it. */
+    record Closed(int member, String thread, long createdOrder, boolean createdOnLane) {
+    }
+
+    @FunctionalInterface
+    interface Route {
+        boolean test(int from, int to, AppMessage envelope);
+    }
+
+    final Path directory;
+    final List<AppMessageSigner> signers = new ArrayList<>();
+    final List<AppLedgerStore> ledgers = new ArrayList<>(Arrays.asList(null, null, null));
+    final AppChainEngine[] engines = new AppChainEngine[3];
+    final AppMsgPool[] pools = new AppMsgPool[3];
+    final Machine[] machines = new Machine[3];
+    final List<Sent> sent = new CopyOnWriteArrayList<>();
+    final Set<String> members;
+    final List<Map<String, String>> settings = new ArrayList<>(List.of(new HashMap<>(), new HashMap<>(),
+            new HashMap<>()));
+    final AtomicLong sequence = new AtomicLong(1_000);
+    final AtomicLong[] clockOffset = {new AtomicLong(), new AtomicLong(), new AtomicLong()};
+    /** Members whose system-work probe reports pending work. */
+    final Set<Integer> systemWorkPending = ConcurrentHashMap.newKeySet();
+    /** Per member: fails its next commit (once) before the durable write. */
+    final Set<Integer> failNextCommit = ConcurrentHashMap.newKeySet();
+    /** Every native write batch the engines created, per member, in creation order. */
+    final List<List<TrackedBatch>> batches = List.of(new CopyOnWriteArrayList<>(), new CopyOnWriteArrayList<>(),
+            new CopyOnWriteArrayList<>());
+    final List<Closed> closeOrder = new CopyOnWriteArrayList<>();
+    /** Per member: height → nanoTime at which the block finalized there. */
+    final List<Map<Long, Long>> finalizedAt = List.of(new ConcurrentHashMap<>(), new ConcurrentHashMap<>(),
+            new ConcurrentHashMap<>());
+    volatile Route dropRule = (from, to, envelope) -> false;
+    /** Deliveries held back while this is true for them; {@link #releaseHeld()} delivers them in order. */
+    volatile Route holdRule = (from, to, envelope) -> false;
+    final List<Runnable> held = new CopyOnWriteArrayList<>();
+    volatile Consumer<Sent> onSend = ignored -> { };
+    long roundTimeoutMs = 10_000;
+    long blockIntervalMs = 2_000;
+    int maxBlockMessages = 10;
+    int threshold = 2;
+    java.util.function.UnaryOperator<AppChainConfig.Builder> configCustomizer = builder -> builder;
+    private final ScheduledExecutorService ticker = Executors.newSingleThreadScheduledExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "speculation-cluster-ticker");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final AtomicBoolean ticking = new AtomicBoolean();
+    long blockMaxBytes;
+
+    SpeculationCluster(Path directory) {
+        this.directory = directory;
+        List<AppMessageSigner> created = List.of(signer(91), signer(92), signer(93));
+        signers.addAll(created.stream().sorted((left, right) -> left.publicKeyHex().compareTo(right.publicKeyHex()))
+                .toList());
+        members = new HashSet<>(signers.stream().map(AppMessageSigner::publicKeyHex).toList());
+        for (int member = 0; member < 3; member++) {
+            machines[member] = new Machine(member);
+        }
+    }
+
+    /** Sets {@code key=value} on {@code members} (all three when none are named). */
+    SpeculationCluster set(String key, String value, int... on) {
+        for (int member : on.length == 0 ? new int[]{A, B, C} : on) {
+            settings.get(member).put(key, value);
+        }
+        return this;
+    }
+
+    void start() {
+        for (int member = 0; member < 3; member++) {
+            openLedger(member);
+            createEngine(member);
+        }
+    }
+
+    void openLedger(int member) {
+        int self = member;
+        ledgers.set(member, new AppLedgerStore(directory.resolve("ledger-" + member).toString(), mock(Logger.class),
+                TestStateCommitments.MPF, point -> {
+                    if (point == StateCommitFaultInjector.FaultPoint.BEFORE_DURABLE_WRITE
+                            && failNextCommit.remove(self)) {
+                        throw new IllegalStateException("injected commit failure");
+                    }
+                }));
+    }
+
+    void createEngine(int member) {
+        AppMessageSigner self = signers.get(member);
+        AppChainConfig config = configCustomizer.apply(AppChainConfig.builder(CHAIN)
+                        .signingKeyHex(HexUtil.encodeHexString(seed(seedOf(self))))
+                        .memberKeysHex(members)
+                        .proposerKeyHex(signers.get(A).publicKeyHex())
+                        .threshold(threshold)
+                        .blockIntervalMs(blockIntervalMs)
+                        .pluginSettings(new HashMap<>(settings.get(member)))
+                        .stateCommitmentIdentity(TestStateCommitments.MPF))
+                .build();
+        blockMaxBytes = config.blockMaxBytes();
+        pools[member] = new AppMsgPool(1_000);
+        engines[member] = new AppChainEngine(config, ledgers.get(member), pools[member], machines[member], self,
+                new MemberGroup(members, threshold), new FixedMode(), roundTimeoutMs, maxBlockMessages,
+                config.blockMaxBytes(), (topic, body) -> {
+                    AppMessage envelope = signed(self, topic, body, sequence.incrementAndGet());
+                    sent(member, envelope);
+                    return envelope;
+                }, mock(Logger.class), () -> {
+                    TrackedBatch batch = new TrackedBatch(member, batches.get(member).size());
+                    batches.get(member).add(batch);
+                    return batch;
+                });
+        engines[member].setWallClock(() -> System.currentTimeMillis() + clockOffset[member].get());
+        engines[member].setSystemWorkProbe(() -> systemWorkPending.contains(member));
+        engines[member].setEnvelopeRelay(envelope -> deliverToOthers(member, envelope));
+        engines[member].setOnBlockFinalized((block, hash) ->
+                finalizedAt.get(member).putIfAbsent(block.height(), System.nanoTime()));
+    }
+
+    /** Stops {@code member}'s engine (its ledger stays open). */
+    void stop(int member) throws Exception {
+        engines[member].close();
+        engines[member].closeCompletion().toCompletableFuture().get(10, TimeUnit.SECONDS);
+    }
+
+    /** Stops {@code member} and starts a new engine on the same ledger, as a restart does. */
+    void restart(int member) throws Exception {
+        stop(member);
+        ledgers.get(member).close();
+        openLedger(member);
+        createEngine(member);
+    }
+
+    /** Ticks every engine every {@code periodMs}: the fixed proposer tick and every member's pacemaker. */
+    void startTicking(long periodMs) {
+        if (ticking.compareAndSet(false, true)) {
+            ticker.scheduleAtFixedRate(() -> {
+                for (AppChainEngine engine : engines) {
+                    try {
+                        engine.proposeTick();
+                    } catch (RuntimeException ignored) {
+                        // a stopped engine
+                    }
+                }
+            }, periodMs, periodMs, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private void sent(int from, AppMessage envelope) {
+        AppLedgerStore ledger = ledgers.get(from);
+        Sent record = new Sent(from, envelope, ledger.tipHeight(), ledger.tipHash(), System.nanoTime());
+        sent.add(record);
+        onSend.accept(record);
+        deliverToOthers(from, envelope);
+    }
+
+    private void deliverToOthers(int from, AppMessage envelope) {
+        for (int to = 0; to < 3; to++) {
+            if (to == from || dropRule.test(from, to, envelope)) {
+                continue;
+            }
+            AppChainEngine target = engines[to];
+            if (holdRule.test(from, to, envelope)) {
+                held.add(() -> target.onConsensusMessage(envelope));
+                continue;
+            }
+            target.onConsensusMessage(envelope);
+        }
+    }
+
+    void releaseHeld() {
+        List<Runnable> pending = new ArrayList<>(held);
+        held.clear();
+        pending.forEach(Runnable::run);
+    }
+
+    /** Adds {@code count} messages from A to every member's pool, numbered from {@code first}. */
+    void fill(int first, int count) {
+        for (int index = first; index < first + count; index++) {
+            AppMessage message = message(signers.get(A), "m" + index, index);
+            for (AppMsgPool pool : pools) {
+                pool.add(message);
+            }
+        }
+    }
+
+    long heightOf(AppMessage envelope) {
+        return switch (envelope.getTopic()) {
+            case ConsensusCodec.TOPIC_PROPOSE ->
+                    AppBlockCodec.deserializeCanonical(envelope.getBody(), blockMaxBytes).height();
+            case ConsensusCodec.TOPIC_PREPARE, ConsensusCodec.TOPIC_COMMIT ->
+                    CertifiedConsensusCodec.decodeVote(envelope.getBody()).height();
+            case ConsensusCodec.TOPIC_CERT -> ConsensusCodec.decodeCertNotice(envelope.getBody()).height();
+            case ConsensusCodec.TOPIC_TIMEOUT -> CertifiedConsensusCodec.decodeTimeout(envelope.getBody()).height();
+            case ConsensusCodec.TOPIC_PREPARED -> CertifiedConsensusCodec.decodeQc(envelope.getBody()).height();
+            default -> -1;
+        };
+    }
+
+    long viewOf(AppMessage envelope) {
+        return switch (envelope.getTopic()) {
+            case ConsensusCodec.TOPIC_PREPARE, ConsensusCodec.TOPIC_COMMIT ->
+                    CertifiedConsensusCodec.decodeVote(envelope.getBody()).view();
+            default -> -1;
+        };
+    }
+
+    /** When {@code member} first sent {@code topic} at {@code height}, in nanoTime; -1 when it never did. */
+    long firstSent(int member, String topic, long height) {
+        return sent.stream().filter(record -> record.from() == member && topic.equals(record.envelope().getTopic())
+                        && heightOf(record.envelope()) == height)
+                .mapToLong(Sent::nanos).min().orElse(-1);
+    }
+
+    /** As {@link #firstSent}, for a vote in {@code view}. */
+    long firstSentView(int member, String topic, long height, long view) {
+        return sent.stream().filter(record -> record.from() == member && topic.equals(record.envelope().getTopic())
+                        && heightOf(record.envelope()) == height && viewOf(record.envelope()) == view)
+                .mapToLong(Sent::nanos).min().orElse(-1);
+    }
+
+    /** The proposals {@code member} sent, decoded, in send order. */
+    List<AppBlock> proposals(int member) {
+        return sent.stream().filter(record -> record.from() == member
+                        && ConsensusCodec.TOPIC_PROPOSE.equals(record.envelope().getTopic()))
+                .map(record -> AppBlockCodec.deserializeCanonical(record.envelope().getBody(), blockMaxBytes))
+                .toList();
+    }
+
+    long currentView(int member) {
+        return (Long) engines[member].sequencerStatus().get("currentView");
+    }
+
+    SpeculationMetrics metrics(int member) {
+        return engines[member].speculationMetrics();
+    }
+
+    void awaitAll(String what, long height) throws InterruptedException {
+        await(what, () -> Arrays.stream(engines).allMatch(engine -> engine.tipHeight() >= height));
+    }
+
+    /**
+     * Every member holds the same chain, block for block, and the same state root, once the work drained: every pool
+     * is empty and every tip is equal.
+     */
+    void sameChain() throws InterruptedException {
+        await("the cluster drains its pools and agrees on a tip", 30_000, () -> {
+            long first = engines[A].tipHeight();
+            return Arrays.stream(pools).allMatch(pool -> pool.size() == 0)
+                    && Arrays.stream(engines).allMatch(engine -> engine.tipHeight() == first);
+        });
+        long tip = ledgers.get(A).tipHeight();
+        for (int member = 1; member < 3; member++) {
+            assertThat(ledgers.get(member).tipHeight()).as("tip of %d", member).isEqualTo(tip);
+            assertThat(ledgers.get(member).tipHash()).as("tip hash of %d", member).isEqualTo(ledgers.get(A).tipHash());
+            assertThat(ledgers.get(member).stateRoot()).isEqualTo(ledgers.get(A).stateRoot());
+            for (long height = 1; height <= tip; height++) {
+                assertThat(AppBlockCodec.blockHash(ledgers.get(member).block(height).orElseThrow()))
+                        .isEqualTo(AppBlockCodec.blockHash(ledgers.get(A).block(height).orElseThrow()));
+            }
+        }
+    }
+
+    /**
+     * I1 (T5): every prepare and commit for height {@code h}, and every proposal at {@code h}, was signed while the
+     * signer's durable tip was {@code h - 1}; a proposal's parent was the signer's tip.
+     */
+    void assertVotesAttestCommittedParents() {
+        for (Sent record : sent) {
+            String topic = record.envelope().getTopic();
+            if (ConsensusCodec.TOPIC_PREPARE.equals(topic) || ConsensusCodec.TOPIC_COMMIT.equals(topic)) {
+                assertThat(record.tipAtSend()).as("%s from %d at height %d", topic, record.from(),
+                        heightOf(record.envelope())).isEqualTo(heightOf(record.envelope()) - 1);
+            } else if (ConsensusCodec.TOPIC_PROPOSE.equals(topic)) {
+                AppBlock block = AppBlockCodec.deserializeCanonical(record.envelope().getBody(), blockMaxBytes);
+                assertThat(record.tipAtSend()).as("proposal from %d at height %d", record.from(), block.height())
+                        .isEqualTo(block.height() - 1);
+                assertThat(block.prevHash()).isEqualTo(record.tipHashAtSend());
+            }
+        }
+    }
+
+    /** I12: every native write batch any engine created is closed (after the engines stopped). */
+    void assertEveryBatchClosed() {
+        for (int member = 0; member < 3; member++) {
+            assertThat(batches.get(member)).as("open write batches of %d", member)
+                    .noneMatch(WriteBatch::isOwningHandle);
+        }
+    }
+
+    /** I6: no two state-machine executions ever overlapped on one member. */
+    void assertOneExecutionAtATime() {
+        for (Machine machine : machines) {
+            assertThat(machine.maxConcurrent.get()).as("concurrent executions").isLessThanOrEqualTo(1);
+        }
+    }
+
+    @Override
+    public void close() throws Exception {
+        ticker.shutdownNow();
+        for (AppChainEngine engine : engines) {
+            if (engine != null) {
+                engine.close();
+                engine.closeCompletion().toCompletableFuture().get(10, TimeUnit.SECONDS);
+            }
+        }
+        for (AppLedgerStore ledger : ledgers) {
+            if (ledger != null) {
+                ledger.close();
+            }
+        }
+    }
+
+    static void await(String what, BooleanSupplier condition) throws InterruptedException {
+        await(what, 15_000, condition);
+    }
+
+    static void await(String what, long timeoutMs, BooleanSupplier condition) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (!condition.getAsBoolean()) {
+            if (System.currentTimeMillis() > deadline) {
+                throw new AssertionError("Timed out waiting for: " + what);
+            }
+            Thread.sleep(5);
+        }
+    }
+
+    static AppMessage message(AppMessageSigner sender, String body, long sequence) {
+        return signed(sender, "orders", body.getBytes(StandardCharsets.UTF_8), sequence);
+    }
+
+    static AppMessage signed(AppMessageSigner sender, String topic, byte[] body, long sequence) {
+        long expiresAt = System.currentTimeMillis() / 1_000 + 600;
+        return signed(sender, topic, body, sequence, expiresAt);
+    }
+
+    static AppMessage signed(AppMessageSigner sender, String topic, byte[] body, long sequence, long expiresAt) {
+        byte[] signedBody = AppMessage.signedBodyBytes(CHAIN, topic, sender.publicKey(), sequence, expiresAt, body);
+        return AppMessage.builder()
+                .version(AppMessage.ENVELOPE_VERSION)
+                .messageId(AppMessage.computeMessageId(CHAIN, topic, sender.publicKey(), sequence, expiresAt, body))
+                .chainId(CHAIN)
+                .topic(topic)
+                .sender(sender.publicKey())
+                .senderSeq(sequence)
+                .expiresAt(expiresAt)
+                .body(body)
+                .authScheme(AuthScheme.ED25519.getValue())
+                .authProof(sender.sign(signedBody))
+                .build();
+    }
+
+    static AppMessageSigner signer(int fill) {
+        return new AppMessageSigner(HexUtil.encodeHexString(seed(fill)));
+    }
+
+    static int seedOf(AppMessageSigner signer) {
+        for (int fill = 91; fill <= 93; fill++) {
+            if (signer(fill).publicKeyHex().equals(signer.publicKeyHex())) {
+                return fill;
+            }
+        }
+        throw new IllegalStateException("unknown signer");
+    }
+
+    static byte[] seed(int fill) {
+        byte[] bytes = new byte[32];
+        Arrays.fill(bytes, (byte) fill);
+        return bytes;
+    }
+
+    /** A write batch whose close is recorded, with the thread that closed it. */
+    final class TrackedBatch extends WriteBatch {
+        private final int member;
+        private final long order;
+        final boolean createdOnLane = Thread.currentThread().getName().startsWith(LANE_PREFIX);
+
+        TrackedBatch(int member, long order) {
+            this.member = member;
+            this.order = order;
+        }
+
+        @Override
+        public void close() {
+            if (isOwningHandle()) {
+                closeOrder.add(new Closed(member, Thread.currentThread().getName(), order, createdOnLane));
+            }
+            super.close();
+        }
+    }
+
+    /**
+     * D3a rule 2 and I9 ("a speculation never outlives its parent's round"): every batch the lane created on
+     * {@code member} was closed after the batch created just before it, its parent round's (leader mode only).
+     */
+    void assertChildrenClosedAfterTheirParents(int member) {
+        List<TrackedBatch> created = batches.get(member);
+        List<Closed> closed = closeOrder.stream().filter(entry -> entry.member() == member).toList();
+        for (int index = 0; index < created.size(); index++) {
+            if (!created.get(index).createdOnLane) {
+                continue;
+            }
+            int parent = index - 1; // in leader mode the leader executes nothing between a parent and its child
+            assertThat(parent).as("a lane batch has a parent").isGreaterThanOrEqualTo(0);
+            int parentClosed = indexOfClose(closed, parent);
+            int childClosed = indexOfClose(closed, index);
+            assertThat(parentClosed).as("parent batch %d closed", parent).isGreaterThanOrEqualTo(0);
+            assertThat(childClosed).as("child batch %d closed", index).isGreaterThan(parentClosed);
+        }
+    }
+
+    private static int indexOfClose(List<Closed> closed, long order) {
+        for (int position = 0; position < closed.size(); position++) {
+            if (closed.get(position).createdOrder() == order) {
+                return position;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Writes every ordinary message under {@code k:<body>} (so two blocks can touch the same key) and counts its
+     * executions. It opts in to speculation (D9). On the lane it can sleep and can diverge, so a test can delay or
+     * falsify a speculative execution without touching the serial one.
+     */
+    static final class Machine implements AppStateMachine {
+        final int member;
+        final AtomicInteger concurrent = new AtomicInteger();
+        final AtomicInteger maxConcurrent = new AtomicInteger();
+        final AtomicInteger laneExecutions = new AtomicInteger();
+        final AtomicInteger engineExecutions = new AtomicInteger();
+        volatile long laneSleepMs;
+        volatile long engineSleepMs;
+        volatile boolean divergeOnLane;
+        volatile boolean divergeOnEngine;
+        volatile boolean optedIn = true;
+        /** Runs at the start of every lane execution. */
+        volatile Runnable onLane = () -> { };
+
+        Machine(int member) {
+            this.member = member;
+        }
+
+        @Override
+        public String id() {
+            return "speculation-m2";
+        }
+
+        @Override
+        public boolean speculativeExecution() {
+            return optedIn;
+        }
+
+        @Override
+        public void apply(AppBlockExecutionContext context, AppStateWriter writer, AppEffectEmitter effects) {
+            int now = concurrent.incrementAndGet();
+            maxConcurrent.accumulateAndGet(now, Math::max);
+            try {
+                boolean lane = Thread.currentThread().getName().startsWith(LANE_PREFIX);
+                if (lane) {
+                    laneExecutions.incrementAndGet();
+                    onLane.run();
+                } else {
+                    engineExecutions.incrementAndGet();
+                }
+                long sleep = lane ? laneSleepMs : engineSleepMs;
+                if (sleep > 0) {
+                    try {
+                        Thread.sleep(sleep);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                Map<String, byte[]> writes = new LinkedHashMap<>();
+                for (AppMessage message : context.messages()) {
+                    if (message.getTopic() != null && !message.getTopic().startsWith("~")) {
+                        String body = new String(message.getBody(), StandardCharsets.UTF_8);
+                        byte[] previous = writer.get(("k:" + body).getBytes(StandardCharsets.UTF_8))
+                                .orElse(new byte[0]);
+                        writes.put("k:" + body, (new String(previous, StandardCharsets.UTF_8) + "+"
+                                + context.block().height()).getBytes(StandardCharsets.UTF_8));
+                    }
+                }
+                writes.forEach((key, value) -> writer.put(key.getBytes(StandardCharsets.UTF_8), value));
+                if (lane ? divergeOnLane : divergeOnEngine) {
+                    writer.put("diverged".getBytes(StandardCharsets.UTF_8), new byte[]{1});
+                }
+            } finally {
+                concurrent.decrementAndGet();
+            }
+        }
+    }
+
+    /** Deterministic leaders: view 0 is the configured proposer. */
+    static final class FixedMode implements SequencerMode {
+        @Override
+        public String id() {
+            return "fixed";
+        }
+
+        @Override
+        public void init(SequencerContext context) {
+        }
+
+        @Override
+        public boolean shouldProposeNow(long height) {
+            return false;
+        }
+
+        @Override
+        public ProposalEligibility checkProposal(byte[] proposerKey, long height) {
+            return ProposalEligibility.ACCEPT;
+        }
+    }
+}

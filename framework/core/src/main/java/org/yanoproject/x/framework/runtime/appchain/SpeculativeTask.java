@@ -73,6 +73,23 @@ final class SpeculativeTask<T extends AutoCloseable> {
         finished.countDown();
     }
 
+    /**
+     * The lane stopped (D3a rule 4) and dropped its queued work: a task that has not started never will, so it
+     * finishes now as discarded, and nobody waits for it. A task that has started is left to finish.
+     */
+    void abandonIfNotStarted() {
+        synchronized (this) {
+            if (started) {
+                return;
+            }
+            discarded = true;
+            if (failure == null) {
+                failure = new RejectedExecutionException("the execution lane stopped");
+            }
+        }
+        finished.countDown();
+    }
+
     /** True once the work has finished, failed, or will never run. */
     boolean done() {
         return finished.getCount() == 0;
@@ -88,6 +105,25 @@ final class SpeculativeTask<T extends AutoCloseable> {
         }
         taken = true;
         return result;
+    }
+
+    /**
+     * Waits until the work has finished, failed or will never run, then hands its result over as {@link #take} does.
+     * The wait is at most one block's execution (D8). An interrupt is kept for the caller, after the wait.
+     */
+    T awaitAndTake() {
+        boolean interrupted = false;
+        while (!done()) {
+            try {
+                finished.await();
+            } catch (InterruptedException interruption) {
+                interrupted = true;
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        return take();
     }
 
     /** The work's failure, if it failed. */

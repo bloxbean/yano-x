@@ -26,6 +26,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
@@ -382,6 +383,11 @@ class AppChainEngineCommitAfterTimeoutTest {
     private final Logger[] loggers = new Logger[3];
     private long blockMaxBytes;
 
+    /** The node-local settings of {@code member}'s engine; none here. */
+    Map<String, String> pluginSettings(int member) {
+        return Map.of();
+    }
+
     private AppMsgPool poolOf(int member) {
         return pools[member];
     }
@@ -394,6 +400,7 @@ class AppChainEngineCommitAfterTimeoutTest {
                 .proposerKeyHex(signers.get(A).publicKeyHex())
                 .threshold(2)
                 .stateCommitmentIdentity(TestStateCommitments.MPF)
+                .pluginSettings(pluginSettings(member))
                 .build();
         blockMaxBytes = config.blockMaxBytes();
         pools[member] = new AppMsgPool(100);

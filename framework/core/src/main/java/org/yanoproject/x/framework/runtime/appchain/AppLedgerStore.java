@@ -3071,6 +3071,15 @@ public final class AppLedgerStore implements AutoCloseable {
         }
     }
 
+    /** Deletes a meta entry without forcing it to disk (cleanup a crash may lose harmlessly). */
+    void metaDelete(String key) {
+        try {
+            db.delete(metaCf, key.getBytes(StandardCharsets.UTF_8));
+        } catch (RocksDBException e) {
+            throw new RuntimeException("Failed to delete app ledger meta " + key, e);
+        }
+    }
+
     void metaDeleteSync(String key) {
         try (WriteOptions options = new WriteOptions().setSync(true)) {
             db.delete(metaCf, options, key.getBytes(StandardCharsets.UTF_8));
