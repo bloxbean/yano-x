@@ -4,6 +4,7 @@ import com.bloxbean.cardano.client.crypto.api.SigningProvider;
 import com.bloxbean.cardano.client.crypto.api.impl.BouncyCastleEd25519Verifier;
 import com.bloxbean.cardano.client.crypto.api.impl.EdDSASigningProvider;
 
+import java.util.Objects;
 import java.util.function.Supplier;
 
 /**
@@ -27,6 +28,8 @@ public final class WalletEd25519 {
     private static final SignatureVerdicts VERDICTS = new SignatureVerdicts(VERDICT_CAPACITY);
     /** A verifier and a memory (or none) of a test's own, in place of the node's, on the binding thread only. */
     private static final ScopedValue<Verdicts> TEST_SCOPE = ScopedValue.newInstance();
+    /** Told, on the binding thread, when {@link #verify} turns a verifier exception into a rejection (ADR-067 D4). */
+    private static final ScopedValue<Runnable> ABSORBED_FAILURES = ScopedValue.newInstance();
 
     /** One check of the rule; an exception is no verdict. */
     @FunctionalInterface
@@ -45,13 +48,35 @@ public final class WalletEd25519 {
     private WalletEd25519() {
     }
 
-    /** Whether the rule accepts the signature; a verifier exception counts as a rejection. */
+    /**
+     * Whether the rule accepts the signature; a verifier exception counts as a rejection, and is reported to the
+     * listener {@link #reportingAbsorbedFailures} bound on this thread, if any.
+     */
     public static boolean verify(byte[] signature, byte[] message, byte[] publicKey) {
         try {
             return verifyOrThrow(signature, message, publicKey);
         } catch (Exception | LinkageError failure) {
+            if (ABSORBED_FAILURES.isBound()) {
+                ABSORBED_FAILURES.get().run();
+            }
             return false;
         }
+    }
+
+    /**
+     * Runs {@code action} on this thread with {@code listener} told each time {@link #verify} turns a verifier
+     * exception into a rejection there. Only this thread reports: no other thread, nor a child thread that inherits
+     * the binding through a structured scope, calls {@code listener} (see {@code VerifierFailures}).
+     */
+    public static <T> T reportingAbsorbedFailures(Runnable listener, Supplier<T> action) {
+        Objects.requireNonNull(listener, "listener");
+        Thread owner = Thread.currentThread();
+        Runnable onOwner = () -> {
+            if (Thread.currentThread() == owner) {
+                listener.run();
+            }
+        };
+        return ScopedValue.where(ABSORBED_FAILURES, onOwner).call(action::get);
     }
 
     /**
