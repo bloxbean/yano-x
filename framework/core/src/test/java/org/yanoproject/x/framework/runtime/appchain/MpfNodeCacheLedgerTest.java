@@ -162,6 +162,9 @@ class MpfNodeCacheLedgerTest {
             assertThat(cache.contains(roots.get(1))).as("and no cached copy outlives it").isFalse();
             assertThat(cache.get(roots.get(1))).isNull();
             assertThat(cache.stats().clears()).isEqualTo(1);
+            // A pruned height is refused by the watermark, before any trie read.
+            assertThat(ledger.stateBackend().get(2, bytes("key-2"))).isEmpty();
+            assertThat(ledger.stateBackend().prove(2, bytes("key-2"))).isEmpty();
             assertThat(ledger.stateBackend().get(8, bytes("key-8"))).contains(bytes("value-8"));
         }
     }

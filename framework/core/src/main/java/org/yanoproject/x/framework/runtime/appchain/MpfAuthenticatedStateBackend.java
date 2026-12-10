@@ -263,8 +263,10 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
             } catch (Exception failure) {
                 throw new RuntimeException("MPF reachability pruning failed", failure);
             } finally {
-                // The sweep deleted nodes no retained root reaches; drop every cached node rather than reason about
-                // which ones, even after a failed sweep, which may have deleted some. Readers are excluded meanwhile.
+                // The sweep deleted nodes no retained root reaches. Every read of a pruned height is refused by the
+                // watermark before the trie is opened, so a cached copy could not be served; the cache is still
+                // emptied, even after a failed sweep, so that every cached node is also stored. Sweeps are opt-in and
+                // hourly by default, and each marks the whole reachable trie, so one refill costs little beside it.
                 nodeCache.clear();
             }
             verifyRetainedRoots(retained);
