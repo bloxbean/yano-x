@@ -35,7 +35,7 @@ import static org.yanoproject.x.assetpayments.ledger.PaymentsHarness.*;
 
 /**
  * ADR-067 V2: real payments blocks through the production commit path (FxKernel, MPF) with
- * {@code execution.parallel.mode} {@code off} at {@code threads = 0} and {@code on} at 1, 4 and 8 threads, compared at
+ * {@code execution.parallel.mode} {@code off} at {@code threads = 0} and {@code on} at 2, 4 and 8 threads, compared at
  * every height (state root, which commits the block's receipts as its outcome root; effects; probed leaves), across a
  * restart, for several seeds. The generators are those of ADR-067 §11 V2: distinct senders; a merchant receiving 10%,
  * 40% and 90% of the payments; long chains from one sender; duplicated intents; a registration followed by payments
@@ -320,7 +320,7 @@ class AssetPaymentsExecutorParityTest {
             StateMachineConformance.Result result = corpus.builder(provider)
                     .seed(seed)
                     .runs(4)
-                    .parallelThreads(0, 1, 4, 8)
+                    .parallelThreads(0, 2, 4, 8)
                     .parallelModes(ParallelExecutionMode.OFF, ParallelExecutionMode.ON, ParallelExecutionMode.ON,
                             ParallelExecutionMode.ON)
                     .parallelMinRun(4)

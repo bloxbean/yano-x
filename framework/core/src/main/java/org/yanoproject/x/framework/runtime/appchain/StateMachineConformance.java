@@ -249,7 +249,7 @@ public final class StateMachineConformance {
         /**
          * ADR-067 M2 parity mode: run {@code r} applies the corpus with {@code execution.parallel.mode =
          * modes[r % modes.length]}, so a machine that opts in to the parallel executor is compared with and without
-         * it. The executor runs only in a run whose {@link #parallelThreads} is at least 1. Default: {@code off}.
+         * it. The executor runs only in a run whose {@link #parallelThreads} is at least 2. Default: {@code off}.
          */
         public Builder parallelModes(ParallelExecutionMode... modes) {
             if (modes.length == 0) throw new IllegalArgumentException("at least one mode");

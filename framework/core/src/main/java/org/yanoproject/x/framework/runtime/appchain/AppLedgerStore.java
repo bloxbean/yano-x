@@ -274,11 +274,13 @@ public final class AppLedgerStore implements AutoCloseable {
     }
 
     /**
-     * Whether this ledger's candidates serve concurrent reads to the ADR-067 executor (D2 condition 3, D6): the MPF
-     * profile with a parallel pool ({@code threads > 0}). The ClassicJmt backend cannot.
+     * Whether the runtime binds the ADR-067 executor for this ledger's blocks (D2 condition 3, D6): the MPF profile,
+     * whose candidates serve concurrent reads, with a pool of at least two threads. With one thread the executor has no
+     * worker, so it could only run every task in order, with its own overhead and without the read-ahead; mode
+     * {@code on} or {@code shadow} then runs today's serial path, read-ahead included. The ClassicJmt backend cannot.
      */
     boolean supportsParallelExecutor() {
-        return stateBackend instanceof MpfAuthenticatedStateBackend && parallelExecution.enabled();
+        return stateBackend instanceof MpfAuthenticatedStateBackend && parallelExecution.threads() >= 2;
     }
 
     /**

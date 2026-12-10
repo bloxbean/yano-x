@@ -41,17 +41,17 @@ class ParallelReplayParityTest {
         List<AppBlock> corpus = corpus(new Random(0x0670_0004L));
         Settings off = new Settings(0, ParallelExecutionMode.OFF);
         Settings on = new Settings(8, ParallelExecutionMode.ON);
-        Settings onCallerOnly = new Settings(1, ParallelExecutionMode.ON);
+        Settings onOneWorker = new Settings(2, ParallelExecutionMode.ON);
         Settings shadow = new Settings(4, ParallelExecutionMode.SHADOW);
         Map<String, Settings[]> runs = Map.of(
                 "off", new Settings[]{off, off},
                 "on", new Settings[]{on, on},
-                "on-caller-only", new Settings[]{onCallerOnly, onCallerOnly},
+                "on-one-worker", new Settings[]{onOneWorker, onOneWorker},
                 "on-then-off", new Settings[]{on, off},
                 "off-then-on", new Settings[]{off, on},
                 "shadow", new Settings[]{shadow, shadow});
         List<String> baseline = null;
-        for (String name : List.of("off", "on", "on-caller-only", "on-then-off", "off-then-on", "shadow")) {
+        for (String name : List.of("off", "on", "on-one-worker", "on-then-off", "off-then-on", "shadow")) {
             Settings[] settings = runs.get(name);
             RunResult result = apply(directory.resolve(name), corpus, settings[0], settings[1]);
             if (baseline == null) {
@@ -71,7 +71,20 @@ class ParallelReplayParityTest {
         }
     }
 
-    private record RunResult(List<String> roots, Map<String, Object> executor) {
+    /** With a one-thread pool the runtime binds no executor: mode on runs today's serial path, read-ahead included. */
+    @Test
+    void modeOnWithAOneThreadPoolBindsNoExecutor(@TempDir Path directory) {
+        List<AppBlock> corpus = corpus(new Random(0x0670_0005L));
+        Settings off = new Settings(0, ParallelExecutionMode.OFF);
+        Settings onOneThread = new Settings(1, ParallelExecutionMode.ON);
+        RunResult serial = apply(directory.resolve("off"), corpus, off, off);
+        RunResult oneThread = apply(directory.resolve("on-one-thread"), corpus, onOneThread, onOneThread);
+        assertThat(oneThread.roots).isEqualTo(serial.roots);
+        assertThat(oneThread.executorRuns).as("executor runs at threads = 1").isZero();
+        assertThat(oneThread.executor).containsEntry("runs", 0L).containsEntry("serialRetries", 0L);
+    }
+
+    private record RunResult(List<String> roots, Map<String, Object> executor, int executorRuns) {
     }
 
     private static RunResult apply(Path directory, List<AppBlock> corpus, Settings before, Settings after) {
@@ -104,14 +117,15 @@ class ParallelReplayParityTest {
                 roots.add(HexUtil.encodeHexString(applied.block().stateRoot()));
                 status = executor.status();
             }
-            if (after.mode == ParallelExecutionMode.ON || before.mode == ParallelExecutionMode.ON) {
+            if ((after.mode == ParallelExecutionMode.ON && after.threads >= 2)
+                    || (before.mode == ParallelExecutionMode.ON && before.threads >= 2)) {
                 assertThat(machine.executorRuns.get()).isPositive();
             }
         } finally {
             if (store != null) store.close();
             if (pool != null) pool.close();
         }
-        return new RunResult(roots, status);
+        return new RunResult(roots, status, machine.executorRuns.get());
     }
 
     private static AppBlock withPrev(AppBlock block, byte[] prevHash) {

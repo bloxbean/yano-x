@@ -251,6 +251,21 @@ class ParallelExecutorEngineTest {
         assertThat(member.executor.status()).containsEntry("serialRetries", 1L).containsEntry("divergences", 0L);
     }
 
+    /** A one-thread pool gives the executor no worker, so mode on binds none: the serial path, read-ahead included. */
+    @Test
+    void modeOnWithAOneThreadPoolNeverBindsTheExecutor(@TempDir Path directory) throws Exception {
+        AppBlock block = certifiedSerialBlock(directory.resolve("proposer"), transfers(80, 9));
+        ParallelReferenceMachine machine = new ParallelReferenceMachine();
+        machine.divergentUnderExecutor = true;
+        Node member = node(directory.resolve("member"), follower, 1, 1, ParallelExecutionMode.ON, machine,
+                new AppMsgPool(10));
+        member.engine.onCertifiedBlocks(List.of(AppBlockCodec.serialize(block)));
+        await(() -> member.ledger.tipHeight() == 1);
+        assertThat(member.ledger.stateRoot()).isEqualTo(block.stateRoot());
+        assertThat(machine.executorRuns.get()).isZero();
+        assertThat(member.executor.status()).containsEntry("runs", 0L).containsEntry("divergences", 0L);
+    }
+
     @Test
     void modeOffNeverBindsTheExecutor(@TempDir Path directory) throws Exception {
         AppBlock block = certifiedSerialBlock(directory.resolve("proposer"), transfers(80, 8));

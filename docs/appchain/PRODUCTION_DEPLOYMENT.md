@@ -122,8 +122,8 @@ the UI behind the same reverse proxy as the service so they share an origin.
 state writes, and read ahead the state it is about to read, on a bounded pool. It is node-local and
 changes no result, so members may differ. Give a node at most about half of its CPU share, for example
 `5` for each of three nodes on a 32-vCPU host. Enable it on a minority of members first. See the user
-guide §7. `yano.app-chain.execution.parallel.mode` (default `off`) switches the parallel block executor
-for state machines that opt in; run it as `shadow` (votes the serial result, counts mismatches, never
+guide §7. `yano.app-chain.execution.parallel.mode` (default `off`; inert below `threads: 2`) switches the
+parallel block executor for state machines that opt in; run it as `shadow` (votes the serial result, counts mismatches, never
 trips) before `on`, and keep serial voters in every quorum while it is qualified (ADR-067 §9). With `on`, a
 divergence trips the whole node to serial execution until restart. Keep
 `yano.app-chain.execution.parallel.min-run` at its default (64): a very low value with many short runs

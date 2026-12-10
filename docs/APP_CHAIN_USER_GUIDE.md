@@ -1154,7 +1154,8 @@ affected; of the stock machines only the standalone payments ledger opts in
 (below). `off` (the default) runs today's
 code; `shadow` executes each block both ways, votes the serial result and
 counts mismatches; `on` uses the executor. The executor needs `threads` of at
-least 1. With `on`, a failed parallel attempt is discarded and the block is
+least 2: with fewer it would have no worker, so the node binds none and `on`
+or `shadow` runs today's serial path, read-ahead included. With `on`, a failed parallel attempt is discarded and the block is
 applied again serially, and a member whose parallel root differs from a block's
 re-executes it serially and judges the block by the serial result. Whenever
 the serial root differs from the parallel one, the node counts a divergence and
@@ -1219,8 +1220,8 @@ merchant, and cost about 15% more at 1 thread. Through the MPF store with the
 signatures already verified, at 8 threads the applying thread's CPU per
 payment fell from about 51 to 37 µs (distinct senders) and from 49 to 41 µs
 (40% to one merchant), and wall time from about 59 to 52 µs; at 4 threads CPU
-fell by a quarter with no change in wall time, and at 1 thread `on` was about
-20% slower. Under the executor the ledger skips its read-ahead and its tasks
+fell by a quarter with no change in wall time; at 1 thread the node binds no
+executor (above), so `on` runs the serial path. Under the executor the ledger skips its read-ahead and its tasks
 predict no keys; the remaining wall time is bound by cold MPF trie reads on
 the workers. Keep `mode: off` unless your own measurement shows a gain.
 
