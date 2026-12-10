@@ -6,17 +6,28 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
+import org.yanoproject.x.framework.api.appchain.AppChainConfig;
+import org.yanoproject.x.framework.api.appchain.AppChainConsensusProfileCommitment;
+import org.yanoproject.x.framework.api.appchain.AppChainMembershipEpoch;
 import org.yanoproject.x.framework.api.appchain.AppStateMachine;
 import org.yanoproject.x.framework.api.appchain.AppStateReader;
 import org.yanoproject.x.framework.api.appchain.AppStateWriter;
 import org.yanoproject.x.framework.api.appchain.effects.AppEffectEmitter;
 import org.yanoproject.x.framework.api.appchain.effects.EffectIntent;
+import org.yanoproject.x.framework.api.appchain.observation.AppObservationEmitter;
+import org.yanoproject.x.framework.api.appchain.observation.ObservationAnchorType;
+import org.yanoproject.x.framework.api.appchain.observation.ObservationDefinition;
+import org.yanoproject.x.framework.api.appchain.observation.ObservationHashes;
+import org.yanoproject.x.framework.api.appchain.observation.ObservationIntent;
+import org.yanoproject.x.framework.api.appchain.observation.ObservationProfileV1;
+import org.yanoproject.x.framework.api.appchain.observation.ObservationReporterMode;
 import org.yanoproject.x.framework.api.appchain.state.CandidateState;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -133,6 +144,24 @@ class ChainedExecutionParityTest {
     }
 
     /**
+     * Review item 5: a plain parent whose chained child watches an L1-independent observation. The child stages its
+     * observation rows at its own commit, exactly as the serial chain does.
+     */
+    @Test
+    void aChainedChildThatWatchesAnObservationStagesTheSerialRows() {
+        try (ChainedExecutionHarness harness = new ChainedExecutionHarness(directory, WatchingMachine::new,
+                Map.of(), ChainedExecutionParityTest::observationKernel)) {
+            harness.block(T0, "w:a");
+            assertThat(harness.pair(T0 + 10, new String[]{"w:b"}, T0 + 20, new String[]{"v:order-1", "w:c"}))
+                    .as("the parent is plain").isEmpty();
+            harness.assertSameHeights();
+            harness.closeAndCompareStores();
+            assertThat(ChainedExecutionHarness.dump(directory.resolve("chained")).get("app_observations_v1"))
+                    .as("the child's observation rows exist").isNotEmpty();
+        }
+    }
+
+    /**
      * T1(b): the same outcome lookup key repeated across N, N+1 and later blocks, crossing that key's timestamp
      * expiry. The persisted index lookups and deletions agree after every pair.
      */
@@ -221,6 +250,65 @@ class ChainedExecutionParityTest {
     }
 
     // ------------------------------------------------------------------
+
+    /** The system-input kernel with one observation definition the chain's only member reports on. */
+    private static SystemInputKernel observationKernel(AppChainConfig config) {
+        EffectsSettings effects = EffectsSettings.from(config);
+        var consensusProfile = effects.consensusProfile(config);
+        String member = config.memberKeysHex().iterator().next();
+        byte[] reporter = HexFormat.of().parseHex(member);
+        ObservationDefinition definition = new ObservationDefinition(1, "delivery", 1, filled(1), filled(2),
+                filled(3), filled(4), ObservationReporterMode.ACTIVE_MEMBERS,
+                ObservationHashes.reporterSetDigest(List.of(reporter)), 0, 1, 1, false, "test", filled(5),
+                "identity-v1", ObservationSettings.RAW_EXACT_EVIDENCE, ObservationSettings.EXACT_POLICY,
+                filled(6), filled(7), "one-source-v1", "source-version-v1", "digest-v1", 1, 1024, 1024, 1024, 1, 1);
+        ObservationProfileV1 profile = new ObservationProfileV1(1, true, 1, 1, 1, 1, 1, 1, 1,
+                List.of(definition), 100, 10, 100, 10, 100, 1, 1, 4096, 1024, 8192, 10, 16_384, 1, 20, 3);
+        ObservationKernel observations = new ObservationKernel(profile, TestStateCommitments.MPF.genesisId(),
+                ChainedExecutionHarness.CHAIN, AppChainConsensusProfileCommitment.digest(consensusProfile), 0,
+                height -> new AppChainMembershipEpoch(0, List.of(member), 1),
+                ObservationKernel.exactValueRegistry((ignored, round, report) -> report.evidence().length == 0));
+        return new SystemInputKernel(effects, new ConsensusProfileGuard(consensusProfile),
+                new ObservationProfileGuard(profile), observations);
+    }
+
+    private static byte[] filled(int value) {
+        byte[] bytes = new byte[32];
+        java.util.Arrays.fill(bytes, (byte) value);
+        return bytes;
+    }
+
+    /** {@code w:k} writes; {@code v:subject} watches a one-shot observation due one block later. Opts in (D9). */
+    static final class WatchingMachine implements AppStateMachine {
+        @Override
+        public String id() {
+            return "watching";
+        }
+
+        @Override
+        public boolean speculativeExecution() {
+            return true;
+        }
+
+        @Override
+        public void apply(AppBlockExecutionContext context, AppStateWriter writer, AppEffectEmitter effects) {
+        }
+
+        @Override
+        public void apply(AppBlockExecutionContext context, AppStateWriter writer, AppEffectEmitter effects,
+                          AppObservationEmitter observations) {
+            long height = context.block().height();
+            for (AppMessage message : context.messages()) {
+                String body = new String(message.getBody(), StandardCharsets.UTF_8);
+                if (body.startsWith("v:")) {
+                    observations.watch(ObservationIntent.oneShot("delivery", body.substring(2), new byte[]{4, 2},
+                            ObservationAnchorType.APP_HEIGHT, height + 1, height + 3, height + 3));
+                } else {
+                    writer.put(bytes("app/" + body.substring(2)), bytes(body));
+                }
+            }
+        }
+    }
 
     private static Supplier<AppStateMachine> machines(OptionalLong retention) {
         return () -> new ParityMachine(retention);

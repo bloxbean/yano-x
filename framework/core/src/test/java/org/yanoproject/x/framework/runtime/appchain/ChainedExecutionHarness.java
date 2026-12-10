@@ -30,6 +30,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -82,10 +83,16 @@ final class ChainedExecutionHarness implements AutoCloseable {
 
     ChainedExecutionHarness(Path directory, Supplier<? extends AppStateMachine> machines,
                             Map<String, String> settings) {
+        this(directory, machines, settings, Chain::defaultKernel);
+    }
+
+    /** With the system-input kernel {@code kernels} builds for the chain's configuration (one per chain). */
+    ChainedExecutionHarness(Path directory, Supplier<? extends AppStateMachine> machines,
+                            Map<String, String> settings, Function<AppChainConfig, SystemInputKernel> kernels) {
         this.serialPath = directory.resolve("serial");
         this.chainedPath = directory.resolve("chained");
-        this.serial = new Chain(serialPath, machines.get(), settings);
-        this.chained = new Chain(chainedPath, machines.get(), settings);
+        this.serial = new Chain(serialPath, machines.get(), settings, kernels);
+        this.chained = new Chain(chainedPath, machines.get(), settings, kernels);
     }
 
     /** Both chains commit one block serially. */
@@ -124,6 +131,10 @@ final class ChainedExecutionHarness implements AutoCloseable {
         }
         assertThat(chained.store.stateRoot()).isEqualTo(serial.store.stateRoot());
         assertThat(chained.store.tipHash()).isEqualTo(serial.store.tipHash());
+        // Per block, every operation the commit staged into its batch, in order (review item 5).
+        assertThat(chained.stagedOperations.keySet()).isEqualTo(serial.stagedOperations.keySet());
+        serial.stagedOperations.forEach((height, operations) -> assertThat(chained.stagedOperations.get(height))
+                .as("operations staged at height %d", height).isEqualTo(operations));
     }
 
     /** Closes both ledgers and compares every column family of the two databases, key by key. */
@@ -186,11 +197,17 @@ final class ChainedExecutionHarness implements AutoCloseable {
         final SystemInputKernel kernel;
         /** Run by an {@code h:} body during apply; set only while the chained child executes. */
         Runnable hook = () -> { };
+        /**
+         * Per committed height, the operations of its batch as RocksDB recorded them (the batch representation
+         * without its 8-byte sequence number), hex encoded.
+         */
+        final Map<Long, String> stagedOperations = new TreeMap<>();
         private byte[] prevHash = AppBlock.GENESIS_PREV_HASH;
         private long height;
         private long sequence;
 
-        Chain(Path path, AppStateMachine machine, Map<String, String> settings) {
+        Chain(Path path, AppStateMachine machine, Map<String, String> settings,
+              Function<AppChainConfig, SystemInputKernel> kernels) {
             this.store = new AppLedgerStore(path.toString(), LoggerFactory.getLogger(ChainedExecutionHarness.class));
             this.machine = machine;
             if (machine instanceof Hooked hooked) {
@@ -205,8 +222,12 @@ final class ChainedExecutionHarness implements AutoCloseable {
                     .stateCommitmentIdentity(TestStateCommitments.MPF)
                     .pluginSettings(new LinkedHashMap<>(settings))
                     .build();
+            this.kernel = kernels.apply(config);
+        }
+
+        static SystemInputKernel defaultKernel(AppChainConfig config) {
             EffectsSettings effects = EffectsSettings.from(config);
-            this.kernel = new SystemInputKernel(effects,
+            return new SystemInputKernel(effects,
                     new ConsensusProfileGuard(effects.consensusProfile(config)),
                     new ObservationProfileGuard(ObservationProfileV1.disabled()));
         }
@@ -267,7 +288,12 @@ final class ChainedExecutionHarness implements AutoCloseable {
                 store.stageObservations(batch, executed.block().height(), executed.inputs().observations());
                 store.stageOutcomes(batch, executed.block().height(), executed.inputs().outcomes());
                 store.commitBlock(executed.block(), executed.hash(), executed.commit(), batch, List.of());
+                byte[] representation = batch.data();
+                stagedOperations.put(executed.block().height(),
+                        HexFormat.of().formatHex(Arrays.copyOfRange(representation, 8, representation.length)));
                 prevHash = executed.hash();
+            } catch (RocksDBException failure) {
+                throw new IllegalStateException(failure);
             } finally {
                 executed.commit().close();
             }
