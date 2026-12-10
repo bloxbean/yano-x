@@ -83,6 +83,60 @@ class SharedAppPeerLinkOrderTest {
         assertThat(transport.accepted()).containsExactly(vote, first, second);
     }
 
+    /**
+     * Run 7 (restored from run 6): a priority envelope queued while the shared session was down is offered first
+     * when it returns, ahead of the ordinary backlog, even while the ordinary lane is full.
+     */
+    @Test
+    void aPriorityEnvelopeQueuedWhileDownGoesFirstWhenTheSessionReturns() {
+        BlockingTransport transport = new BlockingTransport();
+        SharedAppPeerLink link = link(transport, () -> new RecordingLink(null));
+        AppMessage first = SharedTransportTestFakes.message("m1");
+        AppMessage vote = priority("~consensus/commit");
+        AppMessage second = SharedTransportTestFakes.message("m2");
+        transport.up = false;
+        link.enqueue(first);
+        link.enqueue(vote);
+        link.enqueue(second);
+        assertThat(transport.accepted()).isEmpty();
+
+        transport.up = true;
+        transport.full = true;
+        link.ensureConnectedAsync();
+        assertThat(transport.accepted()).as("the vote goes first; the ordinary lane is full").containsExactly(vote);
+
+        transport.full = false;
+        link.ensureConnectedAsync();
+        assertThat(transport.accepted()).containsExactly(vote, first, second);
+    }
+
+    /** Run 7: the shared FIFO is bounded by bytes (64 MiB) as well as by count. */
+    @Test
+    void theSharedFifoIsBoundedByBytes() {
+        BlockingTransport transport = new BlockingTransport();
+        SharedAppPeerLink link = link(transport, () -> new RecordingLink(null));
+        transport.up = false;
+        AppMessage sample = large(0);
+        int fit = (int) (AppPeerClient.REPLAY_QUEUE_MAX_BYTES / sample.getSize());
+        for (int i = 0; i < fit + 40; i++) {
+            link.enqueue(large(i));
+        }
+        assertThat(link.queueStatus().heldBack()).isEqualTo(fit);
+    }
+
+    private static AppMessage priority(String topic) {
+        return AppMessage.builder().messageId(new byte[32]).chainId("c1").topic(topic).sender(new byte[32])
+                .senderSeq(9).expiresAt(System.currentTimeMillis() / 1000 + 600).body(new byte[]{9}).build();
+    }
+
+    private static AppMessage large(int index) {
+        byte[] id = new byte[32];
+        id[0] = (byte) index;
+        id[1] = (byte) (index >> 8);
+        return AppMessage.builder().messageId(id).chainId("c1").topic("t").sender(new byte[32]).senderSeq(index + 1)
+                .expiresAt(System.currentTimeMillis() / 1000 + 600).body(new byte[60_000]).build();
+    }
+
     @Test
     void fallbackReceivesTheGraceQueueBeforeAnyNewerMessage() throws Exception {
         BlockingTransport transport = new BlockingTransport();
