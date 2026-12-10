@@ -211,7 +211,7 @@ public final class BlockExecutor implements ParallelExecutor {
                 List<Key> own = new ArrayList<>(keys.size());
                 for (byte[] key : keys) {
                     if (key != null && key.length > 0) {
-                        own.add(new Key(key));
+                        own.add(new Key(key.clone()));
                     }
                 }
                 for (Key key : own) {

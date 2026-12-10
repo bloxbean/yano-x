@@ -40,6 +40,26 @@ class BlockExecutorFaultTest {
     private static final ParallelExecutionSupport SUPPORT = ParallelExecutionSupport.optimistic(
             List.of(SyntheticRun.COMMIT_ONLY_PREFIX.getBytes(StandardCharsets.UTF_8)));
 
+    /** Pools of this test only, so a failing test cannot leave a blocked worker to the next one. */
+    private final List<java.util.concurrent.ExecutorService> pools = new ArrayList<>();
+
+    @org.junit.jupiter.api.AfterEach
+    void shutDownPools() {
+        pools.forEach(java.util.concurrent.ExecutorService::shutdownNow);
+    }
+
+    /** {@code threads - 1} workers with a queue: a task is never rejected, only delayed. */
+    private Executor pool(int threads) {
+        if (threads <= 1) {
+            return Runnable::run;
+        }
+        java.util.concurrent.ThreadPoolExecutor pool = new java.util.concurrent.ThreadPoolExecutor(threads - 1,
+                threads - 1, 30, TimeUnit.SECONDS, new java.util.concurrent.LinkedBlockingQueue<>());
+        pool.prestartAllCoreThreads();
+        pools.add(pool);
+        return pool;
+    }
+
     private static byte[] key(String text) {
         return text.getBytes(StandardCharsets.UTF_8);
     }
@@ -149,7 +169,7 @@ class BlockExecutorFaultTest {
         List<ParallelTask<String>> tasks = List.of(gate(speculated), new CopyTask("k/1", "w/1", null),
                 new CopyTask("k/2", "w/2", null), new CopyTask("k/3", "w/3", null));
         List<String> results = new ArrayList<>();
-        executor(candidate, BlockExecutorPropertyTest.pool(3, true), 3, 1, speculateFirst(3, speculated, executions))
+        executor(candidate, pool(3), 3, 1, speculateFirst(3, speculated, executions))
                 .run(candidate, tasks, recording(results));
         // Speculation absorbed the injected failure ("dropped"); in order the read succeeds, as in serial execution.
         assertThat(executions.get(3)).isEqualTo(2);
@@ -178,7 +198,7 @@ class BlockExecutorFaultTest {
 
         MapCandidate invalidating = candidate(4);
         invalidating.failValidation = true;
-        assertThat(catchThrowable(() -> executor(invalidating, BlockExecutorPropertyTest.pool(3, true), 3, 1,
+        assertThat(catchThrowable(() -> executor(invalidating, pool(3), 3, 1,
                 BlockExecutor.Hooks.NONE).run(invalidating, copies(4), recording(new ArrayList<>()))))
                 .isInstanceOf(ParallelExecutionAbortedException.class).hasMessageContaining("validate");
 
@@ -186,7 +206,7 @@ class BlockExecutorFaultTest {
         noReader.noReader = true;
         List<String> results = new ArrayList<>();
         AtomicInteger speculations = new AtomicInteger();
-        executor(noReader, BlockExecutorPropertyTest.pool(3, true), 3, 1, new BlockExecutor.Hooks() {
+        executor(noReader, pool(3), 3, 1, new BlockExecutor.Hooks() {
             @Override
             public void executed(int index, boolean spec) {
                 if (spec) speculations.incrementAndGet();
@@ -245,7 +265,7 @@ class BlockExecutorFaultTest {
         AtomicBoolean workerDoneAtExit = new AtomicBoolean();
         Thread runner = new Thread(() -> {
             coordinator[0] = Thread.currentThread();
-            BlockExecutor executor = executor(candidate, BlockExecutorPropertyTest.pool(2, true), 2, 1, hooks);
+            BlockExecutor executor = executor(candidate, pool(2), 2, 1, hooks);
             try {
                 executor.run(candidate, tasks, recording(new ArrayList<>()));
             } catch (Throwable failure) {
@@ -295,7 +315,7 @@ class BlockExecutorFaultTest {
                 }
             };
             Throwable thrown = catchThrowable(() -> executor(candidate,
-                    BlockExecutorPropertyTest.pool(threads, true), threads, 1, slow)
+                    pool(threads), threads, 1, slow)
                     .run(candidate, run.tasks(), run.hook(new ArrayList<>())));
             assertThat(run.activeTasks).as("tasks running after exit").hasValue(0);
             candidate.runFinished.set(true);
@@ -315,7 +335,7 @@ class BlockExecutorFaultTest {
                 throw new TestFatalError();
             });
             int threads = speculative ? 3 : 1;
-            Throwable thrown = catchThrowable(() -> executor(candidate, BlockExecutorPropertyTest.pool(threads, true),
+            Throwable thrown = catchThrowable(() -> executor(candidate, pool(threads),
                     threads, 1, BlockExecutor.Hooks.NONE).run(candidate, tasks, recording(new ArrayList<>())));
             assertThat(thrown).as("speculative " + speculative).isInstanceOf(TestFatalError.class);
         }
@@ -374,7 +394,7 @@ class BlockExecutorFaultTest {
     void aRunBelowMinRunExecutesInOrderWithoutFreezing() {
         MapCandidate candidate = candidate(5);
         List<String> results = new ArrayList<>();
-        executor(candidate, BlockExecutorPropertyTest.pool(4, true), 4, 6, BlockExecutor.Hooks.NONE)
+        executor(candidate, pool(4), 4, 6, BlockExecutor.Hooks.NONE)
                 .run(candidate, copies(5), recording(results));
         assertThat(candidate.freezes).hasValue(0);
         assertThat(results).isEqualTo(serialResults(candidate(5), copies(5), recording(new ArrayList<>())));
@@ -386,7 +406,7 @@ class BlockExecutorFaultTest {
         List<CopyTask> tasks = List.of(new CopyTask("k/0", "k/1", null), new CopyTask("k/0", "w/1", null),
                 new CopyTask("k/2", "w/2", null));
         AtomicIntegerArray speculative = new AtomicIntegerArray(3);
-        executor(candidate, BlockExecutorPropertyTest.pool(4, true), 4, 1, new BlockExecutor.Hooks() {
+        executor(candidate, pool(4), 4, 1, new BlockExecutor.Hooks() {
             @Override
             public void executed(int index, boolean spec) {
                 if (spec) speculative.incrementAndGet(index);
@@ -407,7 +427,7 @@ class BlockExecutorFaultTest {
                     return "";
                 }), new CopyTask("k/2", "w/2", null));
         List<String> results = new ArrayList<>();
-        executor(candidate, BlockExecutorPropertyTest.pool(3, true), 3, 1, speculateFirst(1, speculated, executions))
+        executor(candidate, pool(3), 3, 1, speculateFirst(1, speculated, executions))
                 .run(candidate, tasks, recording(results));
         assertThat(executions.get(1)).isEqualTo(2);
         assertThat(results).containsExactly("gate", "ok:[1]", "ok:[2]");
@@ -434,7 +454,7 @@ class BlockExecutorFaultTest {
             results.add(result);
             hook.committed(index, writes, result, writer);
         };
-        executor(candidate, BlockExecutorPropertyTest.pool(2, true), 2, 1, new BlockExecutor.Hooks() {
+        executor(candidate, pool(2), 2, 1, new BlockExecutor.Hooks() {
             @Override
             public List<Integer> claimOrder(List<Integer> eligible) {
                 return List.of(1, 0);
