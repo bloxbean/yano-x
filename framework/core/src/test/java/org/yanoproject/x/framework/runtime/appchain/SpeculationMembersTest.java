@@ -171,6 +171,26 @@ class SpeculationMembersTest {
         cluster.sameChain();
     }
 
+    /**
+     * D6 and D4 on the member: B pre-executes only across a plain parent of its own. With system work ready on B (the
+     * #145 probe: ready L1 observations or results), B's own parent is not plain for it, so it pre-executes nothing
+     * and executes every block serially, while A still announces early.
+     */
+    @Test
+    void aMemberPreExecutesOnlyAcrossAPlainParent() throws Exception {
+        cluster().start();
+        cluster.systemWorkPending.add(B);
+        cluster.fill(1, 40);
+        cluster.engines[A].proposeTick();
+        cluster.awaitAll("four heights finalize", 4);
+        assertThat(cluster.metrics(A).announcedCount()).isPositive();
+        assertThat(cluster.metrics(B).preExecutionBarrierCount("system-work")).isPositive();
+        assertThat(cluster.metrics(B).preExecutionBuiltCount()).isZero();
+        assertThat(cluster.metrics(B).cacheHits()).isZero();
+        cluster.systemWorkPending.remove(B);
+        cluster.sameChain();
+    }
+
     /** T7: an early block whose parent is not B's open round is neither held nor pre-executed. */
     @Test
     void anEarlyProposalOnAnotherParentIsNotPreExecuted() throws Exception {
