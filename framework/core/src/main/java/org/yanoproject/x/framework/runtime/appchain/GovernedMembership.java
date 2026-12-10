@@ -103,7 +103,7 @@ final class GovernedMembership {
     }
 
     private static final String META_PENDING = "gov_pending";
-    private static final String META_HANDOFF = "gov_anchor_handoff";
+    static final String META_HANDOFF = "gov_anchor_handoff";
     private static final CborStructurePreflight.Limits COMMAND_CBOR_LIMITS =
             new CborStructurePreflight.Limits(256, 3, 16, 8, 64);
 

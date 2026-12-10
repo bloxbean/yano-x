@@ -29,6 +29,7 @@ import org.yanoproject.x.framework.api.appchain.l1view.L1Observation;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationTopics;
 import org.yanoproject.x.framework.api.appchain.sequencer.SequencerMode;
 import org.yanoproject.x.framework.api.appchain.signer.SignerProvider;
+import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoff;
 import org.yanoproject.x.framework.api.appchain.snapshot.AuthenticatedSnapshotPage;
 import org.yanoproject.x.framework.api.appchain.snapshot.SnapshotDescriptorV1;
 import org.yanoproject.x.framework.api.appchain.state.AuthenticatedStateBackend;
@@ -405,6 +406,9 @@ public final class AppChainEngine implements AutoCloseable {
                     + " is not the one the cutover checked";
         } else {
             halt = floorViolationFrom(config, group, tip + 1);
+            if (halt == null) {
+                halt = pendingHandoffFloorViolation(config, governance);
+            }
         }
         if (halt != null) {
             cutoverHalt = halt;
@@ -415,6 +419,27 @@ public final class AppChainEngine implements AutoCloseable {
         log.info("App-chain '{}': reached the cutover target height {}; voting enabled", config.chainId(),
                 cutoverTargetHeight);
         return true;
+    }
+
+    /**
+     * ADR-068 D11 floor for the membership of a pending anchor handoff (ADR-059 D8b), or null when it holds or none is
+     * pending. A handoff committed before the cutover activates later without a floor check, so the cutover plan
+     * halts on it and the voting gate stays closed: the operator withdraws it with a governed handoff cancel first.
+     */
+    static String pendingHandoffFloorViolation(AppChainConfig config, GovernedMembership governance) {
+        MembershipHandoff handoff = governance != null ? governance.pendingHandoff().orElse(null) : null;
+        if (handoff == null) {
+            return null;
+        }
+        String violation = reserveFloorViolation(config, handoff.members().size());
+        return violation == null ? null : pendingHandoffHalt(violation, handoff.committedHeight());
+    }
+
+    /** The halt for a pending anchor handoff whose membership breaks the D11 floor. */
+    static String pendingHandoffHalt(String violation, long committedHeight) {
+        return violation + " (the membership of the anchor handoff committed at height " + committedHeight
+                + " and still pending, which would activate without a floor check): withdraw it with a governed "
+                + "handoff cancel before the cutover";
     }
 
     /**

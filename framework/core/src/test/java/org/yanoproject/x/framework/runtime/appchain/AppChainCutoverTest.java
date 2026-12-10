@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeSet;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -445,6 +446,47 @@ class AppChainCutoverTest extends ThreeMemberEngineHarness {
 
         assertThat(plan.path("status").asText()).isEqualTo("HALTED");
         assertThat(plan.path("halts").toString()).contains("REPROPOSE_RESERVE_EXCEEDS_BLOCK_BUDGET");
+    }
+
+    /**
+     * A pending anchor handoff (ADR-059 D8b) activates once its anchor is final, without a floor check. One whose
+     * membership breaks the D11 floor halts the plan, which tells the operator to cancel it first; the voting gate
+     * refuses it as well.
+     */
+    @Test
+    void pendingHandoffBreakingTheFloorHalts() throws Exception {
+        startGroup();
+        finalizeHeightOneWithAAndC();
+        stopAll();
+        Set<String> eight = new TreeSet<>(members);
+        for (int fill = 1; fill <= 5; fill++) {
+            eight.add(signer(fill).publicKeyHex());
+        }
+        byte[] handoff = GovernedMembership.encodeHandoff(
+                new org.yanoproject.x.framework.api.appchain.membership.MembershipHandoff(1, eight, 5, 1));
+        for (int member : List.of(A, B, C)) {
+            withClosedStore(member, store -> store.metaPutBytesSync(GovernedMembership.META_HANDOFF, handoff));
+        }
+        AppChainCutover.ChainFacts tight = new AppChainCutover.ChainFacts(CHAIN, members, 2, 64 * 1024, 8 * 1024);
+        assertThat(AppChainEngine.reserveFloorViolation(tight.proposalMaxBytes(), tight.maxMessageBytes(), 3))
+                .isNull();
+
+        JsonNode plan = AppChainCutover.plan(tight, reports(), storeDir(A), BUILD);
+
+        assertThat(plan.path("status").asText()).isEqualTo("HALTED");
+        assertThat(plan.path("halts").toString()).contains("REPROPOSE_RESERVE_EXCEEDS_BLOCK_BUDGET")
+                .contains("anchor handoff committed at height 1").contains("handoff cancel");
+
+        AppChainConfig config = AppChainConfig.builder(CHAIN)
+                .signingKeyHex(HexUtil.encodeHexString(seed(seedOf(signers.get(A)))))
+                .memberKeysHex(members).proposerKeyHex(key(A)).threshold(2)
+                .stateCommitmentIdentity(TestStateCommitments.MPF)
+                .blockMaxBytes(64 * 1024).maxMessageBytes(8 * 1024).build();
+        GovernedMembership governance = new GovernedMembership(new MemberGroup(members, 2), key(A), 600, 0, true,
+                org.mockito.Mockito.mock(org.slf4j.Logger.class));
+        withClosedStore(A, governance::restore);
+        assertThat(AppChainEngine.pendingHandoffFloorViolation(config, governance)).as("the voting gate's check")
+                .contains("anchor handoff committed at height 1");
     }
 
     // ------------------------------------------------------------------
