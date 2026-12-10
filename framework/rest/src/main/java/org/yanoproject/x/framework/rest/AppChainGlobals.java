@@ -204,6 +204,7 @@ public class AppChainGlobals implements RuntimeGlobalsContributor {
         globals.put(AppChainPropertyKeys.RETENTION_KEEP_BLOCKS, appChainRetentionKeepBlocks);
         globals.put(AppChainPropertyKeys.POOL_MAX_MESSAGES, appChainPoolMaxMessages);
         globals.put(AppChainPropertyKeys.MESSAGE_ENFORCE_SENDER_SEQ, appChainEnforceSenderSeq);
+        forwardAcceptedMessageKeys(globals);
         globals.put(AppChainPropertyKeys.VALIDATION_STRICT, appChainValidationStrict);
         // Dynamic plugin config is copied verbatim so extension settings can
         // be enabled from node-app config, not only through direct runtime
@@ -232,6 +233,7 @@ public class AppChainGlobals implements RuntimeGlobalsContributor {
                 "chain-id", "signing-key", "members", "peers",
                 "sequencer.proposer", "threshold",
                 "block.interval-ms", "block.max-messages", "block.max-bytes",
+                "block.propose-on-commit", "block.min-interval-ms",
                 "state-machine",
                 "max-message-bytes", "max-ttl-seconds", "default-ttl-seconds",
                 "anchor.enabled", "anchor.signing-key", "anchor.every-blocks",
@@ -240,7 +242,9 @@ public class AppChainGlobals implements RuntimeGlobalsContributor {
                 "anchor.mode", "anchor.script.validator", "anchor.script.thread-policy",
                 "l1.stability-depth", "webhooks",
                 "retention.enabled", "retention.keep-blocks",
-                "pool.max-messages", "message.enforce-sender-seq"
+                "pool.max-messages", "message.enforce-sender-seq",
+                "pool.local-submit-limit-percent", "message.resequence.max-attempts",
+                "message.resequence.max-per-commit"
         };
         for (int i = 0; i < 50; i++) {
             String prefix = "yano.app-chain.chains[" + i + "].";
@@ -266,6 +270,16 @@ public class AppChainGlobals implements RuntimeGlobalsContributor {
     }
 
     private static final List<String> APP_CHAIN_DYNAMIC_PREFIXES = AppChainConfigParser.dynamicPrefixes();
+
+    /** Node-local pool, re-sequencing and proposal-timing settings, forwarded only when set (runtime defaults). */
+    void forwardAcceptedMessageKeys(Map<String, Object> globals) {
+        for (String key : List.of(AppChainPropertyKeys.POOL_LOCAL_SUBMIT_LIMIT_PERCENT,
+                AppChainPropertyKeys.MESSAGE_RESEQUENCE_MAX_ATTEMPTS,
+                AppChainPropertyKeys.MESSAGE_RESEQUENCE_MAX_PER_COMMIT,
+                AppChainPropertyKeys.BLOCK_PROPOSE_ON_COMMIT, AppChainPropertyKeys.BLOCK_MIN_INTERVAL_MS)) {
+            appConfig.getOptionalValue(key, String.class).ifPresent(value -> globals.put(key, value));
+        }
+    }
 
     private static boolean isAppChainDynamicKey(String property, String base) {
         return APP_CHAIN_DYNAMIC_PREFIXES.stream()

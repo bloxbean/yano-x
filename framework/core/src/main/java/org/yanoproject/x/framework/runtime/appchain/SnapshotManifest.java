@@ -69,7 +69,8 @@ final class SnapshotManifest {
             // cannot open this snapshot (RocksDB refuses unlisted families) —
             // this field turns that into an operator-readable diagnostic
             // instead of a bare RocksDB error.
-            manifest.put("ledgerFormat", 3);
+            // 4 (ADR-059 addition 15): adds app_outcomes, the outcome records and their lookup index.
+            manifest.put("ledgerFormat", 4);
             manifest.put("columnFamilies", List.copyOf(columnFamilies));
             manifest.put("chainId", chainId);
             manifest.put("height", height);

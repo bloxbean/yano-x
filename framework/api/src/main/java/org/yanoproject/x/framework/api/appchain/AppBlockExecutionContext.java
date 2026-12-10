@@ -2,7 +2,11 @@ package org.yanoproject.x.framework.api.appchain;
 
 import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
 import org.yanoproject.x.framework.api.appchain.l1view.L1Observation;
+import org.yanoproject.x.framework.api.appchain.outcomes.AppOutcomeEmitter;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeBuffer;
+import org.yanoproject.x.framework.api.appchain.outcomes.OutcomeRecordV1;
 import org.yanoproject.x.framework.api.appchain.topics.TopicPayloadMessage;
+import org.yanoproject.x.framework.api.appchain.transition.AfterCommitEvents;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -28,12 +32,24 @@ public final class AppBlockExecutionContext {
     private final Map<Integer, SequencedL1Observation> l1ObservationsByIndex;
     /** Payload views (ADR app-layer/039 D7a) by original block index; {@link #block()} keeps the frames. */
     private final Map<Integer, AppMessage> payloadViews;
+    /** ADR-066 D8: the active profile's after-commit subscriptions for a composite component, or null. */
+    private final AfterCommitEvents.Subscription afterCommit;
+    /** ADR-059 addition 15: the block's outcome buffer, attached by the runtime; null outside it. */
+    private final OutcomeBuffer outcomeBuffer;
+    /** The source the {@link #outcomes()} emitter stamps on records; null until the runtime attaches a buffer. */
+    private final String outcomeSource;
+    /** True once a composite re-scoped the source: a view can be re-scoped only once, from the runtime's. */
+    private final boolean outcomeScoped;
 
     private AppBlockExecutionContext(
             AppBlock block,
             List<Integer> visibleMessageIndexes,
             List<SequencedL1Observation> l1Observations,
-            Map<Integer, AppMessage> payloadViews
+            Map<Integer, AppMessage> payloadViews,
+            AfterCommitEvents.Subscription afterCommit,
+            OutcomeBuffer outcomeBuffer,
+            String outcomeSource,
+            boolean outcomeScoped
     ) {
         // Only the full-view factory introduces a block. Routed views share
         // that already-snapshotted value and therefore cannot observe caller
@@ -64,6 +80,10 @@ public final class AppBlockExecutionContext {
         }
         this.l1ObservationsByIndex = Map.copyOf(indexed);
         this.payloadViews = Map.copyOf(payloadViews);
+        this.afterCommit = afterCommit;
+        this.outcomeBuffer = outcomeBuffer;
+        this.outcomeSource = outcomeSource;
+        this.outcomeScoped = outcomeScoped;
     }
 
     /**
@@ -90,7 +110,7 @@ public final class AppBlockExecutionContext {
             observations.add(new SequencedL1Observation(
                     index, message.getMessageId(), observation));
         }
-        return new AppBlockExecutionContext(safeBlock, indexes, observations, Map.of());
+        return new AppBlockExecutionContext(safeBlock, indexes, observations, Map.of(), null, null, null, false);
     }
 
     /**
@@ -108,7 +128,8 @@ public final class AppBlockExecutionContext {
             }
             copy.put(index, view);
         });
-        return new AppBlockExecutionContext(block, visibleMessageIndexes, l1Observations, copy);
+        return new AppBlockExecutionContext(block, visibleMessageIndexes, l1Observations, copy, afterCommit,
+                outcomeBuffer, outcomeSource, outcomeScoped);
     }
 
     public AppBlock block() {
@@ -149,7 +170,72 @@ public final class AppBlockExecutionContext {
                 .filter(observation -> Collections.binarySearch(
                         indexes, observation.originalMessageIndex()) >= 0)
                 .toList();
-        return new AppBlockExecutionContext(block, indexes, observations, payloadViews);
+        return new AppBlockExecutionContext(block, indexes, observations, payloadViews, null,
+                outcomeBuffer, outcomeSource, outcomeScoped);
+    }
+
+    /**
+     * ADR-066 D8, framework item 7: the same view carrying the active profile's after-commit subscriptions for one
+     * composite component. Only a composite sets it, per block and per component, and only when some binding of the
+     * active profile subscribes to one of the component's after-commit events; a standalone machine never sees one.
+     * A routed view ({@link #routeToMessageIndexes}) starts without subscriptions.
+     */
+    public AppBlockExecutionContext withAfterCommitSubscription(AfterCommitEvents.Subscription subscription) {
+        return new AppBlockExecutionContext(block, visibleMessageIndexes, l1Observations, payloadViews,
+                Objects.requireNonNull(subscription, "subscription"), outcomeBuffer, outcomeSource, outcomeScoped);
+    }
+
+    /**
+     * ADR-059 §7 framework addition 15: the emitter of this block's outcome records, stamped with this view's
+     * source (the machine id, or the component id inside a composite). Present for every machine the runtime
+     * drives; a context built outside the runtime refuses every record. Emitting is opt-in: a machine that never
+     * emits gets no {@code ~ox/} leaf and no side-store row. See {@link AppOutcomeEmitter} for the rules.
+     */
+    public AppOutcomeEmitter outcomes() {
+        if (outcomeBuffer == null) {
+            return AppOutcomeEmitter.unavailable(
+                    "Outcome records are available only in blocks applied by the app-chain runtime");
+        }
+        return outcomeBuffer.emitter(outcomeSource);
+    }
+
+    /**
+     * Runtime only: the same view with the block's outcome buffer attached, its records stamped with
+     * {@code source}. The buffer must belong to this block, and a view gets a buffer only once.
+     *
+     * @throws IllegalStateException when this view already has a buffer
+     */
+    public AppBlockExecutionContext withOutcomes(OutcomeBuffer buffer, String source) {
+        Objects.requireNonNull(buffer, "buffer");
+        if (outcomeBuffer != null) {
+            throw new IllegalStateException("the block's outcome buffer is already attached");
+        }
+        if (buffer.height() != block.height()) {
+            throw new IllegalArgumentException("outcome buffer height differs from the block height");
+        }
+        return new AppBlockExecutionContext(block, visibleMessageIndexes, l1Observations, payloadViews,
+                afterCommit, buffer, OutcomeRecordV1.requireSource(source), false);
+    }
+
+    /**
+     * Composite dispatcher only: the same view whose {@link #outcomes()} stamps {@code source} (the component id) on
+     * its records, into the same block buffer. A view can be re-scoped once, from the source the runtime attached;
+     * the composite hands components the re-scoped view, so a component can never re-scope its own records. Outside
+     * the runtime the view stays without outcomes.
+     *
+     * @throws IllegalStateException when this view was already re-scoped
+     */
+    public AppBlockExecutionContext withOutcomeSource(String source) {
+        if (outcomeScoped) {
+            throw new IllegalStateException("outcome source already scoped to " + outcomeSource);
+        }
+        return new AppBlockExecutionContext(block, visibleMessageIndexes, l1Observations, payloadViews,
+                afterCommit, outcomeBuffer, OutcomeRecordV1.requireSource(source), true);
+    }
+
+    /** The after-commit subscriptions of this component and block; empty outside a subscribing composite. */
+    public Optional<AfterCommitEvents.Subscription> afterCommitSubscription() {
+        return Optional.ofNullable(afterCommit);
     }
 
     public List<SequencedL1Observation> l1Observations() {

@@ -73,6 +73,11 @@ abstract class ThreeMemberEngineHarness {
     protected Map<String, String> pluginSettings = Map.of();
     /** Members whose next block commit fails right after its durable write, as a failed verification would. */
     protected final Set<Integer> failAfterDurableWrite = ConcurrentHashMap.newKeySet();
+    /**
+     * Members whose system-work probe reports pending work (#145): a non-leader runs its round timer only while it
+     * knows of work. {@link #timeOutToward} adds the member, as a member that times out has work by definition.
+     */
+    protected final Set<Integer> systemWorkPending = ConcurrentHashMap.newKeySet();
     /** Members whose failing commit (above) also fails the engine's next tip read. */
     protected final Set<Integer> failTipReadAfterDurableWrite = ConcurrentHashMap.newKeySet();
     /** Whether the state machine writes each block's view into state, so a value's root depends on its view. */
@@ -372,8 +377,12 @@ abstract class ThreeMemberEngineHarness {
         return AppBlockCodec.deserializeCanonical(proposal.getBody(), blockMaxBytes);
     }
 
-    /** Tick {@code member} until it has broadcast a timeout toward {@code targetView}. */
+    /**
+     * Tick {@code member} until it has broadcast a timeout toward {@code targetView}. The member is given pending
+     * system work first, so its round timer runs whether or not it leads or holds a lock (#145).
+     */
     protected void timeOutToward(int member, long targetView) throws InterruptedException {
+        systemWorkPending.add(member);
         await("timeout from " + member + " toward view " + targetView, () -> {
             if (sentTimeoutToward(member, targetView)) {
                 return true;
@@ -507,6 +516,7 @@ abstract class ThreeMemberEngineHarness {
                     outbox.get(member).add(envelope);
                     return envelope;
                 }, loggers[member]);
+        engines[member].setSystemWorkProbe(() -> systemWorkPending.contains(member));
         engineSetup.accept(member, engines[member]);
     }
 

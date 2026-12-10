@@ -41,6 +41,10 @@ public final class AppChainPropertyKeys {
     public static final String TRANSPORT_MODE = "yano.app-chain.transport.mode";
     public static final String BLOCK_INTERVAL_MS = "yano.app-chain.block.interval-ms";
     public static final String BLOCK_MAX_MESSAGES = "yano.app-chain.block.max-messages";
+    /** Start the next block as soon as one commits while messages wait; node-local, default true. */
+    public static final String BLOCK_PROPOSE_ON_COMMIT = "yano.app-chain.block.propose-on-commit";
+    /** Earliest a block proposed on commit follows its parent's timestamp; node-local, unset = block.interval-ms. */
+    public static final String BLOCK_MIN_INTERVAL_MS = "yano.app-chain.block.min-interval-ms";
     /** Primary block-size cap in bytes (serialized block/proposal). */
     public static final String BLOCK_MAX_BYTES = "yano.app-chain.block.max-bytes";
     /** Built-in state machine id; default "ordered-log". */
@@ -57,6 +61,12 @@ public final class AppChainPropertyKeys {
     /** Delay between background proof-pruning passes. */
     public static final String STATE_PROOF_PRUNING_INTERVAL_SECONDS =
             "yano.app-chain.state.proof-pruning.interval-seconds";
+    /**
+     * Keep proofs from the latest L1-stable anchor height onward
+     * (ADR-059 framework addition 2): {@code retainFrom = min(tip retention, stable anchor)}.
+     */
+    public static final String STATE_PROOF_PRUNING_L1_STABLE_ANCHOR_FLOOR =
+            "yano.app-chain.state.proof-pruning.l1-stable-anchor-floor";
     public static final String ANCHOR_ENABLED = "yano.app-chain.anchor.enabled";
     /** Anchor wallet Ed25519 payment key (hex, 32-byte seed). */
     public static final String ANCHOR_SIGNING_KEY = "yano.app-chain.anchor.signing-key";
@@ -85,6 +95,13 @@ public final class AppChainPropertyKeys {
     public static final String POOL_MAX_MESSAGES = "yano.app-chain.pool.max-messages";
     /** Consensus-visible sender-seq enforcement (008.1 I1.2); default false. */
     public static final String MESSAGE_ENFORCE_SENDER_SEQ = "yano.app-chain.message.enforce-sender-seq";
+    /** Share of the pool at which local submissions get 429 (ADR 008.1.1 I1.2b); node-local, default 75. */
+    public static final String POOL_LOCAL_SUBMIT_LIMIT_PERCENT = "yano.app-chain.pool.local-submit-limit-percent";
+    /** Re-sequencings of one accepted message before it is dropped as stale (I1.2b); node-local, 0..16. */
+    public static final String MESSAGE_RESEQUENCE_MAX_ATTEMPTS = "yano.app-chain.message.resequence.max-attempts";
+    /** Own orphans re-sequenced per finalized block at most (I1.2b); node-local. */
+    public static final String MESSAGE_RESEQUENCE_MAX_PER_COMMIT =
+            "yano.app-chain.message.resequence.max-per-commit";
     /** Opt-in API-key authentication for READ/SUBMIT; PRIVILEGED always requires a full key. */
     public static final String API_AUTH_ENABLED = "yano.app-chain.api.auth.enabled";
     /**
