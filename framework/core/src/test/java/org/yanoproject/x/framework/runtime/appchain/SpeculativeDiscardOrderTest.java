@@ -283,6 +283,34 @@ class SpeculativeDiscardOrderTest {
         assertReleased(prune);
     }
 
+    /**
+     * Review item 4: a child that finishes after the discard began, but before the parent round closes, is still
+     * closed after the parent, and its close failure reaches the discarder.
+     */
+    @Test
+    void aChildFinishingDuringTheDiscardClosesAfterTheParentAndReportsItsFailure() throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        CountDownLatch finish = new CountDownLatch(1);
+        SpeculativeTask<AutoCloseable> task = SpeculativeTask.start(lane, () -> {
+            MpfChainedCandidateTest.await(finish);
+            return () -> {
+                events.add("child");
+                throw new IllegalStateException("native close failed");
+            };
+        });
+        Thread.sleep(SETTLE_MS); // the work is running
+        assertThatThrownBy(() -> task.discard(() -> {
+            finish.countDown(); // the work completes now, with the discard already begun
+            try {
+                awaitTrue(task::done);
+            } catch (InterruptedException interrupted) {
+                throw new AssertionError(interrupted);
+            }
+            events.add("parent");
+        })).hasMessage("native close failed");
+        assertThat(events).containsExactly("parent", "child");
+    }
+
     /** A published child is handed over by {@code take()} and committed after its parent; nothing leaks. */
     @Test
     void aTakenChildCommitsAfterItsParent() throws Exception {

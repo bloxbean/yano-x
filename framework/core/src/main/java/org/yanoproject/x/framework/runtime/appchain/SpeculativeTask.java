@@ -11,9 +11,10 @@ import java.util.concurrent.RejectedExecutionException;
  *
  * <p>The work opens a chained candidate on the parent round's prepared commit, so the result it returns owns a backend
  * read stamp and a native batch. Whoever discards it follows D3a rule 2: close the parent round first, which releases
- * the parent's stamp, then cancel the work or wait for it to finish, then close its result. A result produced after
- * the discard began is closed by the lane itself. Every path closes the result exactly once (I12); the work closes
- * whatever it opened when it fails, as the engine's apply path does.
+ * the parent's stamp, then cancel the work or wait for it to finish, then close its result. The lane never closes a
+ * result: it deposits what the work produced and signals completion, also once the discard has begun, so the result
+ * is always closed after the parent round and a close failure always reaches the discarder. Every path closes the
+ * result exactly once (I12); the work closes whatever it opened when it fails, as the engine's apply path does.
  *
  * @param <T> what the work produces, closed on discard
  */
@@ -58,26 +59,18 @@ final class SpeculativeTask<T extends AutoCloseable> {
             started = true;
         }
         T produced = null;
+        Throwable thrown = null;
         try {
             produced = work.call();
-        } catch (Throwable thrown) {
-            synchronized (this) {
-                failure = thrown;
-            }
+        } catch (Throwable workFailure) {
+            thrown = workFailure;
         }
-        T orphan = null;
         synchronized (this) {
-            if (discarded) {
-                orphan = produced; // discarded while it ran: the lane closes what it made
-            } else {
-                result = produced;
-            }
+            // Deposited even when the discard has begun: the discarder closes it after the parent round (rule 2).
+            result = produced;
+            failure = thrown;
         }
-        try {
-            closeQuietly(orphan);
-        } finally {
-            finished.countDown();
-        }
+        finished.countDown();
     }
 
     /** True once the work has finished, failed, or will never run. */
@@ -108,8 +101,10 @@ final class SpeculativeTask<T extends AutoCloseable> {
      * after every step has run.
      */
     void discard(Runnable closeParentRound) {
+        boolean running;
         synchronized (this) {
             discarded = true; // a run that has not started never starts
+            running = started;
         }
         Throwable outcome = null;
         try {
@@ -120,10 +115,6 @@ final class SpeculativeTask<T extends AutoCloseable> {
             outcome = parentFailure;
         }
         boolean interrupted = false;
-        boolean running;
-        synchronized (this) {
-            running = started;
-        }
         while (running) {
             try {
                 finished.await();
@@ -166,19 +157,5 @@ final class SpeculativeTask<T extends AutoCloseable> {
             primary.addSuppressed(secondary);
         }
         return primary;
-    }
-
-    private static void closeQuietly(AutoCloseable closeable) {
-        if (closeable == null) {
-            return;
-        }
-        try {
-            closeable.close();
-        } catch (Throwable ignored) {
-            // Discarded while running: nobody is left to report this to, and the lane must keep serving.
-            if (ignored instanceof VirtualMachineError fatal) {
-                throw fatal;
-            }
-        }
     }
 }
