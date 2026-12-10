@@ -3561,7 +3561,8 @@ public final class AppChainEngine implements AutoCloseable {
             // so dropping here would lose the proposal PERMANENTLY (catch-up
             // cannot fetch unfinalized heights) — defer and retry instead.
             if (block.height() == expectedHeight + 1 && Arrays.equals(block.proposer(), envelope.getSender())
-                    && leadsHeldHeight(block)) {
+                    && !Arrays.equals(block.proposer(), signer.publicKey()) && leadsHeldHeight(block)) {
+                // An echo of this leader's own early proposal is not held: its record publishes it (D6a).
                 holdNextHeightProposal(block, envelope);
                 maybePreExecute();
             }
