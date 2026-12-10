@@ -23,7 +23,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 
-/** ADR-069 D10 and D9 in M1: the setting parses and validates, only {@code off} runs, and no digest moves. */
+/**
+ * ADR-069 D10 and D9: the setting parses and validates, {@code off}, {@code shadow} and {@code leader} run (M2),
+ * {@code full} is refused until M3, and no digest moves.
+ */
 class BlockSpeculationSettingTest {
     private static final String CHAIN = "speculation-setting";
 
@@ -37,12 +40,17 @@ class BlockSpeculationSettingTest {
     }
 
     @Test
-    void everyOtherValueIsRecognisedAndRefusedInThisBuild() {
-        for (String value : new String[]{"shadow", "leader", "full"}) {
-            assertThatThrownBy(() -> BlockSpeculation.fromSettings(Map.of("block.speculation", value), true, 0))
-                    .isInstanceOf(IllegalArgumentException.class)
-                    .hasMessage("block.speculation=" + value + " is not available in this build; only off is");
-        }
+    void shadowAndLeaderRunAndFullIsRecognisedAndRefusedInThisBuild() {
+        assertThat(BlockSpeculation.fromSettings(Map.of("block.speculation", "shadow"), true, 0))
+                .isEqualTo(BlockSpeculation.SHADOW);
+        assertThat(BlockSpeculation.fromSettings(Map.of("block.speculation", " Leader "), true, 0))
+                .isEqualTo(BlockSpeculation.LEADER);
+        // Q2: leader runs on a chain with a backward-skew bound (it ages out at half the bound); full does not.
+        assertThat(BlockSpeculation.fromSettings(Map.of("block.speculation", "leader"), true, 1_000))
+                .isEqualTo(BlockSpeculation.LEADER);
+        assertThatThrownBy(() -> BlockSpeculation.fromSettings(Map.of("block.speculation", "full"), true, 0))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("block.speculation=full is not available in this build; only off, shadow and leader are");
         assertThatThrownBy(() -> BlockSpeculation.fromSettings(Map.of("block.speculation", "on"), true, 0))
                 .hasMessage("block.speculation must be one of off, shadow, leader or full");
     }
@@ -58,16 +66,23 @@ class BlockSpeculationSettingTest {
     }
 
     @Test
-    void theEngineStartsOnlyWithOff(@TempDir Path directory) throws Exception {
-        AppChainEngine engine = engine(directory.resolve("off"), Map.of("block.speculation", "off"));
-        try {
-            assertThat(engine.speculation()).isEqualTo(BlockSpeculation.OFF);
-        } finally {
-            engine.close();
-            engine.closeCompletion().toCompletableFuture().get(5, TimeUnit.SECONDS);
+    void theEngineStartsWithOffShadowAndLeaderButNotFull(@TempDir Path directory) throws Exception {
+        for (String value : new String[]{"off", "shadow", "leader"}) {
+            AppChainEngine engine = engine(directory.resolve(value), Map.of("block.speculation", value));
+            try {
+                assertThat(engine.speculation().value()).isEqualTo(value);
+                assertThat(engine.speculationStatus()).containsEntry("mode", value)
+                        .containsEntry("publicationRecords", java.util.List.of());
+            } finally {
+                engine.close();
+                engine.closeCompletion().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            }
         }
-        assertThatThrownBy(() -> engine(directory.resolve("leader"), Map.of("block.speculation", "leader")))
+        assertThatThrownBy(() -> engine(directory.resolve("full"), Map.of("block.speculation", "full")))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("not available in this build");
+        assertThatThrownBy(() -> engine(directory.resolve("no-poc"), Map.of("block.speculation", "leader",
+                AppChainEngine.PROPOSE_ON_COMMIT_SETTING, "false")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("requires block.propose-on-commit");
     }
 
     /** D10: node-local, so the consensus context of every height is the same with the setting as without it. */
