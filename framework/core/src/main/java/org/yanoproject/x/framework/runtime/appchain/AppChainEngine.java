@@ -49,6 +49,7 @@ import java.util.*;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
@@ -114,7 +115,7 @@ public final class AppChainEngine implements AutoCloseable {
     private static final int MAX_NEXT_HEIGHT_PROPOSALS = 8;
     private final boolean proposeOnCommit;
     private final long minIntervalMs;
-    /** ADR-069 D10: node-local, read at start, excluded from every digest ({@code off}, {@code shadow} or leader). */
+    /** ADR-069 D10: node-local, read at start, excluded from every digest (off, shadow, leader or full). */
     private final BlockSpeculation speculation;
     /**
      * ADR-069 D8: the execution lane, one thread ({@code app-chain-exec-<chain>}) that runs at most one speculative
@@ -134,8 +135,26 @@ public final class AppChainEngine implements AutoCloseable {
     private HeldSpeculation heldSpeculation;
     /** The engine's event-loop thread, once created. */
     private volatile Thread engineThread;
-    /** The lane's current task, so a stopping engine can finish one the lane dropped (D3a rule 4). */
-    private volatile SpeculativeTask<AppliedBlock> laneTask;
+    /** Lane tasks not yet discarded or taken, so a stopping engine finishes those the lane dropped (D3a rule 4). */
+    private final Set<SpeculativeTask<AppliedBlock>> laneTasks = ConcurrentHashMap.newKeySet();
+    /**
+     * ADR-069 D6c, engine thread: a member's pre-executions of the next leader's early blocks, by height (at most one
+     * per height and two in all). Each is bound to its exact inputs and consumed on first use.
+     */
+    private final TreeMap<Long, PreExecution> preExecutions = new TreeMap<>();
+    /** ADR-069 D6b, engine thread: prepare votes for a block this node holds before its round opens. */
+    private final NextHeightPrepareBuffer prepareBuffer = new NextHeightPrepareBuffer();
+    /** Engine thread: ids of #155-held proposals released at the last commit, not yet seen to open a round (D11). */
+    private final Set<String> releasedHeldProposals = new HashSet<>();
+    /** Engine thread: proposals deferred so far, so a proposal handler can tell a deferral from a rejection. */
+    private long proposalDeferrals;
+    /**
+     * ADR-069 D6b, engine thread: the certificate notice of a block this node holds at the height after its next one
+     * (its announced block, or a held early proposal), handled again once its parent commits here. With a threshold
+     * below the membership the other members can finalize that block before this node has committed its parent; their
+     * commit votes are then lost to it, and this notice is what lets it commit without a view timeout.
+     */
+    private AppMessage heldCertNotice;
     /** Engine thread: the {@code height:hash} of a publication record whose serial re-execution failed (D6a rule 4). */
     private String unpublishableRecord = "";
     /** Engine thread: the {@code height:reason} of the last unpublishable publication record logged. */
@@ -266,7 +285,8 @@ public final class AppChainEngine implements AutoCloseable {
      */
     private final Map<String, HeldProposal> nextHeightProposals = new LinkedHashMap<>();
 
-    private record HeldProposal(long height, AppMessage envelope) {
+    /** A #155-held proposal, with its block hash and parent hash (ADR-069 D6b, D6c). */
+    private record HeldProposal(long height, AppMessage envelope, byte[] blockHash, byte[] prevHash) {
     }
 
     public record L1Ref(long slot, byte[] blockHash) {
@@ -801,6 +821,11 @@ public final class AppChainEngine implements AutoCloseable {
         };
         // ADR-069 D8: a thread is created only when the first speculative execution is submitted.
         this.lane = speculation.speculates() ? newLane(config.chainId()) : null;
+        if (speculation == BlockSpeculation.FULL) {
+            log.warn("App-chain '{}': block.speculation=full (ADR-069 M3). Its first release requires at least one "
+                    + "member of this chain on block.speculation=leader, a serial verifier that alerts on any "
+                    + "state-root mismatch", config.chainId());
+        }
         long retainedHeight = ledger.metaLong("consensus_current_height", 0);
         if (retainedHeight == ledger.tipHeight() + 1) {
             currentView = ledger.metaLong("consensus_current_view", 0);
@@ -1031,6 +1056,7 @@ public final class AppChainEngine implements AutoCloseable {
         try (AppliedBlock applied = applyBlock(executionBlock, executionContext)) {
             if (!Arrays.equals(applied.block.stateRoot(), block.stateRoot())) {
                 log.warn("Catch-up block state-root mismatch at height {} — rejecting", block.height());
+                rootMismatchSeen(block, "catch-up block");
                 return false;
             }
             ledger.stageFx(applied.batch, block.height(), applied.systemInputs.effects());
@@ -1290,6 +1316,7 @@ public final class AppChainEngine implements AutoCloseable {
                 height, currentView, block.messages().size(),
                 HexUtil.encodeHexString(blockHash));
         broadcastCertifiedVote(CertifiedConsensusCodec.Phase.PREPARE, round);
+        replayBufferedPrepares(round);
         maybePrepare();
         scheduleSpeculation(round);
         return true;
@@ -1982,6 +2009,11 @@ public final class AppChainEngine implements AutoCloseable {
         /** The lane's execution time, once it finished (D11). */
         volatile long executionNanos = -1;
         SpeculativeTask<AppliedBlock> task;
+        /**
+         * Engine thread: announced before its parent committed (D6a, {@code full}). Its publication record binds: at
+         * the parent's commit it goes out through the record path, those bytes or nothing.
+         */
+        boolean announced;
 
         HeldSpeculation(PendingRound parentRound, AppBlock block, List<AppMessage> deferredRemovals,
                         CandidateState candidate) {
@@ -1992,6 +2024,269 @@ public final class AppChainEngine implements AutoCloseable {
             this.block = block;
             this.deferredRemovals = List.copyOf(deferredRemovals);
             this.candidate = candidate;
+        }
+    }
+
+    /**
+     * ADR-069 D6c: a member's pre-execution of the next leader's early block, on a candidate chained on the member's
+     * own prepared parent. The key is the parent's block hash and state root, the block hash, and the digest of the
+     * canonical certificate-free block bytes, which the entry also keeps and compares on use. It owns the chained
+     * candidate until the lane takes it over, then the lane's result; it is consumed on first use.
+     */
+    private static final class PreExecution {
+        final long height;
+        final byte[] parentHash;
+        final byte[] parentRoot;
+        final byte[] blockHash;
+        final byte[] bytes;
+        final byte[] digest;
+        final AppBlock block;
+        final CandidateState candidate;
+        final AtomicBoolean handedOver = new AtomicBoolean();
+        SpeculativeTask<AppliedBlock> task;
+
+        PreExecution(PendingRound parent, AppBlock block, byte[] blockHash, byte[] bytes, CandidateState candidate) {
+            this.height = block.height();
+            this.parentHash = parent.blockHash.clone();
+            this.parentRoot = parent.block.stateRoot().clone();
+            this.blockHash = blockHash.clone();
+            this.bytes = bytes;
+            this.digest = Blake2bUtil.blake2bHash256(bytes);
+            this.block = block;
+            this.candidate = candidate;
+        }
+    }
+
+    /**
+     * D6 step 2: starts the pre-execution of a #155-held early block when this member runs {@code full} (or
+     * {@code shadow}, which compares), holds a round for the block's parent that it has executed, and the block
+     * comes from the view-0 leader of its height seeded with that parent. The D4 barrier is applied to this member's
+     * own parent, and the candidate is chained on its own prepared parent without waiting (D3a). Signs and writes
+     * nothing (I8).
+     */
+    private void maybePreExecute() {
+        PendingRound round = pendingRound;
+        if (!speculation.preExecutes() || !speculationActive() || round == null || heldSpeculation != null
+                || ledger.tipHeight() + 1 != round.block.height()) {
+            return;
+        }
+        long height = round.block.height() + 1;
+        if (preExecutions.containsKey(height)) {
+            return; // at most one entry per height
+        }
+        for (HeldProposal held : nextHeightProposals.values()) {
+            if (held.height() == height && Arrays.equals(held.prevHash(), round.blockHash)) {
+                try {
+                    startPreExecution(round, held);
+                } catch (Throwable failure) {
+                    rethrowIfJvmFatal(failure);
+                    speculationMetrics.preExecutionBarrier("failed");
+                    log.warn("App-chain '{}': pre-execution of height {} not started (errorType={})",
+                            config.chainId(), height, callbackFailureType(failure));
+                }
+                return;
+            }
+        }
+    }
+
+    private void startPreExecution(PendingRound round, HeldProposal held) {
+        speculationMetrics.preExecutionAttempt();
+        AppBlock block = AppBlockCodec.deserializeCanonical(held.envelope().getBody(), proposalMaxBytes);
+        long height = block.height();
+        if (block.view() != 0 || block.justification().length != 0 || !block.cert().signatures().isEmpty()
+                || !HexUtil.encodeHexString(block.proposer()).equalsIgnoreCase(leaderFor(height, 0, round.blockHash))) {
+            speculationMetrics.preExecutionBarrier("not-leader");
+            return;
+        }
+        if (!votingAllowed() || !votingHealthy()) {
+            speculationMetrics.preExecutionBarrier("gates");
+            return;
+        }
+        Optional<PipelineBarrier.Reason> barrier = speculationBarrier(round.block, round.applied.systemInputs);
+        if (barrier.isPresent()) {
+            speculationMetrics.preExecutionBarrier(barrier.get().label());
+            return;
+        }
+        AppBlockExecutionContext context = executionContext(block, "Early proposal");
+        if (context == null) {
+            speculationMetrics.preExecutionBarrier("invalid");
+            return;
+        }
+        Optional<CandidateState> opened = ((MpfAuthenticatedStateBackend) stateBackend)
+                .tryBeginCandidateOn(round.applied.stateCommit, height);
+        if (opened.isEmpty()) {
+            speculationMetrics.preExecutionBarrier(PipelineBarrier.Reason.LOCK.label()); // D3a rule 1: never wait
+            return;
+        }
+        PreExecution entry = new PreExecution(round, block, held.blockHash(), AppBlockCodec.serialize(block),
+                opened.get());
+        boolean kept = false;
+        try {
+            entry.task = SpeculativeTask.start(lane, () -> executePreExecution(entry, context));
+            laneTasks.add(entry.task);
+            if (lane.isShutdown()) {
+                entry.task.abandonIfNotStarted();
+            }
+            preExecutions.put(height, entry);
+            kept = true;
+            while (preExecutions.size() > 2) {
+                discardPreExecution(preExecutions.pollFirstEntry().getValue(), null);
+            }
+        } finally {
+            if (!kept) {
+                entry.candidate.discard();
+            }
+        }
+    }
+
+    /** Lane: the plain serial apply path on the chained candidate, never the parallel block executor (D8, M2). */
+    private AppliedBlock executePreExecution(PreExecution entry, AppBlockExecutionContext context) {
+        entry.handedOver.set(true);
+        long start = System.nanoTime();
+        AppliedBlock applied = applyOn(entry.block, context, entry.candidate);
+        speculationMetrics.preExecutionBuilt(System.nanoTime() - start);
+        return applied;
+    }
+
+    /**
+     * D3a rule 2 for one entry: {@code closeParent} (the parent round, when the caller discards it too) first, then
+     * the lane's work is cancelled or joined, then its result is closed.
+     */
+    private void discardPreExecution(PreExecution entry, Runnable closeParent) {
+        laneTasks.remove(entry.task);
+        Throwable failure = null;
+        try {
+            entry.task.discard(closeParent);
+        } catch (Throwable discardFailure) {
+            failure = discardFailure;
+        }
+        if (!entry.handedOver.get()) {
+            try {
+                entry.candidate.discard();
+            } catch (Throwable closeFailure) {
+                failure = mergeCleanupFailure(failure, closeFailure);
+            }
+        }
+        if (failure != null) {
+            rethrowIfJvmFatal(failure);
+            log.warn("Discarding a pre-execution failed (errorType={})", callbackFailureType(failure));
+        }
+    }
+
+    /** Discards every entry {@code which} selects (D3a order per entry; the parent is closed by the caller first). */
+    private void discardPreExecutions(java.util.function.Predicate<PreExecution> which) {
+        if (preExecutions.isEmpty()) {
+            return;
+        }
+        List<PreExecution> discarded = new ArrayList<>();
+        preExecutions.values().removeIf(entry -> {
+            if (which.test(entry)) {
+                discarded.add(entry);
+                return true;
+            }
+            return false;
+        });
+        for (PreExecution entry : discarded) {
+            discardPreExecution(entry, null);
+        }
+    }
+
+    /**
+     * D6c on use: the entry for {@code executionBlock}'s height is removed (consumed on first use) and its result
+     * handed over only when its key is exactly the serial inputs: the committed tip's hash and root as its parent, the
+     * same block hash, and the same canonical certificate-free bytes (digest, then byte for byte). Waits for the lane
+     * if it is still executing (D8). Null on any difference or a failed execution: the caller executes serially (I4).
+     */
+    private AppliedBlock takePreExecution(AppBlock executionBlock, byte[] blockHash) {
+        if (!speculation.preExecutes()) {
+            return null;
+        }
+        PreExecution entry = preExecutions.remove(executionBlock.height());
+        if (entry == null) {
+            speculationMetrics.cacheNone();
+            return null;
+        }
+        byte[] bytes = AppBlockCodec.serialize(executionBlock);
+        byte[] committedRoot = ledger.stateRoot();
+        boolean exact = speculationActive()
+                && Arrays.equals(entry.parentHash, ledger.tipHash())
+                && Arrays.equals(entry.parentRoot, committedRoot != null ? committedRoot : new byte[32])
+                && Arrays.equals(entry.blockHash, blockHash)
+                && Arrays.equals(entry.digest, Blake2bUtil.blake2bHash256(bytes))
+                && Arrays.equals(entry.bytes, bytes);
+        if (!exact) {
+            discardPreExecution(entry, null);
+            speculationMetrics.cacheMiss();
+            return null;
+        }
+        long waitStart = System.nanoTime();
+        AppliedBlock applied = entry.task.awaitAndTake();
+        speculationMetrics.laneWait(System.nanoTime() - waitStart);
+        if (applied == null) {
+            discardPreExecution(entry, null);
+            speculationMetrics.cacheMiss();
+            return null;
+        }
+        laneTasks.remove(entry.task);
+        return applied;
+    }
+
+    /**
+     * Executes a proposal or re-proposal this member is about to vote on: the pre-executed result when D6c's key and
+     * bytes match and its root is the header's, else serially on the committed parent (I4). A cached root that
+     * differs from the header's is discarded and the block executed serially before any verdict; if the serial root
+     * then differs from the cached one, the lane diverged and speculation trips off (D9). In {@code shadow} a matching
+     * entry is always compared with a serial execution, whose result is used.
+     */
+    private AppliedBlock executeForVote(AppBlock block, AppBlock executionBlock, byte[] blockHash,
+                                        AppBlockExecutionContext executionContext) {
+        AppliedBlock cached = takePreExecution(executionBlock, blockHash);
+        if (cached == null) {
+            return applyBlock(executionBlock, executionContext);
+        }
+        boolean rootMatches = Arrays.equals(cached.block.stateRoot(), block.stateRoot());
+        if (rootMatches && speculation != BlockSpeculation.SHADOW) {
+            speculationMetrics.cacheHit();
+            return cached;
+        }
+        byte[] cachedRoot = cached.block.stateRoot().clone();
+        byte[] cachedInputs = stagedSystemInputs(cached);
+        Throwable closeFailure = closeQuietly(cached, null); // its read stamp goes before the serial candidate opens
+        if (closeFailure != null) {
+            log.warn("Closing a pre-executed block failed (errorType={})", callbackFailureType(closeFailure));
+        }
+        if (!rootMatches) {
+            speculationMetrics.cacheMismatch();
+            log.warn("Pre-executed block at height {} has another state root than its header; executing it "
+                    + "serially", block.height());
+        }
+        AppliedBlock serial = applyBlock(executionBlock, executionContext);
+        if (Arrays.equals(serial.block.stateRoot(), cachedRoot)
+                && Arrays.equals(stagedSystemInputs(serial), cachedInputs)) {
+            if (rootMatches) {
+                speculationMetrics.cacheHit(); // shadow: compared and equal
+            }
+        } else {
+            speculationMetrics.divergence();
+            tripSpeculation("the pre-executed block at height " + block.height()
+                    + " differs from its serial execution");
+        }
+        return serial;
+    }
+
+    /**
+     * ADR-069 D10 (Q6): a state root this node computed differs from a block's header. Counted on every node; on a
+     * {@code leader} member, the serial verifier M3's first release requires on every chain, it is the alert: it
+     * executes every block serially, so a mismatch it sees may be a correlated speculative bug the others agreed on.
+     */
+    private void rootMismatchSeen(AppBlock block, String what) {
+        boolean alert = speculation == BlockSpeculation.LEADER;
+        speculationMetrics.rootMismatch(alert);
+        if (alert) {
+            log.error("App-chain '{}': SERIAL VERIFIER ALERT: the {} at height {} (proposer {}) has a state root "
+                            + "this serial member does not compute (ADR-069 D10); check the members running "
+                            + "block.speculation=full", config.chainId(), what, block.height(),
+                    HexUtil.encodeHexString(block.proposer()));
         }
     }
 
@@ -2014,6 +2309,7 @@ public final class AppChainEngine implements AutoCloseable {
         if (heldSpeculation != null) {
             discardSpeculationQuietly("tripped");
         }
+        discardPreExecutions(entry -> true);
     }
 
     /**
@@ -2108,9 +2404,11 @@ public final class AppChainEngine implements AutoCloseable {
             }
             HeldSpeculation speculative = new HeldSpeculation(round, child, selection.deferredRemovals(), candidate);
             // A lane that refuses the task (it is stopping) leaves a finished task; the candidate is then closed by
-            // the discard, as it was never handed over.
-            speculative.task = SpeculativeTask.start(lane, () -> executeSpeculation(speculative));
-            laneTask = speculative.task;
+            // the discard, as it was never handed over. Under full, a finished build is judged for an early
+            // announcement on the engine thread (D6a).
+            Runnable finished = speculation.announcesEarly() ? () -> announceLater(speculative) : null;
+            speculative.task = SpeculativeTask.start(lane, () -> executeSpeculation(speculative), finished);
+            laneTasks.add(speculative.task);
             if (lane.isShutdown()) {
                 speculative.task.abandonIfNotStarted(); // close() stopped the lane between the submit and here
             }
@@ -2121,6 +2419,130 @@ public final class AppChainEngine implements AutoCloseable {
                 candidate.discard();
             }
         }
+    }
+
+    /** Lane: hands the early-announcement judgement of a finished build to the engine thread (D6a). */
+    private void announceLater(HeldSpeculation held) {
+        try {
+            executor.execute(() -> {
+                try {
+                    announceSpeculation(held);
+                } catch (Throwable failure) {
+                    rethrowIfJvmFatal(failure);
+                    log.warn("App-chain '{}': early announcement of height {} failed (errorType={})",
+                            config.chainId(), held.height, callbackFailureType(failure));
+                }
+            });
+        } catch (RejectedExecutionException stopping) {
+            // The engine is stopping: nothing is announced.
+        }
+    }
+
+    /**
+     * ADR-069 D6 (M3) and D6a, engine thread, {@code full} only: once the lane has built the child and while its
+     * parent's round is still open, every publication check that does not need the parent's commit runs first
+     * ({@link #announcementRecheck}); then the publication record is written durably, and only then is the proposal
+     * envelope signed and sent. Nothing else is signed: no prepare, no vote lock, no round. From here the record
+     * binds this leader at {@code (N+1, 0)}: those bytes or nothing (D6a rules 2–5). A check that fails announces
+     * nothing; the child then waits for its parent's commit and is published as in M2.
+     */
+    private void announceSpeculation(HeldSpeculation held) {
+        if (heldSpeculation != held || held.announced || !speculation.announcesEarly() || !speculationActive()
+                || pendingRound != held.parentRound || ledger.tipHeight() + 1 != held.parentRound.block.height()) {
+            return; // discarded, already announced, or the parent committed: the M2 publication applies
+        }
+        AppliedBlock built = held.task.peek();
+        if (built == null) {
+            return; // the build failed or was discarded
+        }
+        AppBlock block = built.block;
+        String refused = announcementRecheck(block, held);
+        if (refused != null) {
+            speculationMetrics.announceRefused(refused);
+            log.debug("Speculative block at height {} not announced early: {}", held.height, refused);
+            return;
+        }
+        byte[] bytes = AppBlockCodec.serialize(block);
+        byte[] blockHash = AppBlockCodec.blockHash(block);
+        PublicationRecord record = new PublicationRecord(held.height, held.parentHash, bytes, null);
+        // D6a rule 1: durable before anything is signed or relayed.
+        record.writeSync(ledger);
+        held.announced = true;
+        prepareBuffer.hold(held.height, blockHash, held.parentHash); // D6b: members' early votes for it
+        AppMessage envelope = broadcast.apply(ConsensusCodec.TOPIC_PROPOSE, bytes);
+        if (envelope != null) {
+            // The relayed envelope joins the record (rule 3 re-sends it). Not synced: a lost copy only means a new
+            // envelope is signed over the same bytes.
+            ledger.metaPutBytes(PublicationRecord.key(held.height),
+                    record.withEnvelope(ConsensusCodec.encodeEnvelope(envelope)).encode());
+        }
+        speculationMetrics.announced(held.height);
+        log.info("Announced speculative app block early: height={}, msgs={}, hash={}, parent={}", held.height,
+                block.messages().size(), HexUtil.encodeHexString(blockHash),
+                HexUtil.encodeHexString(held.parentHash));
+    }
+
+    /**
+     * D6d before an early announcement: every check of {@link #publicationRecheck} that does not need the parent's
+     * commit, against the open parent round instead of the committed tip. Null when the block may be announced.
+     * Message expiry is judged one round timeout ahead, so a block announced now is not refused for its TTL at the
+     * parent's commit (that would cost a view, rule 5). Once announced, a check that fails at publication is D6a
+     * rule 5.
+     */
+    private String announcementRecheck(AppBlock block, HeldSpeculation held) {
+        PendingRound parent = held.parentRound;
+        long height = block.height();
+        if (height != parent.block.height() + 1 || !Arrays.equals(block.prevHash(), parent.blockHash)
+                || !Arrays.equals(held.parentRoot, parent.block.stateRoot())) {
+            return "parent";
+        }
+        if (block.view() != 0 || block.justification().length != 0 || !block.cert().signatures().isEmpty()
+                || !signer.publicKeyHex().equalsIgnoreCase(leaderFor(height, 0, parent.blockHash))) {
+            return "leader";
+        }
+        if (!votingAllowed() || !votingHealthy()) {
+            return "gates";
+        }
+        if (!Arrays.equals(block.consensusContextDigest(), consensusContextProvider.apply(height))) {
+            return "context";
+        }
+        if (AppBlockCodec.serialize(block).length > freshProposalMaxBytes(height)) {
+            return "size";
+        }
+        if (systemWorkPending()) {
+            return "system-work";
+        }
+        long now = wallClock.getAsLong();
+        if (block.timestamp() < parent.block.timestamp() || block.timestamp() > now + maxForwardSkewMs) {
+            return "clock";
+        }
+        if (maxBackwardSkewMs > 0) {
+            return "backward-skew"; // full refuses such a chain at start (Q2); never announce on one
+        }
+        long expiryHorizon = (System.currentTimeMillis() + roundTimeoutMs) / 1000;
+        for (AppMessage message : block.messages()) {
+            if (message.isExpired(expiryHorizon)) {
+                return "ttl";
+            }
+        }
+        if (pool.firstUnselectable(block.messages()) != null) {
+            return "pool";
+        }
+        if (config.l1StabilityDepth() > 0) {
+            L1RefValidator validator = l1RefValidator;
+            L1RefVerdict verdict = validator != null
+                    ? validator.check(block.l1Slot(), block.l1BlockHash()) : L1RefVerdict.UNKNOWN;
+            if (block.l1Slot() <= 0 || block.l1Slot() < parent.block.l1Slot() || verdict != L1RefVerdict.OK) {
+                return "l1-ref";
+            }
+        }
+        if (!AppLedgerOperatingProfile.from(config.pluginSettings()).accepts(block)) {
+            return "profile";
+        }
+        if (!verifySenderSeqs(block, "Speculative block")) {
+            return "sender-seq";
+        }
+        return null;
     }
 
     /** D2 items 2–4 and 8, or null when they hold; items 5–7 are D4's barrier, the selection and D3a. */
@@ -2246,6 +2668,7 @@ public final class AppChainEngine implements AutoCloseable {
         }
         speculationMetrics.discarded(reason);
         log.debug("Speculative block at height {} discarded: {}", held.height, reason);
+        laneTasks.remove(held.task);
         Throwable failure = null;
         long waitStart = System.nanoTime();
         try {
@@ -2305,6 +2728,12 @@ public final class AppChainEngine implements AutoCloseable {
         if (held == null) {
             return Publication.BUILD_SERIALLY;
         }
+        if (held.announced) {
+            // Its record binds (D6a): only the record path may publish it. Reached only when the record is gone or
+            // void; nothing is built or signed this tick, the next one judges the height again.
+            discardSpeculationQuietly("record");
+            return Publication.STOP;
+        }
         if (held.height != height || !Arrays.equals(held.parentHash, ledger.tipHash()) || !speculationActive()) {
             discardSpeculation(speculationActive() ? "parent" : "tripped", null);
             return Publication.BUILD_SERIALLY;
@@ -2312,6 +2741,7 @@ public final class AppChainEngine implements AutoCloseable {
         heldSpeculation = null; // the engine takes it over
         long waitStart = System.nanoTime();
         AppliedBlock applied = held.task.awaitAndTake();
+        laneTasks.remove(held.task);
         long waitNanos = System.nanoTime() - waitStart;
         speculationMetrics.laneWait(waitNanos);
         if (applied == null) {
@@ -2541,6 +2971,7 @@ public final class AppChainEngine implements AutoCloseable {
         if (!Arrays.equals(record.prevHash(), ledger.tipHash())) {
             ledger.metaDeleteSync(PublicationRecord.key(height)); // rule 6: another parent is durably committed
             log.info("Publication record at height {} is void: its parent is not the committed block", height);
+            prepareBuffer.release(height, AppBlockCodec.blockHash(block));
             return false;
         }
         byte[] blockHash = AppBlockCodec.blockHash(block);
@@ -2556,12 +2987,24 @@ public final class AppChainEngine implements AutoCloseable {
         } else {
             failure = publicationRecheck(block, null, false);
         }
+        HeldSpeculation announced = heldSpeculation;
+        if (announced != null && (!announced.announced || announced.height != height)) {
+            announced = null; // not this record's block: any engine execution below discards it first
+        }
+        if (failure != null && announced != null) {
+            discardSpeculationQuietly("record"); // rule 5: its bytes are not published now
+        }
         if (failure == null) {
-            // Rule 4: the in-memory speculation is gone; execute the recorded bytes serially on the committed parent
-            // and compare the root with the recorded header's before anything is signed.
-            AppliedBlock applied;
+            // D6a at the parent's commit (M3): an announced child still held, built on exactly this parent, is the
+            // recorded block already executed; it is published without a second execution.
+            AppliedBlock applied = takeAnnouncedExecution(announced, block, blockHash);
+            boolean fromLane = applied != null;
+            // Rule 4: otherwise the in-memory speculation is gone; execute the recorded bytes serially on the
+            // committed parent and compare the root with the recorded header's before anything is signed.
             try {
-                applied = applyBlock(block);
+                if (applied == null) {
+                    applied = applyBlock(block);
+                }
             } catch (RuntimeException | Error executionFailure) {
                 rethrowIfJvmFatal(executionFailure);
                 // Rule 5: the record stays; this tick proposes nothing, and the deadline check below runs on every
@@ -2588,9 +3031,16 @@ public final class AppChainEngine implements AutoCloseable {
                         return true;
                     }
                     handedOver = true; // proposeApplied owns applied from here on
-                    if (proposeApplied(block, applied, record, true, false)) {
-                        log.info("Proposed the recorded speculative block at height {} (publication record)",
-                                height);
+                    if (fromLane) {
+                        selectionPrunes += pool.remove(announced.deferredRemovals); // D2a, at publication
+                    }
+                    if (proposeApplied(block, applied, record, true, fromLane)) {
+                        if (fromLane) {
+                            speculationMetrics.hit();
+                            speculationMetrics.published(height);
+                        }
+                        log.info("Proposed the recorded speculative block at height {} (publication record{})",
+                                height, fromLane ? ", announced early" : "");
                     } else {
                         recordUnpublishable(height, "gates");
                     }
@@ -2612,6 +3062,47 @@ public final class AppChainEngine implements AutoCloseable {
         }
         recordUnpublishable(height, failure);
         return true;
+    }
+
+    /**
+     * The lane's execution of {@code announced}, handed over to the caller, when it is exactly the recorded
+     * {@code block} on the committed parent: the same block hash and bytes, its parent the committed tip with the
+     * committed root, and speculation still active. Otherwise null, with the held speculation discarded, so the
+     * caller executes the recorded bytes serially (rule 4).
+     */
+    private AppliedBlock takeAnnouncedExecution(HeldSpeculation announced, AppBlock block, byte[] blockHash) {
+        if (announced == null) {
+            return null;
+        }
+        byte[] committedRoot = ledger.stateRoot();
+        if (!speculationActive() || !Arrays.equals(announced.parentHash, ledger.tipHash())
+                || !Arrays.equals(announced.parentRoot, committedRoot != null ? committedRoot : new byte[32])) {
+            discardSpeculationQuietly(speculationActive() ? "parent" : "tripped");
+            return null;
+        }
+        heldSpeculation = null; // the engine takes it over
+        long waitStart = System.nanoTime();
+        AppliedBlock applied = announced.task.awaitAndTake();
+        speculationMetrics.laneWait(System.nanoTime() - waitStart);
+        laneTasks.remove(announced.task);
+        if (applied == null) {
+            announced.task.discard(null);
+            if (!announced.handedOver.get()) {
+                announced.candidate.discard();
+            }
+            speculationMetrics.discarded(announced.task.failure() != null ? "lane-failed" : "lock");
+            return null;
+        }
+        if (!Arrays.equals(AppBlockCodec.blockHash(applied.block), blockHash)
+                || !Arrays.equals(AppBlockCodec.serialize(applied.block), AppBlockCodec.serialize(block))) {
+            Throwable closeFailure = closeQuietly(applied, null);
+            if (closeFailure != null) {
+                log.warn("Closing a speculative execution failed (errorType={})", callbackFailureType(closeFailure));
+            }
+            speculationMetrics.discarded("parent");
+            return null;
+        }
+        return applied;
     }
 
     /**
@@ -2929,6 +3420,7 @@ public final class AppChainEngine implements AutoCloseable {
                 height, currentView, block.view(), HexUtil.encodeHexString(blockHash));
         round.proposedHere = true;
         broadcastCertifiedVote(CertifiedConsensusCodec.Phase.PREPARE, round);
+        replayBufferedPrepares(round);
         maybePrepare();
         // ADR-069 D7: a re-proposal keeps N's bytes, so its child may be speculated again (view 0, D2b).
         scheduleSpeculation(round);
@@ -3018,7 +3510,32 @@ public final class AppChainEngine implements AutoCloseable {
         }
     }
 
+    /**
+     * Judges a proposal. ADR-069 D6c: a block whose proposer signed its envelope and that then fails a check (not a
+     * deferral) never uses its pre-executed result, and that entry is discarded at once.
+     */
     private void handleProposal(AppMessage envelope) {
+        long deferrals = proposalDeferrals;
+        authenticProposal = null;
+        try {
+            judgeProposal(envelope);
+        } finally {
+            AppBlock judged = authenticProposal;
+            authenticProposal = null;
+            if (judged != null && proposalDeferrals == deferrals) {
+                PreExecution entry = preExecutions.get(judged.height());
+                if (entry != null && Arrays.equals(entry.bytes, AppBlockCodec.serialize(judged))) {
+                    preExecutions.remove(judged.height());
+                    discardPreExecution(entry, null);
+                }
+            }
+        }
+    }
+
+    /** Engine thread: the open-height proposal {@link #judgeProposal} found authentic, until it returns. */
+    private AppBlock authenticProposal;
+
+    private void judgeProposal(AppMessage envelope) {
         long judgeStart = System.nanoTime();
         if (envelope.getBody() == null || envelope.getBody().length == 0
                 || envelope.getBody().length > proposalMaxBytes) {
@@ -3043,8 +3560,10 @@ public final class AppChainEngine implements AutoCloseable {
             // The transport never re-delivers an acked message id in a session,
             // so dropping here would lose the proposal PERMANENTLY (catch-up
             // cannot fetch unfinalized heights) — defer and retry instead.
-            if (block.height() == expectedHeight + 1 && Arrays.equals(block.proposer(), envelope.getSender())) {
-                holdNextHeightProposal(block.height(), envelope);
+            if (block.height() == expectedHeight + 1 && Arrays.equals(block.proposer(), envelope.getSender())
+                    && leadsHeldHeight(block)) {
+                holdNextHeightProposal(block, envelope);
+                maybePreExecute();
             }
             deferProposal(envelope, block, "ahead of local tip (expected " + expectedHeight + ")");
             return;
@@ -3082,6 +3601,7 @@ public final class AppChainEngine implements AutoCloseable {
             log.warn("Proposal envelope sender does not match the block proposer — rejecting");
             return;
         }
+        authenticProposal = block;
         if (block.view() > currentView + maxFutureViewLead) {
             log.warn("Proposal at height {} is too far ahead of view {} — rejecting",
                     block.height(), currentView);
@@ -3234,7 +3754,7 @@ public final class AppChainEngine implements AutoCloseable {
         AppliedBlock applied;
         long executionStart = System.nanoTime();
         try {
-            applied = applyBlock(executionBlock, executionContext);
+            applied = executeForVote(block, executionBlock, blockHash, executionContext);
         } catch (RuntimeException failure) {
             // D11: a proposal carrying a refused topic message is invalid, like an unauthorized result message
             TopicRefusedException refused = TopicRefusedException.causeOf(failure).orElseThrow(() -> failure);
@@ -3250,6 +3770,7 @@ public final class AppChainEngine implements AutoCloseable {
                         block.height(),
                         HexUtil.encodeHexString(applied.block.stateRoot()),
                         HexUtil.encodeHexString(block.stateRoot()));
+                rootMismatchSeen(block, "proposal");
             }
             return;
         }
@@ -3275,7 +3796,12 @@ public final class AppChainEngine implements AutoCloseable {
             log.info("Prepared app block: height={}, view={}, hash={}", block.height(),
                     block.view(),
                     HexUtil.encodeHexString(blockHash));
+            if (releasedHeldProposals.remove(envelope.getMessageIdHex())) {
+                speculationMetrics.heldHit();
+            }
+            replayBufferedPrepares(round);
             maybePrepare();
+            maybePreExecute();
         } catch (Throwable failure) {
             if (pendingRound == round) {
                 failure = discardRoundAfterFailure(failure);
@@ -3429,7 +3955,7 @@ public final class AppChainEngine implements AutoCloseable {
         }
         AppliedBlock applied;
         try {
-            applied = applyBlock(executionBlock, executionContext);
+            applied = executeForVote(block, executionBlock, blockHash, executionContext);
         } catch (RuntimeException failure) {
             TopicRefusedException refused = TopicRefusedException.causeOf(failure).orElseThrow(() -> failure);
             log.warn("Re-proposal at height {} carries a refused topic message ({}) — rejecting",
@@ -3441,6 +3967,7 @@ public final class AppChainEngine implements AutoCloseable {
                 log.warn("Re-proposal state-root mismatch at height {} (local {} vs proposed {}) — rejecting",
                         height, HexUtil.encodeHexString(applied.block.stateRoot()),
                         HexUtil.encodeHexString(block.stateRoot()));
+                rootMismatchSeen(block, "re-proposal");
             }
             return;
         }
@@ -3459,7 +3986,9 @@ public final class AppChainEngine implements AutoCloseable {
             broadcastCertifiedVote(CertifiedConsensusCodec.Phase.PREPARE, round);
             log.info("Prepared re-proposed app block: height={}, view={}, origin view={}, hash={}", height,
                     targetView, block.view(), HexUtil.encodeHexString(blockHash));
+            replayBufferedPrepares(round);
             maybePrepare();
+            maybePreExecute();
         } catch (Throwable failure) {
             if (pendingRound == round) {
                 failure = discardRoundAfterFailure(failure);
@@ -4093,13 +4622,44 @@ public final class AppChainEngine implements AutoCloseable {
         return !"fixed".equals(sequencerMode.id()) && !"rotating".equals(sequencerMode.id());
     }
 
+    /**
+     * ADR-069 §15 (the #155 hold): a proposal for the height after the open one is held only from the member that
+     * leads that height and view, judged with the block's own parent hash as the seed. While this member has a round
+     * open, the parent must also be that round's block: an honest leader only builds on the round in flight. A
+     * faulty member can then no longer push the leader's held proposal out of the bounded hold. Custom sequencer modes
+     * at view 0 are judged by their mode only once the height opens, so they are held as before.
+     */
+    private boolean leadsHeldHeight(AppBlock block) {
+        if (block.view() == 0 && usesCustomSequencerMode()) {
+            return true;
+        }
+        if (pendingRound != null && pendingRound.block.height() + 1 == block.height()
+                && !Arrays.equals(pendingRound.blockHash, block.prevHash())) {
+            return false;
+        }
+        try {
+            return HexUtil.encodeHexString(block.proposer())
+                    .equalsIgnoreCase(leaderFor(block.height(), block.view(), block.prevHash()));
+        } catch (RuntimeException unknownMembership) {
+            return false;
+        }
+    }
+
     /** Keep a proposal for the height after the open one, to handle it again the moment that height commits. */
-    private void holdNextHeightProposal(long height, AppMessage envelope) {
+    private void holdNextHeightProposal(AppBlock block, AppMessage envelope) {
         if (!nextHeightProposals.containsKey(envelope.getMessageIdHex())
                 && nextHeightProposals.size() >= MAX_NEXT_HEIGHT_PROPOSALS) {
-            nextHeightProposals.remove(nextHeightProposals.keySet().iterator().next());
+            HeldProposal evicted = nextHeightProposals.remove(nextHeightProposals.keySet().iterator().next());
+            speculationMetrics.heldMiss(1);
+            if (nextHeightProposals.values().stream().noneMatch(other -> other.height() == evicted.height()
+                    && Arrays.equals(other.blockHash(), evicted.blockHash()))) {
+                prepareBuffer.release(evicted.height(), evicted.blockHash()); // D6b: no longer held
+            }
         }
-        nextHeightProposals.put(envelope.getMessageIdHex(), new HeldProposal(height, envelope));
+        byte[] blockHash = AppBlockCodec.blockHash(block);
+        nextHeightProposals.put(envelope.getMessageIdHex(),
+                new HeldProposal(block.height(), envelope, blockHash, block.prevHash().clone()));
+        prepareBuffer.hold(block.height(), blockHash, block.prevHash());
     }
 
     /**
@@ -4113,6 +4673,8 @@ public final class AppChainEngine implements AutoCloseable {
         long next = ledger.tipHeight() + 1;
         List<AppMessage> ready = nextHeightProposals.values().stream()
                 .filter(held -> held.height() == next).map(HeldProposal::envelope).toList();
+        speculationMetrics.heldMiss(nextHeightProposals.size() - ready.size());
+        ready.forEach(envelope -> releasedHeldProposals.add(envelope.getMessageIdHex()));
         nextHeightProposals.clear();
         try {
             for (AppMessage envelope : ready) {
@@ -4126,6 +4688,7 @@ public final class AppChainEngine implements AutoCloseable {
     /** Bounded retry for proposals we cannot judge yet (tip/clock/l1 not ready). */
     private void deferProposal(AppMessage envelope, AppBlock block, String reason) {
         long waitMs = Math.max(config.blockIntervalMs() * 4, 15_000);
+        proposalDeferrals++;
         long firstDeferred = deferredProposals.computeIfAbsent(
                 envelope.getMessageIdHex(), id -> System.currentTimeMillis());
         if (System.currentTimeMillis() - firstDeferred < waitMs) {
@@ -4141,11 +4704,57 @@ public final class AppChainEngine implements AutoCloseable {
     private void handlePrepare(AppMessage envelope) {
         CertifiedConsensusCodec.Vote vote = CertifiedConsensusCodec.decodeVote(envelope.getBody());
         if (!acceptCertifiedVote(envelope, vote, CertifiedConsensusCodec.Phase.PREPARE)) {
+            bufferNextHeightPrepare(envelope, vote);
             return;
         }
         String voter = HexUtil.encodeHexString(envelope.getSender()).toLowerCase(Locale.ROOT);
         pendingRound.prepares.put(voter, vote.signature());
         maybePrepare();
+    }
+
+    /**
+     * ADR-069 D6b: keeps a prepare that no open round accepts when it is for a block this node holds at the height
+     * after its tip's next one (or at the next one while no round is open there): its announced block, a publication
+     * record naming the committed tip, or a #155-held early proposal. One vote per member per height; nothing is
+     * verified here, the replay runs the unchanged checks.
+     */
+    private void bufferNextHeightPrepare(AppMessage envelope, CertifiedConsensusCodec.Vote vote) {
+        if (vote.phase() != CertifiedConsensusCodec.Phase.PREPARE || vote.view() != 0
+                || envelope.getSender() == null) {
+            return;
+        }
+        long tip = ledger.tipHeight();
+        boolean next = vote.height() == tip + 1 && pendingRound == null;
+        if (!next && vote.height() != tip + 2) {
+            return;
+        }
+        String voter = HexUtil.encodeHexString(envelope.getSender()).toLowerCase(Locale.ROOT);
+        if (voter.equals(signer.publicKeyHex().toLowerCase(Locale.ROOT)) || !group.containsAt(voter, vote.height())) {
+            return;
+        }
+        if (next && !prepareBuffer.holds(vote.height(), vote.blockHash())
+                && publicationRecordNames(vote.height(), vote.blockHash())) {
+            prepareBuffer.hold(vote.height(), vote.blockHash(), ledger.tipHash()); // restored leader: its record
+        }
+        if (prepareBuffer.offer(vote.height(), vote.blockHash(), voter, envelope)) {
+            speculationMetrics.votesBuffered();
+        }
+    }
+
+    /** D6b: the round for {@code round}'s height opened; its buffered prepares go through the unchanged checks. */
+    private void replayBufferedPrepares(PendingRound round) {
+        List<AppMessage> buffered = prepareBuffer.open(round.block.height(), round.blockHash);
+        int replayed = 0;
+        for (AppMessage envelope : buffered) {
+            CertifiedConsensusCodec.Vote vote = CertifiedConsensusCodec.decodeVote(envelope.getBody());
+            if (pendingRound == round
+                    && acceptCertifiedVote(envelope, vote, CertifiedConsensusCodec.Phase.PREPARE)) {
+                round.prepares.put(HexUtil.encodeHexString(envelope.getSender()).toLowerCase(Locale.ROOT),
+                        vote.signature());
+                replayed++;
+            }
+        }
+        speculationMetrics.votesReplayed(replayed);
     }
 
     private void maybePrepare() {
@@ -4393,8 +5002,15 @@ public final class AppChainEngine implements AutoCloseable {
         if (notice.height() <= ledger.tipHeight()) {
             return; // already committed
         }
+        if (notice.height() == ledger.tipHeight() + 2 && prepareBuffer.holds(notice.height(), notice.blockHash())) {
+            heldCertNotice = envelope; // verified when it is handled again, after the parent commits
+            return;
+        }
         if (pendingRound == null || notice.height() != pendingRound.block.height()
                 || !Arrays.equals(notice.blockHash(), pendingRound.blockHash)) {
+            if (adoptRecordedBlockCertificate(notice)) {
+                return;
+            }
             log.warn("Cert notice for height {} but no matching pending round (catch-up arrives in M4)",
                     notice.height());
             return;
@@ -4405,6 +5021,32 @@ public final class AppChainEngine implements AutoCloseable {
             return;
         }
         commitRound(cert);
+    }
+
+    /**
+     * ADR-069 D6a rule 5: this leader signed nothing for its recorded block, but the other members finalized it. The
+     * leader holds its bytes, so the certificate in the notice completes the certified block, which then goes through
+     * the catch-up path: every check, a serial execution (I7), the certificate, and the commit.
+     *
+     * @return true when the notice named the recorded block at the next height and was handled here
+     */
+    private boolean adoptRecordedBlockCertificate(ConsensusCodec.CertNotice notice) {
+        if (notice.height() != ledger.tipHeight() + 1 || !publicationRecordNames(notice.height(), notice.blockHash())
+                || pendingRound != null && pendingRound.block.height() == notice.height()) {
+            return false;
+        }
+        AppBlock recorded = AppBlockCodec.deserializeCanonical(
+                PublicationRecord.read(ledger, notice.height()).orElseThrow().block(), proposalMaxBytes);
+        AppBlock certified = recorded.withCert(AppBlockCodec.deserializeCertCanonical(notice.certBytes()));
+        if (AppBlockCodec.serialize(certified).length > config.blockMaxBytes()) {
+            return false;
+        }
+        log.info("Adopting the certificate of this leader's recorded block at height {} (D6a rule 5)",
+                notice.height());
+        if (!applyCertifiedBlock(certified)) {
+            log.warn("The certificate of the recorded block at height {} was not adopted", notice.height());
+        }
+        return true;
     }
 
     /**
@@ -4458,6 +5100,7 @@ public final class AppChainEngine implements AutoCloseable {
             // ADR-069 D7: the parent round is already closed; then the lane, then the child (D3a).
             try {
                 discardSpeculation("commit-failed", null);
+                discardPreExecutions(entry -> Arrays.equals(entry.parentHash, round.blockHash));
             } catch (RuntimeException cleanup) {
                 failure.addSuppressed(cleanup);
             }
@@ -4501,6 +5144,13 @@ public final class AppChainEngine implements AutoCloseable {
         // once (#155), after a live commit, a certified catch-up block and a reconciled height alike. A multi-block
         // catch-up batch queues one task per height; each runs only if its height is still tip + 1, so only the
         // last one can propose.
+        speculationMetrics.heldMiss(releasedHeldProposals.size()); // released at the last commit, never voted
+        releasedHeldProposals.clear();
+        // D6b: the prepares for the committed block's held child survive this height change; nothing else does.
+        prepareBuffer.committed(block.height(), blockHash);
+        // D6c: only pre-executions of the committed block's child stay; they wait for that child's proposal.
+        discardPreExecutions(entry -> entry.height != block.height() + 1
+                || !Arrays.equals(entry.parentHash, blockHash));
         releaseNextHeightProposals();
         cleanPublicationRecords(block, blockHash);
         HeldSpeculation held = heldSpeculation;
@@ -4509,6 +5159,19 @@ public final class AppChainEngine implements AutoCloseable {
             discardSpeculationQuietly("parent");
         }
         scheduleProposalAfterCommit(block, blockHash);
+        AppMessage certNotice = heldCertNotice;
+        heldCertNotice = null;
+        if (certNotice != null) {
+            // After the held proposal and the propose-on-commit task: the round it certifies opens first.
+            ConsensusCodec.CertNotice notice = ConsensusCodec.decodeCertNotice(certNotice.getBody());
+            if (notice.height() == block.height() + 1 && prepareBuffer.holds(notice.height(), notice.blockHash())) {
+                try {
+                    executor.execute(() -> doHandleConsensusMessage(certNotice));
+                } catch (RejectedExecutionException closing) {
+                    // The engine is stopping.
+                }
+            }
+        }
     }
 
     /**
@@ -4560,6 +5223,10 @@ public final class AppChainEngine implements AutoCloseable {
         // make a later error path close the same WriteBatch twice.
         pendingRound = null;
         discardSpeculation(reason, round);
+        if (round != null) {
+            // D7: a member's pre-executions of the round's child go too, after the round (D3a rule 2).
+            discardPreExecutions(entry -> Arrays.equals(entry.parentHash, round.blockHash));
+        }
     }
 
     /** Transfer the staged batch to {@link #pendingRound} or close it on publication failure. */
@@ -4625,6 +5292,7 @@ public final class AppChainEngine implements AutoCloseable {
         if (heldSpeculation != null) {
             discardSpeculation("engine-execution", null);
         }
+        discardPreExecutions(entry -> true); // I6: the lane is idle before the engine thread executes
         CandidateState candidate;
         try {
             long committedHeight = ledger.tipHeight();
@@ -5016,6 +5684,7 @@ public final class AppChainEngine implements AutoCloseable {
     /** Bounded retry of a proposal whose L1 evidence is ahead of the local L1 view; always returns false. */
     private boolean deferAheadOfL1(AppMessage envelope, AppBlock block, String what) {
         long waitMs = Math.max(config.blockIntervalMs() * 2, 5_000);
+        proposalDeferrals++;
         long firstDeferred = deferredProposals.computeIfAbsent(
                 envelope.getMessageIdHex(), id -> System.currentTimeMillis());
         if (System.currentTimeMillis() - firstDeferred < waitMs) {
@@ -5222,8 +5891,7 @@ public final class AppChainEngine implements AutoCloseable {
             log.warn("App-chain engine '{}' lane shutdown failed (errorType={})", config.chainId(),
                     callbackFailureType(failure));
         }
-        SpeculativeTask<AppliedBlock> task = laneTask;
-        if (task != null) {
+        for (SpeculativeTask<AppliedBlock> task : List.copyOf(laneTasks)) {
             task.abandonIfNotStarted();
         }
     }
@@ -5282,6 +5950,7 @@ public final class AppChainEngine implements AutoCloseable {
             // state-machine/sequencer/broadcast callbacks on the event loop. ADR-069 D3a rule 4: the lane was stopped
             // first; the held speculation is closed after the round, once the lane's running execution ends.
             discardRound("shutdown");
+            discardPreExecutions(entry -> true);
         } catch (Throwable cleanupFailure) {
             failure = cleanupFailure;
             log.error("App-chain engine '{}' cleanup failed (errorType={})",

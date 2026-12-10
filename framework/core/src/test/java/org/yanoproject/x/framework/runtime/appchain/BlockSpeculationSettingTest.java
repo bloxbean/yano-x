@@ -24,8 +24,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 
 /**
- * ADR-069 D10 and D9: the setting parses and validates, {@code off}, {@code shadow} and {@code leader} run (M2),
- * {@code full} is refused until M3, and no digest moves.
+ * ADR-069 D10 and D9: the setting parses and validates, all four values run (M3), {@code full} is refused on a
+ * chain with a backward-skew bound (Q2), and no digest moves.
  */
 class BlockSpeculationSettingTest {
     private static final String CHAIN = "speculation-setting";
@@ -40,7 +40,7 @@ class BlockSpeculationSettingTest {
     }
 
     @Test
-    void shadowAndLeaderRunAndFullIsRecognisedAndRefusedInThisBuild() {
+    void shadowLeaderAndFullRun() {
         assertThat(BlockSpeculation.fromSettings(Map.of("block.speculation", "shadow"), true, 0))
                 .isEqualTo(BlockSpeculation.SHADOW);
         assertThat(BlockSpeculation.fromSettings(Map.of("block.speculation", " Leader "), true, 0))
@@ -48,9 +48,8 @@ class BlockSpeculationSettingTest {
         // Q2: leader runs on a chain with a backward-skew bound (it ages out at half the bound); full does not.
         assertThat(BlockSpeculation.fromSettings(Map.of("block.speculation", "leader"), true, 1_000))
                 .isEqualTo(BlockSpeculation.LEADER);
-        assertThatThrownBy(() -> BlockSpeculation.fromSettings(Map.of("block.speculation", "full"), true, 0))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessage("block.speculation=full is not available in this build; only off, shadow and leader are");
+        assertThat(BlockSpeculation.fromSettings(Map.of("block.speculation", "FULL"), true, 0))
+                .isEqualTo(BlockSpeculation.FULL);
         assertThatThrownBy(() -> BlockSpeculation.fromSettings(Map.of("block.speculation", "on"), true, 0))
                 .hasMessage("block.speculation must be one of off, shadow, leader or full");
     }
@@ -66,8 +65,8 @@ class BlockSpeculationSettingTest {
     }
 
     @Test
-    void theEngineStartsWithOffShadowAndLeaderButNotFull(@TempDir Path directory) throws Exception {
-        for (String value : new String[]{"off", "shadow", "leader"}) {
+    void theEngineStartsWithEveryValueAndRefusesFullOnABackwardSkewChain(@TempDir Path directory) throws Exception {
+        for (String value : new String[]{"off", "shadow", "leader", "full"}) {
             AppChainEngine engine = engine(directory.resolve(value), Map.of("block.speculation", value));
             try {
                 assertThat(engine.speculation().value()).isEqualTo(value);
@@ -78,8 +77,10 @@ class BlockSpeculationSettingTest {
                 engine.closeCompletion().toCompletableFuture().get(5, TimeUnit.SECONDS);
             }
         }
-        assertThatThrownBy(() -> engine(directory.resolve("full"), Map.of("block.speculation", "full")))
-                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("not available in this build");
+        assertThatThrownBy(() -> engine(directory.resolve("full-skew"), Map.of("block.speculation", "full",
+                org.yanoproject.x.framework.api.appchain.AppChainConsensusProfile.BLOCK_MAX_BACKWARD_SKEW_SETTING,
+                "1000")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("full refuses a chain");
         assertThatThrownBy(() -> engine(directory.resolve("no-poc"), Map.of("block.speculation", "leader",
                 AppChainEngine.PROPOSE_ON_COMMIT_SETTING, "false")))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("requires block.propose-on-commit");

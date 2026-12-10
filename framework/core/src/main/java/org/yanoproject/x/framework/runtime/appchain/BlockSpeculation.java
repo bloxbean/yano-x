@@ -23,13 +23,17 @@ enum BlockSpeculation {
      * commit when it is exact (M2).
      */
     LEADER("leader"),
-    /** {@code leader}, plus early announcement, member pre-execution and the vote buffer (M3). */
+    /**
+     * {@code leader}, plus early announcement, member pre-execution and the vote buffer (M3). Refused on a chain with
+     * a backward-skew bound (Q2). For M3's first release every chain keeps at least one member on {@code leader}, a
+     * serial verifier that raises an alert on any state-root mismatch it sees (Q6).
+     */
     FULL("full");
 
     static final String SETTING = "block.speculation";
 
-    /** The values this build runs (M2). {@code full} is recognised and refused until M3 ships. */
-    static final Set<BlockSpeculation> AVAILABLE = EnumSet.of(OFF, SHADOW, LEADER);
+    /** The values this build runs (M3: all four). */
+    static final Set<BlockSpeculation> AVAILABLE = EnumSet.of(OFF, SHADOW, LEADER, FULL);
 
     private final String value;
 
@@ -44,6 +48,19 @@ enum BlockSpeculation {
     /** True for the values that build speculatively on the lane ({@code shadow}, {@code leader}, {@code full}). */
     boolean speculates() {
         return this != OFF;
+    }
+
+    /** D6a: only {@code full} announces a speculative block before its parent commits. */
+    boolean announcesEarly() {
+        return this == FULL;
+    }
+
+    /**
+     * D6, D6c: {@code full} pre-executes the next leader's early block on its own prepared parent; {@code shadow}
+     * does too, and also executes serially at the normal point, uses the serial result and compares (D10).
+     */
+    boolean preExecutes() {
+        return this == FULL || this == SHADOW;
     }
 
     /**
@@ -67,7 +84,7 @@ enum BlockSpeculation {
         }
         if (!AVAILABLE.contains(mode)) {
             throw new IllegalArgumentException(SETTING + "=" + mode.value
-                    + " is not available in this build; only off, shadow and leader are");
+                    + " is not available in this build");
         }
         return mode;
     }
