@@ -6609,17 +6609,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         if (currentLedger == null) {
             return;
         }
-        // The block's own highest seq per sender, as the ledger computes the new floor; no ledger read.
-        Map<ByteBuffer, Long> blockMax = new HashMap<>();
-        for (AppMessage message : block.messages()) {
-            byte[] sender = message.getSender();
-            if (sender == null || sender.length == 0 || message.getSenderSeq() <= 0
-                    || !AppLedgerStore.ordinarySeqDomain(message.getTopic())) {
-                continue;
-            }
-            blockMax.merge(ByteBuffer.wrap(sender), message.getSenderSeq(), Math::max);
-        }
-        List<AppMessage> purged = pool.commitFloors(blockMax);
+        // The block's own highest seq per sender, as the ledger computes the new floor; no ledger read. The
+        // speculative selection (ADR-069 D2a) applies the same purge read-only, through AppMsgPool.
+        List<AppMessage> purged = pool.commitFloors(AppMsgPool.commitFloorsOf(block.messages()));
         for (int index = 0; index < purged.size(); index++) {
             countDrop("stale_purged");
         }

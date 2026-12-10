@@ -120,10 +120,12 @@ class SpeculativeSelectionTest {
         serialRemovals.removeAll(ids(child.messages()));
         serialRemovals.removeAll(contents(serial.pool));
         serialRemovals.remove(expired.getMessageIdHex()); // swept by drainCandidates, skipped by the scan
+        serialRemovals.remove(stale.getMessageIdHex()); // the commit's floor purge; left out of the window
         assertThat(new LinkedHashSet<>(selection.removals())).as("the serial selection's removals, deferred")
                 .isEqualTo(serialRemovals)
-                .contains(stale.getMessageIdHex(), l1.getMessageIdHex(), result.getMessageIdHex(),
-                        nonMember.getMessageIdHex(), forged.getMessageIdHex());
+                .contains(l1.getMessageIdHex(), result.getMessageIdHex(), nonMember.getMessageIdHex(),
+                        forged.getMessageIdHex())
+                .doesNotContain(stale.getMessageIdHex());
         assertThat(mutations).as("no pool mutation, no sweep").isEmpty();
         assertThat(contents(speculating.pool)).isEqualTo(before);
         assertThat(mandatoryCalls).as("the draining mandatory provider is never called").hasValue(0);
@@ -153,6 +155,59 @@ class SpeculativeSelectionTest {
         assertThat(barred.barrier()).contains(PipelineBarrier.Reason.GOVERNANCE);
         assertThat(barred.selected()).as("nothing rides in a speculative block").isEmpty();
         assertThat(contents(speculating.pool)).isEqualTo(before);
+    }
+
+    /**
+     * Review item 1: the parent commit's floor purge applies to the speculative window before its limits. With a
+     * limit of 2, a stale copy below the parent's new floor must not use up budget: the serial selection reaches the
+     * governance approval behind it, so the speculative scan must report the governance barrier.
+     */
+    @Test
+    void theParentsFloorPurgeAppliesBeforeTheWindowLimits() throws Exception {
+        long now = System.currentTimeMillis() / 1_000;
+        AppMessage first = signed(member, "orders", "n-1", 10, now + 600);
+        AppMessage second = signed(member, "orders", "n-2", 11, now + 600);
+        AppMessage stale = signed(member, "orders", "stale", 5, now + 600);
+        AppMessage payment = signed(member, "orders", "payment", 12, now + 600);
+        AppMessage approval = signed(member, GovernedMembership.TOPIC, "approval", 13, now + 600);
+        List<AppMessage> pooled = List.of(first, second, stale, payment, approval);
+
+        Engine serial = engine("purge-serial", new Accepting(true), new Fixed("fixed"), 2);
+        pooled.forEach(serial.pool::add);
+        serial.engine.proposeTick();
+        MpfChainedCandidateTest.awaitTrue(() -> serial.ledger.tipHeight() == 1);
+        assertThat(contents(serial.pool)).as("the commit's floor purge removed the stale copy")
+                .doesNotContain(stale.getMessageIdHex());
+        serial.engine.proposeTick();
+        MpfChainedCandidateTest.awaitTrue(() -> serial.ledger.tipHeight() == 2);
+        AppBlock parent = serial.ledger.block(1).orElseThrow();
+        assertThat(ids(serial.ledger.block(2).orElseThrow().messages())).as("the serial selection reaches it")
+                .containsExactly(payment.getMessageIdHex(), approval.getMessageIdHex());
+
+        Engine speculating = engine("purge-speculating", new Accepting(true), new Fixed("fixed"), 2);
+        pooled.forEach(speculating.pool::add);
+        AppEngineSelection selection = select(speculating, parent, readerAt(serial.ledger, 1));
+        assertThat(selection.barrier()).contains(PipelineBarrier.Reason.GOVERNANCE);
+        assertThat(contents(speculating.pool)).as("nothing purged").contains(stale.getMessageIdHex());
+    }
+
+    /** Review item 7: an empty speculative selection means no speculation. */
+    @Test
+    void anEmptySelectionMeansNoSpeculation() {
+        Engine speculating = engine("empty", new Accepting(true), new Fixed("fixed"));
+        long now = System.currentTimeMillis() / 1_000;
+        AppMessage parentMessage = signed(member, "orders", "parent", 1, now + 600);
+        speculating.pool.add(parentMessage);
+        AppBlock parent = parentBlock(List.of(parentMessage));
+        AppChainEngine.SpeculativeSelection empty = speculating.engine.selectSpeculative(parent,
+                committedReader(speculating.ledger), parent.timestamp(), speculating.engine.freshProposalMaxBytes(2));
+        assertThat(empty.selected()).isEmpty();
+        assertThat(empty.barrier()).isEmpty();
+        assertThat(empty.speculates()).isFalse();
+
+        speculating.pool.add(signed(member, "orders", "child", 2, now + 600));
+        assertThat(speculating.engine.selectSpeculative(parent, committedReader(speculating.ledger),
+                parent.timestamp(), speculating.engine.freshProposalMaxBytes(2)).speculates()).isTrue();
     }
 
     /**
@@ -331,12 +386,16 @@ class SpeculativeSelectionTest {
     }
 
     private Engine engine(String name, AppStateMachine machine, SequencerMode mode) {
+        return engine(name, machine, mode, MAX_BLOCK_MESSAGES);
+    }
+
+    private Engine engine(String name, AppStateMachine machine, SequencerMode mode, int maxBlockMessages) {
         AppChainConfig config = AppChainConfig.builder(CHAIN)
                 .signingKeyHex(HexUtil.encodeHexString(seed(41)))
                 .memberKeysHex(Set.of(member.publicKeyHex()))
                 .proposerKeyHex(member.publicKeyHex())
                 .threshold(1)
-                .maxBlockMessages(MAX_BLOCK_MESSAGES)
+                .maxBlockMessages(maxBlockMessages)
                 .pluginSettings(Map.of(AppChainEngine.PROPOSE_ON_COMMIT_SETTING, "false"))
                 .stateCommitmentIdentity(TestStateCommitments.MPF)
                 .build();
@@ -344,7 +403,7 @@ class SpeculativeSelectionTest {
         closeables.add(ledger);
         AppMsgPool pool = new AppMsgPool(10_000);
         AppChainEngine engine = new AppChainEngine(config, ledger, pool, machine, member,
-                new MemberGroup(Set.of(member.publicKeyHex()), 1), mode, 60_000, MAX_BLOCK_MESSAGES,
+                new MemberGroup(Set.of(member.publicKeyHex()), 1), mode, 60_000, maxBlockMessages,
                 config.blockMaxBytes(), (topic, body) -> null, mock(Logger.class));
         closeables.add(() -> {
             engine.close();
@@ -362,6 +421,8 @@ class SpeculativeSelectionTest {
             probeCalls.incrementAndGet();
             return systemWorkReady;
         });
+        // The runtime's finalized callback: its floor purge (AppLedgerRuntime.reconcilePoolAfterCommit).
+        engine.setOnBlockFinalized((block, hash) -> pool.commitFloors(AppMsgPool.commitFloorsOf(block.messages())));
         return new Engine(engine, ledger, pool);
     }
 

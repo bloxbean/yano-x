@@ -1472,6 +1472,20 @@ public final class AppChainEngine implements AutoCloseable {
 
         /** A message every leader refuses at this height. */
         void refuse(AppMessage message);
+
+        /** A speculative selection logs refusals at debug only: it drops nothing, and may run every block. */
+        default boolean speculative() {
+            return false;
+        }
+    }
+
+    /** Logs a refusal at INFO on the serial path and at DEBUG on the speculative one (it removes nothing). */
+    private static void logRefusal(SelectionView view, String format, Object... arguments) {
+        if (view.speculative()) {
+            AppMessageLog.LOG.debug(format, arguments);
+        } else {
+            AppMessageLog.LOG.info(format, arguments);
+        }
     }
 
     /** The serial selection's view: the committed tip, and refused messages leave the pool now. */
@@ -1554,7 +1568,7 @@ public final class AppChainEngine implements AutoCloseable {
                     && verifyMemberSignature(m, candidateHeight, signed.contains(m))) {
                 return false;
             }
-            AppMessageLog.LOG.info("Message {} dropped: invalid, expired or not member-signed for height {}",
+            logRefusal(view, "Message {} dropped: invalid, expired or not member-signed for height {}",
                     m.getMessageIdHex(), candidateHeight);
             view.refuse(m);
             return true;
@@ -1578,7 +1592,7 @@ public final class AppChainEngine implements AutoCloseable {
             long floor = senderFloor.computeIfAbsent(senderHex,
                     h -> view.senderFloor(m));
             if (m.getSenderSeq() <= floor) {
-                AppMessageLog.LOG.info("Message {} dropped: stale sender-seq {} (floor {})",
+                logRefusal(view, "Message {} dropped: stale sender-seq {} (floor {})",
                         m.getMessageIdHex(), m.getSenderSeq(), floor);
                 view.refuse(m);
                 return true;
@@ -1595,7 +1609,7 @@ public final class AppChainEngine implements AutoCloseable {
             if (authorizedResultMessage(m)) {
                 return false;
             }
-            AppMessageLog.LOG.info("Effect result {} dropped: sender is not designated by effects.result.signers",
+            logRefusal(view, "Effect result {} dropped: sender is not designated by effects.result.signers",
                     m.getMessageIdHex());
             view.refuse(m);
             return true;
@@ -1615,7 +1629,7 @@ public final class AppChainEngine implements AutoCloseable {
             TopicRegistryKernel.Verdict verdict = TopicRegistryKernel.judge(m, config.chainId(), generation,
                     blockTime, parentTopics, statementsInBlock);
             if (!verdict.allowed()) {
-                AppMessageLog.LOG.info("Topic message {} refused ({}) — dropped", m.getMessageIdHex(),
+                logRefusal(view, "Topic message {} refused ({}) — dropped", m.getMessageIdHex(),
                         verdict.refusal());
                 view.refuse(m);
                 return true;
@@ -1634,7 +1648,7 @@ public final class AppChainEngine implements AutoCloseable {
                 // Admission reasons are plugin-controlled free text. Do not
                 // copy a possibly secret-bearing reason into the default node
                 // log; the message id is sufficient to correlate rejection.
-                AppMessageLog.LOG.info("Message {} rejected by state machine", m.getMessageIdHex());
+                logRefusal(view, "Message {} rejected by state machine", m.getMessageIdHex());
                 view.refuse(m);
                 return true;
             }
@@ -1675,9 +1689,13 @@ public final class AppChainEngine implements AutoCloseable {
                 parentFloors.merge(AppLedgerStore.senderSeqDomain(message), message.getSenderSeq(), Math::max);
             }
         }
+        // The parent's messages and what its commit's floor purge removes (the runtime's finalized callback) never
+        // reach the serial window, so they are left out before the limits here too.
+        Map<java.nio.ByteBuffer, Long> purgeFloors = AppMsgPool.commitFloorsOf(parent.messages());
         List<AppMessage> candidates = pool.snapshotCandidates(maxBlockMessages, blockBytes,
                 System.currentTimeMillis() / 1000,
                 message -> !parentIds.contains(message.getMessageIdHex())
+                        && !AppMsgPool.purgedByCommitFloors(message, purgeFloors)
                         && !awaitsMembership(message, candidateHeight));
         List<AppMessage> refused = new ArrayList<>();
         filterSelectable(candidates, candidateHeight, blockTime, new SelectionView() {
@@ -1707,6 +1725,11 @@ public final class AppChainEngine implements AutoCloseable {
             public void refuse(AppMessage message) {
                 refused.add(message);
             }
+
+            @Override
+            public boolean speculative() {
+                return true;
+            }
         });
         if (candidates.stream().anyMatch(PipelineBarrier::governance)) {
             return new SpeculativeSelection(List.of(), refused, Optional.of(PipelineBarrier.Reason.GOVERNANCE));
@@ -1724,6 +1747,15 @@ public final class AppChainEngine implements AutoCloseable {
             selected = List.copyOf(selected);
             deferredRemovals = List.copyOf(deferredRemovals);
             Objects.requireNonNull(barrier, "barrier");
+        }
+
+        /**
+         * Whether a speculative block is built from this selection: no barrier and something selected. An empty
+         * selection means no speculation (D2 item 6): the child is built after the parent commits, as without
+         * speculation, and nothing is held for it.
+         */
+        boolean speculates() {
+            return barrier.isEmpty() && !selected.isEmpty();
         }
     }
 

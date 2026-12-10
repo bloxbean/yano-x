@@ -218,6 +218,38 @@ final class AppMsgPool {
         return removeAtOrBelowFloors(raised);
     }
 
+    /**
+     * The argument {@link #commitFloors} takes for a committed block: the block's own highest ordinary-domain seq
+     * per sender, keyed by {@code ByteBuffer.wrap(sender)}.
+     */
+    static Map<ByteBuffer, Long> commitFloorsOf(List<AppMessage> blockMessages) {
+        Map<ByteBuffer, Long> blockMax = new HashMap<>();
+        for (AppMessage message : blockMessages) {
+            byte[] sender = message.getSender();
+            if (sender == null || sender.length == 0 || message.getSenderSeq() <= 0
+                    || !AppLedgerStore.ordinarySeqDomain(message.getTopic())) {
+                continue;
+            }
+            blockMax.merge(ByteBuffer.wrap(sender), message.getSenderSeq(), Math::max);
+        }
+        return blockMax;
+    }
+
+    /**
+     * ADR-069 D2a: without mutating anything, whether {@link #commitFloors} of a block whose floors are
+     * {@code blockMax} ({@link #commitFloorsOf}) would remove {@code message}. It uses the block's own seq as the
+     * floor: a cached floor never exceeds the durable floor, which the block's highest seq of a sender it carries
+     * already exceeds, so the raised floor is the block's seq.
+     */
+    static boolean purgedByCommitFloors(AppMessage message, Map<ByteBuffer, Long> blockMax) {
+        if (blockMax.isEmpty() || message.getSenderSeq() <= 0 || message.getSender() == null
+                || !AppLedgerStore.ordinarySeqDomain(message.getTopic())) {
+            return false;
+        }
+        Long floor = blockMax.get(ByteBuffer.wrap(message.getSender()));
+        return floor != null && message.getSenderSeq() <= floor;
+    }
+
     /** Forget every cached floor (a ledger was opened or restored). */
     synchronized void clearFloors() {
         mutated("clearFloors");
