@@ -132,6 +132,84 @@ class MpfChainedCandidateTest {
         }
     }
 
+    /**
+     * Review item 2: a child promoted to the open round parents the next speculation. Once its own parent has
+     * committed, that parent's layer is durable and is dropped, so three consecutive heights chain at depth 1.
+     */
+    @Test
+    void consecutiveHeightsChainAtTheProductionDepth() {
+        try (AppLedgerStore store = ledger("consecutive"); AppLedgerStore serial = ledger("consecutive-serial")) {
+            commit(store, open(store), Map.of("a", "1"));
+            commit(serial, open(serial), Map.of("a", "1"));
+            StagedStateCommit second = prepare(open(store), Map.of("h", "2", "a", "2"));
+            StagedStateCommit third = prepare(mpf(store).tryBeginCandidateOn(second, 3).orElseThrow(),
+                    Map.of("h", "3", "b", "3"));
+            commitPrepared(store, second); // the third block's round opens on its prepared result
+            StagedStateCommit fourth = prepare(mpf(store).tryBeginCandidateOn(third, 4)
+                    .orElseThrow(), Map.of("h", "4", "a", "4"));
+            commitPrepared(store, third);
+            StagedStateCommit fifth = prepare(mpf(store).tryBeginCandidateOn(fourth, 5)
+                    .orElseThrow(), Map.of("h", "5"));
+            commitPrepared(store, fourth);
+            commitPrepared(store, fifth);
+
+            commit(serial, open(serial), Map.of("h", "2", "a", "2"));
+            commit(serial, open(serial), Map.of("h", "3", "b", "3"));
+            commit(serial, open(serial), Map.of("h", "4", "a", "4"));
+            commit(serial, open(serial), Map.of("h", "5"));
+            for (long height = 2; height <= 5; height++) {
+                assertThat(store.block(height).orElseThrow().stateRoot()).as("root at %d", height)
+                        .isEqualTo(serial.block(height).orElseThrow().stateRoot());
+            }
+            // Before its parent commits, a grandchild still exceeds depth 1.
+            StagedStateCommit sixth = prepare(open(store), Map.of("h", "6"));
+            StagedStateCommit seventh = prepare(mpf(store).tryBeginCandidateOn(sixth, 7).orElseThrow(),
+                    Map.of("h", "7"));
+            assertThatThrownBy(() -> mpf(store).tryBeginCandidateOn(seventh, 8))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("depth of 1");
+            seventh.close();
+            sixth.close();
+        }
+    }
+
+    /**
+     * Review item 3: a child holding its read stamp never waits for its parent's monitor, which staging holds across
+     * native batch writes.
+     */
+    @Test
+    void aChildOpensWhileItsParentIsStaging() throws Exception {
+        CountDownLatch staging = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean armed = new java.util.concurrent.atomic.AtomicBoolean();
+        StateCommitFaultInjector blockStaging = point -> {
+            if (point == StateCommitFaultInjector.FaultPoint.BEFORE_BACKEND_STAGE && armed.get()) {
+                staging.countDown();
+                await(release);
+            }
+        };
+        ExecutorService committer = Executors.newSingleThreadExecutor();
+        ExecutorService lane = Executors.newSingleThreadExecutor();
+        try (AppLedgerStore store = new AppLedgerStore(directory.resolve("staging").toString(),
+                LoggerFactory.getLogger(MpfChainedCandidateTest.class), IDENTITY, blockStaging)) {
+            commit(store, open(store), Map.of("a", "1"));
+            StagedStateCommit parent = prepare(open(store), Map.of("b", "2"));
+            armed.set(true);
+            Future<?> commit = committer.submit(() -> commitPrepared(store, parent));
+            try {
+                assertThat(staging.await(5, TimeUnit.SECONDS)).isTrue();
+                Optional<CandidateState> child = lane.submit(() -> mpf(store).tryBeginCandidateOn(parent, 3))
+                        .get(2, TimeUnit.SECONDS);
+                assertThat(child).as("opened while the parent stages").isPresent();
+                child.orElseThrow().discard();
+            } finally {
+                release.countDown();
+                commit.get(10, TimeUnit.SECONDS);
+                drain(committer, lane);
+            }
+            assertThat(store.tipHeight()).isEqualTo(2);
+        }
+    }
+
     @Test
     void theChildRefusesAParentOfAnotherBackendOrHeight() {
         try (AppLedgerStore store = ledger("refusals"); AppLedgerStore other = ledger("other")) {

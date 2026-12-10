@@ -153,11 +153,12 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
             return Optional.empty();
         }
         try {
-            List<Map<ByteKey, Mutation>> ancestors = prepared.layers();
-            if (prunesPending.get() > 0 || ancestors == null) {
+            List<Layer> published = prepared.layers(); // a volatile read: never waits for the parent's staging
+            if (prunesPending.get() > 0 || published == null) {
                 access.unlockRead(stamp); // a prune is pending, or the parent closed: no child (D3a rule 1)
                 return Optional.empty();
             }
+            List<Layer> ancestors = withoutDurable(published);
             if (ancestors.size() > maxChainDepth) {
                 throw new IllegalStateException("chained candidate exceeds the speculation depth of "
                         + maxChainDepth);
@@ -170,6 +171,29 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
             access.unlockRead(stamp);
             throw failure;
         }
+    }
+
+    /**
+     * {@code layers} without the ones already durable: once a layer's height and root are the committed tip, it and
+     * every older layer are in the node store (a block's nodes and its tip commit in one batch). A child of a parent
+     * whose own parent has committed therefore chains on one layer, and consecutive heights stay within depth 1.
+     * Reading the tip height and root as two reads can only miss a match, which keeps a layer whose bytes are the
+     * durable ones anyway.
+     */
+    private List<Layer> withoutDurable(List<Layer> layers) {
+        long tip = ledger.tipHeight();
+        byte[] root = committedRoot();
+        for (int index = 0; index < layers.size(); index++) {
+            Layer layer = layers.get(index);
+            if (layer.height() == tip && Arrays.equals(layer.root(), root)) {
+                return layers.subList(0, index);
+            }
+        }
+        return layers;
+    }
+
+    /** One uncommitted parent's prepared node map, with the height and root it produces. */
+    private record Layer(long height, byte[] root, Map<ByteKey, Mutation> nodes) {
     }
 
     /** True while a pruner waits for or holds the write lock (ADR-069 D3a rule 1). */
@@ -494,14 +518,14 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
         private final byte[] baseRoot;
         private final long targetHeight;
         /** The prepared node maps of the uncommitted parents, nearest first; empty on the finalized head. */
-        private final List<Map<ByteKey, Mutation>> ancestors;
+        private final List<Layer> ancestors;
         private final OverlayNodeStore overlay;
         private final MpfTrie trie;
         private long accessStamp;
         private boolean closed;
 
         private MpfCandidate(long baseHeight, byte[] baseRoot, long targetHeight,
-                             long accessStamp, List<Map<ByteKey, Mutation>> ancestors) {
+                             long accessStamp, List<Layer> ancestors) {
             this.baseHeight = baseHeight;
             this.baseRoot = baseRoot.clone();
             this.targetHeight = targetHeight;
@@ -616,7 +640,9 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
          */
         private Map<ByteKey, Mutation> mutations;
         /** This commit's own uncommitted parents' maps, nearest first (ADR-069 D3). */
-        private final List<Map<ByteKey, Mutation>> ancestors;
+        private final List<Layer> ancestors;
+        /** This commit's layer and its ancestors, for a chained child; null once closed. */
+        private volatile List<Layer> published;
         private final int mutationCount;
         private long accessStamp;
         private boolean staged;
@@ -624,7 +650,7 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
 
         private MpfPreparedCommit(long baseHeight, byte[] baseRoot, long targetHeight,
                                   byte[] stateRoot, Map<ByteKey, Mutation> mutations,
-                                  List<Map<ByteKey, Mutation>> ancestors, long accessStamp) {
+                                  List<Layer> ancestors, long accessStamp) {
             this.baseHeight = baseHeight;
             this.baseRoot = baseRoot.clone();
             this.targetHeight = targetHeight;
@@ -633,21 +659,23 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
             this.ancestors = ancestors;
             this.mutationCount = mutations.size();
             this.accessStamp = accessStamp;
+            List<Layer> layers = new ArrayList<>(ancestors.size() + 1);
+            layers.add(new Layer(targetHeight, this.stateRoot, this.mutations));
+            layers.addAll(ancestors);
+            this.published = List.copyOf(layers);
         }
 
         private MpfAuthenticatedStateBackend owner() {
             return MpfAuthenticatedStateBackend.this;
         }
 
-        /** The layers a child reads below its own writes, nearest first; null once closed. */
-        private synchronized List<Map<ByteKey, Mutation>> layers() {
-            if (closed || mutations == null) {
-                return null;
-            }
-            List<Map<ByteKey, Mutation>> layers = new ArrayList<>(ancestors.size() + 1);
-            layers.add(mutations);
-            layers.addAll(ancestors);
-            return List.copyOf(layers);
+        /**
+         * The layers a child reads below its own writes, nearest first; null once closed. Published through a
+         * volatile reference and read without this commit's monitor, which {@link #stage} holds across native batch
+         * writes: a child that holds a read stamp never waits for it (D3a rule 1).
+         */
+        private List<Layer> layers() {
+            return published;
         }
 
         @Override public StateCommitmentIdentity identity() { return identity; }
@@ -686,7 +714,8 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
         public synchronized void close() {
             if (!closed) {
                 closed = true;
-                // ADR-069 D3: drop the reference only; a chained child may still read this map.
+                // ADR-069 D3: drop the references only; a chained child may still read this map.
+                published = null;
                 mutations = null;
                 if (accessStamp != 0) {
                     access.unlockRead(accessStamp);
@@ -698,10 +727,10 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
 
     private static final class OverlayNodeStore implements NodeStore {
         private final NodeStore durable;
-        private final List<Map<ByteKey, Mutation>> ancestors;
+        private final List<Layer> ancestors;
         private final LinkedHashMap<ByteKey, Mutation> mutations = new LinkedHashMap<>();
 
-        private OverlayNodeStore(NodeStore durable, List<Map<ByteKey, Mutation>> ancestors) {
+        private OverlayNodeStore(NodeStore durable, List<Layer> ancestors) {
             this.durable = durable;
             this.ancestors = ancestors;
         }
@@ -711,7 +740,7 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
             ByteKey lookup = new ByteKey(key);
             Mutation mutation = mutations.get(lookup);
             for (int layer = 0; mutation == null && layer < ancestors.size(); layer++) {
-                mutation = ancestors.get(layer).get(lookup); // nearest uncommitted parent first (ADR-069 D3)
+                mutation = ancestors.get(layer).nodes().get(lookup); // nearest uncommitted parent first (D3)
             }
             if (mutation != null) {
                 return mutation.delete() ? null : mutation.value();
