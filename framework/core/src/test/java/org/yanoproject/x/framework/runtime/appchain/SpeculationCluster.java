@@ -56,8 +56,12 @@ final class SpeculationCluster implements AutoCloseable {
     static final int C = 2;
     static final String LANE_PREFIX = "app-chain-exec-";
 
-    /** One signed send, with the signer's durable tip and tip hash when it sent it. */
-    record Sent(int from, AppMessage envelope, long tipAtSend, byte[] tipHashAtSend, long nanos) {
+    /**
+     * One signed send, with the signer's durable tip and tip hash when it sent it, and for a proposal whether a
+     * publication record with exactly its bytes was durable at that moment (ADR-069 D6a rule 1).
+     */
+    record Sent(int from, AppMessage envelope, long tipAtSend, byte[] tipHashAtSend, long nanos,
+                boolean recordedAtSend) {
     }
 
     /** A native write batch closed, in close order: its member, creation order and whether the lane created it. */
@@ -104,7 +108,16 @@ final class SpeculationCluster implements AutoCloseable {
     /** Deliveries held back while this is true for them; {@link #releaseHeld()} delivers them in order. */
     volatile Route holdRule = (from, to, envelope) -> false;
     final List<Runnable> held = new CopyOnWriteArrayList<>();
+    /** Every delivery is delayed by this much (in order, on one delivery thread), like a network hop; 0 = at once. */
+    volatile long deliveryDelayMs;
+    private final ScheduledExecutorService delivery = Executors.newSingleThreadScheduledExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "speculation-cluster-delivery");
+        thread.setDaemon(true);
+        return thread;
+    });
     volatile Consumer<Sent> onSend = ignored -> { };
+    /** A signed envelope this is true for is not relayed: the send fails after signing, like a crash before relay. */
+    volatile Route failSend = (from, to, envelope) -> false;
     long roundTimeoutMs = 10_000;
     long blockIntervalMs = 2_000;
     int maxBlockMessages = 10;
@@ -172,6 +185,9 @@ final class SpeculationCluster implements AutoCloseable {
                 new MemberGroup(members, threshold), new FixedMode(), roundTimeoutMs, maxBlockMessages,
                 config.blockMaxBytes(), (topic, body) -> {
                     AppMessage envelope = signed(self, topic, body, sequence.incrementAndGet());
+                    if (failSend.test(member, -1, envelope)) {
+                        throw new IllegalStateException("injected crash before the relay");
+                    }
                     sent(member, envelope);
                     return envelope;
                 }, mock(Logger.class), () -> {
@@ -221,7 +237,13 @@ final class SpeculationCluster implements AutoCloseable {
 
     private void sent(int from, AppMessage envelope) {
         AppLedgerStore ledger = ledgers.get(from);
-        Sent record = new Sent(from, envelope, ledger.tipHeight(), ledger.tipHash(), System.nanoTime());
+        boolean recorded = false;
+        if (ConsensusCodec.TOPIC_PROPOSE.equals(envelope.getTopic())) {
+            long height = heightOf(envelope);
+            recorded = PublicationRecord.read(ledger, height).map(stored -> stored.sameBlock(envelope.getBody()))
+                    .orElse(false);
+        }
+        Sent record = new Sent(from, envelope, ledger.tipHeight(), ledger.tipHash(), System.nanoTime(), recorded);
         sent.add(record);
         onSend.accept(record);
         deliverToOthers(from, envelope);
@@ -234,7 +256,18 @@ final class SpeculationCluster implements AutoCloseable {
             }
             AppChainEngine target = engines[to];
             if (holdRule.test(from, to, envelope)) {
-                held.add(() -> target.onConsensusMessage(envelope));
+                int receiver = to;
+                held.add(() -> engines[receiver].onConsensusMessage(envelope)); // the engine running at the release
+                continue;
+            }
+            long delay = deliveryDelayMs;
+            if (delay > 0) {
+                int receiver = to;
+                delivery.schedule(() -> {
+                    if (!dropRule.test(from, receiver, envelope)) {
+                        engines[receiver].onConsensusMessage(envelope);
+                    }
+                }, delay, TimeUnit.MILLISECONDS);
                 continue;
             }
             target.onConsensusMessage(envelope);
@@ -335,22 +368,73 @@ final class SpeculationCluster implements AutoCloseable {
     }
 
     /**
-     * I1 (T5): every prepare and commit for height {@code h}, and every proposal at {@code h}, was signed while the
-     * signer's durable tip was {@code h - 1}; a proposal's parent was the signer's tip.
+     * I1 (T5): every prepare, commit and timeout for height {@code h} was signed while the signer's durable tip was
+     * {@code h - 1}. A proposal at {@code h} was sent on the signer's tip as its parent, or (ADR-069 M3, D6a) is an
+     * early announcement: sent while the tip was {@code h - 2}, a fresh view-0 block whose publication record with
+     * exactly its bytes was durable before the send. A proposal is not a vote; only votes attest a committed parent.
      */
     void assertVotesAttestCommittedParents() {
         for (Sent record : sent) {
             String topic = record.envelope().getTopic();
-            if (ConsensusCodec.TOPIC_PREPARE.equals(topic) || ConsensusCodec.TOPIC_COMMIT.equals(topic)) {
+            if (ConsensusCodec.TOPIC_PREPARE.equals(topic) || ConsensusCodec.TOPIC_COMMIT.equals(topic)
+                    || ConsensusCodec.TOPIC_TIMEOUT.equals(topic)) {
                 assertThat(record.tipAtSend()).as("%s from %d at height %d", topic, record.from(),
                         heightOf(record.envelope())).isEqualTo(heightOf(record.envelope()) - 1);
             } else if (ConsensusCodec.TOPIC_PROPOSE.equals(topic)) {
                 AppBlock block = AppBlockCodec.deserializeCanonical(record.envelope().getBody(), blockMaxBytes);
-                assertThat(record.tipAtSend()).as("proposal from %d at height %d", record.from(), block.height())
-                        .isEqualTo(block.height() - 1);
-                assertThat(block.prevHash()).isEqualTo(record.tipHashAtSend());
+                if (record.tipAtSend() == block.height() - 2) {
+                    assertThat(block.view()).as("an early proposal is a fresh view-0 block").isZero();
+                    assertThat(block.justification()).isEmpty();
+                    assertThat(record.recordedAtSend()).as("early proposal from %d at height %d was recorded "
+                            + "before it was sent", record.from(), block.height()).isTrue();
+                } else {
+                    assertThat(record.tipAtSend()).as("proposal from %d at height %d", record.from(),
+                            block.height()).isEqualTo(block.height() - 1);
+                    assertThat(block.prevHash()).isEqualTo(record.tipHashAtSend());
+                }
             }
         }
+    }
+
+    /**
+     * I5: no member sent two different fresh blocks at {@code (h, 0)} with the same parent, over every proposal it
+     * signed and every stored envelope it relayed.
+     */
+    void assertNoTwoFreshBlocksWithOneParent() {
+        for (int member = 0; member < 3; member++) {
+            Map<String, String> seen = new HashMap<>();
+            List<AppMessage> envelopes = new ArrayList<>(relayed.get(member));
+            int self = member;
+            sent.stream().filter(record -> record.from() == self).map(Sent::envelope).forEach(envelopes::add);
+            for (AppMessage envelope : envelopes) {
+                if (!ConsensusCodec.TOPIC_PROPOSE.equals(envelope.getTopic())) {
+                    continue;
+                }
+                AppBlock block = AppBlockCodec.deserializeCanonical(envelope.getBody(), blockMaxBytes);
+                if (block.view() != 0) {
+                    continue;
+                }
+                String slot = block.height() + ":" + HexUtil.encodeHexString(block.prevHash());
+                String hash = HexUtil.encodeHexString(AppBlockCodec.blockHash(block));
+                String earlier = seen.putIfAbsent(slot, hash);
+                assertThat(earlier == null || earlier.equals(hash)).as("member %d sent two fresh blocks at %s",
+                        member, slot).isTrue();
+            }
+        }
+    }
+
+    /** Every prepare at {@code (height, view)} that {@code member} signed, as block hashes (hex). */
+    Set<String> preparedHashes(int member, long height, long view) {
+        Set<String> hashes = new HashSet<>();
+        for (Sent record : sent) {
+            if (record.from() == member && ConsensusCodec.TOPIC_PREPARE.equals(record.envelope().getTopic())) {
+                CertifiedConsensusCodec.Vote vote = CertifiedConsensusCodec.decodeVote(record.envelope().getBody());
+                if (vote.height() == height && vote.view() == view) {
+                    hashes.add(HexUtil.encodeHexString(vote.blockHash()));
+                }
+            }
+        }
+        return hashes;
     }
 
     /** I12: every native write batch any engine created is closed (after the engines stopped). */
@@ -371,6 +455,7 @@ final class SpeculationCluster implements AutoCloseable {
     @Override
     public void close() throws Exception {
         ticker.shutdownNow();
+        delivery.shutdownNow();
         for (AppChainEngine engine : engines) {
             if (engine != null) {
                 engine.close();
