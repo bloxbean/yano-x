@@ -253,6 +253,17 @@ public final class AppLedgerStore implements AutoCloseable {
         return stateBackend;
     }
 
+    /** The MPF backend's cross-block node cache; empty on another state commitment profile. */
+    Optional<MpfNodeCache> mpfNodeCache() {
+        return stateBackend instanceof MpfAuthenticatedStateBackend mpf ? Optional.of(mpf.nodeCache())
+                : Optional.empty();
+    }
+
+    /** Bounds the MPF node cache ({@code state.mpf-node-cache.max-bytes}, node-local); {@code 0} disables it. */
+    void mpfNodeCacheMaxBytes(long maxBytes) {
+        mpfNodeCache().ifPresent(cache -> cache.resize(maxBytes));
+    }
+
     /**
      * The exporter of this ledger's published state (ADR-059 addition 14): change sets, checkpoints and export
      * leases. Only the MPF profile publishes state.
@@ -1174,6 +1185,7 @@ public final class AppLedgerStore implements AutoCloseable {
         stateCommit.stage(batch);
         stateCommitFaults.at(StateCommitFaultInjector.FaultPoint.BEFORE_LEDGER_STAGE);
         commitBlockWrites(block, blockHash, stateCommit.stateRoot(), batch, metaWrites);
+        stateCommit.durable();
     }
 
     private void validatePreparedStateCommit(AppBlock block, StagedStateCommit stateCommit) {

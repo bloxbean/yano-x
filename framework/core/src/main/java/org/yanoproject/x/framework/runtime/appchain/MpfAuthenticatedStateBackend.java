@@ -35,6 +35,11 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
 
     private final AppLedgerStore ledger;
     private final RocksDbNodeStore durableNodes;
+    /**
+     * Committed nodes across blocks, read through by every trie this backend opens over the durable store. Integrity
+     * checks, retained-root verification after a prune, pruning itself and the exporter's walker read the store.
+     */
+    private final MpfNodeCache nodeCache;
     private final StateCommitmentIdentity identity;
     private final StateCommitFaultInjector faults;
     /** Candidates/proofs are readers; destructive reachability GC is the sole writer. */
@@ -50,6 +55,7 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
     ) {
         this.ledger = Objects.requireNonNull(ledger, "ledger");
         this.durableNodes = Objects.requireNonNull(durableNodes, "durableNodes");
+        this.nodeCache = MpfNodeCache.overCommitted(durableNodes, MpfNodeCache.defaultMaxBytes());
         this.identity = Objects.requireNonNull(identity, "identity");
         this.faults = Objects.requireNonNull(faults, "faults");
         if (!StateCommitmentProfiles.MPF.equals(identity.profile())) {
@@ -115,7 +121,7 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
                 if (height == 0) {
                     return Optional.empty();
                 }
-                return Optional.ofNullable(new MpfTrie(durableNodes, snapshot.stateRoot())
+                return Optional.ofNullable(new MpfTrie(nodeCache, snapshot.stateRoot())
                         .get(canonicalKey));
             });
         } finally {
@@ -132,7 +138,7 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
                 if (height == 0) {
                     return Optional.empty();
                 }
-                MpfTrie trie = new MpfTrie(durableNodes, snapshot.stateRoot());
+                MpfTrie trie = new MpfTrie(nodeCache, snapshot.stateRoot());
                 Optional<byte[]> proof = trie.getProofWire(canonicalKey);
                 if (proof.isEmpty()) {
                     return Optional.empty();
@@ -256,6 +262,12 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
                         options);
             } catch (Exception failure) {
                 throw new RuntimeException("MPF reachability pruning failed", failure);
+            } finally {
+                // The sweep deleted nodes no retained root reaches. Every read of a pruned height is refused by the
+                // watermark before the trie is opened, so a cached copy could not be served; the cache is still
+                // emptied, even after a failed sweep, so that every cached node is also stored. Sweeps are opt-in and
+                // hourly by default, and each marks the whole reachable trie, so one refill costs little beside it.
+                nodeCache.clear();
             }
             verifyRetainedRoots(retained);
             deleted = report.deleted > Integer.MAX_VALUE
@@ -351,6 +363,11 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
         return durableNodes;
     }
 
+    /** The cross-block node cache (node-local; never part of a root, proof or digest). */
+    MpfNodeCache nodeCache() {
+        return nodeCache;
+    }
+
     /** The committed state at {@code tip}, read without the lock: only for a caller that holds it. */
     private AppStateReader lockedReader(long tip) {
         return new AppStateReader() {
@@ -358,7 +375,7 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
             public Optional<byte[]> get(byte[] key) {
                 Objects.requireNonNull(key, "key");
                 return tip == 0 ? Optional.empty() : snapshot(tip).flatMap(snapshot -> Optional.ofNullable(
-                        new MpfTrie(durableNodes, snapshot.stateRoot()).get(key)));
+                        new MpfTrie(nodeCache, snapshot.stateRoot()).get(key)));
             }
 
             @Override
@@ -417,7 +434,7 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
             this.baseRoot = baseRoot.clone();
             this.targetHeight = targetHeight;
             this.accessStamp = accessStamp;
-            this.overlay = new OverlayNodeStore(durableNodes);
+            this.overlay = new OverlayNodeStore(nodeCache);
             this.trie = baseHeight == 0 && Arrays.equals(baseRoot, EMPTY_ROOT)
                     ? new MpfTrie(overlay)
                     : new MpfTrie(overlay, baseRoot);
@@ -597,6 +614,27 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
             faults.at(StateCommitFaultInjector.FaultPoint.AFTER_BACKEND_STAGE);
         }
 
+        /** The block's batch is durable: its nodes are now stored with exactly these bytes, so the cache may hold them. */
+        @Override
+        public void durable() {
+            if (!staged || closed || mutations == null) {
+                return;
+            }
+            boolean deleted = false;
+            for (Map.Entry<ByteKey, Mutation> entry : mutations.entrySet()) {
+                Mutation mutation = entry.getValue();
+                if (mutation.delete()) {
+                    deleted = true;
+                } else {
+                    nodeCache.admitCommitted(entry.getKey().bytes, mutation.value);
+                }
+            }
+            if (deleted) {
+                // CCL's trie never deletes a node; should one be deleted, no cached copy may outlive it.
+                nodeCache.clear();
+            }
+        }
+
         @Override
         public void close() {
             if (!closed) {
@@ -614,10 +652,10 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
     }
 
     private static final class OverlayNodeStore implements NodeStore {
-        private final NodeStore durable;
+        private final MpfNodeCache durable;
         private final LinkedHashMap<ByteKey, Mutation> mutations = new LinkedHashMap<>();
 
-        private OverlayNodeStore(NodeStore durable) {
+        private OverlayNodeStore(MpfNodeCache durable) {
             this.durable = durable;
         }
 
@@ -627,8 +665,8 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
             if (mutation != null) {
                 return mutation.delete() ? null : mutation.value();
             }
-            byte[] value = durable.get(key);
-            return value != null ? value.clone() : null;
+            // The node cache returns a fresh array: a copy of a cached node, or the store's own read.
+            return durable.get(key);
         }
 
         @Override

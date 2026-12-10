@@ -180,6 +180,8 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     private final ObservationSettings observationSettings;
     private final StateCommitmentIdentity stateCommitmentIdentity;
     private final StateProofPruningSettings proofPruningSettings;
+    /** Node-local bound of the MPF backend's cross-block node cache ({@code state.mpf-node-cache.max-bytes}). */
+    private final long mpfNodeCacheMaxBytes;
     private final ProofSubjectRegistry proofSubjectRegistry;
     protected final long protocolMagic;
     protected final EventBus eventBus;
@@ -642,6 +644,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             AtomicReference<StateCommitmentIdentity> stateIdentityRef =
                     new AtomicReference<>(provisionalStateIdentity);
             this.proofPruningSettings = StateProofPruningSettings.from(config);
+            this.mpfNodeCacheMaxBytes = MpfNodeCache.maxBytes(config.pluginSettings());
             AnchorPublicationConfig.from(config, protocolMagic, false); // fail fast on a malformed setting
             this.protocolMagic = protocolMagic;
             this.eventBus = eventBus;
@@ -4670,6 +4673,8 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         if (currentLedger != null) {
             status.put("latestVersion", currentLedger.tipHeight());
             status.put("oldestProvableHeight", currentLedger.stateBackend().oldestProvableHeight());
+            currentLedger.mpfNodeCache().ifPresent(cache -> status.put("mpfNodeCache",
+                    Collections.unmodifiableMap(cache.stats().toStatus())));
         }
         Map<String, Object> pruning = new LinkedHashMap<>();
         pruning.put("enabled", proofPruningSettings.enabled());
@@ -5091,6 +5096,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             boolean existingStore = Files.exists(Path.of(ledgerPath, "CURRENT"));
             AppLedgerStore ledgerStore = new AppLedgerStore(
                     ledgerPath, log, stateCommitmentIdentity);
+            ledgerStore.mpfNodeCacheMaxBytes(mpfNodeCacheMaxBytes);
             pool.clearFloors(); // floors cached from a previous (or restored-over) ledger must not be reused
             this.ledger = ledgerStore;
             verifyOperatingProfile(ledgerStore, existingStore);

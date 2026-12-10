@@ -296,6 +296,8 @@ class MpfCandidateWriteBufferTest {
             };
             MpfAuthenticatedStateBackend backend = new MpfAuthenticatedStateBackend(ledger, flaky,
                     ledger.stateCommitmentIdentity(), StateCommitFaultInjector.NONE);
+            // The store fails below the node cache: with the cache on, nodes read once would never fail again.
+            backend.nodeCache().resize(0);
 
             CandidateState candidate = backend.beginCandidate(1, committedRoot, 2);
             for (int i = 0; i < 20; i += 2) {

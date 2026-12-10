@@ -63,6 +63,12 @@ public final class AppChainPropertyKeys {
      */
     public static final String STATE_PROOF_PRUNING_L1_STABLE_ANCHOR_FLOOR =
             "yano.app-chain.state.proof-pruning.l1-stable-anchor-floor";
+    /**
+     * Bytes of committed MPF trie nodes this node keeps in memory across blocks (node-local, in no digest); {@code 0}
+     * disables the cache. It changes only speed, never a root, a proof or a read.
+     */
+    public static final String STATE_MPF_NODE_CACHE_MAX_BYTES =
+            "yano.app-chain.state.mpf-node-cache.max-bytes";
     public static final String ANCHOR_ENABLED = "yano.app-chain.anchor.enabled";
     /** Anchor wallet Ed25519 payment key (hex, 32-byte seed). */
     public static final String ANCHOR_SIGNING_KEY = "yano.app-chain.anchor.signing-key";
