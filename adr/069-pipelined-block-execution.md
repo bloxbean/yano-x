@@ -1,8 +1,9 @@
 # ADR-069 — Pipelined block execution: build the next block while members verify this one
 
-- **Status:** Proposed (2026-12-10, r6). r2 answers the r1 review and r3 the r2 review (Fable decides, ready for
+- **Status:** Proposed (2026-12-10, r7). r2 answers the r1 review and r3 the r2 review (Fable decides, ready for
   PR at r2; Codex). r4 records D2c, M1's entry task, done on the merged engine, and r5 answers its review. r6
-  records M1 as built (branch `feat/adr-069-m1`) and its review; see the revision history.
+  records M1 as built (branch `feat/adr-069-m1`) and its review. r7 records M2 as built (branch
+  `feat/adr-069-m2`) and its review; see the revision history.
 - **Prerequisites.** Every one of these must be merged before M2 starts (M1's entry gate lists them again):
   - #144: no commit after a timeout.
   - #145: run a follower's view timer only while work is pending.
@@ -727,6 +728,25 @@ I5 states the guarantee, and T13 tests these failure paths:
 - a root mismatch on re-execution;
 - an expired, unpublishable record, which must still lead to a view change.
 
+**r7: D6a on the M2 publication path, as built.** M2 announces nothing early, so the record is written at
+publication, durably, after the round is published and before anything is written to the vote lock, signed or
+relayed. The review added:
+
+- **The record is also written in `shadow`** (reading accepted by Fable): it covers any publication of a
+  speculative selection. A `shadow` node that trips before publishing writes none, which is intended (ruling).
+- **A restart with the matching view-0 lock goes through the record.** A view-0 vote lock whose block hash is the
+  record's block, and an echo of the leader's own recorded proposal, are routed to record recovery instead of the
+  vote-lock re-gossip or the member's proposal path: the lock hash is verified, D6d and rule 4 run, and only then is
+  the stored envelope (the record's, else the vote lock's with the same bytes) re-sent; otherwise rule 5 applies.
+  The stored envelope is never relayed before the root check and the freshness checks pass, so a block that aged
+  past half the backward-skew bound while the leader was down is never sent again.
+- **A failing replay keeps the record and times out.** A non-fatal failure of the rule-4 replay keeps the record and
+  counts as unpublishable (`execution`), so the rule-5 deadline check runs on every failed attempt.
+- **Sharing the vote-lock batch (ruling).** Writing the record in the same synced batch as the vote lock is allowed
+  in M2 and saves one fsync per leader block; it is deferred until V1 shows the cost.
+- **Rule 8** is the store tool `appchain cutover downgrade-check --store <dir>` (exit 2 while a record is
+  outstanding), the status field `sequencer.speculation.publicationRecords`, and a metric.
+
 ### D6b. Buffer prepare votes for the next height (new in r2; F2)
 
 `acceptCertifiedVote` rejects a vote unless it matches the open `pendingRound` (`:2751-2767`), and `handlePrepare`
@@ -786,6 +806,29 @@ run, against the committed parent:
 
 In M3, the checks that do not depend on N's commit run before the announcement. After the announcement, a failed
 recheck means D6a rule 5: those bytes or nothing.
+
+**r7: M2 as built, and the review's publication rules** (`AppChainEngine.publishSpeculation`,
+`publicationRecheck`, `freshnessRecheck`, `proposeUnderPublicationRecord`):
+
+- **"Its inputs still equal what a serial build would use" (reading accepted by Fable).** The committed tip is the
+  child's parent (hash and base root), and the height's consensus context and fresh-value limit are the ones it was
+  built with; no mandatory L1 prefix or observation result is ready (a serial build would include it); every
+  message is still pooled, above its sender's committed floor, and, for an observation tick, still within the
+  retention the serial sweep applies, judged under the pool monitor with the sweep's own monotonic-clock predicate.
+  The leader's own choices, its timestamp and its L1 reference, are judged by the rechecks its members will run.
+- **A closed gate stops the tick.** When the recheck finds `votingAllowed()` or `votingHealthy()` false, the child is
+  discarded and the tick ends: it does not fall through to a serial build. Every publication path (fresh, speculative
+  and recorded) checks both gates again after publishing the round and before it writes, locks or signs anything.
+- **Freshness is checked again after any serial execution.** In `shadow`, and in record recovery after the rule-4
+  replay, the time-sensitive part of D6d runs again immediately before publication: TTL, both clock bounds (the
+  backward one at half the bound), and the readiness of mandatory and result inputs. On a failure an unpublished
+  child is discarded and the height is built serially; an existing record falls under rule 5.
+- **`shadow` releases the child before the serial execution.** The values compared are captured first, the state
+  root and the canonical writes the system inputs stage at commit (effect, observation and outcome rows, staged into
+  a scratch batch), and the child's result, with its read stamp, is closed before the serial candidate opens, so
+  the serial execution never waits behind a pruner queued for the child's stamp.
+- **Ownership until the hand-over.** The record is built and the deferred removals applied while the engine still
+  owns the result; only then is it handed to the proposal tail, so a failure on the way closes it.
 
 ### D7. View changes, catch-up and restarts mid-pipeline
 
@@ -1046,7 +1089,9 @@ fresh store. It is never checked against values derived from the speculative pat
   - `full` refuses to start on that chain;
   - the forward-skew and parent-timestamp rules pass for speculative blocks.
 - **T11 Size and membership.** A speculative N+1 respects `P − R(n)` at N+1. A block carrying a governed membership
-  change with activation lag 1 is not speculated across (D4.3).
+  change with activation lag 1 is not speculated across (D4.3). **(r7)** On the cluster the test asserts the barrier
+  (`parent-governance` or `governance`, summed over the nodes) rather than speculation around it: the blocks there
+  are too large for a second build (reading accepted by Fable).
 - **T12 Cluster** (AGENTS.md). On a real multi-node devnet cluster, with each setting:
   - identical height, root, profile, genesis and capability-manifest digest;
   - finality certificates and proof retrieval;
@@ -1355,3 +1400,17 @@ state size drifts across phases (run-6 problem 2).
   - **D9, M2:** the payments ledger opts in during M2, gated on T1 on the payments ledger and an apply audit.
   - **D10:** the catalog lists exactly the values the build runs (`off` in M1; `shadow` and `leader` in M2; `full` in
     M3).
+- **r7 (2026-12-10; M2 as built on `feat/adr-069-m2`, and its review: Fable approved with rulings, Codex items):**
+  IDs stable.
+  - **Readings accepted:** "inputs still equal" is the parent, its root and the height's context, with the leader's
+    timestamp and L1 reference judged by the members' rechecks (D6d); the D6a record is also written in `shadow`
+    (D6a); T11 asserts the barrier on the cluster.
+  - **Rulings:** writing the record in the vote lock's batch is allowed in M2 but deferred until V1 measures the
+    fsync; no record after a `shadow` trip is intended.
+  - **D6a (Codex 1, 5):** a matching view-0 lock and the leader's own echo go through record recovery, and the
+    stored envelope is relayed only after the root check and the freshness checks; a failing replay keeps the
+    record and runs the rule-5 deadline.
+  - **D6d (Codex 2, 3, 4, 6, 7):** `shadow` closes the child before the serial candidate opens and compares the
+    root and the canonical staged system-input writes; a closed gate stops the tick, and every publication path
+    checks the gates before it locks or signs; the freshness checks repeat after any serial execution; a tick is
+    rechecked with the serial sweep's monotonic predicate.
