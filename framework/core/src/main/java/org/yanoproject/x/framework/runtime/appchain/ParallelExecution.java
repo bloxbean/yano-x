@@ -126,10 +126,19 @@ public final class ParallelExecution implements AutoCloseable {
         task.run();
     }
 
+    /**
+     * Workers are created lazily, sometimes from inside a plugin's callback (a plugin machine's {@code apply}), so they
+     * must not inherit that thread's context class loader or inheritable thread locals: each worker starts with the
+     * host's class loader and none of the creating thread's inheritable values. A plugin task enters its own loader
+     * through its facade, which restores the worker's host loader afterwards.
+     */
     private ThreadFactory threadFactory() {
         AtomicInteger next = new AtomicInteger();
+        ClassLoader host = ParallelExecution.class.getClassLoader();
         return task -> {
-            Thread thread = new Thread(task, "appchain-parallel-" + poolId + "-" + next.incrementAndGet());
+            Thread thread = new Thread(null, task, "appchain-parallel-" + poolId + "-" + next.incrementAndGet(), 0,
+                    false);
+            thread.setContextClassLoader(host);
             thread.setDaemon(true);
             return thread;
         };
