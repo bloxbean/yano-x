@@ -34,6 +34,28 @@ class FinalizedMessageIndexedStateMachineTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    /**
+     * ADR-069 D9: the runtime wraps every machine in these indexes, so they must pass the machine's speculation
+     * opt-in through, or no node would ever speculate.
+     */
+    @Test
+    void bothIndexWrappersPassTheSpeculationOptInThrough() {
+        for (boolean optedIn : new boolean[]{true, false}) {
+            AppStateMachine application = new AppStateMachine() {
+                @Override public String id() { return "documents"; }
+                @Override public boolean speculativeExecution() { return optedIn; }
+                @Override public void apply(AppBlockExecutionContext context, AppStateWriter writer,
+                                            AppEffectEmitter effects) {
+                }
+            };
+            AppStateMachine wrapped = new FinalizedBlockMessageRootIndexedStateMachine(
+                    new FinalizedMessageIndexedStateMachine(application,
+                            FinalizedMessageIndex.Config.applicationOnly(10)),
+                    FinalizedBlockMessageRootIndexedStateMachine.configuration(Map.of(), 10));
+            assertThat(wrapped.speculativeExecution()).isEqualTo(optedIn);
+        }
+    }
+
     @Test
     void decoratesAStandaloneApplicationInTheSameStateTransaction() {
         AppStateMachine application = new AppStateMachine() {

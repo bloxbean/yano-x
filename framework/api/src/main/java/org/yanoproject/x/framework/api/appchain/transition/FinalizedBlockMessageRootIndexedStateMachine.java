@@ -72,6 +72,12 @@ public final class FinalizedBlockMessageRootIndexedStateMachine implements AppSt
     }
 
     @Override public String id() { return delegate.id(); }
+
+    /**
+     * ADR-069 D9: the delegate's own declaration. This wrapper keeps no instance state and writes its index entries
+     * only through the writer it is handed, so it never withdraws a delegate's opt-in.
+     */
+    @Override public boolean speculativeExecution() { return delegate.speculativeExecution(); }
     @Override public void init(AppStateReader state, AppChainInfo info) {
         delegate.init(state, info);
         if (config.enabled() && state.committedHeight() > 0) verifyConfig(state);
