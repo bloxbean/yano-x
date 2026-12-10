@@ -99,6 +99,32 @@ class ResyncRestoreTest {
         }
     }
 
+    /**
+     * The stranded store's own-sequence mark travels in the sidecar, and the restored store keeps the higher of the
+     * two marks, so the member never signs a second message under a seq it already used.
+     */
+    @Test
+    void ownSequenceMarkTravelsInTheSidecar() throws Exception {
+        Path snapshot = donorSnapshotWithPromises();
+        Path stranded = strandedStore();
+        String markKey = "own_seq_mark_" + MEMBER;
+        try (AppLedgerStore ledger = open(stranded)) {
+            ledger.metaPutLongSync(markKey, 500);
+        }
+        Path store = strandedStoreReplacedBySnapshot(directory.resolve("member-mark"), snapshot);
+        ResyncSidecar sidecar = ResyncSidecar.read(store);
+        assertThat(sidecar.ownSeqMark).as("exported, and read back from the file").isEqualTo(500);
+
+        try (AppLedgerStore ledger = open(store)) {
+            ledger.metaPutLongSync(markKey, 100); // the donor's view of this member's seqs
+            ResyncSidecar.apply(ledger, 2, sidecar);
+            assertThat(ledger.metaLong(markKey, 0)).as("the stranded store's higher mark").isEqualTo(500);
+            ledger.metaPutLongSync(markKey, 900);
+            ResyncSidecar.apply(ledger, 2, sidecar);
+            assertThat(ledger.metaLong(markKey, 0)).as("a higher retained mark stays").isEqualTo(900);
+        }
+    }
+
     /** A restore of this member's own snapshot keeps its records: nothing is discarded or imported. */
     @Test
     void ownSnapshotRestoreKeepsItsLock() throws Exception {
