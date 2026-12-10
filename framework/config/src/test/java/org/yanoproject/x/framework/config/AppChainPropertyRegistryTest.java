@@ -57,6 +57,9 @@ class AppChainPropertyRegistryTest {
         }
         assertThat(registry.find(AppChainPropertyKeys.EXECUTION_PARALLEL_MODE).orElseThrow().definition()
                 .defaultValue()).isEqualTo("off");
+        assertThat(registry.find(AppChainPropertyKeys.EXECUTION_PARALLEL_MIN_RUN).orElseThrow().definition()
+                .description()).as("the cost of a very low min-run is documented on the setting")
+                .contains("near-quadratic");
 
         assertThat(registry.dynamicNamespaces()).extracting(DynamicNamespaceDefinition::prefix)
                 .containsExactly("anchor-profile.", "anchor.publication.", "block-time.", "capabilities.",

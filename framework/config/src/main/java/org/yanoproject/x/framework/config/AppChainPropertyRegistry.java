@@ -393,7 +393,9 @@ public final class AppChainPropertyRegistry {
         definitions.add(definition(AppChainPropertyKeys.EXECUTION_PARALLEL_MIN_RUN, PropertyType.INTEGER, "64",
                 1L, 1_000_000L, null, null, null, Set.of(), PropertyScope.NODE_LOCAL, ChangePolicy.RESTART_REQUIRED,
                 false, false, ConstraintProvenance.PUBLIC_RUNTIME_DEFINITION,
-                "Shortest run of eligible messages the parallel executor speculates; shorter runs execute in order"));
+                "Shortest run of eligible messages the parallel executor speculates; shorter runs execute in order. "
+                        + "Each run copies the block's pending writes, so a very low value with many short runs "
+                        + "costs near-quadratic time in the block's writes"));
         definitions.add(plain(AppChainPropertyKeys.API_AUTH_ENABLED, PropertyType.BOOLEAN,
                 "false", PropertyScope.NODE_LOCAL, ChangePolicy.RESTART_REQUIRED, false,
                 "Enable broad READ/SUBMIT API-key authentication"));

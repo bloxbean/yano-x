@@ -1144,14 +1144,43 @@ code; `shadow` executes each block both ways, votes the serial result and
 counts mismatches; `on` uses the executor. The executor needs `threads` of at
 least 1. With `on`, a failed parallel attempt is discarded and the block is
 applied again serially, and a member whose parallel root differs from a block's
-re-executes it serially before rejecting it; if the serial root matches, the
-node counts a divergence and runs every later block serially until restart.
+re-executes it serially and judges the block by the serial result. Whenever
+the serial root differs from the parallel one, the node counts a divergence and
+runs every later block serially until restart; a proposer whose parallel round
+ends in a view change rechecks its block the same way.
+`shadow` never trips: it only counts mismatches, since it already votes the
+serial result. The trip is per node: one instance serves every chain the node
+hosts, so a divergence on any chain sends them all to the serial path.
 `min-run` is the shortest run of eligible messages the executor speculates;
-shorter runs execute in order. Like `threads`, both settings are node-local,
+shorter runs execute in order. Each run copies the block's pending writes when
+it starts, so a very low `min-run` on blocks split into many short runs (for
+example by barrier messages) costs near-quadratic time in the block's writes;
+keep the default unless measurements say otherwise. Like `threads`, both settings are node-local,
 in no digest, and need a restart; `mode: on` is never a default. The counters
 are in each chain's `status`, under `parallelExecution.executor`
 (`runs`, `speculativeCommits`, `reexecutions`, `aborts`, `serialRetries`,
 `shadowMismatches`, `divergences`, `tripped`).
+
+*As shipped in M2.* Where ADR-067 leaves a choice, the executor takes the
+stricter reading:
+
+1. A commit hook's `stateRoot()` is refused for the whole run, not only while
+   workers are active, so whether a run aborts never depends on timing.
+2. `shadow` counts mismatches and never trips (above).
+3. A speculative execution that throws aborts the attempt only if nothing it
+   read has changed since the run started; otherwise the task is executed
+   again in order, and that execution decides (it commits, or its exception
+   aborts the attempt).
+4. Read-ahead covers only the tasks predicted to depend on an earlier task,
+   and is done by the run's own workers after they finish speculating, through
+   the frozen state; it ends with the run.
+5. The frozen state is a copy of the block's pending writes taken when a run
+   starts, not a layered map (hence the `min-run` note above).
+
+A trip is per node, and a member whose parallel root differs from the serial
+root counts a divergence even when the block is rejected anyway. A task's view
+expires when the task returns, and a store read failure that a task absorbs
+aborts the attempt; both fall back to the serial attempt.
 `workerTasks` and `rejectedTasks` count the node-wide pool (a rejected task is
 work the block's own thread kept because no worker was idle).
 

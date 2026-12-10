@@ -108,7 +108,11 @@ public final class AppChainPropertyKeys {
      * node-local, in no digest. Only state machines that opt in are affected.
      */
     public static final String EXECUTION_PARALLEL_MODE = "yano.app-chain.execution.parallel.mode";
-    /** Shortest run of eligible messages the executor speculates (ADR-067 D11); shorter runs execute in order. */
+    /**
+     * Shortest run of eligible messages the executor speculates (ADR-067 D11); shorter runs execute in order. Each run
+     * copies the block's pending writes when it freezes, so a very low value with many short runs (runs split by
+     * barriers) costs near-quadratic time in the block's writes.
+     */
     public static final String EXECUTION_PARALLEL_MIN_RUN = "yano.app-chain.execution.parallel.min-run";
     /** Opt-in API-key authentication for READ/SUBMIT; PRIVILEGED always requires a full key. */
     public static final String API_AUTH_ENABLED = "yano.app-chain.api.auth.enabled";
