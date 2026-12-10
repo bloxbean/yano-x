@@ -241,7 +241,7 @@ class SpeculationLeaderTest {
     @Test
     void theChildOfAReProposedParentCarriesViewZeroAndNoJustification() throws Exception {
         cluster = new SpeculationCluster(directory);
-        cluster.roundTimeoutMs = 250;
+        cluster.roundTimeoutMs = 1_000; // under suite load a 250 ms round can time height 2 out into view 1
         cluster.set(AppChainEngine.MIN_INTERVAL_SETTING, "0");
         cluster.set("block.speculation", "leader", A);
         cluster.start();
