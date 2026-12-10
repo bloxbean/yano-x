@@ -79,9 +79,10 @@ class FastCommitGateTest {
     }
 
     /**
-     * On the engine: rounds on an in-memory network commit in milliseconds while every block takes 150 ms to build,
-     * so the leader never speculates and counts the barrier; with slow members (300 ms per member execution, so
-     * rounds take longer than the leader's quick builds) it speculates.
+     * On the engine: rounds on an in-memory network commit in milliseconds while every block takes 150 ms to build
+     * (on either thread), so the leader never speculates and counts the barrier; with slow members (300 ms per member
+     * execution, so rounds take longer than the leader's quick builds) it speculates. The gate starts from a fast
+     * history, as a running leader's would be, so one cold first round cannot tip an 8-sample window.
      */
     @Test
     void theLeaderSpeculatesOnlyWhileItsRoundsAreSlowerThanTheBuild() throws Exception {
@@ -90,7 +91,14 @@ class FastCommitGateTest {
         cluster.set(AppChainEngine.MIN_INTERVAL_SETTING, "0");
         cluster.set("block.speculation", "leader", A);
         cluster.start();
+        FastCommitGate gate = new FastCommitGate();
+        for (int round = 0; round < FastCommitGate.WINDOW; round++) {
+            gate.recordCommit(5 * MS);
+            gate.recordSerialBuild(150 * MS);
+        }
+        cluster.engines[A].setFastCommitGate(gate);
         cluster.machines[A].engineSleepMs = 150;
+        cluster.machines[A].laneSleepMs = 150;
         cluster.fill(1, 50);
         cluster.engines[A].proposeTick();
         cluster.awaitAll("five heights", 5);
@@ -99,11 +107,12 @@ class FastCommitGateTest {
         cluster.sameChain();
 
         cluster.machines[A].engineSleepMs = 0;
+        cluster.machines[A].laneSleepMs = 0;
         cluster.machines[SpeculationCluster.B].engineSleepMs = 300;
         cluster.machines[SpeculationCluster.C].engineSleepMs = 300;
-        cluster.fill(51, 100);
+        cluster.fill(51, 200); // the window turns after about 5 slow rounds; 20 heights leave room to speculate
         cluster.engines[A].proposeTick();
-        cluster.awaitAll("ten more heights", 15);
+        cluster.awaitAll("twenty more heights", 25);
         assertThat(cluster.metrics(A).publishedCount()).as("slow rounds: the leader speculates").isPositive();
         cluster.sameChain();
     }
