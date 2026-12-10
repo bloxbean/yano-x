@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import org.yanoproject.x.framework.config.AppChainPropertyRegistry;
+import org.yanoproject.x.framework.config.PropertyScope;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -27,6 +28,14 @@ public final class AppChainSealResolver {
     public interface SealHooks {
         /** Consensus settings, relative to the chain prefix, that replace recipe values before defaults apply. */
         Map<String, String> overrides(String chainId);
+
+        /**
+         * Node-local settings, relative to the chain prefix, that every node starts with and may change in its own
+         * configuration. They are checked with the sealed settings but are in no digest and not in the genesis id.
+         */
+        default Map<String, String> nodeSettings(String chainId) {
+            return Map.of();
+        }
 
         /**
          * Chooses the genesis id of a chain whose state machine does not derive its own.
@@ -81,6 +90,41 @@ public final class AppChainSealResolver {
             Map<String, String> nodeSettings,
             Map<String, String> globalSettings,
             List<String> bundles) {
+    }
+
+    /** Where a chain setting of a draft belongs. */
+    public enum SettingPlace {
+        /** Sealed: every member runs the same value, and it is part of the chain's genesis. */
+        CONSENSUS,
+        /** This chain's node-local setting: each node starts with it and may change it on its own. */
+        NODE_LOCAL,
+        /** A setting of the whole node, not of one chain. */
+        NODE_WIDE,
+        /** A connector of one operator's node (an effect executor, a sink, webhooks), often with credentials. */
+        OPERATOR,
+        /** A secret, which never belongs in a draft. */
+        SECRET
+    }
+
+    /**
+     * Where a draft's chain setting belongs, by the framework's property reference: a secret first, then a setting
+     * of the whole node, then the reference's scope. Connector settings ({@code effects.executors.*},
+     * {@code sinks.*}, {@code webhooks}) belong to each operator. Other settings the reference does not define, such
+     * as {@code machines.*} and {@code observers.*}, are sealed.
+     *
+     * @param key relative to {@code yano.app-chain.chains[i].}
+     */
+    public static SettingPlace settingPlace(String key) {
+        if (key.startsWith("effects.executors.") || key.startsWith("sinks.") || key.equals("webhooks")
+                || key.startsWith("webhooks.")) {
+            return SettingPlace.OPERATOR;
+        }
+        return AppChainPropertyRegistry.framework().find(CHAIN_PREFIX + key).map(match -> {
+            var definition = match.definition();
+            if (definition.secret()) return SettingPlace.SECRET;
+            if (!definition.indexed()) return SettingPlace.NODE_WIDE;
+            return definition.scope() == PropertyScope.NODE_LOCAL ? SettingPlace.NODE_LOCAL : SettingPlace.CONSENSUS;
+        }).orElse(SettingPlace.CONSENSUS);
     }
 
     /** Nested node configuration YAML for flat {@code a.b[0].c} keys, as generated projects use. */

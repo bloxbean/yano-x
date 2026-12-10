@@ -233,6 +233,7 @@ final class AppChainProjectResolver {
         }
         if (hooks != null) {
             hooks.overrides(chain.chainId()).forEach((key, value) -> consensus.put(prefix + key, value));
+            hooks.nodeSettings(chain.chainId()).forEach((key, value) -> nodeTemplate.put(prefix + key, value));
         }
         materializeConsensusDefaults(consensus, prefix);
         if (chain.authenticatedMap() != null) {
