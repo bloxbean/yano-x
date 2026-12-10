@@ -1,7 +1,9 @@
 # ADR-067 — Deterministic parallel execution of app-chain blocks
 
-- **Status:** Proposed (2026-12-08, r6). Design only; no production code. r2 answers the first design review; r3
-  folds in the second round; r4 applies Fable's rulings on the third (Fable: accepted); see the revision history.
+- **Status:** Proposed (2026-12-10, r7). r2 answers the first design review; r3 folds in the second round; r4
+  applies Fable's rulings on the third (Fable: accepted). r7 records M2 and M3 as shipped (PR #169, #170:
+  experimental, `mode` off by default) in "As shipped (r7)" notes; the decisions above each note are kept as
+  written. See the revision history.
 - **Prerequisite:** the MPF write-path overlay (`MpfCandidate` buffers a block's writes in a sorted map and flushes
   them once, in key order, at `stateRoot()` and `prepare()`), as designed in the block-burst latency note §3. This
   ADR treats it as milestone M1.
@@ -196,6 +198,9 @@ Steps 1–3 need no executor SPI; only prefetch touches the machine, through one
 deterministic by construction (the flush by the root's definition, the read cache by D6's shadowing, admission by
 D9.1).
 
+*As shipped (r7).* WAN run 6 put the gate metric, `f_stm`, in the middle band; M2 and M3 were then built as an
+optional, experimental feature at the maintainer's request, to measure the executor's real gain (§10).
+
 ### D2. Executor SPI: a capability flag and a block executor
 
 Two additive framework-api changes (names are illustrative; M2 fixes them):
@@ -240,6 +245,26 @@ The context carries an executor only when all hold:
 The flag is **not** part of `capabilityManifest()`. The manifest digest is part of a chain's verified identity;
 adding a field to it would change existing chains' digests on upgrade, and the flag has no consensus meaning.
 
+*As shipped (r7).* The M2 SPI (PR #169, package `api.appchain.parallel`) differs from the sketch above:
+
+- `ParallelTask.execute` takes a **`TaskView`**: an `AppStateReader` whose values are copies, plus
+  `invalidateSpeculation()`, through which a task marks a result the executor must not use speculatively (D4, D13).
+  On an in-order execution the call does nothing. `predictedKeys(AppStateReader base)` is as sketched.
+- **Commit-only keys are declared by prefix:** `ParallelExecutionSupport.optimistic(commitOnlyKeyPrefixes)` (an
+  empty prefix is refused); `optimistic()` declares none, and `SERIAL` stays the default.
+- `ParallelExecutor` adds **`attempt()`**, a node-local number of the block attempt that is the same for every
+  callback of the attempt and in no digest, and **`onAttemptKept(Runnable)`**, an action the runtime runs on the
+  applying thread only once it keeps the attempt (never for an aborted attempt, nor for the parallel attempt of
+  `shadow`). Both exist for node-local diagnostics per attempt (D13, P1) and must never change an output.
+- `run` takes `List<? extends ParallelTask<R>>`. An abort throws `ParallelExecutionAbortedException` and is
+  latched, so a machine that catches it cannot keep the attempt. `CommitHook.merge` is the default key-order merge.
+- **Plugin path (M3, PR #170).** `parallelExecution()` is forwarded through the runtime's startup-marking wrapper,
+  the host adapter's `StateMachineFacade` and the two finalized-index wrappers; without them every plugin machine
+  reported `SERIAL`. `ParallelExecutorFacade` enters the plugin's callback scope, and with it the plugin's class
+  loader, around each task, each prediction and each attempt-kept action on whichever thread runs it. Pool workers
+  start with the host's class loader and inherit no thread locals from the thread that created them.
+- Condition 3 is checked as: the MPF backend, and a pool of at least 2 threads (D11).
+
 ### D3. The task contract
 
 A task is one message's execution. It must:
@@ -272,6 +297,15 @@ flag **first**, before the conflict check and before any re-execution, and a set
 
 A task may throw. An ordinary exception that the machine treats as an outcome is caught inside the task and becomes
 its result, as in serial. Anything that escapes the task aborts the run (D7).
+
+*As shipped (r7): a carve-out from rule 1.* A task may consult a **pure, content-keyed verdict memory**: a node-wide
+store of the results of a pure function, keyed by the exact bytes it was computed on, whose hit or miss changes only
+whether the function runs again, never its answer. The one such memory is the node's `SignatureVerdicts` (PR #168,
+`walletauth/internal/SignatureVerdicts.java`): a bounded memory of the `true` or `false` verdicts the pinned Ed25519
+verifier returned, keyed by a salted SHA-256 over the length-prefixed signature, message and public key. A verifier
+exception is never kept, and a failure of the memory itself is never a verdict: the pinned verifier then decides
+alone. It carries no state between messages or blocks in the sense rule 1 forbids, because what it holds can never
+change a task's writes or result. Any other cache, field or static that a task reads stays forbidden.
 
 ### D4. Executor: snapshot speculation, ordered validation, in-order re-execution
 
@@ -306,6 +340,25 @@ For one run of tasks `t[0..n)` starting from the writer's state `B`:
 Speculation always reads one consistent state, `B`, so a speculative execution never sees a mix of versions that no
 serial execution could produce. It may compute a wrong answer for its index, which validation discards; it cannot
 loop or fail because of an impossible state.
+
+*As shipped (r7).* `runtime.appchain.parallel.BlockExecutor` (PR #169) takes the stricter reading wherever the
+steps above leave a choice:
+
+- **A hook's `stateRoot()` is refused for the whole run**, not only while workers are active, so whether a run
+  aborts never depends on timing (step 5).
+- **Task views expire when the task returns.** A later read through a view, a deferred read the task left behind,
+  throws and latches the abort, so the attempt is discarded even if the machine catches the exception. An in-order
+  task that absorbs a store read failure also aborts the attempt (D7): a local failure is never an outcome.
+- **A speculative exception aborts only when the task's reads were clean.** When none of its read keys was written
+  since the freeze, the task read exactly what in-order execution would read, so it would fail the same way, and
+  the attempt aborts. When its reads were stale, the task executes again in order, and that execution decides: it
+  commits, or its exception aborts the attempt. JVM-fatal errors, found anywhere in the cause chain, propagate.
+- **Read-ahead is owned by the run.** Step 1's prefetch of predicted keys covers only the predicted-dependent
+  tasks; the run's own workers do it once nothing is left to speculate, through the frozen reader, and it ends,
+  joined, with the run. It does not use the M1 `prefetch` path.
+- **The sealed layer is a copy.** `MpfCandidate.concurrentReader()` copies the write buffer's entries when a run
+  starts, instead of sealing it as a layer and opening a new one (D6). Each run therefore costs a copy of the
+  block's pending writes, which is why a very low `min-run` costs close to quadratic time (D11).
 
 ### D5. Withdrawn in r2
 
@@ -365,6 +418,15 @@ For reads, the standalone wrapper chain only forwards (`FxKernel.java:348-351`,
 `AuthenticatedSnapshotRuntime.java:706`, `payments/StagedStore.java:30-36`), so reading the candidate directly is
 equivalent. A wrapper that transforms reads (a composite's routed view) is why D2 condition 4 exists.
 
+*As shipped (r7).* `MpfCandidate.concurrentReader()` (PR #169) reads, in order, the sealed copy of the write buffer
+(D4 note), the flushed-value layer (tombstones included), the read cache, and the trie at the last flush root through
+one trie handle per reading thread. **A frozen read that reaches the trie fills the block's read cache** with the
+base value it found, as a prefetch fill would; a later write shadows it there. Fills by frozen readers are bounded at
+**64 MB per candidate** (value bytes plus a fixed allowance per entry), after which reads still answer but no longer
+fill. Every root computation, `prepare` and `discard` first retires the reader: it waits for reads in flight, and a
+later read throws. `concurrentReader()` returns empty while the store is inside a batch session, which then keeps the
+block serial.
+
 ### D7. Failure model: abort, discard, decide serially
 
 Any of these aborts the executor's attempt: an exception escaping a task; a latched poison flag (D3); an exception
@@ -407,6 +469,22 @@ they rely on the D14 and V7 gates, minority-first rollout and `threads=0` (§9).
   serially.
 
 Both trips are node-local and change no result.
+
+*As shipped (r7).* `ParallelBlockExecution` (PR #169) and the engine hooks (PR #169, #170):
+
+- **Shadow mode counts mismatches but never trips.** It already votes the serial result, so a mismatch is counted
+  and logged (`shadowMismatches`), and the node keeps running both attempts.
+- **The trip is per node.** One instance serves every chain the node hosts, so a divergence on any chain sends them
+  all to the serial path until restart. A tripped node also switches **proposal admission to serial** (D9.1), so
+  after a trip nothing of the node's parallel work stays on.
+- **Member and catch-up.** A divergence is counted, and the node trips, whenever the serial root differs from the
+  executor's, whether or not the serial root matches the block's; the serial result is then judged as before.
+- **Proposer.** The serial recheck of a failed round runs **after the new view is installed and persisted**, so it
+  never delays the view change. It is a verification replay: its local failures are logged and contained, and the
+  machine publishes no diagnostics for it.
+- **Diagnostics follow the recheck.** A member or a catch-up keeps an executor attempt, and so publishes its
+  node-local diagnostics (D13, P1), only after the D8 recheck: either the root matched, or the serial result that
+  replaced it is the one kept. A proposer keeps its executor attempt at once.
 
 ### D9. Proposer selection
 
@@ -471,6 +549,20 @@ admin API (ADR 006 E5.4), taking effect at the next block.
 `availableProcessors()`, range 0–256, and **restart-required** (no admin-API switch yet). `min(8, cores / 2)` is the
 recommended value for operators who opt in. Runtime switching through the admin API is deferred to the executor
 milestone. Batch fallbacks (D7) are exposed as a node metric so a node that always falls back is visible.
+
+*As shipped in M2/M3 (r7 note).*
+
+- **No executor below 2 pool threads.** With `threads` 0 or 1 the executor would have no worker, so the node binds
+  none, and `mode` `on` or `shadow` runs the block on today's path, M1 read-ahead included.
+- **`mode` and `min-run` are restart-required**, like `threads`: `yano.app-chain.execution.parallel.mode` (`off`,
+  `shadow`, `on`; default `off`) and `yano.app-chain.execution.parallel.min-run` (default 64, at least 1). Both are
+  node-local and in no digest. There is no admin-API switch yet.
+- **The cost of a very low `min-run`.** Each run copies the block's pending writes when it starts (D4 note), so a
+  very low `min-run` on a block split into many short runs (by barrier messages, D13) costs close to quadratic time
+  in the block's writes. The user guide and `PRODUCTION_DEPLOYMENT.md` say to keep the default.
+- The executor's counters are in each chain's `status` under `parallelExecution.executor` (runs, speculative
+  commits, re-executions, aborts, serial retries, shadow mismatches, divergences, tripped). They are not yet
+  exported as Prometheus metrics.
 
 **Is the result really identical either way?** For a correct implementation, yes, by I1, and a cluster with mixed
 settings is valid. Three caveats, each handled:
@@ -538,6 +630,32 @@ again (`payments/LedgerDiagnostics.java:31-40`), so an aborted attempt would oth
 **Predicted keys** for an intent, from the unverified envelope and the base reader: the sender's account record, the
 used marker, the sender's and recipient's exit leaves under the resolved vault, and, for a session intent, the grant
 and its usage key. M1's prefetch PR uses the same function for its one `context.prefetch` call (D6).
+
+*As shipped (r7).* M3 (PR #170) is `payments/AssetPaymentsParallelDriver.java`, one driver class with three call
+sites in the machine, so it can be removed cleanly. Where it differs from the text above:
+
+- **Signatures go through the node memory of PR #168.** There is no block-scoped verdict map and no
+  `WalletEd25519.withOutcomes`; both were removed. In both modes `WalletSignatureBatch` runs ahead of the block's
+  messages, as before, and fills the node's `SignatureVerdicts` (D3 note) in parallel. Every ordered or speculative
+  check reads that memory and computes only a verdict it does not hold (a grant authorized earlier in the block, or
+  an evicted verdict); so the memory is not bound to the coordinator, and a worker reads the same verdicts. A
+  verifier exception that the authorization layer absorbs inside a task reaches `TaskView.invalidateSpeculation()`
+  through `walletauth/VerifierFailures.java`, so the intent is verified again in order.
+- **No predicted keys and no read-ahead under the executor.** Both starved the pool in profiling. The M1
+  `context.prefetch` call took every idle pool worker, so the executor got none; it is skipped when an executor is
+  bound. Predicting each intent's keys (an envelope decode per intent on the applying thread) cost more than it
+  saved, because a predicted-dependent task is read ahead only after the workers finish speculating and so reads
+  its keys cold on the applying thread. Intent tasks therefore predict nothing: every task of a run is speculated,
+  and a conflicting one (a merchant credited many times, a sender paying twice) fails validation and executes again
+  in order.
+- **Diagnostics are buffered per attempt** through `ParallelExecutor.attempt()` and `onAttemptKept` (D2 note); only
+  the attempt the runtime keeps publishes its counters and WARN lines (D8 note). A **verification replay** (the
+  proposer's D8 recheck) publishes nothing and keeps nothing.
+- **`decideIntent` and `mergeIntent` share one path in both modes.** `processIntent` is split into
+  `decideIntent`, which only reads, and `mergeIntent`, which appends the used-intent queue entry against the live
+  queue, commits the writes and emits the receipts; the serial driver calls one after the other. The commit-only
+  prefixes are `ap/used-queue/` and `ap/used-queue-meta`, and a queue tail at `Long.MAX_VALUE` drops the intent with
+  no write and no receipt in both modes. The standalone goldens are unchanged.
 
 ### D14. The parallel flush (M1b)
 
@@ -614,7 +732,7 @@ handles it).
 | P3 | `:206-207`; `payments/AssetPaymentsKernel.java:93-97` | the kernels hold only final configuration | safe |
 | P4 | `:527`, `:695-736` | `ensureGenesis` writes genesis records on the first block | serial (prologue) |
 | P5 | `:530-532`, `:757-777`, `:785-806` | both prunes delete markers and queue entries and write the queue metas; budget from the block size | serial (prologue); the run's base includes their writes |
-| P6 | `:538-539`, `:593-626`; `walletauth/WalletSignatureBatch.java:67-86`; `walletauth/internal/WalletEd25519.java:20`, `:72-74` | verdict pre-pass; grants read from block-start state (`:615`); verdicts visible only on the thread that bound the `ScopedValue` | D13: predicted-dependent intents keep the ahead-of-time batch; speculated intents verify in their tasks; returned verdicts shared, bound on the coordinator |
+| P6 | r7, at PR #170's head `73e5eb4aa`: `payments/AssetPaymentsStateMachine.java:587-594`, `:700-727`; `walletauth/WalletSignatureBatch.java:70`; `walletauth/internal/WalletEd25519.java:28`, `:100`; `walletauth/internal/SignatureVerdicts.java` | verdict pre-pass; grants read from block-start state (`:722`), so a grant authorized earlier in the block is not in it. The `ScopedValue` binding that made verdicts visible only on the bound thread (PR #139) is removed | r7 (D13 note): the pre-pass fills the node's verdict memory (PR #168), which every thread reads; a check the memory lacks is verified where it runs; an absorbed verifier exception invalidates the speculation (`VerifierFailures`) |
 | P7 | `:550-571` | L1 observation handlers: deposits credit and write vault counters, payouts confirm claims, gate facts set exit mode | serial (prologue; always a block prefix) |
 | P8 | `:575-580` | governance, issuer and KYC commands write state every intent reads | serial barrier |
 | P9 | `payments/AssetPaymentsKernel.java:711-718` (from `:309` accepted, `:340` refused) | **global hot key**: every authenticated, unused intent reads and writes `usedQueueMetaKey` (`:713-717`), so every pair of intents conflicts | D13: append at merge in both modes; queue keys commit-only |
@@ -639,7 +757,7 @@ handles it).
 |---|---|---|---|
 | W1 | `walletauth/WalletAuthorizer.java:44-45` | two final fields, no per-call state | safe |
 | W2 | `walletauth/internal/WalletEd25519.java:18` | one static pinned verifier, already used from many threads (`WalletSignatureBatch.java:73`) | safe |
-| W3 | `walletauth/internal/WalletEd25519.java:20`, `:61-64` | verdict lookup only on the bound thread | D13 binding on the coordinator; workers verify directly |
+| W3 | r7: `walletauth/internal/WalletEd25519.java:28`, `:86-100`; `walletauth/internal/SignatureVerdicts.java` (PR #168) | a node-wide verdict memory shared by every thread: bounded, LRU per shard with one lock each, keyed by a salted digest of the exact bytes; keeps only verdicts the pinned verifier returned | safe: a pure, content-keyed verdict memory (D3 note); a hit or a miss changes only whether the rule runs again. The thread-bound lookup it replaces is removed |
 
 ## 7. Conflict model
 
@@ -687,7 +805,8 @@ decides is only *which* of the two paths a task takes: whether a worker finished
 dependent. Both paths give the same writes and result, and a refusal cannot be hidden by the machine (D3 latch).
 Workers have no side effects outside their private output; results reach the coordinator through a future's
 completion, which orders memory. The shared things workers touch are pure: the frozen reader, the prefetch cache
-(base values) and the verdict map (verdicts the rule returned for exact bytes). No wall clock, randomness or
+(base values) and the verdict map (verdicts the rule returned for exact bytes; r7: the node's verdict memory, D3
+note). No wall clock, randomness or
 environment reaches a task, and nothing about the pool (size, scheduling) is an input. So every interleaving yields
 the same sequence of committed writes and hook calls. Ordered outputs (F2, F5, F7, P1, P19) are produced only by
 hooks and the serial segments.
@@ -806,6 +925,27 @@ How to read it:
   trips and gossip (ADR-060) are not in them; above roughly 1,000/s the WAN limit is likely set by those. The
   measurement step decides.
 
+*Measured (r7).* The estimates above are kept as written. Two measurements came after them:
+
+- **The gate.** WAN run 6 put `f_stm`, the D16 gate metric, in the middle band: 0.34–0.43 with signature work and
+  0.27–0.37 without. The executor was then built as an optional, experimental feature at the maintainer's request,
+  to measure its real gain (PR #169, #170).
+- **The executor on the payments ledger** (PR #170; `AssetPaymentsExecutorStoreBenchmark`): the laptop of §1.2, the
+  MPF store, blocks of 1,000 owner-signed transfers with signatures already verified. µs per payment, wall time,
+  medians, `mode` off → on, applying-thread CPU in brackets:
+
+  | Load | 8 threads | 4 threads |
+  |---|---|---|
+  | Distinct senders | 60.2 → 54.6 (50.5 → 35.9) | 75.3 → 77.8 (66.0 → 46.6) |
+  | 40% to one merchant | 57.5 → 51.3 (49.5 → 38.5) | 70.2 → 70.1 (61.3 → 48.3) |
+  | 100% to one merchant | 52.4 → 48.9 (44.8 → 40.7) | 59.4 → 60.9 (51.8 → 49.5) |
+
+  At 8 threads wall time falls by 7–11%, and the applying thread's CPU by 22–29% for distinct senders and the 40%
+  merchant (9% when every payment goes to one merchant). At 4 threads there is no wall-time gain. Below 2 threads no
+  executor is bound (D11). Both modes are limited by **cold MPF trie reads**, about 61 of the roughly 90 µs of
+  decide time per payment; a node-level read cache across blocks is the larger, separate lever. The user guide
+  advises keeping `mode` off unless a node's own measurement shows a gain.
+
 ## 11. Verification
 
 - **V1 Executor properties.** Synthetic tasks with random read and write sets and values over random base states,
@@ -855,6 +995,11 @@ How to read it:
 - **M3 — Payments opts in (gated).** D13. Gate: V2, V5, V6.
 - **M4 — WAN qualification.** §9 step 3 on the WAN cluster, against the measurement step's baseline; the end of
   the executor's mandatory serial voters. It decides Q3.
+
+*Status (r7).* **M2 and M3: implemented (PR #169, #170), experimental, `mode` off by default.** M2 passed V1 (4,000
+seeded scenarios, plus 48 on real MPF candidates), V3 and V4; M3 passed V2 (`AssetPaymentsExecutorParityTest`, mode
+off against on at 2, 4 and 8 threads, three seeds, a restart and every V2 generator, diagnostics included) and V6 on
+the laptop (§10). V5, the 4-node devnet cluster, is not recorded in either PR. **M4 is not started.**
 
 ## 13. Risks
 
@@ -951,3 +1096,16 @@ How to read it:
   not a verdict. Audit row P6 matches D13's retained ahead-of-time batch. The notation line lists Q4 as closed.
 - **r6 (2026-12-08):** D11 records the M1b implementation's conservative defaults (`threads` default 0,
   restart-required, capped at the processor count; admin-API switching deferred) and the fallback metric.
+- **r7 (2026-12-10):** records M2 (PR #169) and M3 (PR #170) as shipped, and PR #168's node verdict memory, in
+  "As shipped (r7)" notes; no decision is renumbered or rewritten. D2: `TaskView` (`invalidateSpeculation()`),
+  commit-only keys by prefix, `attempt()` and `onAttemptKept`, forwarding through the plugin wrappers and the
+  facade's callback scope on workers. D3: carve-out from rule 1 for a pure, content-keyed verdict memory. D4: a
+  hook's `stateRoot()` refused for the whole run; task views expire when the task returns; a speculative exception
+  aborts only with clean reads; run-owned read-ahead; the sealed layer is a copy. D6: frozen reads fill the read
+  cache, bounded at 64 MB per candidate. D8: shadow never trips; the trip is per node and also makes admission
+  serial; the proposer recheck runs after the view is installed; members and catch-up publish diagnostics only after
+  the recheck. D11: no executor below 2 pool threads; `mode` and `min-run` restart-required; the cost of a very low
+  `min-run`. D13: signatures through the node memory, no coordinator-bound map; no predicted keys and no read-ahead
+  under the executor; diagnostics buffered per attempt, verification replays suppressed; one `decideIntent` /
+  `mergeIntent` path. D16 and §10: the WAN run-6 gate result and the laptop measurements. Rows P6 and W3 updated;
+  §8.1 and the status line aligned. §12: M2 and M3 implemented, experimental, off by default; M4 not started.
