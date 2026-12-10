@@ -24,7 +24,10 @@ import static org.yanoproject.x.assetpayments.ledger.PaymentsHarness.*;
  * percent, repetitions (3).
  */
 public final class AssetPaymentsExecutorStoreBenchmark {
-    private static final long NOT_AFTER = 1_700_000_000_000L + 1_000_000;
+    /** Inside {@code max-intent-ttl-ms} (600 s) of the conformance blocks' times (1.7e12 + height x 1,000). */
+    private static final long NOT_AFTER = 1_700_000_000_000L + 100_000;
+    /** A recipient's and the merchant's USDM leaves: a pass fails unless both received their payments. */
+    private static final byte[][] PROBES = new byte[2][];
     private static final java.lang.management.ThreadMXBean CALLER =
             java.lang.management.ManagementFactory.getThreadMXBean();
 
@@ -36,33 +39,7 @@ public final class AssetPaymentsExecutorStoreBenchmark {
         int blocks = arguments.length > 1 ? Integer.parseInt(arguments[1]) : 6;
         int merchantShare = arguments.length > 2 ? Integer.parseInt(arguments[2]) : 0;
         int repetitions = arguments.length > 3 ? Integer.parseInt(arguments[3]) : 3;
-        List<TestWallet> wallets = new ArrayList<>();
-        for (int i = 0; i < 2 * messages + 1; i++) wallets.add(AssetPaymentsExecutorBenchmark.wallet(i));
-        List<List<StateMachineConformance.CorpusMessage>> script = new ArrayList<>();
-        int[] nonce = {0};
-        List<StateMachineConformance.CorpusMessage> registrations = new ArrayList<>();
-        for (TestWallet wallet : wallets) {
-            registrations.add(message(wallet, WalletAuthorizer.REGISTER_ACCOUNT, PaymentsBodies.REGISTER_ACCOUNT,
-                    ++nonce[0]));
-        }
-        script.add(registrations);
-        script.add(List.of(new AssetPaymentsStateMachineTest().l1(wallets.stream()
-                        .map(wallet -> AssetPaymentsStateMachineTest.output(USDM_ADDRESS, wallet,
-                                AssetPaymentsStateMachineTest.lovelace(1_500_000),
-                                AssetPaymentsStateMachineTest.token(USDM, 1_000_000_000L)))
-                        .toArray(com.bloxbean.cardano.yaci.core.model.TransactionOutput[]::new)))
-                .stream().map(deposit -> new StateMachineConformance.CorpusMessage(deposit.topic(), deposit.body()))
-                .toList());
-        SplittableRandom random = new SplittableRandom(67);
-        for (int block = 0; block < blocks; block++) {
-            List<StateMachineConformance.CorpusMessage> payments = new ArrayList<>();
-            for (int i = 0; i < messages; i++) {
-                TestWallet to = random.nextInt(100) < merchantShare ? wallets.getLast() : wallets.get(messages + i);
-                payments.add(message(wallets.get(i), AssetPaymentsContract.TRANSFER,
-                        new PaymentsBodies.Transfer(USDM, to.accountId(), BigInteger.ONE).encode(), ++nonce[0]));
-            }
-            script.add(payments);
-        }
+        List<List<StateMachineConformance.CorpusMessage>> script = script(messages, blocks, merchantShare);
         System.out.printf("%d payment blocks of %d owner-signed transfers, %s; us per payment, medians of %d;"
                         + " the second run of each pass finds the signatures verified%n", blocks, messages,
                 merchantShare == 0 ? "distinct senders and recipients" : merchantShare + "% to one merchant",
@@ -92,6 +69,40 @@ public final class AssetPaymentsExecutorStoreBenchmark {
         }
     }
 
+    /** Registration of every wallet, their funding, then {@code blocks} payment blocks. */
+    static List<List<StateMachineConformance.CorpusMessage>> script(int messages, int blocks, int merchantShare) {
+        List<TestWallet> wallets = new ArrayList<>();
+        for (int i = 0; i < 2 * messages + 1; i++) wallets.add(AssetPaymentsExecutorBenchmark.wallet(i));
+        PROBES[0] = KEYS.exitLeafKey(USDM_VAULT, wallets.get(messages + 1).accountId());
+        PROBES[1] = KEYS.exitLeafKey(USDM_VAULT, wallets.getLast().accountId());
+        List<List<StateMachineConformance.CorpusMessage>> script = new ArrayList<>();
+        int[] nonce = {0};
+        List<StateMachineConformance.CorpusMessage> registrations = new ArrayList<>();
+        for (TestWallet wallet : wallets) {
+            registrations.add(message(wallet, WalletAuthorizer.REGISTER_ACCOUNT, PaymentsBodies.REGISTER_ACCOUNT,
+                    ++nonce[0]));
+        }
+        script.add(registrations);
+        script.add(List.of(new AssetPaymentsStateMachineTest().l1(wallets.stream()
+                        .map(wallet -> AssetPaymentsStateMachineTest.output(USDM_ADDRESS, wallet,
+                                AssetPaymentsStateMachineTest.lovelace(1_500_000),
+                                AssetPaymentsStateMachineTest.token(USDM, 1_000_000_000L)))
+                        .toArray(com.bloxbean.cardano.yaci.core.model.TransactionOutput[]::new)))
+                .stream().map(deposit -> new StateMachineConformance.CorpusMessage(deposit.topic(), deposit.body()))
+                .toList());
+        SplittableRandom random = new SplittableRandom(67);
+        for (int block = 0; block < blocks; block++) {
+            List<StateMachineConformance.CorpusMessage> payments = new ArrayList<>();
+            for (int i = 0; i < messages; i++) {
+                TestWallet to = random.nextInt(100) < merchantShare ? wallets.getLast() : wallets.get(messages + i);
+                payments.add(message(wallets.get(i), AssetPaymentsContract.TRANSFER,
+                        new PaymentsBodies.Transfer(USDM, to.accountId(), BigInteger.ONE).encode(), ++nonce[0]));
+            }
+            script.add(payments);
+        }
+        return script;
+    }
+
     private static StateMachineConformance.CorpusMessage message(TestWallet wallet, String action, byte[] body,
                                                                  int nonce) {
         IntentEnvelopeV1 envelope = PaymentsHarness.envelope(wallet.accountId(), action, new IntentEnvelopeV1.Owner(),
@@ -115,6 +126,7 @@ public final class AssetPaymentsExecutorStoreBenchmark {
                 .runs(2)
                 .parallelThreads(threads, threads)
                 .parallelModes(ParallelExecutionMode.OFF, mode)
+                .stateProbe("recipient", PROBES[0]).stateProbe("merchant", PROBES[1])
                 .restartAtHeight(script.size() + 1)
                 .messageGenerator((height, index, ignored) -> {
                     List<StateMachineConformance.CorpusMessage> planned = script.get((int) height - 1);
@@ -125,7 +137,23 @@ public final class AssetPaymentsExecutorStoreBenchmark {
         long elapsed = System.nanoTime() - started;
         long callerCpu = CALLER.getCurrentThreadCpuTime() - cpu;
         if (!result.deterministic()) throw new IllegalStateException(result.describeDivergence());
+        requirePaid(result, script.size());
         return new double[] {elapsed / 1e6, callerCpu / 1e6};
+    }
+
+    /** The payments were made: a recipient was paid (and, with a merchant share, the merchant). */
+    private static void requirePaid(StateMachineConformance.Result result, int blocks) {
+        if (blocks < 3) return; // the setup-only pass
+        java.util.Map<String, String> last = result.outcomesPerRun().getLast().get((long) blocks).stateValues();
+        if (!(paid(last.get("recipient")) || paid(last.get("merchant")))) {
+            throw new IllegalStateException("no payment was accepted: " + last);
+        }
+    }
+
+    /** Above the 1,000,000,000 USDM each account was funded with. */
+    private static boolean paid(String leaf) {
+        return !"<absent>".equals(leaf) && org.yanoproject.x.assets.contracts.ExitLeafV1.decode(
+                java.util.HexFormat.of().parseHex(leaf)).amount().compareTo(BigInteger.valueOf(1_000_000_000L)) > 0;
     }
 
     private static double median(List<Double> values) {
