@@ -5,6 +5,7 @@ import com.bloxbean.cardano.yaci.core.model.Amount;
 import com.bloxbean.cardano.yaci.core.model.Block;
 import com.bloxbean.cardano.yaci.core.model.TransactionBody;
 import com.bloxbean.cardano.yaci.core.model.TransactionOutput;
+import com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage;
 import org.junit.jupiter.api.Test;
 import org.yanoproject.x.assetpayments.contracts.AssetPaymentsContract;
 import org.yanoproject.x.assetpayments.contracts.PaymentsBodies;
@@ -13,16 +14,19 @@ import org.yanoproject.x.assetpayments.contracts.PaymentsRecords;
 import org.yanoproject.x.assets.cardano.gateway.AssetVaultDepositObserverProvider;
 import org.yanoproject.x.assets.contracts.DepositDatumV1;
 import org.yanoproject.x.assets.contracts.Hash32;
+import org.yanoproject.x.framework.api.appchain.AdmissionContext;
 import org.yanoproject.x.framework.api.appchain.l1view.L1Observer;
 import org.yanoproject.x.walletauth.IntentEnvelopeV1;
 import org.yanoproject.x.walletauth.SessionGrantV1;
 import org.yanoproject.x.walletauth.WalletAuthorizer;
 import org.yanoproject.x.walletauth.WalletSignatureBatch;
+import org.yanoproject.x.walletauth.internal.WalletEd25519;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.yanoproject.x.assetpayments.ledger.PaymentsHarness.*;
@@ -55,15 +59,68 @@ class AssetPaymentsWalletSignatureBatchTest {
         assertThat(second.ledger.digest()).isEqualTo(first.ledger.digest());
     }
 
+    /**
+     * The proposer's path: every message admitted first, on other threads as the parallel admission pre-pass does,
+     * then the block applied. Each signature is verified once on the node: the block's application computes only the
+     * signatures admission could not check (those under a grant authorized earlier in the same block), and the result
+     * is the one a node that never saw the messages reaches computing every signature in order.
+     */
+    @Test
+    void admittedSignaturesAreNotVerifiedAgainWhenTheBlockApplies() {
+        Scenario proposer = new Scenario(10_000, true);
+        assertThat(proposer.admissionComputed).isEqualTo(proposer.admittedSignatures);
+        assertThat(proposer.applyComputed).isEqualTo(proposer.underTheLaterGrant);
+
+        // A member that never saw the messages verifies each of the block's signatures once, though the batch ahead
+        // and the ordered rules (and the harness's parity reference) all check them.
+        // (Its one intent expired at the block's time is refused before its signature, so only the harness's parity
+        // admission, which judges no expiry, may verify that one.)
+        Scenario member = new Scenario(20_000, false);
+        assertThat(member.admissionComputed).isZero();
+        assertThat(member.applyComputed).isBetween((long) member.admittedSignatures - 1 + member.underTheLaterGrant,
+                (long) member.admittedSignatures + member.underTheLaterGrant);
+    }
+
+    @Test
+    void reusedVerdictsDecideTheBlockAsComputingEverySignatureInOrder() {
+        // The ordered rules on this thread compute every verdict with a verifier and a memory of their own, so they
+        // read nothing the node verified before (the checks ahead run on other threads, with the node's memory).
+        AtomicInteger computed = new AtomicInteger();
+        Scenario inOrder = WalletEd25519.withVerifier((signature, message, key) -> {
+            computed.incrementAndGet();
+            return WalletEd25519.verifyUncached(signature, message, key);
+        }, () -> new Scenario(30_000, false));
+        assertThat(computed.get()).isPositive();
+        // The same bytes on another ledger, every verdict admitted first and then read back from the node's memory.
+        Scenario reused = new Scenario(30_000, true);
+        assertThat(reused.applyComputed).isLessThanOrEqualTo(reused.underTheLaterGrant);
+        assertThat(reused.ledger.digest()).isEqualTo(inOrder.ledger.digest());
+        assertThat(reused.ledger.blockOutcomes).isEqualTo(inOrder.ledger.blockOutcomes);
+        reused.valid.forEach(envelope -> assertThat(reused.ledger.receipt(envelope).orElseThrow().outcome())
+                .isEqualTo(PaymentsRecords.Outcome.ACCEPTED));
+        reused.forged.forEach(envelope -> assertThat(reused.ledger.receipt(envelope)).isEmpty());
+    }
+
     /** A funded account with a session grant, then one block of intents valid and forged. */
     private final class Scenario {
         final PaymentsHarness ledger = new PaymentsHarness();
         final List<IntentEnvelopeV1> valid = new ArrayList<>();
         final List<IntentEnvelopeV1> forged = new ArrayList<>();
         final int batched;
+        /** Distinct signatures in the block that admission against the parent state verifies. */
+        final int admittedSignatures = 80 + 20 + 1 + 10 + 1;
+        /** Signatures under the grant the block itself authorizes: verified only when the block applies. */
+        final int underTheLaterGrant = 10;
+        long admissionComputed;
+        long applyComputed;
 
         Scenario() {
-            nonce = 0;
+            this(0, false);
+        }
+
+        /** With nonces from {@code nonceBase}, and with {@code admitFirst} every message admitted before the block. */
+        Scenario(int nonceBase, boolean admitFirst) {
+            nonce = nonceBase;
             ledger.block(T0, register(alice), register(bob));
             ledger.block(T0 + 1_000, deposit(alice, 1_000));
             byte[] sessionSeed = HexFormat.of().parseHex("33".repeat(32));
@@ -121,8 +178,23 @@ class AssetPaymentsWalletSignatureBatchTest {
                 valid.add(pay);
             }
             batched = 80 + 20 + 10 + 1;
+            long before = WalletEd25519.computedVerdicts();
+            if (admitFirst) {
+                long tip = T0 + 2_000;
+                block.parallelStream().forEach(message -> ledger.machine.validateForBlock(appMessage(message),
+                        new AdmissionContext(ledger.height + 1, ledger.writer(), tip)));
+            }
+            long admitted = WalletEd25519.computedVerdicts();
             ledger.block(T0 + 3_000, block.toArray(Message[]::new));
+            admissionComputed = admitted - before;
+            applyComputed = WalletEd25519.computedVerdicts() - admitted;
         }
+    }
+
+    private static AppMessage appMessage(Message message) {
+        return AppMessage.builder().messageId(new byte[32]).chainId(CHAIN).topic(message.topic())
+                .sender(message.sender()).senderSeq(1).expiresAt(4_000_000_000L).body(message.body()).authScheme(0)
+                .authProof(new byte[64]).build();
     }
 
     private Message register(TestWallet wallet) {
