@@ -83,6 +83,22 @@ whether the leader's bandwidth and consensus round trips are, as expected.
 - **What would justify starting it.** Runs 7 and 8 record leader egress bytes per second and the proposal transfer
   time (proposal sent to proposal received) per block. Start if, at the knee after ADR-069, leader egress is near
   link capacity or transfer is a large share of the cycle. The ADR fixes the exact threshold.
+- **Step taken first (2026-12-11): compact proposals, ADR-070.** Run 7 (measured, on the VM) showed full-body
+  proposals sharing the consensus priority lane with votes, and a chain that did not recover after overload. Two
+  smaller steps come first. A separate vote lane keeps votes, timeouts and NewView ahead of proposals. Compact
+  proposals (ADR-070) put message IDs in the proposal; members fetch any missing bodies, check each against its ID,
+  and vote only with every body present. That covers most of what certified batches would give:
+  - proposals become small;
+  - the ingress gossip already spreads the data;
+  - the BFT quorum certificate already shows that a quorum held every body.
+
+  The batch-digest design (Aptos Quorum Store style) is deferred. Revisit it only if, after ADR-070:
+  - body misses or fetch latency are a large share of the cycle;
+  - or the leader's work receiving and checking gossip becomes the limit;
+  - or parallel proposers are needed.
+
+  Cardano's CIP-164 (Linear Leios: endorser blocks referencing transactions, committee votes on availability) is the
+  closest public analogue.
 
 ### 2.2 A cheaper state commitment
 
