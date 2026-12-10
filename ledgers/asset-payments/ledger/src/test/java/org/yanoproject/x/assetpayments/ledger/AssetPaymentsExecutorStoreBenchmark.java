@@ -66,6 +66,9 @@ public final class AssetPaymentsExecutorStoreBenchmark {
                     + " %6.1f us caller cpu, per payment%n", threads, median(off) * 1_000 / blocks / messages,
                     median(offCpu) * 1_000 / blocks / messages, median(on) * 1_000 / blocks / messages,
                     median(onCpu) * 1_000 / blocks / messages);
+            double scale = 1_000.0 / blocks / messages;
+            System.out.printf("           wall samples, us per payment: off %s; on %s%n", samples(off, scale),
+                    samples(on, scale));
         }
     }
 
@@ -154,6 +157,10 @@ public final class AssetPaymentsExecutorStoreBenchmark {
     private static boolean paid(String leaf) {
         return !"<absent>".equals(leaf) && org.yanoproject.x.assets.contracts.ExitLeafV1.decode(
                 java.util.HexFormat.of().parseHex(leaf)).amount().compareTo(BigInteger.valueOf(1_000_000_000L)) > 0;
+    }
+
+    private static String samples(List<Double> values, double scale) {
+        return values.stream().map(value -> String.format("%.1f", value * scale)).toList().toString();
     }
 
     private static double median(List<Double> values) {
