@@ -405,6 +405,22 @@ public final class AppChainCutover {
         }
     }
 
+    /**
+     * ADR-069 D6a rule 8: the heights above the committed tip that hold a leader's publication record, in a stopped
+     * store (read-only). Empty for a store that does not exist yet.
+     */
+    static List<Long> outstandingPublicationRecords(Path storeDir) {
+        if (!Files.isRegularFile(storeDir.resolve("CURRENT"))) {
+            return List.of();
+        }
+        try (StoreReader store = new StoreReader(storeDir)) {
+            List<Long> heights = new ArrayList<>();
+            store.forEachAbove(PublicationRecord.KEY_PREFIX, store.tipHeight(),
+                    (suffix, value) -> heights.add(parseHeight(suffix)));
+            return List.copyOf(heights);
+        }
+    }
+
     private static boolean emptyOrMissing(Path storeDir) {
         if (!Files.exists(storeDir)) {
             return true;
@@ -1179,6 +1195,11 @@ public final class AppChainCutover {
                                                       tip, and its fork height, beside its store (a cursor
                                                       of a sink no longer configured can be left out)
 
+            Leader downgrade (ADR-069 D6a rule 8), the store stopped:
+              downgrade-check --store <dir>           exit 2 while a publication record is outstanding: a build
+                                                      without ADR-069 would ignore it and could propose other bytes
+                                                      at that height; wait until its height commits
+
             The members, threshold and sizes are the chain's genesis configuration. The node refuses to start on a
             marker whose member, sizes or build differ from its own.
             """.stripTrailing();
@@ -1281,6 +1302,15 @@ public final class AppChainCutover {
                     out.println("Sidecar written: " + ResyncSidecar.pathFor(Path.of(required(options, "store")))
                             + " (" + sidecar.meta.size() + " consensus records, " + sidecar.observations.size()
                             + " observation journal entries, " + sidecar.sinkCursors.size() + " sink cursors)");
+                }
+                case "downgrade-check" -> {
+                    List<Long> outstanding = outstandingPublicationRecords(Path.of(required(options, "store")));
+                    if (!outstanding.isEmpty()) {
+                        err.println("Downgrade REFUSED: publication record(s) outstanding at height(s) " + outstanding
+                                + " (ADR-069 D6a); set block.speculation=off, restart, and wait until they commit");
+                        return 2;
+                    }
+                    out.println("No publication record outstanding: a downgrade cannot send a second fresh block");
                 }
                 case "show" -> {
                     CutoverMarker marker = CutoverMarker.read(Path.of(required(options, "store")));

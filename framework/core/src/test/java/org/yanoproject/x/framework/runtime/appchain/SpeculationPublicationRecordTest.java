@@ -77,6 +77,16 @@ class SpeculationPublicationRecordTest {
         cluster.set("block.speculation", "off", A);
         cluster.dropRule = (from, to, envelope) -> false;
         cluster.ledgers.get(A).close();
+        // Rule 8: the offline store tool refuses a leader downgrade while the record is outstanding.
+        java.io.StringWriter out = new java.io.StringWriter();
+        java.io.StringWriter err = new java.io.StringWriter();
+        assertThat(AppChainCutover.run(new String[]{"downgrade-check", "--store",
+                directory.resolve("ledger-" + A).toString()}, new java.io.PrintWriter(out, true),
+                new java.io.PrintWriter(err, true))).isEqualTo(2);
+        assertThat(err.toString()).contains("Downgrade REFUSED").contains("[2]");
+        assertThat(AppChainCutover.run(new String[]{"downgrade-check", "--store",
+                directory.resolve("ledger-" + B).toString() + "-absent"}, new java.io.PrintWriter(out, true),
+                new java.io.PrintWriter(err, true))).isZero();
         cluster.openLedger(A);
         cluster.createEngine(A);
         cluster.fill(100, 10);
