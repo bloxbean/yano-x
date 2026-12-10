@@ -6,10 +6,9 @@ import org.yanoproject.x.walletauth.internal.WalletEd25519;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -32,7 +31,7 @@ class WalletSignatureBatchTest {
         assertThat(batch.size()).isGreaterThanOrEqualTo(WalletSignatureBatch.PARALLEL_THRESHOLD);
         List<Boolean> inside = new ArrayList<>();
         batch.verifyThenRun(() -> cases.forEach(c -> inside.add(WalletEd25519.verify(c[1], c[0], KEY))));
-        List<Boolean> ordered = cases.stream().map(c -> WalletEd25519.verifyNow(c[1], c[0], KEY)).toList();
+        List<Boolean> ordered = cases.stream().map(c -> WalletEd25519.verifyUncached(c[1], c[0], KEY)).toList();
         assertThat(inside).isEqualTo(ordered);
         assertThat(ordered).contains(true, false);
     }
@@ -56,51 +55,49 @@ class WalletSignatureBatchTest {
         cases.forEach(c -> batch.addSession(c[0], c[1], KEY));
         List<Boolean> inside = new ArrayList<>();
         batch.verifyThenRun(() -> cases.forEach(c -> inside.add(WalletEd25519.verify(c[1], c[0], KEY))));
-        List<Boolean> serial = cases.stream().map(c -> WalletEd25519.verifyNow(c[1], c[0], KEY)).toList();
+        List<Boolean> serial = cases.stream().map(c -> WalletEd25519.verifyUncached(c[1], c[0], KEY)).toList();
         assertThat(inside).isEqualTo(serial);
         assertThat(inside.get(3)).isTrue(); // its check ahead threw; the ordered check accepted it
     }
 
     @Test
-    void checksWithCollidingHashesStayDistinctAndOrdered() {
-        // A byte pair (a, -31a) adds nothing to Arrays.hashCode, so these 729 signatures share one hash.
-        List<WalletEd25519.Check> colliding = new ArrayList<>();
-        for (int a = -4; a <= 4; a++) {
-            for (int b = -4; b <= 4; b++) {
-                for (int c = -4; c <= 4; c++) {
-                    byte[] signature = new byte[64];
-                    int[] pairs = {a, b, c};
-                    for (int p = 0; p < pairs.length; p++) {
-                        signature[2 * p] = (byte) pairs[p];
-                        signature[2 * p + 1] = (byte) (-31 * pairs[p]);
-                    }
-                    colliding.add(new WalletEd25519.Check(signature, new byte[] {1}, KEY));
-                }
-            }
+    void theChecksAheadAreWhatTheOrderedRulesReadInsteadOfComputing() {
+        List<byte[][]> cases = new ArrayList<>();
+        for (int i = 0; i < 80; i++) {
+            byte[] message = ("ahead " + i).getBytes(StandardCharsets.US_ASCII);
+            byte[] signature = WalletEd25519.sign(message, SEED);
+            if (i % 4 == 0) signature[i % 64] ^= 1;
+            cases.add(new byte[][] {message, signature});
         }
-        assertThat(colliding.stream().map(WalletEd25519.Check::hashCode).distinct()).hasSize(1);
-        Map<WalletEd25519.Check, Boolean> map = new HashMap<>();
-        colliding.forEach(check -> map.put(check, true));
-        assertThat(map).hasSize(colliding.size());
-        for (WalletEd25519.Check x : colliding.subList(0, 50)) {
-            for (WalletEd25519.Check y : colliding.subList(0, 50)) {
-                assertThat(Integer.signum(x.compareTo(y))).isEqualTo(-Integer.signum(y.compareTo(x)));
-                assertThat(x.compareTo(y) == 0).isEqualTo(x.equals(y));
-            }
-        }
-        WalletEd25519.Check copy = new WalletEd25519.Check(colliding.get(7).signature().clone(), new byte[] {1},
-                KEY.clone());
-        assertThat(copy.compareTo(colliding.get(7))).isZero();
-        assertThat(map).containsKey(copy);
+        AtomicInteger ahead = new AtomicInteger();
+        // The checks ahead run on other threads and fill the node's memory, as production does.
+        WalletSignatureBatch batch = new WalletSignatureBatch((signature, message, key) -> {
+            ahead.incrementAndGet();
+            return WalletEd25519.verifyOrThrow(signature, message, key);
+        });
+        cases.forEach(c -> batch.addSession(c[0], c[1], KEY));
+        long before = WalletEd25519.computedVerdicts();
+        long[] computedInOrder = new long[1];
+        List<Boolean> inside = new ArrayList<>();
+        batch.verifyThenRun(() -> {
+            long ahead0 = WalletEd25519.computedVerdicts();
+            cases.forEach(c -> inside.add(WalletEd25519.verifyOrThrow(c[1], c[0], KEY)));
+            computedInOrder[0] = WalletEd25519.computedVerdicts() - ahead0;
+        });
+        assertThat(ahead.get()).isEqualTo(cases.size());
+        assertThat(WalletEd25519.computedVerdicts() - before).isEqualTo(cases.size());
+        assertThat(computedInOrder[0]).isZero();
+        assertThat(inside).isEqualTo(cases.stream().map(c -> WalletEd25519.verifyUncached(c[1], c[0], KEY)).toList());
     }
 
     @Test
-    void bytesNotQueuedAreVerifiedInOrderAndQueuedBytesCannotBeChangedAfterwards() {
+    void bytesNotQueuedAreVerifiedInOrderAndChangingQueuedBytesChangesNoOutcome() {
         WalletSignatureBatch batch = new WalletSignatureBatch();
         byte[] message = "queued".getBytes(StandardCharsets.US_ASCII);
         byte[] signature = WalletEd25519.sign(message, SEED);
         for (int i = 0; i < WalletSignatureBatch.PARALLEL_THRESHOLD; i++) batch.addSession(message, signature, KEY);
-        // The caller's arrays are copied: changing them later cannot turn a queued outcome into another one's.
+        // The caller changes a queued array: the check ahead verifies what it then holds, and each outcome is still
+        // the one of the bytes the ordered rules verify.
         signature[0] ^= 1;
         byte[] other = "not queued".getBytes(StandardCharsets.US_ASCII);
         byte[] otherSignature = WalletEd25519.sign(other, SEED);

@@ -442,8 +442,8 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     public AdmissionResult validateForBlock(AppMessage message, AdmissionContext admission) {
         if (AssetPaymentsContract.INTENT_TOPIC.equals(message.getTopic())) {
             Objects.requireNonNull(admission, "admission");
-            // validate() and admitIntent both check the intent's signatures: verify each signature once.
-            return WalletSignatureBatch.verifyEachOnce(() -> validateIntentForBlock(message, admission));
+            // validate() and admitIntent both check the intent's signatures; the second reads the node's kept verdict.
+            return validateIntentForBlock(message, admission);
         }
         AppStateReader committed = admission.committedState();
         AdmissionResult structural = validate(message);
