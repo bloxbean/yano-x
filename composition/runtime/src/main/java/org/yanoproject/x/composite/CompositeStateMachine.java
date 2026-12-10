@@ -27,7 +27,6 @@ import org.yanoproject.x.framework.api.appchain.proof.ProofSubjectProvider;
 import org.yanoproject.x.framework.api.appchain.snapshot.AuthenticatedSnapshotSeriesDescriptorV1;
 import org.yanoproject.x.framework.api.appchain.snapshot.AuthenticatedSnapshotSourceCommitmentV1;
 import org.yanoproject.x.framework.api.appchain.topics.TopicKeys;
-import org.yanoproject.x.framework.api.appchain.topics.TopicPayloadMessage;
 import org.yanoproject.x.framework.api.appchain.topics.TopicState;
 import org.yanoproject.x.framework.api.appchain.topics.TopicWire;
 
@@ -863,19 +862,7 @@ public final class CompositeStateMachine implements AppStateMachine {
     private static com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage snapshot(
             com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage message
     ) {
-        if (message instanceof TopicPayloadMessage payload) return payload.copy();
-        return com.bloxbean.cardano.yaci.core.protocol.appmsg.model.AppMessage.builder()
-                .version(message.getVersion())
-                .messageId(message.getMessageId().clone())
-                .chainId(message.getChainId())
-                .topic(message.getTopic())
-                .sender(message.getSender().clone())
-                .senderSeq(message.getSenderSeq())
-                .expiresAt(message.getExpiresAt())
-                .body(message.getBody().clone())
-                .authScheme(message.getAuthScheme())
-                .authProof(message.getAuthProof().clone())
-                .build();
+        return AppBlockExecutionContext.machineMessage(message);
     }
 
     private record ComponentBinding(ComponentDescriptor descriptor, AppStateMachine product) {

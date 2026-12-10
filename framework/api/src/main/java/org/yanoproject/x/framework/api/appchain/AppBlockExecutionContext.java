@@ -118,7 +118,7 @@ public final class AppBlockExecutionContext {
     /** Messages visible to this execution route, in their global block order. */
     public List<AppMessage> messages() {
         return visibleMessageIndexes.stream()
-                .map(index -> snapshot(payloadViews.getOrDefault(index, block.messages().get(index))))
+                .map(index -> machineMessage(payloadViews.getOrDefault(index, block.messages().get(index))))
                 .toList();
     }
 
@@ -162,7 +162,7 @@ public final class AppBlockExecutionContext {
 
     private static AppBlock snapshot(AppBlock block) {
         List<AppMessage> messages = block.messages().stream()
-                .map(AppBlockExecutionContext::snapshot)
+                .map(AppBlockExecutionContext::machineMessage)
                 .toList();
         List<FinalityCert.Signature> signatures = block.cert().signatures().stream()
                 .map(signature -> new FinalityCert.Signature(
@@ -186,7 +186,13 @@ public final class AppBlockExecutionContext {
                 new FinalityCert(block.cert().scheme(), signatures));
     }
 
-    private static AppMessage snapshot(AppMessage message) {
+    /**
+     * The message as a state machine receives it: a defensive copy of its signed fields. Transport
+     * authentication is verified before execution and is not part of a message's executable content, so the
+     * copy carries the original {@code authScheme} and an empty {@code authProof}. The finalized block keeps
+     * the proof; evidence and proof tooling read it from there.
+     */
+    public static AppMessage machineMessage(AppMessage message) {
         if (message instanceof TopicPayloadMessage payload) {
             return payload.copy();
         }
@@ -200,7 +206,7 @@ public final class AppBlockExecutionContext {
                 .expiresAt(message.getExpiresAt())
                 .body(message.getBody().clone())
                 .authScheme(message.getAuthScheme())
-                .authProof(message.getAuthProof().clone())
+                .authProof(new byte[0])
                 .build();
     }
 }
