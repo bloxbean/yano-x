@@ -259,6 +259,31 @@ class SpeculationMembersTest {
         cluster = null; // B never finalized height 2 here (no catch-up in this cluster)
     }
 
+    /**
+     * D6b (review, Codex 3): A and C finalize height 2 without B. B commits height 1 late and gets the votes and the
+     * certificate notice for height 2 before its own round for it opens (its released proposal is still queued).
+     * The prepares are buffered, the notice is kept and handled again once the round opens, so B commits height 2 at
+     * once instead of waiting for a view timeout or catch-up.
+     */
+    @Test
+    void aCertificateNoticeBeforeTheHeldBlocksRoundOpensIsKept() throws Exception {
+        cluster().start();
+        cluster.holdRule = (from, to, envelope) -> to == B && (cluster.heightOf(envelope) == 1
+                && (ConsensusCodec.TOPIC_COMMIT.equals(envelope.getTopic())
+                || ConsensusCodec.TOPIC_CERT.equals(envelope.getTopic()))
+                || cluster.heightOf(envelope) == 2 && !ConsensusCodec.TOPIC_PROPOSE.equals(envelope.getTopic()));
+        cluster.fill(1, 20);
+        cluster.engines[A].proposeTick();
+        await("A and C finalize height 2 without B", () -> cluster.engines[A].tipHeight() >= 2
+                && cluster.engines[C].tipHeight() >= 2);
+        await("B holds A's height 2", () -> cluster.metrics(B).preExecutionBuiltCount() == 1);
+        cluster.holdRule = (from, to, envelope) -> false;
+        cluster.releaseHeld();
+        await("B commits height 2 from the kept notice", 5_000, () -> cluster.engines[B].tipHeight() >= 2);
+        assertThat(cluster.currentView(B)).isZero();
+        cluster.sameChain();
+    }
+
     /** T7: an early block whose parent is not B's open round is neither held nor pre-executed. */
     @Test
     void anEarlyProposalOnAnotherParentIsNotPreExecuted() throws Exception {

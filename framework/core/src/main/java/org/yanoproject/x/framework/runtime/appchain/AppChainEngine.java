@@ -151,7 +151,8 @@ public final class AppChainEngine implements AutoCloseable {
     private long proposalDeferrals;
     /**
      * ADR-069 D6b, engine thread: the certificate notice of a block this node holds at the height after its next one
-     * (its announced block, or a held early proposal), handled again once its parent commits here. With a threshold
+     * (its announced block, or a held early proposal), handled again once its parent commits here; or of a held block
+     * at the next height whose round has not opened yet, handled again once that round opens. With a threshold
      * below the membership the other members can finalize that block before this node has committed its parent; their
      * commit votes are then lost to it, and this notice is what lets it commit without a view timeout.
      */
@@ -4776,6 +4777,20 @@ public final class AppChainEngine implements AutoCloseable {
 
     /** D6b: the round for {@code round}'s height opened; its buffered prepares go through the unchanged checks. */
     private void replayBufferedPrepares(PendingRound round) {
+        AppMessage certNotice = heldCertNotice;
+        if (certNotice != null) {
+            ConsensusCodec.CertNotice notice = ConsensusCodec.decodeCertNotice(certNotice.getBody());
+            if (notice.height() == round.block.height() && Arrays.equals(notice.blockHash(), round.blockHash)) {
+                heldCertNotice = null;
+                try {
+                    executor.execute(() -> doHandleConsensusMessage(certNotice)); // after this round's own steps
+                } catch (RejectedExecutionException closing) {
+                    // The engine is stopping.
+                }
+            } else if (notice.height() <= round.block.height()) {
+                heldCertNotice = null; // another block's round opened at that height
+            }
+        }
         List<AppMessage> buffered = prepareBuffer.open(round.block.height(), round.blockHash);
         int replayed = 0;
         for (AppMessage envelope : buffered) {
@@ -5042,6 +5057,13 @@ public final class AppChainEngine implements AutoCloseable {
         if (pendingRound == null || notice.height() != pendingRound.block.height()
                 || !Arrays.equals(notice.blockHash(), pendingRound.blockHash)) {
             if (adoptRecordedBlockCertificate(notice)) {
+                return;
+            }
+            if (notice.height() == ledger.tipHeight() + 1 && pendingRound == null
+                    && prepareBuffer.holds(notice.height(), notice.blockHash())) {
+                // D6b: a held block whose round is about to open (its released proposal is queued); handled again
+                // once that round opens, after its buffered prepares.
+                heldCertNotice = envelope;
                 return;
             }
             log.warn("Cert notice for height {} but no matching pending round (catch-up arrives in M4)",
