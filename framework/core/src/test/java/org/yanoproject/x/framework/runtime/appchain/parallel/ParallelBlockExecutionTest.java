@@ -118,6 +118,16 @@ class ParallelBlockExecutionTest {
         assertThatThrownBy(() -> node.apply(1, wrapping, attempt -> attempt.root)).isSameAs(wrapped);
         assertThat(calls).containsExactly(ExecutionPath.EXECUTOR);
         assertThat(ParallelBlockExecution.jvmFatal(new AssertionError())).isFalse();
+
+        // Codex follow-up 3: the whole cause chain is searched, and a cycle ends the search.
+        OutOfMemoryError deep = new OutOfMemoryError();
+        Throwable chain = deep;
+        for (int i = 0; i < 200; i++) chain = new RuntimeException("wrapper " + i, chain);
+        assertThat(ParallelBlockExecution.fatalCause(chain)).isSameAs(deep);
+        RuntimeException first = new RuntimeException("first");
+        RuntimeException second = new RuntimeException("second", first);
+        first.initCause(second);
+        assertThat(ParallelBlockExecution.fatalCause(second)).isNull();
     }
 
     @Test

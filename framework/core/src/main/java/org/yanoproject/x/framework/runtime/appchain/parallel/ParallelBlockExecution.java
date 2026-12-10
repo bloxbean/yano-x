@@ -7,10 +7,13 @@ import org.yanoproject.x.framework.api.appchain.parallel.ParallelExecutionSuppor
 import org.yanoproject.x.framework.api.appchain.state.CandidateState;
 
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HexFormat;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.LongAdder;
@@ -227,13 +230,10 @@ public final class ParallelBlockExecution {
     /** The JVM-fatal error in {@code failure}'s cause chain ({@code failure} itself included), or null. */
     @SuppressWarnings("removal")
     public static Error fatalCause(Throwable failure) {
-        int depth = 0;
-        for (Throwable cause = failure; cause != null && depth < 64; cause = cause.getCause(), depth++) {
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Throwable cause = failure; cause != null && seen.add(cause); cause = cause.getCause()) {
             if (cause instanceof VirtualMachineError || cause instanceof ThreadDeath) {
                 return (Error) cause;
-            }
-            if (cause.getCause() == cause) {
-                break;
             }
         }
         return null;

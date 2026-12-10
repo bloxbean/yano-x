@@ -62,6 +62,12 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
     private final LongAdder prefetchQueued = new LongAdder();
     private final LongAdder prefetchFilled = new LongAdder();
     private final LongAdder prefetchHits = new LongAdder();
+    /**
+     * Value bytes the frozen readers of one candidate may add to its read cache (ADR-067 D6, M2): node-local; past
+     * it a trie read is answered but not cached, which costs only speed.
+     */
+    static final long FROZEN_READ_CACHE_BUDGET_BYTES = 64L * 1024 * 1024;
+    private volatile long frozenReadCacheBudgetBytes = FROZEN_READ_CACHE_BUDGET_BYTES;
 
     MpfAuthenticatedStateBackend(
             AppLedgerStore ledger,
@@ -105,6 +111,11 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
     /** Batch flushes that failed and were replayed by the per-key loop so far. */
     long flushFallbacks() {
         return flushFallbacks.get();
+    }
+
+    /** Tests only: the per-candidate byte budget of frozen-reader cache fills. */
+    void frozenReadCacheBudgetBytes(long bytes) {
+        this.frozenReadCacheBudgetBytes = bytes;
     }
 
     /** Whether later candidates read ahead on {@link CandidateState#prefetch} ({@code threads > 0}). */
@@ -488,6 +499,9 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
         private final ConcurrentHashMap<ByteKey, Optional<byte[]>> readCache = new ConcurrentHashMap<>();
         /** Read-ahead runs started since the last stop; engine thread only. */
         private final List<Prefetch> prefetches = new ArrayList<>();
+        /** Value bytes frozen readers have added to the read cache; bounded by the backend's budget. */
+        private final AtomicLong frozenCacheBytes = new AtomicLong();
+        private final long frozenCacheBudget = frozenReadCacheBudgetBytes;
         /** ADR-067 D6 (M2): keys put or deleted since the last {@link #concurrentReader()}; null until one opens. */
         private Set<ByteKey> sinceFreeze;
         /** The reader opened last; retired before the trie, the node overlay or the flushed-value layer changes. */
@@ -788,7 +802,7 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
                     // Not in the block's writes when frozen, so this is still the key's base value: it warms the
                     // read cache the calling thread consults below them, as a read-ahead fill would. A later write
                     // shadows it there; a flush retires this reader before anything moves.
-                    if (readCache.putIfAbsent(canonical, Optional.ofNullable(value)) == null) {
+                    if (admitToReadCache(value) && readCache.putIfAbsent(canonical, Optional.ofNullable(value)) == null) {
                         prefetchFilled.increment();
                     }
                     return value == null ? Optional.empty() : Optional.of(value.clone());
@@ -805,6 +819,19 @@ final class MpfAuthenticatedStateBackend implements AuthenticatedStateBackend {
             @Override
             public long committedHeight() {
                 return baseHeight;
+            }
+
+            /** Reserves room for one value in the block's read cache, or refuses when the budget is spent. */
+            private boolean admitToReadCache(byte[] value) {
+                long size = 64L + (value != null ? value.length : 0);
+                long used;
+                do {
+                    used = frozenCacheBytes.get();
+                    if (used + size > frozenCacheBudget) {
+                        return false;
+                    }
+                } while (!frozenCacheBytes.compareAndSet(used, used + size));
+                return true;
             }
 
             /** Refuses later reads and waits until no read is in flight. */

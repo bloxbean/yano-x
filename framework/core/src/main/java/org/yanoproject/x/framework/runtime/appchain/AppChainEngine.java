@@ -2292,16 +2292,22 @@ public final class AppChainEngine implements AutoCloseable {
      * execution, so a faulty proposer costs at most one view change. Local failures only skip the check.
      */
     private void recheckOwnParallelProposal(PendingRound failedRound) {
-        if (failedRound == null || !failedRound.applied.producedByExecutor
-                || !Arrays.equals(failedRound.block.proposer(), signer.publicKey())
-                || ledger.tipHeight() != failedRound.block.height() - 1) {
+        if (failedRound == null || !failedRound.applied.producedByExecutor) {
             return;
         }
-        try (AppliedBlock serial = applyBlock(failedRound.block,
-                AppBlockExecutionContext.fromValidatedBlock(failedRound.block), ExecutionPath.SERIAL)) {
-            if (!Arrays.equals(serial.block.stateRoot(), failedRound.block.stateRoot())) {
-                parallelBlocks.recordDivergence(failedRound.block.height(),
-                        "the serial root differs from the root this node proposed");
+        // Everything below is local and advisory: no failure here may reach the caller, which is judging a proposal
+        // or a new-view certificate.
+        try {
+            if (!Arrays.equals(failedRound.block.proposer(), signer.publicKey())
+                    || ledger.tipHeight() != failedRound.block.height() - 1) {
+                return;
+            }
+            try (AppliedBlock serial = applyBlock(failedRound.block,
+                    AppBlockExecutionContext.fromValidatedBlock(failedRound.block), ExecutionPath.SERIAL)) {
+                if (!Arrays.equals(serial.block.stateRoot(), failedRound.block.stateRoot())) {
+                    parallelBlocks.recordDivergence(failedRound.block.height(),
+                            "the serial root differs from the root this node proposed");
+                }
             }
         } catch (RuntimeException | Error failure) {
             if (ParallelBlockExecution.jvmFatal(failure)) {
