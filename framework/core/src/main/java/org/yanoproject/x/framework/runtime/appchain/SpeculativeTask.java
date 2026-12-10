@@ -21,6 +21,8 @@ import java.util.concurrent.RejectedExecutionException;
 final class SpeculativeTask<T extends AutoCloseable> {
 
     private final Callable<T> work;
+    /** Runs on the lane once a run has deposited its outcome (never for a task that did not run); may be null. */
+    private final Runnable onFinished;
     private final CountDownLatch finished = new CountDownLatch(1);
     private T result;
     private Throwable failure;
@@ -28,8 +30,9 @@ final class SpeculativeTask<T extends AutoCloseable> {
     private boolean discarded;
     private boolean taken;
 
-    private SpeculativeTask(Callable<T> work) {
+    private SpeculativeTask(Callable<T> work, Runnable onFinished) {
         this.work = Objects.requireNonNull(work, "work");
+        this.onFinished = onFinished;
     }
 
     /**
@@ -37,7 +40,16 @@ final class SpeculativeTask<T extends AutoCloseable> {
      * runs and is already finished.
      */
     static <T extends AutoCloseable> SpeculativeTask<T> start(Executor lane, Callable<T> work) {
-        SpeculativeTask<T> task = new SpeculativeTask<>(work);
+        return start(lane, work, null);
+    }
+
+    /**
+     * As {@link #start(Executor, Callable)}; {@code onFinished} runs on the lane after a run has deposited its outcome,
+     * so a reader it notifies sees the result (ADR-069 D6a: the engine judges an early announcement then). It must
+     * not block, and its failure is ignored.
+     */
+    static <T extends AutoCloseable> SpeculativeTask<T> start(Executor lane, Callable<T> work, Runnable onFinished) {
+        SpeculativeTask<T> task = new SpeculativeTask<>(work, onFinished);
         try {
             lane.execute(task::run);
         } catch (RejectedExecutionException stopping) {
@@ -71,6 +83,13 @@ final class SpeculativeTask<T extends AutoCloseable> {
             failure = thrown;
         }
         finished.countDown();
+        if (onFinished != null) {
+            try {
+                onFinished.run();
+            } catch (RuntimeException ignored) {
+                // A notification only: the outcome is deposited and the discard order does not depend on it.
+            }
+        }
     }
 
     /**
@@ -124,6 +143,15 @@ final class SpeculativeTask<T extends AutoCloseable> {
             Thread.currentThread().interrupt();
         }
         return take();
+    }
+
+    /**
+     * The finished result without handing it over: the task still owns it and closes it on discard. Null while
+     * running, after a failure or a discard, or once taken. The caller only reads it (its block), on the thread that
+     * alone may discard or take this task.
+     */
+    synchronized T peek() {
+        return discarded || taken || !done() ? null : result;
     }
 
     /** The work's failure, if it failed. */

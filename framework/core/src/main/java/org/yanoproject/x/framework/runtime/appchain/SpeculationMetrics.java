@@ -29,6 +29,23 @@ import java.util.concurrent.TimeUnit;
  * <p>The member side of D11 is here too: the validation and the execution time of each proposal this node voted on,
  * recorded separately, so the prepare phase can be split into the part M3 may move before the parent's commit
  * (execution) and the part it cannot (validation).</p>
+ *
+ * <p>M3 adds:</p>
+ * <ul>
+ *   <li>{@code announced}: early sends, a speculative block announced before its parent committed (D6a), and
+ *       {@code announceRefused{reason}}, a built block that a pre-announcement check kept back (it is then published
+ *       at the parent's commit, as in M2);</li>
+ *   <li>{@code held.hit} and {@code held.miss}: an early proposal held under #155 that opened this node's round when
+ *       its parent committed, or that did not (evicted, dropped at the release, rejected or never opened);</li>
+ *   <li>{@code preExecution}: a member's pre-execution of an early block (D6c): {@code attempts}, {@code built},
+ *       {@code barrier{reason}}, and at the proposal's execution {@code hit} (the cached result was used),
+ *       {@code miss} (an entry existed but its key or bytes differ, or its execution failed), {@code none} (no
+ *       entry) and {@code mismatch} (the cached root differs from the header's; executed serially, I4);</li>
+ *   <li>{@code votes.buffered} and {@code votes.replayed} (D6b);</li>
+ *   <li>{@code rootMismatches} and {@code serialVerifierAlerts}: proposals, re-proposals and catch-up blocks whose
+ *       state root differs from this node's execution, and the alerts a {@code leader} member (the serial verifier
+ *       of M3's first release, Q6) raised for them.</li>
+ * </ul>
  */
 final class SpeculationMetrics {
     private long attempts;
@@ -45,6 +62,23 @@ final class SpeculationMetrics {
     private long proposalExecutionNanos;
     private String tripped;
     private long lastPublishedHeight = -1;
+    private long announced;
+    private long lastAnnouncedHeight = -1;
+    private final TreeMap<String, Long> announceRefused = new TreeMap<>();
+    private long heldHits;
+    private long heldMisses;
+    private long preExecutionAttempts;
+    private long preExecutionBuilt;
+    private long preExecutionNanos;
+    private final TreeMap<String, Long> preExecutionBarriers = new TreeMap<>();
+    private long cacheHits;
+    private long cacheMisses;
+    private long cacheNone;
+    private long cacheMismatches;
+    private long votesBuffered;
+    private long votesReplayed;
+    private long rootMismatches;
+    private long serialVerifierAlerts;
 
     synchronized void attempt() {
         attempts++;
@@ -96,6 +130,119 @@ final class SpeculationMetrics {
         proposalExecutionNanos += Math.max(0, executionNanos);
     }
 
+    synchronized void announced(long height) {
+        announced++;
+        lastAnnouncedHeight = height;
+    }
+
+    synchronized void announceRefused(String reason) {
+        announceRefused.merge(reason, 1L, Long::sum);
+    }
+
+    synchronized void heldHit() {
+        heldHits++;
+    }
+
+    synchronized void heldMiss(long count) {
+        heldMisses += Math.max(0, count);
+    }
+
+    synchronized void preExecutionAttempt() {
+        preExecutionAttempts++;
+    }
+
+    synchronized void preExecutionBuilt(long executionNanos) {
+        preExecutionBuilt++;
+        preExecutionNanos += Math.max(0, executionNanos);
+    }
+
+    synchronized void preExecutionBarrier(String reason) {
+        preExecutionBarriers.merge(reason, 1L, Long::sum);
+    }
+
+    synchronized void cacheHit() {
+        cacheHits++;
+    }
+
+    synchronized void cacheMiss() {
+        cacheMisses++;
+    }
+
+    synchronized void cacheNone() {
+        cacheNone++;
+    }
+
+    synchronized void cacheMismatch() {
+        cacheMismatches++;
+    }
+
+    synchronized void votesBuffered() {
+        votesBuffered++;
+    }
+
+    synchronized void votesReplayed(long count) {
+        votesReplayed += Math.max(0, count);
+    }
+
+    synchronized void rootMismatch(boolean alert) {
+        rootMismatches++;
+        if (alert) {
+            serialVerifierAlerts++;
+        }
+    }
+
+    synchronized long announcedCount() {
+        return announced;
+    }
+
+    synchronized long announceRefusedCount(String reason) {
+        return announceRefused.getOrDefault(reason, 0L);
+    }
+
+    synchronized long heldHits() {
+        return heldHits;
+    }
+
+    synchronized long heldMisses() {
+        return heldMisses;
+    }
+
+    synchronized long preExecutionBuiltCount() {
+        return preExecutionBuilt;
+    }
+
+    synchronized long preExecutionBarrierCount(String reason) {
+        return preExecutionBarriers.getOrDefault(reason, 0L);
+    }
+
+    synchronized long cacheHits() {
+        return cacheHits;
+    }
+
+    synchronized long cacheMisses() {
+        return cacheMisses;
+    }
+
+    synchronized long cacheMismatches() {
+        return cacheMismatches;
+    }
+
+    synchronized long votesBufferedCount() {
+        return votesBuffered;
+    }
+
+    synchronized long votesReplayedCount() {
+        return votesReplayed;
+    }
+
+    synchronized long rootMismatchCount() {
+        return rootMismatches;
+    }
+
+    synchronized long serialVerifierAlertCount() {
+        return serialVerifierAlerts;
+    }
+
     synchronized long discardedCount(String reason) {
         return discarded.getOrDefault(reason, 0L);
     }
@@ -141,6 +288,29 @@ final class SpeculationMetrics {
         member.put("validationMs", TimeUnit.NANOSECONDS.toMillis(proposalValidationNanos));
         member.put("executionMs", TimeUnit.NANOSECONDS.toMillis(proposalExecutionNanos));
         status.put("member", member);
+        status.put("announced", announced);
+        status.put("lastAnnouncedHeight", lastAnnouncedHeight);
+        status.put("announceRefused", Map.copyOf(announceRefused));
+        Map<String, Object> held = new LinkedHashMap<>();
+        held.put("hit", heldHits);
+        held.put("miss", heldMisses);
+        status.put("held", held);
+        Map<String, Object> preExecution = new LinkedHashMap<>();
+        preExecution.put("attempts", preExecutionAttempts);
+        preExecution.put("built", preExecutionBuilt);
+        preExecution.put("execMs", TimeUnit.NANOSECONDS.toMillis(preExecutionNanos));
+        preExecution.put("barrier", Map.copyOf(preExecutionBarriers));
+        preExecution.put("hit", cacheHits);
+        preExecution.put("miss", cacheMisses);
+        preExecution.put("none", cacheNone);
+        preExecution.put("mismatch", cacheMismatches);
+        status.put("preExecution", preExecution);
+        Map<String, Object> votes = new LinkedHashMap<>();
+        votes.put("buffered", votesBuffered);
+        votes.put("replayed", votesReplayed);
+        status.put("votes", votes);
+        status.put("rootMismatches", rootMismatches);
+        status.put("serialVerifierAlerts", serialVerifierAlerts);
         return status;
     }
 }
