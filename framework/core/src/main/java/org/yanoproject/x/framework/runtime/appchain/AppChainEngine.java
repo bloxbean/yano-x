@@ -2078,10 +2078,12 @@ public final class AppChainEngine implements AutoCloseable {
                 return;
             }
             HeldSpeculation speculative = new HeldSpeculation(round, child, selection.deferredRemovals(), candidate);
-            heldSpeculation = speculative;
-            held = true;
+            // A lane that refuses the task (it is stopping) leaves a finished task; the candidate is then closed by
+            // the discard, as it was never handed over.
             speculative.task = SpeculativeTask.start(lane, () -> executeSpeculation(speculative));
             laneTask = speculative.task;
+            heldSpeculation = speculative;
+            held = true;
         } finally {
             if (!held) {
                 candidate.discard();
