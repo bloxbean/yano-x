@@ -1276,6 +1276,7 @@ public final class AppChainSubsystem extends AppLedgerRuntime {
                     mandatoryObservationFacts(reference != null ? reference.slot() : 0, true).stream()
                             .map(this::buildDurableObservationInput)
                             .toList());
+            chainEngine.setMandatoryInputDue(slot -> !mandatoryObservationFacts(slot, false).isEmpty());
             chainEngine.setObservationPrefixValidator((executionContext, certifiedValue) ->
                     verifyMandatoryObservationPrefix(executionContext, certifiedValue,
                             chainEngine.freshProposalMaxBytes(executionContext.block().height())));

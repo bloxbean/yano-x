@@ -87,6 +87,8 @@ final class SpeculationCluster implements AutoCloseable {
     final AtomicLong[] clockOffset = {new AtomicLong(), new AtomicLong(), new AtomicLong()};
     /** Members whose system-work probe reports pending work. */
     final Set<Integer> systemWorkPending = ConcurrentHashMap.newKeySet();
+    /** Members for which a mandatory L1 input is due at or below any block's L1 reference. */
+    final Set<Integer> mandatoryInputDue = ConcurrentHashMap.newKeySet();
     /** Per member: fails its next commit (once) before the durable write. */
     final Set<Integer> failNextCommit = ConcurrentHashMap.newKeySet();
     /** Every native write batch the engines created, per member, in creation order. */
@@ -197,6 +199,7 @@ final class SpeculationCluster implements AutoCloseable {
                 });
         engines[member].setWallClock(() -> System.currentTimeMillis() + clockOffset[member].get());
         engines[member].setSystemWorkProbe(() -> systemWorkPending.contains(member));
+        engines[member].setMandatoryInputDue(slot -> mandatoryInputDue.contains(member));
         engines[member].setEnvelopeRelay(envelope -> {
             relayed.get(member).add(envelope);
             deliverToOthers(member, envelope);

@@ -352,6 +352,62 @@ class SpeculationAnnouncementTest {
     }
 
     /**
+     * D6a on the record path (review, Fable 1): system work (an L1 observation or a result) becomes ready on A after it
+     * announced height 2. The members accept the block, which carries no mandatory input due at its own L1
+     * reference, so A publishes it at the parent's commit with no view lost; the ready work makes height 2 not plain,
+     * so height 3 is built serially (D4.2) and takes it.
+     */
+    @Test
+    void systemWorkReadyAfterTheAnnouncementDoesNotCostAView() throws Exception {
+        cluster(2, 10_000);
+        holdHeightOneCommitFromA();
+        cluster.fill(1, 30);
+        cluster.engines[A].proposeTick();
+        await("A announces height 2", () -> cluster.metrics(A).announcedCount() == 1);
+        AppBlock announced = recordedHeightTwo();
+        cluster.systemWorkPending.add(A);
+        long barredBefore = cluster.metrics(A).barrierCount("system-work");
+        cluster.holdRule = (from, to, envelope) -> false;
+        cluster.releaseHeld();
+        cluster.awaitAll("height 2 finalizes everywhere", 2);
+        assertThat(cluster.preparedHashes(A, 2, 0)).as("A published and prepared its recorded block")
+                .containsOnly(HexUtil.encodeHexString(AppBlockCodec.blockHash(announced)));
+        assertThat(AppBlockCodec.blockHash(cluster.ledgers.get(A).block(2).orElseThrow()))
+                .isEqualTo(AppBlockCodec.blockHash(announced));
+        assertThat(cluster.currentView(B)).as("no view lost").isZero();
+        await("height 3 is not speculated: its parent is not plain", () ->
+                cluster.metrics(A).barrierCount("system-work") > barredBefore);
+        cluster.systemWorkPending.remove(A);
+        cluster.engines[A].proposeTick();
+        cluster.sameChain();
+        assertThat(cluster.ledgers.get(A).block(3).orElseThrow().view()).isZero();
+    }
+
+    /**
+     * The members' rule still binds a recorded block: a mandatory input due at or below its L1 reference is rule 5.
+     * A signs nothing at (2, 0); B and C, whose views have no such input, finalize the bytes; A adopts the certificate.
+     */
+    @Test
+    void aMandatoryInputDueAtTheRecordedReferenceIsRuleFive() throws Exception {
+        cluster(2, 10_000);
+        holdHeightOneCommitFromA();
+        cluster.fill(1, 20);
+        cluster.engines[A].proposeTick();
+        await("A announces height 2", () -> cluster.metrics(A).announcedCount() == 1);
+        AppBlock announced = recordedHeightTwo();
+        cluster.mandatoryInputDue.add(A);
+        cluster.holdRule = (from, to, envelope) -> false;
+        cluster.releaseHeld();
+        cluster.awaitAll("height 2 finalizes everywhere", 2);
+        cluster.mandatoryInputDue.remove(A);
+        assertThat(cluster.metrics(A).discardedCount("record-l1-prefix")).isEqualTo(1);
+        assertThat(cluster.preparedHashes(A, 2, 0)).isEmpty();
+        assertThat(AppBlockCodec.blockHash(cluster.ledgers.get(A).block(2).orElseThrow()))
+                .isEqualTo(AppBlockCodec.blockHash(announced));
+        cluster.sameChain();
+    }
+
+    /**
      * T13.6: A's own recheck fails at the parent's commit (its clock fell behind the block's stamp), while B and C
      * accept the bytes. A signs no prepare; B and C finalize the block, and A commits it from their certificate,
      * through the catch-up checks.

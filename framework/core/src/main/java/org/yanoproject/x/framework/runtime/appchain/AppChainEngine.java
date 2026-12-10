@@ -65,6 +65,7 @@ import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongFunction;
+import java.util.function.LongPredicate;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
@@ -214,6 +215,8 @@ public final class AppChainEngine implements AutoCloseable {
     private volatile ObservationValidator observationValidator;
     /** Durable system inputs selected ahead of the ordinary, expiring message pool. */
     private volatile MandatoryInputProvider mandatoryInputProvider = reference -> List.of();
+    /** Read-only: a mandatory input is due at or below a stable slot (ADR-069 D6a record path). */
+    private volatile LongPredicate mandatoryInputDue = slot -> false;
     /** Locally ready certified results; optional and never a follower completeness rule. */
     private volatile ObservationResultInputProvider observationResultInputProvider =
             (height, limit) -> List.of();
@@ -348,6 +351,14 @@ public final class AppChainEngine implements AutoCloseable {
 
     public void setMandatoryInputProvider(MandatoryInputProvider provider) {
         this.mandatoryInputProvider = Objects.requireNonNull(provider, "provider");
+    }
+
+    /**
+     * ADR-069 D6a on the record path: true when a mandatory L1 input is due at or below the given stable slot, read
+     * without draining (the members' completeness rule for a block at that L1 reference). Reads only.
+     */
+    public void setMandatoryInputDue(LongPredicate dueAtOrBelow) {
+        this.mandatoryInputDue = Objects.requireNonNull(dueAtOrBelow, "dueAtOrBelow");
     }
 
     void setObservationResultInputProvider(ObservationResultInputProvider provider) {
@@ -2877,8 +2888,18 @@ public final class AppChainEngine implements AutoCloseable {
      * mandatory or result input became ready, both clock bounds (the backward one at half the bound, Q2), and TTL.
      */
     private String freshnessRecheck(AppBlock block) {
-        if (systemWorkPending()) {
-            return "system-work";
+        return freshnessRecheck(block, false);
+    }
+
+    /**
+     * As {@link #freshnessRecheck(AppBlock)}; for a {@code recorded} block (D6a: those bytes or nothing) the input
+     * rule is the members' own: no mandatory input due at or below the block's L1 reference. A result or an L1 input
+     * that became ready later goes into the next block instead (the D4.2 barrier builds that one serially), so it never
+     * costs the recorded block a view. An unrecorded speculation keeps the stricter rule, where a discard is free.
+     */
+    private String freshnessRecheck(AppBlock block, boolean recorded) {
+        if (recorded ? mandatoryInputDue.test(block.l1Slot()) : systemWorkPending()) {
+            return recorded ? "l1-prefix" : "system-work";
         }
         long now = wallClock.getAsLong();
         if (block.timestamp() < timestampOf(tipBlock()) || block.timestamp() > now + maxForwardSkewMs) {
@@ -2897,6 +2918,12 @@ public final class AppChainEngine implements AutoCloseable {
     }
 
     private String publicationRecheck(AppBlock block, byte[] expectedParentRoot, boolean requirePooled) {
+        return publicationRecheck(block, expectedParentRoot, requirePooled, false);
+    }
+
+    /** {@code recorded}: the block of a publication record, judged by {@link #freshnessRecheck(AppBlock, boolean)}. */
+    private String publicationRecheck(AppBlock block, byte[] expectedParentRoot, boolean requirePooled,
+                                      boolean recorded) {
         long height = block.height();
         if (ledger.tipHeight() + 1 != height || !Arrays.equals(block.prevHash(), ledger.tipHash())) {
             return "parent";
@@ -2920,7 +2947,7 @@ public final class AppChainEngine implements AutoCloseable {
         if (AppBlockCodec.serialize(block).length > freshProposalMaxBytes(height)) {
             return "size";
         }
-        String fresh = freshnessRecheck(block);
+        String fresh = freshnessRecheck(block, recorded);
         if (fresh != null) {
             return fresh;
         }
@@ -2985,7 +3012,7 @@ public final class AppChainEngine implements AutoCloseable {
         } else if (key.equals(unpublishableRecord)) {
             failure = "root";
         } else {
-            failure = publicationRecheck(block, null, false);
+            failure = publicationRecheck(block, null, false, true);
         }
         HeldSpeculation announced = heldSpeculation;
         if (announced != null && (!announced.announced || announced.height != height)) {
@@ -3021,7 +3048,7 @@ public final class AppChainEngine implements AutoCloseable {
                     // fails (an unreadable store) is rule 5 too.
                     String fresh;
                     try {
-                        fresh = freshnessRecheck(block);
+                        fresh = freshnessRecheck(block, true);
                     } catch (RuntimeException | Error recheckFailure) {
                         rethrowIfJvmFatal(recheckFailure);
                         fresh = "recheck-failed";
