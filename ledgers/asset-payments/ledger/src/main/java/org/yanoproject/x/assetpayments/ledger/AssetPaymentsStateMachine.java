@@ -565,43 +565,60 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
     private void applyMessages(AppBlockExecutionContext context, AssetAccounts.Store state, AppBlock block,
                                List<AppMessage> messages, AfterCommitEvents.Subscription after) {
         for (int visible = 0; visible < messages.size(); visible++) {
-            AppMessage message = messages.get(visible);
-            String topic = message.getTopic();
-            Emit emit = after == null ? null : new Emit(after, new AfterCommitEvents.Origin(message.getSender(),
-                    block.height(), context.originalMessageIndex(visible)));
-            if (settings.depositTopic().equals(topic)) {
-                context.l1ObservationAt(context.originalMessageIndex(visible))
-                        .map(SequencedL1Observation::observation)
-                        .ifPresent(observation -> creditDeposit(state, observation, block.height(), emit));
-            } else if (settings.wiringTopic().filter(topic::equals).isPresent()) {
-                // ADR-061 I48: the canonical order puts a block's wiring observations before its deposits.
-                context.l1ObservationAt(context.originalMessageIndex(visible))
-                        .map(SequencedL1Observation::observation)
-                        .ifPresent(observation -> recordWiring(state, observation, block.height()));
-            } else if (settings.payoutTopic().filter(topic::equals).isPresent()) {
-                context.l1ObservationAt(context.originalMessageIndex(visible))
-                        .map(SequencedL1Observation::observation)
-                        .ifPresent(observation -> confirmPayout(state, observation, block, emit));
-            } else if (forcedTopic(topic)) {
-                context.l1ObservationAt(context.originalMessageIndex(visible))
-                        .map(SequencedL1Observation::observation)
-                        .ifPresent(observation -> processForced(state, observation, block, emit));
-            } else if (gateTopic(topic)) {
-                context.l1ObservationAt(context.originalMessageIndex(visible))
-                        .map(SequencedL1Observation::observation)
-                        .ifPresent(observation -> recordGateFact(state, topic, observation, block));
-            } else if (AssetPaymentsContract.INTENT_TOPIC.equals(topic) && settings.componentId().isEmpty()) {
-                // Codex N5: a composite component takes intents only through its ingress and the kernel.
-                processIntent(state, message, context.originalMessageIndex(visible), block, context.outcomes());
-            } else if (PaymentsGovernanceV1.TOPIC.equals(topic)) {
-                processGovernance(state, message, block);
-            } else if (IssuerCommandV1.TOPIC.equals(topic)) {
-                processIssuer(state, message.getBody(), block);
-            } else if (KycAttestationV1.TOPIC.equals(topic)) {
-                processKyc(state, message.getBody(), block);
-            }
-            // Every other topic (framework '~' topics included) is not this ledger's.
+            applyMessage(context, state, block, messages, visible, after);
         }
+    }
+
+    /** Applies the block's message at {@code visible}, in block order, on the live state. */
+    void applyMessage(AppBlockExecutionContext context, AssetAccounts.Store state, AppBlock block,
+                      List<AppMessage> messages, int visible, AfterCommitEvents.Subscription after) {
+        AppMessage message = messages.get(visible);
+        String topic = message.getTopic();
+        Emit emit = after == null ? null : new Emit(after, new AfterCommitEvents.Origin(message.getSender(),
+                block.height(), context.originalMessageIndex(visible)));
+        if (settings.depositTopic().equals(topic)) {
+            context.l1ObservationAt(context.originalMessageIndex(visible))
+                    .map(SequencedL1Observation::observation)
+                    .ifPresent(observation -> creditDeposit(state, observation, block.height(), emit));
+        } else if (settings.wiringTopic().filter(topic::equals).isPresent()) {
+            // ADR-061 I48: the canonical order puts a block's wiring observations before its deposits.
+            context.l1ObservationAt(context.originalMessageIndex(visible))
+                    .map(SequencedL1Observation::observation)
+                    .ifPresent(observation -> recordWiring(state, observation, block.height()));
+        } else if (settings.payoutTopic().filter(topic::equals).isPresent()) {
+            context.l1ObservationAt(context.originalMessageIndex(visible))
+                    .map(SequencedL1Observation::observation)
+                    .ifPresent(observation -> confirmPayout(state, observation, block, emit));
+        } else if (forcedTopic(topic)) {
+            context.l1ObservationAt(context.originalMessageIndex(visible))
+                    .map(SequencedL1Observation::observation)
+                    .ifPresent(observation -> processForced(state, observation, block, emit));
+        } else if (gateTopic(topic)) {
+            context.l1ObservationAt(context.originalMessageIndex(visible))
+                    .map(SequencedL1Observation::observation)
+                    .ifPresent(observation -> recordGateFact(state, topic, observation, block));
+        } else if (AssetPaymentsContract.INTENT_TOPIC.equals(topic) && settings.componentId().isEmpty()) {
+            // Codex N5: a composite component takes intents only through its ingress and the kernel.
+            processIntent(state, message, context.originalMessageIndex(visible), block, context.outcomes());
+        } else if (PaymentsGovernanceV1.TOPIC.equals(topic)) {
+            processGovernance(state, message, block);
+        } else if (IssuerCommandV1.TOPIC.equals(topic)) {
+            processIssuer(state, message.getBody(), block);
+        } else if (KycAttestationV1.TOPIC.equals(topic)) {
+            processKyc(state, message.getBody(), block);
+        }
+        // Every other topic (framework '~' topics included) is not this ledger's.
+    }
+
+    /** Whether {@link #applyMessage} does anything with a message on {@code topic}. */
+    boolean handles(String topic) {
+        return topic != null && (settings.depositTopic().equals(topic)
+                || settings.wiringTopic().filter(topic::equals).isPresent()
+                || settings.payoutTopic().filter(topic::equals).isPresent()
+                || forcedTopic(topic) || gateTopic(topic)
+                || AssetPaymentsContract.INTENT_TOPIC.equals(topic) && settings.componentId().isEmpty()
+                || PaymentsGovernanceV1.TOPIC.equals(topic) || IssuerCommandV1.TOPIC.equals(topic)
+                || KycAttestationV1.TOPIC.equals(topic));
     }
 
     /**
@@ -1454,70 +1471,130 @@ final class AssetPaymentsStateMachine implements AppStateMachine {
      */
     private void processIntent(AssetAccounts.Store state, AppMessage message, int originalIndex, AppBlock block,
                                AppOutcomeEmitter outcomes) {
-        String counted;
-        List<TransitionPlan.Outcome> receipts;
+        mergeIntent(decideIntent(state, message, originalIndex, block), state, block.height(), outcomes);
+    }
+
+    /**
+     * ADR-067 D13: one intent's decision, which its merge carries out: what to count, what to drop, or the writes,
+     * the used-intent queue entry and the receipts to record. Making it reads only, writes nothing and counts nothing.
+     */
+    sealed interface IntentDecision {
+        /** Malformed, unauthenticated, expired or replayed: nothing is written, the counter is counted. */
+        record Counted(String counter) implements IntentDecision {
+        }
+
+        /** An unexpected failure while deciding: nothing is written; the intent is dropped (D15a). */
+        record Dropped(RuntimeException failure) implements IntentDecision {
+        }
+
+        /**
+         * An authenticated, unused intent: its writes (the marker included), its queue entry, appended at merge
+         * against the live queue, and its receipts, emitted once the writes are merged.
+         */
+        record Recorded(List<StateMutation> writes, Hash32 intentId, long notAfterMs,
+                        List<TransitionPlan.Outcome> receipts, String counter) implements IntentDecision {
+        }
+
+        /** A decision that overflowed the stack in an executor task; the merge throws it where serial code would. */
+        record Overflowed(StackOverflowError error) implements IntentDecision {
+        }
+    }
+
+    /**
+     * Decides one intent against {@code state} through a read-only, guarded view. A failure of the state store escapes
+     * as the store's own exception; every other failure is the intent's ({@link IntentDecision.Dropped}).
+     */
+    IntentDecision decideIntent(AssetAccounts.Store state, AppMessage message, int originalIndex, AppBlock block) {
+        PaymentsMessageV1 decoded;
         try {
-            PaymentsMessageV1 decoded;
-            try {
-                decoded = PaymentsMessageV1.decode(message.getBody());
-            } catch (RuntimeException malformed) {
-                diagnostics.count("intents.unauthenticated");
-                return; // malformed: nothing is written (D14)
-            }
+            decoded = PaymentsMessageV1.decode(message.getBody());
+        } catch (RuntimeException malformed) {
+            return new IntentDecision.Counted("intents.unauthenticated"); // malformed: nothing is written (D14)
+        }
+        try {
             AssetAccounts.Store view = StagedStore.guarded(StagedStore.readOnly(state));
             // R9: every message of a block applied here has a 32-byte message id and sender: proposals and catch-up
             // blocks are refused otherwise (AppChainEngine.java:692-695 and 1296-1299, validFinalizedMessageProfile
             // at 2354-2367), and a local proposal draws only such messages from the pool (944).
             AssetPaymentsKernel.Decided decided = intents.evaluate(decoded,
                     TransitionContext.of(block, originalIndex, message), view).decided();
-            List<StateMutation> writes = switch (decided.disposition()) {
+            List<StateMutation> writes;
+            List<TransitionPlan.Outcome> receipts;
+            switch (decided.disposition()) {
                 case ACCEPTED -> {
                     TransitionPlan plan = ((TransitionDecision.Approved) decided.decision()).plan();
-                    List<StateMutation> all = new ArrayList<>(plan.mutations());
-                    all.addAll(plan.consumptions());
-                    all.addAll(plan.receipts());
-                    yield all;
+                    writes = new ArrayList<>(plan.mutations());
+                    writes.addAll(plan.consumptions());
+                    writes.addAll(plan.receipts());
+                    receipts = plan.outcomes();
                 }
-                case REFUSED -> intents.refusal(decided, view);
+                case REFUSED -> {
+                    writes = intents.refusal(decided, view);
+                    // P3-3: the receipt is built before anything merges, so a failure building it drops the intent.
+                    receipts = List.of(intents.refusalReceipt(decided, block.height()));
+                }
                 case UNAUTHENTICATED -> {
-                    diagnostics.count("intents.unauthenticated");
-                    yield null; // unauthenticated or expired: nothing is written (D14)
+                    return new IntentDecision.Counted("intents.unauthenticated"); // nothing is written (D14)
                 }
                 case REPLAYED -> {
-                    diagnostics.count("intents.replayed");
-                    yield null; // replayed: skipped, so no second receipt is ever emitted
+                    // Replayed: skipped, so no second receipt is ever emitted.
+                    return new IntentDecision.Counted("intents.replayed");
                 }
                 case FAILED -> {
-                    dropped("intent", block.height(), decided.failure().orElseThrow());
-                    yield null;
+                    return new IntentDecision.Dropped(decided.failure().orElseThrow());
                 }
-            };
-            if (writes == null) return;
-            StagedStore staged = new StagedStore(StagedStore.guarded(state));
-            for (StateMutation write : writes) {
-                if (write.kind() == StateMutation.Kind.PUT) {
-                    staged.put(write.key(), write.value());
-                } else {
-                    staged.delete(write.key());
-                }
+                default -> throw new IllegalStateException("unknown disposition " + decided.disposition());
             }
-            // P3-3: the receipt is built before the writes merge, so a failure building it drops the intent whole.
-            receipts = decided.disposition() == AssetPaymentsKernel.Disposition.ACCEPTED
-                    ? ((TransitionDecision.Approved) decided.decision()).plan().outcomes()
-                    : List.of(intents.refusalReceipt(decided, block.height()));
-            staged.commit();
-            String action = decided.authorized().orElseThrow().envelope().action();
-            counted = decided.disposition() == AssetPaymentsKernel.Disposition.ACCEPTED ? "intents.accepted." + action
-                    : "intents.rejected." + decided.code();
+            WalletAuthorizer.Authorized authorized = decided.authorized().orElseThrow();
+            String counter = decided.disposition() == AssetPaymentsKernel.Disposition.ACCEPTED
+                    ? "intents.accepted." + authorized.envelope().action() : "intents.rejected." + decided.code();
+            return new IntentDecision.Recorded(writes, authorized.intentId(), authorized.envelope().notAfterMs(),
+                    receipts, counter);
         } catch (StagedStore.StoreFailure failure) {
             throw failure.original();
         } catch (RuntimeException unexpected) {
             // Deterministic on every member; nothing of this intent is written and the chain continues.
-            dropped("intent", block.height(), unexpected);
-            return;
+            return new IntentDecision.Dropped(unexpected);
         }
-        for (TransitionPlan.Outcome receipt : receipts) outcomes.emit(receipt.lookupKey(), receipt.body());
-        observe("intent", () -> diagnostics.count(counted));
+    }
+
+    /**
+     * Carries out one intent's decision on {@code state}, in block order: an intent to record has its writes staged,
+     * its used-intent queue entry appended against the live queue ({@link AssetPaymentsKernel#appendUsed}), and is
+     * committed whole, all in key order; only then is its receipt emitted. A failure while appending (a queue tail
+     * that cannot advance) drops the intent with no write and no receipt. A store failure escapes. An emission failure
+     * (past the per-block outcome cap) is not the intent's: it fails the block.
+     */
+    void mergeIntent(IntentDecision decision, AssetAccounts.Store state, long height, AppOutcomeEmitter outcomes) {
+        switch (decision) {
+            case IntentDecision.Counted counted -> diagnostics.count(counted.counter());
+            case IntentDecision.Dropped failed -> dropped("intent", height, failed.failure());
+            case IntentDecision.Overflowed overflowed -> throw overflowed.error();
+            case IntentDecision.Recorded recorded -> {
+                try {
+                    StagedStore staged = new StagedStore(StagedStore.guarded(state));
+                    for (StateMutation write : recorded.writes()) {
+                        if (write.kind() == StateMutation.Kind.PUT) {
+                            staged.put(write.key(), write.value());
+                        } else {
+                            staged.delete(write.key());
+                        }
+                    }
+                    AssetPaymentsKernel.appendUsed(staged, recorded.intentId(), recorded.notAfterMs());
+                    staged.commit();
+                } catch (StagedStore.StoreFailure failure) {
+                    throw failure.original();
+                } catch (RuntimeException unexpected) {
+                    // Deterministic on every member; nothing of this intent is written and the chain continues.
+                    dropped("intent", height, unexpected);
+                    return;
+                }
+                for (TransitionPlan.Outcome receipt : recorded.receipts()) {
+                    outcomes.emit(receipt.lookupKey(), receipt.body());
+                }
+                observe("intent", () -> diagnostics.count(recorded.counter()));
+            }
+        }
     }
 
     /**
