@@ -183,7 +183,7 @@ Everything the explorer shows comes from the node and is untrusted:
   chain, height and root). Otherwise it says **Proof valid — root reported by
   node**; a root that was never anchored is also labelled "committed, not
   anchored". `NOT_INDEXED` is "historical outcome unavailable" (never "not
-  executed"), with whether the single-use marker is in state; `PRUNED`,
+  executed"), with whether the single-use marker is in state;
   `STATE_PRUNED`, `NO_ROOT` and `INTEGRITY` are explained. **Save proof**
   downloads the record and its proof captured with that verdict (public data
   only); it verifies later against its own anchor, which is re-resolved on L1
