@@ -25,8 +25,11 @@ class EnvelopeExpiryTest {
         assertThat(judge("payload", 99, 100_999)).isEqualTo(EXPIRED);
         // Block at 101,000 ms: ts = 101, so expiresAt 100 is expired.
         assertThat(judge("payload", 100, 101_000)).isEqualTo(EXPIRED);
-        assertThat(judge("payload", 0, 0)).isEqualTo(ADMITTED);
+        // Zero ("never expires" in the envelope format) is refused at every block time, second 0 included.
+        assertThat(judge("payload", 0, 0)).isEqualTo(EXPIRED);
+        assertThat(judge("payload", 0, 999)).isEqualTo(EXPIRED);
         assertThat(judge("payload", 0, 1_000)).isEqualTo(EXPIRED);
+        assertThat(judge("payload", 1, 0)).isEqualTo(ADMITTED);
     }
 
     @Test

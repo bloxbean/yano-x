@@ -1393,12 +1393,21 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         if (message.getExpiresAt() == 0) {
             return "expiresAt 0 is refused on a non-durable topic";
         }
-        AppLedgerStore current = ledger;
-        if (current != null && !AppChainSystemTopics.isDiffusionOnly(topic)
-                && message.getExpiresAt() < EnvelopeExpiry.blockSeconds(current.tipTimestamp())) {
+        if (!AppChainSystemTopics.isDiffusionOnly(topic) && message.getExpiresAt() < committedTipSeconds()) {
             return "envelope expired before the chain tip's time";
         }
         return null;
+    }
+
+    /** The committed tip's timestamp in whole seconds, read under the generation lease; 0 when not running. */
+    private long committedTipSeconds() {
+        return generationUseOr(0L, this::committedTipSecondsWithinGeneration);
+    }
+
+    /** {@link #committedTipSeconds()} for a caller already inside the generation; 0 without a ledger. */
+    private long committedTipSecondsWithinGeneration() {
+        AppLedgerStore currentLedger = ledger;
+        return currentLedger != null ? EnvelopeExpiry.blockSeconds(currentLedger.tipTimestamp()) : 0L;
     }
 
     protected final boolean validEnvelopeBodyProfile(String topic, byte[] body) {
@@ -2031,8 +2040,29 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
     }
 
-    private static long expiresAt(long ttlSeconds) {
-        return System.currentTimeMillis() / 1000 + ttlSeconds;
+    /**
+     * The expiry this node stamps on its own envelopes: {@code now + min(ttlSeconds, localTtlCapSeconds())}. Every
+     * local producer (submissions, consensus, observations, anchors) stamps through here.
+     */
+    private long expiresAt(long ttlSeconds) {
+        return stampingClock.getAsLong() / 1000 + Math.min(ttlSeconds, localTtlCapSeconds());
+    }
+
+    /** The clock {@link #expiresAt(long)} stamps from (replaceable in tests). */
+    private volatile java.util.function.LongSupplier stampingClock = System::currentTimeMillis;
+
+    void setStampingClockForTesting(java.util.function.LongSupplier clock) {
+        this.stampingClock = clock != null ? clock : System::currentTimeMillis;
+    }
+
+    /**
+     * ADR-071 D5: the longest TTL this node stamps, {@code max-ttl-seconds} less the profile's forward block-time
+     * skew in whole seconds (rounded up), and at least 1 s. A peer whose clock trails ours by up to that skew, or a
+     * block stamped up to that skew behind our clock, still finds the envelope within {@code max-ttl-seconds}.
+     */
+    long localTtlCapSeconds() {
+        long skewSeconds = Math.ceilDiv(consensusProfile.blockMaxForwardSkewMs(), 1_000L);
+        return Math.max(1L, config.maxTtlSeconds() - skewSeconds);
     }
 
     /**
@@ -2124,6 +2154,13 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             boolean tracked = trackable && (replaces != null || ownPending.hasRoom());
             if (localSubmission && trackable && !tracked) {
                 return new OwnEnvelope(null, AppMsgPool.AddResult.FULL); // never evict a tracked 202; no seq taken
+            }
+            // ADR-071 D5: E1 refuses this envelope in every block after the committed tip; nothing is pooled,
+            // acknowledged or relayed, and no seq is taken.
+            if (pooled && !EnvelopeExpiry.durable(topic) && !AppChainSystemTopics.isDiffusionOnly(topic)
+                    && expiresAt < committedTipSecondsWithinGeneration()) {
+                throw new IllegalStateException("App message would expire before the chain tip's time; it was not "
+                        + "accepted — retry");
             }
             AppMessage message = signEnvelope(topic, body, nextOwnSeqLocked(), expiresAt);
             if (message.isExpired(System.currentTimeMillis() / 1000)) {

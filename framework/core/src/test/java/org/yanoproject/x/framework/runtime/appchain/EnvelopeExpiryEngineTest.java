@@ -202,6 +202,30 @@ class EnvelopeExpiryEngineTest {
     }
 
     /**
+     * An envelope stamped too far ahead for the candidate takes no message slot: with room for one message, the
+     * builder skips it in the pool and carries the admissible one behind it.
+     */
+    @Test
+    void anEnvelopeTooFarAheadTakesNoSlotInTheCandidate() throws Exception {
+        Node node = node(directory.resolve("a"), 1, 1);
+        long clock = (System.currentTimeMillis() / 1_000) * 1_000;
+        node.engine.setWallClock(() -> clock);
+        AppBlock parent = certify(build(null, clock, List.of()), signer);
+        catchUp(node, parent, 1);
+
+        long candidate = clock / 1_000;
+        AppMessage tooFar = message(candidate + TTL + 1);
+        AppMessage admitted = message(candidate + TTL);
+        assertThat(node.pool.add(tooFar)).isEqualTo(AppMsgPool.AddResult.ADDED);
+        assertThat(node.pool.add(admitted)).isEqualTo(AppMsgPool.AddResult.ADDED);
+
+        node.engine.proposeTick();
+        awaitTip(node, 2);
+        assertThat(ids(node.ledger.block(2).orElseThrow().messages())).containsExactly(admitted.getMessageIdHex());
+        assertThat(node.pool.get(tooFar.getMessageIdHex())).isNotNull();
+    }
+
+    /**
      * T8 and T12 (I13): a node restored from a snapshot, a restarted node and a node that replayed from genesis hold
      * the same dedupe set and root, refuse the same replays, and drop the same ids at the same block.
      */
@@ -270,6 +294,10 @@ class EnvelopeExpiryEngineTest {
     }
 
     private Node node(Path path, int threshold) {
+        return node(path, threshold, 100);
+    }
+
+    private Node node(Path path, int threshold, int maxBlockMessages) {
         Set<String> members = threshold == 1 ? Set.of(signer.publicKeyHex())
                 : Set.of(signer.publicKeyHex(), other.publicKeyHex());
         AppChainConfig config = AppChainConfig.builder(CHAIN)
@@ -281,7 +309,8 @@ class EnvelopeExpiryEngineTest {
         AppLedgerStore ledger = new AppLedgerStore(path.toString(), log);
         AppMsgPool pool = new AppMsgPool(100);
         AppChainEngine engine = new AppChainEngine(config, ledger, pool, new NoOpMachine(), signer,
-                new MemberGroup(members, threshold), new AlwaysSequencer(), 60_000, 100, config.blockMaxBytes(),
+                new MemberGroup(members, threshold), new AlwaysSequencer(), 60_000, maxBlockMessages,
+                config.blockMaxBytes(),
                 (topic, body) -> null, log);
         Node node = new Node(engine, ledger, pool, log);
         nodes.add(node);

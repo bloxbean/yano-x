@@ -35,12 +35,14 @@ class EnvelopeExpiryIngressTest {
     Path directory;
 
     private AppLedgerRuntime subsystem;
+    private final java.util.List<AppLedgerRuntime> opened = new java.util.ArrayList<>();
 
     @AfterEach
     void close() {
-        if (subsystem != null) {
+        if (subsystem != null && !opened.contains(subsystem)) {
             subsystem.close();
         }
+        opened.forEach(AppLedgerRuntime::close);
     }
 
     @Test
@@ -80,6 +82,85 @@ class EnvelopeExpiryIngressTest {
         // Diffusion-only traffic never reaches a block: only its zero expiry is refused.
         assertThat(subsystem.verifyEnvelope(message(signer, ConsensusCodec.TOPIC_PREPARE, tip - 1, 8))
                 .isAccepted()).isTrue();
+    }
+
+    /**
+     * Every TTL this node stamps is capped at max-ttl-seconds less the forward skew in whole seconds (at least 1 s),
+     * so a peer or a block up to that skew behind this node's clock still admits the envelope.
+     */
+    @Test
+    void localStampingLeavesTheForwardSkewAsHeadroom() {
+        assertThat(runtime("cap-default", AppChainConfig.DEFAULT_MAX_TTL_SECONDS).localTtlCapSeconds())
+                .isEqualTo(3_595);
+        assertThat(runtime("cap-ten", 10).localTtlCapSeconds()).isEqualTo(5);
+        assertThat(runtime("cap-three", 3).localTtlCapSeconds()).isEqualTo(1);
+    }
+
+    /**
+     * A local submission that would expire before the committed tip's time is refused before it is pooled,
+     * acknowledged or given a seq: E1 refuses it in every later block.
+     */
+    @Test
+    void localSubmissionThatExpiresBeforeTheTipIsRefused() throws Exception {
+        subsystem = runtime("local-tip", AppChainConfig.DEFAULT_MAX_TTL_SECONDS);
+        subsystem.start();
+        // A block 1,000 s ahead of this node's clock, carrying a message stamped on that clock too (as a peer whose
+        // clock leads would produce them).
+        java.util.function.LongSupplier ahead = () -> System.currentTimeMillis() + 1_000_000;
+        subsystem.engine.setWallClock(ahead);
+        subsystem.setStampingClockForTesting(ahead);
+        String carried = subsystem.submit("payload", new byte[] {1});
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (subsystem.messageHeight(HexUtil.decodeHexString(carried)).isEmpty() && System.nanoTime() < deadline) {
+            Thread.sleep(10);
+        }
+        assertThat(subsystem.messageHeight(HexUtil.decodeHexString(carried))).isPresent();
+        assertThat(EnvelopeExpiry.blockSeconds(subsystem.ledger.tipTimestamp()))
+                .isGreaterThan(System.currentTimeMillis() / 1_000 + 600);
+
+        // Back on this node's own clock, a 600 s TTL ends before the tip's time.
+        subsystem.setStampingClockForTesting(null);
+        int pooled = subsystem.poolForTesting().size();
+        assertThatThrownBy(() -> subsystem.submit("payload", new byte[] {2}))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("expire before the chain tip's time");
+        assertThat(subsystem.poolForTesting().size()).isEqualTo(pooled);
+    }
+
+    /** The shared ingress compares expiresAt - now with max-ttl-seconds, so a very large bound cannot overflow. */
+    @Test
+    void sharedIngressNeverOverflowsTheTtlBound() throws Exception {
+        subsystem = runtime("ingress-overflow", Long.MAX_VALUE);
+        AppMessageSigner signer = new AppMessageSigner(HexUtil.encodeHexString(SEED));
+        long now = System.currentTimeMillis() / 1_000;
+        try (AppLedgerManager manager = new AppLedgerManager(java.util.List.of(subsystem),
+                LoggerFactory.getLogger(getClass()))) {
+            java.lang.reflect.Method verify = AppLedgerManager.class.getDeclaredMethod("verifyByChain",
+                    AppMessage.class);
+            verify.setAccessible(true);
+            var result = (com.bloxbean.cardano.yaci.core.protocol.appmsg.n2n.AppMsgValidator.Result) verify.invoke(
+                    manager, message(signer, "payload", now + 600, 1));
+            assertThat(String.valueOf(result.getReason())).doesNotContain("too far in the future");
+        }
+    }
+
+    private AppLedgerRuntime runtime(String name, long maxTtlSeconds) {
+        AppMessageSigner signer = new AppMessageSigner(HexUtil.encodeHexString(SEED));
+        AppChainConfig config = AppChainConfig.builder(CHAIN)
+                .signingKeyHex(HexUtil.encodeHexString(SEED))
+                .memberKeysHex(Set.of(signer.publicKeyHex()))
+                .proposerKeyHex(signer.publicKeyHex())
+                .threshold(1)
+                .blockIntervalMs(200)
+                .maxTtlSeconds(maxTtlSeconds)
+                .pluginSettings(Map.of("consensus.operating-profile", "standalone-v1"))
+                .stateCommitmentIdentity(TestStateCommitments.MPF)
+                .build();
+        AppLedgerRuntime runtime = new AppLedgerRuntime(config, 42, null, null,
+                directory.resolve(name).toString(), PluginProviderRegistry.empty(),
+                LoggerFactory.getLogger(getClass()));
+        opened.add(runtime);
+        return runtime;
     }
 
     @Test

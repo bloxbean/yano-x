@@ -8,7 +8,7 @@ import org.yanoproject.x.framework.api.appchain.observation.ObservationTopics;
  * ADR-071 D5: envelope expiry is a block-validity rule.
  *
  * <p><b>Rule E1.</b> Let {@code ts = floorDiv(block.timestampMs, 1000)}, the time of the block being built or
- * checked. Every envelope on a non-durable topic satisfies {@code expiresAt >= ts} and
+ * checked. Every envelope on a non-durable topic satisfies {@code expiresAt != 0}, {@code expiresAt >= ts} and
  * {@code expiresAt - ts <= max-ttl-seconds}. The comparison is in whole seconds, and the subtraction runs only once
  * {@code expiresAt >= ts >= 0} holds, so it cannot overflow. A block that breaks E1 is invalid. The rule reads only
  * the block header and the consensus profile, never a clock (I6).</p>
@@ -64,8 +64,12 @@ final class EnvelopeExpiry {
         if (durable(message.getTopic())) {
             return Verdict.ADMITTED;
         }
-        long ts = blockSeconds(blockTimestampMs);
         long expiresAt = message.getExpiresAt();
+        // Zero means "never expires" in the envelope format; no block may carry it on a non-durable topic.
+        if (expiresAt == 0) {
+            return Verdict.EXPIRED;
+        }
+        long ts = blockSeconds(blockTimestampMs);
         if (expiresAt < ts) {
             return Verdict.EXPIRED;
         }

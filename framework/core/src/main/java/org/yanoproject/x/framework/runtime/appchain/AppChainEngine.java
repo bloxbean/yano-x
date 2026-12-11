@@ -1610,9 +1610,13 @@ public final class AppChainEngine implements AutoCloseable {
         selectionPrunes = 0;
         // A sender whose membership epoch is scheduled but not yet active at
         // this height stays pooled (and does not crowd out others) until it is.
+        // So does an envelope stamped further ahead than max-ttl-seconds at the
+        // candidate's time (E1, ADR-071 D5): it takes no count or bytes until a
+        // later block can carry it.
         List<AppMessage> candidates = pool.drainCandidates(
                 Math.max(0, proposerMaxMessages - mandatoryInputs.size() - observationResults.size()),
-                blockBytes, message -> !awaitsMembership(message, candidateHeight));
+                blockBytes, message -> !awaitsMembership(message, candidateHeight)
+                        && EnvelopeExpiry.judge(message, blockTime, maxTtlSeconds) != EnvelopeExpiry.Verdict.TOO_FAR);
         // L1 observations have one framework-owned durable ingress. Stale
         // preview-era copies in the ordinary pool may never compete with or
         // duplicate the mandatory prefix.

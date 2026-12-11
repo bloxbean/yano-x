@@ -1263,6 +1263,8 @@ public final class AppLedgerStore implements AutoCloseable {
                 batch.delete(envelopeDedupeCf, key);
                 batch.delete(envelopeDedupeCf, dedupeIdKey(messageId));
             }
+            // An iterator that stopped on an I/O error is not the end of the set: fail the commit, prune nothing.
+            iterator.status();
         }
         for (var message : block.messages()) {
             byte[] messageId = message.getMessageId();
