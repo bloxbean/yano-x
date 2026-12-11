@@ -954,15 +954,19 @@ run_orders() {
     || die "ordered-log message inclusion proof does not name the message"
   proof="$(block_entry_proof orders-chain "$(printf '%s' "$inclusion" | jq -r .blockHeight)" \
     "$(printf '%s' "$inclusion" | jq -r .messagesRoot)")"
-  printf '%s' "$proof" | jq -e --argjson count "$(printf '%s' "$inclusion" | jq .leafCount)" \
-    '.proof.presence == "PRESENT" and .claimResult.evaluated == true and
-     .claimResult.satisfied == true and .fact.fields["message-count"] == $count' >/dev/null \
-    || die "ordered-log block entry does not commit the message's block"
+  printf '%s' "$proof" | jq -e '.proof.presence == "PRESENT"' >/dev/null \
+    || die "ordered-log block entry is not present under the state root"
+  # Checked here, not taken from the node: the path folds from the message id to the proven entry's messages root,
+  # and the ordinal is below the entry's message count.
+  python3 "$CODEC" message-path "$inclusion" "$(printf '%s' "$proof" | jq -r '.fact.fields["messages-root"]')" \
+    "$(printf '%s' "$proof" | jq -r '.fact.fields["message-count"]')" >/dev/null \
+    || die "ordered-log message path does not fold to its block entry's messages root"
   printf '%s' "$proof" | jq --argjson inclusion "$inclusion" \
     '{chainId:.proof.chainId,committedHeight:.proof.version,
-      stateRoot:.proof.stateRoot,presence:.proof.presence,
+      stateRoot:.proof.stateRoot,entryPresence:.proof.presence,
       finalizedPosition:{height:$inclusion.blockHeight,index:$inclusion.messageIndex},
-      blockEntry:.fact.fields,claimSatisfied:.claimResult.satisfied}'
+      blockEntry:.fact.fields,messagePathFoldsToEntry:true,
+      stateRootTrust:"as served by this node; check it against an anchor"}'
   note "ORDERED: message finalized at height $(printf '%s' "$finalized" | jq -r .height)"
 }
 

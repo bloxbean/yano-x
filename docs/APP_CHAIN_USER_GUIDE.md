@@ -2022,13 +2022,16 @@ AppChainClient client = AppChainClient.builder("http://node:8080/api/v1")
         .chainId("orders-chain").apiKey("...").build();
 var result = client.submitText("orders", "order #1");
 client.subscribe(-1, "orders", msg -> handle(msg));      // SSE, auto-reconnect
-var proof = client.proof(Hex.decode(result.messageId())).orElseThrow();
-boolean ok = ProofVerifier.verify(proof, anchoredRootHex); // don't trust, verify
+var pkg = client.messageProofPackage(Hex.decode(result.messageId())).orElseThrow();
+boolean ok = MessageProofVerifier.verify(pkg, trustedContext).accepted(); // don't trust, verify
 ```
 
 The SDK reconnects SSE automatically and dedups replays by `(height, index)`.
-`ProofVerifier` checks an MPF proof against an (anchored) root locally —
-tampered proofs fail closed.
+A message is proven by its path to its block's `messagesRoot` and the proof of
+that block's entry (ADR-071); `MessageProofVerifier` checks both against a chain
+identity and root you trust, such as an anchor. `ProofVerifier` checks an MPF
+proof of a state key against an (anchored) root locally — tampered proofs fail
+closed.
 
 **Spring Boot starter** (`yano-x-spring-boot-starter`) — the SDK,
 Spring-shaped:
@@ -2047,7 +2050,7 @@ class Orders {
 
     void place(String order) {
         String id = appChain.send("orders", order);
-        appChain.verifiedMessageProof(id);   // fetch + verify MPF proof locally
+        appChain.verifiedMessageProof(id);   // fetch the message path + block entry, verify locally
     }
 
     @AppChainListener(topic = "orders")     // finalized messages, SSE, auto-reconnect
