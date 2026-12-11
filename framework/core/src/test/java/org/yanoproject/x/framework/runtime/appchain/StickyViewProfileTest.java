@@ -108,10 +108,10 @@ class StickyViewProfileTest extends StickyViewClusterSupport {
         try {
             assertThat(store.tipHeight()).isZero();
             ConsensusProfileGuard guard = new ConsensusProfileGuard(profileOf(created.configs[C]));
-            assertThatThrownBy(() -> guard.verifyRetainedPreFinality(store, EngineCluster.CHAIN, otherContext,
+            assertThatThrownBy(() -> guard.verifyRetainedPreFinality(store, EngineCluster.CHAIN, () -> otherContext,
                     created.blockMaxBytes)).hasMessageContaining(MISMATCH)
                     .hasMessageContaining("another consensus context");
-            assertThatCode(() -> guard.verifyRetainedPreFinality(store, EngineCluster.CHAIN, ownContext,
+            assertThatCode(() -> guard.verifyRetainedPreFinality(store, EngineCluster.CHAIN, () -> ownContext,
                     created.blockMaxBytes)).doesNotThrowAnyException();
         } finally {
             store.close();
@@ -153,10 +153,10 @@ class StickyViewProfileTest extends StickyViewClusterSupport {
             assertThat(store.metaLong("consensus_current_height", 0)).isEqualTo(1);
             assertThat(store.metaBytes("consensus_current_justification")).isNotNull();
             ConsensusProfileGuard guard = new ConsensusProfileGuard(profileOf(created.configs[A]));
-            assertThatCode(() -> guard.verifyRetainedPreFinality(store, EngineCluster.CHAIN, ownContext,
+            assertThatCode(() -> guard.verifyRetainedPreFinality(store, EngineCluster.CHAIN, () -> ownContext,
                     created.blockMaxBytes)).doesNotThrowAnyException();
             assertThatThrownBy(() -> guard.verifyRetainedPreFinality(store, EngineCluster.CHAIN,
-                    otherContext, created.blockMaxBytes)).hasMessageContaining(MISMATCH);
+                    () -> otherContext, created.blockMaxBytes)).hasMessageContaining(MISMATCH);
         } finally {
             store.close();
         }

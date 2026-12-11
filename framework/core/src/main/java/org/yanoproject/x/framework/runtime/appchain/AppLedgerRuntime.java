@@ -5356,7 +5356,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             // ADR-073 D9: before height 1 commits there is no marker; the retained height-1 consensus records must
             // have been written under this profile.
             profileGuard.verifyRetainedPreFinality(ledgerStore, config.chainId(),
-                    AppChainEngine.consensusContextDigest(config, group, genesisId, consensusProfile,
+                    () -> AppChainEngine.consensusContextDigest(config, group, genesisId, consensusProfile,
                             observerProfileDigest, observationProfileDigest, 1), config.blockMaxBytes());
             verifyTipCert(ledgerStore, height -> AppChainEngine.consensusContextDigest(config, group, genesisId,
                     consensusProfile, observerProfileDigest, observationProfileDigest, height));

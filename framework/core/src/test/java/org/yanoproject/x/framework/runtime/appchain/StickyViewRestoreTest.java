@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Timeout;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.stream.Stream;
@@ -114,22 +115,24 @@ class StickyViewRestoreTest extends StickyViewClusterSupport {
     }
 
     /**
-     * I9: the sticky view keeps no state of its own. Across a failure of F, a sticky period and a hand-back height,
-     * the only metadata key families a member writes beyond those of a healthy run are the view change's own (its
-     * timeouts and its installed view).
+     * I9: the sticky view keeps no state of its own. Across a failure of F, a sticky period and a hand-back height, a
+     * member's metadata holds only the families the engine kept before ADR-073: the consensus records of open heights,
+     * the installed view, sender sequences, the state commitment identity and the tip.
      */
     @Test
     void theStickyViewKeepsNoStateOfItsOwn() throws Exception {
         run(cluster(4, 3));
         cluster.startLoad(40);
         awaitTip(K + 2);
-        Set<String> healthy = families(C);
         long failed = failFixedProposer();
         awaitTip(nextHandBackAfter(failed) + 2);
-        Set<String> sticky = families(C);
-        sticky.removeAll(healthy);
-        assertThat(sticky).as("families a healthy run does not write")
-                .allMatch(family -> family.startsWith("consensus_timeout_") || family.startsWith("consensus_current_"));
+        List<String> known = List.of("consensus_commit_vote_", "consensus_current_", "consensus_highest_prepared_",
+                "consensus_locked_value_", "consensus_prepared_value_", "consensus_timeout_", "own_seq_mark",
+                "sender_seq_", "state_commitment_", "state_root", "tip_", "vote_lock_");
+        for (int member : new int[]{B, C, D}) {
+            assertThat(families(member)).as("metadata families of %d", member)
+                    .allMatch(family -> known.stream().anyMatch(family::startsWith));
+        }
     }
 
     /** {@code member}'s metadata keys with heights and keys abstracted away. */

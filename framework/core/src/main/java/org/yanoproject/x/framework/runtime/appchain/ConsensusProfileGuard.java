@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 /** Runtime-owned ADR-016 retained-state and per-transition profile guard. */
 final class ConsensusProfileGuard {
@@ -66,9 +67,10 @@ final class ConsensusProfileGuard {
      * envelope and the compact locked value, the prepared value and the highest prepared certificate, this member's
      * own timeouts, and the installed view's NewView. If height-1 records are present and none of them carries a
      * digest, the store is refused as well: it cannot be shown to belong to this profile. A store at a later tip is
-     * judged by its marker ({@link #verifyRetained}).
+     * judged by its marker ({@link #verifyRetained}). The context is computed only when a record carries a digest, so a
+     * fresh store is never judged on it.
      */
-    void verifyRetainedPreFinality(AppLedgerStore ledger, String chainId, byte[] heightOneContext,
+    void verifyRetainedPreFinality(AppLedgerStore ledger, String chainId, Supplier<byte[]> heightOneContext,
                                    long blockMaxBytes) {
         if (ledger.tipHeight() != 0) {
             return;
@@ -76,6 +78,7 @@ final class ConsensusProfileGuard {
         List<String> mismatched = new ArrayList<>();
         int withDigest = 0;
         int without = 0;
+        byte[] context = null;
         for (Map.Entry<String, byte[]> record : heightOneRecords(ledger).entrySet()) {
             byte[] digest;
             try {
@@ -88,7 +91,10 @@ final class ConsensusProfileGuard {
                 without++;
             } else {
                 withDigest++;
-                if (!Arrays.equals(digest, heightOneContext)) {
+                if (context == null) {
+                    context = heightOneContext.get();
+                }
+                if (!Arrays.equals(digest, context)) {
                     mismatched.add(record.getKey());
                 }
             }
