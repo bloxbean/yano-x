@@ -6,12 +6,12 @@
   "producer" : {
     "tool" : "yano-x-devtools",
     "version" : "0.1.0-pre6",
-    "jarSha256" : "17b6482fac4ed0f8ea8d1b55847a956518dd4dbdbe0dcb0ded1b042a6398d524",
+    "jarSha256" : "354b968ef3b11843447224b4cf8f19759b2ab16ab9a85d7d852312d751edbe9a",
     "linkedCompositeJarSha256" : "2fab34fc1fdc9d015b741c9a6a8d24b4244ee8db6a622737754d56814a18ff5d"
   },
   "host" : {
     "version" : "0.1.0-pre23-gossip-SNAPSHOT",
-    "coreApiJarSha256" : "e97610f74ba6995d1f1d997f43e076256b60382a2bdf0c5f8fa3203b6c5b9e07",
+    "coreApiJarSha256" : "d3368e4eacf6c94e75f4067aa690211364bf099377b24662e74514208ed163fa",
     "runtimeJarSha256" : "af66d85f3554f07a5d4aae416b01bc63fe2fa56672f115eabdefec9647604b54"
   },
   "authoringEnvironment" : "yano-x-binding-authoring-environment-v1",
@@ -49,8 +49,8 @@
   }, {
     "role" : "context",
     "state" : "read",
-    "bytes" : "1026",
-    "sha256" : "2b738697623c717a152335cc0b8667b2d3e2bd405cbbb8379bfd509bce17d6d9"
+    "bytes" : "1053",
+    "sha256" : "0f178f019cd924ed11aac64d48f078ae43fb7eca4e5147deaffb53d66e00cf26"
   }, {
     "role" : "fixture",
     "state" : "read",
@@ -60,7 +60,7 @@
     "role" : "priorResult",
     "state" : "read",
     "bytes" : "6570",
-    "sha256" : "af95aa59e8605b341efe2dc8caad220dec1e0dc72665c5e67cebbfe1c239ab6a"
+    "sha256" : "edc2af2b5edb091070c98aa5aabddb1ce455bcea2e8070943506c2f1e131d1c3"
   } ],
   "documentFormat" : "yaml",
   "result" : {
@@ -85,7 +85,7 @@
         "stateRootHex" : "0000000000000000000000000000000000000000000000000000000000000000",
         "pendingEffects" : "0"
       },
-      "executionIdentity" : "0058665a8390676bfe36b6985f276b24277558aa8e3005122e7745f5825319b0",
+      "executionIdentity" : "f5741a0e172b7108cc70e00037bb66af06917ea841ebd5c2472270aefc08fbf7",
       "assurance" : "execution-only; fixture inputs are not authenticated; no post-state root or finality claim",
       "postStateSha256" : "7f912d87be286e9503a5b2aff56ec45b2d4411459eff5b630507bef1e3e6a96c",
       "stateChangeCount" : 5,

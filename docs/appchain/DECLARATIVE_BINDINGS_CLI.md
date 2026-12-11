@@ -349,7 +349,8 @@ identity or an instruction to provision a chain:
     "effectsDefaultGate": "APP_FINAL",
     "effectsOutcomeCommitment": "PER_EFFECT",
     "effectsStrictReservedPrefix": true,
-    "effectResultSigners": []
+    "effectResultSigners": [],
+    "maxTtlSeconds": 3600
   },
   "membership": {
     "fromHeight": 0,
