@@ -254,6 +254,64 @@ class ProofRetentionFloorRuntimeTest {
         assertThat(StateProofPruningSettings.clampToRetentionFloor(0, OptionalLong.of(4))).isZero();
     }
 
+    /**
+     * A prune in flight when the runtime stops (scheduled or operator-requested, both run under a generation use):
+     * the ledger closes only after the prune leaves the backend, so the sweep and its watermark writes never touch a
+     * closed RocksDB; a prune requested once stopping has begun is refused. The prune is held under the backend's
+     * write lock, in its locked floor re-read, while stop runs.
+     */
+    @Test
+    void aPruneInFlightWhenTheRuntimeStopsFinishesBeforeTheLedgerCloses() throws Exception {
+        FlooredLog machine = new FlooredLog();
+        SimpleEventBus events = new SimpleEventBus();
+        AppLedgerRuntime runtime = runtime(machine, events, "stop-during-prune", Map.of());
+        java.util.concurrent.ExecutorService pruner = java.util.concurrent.Executors.newSingleThreadExecutor();
+        java.util.concurrent.CountDownLatch underLock = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.Future<Integer> prune = null;
+        try {
+            runtime.start();
+            submit(runtime, 7);
+            java.util.concurrent.atomic.AtomicInteger reads = new java.util.concurrent.atomic.AtomicInteger();
+            machine.racing = committedState -> {
+                if (reads.incrementAndGet() == 2) { // the re-read under the backend's write lock
+                    underLock.countDown();
+                    try {
+                        release.await(20, TimeUnit.SECONDS);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return OptionalLong.empty();
+            };
+            prune = pruner.submit(() -> runtime.pruneStateProofsBefore(6));
+            assertThat(underLock.await(20, TimeUnit.SECONDS)).isTrue();
+
+            runtime.stop();
+            java.util.concurrent.CompletableFuture<Void> shutdown = runtime.runtimeShutdownCompletion();
+            Thread.sleep(300);
+            assertThat(shutdown).as("the ledger stays open while the prune runs").isNotDone();
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> runtime.pruneStateProofsBefore(6))
+                    .as("no new prune once stopping").isInstanceOf(IllegalStateException.class);
+
+            release.countDown();
+            assertThat(prune.get(20, TimeUnit.SECONDS)).as("the sweep finished on an open store").isPositive();
+            shutdown.get(20, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+            if (prune != null) {
+                try {
+                    prune.get(20, TimeUnit.SECONDS); // never close under a running prune, even after a failure
+                } catch (Exception ignored) {
+                    // the assertion above reports it
+                }
+            }
+            pruner.shutdownNow();
+            runtime.close();
+            events.close();
+        }
+    }
+
     @Test
     void theDefaultNamesNoFloor() {
         assertThat(new OrderedLogStateMachine().proofRetentionFloor(null)).isEmpty();
