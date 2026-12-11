@@ -706,6 +706,7 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
         checkPinnedAnchor(all, anchorId);
         checkObserverType(all, bootstrapId, SHARD_BOOTSTRAP_OBSERVER_TYPE, true);
         parsed.checkObserver(all, bootstrapId, SHARD_BOOTSTRAP_OBSERVER_TYPE);
+        checkShardBootstrapObserver(all, bootstrapId);
         checkObserverType(all, exitModeId, EXIT_MODE_OBSERVER_TYPE, true);
         checkExitModeObserver(all, exitModeId);
         openVault.ifPresent(open -> {
@@ -1262,6 +1263,36 @@ record AssetPaymentsSettings(String chainId, int addressNetworkId, long networkM
             if (pinned != null && !pinned.equalsIgnoreCase(watched)) {
                 throw new IllegalArgumentException(observer + key + " must equal " + EXECUTOR + "exit-mode." + key
                         + ", the vault scripts' exit-mode thread (ADR-065 Q2)");
+            }
+        }
+    }
+
+    /** The shard pins a settling node's executor and the shard-bootstrap observer both carry for a dedicated vault. */
+    private static final List<String> SHARD_PINS = List.of("shard-policy-id", "shard-seed");
+
+    /**
+     * Gateway readiness gates: when this node settles, the shard-bootstrap observer whose facts open a dedicated vault's
+     * shard gate watches the shards the executor settles with: for each executor vault, the observer's vault of the
+     * same asset carries the same {@code shard-policy-id} and {@code shard-seed} (hex compared case-insensitively).
+     */
+    private static void checkShardBootstrapObserver(Map<String, String> all, String observerId) {
+        String observer = "observers." + observerId + ".vaults.";
+        Map<String, Integer> watched = new HashMap<>();
+        for (int index = 0; all.containsKey(observer + index + ".asset"); index++) {
+            watched.put(trimmed(all.get(observer + index + ".asset")), index);
+        }
+        for (int index = 0; all.containsKey(EXECUTOR + "vaults." + index + ".asset"); index++) {
+            String e = EXECUTOR + "vaults." + index + ".";
+            Integer own = watched.get(trimmed(all.get(e + "asset")));
+            if (own == null) continue; // checkObserver binds the observer's vaults to this genesis
+            for (String key : SHARD_PINS) {
+                String pinned = trimmed(all.get(e + key));
+                if (pinned == null) continue; // the executor refuses a vault without its shard pins
+                String seen = trimmed(all.get(observer + own + "." + key));
+                if (seen == null || !seen.equalsIgnoreCase(pinned)) {
+                    throw new IllegalArgumentException(observer + own + "." + key + " must equal " + e + key
+                            + ", the shards this node settles with (gateway readiness gates)");
+                }
             }
         }
     }

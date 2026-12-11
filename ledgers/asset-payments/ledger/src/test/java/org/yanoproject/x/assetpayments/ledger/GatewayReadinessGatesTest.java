@@ -237,6 +237,58 @@ class GatewayReadinessGatesTest {
 
     // ------------------------------------------------------------------ genesis
 
+    /** A settling node's executor vaults, each with the shard of {@code seeds[i]}, over the harness's domain. */
+    static Map<String, String> settling(String... seeds) {
+        Map<String, String> settings = PaymentsHarness.settings();
+        String e = AssetPaymentsSettings.EXECUTOR;
+        settings.put(e + "domain.address-network-id", "0");
+        settings.put(e + "domain.network-magic", String.valueOf(NETWORK_MAGIC));
+        settings.put(e + "domain.chain-id", CHAIN);
+        settings.put(e + "domain.genesis-id", GENESIS);
+        settings.put(e + "forced-inbox.policy-id", INBOX_POLICY);
+        settings.put(e + "exit-mode.policy-id", EXIT_POLICY);
+        settings.put(e + "exit-mode.script-hash", EXIT_SCRIPT);
+        String[][] vaults = {{"lovelace", java.util.HexFormat.of().formatHex(ADA_HASH), ADA_ADDRESS},
+                {USDM.toString(), java.util.HexFormat.of().formatHex(USDM_HASH), USDM_ADDRESS},
+                {EURC.toString(), java.util.HexFormat.of().formatHex(EURC_HASH), EURC_ADDRESS}};
+        for (int i = 0; i < vaults.length; i++) {
+            settings.put(e + "vaults." + i + ".asset", vaults[i][0]);
+            settings.put(e + "vaults." + i + ".script-hash", vaults[i][1]);
+            settings.put(e + "vaults." + i + ".address", vaults[i][2]);
+            settings.put(e + "vaults." + i + ".shard-policy-id", shardOf(seeds[i]));
+            settings.put(e + "vaults." + i + ".shard-seed", seeds[i]);
+            settings.put("observers." + BOOTSTRAP + ".vaults." + i + ".shard-policy-id", shardOf(seeds[i]));
+            settings.put("observers." + BOOTSTRAP + ".vaults." + i + ".shard-seed", seeds[i]);
+        }
+        return settings;
+    }
+
+    /** The shard script (its own policy) a seed derives, as the executor and the observer derive it. */
+    static String shardOf(String seed) {
+        String[] parts = seed.split("#");
+        return java.util.HexFormat.of().formatHex(org.yanoproject.x.assets.cardano.support.settlement.ShardBackend.JULC
+                .derive(java.util.HexFormat.of().parseHex(parts[0]), Long.parseLong(parts[1]), 0).scriptHash());
+    }
+
+    @Test
+    void theShardBootstrapObserverWatchesTheShardsTheExecutorSettlesWith() {
+        String[] seeds = {"a1".repeat(32) + "#0", "a2".repeat(32) + "#0", "a3".repeat(32) + "#1"};
+        assertThat(AssetPaymentsSettings.parse(CHAIN, settling(seeds))).isNotNull();
+        // An observer watching the shard derived from another seed is refused, by policy and by seed.
+        Map<String, String> otherShard = settling(seeds);
+        otherShard.put("observers." + BOOTSTRAP + ".vaults.1.shard-policy-id", shardOf("b2".repeat(32) + "#0"));
+        assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, otherShard))
+                .hasMessageContaining("vaults.1.shard-policy-id must equal");
+        Map<String, String> otherSeed = settling(seeds);
+        otherSeed.put("observers." + BOOTSTRAP + ".vaults.2.shard-seed", "a3".repeat(32) + "#0");
+        assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, otherSeed))
+                .hasMessageContaining("vaults.2.shard-seed must equal");
+        Map<String, String> unwatched = settling(seeds);
+        unwatched.remove("observers." + BOOTSTRAP + ".vaults.0.shard-seed");
+        assertThatThrownBy(() -> AssetPaymentsSettings.parse(CHAIN, unwatched))
+                .hasMessageContaining("vaults.0.shard-seed must equal");
+    }
+
     @Test
     void everyChainConfiguresTheReadinessObserversAndAMembershipView() {
         String m = "machines.asset-payments.";
