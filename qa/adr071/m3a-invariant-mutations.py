@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """ADR-071 M3a: each envelope-rule test must fail when its rule is removed (I6, I12, I13; T7, T8, T12).
 
-For every mutation: apply one source edit, run the named tests, record whether they failed, restore the file. A
-mutation whose tests still pass is reported as SURVIVED. Run from the repository root:
+The shared runner (mutation_runner.py) first runs every test selection unmutated, then applies each edit, runs its
+tests and restores the file. Only a failing-test result counts as KILLED; it exits nonzero unless every mutation is
+killed. Run from the repository root:
 
     python3 -I qa/adr071/m3a-invariant-mutations.py -PyanoVersion=... [other Gradle flags] > m3a-invariant-mutations.log
 
@@ -16,8 +17,10 @@ verdict; the follower's re-proposal check is mutated below.
 The recorded run is m3a-invariant-mutations.log.
 """
 import pathlib
-import subprocess
 import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from mutation_runner import run  # noqa: E402
 
 CORE = "framework/core/src/main/java/org/yanoproject/x/framework/runtime/appchain/"
 EXPIRY = CORE + "EnvelopeExpiry.java"
@@ -139,28 +142,5 @@ MUTATIONS = [
 ]
 
 
-def main():
-    flags = sys.argv[1:]
-    results = []
-    for invariant, name, path, old, new, tests in MUTATIONS:
-        file = pathlib.Path(path)
-        source = file.read_text()
-        if source.count(old) != 1:
-            raise SystemExit(f"{invariant} {name}: the rule matches {source.count(old)} times in {path}")
-        file.write_text(source.replace(old, new))
-        try:
-            command = ["./gradlew", *tests.split(), *flags, "--offline", "-q"]
-            run = subprocess.run(command, capture_output=True, text=True)
-            failed = run.returncode != 0
-            compiled = "Compilation failed" not in run.stderr and "error:" not in run.stderr
-        finally:
-            file.write_text(source)
-        verdict = "KILLED" if failed and compiled else "COMPILE-ERROR" if failed else "SURVIVED"
-        results.append((invariant, name, verdict, tests))
-        print(f"{invariant:4} {verdict:13} {name}  [{tests}]", flush=True)
-    survived = [r for r in results if r[2] != "KILLED"]
-    print(f"\n{len(results) - len(survived)} of {len(results)} mutations killed by their tests")
-
-
 if __name__ == "__main__":
-    main()
+    run(MUTATIONS)
