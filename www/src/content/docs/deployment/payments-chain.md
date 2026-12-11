@@ -9,9 +9,18 @@ editUrl: "https://github.com/bloxbean/yano-x/edit/main/docs/appchain/deployment/
 - **Before you start:** read [set up an application](/deployment/configure/); this page
   uses the same ceremony (`new`, `request`, `seal`, `join`, `start`) and only
   adds what a payments chain needs. Every operator needs the same extracted
-  Yano X JVM release, Java 25, `curl` and `jq`.
+  Yano X JVM release, Java 25, `curl` and `jq`. For Part B you also need a
+  source checkout of the same release (the payments client is not in the
+  distribution), Node 22 and npm.
 - **Outcome:** a live payments chain whose members agree, its settings in the
   right files, and a map of the user flows.
+
+> **What works today.** The CLI sets up the ledger, but not its Cardano
+> gateway (the vault scripts and settlement), which is still deployed by QA
+> tooling. On the chain you build in Part A, users can **register** and
+> nothing more: a deposit needs a deployed vault on L1, a transfer needs a
+> balance, and withdrawals are off. For the whole user flow today, use the
+> [DevKit gateway demo](#the-whole-user-flow-today-the-devkit-gateway-demo).
 
 Yano is pre-release. The payments ledger and its Cardano gateway are under
 active development; read the [production guide](/deployment/production/)
@@ -56,8 +65,10 @@ for what to use for it today.
 <!-- /illustration -->
 
 The commands below are a devnet with alice, bob and carol on one machine,
-node ports 13960–13962 and HTTP ports 7660–7662. On separate machines each
-operator uses their own host name and the default ports.
+each with their own node directory (`yano-node-alice`, `yano-node-bob`,
+`yano-node-carol`), node ports 13960–13962 and HTTP ports 7660–7662. On
+separate machines each operator uses their own host name, the default ports
+and the default node directory, `yano-node`.
 
 ### 1. Choose the settings
 
@@ -69,7 +80,7 @@ same values, and they are fixed at seal.
 |---|---|---|
 | `domain.address-network-id` | yes | `0` for a test network, `1` for mainnet |
 | `domain.network-magic` | yes | The Cardano network magic |
-| `domain.genesis-id` | yes | The intent domain's genesis id, 32 bytes as hex. With a gateway, the value the vault scripts are built with |
+| `domain.genesis-id` | yes | The intent domain's genesis id, 32 bytes as hex. With a gateway, the value the vault scripts are built with (below) |
 | `deposit-observer-id` | yes | The id of the deposit observer below |
 | `vaults.N.asset`, `vaults.N.script-hash`, `vaults.N.address` | yes, per vault | The fixed vault set, numbered from 0: the asset (`lovelace`, or policy id and asset name), the vault script's hash and its address |
 | `vaults.N.ticker`, `vaults.N.decimals` | no | Display only |
@@ -81,6 +92,25 @@ type `asset-vault-deposit-v1` under `observers.<id>.`, with the same `domain.*`
 values as the ledger, the chain id as `domain.chain-id`, and the same vaults.
 The ledger refuses to start if the observer describes a different domain or
 vault set.
+
+**Where the vault values come from.** `<domain-genesis-id>`,
+`<vault-script-hash>` and `<vault-address>` in the draft below describe the
+Cardano gateway:
+
+- `vaults.N.address` must be the canonical enterprise script address of
+  `vaults.N.script-hash` on the chain's network (bech32 `addr_test1w…` on a
+  test network, `addr1w…` on mainnet); the deposit observer refuses any other
+  address.
+- With a deployed gateway, the deployment derives all three. In the DevKit
+  gateway demo they are in `$RUN/gw/deploy.properties` as `chain-genesis-id`,
+  `vault.N.script-hash` and `vault.N.address`.
+- To rehearse the ceremony without a gateway, any 32-byte hex id and any
+  28-byte script hash with its matching test-network script address let the
+  chain start and register accounts.
+
+> **Warning.** ADA sent to a made-up script address can never be spent: no
+> script with that hash exists to unlock it. Never deposit to a rehearsal
+> vault address, on any network.
 
 The settings for the users' side of a full deployment, such as the payments
 domain API, are in the
@@ -129,12 +159,17 @@ not exceed it.
 
 ```bash
 ./yano.sh appchain request paydemo.draft.yaml --name alice --host 127.0.0.1 \
-  --node-port 13960 --http-port 7660 --node-dir yano-node --yes
+  --node-port 13960 --http-port 7660 --node-dir yano-node-alice --yes
+./yano.sh appchain request paydemo.draft.yaml --name bob --host 127.0.0.1 \
+  --node-port 13961 --http-port 7661 --node-dir yano-node-bob --yes
+./yano.sh appchain request paydemo.draft.yaml --name carol --host 127.0.0.1 \
+  --node-port 13962 --http-port 7662 --node-dir yano-node-carol --yes
 ```
 
-Bob and carol do the same with their own name and ports, and send their
-`<name>.member` card to the coordinator. The private key stays in
-`yano-node/secrets/`.
+Each operator sends their `<name>.member` card to the coordinator. A node
+directory belongs to one operator: `request` refuses a directory that already
+uses another operator's name. The private key stays in the node directory's
+`secrets/`.
 
 ### 4. The coordinator seals
 
@@ -181,12 +216,17 @@ their key id. Then each operator joins, in a script with the compared
 fingerprint:
 
 ```bash
-./yano.sh appchain join paydemo.chain \
-  --expect-fingerprint a6eb-e2c2-a892-48ed-a1b5-2ad3-41b4-6a02 \
-  --node-dir yano-node --yes
+for op in alice bob carol; do
+  ./yano.sh appchain join paydemo.chain \
+    --expect-fingerprint a6eb-e2c2-a892-48ed-a1b5-2ad3-41b4-6a02 \
+    --node-dir yano-node-$op --yes
+done
 ```
 
-> **✓ You should see** `✓ Joined paydemo (a6eb-e2c2-…) in …/yano-node`.
+On separate machines each operator runs only their own `join`.
+
+> **✓ You should see** `✓ Joined paydemo (a6eb-e2c2-…) in …/yano-node-alice`,
+> and the same for bob and carol.
 
 `join` writes the node's configuration:
 
@@ -227,7 +267,9 @@ For measured throughput and node sizes, see
 Each operator starts their node; on a devnet, the lead (alice) first:
 
 ```bash
-./yano.sh appchain start --node-dir yano-node --timeout 240
+./yano.sh appchain start --node-dir yano-node-alice --timeout 240
+./yano.sh appchain start --node-dir yano-node-bob --timeout 240
+./yano.sh appchain start --node-dir yano-node-carol --timeout 240
 ```
 
 > **✓ You should see** `✓ Created this application's Cardano devnet (you are the
@@ -237,7 +279,7 @@ Each operator starts their node; on a devnet, the lead (alice) first:
 Wait until the application is live:
 
 ```bash
-./yano.sh appchain status paydemo --node-dir yano-node --wait live --timeout 300
+./yano.sh appchain status paydemo --node-dir yano-node-alice --wait live --timeout 300
 ```
 
 > **✓ You should see**
@@ -250,13 +292,11 @@ Wait until the application is live:
 > ```
 
 Check that every member has the same height and state root, through each
-member's own node. Read your node's API key without printing it, as in
-[set up an application](/deployment/configure/#7-send-a-message-and-see-it-final):
+member's own node:
 
 ```bash
-API_KEY=$(cat yano-node/secrets/api.key)
 for port in 7660 7661 7662; do
-  curl -fsS -H "X-API-Key: $API_KEY" "http://127.0.0.1:$port/api/v1/app-chain/chains/pay/status" \
+  curl -fsS "http://127.0.0.1:$port/api/v1/app-chain/chains/pay/status" \
     | jq -c '{tipHeight, stateRoot, poolSize}'
 done
 ```
@@ -267,12 +307,22 @@ Read the ledger's own view of its settings, vaults and data-availability mode
 from the payments domain API:
 
 ```bash
-curl -fsS -H "X-API-Key: $API_KEY" \
-  http://127.0.0.1:7660/api/v1/plugins/org.yanoproject.x.asset-payments/chains/pay/payments/info | jq .
+curl -fsS http://127.0.0.1:7660/api/v1/plugins/org.yanoproject.x.asset-payments/chains/pay/payments/info | jq .
 ```
 
-A chain made this way credits deposits at the configured vault addresses. It
-cannot pay withdrawals until the Cardano gateway is deployed (next section).
+**Which calls need the API key.** A node set up with `join` has an API key
+(`<node-dir>/secrets/api.key`) but leaves broad API authentication off. Reads,
+such as the chain status and the payments domain API, and message submissions
+are then public, and the node ignores the `X-API-Key` header on them.
+Privileged operations, such as the admin API (pause, resume, force-anchor,
+members) and the effect operations, need the node's full key in `X-API-Key`.
+Read it without printing it: `API_KEY=$(cat yano-node-alice/secrets/api.key)`.
+With `yano.app-chain.api.auth.enabled: true` every call needs a key (user
+guide §12).
+
+A chain made this way records deposits only at the configured vault
+addresses, and cannot pay withdrawals until the Cardano gateway is deployed
+(next section).
 
 ### The Cardano gateway: not a CLI step yet
 
@@ -290,9 +340,11 @@ What to use today:
 
 - **To see the whole lifecycle** (register, deposit, pay, withdraw to `PAID`):
   the [DevKit gateway demo](https://github.com/bloxbean/yano-x/blob/main/qa/harness/asset-gateway/DEVKIT_DEMO.md),
-  `qa/harness/asset-gateway/devkit-demo.sh`. It deploys every script on a Yaci
-  DevKit devnet and starts three members in the topology above. It is for QA
-  and demonstrations only: every key in it is a fixed, public devnet key.
+  `qa/harness/asset-gateway/devkit-demo.sh`; see
+  [the whole user flow today](#the-whole-user-flow-today-the-devkit-gateway-demo).
+  It deploys every script on a Yaci DevKit devnet and starts three members in
+  the topology above. It is for QA and demonstrations only: every key in it
+  is a fixed, public devnet key.
 - **To learn the settings** of settlement, `Accept`, exit relaying and the
   forced inbox: the
   [asset gateway plugin README](https://github.com/bloxbean/yano-x/blob/main/capabilities/asset-gateway-cardano/README.md).
@@ -301,11 +353,17 @@ What to use today:
 
 ## Part B: users
 
+> **On the chain from Part A, only Register works.** A deposit needs a
+> deployed gateway vault on L1, which is still harness-only; a transfer then
+> needs a balance; and withdrawals are off. For the whole flow (deposit,
+> transfer, withdraw or exit), use
+> [the DevKit gateway demo](#the-whole-user-flow-today-the-devkit-gateway-demo).
+
 Users never run a node. They use a Cardano wallet that supports CIP-30
 `signData` and the
 [payments reference client](https://github.com/bloxbean/yano-x/blob/main/examples/payments-client/README.md), a
-web app that talks to one member's node. Run it from a source checkout against
-a member's HTTP port (Node 22):
+web app that talks to one member's node. Run it from a source checkout of the
+same release (Node 22 and npm) against a member's HTTP port:
 
 ```bash
 cd examples/payments-client
@@ -313,10 +371,32 @@ npm ci --legacy-peer-deps
 PAYMENTS_NODE_URL=http://127.0.0.1:7660 npm run dev   # http://localhost:5174
 ```
 
+The dev server exits if port 5174 is already in use; choose another with
+`PAYMENTS_CLIENT_PORT`, for example `PAYMENTS_CLIENT_PORT=5175`.
+
 The wallet must be on the chain's Cardano network: the client refuses a
-wallet whose network id differs from `domain.address-network-id`. With the
-DevKit gateway demo, open the client with
-`?devkit=http://localhost:10000/wallet-sdk.js` to use DevKit's browser wallet.
+wallet whose network id differs from `domain.address-network-id`. Registering
+needs only a `signData` signature, so on a test network any CIP-30 wallet on
+network id 0 can register, including DevKit's browser wallet
+(`?devkit=http://localhost:10000/wallet-sdk.js` on the dev server's URL).
+
+### The whole user flow today: the DevKit gateway demo
+
+The [DevKit gateway demo](https://github.com/bloxbean/yano-x/blob/main/qa/harness/asset-gateway/DEVKIT_DEMO.md)
+deploys the vault scripts, threads and settlement on a running Yaci DevKit
+and starts three members on fixed ports: HTTP 7480–7482 and node-to-node
+13750–13752. From a source checkout, with an unpacked distribution:
+
+```bash
+export DIST=<unpacked yano-x-jvm directory> RUN=/tmp/gw-demo
+qa/harness/asset-gateway/devkit-demo.sh start
+cd examples/payments-client
+PAYMENTS_NODE_URL=http://localhost:7480 PAYMENTS_CLIENT_PORT=5185 npm run dev -- --strictPort
+```
+
+Open `http://localhost:5185/?devkit=http://localhost:10000/wallet-sdk.js`,
+connect DevKit's wallet, and follow the steps below. The demo is for QA and
+demonstrations only: every key in it is a fixed, public devnet key.
 
 <!-- illustration: payments-deposit -->
 1. **Register.** Connect the wallet and register. The wallet signs a register

@@ -27,7 +27,8 @@ export default {
     {
       id: 'exitapp', label: 'Exit app', sub: 'anyone can host it', kind: 'client',
       detail: 'Builds a user\'s exit transactions from L1 and from proofs saved earlier or published by the '
-        + 'stores. It holds no key and keeps working when every operator node is gone.',
+        + 'stores; the user\'s wallet signs them and they go to L1. It holds no key and keeps working when every '
+        + 'operator node is gone.',
     },
     {
       id: 'a', label: 'Member A', sub: 'proposer, anchor leader', kind: 'leader',
@@ -65,11 +66,12 @@ export default {
     { from: 'c', to: 'l1', label: 'Settle' },
     { from: 'ledger', to: 'stores' },
     { from: 'stores', to: 'exitapp', label: 'proofs', style: 'dashed' },
+    { from: 'exitapp', to: 'l1', label: 'user exits' },
   ],
   layouts: {
     wide: {
       width: 760,
-      height: 328,
+      height: 344,
       zones: {
         ledger: [216, 20, 280, 280],
       },
@@ -93,7 +95,9 @@ export default {
           via: [[544, 244], [544, 120]], labelAt: [512, 234] },
         'ledger->stores': { fromSide: 'r', toSide: 'l', fromAt: [496, 256], toAt: [568, 256] },
         'stores->exitapp': { fromSide: 'b', toSide: 'b', fromAt: [656, 284], toAt: [104, 284],
-          via: [[656, 316], [104, 316]], labelAt: [376, 316] },
+          via: [[656, 308], [104, 308]], labelAt: [300, 308] },
+        'exitapp->l1': { fromSide: 'b', toSide: 'r', fromAt: [48, 284], toAt: [744, 92],
+          via: [[48, 330], [752, 330], [752, 92]], labelAt: [520, 330] },
       },
     },
   },
