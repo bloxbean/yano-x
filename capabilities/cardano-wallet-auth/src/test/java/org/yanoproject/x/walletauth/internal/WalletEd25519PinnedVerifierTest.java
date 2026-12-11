@@ -26,6 +26,9 @@ class WalletEd25519PinnedVerifierTest {
             assertThat(WalletEd25519.verify(forged, message, publicKey)).isFalse();
             CryptoConfiguration.INSTANCE.setEd25519Verifier((sig, msg, key) -> false);
             assertThat(WalletEd25519.verify(signature, message, publicKey)).isTrue();
+            assertThat(WalletEd25519.verifyUncached(forged, message, publicKey)).isFalse();
+            CryptoConfiguration.INSTANCE.setEd25519Verifier((sig, msg, key) -> true);
+            assertThat(WalletEd25519.verifyUncached(forged, message, publicKey)).isFalse();
         } finally {
             CryptoConfiguration.INSTANCE.setEd25519Verifier(global);
         }

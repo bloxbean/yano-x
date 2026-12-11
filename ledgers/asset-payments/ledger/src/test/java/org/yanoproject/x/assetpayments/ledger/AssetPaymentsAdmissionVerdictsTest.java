@@ -17,9 +17,7 @@ import org.yanoproject.x.walletauth.internal.WalletEd25519;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -127,8 +125,8 @@ class AssetPaymentsAdmissionVerdictsTest {
         return result.isAccepted() ? "" : result.reason();
     }
 
-    /** The intent admission as two separate checks, each verifying on its own: the structural check, then the kernel. */
-    AdmissionResult withoutScope(AppMessage message, long tipTimestamp) {
+    /** The intent admission as two separate calls: the structural check, then the kernel. */
+    AdmissionResult asSeparateChecks(AppMessage message, long tipTimestamp) {
         AssetPaymentsStateMachine machine = (AssetPaymentsStateMachine) ledger.machine;
         AdmissionResult structural = machine.validate(message);
         if (!structural.isAccepted()) return structural;
@@ -140,34 +138,32 @@ class AssetPaymentsAdmissionVerdictsTest {
     }
 
     @Test
-    void refusalCodesAreTheSameWithAndWithoutTheScope() {
+    void refusalCodesAreTheSameAsTheSeparateChecks() {
         for (Case c : cases()) {
             assertThat(code(admit(c.message(), c.tipTimestamp()))).as(c.name()).isEqualTo(c.code());
-            assertThat(code(withoutScope(c.message(), c.tipTimestamp()))).as(c.name() + " without the scope")
+            assertThat(code(asSeparateChecks(c.message(), c.tipTimestamp()))).as(c.name() + " as separate checks")
                     .isEqualTo(c.code());
         }
     }
 
     /**
-     * Counts the signatures admission computes, with no scope but the one admission itself opens: a lookup map of
-     * outcomes computed ahead that knows none is consulted once per signature the scope has not seen yet, right before
-     * that signature is verified. Without admission's scope every check consults it, so an owner intent counts two.
+     * Counts the signatures admission computes, with a verifier and a memory of the test's own: each distinct signature
+     * once, however many of admission's rules check it, and none when the same message is admitted again.
      */
     @Test
     void admissionVerifiesEachSignatureOnce() {
         for (Case c : cases()) {
             AtomicInteger checks = new AtomicInteger();
-            Map<WalletEd25519.Check, Boolean> nothingAhead = new HashMap<>() {
-                @Override
-                public Boolean get(Object key) {
-                    checks.incrementAndGet();
-                    return null;
-                }
-            };
-            AdmissionResult[] result = new AdmissionResult[1];
-            WalletEd25519.withOutcomes(nothingAhead, () -> result[0] = admit(c.message(), c.tipTimestamp()));
-            assertThat(code(result[0])).as(c.name()).isEqualTo(c.code());
-            assertThat(checks.get()).as(c.name()).isEqualTo(expectedChecks(c));
+            WalletEd25519.withVerifier((signature, bytes, key) -> {
+                checks.incrementAndGet();
+                return WalletEd25519.verifyUncached(signature, bytes, key);
+            }, () -> {
+                assertThat(code(admit(c.message(), c.tipTimestamp()))).as(c.name()).isEqualTo(c.code());
+                assertThat(checks.get()).as(c.name()).isEqualTo(expectedChecks(c));
+                assertThat(code(admit(c.message(), c.tipTimestamp()))).as(c.name()).isEqualTo(c.code());
+                assertThat(checks.get()).as(c.name() + " again").isEqualTo(expectedChecks(c));
+                return null;
+            });
         }
     }
 
@@ -176,14 +172,15 @@ class AssetPaymentsAdmissionVerdictsTest {
         for (Case c : cases()) {
             if (!c.code().isEmpty()) continue;
             // Every check throws: the intent is refused exactly as one whose signature does not verify
-            // ("bad owner signature"), and as admission without the scope refuses it when its check throws.
-            AdmissionResult failing = WalletEd25519.verifyingEachOnce(() -> admit(c.message(), c.tipTimestamp()),
-                    (signature, bytes, key) -> {
-                        throw new IllegalStateException("verifier unavailable");
-                    });
+            // ("bad owner signature"), as the separate checks refuse it when their check throws.
+            AdmissionResult failing = WalletEd25519.withVerifier((signature, bytes, key) -> {
+                throw new IllegalStateException("verifier unavailable");
+            }, () -> admit(c.message(), c.tipTimestamp()));
             // validate() checks an owner or rotation signature itself; a session signature is checked by authorize.
             assertThat(code(failing)).as(c.name())
                     .isEqualTo(c.name().startsWith("session") ? "UNAUTHENTICATED" : "INVALID_INTENT");
+            // Nothing was kept: the intent is admitted once the verifier answers.
+            assertThat(code(admit(c.message(), c.tipTimestamp()))).as(c.name()).isEmpty();
         }
     }
 }

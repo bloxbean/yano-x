@@ -286,9 +286,11 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
     /**
      * Decides one authenticated intent at {@code context}'s height and block time against {@code state}; a
      * {@link StagedStore.StoreFailure} escapes. An approved plan consumes only the intent's single-use marker
-     * ({@code used/<IntentId>}): the pruning queue's entry and metadata are ordinary mutations, so two intents in one
-     * composite cascade never conflict over the shared queue keys. The replay check reads only that marker (ADR-059
-     * D14, r28): a marker is deleted only once every later block refuses the intent as expired.
+     * ({@code used/<IntentId>}): in a composite the pruning queue's entry and metadata are ordinary mutations, so two
+     * intents in one cascade never conflict over the shared queue keys. The standalone driver's plan holds the marker
+     * alone: the driver appends the queue entry at merge, against the live queue ({@link #appendUsed}, ADR-067
+     * D13). The replay check reads only that marker (ADR-059 D14, r28): a marker is deleted only once every later
+     * block refuses the intent as expired.
      */
     private Decided decideIntent(TransitionContext context, WalletAuthorizer.Authorized authorized,
                                  AssetAccounts.Store state) {
@@ -336,7 +338,8 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
 
     /**
      * The standalone record of a business refusal (059-D14 "Receipts"): the single-use marker, as writes over
-     * {@code state}. Its receipt is {@link #refusalReceipt}, emitted once these writes are final.
+     * {@code state}; the driver appends its queue entry at merge ({@link #appendUsed}). Its receipt is
+     * {@link #refusalReceipt}, emitted once these writes are final.
      */
     List<StateMutation> refusal(Decided decided, AssetAccounts.Store state) {
         if (decided.disposition() != Disposition.REFUSED) throw new IllegalArgumentException("not a refusal");
@@ -713,8 +716,24 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
         return ids;
     }
 
+    /**
+     * The intent's single-use marker; in a composite also its pruning-queue entry. The standalone driver appends the
+     * entry itself, at merge (ADR-067 D13): the marker and the entry together are the bytes this wrote before.
+     */
     private void markUsed(AssetAccounts.Store state, Hash32 intentId, long notAfterMs) {
         state.put(AssetPaymentsContract.usedKey(intentId), PaymentsRecords.encodeU64s(notAfterMs));
+        if (componentMode) {
+            appendUsed(state, intentId, notAfterMs);
+        }
+    }
+
+    /**
+     * ADR-067 D13 (P9): appends {@code intentId} to the used-intent pruning queue in {@code state}: the entry at the
+     * queue's tail and the advanced metadata. The standalone driver calls it when it merges an intent, against the
+     * live queue, in block order, so no intent's decision reads the queue. A tail that cannot advance (at
+     * {@link Long#MAX_VALUE}) throws, and the driver drops the intent whole, as a failing decision did before.
+     */
+    static void appendUsed(AssetAccounts.Store state, Hash32 intentId, long notAfterMs) {
         long[] meta = state.get(AssetPaymentsContract.usedQueueMetaKey())
                 .map(bytes -> PaymentsRecords.decodeU64s(bytes, 2)).orElse(new long[] {0, 0});
         state.put(AssetPaymentsContract.usedQueueKey(meta[1]),

@@ -4,24 +4,32 @@ import com.bloxbean.cardano.client.crypto.api.SigningProvider;
 import com.bloxbean.cardano.client.crypto.api.impl.BouncyCastleEd25519Verifier;
 import com.bloxbean.cardano.client.crypto.api.impl.EdDSASigningProvider;
 
-import java.util.Arrays;
-import java.util.HashMap;
-import java.util.Map;
+import java.util.Objects;
 import java.util.function.Supplier;
 
 /**
- * The pinned Ed25519 acceptance rule for wallet and session signatures (ADR-059 D13 §1), the same
- * rule as {@code RoleWorkflowEd25519}. One pinned verifier, CCL's {@link BouncyCastleEd25519Verifier},
- * decides it; it is not read from CCL's global configuration. Under CCL's default configuration its
- * acceptance is the same as the earlier two-verifier profile, which the differential test in this
- * module's tests checks. Every node runs the same rule, so verification is deterministic.
+ * The pinned Ed25519 acceptance rule for wallet and session signatures (ADR-059 D13 §1), the same rule as
+ * {@code RoleWorkflowEd25519}. One pinned verifier, CCL's {@link BouncyCastleEd25519Verifier}, decides it; it is not
+ * read from CCL's global configuration. Under CCL's default configuration its acceptance is the same as the earlier
+ * two-verifier profile, which the differential test in this module's tests checks. Every node runs the same rule, so
+ * verification is deterministic.
+ *
+ * <p>The rule is a pure function of the signature, message and key bytes, so a node verifies each signature once: the
+ * verdicts the pinned verifier returns are kept in a bounded node-local memory ({@link SignatureVerdicts}) and answer
+ * every later check of exactly the same bytes, whether at submission, in the proposer's admission, ahead of a block's
+ * ordered rules (WalletSignatureBatch) or in those rules. A verifier exception is no verdict and is never kept.</p>
  */
 public final class WalletEd25519 {
+    /** The most verdicts the node keeps (each about 120 bytes); a forgotten one is computed again if asked. */
+    static final int VERDICT_CAPACITY = 1 << 16;
+
     private static final SigningProvider ED25519 = new EdDSASigningProvider(new BouncyCastleEd25519Verifier());
-    /** Outcomes of this rule computed ahead of the ordered checks, visible to {@link #verify} on the bound thread. */
-    private static final ScopedValue<Map<Check, Boolean>> AHEAD = ScopedValue.newInstance();
-    /** Verdicts already computed inside {@link #verifyingEachOnce}, for the rest of that scope on the bound thread. */
-    private static final ScopedValue<Memo> MEMO = ScopedValue.newInstance();
+    private static final Verifier PINNED = ED25519::verify;
+    private static final SignatureVerdicts VERDICTS = new SignatureVerdicts(VERDICT_CAPACITY);
+    /** A verifier and a memory (or none) of a test's own, in place of the node's, on the binding thread only. */
+    private static final ScopedValue<Verdicts> TEST_SCOPE = ScopedValue.newInstance();
+    /** Told, on the binding thread, when {@link #verify} turns a verifier exception into a rejection (ADR-067 D4). */
+    private static final ScopedValue<Runnable> ABSORBED_FAILURES = ScopedValue.newInstance();
 
     /** One check of the rule; an exception is no verdict. */
     @FunctionalInterface
@@ -29,32 +37,11 @@ public final class WalletEd25519 {
         boolean verify(byte[] signature, byte[] message, byte[] publicKey);
     }
 
-    private record Memo(Map<Check, Boolean> verdicts, Verifier verifier) {
-    }
-
-    /**
-     * One signature check, compared by the contents of its three byte arrays. Its order (lexicographic over the
-     * signature, then the message, then the key) is consistent with {@code equals}, so a hash map holding checks
-     * whose hashes collide stays logarithmic per lookup.
-     */
-    public record Check(byte[] signature, byte[] message, byte[] publicKey) implements Comparable<Check> {
-        @Override
-        public int compareTo(Check other) {
-            int bySignature = Arrays.compare(signature, other.signature);
-            if (bySignature != 0) return bySignature;
-            int byMessage = Arrays.compare(message, other.message);
-            return byMessage != 0 ? byMessage : Arrays.compare(publicKey, other.publicKey);
-        }
-
-        @Override
-        public boolean equals(Object other) {
-            return other instanceof Check check && Arrays.equals(signature, check.signature)
-                    && Arrays.equals(message, check.message) && Arrays.equals(publicKey, check.publicKey);
-        }
-
-        @Override
-        public int hashCode() {
-            return 31 * (31 * Arrays.hashCode(signature) + Arrays.hashCode(message)) + Arrays.hashCode(publicKey);
+    /** A test's verifier; {@code memory} null computes every check; only {@code owner} uses it. */
+    private record Verdicts(SignatureVerdicts memory, Verifier verifier, Thread owner) {
+        boolean verify(byte[] signature, byte[] message, byte[] publicKey) {
+            return memory == null ? verifier.verify(signature, message, publicKey)
+                    : memory.verify(signature, message, publicKey, verifier);
         }
     }
 
@@ -62,92 +49,93 @@ public final class WalletEd25519 {
     }
 
     /**
-     * Whether the rule accepts the signature. Inside {@link #withOutcomes} an outcome computed ahead for exactly these
-     * bytes is returned instead of computing it again; it is the same outcome, because the rule is a pure function of
-     * the bytes. Inside {@link #verifyingEachOnce} a verdict computed earlier in the scope for exactly these bytes is
-     * returned the same way.
+     * Whether the rule accepts the signature; a verifier exception counts as a rejection, and is reported to the
+     * listener {@link #reportingAbsorbedFailures} bound on this thread, if any.
      */
     public static boolean verify(byte[] signature, byte[] message, byte[] publicKey) {
-        if (signature == null || signature.length != 64 || message == null
-                || publicKey == null || publicKey.length != 32) {
-            return false;
-        }
-        if (MEMO.isBound()) {
-            Memo memo = MEMO.get();
-            // One snapshot of the bytes is both the key and what is verified, so a verdict is only ever kept under
-            // the bytes it was computed on, whatever the caller does with its arrays.
-            Check snapshot = new Check(signature.clone(), message.clone(), publicKey.clone());
-            Boolean known = memo.verdicts().get(snapshot);
-            if (known != null) return known;
-            Boolean ahead = AHEAD.isBound() ? AHEAD.get().get(snapshot) : null;
-            boolean verdict;
-            if (ahead != null) {
-                verdict = ahead;
-            } else {
-                try {
-                    verdict = memo.verifier().verify(snapshot.signature().clone(), snapshot.message().clone(),
-                            snapshot.publicKey().clone());
-                } catch (Exception | LinkageError failure) {
-                    return false; // as verifyNow; no verdict, so nothing is kept and a later check computes again
-                }
-            }
-            memo.verdicts().put(snapshot, verdict);
-            return verdict;
-        }
-        if (AHEAD.isBound()) {
-            Boolean ahead = AHEAD.get().get(new Check(signature, message, publicKey));
-            if (ahead != null) return ahead;
-        }
-        return verifyNow(signature, message, publicKey);
-    }
-
-    /**
-     * Runs {@code action} on this thread so that each signature {@link #verify} is asked about is verified once: a
-     * verdict, once returned, answers every later check of exactly the same bytes in the scope. Only returned verdicts
-     * are kept, never an exception. Whatever {@code action} throws propagates unchanged. Inside an enclosing scope the
-     * enclosing verdicts are used.
-     */
-    public static <T> T verifyingEachOnce(Supplier<T> action) {
-        return verifyingEachOnce(action, WalletEd25519::verifyOrThrow);
-    }
-
-    /**
-     * {@link #verifyingEachOnce(Supplier)} with each check computed by {@code verifier}. This seam exists for tests
-     * only. Inside an enclosing scope the enclosing scope's verifier and verdicts are used, and {@code verifier} is
-     * ignored.
-     */
-    public static <T> T verifyingEachOnce(Supplier<T> action, Verifier verifier) {
-        if (MEMO.isBound()) return action.get();
-        return ScopedValue.where(MEMO, new Memo(new HashMap<>(), verifier)).call(action::get);
-    }
-
-    /**
-     * Runs {@code action} on this thread with {@code outcomes} (each a verdict {@link #verifyOrThrow} returned for its
-     * check) visible to {@link #verify}. The map must not change while {@code action} runs.
-     */
-    public static void withOutcomes(Map<Check, Boolean> outcomes, Runnable action) {
-        ScopedValue.where(AHEAD, outcomes).run(action);
-    }
-
-    /** {@link #verify}, never answered from outcomes computed ahead. */
-    public static boolean verifyNow(byte[] signature, byte[] message, byte[] publicKey) {
         try {
             return verifyOrThrow(signature, message, publicKey);
         } catch (Exception | LinkageError failure) {
+            if (ABSORBED_FAILURES.isBound()) {
+                ABSORBED_FAILURES.get().run();
+            }
             return false;
         }
     }
 
     /**
-     * {@link #verifyNow}, except that an exception from the verifier propagates instead of counting as a rejection.
-     * Only a verdict this returns may be reused by {@link #withOutcomes}: an exception is no verdict on the bytes.
+     * Runs {@code action} on this thread with {@code listener} told each time {@link #verify} turns a verifier
+     * exception into a rejection there. Only this thread reports: no other thread, nor a child thread that inherits
+     * the binding through a structured scope, calls {@code listener} (see {@code VerifierFailures}).
+     */
+    public static <T> T reportingAbsorbedFailures(Runnable listener, Supplier<T> action) {
+        Objects.requireNonNull(listener, "listener");
+        Thread owner = Thread.currentThread();
+        Runnable onOwner = () -> {
+            if (Thread.currentThread() == owner) {
+                listener.run();
+            }
+        };
+        return ScopedValue.where(ABSORBED_FAILURES, onOwner).call(action::get);
+    }
+
+    /**
+     * {@link #verify}, except that an exception from the verifier propagates instead of counting as a rejection. A
+     * verdict computed for exactly these bytes before is returned without computing it again.
      */
     public static boolean verifyOrThrow(byte[] signature, byte[] message, byte[] publicKey) {
         if (signature == null || signature.length != 64 || message == null
                 || publicKey == null || publicKey.length != 32) {
             return false;
         }
-        return ED25519.verify(signature.clone(), message.clone(), publicKey.clone());
+        // One snapshot of the bytes is both the key and what is verified, so a verdict is only ever kept under the
+        // bytes it was computed on, whatever the caller does with its arrays.
+        byte[] signatureCopy = signature.clone();
+        byte[] messageCopy = message.clone();
+        byte[] keyCopy = publicKey.clone();
+        if (TEST_SCOPE.isBound() && TEST_SCOPE.get().owner() == Thread.currentThread()) {
+            // A scope's binding is inherited by structured child threads; only the binding thread uses it.
+            return TEST_SCOPE.get().verify(signatureCopy, messageCopy, keyCopy);
+        }
+        return VERDICTS.verify(signatureCopy, messageCopy, keyCopy, PINNED);
+    }
+
+    /** How many verdicts the pinned verifier has computed for the node's memory; for tests and diagnostics. */
+    public static long computedVerdicts() {
+        return VERDICTS.computed();
+    }
+
+    /**
+     * Runs {@code action} on this thread with each check computed by {@code verifier} and kept in a fresh memory of
+     * its own, instead of the node's. This seam exists for tests only; every other thread, a child thread that
+     * inherits the binding included, keeps using the node's.
+     */
+    public static <T> T withVerifier(Verifier verifier, Supplier<T> action) {
+        return within(new Verdicts(new SignatureVerdicts(VERDICT_CAPACITY), verifier, Thread.currentThread()), action);
+    }
+
+    /**
+     * {@link #withVerifier}, with no memory at all: {@code verifier} computes every check on this thread. A baseline
+     * for tests that compare an outcome with the memory against one without it.
+     */
+    public static <T> T withVerifierUncached(Verifier verifier, Supplier<T> action) {
+        return within(new Verdicts(null, verifier, Thread.currentThread()), action);
+    }
+
+    private static <T> T within(Verdicts verdicts, Supplier<T> action) {
+        return ScopedValue.where(TEST_SCOPE, verdicts).call(action::get);
+    }
+
+    /**
+     * {@link #verifyOrThrow} by the pinned verifier alone, never answered from or kept in the node's memory. For tests
+     * and benchmarks; production code calls {@link #verify} or {@link #verifyOrThrow}.
+     */
+    public static boolean verifyUncached(byte[] signature, byte[] message, byte[] publicKey) {
+        if (signature == null || signature.length != 64 || message == null
+                || publicKey == null || publicKey.length != 32) {
+            return false;
+        }
+        return PINNED.verify(signature.clone(), message.clone(), publicKey.clone());
     }
 
     public static byte[] sign(byte[] message, byte[] privateSeed) {

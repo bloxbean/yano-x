@@ -1111,7 +1111,7 @@ yano:
 |---|---|
 | `0` (default) | Today's serial code. The MPF state flush applies a block's writes one key at a time, and nothing is read ahead. |
 | `1` | The parallel code paths run on the block's own thread only. |
-| `n > 1` | The MPF flush updates the state trie's 16 top-level subtrees on a pool of `n - 1` worker threads plus the block's own thread. While a block runs, the pool's workers also read ahead the state keys the state machine says it will read (the payments ledger names each intent's accounts, balances, grant and used marker), so the machine finds them in memory. Values above the host's processor count are capped at it. |
+| `n > 1` | The MPF flush updates the state trie's 16 top-level subtrees on a pool of `n - 1` worker threads plus the block's own thread. While a block runs, the pool's workers also read ahead the state keys the state machine says it will read (the payments ledger names each intent's accounts, balances, grant and used marker), so the machine finds them in memory. A proposer with at least 64 candidates computes their topic and state-machine admission verdicts on the same pool before it selects them in order. Values above the host's processor count are capped at it. |
 
 The setting is node-local. It is in no digest (consensus profile, settings,
 capability manifest, genesis), it changes no state root, proof or block, and
@@ -1127,22 +1127,35 @@ each, so `threads: 5` keeps a node inside its share. Roll a new value out to
 a minority of members first, and use `threads: 0` to go back.
 
 To watch it, each chain's `status` has a `parallelExecution` object
-(`threads`, `batchFlushes`, `flushFallbacks`, `workerTasks`,
-`rejectedTasks`), and the node exports the same values as
-`yano_appchain_parallel_threads`,
-`yano_appchain_parallel_flush_total{outcome="batch"|"fallback"}` and
+(`threads`, `batchFlushes`, `flushFallbacks`, `admissionPrePasses`,
+`admissionReused`, `admissionPrePassFailures`, `workerTasks`,
+`rejectedTasks`), and the node
+exports the same values as `yano_appchain_parallel_threads`,
+`yano_appchain_parallel_flush_total{outcome="batch"|"fallback"}`,
+`yano_appchain_parallel_admission_total{outcome="prepass"|"reused"|"failure"}` and
 `yano_appchain_parallel_pool_tasks_total{outcome="worker"|"rejected"}`. A
 fallback means a batch failed and the block's writes were applied one key at a
 time instead; the result is the same, but a fallback count that grows with
-every block means the node gets no speed-up and should be investigated.
+every block means the node gets no speed-up and should be investigated. An
+admission `prepass` counts proposals that used the pre-pass, `reused` the
+candidates whose pre-pass verdicts were used as computed, and `failure` the
+candidates whose verdict threw in the pre-pass; the proposer then judged
+those in order, as with `threads: 0`. For deterministic state-machine
+admission the proposer selects exactly what `threads: 0` would; a transient
+failure (a state read that fails once, say) during the pre-pass is retried in
+order instead of aborting that proposal attempt.
+`workerTasks` and `rejectedTasks` count the node-wide pool (a rejected task is
+work the block's own thread kept because no worker was idle).
 
 `mode` switches the parallel block executor (ADR-067 M2), which runs a block's
 messages speculatively on the same pool and commits them in block order. Only
 a state machine that opts in (`AppStateMachine.parallelExecution()`) is
-affected; no stock state machine opts in yet. `off` (the default) runs today's
+affected; of the stock machines only the standalone payments ledger opts in
+(below). `off` (the default) runs today's
 code; `shadow` executes each block both ways, votes the serial result and
 counts mismatches; `on` uses the executor. The executor needs `threads` of at
-least 1. With `on`, a failed parallel attempt is discarded and the block is
+least 2: with fewer it would have no worker, so the node binds none and `on`
+or `shadow` runs today's serial path, read-ahead included. With `on`, a failed parallel attempt is discarded and the block is
 applied again serially, and a member whose parallel root differs from a block's
 re-executes it serially and judges the block by the serial result. Whenever
 the serial root differs from the parallel one, the node counts a divergence and
@@ -1181,8 +1194,48 @@ A trip is per node, and a member whose parallel root differs from the serial
 root counts a divergence even when the block is rejected anyway. A task's view
 expires when the task returns, and a store read failure that a task absorbs
 aborts the attempt; both fall back to the serial attempt.
-`workerTasks` and `rejectedTasks` count the node-wide pool (a rejected task is
-work the block's own thread kept because no worker was idle).
+
+*The payments ledger (ADR-067 M3).* A standalone `asset-payments` chain opts
+in; a composite's payments component stays serial. With `mode: off` it runs
+exactly as before. Under the executor each run of consecutive intents is one
+executor run, and every other message of the ledger (L1 observations,
+governance, issuer and KYC commands) is applied serially between runs, since
+it writes what every intent reads. An intent's decision runs as a task and its
+merge, in block order, appends its used-intent queue entry, commits its writes
+and emits its receipt; the serial path runs the same two steps, so the bytes
+are the same either way. Only the used-intent queue keys are commit-only. The
+ledger's node-local diagnostics (`operationalStatus`) count only the attempt
+the node keeps: an attempt that aborts, and the parallel attempt of `shadow`,
+are not counted, and their WARN lines are not logged.
+
+The opt-in reaches the engine through the plugin facade, and the executor's
+tasks run inside the plugin's callback scope and class loader on its workers.
+
+Measured on one 16-core host (blocks of 1,000 owner-signed transfers;
+`AssetPaymentsExecutorBenchmark` and `AssetPaymentsExecutorStoreBenchmark` in
+the ledger's tests). On the in-memory harness, `mode: on` at 4 or 8 threads cut
+the applying thread's CPU per payment by about a quarter with distinct senders
+and recipients and by about a tenth with 40% of the payments to one merchant.
+Through the MPF store, with the signatures already verified (µs per payment,
+medians of 5 to 7 samples, applying-thread CPU in brackets):
+
+| Load | threads | `off` | `on` |
+|---|---|---|---|
+| distinct senders | 4 | 75.3 (66.0) | 77.8 (46.6) |
+| distinct senders | 8 | 60.2 (50.5) | 54.6 (35.9) |
+| 40% to one merchant | 4 | 70.2 (61.3) | 70.1 (48.3) |
+| 40% to one merchant | 8 | 57.5 (49.5) | 51.3 (38.5) |
+| every payment to one merchant | 4 | 59.4 (51.8) | 60.9 (49.5) |
+| every payment to one merchant | 8 | 52.4 (44.8) | 48.9 (40.7) |
+
+At 1 thread the node binds no executor (above), so `on` runs the serial path.
+Under the executor the ledger skips its read-ahead and its tasks predict no
+keys; the remaining wall time is bound by cold MPF trie reads on the workers.
+Each sample is the difference of three timed passes, so one slow pass (a GC
+pause or a RocksDB compaction) moves it by more than 100 µs either way (one
+4-thread sample read 153.7, others below zero); the medians above are
+unaffected, and the 4-thread `on` samples stayed within 74.9 to 79.6. Keep
+`mode: off` unless your own measurement shows a gain.
 
 Current v1 `effects.*` consensus settings—including `result.signers`, caps,
 commitment mode and root/record algorithms—are immutable after chain launch.

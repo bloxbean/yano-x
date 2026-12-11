@@ -22,6 +22,7 @@ import org.yanoproject.runtime.kernel.SubsystemHealth;
 import org.yanoproject.runtime.plugins.PluginProviderRegistry;
 import org.yanoproject.runtime.util.LifecycleFailures;
 import org.yanoproject.x.framework.api.appchain.AdmissionContext;
+import org.yanoproject.x.framework.api.appchain.parallel.ParallelExecutionSupport;
 import org.yanoproject.x.framework.api.appchain.AppAnchorCommitment;
 import org.yanoproject.x.framework.api.appchain.AppBlock;
 import org.yanoproject.x.framework.api.appchain.AppBlockExecutionContext;
@@ -856,6 +857,11 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         status.put("threads", parallel.threads());
         status.put("batchFlushes", flushes[0]);
         status.put("flushFallbacks", flushes[1]);
+        AppChainEngine chainEngine = engine;
+        ProposalAdmission admission = chainEngine != null ? chainEngine.proposalAdmission() : null;
+        status.put("admissionPrePasses", admission != null ? admission.prePasses() : 0L);
+        status.put("admissionPrePassFailures", admission != null ? admission.prePassFailures() : 0L);
+        status.put("admissionReused", admission != null ? admission.reused() : 0L);
         status.put("workerTasks", parallel.workerTasks());
         status.put("rejectedTasks", parallel.rejectedTasks());
         ParallelBlockExecution executor = parallelBlockExecution;
@@ -1144,6 +1150,12 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             @Override
             public AppCapabilityManifest capabilityManifest() {
                 return delegate.capabilityManifest();
+            }
+
+            /** ADR-067 M3: the machine's parallel-executor opt-in and commit-only prefixes reach the engine. */
+            @Override
+            public ParallelExecutionSupport parallelExecution() {
+                return delegate.parallelExecution();
             }
 
             @Override
@@ -5205,6 +5217,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             // Startup rollback must therefore be able to close it.
             this.engine = chainEngine;
             chainEngine.useParallelBlockExecution(parallelBlockExecution);
+            chainEngine.useParallelExecution(parallelExecution);
             pluginProviders.registerContributionCleanup(
                     chainEngine.closeCompletion().toCompletableFuture());
             chainEngine.setOnBlockFinalized(this::onBlockFinalized);

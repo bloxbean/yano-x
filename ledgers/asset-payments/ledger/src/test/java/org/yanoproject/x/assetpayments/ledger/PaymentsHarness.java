@@ -347,10 +347,10 @@ final class PaymentsHarness {
         prevHash = AppBlockCodec.blockHash(block);
         AppBlockExecutionContext context = withOutcomes(AppBlockExecutionContext.fromValidatedBlock(block));
         EffectResult result = new EffectResult(id, intent.type(), intent.scope(), outcome, new byte[0], null, height);
-        run(context, List.of(), (target, writer, emitter) -> {
-            target.onEffectResult(context, result, writer, emitter);
-            target.apply(context, writer, emitter);
-        });
+        run(context, List.of(), (target, writer, emitter) -> executing(target, context, writer, (view, state) -> {
+            target.onEffectResult(view, result, state, emitter);
+            target.apply(view, state, emitter);
+        }));
     }
 
     private interface Step {
@@ -385,15 +385,36 @@ final class PaymentsHarness {
         List<String> trace = new ArrayList<>();
         java.util.Set<Integer> failedWrites = new java.util.HashSet<>();
         RuntimeException failure = null;
+        // ADR-067 M3: under the executor, an attempt that fails in any way is discarded whole and the block applied
+        // again with the executor off, as the runtime does with mode on (D7); that attempt decides.
+        TreeMap<String, byte[]> before = new TreeMap<>(state);
+        executorAttempt = executorThreads > 0 && !componentMode;
+        WriteFailure failing = (ordinal, key) -> {
+            boolean fails = failWrite.test(key);
+            if (fails) failedWrites.add(ordinal);
+            return fails;
+        };
         try {
-            step.run(machine, tracing(state, trace, (ordinal, key) -> {
-                boolean fails = failWrite.test(key);
-                if (fails) failedWrites.add(ordinal);
-                return fails;
-            }, null), effects);
+            step.run(machine, tracing(state, trace, failing, null), effects);
         } catch (RuntimeException thrown) {
             failure = thrown;
         }
+        if (executorAttempt && (failure != null || executorShadow)) {
+            if (failure != null) executorRetries++;
+            state.clear();
+            state.putAll(before);
+            trace.clear();
+            failedWrites.clear();
+            while (emitted.size() > emittedBefore) emitted.removeLast();
+            executorAttempt = false;
+            failure = null;
+            try {
+                step.run(machine, tracing(state, trace, failing, null), effects);
+            } catch (RuntimeException thrown) {
+                failure = thrown;
+            }
+        }
+        executorAttempt = false;
         if (reference != null) {
             // G5, Z4: the reference writes through its own trace and fails exactly the writes, by their position in
             // the block's writes, that the machine's predicate failed, without calling the predicate, so it can never
@@ -575,9 +596,65 @@ final class PaymentsHarness {
         AppBlockExecutionContext outcomes = withOutcomes(AppBlockExecutionContext.fromValidatedBlock(block));
         AppBlockExecutionContext context = prefetch == null ? outcomes : outcomes.withPrefetch(prefetch);
         run(context, appMessages, (target, writer, emitter) -> {
-            target.apply(context, writer, emitter);
+            executing(target, context, writer, (view, state) -> target.apply(view, state, emitter));
             if (componentMode && target == machine) decideIntents(target, context, writer, emitter, componentId);
         });
+    }
+
+    /**
+     * ADR-067 M3: when positive, the machine applies each block under the framework's parallel executor
+     * ({@code BlockExecutor}) with this many threads and {@link #executorMinRun}; an attempt that aborts is applied
+     * again with the executor off. {@code -Dpayments.executor.threads=N} turns it on for every harness, so the whole
+     * suite, with its per-block parity against the legacy machine, can run under the executor.
+     */
+    int executorThreads = Integer.getInteger("payments.executor.threads", 0);
+    int executorMinRun = Integer.getInteger("payments.executor.min-run", 1);
+    /** The node's executor settings and counters for this harness (one per harness, like one node). */
+    org.yanoproject.x.framework.runtime.appchain.parallel.ParallelBlockExecution executorNode;
+    /** {@code shadow}: each block is applied under the executor, discarded, and applied again with it off. */
+    boolean executorShadow;
+    /** Executor attempts that aborted, and so were applied again with the executor off. */
+    int executorRetries;
+    /** Whether the machine's current attempt runs under the executor. */
+    private boolean executorAttempt;
+
+    /** One step body: the machine's callbacks for a block, against a view and the state it writes. */
+    private interface Body {
+        void run(AppBlockExecutionContext context, AppStateWriter state);
+    }
+
+    /**
+     * Runs {@code body} for {@code target}: directly, or for the machine's executor attempt, against a candidate over
+     * {@code writer} with the executor bound and a fresh outcome buffer, whose records join the block's only when the
+     * attempt is kept, as the runtime keeps them.
+     */
+    private void executing(AppStateMachine target, AppBlockExecutionContext context, AppStateWriter writer, Body body) {
+        if (target != machine || !executorAttempt) {
+            body.run(context, writer);
+            return;
+        }
+        if (executorNode == null) {
+            executorNode = org.yanoproject.x.framework.runtime.appchain.parallel.ParallelBlockExecution.configured(
+                    org.yanoproject.x.framework.runtime.appchain.parallel.ParallelExecutionMode.ON, executorMinRun);
+        }
+        HarnessCandidate candidate = new HarnessCandidate(writer, () -> state, failRead, readFailure,
+                context.block().height());
+        var executor = executorNode.executor(candidate, machine.parallelExecution(), HarnessCandidate.POOL,
+                executorThreads);
+        OutcomeBuffer attempt = new OutcomeBuffer(context.block().height());
+        AppBlockExecutionContext view = AppBlockExecutionContext.fromValidatedBlock(context.block())
+                .withOutcomes(attempt, machine.id());
+        if (context.prefetchAvailable()) view = view.withPrefetch(prefetch);
+        body.run(view.withParallelExecutor(executor), candidate);
+        if (executor.aborted()) {
+            throw new org.yanoproject.x.framework.api.appchain.parallel.ParallelExecutionAbortedException(
+                    "a parallel run of block " + context.block().height() + " aborted");
+        }
+        if (executorShadow) return; // shadow keeps only the serial attempt
+        executor.keep();
+        for (OutcomeRecordV1 record : attempt.records()) {
+            buffer.emitter(record.source()).emit(record.lookupKey(), record.body());
+        }
     }
 
     /** ADR-067 D6: when set, each block's context binds read-ahead to it, as the runtime binds the candidate's. */

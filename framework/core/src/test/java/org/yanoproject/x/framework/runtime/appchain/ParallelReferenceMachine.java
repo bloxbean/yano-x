@@ -48,6 +48,10 @@ final class ParallelReferenceMachine implements AppStateMachine {
     final AtomicInteger serialRuns = new AtomicInteger();
     /** The executor attempts the runtime kept (ADR-067 D13 P1), each recorded by its attempt-kept action. */
     final List<Long> keptAttempts = new java.util.concurrent.CopyOnWriteArrayList<>();
+    /** Thrown by an attempt-kept action registered before the one that records the attempt; null for none. */
+    volatile Error keptFailure;
+    /** Whether each application this machine saw was a verification-only replay. */
+    final List<Boolean> replays = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     @Override
     public String id() {
@@ -63,9 +67,16 @@ final class ParallelReferenceMachine implements AppStateMachine {
     public void apply(AppBlockExecutionContext context, AppStateWriter writer, AppEffectEmitter effects) {
         List<AppMessage> messages = context.messages();
         Optional<ParallelExecutor> executor = context.parallelExecutor();
+        replays.add(context.verificationReplay());
         if (executor.isEmpty() && errorWithoutExecutor) {
             throw new AssertionError("serial application fails");
         }
+        executor.ifPresent(attempt -> attempt.onAttemptKept(() -> {
+            Error failure = keptFailure;
+            if (failure != null) {
+                throw failure;
+            }
+        }));
         executor.ifPresent(attempt -> attempt.onAttemptKept(() -> keptAttempts.add(attempt.attempt())));
         int index = 0;
         while (index < messages.size()) {

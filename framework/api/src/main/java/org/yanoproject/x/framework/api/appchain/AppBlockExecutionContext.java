@@ -47,6 +47,8 @@ public final class AppBlockExecutionContext {
     private final Consumer<Collection<byte[]>> prefetcher;
     /** ADR-067 D2: the block's parallel executor, bound by the runtime only for a machine that opts in; else null. */
     private final ParallelExecutor parallelExecutor;
+    /** ADR-067 D13 P1: the runtime applies the block only to check its root; the result is never kept. */
+    private final boolean verificationReplay;
 
     private AppBlockExecutionContext(
             AppBlock block,
@@ -58,7 +60,8 @@ public final class AppBlockExecutionContext {
             String outcomeSource,
             boolean outcomeScoped,
             Consumer<Collection<byte[]>> prefetcher,
-            ParallelExecutor parallelExecutor
+            ParallelExecutor parallelExecutor,
+            boolean verificationReplay
     ) {
         // Only the full-view factory introduces a block. Routed views share
         // that already-snapshotted value and therefore cannot observe caller
@@ -95,6 +98,7 @@ public final class AppBlockExecutionContext {
         this.outcomeScoped = outcomeScoped;
         this.prefetcher = prefetcher;
         this.parallelExecutor = parallelExecutor;
+        this.verificationReplay = verificationReplay;
     }
 
     /**
@@ -122,7 +126,7 @@ public final class AppBlockExecutionContext {
                     index, message.getMessageId(), observation));
         }
         return new AppBlockExecutionContext(safeBlock, indexes, observations, Map.of(), null, null, null, false, null,
-                null);
+                null, false);
     }
 
     /**
@@ -141,7 +145,7 @@ public final class AppBlockExecutionContext {
             copy.put(index, view);
         });
         return new AppBlockExecutionContext(block, visibleMessageIndexes, l1Observations, copy, afterCommit,
-                outcomeBuffer, outcomeSource, outcomeScoped, prefetcher, parallelExecutor);
+                outcomeBuffer, outcomeSource, outcomeScoped, prefetcher, parallelExecutor, verificationReplay);
     }
 
     public AppBlock block() {
@@ -185,7 +189,7 @@ public final class AppBlockExecutionContext {
                         indexes, observation.originalMessageIndex()) >= 0)
                 .toList();
         return new AppBlockExecutionContext(block, indexes, observations, payloadViews, null,
-                outcomeBuffer, outcomeSource, outcomeScoped, null, null);
+                outcomeBuffer, outcomeSource, outcomeScoped, null, null, verificationReplay);
     }
 
     /**
@@ -198,7 +202,7 @@ public final class AppBlockExecutionContext {
     public AppBlockExecutionContext withAfterCommitSubscription(AfterCommitEvents.Subscription subscription) {
         return new AppBlockExecutionContext(block, visibleMessageIndexes, l1Observations, payloadViews,
                 Objects.requireNonNull(subscription, "subscription"), outcomeBuffer, outcomeSource, outcomeScoped,
-                prefetcher, null);
+                prefetcher, null, verificationReplay);
     }
 
     /**
@@ -230,7 +234,8 @@ public final class AppBlockExecutionContext {
             throw new IllegalArgumentException("outcome buffer height differs from the block height");
         }
         return new AppBlockExecutionContext(block, visibleMessageIndexes, l1Observations, payloadViews,
-                afterCommit, buffer, OutcomeRecordV1.requireSource(source), false, prefetcher, parallelExecutor);
+                afterCommit, buffer, OutcomeRecordV1.requireSource(source), false, prefetcher, parallelExecutor,
+                verificationReplay);
     }
 
     /**
@@ -246,7 +251,8 @@ public final class AppBlockExecutionContext {
             throw new IllegalStateException("outcome source already scoped to " + outcomeSource);
         }
         return new AppBlockExecutionContext(block, visibleMessageIndexes, l1Observations, payloadViews,
-                afterCommit, outcomeBuffer, OutcomeRecordV1.requireSource(source), true, prefetcher, null);
+                afterCommit, outcomeBuffer, OutcomeRecordV1.requireSource(source), true, prefetcher, null,
+                verificationReplay);
     }
 
     /** The after-commit subscriptions of this component and block; empty outside a subscribing composite. */
@@ -292,7 +298,7 @@ public final class AppBlockExecutionContext {
     public AppBlockExecutionContext withPrefetch(Consumer<Collection<byte[]>> prefetcher) {
         return new AppBlockExecutionContext(block, visibleMessageIndexes, l1Observations, payloadViews, afterCommit,
                 outcomeBuffer, outcomeSource, outcomeScoped, Objects.requireNonNull(prefetcher, "prefetcher"),
-                parallelExecutor);
+                parallelExecutor, verificationReplay);
     }
 
     /**
@@ -306,10 +312,26 @@ public final class AppBlockExecutionContext {
         return Optional.ofNullable(parallelExecutor);
     }
 
+    /**
+     * ADR-067 D13 P1: whether the runtime applies this block only to check its root (a proposer's serial recheck of a
+     * round it proposed with the executor) and will keep nothing of it. A machine publishes no node-local diagnostics
+     * for such an application. Node-local; it must never change a machine's outputs.
+     */
+    public boolean verificationReplay() {
+        return verificationReplay;
+    }
+
+    /** Runtime only: the same view, marked as a verification-only replay ({@link #verificationReplay()}). */
+    public AppBlockExecutionContext withVerificationReplay() {
+        return new AppBlockExecutionContext(block, visibleMessageIndexes, l1Observations, payloadViews, afterCommit,
+                outcomeBuffer, outcomeSource, outcomeScoped, prefetcher, parallelExecutor, true);
+    }
+
     /** Runtime only: the same view with {@link #parallelExecutor()} bound to the block's executor. */
     public AppBlockExecutionContext withParallelExecutor(ParallelExecutor executor) {
         return new AppBlockExecutionContext(block, visibleMessageIndexes, l1Observations, payloadViews, afterCommit,
-                outcomeBuffer, outcomeSource, outcomeScoped, prefetcher, Objects.requireNonNull(executor, "executor"));
+                outcomeBuffer, outcomeSource, outcomeScoped, prefetcher, Objects.requireNonNull(executor, "executor"),
+                verificationReplay);
     }
 
     private static AppBlock snapshot(AppBlock block) {

@@ -39,7 +39,7 @@ class StateMachineConformanceTest {
                 .blocks(6)
                 .messagesPerBlock(80)
                 .runs(4)
-                .parallelThreads(0, 4, 8, 1)
+                .parallelThreads(0, 4, 8, 2)
                 .parallelModes(org.yanoproject.x.framework.runtime.appchain.parallel.ParallelExecutionMode.OFF,
                         org.yanoproject.x.framework.runtime.appchain.parallel.ParallelExecutionMode.ON,
                         org.yanoproject.x.framework.runtime.appchain.parallel.ParallelExecutionMode.SHADOW,

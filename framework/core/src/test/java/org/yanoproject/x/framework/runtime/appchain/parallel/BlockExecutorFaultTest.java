@@ -406,6 +406,24 @@ class BlockExecutorFaultTest {
         kept.onAttemptKept(() -> {
             throw new IllegalStateException("a diagnostics action fails");
         });
+        kept.onAttemptKept(() -> {
+            throw new AssertionError("an ordinary error in a diagnostics action");
+        });
+        // A checked exception (a Kotlin plugin can throw one) and an exception whose toString() throws as it is logged.
+        kept.onAttemptKept(() -> sneakyThrow(new java.io.IOException("checked")));
+        kept.onAttemptKept(() -> {
+            throw new IllegalStateException() {
+                @Override
+                public String toString() {
+                    throw new IllegalArgumentException("toString fails");
+                }
+
+                @Override
+                public String getMessage() {
+                    throw new IllegalArgumentException("getMessage fails");
+                }
+            };
+        });
         kept.onAttemptKept(() -> ran.add("third"));
         kept.run(state, copies(2), recording(new ArrayList<>()));
         kept.keep();
@@ -421,6 +439,17 @@ class BlockExecutorFaultTest {
                 .isInstanceOf(ParallelExecutionAbortedException.class);
         aborted.keep();
         assertThat(ran).doesNotContain("aborted");
+
+        // A JVM-fatal error propagates at once (the runtime then closes the prepared result).
+        MapCandidate fatalState = candidate(3);
+        BlockExecutor fatal = node.executor(fatalState, SUPPORT, Runnable::run, 1);
+        fatal.onAttemptKept(() -> {
+            throw new TestFatalError();
+        });
+        fatal.onAttemptKept(() -> ran.add("after fatal"));
+        fatal.run(fatalState, copies(2), recording(new ArrayList<>()));
+        assertThat(catchThrowable(fatal::keep)).isInstanceOf(TestFatalError.class);
+        assertThat(ran).doesNotContain("after fatal");
     }
 
     @Test
@@ -610,6 +639,11 @@ class BlockExecutorFaultTest {
             }
         }).run(candidate, tasks, recordingHook);
         assertThat(results).containsExactly("zero", "ok:[42]");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> void sneakyThrow(Throwable failure) throws T {
+        throw (T) failure;
     }
 
     private static final class TestFatalError extends VirtualMachineError {

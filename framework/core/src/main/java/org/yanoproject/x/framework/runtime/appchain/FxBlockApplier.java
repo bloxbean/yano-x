@@ -93,7 +93,22 @@ final class FxBlockApplier {
                     applied -> applied.applied.stateRoot());
             prepared = attempt.applied();
             if (attempt.executor()) {
-                prepared.executor.keep(); // ADR-067 D13 P1: the machine publishes this attempt's diagnostics
+                try {
+                    prepared.executor.keep(); // ADR-067 D13 P1: the machine publishes this attempt's diagnostics
+                } catch (Throwable failure) { // whatever escapes never leaks the batch or the read lock
+                    try {
+                        prepared.close();
+                    } catch (Throwable cleanup) {
+                        failure.addSuppressed(cleanup);
+                    }
+                    if (failure instanceof Error error) {
+                        throw error;
+                    }
+                    if (failure instanceof RuntimeException runtime) {
+                        throw runtime;
+                    }
+                    throw new IllegalStateException("an attempt-kept action failed", failure);
+                }
             }
         }
         try (prepared) {

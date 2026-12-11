@@ -4,13 +4,14 @@ import com.bloxbean.cardano.client.crypto.KeyGenUtil;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** {@link WalletEd25519#verifyingEachOnce}: each signature verified once in the scope, with the verdicts of the rule. */
+/** {@link WalletEd25519}: each signature verified once per node, with the verdicts of the rule. */
 class WalletEd25519VerifyOnceTest {
     final byte[] seed = new byte[32];
     final byte[] message = {1, 2, 3};
@@ -32,59 +33,53 @@ class WalletEd25519VerifyOnceTest {
     @Test
     void eachSignatureIsVerifiedOnceWithTheRulesVerdict() {
         AtomicInteger calls = new AtomicInteger();
-        List<Boolean> verdicts = WalletEd25519.verifyingEachOnce(() -> List.of(
+        List<Boolean> verdicts = WalletEd25519.withVerifier((s, m, k) -> {
+            calls.incrementAndGet();
+            return WalletEd25519.verifyUncached(s, m, k);
+        }, () -> List.of(
                 WalletEd25519.verify(signature, message, key), WalletEd25519.verify(signature.clone(), message, key),
-                WalletEd25519.verify(bad(), message, key), WalletEd25519.verify(bad(), message, key)),
-                (s, m, k) -> {
-                    calls.incrementAndGet();
-                    return WalletEd25519.verifyOrThrow(s, m, k);
-                });
+                WalletEd25519.verify(bad(), message, key), WalletEd25519.verifyOrThrow(bad(), message, key)));
         assertThat(verdicts).containsExactly(true, true, false, false);
         assertThat(calls.get()).isEqualTo(2);
-        // The same answers as checking each time, outside any scope.
+        // The node's memory gives the same answers as the rule.
+        assertThat(WalletEd25519.verify(signature, message, key)).isTrue();
         assertThat(WalletEd25519.verify(signature, message, key)).isTrue();
         assertThat(WalletEd25519.verify(bad(), message, key)).isFalse();
+        assertThat(WalletEd25519.verifyUncached(signature, message, key)).isTrue();
+        assertThat(WalletEd25519.verifyUncached(bad(), message, key)).isFalse();
     }
 
     @Test
     void anExceptionIsARejectionAndIsNeverKept() {
         AtomicInteger calls = new AtomicInteger();
-        List<Boolean> verdicts = WalletEd25519.verifyingEachOnce(() -> List.of(
-                WalletEd25519.verify(signature, message, key), WalletEd25519.verify(signature, message, key),
-                WalletEd25519.verify(signature, message, key)),
-                (s, m, k) -> {
-                    if (calls.getAndIncrement() == 0) throw new IllegalStateException("unavailable");
-                    return WalletEd25519.verifyOrThrow(s, m, k);
-                });
-        // The first check threw: refused, as without the scope, and checked again by the next rule.
+        List<Boolean> verdicts = WalletEd25519.withVerifier((s, m, k) -> {
+            if (calls.getAndIncrement() == 0) throw new IllegalStateException("unavailable");
+            return WalletEd25519.verifyUncached(s, m, k);
+        }, () -> List.of(WalletEd25519.verify(signature, message, key), WalletEd25519.verify(signature, message, key),
+                WalletEd25519.verify(signature, message, key)));
+        // The first check threw: refused, and checked again by the next; that verdict is kept.
         assertThat(verdicts).containsExactly(false, true, true);
         assertThat(calls.get()).isEqualTo(2);
     }
 
     @Test
-    void whatTheActionThrowsPropagatesUnchanged() {
-        RuntimeException store = new IllegalStateException("store unavailable");
-        assertThatThrownBy(() -> WalletEd25519.verifyingEachOnce(() -> {
-            WalletEd25519.verify(signature, message, key);
-            throw store;
-        })).isSameAs(store);
+    void verifyOrThrowPropagatesTheVerifiersException() {
+        RuntimeException unavailable = new IllegalStateException("unavailable");
+        assertThatThrownBy(() -> WalletEd25519.withVerifier((s, m, k) -> {
+            throw unavailable;
+        }, () -> WalletEd25519.verifyOrThrow(signature, message, key))).isSameAs(unavailable);
     }
 
     @Test
-    void anInnerScopeUsesTheEnclosingVerdicts() {
-        List<String> calls = new ArrayList<>();
-        WalletEd25519.verifyingEachOnce(() -> {
-            WalletEd25519.verify(signature, message, key);
-            return WalletEd25519.verifyingEachOnce(() -> WalletEd25519.verify(signature, message, key),
-                    (s, m, k) -> {
-                        calls.add("inner");
-                        return true;
-                    });
-        }, (s, m, k) -> {
-            calls.add("outer");
-            return WalletEd25519.verifyOrThrow(s, m, k);
-        });
-        assertThat(calls).containsExactly("outer");
+    void malformedArgumentsAreRefusedWithoutAskingTheVerifier() {
+        AtomicInteger calls = new AtomicInteger();
+        List<Boolean> verdicts = WalletEd25519.withVerifier((s, m, k) -> {
+            calls.incrementAndGet();
+            return true;
+        }, () -> List.of(WalletEd25519.verify(null, message, key), WalletEd25519.verify(new byte[63], message, key),
+                WalletEd25519.verify(signature, null, key), WalletEd25519.verify(signature, message, new byte[31])));
+        assertThat(verdicts).containsOnly(false);
+        assertThat(calls.get()).isZero();
     }
 
     @Test
@@ -92,7 +87,11 @@ class WalletEd25519VerifyOnceTest {
         List<String> computed = new ArrayList<>();
         byte[] callerSignature = signature.clone();
         byte[] otherKey = KeyGenUtil.getPublicKeyFromPrivateKey(new byte[32]);
-        List<Boolean> verdicts = WalletEd25519.verifyingEachOnce(() -> {
+        List<Boolean> verdicts = WalletEd25519.withVerifier((s, m, k) -> {
+            computed.add(HexFormat.of().formatHex(s) + ":" + HexFormat.of().formatHex(m) + ":"
+                    + HexFormat.of().formatHex(k));
+            return WalletEd25519.verifyUncached(s, m, k);
+        }, () -> {
             List<Boolean> out = new ArrayList<>();
             out.add(WalletEd25519.verify(callerSignature, message, key));
             out.add(WalletEd25519.verify(signature, new byte[] {1, 2, 4}, key)); // only the message differs
@@ -101,12 +100,18 @@ class WalletEd25519VerifyOnceTest {
             out.add(WalletEd25519.verify(callerSignature, message, key));
             out.add(WalletEd25519.verify(signature, message, key)); // the original bytes: the kept verdict
             return out;
-        }, (s, m, k) -> {
-            computed.add(java.util.HexFormat.of().formatHex(s) + ":" + java.util.HexFormat.of().formatHex(m) + ":"
-                    + java.util.HexFormat.of().formatHex(k));
-            return WalletEd25519.verifyOrThrow(s, m, k);
         });
         assertThat(verdicts).containsExactly(true, false, false, false, true);
         assertThat(computed).hasSize(4).doesNotHaveDuplicates();
+    }
+
+    @Test
+    void theVerifierSeesASnapshotNotTheCallersArrays() {
+        byte[] callerMessage = message.clone();
+        boolean verdict = WalletEd25519.withVerifier((s, m, k) -> {
+            callerMessage[0] ^= 1; // the caller's array changes while the check runs
+            return WalletEd25519.verifyUncached(s, m, k);
+        }, () -> WalletEd25519.verify(signature, callerMessage, key));
+        assertThat(verdict).isTrue();
     }
 }

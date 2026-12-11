@@ -41,7 +41,6 @@ import org.yanoproject.x.framework.api.appchain.topics.TopicKeys;
 import org.yanoproject.x.framework.api.appchain.topics.TopicState;
 import org.yanoproject.x.framework.api.appchain.topics.TopicWire;
 import org.yanoproject.x.framework.api.appchain.topics.TopicWireCodec;
-import org.yanoproject.x.framework.api.appchain.topics.TopicWriteRules;
 import org.yanoproject.x.framework.runtime.appchain.parallel.BlockExecutor;
 import org.yanoproject.x.framework.runtime.appchain.parallel.ExecutionPath;
 import org.yanoproject.x.framework.runtime.appchain.parallel.ParallelBlockExecution;
@@ -168,6 +167,10 @@ public final class AppChainEngine implements AutoCloseable {
     private final Set<String> finalityResponses = new HashSet<>();
     /** Fail-closed readiness gate for deterministic external inputs used while voting. */
     private volatile BooleanSupplier votingHealth = () -> true;
+    /** The proposer's admission of its candidates, serial until the node's parallel pool is selected (ADR-067 D9.1). */
+    private volatile ProposalAdmission admission = new ProposalAdmission(ParallelExecution.SERIAL);
+    /** The serial admission a node uses once a D8 divergence tripped it to {@code threads = 0} (ADR-067 D8, D9.1). */
+    private final ProposalAdmission serialAdmission = new ProposalAdmission(ParallelExecution.SERIAL);
     /** Proposals deferred because their l1-ref is ahead of the local L1 view: id → first deferral time. */
     private final Map<String, Long> deferredProposals = new HashMap<>();
 
@@ -277,6 +280,19 @@ public final class AppChainEngine implements AutoCloseable {
 
     public void setFrameworkStateHook(BiConsumer<AppBlock, AppStateWriter> hook) {
         this.frameworkStateHook = Objects.requireNonNull(hook, "hook");
+    }
+
+    /**
+     * Selects the node's parallel-execution pool for proposal admission (ADR-067 D9.1, D11). With {@code threads = 0}
+     * the candidates are judged one by one in block order, as before.
+     */
+    void useParallelExecution(ParallelExecution parallel) {
+        this.admission = new ProposalAdmission(parallel);
+    }
+
+    /** The proposer's admission, for its counters. */
+    ProposalAdmission proposalAdmission() {
+        return admission;
     }
 
     AuthenticatedSnapshotPage
@@ -879,7 +895,7 @@ public final class AppChainEngine implements AutoCloseable {
                 return;
             }
 
-            AppliedBlock applied = applyBlock(candidate);
+            AppliedBlock applied = keep(applyBlock(candidate));
             AppBlock block = applied.block;
             byte[] blockHash;
             try {
@@ -1017,41 +1033,38 @@ public final class AppChainEngine implements AutoCloseable {
         TopicState parentTopics = new TopicState(new CommittedStateReader(),
                 consensusProfileGuard.profile().maxMessageBytes());
         String generation = generationId();
-        Set<String> statementsInBlock = new HashSet<>();
         // ADR-059 addition 16: proposal selection admits against the parent block's timestamp.
         long parentTimestamp = ledger.tipTimestamp();
-        candidates.removeIf(m -> {
-            TopicRegistryKernel.Verdict verdict = TopicRegistryKernel.judge(m, config.chainId(), generation,
-                    blockTime, parentTopics, statementsInBlock);
-            if (!verdict.allowed()) {
-                AppMessageLog.LOG.info("Topic message {} refused ({}) — dropped", m.getMessageIdHex(),
-                        verdict.refusal());
-                pool.remove(List.of(m));
-                return true;
-            }
-            if (verdict.command() != null) {
-                statementsInBlock.add(verdict.command()); // a registry command is single-use (D9)
-            }
-            if (m.getTopic() != null && m.getTopic().startsWith("~")) {
-                return false;
-            }
-            TopicWriteRules.Result write = verdict.write();
-            AppStateMachine.AdmissionResult result = stateMachine.validateForBlock(
-                    verdict.machineMessage(), new AdmissionContext(
-                            candidateHeight, new CommittedStateReader(), parentTimestamp));
-            if (!result.isAccepted()) {
-                // Admission reasons are plugin-controlled free text. Do not
-                // copy a possibly secret-bearing reason into the default node
-                // log; the message id is sufficient to correlate rejection.
-                AppMessageLog.LOG.info("Message {} rejected by state machine", m.getMessageIdHex());
-                pool.remove(List.of(m));
-                return true;
-            }
-            if (write.framed()) {
-                statementsInBlock.add(write.statementHash()); // only kept messages count (D9)
-            }
-            return false;
-        });
+        // ADR-067 D9.1: with parallel execution on, the verdicts are computed on the node's pool first; the
+        // ordered loop keeps the serial order, rules and refusals. A node a D8 divergence tripped to threads = 0
+        // judges them in order only.
+        (parallelBlocks.tripped() ? serialAdmission : admission).admit(candidates,
+                (m, earlierStatements) -> TopicRegistryKernel.judge(m, config.chainId(), generation, blockTime,
+                        parentTopics, earlierStatements),
+                machineMessage -> stateMachine.validateForBlock(machineMessage, new AdmissionContext(
+                        candidateHeight, new CommittedStateReader(), parentTimestamp)),
+                new ProposalAdmission.Refusals() {
+                    @Override
+                    public void topic(AppMessage m, TopicRegistryKernel.Verdict verdict) {
+                        AppMessageLog.LOG.info("Topic message {} refused ({}) — dropped", m.getMessageIdHex(),
+                                verdict.refusal());
+                        pool.remove(List.of(m));
+                    }
+
+                    @Override
+                    public void machine(AppMessage m, AppStateMachine.AdmissionResult result) {
+                        // INFO names the message and the symbolic rejection code only. The reason is plugin text
+                        // that may carry application data (a credential id, say): it goes to DEBUG, escaped and
+                        // bounded to one line (run-7 review).
+                        AppMessageLog.LOG.info("Message {} rejected by state machine (code={})",
+                                m.getMessageIdHex(), rejectionCode(result.reason()));
+                        if (AppMessageLog.LOG.isDebugEnabled()) {
+                            AppMessageLog.LOG.debug("Message {} rejection reason: {}", m.getMessageIdHex(),
+                                    escapedReason(result.reason()));
+                        }
+                        pool.remove(List.of(m));
+                    }
+                });
         List<AppMessage> selected = new ArrayList<>(mandatoryInputs.size()
                 + observationResults.size() + candidates.size());
         selected.addAll(mandatoryInputs);
@@ -2261,9 +2274,8 @@ public final class AppChainEngine implements AutoCloseable {
         ParallelBlockExecution.Attempt<AppliedBlock> attempt = parallel.apply(block.height(),
                 path -> applyBlock(block, executionContext, path), applied -> applied.block.stateRoot());
         attempt.applied().producedByExecutor = attempt.executor();
-        if (attempt.executor()) {
-            attempt.applied().executor.keep(); // D13 P1: the machine publishes this attempt's diagnostics
-        }
+        // D13 P1: an executor result is kept (its diagnostics published) only once its caller has picked it: a
+        // member's or a catch-up's after the D8 recheck (recheckParallelMismatch), a proposer's at once (keep).
         return attempt.applied();
     }
 
@@ -2275,13 +2287,29 @@ public final class AppChainEngine implements AutoCloseable {
     private AppliedBlock recheckParallelMismatch(AppliedBlock applied, AppBlock block,
                                                  AppBlockExecutionContext executionContext, byte[] expectedRoot) {
         if (!applied.producedByExecutor || Arrays.equals(applied.block.stateRoot(), expectedRoot)) {
-            return applied;
+            return keep(applied);
         }
         log.warn("Parallel state root differs from the block at height {}; re-executing it serially",
                 block.height());
         return parallelBlocks.recheckSerially(block.height(), applied, expectedRoot,
                 path -> applyBlock(block, executionContext, ExecutionPath.SERIAL),
                 serial -> serial.block.stateRoot());
+    }
+
+    /**
+     * ADR-067 D13 P1: the runtime keeps {@code applied}, so an executor attempt's machine publishes its diagnostics
+     * now. Whatever escapes {@code keep()} (a JVM-fatal error from an attempt-kept action) propagates once the prepared
+     * result is closed, so it never leaks the write batch or the store's read lock.
+     */
+    private static AppliedBlock keep(AppliedBlock applied) {
+        if (applied.producedByExecutor && applied.executor != null) {
+            try {
+                applied.executor.keep();
+            } catch (Throwable failure) { // whatever escapes, the prepared result is closed first
+                throw closeAppliedAfterFailure(applied, failure); // an Error is rethrown as it is
+            }
+        }
+        return applied;
     }
 
     /**
@@ -2300,8 +2328,10 @@ public final class AppChainEngine implements AutoCloseable {
                     || ledger.tipHeight() != failedRound.block.height() - 1) {
                 return;
             }
+            // Verification only: the machine publishes no diagnostics for it (D13 P1).
             try (AppliedBlock serial = applyBlock(failedRound.block,
-                    AppBlockExecutionContext.fromValidatedBlock(failedRound.block), ExecutionPath.SERIAL)) {
+                    AppBlockExecutionContext.fromValidatedBlock(failedRound.block).withVerificationReplay(),
+                    ExecutionPath.SERIAL)) {
                 if (!Arrays.equals(serial.block.stateRoot(), failedRound.block.stateRoot())) {
                     parallelBlocks.recordDivergence(failedRound.block.height(),
                             "the serial root differs from the root this node proposed");
@@ -2442,6 +2472,21 @@ public final class AppChainEngine implements AutoCloseable {
         return group.containsAt(senderHex, height)
                 && message.getAuthProof() != null
                 && signatureVerified;
+    }
+
+    /** The symbolic code a client would receive for a machine's admission refusal (AppSubmissionRejectedException). */
+    static String rejectionCode(String reason) {
+        try {
+            return new org.yanoproject.x.framework.api.appchain.AppSubmissionRejectedException(
+                    reason == null ? "" : reason).code();
+        } catch (RuntimeException unparseable) {
+            return "APPLICATION_REJECTED";
+        }
+    }
+
+    /** A refusal reason for the DEBUG log: escaped (controls, non-ASCII, quotes) and bounded to 256 characters. */
+    static String escapedReason(String reason) {
+        return AdmissionDiagnostics.escaped(reason, 256);
     }
 
     private boolean validBlockProfile(AppBlock block, String source, boolean proposal) {

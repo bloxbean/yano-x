@@ -228,6 +228,9 @@ class MpfConcurrentReaderTest {
         try (AppLedgerStore serialLedger = ledger(directory.resolve("serial"), 0)) {
             assertThat(serialLedger.supportsParallelExecutor()).as("threads = 0 runs no executor").isFalse();
         }
+        try (AppLedgerStore callerOnly = ledger(directory.resolve("caller-only"), 1)) {
+            assertThat(callerOnly.supportsParallelExecutor()).as("threads = 1 runs no executor").isFalse();
+        }
     }
 
     /** V1 over real MPF candidates: the executor against the serial reference, 1–16 threads. */

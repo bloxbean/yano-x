@@ -51,6 +51,7 @@ class AssetPaymentsPrefetchTest {
         ledger.block(T0 + 2_000, intent(owner(alice, grant)));
         Hash32 grantId = intentId(grant);
 
+        ledger.executorThreads = 0; // the ledger reads ahead only without the executor (executorParityTest)
         ledger.prefetch = this::record;
         IntentEnvelopeV1 pay = chain.env(alice, AssetPaymentsContract.TRANSFER,
                 AssetPaymentsStateMachineTest.transferBody(USDM, bob, 5));
@@ -96,6 +97,7 @@ class AssetPaymentsPrefetchTest {
 
     @Test
     void aBlockWithoutIntentsOrWithoutABoundContextReadsNothingAhead() {
+        ledger.executorThreads = 0; // the ledger reads ahead only without the executor (executorParityTest)
         ledger.prefetch = this::record;
         chain.fund(); // a block of registrations, then a block of deposits only
         assertThat(prefetched).hasSize(1);
@@ -114,6 +116,7 @@ class AssetPaymentsPrefetchTest {
     @Test
     void aMalformedEnvelopeOrTransferBodyIsPredictedNoFurtherAndNeverThrows() {
         chain.fund();
+        ledger.executorThreads = 0; // the ledger reads ahead only without the executor (executorParityTest)
         ledger.prefetch = this::record;
         // A well-formed session wrapper around bytes that are no envelope: nothing of it can be predicted.
         PaymentsMessageV1.Session garbage = new PaymentsMessageV1.Session(new byte[] {(byte) 0xa1, 1}, new byte[64]);

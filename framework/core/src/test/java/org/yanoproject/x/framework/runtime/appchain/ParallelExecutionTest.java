@@ -85,4 +85,33 @@ class ParallelExecutionTest {
             Thread.currentThread().interrupt();
         }
     }
+
+    /**
+     * ADR-067 M3 (Codex review): a worker created from inside a plugin callback starts with the host's context class
+     * loader and without the creating thread's inheritable thread locals.
+     */
+    @Test
+    void workersStartWithTheHostLoaderAndNoInheritedThreadLocals() throws Exception {
+        InheritableThreadLocal<String> plugin = new InheritableThreadLocal<>();
+        ClassLoader pluginLoader = new java.net.URLClassLoader(new java.net.URL[0], getClass().getClassLoader());
+        AtomicReference<ClassLoader> seenLoader = new AtomicReference<>();
+        AtomicReference<String> seenLocal = new AtomicReference<>("unset");
+        CountDownLatch ran = new CountDownLatch(1);
+        try (ParallelExecution pool = new ParallelExecution(2)) {
+            Thread plugins = new Thread(() -> {
+                plugin.set("plugin state");
+                Thread.currentThread().setContextClassLoader(pluginLoader);
+                pool.executor().execute(() -> {
+                    seenLoader.set(Thread.currentThread().getContextClassLoader());
+                    seenLocal.set(plugin.get());
+                    ran.countDown();
+                });
+            });
+            plugins.start();
+            plugins.join();
+            assertThat(ran.await(10, TimeUnit.SECONDS)).isTrue();
+        }
+        assertThat(seenLoader.get()).isSameAs(ParallelExecution.class.getClassLoader()).isNotSameAs(pluginLoader);
+        assertThat(seenLocal.get()).isNull();
+    }
 }

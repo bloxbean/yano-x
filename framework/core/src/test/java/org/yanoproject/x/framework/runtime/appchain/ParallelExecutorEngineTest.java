@@ -157,6 +157,8 @@ class ParallelExecutorEngineTest {
         assertThat(member.ledger.stateRoot()).isEqualTo(block.stateRoot());
         assertThat(member.executor.tripped()).isTrue();
         assertThat(member.executor.status()).containsEntry("divergences", 1L);
+        // D13 P1: the rechecked executor attempt was never kept; only the serial recheck counts.
+        assertThat(buggy.keptAttempts).isEmpty();
         int runs = buggy.executorRuns.get();
 
         // Tripped: the next block runs serially, with no executor.
@@ -201,6 +203,7 @@ class ParallelExecutorEngineTest {
         assertThat(buggy.executorRuns.get()).isPositive();
         assertThat(member.executor.tripped()).isTrue();
         assertThat(member.executor.status()).containsEntry("divergences", 1L);
+        assertThat(buggy.keptAttempts).as("a rechecked attempt is never kept").isEmpty();
     }
 
     @Test
@@ -251,6 +254,21 @@ class ParallelExecutorEngineTest {
         assertThat(member.executor.status()).containsEntry("serialRetries", 1L).containsEntry("divergences", 0L);
     }
 
+    /** A one-thread pool gives the executor no worker, so mode on binds none: the serial path, read-ahead included. */
+    @Test
+    void modeOnWithAOneThreadPoolNeverBindsTheExecutor(@TempDir Path directory) throws Exception {
+        AppBlock block = certifiedSerialBlock(directory.resolve("proposer"), transfers(80, 9));
+        ParallelReferenceMachine machine = new ParallelReferenceMachine();
+        machine.divergentUnderExecutor = true;
+        Node member = node(directory.resolve("member"), follower, 1, 1, ParallelExecutionMode.ON, machine,
+                new AppMsgPool(10));
+        member.engine.onCertifiedBlocks(List.of(AppBlockCodec.serialize(block)));
+        await(() -> member.ledger.tipHeight() == 1);
+        assertThat(member.ledger.stateRoot()).isEqualTo(block.stateRoot());
+        assertThat(machine.executorRuns.get()).isZero();
+        assertThat(member.executor.status()).containsEntry("runs", 0L).containsEntry("divergences", 0L);
+    }
+
     @Test
     void modeOffNeverBindsTheExecutor(@TempDir Path directory) throws Exception {
         AppBlock block = certifiedSerialBlock(directory.resolve("proposer"), transfers(80, 8));
@@ -290,10 +308,14 @@ class ParallelExecutorEngineTest {
                 Method recheck = AppChainEngine.class.getDeclaredMethod("recheckOwnParallelProposal",
                         round.getClass());
                 recheck.setAccessible(true);
+                int before = machine.replays.size();
                 recheck.invoke(node.engine, round);
+                // D13 P1: the recheck is a verification-only replay; the machine publishes nothing for it.
+                assertThat(machine.replays.subList(before, machine.replays.size())).containsExactly(true);
                 return null;
             });
             assertThat(node.executor.tripped()).as("divergent " + divergent).isEqualTo(divergent);
+            assertThat(machine.keptAttempts).as("the proposer kept its own executor attempt").hasSize(1);
         }
     }
 
