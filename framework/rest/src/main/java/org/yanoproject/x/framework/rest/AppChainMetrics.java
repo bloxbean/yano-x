@@ -106,6 +106,7 @@ public class AppChainMetrics {
     private final List<StatusSnapshot> snapshots = new CopyOnWriteArrayList<>();
     private final List<EffectStatsSnapshot> effectSnapshots = new CopyOnWriteArrayList<>();
     private final List<StateMetricSnapshot> stateSnapshots = new CopyOnWriteArrayList<>();
+    private final List<MpfNodeCacheReading> nodeCacheReadings = new CopyOnWriteArrayList<>();
     private volatile ScheduledExecutorService executorMeterRefresher;
 
     /** Fixed runtime states: tag cardinality cannot grow with workload data. */
@@ -193,7 +194,9 @@ public class AppChainMetrics {
         stateIdentity(gateway).ifPresent(identity -> {
             registerStateCommitmentMetrics(chain, gateway, identity);
             if (identity.profile().backendFamily() == StateCommitmentProfile.BackendFamily.MPF) {
-                registerMpfNodeCacheMetrics(chain, new MpfNodeCacheReading(snapshot));
+                MpfNodeCacheReading reading = new MpfNodeCacheReading(snapshot);
+                nodeCacheReadings.add(reading); // strong ref — see field comment
+                registerMpfNodeCacheMetrics(chain, reading);
             }
         });
 
@@ -616,7 +619,11 @@ public class AppChainMetrics {
             this.gateway = gateway;
         }
 
-        Map<String, Object> get() {
+        /**
+         * Synchronized: concurrent scrapes that both find the snapshot expired must not publish their reads out of
+         * order, or an older read would replace a newer one and a counter would appear to reset.
+         */
+        synchronized Map<String, Object> get() {
             long now = System.currentTimeMillis();
             if (now - cachedAt > TTL_MS) {
                 try {

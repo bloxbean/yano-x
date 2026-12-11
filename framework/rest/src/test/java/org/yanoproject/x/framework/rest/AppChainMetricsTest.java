@@ -186,6 +186,60 @@ class AppChainMetricsTest {
     }
 
     @Test
+    @SuppressWarnings("deprecation")
+    void mpfNodeCacheMetersStayLiveAfterGarbageCollection() throws Exception {
+        StateCommitmentIdentity identity = StateCommitmentIdentity.explicit(
+                StateCommitmentProfiles.MPF, new byte[32]);
+        AtomicReference<Map<String, Object>> status = new AtomicReference<>(nodeCacheStatus(4, 6, 0, 2_048));
+        AppChainGateway gateway = (AppChainGateway) Proxy.newProxyInstance(
+                AppChainGateway.class.getClassLoader(),
+                new Class<?>[]{AppChainGateway.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "chainId" -> "chain-cache";
+                    case "stateCommitmentIdentity" -> Optional.of(identity);
+                    case "status" -> status.get();
+                    case "effectStats" -> Map.of();
+                    case "subscribeFinalized" -> (AutoCloseable) () -> { };
+                    case "toString" -> "node-cache-gc-gateway";
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == args[0];
+                    default -> defaultValue(method.getReturnType());
+                });
+        PrometheusMeterRegistry registry = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
+        AppChainMetrics metrics = metrics(registry, gateway);
+        try {
+            metrics.onStart(null);
+            assertEquals(4d, cacheCounter(registry, "hits"));
+
+            // Micrometer holds meter state weakly: only the metrics bean's own reference keeps it alive.
+            for (int round = 0; round < 5; round++) {
+                List<byte[]> garbage = new java.util.ArrayList<>();
+                for (int chunk = 0; chunk < 64; chunk++) {
+                    garbage.add(new byte[1 << 20]);
+                }
+                garbage.clear();
+                System.gc();
+                Thread.sleep(50);
+            }
+
+            status.set(nodeCacheStatus(40, 9, 3, 8_192));
+            Thread.sleep(1_050);
+            assertEquals(40d, cacheCounter(registry, "hits"));
+            assertEquals(9d, cacheCounter(registry, "misses"));
+            assertEquals(8_192d, registry.get("yano.appchain.mpf.node.cache.bytes")
+                    .tag("chain", "chain-cache").gauge().value());
+            String scrape = registry.scrape();
+            assertTrue(scrape.contains("yano_appchain_mpf_node_cache_hits_total{chain=\"chain-cache\",} 40.0"),
+                    scrape);
+            assertTrue(scrape.contains("yano_appchain_mpf_node_cache_bytes{chain=\"chain-cache\",} 8192.0"),
+                    scrape);
+        } finally {
+            metrics.onStop(null);
+            registry.close();
+        }
+    }
+
+    @Test
     void noMpfNodeCacheMetersForAJmtChain() {
         StateCommitmentIdentity identity = StateCommitmentIdentity.explicit(
                 StateCommitmentProfiles.CLASSIC_JMT, new byte[32]);
