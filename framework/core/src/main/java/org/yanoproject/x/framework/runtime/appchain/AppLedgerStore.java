@@ -1326,7 +1326,8 @@ public final class AppLedgerStore implements AutoCloseable {
 
     /**
      * ADR-070 D10: the vote lock, the locked envelope (a member's; null for a leader, whose envelope is written after
-     * its broadcast as today) and the full block bytes, in one synced batch.
+     * its broadcast as today) and the full block bytes, in one synced batch. With no envelope, the batch deletes the
+     * envelope key: a full envelope locked in an earlier view must never describe this lock (need-full answers).
      */
     void putVoteLockWithValue(long height, long view, byte[] blockHash, byte[] envelopeCbor, byte[] lockedValue) {
         Objects.requireNonNull(lockedValue, "lockedValue");
@@ -1337,6 +1338,8 @@ public final class AppLedgerStore implements AutoCloseable {
             batch.put(metaCf, voteLockViewKey(height), ByteBuffer.allocate(Long.BYTES).putLong(view).array());
             if (envelopeCbor != null) {
                 batch.put(metaCf, voteLockEnvelopeKey(height), envelopeCbor);
+            } else {
+                batch.delete(metaCf, voteLockEnvelopeKey(height));
             }
             batch.put(metaCf, lockedValueKey(height).getBytes(StandardCharsets.UTF_8), lockedValue);
             db.write(options, batch);
