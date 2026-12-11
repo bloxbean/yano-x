@@ -73,7 +73,7 @@ observers and of the `asset-settlement` executor:
 
 | Setting | Nodes | Meaning |
 |---|---|---|
-| `shard-backend` (`julc`) | every node | `julc` or `aiken`: which shard validator the vaults' shard threads run. A shard script is its own one-shot thread policy, so every `vaults.N.shard-script-hash` must equal its `shard-policy-id` (and `shard-address` be its enterprise address), or startup fails. |
+| `shard-backend` (`julc`) | every node | `julc` or `aiken`: which shard validator the vaults' shard threads run. A shard script is its own one-shot thread policy, so every `vaults.N.shard-script-hash` must equal its `shard-policy-id` (and `shard-address` be its enterprise address), and it must be the selected backend's shard (the native shard, or the CIP-113 variant for a `cip113` vault) of `vaults.N.shard-seed` (`txHash#index`), or startup fails. The open vault pins `open-vault.shard-seed` the same way. |
 
 **Choosing.** Pick the backend before the vaults are bootstrapped; it is fixed for the life of the vaults, as the
 shard threads have no upgrade path (D8c). Derive each vault's shard from its seed outpoint with the chosen backend

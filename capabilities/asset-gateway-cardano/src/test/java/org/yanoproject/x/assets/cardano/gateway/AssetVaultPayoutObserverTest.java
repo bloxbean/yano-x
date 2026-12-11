@@ -491,8 +491,9 @@ class AssetVaultPayoutObserverTest {
         L1ObserverConsensusIdentity identity = observer.consensusIdentity();
         assertThat(identity.claimSchema()).isEqualTo(PayoutClaimV1.CLAIM_SCHEMA);
         Map<String, String> otherPolicy = new TreeMap<>(shardSettings());
-        otherPolicy.put("vaults.1.shard-policy-id", "a3".repeat(28));
-        byte[] otherShard = shardHash("a3".repeat(28), USDM_HASH);
+        otherPolicy.put("vaults.1.shard-policy-id", shardPolicy(0xa3));
+        otherPolicy.put("vaults.1.shard-seed", seed(0xa3));
+        byte[] otherShard = shardHash(shardPolicy(0xa3), USDM_HASH);
         otherPolicy.put("vaults.1.shard-script-hash", HexFormat.of().formatHex(otherShard));
         otherPolicy.put("vaults.1.shard-address", enterprise(otherShard));
         assertThat(new AssetVaultPayoutObserver(OBSERVER, otherPolicy).consensusIdentity().canonicalIdentityBytes())
@@ -504,6 +505,7 @@ class AssetVaultPayoutObserverTest {
                 .isInstanceOf(IllegalArgumentException.class);
         Map<String, String> sharedPolicy = new TreeMap<>(shardSettings());
         sharedPolicy.put("vaults.1.shard-policy-id", ADA_SHARD_POLICY);
+        sharedPolicy.put("vaults.1.shard-seed", ADA_SHARD_SEED);
         byte[] sharedShard = shardHash(ADA_SHARD_POLICY, USDM_HASH);
         sharedPolicy.put("vaults.1.shard-script-hash", HexFormat.of().formatHex(sharedShard));
         sharedPolicy.put("vaults.1.shard-address", enterprise(sharedShard));
@@ -519,7 +521,8 @@ class AssetVaultPayoutObserverTest {
 
     /**
      * ADR-059 r23: the backend is part of the identity. The shard script is its own thread policy (carrier-token
-     * provenance), so a shard pin that is not the shard policy id fails startup.
+     * provenance), so a shard pin that is not the shard policy id fails startup, and the pin must be the selected
+     * backend's shard of the pinned seed.
      */
     @Test
     void theShardBackendFeedsTheIdentityAndMustMatchTheShardPins() {
@@ -539,13 +542,35 @@ class AssetVaultPayoutObserverTest {
         assertThatThrownBy(() -> new AssetShardBootstrapObserver(OBSERVER, mismatched))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("own thread policy");
 
+        // The julc pins under shard-backend=aiken: the shards are derived from their seeds with the selected
+        // backend, so startup fails rather than watching the wrong shard address.
+        Map<String, String> backend = new TreeMap<>(shardSettings());
+        backend.put("shard-backend", "aiken");
+        assertThatThrownBy(() -> new AssetVaultPayoutObserver(OBSERVER, backend))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("shard-backend");
+        assertThatThrownBy(() -> new AssetShardBootstrapObserver(OBSERVER, backend))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("shard-backend");
+        // A seed that is not the shard's is refused too.
+        Map<String, String> seed = new TreeMap<>(shardSettings());
+        seed.put("vaults.1.shard-seed", ADA_SHARD_SEED);
+        assertThatThrownBy(() -> new AssetVaultPayoutObserver(OBSERVER, seed))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("shard of its seed");
+        Map<String, String> noSeed = new TreeMap<>(shardSettings());
+        noSeed.remove("vaults.1.shard-seed");
+        assertThatThrownBy(() -> new AssetVaultPayoutObserver(OBSERVER, noSeed))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("shard-seed");
+
         // The Aiken pins under shard-backend=aiken: a valid configuration with its own identity.
         Map<String, String> aiken = new TreeMap<>(shardSettings());
         aiken.put("shard-backend", "aiken");
-        byte[] adaShard = HexFormat.of().parseHex(ADA_SHARD_POLICY);
-        byte[] usdmShard = HexFormat.of().parseHex(USDM_SHARD_POLICY);
+        byte[] adaShard = ShardBackend.AIKEN.derive(ShardBackend.parseSeed(ADA_SHARD_SEED, "seed"), false, 0)
+                .scriptHash();
+        byte[] usdmShard = ShardBackend.AIKEN.derive(ShardBackend.parseSeed(USDM_SHARD_SEED, "seed"), false, 0)
+                .scriptHash();
+        aiken.put("vaults.0.shard-policy-id", HexFormat.of().formatHex(adaShard));
         aiken.put("vaults.0.shard-script-hash", HexFormat.of().formatHex(adaShard));
         aiken.put("vaults.0.shard-address", enterprise(adaShard));
+        aiken.put("vaults.1.shard-policy-id", HexFormat.of().formatHex(usdmShard));
         aiken.put("vaults.1.shard-script-hash", HexFormat.of().formatHex(usdmShard));
         aiken.put("vaults.1.shard-address", enterprise(usdmShard));
         byte[] aikenIdentity = new AssetVaultPayoutObserver(OBSERVER, aiken).consensusIdentity()

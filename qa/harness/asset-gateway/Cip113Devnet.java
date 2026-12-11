@@ -424,6 +424,7 @@ public final class Cip113Devnet {
         shard.put("policyId", HEX.formatHex(w.shard().scriptHash()));
         shard.put("scriptHash", HEX.formatHex(w.shard().scriptHash()));
         shard.put("address", new Address(w.shard().address()).toBech32());
+        shard.put("seed", shardSeed());
         ObjectNode refs = vault.putObject("referenceScripts");
         refs.put("vault", STATE.getProperty("ref.h"));
         refs.put("shard", STATE.getProperty("ref.shard"));
@@ -573,7 +574,7 @@ public final class Cip113Devnet {
         byte[] issuer = new Address(wallet("issuer")).getBytes();
         VaultPins pins = new VaultPins(w.vaultId(), w.token(), 0, w.custody().custodyHash(), w.custody().smartWallet(),
                 w.shard().scriptHash(), w.shard().scriptHash(), w.shard().address(),
-                        new VaultPins.Anchor(policyId("anchor"),
+                ShardBackend.parseSeed(shardSeed(), "seed.shard"), new VaultPins.Anchor(policyId("anchor"),
                 "drill".getBytes(), filled(28, 0x52), filled(32, 0x33), "asset-payments".getBytes(),
                 "mpf-blake2b256-v1".getBytes(), filled(32, 0x66)), policyId("exit"), EXIT_HASH,
                 "ap/claim/".getBytes(), "ap/deposit/".getBytes(), "ap/domain-status".getBytes(),

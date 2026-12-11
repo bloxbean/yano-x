@@ -402,7 +402,7 @@ class AssetControlsRefusalTest {
     /** A thread-authenticated Settle of an EURC claim, as the payout observer reports it. */
     static Message[] eurcSettle(L1Observer observer, ClaimLeafV1 leaf, byte[] recipient, int txByte) {
         int shard = leaf.claimId().bytes()[31] & 0x0f;
-        String shardPolicy = "a3".repeat(28);
+        String shardPolicy = AssetPaymentsPayoutTest.shardPolicy(0xa3);
         String shardAddress = enterprise(AssetPaymentsPayoutTest.shardHash(shardPolicy, EURC_HASH));
         List<TransactionOutput> outputs = List.of(
                 AssetPaymentsPayoutTest.output(AssetPaymentsPayoutTest.bech32(recipient), null,

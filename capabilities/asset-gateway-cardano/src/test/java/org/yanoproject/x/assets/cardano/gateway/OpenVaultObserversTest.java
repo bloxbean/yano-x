@@ -76,7 +76,8 @@ import static org.yanoproject.x.assets.cardano.gateway.SettlementFixtures.tx;
 class OpenVaultObserversTest {
     static final byte[] OPEN_HASH = filled(28, 0x0e);
     static final String OPEN_VAULT = enterprise(OPEN_HASH);
-    static final String OPEN_SHARD_POLICY = "a9".repeat(28);
+    static final String OPEN_SHARD_SEED = SettlementFixtures.seed(0xa9);
+    static final String OPEN_SHARD_POLICY = SettlementFixtures.shardPolicy(0xa9);
     static final String OPEN_SHARD = enterprise(HexFormat.of().parseHex(OPEN_SHARD_POLICY));
     static final AssetId LANE_A = AssetId.ofHex("7a".repeat(28), "55534454");
     static final AssetId LANE_B = AssetId.ofHex("7b".repeat(28), "45555254");
@@ -93,6 +94,7 @@ class OpenVaultObserversTest {
         out.put("open-vault.address", OPEN_VAULT);
         out.put("open-vault.shard-policy", OPEN_SHARD_POLICY);
         out.put("open-vault.shard-address", OPEN_SHARD);
+        out.put("open-vault.shard-seed", OPEN_SHARD_SEED);
         out.put("open-vault.backend", "aiken");
         return out;
     }
@@ -129,8 +131,8 @@ class OpenVaultObserversTest {
     }
 
     static final String PINNED_DEPOSIT = "0d16390454945351098b8395e838131651d9c27e9dfc42487116e6e57d9df492";
-    static final String PINNED_PAYOUT = "1dbe9fd10af9ab28a09cc846d8a4dcf2841d4f908d74a4a32115a0de4871b7c3";
-    static final String PINNED_BOOTSTRAP = "ea31a3d2e13d5bb9c69f035e685fa8edf5e601cc5398aa69860fa3e7bea29bdc";
+    static final String PINNED_PAYOUT = "2634b16065b234b765f87013c281fd6e5823e5d872fd78d18447b25343b49fd4";
+    static final String PINNED_BOOTSTRAP = "f11515e253ad6a5f6435d86ffcfa5ef100b08256f40720f226a7cb0320d3e416";
 
     @Test
     void theOpenVaultBlockIsPartOfEachObserversIdentity() {

@@ -17,6 +17,8 @@ import java.util.Optional;
  * @param shardScriptHash    the shard script hash: {@code shardBackend}'s shard validator applied to its seed
  *                           outpoint; the shard script is its own thread policy, so it equals {@code shardPolicyId}
  * @param shardAddress       the exact enterprise shard address (raw bytes)
+ * @param shardSeed          the shard's seed outpoint: {@code shardBackend}'s shard (native, or the CIP-113 variant
+ *                           for a CIP-113 vault) of it must be {@code shardScriptHash} (checked here)
  * @param shardPolicyId      the vault's one-shot shard thread policy, the shard script hash; the token of shard
  *                           {@code i} is named {@code [i] ‖ vaultScriptHash} (carrier-token provenance)
  * @param claimKeyPrefix     the vault's {@code claimKeyPrefix} (V2)
@@ -39,10 +41,11 @@ import java.util.Optional;
  */
 public record VaultPins(Hash32 vaultId, AssetId asset, int addressNetworkId, byte[] vaultScriptHash,
                         byte[] vaultAddress, byte[] shardPolicyId, byte[] shardScriptHash, byte[] shardAddress,
-                        Anchor anchor, byte[] exitModePolicyId, byte[] exitModeScriptHash, byte[] claimKeyPrefix,
-                        byte[] depositKeyPrefix, byte[] domainStatusKey, BigInteger continuationFloor,
-                        int maxSettleBatch, int maxExitBatch, long maxPauseMs, ShardBackend shardBackend,
-                        Optional<Programmable> programmable, Optional<Open> open) {
+                        ResolvedOutput.Outpoint shardSeed, Anchor anchor, byte[] exitModePolicyId,
+                        byte[] exitModeScriptHash, byte[] claimKeyPrefix, byte[] depositKeyPrefix,
+                        byte[] domainStatusKey, BigInteger continuationFloor, int maxSettleBatch, int maxExitBatch,
+                        long maxPauseMs, ShardBackend shardBackend, Optional<Programmable> programmable,
+                        Optional<Open> open) {
     /** The on-chain bound of a continuation's id list, whatever the profile says (r16). */
     public static final int ON_CHAIN_MAX_BATCH = 64;
 
@@ -110,14 +113,14 @@ public record VaultPins(Hash32 vaultId, AssetId asset, int addressNetworkId, byt
     /** A dedicated vault's pins, native or CIP-113. */
     public VaultPins(Hash32 vaultId, AssetId asset, int addressNetworkId, byte[] vaultScriptHash,
                      byte[] vaultAddress, byte[] shardPolicyId, byte[] shardScriptHash, byte[] shardAddress,
-                     Anchor anchor, byte[] exitModePolicyId, byte[] exitModeScriptHash, byte[] claimKeyPrefix,
-                     byte[] depositKeyPrefix, byte[] domainStatusKey, BigInteger continuationFloor,
-                     int maxSettleBatch, int maxExitBatch, long maxPauseMs, ShardBackend shardBackend,
-                     Optional<Programmable> programmable) {
+                     ResolvedOutput.Outpoint shardSeed, Anchor anchor, byte[] exitModePolicyId,
+                     byte[] exitModeScriptHash, byte[] claimKeyPrefix, byte[] depositKeyPrefix,
+                     byte[] domainStatusKey, BigInteger continuationFloor, int maxSettleBatch, int maxExitBatch,
+                     long maxPauseMs, ShardBackend shardBackend, Optional<Programmable> programmable) {
         this(vaultId, asset, addressNetworkId, vaultScriptHash, vaultAddress, shardPolicyId, shardScriptHash,
-                shardAddress, anchor, exitModePolicyId, exitModeScriptHash, claimKeyPrefix, depositKeyPrefix,
-                domainStatusKey, continuationFloor, maxSettleBatch, maxExitBatch, maxPauseMs, shardBackend,
-                programmable, Optional.empty());
+                shardAddress, shardSeed, anchor, exitModePolicyId, exitModeScriptHash, claimKeyPrefix,
+                depositKeyPrefix, domainStatusKey, continuationFloor, maxSettleBatch, maxExitBatch, maxPauseMs,
+                shardBackend, programmable, Optional.empty());
     }
 
     /**
@@ -126,22 +129,22 @@ public record VaultPins(Hash32 vaultId, AssetId asset, int addressNetworkId, byt
      */
     public static VaultPins openLane(Open open, AssetId lane, int addressNetworkId, byte[] openVaultScriptHash,
                                      byte[] openVaultAddress, byte[] shardPolicyId, byte[] shardScriptHash,
-                                     byte[] shardAddress, Anchor anchor, byte[] exitModePolicyId,
-                                     byte[] exitModeScriptHash, byte[] claimKeyPrefix, byte[] depositKeyPrefix,
-                                     byte[] domainStatusKey, BigInteger continuationFloor, int maxSettleBatch,
+                                     byte[] shardAddress, ResolvedOutput.Outpoint shardSeed, Anchor anchor,
+                                     byte[] exitModePolicyId, byte[] exitModeScriptHash, byte[] claimKeyPrefix,
+                                     byte[] depositKeyPrefix, byte[] domainStatusKey, BigInteger continuationFloor, int maxSettleBatch,
                                      int maxExitBatch, long maxPauseMs, ShardBackend shardBackend) {
         return new VaultPins(org.yanoproject.x.assets.contracts.GatewayIds.laneId(open.domainId(), lane), lane,
                 addressNetworkId, openVaultScriptHash, openVaultAddress, shardPolicyId, shardScriptHash, shardAddress,
-                anchor, exitModePolicyId, exitModeScriptHash, claimKeyPrefix, depositKeyPrefix, domainStatusKey,
-                continuationFloor, maxSettleBatch, maxExitBatch, maxPauseMs, shardBackend, Optional.empty(),
-                Optional.of(open));
+                shardSeed, anchor, exitModePolicyId, exitModeScriptHash, claimKeyPrefix, depositKeyPrefix,
+                domainStatusKey, continuationFloor, maxSettleBatch, maxExitBatch, maxPauseMs, shardBackend,
+                Optional.empty(), Optional.of(open));
     }
 
     /** ADR-065: these pins for another lane of the same open vault. */
     public VaultPins withLane(AssetId lane) {
         Open pinned = open.orElseThrow(() -> new IllegalStateException("not a lane of the open vault"));
         return openLane(pinned, lane, addressNetworkId, vaultScriptHash, vaultAddress, shardPolicyId,
-                shardScriptHash, shardAddress, anchor, exitModePolicyId, exitModeScriptHash, claimKeyPrefix,
+                shardScriptHash, shardAddress, shardSeed, anchor, exitModePolicyId, exitModeScriptHash, claimKeyPrefix,
                 depositKeyPrefix, domainStatusKey, continuationFloor, maxSettleBatch, maxExitBatch, maxPauseMs,
                 shardBackend);
     }
@@ -162,11 +165,12 @@ public record VaultPins(Hash32 vaultId, AssetId asset, int addressNetworkId, byt
     /** A native vault's pins. */
     public VaultPins(Hash32 vaultId, AssetId asset, int addressNetworkId, byte[] vaultScriptHash,
                      byte[] vaultAddress, byte[] shardPolicyId, byte[] shardScriptHash, byte[] shardAddress,
-                     Anchor anchor, byte[] exitModePolicyId, byte[] exitModeScriptHash, byte[] claimKeyPrefix,
-                     byte[] depositKeyPrefix, byte[] domainStatusKey, BigInteger continuationFloor,
-                     int maxSettleBatch, int maxExitBatch, long maxPauseMs, ShardBackend shardBackend) {
+                     ResolvedOutput.Outpoint shardSeed, Anchor anchor, byte[] exitModePolicyId,
+                     byte[] exitModeScriptHash, byte[] claimKeyPrefix, byte[] depositKeyPrefix,
+                     byte[] domainStatusKey, BigInteger continuationFloor, int maxSettleBatch, int maxExitBatch,
+                     long maxPauseMs, ShardBackend shardBackend) {
         this(vaultId, asset, addressNetworkId, vaultScriptHash, vaultAddress, shardPolicyId, shardScriptHash,
-                shardAddress, anchor, exitModePolicyId, exitModeScriptHash, claimKeyPrefix, depositKeyPrefix,
+                shardAddress, shardSeed, anchor, exitModePolicyId, exitModeScriptHash, claimKeyPrefix, depositKeyPrefix,
                 domainStatusKey, continuationFloor, maxSettleBatch, maxExitBatch, maxPauseMs, shardBackend,
                 Optional.empty());
     }
@@ -222,6 +226,8 @@ public record VaultPins(Hash32 vaultId, AssetId asset, int addressNetworkId, byt
             throw new IllegalArgumentException("the shard script is its own thread policy: the shard policy id is the"
                     + " shard script hash");
         }
+        shardBackend.requireDerived(shardSeed, programmable.isPresent(), addressNetworkId, shardScriptHash,
+                "shard script hash");
         claimKeyPrefix = Objects.requireNonNull(claimKeyPrefix, "claim key prefix").clone();
         depositKeyPrefix = Objects.requireNonNull(depositKeyPrefix, "deposit key prefix").clone();
         domainStatusKey = Objects.requireNonNull(domainStatusKey, "domain status key").clone();
@@ -232,6 +238,11 @@ public record VaultPins(Hash32 vaultId, AssetId asset, int addressNetworkId, byt
                 || maxExitBatch > ON_CHAIN_MAX_BATCH || maxPauseMs < 0) {
             throw new IllegalArgumentException("batch caps are 1-64");
         }
+    }
+
+    /** The shard script these pins name, derived from the backend's template and the seed. */
+    public ShardBackend.ShardScript shardScript() {
+        return shardBackend.derive(shardSeed, programmable.isPresent(), addressNetworkId);
     }
 
     /** ADR-061: true for a CIP-113 vault. */

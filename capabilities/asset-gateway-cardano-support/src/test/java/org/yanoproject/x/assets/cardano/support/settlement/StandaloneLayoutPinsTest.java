@@ -22,20 +22,20 @@ class StandaloneLayoutPinsTest {
     @Test
     void theStandaloneLayoutAppliesTheScriptsItAlwaysApplied() {
         assertThat(HEX.formatHex(new PayoutWorld(PayoutWorld.TOKEN, ShardBackend.JULC).vaultHash))
-                .isEqualTo("0336d7b5bda119e0af1331cee8e4b4302bcec14de57f7440c1b5b3c1");
+                .isEqualTo("d11fd71c79dc71ce5d2a8129f2ed9e64daf79ffcb3ecf7af325574cd");
         assertThat(HEX.formatHex(new PayoutWorld(AssetId.ADA, ShardBackend.AIKEN).vaultHash))
-                .isEqualTo("4b77aefa9a1ef5750ed0f6949feeabb5e3da30746c1c2ac30b6f1f5c");
+                .isEqualTo("4a9f976f707c098d299627e5eca75de5d70a77413db29d40a50d4103");
         OpenVaultWorld julc = new OpenVaultWorld(OpenVaultBackend.JULC);
-        assertThat(HEX.formatHex(julc.vaultHash)).isEqualTo("f878fb83d2a88a33693d163f257991ab1641ebc5d207c5018af32a34");
+        assertThat(HEX.formatHex(julc.vaultHash)).isEqualTo("afd857dc9d6afa5715bd2bac464281b7f9be67b0d6f4945f0a5fe87e");
         assertThat(HEX.formatHex(julc.delegateHash))
-                .isEqualTo("e6684c9b05b889303df21d035fa98c5a019f1ce9eb6c6795dd3e076d");
+                .isEqualTo("c068926a5bbaa6b7e9538e4d2e6fece253cc64a613fd874daa3833a6");
         OpenVaultWorld aiken = new OpenVaultWorld(OpenVaultBackend.AIKEN);
         assertThat(HEX.formatHex(aiken.vaultHash))
-                .isEqualTo("537fd9e500d86000e071055552ed3767ffe0c0a4be1c6193b12319f6");
+                .isEqualTo("363fe724bf8bc925c5584b9bf7be430d4396f6312c75b28ed9cc87b0");
         assertThat(HEX.formatHex(aiken.delegateHash))
-                .isEqualTo("19071b1c3aa5920e97d117fdb7f41c0bb6e74c61ebbfefcd336216d6");
+                .isEqualTo("4695e08e0207514f1447c14f75fdc8c0bcaec9c0915e1ce696814bef");
         assertThat(HEX.formatHex(ForcedRequestsTest.INBOX_HASH))
-                .isEqualTo("e961a7c6c0ec907fc6970227e0dab4818f877d5f423097d6d3e2ad3c");
+                .isEqualTo("6dfaad1ca16fb353e9cf570853e14d1cf93e8d932666229ddedfcc2f");
         // The worlds' key constants are the standalone layout.
         assertThat(PayoutWorld.CLAIM_PREFIX).isEqualTo("ap/claim/".getBytes());
         assertThat(OpenVaultWorld.EXIT_PREFIX).isEqualTo("ap/x/".getBytes());
@@ -47,7 +47,7 @@ class StandaloneLayoutPinsTest {
     void aCompositeComponentAppliesOtherScripts() {
         ProofKeyLayout layout = ProofKeyLayout.composite("payments");
         assertThat(HEX.formatHex(new PayoutWorld(PayoutWorld.TOKEN, ShardBackend.JULC, layout).vaultHash))
-                .isNotEqualTo("0336d7b5bda119e0af1331cee8e4b4302bcec14de57f7440c1b5b3c1");
+                .isNotEqualTo("d11fd71c79dc71ce5d2a8129f2ed9e64daf79ffcb3ecf7af325574cd");
         assertThat(JulcScriptAdapter.scriptHash(ForcedRequestsTest.inbox(layout)))
                 .isNotEqualTo(HEX.formatHex(ForcedRequestsTest.INBOX_HASH));
     }

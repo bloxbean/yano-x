@@ -180,6 +180,7 @@ class Cip113ObserversTest {
         settings.put("vaults.0.shard-policy-id", HexFormat.of().formatHex(shardPolicy));
         settings.put("vaults.0.shard-script-hash", HexFormat.of().formatHex(shard.scriptHash()));
         settings.put("vaults.0.shard-address", new Address(shard.address()).toBech32());
+        settings.put("vaults.0.shard-seed", "00".repeat(32) + "#0");
         AssetVaultPayoutObserver observer = new AssetVaultPayoutObserver("payouts", settings);
         Hash32 vaultId = GatewayIds.vaultId(GatewayIds.domainId(0, 42, "payments-1", Hash32.ofHex("6c".repeat(32)),
                 "asset-payments", "anchored-claim-vault-v1", 1), org.yanoproject.x.assets.contracts.AssetId.ofHex(

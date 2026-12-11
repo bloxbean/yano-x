@@ -85,6 +85,8 @@ final class PayoutWorld {
     static final byte[] SHARD_SEED = filled(32, 0x71);
     /** The julc shard's hash, which is its thread policy id. */
     static final byte[] SHARD_POLICY = ShardBackend.JULC.derive(SHARD_SEED, 0, 0).scriptHash();
+    /** The shard seed as an outpoint, as the pins carry it. */
+    static final ResolvedOutput.Outpoint SHARD_SEED_OUTPOINT = new ResolvedOutput.Outpoint(Hash32.of(SHARD_SEED), 0);
     static final byte[] EXIT_POLICY = filled(28, 0x72);
     static final byte[] EXIT_HASH = filled(28, 0x73);
     static final byte[] APPLICATION = "asset-payments".getBytes(StandardCharsets.US_ASCII);
@@ -188,8 +190,8 @@ final class PayoutWorld {
         vaultScript = JulcScriptAdapter.fromProgram(vaultProgram);
         vaultHash = HexFormat.of().parseHex(JulcScriptAdapter.scriptHash(vaultProgram));
         pins = new VaultPins(vaultId, asset, 0, vaultHash, cat(new byte[] {0x70}, vaultHash), shardHash, shardHash,
-                cat(new byte[] {0x70}, shardHash), new VaultPins.Anchor(ANCHOR_POLICY, ANCHOR_NAME, ANCHOR_HASH,
-                GENESIS.bytes(), anchorApplication, PROFILE, FINGERPRINT), EXIT_POLICY, EXIT_HASH, claimPrefix,
+                cat(new byte[] {0x70}, shardHash), SHARD_SEED_OUTPOINT, new VaultPins.Anchor(ANCHOR_POLICY, ANCHOR_NAME,
+                ANCHOR_HASH, GENESIS.bytes(), anchorApplication, PROFILE, FINGERPRINT), EXIT_POLICY, EXIT_HASH, claimPrefix,
                 layout.depositKeyPrefix(), statusKey, BigInteger.valueOf(FLOOR), 16, 8, MAX_PAUSE, backend);
 
         // Accepted custody: one continuation with plenty of the asset and lovelace, and a floor top-up.

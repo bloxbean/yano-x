@@ -33,10 +33,46 @@ class AikenShardSettlementTest {
         VaultPins pins = world.pins;
         assertThatThrownBy(() -> new VaultPins(pins.vaultId(), pins.asset(), 0, pins.vaultScriptHash(),
                 pins.vaultAddress(), PayoutWorld.SHARD_POLICY, pins.shardScriptHash(), pins.shardAddress(),
-                pins.anchor(), pins.exitModePolicyId(), pins.exitModeScriptHash(), pins.claimKeyPrefix(),
-                pins.depositKeyPrefix(), pins.domainStatusKey(), pins.continuationFloor(), pins.maxSettleBatch(),
-                pins.maxExitBatch(), pins.maxPauseMs(), ShardBackend.AIKEN)).isInstanceOf(
+                pins.shardSeed(), pins.anchor(), pins.exitModePolicyId(), pins.exitModeScriptHash(),
+                pins.claimKeyPrefix(), pins.depositKeyPrefix(), pins.domainStatusKey(), pins.continuationFloor(),
+                pins.maxSettleBatch(), pins.maxExitBatch(), pins.maxPauseMs(), ShardBackend.AIKEN)).isInstanceOf(
                 IllegalArgumentException.class).hasMessageContaining("own thread policy");
+    }
+
+    /**
+     * The pinned shard must be the selected backend's shard, of the vault's custody type, of the pinned seed: a pin of
+     * another backend, of the other custody type or of another seed is refused, and the matching one is accepted.
+     */
+    @Test
+    void theShardPinIsTheBackendsShardOfItsCustodyTypeAndSeed() throws Exception {
+        VaultPins aiken = new PayoutWorld(PayoutWorld.TOKEN, ShardBackend.AIKEN).pins;
+        assertThat(aiken.shardScript().scriptHash()).isEqualTo(aiken.shardScriptHash());
+        assertThatThrownBy(() -> rebuilt(aiken, ShardBackend.JULC, aiken.shardSeed()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("julc native shard");
+        assertThatThrownBy(() -> rebuilt(aiken, ShardBackend.AIKEN, new ResolvedOutput.Outpoint(
+                aiken.shardSeed().txId(), 1))).isInstanceOf(IllegalArgumentException.class);
+        assertThat(rebuilt(aiken, ShardBackend.AIKEN, aiken.shardSeed()).shardScriptHash())
+                .isEqualTo(aiken.shardScriptHash());
+
+        // A CIP-113 vault pinned with the native shard of its seed: the custody type drives the derivation.
+        ProgrammableWorld cip113 = new ProgrammableWorld();
+        VaultPins pins = cip113.pins();
+        byte[] nativeShard = ShardBackend.JULC.derive(pins.shardSeed(), false, 0).scriptHash();
+        assertThat(nativeShard).isNotEqualTo(pins.shardScriptHash());
+        assertThatThrownBy(() -> new VaultPins(pins.vaultId(), pins.asset(), 0, pins.vaultScriptHash(),
+                pins.vaultAddress(), nativeShard, nativeShard, PayoutWorld.cat(new byte[] {0x70}, nativeShard),
+                pins.shardSeed(), pins.anchor(), pins.exitModePolicyId(), pins.exitModeScriptHash(),
+                pins.claimKeyPrefix(), pins.depositKeyPrefix(), pins.domainStatusKey(), pins.continuationFloor(),
+                pins.maxSettleBatch(), pins.maxExitBatch(), pins.maxPauseMs(), ShardBackend.JULC, pins.programmable()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("CIP-113 shard");
+    }
+
+    private static VaultPins rebuilt(VaultPins pins, ShardBackend backend, ResolvedOutput.Outpoint seed) {
+        return new VaultPins(pins.vaultId(), pins.asset(), 0, pins.vaultScriptHash(), pins.vaultAddress(),
+                pins.shardPolicyId(), pins.shardScriptHash(), pins.shardAddress(), seed, pins.anchor(),
+                pins.exitModePolicyId(), pins.exitModeScriptHash(), pins.claimKeyPrefix(), pins.depositKeyPrefix(),
+                pins.domainStatusKey(), pins.continuationFloor(), pins.maxSettleBatch(), pins.maxExitBatch(),
+                pins.maxPauseMs(), backend);
     }
 
     @Test

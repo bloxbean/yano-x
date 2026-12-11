@@ -795,6 +795,7 @@ class AssetSettlementTasksTest {
         config.put("vaults.0.shard-policy-id", SHARD_POLICY);
         config.put("vaults.0.shard-script-hash", HexFormat.of().formatHex(shardHash));
         config.put("vaults.0.shard-address", enterprise(shardHash));
+        config.put("vaults.0.shard-seed", SettlementFixtures.seed(0xa2));
         config.put("vaults.0.script-ref", "65".repeat(32) + "#0");
         config.put("vaults.0.shard-script-ref", "65".repeat(32) + "#1");
         config.put("anchor.thread-policy-id", ANCHOR_POLICY);
@@ -1647,9 +1648,9 @@ class AssetSettlementTasksTest {
 
     /** A second vault, configured first, whose vault and shard addresses the L1 view cannot read. */
     // ADR-066 D8 (Codex N3): a correctly pinned ADA vault, so the node starts; its L1 addresses are what fail.
-    static final byte[] BROKEN_VAULT_HASH = DedicatedVaults.hash(AssetId.ADA, "b3".repeat(28),
+    static final byte[] BROKEN_VAULT_HASH = DedicatedVaults.hash(AssetId.ADA, SettlementFixtures.shardPolicy(0xb3),
             ProofKeyLayout.standalone(), 16, 8, 2_000_000, 7 * DAY);
-    static final byte[] BROKEN_SHARD_HASH = filled(28, 0xb3);
+    static final byte[] BROKEN_SHARD_HASH = HexFormat.of().parseHex(SettlementFixtures.shardPolicy(0xb3));
 
     /** The settings with the broken ADA vault as vault 0 and this test's vault as vault 1. */
     Map<String, String> withBrokenVaultFirst(Map<String, String> config) {
@@ -1659,7 +1660,8 @@ class AssetSettlementTasksTest {
         out.put("vaults.0.asset", "lovelace");
         out.put("vaults.0.script-hash", HexFormat.of().formatHex(BROKEN_VAULT_HASH));
         out.put("vaults.0.address", enterprise(BROKEN_VAULT_HASH));
-        out.put("vaults.0.shard-policy-id", "b3".repeat(28));
+        out.put("vaults.0.shard-policy-id", SettlementFixtures.shardPolicy(0xb3));
+        out.put("vaults.0.shard-seed", SettlementFixtures.seed(0xb3));
         out.put("vaults.0.shard-script-hash", HexFormat.of().formatHex(BROKEN_SHARD_HASH));
         out.put("vaults.0.shard-address", enterprise(BROKEN_SHARD_HASH));
         out.put("vaults.0.script-ref", "65".repeat(32) + "#0");

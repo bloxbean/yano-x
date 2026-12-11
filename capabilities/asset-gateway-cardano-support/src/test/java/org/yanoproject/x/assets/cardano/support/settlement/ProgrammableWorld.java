@@ -230,7 +230,8 @@ final class ProgrammableWorld {
     VaultPins pins() {
         VaultPins b = base.pins;
         return new VaultPins(vaultId(), PayoutWorld.TOKEN, 0, custody.custodyHash(), vaultWallet(),
-                shard.scriptHash(), shard.scriptHash(), shard.address(), b.anchor(), PayoutWorld.EXIT_POLICY,
+                shard.scriptHash(), shard.scriptHash(), shard.address(), PayoutWorld.SHARD_SEED_OUTPOINT, b.anchor(),
+                PayoutWorld.EXIT_POLICY,
                 PayoutWorld.EXIT_HASH, layout.claimKeyPrefix(), layout.depositKeyPrefix(), layout.domainStatusKey(),
                 BigInteger.valueOf(PayoutWorld.FLOOR), 16, 8, PayoutWorld.MAX_PAUSE, shardBackend,
                 Optional.of(new VaultPins.Programmable(deployment, custody.exitDelegateHash(), backend,

@@ -10,6 +10,7 @@ import org.yanoproject.x.assets.cardano.support.settlement.OpenVaultPins;
 import org.yanoproject.x.assets.cardano.support.settlement.ProgrammableBackend;
 import org.yanoproject.x.assets.cardano.support.settlement.ProgrammableVaultTxAssembler;
 import org.yanoproject.x.assets.cardano.support.settlement.ResolvedOutput;
+import org.yanoproject.x.assets.cardano.support.settlement.ShardBackend;
 import org.yanoproject.x.assets.cardano.support.settlement.VaultPins;
 import org.yanoproject.x.assets.contracts.EscapeHatchParameters;
 import org.yanoproject.x.assets.contracts.Hash32;
@@ -41,7 +42,8 @@ import static org.yanoproject.x.assets.cardano.gateway.SettingsValues.required;
  * on L1 and the members' body checks refuse them.
  *
  * <pre>
- * domain.*, shard-backend, vaults.N.{asset, script-hash, address, shard-policy-id, shard-script-hash, shard-address}
+ * domain.*, shard-backend, vaults.N.{asset, script-hash, address, shard-policy-id, shard-script-hash, shard-address,
+ *                                   shard-seed}
  *                                   as for asset-vault-payout-v1 (one executor serves every vault, D8h §7); the
  *                                   shard-backend must be the payout observer's
  * vaults.N.script-ref               txhash#index of the output carrying the vault reference script
@@ -109,7 +111,8 @@ import static org.yanoproject.x.assets.cardano.gateway.SettingsValues.required;
  * <p><b>The open vault (ADR-065).</b> One executor scope serves every lane of the genesis open vault (D12); its lanes
  * are read from the committed registry, never from settings:
  * <pre>
- * open-vault.script-hash, open-vault.address, open-vault.shard-policy, open-vault.shard-address, open-vault.backend
+ * open-vault.script-hash, open-vault.address, open-vault.shard-policy, open-vault.shard-address,
+ * open-vault.shard-seed, open-vault.backend
  *                                   as for the payout observer (the genesis pins)
  * open-vault.exit-delegate-hash     56 hex: the exit delegate e (D14) the open vault takes as its last parameter
  * open-vault.continuation-floor     the genesis open-vault.continuation-floor, the open vault's continuationFloor
@@ -161,7 +164,7 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
 
     /** The open-vault keys of {@code effects.executors.asset-settlement} (ADR-065). */
     static final Set<String> OPEN_VAULT_KEYS = Set.of("script-hash", "address", "shard-policy", "shard-address",
-            "backend", "exit-delegate-hash", "continuation-floor", "script-ref", "shard-script-ref",
+            "shard-seed", "backend", "exit-delegate-hash", "continuation-floor", "script-ref", "shard-script-ref",
             "exit-delegate-script-ref");
 
     /**
@@ -347,7 +350,8 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
             }
             pins.add(new VaultPins(vault.vaultId(), vault.asset(), network, vault.scriptHash(),
                     L1Tx.addressBytes(vault.address()), vault.shardPolicyId(), vault.shardScriptHash(),
-                    new Address(vault.shardAddress()).getBytes(), pinnedAnchor, exitPolicy, exitHash, claimPrefix,
+                    new Address(vault.shardAddress()).getBytes(), vault.shardSeed(), pinnedAnchor, exitPolicy,
+                    exitHash, claimPrefix,
                     depositPrefix, statusKey, floor, maxSettle, maxExit, maxPause, vaults.shardBackend(),
                     programmable));
             refs.put(vault.vaultId(), new ScriptRefs(outpoint(required(extra, "script-ref"), prefix + "script-ref"),
@@ -515,8 +519,9 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
         }
         OpenVaultPins pins = new OpenVaultPins(new VaultPins.Open(vaults.domain().domainId(),
                 scripts.exitDelegateHash(), backend), network, scriptHash, new Address(address).getBytes(),
-                shardPolicy, shardHash, new Address(shardAddress).getBytes(), anchor, exitPolicy, exitHash,
-                claimPrefix, depositPrefix, exitPrefix, statusKey, floor, maxSettle, maxExit, maxPause,
+                shardPolicy, shardHash, new Address(shardAddress).getBytes(),
+                ShardBackend.parseSeed(requiredOpen(settings, "shard-seed"), o + "shard-seed"), anchor, exitPolicy,
+                exitHash, claimPrefix, depositPrefix, exitPrefix, statusKey, floor, maxSettle, maxExit, maxPause,
                 vaults.shardBackend());
         OpenRefs refs = new OpenRefs(outpoint(requiredOpen(settings, "script-ref"), o + "script-ref"),
                 outpoint(requiredOpen(settings, "shard-script-ref"), o + "shard-script-ref"),

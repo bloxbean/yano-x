@@ -85,9 +85,9 @@ class AssetSettlementExecutorTest {
     static final byte[] VAULT_HASH = DedicatedVaults.standalone();
     static final String SHARD_POLICY = AssetSettlementTasksTest.SHARD_POLICY;
     static final byte[] SHARD_HASH = HexFormat.of().parseHex(SHARD_POLICY);
-    static final byte[] ADA_VAULT_HASH = DedicatedVaults.hash(AssetId.ADA, "a3".repeat(28),
+    static final byte[] ADA_VAULT_HASH = DedicatedVaults.hash(AssetId.ADA, SettlementFixtures.shardPolicy(0xa3),
             org.yanoproject.x.assets.contracts.ProofKeyLayout.standalone(), 16, 8, 2_000_000, 7 * DedicatedVaults.DAY);
-    static final byte[] ADA_SHARD_HASH = filled(28, 0xa3);
+    static final byte[] ADA_SHARD_HASH = HexFormat.of().parseHex(SettlementFixtures.shardPolicy(0xa3));
     static final byte[] ANCHOR_HASH = filled(28, 0x21);
     static final String ANCHOR_POLICY = "c1".repeat(28);
     static final byte[] EXIT_HASH = filled(28, 0x31);
@@ -422,6 +422,7 @@ class AssetSettlementExecutorTest {
         config.put("vaults.0.shard-policy-id", SHARD_POLICY);
         config.put("vaults.0.shard-script-hash", HexFormat.of().formatHex(shardHash));
         config.put("vaults.0.shard-address", enterprise(shardHash));
+        config.put("vaults.0.shard-seed", SettlementFixtures.seed(0xa2));
         if (maxSettle != 16) config.put("max-settle-batch", String.valueOf(maxSettle));
         config.put("vaults.0.script-ref", "65".repeat(32) + "#0");
         config.put("vaults.0.shard-script-ref", "65".repeat(32) + "#1");
@@ -1245,7 +1246,8 @@ class AssetSettlementExecutorTest {
         twoVaults.put("vaults.1.asset", "lovelace");
         twoVaults.put("vaults.1.script-hash", HexFormat.of().formatHex(ADA_VAULT_HASH));
         twoVaults.put("vaults.1.address", enterprise(ADA_VAULT_HASH));
-        twoVaults.put("vaults.1.shard-policy-id", "a3".repeat(28));
+        twoVaults.put("vaults.1.shard-policy-id", SettlementFixtures.shardPolicy(0xa3));
+        twoVaults.put("vaults.1.shard-seed", SettlementFixtures.seed(0xa3));
         twoVaults.put("vaults.1.shard-script-hash", HexFormat.of().formatHex(ADA_SHARD_HASH));
         twoVaults.put("vaults.1.shard-address", enterprise(ADA_SHARD_HASH));
         twoVaults.put("vaults.1.script-ref", "65".repeat(32) + "#0");
@@ -1293,17 +1295,20 @@ class AssetSettlementExecutorTest {
         final String registryAddress = enterprise(filled(28, 0x3f));
         org.yanoproject.x.assets.cardano.support.settlement.ProgrammableBackend.Custody custody;
         byte[] shardHash;
+        /** The CIP-113 binding variant of the shard seed: its own thread policy. */
+        static final byte[] CIP113_SHARD = ShardBackend.JULC.derive(ShardBackend.parseSeed(SettlementFixtures.seed(
+                0xa2), "seed"), true, 0).scriptHash();
 
         /** The custody scripts of this vault's parameters, as the executor derives them from {@link #cip113}. */
         void derive(Map<String, String> config) {
             var anchor = AssetSettlementSettings.pinnedAnchor(AssetAnchorSettings.parse(anchorOnly(config)));
             var parameters = new org.yanoproject.x.assets.cardano.support.settlement.ProgrammableBackend.Parameters(
-                    DOMAIN, USDM, 0, 0, anchor, HexFormat.of().parseHex(SHARD_POLICY),
+                    DOMAIN, USDM, 0, 0, anchor, CIP113_SHARD,
                     HexFormat.of().parseHex(EXIT_POLICY), EXIT_HASH, "ap/claim/".getBytes(),
                     "ap/deposit/".getBytes(), "ap/x/".getBytes(), "ap/domain-status".getBytes(), 16, 8,
                     BigInteger.valueOf(2_000_000), 6 * 3_600_000L, 30 * 86_400_000L, 604_800_000L, plb, 1024);
             custody = org.yanoproject.x.assets.cardano.support.settlement.ProgrammableBackend.JULC.derive(parameters);
-            shardHash = HexFormat.of().parseHex(SHARD_POLICY);
+            shardHash = CIP113_SHARD;
         }
 
         Map<String, String> anchorOnly(Map<String, String> config) {
@@ -1330,6 +1335,7 @@ class AssetSettlementExecutorTest {
             config.put("vaults.0.custody", "cip113");
             config.put("vaults.0.script-hash", HexFormat.of().formatHex(custody.custodyHash()));
             config.put("vaults.0.address", wallet());
+            config.put("vaults.0.shard-policy-id", HexFormat.of().formatHex(shardHash));
             config.put("vaults.0.shard-script-hash", HexFormat.of().formatHex(shardHash));
             config.put("vaults.0.shard-address", enterprise(shardHash));
             config.put("vaults.0.cip113.plb-hash", HexFormat.of().formatHex(plb));
@@ -1358,7 +1364,7 @@ class AssetSettlementExecutorTest {
                     HexFormat.of().parseHex("d87a8180"), null));
             for (int shard = 0; shard < 16; shard++) {
                 put(utxo("62".repeat(32), shard, enterprise(shardHash), 2_000_000,
-                        asset(SHARD_POLICY, String.format("%02x", shard)
+                        asset(HexFormat.of().formatHex(CIP113_SHARD), String.format("%02x", shard)
                                 + HexFormat.of().formatHex(custody.custodyHash()), 1),
                         serialize(ConstrPlutusData.of(0, BigIntPlutusData.of(1), BigIntPlutusData.of(shard),
                                 BytesPlutusData.of(new byte[32]))), null));

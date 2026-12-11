@@ -133,9 +133,10 @@ class OpenVaultSettlementRuntimeTest {
     static final Hash32 LANE_A_ID = GatewayIds.laneId(DOMAIN, LANE_A);
     static final Hash32 LANE_B_ID = GatewayIds.laneId(DOMAIN, LANE_B);
     // ADR-066 D8 (Codex N3): the dedicated vault its pins derive, which a settling node checks at startup.
-    static final byte[] DEDICATED_HASH = DedicatedVaults.hash(DedicatedVaults.USDM, "a2".repeat(28), ANCHOR_NAME,
+    static final byte[] DEDICATED_HASH = DedicatedVaults.hash(DedicatedVaults.USDM,
+            SettlementFixtures.shardPolicy(0xa2), ANCHOR_NAME,
             org.yanoproject.x.assets.contracts.ProofKeyLayout.standalone(), 16, 8, 2_000_000, 7 * DedicatedVaults.DAY);
-    static final String DEDICATED_SHARD_POLICY = "a2".repeat(28);
+    static final String DEDICATED_SHARD_POLICY = SettlementFixtures.shardPolicy(0xa2);
     static final long NOW = 1_764_000_000_000L;
     static final long SLOT_NOW = NOW / 1_000;
     static final byte[] OWNER_SEED = filled(32, 0x41);
@@ -705,6 +706,7 @@ class OpenVaultSettlementRuntimeTest {
         config.put("vaults.0.shard-policy-id", DEDICATED_SHARD_POLICY);
         config.put("vaults.0.shard-script-hash", HexFormat.of().formatHex(dedicatedShard));
         config.put("vaults.0.shard-address", enterprise(dedicatedShard));
+        config.put("vaults.0.shard-seed", SettlementFixtures.seed(0xa2));
         config.put("vaults.0.script-ref", "67".repeat(32) + "#0");
         config.put("vaults.0.shard-script-ref", "67".repeat(32) + "#1");
         config.put("anchor.thread-policy-id", ANCHOR_POLICY);
@@ -725,6 +727,7 @@ class OpenVaultSettlementRuntimeTest {
         config.put("open-vault.address", enterprise(vaultHash));
         config.put("open-vault.shard-policy", OPEN_SHARD_POLICY);
         config.put("open-vault.shard-address", enterprise(shardHash));
+        config.put("open-vault.shard-seed", SettlementFixtures.seed(0xa9));
         config.put("open-vault.backend", backend.id());
         config.put("open-vault.exit-delegate-hash", HexFormat.of().formatHex(delegateHash));
         config.put("open-vault.continuation-floor", Long.toString(OPEN_FLOOR));
@@ -875,6 +878,7 @@ class OpenVaultSettlementRuntimeTest {
         settings.put("open-vault.address", enterprise(vaultHash));
         settings.put("open-vault.shard-policy", OPEN_SHARD_POLICY);
         settings.put("open-vault.shard-address", enterprise(shardHash));
+        settings.put("open-vault.shard-seed", SettlementFixtures.seed(0xa9));
         settings.put("open-vault.backend", backend.id());
         return settings;
     }

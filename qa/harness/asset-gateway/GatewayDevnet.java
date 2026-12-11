@@ -914,6 +914,7 @@ public final class GatewayDevnet {
             state.setProperty(p + "shard-policy-id", shardPolicyId);
             state.setProperty(p + "shard-script-hash", shardHash);
             state.setProperty(p + "shard-address", scriptAddress(shardHash));
+            state.setProperty(p + "shard-seed", shardSeed);
             state.setProperty(p + "shard-script-bytes", Integer.toString(scriptBytes(shard)));
             System.out.println("vault " + v + " " + state.getProperty(p + "asset") + " hash=" + vaultHash + " bytes="
                     + scriptBytes(vault) + " shard=" + shardHash + " (" + backend + ", " + scriptBytes(shard) + " bytes)");
@@ -1068,6 +1069,7 @@ public final class GatewayDevnet {
     static void deriveCip113() throws Exception {
         String seed = need("seed.shardseed3");
         state.setProperty("cvault.shard-policy-id", hash(shardScript(seed, need("shard-backend"), true)));
+        state.setProperty("cvault.shard-seed", seed);
         CWorld w = cworld();
         String p = "cvault.";
         state.setProperty(p + "asset", w.token().toString());
@@ -1401,6 +1403,7 @@ public final class GatewayDevnet {
                 args.add(o + "shard-policy-id=" + need(c + "shard-policy-id"));
                 args.add(o + "shard-script-hash=" + need(c + "shard-script-hash"));
                 args.add(o + "shard-address=" + need(c + "shard-address"));
+                args.add(o + "shard-seed=" + need(c + "shard-seed"));
             }
         }
         String wiring = "-Dyano.app-chain.observers.awiring.";
@@ -1421,6 +1424,7 @@ public final class GatewayDevnet {
         args.add(e + "shard-policy-id=" + need(c + "shard-policy-id"));
         args.add(e + "shard-script-hash=" + need(c + "shard-script-hash"));
         args.add(e + "shard-address=" + need(c + "shard-address"));
+        args.add(e + "shard-seed=" + need(c + "shard-seed"));
         args.add(e + "script-ref=" + need("ref.c.h"));
         args.add(e + "shard-script-ref=" + need("ref.c.shard"));
         args.add(e + "cip113.params-policy=" + need(c + "params-policy"));
@@ -1528,6 +1532,7 @@ public final class GatewayDevnet {
         }
         state.setProperty("open.shard-script-hash", shardHash);
         state.setProperty("open.shard-address", scriptAddress(shardHash));
+        state.setProperty("open.shard-seed", seed);
         System.out.println("open vault (" + need("open.backend") + ") hash=" + vaultHash + " bytes="
                 + scripts.vaultFlat().length + " e=" + need("open.exit-delegate-hash") + " ("
                 + scripts.exitDelegateFlat().length + " bytes) shard=" + shardHash + " id=" + need("open.vault-id"));
@@ -1561,7 +1566,8 @@ public final class GatewayDevnet {
                 OpenVaultBackend.parse(need("open.backend"))), NETWORK_ID, HEX.parseHex(need("open.script-hash")),
                 new Address(need("open.address")).getBytes(), HEX.parseHex(need("open.shard-policy-id")),
                 HEX.parseHex(need("open.shard-script-hash")), new Address(need("open.shard-address")).getBytes(),
-                anchorPins(), HEX.parseHex(need("exit.policy-id")), HEX.parseHex(need("exit.script-hash")),
+                ShardBackend.parseSeed(need("open.shard-seed"), "open.shard-seed"), anchorPins(),
+                HEX.parseHex(need("exit.policy-id")), HEX.parseHex(need("exit.script-hash")),
                 claimPrefix(), depositPrefix(), exitPrefix(), statusKey(),
                 BigInteger.valueOf(Long.parseLong(need("open.continuation-floor"))), 16, 8, MAX_PAUSE,
                 ShardBackend.parse(need("shard-backend")));
@@ -2129,6 +2135,7 @@ public final class GatewayDevnet {
                     args.add(o + "shard-policy-id=" + need(p + "shard-policy-id"));
                     args.add(o + "shard-script-hash=" + need(p + "shard-script-hash"));
                     args.add(o + "shard-address=" + need(p + "shard-address"));
+                    args.add(o + "shard-seed=" + need(p + "shard-seed"));
                 }
             }
             args.add(x + key + "asset=" + need(p + "asset"));
@@ -2137,6 +2144,7 @@ public final class GatewayDevnet {
             args.add(x + key + "shard-policy-id=" + need(p + "shard-policy-id"));
             args.add(x + key + "shard-script-hash=" + need(p + "shard-script-hash"));
             args.add(x + key + "shard-address=" + need(p + "shard-address"));
+            args.add(x + key + "shard-seed=" + need(p + "shard-seed"));
             args.add(x + key + "script-ref=" + need("ref.vault." + v));
             args.add(x + key + "shard-script-ref=" + need("ref.shard." + v));
         }
@@ -2311,6 +2319,7 @@ public final class GatewayDevnet {
         for (String observer : List.of("deposits", "payouts", "shardboot")) {
             open.forEach((key, value) -> args.add("-Dyano.app-chain.observers." + observer + ".open-vault." + key + "="
                     + value));
+            args.add("-Dyano.app-chain.observers." + observer + ".open-vault.shard-seed=" + need("open.shard-seed"));
         }
         open.forEach((key, value) -> args.add(m + "open-vault." + key + "=" + value));
         args.add(m + "open-vault.continuation-floor=" + need("open.continuation-floor"));
@@ -2330,6 +2339,7 @@ public final class GatewayDevnet {
         args.add(a + "min-stability-depth=" + depth);
         anchor.forEach((key, value) -> args.add("-Dyano.app-chain.anchor-profile.pinned." + key + "=" + value));
         open.forEach((key, value) -> args.add(x + "open-vault." + key + "=" + value));
+        args.add(x + "open-vault.shard-seed=" + need("open.shard-seed"));
         args.add(x + "open-vault.exit-delegate-hash=" + need("open.exit-delegate-hash"));
         args.add(x + "open-vault.continuation-floor=" + need("open.continuation-floor"));
         args.add(x + "open-vault.script-ref=" + need("ref.open.vault"));
@@ -3491,6 +3501,7 @@ public final class GatewayDevnet {
             shard.put("policyId", need(p + "shard-policy-id"));
             shard.put("scriptHash", need(p + "shard-script-hash"));
             shard.put("address", need(p + "shard-address"));
+            shard.put("seed", need(p + "shard-seed"));
             ObjectNode refs = vault.putObject("referenceScripts");
             refs.put("vault", need("ref.vault." + v));
             refs.put("shard", need("ref.shard." + v));
@@ -3507,6 +3518,7 @@ public final class GatewayDevnet {
             shard.put("policyId", need("open.shard-policy-id"));
             shard.put("scriptHash", need("open.shard-script-hash"));
             shard.put("address", need("open.shard-address"));
+            shard.put("seed", need("open.shard-seed"));
             ObjectNode refs = open.putObject("referenceScripts");
             refs.put("vault", need("ref.open.vault"));
             refs.put("shard", need("ref.open.shard"));
@@ -4423,7 +4435,8 @@ public final class GatewayDevnet {
         return new org.yanoproject.x.assets.cardano.support.settlement.VaultPins(vaultId(v), asset(v), NETWORK_ID,
                 HEX.parseHex(need(p + "script-hash")), new Address(need(p + "address")).getBytes(),
                 HEX.parseHex(need(p + "shard-policy-id")), HEX.parseHex(need(p + "shard-script-hash")),
-                new Address(need(p + "shard-address")).getBytes(), anchor, HEX.parseHex(need("exit.policy-id")),
+                new Address(need(p + "shard-address")).getBytes(), ShardBackend.parseSeed(need(p + "shard-seed"),
+                p + "shard-seed"), anchor, HEX.parseHex(need("exit.policy-id")),
                 HEX.parseHex(need("exit.script-hash")), claimPrefix(), depositPrefix(), statusKey(),
                 BigInteger.valueOf(FLOOR), 16, 8, MAX_PAUSE, ShardBackend.parse(need("shard-backend")));
     }

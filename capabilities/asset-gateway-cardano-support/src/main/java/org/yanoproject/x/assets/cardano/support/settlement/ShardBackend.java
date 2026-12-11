@@ -117,6 +117,46 @@ public enum ShardBackend {
         return derive(loaded, seedTxId, seedIndex, addressNetworkId);
     }
 
+    /**
+     * The shard script of the seed {@code seed}: the CIP-113 binding variant when {@code programmable}, the native
+     * shard otherwise. The custody type and this backend select the template, so a pin of another kind or backend differs.
+     */
+    public ShardScript derive(ResolvedOutput.Outpoint seed, boolean programmable, int addressNetworkId) {
+        Objects.requireNonNull(seed, "shard seed");
+        return programmable ? deriveProgrammable(seed.txId().bytes(), seed.index(), addressNetworkId)
+                : derive(seed.txId().bytes(), seed.index(), addressNetworkId);
+    }
+
+    /**
+     * Startup's check of a pinned shard: {@code shardScriptHash} must be this backend's shard (native or the CIP-113
+     * variant) of {@code seed}; otherwise an {@link IllegalArgumentException} naming {@code field}.
+     */
+    public void requireDerived(ResolvedOutput.Outpoint seed, boolean programmable, int addressNetworkId,
+                               byte[] shardScriptHash, String field) {
+        byte[] derived = derive(seed, programmable, addressNetworkId).scriptHash();
+        if (!Arrays.equals(derived, shardScriptHash)) {
+            throw new IllegalArgumentException(field + " is not the " + id + (programmable ? " CIP-113" : " native")
+                    + " shard of its seed " + seed + " (expected " + HexFormat.of().formatHex(derived)
+                    + "; check shard-backend, the custody type and the seed)");
+        }
+    }
+
+    /** A shard seed setting, {@code <tx hash>#<index>}. */
+    public static ResolvedOutput.Outpoint parseSeed(String value, String field) {
+        if (value == null || value.isBlank()) throw new IllegalArgumentException(field + " is required");
+        String trimmed = value.trim();
+        int hash = trimmed.indexOf('#');
+        try {
+            if (hash != 64) throw new IllegalArgumentException("not an outpoint");
+            int index = Integer.parseInt(trimmed.substring(hash + 1));
+            if (index < 0 || index > 65_535) throw new IllegalArgumentException("index");
+            return new ResolvedOutput.Outpoint(org.yanoproject.x.assets.contracts.Hash32.ofHex(
+                    trimmed.substring(0, hash)), index);
+        } catch (RuntimeException invalid) {
+            throw new IllegalArgumentException(field + " must be <tx hash>#<index>", invalid);
+        }
+    }
+
     private ShardScript derive(byte[] template, byte[] seedTxId, long seedIndex, int addressNetworkId) {
         if (seedTxId == null || seedTxId.length != 32) {
             throw new IllegalArgumentException("seed transaction id must be 32 bytes");

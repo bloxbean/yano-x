@@ -149,6 +149,7 @@ final class OpenVaultWorld {
                 PayoutWorld.FINGERPRINT);
         pins = new OpenVaultPins(new VaultPins.Open(PayoutWorld.DOMAIN, delegateHash, backend), 0, vaultHash,
                 cat(new byte[] {0x70}, vaultHash), OPEN_SHARD_POLICY, shardHash, cat(new byte[] {0x70}, shardHash),
+                new ResolvedOutput.Outpoint(Hash32.of(OPEN_SHARD_SEED), 0),
                 anchorPins, PayoutWorld.EXIT_POLICY, PayoutWorld.EXIT_HASH, layout.claimKeyPrefix(),
                 layout.depositKeyPrefix(), layout.exitKeyPrefix(), layout.domainStatusKey(), BigInteger.valueOf(FLOOR),
                 16, 8,
