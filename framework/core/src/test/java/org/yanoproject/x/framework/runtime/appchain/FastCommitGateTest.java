@@ -15,7 +15,7 @@ import static org.yanoproject.x.framework.runtime.appchain.SpeculationCluster.A;
  * ADR-069 D2 start barrier {@code fast-commit} (r9): the leader speculates only while its own rounds take longer from
  * proposal to commit than the lane-path build would; below that the serial path is faster (WAN run 7).
  */
-@Timeout(60)
+@Timeout(120)
 class FastCommitGateTest {
     private static final long MS = TimeUnit.MILLISECONDS.toNanos(1);
 
@@ -112,7 +112,9 @@ class FastCommitGateTest {
         cluster.machines[SpeculationCluster.C].engineSleepMs = 300;
         cluster.fill(51, 200); // the window turns after about 5 slow rounds; 20 heights leave room to speculate
         cluster.engines[A].proposeTick();
-        cluster.awaitAll("twenty more heights", 25);
+        // 20 rounds of at least 300 ms each: more than the cluster's default wait on a loaded machine.
+        SpeculationCluster.await("twenty more heights", 60_000, () -> java.util.Arrays.stream(cluster.engines)
+                .allMatch(engine -> engine.tipHeight() >= 25));
         assertThat(cluster.metrics(A).publishedCount()).as("slow rounds: the leader speculates").isPositive();
         cluster.sameChain();
     }
