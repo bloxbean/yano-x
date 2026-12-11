@@ -30,7 +30,8 @@ import static org.yanoproject.x.assetpayments.ledger.PaymentsHarness.*;
  * values were first pinned before ADR-065 (commit {@code 48e7f963}), re-pinned at ADR-059 r28 (the settings digest
  * always carries the data-availability settings, defaults included, and receipts are outcome records instead of
  * {@code ap/receipt/} leaves), and re-pinned at ADR-071 M1: every block writes its permanent entry, so every height
- * has its own root, and {@code receipts.retention} is no longer a digest field. They are the settings
+ * has its own root, and {@code receipts.retention} is no longer a digest field; and at ADR-071 M3a, which
+ * commits {@code max-ttl-seconds} in the consensus profile at genesis. They are the settings
  * digest of the shared test genesis, and the authenticated state root (FxKernel, MPF) after every height of a scenario
  * of deposits, junk outputs, transfers, an owner rotation and a rescan. Any new key, record or digest field written
  * by a chain without an open vault changes one of them.
@@ -43,12 +44,12 @@ class AssetPaymentsNoOpenVaultCompatibilityTest {
     static final String DIGEST = "dda63da9c80e9777d4237c8473c0362027d25c129c12eb709c517a717cd5f0ed";
     /** The state root after heights 1-6 of {@link #scenario} (ADR-071 M1). */
     static final List<String> ROOTS = List.of(
-            "276a18ca7ad66e9ec6e8a9471473f718a73c7ea1e7f137ff054058b67a119b78",
-            "a8d2c86be9f9d085bc7c729c92afb87f12ad602afc4b380086c8b5e6dc44c29f",
-            "6bb252d8f6bccba48572621885c680d279cc1d9a427de6960cf33b92b4afe3a6",
-            "be0de87d76ae0c66acde13282d4b66a54106b7b3f7709f31a12a3b81efff05a4",
-            "56f33a3d89fb5c255097a3efed1a87c1ea6f3545032e64217303ce9adc008847",
-            "911cc4a8b2eb196da8c2925217d1bdc3f189d35e9fe733734cfb87184e6ef35b");
+            "174419fe53d11ef90e0ef186309522b37337d797189a64411900d88ce0472846",
+            "14cf5329d475b350058c3ea4e7396b5633d3a6fa36ad4d18eb7cecaa9403dc6f",
+            "8feaa4bd6786dba627f3f20d86a143ff29f825cfef3bed9c3082c0861b19da31",
+            "3315315fa084429eb14e2333f854c722ce02f12e8bdd20c27e98ab33fad2ed5b",
+            "d121e6f7e8bac7a447f0625e9631a30396d0d40d14bc189c9d2c691608d02656",
+            "556f7dbbb1c4ee9d4eda9503c4b540c648e2da00df9a257608185e17bdbb5b63");
 
     final TestWallet alice = TestWallet.of(1);
     final TestWallet bob = TestWallet.of(2);

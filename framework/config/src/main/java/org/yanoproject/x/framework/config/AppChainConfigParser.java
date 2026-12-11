@@ -225,8 +225,8 @@ public final class AppChainConfigParser {
                         AppChainConfig.DEFAULT_MAX_MESSAGE_BYTES),
                 parseLong(settings.get("max-ttl-seconds"),
                         AppChainConfig.DEFAULT_MAX_TTL_SECONDS),
-                parseLong(settings.get("default-ttl-seconds"),
-                        AppChainConfig.DEFAULT_DEFAULT_TTL_SECONDS),
+                // Unset: the default, capped at max-ttl-seconds (AppChainConfig).
+                parseLong(settings.get("default-ttl-seconds"), 0),
                 stringOf(settings.get("sequencer.proposer"), ""),
                 (int) parseLong(settings.get("threshold"), 1),
                 parseLong(settings.get("block.interval-ms"),

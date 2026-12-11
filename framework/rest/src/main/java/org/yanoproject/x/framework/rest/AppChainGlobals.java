@@ -142,8 +142,9 @@ public class AppChainGlobals implements RuntimeGlobalsContributor {
     @ConfigProperty(name = AppChainPropertyKeys.MAX_TTL_SECONDS, defaultValue = "3600")
     long appChainMaxTtlSeconds;
 
-    @ConfigProperty(name = AppChainPropertyKeys.DEFAULT_TTL_SECONDS, defaultValue = "600")
-    long appChainDefaultTtlSeconds;
+    /** Projected only when configured: unset, the runtime caps the 600 s default at max-ttl-seconds (ADR-071 D5). */
+    @ConfigProperty(name = AppChainPropertyKeys.DEFAULT_TTL_SECONDS)
+    Optional<Long> appChainDefaultTtlSeconds;
 
     @ConfigProperty(name = AppChainPropertyKeys.VALIDATION_STRICT, defaultValue = "false")
     boolean appChainValidationStrict;
@@ -179,7 +180,7 @@ public class AppChainGlobals implements RuntimeGlobalsContributor {
         appChainPeers.ifPresent(v -> globals.put(AppChainPropertyKeys.PEERS, v));
         globals.put(AppChainPropertyKeys.MAX_MESSAGE_BYTES, appChainMaxMessageBytes);
         globals.put(AppChainPropertyKeys.MAX_TTL_SECONDS, appChainMaxTtlSeconds);
-        globals.put(AppChainPropertyKeys.DEFAULT_TTL_SECONDS, appChainDefaultTtlSeconds);
+        appChainDefaultTtlSeconds.ifPresent(v -> globals.put(AppChainPropertyKeys.DEFAULT_TTL_SECONDS, v));
         appChainProposer.ifPresent(v -> globals.put(AppChainPropertyKeys.SEQUENCER_PROPOSER, v));
         globals.put(AppChainPropertyKeys.THRESHOLD, appChainThreshold);
         globals.put(AppChainPropertyKeys.BLOCK_INTERVAL_MS, appChainBlockIntervalMs);

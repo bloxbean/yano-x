@@ -66,7 +66,9 @@ submit (REST / SDK / gossip)
   → local submit: this node must be a member at the next height (else 503)
   → envelope auth: Ed25519 signature by a member now or in a scheduled
      epoch, message-id integrity
-  → transport limits: size (chain max-message-bytes), TTL cap
+  → transport limits: size (chain max-message-bytes), TTL cap; expiresAt 0 is
+     refused on non-durable topics, and an envelope that expires before the
+     committed tip's time is refused (E1 would refuse it in every later block)
   → local sequenced submission: validateForBlock(next height, committed snapshot)
      on a provisional envelope (final topic/body/expiry; no seq or signature yet)
                                  ← declared application rejection = 400
@@ -155,7 +157,10 @@ leader from committed context on every node, so only that member proceeds:
    `block.max-bytes` (primary; the
    serialized block is trimmed to fit) and `block.max-messages` (backstop);
    apply the follower's per-message checks (§4.2 item 10) at the candidate
-   height; drop already-finalized ids, messages that fail those checks, stale
+   height, judging expiry (rule E1, §4.2.1) at the candidate's own timestamp,
+   which leads this node's clock when the parent does; an envelope stamped
+   further ahead than `max-ttl-seconds` stays pooled for a later block;
+   drop ids still in the dedupe set (rule E2), messages that fail those checks, stale
    per-sender seqs, and messages the state machine's `validate()` rejects.
    A message whose sender joins in a scheduled epoch stays pooled, without
    taking a slot, until the sender is a member at the candidate height.
@@ -204,7 +209,9 @@ A member votes for a proposal only after ALL of:
    (§6.3) — mismatch rejects, "proposer slightly ahead" defers;
 9. every `~l1/*` observation message re-derives from the node's own L1
    stream (fail-closed);
-10. every message: valid message-id, not expired, member-signed
+10. every message: valid message-id, rule E1 at the block's own timestamp and
+    not in the dedupe set (rule E2, §4.2.1), also unexpired on this voter's
+    clock (an extra vote filter, not a validity rule), member-signed
     (membership evaluated **at this height**), body ≤ `max-message-bytes`;
 11. per-sender seqs strictly increasing above the finalized floor (when
     `message.enforce-sender-seq` is on);
@@ -216,6 +223,33 @@ Then and only then: persist the prepare lock and broadcast a domain-separated
 PREPARE. Check 13 is the heart of the system — *state is never trusted,
 always recomputed*. A nondeterministic state machine stalls its chain right
 here.
+
+### 4.2.1 Envelope expiry and the dedupe set (ADR-071 D5)
+
+Expiry is a block-validity rule that reads only the block header and the
+consensus profile, never a clock:
+
+- **E1.** With `ts = floor(block.timestamp / 1000)`, every envelope on a
+  non-durable topic must have `expiresAt >= ts` and
+  `expiresAt - ts <= max-ttl-seconds`. The comparison is in whole seconds and
+  the subtraction runs only once the first bound holds, so it cannot
+  overflow. A block that breaks E1 is invalid on every path that builds or
+  accepts it: the proposer's selection, fresh votes, re-proposals (which keep
+  the origin timestamp), compact rebuilds (judged on the fresh-vote path),
+  catch-up and replay. `max-ttl-seconds` is part of the consensus profile and
+  must be positive.
+- **E2.** A finalized non-durable id stays in the dedupe set until a block
+  with `ts > expiresAt` is finalized; from that block on E1 refuses the id.
+  The set is retained by block time, independent of height windows (proof
+  pruning, body retention), is committed atomically with each block in its
+  own column family (`app_envelope_dedupe_v1`, never in a root), and travels
+  with snapshots and resyncs. A block carrying an id in the set is invalid.
+- **Durable topics** are exempt from E1, keep their own replay domains, and
+  their ids stay in the set forever (low rate). They are exactly the
+  framework inputs stamped `expiresAt = Long.MAX_VALUE`: `~l1/*` L1
+  observations (the mandatory prefix, identified by the observation bytes),
+  `~obs/result/v1` observation results and `~obs/tick/v1` ticks (each in its
+  own sender-seq domain). Every other topic a block can carry is non-durable.
 
 ### 4.3 Finality
 
@@ -476,8 +510,9 @@ what no longer applies:
   view (custom extension modes retain their own view-0 validation);
 - L1 ref monotonic + consistent with the local L1 window (a ref ahead of the
   local view pauses the batch, it does not fail it);
-- observations re-verified fail-closed; message signatures re-verified
-  (expiry is NOT re-checked — the messages were finalized before expiry);
+- observations re-verified fail-closed; message signatures re-verified;
+  rules E1 and E2 (§4.2.1) re-checked against the block's own timestamp (no
+  clock is read);
 - **the threshold cert is fully verified**, and the block is re-applied with
   a required byte-identical state root.
 
