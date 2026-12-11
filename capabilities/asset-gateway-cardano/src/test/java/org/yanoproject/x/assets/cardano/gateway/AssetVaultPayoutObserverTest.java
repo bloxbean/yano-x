@@ -67,7 +67,7 @@ class AssetVaultPayoutObserverTest {
                 output(BOB, null, lovelace(1_500_000), usdm(25)),
                 output(USDM_VAULT, continuation(first, second), lovelace(5_000_000), usdm(875)),
                 output(USDM_SHARD, shardDatum(3, filled(32, 0x99)), lovelace(1_200_000),
-                        shardToken(USDM_SHARD_POLICY, 3)));
+                        shardToken(USDM_SHARD_POLICY, USDM_HASH, 3)));
     }
 
     static Witnesses settleWitnesses(Hash32 first, Hash32 second) {
@@ -111,7 +111,7 @@ class AssetVaultPayoutObserverTest {
                 output(ALICE, null, lovelace(5_100_000)),
                 output(ADA_VAULT, continuation(claimId), lovelace(20_000_000)),
                 output(ADA_SHARD, shardDatum(7, filled(32, 0x98)), lovelace(1_200_000),
-                        shardToken(ADA_SHARD_POLICY, 7)));
+                        shardToken(ADA_SHARD_POLICY, ADA_HASH, 7)));
         PayoutObservationV1 payout = (PayoutObservationV1) claim(observe(tx, spends(exit, shardRedeemer(claimId)))
                 .getFirst());
         assertThat(payout.vaultId()).isEqualTo(ADA_ID);
@@ -126,7 +126,7 @@ class AssetVaultPayoutObserverTest {
         TransactionBody tx = tx(0x33, List.of(),
                 output(ALICE, new SweepPaidV1(claimId).encode(), lovelace(2_300_000), usdm(7)),
                 output(USDM_SHARD, shardDatum(9, filled(32, 0x97)), lovelace(1_200_000),
-                        shardToken(USDM_SHARD_POLICY, 9)));
+                        shardToken(USDM_SHARD_POLICY, USDM_HASH, 9)));
         byte[] sweep = constr(2, bytes(claimId.bytes()), bytes(raw(ALICE)), integer(1), integer(1), list(),
                 emptyProof(), emptyProof(), integer(0), integer(9));
         PayoutObservationV1 payout = (PayoutObservationV1) claim(observe(tx, spends(sweep, shardRedeemer(claimId)))
@@ -146,7 +146,7 @@ class AssetVaultPayoutObserverTest {
                 output(ALICE, null, lovelace(1_000_000), usdm(40)),
                 output(USDM_VAULT, continuation(nullifier), lovelace(3_000_000), usdm(60)),
                 output(USDM_SHARD, shardDatum(shard, filled(32, 0x96)), lovelace(1_200_000),
-                        shardToken(USDM_SHARD_POLICY, shard)));
+                        shardToken(USDM_SHARD_POLICY, USDM_HASH, shard)));
         List<L1Observation> observations = observe(tx, spends(balanceExitRedeemer(holder, shard),
                 shardRedeemer(nullifier)));
 
@@ -185,33 +185,34 @@ class AssetVaultPayoutObserverTest {
                         output(BOB, null, lovelace(1_500_000), usdm(25)),
                         output(USDM_VAULT, continuation(first, second), lovelace(5_000_000), usdm(875)),
                         output(USDM_SHARD, shardDatum(3, filled(32, 1)), lovelace(1_200_000),
-                                shardToken(ADA_SHARD_POLICY, 3))),
+                                shardToken(ADA_SHARD_POLICY, ADA_HASH, 3))),
                 // The real thread token, but at another address.
                 tx(0x43, List.of(), output(ALICE, null, lovelace(1_800_000), usdm(100)),
                         output(BOB, null, lovelace(1_500_000), usdm(25)),
                         output(USDM_VAULT, continuation(first, second), lovelace(5_000_000), usdm(875)),
                         output(BOB, shardDatum(3, filled(32, 1)), lovelace(1_200_000),
-                                shardToken(USDM_SHARD_POLICY, 3))),
+                                shardToken(USDM_SHARD_POLICY, USDM_HASH, 3))),
                 // Two outputs at the shard address.
                 tx(0x44, List.of(), output(ALICE, null, lovelace(1_800_000), usdm(100)),
                         output(BOB, null, lovelace(1_500_000), usdm(25)),
                         output(USDM_VAULT, continuation(first, second), lovelace(5_000_000), usdm(875)),
                         output(USDM_SHARD, shardDatum(3, filled(32, 1)), lovelace(1_200_000),
-                                shardToken(USDM_SHARD_POLICY, 3)),
+                                shardToken(USDM_SHARD_POLICY, USDM_HASH, 3)),
                         output(USDM_SHARD, null, lovelace(1_200_000))),
                 // The bootstrap mint is never a payout (D8h §4).
-                tx(0x45, List.of(shardToken(USDM_SHARD_POLICY, 3)),
+                tx(0x45, List.of(shardToken(USDM_SHARD_POLICY, USDM_HASH, 3)),
                         output(ALICE, null, lovelace(1_800_000), usdm(100)),
                         output(BOB, null, lovelace(1_500_000), usdm(25)),
                         output(USDM_VAULT, continuation(first, second), lovelace(5_000_000), usdm(875)),
                         output(USDM_SHARD, shardDatum(3, filled(32, 1)), lovelace(1_200_000),
-                                shardToken(USDM_SHARD_POLICY, 3))),
+                                shardToken(USDM_SHARD_POLICY, USDM_HASH, 3))),
                 // Two tokens of the policy in the shard output.
                 tx(0x46, List.of(), output(ALICE, null, lovelace(1_800_000), usdm(100)),
                         output(BOB, null, lovelace(1_500_000), usdm(25)),
                         output(USDM_VAULT, continuation(first, second), lovelace(5_000_000), usdm(875)),
                         output(USDM_SHARD, shardDatum(3, filled(32, 1)), lovelace(1_200_000),
-                                shardToken(USDM_SHARD_POLICY, 3), shardToken(USDM_SHARD_POLICY, 4))),
+                                shardToken(USDM_SHARD_POLICY, USDM_HASH, 3), shardToken(USDM_SHARD_POLICY, USDM_HASH,
+                                        4))),
                 // A SweepPaidV1 on output 0 of a transaction with no thread token.
                 tx(0x47, List.of(), output(ALICE, new SweepPaidV1(first).encode(), lovelace(2_000_000), usdm(7))));
         for (TransactionBody lookAlike : lookAlikes) {
@@ -225,7 +226,7 @@ class AssetVaultPayoutObserverTest {
         Hash32 second = claimOnShard(2, 3);
         Witnesses witnesses = settleWitnesses(first, second);
         TransactionOutput shard = output(USDM_SHARD, shardDatum(3, filled(32, 1)), lovelace(1_200_000),
-                shardToken(USDM_SHARD_POLICY, 3));
+                shardToken(USDM_SHARD_POLICY, USDM_HASH, 3));
         List<TransactionBody> malformed = List.of(
                 // A4: a malformed continuation datum.
                 tx(0x50, List.of(), output(ALICE, null, lovelace(1_800_000), usdm(100)),
@@ -481,7 +482,8 @@ class AssetVaultPayoutObserverTest {
     }
 
     static AssetId shardAsset(int shard) {
-        return AssetId.of(HexFormat.of().parseHex(USDM_SHARD_POLICY), new byte[] {(byte) shard});
+        return AssetId.of(HexFormat.of().parseHex(USDM_SHARD_POLICY),
+                ShardBackend.shardTokenName(shard, USDM_HASH));
     }
 
     @Test
@@ -505,8 +507,7 @@ class AssetVaultPayoutObserverTest {
         byte[] sharedShard = shardHash(ADA_SHARD_POLICY, USDM_HASH);
         sharedPolicy.put("vaults.1.shard-script-hash", HexFormat.of().formatHex(sharedShard));
         sharedPolicy.put("vaults.1.shard-address", enterprise(sharedShard));
-        assertThatThrownBy(() -> new AssetVaultPayoutObserver(OBSERVER, sharedPolicy))
-                .hasMessageContaining("own shard thread policy");
+        // A shared shard policy is a shared shard script, so a shared shard address.
         assertThatThrownBy(() -> new AssetVaultPayoutObserver(OBSERVER, sharedPolicy))
                 .isInstanceOf(IllegalArgumentException.class);
         Map<String, String> unknown = new TreeMap<>(shardSettings());
@@ -516,7 +517,10 @@ class AssetVaultPayoutObserverTest {
         assertThat(new AssetVaultPayoutObserverProvider().type()).isEqualTo("asset-vault-payout-v1");
     }
 
-    /** ADR-059 r23: the backend is part of the identity, and the shard pin must be that backend's shard. */
+    /**
+     * ADR-059 r23: the backend is part of the identity. The shard script is its own thread policy (carrier-token
+     * provenance), so a shard pin that is not the shard policy id fails startup.
+     */
     @Test
     void theShardBackendFeedsTheIdentityAndMustMatchTheShardPins() {
         byte[] julcIdentity = observer.consensusIdentity().canonicalIdentityBytes();
@@ -525,21 +529,21 @@ class AssetVaultPayoutObserverTest {
         assertThat(new AssetVaultPayoutObserver(OBSERVER, explicitJulc).consensusIdentity().canonicalIdentityBytes())
                 .isEqualTo(julcIdentity);
 
-        // The julc pins under shard-backend=aiken: startup fails rather than watching the wrong shard address.
+        // A shard pin that is not the shard policy id: startup fails rather than watching the wrong shard address.
         Map<String, String> mismatched = new TreeMap<>(shardSettings());
-        mismatched.put("shard-backend", "aiken");
+        byte[] other = filled(28, 0x5c);
+        mismatched.put("vaults.1.shard-script-hash", HexFormat.of().formatHex(other));
+        mismatched.put("vaults.1.shard-address", enterprise(other));
         assertThatThrownBy(() -> new AssetVaultPayoutObserver(OBSERVER, mismatched))
-                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("shard-backend");
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("own thread policy");
         assertThatThrownBy(() -> new AssetShardBootstrapObserver(OBSERVER, mismatched))
-                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("shard-backend");
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("own thread policy");
 
         // The Aiken pins under shard-backend=aiken: a valid configuration with its own identity.
         Map<String, String> aiken = new TreeMap<>(shardSettings());
         aiken.put("shard-backend", "aiken");
-        byte[] adaShard = ShardBackend.AIKEN.derive(HexFormat.of().parseHex(ADA_SHARD_POLICY), ADA_HASH, 0)
-                .scriptHash();
-        byte[] usdmShard = ShardBackend.AIKEN.derive(HexFormat.of().parseHex(USDM_SHARD_POLICY), USDM_HASH, 0)
-                .scriptHash();
+        byte[] adaShard = HexFormat.of().parseHex(ADA_SHARD_POLICY);
+        byte[] usdmShard = HexFormat.of().parseHex(USDM_SHARD_POLICY);
         aiken.put("vaults.0.shard-script-hash", HexFormat.of().formatHex(adaShard));
         aiken.put("vaults.0.shard-address", enterprise(adaShard));
         aiken.put("vaults.1.shard-script-hash", HexFormat.of().formatHex(usdmShard));
@@ -621,7 +625,7 @@ class AssetVaultPayoutObserverTest {
         outputs.add(output(USDM_VAULT, continuation(leaves.stream().map(ClaimLeafV1::claimId)
                 .toArray(Hash32[]::new)), lovelace(5_000_000), usdm(1)));
         outputs.add(output(USDM_SHARD, shardDatum(shard, filled(32, 3)), lovelace(1_200_000),
-                shardToken(USDM_SHARD_POLICY, shard)));
+                shardToken(USDM_SHARD_POLICY, USDM_HASH, shard)));
         return tx(hashByte, List.of(), outputs.toArray(TransactionOutput[]::new));
     }
 

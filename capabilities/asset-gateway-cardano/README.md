@@ -73,13 +73,14 @@ observers and of the `asset-settlement` executor:
 
 | Setting | Nodes | Meaning |
 |---|---|---|
-| `shard-backend` (`julc`) | every node | `julc` or `aiken`: which shard validator the vaults' shard threads run. Every `vaults.N.shard-script-hash` (and `shard-address`) must be that backend's shard of the vault's `shard-policy-id` and `script-hash`, or startup fails. |
+| `shard-backend` (`julc`) | every node | `julc` or `aiken`: which shard validator the vaults' shard threads run. A shard script is its own one-shot thread policy, so every `vaults.N.shard-script-hash` must equal its `shard-policy-id` (and `shard-address` be its enterprise address), or startup fails. |
 
 **Choosing.** Pick the backend before the vaults are bootstrapped; it is fixed for the life of the vaults, as the
-shard threads have no upgrade path (D8c). Derive each vault's shard hash with the chosen backend
-(`ShardBackend.derive(shardPolicyId, vaultScriptHash, networkId)` in `asset-gateway-cardano-support`, or the matching
-template in `asset-gateway-onchain`), publish that shard's reference script, bootstrap the 16 threads at its
-address, and give every member the same `shard-backend` and pins. The value is part of each observer's consensus
+shard threads have no upgrade path (D8c). Derive each vault's shard from its seed outpoint with the chosen backend
+(`ShardBackend.derive(seedTxId, seedIndex, networkId)` in `asset-gateway-cardano-support`, or the matching template
+in `asset-gateway-onchain`): its hash is the vault's shard policy id, which the vault takes as a parameter. Publish
+that shard's reference script, bootstrap the 16 threads with the shard script's own mint (each token named
+`[i] ‖ vaultScriptHash`, carrier-token provenance), and give every member the same `shard-backend` and pins. The value is part of each observer's consensus
 identity, so members with different backends disagree at startup. `julc` is the default and the measured baseline;
 `aiken` builds the shard on the upstream Aiken MPF library at about the same cost (`BUDGETS.md`: the `Settle` and
 `Exit` caps are unchanged). The members' body checks, the builders and the observers read only the pinned shard hash
@@ -102,7 +103,7 @@ identity bytes.
   observer's (the ledger's `cip113.wiring-observer-id`), so a block's wiring is recorded before its deposits.
 - The payout observer reads a CIP-113 vault's continuation at the full smart-wallet address and its `BalanceExit`
   from the custody script's own reward redeemer; its `shard-script-hash` is the shard binding variant
-  (`ShardBackend.deriveProgrammable`).
+  (`ShardBackend.deriveProgrammable` of its seed), whose tokens are named `[i] ‖ h`.
 
 Every CIP-113 observer also pins `vaults.N.cip113.exit-delegate-hash` (the exit delegate `e`) and, once per domain,
 `programmable-backend` (`julc` by default, or `aiken`); both are part of its consensus identity.

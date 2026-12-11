@@ -23,14 +23,16 @@ import java.util.Objects;
  * The exit-mode observer {@code asset-exit-mode-v1} (ADR-059 D8g §3, ADR-065 D5, D16). For every phase-2-valid
  * transaction that does not mint the pinned thread policy it reports each output that
  * <ul>
- *   <li>holds exactly one token of the pinned exit-mode thread policy, with the empty name, at quantity 1;</li>
+ *   <li>holds exactly one token of the pinned exit-mode thread policy, named with the pinned thread validator's
+ *       hash, at quantity 1;</li>
  *   <li>sits at an enterprise address whose payment credential is the pinned thread validator;</li>
  *   <li>carries the inline datum {@code EXIT(frozenRoot, frozenHeight, frozenAtMs)}, decoded strictly
  *       ({@code Constr 1} of exactly a 32-byte root and two unsigned integers).</li>
  * </ul>
- * The policy is one-shot and its token never leaves the thread validator, whose only spend is {@code EnterExitMode}
- * from {@code NORMAL}, so such an output is the domain's freeze ({@link ExitModeObservationV1}); exit mode is terminal,
- * and the consumer records the first finalized one. A {@code NORMAL} thread, a look-alike without the token, or a
+ * The policy is one-shot, mints its token only at the enterprise address of the script the token's name names, and
+ * the token never leaves the thread validator, whose only spend is {@code EnterExitMode} from {@code NORMAL}, so such
+ * an output is the domain's freeze ({@link ExitModeObservationV1}); exit mode is terminal, and the consumer records
+ * the first finalized one. A {@code NORMAL} thread, a look-alike without the token, a token under another name, or a
  * token elsewhere is never reported. {@code eventOrdinal} is the thread output's index. It is a pure function of the
  * block: it reads no ledger state (I51) and never throws on L1 content.
  */
@@ -98,7 +100,9 @@ final class AssetExitModeObserver implements L1Observer {
         List<L1Tx.Token> tokens = L1Tx.tokensOf(output.getAmounts(), settings.policyHex());
         if (tokens == null || tokens.size() != 1) return null;
         L1Tx.Token token = tokens.getFirst();
-        if (token.name().length != 0 || !BigInteger.ONE.equals(token.quantity())) return null;
+        if (!Arrays.equals(token.name(), settings.scriptHash()) || !BigInteger.ONE.equals(token.quantity())) {
+            return null;
+        }
         byte[] address = L1Tx.addressBytes(output.getAddress());
         if (address == null || address.length != 29 || ((address[0] & 0xff) >>> 4) != ENTERPRISE_SCRIPT_TYPE
                 || !Arrays.equals(Arrays.copyOfRange(address, 1, 29), settings.scriptHash())) {

@@ -168,8 +168,8 @@ class Cip113ObserversTest {
 
     @Test
     void aBalanceExitIsReadFromTheCustodysRewardRedeemer() {
-        byte[] shardPolicy = filled(0x71);
-        ShardBackend.ShardScript shard = ShardBackend.JULC.deriveProgrammable(shardPolicy, H, 0);
+        ShardBackend.ShardScript shard = ShardBackend.JULC.deriveProgrammable(new byte[32], 0, 0);
+        byte[] shardPolicy = shard.scriptHash();
         Map<String, String> settings = domain();
         settings.put("vaults.0.asset", POLICY + ".5553444d");
         settings.put("vaults.0.script-hash", HexFormat.of().formatHex(H));
@@ -196,7 +196,8 @@ class Cip113ObserversTest {
                 SettlementFixtures.constr(1, SettlementFixtures.list(SettlementFixtures.bytes(escape.bytes())))))
                 .build());
         outputs.add(TransactionOutput.builder().address(new Address(shard.address()).toBech32()).amounts(List.of(
-                lovelace(2_000_000), token(HexFormat.of().formatHex(shardPolicy), new byte[] {(byte) shardIndex}, 1)))
+                lovelace(2_000_000), token(HexFormat.of().formatHex(shardPolicy),
+                ShardBackend.shardTokenName(shardIndex, H), 1)))
                 .inlineDatum("d87983010058200000000000000000000000000000000000000000000000000000000000000000").build());
         Map<String, BigInteger> withdrawals = new LinkedHashMap<>();
         withdrawals.put(rewardAccount(H), BigInteger.ZERO);

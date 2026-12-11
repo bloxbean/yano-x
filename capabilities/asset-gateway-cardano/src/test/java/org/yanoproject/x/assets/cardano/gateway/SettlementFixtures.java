@@ -68,7 +68,7 @@ final class SettlementFixtures {
 
     /** The julc shard of a vault (ADR-059 D4 step 7), as the settings require the shard pin to be. */
     static byte[] shardHash(String shardPolicyHex, byte[] vaultHash) {
-        return ShardBackend.JULC.derive(HexFormat.of().parseHex(shardPolicyHex), vaultHash, 0).scriptHash();
+        return HexFormat.of().parseHex(shardPolicyHex);
     }
 
     static String enterprise(byte[] scriptHash) {
@@ -213,8 +213,10 @@ final class SettlementFixtures {
         return token(POLICY, USDM.assetName(), quantity);
     }
 
-    static Amount shardToken(String policy, int shard) {
-        return token(policy, new byte[] {(byte) shard}, 1);
+    /** The thread token of shard {@code shard} of the vault {@code vaultHash}: {@code [shard] ‖ vaultHash}. */
+    static Amount shardToken(String policy, byte[] vaultHash, int shard) {
+        return token(policy, ShardBackend.shardTokenName(shard,
+                vaultHash), 1);
     }
 
     static TransactionOutput output(String address, byte[] datum, Amount... amounts) {

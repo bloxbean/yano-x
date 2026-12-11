@@ -35,8 +35,9 @@ import static org.yanoproject.x.assets.cardano.gateway.SettingsValues.required;
  * vaults.N.address             canonical bech32 enterprise script address of that hash
  * vaults.N.vault-id            optional; must equal the derived VaultId
  * shard-backend                julc | aiken, default julc: the nullifier-shard validator of every vault (r23)
- * vaults.N.shard-policy-id     56 lowercase hex: ShardThreadPolicy(seed) of this vault
- * vaults.N.shard-script-hash   56 lowercase hex: the shard-backend's shard validator(shardPolicyId, vaultScriptHash)
+ * vaults.N.shard-policy-id     56 lowercase hex: the shard-backend's shard validator(seed) of this vault, which is
+ *                              its own thread policy; its tokens are named [i] ‖ script-hash
+ * vaults.N.shard-script-hash   56 lowercase hex: the same hash (the shard script is its own thread policy)
  * vaults.N.shard-address       canonical bech32 enterprise script address of the shard hash
  * vaults.N.custody             native (default) | cip113 (ADR-061)
  * vaults.N.cip113.plb-hash     56 hex, for cip113: the pinned deployment's base script
@@ -49,9 +50,10 @@ import static org.yanoproject.x.assets.cardano.gateway.SettingsValues.required;
  *
  * The vault set is fixed at genesis (D5). Every value is part of the observer's consensus identity; invalid settings
  * fail startup. The vault script hash is pinned (deriving it needs the whole vault profile). The shard script hash
- * is pinned too, and must be the selected backend's shard of the vault's shard policy and script hash
- * ({@link ShardBackend#derive}), so a member whose shard pin and {@code shard-backend} disagree fails startup, and
- * members with different backends have different consensus identities.
+ * is pinned too, and must equal the shard policy id: the shard script ({@link ShardBackend#derive} of its seed) is
+ * its own one-shot thread policy, mints the tokens {@code [i] ‖ vaultScriptHash} only at its own address with the
+ * empty root (carrier-token provenance), and the vault pins it. Members with different backends have different
+ * consensus identities.
  */
 record AssetVaultShardSettings(DomainSettings domain, ShardBackend shardBackend, List<Vault> vaults,
                                int minStabilityDepth, ProgrammableBackend programmableBackend,
@@ -166,13 +168,10 @@ record AssetVaultShardSettings(DomainSettings domain, ShardBackend shardBackend,
             byte[] shardHash = hex(required(settings, prefix + "shard-script-hash"), 28, prefix + "shard-script-hash");
             String shardAddress = VaultAddresses.requireEnterpriseScript(required(settings, prefix + "shard-address"),
                     shardHash, domain.addressNetworkId());
-            byte[] derived = plb.isPresent()
-                    ? backend.deriveProgrammable(shardPolicy, scriptHash, domain.addressNetworkId()).scriptHash()
-                    : backend.derive(shardPolicy, scriptHash, domain.addressNetworkId()).scriptHash();
-            if (!Arrays.equals(derived, shardHash)) {
-                throw new IllegalArgumentException(prefix + "shard-script-hash is not the " + backend.id()
-                        + " shard of this vault's shard-policy-id and script-hash (expected "
-                        + HexFormat.of().formatHex(derived) + "; check shard-backend)");
+            if (!Arrays.equals(shardPolicy, shardHash)) {
+                // Carrier-token provenance: the shard script is its own thread policy.
+                throw new IllegalArgumentException(prefix + "shard-script-hash must equal " + prefix
+                        + "shard-policy-id: the shard script is its own thread policy");
             }
             if (!addresses.add(address) || !addresses.add(shardAddress)) {
                 throw new IllegalArgumentException("vault and shard addresses must be distinct");

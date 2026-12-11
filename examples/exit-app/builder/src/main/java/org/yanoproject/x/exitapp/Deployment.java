@@ -241,9 +241,9 @@ public final class Deployment {
             if (pins != null) {
                 checks.require(Arrays.equals(pins.shardAddress(), Codec.enterpriseScript(pins.shardScriptHash(),
                         networkId)), "openVault.shard.address", "is the enterprise address of the shard script hash");
-                checks.require(Arrays.equals(shardBackend.derive(pins.shardPolicyId(), pins.scriptHash(), networkId)
-                        .scriptHash(), pins.shardScriptHash()), "openVault.shard.scriptHash", "is the "
-                        + shardBackend.id() + " shard of the open vault's shard policy and script hash");
+                checks.require(Arrays.equals(pins.shardPolicyId(), pins.shardScriptHash()),
+                        "openVault.shard.scriptHash", "is the shard policy id (the shard script is its own thread"
+                        + " policy)");
                 checks.require(pins.openVaultId().hex().equals(o.vaultId()), "openVault.vaultId", "is "
                         + pins.openVaultId().hex() + " (OpenVaultId of the domain)");
                 checks.require(vaultIds.add(pins.openVaultId()), "openVault.vaultId", "is unique");
@@ -412,7 +412,7 @@ public final class Deployment {
     }
 
     public AssetId exitModeToken() {
-        return AssetId.of(exitPins.exitPolicyId(), new byte[0]);
+        return exitPins.threadToken();
     }
 
     /** Where the ledger's records and queries are: standalone, or the manifest's payments component (ADR-066 D8). */

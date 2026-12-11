@@ -770,6 +770,23 @@ public final class GatewayDevnet {
         return PlutusData.integer(Long.parseLong(outpoint.split("#")[1]));
     }
 
+    /**
+     * The shard script of a vault from its seed outpoint (carrier-token provenance: the shard script is its own
+     * one-shot
+     * thread policy, so its hash is the shard policy id and the shard address), the native shard or the CIP-113
+     * binding variant, of the deployment's shard backend.
+     */
+    static Program shardScript(String seed, String backend, boolean programmable) throws IOException {
+        String name = (programmable ? "ProgrammableShardValidator" : "AssetShardValidator")
+                .concat(backend.equals("aiken") ? "Aiken" : "");
+        return gateway(name, seedTx(seed), seedIndex(seed));
+    }
+
+    /** The thread token name of shard {@code shard} of the vault {@code vaultHashHex}: {@code [shard] ‖ vault}. */
+    static String shardTokenHex(int shard, String vaultHashHex) {
+        return HEX.formatHex(ShardBackend.shardTokenName(shard, HEX.parseHex(vaultHashHex)));
+    }
+
     static String hash(Program program) {
         return JulcScriptAdapter.scriptHash(program);
     }
@@ -874,21 +891,19 @@ public final class GatewayDevnet {
         state.setProperty("exit.script-hash", exitHash);
         state.setProperty("exit.address", scriptAddress(exitHash));
         state.setProperty("inbox.policy-id", inboxPolicy);
-        // D4 steps 4-7 per vault.
+        // D4 steps 4-5 per vault: the shard (its own thread policy) from its seed, then the vault.
         ShardBackend shardBackend = ShardBackend.parse(backend);
         for (int v = 0; v < 2; v++) {
             AssetId asset = asset(v);
             String shardSeed = need("seed.shardseed" + v);
-            Program shardPolicy = gateway("AssetShardThreadPolicy", seedTx(shardSeed), seedIndex(shardSeed));
-            String shardPolicyId = hash(shardPolicy);
+            Program shard = shardScript(shardSeed, backend, false);
+            String shardHash = hash(shard);
+            String shardPolicyId = shardHash;
             Program vault = gateway("AssetVaultValidator", vaultParams(domain, asset, anchor, shardPolicyId, exitPolicyId,
                     exitHash));
             String vaultHash = hash(vault);
-            Program shard = gateway(backend.equals("aiken") ? "AssetShardValidatorAiken" : "AssetShardValidator",
-                    PlutusData.bytes(HEX.parseHex(shardPolicyId)), PlutusData.bytes(HEX.parseHex(vaultHash)));
-            String shardHash = hash(shard);
-            String derived = HEX.formatHex(shardBackend.derive(HEX.parseHex(shardPolicyId), HEX.parseHex(vaultHash),
-                    NETWORK_ID).scriptHash());
+            String derived = HEX.formatHex(shardBackend.derive(HEX.parseHex(shardSeed.split("#")[0]),
+                    Long.parseLong(shardSeed.split("#")[1]), NETWORK_ID).scriptHash());
             if (!derived.equals(shardHash)) throw new IllegalStateException("ShardBackend.derive disagrees with julc");
             String p = "vault." + v + ".";
             state.setProperty(p + "asset", asset.isAda() ? "lovelace" : asset.toString());
@@ -1033,8 +1048,10 @@ public final class GatewayDevnet {
         var custody = org.yanoproject.x.assets.cardano.support.settlement.ProgrammableBackend.JULC.derive(parameters);
         CSCRIPTS.put(HEX.formatHex(custody.custodyHash()), flatRef(custody.custodyFlat()));
         CSCRIPTS.put(HEX.formatHex(custody.exitDelegateHash()), flatRef(custody.exitDelegateFlat()));
-        ShardBackend.ShardScript shard = ShardBackend.parse(need("shard-backend")).deriveProgrammable(shardPolicy,
-                custody.custodyHash(), NETWORK_ID);
+        String shardSeed = need("seed.shardseed3");
+        ShardBackend.ShardScript shard = ShardBackend.parse(need("shard-backend")).deriveProgrammable(
+                HEX.parseHex(shardSeed.split("#")[0]), Long.parseLong(shardSeed.split("#")[1]), NETWORK_ID);
+        if (!Arrays.equals(shard.scriptHash(), shardPolicy)) throw new IllegalStateException("shard policy drift");
         CSCRIPTS.put(HEX.formatHex(shard.scriptHash()), flatRef(shard.flat()));
         byte[] issuance = new byte[28];
         Arrays.fill(issuance, (byte) 0xd1);
@@ -1047,11 +1064,10 @@ public final class GatewayDevnet {
                         new byte[28]), token, GatewayIds.vaultId(domain(), token, 0));
     }
 
-    /** Part of {@code derive}: the CIP-113 vault's one-shot shard policy, then its custody h, e and shard. */
+    /** Part of {@code derive}: the CIP-113 vault's shard (its own thread policy), then its custody h and e. */
     static void deriveCip113() throws Exception {
         String seed = need("seed.shardseed3");
-        state.setProperty("cvault.shard-policy-id", hash(gateway("AssetShardThreadPolicy", seedTx(seed),
-                seedIndex(seed))));
+        state.setProperty("cvault.shard-policy-id", hash(shardScript(seed, need("shard-backend"), true)));
         CWorld w = cworld();
         String p = "cvault.";
         state.setProperty(p + "asset", w.token().toString());
@@ -1172,21 +1188,22 @@ public final class GatewayDevnet {
         return out;
     }
 
-    /** The CIP-113 vault's 16 shards under its one-shot policy, at the programmable shard address. */
+    /** The CIP-113 vault's 16 shards, minted by the shard script itself at its own address ({@code [i] ‖ h}). */
     static void cipBootShards() throws Exception {
         String seed = need("seed.shardseed3");
         String[] parts = seed.split("#");
-        Program program = gateway("AssetShardThreadPolicy", seedTx(seed), seedIndex(seed));
+        Program program = shardScript(seed, need("shard-backend"), true);
         PlutusV3Script policy = JulcScriptAdapter.fromProgram(program);
         String policyId = hash(program);
         if (!policyId.equals(need("cvault.shard-policy-id"))) throw new IllegalStateException("policy drift");
+        String custody = need("cvault.script-hash");
         List<Asset> tokens = new ArrayList<>();
-        for (int i = 0; i < 16; i++) tokens.add(assetOf(new byte[] {(byte) i}, 1));
+        for (int i = 0; i < 16; i++) tokens.add(assetOf(HEX.parseHex(shardTokenHex(i, custody)), 1));
         ScriptTx tx = new ScriptTx().collectFrom(utxo(parts[0], Integer.parseInt(parts[1])))
                 .mintAsset(policy, tokens, BigIntPlutusData.of(0));
         for (int i = 0; i < 16; i++) {
             tx.payToContract(need("cvault.shard-address"), List.of(Amount.ada(2),
-                    Amount.asset(policyId + HEX.formatHex(new byte[] {(byte) i}), 1)),
+                    Amount.asset(policyId + shardTokenHex(i, custody), 1)),
                     GatewayPlutus.shardDatum(i, new byte[32]));
         }
         tx.withChangeAddress(walletAddress("shardseed3"), (com.bloxbean.cardano.client.plutus.spec.PlutusData) null);
@@ -1488,10 +1505,10 @@ public final class GatewayDevnet {
         return scripts;
     }
 
-    /** D1 steps 4-7: the open vault's shard policy, then {@code e} and the open vault, then its shard. */
+    /** D1 steps 4-5: the open vault's shard (its own thread policy), then {@code e} and the open vault. */
     static void deriveOpenVault(ShardBackend shardBackend) throws Exception {
         String seed = need("seed.shardseed2");
-        String shardPolicyId = hash(gateway("AssetShardThreadPolicy", seedTx(seed), seedIndex(seed)));
+        String shardPolicyId = hash(shardScript(seed, shardBackend.id(), false));
         state.setProperty("open.shard-policy-id", shardPolicyId);
         state.setProperty("open.backend", System.getenv().getOrDefault("GW_OPEN_BACKEND", "aiken"));
         state.setProperty("open.continuation-floor", System.getenv().getOrDefault("GW_OPEN_FLOOR", "2500000"));
@@ -1504,8 +1521,11 @@ public final class GatewayDevnet {
         state.setProperty("open.vault-id", GatewayIds.openVaultId(domain()).hex());
         state.setProperty("open.script-bytes", Integer.toString(scripts.vaultFlat().length));
         state.setProperty("open.exit-delegate-bytes", Integer.toString(scripts.exitDelegateFlat().length));
-        String shardHash = HEX.formatHex(shardBackend.derive(HEX.parseHex(shardPolicyId), scripts.vaultHash(),
-                NETWORK_ID).scriptHash());
+        String shardHash = HEX.formatHex(shardBackend.derive(HEX.parseHex(seed.split("#")[0]),
+                Long.parseLong(seed.split("#")[1]), NETWORK_ID).scriptHash());
+        if (!shardHash.equals(shardPolicyId)) {
+            throw new IllegalStateException("ShardBackend.derive disagrees with julc");
+        }
         state.setProperty("open.shard-script-hash", shardHash);
         state.setProperty("open.shard-address", scriptAddress(shardHash));
         System.out.println("open vault (" + need("open.backend") + ") hash=" + vaultHash + " bytes="
@@ -1550,9 +1570,7 @@ public final class GatewayDevnet {
     /** The open vault's, its shard's and {@code e}'s reference scripts, each in its own transaction. */
     static void publishOpenRefs() throws Exception {
         OpenVaultBackend.Scripts scripts = openScripts();
-        Program shard = gateway("AssetShardValidator".concat(need("shard-backend").equals("aiken") ? "Aiken" : ""),
-                PlutusData.bytes(HEX.parseHex(need("open.shard-policy-id"))),
-                PlutusData.bytes(HEX.parseHex(need("open.script-hash"))));
+        Program shard = shardScript(need("seed.shardseed2"), need("shard-backend"), false);
         if (!hash(shard).equals(need("open.shard-script-hash"))) throw new IllegalStateException("open shard drift");
         Map<String, PlutusV3Script> refs = new LinkedHashMap<>();
         refs.put("vault", flatScript(scripts.vaultFlat()));
@@ -1585,19 +1603,20 @@ public final class GatewayDevnet {
     static void bootOpenShards() throws Exception {
         String seed = need("seed.shardseed2");
         String[] parts = seed.split("#");
-        Program program = gateway("AssetShardThreadPolicy", seedTx(seed), seedIndex(seed));
+        Program program = shardScript(seed, need("shard-backend"), false);
         PlutusV3Script policy = JulcScriptAdapter.fromProgram(program);
         String policyId = hash(program);
         if (!policyId.equals(need("open.shard-policy-id"))) throw new IllegalStateException("policy drift");
+        String vaultHash = need("open.script-hash");
         List<Asset> tokens = new ArrayList<>();
         for (int i = 0; i < 16; i++) {
-            tokens.add(Asset.builder().name("0x" + HEX.formatHex(new byte[] {(byte) i})).value(BigInteger.ONE).build());
+            tokens.add(Asset.builder().name("0x" + shardTokenHex(i, vaultHash)).value(BigInteger.ONE).build());
         }
         ScriptTx tx = new ScriptTx().collectFrom(utxo(parts[0], Integer.parseInt(parts[1])))
                 .mintAsset(policy, tokens, BigIntPlutusData.of(0));
         for (int i = 0; i < 16; i++) {
             tx.payToContract(need("open.shard-address"), List.of(Amount.ada(2),
-                    Amount.asset(policyId + HEX.formatHex(new byte[] {(byte) i}), 1)),
+                    Amount.asset(policyId + shardTokenHex(i, vaultHash), 1)),
                     GatewayPlutus.shardDatum(i, new byte[32]));
         }
         tx.withChangeAddress(walletAddress("shardseed2"), (com.bloxbean.cardano.client.plutus.spec.PlutusData) null);
@@ -1800,7 +1819,8 @@ public final class GatewayDevnet {
         var proofs = org.yanoproject.x.assets.cardano.support.settlement.NodeStateProofs.at(anchored.height(),
                 anchored.stateRoot().bytes(), GatewayDevnet::restProof);
         var exitMode = outputs(need("exit.address")).stream()
-                .filter(out -> out.quantityOf(AssetId.of(HEX.parseHex(need("exit.policy-id")), new byte[0]))
+                .filter(out -> out.quantityOf(AssetId.of(HEX.parseHex(need("exit.policy-id")),
+                        HEX.parseHex(need("exit.script-hash"))))
                         .equals(BigInteger.ONE)).findFirst().orElseThrow();
         var backend = new BFBackendService(l1(), "yano-devnet");
         var pp = backend.getEpochService().getProtocolParameters().getValue();
@@ -1861,9 +1881,7 @@ public final class GatewayDevnet {
     }
 
     static Program shardProgram(int v) throws IOException {
-        Program shard = gateway(need("shard-backend").equals("aiken") ? "AssetShardValidatorAiken"
-                : "AssetShardValidator", PlutusData.bytes(HEX.parseHex(need("vault." + v + ".shard-policy-id"))),
-                PlutusData.bytes(HEX.parseHex(need("vault." + v + ".script-hash"))));
+        Program shard = shardScript(need("seed.shardseed" + v), need("shard-backend"), false);
         if (!hash(shard).equals(need("vault." + v + ".shard-script-hash"))) throw new IllegalStateException("drift");
         return shard;
     }
@@ -2381,20 +2399,21 @@ public final class GatewayDevnet {
     static void bootShards(int v) throws Exception {
         String seed = need("seed.shardseed" + v);
         String[] parts = seed.split("#");
-        Program program = gateway("AssetShardThreadPolicy", seedTx(seed), seedIndex(seed));
+        Program program = shardScript(seed, need("shard-backend"), false);
         PlutusV3Script policy = JulcScriptAdapter.fromProgram(program);
         String policyId = hash(program);
         if (!policyId.equals(need("vault." + v + ".shard-policy-id"))) throw new IllegalStateException("policy drift");
+        String vaultHash = need("vault." + v + ".script-hash");
         List<Asset> tokens = new ArrayList<>();
         for (int i = 0; i < 16; i++) {
-            tokens.add(Asset.builder().name("0x" + HEX.formatHex(new byte[] {(byte) i})).value(BigInteger.ONE).build());
+            tokens.add(Asset.builder().name("0x" + shardTokenHex(i, vaultHash)).value(BigInteger.ONE).build());
         }
         String wallet = "shardseed" + v;
         ScriptTx tx = new ScriptTx().collectFrom(utxo(parts[0], Integer.parseInt(parts[1])))
                 .mintAsset(policy, tokens, BigIntPlutusData.of(0));
         for (int i = 0; i < 16; i++) {
             tx.payToContract(need("vault." + v + ".shard-address"), List.of(Amount.ada(2),
-                    Amount.asset(policyId + HEX.formatHex(new byte[] {(byte) i}), 1)),
+                    Amount.asset(policyId + shardTokenHex(i, vaultHash), 1)),
                     GatewayPlutus.shardDatum(i, new byte[32]));
         }
         tx.withChangeAddress(walletAddress(wallet), (com.bloxbean.cardano.client.plutus.spec.PlutusData) null);
@@ -2411,10 +2430,10 @@ public final class GatewayDevnet {
         String policyId = hash(program);
         if (!policyId.equals(need("exit.policy-id"))) throw new IllegalStateException("policy drift");
         ScriptTx tx = new ScriptTx().collectFrom(utxo(parts[0], Integer.parseInt(parts[1])))
-                .mintAsset(policy, List.of(Asset.builder().name("").value(BigInteger.ONE).build()),
-                        ConstrPlutusData.of(0))
-                .payToContract(need("exit.address"), List.of(Amount.ada(2), Amount.asset(policyId, 1)),
-                        GatewayPlutus.normalMode());
+                .mintAsset(policy, List.of(Asset.builder().name("0x" + need("exit.script-hash"))
+                        .value(BigInteger.ONE).build()), ConstrPlutusData.of(0))
+                .payToContract(need("exit.address"), List.of(Amount.ada(2),
+                        Amount.asset(policyId + need("exit.script-hash"), 1)), GatewayPlutus.normalMode());
         tx.withChangeAddress(walletAddress("exitseed"), (com.bloxbean.cardano.client.plutus.spec.PlutusData) null);
         submit("boot-exit", builder().compose(tx).feePayer(walletAddress("exitseed"))
                 .collateralPayer(walletAddress("exitseed")).mergeOutputs(false)
@@ -2760,7 +2779,8 @@ public final class GatewayDevnet {
 
     static ResolvedOutput exitModeThread() throws Exception {
         return outputs(need("exit.address")).stream()
-                .filter(out -> out.quantityOf(AssetId.of(HEX.parseHex(need("exit.policy-id")), new byte[0]))
+                .filter(out -> out.quantityOf(AssetId.of(HEX.parseHex(need("exit.policy-id")),
+                        HEX.parseHex(need("exit.script-hash"))))
                         .equals(BigInteger.ONE)).findFirst()
                 .orElseThrow(() -> new UserExits.Refused("no exit-mode thread on L1"));
     }
@@ -2833,7 +2853,8 @@ public final class GatewayDevnet {
     static ShardMirror l1ShardMirror(int shard, ResolvedOutput shardInput, int maxSteps) {
         Path cache = dir.resolve("shard-sets").resolve(need("open.shard-policy-id") + "-" + shard + ".json");
         ShardMirror mirror = org.yanoproject.x.assets.cardano.support.settlement.ShardHistory.rebuild(shard,
-                HEX.parseHex(need("open.shard-policy-id")), new Address(need("open.shard-address")).getBytes(),
+                AssetId.of(HEX.parseHex(need("open.shard-policy-id")), HEX.parseHex(shardTokenHex(shard,
+                        need("open.script-hash")))), new Address(need("open.shard-address")).getBytes(),
                 shardInput, l1History(new Address(need("open.address")).getBytes(), shard), maxSteps,
                 readCheckpoint(cache));
         try {
@@ -2871,14 +2892,14 @@ public final class GatewayDevnet {
      */
     static org.yanoproject.x.assets.cardano.support.settlement.ShardHistory.L1 l1History(byte[] vaultAddress,
                                                                                       int shard) {
-        return l1History(vaultAddress, shard, HEX.parseHex(need("open.shard-policy-id")));
+        return l1History(vaultAddress, shard, AssetId.of(HEX.parseHex(need("open.shard-policy-id")),
+                HEX.parseHex(shardTokenHex(shard, need("open.script-hash")))));
     }
 
-    /** {@link #l1History(byte[], int)} for the shard thread of {@code shardPolicy} (a dedicated vault's own). */
+    /** {@link #l1History(byte[], int)} for the shard thread token {@code token} (a dedicated vault's own). */
     static org.yanoproject.x.assets.cardano.support.settlement.ShardHistory.L1 l1History(byte[] vaultAddress,
                                                                                       int shard,
-                                                                                      byte[] shardPolicy) {
-        AssetId token = AssetId.of(shardPolicy, new byte[] {(byte) shard});
+                                                                                      AssetId token) {
         return out -> {
             try {
                 JsonNode tx = JSON.readTree(get(l1() + "txs/" + out.outpoint().txIdHex() + "/utxos"));
@@ -2970,7 +2991,8 @@ public final class GatewayDevnet {
     }
 
     static ResolvedOutput openShard(int shard) throws Exception {
-        AssetId token = AssetId.of(HEX.parseHex(need("open.shard-policy-id")), new byte[] {(byte) shard});
+        AssetId token = AssetId.of(HEX.parseHex(need("open.shard-policy-id")),
+                HEX.parseHex(shardTokenHex(shard, need("open.script-hash"))));
         return outputs(need("open.shard-address")).stream().filter(out -> out.quantityOf(token).equals(BigInteger.ONE))
                 .findFirst().orElseThrow(() -> new UserExits.Refused("open shard " + shard + " is not on L1"));
     }
@@ -4321,10 +4343,10 @@ public final class GatewayDevnet {
 
     /** The dedicated shard's paid-id set (claims and escape ids), rebuilt from L1 history and checked. */
     static ShardMirror dedicatedShardMirror(int v, int shard, ResolvedOutput shardInput) {
-        byte[] policy = HEX.parseHex(need("vault." + v + ".shard-policy-id"));
-        return org.yanoproject.x.assets.cardano.support.settlement.ShardHistory.rebuild(shard, policy,
+        AssetId token = vaultPins(v).shardToken(shard);
+        return org.yanoproject.x.assets.cardano.support.settlement.ShardHistory.rebuild(shard, token,
                 new Address(need("vault." + v + ".shard-address")).getBytes(), shardInput,
-                l1History(new Address(need("vault." + v + ".address")).getBytes(), shard, policy), maxShardSteps());
+                l1History(new Address(need("vault." + v + ".address")).getBytes(), shard, token), maxShardSteps());
     }
 
     /** {@code balance-exit <vaultIndex> <user> [holderAccountIdHex] [submit]} (EXIT), signed by the holder key. */

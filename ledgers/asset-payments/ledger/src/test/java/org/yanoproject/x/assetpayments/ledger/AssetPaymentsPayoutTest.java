@@ -89,9 +89,9 @@ class AssetPaymentsPayoutTest {
         return settings;
     }
 
-    /** The julc shard of a vault, as the payout observer requires its shard pin to be (ADR-059 r23). */
+    /** The shard of a vault, as the payout observer requires its shard pin to be: its own thread policy. */
     static byte[] shardHash(String shardPolicyHex, byte[] vaultHash) {
-        return ShardBackend.JULC.derive(HexFormat.of().parseHex(shardPolicyHex), vaultHash, 0).scriptHash();
+        return HexFormat.of().parseHex(shardPolicyHex);
     }
 
     static String bech32(byte[] raw) {
@@ -183,7 +183,8 @@ class AssetPaymentsPayoutTest {
                 output(USDM_ADDRESS, constr(1, list(bstr(leaf.claimId().bytes()))), lovelace(2_000_000))));
         if (threaded) {
             outputs.add(output(SHARD_ADDRESS, constr(0, new byte[] {1}, new byte[] {(byte) shard},
-                    bstr(filled(32, 7))), lovelace(1_200_000), token(SHARD_POLICY, new byte[] {(byte) shard}, 1)));
+                    bstr(filled(32, 7))), lovelace(1_200_000), token(SHARD_POLICY,
+                    ShardBackend.shardTokenName(shard, USDM_HASH), 1)));
         }
         TransactionBody tx = TransactionBody.builder().txHash(HexFormat.of().formatHex(filled(32, txByte++)))
                 .outputs(outputs).mint(List.of()).build();

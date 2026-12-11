@@ -153,7 +153,8 @@ class ManifestTest {
         Deployment deployment = Deployment.of(base, Deployment.EscapeScripts.NONE);
         byte[] plb = TestChain.ascii("plb-script-hash-of-28-bytes!");
         AssetId asset = AssetId.of(TestChain.ascii("policy-of-the-cip113-token!!"), TestChain.ascii("USDX"));
-        byte[] shardPolicy = TestChain.ascii("cip113-shard-policy-28-bytes");
+        var shard = ShardBackend.JULC.deriveProgrammable(new byte[32], 0, 0);
+        byte[] shardPolicy = shard.scriptHash();
         ProgrammableBackend.Parameters parameters = new ProgrammableBackend.Parameters(deployment.domainId(), asset, 0,
                 0, deployment.anchor(), shardPolicy, deployment.exitPins().exitPolicyId(),
                 deployment.exitPins().exitScriptHash(), deployment.claimPrefix(), deployment.depositPrefix(),
@@ -161,7 +162,6 @@ class ManifestTest {
                 base.profile().exitDelayFloorMs(), base.profile().exitDelayCeilingMs(), base.exitMode().maxPauseMs(),
                 plb, 1024);
         ProgrammableBackend.Custody custody = ProgrammableBackend.JULC.derive(parameters);
-        var shard = ShardBackend.JULC.deriveProgrammable(shardPolicy, custody.custodyHash(), 0);
         byte[] dispatcher = TestChain.ascii("dispatcher-script-hash-28-by");
         byte[] transfer = TestChain.ascii("transfer-script-hash-28-byte");
         ObjectNode vault = arr(node, "cip113Vaults").addObject();

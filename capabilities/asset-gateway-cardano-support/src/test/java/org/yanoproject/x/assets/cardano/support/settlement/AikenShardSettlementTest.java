@@ -26,17 +26,17 @@ class AikenShardSettlementTest {
     void theAikenWorldPinsTheAikenShard() {
         PayoutWorld world = new PayoutWorld(PayoutWorld.TOKEN, ShardBackend.AIKEN);
         assertThat(world.pins.shardBackend()).isEqualTo(ShardBackend.AIKEN);
-        assertThat(world.pins.shardScript().scriptHash()).isEqualTo(world.shardHash);
-        assertThat(ShardBackend.JULC.derive(PayoutWorld.SHARD_POLICY, world.vaultHash, 0).scriptHash())
-                .isNotEqualTo(world.shardHash);
-        // Pins that name the Aiken shard under the julc backend are refused.
+        assertThat(ShardBackend.AIKEN.derive(PayoutWorld.SHARD_SEED, 0, 0).scriptHash()).isEqualTo(world.shardHash);
+        assertThat(world.pins.shardPolicyId()).isEqualTo(world.shardHash);
+        assertThat(PayoutWorld.SHARD_POLICY).isNotEqualTo(world.shardHash);
+        // The shard script is its own thread policy: pins naming another policy are refused.
         VaultPins pins = world.pins;
         assertThatThrownBy(() -> new VaultPins(pins.vaultId(), pins.asset(), 0, pins.vaultScriptHash(),
-                pins.vaultAddress(), pins.shardPolicyId(), pins.shardScriptHash(), pins.shardAddress(), pins.anchor(),
-                pins.exitModePolicyId(), pins.exitModeScriptHash(), pins.claimKeyPrefix(), pins.depositKeyPrefix(),
-                pins.domainStatusKey(), pins.continuationFloor(), pins.maxSettleBatch(), pins.maxExitBatch(),
-                pins.maxPauseMs(), ShardBackend.JULC)).isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("julc");
+                pins.vaultAddress(), PayoutWorld.SHARD_POLICY, pins.shardScriptHash(), pins.shardAddress(),
+                pins.anchor(), pins.exitModePolicyId(), pins.exitModeScriptHash(), pins.claimKeyPrefix(),
+                pins.depositKeyPrefix(), pins.domainStatusKey(), pins.continuationFloor(), pins.maxSettleBatch(),
+                pins.maxExitBatch(), pins.maxPauseMs(), ShardBackend.AIKEN)).isInstanceOf(
+                IllegalArgumentException.class).hasMessageContaining("own thread policy");
     }
 
     @Test

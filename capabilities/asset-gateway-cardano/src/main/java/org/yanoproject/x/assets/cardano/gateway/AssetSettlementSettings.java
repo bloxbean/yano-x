@@ -505,7 +505,7 @@ record AssetSettlementSettings(AssetVaultShardSettings vaults, List<VaultPins> p
                     + " open-vault.continuation-floor and the vault profile settings)", mismatch);
         }
         String address = VaultAddresses.requireEnterpriseScript(requiredOpen(settings, "address"), scriptHash, network);
-        byte[] shardHash = vaults.shardBackend().derive(shardPolicy, scriptHash, network).scriptHash();
+        byte[] shardHash = shardPolicy; // the shard script is its own thread policy (carrier-token provenance)
         String shardAddress = VaultAddresses.requireEnterpriseScript(requiredOpen(settings, "shard-address"), shardHash,
                 network);
         for (VaultPins pins : dedicated) {

@@ -14,10 +14,11 @@ import java.util.Optional;
  * D8c). The builder and the co-sign body check read every rule from here, never from a request.
  *
  * @param vaultAddress       the exact enterprise vault address (raw bytes): V8 exact addresses
- * @param shardScriptHash    the shard script hash: {@code shardBackend}'s shard validator applied to
- *                           {@code (shardPolicyId, vaultScriptHash)} (checked here, r23)
+ * @param shardScriptHash    the shard script hash: {@code shardBackend}'s shard validator applied to its seed
+ *                           outpoint; the shard script is its own thread policy, so it equals {@code shardPolicyId}
  * @param shardAddress       the exact enterprise shard address (raw bytes)
- * @param shardPolicyId      the vault's one-shot shard thread policy; token name = the shard index byte
+ * @param shardPolicyId      the vault's one-shot shard thread policy, the shard script hash; the token of shard
+ *                           {@code i} is named {@code [i] ‖ vaultScriptHash} (carrier-token provenance)
  * @param claimKeyPrefix     the vault's {@code claimKeyPrefix} (V2)
  * @param depositKeyPrefix   the vault's {@code depositKeyPrefix}: a deposit record's key is it followed by the
  *                           {@code DepositId} ({@code Accept}, D8f)
@@ -217,10 +218,9 @@ public record VaultPins(Hash32 vaultId, AssetId asset, int addressNetworkId, byt
             vaultAddress = enterpriseScript(vaultAddress, vaultScriptHash, addressNetworkId, "vault address");
         }
         shardAddress = enterpriseScript(shardAddress, shardScriptHash, addressNetworkId, "shard address");
-        if (!Arrays.equals(shardScript(shardBackend, programmable.isPresent(), shardPolicyId, vaultScriptHash,
-                addressNetworkId).scriptHash(), shardScriptHash)) {
-            throw new IllegalArgumentException("shard script hash is not the " + shardBackend.id()
-                    + " shard of this vault's shard policy and script hash");
+        if (!Arrays.equals(shardPolicyId, shardScriptHash)) {
+            throw new IllegalArgumentException("the shard script is its own thread policy: the shard policy id is the"
+                    + " shard script hash");
         }
         claimKeyPrefix = Objects.requireNonNull(claimKeyPrefix, "claim key prefix").clone();
         depositKeyPrefix = Objects.requireNonNull(depositKeyPrefix, "deposit key prefix").clone();
@@ -234,17 +234,6 @@ public record VaultPins(Hash32 vaultId, AssetId asset, int addressNetworkId, byt
         }
     }
 
-    /** The shard script these pins name, derived from the backend's template (D4 step 7; ADR-061 D5 variant). */
-    public ShardBackend.ShardScript shardScript() {
-        return shardScript(shardBackend, programmable.isPresent(), shardPolicyId, vaultScriptHash, addressNetworkId);
-    }
-
-    private static ShardBackend.ShardScript shardScript(ShardBackend backend, boolean programmable, byte[] policy,
-                                                        byte[] vaultHash, int network) {
-        return programmable ? backend.deriveProgrammable(policy, vaultHash, network)
-                : backend.derive(policy, vaultHash, network);
-    }
-
     /** ADR-061: true for a CIP-113 vault. */
     public boolean cip113() {
         return programmable.isPresent();
@@ -254,14 +243,14 @@ public record VaultPins(Hash32 vaultId, AssetId asset, int addressNetworkId, byt
         return asset.isAda();
     }
 
-    /** The shard thread token's asset id for {@code shardIndex}. */
+    /** The shard thread token's asset id for {@code shardIndex}: {@code [shardIndex] ‖ vaultScriptHash}. */
     public AssetId shardToken(int shardIndex) {
-        return AssetId.of(shardPolicyId, new byte[] {(byte) shardIndex});
+        return AssetId.of(shardPolicyId, ShardBackend.shardTokenName(shardIndex, vaultScriptHash));
     }
 
-    /** The exit-mode thread token (empty name). */
+    /** The exit-mode thread token: named with the thread validator's hash (carrier-token provenance). */
     public AssetId exitModeToken() {
-        return AssetId.of(exitModePolicyId, new byte[0]);
+        return AssetId.of(exitModePolicyId, exitModeScriptHash);
     }
 
     public AssetId anchorToken() {

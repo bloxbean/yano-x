@@ -83,13 +83,11 @@ class AssetSettlementExecutorTest {
     static final AssetId USDM = AssetId.ofHex("f0".repeat(28), "5553444d");
     // ADR-066 D8 (Codex N3): the vault its pins derive, which a settling node checks at startup.
     static final byte[] VAULT_HASH = DedicatedVaults.standalone();
-    static final String SHARD_POLICY = "a2".repeat(28);
-    static final byte[] SHARD_HASH = ShardBackend.JULC.derive(HexFormat.of().parseHex(SHARD_POLICY), VAULT_HASH, 0)
-            .scriptHash();
+    static final String SHARD_POLICY = AssetSettlementTasksTest.SHARD_POLICY;
+    static final byte[] SHARD_HASH = HexFormat.of().parseHex(SHARD_POLICY);
     static final byte[] ADA_VAULT_HASH = DedicatedVaults.hash(AssetId.ADA, "a3".repeat(28),
             org.yanoproject.x.assets.contracts.ProofKeyLayout.standalone(), 16, 8, 2_000_000, 7 * DedicatedVaults.DAY);
-    static final byte[] ADA_SHARD_HASH = ShardBackend.JULC.derive(filled(28, 0xa3), ADA_VAULT_HASH, 0)
-            .scriptHash();
+    static final byte[] ADA_SHARD_HASH = filled(28, 0xa3);
     static final byte[] ANCHOR_HASH = filled(28, 0x21);
     static final String ANCHOR_POLICY = "c1".repeat(28);
     static final byte[] EXIT_HASH = filled(28, 0x31);
@@ -218,7 +216,7 @@ class AssetSettlementExecutorTest {
         maxSettle = cap;
         vaultHash = DedicatedVaults.hash(org.yanoproject.x.assets.contracts.ProofKeyLayout.standalone(), cap, 8,
                 2_000_000, 7 * DedicatedVaults.DAY);
-        shardHash = ShardBackend.JULC.derive(HexFormat.of().parseHex(SHARD_POLICY), vaultHash, 0).scriptHash();
+        shardHash = HexFormat.of().parseHex(SHARD_POLICY);
     }
 
     /** The L1 world: accepted custody, shard 0..15 empty, the anchor at {@code anchorHeight}, the exit-mode thread. */
@@ -236,7 +234,7 @@ class AssetSettlementExecutorTest {
                 HexFormat.of().parseHex("d87a8180"), null));
         for (int shard = 0; shard < 16; shard++) {
             put(utxo("62".repeat(32), shard, enterprise(shardHash), 2_000_000,
-                    asset(SHARD_POLICY, String.format("%02x", shard), 1),
+                    asset(SHARD_POLICY, String.format("%02x", shard) + HexFormat.of().formatHex(vaultHash), 1),
                     serialize(ConstrPlutusData.of(0, BigIntPlutusData.of(1), BigIntPlutusData.of(shard),
                             BytesPlutusData.of(new byte[32]))), null));
         }
@@ -254,7 +252,8 @@ class AssetSettlementExecutorTest {
                 BigIntPlutusData.of(NOW - 60_000));
         put(utxo("63".repeat(32), 0, enterprise(ANCHOR_HASH), 2_000_000, asset(ANCHOR_POLICY, "", 1),
                 serialize(anchor), null));
-        put(utxo("64".repeat(32), 0, enterprise(EXIT_HASH), 2_000_000, asset(EXIT_POLICY, "", 1),
+        put(utxo("64".repeat(32), 0, enterprise(EXIT_HASH), 2_000_000, asset(EXIT_POLICY,
+                HexFormat.of().formatHex(EXIT_HASH), 1),
                 HexFormat.of().parseHex("d87980"), null));
         String feeAddress = AddressProvider.getEntAddress(Credential.fromKey(Blake2bUtil.blake2bHash224(
                 publicKey(FEE_SEED))), Networks.testnet()).getAddress();
@@ -1304,8 +1303,7 @@ class AssetSettlementExecutorTest {
                     "ap/deposit/".getBytes(), "ap/x/".getBytes(), "ap/domain-status".getBytes(), 16, 8,
                     BigInteger.valueOf(2_000_000), 6 * 3_600_000L, 30 * 86_400_000L, 604_800_000L, plb, 1024);
             custody = org.yanoproject.x.assets.cardano.support.settlement.ProgrammableBackend.JULC.derive(parameters);
-            shardHash = ShardBackend.JULC.deriveProgrammable(HexFormat.of().parseHex(SHARD_POLICY),
-                    custody.custodyHash(), 0).scriptHash();
+            shardHash = HexFormat.of().parseHex(SHARD_POLICY);
         }
 
         Map<String, String> anchorOnly(Map<String, String> config) {
@@ -1360,7 +1358,8 @@ class AssetSettlementExecutorTest {
                     HexFormat.of().parseHex("d87a8180"), null));
             for (int shard = 0; shard < 16; shard++) {
                 put(utxo("62".repeat(32), shard, enterprise(shardHash), 2_000_000,
-                        asset(SHARD_POLICY, String.format("%02x", shard), 1),
+                        asset(SHARD_POLICY, String.format("%02x", shard)
+                                + HexFormat.of().formatHex(custody.custodyHash()), 1),
                         serialize(ConstrPlutusData.of(0, BigIntPlutusData.of(1), BigIntPlutusData.of(shard),
                                 BytesPlutusData.of(new byte[32]))), null));
             }

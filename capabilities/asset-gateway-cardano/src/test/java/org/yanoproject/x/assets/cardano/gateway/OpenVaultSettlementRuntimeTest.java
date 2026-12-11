@@ -123,7 +123,10 @@ class OpenVaultSettlementRuntimeTest {
     static final String EXIT_POLICY = "d1".repeat(28);
     static final byte[] EXIT_HASH = filled(28, 0x31);
     static final String FINGERPRINT = "fa".repeat(32);
-    static final String OPEN_SHARD_POLICY = "a9".repeat(28);
+    /** The open vault's shard seed; the shard script is its own thread policy (carrier-token provenance). */
+    static final byte[] OPEN_SHARD_SEED = filled(32, 0xa9);
+    static final String OPEN_SHARD_POLICY = HexFormat.of().formatHex(ShardBackend.JULC.derive(OPEN_SHARD_SEED, 0, 0)
+            .scriptHash());
     static final long OPEN_FLOOR = 2_000_000;
     static final AssetId LANE_A = AssetId.ofHex("7a".repeat(28), "55534454");
     static final AssetId LANE_B = AssetId.ofHex("7b".repeat(28), "45555254");
@@ -179,8 +182,7 @@ class OpenVaultSettlementRuntimeTest {
                 : "OpenVaultValidator").applyParams(withDelegate);
         vaultHash = HexFormat.of().parseHex(JulcScriptAdapter.scriptHash(vault));
         Program shard = template("AssetShardValidator").applyParams(
-                org.julclang.core.PlutusData.bytes(HexFormat.of().parseHex(OPEN_SHARD_POLICY)),
-                org.julclang.core.PlutusData.bytes(vaultHash));
+                org.julclang.core.PlutusData.bytes(OPEN_SHARD_SEED), org.julclang.core.PlutusData.integer(0));
         shardHash = HexFormat.of().parseHex(JulcScriptAdapter.scriptHash(shard));
         scripts.put(HexFormat.of().formatHex(vaultHash), JulcScriptAdapter.fromProgram(vault));
         scripts.put(HexFormat.of().formatHex(delegateHash), JulcScriptAdapter.fromProgram(delegate));
@@ -303,7 +305,8 @@ class OpenVaultSettlementRuntimeTest {
         put(utxo("61".repeat(32), 3, open, OPEN_FLOOR, List.of(), new LaneTopUpV1(LANE_B_ID).encode(), null));
         for (int shard = 0; shard < 16; shard++) {
             put(utxo("62".repeat(32), shard, enterprise(shardHash), 2_000_000,
-                    asset(AssetId.ofHex(OPEN_SHARD_POLICY, String.format("%02x", shard)), 1),
+                    asset(AssetId.ofHex(OPEN_SHARD_POLICY, String.format("%02x",
+                            shard) + HexFormat.of().formatHex(vaultHash)), 1),
                     serialize(ConstrPlutusData.of(0, BigIntPlutusData.of(1), BigIntPlutusData.of(shard),
                             BytesPlutusData.of(new byte[32]))), null));
         }
@@ -322,7 +325,8 @@ class OpenVaultSettlementRuntimeTest {
         put(utxo("63".repeat(32), 0, enterprise(ANCHOR_HASH), 2_000_000,
                 asset(AssetId.of(HexFormat.of().parseHex(ANCHOR_POLICY), ANCHOR_NAME), 1), serialize(anchor), null));
         put(utxo("64".repeat(32), 0, enterprise(EXIT_HASH), 2_000_000,
-                asset(AssetId.ofHex(EXIT_POLICY, ""), 1), HexFormat.of().parseHex("d87980"), null));
+                asset(AssetId.ofHex(EXIT_POLICY, HexFormat.of().formatHex(EXIT_HASH)), 1),
+                        HexFormat.of().parseHex("d87980"), null));
         put(utxo("66".repeat(32), 0, feeAddress(), 40_000_000, List.of(), null, HexFormat.of().formatHex(vaultHash)));
         put(utxo("66".repeat(32), 1, feeAddress(), 20_000_000, List.of(), null, HexFormat.of().formatHex(shardHash)));
         put(utxo("66".repeat(32), 2, feeAddress(), 30_000_000, List.of(), null,
@@ -689,8 +693,7 @@ class OpenVaultSettlementRuntimeTest {
     // ------------------------------------------------------------------ settings, effects, co-sign bus
 
     Map<String, String> config(boolean owner) throws Exception {
-        byte[] dedicatedShard = ShardBackend.JULC.derive(HexFormat.of().parseHex(DEDICATED_SHARD_POLICY),
-                DEDICATED_HASH, 0).scriptHash();
+        byte[] dedicatedShard = HexFormat.of().parseHex(DEDICATED_SHARD_POLICY);
         Map<String, String> config = new LinkedHashMap<>();
         config.put("domain.address-network-id", "0");
         config.put("domain.network-magic", "42");
@@ -1288,7 +1291,8 @@ class OpenVaultSettlementRuntimeTest {
     void threadInExit() {
         PlutusData exit = ConstrPlutusData.of(1, BytesPlutusData.of(filled(32, 0x55)), BigIntPlutusData.of(400),
                 BigIntPlutusData.of(NOW - 1_000));
-        put(utxo("64".repeat(32), 0, enterprise(EXIT_HASH), 2_000_000, asset(AssetId.ofHex(EXIT_POLICY, ""), 1),
+        put(utxo("64".repeat(32), 0, enterprise(EXIT_HASH), 2_000_000, asset(AssetId.ofHex(EXIT_POLICY,
+                HexFormat.of().formatHex(EXIT_HASH)), 1),
                 serialize(exit), null));
     }
 
@@ -1824,7 +1828,8 @@ class OpenVaultSettlementRuntimeTest {
         node.ledger.counters.put(LANE_B_ID, owes(1_000_000, 60_000_000));
         PlutusData shortRoot = ConstrPlutusData.of(1, BytesPlutusData.of(filled(31, 0x55)), BigIntPlutusData.of(400),
                 BigIntPlutusData.of(NOW - 1_000));
-        put(utxo("64".repeat(32), 0, enterprise(EXIT_HASH), 2_000_000, asset(AssetId.ofHex(EXIT_POLICY, ""), 1),
+        put(utxo("64".repeat(32), 0, enterprise(EXIT_HASH), 2_000_000, asset(AssetId.ofHex(EXIT_POLICY,
+                HexFormat.of().formatHex(EXIT_HASH)), 1),
                 serialize(shortRoot), null));
         ReconciliationTask task = reconciliation(node);
         task.runOnce();
@@ -1954,7 +1959,8 @@ class OpenVaultSettlementRuntimeTest {
                 asset(LANE_A, 1_000_000 - q1 - q2), new LaneContinuationV1(LANE_A_ID, List.of(s2.claimId()))
                         .encode(), null));
         put(utxo("62".repeat(32), shard, enterprise(shardHash), 2_000_000,
-                asset(AssetId.ofHex(OPEN_SHARD_POLICY, String.format("%02x", shard)), 1),
+                asset(AssetId.ofHex(OPEN_SHARD_POLICY, String.format("%02x",
+                        shard) + HexFormat.of().formatHex(vaultHash)), 1),
                 serialize(ConstrPlutusData.of(0, BigIntPlutusData.of(1), BigIntPlutusData.of(shard),
                         BytesPlutusData.of(org.yanoproject.x.assets.cardano.support.settlement.ShardMirror.of(shard,
                                 List.of(s1.claimId(), s2.claimId())).root()))), null));
