@@ -581,6 +581,8 @@ class AppChainEngineProposeOnCommitTest {
                     sent(member, envelope);
                     return envelope;
                 }, mock(Logger.class));
+        // Proposals are routed and decoded as full blocks: the full-proposal path the ADR-070 D2 fallback still uses.
+        engines[member].forceFullFallbackForTesting(true);
         engines[member].setWallClock(() -> System.currentTimeMillis() + clockOffset[member].get());
         engines[member].setOnBlockFinalized(
                 (block, hash) -> {

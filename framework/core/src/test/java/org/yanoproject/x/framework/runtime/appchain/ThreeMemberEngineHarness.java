@@ -516,6 +516,9 @@ abstract class ThreeMemberEngineHarness {
                     outbox.get(member).add(envelope);
                     return envelope;
                 }, loggers[member]);
+        // These tests route proposals by topic and drive the full-proposal path, which the ADR-070 D2 fallback and
+        // the need-full answer still use; members accept it unchanged.
+        engines[member].forceFullFallbackForTesting(true);
         engines[member].setSystemWorkProbe(() -> systemWorkPending.contains(member));
         engineSetup.accept(member, engines[member]);
     }

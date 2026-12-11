@@ -54,7 +54,6 @@ class CompactProposalClusterTest {
 
     private EngineCluster compactCluster() {
         cluster = new EngineCluster(directory);
-        cluster.set(AppChainEngine.PROPOSAL_FORMAT_SETTING, "compact");
         cluster.set(AppChainEngine.MIN_INTERVAL_SETTING, "0");
         return cluster;
     }
@@ -210,15 +209,15 @@ class CompactProposalClusterTest {
     }
 
     /**
-     * D8: only a block sent compact is answered. A leads on {@code full}; a need-full naming its open round's block
-     * is not answered, so the full proposal is never broadcast twice.
+     * D8: only a block sent compact is answered. A takes the full fallback (D2); a need-full naming its open round's
+     * block is not answered, so the full proposal is never broadcast twice.
      */
     @Test
     void aFullProposalIsNeverRebroadcastForANeedFull() throws Exception {
-        cluster = new EngineCluster(directory);
+        compactCluster();
         cluster.threshold = 3;
-        cluster.set(AppChainEngine.MIN_INTERVAL_SETTING, "0");
         cluster.start();
+        cluster.engines[A].forceFullFallbackForTesting(true);
         put(1, 3, A, B, C);
         cluster.dropRule = (from, to, envelope) -> from == C || to == C;
         cluster.engines[A].proposeTick();
@@ -316,6 +315,27 @@ class CompactProposalClusterTest {
         cluster.awaitAll("height 1 finalizes with C's vote", 1);
         assertThat(compactStatus(C).get("completedByFull")).isEqualTo(1L);
         assertSameStoredBlocks();
+    }
+
+    /**
+     * D10: deleting the full bytes at commit is not synced, so a crash can leave them; a start deletes every one at
+     * or below the committed tip, and keeps those above it.
+     */
+    @Test
+    void aStartSweepsCommittedLockedValues() throws Exception {
+        compactCluster().start();
+        put(1, 3, A, B, C);
+        cluster.engines[A].proposeTick();
+        cluster.awaitAll("height 1 finalizes", 1);
+        cluster.stop(B);
+        AppLedgerStore ledger = cluster.ledgers.get(B);
+        ledger.metaPutBytesSync(AppLedgerStore.lockedValueKey(1), new byte[]{1});
+        ledger.metaPutBytesSync(AppLedgerStore.lockedValueKey(5), new byte[]{5});
+        ledger.close();
+        cluster.openLedger(B);
+        cluster.createEngine(B);
+        assertThat(cluster.ledgers.get(B).metaBytes(AppLedgerStore.lockedValueKey(1))).isNull();
+        assertThat(cluster.ledgers.get(B).metaBytes(AppLedgerStore.lockedValueKey(5))).isEqualTo(new byte[]{5});
     }
 
     // ------------------------------------------------------------------ D3: the auth digest
@@ -640,17 +660,15 @@ class CompactProposalClusterTest {
     // ------------------------------------------------------------------ I12, §9: mixed formats
 
     /**
-     * A sends compact and B sends full; every member accepts both. When A's view-0 proposal at height 2 is lost, B
-     * leads view 1 with a full proposal and the chain goes on; A's next proposal is compact again.
+     * A sends compact and B takes the full fallback (D2); every member accepts both. When A's view-0 proposal at
+     * height 2 is lost, B leads view 1 with a full proposal and the chain goes on; A's next proposal is compact again.
      */
     @Test
     void fullAndCompactLeadersMix() throws Exception {
-        cluster = new EngineCluster(directory);
+        compactCluster();
         cluster.roundTimeoutMs = 1_500;
-        cluster.set(AppChainEngine.MIN_INTERVAL_SETTING, "0");
-        cluster.set(AppChainEngine.PROPOSAL_FORMAT_SETTING, "compact", A, C);
-        cluster.set(AppChainEngine.PROPOSAL_FORMAT_SETTING, "full", B);
         cluster.start();
+        cluster.engines[B].forceFullFallbackForTesting(true);
         put(1, 2, A, B, C);
         cluster.engines[A].proposeTick();
         cluster.awaitAll("height 1 (compact)", 1);
@@ -669,35 +687,6 @@ class CompactProposalClusterTest {
         assertThat(sentBy(B, COMPACT)).isEmpty();
         assertThat(sentBy(A, COMPACT).stream().map(cluster::heightOf)).contains(1L, 3L);
         assertSameStoredBlocks();
-    }
-
-    /**
-     * An older member (here C, which ignores both new topics) does not vote on compact proposals; A and B still
-     * finalize with the threshold. After a rollback of A to {@code full} and catch-up, C votes again.
-     */
-    @Test
-    void anOlderMemberIsLeftOutUntilTheLeaderRollsBackToFull() throws Exception {
-        compactCluster();
-        cluster.start();
-        cluster.dropRule = (from, to, envelope) -> to == C && (COMPACT.equals(envelope.getTopic())
-                || NEED_FULL.equals(envelope.getTopic()));
-        put(1, 2, A, B, C);
-        cluster.engines[A].proposeTick();
-        await("A and B finalize height 1", () -> cluster.engines[A].tipHeight() >= 1
-                && cluster.engines[B].tipHeight() >= 1);
-        assertThat(cluster.preparedHashes(C, 1, 0)).isEmpty();
-        // Roll A back to full; C catches up by certified blocks (protocol 103 in a real node).
-        cluster.set(AppChainEngine.PROPOSAL_FORMAT_SETTING, "full", A);
-        cluster.restart(A);
-        cluster.engines[C].onCertifiedBlocks(List.of(AppBlockCodec.serialize(
-                cluster.ledgers.get(A).block(1).orElseThrow())));
-        await("C catches up", () -> cluster.engines[C].tipHeight() >= 1);
-        put(3, 2, A, B, C);
-        cluster.engines[A].proposeTick();
-        cluster.awaitAll("height 2 (full)", 2);
-        assertThat(cluster.preparedHashes(C, 2, 0)).hasSize(1);
-        assertThat(compactStatus(A).get("format")).isEqualTo("full");
-        cluster.sameChain();
     }
 
     // ------------------------------------------------------------------ helpers

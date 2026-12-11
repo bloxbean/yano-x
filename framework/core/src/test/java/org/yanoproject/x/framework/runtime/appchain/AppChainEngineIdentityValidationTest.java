@@ -599,6 +599,9 @@ class AppChainEngineIdentityValidationTest {
                     if (ConsensusCodec.TOPIC_PROPOSE.equals(topic)) {
                         proposed.set(AppBlockCodec.deserialize(body));
                         published.countDown();
+                    } else if (ConsensusCodec.TOPIC_PROPOSE_COMPACT.equals(topic)) {
+                        proposed.set(CompactProposalCodec.decode(body, config.blockMaxBytes()).header());
+                        published.countDown();
                     }
                     return null;
                 }, logger);

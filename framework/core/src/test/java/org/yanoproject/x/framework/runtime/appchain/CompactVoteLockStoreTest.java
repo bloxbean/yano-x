@@ -28,7 +28,11 @@ class CompactVoteLockStoreTest {
         Path store = directory.resolve("store");
         byte[] hash = new byte[32];
         Arrays.fill(hash, (byte) 7);
-        byte[] envelope = {1, 2, 3};
+        AppMessageSigner signer = EngineCluster.signer(91);
+        byte[] envelope = ConsensusCodec.encodeEnvelope(EngineCluster.signed(signer,
+                ConsensusCodec.TOPIC_PROPOSE_COMPACT, new byte[]{1, 2, 3}, 1));
+        byte[] fullEnvelope = ConsensusCodec.encodeEnvelope(EngineCluster.signed(signer,
+                ConsensusCodec.TOPIC_PROPOSE, new byte[]{1, 2, 3}, 2));
         byte[] value = {4, 5, 6};
         try (AppLedgerStore ledger = new AppLedgerStore(store.toString(), mock(Logger.class),
                 TestStateCommitments.MPF)) {
@@ -39,22 +43,24 @@ class CompactVoteLockStoreTest {
             });
             assertThat(ledger.voteLockEnvelope(1)).contains(envelope);
             assertThat(ledger.metaBytes(AppLedgerStore.lockedValueKey(1))).isEqualTo(value);
-            // A leader's batch carries no envelope: it is written after the broadcast.
+            // A leader's batch carries no envelope: it is written after the broadcast. A full fallback keeps the
+            // full bytes too, but its envelope is a full proposal, which every build reads.
             ledger.putVoteLockWithValue(2, 0, hash, null, value);
             assertThat(ledger.voteLockEnvelope(2)).isEmpty();
+            ledger.putVoteLockEnvelope(2, fullEnvelope);
         }
 
         JsonNode report = AppChainCutover.report(store, "compact-store", "ab".repeat(32), BuildIdentity.current());
         assertThat(report.path("lockedValues")).hasSize(2);
         assertThat(report.path("lockedValues").get(0).path("block").asText())
                 .isEqualTo(HexUtil.encodeHexString(value));
-        assertThat(AppChainCutover.outstandingCompactVoteLocks(store)).containsExactly(1L, 2L);
+        assertThat(AppChainCutover.outstandingCompactVoteLocks(store)).as("decided by the envelope's topic")
+                .containsExactly(1L);
         assertThat(downgradeCheck(store)).isEqualTo(2);
 
         try (AppLedgerStore ledger = new AppLedgerStore(store.toString(), mock(Logger.class),
                 TestStateCommitments.MPF)) {
-            ledger.metaDelete(AppLedgerStore.lockedValueKey(1));
-            ledger.metaDelete(AppLedgerStore.lockedValueKey(2));
+            ledger.putVoteLockEnvelope(1, fullEnvelope);
         }
         assertThat(downgradeCheck(store)).isZero();
         assertThat(downgradeCheck(directory.resolve("never-created"))).isZero();

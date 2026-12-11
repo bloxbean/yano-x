@@ -31,7 +31,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * ADR-070 on a real three-node cluster (N2N transport, protocol 100 diffusion, protocol 103 catch-up, the ordered
- * log, fixed proposer {@code a}, threshold 2), every node on {@code block.proposal-format=compact}:
+ * log, fixed proposer {@code a}, threshold 2), every leader sending compact proposals (the only format):
  *
  * <ul>
  *   <li>a backlog finalizes from compact proposals the members rebuilt from their pools; every node holds the same
@@ -231,7 +231,6 @@ class AppChainCompactProposalClusterIntegrationTest {
                 .maxBlockMessages(20)
                 .pluginSettings(Map.of(
                         "consensus.round-timeout-ms", Long.toString(ROUND_TIMEOUT_MS),
-                        "block.proposal-format", "compact",
                         "block.min-interval-ms", "0"))
                 .stateCommitmentIdentity(AppChainIntegrationFixtures.MPF)
                 .build();

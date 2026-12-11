@@ -114,14 +114,6 @@ public final class AppChainEngine implements AutoCloseable {
     static final long MAX_MIN_INTERVAL_MS = 600_000;
     /** Proposals for the height after the round in flight that one member holds at most. */
     private static final int MAX_NEXT_HEIGHT_PROPOSALS = 8;
-    /**
-     * ADR-070 D13, node-local, leader side: {@code full} (the default) sends today's full-body proposal;
-     * {@code compact} sends {@code ~consensus/propose-compact}. Every node accepts both formats at all times (I12);
-     * switch to {@code compact} only after every node runs a build that accepts it. Read once, into
-     * {@link #compactProposals}: making compact the only format means fixing that field to true and removing the
-     * setting.
-     */
-    static final String PROPOSAL_FORMAT_SETTING = "block.proposal-format";
     /** ADR-070 D8, node-local, member side: the gossip wait W, in percent of the round timeout (default 25). */
     static final String GOSSIP_WAIT_PERCENT_SETTING = "block.compact.gossip-wait-percent";
     static final int DEFAULT_GOSSIP_WAIT_PERCENT = 25;
@@ -129,8 +121,11 @@ public final class AppChainEngine implements AutoCloseable {
     private static final long REBUILD_POLL_MS = 50;
     /** ADR-070 I11: need-full answers remembered, so each (height, view, block) is answered at most once. */
     private static final int MAX_NEED_FULL_ANSWERS = 64;
-    /** ADR-070 D13: this node sends compact proposals when it leads. */
-    private final boolean compactProposals;
+    /**
+     * Tests only: the leader takes the full fallback (D2) for every fresh proposal, as when the compact form is not
+     * smaller than the block.
+     */
+    private volatile boolean fullFallbackForTesting;
     /** ADR-070 D8: the gossip wait W in percent of the round timeout. */
     private final int gossipWaitPercent;
     /** ADR-070 D14: compact-proposal counters, read from any thread. */
@@ -726,7 +721,6 @@ public final class AppChainEngine implements AutoCloseable {
             throw new IllegalArgumentException("Invalid certified-consensus timeout bounds");
         }
         this.proposeOnCommit = parseBooleanSetting(config, PROPOSE_ON_COMMIT_SETTING, true);
-        this.compactProposals = parseProposalFormat(config);
         this.gossipWaitPercent = parseGossipWaitPercent(config);
         String minInterval = config.pluginSettings().get(MIN_INTERVAL_SETTING);
         if (minInterval == null || minInterval.isBlank()) {
@@ -753,6 +747,7 @@ public final class AppChainEngine implements AutoCloseable {
         this.consensusProfileGuard = new ConsensusProfileGuard(
                 resolvedConsensus.profile());
         this.consensusProfileGuard.verifyRetained(ledger, config.chainId());
+        sweepCommittedLockedValues(ledger, log);
         this.stateBackend = ledger.stateBackend();
         this.stateCommitmentGuard = new StateCommitmentGuard(stateBackend.identity());
         this.stateCommitmentGuard.verifyRetained(ledger, config.chainId());
@@ -872,7 +867,7 @@ public final class AppChainEngine implements AutoCloseable {
         status.put("proposerMaxMessages", proposerMaxMessages);
         status.put("slowTasks", slowTasks.get());
         status.put("slowestTaskMs", slowestTaskMs);
-        status.put("compactProposals", compactMetrics.snapshot(compactProposals ? "compact" : "full"));
+        status.put("compactProposals", compactMetrics.snapshot("compact"));
         return status;
     }
 
@@ -1267,14 +1262,10 @@ public final class AppChainEngine implements AutoCloseable {
             PendingRound round = publishPendingRound(block, blockHash, applied, currentView);
             blockInFlightHook.accept(block);
             byte[] bytes = AppBlockCodec.serialize(block);
-            // Persist before signing: at most one prepare for this height/view. ADR-070 D10: a leader that may send a
-            // compact envelope writes its lock and the full bytes in one synced batch before the broadcast, so it can
-            // answer need-full after a restart.
-            if (compactProposals) {
-                ledger.putVoteLockWithValue(height, round.view, blockHash, null, bytes);
-            } else {
-                ledger.putVoteLock(height, round.view, blockHash);
-            }
+            // Persist before signing: at most one prepare for this height/view. ADR-070 D10: the leader writes its
+            // lock and the full bytes in one synced batch before the broadcast, so it can answer need-full after a
+            // restart.
+            ledger.putVoteLockWithValue(height, round.view, blockHash, null, bytes);
             byte[] signature = signer.sign(certifiedVoteDigest(
                     CertifiedConsensusCodec.Phase.PREPARE, round));
             round.prepares.put(signer.publicKeyHex(), signature);
@@ -2876,15 +2867,12 @@ public final class AppChainEngine implements AutoCloseable {
     }
 
     /**
-     * Sends a fresh proposal of {@code block} ({@code bytes} its canonical form) in this node's format (D13): the
-     * compact form when it is configured and smaller than the block (D2), else today's full proposal. The leader
+     * Sends a fresh proposal of {@code block} ({@code bytes} its canonical form): the compact form, the only proposal
+     * format, unless it is not smaller than the block (D2), when today's full proposal goes instead. The leader
      * prefills every message its own pool does not hold: the L1 inputs and observation results it built for this
      * block, and anything else members cannot have from gossip (D12).
      */
     private AppMessage sendProposal(AppBlock block, byte[] bytes) {
-        if (!compactProposals) {
-            return broadcast.apply(ConsensusCodec.TOPIC_PROPOSE, bytes);
-        }
         long[] prefilledBytes = {0};
         byte[] compactBody = CompactProposalCodec.encode(block, message -> {
             boolean inline = !pool.contains(message.getMessageIdHex());
@@ -2893,7 +2881,7 @@ public final class AppChainEngine implements AutoCloseable {
             }
             return inline;
         });
-        if (compactBody.length >= bytes.length) {
+        if (compactBody.length >= bytes.length || fullFallbackForTesting) {
             compactMetrics.formatFallback();
             return broadcast.apply(ConsensusCodec.TOPIC_PROPOSE, bytes);
         }
@@ -2901,6 +2889,28 @@ public final class AppChainEngine implements AutoCloseable {
         compactMetrics.sent(block.height(), block.view(), block.messages().size(), compactBody.length,
                 prefilledBytes[0], bytes.length);
         return envelope;
+    }
+
+    /**
+     * ADR-070 D10, at start: the full bytes of vote locks at or below the committed tip are deleted. Deleting them at
+     * commit is not synced, so a crash can leave some behind.
+     */
+    private static void sweepCommittedLockedValues(AppLedgerStore ledger, Logger log) {
+        long tip = ledger.tipHeight();
+        int swept = 0;
+        for (String key : ledger.metaKeys(AppLedgerStore.LOCKED_VALUE_PREFIX)) {
+            try {
+                if (Long.parseLong(key.substring(AppLedgerStore.LOCKED_VALUE_PREFIX.length())) <= tip) {
+                    ledger.metaDelete(key);
+                    swept++;
+                }
+            } catch (NumberFormatException foreign) {
+                // Not a locked-value key: left alone.
+            }
+        }
+        if (swept > 0) {
+            log.info("Deleted {} committed compact vote-lock value(s) at or below tip {}", swept, tip);
+        }
     }
 
     /** ADR-070: the committed height's rebuild, need-full keys and compact vote lock's full bytes are done with. */
@@ -3633,17 +3643,9 @@ public final class AppChainEngine implements AutoCloseable {
         return proposerMaxMessages;
     }
 
-    /** ADR-070 D13: {@code block.proposal-format}, {@code full} (default) or {@code compact}; true for compact. */
-    static boolean parseProposalFormat(AppChainConfig config) {
-        String value = config.pluginSettings().get(PROPOSAL_FORMAT_SETTING);
-        if (value == null || value.isBlank()) {
-            return false;
-        }
-        return switch (value.trim().toLowerCase(Locale.ROOT)) {
-            case "full" -> false;
-            case "compact" -> true;
-            default -> throw new IllegalArgumentException(PROPOSAL_FORMAT_SETTING + " must be full or compact");
-        };
+    /** Tests only: every fresh proposal this node leads takes the full fallback (D2). */
+    void forceFullFallbackForTesting(boolean full) {
+        this.fullFallbackForTesting = full;
     }
 
     /** ADR-070 D8: {@code block.compact.gossip-wait-percent}, 0 to 100 of the round timeout (default 25). */

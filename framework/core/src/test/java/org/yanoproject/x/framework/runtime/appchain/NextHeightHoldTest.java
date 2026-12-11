@@ -58,11 +58,13 @@ class NextHeightHoldTest {
         cluster.fill(4, 3);
         cluster.engines[A].proposeTick();
         await("A proposes height 2", () -> cluster.proposals(A).size() == 2);
-        AppBlock leaders = cluster.proposals(A).getLast();
+        AppMessage leadersEnvelope = cluster.sent.stream().filter(sent -> sent.from() == A
+                        && cluster.isFreshProposal(sent.envelope())).toList().getLast().envelope();
+        String leadersId = leadersEnvelope.getMessageIdHex();
+        // The leader's full bytes, kept with its vote lock (ADR-070 D10): a compact proposal carries only the ids.
+        AppBlock leaders = AppBlockCodec.deserializeCanonical(
+                cluster.ledgers.get(A).metaBytes(AppLedgerStore.lockedValueKey(2)), cluster.blockMaxBytes);
         assertThat(leaders.height()).isEqualTo(2);
-        String leadersId = cluster.sent.stream().filter(sent -> sent.from() == A
-                        && ConsensusCodec.TOPIC_PROPOSE.equals(sent.envelope().getTopic())).toList().getLast()
-                .envelope().getMessageIdHex();
         await("B holds the leader's proposal", () -> cluster.engines[B].heldNextHeightProposalIds()
                 .contains(leadersId));
         assertThat(cluster.engines[B].tipHeight()).isZero();

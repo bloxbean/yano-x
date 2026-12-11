@@ -276,11 +276,6 @@ public final class AppChainPropertyRegistry {
                 ChangePolicy.RESTART_REQUIRED,
                 "Messages this node selects as proposer for one block (unset: block.max-messages, no cap); "
                         + "refused above block.max-messages, which stays the validity bound"));
-        definitions.add(enumerated(AppChainPropertyKeys.BLOCK_PROPOSAL_FORMAT, "full",
-                Set.of("full", "compact"), PropertyScope.NODE_LOCAL, ChangePolicy.RESTART_REQUIRED,
-                "Proposal format when this node leads (ADR-070): full, or compact (header, ordered message ids and "
-                        + "inline leader-built inputs; members rebuild from their pools). Every node accepts both; "
-                        + "switch to compact only after every node runs a build that accepts it"));
         definitions.add(bounded(AppChainPropertyKeys.BLOCK_COMPACT_GOSSIP_WAIT_PERCENT, PropertyType.INTEGER,
                 "25", 0L, 100L, PropertyScope.NODE_LOCAL, ChangePolicy.RESTART_REQUIRED,
                 "How long a member rebuilding a compact proposal waits for gossip before it asks the proposer for "

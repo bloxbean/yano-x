@@ -405,6 +405,8 @@ class AppChainEngineCommitAfterTimeoutTest {
                     outbox.get(member).add(envelope);
                     return envelope;
                 }, loggers[member]);
+        // Proposals are routed by topic on the full-proposal path, which the ADR-070 D2 fallback still uses.
+        engines[member].forceFullFallbackForTesting(true);
     }
 
     /**

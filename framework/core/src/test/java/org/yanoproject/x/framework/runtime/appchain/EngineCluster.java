@@ -287,10 +287,15 @@ final class EngineCluster implements AutoCloseable {
                 : AppBlockCodec.deserializeCanonical(envelope.getBody(), blockMaxBytes);
     }
 
-    /** The fresh proposals {@code member} sent, decoded, in send order. */
+    /** A fresh proposal: full or compact (ADR-070). */
+    boolean isFreshProposal(AppMessage envelope) {
+        return ConsensusCodec.TOPIC_PROPOSE.equals(envelope.getTopic())
+                || ConsensusCodec.TOPIC_PROPOSE_COMPACT.equals(envelope.getTopic());
+    }
+
+    /** The fresh proposals {@code member} sent, as blocks (full) or headers (compact), in send order. */
     List<AppBlock> proposals(int member) {
-        return sent.stream().filter(record -> record.from() == member
-                        && ConsensusCodec.TOPIC_PROPOSE.equals(record.envelope().getTopic()))
+        return sent.stream().filter(record -> record.from() == member && isFreshProposal(record.envelope()))
                 .map(record -> proposedHeader(record.envelope()))
                 .toList();
     }
