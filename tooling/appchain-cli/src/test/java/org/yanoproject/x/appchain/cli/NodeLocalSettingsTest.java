@@ -2,6 +2,7 @@ package org.yanoproject.x.appchain.cli;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.yanoproject.x.devtools.AppChainSealResolver;
 import org.yanoproject.x.appchain.formats.Draft;
 import org.yanoproject.x.appchain.formats.SealedApp;
 
@@ -120,6 +121,11 @@ class NodeLocalSettingsTest {
         }
         assertThat(fixture.run("seal", fixture.draft("supply").toString()).err())
                 .contains("did you mean pool.max-messages?");
+        // A padded key is not the key a node reads, even though the reference lookup trims it.
+        assertThat(AppChainSealResolver.settingPlace("block.interval-ms "))
+                .isEqualTo(AppChainSealResolver.SettingPlace.UNKNOWN);
+        assertThat(AppChainSealResolver.settingPlace("block.interval-ms"))
+                .isEqualTo(AppChainSealResolver.SettingPlace.CONSENSUS);
         assertThat(fixture.sealedFile("supply")).doesNotExist();
         // An extension namespace stays open: a state machine's own settings are sealed.
         Files.writeString(fixture.draft("supply"), withSettings(draft, Map.of("machines.audit.note", "x")).toYaml());

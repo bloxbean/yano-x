@@ -119,6 +119,9 @@ public final class AppChainSealResolver {
      * @param key relative to {@code yano.app-chain.chains[i].}
      */
     public static SettingPlace settingPlace(String key) {
+        if (key.isEmpty() || !key.equals(key.strip())) {
+            return SettingPlace.UNKNOWN; // the node reads the key as written, so a padded key is never read
+        }
         if (key.startsWith("effects.executors.") || key.startsWith("sinks.") || key.equals("webhooks")
                 || key.startsWith("webhooks.")) {
             return SettingPlace.OPERATOR;
