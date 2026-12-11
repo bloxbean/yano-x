@@ -902,6 +902,8 @@ public final class AppChainEngine implements AutoCloseable {
      * bytes, serialized once per round) for intake's early echo drop. Diagnostics-grade: a failure publishes nothing.
      */
     private void publishEchoSnapshot() {
+        // A round discarded mid-task can drop one echo until the task ends: harmless, as locked proposals are
+        // re-gossiped every tick.
         try {
             PendingRound round = pendingRound;
             if (round != echoRound) {
@@ -3276,7 +3278,7 @@ public final class AppChainEngine implements AutoCloseable {
                 && pendingRound.preparedQc != null) {
             return CertifiedConsensusCodec.encodeQc(pendingRound.preparedQc);
         }
-        byte[] retained = ledger.metaBytes("consensus_highest_prepared_" + height);
+        byte[] retained = ledger.metaBytes(ConsensusRecordKeys.highestPrepared(height));
         if (retained == null) {
             return new byte[0];
         }
@@ -3437,7 +3439,7 @@ public final class AppChainEngine implements AutoCloseable {
             commitRound(FinalityCert.of(round.block.view(), qc.view(), qc.signatures()));
             return true;
         }
-        byte[] encoded = ledger.metaBytes("consensus_prepared_value_" + qc.height());
+        byte[] encoded = ledger.metaBytes(ConsensusRecordKeys.preparedValue(qc.height()));
         if (encoded == null) {
             return false;
         }

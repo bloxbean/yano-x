@@ -440,6 +440,15 @@ The split of responsibilities:
 - **The framework owns everything else**: tip metadata, per-message and
   topic/sender indexes, per-sender replay floors, vote locks, governance
   epochs — all in RocksDB CFs *outside* the state commitment.
+- **Per-height consensus records are bounded.** A member's vote lock, the
+  locked proposal or re-proposal, the full block of a compact vote lock, the
+  prepared certificate and value, and its own commit votes and timeouts (with
+  the per-height timeout high-water mark) are read only at and above the open
+  height (tip + 1): by recovery, re-proposal, need-full answers, the cutover
+  report and plan and the resync sidecar export. The batch that commits
+  height `h` removes those of height `h − 2`, so a member keeps them for the
+  open height and the two newest committed heights. Each start also sweeps,
+  in the background, any older records a ledger still holds.
 - **One atomic batch per block.** `apply()` stages trie writes into a
   RocksDB WriteBatch; `commitBlock` writes block + tip + indexes + trie
   nodes + new root in a single atomic commit. A crash mid-block leaves the
