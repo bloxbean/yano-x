@@ -538,6 +538,8 @@ class AppChainCutoverTest extends ThreeMemberEngineHarness {
         assertThat(plan.path("pruningFloor").asLong()).as("the lowest laggard tip").isEqualTo(1);
         markAllAndRestart(plan);
         assertThat(CutoverMarker.read(storeDir(C)).pruningFloor).isEqualTo(1);
+        assertThat(ledgers.get(C).metaBytes(ownTimeout)).as("the cutover keeps C's own consensus records")
+                .isNotNull();
 
         // Below T, C sends nothing: no timeout, vote, proposal or NewView, whatever it is asked.
         int fromC = outbox.get(C).size();
@@ -559,7 +561,11 @@ class AppChainCutoverTest extends ThreeMemberEngineHarness {
         engines[C].onCertifiedBlocks(missing);
         await("C reaches T", () -> engines[C].tipHeight() == target);
         assertThat(ledgers.get(C).tipHash()).isEqualTo(ledgers.get(A).tipHash());
-        assertThat(ledgers.get(C).metaBytes(ownTimeout)).as("C keeps its own consensus records").isNotNull();
+        // C's records stay while their height may still be read (the open height and the two newest committed ones);
+        // once height 2 is older than that, the commit that passes it removes them (#137, ConsensusRecordKeys).
+        boolean retained = 2 > target - ConsensusRecordKeys.RETAINED_HEIGHTS;
+        assertThat(ledgers.get(C).metaBytes(ownTimeout) != null).as("C keeps its own records while retained")
+                .isEqualTo(retained);
 
         // At T, C votes at T + 1 and the group finalizes past T.
         deliverLast(A, C, ConsensusCodec.TOPIC_PROPOSE);
