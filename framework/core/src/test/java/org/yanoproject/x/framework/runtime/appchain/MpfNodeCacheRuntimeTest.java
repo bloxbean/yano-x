@@ -46,6 +46,16 @@ class MpfNodeCacheRuntimeTest {
             assertThat(((Number) cache.get("admitted")).longValue()).isPositive();
             assertThat(((Number) cache.get("bytes")).longValue()).isPositive().isLessThanOrEqualTo(1_048_576L);
             assertThat(new java.util.HashSet<Object>(cache.keySet())).contains("hits", "misses", "hitRate", "evictions", "entries", "clears");
+
+            // State reads go through the cache: the status's counters grow with them.
+            long readsBefore = reads(cache);
+            long hitsBefore = ((Number) cache.get("hits")).longValue();
+            for (int index = 0; index < 8; index++) {
+                runtime.stateValue(("key-" + index).getBytes(StandardCharsets.UTF_8));
+            }
+            Map<?, ?> after = cacheStatus(runtime);
+            assertThat(reads(after)).isGreaterThanOrEqualTo(readsBefore + 8);
+            assertThat(((Number) after.get("hits")).longValue()).isGreaterThan(hitsBefore);
         } finally {
             runtime.close();
             events.close();
@@ -74,6 +84,10 @@ class MpfNodeCacheRuntimeTest {
     private static Map<?, ?> cacheStatus(AppLedgerRuntime runtime) {
         Map<?, ?> commitment = (Map<?, ?>) runtime.status().get("stateCommitment");
         return (Map<?, ?>) commitment.get("mpfNodeCache");
+    }
+
+    private static long reads(Map<?, ?> cache) {
+        return ((Number) cache.get("hits")).longValue() + ((Number) cache.get("misses")).longValue();
     }
 
     private AppLedgerRuntime runtime(SimpleEventBus events, String name, Map<String, String> extra) {

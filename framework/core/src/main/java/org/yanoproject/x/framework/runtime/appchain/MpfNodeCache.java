@@ -5,9 +5,6 @@ import com.bloxbean.cardano.vds.core.nibbles.Nibbles;
 import com.bloxbean.cardano.vds.mpf.rocksdb.RocksDbNodeStore;
 import org.rocksdb.RocksDBException;
 
-import java.lang.invoke.MethodHandle;
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.MethodType;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -42,7 +39,9 @@ import java.util.concurrent.atomic.LongAdder;
  * are never changed. The bound counts each entry's key and value bytes plus {@link #ENTRY_OVERHEAD_BYTES}; {@code 0}
  * disables the cache and every read goes to the store.</p>
  * <p>Every reader through the cache holds the backend's read stamp or runs under a candidate's stamp, so no prune
- * runs while it reads.</p>
+ * runs while it reads: a candidate's read-ahead fills and frozen readers (ADR-067 D6) are stopped or retired before the
+ * candidate is prepared or discarded and its stamp released. The candidate's write buffer, flushed-value layer, read
+ * cache and node overlay all sit above this cache, so a candidate's uncommitted nodes never reach it.</p>
  */
 final class MpfNodeCache implements NodeStore {
     /** Largest default bound, node-local ({@code state.mpf-node-cache.max-bytes}); see {@link #defaultMaxBytes()}. */
@@ -53,7 +52,6 @@ final class MpfNodeCache implements NodeStore {
      */
     static final int ENTRY_OVERHEAD_BYTES = 136;
     private static final int SEGMENTS = 64;
-    private static final MethodHandle CONCURRENT_READS = concurrentReadsHandle();
 
     private final NodeStore durable;
     /** Reads committed nodes only: what a miss reads and admits. */
@@ -295,30 +293,12 @@ final class MpfNodeCache implements NodeStore {
     }
 
     /**
-     * CCL's concurrent-read capability ({@code NodeStore#supportsConcurrentReads}, from cardano-client-lib 0.8.0-pre9),
-     * answered by the durable store: the cache itself is safe for concurrent reads. Not annotated, so this compiles
-     * against a CCL that does not declare it; there it is {@code false}, as CCL's own default.
+     * CCL's concurrent-read capability, answered by the durable store: the cache itself is safe for concurrent reads,
+     * and the store reports {@code false} to a calling thread inside a {@code withBatch} session.
      */
+    @Override
     public boolean supportsConcurrentReads() {
-        if (CONCURRENT_READS == null) {
-            return false;
-        }
-        try {
-            return (boolean) CONCURRENT_READS.invoke(durable);
-        } catch (RuntimeException | Error failure) {
-            throw failure;
-        } catch (Throwable failure) {
-            throw new IllegalStateException(failure);
-        }
-    }
-
-    private static MethodHandle concurrentReadsHandle() {
-        try {
-            return MethodHandles.publicLookup().findVirtual(NodeStore.class, "supportsConcurrentReads",
-                    MethodType.methodType(boolean.class));
-        } catch (NoSuchMethodException | IllegalAccessException absent) {
-            return null;
-        }
+        return durable.supportsConcurrentReads();
     }
 
     /** Whether {@code hash} is cached now; tests and diagnostics only. */

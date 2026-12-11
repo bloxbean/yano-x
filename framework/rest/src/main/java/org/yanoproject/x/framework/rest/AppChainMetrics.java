@@ -3,6 +3,7 @@ package org.yanoproject.x.framework.rest;
 import org.yanoproject.x.framework.api.appchain.AppChainGateway;
 import org.yanoproject.x.framework.api.appchain.AppChainGateways;
 import org.yanoproject.x.framework.api.appchain.state.StateCommitmentIdentity;
+import org.yanoproject.x.framework.api.appchain.state.StateCommitmentProfile;
 import org.yanoproject.x.framework.config.AppChainPropertyKeys;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.FunctionCounter;
@@ -41,6 +42,12 @@ import java.util.concurrent.TimeUnit;
  *   yano_appchain_state_version{chain,profile,backend} gauge
  *   yano_appchain_state_root_word{chain,profile,backend,word} gauge (8 x u32)
  *   yano_appchain_state_oldest_provable_height{chain,profile,backend} gauge
+ *   yano_appchain_mpf_node_cache_hits_total{chain}      function counter (MPF backend only; node-local,
+ *                                                      since the state store opened)
+ *   yano_appchain_mpf_node_cache_misses_total{chain}    function counter
+ *   yano_appchain_mpf_node_cache_evictions_total{chain} function counter
+ *   yano_appchain_mpf_node_cache_bytes{chain}           gauge (estimated heap held by cached nodes)
+ *   yano_appchain_mpf_node_cache_max_bytes{chain}       gauge (state.mpf-node-cache.max-bytes; 0 = disabled)
  *   yano_appchain_pool_size{chain}           gauge
  *   yano_appchain_peers_connected{chain}     gauge
  *   yano_appchain_stalled{chain}             gauge (0/1 — peer ahead, no progress)
@@ -53,6 +60,10 @@ import java.util.concurrent.TimeUnit;
  *                                         stale_purged, own_orphaned, own_dropped_stale, own_expired, ...)
  *   yano_appchain_messages_resequenced_total{chain} function counter (own orphans sequenced again)
  *   yano_appchain_own_pending{chain}         gauge (own accepted messages not yet final)
+ *   yano_appchain_parallel_threads{chain}    gauge (execution.parallel.threads in effect; 0 = serial)
+ *   yano_appchain_parallel_flush_total{chain,outcome} function counter (batch, fallback; ADR-067 D14)
+ *   yano_appchain_parallel_pool_tasks_total{chain,outcome} function counter (worker, rejected; node-wide pool)
+ *   yano_appchain_parallel_admission_total{chain,outcome} function counter (prepass, reused, failure; ADR-067 D9.1)
  *   yano_appchain_admission_rejected_total{chain,code} function counter (APPLICATION_REJECTED)
  *   yano_appchain_admission_unavailable_total{chain,code} function counter (CALLBACK_FAILED, STATE_UNAVAILABLE)
  *   yano_appchain_blocks_finalized_total     counter
@@ -99,6 +110,7 @@ public class AppChainMetrics {
     private final List<StatusSnapshot> snapshots = new CopyOnWriteArrayList<>();
     private final List<EffectStatsSnapshot> effectSnapshots = new CopyOnWriteArrayList<>();
     private final List<StateMetricSnapshot> stateSnapshots = new CopyOnWriteArrayList<>();
+    private final List<MpfNodeCacheReading> nodeCacheReadings = new CopyOnWriteArrayList<>();
     private volatile ScheduledExecutorService executorMeterRefresher;
 
     /** Fixed runtime states: tag cardinality cannot grow with workload data. */
@@ -183,8 +195,14 @@ public class AppChainMetrics {
         EffectStatsSnapshot effectSnapshot = new EffectStatsSnapshot(chain, gateway);
         effectSnapshots.add(effectSnapshot); // Micrometer also holds these weakly
 
-        stateIdentity(gateway).ifPresent(identity ->
-                registerStateCommitmentMetrics(chain, gateway, identity));
+        stateIdentity(gateway).ifPresent(identity -> {
+            registerStateCommitmentMetrics(chain, gateway, identity);
+            if (identity.profile().backendFamily() == StateCommitmentProfile.BackendFamily.MPF) {
+                MpfNodeCacheReading reading = new MpfNodeCacheReading(snapshot);
+                nodeCacheReadings.add(reading); // strong ref — see field comment
+                registerMpfNodeCacheMetrics(chain, reading);
+            }
+        });
 
         Gauge.builder("yano.appchain.tip.height", gateway, g -> (double) g.tipHeight())
                 .tag("chain", chain)
@@ -259,6 +277,39 @@ public class AppChainMetrics {
                 .tag("chain", chain)
                 .description("Messages this node accepted that are not final, expired or dropped yet")
                 .register(registry);
+        Gauge.builder("yano.appchain.parallel.threads", snapshot, s -> s.nested("parallelExecution", "threads"))
+                .tag("chain", chain)
+                .description("Parallel block-execution threads in effect on this node; 0 is serial")
+                .register(registry);
+        for (String[] flush : new String[][]{{"batch", "batchFlushes"}, {"fallback", "flushFallbacks"}}) {
+            FunctionCounter.builder("yano.appchain.parallel.flush", snapshot,
+                            s -> s.nested("parallelExecution", flush[1]))
+                    .tag("chain", chain)
+                    .tag("outcome", flush[0])
+                    .description("MPF flushes applied as one parallel batch, or replayed one key at a time after"
+                            + " the batch failed")
+                    .register(registry);
+        }
+        for (String[] task : new String[][]{{"worker", "workerTasks"}, {"rejected", "rejectedTasks"}}) {
+            FunctionCounter.builder("yano.appchain.parallel.pool.tasks", snapshot,
+                            s -> s.nested("parallelExecution", task[1]))
+                    .tag("chain", chain)
+                    .tag("outcome", task[0])
+                    .description("Node-wide parallel pool: helper tasks run by a worker, or rejected because no"
+                            + " worker was idle (the calling thread kept that work)")
+                    .register(registry);
+        }
+        for (String[] admission : new String[][]{{"prepass", "admissionPrePasses"},
+                {"reused", "admissionReused"}, {"failure", "admissionPrePassFailures"}}) {
+            FunctionCounter.builder("yano.appchain.parallel.admission", snapshot,
+                            s -> s.nested("parallelExecution", admission[1]))
+                    .tag("chain", chain)
+                    .tag("outcome", admission[0])
+                    .description("Proposals whose candidates went through the parallel admission pre-pass;"
+                            + " candidates whose pre-pass verdicts were used as computed; candidates whose pre-pass"
+                            + " failed and were judged in order instead")
+                    .register(registry);
+        }
         registerAdmissionCounter(chain, snapshot, "rejected", "admissionRejections", "APPLICATION_REJECTED");
         registerAdmissionCounter(chain, snapshot, "unavailable", "admissionUnavailable", "CALLBACK_FAILED");
         registerAdmissionCounter(chain, snapshot, "unavailable", "admissionUnavailable", "STATE_UNAVAILABLE");
@@ -354,6 +405,35 @@ public class AppChainMetrics {
                     .description("Big-endian unsigned 32-bit word of the current state root")
                     .register(registry);
         }
+    }
+
+    /**
+     * The MPF node cache's counters from {@code status().stateCommitment.mpfNodeCache}, for cache sizing. Node-local
+     * values: they count reads on this node since its state store opened.
+     */
+    private void registerMpfNodeCacheMetrics(String chain, MpfNodeCacheReading cache) {
+        FunctionCounter.builder("yano.appchain.mpf.node.cache.hits", cache, c -> c.number("hits"))
+                .tag("chain", chain)
+                .description("MPF trie node reads answered by the node cache")
+                .register(registry);
+        FunctionCounter.builder("yano.appchain.mpf.node.cache.misses", cache, c -> c.number("misses"))
+                .tag("chain", chain)
+                .description("MPF trie node reads that went to the state store")
+                .register(registry);
+        FunctionCounter.builder("yano.appchain.mpf.node.cache.evictions", cache, c -> c.number("evictions"))
+                .tag("chain", chain)
+                .description("MPF trie nodes evicted from the node cache to stay within its bound")
+                .register(registry);
+        Gauge.builder("yano.appchain.mpf.node.cache.bytes", cache, c -> c.number("bytes"))
+                .tag("chain", chain)
+                .baseUnit("bytes")
+                .description("Estimated heap held by the MPF node cache")
+                .register(registry);
+        Gauge.builder("yano.appchain.mpf.node.cache.max.bytes", cache, c -> c.number("maxBytes"))
+                .tag("chain", chain)
+                .baseUnit("bytes")
+                .description("MPF node cache bound (state.mpf-node-cache.max-bytes); 0 when disabled")
+                .register(registry);
     }
 
     private static Optional<StateCommitmentIdentity> stateIdentity(AppChainGateway gateway) {
@@ -541,6 +621,27 @@ public class AppChainMetrics {
         }
     }
 
+    /**
+     * The status's {@code stateCommitment.mpfNodeCache} section. A status read without it (a failed read, or a
+     * ledger not open yet) keeps the last values, so a counter never dips to zero and back.
+     */
+    private static final class MpfNodeCacheReading {
+        private final StatusSnapshot status;
+        private volatile Map<?, ?> last = Map.of();
+
+        private MpfNodeCacheReading(StatusSnapshot status) {
+            this.status = status;
+        }
+
+        double number(String key) {
+            if (status.get().get("stateCommitment") instanceof Map<?, ?> commitment
+                    && commitment.get("mpfNodeCache") instanceof Map<?, ?> cache) {
+                last = cache;
+            }
+            return last.get(key) instanceof Number n ? n.doubleValue() : 0d;
+        }
+    }
+
     /** Memoized status() snapshot: one gateway call feeds all gauges per scrape. */
     private static final class StatusSnapshot {
         private static final long TTL_MS = 1_000;
@@ -555,7 +656,11 @@ public class AppChainMetrics {
             this.gateway = gateway;
         }
 
-        Map<String, Object> get() {
+        /**
+         * Synchronized: concurrent scrapes that both find the snapshot expired must not publish their reads out of
+         * order, or an older read would replace a newer one and a counter would appear to reset.
+         */
+        synchronized Map<String, Object> get() {
             long now = System.currentTimeMillis();
             if (now - cachedAt > TTL_MS) {
                 try {
