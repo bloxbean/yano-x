@@ -130,6 +130,25 @@ class CompactProposalClusterTest {
         cluster.assertVotesAttestCommittedParents();
     }
 
+    /**
+     * A compact leader selects exactly as a full one does: within its node-local {@code block.proposer-max-messages}
+     * (#182). The compact form only changes how the selected block travels.
+     */
+    @Test
+    void aCompactLeaderSelectsWithinItsProposerCap() throws Exception {
+        compactCluster();
+        cluster.set(AppChainEngine.PROPOSER_MAX_MESSAGES_SETTING, "3", A);
+        cluster.start();
+        put(1, 8, A, B, C);
+        cluster.engines[A].proposeTick();
+        cluster.awaitAll("height 1 finalizes", 1);
+        CompactProposalCodec.Compact first = CompactProposalCodec.decode(sentBy(A, COMPACT).getFirst().getBody(),
+                cluster.blockMaxBytes);
+        assertThat(first.messageCount()).as("the compact proposal carries the capped selection").isEqualTo(3);
+        assertThat(cluster.ledgers.get(B).block(1).orElseThrow().messages()).hasSize(3);
+        assertSameStoredBlocks();
+    }
+
     // ------------------------------------------------------------------ D8, T20, I8, I10, I11
 
     /**
