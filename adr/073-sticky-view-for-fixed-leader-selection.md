@@ -1,7 +1,7 @@
 # ADR-073 — Sticky view for the fixed leader-selection mode
 
-- **Status:** Proposed (2026-12-12, r2). Design only; no production code. r2 answers the Fable and Codex reviews of
-  r1; see the revision history.
+- **Status:** Proposed (2026-12-12, r3). Design only; no production code. r2 answers the Fable and Codex reviews of
+  r1; r3 answers their review of r2 (Fable approved r2 with nits); see the revision history.
 - **Builds on:** core Yano ADR app-layer/005 (S1, the fixed sequencer), ADR app-layer/008.2 (§2.4: certified history is
   mode-independent; the certificate is the legitimacy proof), ADR app-layer/016 (the consensus profile), ADR
   app-layer/036 (certified view change), ADR-068 (a recovered prepared value keeps its block identity; finality
@@ -232,10 +232,16 @@ it can take longer. An opportunity can also be missed while `F` is up (§7.5).
 10 s every ~5 min (~3 %) (estimates from the defaults; M0/M1 measure them). An idle chain neither advances heights nor
 pays the cost.
 
-**Anti-flapping.** Leadership moves away from `F` only through a quorum-certified view change, and moves back only at
-a lattice height. So `F` gains leadership at most once per `K` heights, and a flaky `F` costs at most one view change
-per `K` heights beyond its actual failures (plus one at the next height if it fails right after preparing, §7.2). A
-down `F` is never retried at a non-lattice height (I6).
+**Scope of the lattice.** The lattice governs **scheduled view-0 hand-backs** only, as I5 and I6 state. Under D2, `F`
+is also in every height's permutation at some view `≥ 1` (I3). A recovered `F` that wins such a view at any height,
+after the members before it in `P(h)` fail, proposes a fresh block there and becomes `s` at once, earlier than the next
+lattice height. That is an ordinary view change, not a scheduled hand-back.
+
+**Anti-flapping.** Leadership moves away from `F` only through a quorum-certified view change. It moves back to `F`
+either at a lattice height (scheduled, view 0) or through a quorum-certified view change that `F` wins. So `F` gains
+leadership by schedule at most once per `K` heights, and a flaky `F` costs at most one scheduled view change per `K`
+heights beyond its actual failures (plus the cost at the next height if it fails right after preparing, §7.2). A down
+`F` is never the view-0 leader at a non-lattice height (I6).
 
 **Alternatives considered.**
 
@@ -310,15 +316,16 @@ proposal or drops the right one. The proposal of `F` is re-gossiped on its tick;
 - `leaderFor`'s fixed branch is replaced, not kept beside the new one.
 - `SequencerMode.shouldProposeNow` and `checkProposal` become custom-only: default methods that fail if called, which
   custom modes override (Q4). The engine calls them only for custom modes at view 0, as today. `FixedSequencerMode`
-  and `RotatingSequencerMode` delete their implementations: "only `F` proposes" for fixed, the L1-window answer for
-  rotating. Both keep `id`, `init` and `status`. `FixedSequencerMode`'s javadoc no longer says "liveness = ops
-  runbook".
-- **Rotating status.** `RotatingSequencerMode.status()` stops reporting the window `currentProposer`
-  (`framework/cardano/.../RotatingSequencerMode.java:86-93`), which can differ from the engine's `leader`. With its
-  last reader gone, the window rule and the `sequencer.window-slots` and `sequencer.lookback-windows` settings are
-  removed, with their references in `docs/APP_CHAIN_USER_GUIDE.md:1009`,
-  `tooling/deployment/.../DeploymentRenderer.java:809`, `qa/harness/appchain-rotation-governance.sh:3-10` and the
-  devtools capability catalog. The engine's `leader` is the one status field that names a leader in every mode.
+  deletes its implementations ("only `F` proposes") and keeps `id`, `init` and `status`; its javadoc no longer says
+  "liveness = ops runbook". `RotatingSequencerMode`'s L1-window answers are deleted in the separate rotating PR below.
+- **Rotating status and window rule (a separate PR within M1).** `RotatingSequencerMode.status()` stops reporting the
+  window `currentProposer` (`framework/cardano/.../RotatingSequencerMode.java:86-93`), which can differ from the
+  engine's `leader`. With its last reader gone, the window rule, its `shouldProposeNow` / `checkProposal`
+  implementations and the `sequencer.window-slots` and `sequencer.lookback-windows` settings are removed, with their
+  references in `docs/APP_CHAIN_USER_GUIDE.md:1009`, `tooling/deployment/.../DeploymentRenderer.java:809`,
+  `qa/harness/appchain-rotation-governance.sh:3-10` and the devtools capability catalog. This lands as its own PR
+  (M1b) because it changes the `appchain-rotation-governance` QA harness and no fixed-mode behaviour. The engine's
+  `leader` is then the one status field that names a leader in every mode.
 - **Status** (`sequencerStatus`, `:884-898`) keeps `leader` and adds `configuredProposer` (`F`), `stickyLeader` (`s`
   at `tip + 1`) and `nextHandBackHeight`. `FixedSequencerMode.status()`'s `proposer` field is renamed to
   `configuredProposer` so it is not read as the current leader.
@@ -326,7 +333,8 @@ proposal or drops the right one. The proposal of `F` is re-gossiped on its tick;
   the view-0 leader".
 - **Docs.** `docs/APP_CHAIN_CONSENSUS_GUIDE.md` §4.1 item 2 (`:151`) and §6.1 (`:274-279`) describe D1–D4 and D9.
   The operator guide gets a short "fixed proposer down" section: what the status fields show, that hand-back
-  opportunities come every `K` heights, that a persistently faulty backup is removed by governance (§7.4), and that
+  opportunities come every `K` heights, that a persistently faulty backup is removed by governance once the approvals
+  are included in a block, which a backup that omits them delays until another member leads a height (§7.4), and that
   **anchoring stops while `F` is down if the anchor leader runs on the same node as `F`** (the anchor leader is a
   separate fixed role, `docs/APP_CHAIN_CONSENSUS_GUIDE.md` §6.4).
 - The admin-removal refusal message (`engine/AppLedgerRuntime.java:4294-4296`), which suggests rotating the proposer
@@ -355,6 +363,15 @@ encoding is changed in place: no reader of the previous bytes is kept.
 - A member whose configured mode or `F` differs from the chain's refuses to start on a retained store
   (`verifyRetained`, `engine/ConsensusProfileGuard.java:33-52`), and on a fresh store its consensus context differs,
   so its proposals and votes are rejected (`:2174-2175`, `:2528`).
+- **Retained pre-finality state.** `verifyRetained` accepts a store at tip 0 with no marker
+  (`engine/ConsensusProfileGuard.java:37-43`), even if the store already holds height-1 consensus records (a vote
+  lock, a locked envelope, a prepared value, a commit vote, a timeout, the current view; `engine/ConsensusRecordKeys.java`)
+  written under another profile. Startup therefore also checks, at tip 0, every retained height-1 record that carries
+  a consensus context digest (the locked proposal or re-proposal envelope, the compact locked value, the prepared value,
+  the highest prepared QC, commit votes and timeouts): each must equal the effective height-1 context digest. If one
+  differs, or if height-1 records are present and none of them carries a digest, startup refuses with the same
+  profile-mismatch error. A store of the new build that stopped before height 1 committed starts normally. No new
+  metadata key is added.
 - `F` is fixed for the chain's life. A new `F` means a new chain, or a future governed mechanism that this ADR does
   not design.
 - `GovernedMembership` and the engine read `F` from the committed profile, so replay of a governed removal no longer
@@ -378,9 +395,11 @@ and its activation rules, beyond this ADR; left to a future mechanism.
   for every `v`: today's rule.
 - **I5 Hand-back opportunity (D3).** At every height with `h mod K == 0`, `leader(h, 0) = F`.
 - **I6 No per-height retry (D2, D3).** At a height with `h mod K ≠ 0` and `s ≠ F`, `F` is not the view-0 leader.
-- **I7 Safety does not depend on the leader rule (D2, D5).** The leader rule is not an input to any vote digest,
-  block hash, value hash, certificate or consensus context. A disagreement about the leader can stall a height; it
-  cannot finalize two blocks at one height.
+- **I7 Safety does not depend on the leader rule (D2, D5, D9).** Which member leads `(h, v)` is not an input to any
+  vote digest, block hash, value hash or certificate. The rule's configuration inputs, `F` and the sequencer mode, are
+  inputs to the consensus context through the profile (D9), so members configured differently never count each
+  other's votes. Among members on one context, a disagreement about the leader can stall a height; it cannot finalize
+  two blocks at one height.
 - **I8 History (D5).** A catch-up block or a re-proposal origin header is accepted or refused independently of the
   leader rule; it is still refused without a valid certificate (or prepared QC), a valid view-`> 0` justification, or
   a proposer that is a member at `h`.
@@ -445,12 +464,21 @@ an up member leads within at most `n` views, as today. Once an up member `L` fin
 | Event | Today | With this ADR |
 |---|---|---|
 | `F` down for `D` heights | ≥ `T` per height | one `T` at the failure, plus one `T` per hand-back height |
-| Backup `s` fails while `F` is down | — (`F + 1` is the backup every height) | one `T`; the next member after `s` becomes `s` |
+| Backup `s` fails while `F` is down | — (`F + 1` is the backup every height) | one `T` if the member after `s` is live; in general `T·(2^(j+1) − 1)` once, for `j` down members directly after `s` |
 | `F` and the `k` members after it down | `T·(2^(k+1) − 1)` per height (capped exponent) | that cost once, then one `T` per hand-back height |
-| `F` comes back | at once | at the next hand-back height it wins (≤ `K` heights, §7.5) |
+| `F` comes back | at once | at the next hand-back opportunity it wins (§7.5), or earlier through a view `≥ 1` it wins (D3) |
 | `F` flaky | ≥ `T` per height it is down | ≤ one extra view change per `K` heights |
-| `F` prepares at a hand-back height, then dies | — | the value is recovered at view 1 with origin proposer `F`, so `s(h + 1) = F`: one extra `T` at `h + 1`, then view 1 of `R(h + 1)` (the member after `F`) becomes `s` |
-| Recovered value whose origin proposer crashed | — | one extra `T` at the next height (§6) |
+| `F` prepares at a hand-back height, then dies | — | the value is recovered at view 1 with origin proposer `F`, so `s(h + 1) = F` and `R(h + 1)` starts at `F`. If the member after `F` is live: one extra `T` at `h + 1`, and it becomes `s`. In general `T·(2^(j+1) − 1)` at `h + 1`, for `F` and the `j` down members directly after it in `R(h + 1)` |
+| Recovered value whose origin proposer `P` crashed | — | the same at the next height, with `P` in place of `F`: one extra `T` if the member after `P` is live, else `T·(2^(j+1) − 1)` (§6) |
+
+**Example (cascade after a failed hand-back).** A 5-of-7 chain whose sorted members are `[F, A, B, C, D, E, G]`; `s = B`
+and `A` is down. At a hand-back height `h`, `P(h) = [F, B, C, D, E, G, A]`. `F` proposes at view 0, a quorum prepares,
+and `F` dies before commit. `B` leads view 1 and recovers the value, whose origin proposer is still `F`. At `h + 1`,
+`s = F`, `P(h + 1) = R(h + 1) = [F, A, B, …]`: view 0 (`F`, down) costs `T`, view 1 (`A`, down) costs `2T`, and `B`
+proposes at view 2 and becomes `s`. Height `h + 1` costs `T + 2T`. T5 covers this case.
+
+Every "one `T`" figure in this table assumes the next member in the permutation is live; with `j` down members in a
+row the cost is `T·(2^(j+1) − 1)` once (capped exponent), after which the sticky leader skips them.
 
 ### 7.3 Partitions
 
@@ -474,9 +502,12 @@ What this ADR guarantees is conditional:
   faulty but live backup keeps the role for as long as `F` stays down. This is the same exposure as today's fixed
   `F + 1`, without today's per-height timeout.
 
-**Remedy.** A persistently faulty or slow `s` is removed by governed membership removal; D4 then gives `s = F` at the
-activation height, and the next view after a failed `F` goes to the member after `F` in `R(h)`. The operator guide
-states this (D7).
+**Remedy, and its limit.** A persistently faulty or slow `s` is removed by governed membership removal; D4 then gives
+`s = F` at the activation height, and the next view after a failed `F` goes to the member after `F` in `R(h)`. The
+removal needs its approval messages included in blocks. A sticky backup that omits them while `F` is down delays the
+removal until another member leads a height: `F` at a hand-back height once it is back, or the next leader after the
+backup stops or fails. Fixed mode has no forced inclusion, so this ADR cannot shorten that delay. The operator guide
+states the remedy with this limit (D7).
 
 ### 7.5 An `F` that is up but misses its hand-back
 
@@ -485,10 +516,11 @@ states this (D7).
 
 - **Behind.** An `F` that is still catching up at a hand-back height cannot propose there; the height pays one `T`.
 - **No work yet.** A follower's timer also runs on non-pool work, including a peer's timeout for a higher view
-  (`peerTimeoutAboveCurrentView`, `:1408-1409`). In a 3-of-4 group, three members that hold work can time out view 0
-  and install view 1 before the messages reach `F`'s pool, so `s` proposes at view 1. T13 covers this case.
+  (`peerTimeoutAboveCurrentView`, `:1408-1409`). In a 3-of-4 group, two followers that hold work can time out view 0;
+  the third follower, idle, then times out on their timeout votes, and the three votes install view 1 before the
+  messages reach `F`'s pool, so `s` proposes at view 1. T13 covers this case.
 
-In both cases `F` gets the next opportunity `K` heights later.
+In both cases `F` gets the next scheduled opportunity `K` heights later, or wins an earlier view `≥ 1` (D3).
 
 ## 8. Governance and configuration
 
@@ -504,7 +536,8 @@ In both cases `F` gets the next opportunity `K` heights later.
 - **Consensus-changing:** yes: the leader rule (D1–D3) and the consensus profile bytes (D9).
 - **Upgrade:** one stop-all release. Existing chains are redeployed fresh on it. A store created by an earlier build
   refuses to start on the new build, because its profile marker no longer matches the effective local profile
-  (`verifyRetained`, `engine/ConsensusProfileGuard.java:33-52`). There is no profile-marker migration, store
+  (`verifyRetained`, `engine/ConsensusProfileGuard.java:33-52`), or, at tip 0, because its retained height-1
+  consensus records carry another context digest (D9). There is no profile-marker migration, store
   migration, cutover marker or tool.
 - **Unchanged:** block format and `BLOCK_VERSION`, block hash, value hash, votes, QCs, finality certificates (both
   schemes), timeouts, NewView, stored record formats, REST block and certificate JSON, SDK, proofs, anchors.
@@ -535,15 +568,19 @@ the test), never from `leaderFor` itself.
 - **T4 Hand-back.** Restart `F` mid-outage. It catches up, follows `s`, and proposes at view 0 at the next hand-back
   height; no view change at that height; `s = F` afterwards. Variants: `F` behind at the hand-back height (one `T`,
   §7.5); **`F` prepares at the hand-back height and then dies**: the value finalizes at view 1 with origin proposer
-  `F`, `h + 1` pays one extra `T`, and the member after `F` becomes `s` (§7.2).
-- **T5 Cascades.** Stop `s` while `F` is down (one view change, new `s`); stop `k = 2` consecutive members after `F`
-  (the cost is paid once, §7.2); bring them back (no change until they win a view change or the hand-back).
+  `F`; with the member after `F` live, `h + 1` pays one extra `T` and that member becomes `s` (§7.2). Variant: `F`
+  wins a view `≥ 1` at a non-hand-back height after the members before it fail, and becomes `s` there (D3).
+- **T5 Cascades.** Stop `s` while `F` is down with the member after `s` live (one view change, new `s`); stop `k = 2`
+  consecutive members after `F` (the cost is paid once, §7.2); bring them back (no change until they win a view change
+  or the hand-back). **Cascade after a failed hand-back (§7.2 example):** 7 members, threshold 5, sorted
+  `[F, A, B, C, D, E, G]`, `s = B`, `A` down; `F` prepares at a hand-back height `h` and dies; `B` recovers the value at
+  view 1; at `h + 1` views 0 and 1 time out (`T + 2T`) and `B` proposes at view 2 and becomes `s`.
 - **T6 Restart, catch-up, snapshot, resync.** Restart a follower and `s` mid-outage (view state restored, same leader);
   a member that lags across a sticky period and a hand-back height catches up and then votes; a checkpoint snapshot
   restore and a resync sidecar restore compute the same `s`.
 - **T7 ADR-068.** Prepared value from `s` at view 0, `s` crashes, re-proposed at view 1 by `leader(h, 1)`; finalizes;
-  `s(h + 1)` is the origin proposer; one extra `T`; a re-proposal from a member that is not `leader(h, targetView)` is
-  rejected.
+  `s(h + 1)` is the origin proposer; one extra `T` with the member after the origin proposer live, `T + 2T` with that
+  member also down; a re-proposal from a member that is not `leader(h, targetView)` is rejected.
 - **T8 ADR-070 and #155.** Compact proposals from `s` are accepted, from `F` at a non-hand-back height rejected;
   need-full is answered by `s`; the hold keeps the sticky leader's next-height proposal when the parent's full round or
   compact round is open, and does not hold it without either (D6); a hold that judges with the parent hash instead of
@@ -558,20 +595,26 @@ the test), never from `leaderFor` itself.
   the rule names is accepted in catch-up and as a re-proposal origin header; an uncertified block, a bad view-`> 0`
   justification or a non-member proposer is still refused. A member configured with a different `F` or mode refuses
   to start on a retained store, and on a fresh store its proposals and votes are rejected by the context check. A store
-  from the base build refuses to start on the new build.
+  from the base build refuses to start on the new build, both at tip `≥ 1` (marker mismatch) and **at tip 0 with retained
+  height-1 consensus records** (a vote lock and locked envelope, a prepared value, a timeout) written under the old
+  profile (D9). A new-build store stopped at tip 0 with its own height-1 records starts and finishes height 1.
 - **T12 Idle.** With `F` down and the chain idle, no member times out; the first work after the gap is proposed by `s`
-  at view 0 (or by `F` at a hand-back height).
+  at view 0. Variant: `F` stopped and the first height with work is a hand-back height: after one `T`, `s` proposes at
+  view 1.
 - **T13 Idle hand-back with a peer timeout (new in r2).** 4 members, threshold 3. `F` returns and is caught up; at a
-  hand-back height the other three receive work before `F` does, time out view 0 and install view 1; `s` proposes at
-  view 1 and stays `s`; `F` leads view 0 at the next hand-back height when it has the work.
+  hand-back height work is given to **only two followers**; they time out view 0, and the **idle third follower's
+  timeout vote**, prompted by their timeouts, is required to reach the quorum that installs view 1 (the test asserts it
+  is in the NewView); `s` proposes at view 1 and stays `s`; `F` leads view 0 at the next hand-back height when it has
+  the work.
 
 Cluster drills (real nodes):
 
 - **V1 DevKit cluster.** Four nodes on devnet (the `appchain-cluster` QA setup extended to four members), continuous
   load, `F` stopped for at least one hour: blocks per minute before, during and after; view changes per hand-back
   height; restart `F` and observe hand-back; restart a lagging member during the outage.
-- **V2 Redeploy rehearsal.** A chain built on the base commit is stopped; the new build refuses its store (D9); the
-  chain is redeployed fresh on the new build, and a new member catches up from genesis.
+- **V2 Redeploy rehearsal.** A chain built on the base commit is stopped, once after some blocks and once before
+  height 1 committed with a height-1 prepare lock persisted; the new build refuses both stores (D9); the chain is
+  redeployed fresh on the new build, and a new member catches up from genesis.
 - **V3 WAN (optional).** The multi-VM WAN cluster with `F` down for at least two hours under the payments load:
   throughput against the healthy baseline, hand-back after `F` returns, a lagging member restarted mid-outage.
 
@@ -580,18 +623,22 @@ Cluster drills (real nodes):
 - **M0 Harness and baseline.** Entry: this ADR accepted. Work: extend `EngineCluster` (or `ThreeMemberEngineHarness`)
   to `n` members with stop and restart of one member and a blocks-per-minute meter; run T3's outage on the base commit.
   Exit: the "today" column of §7.2 measured and recorded in this ADR.
-- **M1 Rule, history check, profile binding, cleanup.** Entry: M0. Work: D1–D9 in the engine, the consensus profile,
-  `GovernedMembership`, the sequencer SPI and both built-in modes, status, the window settings, the consensus and
-  operator guides. Exit: T1 and T3–T13 green; existing engine, catch-up, profile, ADR-068 and ADR-070 suites green;
-  I1–I11 each named by at least one test.
-- **M2 DevKit drills.** Entry: M1. Exit: V1 and V2 pass; numbers recorded. Status moves to Accepted on the
+- **M1 Rule, history check, profile binding, cleanup.** Entry: M0. Two PRs:
+  - **M1a:** D1–D6, D9 and D7 except the rotating window removal: the engine, the consensus profile and its tip-0
+    check, `GovernedMembership`, the sequencer SPI and `FixedSequencerMode`, status, the consensus and operator guides.
+    Exit: T1 and T3–T13 green; existing engine, catch-up, profile, ADR-068 and ADR-070 suites green; I1–I11 each named
+    by at least one test.
+  - **M1b:** D7's rotating status and window-rule removal (the window settings, their docs, the deployment renderer,
+    the `appchain-rotation-governance` QA harness and the capability catalog). Entry: M1a. Exit: the rotation suites
+    and the `appchain-rotation-governance` harness green without the window settings.
+- **M2 DevKit drills.** Entry: M1a and M1b. Exit: V1 and V2 pass; numbers recorded. Status moves to Accepted on the
   maintainer's call.
 - **M3 WAN drill (optional).** Entry: M2. Exit: V3 passes; numbers recorded.
 
 ## 12. Consequences
 
 - A fixed-mode chain survives a long outage of `F` at close to normal speed, and returns to `F` without operator
-  action once `F` wins a hand-back height.
+  action once `F` wins a hand-back opportunity or a view `≥ 1`.
 - `F` is the preferred leader, not the only one. Operators read `stickyLeader` to see who leads.
 - `F` and the sequencer mode are part of the chain's identity (D9). Changing `F` means a new chain.
 - Historical blocks are judged by certificates only, in every built-in mode (D5). This removes one redundant check.
@@ -605,7 +652,8 @@ Cluster drills (real nodes):
 - **R2 Hand-back is an opportunity, not a deadline.** `K` bounds hand-back opportunities, about `K · T` of wall clock
   (≈ 2.8 h at the defaults) and longer on a lightly loaded chain. An up `F` can miss one (§7.5), and while `F` is down
   a live backup keeps winning view 1 at every hand-back height (§7.4). Mitigation: governed removal of a faulty or slow
-  `s`; the operator guide says so.
+  `s`, which needs its approvals included in blocks; a backup that omits them delays the removal until another member
+  leads a height (§7.4). The operator guide says so.
 - **R3 Repeated recovered values from one origin proposer.** If `s` keeps preparing at view 0 and failing to commit,
   each height pays a timeout and `s` stays sticky through ADR-068's origin header. The old rule has the same per-height
   cost with `F` in that state, so this is no worse than today; T7 covers the single case.
@@ -647,3 +695,14 @@ Cluster drills (real nodes):
   Item 7 (P3) → T2 withdrawn (folded into T1); V3 and M3 optional; rotating status mismatch fixed in D7 (window rule
   and settings removed); operator-guide line on anchoring added.
   Item 8 → Q1–Q5 resolved as listed in §14.
+- r3 (2026-12-12, responds to the Fable approval with nits and the Codex clarifications on `ba538ee80`):
+  item 1 → I7 reworded: the leader's identity is in no digest, while `F` and the mode are context inputs through D9.
+  Item 2 → §7.2 "`F` comes back" row says "next hand-back opportunity". Item 3 → D7's rotating window removal moves to
+  its own PR, M1b; M1 split into M1a and M1b. Item 4 → D3 "Scope of the lattice": the lattice governs scheduled
+  view-0 hand-backs; `F` can win a view `≥ 1` at any height and become `s` earlier; anti-flapping text and §7.5
+  adjusted; T4 variant. Item 5 → §7.2 qualifies every one-timeout figure on a live successor, adds the 5-of-7 cascade
+  example (`T + 2T`); T4, T5 and T7 qualified, T5 gains the cascade test. Item 6 → §7.4, R2 and the operator-guide line
+  state that removing `s` needs its approvals included, which a sticky backup can delay while `F` is down. Item 7 →
+  T12 variant (`F` stopped at a hand-back height: `s` at view 1 after `T`); T13 gives work to two followers and
+  requires the idle third follower's timeout vote in the quorum; §7.5 example aligned. Item 8 → D9 adds the tip-0
+  check of retained height-1 consensus records against the effective context digest; T11 and V2 cover it.
