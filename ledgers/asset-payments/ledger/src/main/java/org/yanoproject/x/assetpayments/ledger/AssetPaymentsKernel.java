@@ -48,6 +48,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Function;
 
 /**
  * ADR-066 D7: the payments kernel. It decides one user intent ({@code Owner}, {@code Session} or {@code Rotation}
@@ -128,16 +129,20 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
 
     private static Optional<BigInteger> unverifiedAmount(PaymentsMessageV1 message) {
         try {
-            byte[] envelope = switch (message) {
-                case PaymentsMessageV1.Owner owner -> CoseSign1Verifier.unverifiedPayload(owner.coseSign1());
-                case PaymentsMessageV1.Session session -> session.envelope();
-                case PaymentsMessageV1.Rotation rotation -> CoseSign1Verifier.unverifiedPayload(rotation.currentSign1());
-            };
-            IntentEnvelopeV1 decoded = IntentEnvelopeV1.decode(envelope);
+            IntentEnvelopeV1 decoded = IntentEnvelopeV1.decode(unverifiedEnvelope(message));
             return amount(decoded.action(), decoded.body());
         } catch (RuntimeException malformed) {
             return Optional.empty(); // the facts refuse it
         }
+    }
+
+    /** The intent envelope's bytes, read without verifying any signature. */
+    private static byte[] unverifiedEnvelope(PaymentsMessageV1 message) {
+        return switch (message) {
+            case PaymentsMessageV1.Owner owner -> CoseSign1Verifier.unverifiedPayload(owner.coseSign1());
+            case PaymentsMessageV1.Session session -> session.envelope();
+            case PaymentsMessageV1.Rotation rotation -> CoseSign1Verifier.unverifiedPayload(rotation.currentSign1());
+        };
     }
 
     /**
@@ -281,9 +286,11 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
     /**
      * Decides one authenticated intent at {@code context}'s height and block time against {@code state}; a
      * {@link StagedStore.StoreFailure} escapes. An approved plan consumes only the intent's single-use marker
-     * ({@code used/<IntentId>}): the pruning queue's entry and metadata are ordinary mutations, so two intents in one
-     * composite cascade never conflict over the shared queue keys. The replay check reads only that marker (ADR-059
-     * D14, r28): a marker is deleted only once every later block refuses the intent as expired.
+     * ({@code used/<IntentId>}): in a composite the pruning queue's entry and metadata are ordinary mutations, so two
+     * intents in one cascade never conflict over the shared queue keys. The standalone driver's plan holds the marker
+     * alone: the driver appends the queue entry at merge, against the live queue ({@link #appendUsed}, ADR-067
+     * D13). The replay check reads only that marker (ADR-059 D14, r28): a marker is deleted only once every later
+     * block refuses the intent as expired.
      */
     private Decided decideIntent(TransitionContext context, WalletAuthorizer.Authorized authorized,
                                  AssetAccounts.Store state) {
@@ -331,7 +338,8 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
 
     /**
      * The standalone record of a business refusal (059-D14 "Receipts"): the single-use marker, as writes over
-     * {@code state}. Its receipt is {@link #refusalReceipt}, emitted once these writes are final.
+     * {@code state}; the driver appends its queue entry at merge ({@link #appendUsed}). Its receipt is
+     * {@link #refusalReceipt}, emitted once these writes are final.
      */
     List<StateMutation> refusal(Decided decided, AssetAccounts.Store state) {
         if (decided.disposition() != Disposition.REFUSED) throw new IllegalArgumentException("not a refusal");
@@ -708,8 +716,24 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
         return ids;
     }
 
+    /**
+     * The intent's single-use marker; in a composite also its pruning-queue entry. The standalone driver appends the
+     * entry itself, at merge (ADR-067 D13): the marker and the entry together are the bytes this wrote before.
+     */
     private void markUsed(AssetAccounts.Store state, Hash32 intentId, long notAfterMs) {
         state.put(AssetPaymentsContract.usedKey(intentId), PaymentsRecords.encodeU64s(notAfterMs));
+        if (componentMode) {
+            appendUsed(state, intentId, notAfterMs);
+        }
+    }
+
+    /**
+     * ADR-067 D13 (P9): appends {@code intentId} to the used-intent pruning queue in {@code state}: the entry at the
+     * queue's tail and the advanced metadata. The standalone driver calls it when it merges an intent, against the
+     * live queue, in block order, so no intent's decision reads the queue. A tail that cannot advance (at
+     * {@link Long#MAX_VALUE}) throws, and the driver drops the intent whole, as a failing decision did before.
+     */
+    static void appendUsed(AssetAccounts.Store state, Hash32 intentId, long notAfterMs) {
         long[] meta = state.get(AssetPaymentsContract.usedQueueMetaKey())
                 .map(bytes -> PaymentsRecords.decodeU64s(bytes, 2)).orElse(new long[] {0, 0});
         state.put(AssetPaymentsContract.usedQueueKey(meta[1]),
@@ -723,6 +747,73 @@ final class AssetPaymentsKernel implements TransitionKernel<PaymentsMessageV1, A
             state.delete(AssetPaymentsContract.usageKey(grant.grantId(), limit.vaultId()));
         }
     }
+
+    // ------------------------------------------------------------------ predicted keys (ADR-067 D13)
+
+    /**
+     * ADR-067 D13: the keys {@code message} is predicted to read, from its unverified envelope: the sender's account
+     * record and the intent's used marker; for a session intent, the grant; and for a transfer, the recipient's account
+     * record, the asset's registry entries, both exit leaves and the controls, holds and freezes of the resolved vault,
+     * and a session's usage key. {@code vaults} resolves an asset's vault against the base state. A prediction only
+     * steers read-ahead: nothing is verified, and a wrong or missing key changes no outcome. Empty when the message
+     * does not decode.
+     */
+    List<byte[]> predictedKeys(PaymentsMessageV1 message, Function<AssetId, Optional<Hash32>> vaults) {
+        List<byte[]> keys = new ArrayList<>(14);
+        try {
+            byte[] envelopeBytes = unverifiedEnvelope(message);
+            IntentEnvelopeV1 envelope = IntentEnvelopeV1.decode(envelopeBytes);
+            byte[] from = envelope.accountId();
+            keys.add(AssetPaymentsContract.accountKey(from));
+            keys.add(AssetPaymentsContract.usedKey(GatewayIds.intentId(envelopeBytes)));
+            Optional<Hash32> grant = envelope.authorizer() instanceof IntentEnvelopeV1.Session session
+                    ? Optional.of(session.grantId()) : Optional.empty();
+            grant.ifPresent(id -> keys.add(AssetPaymentsContract.grantKey(id)));
+            if (!AssetPaymentsContract.TRANSFER.equals(envelope.action())) {
+                return keys;
+            }
+            PaymentsBodies.Transfer body = PaymentsBodies.Transfer.decode(envelope.body());
+            byte[] to = body.toAccount();
+            keys.add(AssetPaymentsContract.accountKey(to));
+            keys.add(AssetPaymentsContract.registryKey(GatewayIds.vaultId(settings.domainId(), body.asset(),
+                    GatewayIds.DEDICATED_ORDINAL)));
+            if (settings.openVault().isPresent() && !body.asset().isAda()) {
+                keys.add(AssetPaymentsContract.registryKey(GatewayIds.laneId(settings.domainId(), body.asset())));
+            }
+            Optional<Hash32> vault = vaults.apply(body.asset());
+            if (vault.isEmpty()) {
+                return keys;
+            }
+            Hash32 vaultId = vault.get();
+            AssetAccounts accounts = new AssetAccounts(AssetPaymentsContract.PREFIX, NO_STORE);
+            keys.add(accounts.exitLeafKey(vaultId, from));
+            keys.add(accounts.exitLeafKey(vaultId, to));
+            keys.add(AssetPaymentsContract.controlsKey(vaultId));
+            keys.add(AssetPaymentsContract.issuerPauseKey(vaultId));
+            keys.add(AssetPaymentsContract.accountHoldKey(from));
+            keys.add(AssetPaymentsContract.accountHoldKey(to));
+            keys.add(AssetPaymentsContract.frozenKey(vaultId, from));
+            keys.add(AssetPaymentsContract.frozenKey(vaultId, to));
+            grant.ifPresent(id -> keys.add(AssetPaymentsContract.usageKey(id, vaultId)));
+        } catch (RuntimeException | StackOverflowError undecodable) {
+            // Predicted no further: the ordered rules decide the message as always. The prediction runs only on a
+            // node that reads ahead, so even a decoder's stack overflow on a hostile body stays a prediction failure
+            // here; the ordered rules then meet the same body on every node alike.
+        }
+        return keys;
+    }
+
+    /** ADR-065 D2: the vault an asset resolves to in {@code state}, as a transfer resolves it. */
+    Optional<Hash32> resolvedVault(AssetAccounts.Store state, AssetId asset) {
+        return resolve(state, asset).map(RegistryEntryV1::vaultId);
+    }
+
+    /** A store for key derivation only: {@link AssetAccounts} key functions never read it. */
+    private static final AssetAccounts.Store NO_STORE = new AssetAccounts.Store() {
+        @Override public Optional<byte[]> get(byte[] key) { throw new UnsupportedOperationException(); }
+        @Override public void put(byte[] key, byte[] value) { throw new UnsupportedOperationException(); }
+        @Override public void delete(byte[] key) { throw new UnsupportedOperationException(); }
+    };
 
     // ------------------------------------------------------------------ the ledger's shared reads and writes
 

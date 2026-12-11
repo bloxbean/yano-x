@@ -60,6 +60,10 @@ import java.util.concurrent.TimeUnit;
  *                                         stale_purged, own_orphaned, own_dropped_stale, own_expired, ...)
  *   yano_appchain_messages_resequenced_total{chain} function counter (own orphans sequenced again)
  *   yano_appchain_own_pending{chain}         gauge (own accepted messages not yet final)
+ *   yano_appchain_parallel_threads{chain}    gauge (execution.parallel.threads in effect; 0 = serial)
+ *   yano_appchain_parallel_flush_total{chain,outcome} function counter (batch, fallback; ADR-067 D14)
+ *   yano_appchain_parallel_pool_tasks_total{chain,outcome} function counter (worker, rejected; node-wide pool)
+ *   yano_appchain_parallel_admission_total{chain,outcome} function counter (prepass, reused, failure; ADR-067 D9.1)
  *   yano_appchain_admission_rejected_total{chain,code} function counter (APPLICATION_REJECTED)
  *   yano_appchain_admission_unavailable_total{chain,code} function counter (CALLBACK_FAILED, STATE_UNAVAILABLE)
  *   yano_appchain_blocks_finalized_total     counter
@@ -273,6 +277,39 @@ public class AppChainMetrics {
                 .tag("chain", chain)
                 .description("Messages this node accepted that are not final, expired or dropped yet")
                 .register(registry);
+        Gauge.builder("yano.appchain.parallel.threads", snapshot, s -> s.nested("parallelExecution", "threads"))
+                .tag("chain", chain)
+                .description("Parallel block-execution threads in effect on this node; 0 is serial")
+                .register(registry);
+        for (String[] flush : new String[][]{{"batch", "batchFlushes"}, {"fallback", "flushFallbacks"}}) {
+            FunctionCounter.builder("yano.appchain.parallel.flush", snapshot,
+                            s -> s.nested("parallelExecution", flush[1]))
+                    .tag("chain", chain)
+                    .tag("outcome", flush[0])
+                    .description("MPF flushes applied as one parallel batch, or replayed one key at a time after"
+                            + " the batch failed")
+                    .register(registry);
+        }
+        for (String[] task : new String[][]{{"worker", "workerTasks"}, {"rejected", "rejectedTasks"}}) {
+            FunctionCounter.builder("yano.appchain.parallel.pool.tasks", snapshot,
+                            s -> s.nested("parallelExecution", task[1]))
+                    .tag("chain", chain)
+                    .tag("outcome", task[0])
+                    .description("Node-wide parallel pool: helper tasks run by a worker, or rejected because no"
+                            + " worker was idle (the calling thread kept that work)")
+                    .register(registry);
+        }
+        for (String[] admission : new String[][]{{"prepass", "admissionPrePasses"},
+                {"reused", "admissionReused"}, {"failure", "admissionPrePassFailures"}}) {
+            FunctionCounter.builder("yano.appchain.parallel.admission", snapshot,
+                            s -> s.nested("parallelExecution", admission[1]))
+                    .tag("chain", chain)
+                    .tag("outcome", admission[0])
+                    .description("Proposals whose candidates went through the parallel admission pre-pass;"
+                            + " candidates whose pre-pass verdicts were used as computed; candidates whose pre-pass"
+                            + " failed and were judged in order instead")
+                    .register(registry);
+        }
         registerAdmissionCounter(chain, snapshot, "rejected", "admissionRejections", "APPLICATION_REJECTED");
         registerAdmissionCounter(chain, snapshot, "unavailable", "admissionUnavailable", "CALLBACK_FAILED");
         registerAdmissionCounter(chain, snapshot, "unavailable", "admissionUnavailable", "STATE_UNAVAILABLE");

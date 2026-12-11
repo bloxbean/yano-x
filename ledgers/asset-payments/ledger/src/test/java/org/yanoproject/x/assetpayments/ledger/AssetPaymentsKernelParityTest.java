@@ -478,6 +478,9 @@ class AssetPaymentsKernelParityTest {
     @Test
     void aFailedWriteIsReplayedAtItsPositionNotByItsKey() {
         Ledger ledger = new Ledger(ControlsFixture.uncontrolled(), false);
+        // Under the parallel executor (executorParityTest) a failed attempt is applied again serially (ADR-067 D7),
+        // where this one-shot failure no longer fails; the position rule is the serial path's.
+        org.junit.jupiter.api.Assumptions.assumeTrue(ledger.ledger.executorThreads == 0);
         TestWallet alice = TestWallet.of(1);
         TestWallet bob = TestWallet.of(2);
         ledger.register(alice, bob);

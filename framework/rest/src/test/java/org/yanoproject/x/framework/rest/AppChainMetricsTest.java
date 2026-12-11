@@ -447,6 +447,41 @@ class AppChainMetricsTest {
     }
 
     @Test
+    void parallelExecutionCountersComeFromTheStatusSnapshot() {
+        AppChainGateway gateway = gateway("chain-parallel", Map::of, () -> Map.of(
+                "parallelExecution", Map.of("threads", 8, "batchFlushes", 120L, "flushFallbacks", 2L,
+                        "workerTasks", 700L, "rejectedTasks", 5L, "admissionPrePasses", 40L,
+                        "admissionPrePassFailures", 1L, "admissionReused", 2_500L)));
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        try {
+            AppChainMetrics metrics = metrics(registry, gateway);
+            metrics.onStart(null);
+            try {
+                assertEquals(8d, registry.get("yano.appchain.parallel.threads")
+                        .tag("chain", "chain-parallel").gauge().value(), 0.0001d);
+                assertEquals(120d, registry.get("yano.appchain.parallel.flush")
+                        .tags("chain", "chain-parallel", "outcome", "batch").functionCounter().count());
+                assertEquals(2d, registry.get("yano.appchain.parallel.flush")
+                        .tags("chain", "chain-parallel", "outcome", "fallback").functionCounter().count());
+                assertEquals(700d, registry.get("yano.appchain.parallel.pool.tasks")
+                        .tags("chain", "chain-parallel", "outcome", "worker").functionCounter().count());
+                assertEquals(5d, registry.get("yano.appchain.parallel.pool.tasks")
+                        .tags("chain", "chain-parallel", "outcome", "rejected").functionCounter().count());
+                assertEquals(40d, registry.get("yano.appchain.parallel.admission")
+                        .tags("chain", "chain-parallel", "outcome", "prepass").functionCounter().count());
+                assertEquals(1d, registry.get("yano.appchain.parallel.admission")
+                        .tags("chain", "chain-parallel", "outcome", "failure").functionCounter().count());
+                assertEquals(2_500d, registry.get("yano.appchain.parallel.admission")
+                        .tags("chain", "chain-parallel", "outcome", "reused").functionCounter().count());
+            } finally {
+                metrics.onStop(null);
+            }
+        } finally {
+            registry.close();
+        }
+    }
+
+    @Test
     void registersBoundedCompositeGovernanceGaugesFromStatusSnapshot() {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
         AppChainGateway gateway = gateway("chain-governed", Map.of());

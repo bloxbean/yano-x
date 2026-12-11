@@ -37,6 +37,7 @@ import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoff;
 import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoffGate;
 import org.yanoproject.x.framework.api.appchain.membership.MembershipHandoffGateProvider;
 import org.yanoproject.x.framework.api.appchain.observation.AppObservationEmitter;
+import org.yanoproject.x.framework.api.appchain.parallel.ParallelExecutionSupport;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationCandidate;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationProvider;
 import org.yanoproject.x.framework.api.appchain.observation.ObservationProviderFactory;
@@ -853,6 +854,13 @@ public final class AppLedgerKindBindings {
             return scope.call(delegate::capabilityManifest);
         }
 
+        /** ADR-067 M3: the plugin's opt-in to the parallel executor, and its commit-only prefixes, reach the engine. */
+        @Override
+        public ParallelExecutionSupport parallelExecution() {
+            return Objects.requireNonNull(scope.call(delegate::parallelExecution),
+                    "AppStateMachine.parallelExecution() must not return null");
+        }
+
         @Override
         public List<ProofSubjectProvider>
         proofSubjectProviders() {
@@ -928,7 +936,8 @@ public final class AppLedgerKindBindings {
                 AppStateWriter writer,
                 AppEffectEmitter effects
         ) {
-            scope.run(() -> delegate.apply(context, writer, effects));
+            AppBlockExecutionContext scoped = ParallelExecutorFacade.scoped(context, scope);
+            scope.run(() -> delegate.apply(scoped, writer, effects));
         }
 
         @Override
@@ -938,7 +947,8 @@ public final class AppLedgerKindBindings {
                 AppStateWriter writer,
                 AppEffectEmitter effects
         ) {
-            scope.run(() -> delegate.onEffectResult(context, result, writer, effects));
+            AppBlockExecutionContext scoped = ParallelExecutorFacade.scoped(context, scope);
+            scope.run(() -> delegate.onEffectResult(scoped, result, writer, effects));
         }
 
         @Override
@@ -951,21 +961,24 @@ public final class AppLedgerKindBindings {
         @Override
         public void apply(AppBlockExecutionContext context, AppStateWriter writer,
                           AppEffectEmitter effects, AppObservationEmitter observations) {
-            scope.run(() -> delegate.apply(context, writer, effects, observations));
+            AppBlockExecutionContext scoped = ParallelExecutorFacade.scoped(context, scope);
+            scope.run(() -> delegate.apply(scoped, writer, effects, observations));
         }
 
         @Override
         public void onEffectResult(AppBlockExecutionContext context, EffectResult result,
                                    AppStateWriter writer, AppEffectEmitter effects,
                                    AppObservationEmitter observations) {
-            scope.run(() -> delegate.onEffectResult(context, result, writer, effects, observations));
+            AppBlockExecutionContext scoped = ParallelExecutorFacade.scoped(context, scope);
+            scope.run(() -> delegate.onEffectResult(scoped, result, writer, effects, observations));
         }
 
         @Override
         public void onObservationResult(AppBlockExecutionContext context, ObservationResult result,
                                         AppStateWriter writer, AppEffectEmitter effects,
                                         AppObservationEmitter observations) {
-            scope.run(() -> delegate.onObservationResult(context, result, writer, effects, observations));
+            AppBlockExecutionContext scoped = ParallelExecutorFacade.scoped(context, scope);
+            scope.run(() -> delegate.onObservationResult(scoped, result, writer, effects, observations));
         }
     }
 
