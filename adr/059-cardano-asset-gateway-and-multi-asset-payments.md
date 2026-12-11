@@ -879,6 +879,8 @@ its status (gate 4) is checked beside it, on direct credit and on `CLAIM_DEPOSIT
 - An open-vault deposit is held (`UNCREDITED(PENDING_LISTING)`, ADR-065 D7). Its owner claims it once the gates hold,
   or releases it for a `RefundReleased` once an anchor covers the release (ADR-065 D9); in exit mode it is refunded
   from the frozen root.
+- Caveat: these paths need the anchor and the exit-mode thread, so a deposit made before readiness becomes recoverable
+  once the gateway's L1 setup completes, not before.
 
 Before launch (no live anchor), a settling or anchoring node also refuses to start when its forced-inbox check cannot
 decide (the L1 view or committed state cannot be read), after waiting for it, so the anchor bootstrap never follows an
@@ -3629,3 +3631,6 @@ names "a direct ZeroJ validity proof" as the selected long-term settlement direc
   bootstrap and the exit-mode thread's placement are finalized; every chain configures the anchor, shard-bootstrap
   and exit-mode observers. The exit-mode observer reports the thread's placement. Before launch an undecided
   forced-inbox check refuses the start. How deposits made before readiness are recovered is recorded in D8b.
+  Review: the shard-bootstrap observer's shard pins are bound to the executor's; an inbox scan that reaches its page
+  limit is undecided; the chain counts as launched once committed state records the anchor bootstrap, and committed
+  state is readable while executors start; a lane deposit before the thread is placed is reported as held.
