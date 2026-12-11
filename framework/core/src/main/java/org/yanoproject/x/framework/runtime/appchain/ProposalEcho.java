@@ -3,15 +3,17 @@ package org.yanoproject.x.framework.runtime.appchain;
 import java.util.Arrays;
 
 /**
- * Early drop of echoed proposals at intake (run-7 diagnosis, Fable). A {@code ~consensus/propose} or
- * {@code ~consensus/repropose} that the engine would discard anyway is recognised from the block header alone, before
- * any per-message validation, against a snapshot the engine publishes after each of its tasks:
+ * Early drop of echoed proposals at intake (run-7 diagnosis, Fable). A {@code ~consensus/propose},
+ * {@code ~consensus/repropose} or {@code ~consensus/propose-compact} (ADR-070) that the engine would discard anyway is
+ * recognised from the block header alone, before any per-message validation, against a snapshot the engine publishes
+ * after each of its tasks:
  *
  * <ul>
- *   <li>a block at or below the committed tip ({@link Verdict#FINALIZED}), for both topics;</li>
+ *   <li>a block at or below the committed tip ({@link Verdict#FINALIZED}), for every topic;</li>
  *   <li>the exact round the engine is tracking ({@link Verdict#PENDING_ECHO}): the same height, the same round view
  *   (the re-proposal's target view) and the same block bytes as the pending round's block. A re-proposal at a higher
- *   view does not match and passes.</li>
+ *   view does not match and passes. A compact proposal matches on its header, proposer and justification bytes,
+ *   which fix the block hash.</li>
  * </ul>
  *
  * <p>With no round pending nothing but a finalized height is dropped, so an echo of a recorded block (ADR-069 D6a
@@ -27,11 +29,17 @@ final class ProposalEcho {
     }
 
     /**
-     * What the engine published after its last task: the committed tip, and the pending round's height, round view
-     * and canonical block bytes ({@code null} when no round is pending).
+     * What the engine published after its last task: the committed tip, and the pending round's height, round view,
+     * canonical block bytes and compact echo key ({@link CompactProposalCodec#echoKey}); {@code null} when no round
+     * is pending.
      */
-    record Snapshot(long tip, long pendingHeight, long pendingView, byte[] pendingBlockBytes) {
-        static final Snapshot NONE = new Snapshot(-1, -1, -1, null);
+    record Snapshot(long tip, long pendingHeight, long pendingView, byte[] pendingBlockBytes,
+                    byte[] pendingCompactKey) {
+        static final Snapshot NONE = new Snapshot(-1, -1, -1, null, null);
+
+        Snapshot(long tip, long pendingHeight, long pendingView, byte[] pendingBlockBytes) {
+            this(tip, pendingHeight, pendingView, pendingBlockBytes, null);
+        }
     }
 
     private ProposalEcho() {
@@ -42,6 +50,9 @@ final class ProposalEcho {
             return Verdict.PASS;
         }
         try {
+            if (ConsensusCodec.TOPIC_PROPOSE_COMPACT.equals(topic)) {
+                return judgeCompact(body, snapshot);
+            }
             Cursor cursor = new Cursor(body);
             long roundView;
             int blockOffset;
@@ -83,6 +94,45 @@ final class ProposalEcho {
         } catch (RuntimeException unreadable) {
             return Verdict.PASS;
         }
+    }
+
+    /**
+     * ADR-070: a compact proposal {@code [format, header, proposer, justification, ...]}. Its height decides
+     * {@link Verdict#FINALIZED}; its header, proposer and justification bytes, compared with the pending round's
+     * echo key at the same height and view, decide {@link Verdict#PENDING_ECHO}.
+     */
+    private static Verdict judgeCompact(byte[] body, Snapshot snapshot) {
+        Cursor cursor = new Cursor(body);
+        if (cursor.arrayLength() != 8 || cursor.unsigned() != CompactProposalCodec.FORMAT) {
+            return Verdict.PASS;
+        }
+        int keyStart = cursor.position;
+        if (cursor.arrayLength() != 11) {
+            return Verdict.PASS;
+        }
+        cursor.unsigned(); // version
+        cursor.skipText(); // chain id
+        long height = cursor.unsigned();
+        cursor.skipBytes(); // consensus context digest
+        long view = cursor.unsigned();
+        if (height <= snapshot.tip()) {
+            return Verdict.FINALIZED;
+        }
+        cursor.skipBytes(); // prev hash
+        cursor.unsigned(); // L1 slot
+        cursor.skipBytes(); // L1 block hash
+        cursor.unsigned(); // timestamp
+        cursor.skipBytes(); // messages root
+        cursor.skipBytes(); // state root
+        cursor.skipBytes(); // proposer
+        cursor.skipBytes(); // justification
+        byte[] key = snapshot.pendingCompactKey();
+        if (key != null && height == snapshot.pendingHeight() && view == snapshot.pendingView()
+                && cursor.position - keyStart == key.length
+                && Arrays.equals(body, keyStart, cursor.position, key, 0, key.length)) {
+            return Verdict.PENDING_ECHO;
+        }
+        return Verdict.PASS;
     }
 
     /** A minimal reader of definite-length CBOR heads (unsigned, byte and text strings, arrays). */

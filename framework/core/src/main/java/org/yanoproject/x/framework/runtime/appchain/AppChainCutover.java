@@ -391,6 +391,10 @@ public final class AppChainCutover {
             ArrayNode values = report.putArray("preparedValues");
             store.forEachAbove(PREPARED_VALUE, tip, (suffix, value) -> values.addObject()
                     .put("height", parseHeight(suffix)).put("block", HexUtil.encodeHexString(value)));
+            // ADR-070 D10: the full bytes a compact vote lock voted for.
+            ArrayNode lockedValues = report.putArray("lockedValues");
+            store.forEachAbove(AppLedgerStore.LOCKED_VALUE_PREFIX, tip, (suffix, value) -> lockedValues.addObject()
+                    .put("height", parseHeight(suffix)).put("block", HexUtil.encodeHexString(value)));
             ArrayNode locked = report.putArray("voteLockedProposals");
             store.forEachAbove(VOTE_LOCK_ENVELOPE, tip, (suffix, value) -> locked.addObject()
                     .put("height", parseHeight(suffix)).put("envelope", HexUtil.encodeHexString(value)));
@@ -402,6 +406,24 @@ public final class AppChainCutover {
                         .put("blockHash", HexUtil.encodeHexString(value));
             });
             return report;
+        }
+    }
+
+    /**
+     * ADR-070 §9: the heights above the committed tip that hold a compact vote lock's full bytes
+     * ({@code consensus_locked_value_<h>}), in a stopped store (read-only). A build without ADR-070 cannot decode a
+     * compact vote-lock envelope as a block, so a downgrade waits until these heights commit. Empty for a store that
+     * does not exist yet.
+     */
+    static List<Long> outstandingCompactVoteLocks(Path storeDir) {
+        if (!Files.isRegularFile(storeDir.resolve("CURRENT"))) {
+            return List.of();
+        }
+        try (StoreReader store = new StoreReader(storeDir)) {
+            List<Long> heights = new ArrayList<>();
+            store.forEachAbove(AppLedgerStore.LOCKED_VALUE_PREFIX, store.tipHeight(),
+                    (suffix, value) -> heights.add(parseHeight(suffix)));
+            return List.copyOf(heights);
         }
     }
 
@@ -810,15 +832,20 @@ public final class AppChainCutover {
         return seen.size() >= group.thresholdAt(qc.height());
     }
 
-    /** The exact bytes of {@code qc}'s value from any store (stored value or vote-locked proposal), or null. */
+    /**
+     * The exact bytes of {@code qc}'s value from any store (stored value, a compact vote lock's full bytes, or a
+     * vote-locked proposal), or null.
+     */
     private static AppBlock heldValue(Iterable<JsonNode> reports, CertifiedConsensusCodec.QuorumCertificate qc,
                                       long proposalMaxBytes) {
         for (JsonNode report : reports) {
-            for (JsonNode entry : report.path("preparedValues")) {
-                AppBlock block = decodeHeld(() -> AppBlockCodec.deserializeCanonical(
-                        HexUtil.decodeHexString(entry.path("block").asText()), proposalMaxBytes));
-                if (block != null && certifies(qc, block)) {
-                    return block;
+            for (String values : List.of("preparedValues", "lockedValues")) {
+                for (JsonNode entry : report.path(values)) {
+                    AppBlock block = decodeHeld(() -> AppBlockCodec.deserializeCanonical(
+                            HexUtil.decodeHexString(entry.path("block").asText()), proposalMaxBytes));
+                    if (block != null && certifies(qc, block)) {
+                        return block;
+                    }
                 }
             }
             for (JsonNode entry : report.path("voteLockedProposals")) {
@@ -1179,6 +1206,11 @@ public final class AppChainCutover {
                                                       tip, and its fork height, beside its store (a cursor
                                                       of a sink no longer configured can be left out)
 
+            Downgrade below compact proposals (ADR-070 §9), the store stopped:
+              downgrade-check --store <dir>           exit 2 while a compact vote lock is outstanding: a build
+                                                      without ADR-070 cannot read it; set block.proposal-format=full
+                                                      on every node, restart, and wait until it commits
+
             The members, threshold and sizes are the chain's genesis configuration. The node refuses to start on a
             marker whose member, sizes or build differ from its own.
             """.stripTrailing();
@@ -1281,6 +1313,17 @@ public final class AppChainCutover {
                     out.println("Sidecar written: " + ResyncSidecar.pathFor(Path.of(required(options, "store")))
                             + " (" + sidecar.meta.size() + " consensus records, " + sidecar.observations.size()
                             + " observation journal entries, " + sidecar.sinkCursors.size() + " sink cursors)");
+                }
+                case "downgrade-check" -> {
+                    List<Long> compactLocks = outstandingCompactVoteLocks(Path.of(required(options, "store")));
+                    if (!compactLocks.isEmpty()) {
+                        err.println("Downgrade REFUSED: compact vote lock(s) outstanding at height(s) " + compactLocks
+                                + " (ADR-070); set block.proposal-format=full on every node, restart, and wait until "
+                                + "they commit");
+                        return 2;
+                    }
+                    out.println("No compact vote lock outstanding: a build without compact proposals can read "
+                            + "this store");
                 }
                 case "show" -> {
                     CutoverMarker marker = CutoverMarker.read(Path.of(required(options, "store")));

@@ -268,6 +268,9 @@ final class EngineCluster implements AutoCloseable {
         return switch (envelope.getTopic()) {
             case ConsensusCodec.TOPIC_PROPOSE ->
                     AppBlockCodec.deserializeCanonical(envelope.getBody(), blockMaxBytes).height();
+            case ConsensusCodec.TOPIC_PROPOSE_COMPACT ->
+                    CompactProposalCodec.decode(envelope.getBody(), blockMaxBytes).header().height();
+            case ConsensusCodec.TOPIC_NEED_FULL -> CompactProposalCodec.decodeNeedFull(envelope.getBody()).height();
             case ConsensusCodec.TOPIC_PREPARE, ConsensusCodec.TOPIC_COMMIT ->
                     CertifiedConsensusCodec.decodeVote(envelope.getBody()).height();
             case ConsensusCodec.TOPIC_CERT -> ConsensusCodec.decodeCertNotice(envelope.getBody()).height();
@@ -277,9 +280,11 @@ final class EngineCluster implements AutoCloseable {
         };
     }
 
-    /** The block a fresh proposal envelope carries. */
+    /** The block (full) or its header (compact, ADR-070) a fresh proposal envelope carries. */
     AppBlock proposedHeader(AppMessage envelope) {
-        return AppBlockCodec.deserializeCanonical(envelope.getBody(), blockMaxBytes);
+        return ConsensusCodec.TOPIC_PROPOSE_COMPACT.equals(envelope.getTopic())
+                ? CompactProposalCodec.decode(envelope.getBody(), blockMaxBytes).header()
+                : AppBlockCodec.deserializeCanonical(envelope.getBody(), blockMaxBytes);
     }
 
     /** The fresh proposals {@code member} sent, decoded, in send order. */
@@ -331,7 +336,8 @@ final class EngineCluster implements AutoCloseable {
                     || ConsensusCodec.TOPIC_TIMEOUT.equals(topic)) {
                 assertThat(record.tipAtSend()).as("%s from %d at height %d", topic, record.from(),
                         heightOf(record.envelope())).isEqualTo(heightOf(record.envelope()) - 1);
-            } else if (ConsensusCodec.TOPIC_PROPOSE.equals(topic)) {
+            } else if (ConsensusCodec.TOPIC_PROPOSE.equals(topic)
+                    || ConsensusCodec.TOPIC_PROPOSE_COMPACT.equals(topic)) {
                 AppBlock block = proposedHeader(record.envelope());
                 assertThat(record.tipAtSend()).as("proposal from %d at height %d", record.from(), block.height())
                         .isEqualTo(block.height() - 1);

@@ -204,6 +204,11 @@ final class AppMsgPool {
         return pending.containsKey(messageIdHex);
     }
 
+    /** ADR-070 D5: the pending message with this id, or null. A read: nothing is removed. */
+    synchronized AppMessage get(String messageIdHex) {
+        return pending.get(messageIdHex);
+    }
+
     /**
      * Per-message serialized-envelope overhead beyond the body (message-id 32B,
      * sender 32B, auth proof 64B, chain-id, topic, seqs, CBOR framing). Used to

@@ -27,8 +27,8 @@ import java.util.TreeMap;
 import java.util.function.Predicate;
 
 /**
- * ADR-070 D3: the compact form of a proposal on {@code ~consensus/propose-compact}, and the {@code ~consensus/need-full}
- * request body (D8).
+ * ADR-070 D3: the compact form of a proposal on {@code ~consensus/propose-compact}, and the
+ * {@code ~consensus/need-full} request body (D8).
  *
  * <pre>
  * compact-proposal = [
@@ -147,19 +147,7 @@ final class CompactProposalCodec {
                                  Map<Integer, AppMessage> prefilled) {
         Array root = new Array();
         root.add(new UnsignedInteger(FORMAT));
-        Array head = new Array();
-        head.add(new UnsignedInteger(header.version()));
-        head.add(new UnicodeString(header.chainId()));
-        head.add(new UnsignedInteger(header.height()));
-        head.add(new ByteString(header.consensusContextDigest()));
-        head.add(new UnsignedInteger(header.view()));
-        head.add(new ByteString(header.prevHash()));
-        head.add(new UnsignedInteger(header.l1Slot()));
-        head.add(new ByteString(header.l1BlockHash()));
-        head.add(new UnsignedInteger(header.timestamp()));
-        head.add(new ByteString(header.messagesRoot()));
-        head.add(new ByteString(header.stateRoot()));
-        root.add(head);
+        root.add(headerArray(header));
         root.add(new ByteString(header.proposer()));
         root.add(new ByteString(header.justification()));
         Array idArray = new Array();
@@ -180,6 +168,38 @@ final class CompactProposalCodec {
         });
         root.add(inline);
         return CborSerializationUtil.serialize(root);
+    }
+
+    /** The 11 fields of the v3 wire header, in the order the full block encodes them. */
+    private static Array headerArray(AppBlock header) {
+        Array head = new Array();
+        head.add(new UnsignedInteger(header.version()));
+        head.add(new UnicodeString(header.chainId()));
+        head.add(new UnsignedInteger(header.height()));
+        head.add(new ByteString(header.consensusContextDigest()));
+        head.add(new UnsignedInteger(header.view()));
+        head.add(new ByteString(header.prevHash()));
+        head.add(new UnsignedInteger(header.l1Slot()));
+        head.add(new ByteString(header.l1BlockHash()));
+        head.add(new UnsignedInteger(header.timestamp()));
+        head.add(new ByteString(header.messagesRoot()));
+        head.add(new ByteString(header.stateRoot()));
+        return head;
+    }
+
+    /**
+     * The bytes a compact proposal of {@code block} carries for its header, proposer and justification, in order (the
+     * encoding of fields 2 to 4). They fix the block hash; intake compares them to drop an echo of the pending round.
+     */
+    static byte[] echoKey(AppBlock block) {
+        byte[] head = CborSerializationUtil.serialize(headerArray(block));
+        byte[] proposer = CborSerializationUtil.serialize(new ByteString(block.proposer()));
+        byte[] justification = CborSerializationUtil.serialize(new ByteString(block.justification()));
+        byte[] key = new byte[head.length + proposer.length + justification.length];
+        System.arraycopy(head, 0, key, 0, head.length);
+        System.arraycopy(proposer, 0, key, head.length, proposer.length);
+        System.arraycopy(justification, 0, key, head.length + proposer.length, justification.length);
+        return key;
     }
 
     /**
