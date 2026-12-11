@@ -439,7 +439,9 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
         }
 
         synchronized void activate() {
-            if (!generationOpen || accepting || activeRoots != 0 || quiescence.isDone()) {
+            // Roots admitted while starting (committed-state queries, tryAcquireQuery) carry this generation's
+            // token, so activation does not wait for them; a seal still does.
+            if (!generationOpen || accepting || quiescence.isDone()) {
                 throw new IllegalStateException("App-chain '" + config.chainId()
                         + "' cannot activate an invalid resource generation");
             }
@@ -5164,7 +5166,10 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
             // Admission is published only after every resource and scheduler
             // has been constructed. lifecycleState remains STARTING until the
             // outer finally publishes RUNNING, so workers cannot observe a
-            // partially initialized generation.
+            // partially initialized generation. The one exception is a
+            // committed-state query (tryAcquireQuery): it may run while the
+            // generation starts, reading only committed ledger state, and may
+            // still be in flight here.
             generationUseGate.activate();
         } catch (Throwable startupFailure) {
             // NodeKernel cannot stop a subsystem whose start() failed because
