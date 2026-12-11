@@ -106,6 +106,27 @@ class NodeLocalSettingsTest {
     }
 
     @Test
+    void unknownAndRemovedSettingsAreRefusedInADraft() throws Exception {
+        CeremonyFixture fixture = new CeremonyFixture(temporary);
+        fixture.draftAndCards("supply", "devnet", OPERATORS, "orders=audit-log");
+        Draft draft = Draft.parse(Files.readString(fixture.draft("supply")));
+        // Settings that no longer exist, and a typo of a node-local one: no node would read them.
+        for (String removed : List.of("block.speculation", "block.proposal-format", "pool.max-mesages")) {
+            Files.writeString(fixture.draft("supply"), withSettings(draft, Map.of(removed, "x")).toYaml());
+            var refused = fixture.run("seal", fixture.draft("supply").toString());
+            assertThat(refused.exit()).as(removed).isEqualTo(CliException.FAILURE);
+            assertThat(refused.err()).as(removed).contains("setting " + removed + " is not a setting of this "
+                    + "distribution");
+        }
+        assertThat(fixture.run("seal", fixture.draft("supply").toString()).err())
+                .contains("did you mean pool.max-messages?");
+        assertThat(fixture.sealedFile("supply")).doesNotExist();
+        // An extension namespace stays open: a state machine's own settings are sealed.
+        Files.writeString(fixture.draft("supply"), withSettings(draft, Map.of("machines.audit.note", "x")).toYaml());
+        fixture.ok("seal", fixture.draft("supply").toString());
+    }
+
+    @Test
     void theOperatorsOwnFileExplainsWhereTuningGoes() throws Exception {
         CeremonyFixture fixture = new CeremonyFixture(temporary);
         fixture.draftAndCards("supply", "devnet", OPERATORS, "orders=audit-log");

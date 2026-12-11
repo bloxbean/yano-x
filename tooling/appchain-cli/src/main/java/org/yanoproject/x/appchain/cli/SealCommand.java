@@ -250,6 +250,10 @@ final class SealCommand {
                         + " in their node's config/local.yaml");
                 case OPERATOR -> throw CliException.failure("Chain " + chain.id() + ": setting " + key + " configures"
                         + " one operator's connector; each operator sets it in config/local.yaml");
+                case UNKNOWN -> throw CliException.failure("Chain " + chain.id() + ": setting " + key + " is not a"
+                        + " setting of this distribution, so no node would read it"
+                        + AppChainSealResolver.nearestSetting(key).map(near -> "; did you mean " + near + "?")
+                                .orElse("; see the configuration reference"));
                 case NODE_LOCAL -> {
                     // Handed to every node's configuration by nodeLocalSettings, not sealed.
                 }

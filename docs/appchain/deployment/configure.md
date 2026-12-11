@@ -169,7 +169,9 @@ chains:
   a running application in `config/local.yaml` rather than by sealing again.
   `seal` refuses a setting of the whole node, such as `storage.path`; an
   operator's connector (`effects.executors.*`, `sinks.*`, `webhooks`), which
-  each operator sets in `config/local.yaml`; and any secret. On a devnet, a
+  each operator sets in `config/local.yaml`; any secret; and a setting the
+  reference does not know, such as a typo or a removed setting, which no node
+  would read (it suggests the nearest one). On a devnet, a
   chain with L1 observers (`observers.*`) gets `l1.stability-depth: 2` unless
   its settings choose a depth; on the public networks `seal` uses 36.
 
