@@ -1708,7 +1708,13 @@ L1 `chainstate`, the member key or the genesis id. Paths below:
 `<store>` is `<storage-path>/<chain-id>`.
 
 1. **Stop the stranded member** (stop preserves its stores).
-2. **Snapshot a healthy member (the donor).**
+2. **Snapshot a healthy member (the donor).** Choose a donor whose tip is at
+   least the stranded store's tip − 2. A member keeps its own consensus records
+   only for its open height and its two newest committed heights, so
+   `export-sidecar` refuses a snapshot further below the stranded store's tip:
+   the sidecar would miss the member's own votes or timeouts at heights the
+   restore reopens. If no member is at or above that height, the group is
+   behind this member's certified branch: stop and investigate, do not resync.
    - Donor running: `POST /api/v1/app-chain[/chains/{id}]/snapshot` with
      `{"path":"<new directory>"}` (§14.3).
    - Every member stopped (a cutover that halted on case (c), or a member
@@ -1739,6 +1745,7 @@ L1 `chainstate`, the member key or the genesis id. Paths below:
        --member <this member's public key> --snapshot <snapshot directory>
    ```
 
+   It refuses a snapshot whose tip is below the store's tip − 2 (step 2).
    It takes the member's own records above the snapshot's height (timeouts,
    vote locks, prepared certificates and values, commit votes), finds the
    height where the store's blocks first differ from the snapshot's (the fork

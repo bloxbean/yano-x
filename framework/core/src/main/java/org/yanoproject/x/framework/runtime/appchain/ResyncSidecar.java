@@ -161,7 +161,9 @@ final class ResyncSidecar {
      * named sink cursors (sinks that are no longer configured).
      *
      * @throws IllegalStateException when the store is neither forked from the snapshot nor behind it: a member at or
-     *                               above the snapshot's tip on the same branch is not stranded and needs no resync
+     *                               above the snapshot's tip on the same branch is not stranded and needs no resync;
+     *                               or when the snapshot's tip is below this store's tip minus
+     *                               {@link ConsensusRecordKeys#RETAINED_HEIGHTS}, whose own records are gone (#137)
      */
     static ResyncSidecar export(AppChainCutover.StoreReader store, AppChainCutover.StoreReader snapshot,
                                 String chainId, String member, java.util.Set<String> droppedSinkCursors) {
@@ -185,6 +187,19 @@ final class ResyncSidecar {
                     + "its tip. During a stop-all cutover: leave the member stopped and go on with report, plan and "
                     + "mark (it is on the target or a prefix of it); if the donor's snapshot may predate a suspected "
                     + "divergence, take one from a donor at or above this store's tip");
+        }
+        // The store keeps its own consensus records only for its open height and its two newest committed heights
+        // (ConsensusRecordKeys, #137). The sidecar must carry every own record above the snapshot's tip, so a
+        // snapshot more than RETAINED_HEIGHTS below this store's tip would silently omit a lock or a timeout at a
+        // height the restore reopens. At exactly tip - RETAINED_HEIGHTS the first height it needs is still kept.
+        long lowestComplete = store.tipHeight() - ConsensusRecordKeys.RETAINED_HEIGHTS;
+        if (above < lowestComplete) {
+            throw new IllegalStateException("This store keeps its own consensus records only above height "
+                    + (lowestComplete) + " (its tip " + store.tipHeight() + " minus "
+                    + ConsensusRecordKeys.RETAINED_HEIGHTS + "), but the snapshot's tip is " + above + ": the "
+                    + "sidecar would omit this member's own votes or timeouts at heights the restore reopens. Take "
+                    + "the snapshot from a donor at or above this store's tip - 2. If no such donor exists, the "
+                    + "group is behind this member's certified branch; stop and investigate");
         }
         Map<String, byte[]> meta = new TreeMap<>();
         store.forEachMeta(TIMEOUT, (key, value) -> {

@@ -306,6 +306,55 @@ class ResyncRestoreTest {
                 .startsWith("canonical");
     }
 
+    /**
+     * #137 with ADR-068 resync (Fable/Codex): a forked store keeps its own consensus records only for its open height
+     * and its two newest committed heights. With the snapshot's tip S exactly RETAINED_HEIGHTS below the store's tip
+     * T the sidecar is complete; one height further it would silently omit the member's own records at a height the
+     * restore reopens, so the export refuses it.
+     */
+    @Test
+    void exportRefusesASnapshotMoreThanTheRetainedHeightsBelowAForkedStoresTip() throws Exception {
+        Path donorBase = directory.resolve("donor");
+        runTo(donorBase, 1, "d");
+        Path atOne = directory.resolve("snapshot-at-one");
+        AppLedgerRuntime donor = runtime(donorBase, DONOR_SEED);
+        try {
+            donor.start();
+            donor.snapshot(atOne.toString());
+        } finally {
+            donor.close();
+        }
+        Path strandedBase = directory.resolve("stranded");
+        Path stranded = strandedBase.resolve(CHAIN_ID);
+        copyTree(atOne, stranded);
+        AppChainCutover.adopt(stranded, CutoverMarker.genesis(CHAIN_ID), DONOR);
+        runTo(donorBase, 2, "canonical");
+        handOverAfterTheTip(donorBase.resolve(CHAIN_ID));
+        Path snapshot = directory.resolve("snapshot");
+        AppChainCutover.snapshot(donorBase.resolve(CHAIN_ID), snapshot, CHAIN_ID,
+                new AppMessageSigner(HexFormat.of().formatHex(DONOR_SEED)));
+
+        // T - S = 2: the first height the sidecar needs (S + 1 = 3) is still retained.
+        runTo(strandedBase, 4, "forked");
+        try (AppLedgerStore ledger = open(stranded)) {
+            ledger.metaPutBytesSync("vote_lock_3", new byte[]{3});
+        }
+        ResyncSidecar complete = AppChainCutover.exportSidecar(stranded, CHAIN_ID, MEMBER, snapshot);
+        assertThat(complete.aboveHeight).isEqualTo(2);
+        assertThat(complete.forkHeight).isEqualTo(2);
+        assertThat(complete.meta).containsKey("vote_lock_3");
+        Files.delete(ResyncSidecar.pathFor(stranded));
+
+        // T - S = 3: the store no longer holds its records at height 3.
+        runTo(strandedBase, 5, "forked-further");
+        assertThatThrownBy(() -> AppChainCutover.exportSidecar(stranded, CHAIN_ID, MEMBER, snapshot))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("the snapshot from a donor at or above this store's tip - 2")
+                .hasMessageContaining("If no such donor exists, the group is behind this member's certified branch; "
+                        + "stop and investigate");
+        assertThat(ResyncSidecar.pathFor(stranded)).doesNotExist();
+    }
+
     /** The export refuses a sink that would resume below the bodies the snapshot keeps. */
     @Test
     void exportRefusesASinkBelowThePrunedBodies() throws Exception {

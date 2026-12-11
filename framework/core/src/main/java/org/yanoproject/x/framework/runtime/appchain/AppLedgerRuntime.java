@@ -166,6 +166,12 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
     private static final int SEEN_IDS_HARD_CAP = 200_000;
     private static final long CONNECT_INTERVAL_SECONDS = 5;
     private static final long KEEPALIVE_INTERVAL_SECONDS = 20;
+    /** Bounds of one step of the startup sweep of committed consensus records (see AppLedgerStore). */
+    private static final int CONSENSUS_RECORD_SWEEP_HEIGHTS_PER_STEP = 1_000;
+    private static final int CONSENSUS_RECORD_SWEEP_KEYS_PER_STEP = 10_000;
+    private static final long CONSENSUS_RECORD_SWEEP_DELAY_MS = 100;
+    /** Delay of the first sweep step after the scheduler starts, and of a retry while startup is still running. */
+    volatile long consensusRecordSweepStartDelayMs = 5_000;
     private static final int QUERY_QUEUE_CAPACITY = 16;
     private static final long QUERY_TIMEOUT_SECONDS = 2;
     private static final int MAX_QUERY_PATH_CHARACTERS = AppQueryPath.MAX_LENGTH;
@@ -5487,6 +5493,7 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                         + "(dedup degraded to best-effort under this load)", config.chainId(), capEvicted);
             }
         }, 30, 30, TimeUnit.SECONDS);
+        scheduleConsensusRecordSweep(exec, generationToken, consensusRecordSweepStartDelayMs);
         AppChainEngine currentEngine = engine;
         if (currentEngine != null) {
             // EVERY member ticks (008.2): the tick self-gates through the
@@ -5602,6 +5609,45 @@ public class AppLedgerRuntime implements Subsystem, AppChainGateway {
                 + "' must be a positive block height, got '" + value + "'";
         return cause != null ? new IllegalArgumentException(message, cause)
                 : new IllegalArgumentException(message);
+    }
+
+    /**
+     * Remove, in bounded background steps on the main scheduler, the per-height consensus records of committed
+     * heights that a ledger still holds from before commit-time removal (one pass per start; see
+     * {@link AppLedgerStore#sweepConsensusRecords(int, int)}). Each step runs inside a use of this generation, so the
+     * ledger cannot close under it. A step that fires while startup has not yet published RUNNING tries again later;
+     * a scheduler that is shutting down, or a later lifecycle state, ends the pass.
+     */
+    private void scheduleConsensusRecordSweep(ScheduledExecutorService exec, long generationToken, long delayMs) {
+        try {
+            exec.schedule(() -> {
+                int[] outcome = {-1}; // -1 not admitted, 0 done or failed, 1 more to do
+                generationUseOrNoop(generationToken, () -> {
+                    outcome[0] = 0;
+                    AppLedgerStore currentLedger = ledger;
+                    if (currentLedger == null) {
+                        return;
+                    }
+                    try {
+                        outcome[0] = currentLedger.sweepConsensusRecords(CONSENSUS_RECORD_SWEEP_HEIGHTS_PER_STEP,
+                                CONSENSUS_RECORD_SWEEP_KEYS_PER_STEP) ? 1 : 0;
+                    } catch (RuntimeException failure) {
+                        log.warn("App-chain '{}' consensus-record sweep stopped (errorType={})",
+                                config.chainId(), failure.getClass().getName());
+                    }
+                });
+                if (outcome[0] == 1) {
+                    scheduleConsensusRecordSweep(exec, generationToken, CONSENSUS_RECORD_SWEEP_DELAY_MS);
+                } else if (outcome[0] == -1 && (lifecycleState == LifecycleState.STARTING
+                        || lifecycleState == LifecycleState.RUNNING)) {
+                    // Refused while starting, or RUNNING was published just after the refusal: try again. A stopped
+                    // or replaced generation's scheduler is shut down, so this reschedule is rejected and ends the pass.
+                    scheduleConsensusRecordSweep(exec, generationToken, consensusRecordSweepStartDelayMs);
+                }
+            }, delayMs, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException stopping) {
+            // The runtime is stopping; the next start sweeps again.
+        }
     }
 
     /** Prune message bodies below the L1_FINAL anchor horizon (E4.4). */
